@@ -36,25 +36,29 @@ func kvOnDisk() []string {
 		kvPrimary,
 		"domain/v2.0-accounts.352-368.bt",
 		"domain/v1.2-accounts.352-368.kvei",
-		"accessor/v1.2-accounts.352-368.kvi",
 		kvPrimary + ".torrent",
 		"domain/v2.0-accounts.352-368.bt.torrent",
 		"domain/v1.2-accounts.352-368.kvei.torrent",
 	}
 }
 
-// Requirement membership-declared-once, accessor half: every accessor built
-// from the primary's bytes is named, whatever version prefix it carries.
+// Requirement membership-declared-once, accessor half: every accessor the
+// entity declares is named, whatever version prefix it carries. Which ones
+// those are is per-entity — accounts a btree and an existence filter,
+// commitment a hashmap.
 func TestConformance_MembershipNamesEveryAccessor(t *testing.T) {
-	got := AccessorsOf(kvPrimary, kvOnDisk())
 	for _, want := range []string{
 		"domain/v2.0-accounts.352-368.bt",
 		"domain/v1.2-accounts.352-368.kvei",
-		"accessor/v1.2-accounts.352-368.kvi",
 	} {
-		if !slices.Contains(got, want) {
+		if got := AccessorsOf(kvPrimary, kvOnDisk()); !slices.Contains(got, want) {
 			t.Errorf("membership omits %s; got %v", want, got)
 		}
+	}
+	const commitment = "domain/v2.2-commitment.330-331.kv"
+	got := AccessorsOf(commitment, []string{commitment, "domain/v2.1-commitment.330-331.kvi"})
+	if !slices.Contains(got, "domain/v2.1-commitment.330-331.kvi") {
+		t.Errorf("membership omits commitment's hashmap accessor; got %v", got)
 	}
 }
 

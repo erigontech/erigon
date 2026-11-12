@@ -103,7 +103,8 @@ func TestAccessorsOf_UnknownPrimaryHasNoSet(t *testing.T) {
 
 // Asking the disk per primary costs a directory read and a name parse per
 // candidate, so a sweep over N primaries re-reads the same directories N times
-// and parses N×M names. The index reads them once and answers by coordinate.
+// and parses N×M names. The index reads them once and answers by coordinate:
+// the member count it implies must match what the per-file scan finds.
 func TestAccessorIndex_AnswersAsThePerFileScanDoes(t *testing.T) {
 	snapDir := t.TempDir()
 	files := []string{
@@ -127,7 +128,10 @@ func TestAccessorIndex_AnswersAsThePerFileScanDoes(t *testing.T) {
 		"domain/v2.2-commitment.355-356.kv",
 		"history/v2.1-accounts.355-356.v",
 	} {
-		require.Equal(t, len(AccessorsOnDisk(snapDir, primary)) > 0, ix.Has(primary),
+		members, ok := Members(primary)
+		require.True(t, ok, "%s declares no set", primary)
+		declared := len(namesByRole(members, RoleAccessor))
+		require.Equal(t, len(AccessorsOnDisk(snapDir, primary)) == declared, ix.Has(primary),
 			"index disagrees with the per-file scan for %s", primary)
 	}
 }
@@ -135,4 +139,30 @@ func TestAccessorIndex_AnswersAsThePerFileScanDoes(t *testing.T) {
 func TestAccessorIndex_EmptyDirHasNothing(t *testing.T) {
 	ix := NewAccessorIndex(t.TempDir())
 	require.False(t, ix.Has("v1.1-025050-025060-headers.seg"))
+}
+
+func writeSnapFiles(t *testing.T, snapDir string, names ...string) {
+	t.Helper()
+	for _, f := range names {
+		p := filepath.Join(snapDir, filepath.FromSlash(f))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte("x"), 0o644))
+	}
+}
+
+// LifecycleIndexed means a primary's accessors are on disk — all of them. An
+// accounts set declares a btree and an existence filter; one of the two is a
+// set still missing an index, and advancing it hands readers a primary whose
+// btree was never built.
+func TestAccessorIndex_PartialAccessorSetIsNotAccessored(t *testing.T) {
+	const kv = "domain/v2.0-accounts.355-356.kv"
+	snapDir := t.TempDir()
+	writeSnapFiles(t, snapDir, kv, "domain/v1.2-accounts.355-356.kvei")
+
+	require.False(t, NewAccessorIndex(snapDir).Has(kv),
+		"an accounts set with no .bt is not accessored")
+
+	writeSnapFiles(t, snapDir, "domain/v2.0-accounts.355-356.bt")
+	require.True(t, NewAccessorIndex(snapDir).Has(kv),
+		"the complete set is accessored")
 }

@@ -27,11 +27,14 @@ import (
 	_ "github.com/erigontech/erigon/db/snaptype2"
 )
 
-// accessorExtsByPrimary maps a primary's extension to the extensions of the
-// accessors built from its bytes. A coordinate also groups primaries that are
+// accessorExtsByPrimary maps a primary's extension to every extension an
+// accessor of that kind can carry. A coordinate also groups primaries that are
 // independent of each other — a domain's .kv, its history .v and its index .ef
 // all carry the same (type, from, to) — so the extension is what separates
 // "built from these bytes" from "covers the same range".
+//
+// Which of these a given set declares is per-entity and comes from the schema:
+// see Members. This map answers only the kind question.
 var accessorExtsByPrimary = map[string][]string{
 	".kv":  {".kvi", ".bt", ".kvei"},
 	".v":   {".vi"},
@@ -45,7 +48,7 @@ var accessorExtsByPrimary = map[string][]string{
 // v2.1-commitment.330-331.kvi), which is why they are matched on coordinate
 // rather than by string surgery on the name.
 func AccessorsOf(primary string, candidates []string) []string {
-	exts, ok := accessorExtsByPrimary[filepath.Ext(primary)]
+	exts, ok := declaredAccessorExts(primary)
 	if !ok {
 		return nil
 	}
@@ -87,6 +90,29 @@ func accessorTypesOf(coordType string) []string {
 		}
 	}
 	return types
+}
+
+// declaredAccessorExts names the accessor extensions the schema declares for
+// this primary's set. It is the membership question asked by extension, for
+// callers that match on coordinate because a member's version prefix is
+// independent of its primary's.
+func declaredAccessorExts(primary string) ([]string, bool) {
+	info, _, _ := snaptype.ParseFileName("", primary)
+	if info.TypeString == "" {
+		return nil, false
+	}
+	if info.Ext == ".seg" {
+		return accessorExtsByPrimary[".seg"], true
+	}
+	decls, ok := declaredAccessors(info.TypeString, info.Ext)
+	if !ok {
+		return nil, false
+	}
+	exts := make([]string, 0, len(decls))
+	for _, d := range decls {
+		exts = append(exts, d.ext)
+	}
+	return exts, true
 }
 
 // HasAccessors reports whether a file of this name is a primary that accessors
@@ -132,39 +158,46 @@ func snapDirCandidates(snapDir string) []string {
 // moment it was built, so callers rebuild it as often as they need the answer
 // to be fresh.
 type AccessorIndex struct {
-	byCoord map[Coordinate][]string
+	present map[Coordinate]map[string]bool
 }
 
 func NewAccessorIndex(snapDir string) *AccessorIndex {
-	ix := &AccessorIndex{byCoord: map[Coordinate][]string{}}
+	ix := &AccessorIndex{present: map[Coordinate]map[string]bool{}}
 	for _, name := range snapDirCandidates(snapDir) {
 		ext := filepath.Ext(name)
 		if !isAccessorExt(ext) {
 			continue
 		}
-		if coord, ok := CoordinateOf(name); ok {
-			ix.byCoord[coord] = append(ix.byCoord[coord], ext)
+		coord, ok := CoordinateOf(name)
+		if !ok {
+			continue
 		}
+		if ix.present[coord] == nil {
+			ix.present[coord] = map[string]bool{}
+		}
+		ix.present[coord][ext] = true
 	}
 	return ix
 }
 
-// Has reports whether an accessor built from primary is on disk.
+// Has reports whether every accessor the primary's set declares is on disk.
+// One of two present is a set still missing an index, so answering on any one
+// of them would advance a primary whose other accessor was never built.
 func (ix *AccessorIndex) Has(primary string) bool {
-	exts, ok := accessorExtsByPrimary[filepath.Ext(primary)]
+	members, ok := Members(primary)
 	if !ok {
 		return false
 	}
-	coord, ok := CoordinateOf(primary)
-	if !ok {
-		return false
-	}
-	for _, present := range ix.byCoord[coord] {
-		if slices.Contains(exts, present) {
-			return true
+	for _, m := range members {
+		if m.Role != RoleAccessor {
+			continue
+		}
+		coord, ok := CoordinateOf(m.Name)
+		if !ok || !ix.present[coord][filepath.Ext(m.Name)] {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func isAccessorExt(ext string) bool {
