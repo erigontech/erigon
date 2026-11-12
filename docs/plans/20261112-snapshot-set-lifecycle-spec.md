@@ -185,24 +185,30 @@ filename string. The work is to key it by set:
 - a reader takes a handle on the set, so refcounting the primary pins the
   accessors with it.
 
-### 7.2 One membership function first
+### 7.2 One membership function — done
 
-The cheapest step pays immediately: one membership function, plus a test that
-the existing derivations agree with it. There are three today and they
-disagree —
+The cheapest step paid immediately: one membership function, plus a test that
+the existing derivations agree with it. There were three and they disagreed —
 
-| Derivation | Says |
+| Derivation | Said |
 | --- | --- |
 | `FileEntry.Dependencies` | `.kv → .kvi` only; dead in production, nothing sets it |
 | `accessorExtsByPrimary` | `.kv → .kvi .bt .kvei` |
-| `AccessorIndex.Has` | true if *any* one of them is present |
+| `AccessorIndex.Has` | true if *any* one of them was present |
 
-— and none of them includes the metainfo. That agreement test is red today and
-would have caught the missed second index of a transactions segment in seconds
-rather than in a soak cycle.
+— and none of them included the metainfo.
 
-Membership comes from the declaring type: `snaptype.Type.Indexes()`, extended
-to the state types, plus the metainfo per member.
+`Members(primary)` answers from `statecfg.Schema` and
+`snaptype.Type.Indexes()`. What it found, which no static map could have said:
+**which accessors a set has is per-entity.** Accounts, storage, code and
+receipt carry a btree and an existence filter; commitment and rcache carry a
+hashmap. The union is correct for no entity in particular, so `AccessorsOf`
+claimed a stray `.kvi` as a member of an accounts set, and `AccessorIndex.Has`
+— whose caller advances an entry to `LifecycleIndexed` — answered true on a
+`.kvei` alone, advancing a set whose btree was never built.
+
+A txNum-named set carries `v4.0` throughout rather than the schema's current
+version, which is what its builders do.
 
 ### 7.3 The creation sites
 
@@ -255,6 +261,7 @@ The scenarios are data, so the same eleven drive the model and the real
 
 | Measurement | Today |
 | --- | --- |
+| R2, R3 — the set production declares | **met**: the model accepts it for domain, history, index and block sets |
 | Verbs the `Inventory` has no counterpart for | 4 of 11: Establish, Retire, Invalidate, Finish |
 | Scenarios the `Inventory` refuses | 0 of 11 |
 | Retiring a primary | leaves both accessors — the Phase 5 failure, at unit scale |
@@ -263,10 +270,10 @@ The scenarios are data, so the same eleven drive the model and the real
 | A `.torrent` | is filed as a *primary* of the coordinate it hashes |
 | A held view | pins a clone of the record, not the bytes |
 
-Every one of those is a `_KnownGap` test that passes today and fails loudly
+Every remaining gap is a `_KnownGap` test that passes today and fails loudly
 when the gap closes, so the baseline cannot drift as the implementation lands.
 
-The membership agreement test of §7.2 is the first of them to flip.
+The membership rows were the first to flip, and did.
 
 ## 9. Out of scope
 

@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/erigontech/erigon/node/components/storage/snapshot/setmodel"
@@ -78,41 +77,69 @@ func TestConformance_MembershipNamesASegmentsSecondIndex(t *testing.T) {
 	}
 }
 
-// Requirement metainfo-is-a-member: UNMET. Production membership answers with
-// bytes only, so a caller asking what belongs to a set is told to leave every
-// sidecar behind. The invalidation path was taught to delete them directly;
-// membership itself was not, so the next caller to ask gets the same wrong
-// answer. Tightening membership must flip this test.
-func TestConformance_MembershipOmitsTheMetainfo_KnownGap(t *testing.T) {
-	got := AccessorsOf(kvPrimary, kvOnDisk())
-	for _, name := range got {
-		if strings.HasSuffix(name, ".torrent") {
-			t.Fatalf("membership now names %s — requirement %q is met; "+
-				"tighten this test to assert every member has its sidecar",
-				name, setmodel.ReqMetainfoIsMember)
+// Requirement metainfo-is-a-member: MET. A set declares the sidecar of every
+// member that has bytes — one per member, not one per set.
+func TestConformance_MembershipNamesTheMetainfoOfEveryMember(t *testing.T) {
+	members, ok := Members(kvPrimary)
+	if !ok {
+		t.Fatalf("Members(%q) declined the name", kvPrimary)
+	}
+	hashed := map[string]bool{}
+	for _, m := range members {
+		if m.Role == RoleMetainfo {
+			hashed[m.Of] = true
 		}
 	}
-	t.Logf("gap: %s names %d accessors and no metainfo", "AccessorsOf", len(got))
+	for _, m := range members {
+		if m.Role != RoleMetainfo && !hashed[m.Name] {
+			t.Errorf("%s has no metainfo; requirement %q is unmet", m.Name, setmodel.ReqMetainfoIsMember)
+		}
+	}
 }
 
-// The model requires a set to declare a metainfo for every member that has
-// bytes. Built from the production answer, the declaration is refused — which
-// is the gap above, measured through the model rather than asserted by hand.
-func TestConformance_ModelRefusesTheSetProductionWouldDeclare(t *testing.T) {
-	coord := setmodel.Coordinate{Type: "accounts", From: 352, To: 368}
+// The model requires a set to declare a primary and a metainfo for every
+// member that has bytes. Built from the production answer, the declaration is
+// now accepted — the same measurement that recorded the gap, reporting it
+// closed.
+func TestConformance_ModelAcceptsTheSetProductionDeclares(t *testing.T) {
+	for _, primary := range []string{
+		kvPrimary,
+		"domain/v2.2-commitment.330-331.kv",
+		"history/v1.1-accounts.352-368.v",
+		"v1.1-003800-003900-transactions.seg",
+	} {
+		t.Run(primary, func(t *testing.T) {
+			members, ok := Members(primary)
+			if !ok {
+				t.Fatalf("Members(%q) declined the name", primary)
+			}
+			coord, ok := CoordinateOf(primary)
+			if !ok {
+				t.Fatalf("no coordinate for %s", primary)
+			}
 
-	declared := []setmodel.Member{{Kind: setmodel.Primary, Name: kvPrimary}}
-	for _, a := range AccessorsOf(kvPrimary, kvOnDisk()) {
-		declared = append(declared, setmodel.Member{Kind: setmodel.Accessor, Name: a})
-	}
+			declared := make([]setmodel.Member, 0, len(members))
+			for _, m := range members {
+				declared = append(declared, setmodel.Member{
+					Kind: modelKind(m.Role), Name: m.Name, Of: m.Of,
+				})
+			}
 
-	err := setmodel.New().BeginEstablish(setmodel.Builder, coord, declared)
-	if err == nil {
-		t.Fatal("model accepted the production membership; the metainfo gap is closed, " +
-			"so this test should now assert acceptance")
+			err := setmodel.New().BeginEstablish(setmodel.Builder,
+				setmodel.Coordinate{Type: coord.Type, From: coord.From, To: coord.To}, declared)
+			if err != nil {
+				t.Fatalf("model refused the production membership: %v", err)
+			}
+		})
 	}
-	if !strings.Contains(err.Error(), setmodel.ReqMetainfoIsMember) {
-		t.Fatalf("refused under the wrong requirement: %v", err)
+}
+
+func modelKind(r SetRole) setmodel.MemberKind {
+	switch r {
+	case RolePrimary:
+		return setmodel.Primary
+	case RoleMetainfo:
+		return setmodel.Metainfo
 	}
-	t.Logf("baseline: %v", err)
+	return setmodel.Accessor
 }
