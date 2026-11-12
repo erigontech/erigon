@@ -22,195 +22,31 @@ import (
 	"testing"
 )
 
-var acct = Coordinate{Type: "accounts", From: 146093750, To: 146403419}
 var txns = Coordinate{Type: "transactions", From: 3800, To: 3900}
-
-// withMetainfo gives every member that has bytes the sidecar that hashes it.
-func withMetainfo(data []Member) []Member {
-	out := append([]Member{}, data...)
-	for _, d := range data {
-		out = append(out, Member{Kind: Metainfo, Name: d.Name + ".torrent", Of: d.Name})
-	}
-	return out
-}
-
-func domainSet(c Coordinate) []Member {
-	return withMetainfo([]Member{
-		{Kind: Primary, Name: c.String() + ".kv"},
-		{Kind: Accessor, Name: c.String() + ".bt"},
-		{Kind: Accessor, Name: c.String() + ".kvei"},
-	})
-}
 
 func segmentSet(c Coordinate) []Member {
 	return withMetainfo([]Member{
-		{Kind: Primary, Name: c.String() + ".seg"},
-		{Kind: Accessor, Name: c.String() + ".idx"},
-		{Kind: Accessor, Name: c.String() + "-to-block.idx"},
+		{Kind: Primary, Name: c.name("", "v1.1", "seg")},
+		{Kind: Accessor, Name: c.name("", "v2.0", "idx")},
+		{Kind: Accessor, Name: c.name("", "v2.0", "to-block.idx")},
 	})
-}
-
-func establishComplete(m *Model, c Coordinate, members []Member) {
-	_ = m.BeginEstablish(Builder, c, members)
-	for _, mem := range members {
-		_ = m.AddMember(Builder, c, mem.Name)
-	}
-	_ = m.Publish(Builder, c)
-}
-
-// scenario is one interleaving drawn from a production failure. Each must be
-// refused by the model, citing the requirement that failure bought.
-type scenario struct {
-	name  string
-	came  string // the commit or defect this interleaving was observed in
-	pins  string
-	steps func(m *Model) error
-}
-
-var scenarios = []scenario{
-	{
-		name: "reader opens a set that is still being established",
-		came: "atomic-set-establishment-needs-state",
-		pins: ReqAtomicEstablish,
-		steps: func(m *Model) error {
-			_ = m.BeginEstablish(Downloader, acct, domainSet(acct))
-			_ = m.AddMember(Downloader, acct, acct.String()+".kv")
-			_, err := m.Open(acct)
-			return err
-		},
-	},
-	{
-		name: "set published before its accessors exist",
-		came: "atomic-set-establishment-needs-state",
-		pins: ReqAtomicEstablish,
-		steps: func(m *Model) error {
-			_ = m.BeginEstablish(Downloader, acct, domainSet(acct))
-			_ = m.AddMember(Downloader, acct, acct.String()+".kv")
-			_ = m.AddMember(Downloader, acct, acct.String()+".kv.torrent")
-			return m.Publish(Downloader, acct)
-		},
-	},
-	{
-		name: "invalidation discards the data but leaves the metainfo",
-		came: "a1b9721af2",
-		pins: ReqAtomicDestroy,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			_ = m.BeginInvalidate(Validator, acct)
-			for _, mem := range domainSet(acct) {
-				if mem.Kind != Metainfo {
-					_ = m.RemoveMember(Validator, acct, mem.Name)
-				}
-			}
-			return m.Finish(Validator, acct)
-		},
-	},
-	{
-		name: "merge retires the primary and leaves the accessors",
-		came: "cycle-001-legM 2026-11-12, 8 v4 orphans",
-		pins: ReqAtomicDestroy,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			_ = m.BeginRetire(Merger, acct)
-			_ = m.RemoveMember(Merger, acct, acct.String()+".kv")
-			_ = m.RemoveMember(Merger, acct, acct.String()+".kv.torrent")
-			return m.Finish(Merger, acct)
-		},
-	},
-	{
-		name: "accessor is written for a primary a merge is retiring",
-		came: "2e9d0a4d56",
-		pins: ReqNoBirthDuringDeath,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			_ = m.BeginRetire(Merger, acct)
-			_ = m.RemoveMember(Merger, acct, acct.String()+".kv")
-			return m.AddMember(Builder, acct, acct.String()+".bt")
-		},
-	},
-	{
-		name: "accessor is written for a set that does not exist",
-		came: "Aggregator.BuildKVAccessors — two path strings, no set",
-		pins: ReqNoBirthDuringDeath,
-		steps: func(m *Model) error {
-			return m.AddMember(Builder, acct, acct.String()+".bt")
-		},
-	},
-	{
-		name: "member's bytes are rewritten while a reader holds the set",
-		came: "63f5fbda79 / e60cff3e44 / 03200730c4",
-		pins: ReqNoRewriteUnderRead,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			if _, err := m.Open(acct); err != nil {
-				return err
-			}
-			return m.Rewrite(Builder, acct, acct.String()+".kv")
-		},
-	},
-	{
-		name: "set is destroyed while a reader holds it",
-		came: "generation-mixing-primary-accessor",
-		pins: ReqGenerationBinding,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			if _, err := m.Open(acct); err != nil {
-				return err
-			}
-			_ = m.BeginRetire(Merger, acct)
-			for _, mem := range domainSet(acct) {
-				_ = m.RemoveMember(Merger, acct, mem.Name)
-			}
-			return m.Finish(Merger, acct)
-		},
-	},
-	{
-		name: "a replacement is established over a live generation",
-		came: "generation-mixing-primary-accessor",
-		pins: ReqGenerationBinding,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			return m.BeginEstablish(Builder, acct, domainSet(acct))
-		},
-	},
-	{
-		name: "set is declared without the metainfo that hashes it",
-		came: "invalidation-left-the-metainfo",
-		pins: ReqMetainfoIsMember,
-		steps: func(m *Model) error {
-			data := []Member{
-				{Kind: Primary, Name: acct.String() + ".kv"},
-				{Kind: Accessor, Name: acct.String() + ".bt"},
-			}
-			return m.BeginEstablish(Builder, acct, data)
-		},
-	},
-	{
-		name: "the directory sweep mutates what it is only there to observe",
-		came: "lifecycle sweep driving BuildMissedIndices",
-		pins: ReqActorOwnsVerb,
-		steps: func(m *Model) error {
-			establishComplete(m, acct, domainSet(acct))
-			return m.AddMember(Sweep, acct, acct.String()+".bt")
-		},
-	},
 }
 
 // The model must refuse every interleaving we have paid for, and must cite the
 // requirement that paid for it.
 func TestScenariosAreRefused(t *testing.T) {
-	for _, sc := range scenarios {
-		t.Run(sc.name, func(t *testing.T) {
-			err := sc.steps(New())
+	for _, sc := range Scenarios() {
+		t.Run(sc.Name, func(t *testing.T) {
+			err := sc.Run(NewModelDriver(New()))
 			if err == nil {
-				t.Fatalf("model permitted %q (observed in %s)", sc.name, sc.came)
+				t.Fatalf("model permitted %q (observed in %s)", sc.Name, sc.Came)
 			}
 			var v *Violation
 			if !errors.As(err, &v) {
 				t.Fatalf("want a Violation, got %v", err)
 			}
-			if v.Requirement != sc.pins {
-				t.Fatalf("refused under %q, want %q (%s)", v.Requirement, sc.pins, err)
+			if v.Requirement != sc.Pins {
+				t.Fatalf("refused under %q, want %q (%s)", v.Requirement, sc.Pins, err)
 			}
 		})
 	}
@@ -219,10 +55,10 @@ func TestScenariosAreRefused(t *testing.T) {
 // Without its rules the model reaches the bad state, which is what makes each
 // rule above load-bearing rather than decorative.
 func TestScenariosReachTheBadStateWhenUnenforced(t *testing.T) {
-	for _, sc := range scenarios {
-		t.Run(sc.name, func(t *testing.T) {
+	for _, sc := range Scenarios() {
+		t.Run(sc.Name, func(t *testing.T) {
 			m := NewPermissive()
-			if err := sc.steps(m); err != nil {
+			if err := sc.Run(NewModelDriver(m)); err != nil {
 				t.Fatalf("permissive model still failed: %v", err)
 			}
 			if len(m.Rejected) == 0 {
@@ -230,12 +66,12 @@ func TestScenariosReachTheBadStateWhenUnenforced(t *testing.T) {
 			}
 			var found bool
 			for _, r := range m.Rejected {
-				if strings.HasPrefix(r, sc.pins+":") {
+				if strings.HasPrefix(r, sc.Pins+":") {
 					found = true
 				}
 			}
 			if !found {
-				t.Fatalf("broke %v, none of them %q", m.Rejected, sc.pins)
+				t.Fatalf("broke %v, none of them %q", m.Rejected, sc.Pins)
 			}
 		})
 	}
