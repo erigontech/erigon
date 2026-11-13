@@ -336,11 +336,14 @@ func (inv *Inventory) ClearProducing(name string) {
 }
 
 // RetireFile removes name and marks it as consolidated away, so the disk
-// scan leaves it alone for as long as the file survives on disk.
+// scan leaves it alone for as long as the file survives on disk. A primary
+// retires with the set built from it.
 func (inv *Inventory) RetireFile(name string) {
-	inv.RemoveFile(name)
+	gone := inv.RemoveFile(name)
 	inv.mu.Lock()
-	inv.retired[name] = struct{}{}
+	for _, n := range gone {
+		inv.retired[n] = struct{}{}
+	}
 	inv.mu.Unlock()
 }
 
@@ -457,8 +460,41 @@ func (inv *Inventory) AddFile(entry *FileEntry) error {
 // goes into pendingDeletes — held views continue to see their captured
 // clone, and the pending-delete clears when the last referencing view
 // closes. Subscribers receive a ChangeSet on completion.
-func (inv *Inventory) RemoveFile(name string) {
+// It returns the names that were removed.
+func (inv *Inventory) RemoveFile(name string) []string {
+	gone := setOf(name)
 	inv.mu.Lock()
+	for _, n := range gone {
+		inv.removeOneLocked(n)
+	}
+	inv.mu.Unlock()
+	inv.notify(ChangeSet{Files: gone})
+	return gone
+}
+
+// setOf names everything that goes when this file does. A primary takes the
+// set built from it: an accessor outlives its primary only as a file nothing
+// can use and nothing will remove. The cascade runs one way — an accessor may
+// be dropped on its own, to be rebuilt.
+func setOf(name string) []string {
+	if !HasAccessors(name) {
+		return []string{name}
+	}
+	members, ok := Members(name)
+	if !ok {
+		return []string{name}
+	}
+	out := make([]string, 0, len(members))
+	for _, m := range members {
+		out = append(out, m.Name)
+	}
+	if !slices.Contains(out, name) {
+		out = append(out, name)
+	}
+	return out
+}
+
+func (inv *Inventory) removeOneLocked(name string) {
 	if inv.refcount[name] > 0 {
 		if e := inv.findByNameLocked(name); e != nil {
 			inv.pendingDeletes[name] = e.Clone()
@@ -480,8 +516,6 @@ func (inv *Inventory) RemoveFile(name string) {
 	// rebuild. AddFile clears the mark once the file is back in the
 	// authoritative set. See IsProducing for the read side.
 	inv.producing[name] = struct{}{}
-	inv.mu.Unlock()
-	inv.notify(ChangeSet{Files: []string{name}})
 }
 
 // Drain clears every file entry from the inventory while preserving

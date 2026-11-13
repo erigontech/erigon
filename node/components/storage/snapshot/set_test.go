@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"errors"
+	"sort"
 	"testing"
 )
 
@@ -405,5 +406,100 @@ func TestSet_DestructionRefusedWhileAReaderHoldsTheSet(t *testing.T) {
 	}
 	if err := inv.FinishSet(Merger, key); err != nil {
 		t.Fatalf("FinishSet refused after the reader closed: %v", err)
+	}
+}
+
+// orphansIn names the accessors the inventory holds whose primary it does not:
+// the Phase 5 disk-clean assertion, asked of the in-memory model.
+func orphansIn(inv *Inventory) []string {
+	primaries := map[SetKey]bool{}
+	for _, e := range inv.AllLocalFiles() {
+		if k, ok := SetKeyOf(e.Name); ok && HasAccessors(e.Name) {
+			primaries[k] = true
+		}
+	}
+	var out []string
+	for _, e := range inv.AllLocalFiles() {
+		if HasAccessors(e.Name) {
+			continue
+		}
+		if k, ok := SetKeyOf(e.Name); ok && !primaries[k] {
+			out = append(out, e.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func addLocal(t *testing.T, inv *Inventory, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := inv.AddFile(&FileEntry{Name: name, Local: true}); err != nil {
+			t.Fatalf("AddFile(%q): %v", name, err)
+		}
+	}
+}
+
+// A set is destroyed leaving no member behind. Dropping the primary and
+// keeping the files built from it is the orphan the disk-clean assertion
+// counts.
+func TestInventory_RemovingAPrimaryTakesItsSet(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo)
+	addLocal(t, inv, members...)
+
+	inv.RemoveFile(acctKV)
+
+	if got := orphansIn(inv); len(got) != 0 {
+		t.Fatalf("removing the primary left %v behind", got)
+	}
+	for _, name := range members {
+		if _, ok := inv.GetByName(name); ok {
+			t.Errorf("%s survived its primary", name)
+		}
+	}
+}
+
+// RetireFile is the merge's removal and destroys the set the same way.
+func TestInventory_RetiringAPrimaryTakesItsSet(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo)...)
+
+	inv.RetireFile(acctKV)
+
+	if got := orphansIn(inv); len(got) != 0 {
+		t.Fatalf("retiring the primary left %v behind", got)
+	}
+}
+
+// The cascade runs one way only: an accessor can be dropped on its own, to be
+// rebuilt, without destroying the set it belongs to.
+func TestInventory_RemovingAnAccessorLeavesTheSetStanding(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo)...)
+
+	bt := "domain/v4.0-accounts.146093750-146403419.bt"
+	inv.RemoveFile(bt)
+
+	if _, ok := inv.GetByName(acctKV); !ok {
+		t.Fatal("removing an accessor took the primary with it")
+	}
+	if _, ok := inv.GetByName("domain/v4.0-accounts.146093750-146403419.kvei"); !ok {
+		t.Fatal("removing one accessor took its peer with it")
+	}
+}
+
+// One coordinate carries independent sets, so removing a domain's .kv must not
+// take the history and index files covering the same range.
+func TestInventory_RemovingAPrimaryLeavesTheOtherSetsAtItsCoordinate(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo)...)
+	const histV = "history/v4.0-accounts.146093750-146403419.v"
+	addLocal(t, inv, memberNames(t, histV, RolePrimary, RoleAccessor, RoleMetainfo)...)
+
+	inv.RemoveFile(acctKV)
+
+	if _, ok := inv.GetByName(histV); !ok {
+		t.Fatal("removing the domain primary took the history set with it")
 	}
 }

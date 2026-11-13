@@ -228,6 +228,18 @@ version, which is what its builders do.
 
 ### 7.3 The creation sites
 
+**Two have landed.** The v4 emit's accessors now stage beside the primary's
+`.regen` and move with it: published when the rename lands, discarded when the
+unwind rolls back or the rename fails. Before, they went straight to their live
+names while the primary was still staged, and an abandoned unwind left them
+there for good.
+
+`publishAccessors` now asks both liveness questions. Being in `dirtyFiles` does
+not mean being on disk: the 2026-11-12 orphans were written 0.6s *after* an
+unwind unlinked their primaries, by a build whose mmap still read the deleted
+inode and whose gate only checked the btree.
+
+
 There are four domain-accessor creation sites. The publish-under-lock gate
 covers one:
 
@@ -254,6 +266,14 @@ In `node/components/storage` today: 11 `Inventory.RemoveFile` call sites, one
 `RetireFile`, one `Drain`, and 37 `dir.RemoveFile` unlinks. The inventory half
 routes through Retire/Invalidate/Remove/Finish; the disk half becomes Remove,
 which is refused outside a destruction.
+
+**The cascade has landed.** `RemoveFile` and `RetireFile` of a *primary* take
+the set built from it, so the inventory cannot hold an accessor whose primary
+it has dropped — the orphan the disk-clean assertion counts, at the inventory
+level. The cascade runs one way: an accessor may still be dropped on its own,
+to be rebuilt, and a coordinate's other sets are untouched. What remains is to
+route the call sites through the named verbs, so a removal declares which
+destruction it belongs to.
 
 ### 7.5 Staging
 
