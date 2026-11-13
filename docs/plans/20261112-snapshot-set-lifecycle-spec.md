@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | Component | `node/components/storage/snapshot`, `db/state` |
-| Status | Design. The model and the conformance baseline have landed; the implementation has not started. |
+| Status | Implementation in progress. The model, the conformance baseline and the set lifecycle have landed; the component's producers and removers are being routed through it. |
 | Completes | [`20260501-storage-lifecycle-spec.md`](20260501-storage-lifecycle-spec.md) |
 | Executable model | `node/components/storage/snapshot/setmodel` |
 | Audience | Contributors to storage and snapshot distribution |
@@ -185,6 +185,22 @@ filename string. The work is to key it by set:
 - a reader takes a handle on the set, so refcounting the primary pins the
   accessors with it.
 
+**The lifecycle has landed** (`snapshot/set.go`). A coordinate is not a set:
+the key is the coordinate plus the kind of primary, because a domain's `.kv`,
+its history `.v` and its index `.ef` cover the same range and none is a member
+of another. `SetKeyOf` names the set any member belongs to, including a
+segment index, which is named after the index rather than the segment.
+
+The eight verbs are on `Inventory`, each refusing under the requirement it
+enforces: `Establish`, `AddMember`, `PublishSet`, `Retire`, `Invalidate`,
+`RemoveMember`, `FinishSet`, and `OpenSet`/`ReadSet`/`CloseSet`/`RewriteMember`.
+`Establish` takes the primary and asks §7.2 what the set contains, so a caller
+cannot declare a membership of its own.
+
+What remains is to route the component through it: the producers of §7.3 and
+the removers of §7.4. Until that lands the registry is a model the component
+agrees with rather than one it obeys, and the three mark maps are still there.
+
 ### 7.2 One membership function — done
 
 The cheapest step paid immediately: one membership function, plus a test that
@@ -257,23 +273,28 @@ checks that the rules imply five state properties written independently of
 them.
 
 The scenarios are data, so the same eleven drive the model and the real
-`Inventory`. Measured at `2799c7df8a`:
+`Inventory`. The baseline was measured at `2799c7df8a` and is re-measured by
+the same tests as each step lands:
 
-| Measurement | Today |
-| --- | --- |
-| R2, R3 — the set production declares | **met**: the model accepts it for domain, history, index and block sets |
-| Verbs the `Inventory` has no counterpart for | 4 of 11: Establish, Retire, Invalidate, Finish |
-| Scenarios the `Inventory` refuses | 0 of 11 |
-| Retiring a primary | leaves both accessors — the Phase 5 failure, at unit scale |
-| Invalidating a set | leaves all three sidecars |
-| Publishing | a primary is advertisable with none of its accessors present |
-| A `.torrent` | is filed as a *primary* of the coordinate it hashes |
-| A held view | pins a clone of the record, not the bytes |
+| Measurement | At `2799c7df8a` | Now |
+| --- | --- | --- |
+| R2, R3 — the set production declares | **met** | **met** |
+| Verbs the `Inventory` has no counterpart for | 4 of 11: Establish, Retire, Invalidate, Finish | none |
+| Scenarios the `Inventory` refuses | 0 of 11 | 11 of 11 |
+| Retiring a primary | leaves both accessors — the Phase 5 failure, at unit scale | `FinishSet` refuses while either survives |
+| Invalidating a set | leaves all three sidecars | `FinishSet` refuses while any sidecar survives |
+| Publishing | a primary is advertisable with none of its accessors present | `PublishSet` refuses a partial set |
+| A held view | pins a clone of the record, not the bytes | a hold pins the generation; destroying it is refused |
 
-Every remaining gap is a `_KnownGap` test that passes today and fails loudly
-when the gap closes, so the baseline cannot drift as the implementation lands.
+One scenario is not refused but **unrepresentable**: a set cannot be declared
+without the metainfo that hashes it, because `Establish` takes a primary and
+reads the membership from the schema. That is a stronger answer than a refusal
+and the conformance suite distinguishes the two, so a verb lost from the API
+cannot pass itself off as conformance.
 
-The membership rows were the first to flip, and did.
+A `.torrent` is still filed as a *primary* of the coordinate it hashes by the
+file-entry half. `SetKeyOf` places it correctly; `PopulateFromName` does not,
+and that is part of routing the component through the registry.
 
 ## 9. Out of scope
 

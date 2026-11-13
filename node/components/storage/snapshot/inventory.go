@@ -253,6 +253,12 @@ type Inventory struct {
 	// validation. See step_block_binding.go.
 	stepBlockBoundaries map[uint64]uint64
 
+	// sets is the set-level half of the model: state, generation, declared
+	// membership and reader holds, keyed by the set rather than by a file
+	// name. See set.go.
+	sets     map[SetKey]*setRecord
+	nextHold uint64
+
 	// producing names files the local node has removed with intent to
 	// rebuild — retire/FinalizeUnwind classifies past-boundary or
 	// merge-superseded files and unlinks them so recovery-exec can
@@ -285,6 +291,7 @@ type Inventory struct {
 func NewInventory() *Inventory {
 	return &Inventory{
 		domains:        make(map[Domain][]*FileEntry),
+		sets:           make(map[SetKey]*setRecord),
 		refcount:       make(map[string]int),
 		pendingDeletes: make(map[string]*FileEntry),
 		producing:      make(map[string]struct{}),

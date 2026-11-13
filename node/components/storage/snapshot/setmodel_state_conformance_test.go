@@ -17,10 +17,9 @@
 package snapshot
 
 import (
-	"path/filepath"
+	"errors"
 	"slices"
 	"sort"
-	"strings"
 	"testing"
 
 	"github.com/erigontech/erigon/node/components/storage/snapshot/setmodel"
@@ -28,320 +27,264 @@ import (
 
 // The membership conformance tests measure what a set is. These measure what
 // happens to one: the real Inventory is driven through the same eleven
-// interleavings, in the verbs it actually has, and the outcome is read off its
-// own state. Each records a gap and fails loudly if that gap closes, so the
-// baseline cannot silently drift once the fix lands.
+// interleavings, in its own verbs, and the outcome is read off its own state.
 
-// invDriver replays a scenario against a real Inventory. Where the Inventory
-// has no verb for one of the model's, the driver records that instead of
-// inventing one — a verb the component cannot express is the measurement.
+// errNotRepresentable reports a scenario the component has no way to perform.
+// It is a stronger answer than a refusal — the interleaving cannot be asked
+// for — and it is distinguished from one so that neither can be mistaken for
+// the other.
+var errNotRepresentable = errors.New("not representable through the component's API")
+
+// invDriver replays a scenario against a real Inventory.
 type invDriver struct {
-	inv      *Inventory
-	views    map[Coordinate][]*InventoryView
-	unmapped map[string]int
+	inv   *Inventory
+	keys  map[setmodel.Coordinate]SetKey
+	holds map[setmodel.Coordinate][]SetHold
 }
 
 func newInvDriver() *invDriver {
 	return &invDriver{
-		inv:      NewInventory(),
-		views:    map[Coordinate][]*InventoryView{},
-		unmapped: map[string]int{},
+		inv:   NewInventory(),
+		keys:  map[setmodel.Coordinate]SetKey{},
+		holds: map[setmodel.Coordinate][]SetHold{},
 	}
 }
 
-func coordOf(c setmodel.Coordinate) Coordinate {
-	return Coordinate{Type: c.Type, From: c.From, To: c.To}
-}
-
-func (d *invDriver) noVerb(v setmodel.Verb) error {
-	d.unmapped[v.String()]++
-	return nil
-}
-
-func (d *invDriver) Establish(setmodel.Actor, setmodel.Coordinate, []setmodel.Member) error {
-	return d.noVerb(setmodel.VerbEstablish)
-}
-func (d *invDriver) Retire(setmodel.Actor, setmodel.Coordinate) error {
-	return d.noVerb(setmodel.VerbRetire)
-}
-func (d *invDriver) Invalidate(setmodel.Actor, setmodel.Coordinate) error {
-	return d.noVerb(setmodel.VerbInvalidate)
-}
-func (d *invDriver) Finish(setmodel.Actor, setmodel.Coordinate) error {
-	return d.noVerb(setmodel.VerbFinish)
-}
-
-func (d *invDriver) Add(_ setmodel.Actor, _ setmodel.Coordinate, name string) error {
-	return d.inv.AddFile(&FileEntry{Name: name, Local: true, Size: 1})
-}
-
-func (d *invDriver) Publish(_ setmodel.Actor, c setmodel.Coordinate) error {
-	for _, name := range d.filesAt(c) {
-		d.inv.MarkAdvertisable(name)
+func actorOf(a setmodel.Actor) Actor {
+	switch a {
+	case setmodel.Downloader:
+		return Downloader
+	case setmodel.Merger:
+		return Merger
+	case setmodel.Validator:
+		return Validator
+	case setmodel.Sweep:
+		return Sweep
 	}
-	return nil
+	return Builder
 }
 
-func (d *invDriver) Remove(_ setmodel.Actor, _ setmodel.Coordinate, name string) error {
-	d.inv.RetireFile(name)
-	return nil
+func (d *invDriver) keyAt(c setmodel.Coordinate) (SetKey, error) {
+	key, ok := d.keys[c]
+	if !ok {
+		return SetKey{}, errNotRepresentable
+	}
+	return key, nil
 }
 
-func (d *invDriver) Rewrite(_ setmodel.Actor, _ setmodel.Coordinate, name string) error {
-	return d.inv.AddFile(&FileEntry{Name: name, Local: true, Size: 2})
+// Establish takes a primary, not a membership list: the schema declares what
+// the set contains. A scenario whose declaration disagrees is asking for
+// something the component cannot be told.
+func (d *invDriver) Establish(a setmodel.Actor, c setmodel.Coordinate, declared []setmodel.Member) error {
+	var primary string
+	for _, m := range declared {
+		if m.Kind == setmodel.Primary {
+			primary = m.Name
+		}
+	}
+	members, ok := Members(primary)
+	if !ok {
+		return errNotRepresentable
+	}
+	want := make([]string, 0, len(members))
+	for _, m := range members {
+		want = append(want, m.Name)
+	}
+	got := make([]string, 0, len(declared))
+	for _, m := range declared {
+		got = append(got, m.Name)
+	}
+	sort.Strings(want)
+	sort.Strings(got)
+	if !slices.Equal(want, got) {
+		return errNotRepresentable
+	}
+	key, err := d.inv.Establish(actorOf(a), primary)
+	d.keys[c] = key
+	return err
+}
+
+func (d *invDriver) Add(a setmodel.Actor, _ setmodel.Coordinate, name string) error {
+	return d.inv.AddMember(actorOf(a), name)
+}
+
+func (d *invDriver) Rewrite(a setmodel.Actor, _ setmodel.Coordinate, name string) error {
+	return d.inv.RewriteMember(actorOf(a), name)
+}
+
+func (d *invDriver) Remove(a setmodel.Actor, _ setmodel.Coordinate, name string) error {
+	return d.inv.RemoveMember(actorOf(a), name)
+}
+
+func (d *invDriver) Publish(a setmodel.Actor, c setmodel.Coordinate) error {
+	key, err := d.keyAt(c)
+	if err != nil {
+		return err
+	}
+	return d.inv.PublishSet(actorOf(a), key)
+}
+
+func (d *invDriver) Retire(a setmodel.Actor, c setmodel.Coordinate) error {
+	key, err := d.keyAt(c)
+	if err != nil {
+		return err
+	}
+	return d.inv.Retire(actorOf(a), key)
+}
+
+func (d *invDriver) Invalidate(a setmodel.Actor, c setmodel.Coordinate) error {
+	key, err := d.keyAt(c)
+	if err != nil {
+		return err
+	}
+	return d.inv.Invalidate(actorOf(a), key)
+}
+
+func (d *invDriver) Finish(a setmodel.Actor, c setmodel.Coordinate) error {
+	key, err := d.keyAt(c)
+	if err != nil {
+		return err
+	}
+	return d.inv.FinishSet(actorOf(a), key)
 }
 
 func (d *invDriver) Open(c setmodel.Coordinate) error {
-	d.views[coordOf(c)] = append(d.views[coordOf(c)], d.inv.View())
+	key, err := d.keyAt(c)
+	if err != nil {
+		return err
+	}
+	h, err := d.inv.OpenSet(key)
+	if err != nil {
+		return err
+	}
+	d.holds[c] = append(d.holds[c], h)
 	return nil
 }
 
 func (d *invDriver) Close(c setmodel.Coordinate) error {
-	held := d.views[coordOf(c)]
+	held := d.holds[c]
 	if len(held) == 0 {
 		return setmodel.ErrUnknownSet
 	}
-	held[len(held)-1].Close()
-	d.views[coordOf(c)] = held[:len(held)-1]
-	return nil
+	d.holds[c] = held[:len(held)-1]
+	return d.inv.CloseSet(held[len(held)-1])
 }
 
 func (d *invDriver) Read(c setmodel.Coordinate) error {
-	held := d.views[coordOf(c)]
+	held := d.holds[c]
 	if len(held) == 0 {
 		return setmodel.ErrUnknownSet
 	}
-	for _, name := range d.filesAt(c) {
-		held[len(held)-1].Get(name)
-	}
-	return nil
+	_, err := d.inv.ReadSet(held[len(held)-1])
+	return err
 }
 
-// filesAt names the entries the inventory holds at a coordinate.
-func (d *invDriver) filesAt(c setmodel.Coordinate) []string {
-	var out []string
-	for _, e := range d.inv.AllLocalFiles() {
-		if cc, ok := CoordinateOf(e.Name); ok && cc == coordOf(c) {
-			out = append(out, e.Name)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func (d *invDriver) closeAll() {
-	for c, held := range d.views {
-		for _, v := range held {
-			v.Close()
-		}
-		delete(d.views, c)
-	}
-}
-
-// orphansIn names the accessors the inventory holds whose primary it does not:
-// the Phase 5 disk-clean assertion, asked of the in-memory model.
-func orphansIn(inv *Inventory) []string {
-	primaries := map[Coordinate]bool{}
-	for _, e := range inv.AllLocalFiles() {
-		if c, ok := CoordinateOf(e.Name); ok && HasAccessors(e.Name) {
-			primaries[c] = true
-		}
-	}
-	var out []string
-	for _, e := range inv.AllLocalFiles() {
-		if !isAccessorExt(filepath.Ext(e.Name)) {
-			continue
-		}
-		if c, ok := CoordinateOf(e.Name); ok && !primaries[c] {
-			out = append(out, e.Name)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func scenarioNamed(t *testing.T, name string) setmodel.Scenario {
-	t.Helper()
+// Every interleaving the model refuses, the Inventory refuses under the same
+// requirement — or cannot be asked for at all.
+func TestSetConformance_EveryScenarioIsRefused(t *testing.T) {
 	for _, sc := range setmodel.Scenarios() {
-		if sc.Name == name {
-			return sc
-		}
+		t.Run(sc.Name, func(t *testing.T) {
+			err := sc.Run(newInvDriver())
+			if err == nil {
+				t.Fatalf("the Inventory permitted %q (observed in %s)", sc.Name, sc.Came)
+			}
+			if errors.Is(err, errNotRepresentable) {
+				return
+			}
+			var v *SetViolation
+			if !errors.As(err, &v) {
+				t.Fatalf("want a SetViolation, got %v", err)
+			}
+			if v.Requirement != sc.Pins {
+				t.Fatalf("refused under %q, want %q (%s)", v.Requirement, sc.Pins, err)
+			}
+		})
 	}
-	t.Fatalf("no scenario named %q", name)
-	return setmodel.Scenario{}
 }
 
-func runAgainstInventory(t *testing.T, sc setmodel.Scenario) *invDriver {
-	t.Helper()
-	d := newInvDriver()
-	if err := sc.Run(d); err != nil {
-		t.Fatalf("inventory refused %q: %v", sc.Name, err)
-	}
-	d.closeAll()
-	return d
-}
-
-// Four of the model's eleven verbs are about a set rather than a file, and the
-// Inventory has none of them: nothing says a set is starting, nothing says one
-// is being destroyed, nothing says destruction is done. That is why atomicity
-// has been patched at each site instead of enforced once.
-func TestStateConformance_InventoryHasNoSetLevelVerb_KnownGap(t *testing.T) {
-	d := newInvDriver()
+// Exactly one scenario is unrepresentable rather than refused, and it is the
+// one whose bad input is a membership the caller supplies. Pinned so that a
+// verb lost from the API cannot turn a refusal into "cannot ask", which would
+// read as conformance.
+func TestSetConformance_OnlyMembershipIsUnrepresentable(t *testing.T) {
+	var unrepresentable []string
 	for _, sc := range setmodel.Scenarios() {
-		_ = sc.Run(d)
-	}
-	d.closeAll()
-
-	var missing []string
-	for verb := range d.unmapped {
-		missing = append(missing, verb)
-	}
-	sort.Strings(missing)
-
-	want := []string{"Establish", "Finish", "Invalidate", "Retire"}
-	if !slices.Equal(missing, want) {
-		t.Fatalf("the set-level verbs the Inventory lacks are now %v, want %v — "+
-			"a verb gained or lost changes what this baseline measures", missing, want)
-	}
-	t.Logf("gap: Inventory has no counterpart for %v", missing)
-}
-
-// Every interleaving the model refuses, the Inventory performs.
-func TestStateConformance_InventoryRefusesNoScenario_KnownGap(t *testing.T) {
-	var refused []string
-	for _, sc := range setmodel.Scenarios() {
-		d := newInvDriver()
-		if err := sc.Run(d); err != nil {
-			refused = append(refused, sc.Name)
-		}
-		d.closeAll()
-	}
-	if len(refused) > 0 {
-		t.Fatalf("the Inventory now refuses %v — tighten this test to assert which "+
-			"requirements it enforces", refused)
-	}
-	t.Logf("gap: 0 of %d scenarios refused", len(setmodel.Scenarios()))
-}
-
-// Requirement atomic-destroy. The merge retires the primary and the accessors
-// stay: the 2026-11-12 Phase 5 failure, at unit scale.
-func TestStateConformance_RetiringAPrimaryLeavesItsAccessors_KnownGap(t *testing.T) {
-	d := runAgainstInventory(t, scenarioNamed(t, "merge retires the primary and leaves the accessors"))
-
-	orphans := orphansIn(d.inv)
-	if len(orphans) == 0 {
-		t.Fatal("the Inventory no longer holds orphan accessors after a partial retire — " +
-			"requirement atomic-destroy is met; assert that instead")
-	}
-	for _, want := range []string{".bt", ".kvei"} {
-		if !slices.ContainsFunc(orphans, func(n string) bool { return strings.HasSuffix(n, want) }) {
-			t.Errorf("expected an orphaned %s; got %v", want, orphans)
+		if errors.Is(sc.Run(newInvDriver()), errNotRepresentable) {
+			unrepresentable = append(unrepresentable, sc.Name)
 		}
 	}
-	t.Logf("gap: %d orphan accessors survive the retire: %v", len(orphans), orphans)
+	want := []string{"set is declared without the metainfo that hashes it"}
+	if !slices.Equal(unrepresentable, want) {
+		t.Fatalf("unrepresentable scenarios are %v, want %v", unrepresentable, want)
+	}
 }
 
-// Requirement atomic-destroy, the sidecar half. Invalidation removes the bytes
-// and the metainfo stays, so nothing can mint a replacement hash.
-func TestStateConformance_InvalidationLeavesTheMetainfoBehind_KnownGap(t *testing.T) {
-	d := runAgainstInventory(t, scenarioNamed(t, "invalidation discards the data but leaves the metainfo"))
-
-	left := d.filesAt(setmodel.Coordinate{Type: "accounts", From: 146093750, To: 146403419})
-	if len(left) == 0 {
-		t.Fatal("invalidation now leaves nothing behind — requirement atomic-destroy is met")
-	}
-	for _, name := range left {
-		if !strings.HasSuffix(name, ".torrent") {
-			t.Errorf("expected only sidecars to survive; %s did too", name)
-		}
-	}
-	t.Logf("gap: %d sidecars survive an invalidation: %v", len(left), left)
-}
-
-// Requirement atomic-establish. A primary is advertisable while the accessors
-// built from it do not exist, so a peer can be offered half a set.
-func TestStateConformance_APartialSetIsAdvertisable_KnownGap(t *testing.T) {
-	d := runAgainstInventory(t, scenarioNamed(t, "set published before its accessors exist"))
-
-	const kv = "domain/v4.0-accounts.146093750-146403419.kv"
-	e, ok := d.inv.GetByName(kv)
-	if !ok {
-		t.Fatalf("%s is not in the inventory", kv)
-	}
-	if !e.Advertisable {
-		t.Fatal("the primary is no longer advertisable without its accessors — " +
-			"requirement atomic-establish is met")
-	}
-	if got := AccessorsOf(kv, d.filesAt(setmodel.Coordinate{Type: "accounts", From: 146093750, To: 146403419})); len(got) != 0 {
-		t.Fatalf("expected no accessor present; got %v", got)
-	}
-	t.Log("gap: a primary is advertisable with none of its accessors present")
-}
-
-// Requirement metainfo-is-a-member, at the state level. The Inventory does not
-// merely omit a sidecar from a set — it cannot tell one from the file it
-// hashes, and files them both as primaries of the same coordinate.
-func TestStateConformance_ASidecarIsFiledAsAPrimary_KnownGap(t *testing.T) {
+// The lawful sequence must be allowed, or the conformance above would be
+// satisfied by a component that refuses everything.
+func TestSetConformance_TheLawfulLifecycleIsAllowed(t *testing.T) {
 	inv := NewInventory()
-	const kv = "domain/v4.0-accounts.146093750-146403419.kv"
-	for _, name := range []string{kv, kv + ".torrent"} {
-		if err := inv.AddFile(&FileEntry{Name: name, Local: true}); err != nil {
-			t.Fatal(err)
+	const seg = "v1.1-003800-003900-transactions.seg"
+	key := mustEstablish(t, inv, Downloader, seg)
+
+	if _, err := inv.OpenSet(key); err == nil {
+		t.Fatal("an establishing set must not be readable")
+	}
+	members, _ := Members(seg)
+	for _, m := range members {
+		if err := inv.AddMember(Downloader, m.Name); err != nil {
+			t.Fatalf("AddMember(%q): %v", m.Name, err)
 		}
 	}
-	sidecar, ok := inv.GetByName(kv + ".torrent")
-	if !ok {
-		t.Fatal("the sidecar was not admitted at all")
+	if err := inv.PublishSet(Downloader, key); err != nil {
+		t.Fatalf("PublishSet: %v", err)
 	}
-	if sidecar.Kind != KindKV {
-		t.Fatalf("the sidecar is now filed as %q — it is distinguishable; "+
-			"assert its true kind instead", sidecar.Kind)
-	}
-	primary, _ := inv.GetByName(kv)
-	if sidecar.Domain != primary.Domain || sidecar.FromTxNum != primary.FromTxNum {
-		t.Fatal("the sidecar no longer shares the primary's coordinate")
-	}
-	t.Logf("gap: %s is filed as a primary of %s", filepath.Base(sidecar.Name), sidecar.Domain)
-}
 
-// Requirement generation-binding. A held view pins a clone of the record, not
-// the bytes: the reader keeps reading a file that has been rewritten under it,
-// and the Inventory reports the hold as honoured.
-func TestStateConformance_AHeldViewPinsTheRecordNotTheBytes_KnownGap(t *testing.T) {
-	d := runAgainstInventory(t, scenarioNamed(t, "member's bytes are rewritten while a reader holds the set"))
-
-	const kv = "domain/v4.0-accounts.146093750-146403419.kv"
-	e, ok := d.inv.GetByName(kv)
-	if !ok {
-		t.Fatalf("%s is not in the inventory", kv)
+	h, err := inv.OpenSet(key)
+	if err != nil {
+		t.Fatalf("OpenSet: %v", err)
 	}
-	if e.Size != 2 {
-		t.Fatalf("the rewrite was refused while a view was held (Size=%d) — "+
-			"requirement no-rewrite-under-reader is met", e.Size)
+	seen, err := inv.ReadSet(h)
+	if err != nil {
+		t.Fatalf("ReadSet: %v", err)
 	}
-	t.Log("gap: a member was rewritten under a held view; nothing recorded a generation")
-}
+	if len(seen) != len(members) {
+		t.Fatalf("reader saw %d members, want %d", len(seen), len(members))
+	}
+	if err := inv.CloseSet(h); err != nil {
+		t.Fatal(err)
+	}
 
-// The converse of the orphan measurements: a set whose members are all present
-// reports none, and one the Inventory never held reports none either. Without
-// this the gap numbers above could come from a check that answers anything.
-func TestStateConformance_ACompleteSetHasNoOrphans(t *testing.T) {
-	inv := NewInventory()
-	const base = "domain/v4.0-accounts.146093750-146403419"
-	for _, name := range []string{base + ".kv", base + ".bt", base + ".kvei"} {
-		if err := inv.AddFile(&FileEntry{Name: name, Local: true}); err != nil {
-			t.Fatal(err)
+	if err := inv.Retire(Merger, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range members {
+		if err := inv.RemoveMember(Merger, m.Name); err != nil {
+			t.Fatalf("RemoveMember(%q): %v", m.Name, err)
 		}
 	}
-	if got := orphansIn(inv); len(got) != 0 {
-		t.Fatalf("complete set reported orphans: %v", got)
+	if err := inv.FinishSet(Merger, key); err != nil {
+		t.Fatalf("FinishSet: %v", err)
 	}
-	if got := orphansIn(NewInventory()); len(got) != 0 {
-		t.Fatalf("empty inventory reported orphans: %v", got)
+	if got := inv.StateOf(key); got != SetAbsent {
+		t.Fatalf("state %s after a complete retire, want Absent", got)
 	}
+}
 
-	inv.RetireFile(base + ".kv")
-	if got := orphansIn(inv); len(got) != 2 {
-		t.Fatalf("removing the primary left %v, want both accessors orphaned", got)
+// The component and the model must name the same requirements, or a refusal
+// could cite one the specification does not have.
+func TestSetConformance_RequirementNamesMatch(t *testing.T) {
+	for _, pair := range [][2]string{
+		{ReqMembershipDeclared, setmodel.ReqMembershipDeclared},
+		{ReqMetainfoIsMember, setmodel.ReqMetainfoIsMember},
+		{ReqAtomicEstablish, setmodel.ReqAtomicEstablish},
+		{ReqAtomicDestroy, setmodel.ReqAtomicDestroy},
+		{ReqNoBirthDuringDeath, setmodel.ReqNoBirthDuringDeath},
+		{ReqNoRewriteUnderRead, setmodel.ReqNoRewriteUnderRead},
+		{ReqGenerationBinding, setmodel.ReqGenerationBinding},
+		{ReqActorOwnsVerb, setmodel.ReqActorOwnsVerb},
+	} {
+		if pair[0] != pair[1] {
+			t.Errorf("component says %q, the model says %q", pair[0], pair[1])
+		}
 	}
 }

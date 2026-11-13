@@ -1,0 +1,409 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package snapshot
+
+import (
+	"errors"
+	"testing"
+)
+
+// A coordinate is not a set: a domain's .kv, its history .v and its index .ef
+// all cover (accounts, from, to), and none of them is a member of the others.
+// The set is the coordinate plus the kind of primary it is built around.
+func TestSetKeyOf_OneCoordinateCarriesIndependentSets(t *testing.T) {
+	keys := map[string]SetKey{}
+	for _, name := range []string{
+		"domain/v2.0-accounts.352-368.kv",
+		"history/v1.1-accounts.352-368.v",
+		"idx/v1.1-accounts.352-368.ef",
+	} {
+		k, ok := SetKeyOf(name)
+		if !ok {
+			t.Fatalf("SetKeyOf(%q) declined the name", name)
+		}
+		if prev, dup := keys[k.Primary]; dup {
+			t.Fatalf("%s and %s share a set key %v", name, prev, k)
+		}
+		keys[k.Primary] = k
+	}
+	if len(keys) != 3 {
+		t.Fatalf("three primaries collapsed into %d sets", len(keys))
+	}
+}
+
+// Every member names the set it belongs to, whatever version prefix it
+// carries and whichever subdirectory it lives in.
+func TestSetKeyOf_EveryMemberNamesItsSet(t *testing.T) {
+	for _, tc := range []struct{ primary string }{
+		{"domain/v2.0-accounts.352-368.kv"},
+		{"domain/v2.2-commitment.330-331.kv"},
+		{"history/v1.1-accounts.352-368.v"},
+		{"idx/v1.1-accounts.352-368.ef"},
+		{"v1.1-003800-003900-transactions.seg"},
+	} {
+		t.Run(tc.primary, func(t *testing.T) {
+			want, ok := SetKeyOf(tc.primary)
+			if !ok {
+				t.Fatalf("SetKeyOf(%q) declined the primary", tc.primary)
+			}
+			members, ok := Members(tc.primary)
+			if !ok {
+				t.Fatalf("Members(%q) declined the primary", tc.primary)
+			}
+			for _, m := range members {
+				got, ok := SetKeyOf(m.Name)
+				if !ok {
+					t.Errorf("SetKeyOf(%q) declined a declared member", m.Name)
+					continue
+				}
+				if got != want {
+					t.Errorf("%s belongs to %v, want %v", m.Name, got, want)
+				}
+			}
+		})
+	}
+}
+
+// A segment's indexes are named after the index rather than the segment, so
+// the name alone carries a different coordinate type than its primary does.
+func TestSetKeyOf_ASegmentsSecondIndexNamesTheSegmentsSet(t *testing.T) {
+	want, ok := SetKeyOf("v1.1-003800-003900-transactions.seg")
+	if !ok {
+		t.Fatal("SetKeyOf declined the segment")
+	}
+	got, ok := SetKeyOf("v2.0-003800-003900-transactions-to-block.idx")
+	if !ok {
+		t.Fatal("SetKeyOf declined the second index")
+	}
+	if got != want {
+		t.Fatalf("the second index belongs to %v, want %v", got, want)
+	}
+}
+
+// Names that are not part of a set are declined rather than invented for.
+func TestSetKeyOf_DeclinesWhatIsNotAMember(t *testing.T) {
+	for _, name := range []string{"erigondb.toml", "salt-blocks.txt", "", "nonsense"} {
+		if k, ok := SetKeyOf(name); ok {
+			t.Errorf("SetKeyOf(%q) claimed set %v", name, k)
+		}
+	}
+}
+
+const acctKV = "domain/v4.0-accounts.146093750-146403419.kv"
+
+func mustEstablish(t *testing.T, inv *Inventory, a Actor, primary string) SetKey {
+	t.Helper()
+	key, err := inv.Establish(a, primary)
+	if err != nil {
+		t.Fatalf("Establish(%s, %q): %v", a, primary, err)
+	}
+	return key
+}
+
+func refusedUnder(t *testing.T, err error, req string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("permitted; want a refusal under %q", req)
+	}
+	var v *SetViolation
+	if !errorAs(err, &v) {
+		t.Fatalf("want a SetViolation, got %v", err)
+	}
+	if v.Requirement != req {
+		t.Fatalf("refused under %q, want %q (%s)", v.Requirement, req, err)
+	}
+}
+
+// A set must become readable in one step, with every declared member present.
+func TestSet_PublishRefusesAPartialSet(t *testing.T) {
+	inv := NewInventory()
+	key := mustEstablish(t, inv, Builder, acctKV)
+
+	if err := inv.AddMember(Builder, acctKV); err != nil {
+		t.Fatal(err)
+	}
+	refusedUnder(t, inv.PublishSet(Builder, key), ReqAtomicEstablish)
+	if got := inv.StateOf(key); got != SetEstablishing {
+		t.Fatalf("state %s after a refused publish, want Establishing", got)
+	}
+}
+
+// The converse: with every declared member present the set publishes, so the
+// rule above cannot be satisfied by refusing everything.
+func TestSet_PublishAcceptsACompleteSet(t *testing.T) {
+	inv := NewInventory()
+	key := mustEstablish(t, inv, Builder, acctKV)
+
+	members, _ := Members(acctKV)
+	for _, m := range members {
+		if err := inv.AddMember(Builder, m.Name); err != nil {
+			t.Fatalf("AddMember(%q): %v", m.Name, err)
+		}
+	}
+	if err := inv.PublishSet(Builder, key); err != nil {
+		t.Fatalf("PublishSet: %v", err)
+	}
+	if got := inv.StateOf(key); got != SetComplete {
+		t.Fatalf("state %s after publishing a complete set, want Complete", got)
+	}
+}
+
+// Nothing may create a member of a set that does not exist. That is the shape
+// of every accessor builder that takes two path strings.
+func TestSet_AddRefusesAMemberOfNoSet(t *testing.T) {
+	inv := NewInventory()
+	refusedUnder(t, inv.AddMember(Builder, "domain/v4.0-accounts.146093750-146403419.bt"),
+		ReqNoBirthDuringDeath)
+}
+
+// Membership is declared once, at Establish, and a set does not acquire a
+// member afterwards.
+func TestSet_AddRefusesWhatTheSetDoesNotDeclare(t *testing.T) {
+	inv := NewInventory()
+	mustEstablish(t, inv, Builder, acctKV)
+	refusedUnder(t, inv.AddMember(Builder, "domain/v4.0-accounts.146093750-146403419.kvi"),
+		ReqMembershipDeclared)
+}
+
+// A replacement of a live set is a new generation, which means destroying the
+// old one first — not a second Establish over it.
+func TestSet_EstablishRefusesOverALiveGeneration(t *testing.T) {
+	inv := NewInventory()
+	mustEstablish(t, inv, Builder, acctKV)
+	_, err := inv.Establish(Downloader, acctKV)
+	refusedUnder(t, err, ReqGenerationBinding)
+}
+
+// An observer may not mutate: the directory sweep is there to see what is on
+// disk, not to decide a set exists.
+func TestSet_EstablishRefusesANonProducer(t *testing.T) {
+	inv := NewInventory()
+	_, err := inv.Establish(Sweep, acctKV)
+	refusedUnder(t, err, ReqActorOwnsVerb)
+}
+
+func errorAs(err error, target any) bool { return errors.As(err, target) }
+
+// establishedSet brings a set all the way to Complete, which is the starting
+// point of every destruction test.
+func establishedSet(t *testing.T, inv *Inventory, a Actor, primary string) SetKey {
+	t.Helper()
+	key := mustEstablish(t, inv, a, primary)
+	members, _ := Members(primary)
+	for _, m := range members {
+		if err := inv.AddMember(a, m.Name); err != nil {
+			t.Fatalf("AddMember(%q): %v", m.Name, err)
+		}
+	}
+	if err := inv.PublishSet(a, key); err != nil {
+		t.Fatalf("PublishSet: %v", err)
+	}
+	return key
+}
+
+func memberNames(t *testing.T, primary string, roles ...SetRole) []string {
+	t.Helper()
+	members, ok := Members(primary)
+	if !ok {
+		t.Fatalf("Members(%q) declined the primary", primary)
+	}
+	var out []string
+	for _, m := range members {
+		for _, r := range roles {
+			if m.Role == r {
+				out = append(out, m.Name)
+			}
+		}
+	}
+	return out
+}
+
+// A set must be destroyed leaving no member behind. The merge that unlinked a
+// primary and left its accessors is the 2026-11-12 Phase 5 failure.
+func TestSet_FinishRefusesWhileAnAccessorSurvives(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+
+	if err := inv.Retire(Merger, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{acctKV, acctKV + ".torrent"} {
+		if err := inv.RemoveMember(Merger, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refusedUnder(t, inv.FinishSet(Merger, key), ReqAtomicDestroy)
+}
+
+// The metainfo is a member: a sidecar left behind condemns the replacement of
+// the file it described, and nothing heals it.
+func TestSet_FinishRefusesWhileASidecarSurvives(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Downloader, acctKV)
+
+	if err := inv.Invalidate(Validator, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range memberNames(t, acctKV, RolePrimary, RoleAccessor) {
+		if err := inv.RemoveMember(Validator, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refusedUnder(t, inv.FinishSet(Validator, key), ReqAtomicDestroy)
+}
+
+// The converse: a destruction that leaves nothing behind completes, and the
+// coordinate may then be established again as a new generation.
+func TestSet_AWholeDestructionReturnsTheSetToAbsent(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+
+	if err := inv.Retire(Merger, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
+		if err := inv.RemoveMember(Merger, name); err != nil {
+			t.Fatalf("RemoveMember(%q): %v", name, err)
+		}
+	}
+	if err := inv.FinishSet(Merger, key); err != nil {
+		t.Fatalf("FinishSet: %v", err)
+	}
+	if got := inv.StateOf(key); got != SetAbsent {
+		t.Fatalf("state %s after a whole destruction, want Absent", got)
+	}
+
+	mustEstablish(t, inv, Builder, acctKV)
+	if got := inv.GenerationOf(key); got != 2 {
+		t.Fatalf("generation %d after re-establish, want 2", got)
+	}
+}
+
+// Nothing may create a member of a set that is being destroyed. A global
+// accessor build works from a snapshot of what was live when it started.
+func TestSet_AddRefusesAMemberOfADyingSet(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+
+	if err := inv.Retire(Merger, key); err != nil {
+		t.Fatal(err)
+	}
+	bt := "domain/v4.0-accounts.146093750-146403419.bt"
+	if err := inv.RemoveMember(Merger, bt); err != nil {
+		t.Fatal(err)
+	}
+	refusedUnder(t, inv.AddMember(Builder, bt), ReqNoBirthDuringDeath)
+}
+
+// A member is unlinked during a destruction and at no other time.
+func TestSet_RemoveRefusesOutsideADestruction(t *testing.T) {
+	inv := NewInventory()
+	establishedSet(t, inv, Builder, acctKV)
+	refusedUnder(t, inv.RemoveMember(Merger, acctKV), ReqAtomicDestroy)
+}
+
+// Each destruction belongs to its own actor: a merge supersedes, a validator
+// rejects, and neither speaks for the other.
+func TestSet_DestructionBelongsToItsActor(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+	refusedUnder(t, inv.Retire(Validator, key), ReqActorOwnsVerb)
+	refusedUnder(t, inv.Invalidate(Merger, key), ReqActorOwnsVerb)
+}
+
+// A set is readable in Complete and in no other state, so no reader and no
+// peer can observe one that is still being assembled.
+func TestSet_OpenRefusesASetStillBeingEstablished(t *testing.T) {
+	inv := NewInventory()
+	key := mustEstablish(t, inv, Downloader, acctKV)
+	if err := inv.AddMember(Downloader, acctKV); err != nil {
+		t.Fatal(err)
+	}
+	_, err := inv.OpenSet(key)
+	refusedUnder(t, err, ReqAtomicEstablish)
+}
+
+// The converse: a Complete set opens, reads every member it declared, and
+// closes.
+func TestSet_AReaderSeesTheWholeSetItOpened(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+
+	h, err := inv.OpenSet(key)
+	if err != nil {
+		t.Fatalf("OpenSet: %v", err)
+	}
+	seen, err := inv.ReadSet(h)
+	if err != nil {
+		t.Fatalf("ReadSet: %v", err)
+	}
+	if want := memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo); len(seen) != len(want) {
+		t.Fatalf("reader saw %d members, want %d", len(seen), len(want))
+	}
+	if err := inv.CloseSet(h); err != nil {
+		t.Fatalf("CloseSet: %v", err)
+	}
+}
+
+// Nothing may rewrite the bytes of a member anything holds open. A peer
+// serving the file counts as holding it open.
+func TestSet_RewriteRefusedUnderAHeldReader(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Downloader, acctKV)
+
+	h, err := inv.OpenSet(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedUnder(t, inv.RewriteMember(Downloader, acctKV), ReqNoRewriteUnderRead)
+
+	if err := inv.CloseSet(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.RewriteMember(Downloader, acctKV); err != nil {
+		t.Fatalf("rewrite refused with no reader holding the set: %v", err)
+	}
+}
+
+// A generation must not be destroyed while a reader holds it, which is what
+// makes a mixed primary/accessor pair unrepresentable rather than merely
+// unlikely.
+func TestSet_DestructionRefusedWhileAReaderHoldsTheSet(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+
+	h, err := inv.OpenSet(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.Retire(Merger, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
+		if err := inv.RemoveMember(Merger, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refusedUnder(t, inv.FinishSet(Merger, key), ReqGenerationBinding)
+
+	if err := inv.CloseSet(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.FinishSet(Merger, key); err != nil {
+		t.Fatalf("FinishSet refused after the reader closed: %v", err)
+	}
+}
