@@ -1215,7 +1215,7 @@ var stepKVFileNameRegex = regexp.MustCompile(`^v([1-3])\.(\d+)-([[:lower:]]+)\.(
 // Dispatch mirrors Domain.BuildMissedAccessors — BT+existence for
 // accounts/storage/code/receipt/commitment-under-AGG_COMMITMENT_BT,
 // hash-map otherwise. Per-domain d.Accessors is authoritative.
-func (a *Aggregator) BuildKVAccessors(ctx context.Context, domain kv.Domain, dataPath, finalPath string) error {
+func (a *Aggregator) BuildKVAccessors(ctx context.Context, domain kv.Domain, dataPath, finalPath string) (StagedAccessors, error) {
 	// TEMP-INSTR-2026-08-06 [dbg-buildaccessors]: entry log paired with
 	// [dbg-recalcVisible] so we can correlate v4 emit completion with the
 	// visible-set update that would (or would not) include it before
@@ -1231,7 +1231,7 @@ func (a *Aggregator) BuildKVAccessors(ctx context.Context, domain kv.Domain, dat
 	}()
 
 	if int(domain) >= len(a.d) || a.d[domain] == nil {
-		return fmt.Errorf("BuildKVAccessors: unknown domain %s", domain)
+		return nil, fmt.Errorf("BuildKVAccessors: unknown domain %s", domain)
 	}
 	d := a.d[domain]
 
@@ -1251,30 +1251,35 @@ func (a *Aggregator) BuildKVAccessors(ctx context.Context, domain kv.Domain, dat
 		kveiPath = d.kvExistenceIdxNewFilePath(fromStep, toStep)
 		kviPath = d.kviAccessorNewFilePath(fromStep, toStep)
 	} else {
-		return fmt.Errorf("BuildKVAccessors(%s): %w", domain, err)
+		return nil, fmt.Errorf("BuildKVAccessors(%s): %w", domain, err)
 	}
 
 	dec, err := seg.NewDecompressor(dataPath)
 	if err != nil {
-		return fmt.Errorf("BuildKVAccessors(%s): open %s: %w", domain, dataPath, err)
+		return nil, fmt.Errorf("BuildKVAccessors(%s): open %s: %w", domain, dataPath, err)
 	}
 	defer dec.Close()
 
 	ps := background.NewProgressSet()
 
+	var staged stagedAccessors
 	if d.Accessors.Has(statecfg.AccessorBTree) {
 		reader := seg.NewReader(dec.MakeGetter(), d.Compression)
-		if err := btindex.BuildBtreeIndexWithDecompressor(btPath, kveiPath, reader, ps, d.dirs.Tmp, *d.salt.Load(), d.logger, d.noFsync, d.Accessors); err != nil {
-			return fmt.Errorf("BuildKVAccessors(%s): build BT+existence: %w", domain, err)
+		if err := btindex.BuildBtreeIndexWithDecompressor(stagedAccessorPath(btPath), stagedAccessorPath(kveiPath), reader, ps, d.dirs.Tmp, *d.salt.Load(), d.logger, d.noFsync, d.Accessors); err != nil {
+			staged.Discard()
+			return nil, fmt.Errorf("BuildKVAccessors(%s): build BT+existence: %w", domain, err)
 		}
+		staged = append(staged, btPath, kveiPath)
 	}
 	if d.Accessors.Has(statecfg.AccessorHashMap) {
-		if err := d.buildHashMapAccessorAt(ctx, kviPath, dec, ps); err != nil {
-			return fmt.Errorf("BuildKVAccessors(%s): build hash-map: %w", domain, err)
+		if err := d.buildHashMapAccessorAt(ctx, stagedAccessorPath(kviPath), dec, ps); err != nil {
+			staged.Discard()
+			return nil, fmt.Errorf("BuildKVAccessors(%s): build hash-map: %w", domain, err)
 		}
+		staged = append(staged, kviPath)
 	}
 
-	return nil
+	return staged, nil
 }
 
 // parseV4KVBaseName extracts (fromTxN, toTxN) from a v4 .kv basename.

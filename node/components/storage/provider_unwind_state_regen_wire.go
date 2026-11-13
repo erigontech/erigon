@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
@@ -65,6 +66,11 @@ type regenPair struct {
 	finalPath    string // <snapDir>/domain/<truncatedName>.kv  (truncated name when ToStep narrowed)
 	oldBroadPath string // <snapDir>/domain/<originalName>.kv   (removed in FinalizeUnwind when != finalPath; "" when a peer pair owns the retire)
 	domain       kv.Domain
+
+	// staged holds the accessors written beside regenPath. They are
+	// published when the primary is renamed into place and discarded when
+	// it is not, so neither half of the set can survive the other.
+	staged state.StagedAccessors
 }
 
 // removalEntry captures a state-domain .kv file that the mode-B
@@ -331,10 +337,11 @@ func (p *Provider) regenerateBoundaryStepFiles(
 				if recompute.regenBranches == nil {
 					return nil, fmt.Errorf("regenerateBoundaryStepFiles: commitment truncate needs recompute.regenBranches (Apply must run first)")
 				}
-				if err := WriteCommitmentBoundaryFileV4(
+				staged, err := WriteCommitmentBoundaryFileV4(
 					ctx, recompute.regenBranches, anchor, regenPath,
 					p.snapTmpDir, compression, p.Aggregator, p.logger,
-				); err != nil {
+				)
+				if err != nil {
 					return nil, fmt.Errorf("emit v4 commitment file %s: %w", regenPath, err)
 				}
 				pairs = append(pairs, regenPair{
@@ -342,16 +349,18 @@ func (p *Provider) regenerateBoundaryStepFiles(
 					finalPath:    finalPath,
 					oldBroadPath: oldPath,
 					domain:       kvDomain,
+					staged:       staged,
 				})
 			case action == actionRegenTruncate:
 				finalPath := boundaryRegenFinalPath(p.Aggregator, kvDomain, plan.fromTxNum, action, lastTxNum, oldPath)
 				regenPath := finalPath + ".regen"
 				fromTxN := plan.fromTxNum
 				walker := historyKeyWalker(tx, kvDomain, fromTxN, lastTxNum)
-				if err := WriteStateBoundaryFileV4(
+				staged, err := WriteStateBoundaryFileV4(
 					ctx, kvDomain, walker, lookup, lastTxNum,
 					regenPath, p.snapTmpDir, compression, p.Aggregator, p.logger,
-				); err != nil {
+				)
+				if err != nil {
 					return nil, fmt.Errorf("emit v4 %s file %s: %w", sd, regenPath, err)
 				}
 				pairs = append(pairs, regenPair{
@@ -359,6 +368,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 					finalPath:    finalPath,
 					oldBroadPath: oldPath,
 					domain:       kvDomain,
+					staged:       staged,
 				})
 
 				// Paired v4 .v/.ef: filter the straddler history/index
@@ -522,42 +532,51 @@ func (p *Provider) emitSplitStraddler(
 	stubFinal := p.Aggregator.DomainKVFilePathV4(kvDomain, splitTxN, lastTxNum+1)
 	stubRegen := stubFinal + ".regen"
 
+	var (
+		alignedStaged, stubStaged state.StagedAccessors
+		err                       error
+	)
+
 	if kvDomain == kv.CommitmentDomain {
 		alignedAnchorState := commitmentdb.NewCommitmentState(alignedTxN, 0, recompute.alignedEncodedState)
-		alignedAnchor, err := alignedAnchorState.Encode()
-		if err != nil {
-			return regenPair{}, regenPair{}, fmt.Errorf("encode aligned commitment anchor: %w", err)
+		alignedAnchor, encErr := alignedAnchorState.Encode()
+		if encErr != nil {
+			return regenPair{}, regenPair{}, fmt.Errorf("encode aligned commitment anchor: %w", encErr)
 		}
-		if err := WriteCommitmentBoundaryFileV4(
+		alignedStaged, err = WriteCommitmentBoundaryFileV4(
 			ctx, recompute.alignedBranches, alignedAnchor, alignedRegen,
 			p.snapTmpDir, compression, p.Aggregator, p.logger,
-		); err != nil {
+		)
+		if err != nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("emit aligned commitment file %s: %w", alignedRegen, err)
 		}
 		if recompute.regenBranches == nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("emitSplitStraddler: stub commitment emit needs recompute.regenBranches (Apply must run first)")
 		}
-		if err := WriteCommitmentBoundaryFileV4(
+		stubStaged, err = WriteCommitmentBoundaryFileV4(
 			ctx, recompute.regenBranches, targetAnchor, stubRegen,
 			p.snapTmpDir, compression, p.Aggregator, p.logger,
-		); err != nil {
+		)
+		if err != nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("emit stub commitment file %s: %w", stubRegen, err)
 		}
 	} else {
 		// Aligned walker covers (fromTxN, alignedTxN]; lookup at alignedTxN.
 		alignedWalker := historyKeyWalker(tx, kvDomain, fromTxN, alignedTxN)
-		if err := WriteStateBoundaryFileV4(
+		alignedStaged, err = WriteStateBoundaryFileV4(
 			ctx, kvDomain, alignedWalker, lookup, alignedTxN,
 			alignedRegen, p.snapTmpDir, compression, p.Aggregator, p.logger,
-		); err != nil {
+		)
+		if err != nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("emit aligned %s file %s: %w", kvDomain, alignedRegen, err)
 		}
 		// Stub walker covers (alignedTxN, lastTxNum]; lookup at lastTxNum.
 		stubWalker := historyKeyWalker(tx, kvDomain, alignedTxN, lastTxNum)
-		if err := WriteStateBoundaryFileV4(
+		stubStaged, err = WriteStateBoundaryFileV4(
 			ctx, kvDomain, stubWalker, lookup, lastTxNum,
 			stubRegen, p.snapTmpDir, compression, p.Aggregator, p.logger,
-		); err != nil {
+		)
+		if err != nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("emit stub %s file %s: %w", kvDomain, stubRegen, err)
 		}
 	}
@@ -567,12 +586,14 @@ func (p *Provider) emitSplitStraddler(
 		finalPath:    alignedFinal,
 		oldBroadPath: oldPath, // aligned owns retire of the old broad
 		domain:       kvDomain,
+		staged:       alignedStaged,
 	}
 	stubPairEntry := regenPair{
 		regenPath:    stubRegen,
 		finalPath:    stubFinal,
 		oldBroadPath: "", // stub is additive; aligned peer already retires the broad
 		domain:       kvDomain,
+		staged:       stubStaged,
 	}
 	return alignedPairEntry, stubPairEntry, nil
 }

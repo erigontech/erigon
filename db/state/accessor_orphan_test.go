@@ -25,7 +25,9 @@ import (
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/mvcc"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -128,4 +130,71 @@ func TestBuildMissedAccessors_RetiredAfterExternalDeleteGetsNoAccessors(t *testi
 
 	require.NoFileExists(t, btPath)
 	require.NoFileExists(t, kveiPath)
+}
+
+// A v4 emit writes its .kv to a staging path and something else renames it
+// into place later. An accessor written straight to its live name in the
+// meantime belongs to a set that may never be published — and if the emit is
+// abandoned, nothing ever removes it. Accessors stage with their primary and
+// publish with it.
+func TestBuildKVAccessors_StagesUntilTheSetIsPublished(t *testing.T) {
+	t.Parallel()
+	_, agg := testDbAndAggregatorv3(t, 1)
+	ctx := t.Context()
+
+	const fromTxN, toTxN = uint64(1000), uint64(1500)
+	finalPath := agg.DomainKVFilePathV4(kv.StorageDomain, fromTxN, toTxN)
+	writeTinyKV(t, agg, kv.StorageDomain, finalPath+".regen")
+
+	staged, err := agg.BuildKVAccessors(ctx, kv.StorageDomain, finalPath+".regen", finalPath)
+	require.NoError(t, err)
+	require.NotEmpty(t, staged.Names())
+
+	for _, name := range staged.Names() {
+		require.NoFileExists(t, name, "accessor published before its primary was")
+		require.FileExists(t, stagedAccessorPath(name))
+	}
+
+	require.NoError(t, staged.Publish())
+	for _, name := range staged.Names() {
+		require.FileExists(t, name)
+		require.NoFileExists(t, stagedAccessorPath(name))
+	}
+}
+
+// The converse of publishing: an emit that is abandoned leaves nothing at a
+// live name and nothing staged either.
+func TestBuildKVAccessors_DiscardLeavesNothingBehind(t *testing.T) {
+	t.Parallel()
+	_, agg := testDbAndAggregatorv3(t, 1)
+	ctx := t.Context()
+
+	const fromTxN, toTxN = uint64(2000), uint64(2500)
+	finalPath := agg.DomainKVFilePathV4(kv.CommitmentDomain, fromTxN, toTxN)
+	writeTinyKV(t, agg, kv.CommitmentDomain, finalPath+".regen")
+
+	staged, err := agg.BuildKVAccessors(ctx, kv.CommitmentDomain, finalPath+".regen", finalPath)
+	require.NoError(t, err)
+	require.NotEmpty(t, staged.Names())
+
+	staged.Discard()
+	for _, name := range staged.Names() {
+		require.NoFileExists(t, name)
+		require.NoFileExists(t, stagedAccessorPath(name))
+	}
+}
+
+func writeTinyKV(t *testing.T, agg *Aggregator, domain kv.Domain, path string) {
+	t.Helper()
+	comp, err := seg.NewCompressor(t.Context(), "test", path, t.TempDir(), seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	writer := seg.NewWriter(comp, agg.d[domain].Compression)
+	for _, pair := range [][2]string{{"k1", "v1"}, {"k2", "v2"}} {
+		_, err = writer.Write([]byte(pair[0]))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte(pair[1]))
+		require.NoError(t, err)
+	}
+	require.NoError(t, comp.Compress())
+	comp.Close()
 }

@@ -27,6 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 )
 
 // keyWalkerFromSlice returns a StateKeyWalker that yields each key in
@@ -58,9 +59,9 @@ type fakeAccessorCall struct {
 	finalPath string
 }
 
-func (f *fakeAccessorBuilder) BuildKVAccessors(_ context.Context, domain kv.Domain, dataPath, finalPath string) error {
+func (f *fakeAccessorBuilder) BuildKVAccessors(_ context.Context, domain kv.Domain, dataPath, finalPath string) (state.StagedAccessors, error) {
 	f.calls = append(f.calls, fakeAccessorCall{domain: domain, dataPath: dataPath, finalPath: finalPath})
-	return f.err
+	return nil, f.err
 }
 
 // TestWriteStateBoundaryFileV4_IncludesKeysMissingFromOldFile pins the
@@ -106,7 +107,7 @@ func TestWriteStateBoundaryFileV4_IncludesKeysMissingFromOldFile(t *testing.T) {
 	walker := keyWalkerFromSlice([][]byte{k1, k2, k3})
 	newPath := filepath.Join(dir, "v4.0-accounts.0-1001.kv")
 
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		ctx,
 		kv.AccountsDomain,
 		walker,
@@ -151,7 +152,7 @@ func TestWriteStateBoundaryFileV4_TombstoneOnNotFound(t *testing.T) {
 	walker := keyWalkerFromSlice([][]byte{[]byte("alive"), []byte("deleted")})
 	newPath := filepath.Join(dir, "v4.0-storage.0-100.kv")
 
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		ctx, kv.StorageDomain, walker, lookup, 100, newPath, dir, seg.CompressNone, &fakeAccessorBuilder{}, log.New(),
 	)
 	require.NoError(t, err)
@@ -179,7 +180,7 @@ func TestWriteStateBoundaryFileV4_EmptyWindow(t *testing.T) {
 	walker := keyWalkerFromSlice(nil)
 	newPath := filepath.Join(dir, "v4.0-code.0-100.kv")
 
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		ctx, kv.CodeDomain, walker, lookup, 100, newPath, dir, seg.CompressNone, &fakeAccessorBuilder{}, log.New(),
 	)
 	require.NoError(t, err)
@@ -197,7 +198,7 @@ func TestWriteStateBoundaryFileV4_RejectsCommitmentDomain(t *testing.T) {
 	dir := t.TempDir()
 	walker := keyWalkerFromSlice([][]byte{[]byte("k")})
 	lookup := func(_ kv.Domain, _ []byte, _ uint64) ([]byte, bool, error) { return nil, false, nil }
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		t.Context(), kv.CommitmentDomain, walker, lookup, 100,
 		filepath.Join(dir, "should-not-write.kv"), dir, seg.CompressNone, &fakeAccessorBuilder{}, log.New(),
 	)
@@ -217,7 +218,7 @@ func TestWriteStateBoundaryFileV4_LookupErrorAborts(t *testing.T) {
 		return nil, false, sentinel
 	}
 	walker := keyWalkerFromSlice([][]byte{[]byte("k")})
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		t.Context(), kv.AccountsDomain, walker, lookup, 100,
 		filepath.Join(dir, "aborted.kv"), dir, seg.CompressNone, &fakeAccessorBuilder{}, log.New(),
 	)
@@ -250,7 +251,7 @@ func TestWriteStateBoundaryFileV4_InvokesAccessorBuilder(t *testing.T) {
 	regen := final + ".regen"
 
 	fab := &fakeAccessorBuilder{}
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		t.Context(), kv.StorageDomain, walker, lookup, 1000,
 		regen, dir, seg.CompressNone, fab, log.New(),
 	)
@@ -273,7 +274,7 @@ func TestWriteStateBoundaryFileV4_AccessorBuilderErrorPropagates(t *testing.T) {
 		return []byte("v"), true, nil
 	}
 	walker := keyWalkerFromSlice([][]byte{[]byte("k")})
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		t.Context(), kv.StorageDomain, walker, lookup, 1000,
 		filepath.Join(dir, "v4.0-storage.0-1001.kv.regen"), dir, seg.CompressNone,
 		&fakeAccessorBuilder{err: sentinel}, log.New(),
@@ -293,7 +294,7 @@ func TestWriteStateBoundaryFileV4_NilAccessorBuilderRejected(t *testing.T) {
 		return nil, false, nil
 	}
 	walker := keyWalkerFromSlice([][]byte{[]byte("k")})
-	err := WriteStateBoundaryFileV4(
+	_, err := WriteStateBoundaryFileV4(
 		t.Context(), kv.StorageDomain, walker, lookup, 100,
 		filepath.Join(dir, "v4.0-storage.0-101.kv.regen"), dir, seg.CompressNone, nil, log.New(),
 	)
@@ -307,3 +308,13 @@ var errAccessorBuild = errSentinel("accessor build failed")
 type errSentinel string
 
 func (e errSentinel) Error() string { return string(e) }
+
+// requireEmit asserts an emit succeeded, discarding the staged accessors the
+// caller under test does not go on to publish.
+func requireEmit(t *testing.T, staged state.StagedAccessors, err error) {
+	t.Helper()
+	require.NoError(t, err)
+	if staged != nil {
+		staged.Discard()
+	}
+}

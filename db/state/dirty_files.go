@@ -1137,3 +1137,32 @@ func retireFilesNotInList(reason mvcc.RetireReason, dirtyFiles *DirtyFiles, fNam
 	retire(reason, dirtyFiles, outs, filenameBase, logger)
 	return outs
 }
+
+// StagedAccessors is a set's accessors, written beside a primary that
+// something else renames into place later. Until the primary lands they have
+// no set to join, so they wait: whoever publishes the primary calls Publish,
+// whoever abandons it calls Discard, and nothing at a live name is ever
+// missing its primary.
+type StagedAccessors interface {
+	Names() []string
+	Publish() error
+	Discard()
+}
+
+// NewStagedAccessors names accessors staged at the given final paths.
+func NewStagedAccessors(finals ...string) StagedAccessors { return stagedAccessors(finals) }
+
+type stagedAccessors []string
+
+func (s stagedAccessors) Names() []string { return s }
+
+func (s stagedAccessors) Publish() error {
+	for _, f := range s {
+		if err := os.Rename(stagedAccessorPath(f), f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s stagedAccessors) Discard() { discardStagedAccessors(s...) }

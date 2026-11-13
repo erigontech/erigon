@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 	storagecomp "github.com/erigontech/erigon/node/components/storage"
 )
 
@@ -56,8 +57,8 @@ func (mockAggregator) WaitForBuildAndMergeQuiescence(time.Duration) error {
 }
 func (mockAggregator) DomainKVFilePathV4(kv.Domain, uint64, uint64) string { return "" }
 func (mockAggregator) DomainKVFilePath(kv.Domain, kv.Step, kv.Step) string { return "" }
-func (mockAggregator) BuildKVAccessors(context.Context, kv.Domain, string, string) error {
-	return nil
+func (mockAggregator) BuildKVAccessors(context.Context, kv.Domain, string, string) (state.StagedAccessors, error) {
+	return nil, nil
 }
 func (mockAggregator) HistoryFilePathV4(kv.Domain, uint64, uint64) string { return "" }
 func (mockAggregator) EFFilePathV4(kv.Domain, uint64, uint64) string      { return "" }

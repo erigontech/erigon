@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
@@ -66,23 +67,23 @@ func WriteCommitmentBoundaryFileV4(
 	compression seg.FileCompression,
 	accessors AccessorBuilder,
 	logger log.Logger,
-) error {
+) (state.StagedAccessors, error) {
 	if branches == nil {
-		return fmt.Errorf("WriteCommitmentBoundaryFileV4: branches collector is required")
+		return nil, fmt.Errorf("WriteCommitmentBoundaryFileV4: branches collector is required")
 	}
 	if len(anchor) == 0 {
-		return fmt.Errorf("WriteCommitmentBoundaryFileV4: anchor blob is required")
+		return nil, fmt.Errorf("WriteCommitmentBoundaryFileV4: anchor blob is required")
 	}
 	if newKVPath == "" {
-		return fmt.Errorf("WriteCommitmentBoundaryFileV4: newKVPath is required")
+		return nil, fmt.Errorf("WriteCommitmentBoundaryFileV4: newKVPath is required")
 	}
 	if accessors == nil {
-		return fmt.Errorf("WriteCommitmentBoundaryFileV4: accessors builder is required (v4 .kv without accessors is invisible to state reads)")
+		return nil, fmt.Errorf("WriteCommitmentBoundaryFileV4: accessors builder is required (v4 .kv without accessors is invisible to state reads)")
 	}
 
 	comp, err := seg.NewCompressor(ctx, "mode-C commitment v4 emit", newKVPath, tmpDir, seg.DefaultCfg, log.LvlInfo, logger)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", newKVPath, err)
+		return nil, fmt.Errorf("create %s: %w", newKVPath, err)
 	}
 	defer comp.Close()
 	writer := seg.NewWriter(comp, compression)
@@ -99,28 +100,29 @@ func WriteCommitmentBoundaryFileV4(
 		return nil
 	}, etl.TransformArgs{})
 	if loadErr != nil {
-		return fmt.Errorf("drain branches into v4 file: %w", loadErr)
+		return nil, fmt.Errorf("drain branches into v4 file: %w", loadErr)
 	}
 
 	if _, err := writer.Write(commitmentdb.KeyCommitmentState); err != nil {
-		return fmt.Errorf("write KeyCommitmentState key: %w", err)
+		return nil, fmt.Errorf("write KeyCommitmentState key: %w", err)
 	}
 	if _, err := writer.Write(anchor); err != nil {
-		return fmt.Errorf("write KeyCommitmentState anchor: %w", err)
+		return nil, fmt.Errorf("write KeyCommitmentState anchor: %w", err)
 	}
 
 	if err := comp.Compress(); err != nil {
-		return fmt.Errorf("compress %s: %w", newKVPath, err)
+		return nil, fmt.Errorf("compress %s: %w", newKVPath, err)
 	}
 
 	finalKVPath := strings.TrimSuffix(newKVPath, ".regen")
-	if err := accessors.BuildKVAccessors(ctx, kv.CommitmentDomain, newKVPath, finalKVPath); err != nil {
-		return fmt.Errorf("build v4 commitment accessors for %s (final=%s): %w", newKVPath, finalKVPath, err)
+	staged, err := accessors.BuildKVAccessors(ctx, kv.CommitmentDomain, newKVPath, finalKVPath)
+	if err != nil {
+		return nil, fmt.Errorf("build v4 commitment accessors for %s (final=%s): %w", newKVPath, finalKVPath, err)
 	}
 
 	if logger != nil {
 		logger.Info("[storage] mode-C commitment v4 emit",
 			"path", newKVPath, "branches", branchCount)
 	}
-	return nil
+	return staged, nil
 }

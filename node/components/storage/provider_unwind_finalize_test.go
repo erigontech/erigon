@@ -864,3 +864,61 @@ func TestProvider_FinalizeUnwind_RegenUnregistersBeforeTouchingBytes(t *testing.
 		"the first Delete must land while the original bytes are still in place — "+
 			"after the swap the file is already servable as the wrong content")
 }
+
+// fakeStaged records whether a regen pair's accessors were published or
+// discarded, so the wiring can be pinned without building real indexes.
+type fakeStaged struct {
+	names             []string
+	published, thrown bool
+}
+
+func (f *fakeStaged) Names() []string { return f.names }
+func (f *fakeStaged) Publish() error  { f.published = true; return nil }
+func (f *fakeStaged) Discard()        { f.thrown = true }
+
+// An emit writes its .kv to a staging path and its accessors beside it. When
+// the unwind rolls back, the accessors go with the primary: an accessor left
+// at a live name indexes bytes that will never arrive, and nothing removes it.
+func TestProvider_AbortUnwind_DiscardsStagedAccessors(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	regenPath := filepath.Join(tmpDir, "v4.0-accounts.100-200.kv.regen")
+	require.NoError(t, os.WriteFile(regenPath, []byte("regen"), 0o600))
+
+	staged := &fakeStaged{names: []string{filepath.Join(tmpDir, "v4.0-accounts.100-200.bt")}}
+	p := &Provider{snapDir: tmpDir}
+	p.pendingRegen = &pendingRegenState{pairs: []regenPair{{
+		regenPath: regenPath,
+		finalPath: filepath.Join(tmpDir, "v4.0-accounts.100-200.kv"),
+		staged:    staged,
+	}}}
+
+	p.AbortUnwind()
+
+	require.True(t, staged.thrown, "AbortUnwind must discard the accessors staged beside the .regen")
+	require.False(t, staged.published)
+}
+
+// The converse: once the primary is renamed into place its accessors are
+// published in the same step, so the set appears whole.
+func TestProvider_FinalizeUnwind_PublishesStagedAccessorsWithThePrimary(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	regenPath := filepath.Join(tmpDir, "v4.0-accounts.100-200.kv.regen")
+	require.NoError(t, os.WriteFile(regenPath, []byte("regen"), 0o600))
+
+	staged := &fakeStaged{names: []string{filepath.Join(tmpDir, "v4.0-accounts.100-200.bt")}}
+	p := &Provider{snapDir: tmpDir}
+	p.pendingRegen = &pendingRegenState{pairs: []regenPair{{
+		regenPath: regenPath,
+		finalPath: filepath.Join(tmpDir, "v4.0-accounts.100-200.kv"),
+		staged:    staged,
+	}}}
+
+	require.NoError(t, p.FinalizeUnwind())
+
+	require.True(t, staged.published, "FinalizeUnwind must publish the accessors with their primary")
+	require.False(t, staged.thrown)
+}

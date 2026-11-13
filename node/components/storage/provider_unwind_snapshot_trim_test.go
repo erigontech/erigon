@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -59,8 +60,8 @@ func (stubAggregator) WaitForBuildAndMergeQuiescence(_ time.Duration) error {
 }
 func (stubAggregator) DomainKVFilePathV4(_ kv.Domain, _, _ uint64) string { return "" }
 func (stubAggregator) DomainKVFilePath(_ kv.Domain, _, _ kv.Step) string  { return "" }
-func (stubAggregator) BuildKVAccessors(_ context.Context, _ kv.Domain, _, _ string) error {
-	return nil
+func (stubAggregator) BuildKVAccessors(_ context.Context, _ kv.Domain, _, _ string) (state.StagedAccessors, error) {
+	return nil, nil
 }
 func (stubAggregator) HistoryFilePathV4(_ kv.Domain, _, _ uint64) string { return "" }
 func (stubAggregator) EFFilePathV4(_ kv.Domain, _, _ uint64) string      { return "" }

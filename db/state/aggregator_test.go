@@ -1141,7 +1141,9 @@ func TestAggregator_BuildKVAccessors_ProducesSidecarsForBTreeDomain(t *testing.T
 	// build both .bt (btree index) and .kvei (existence filter) at
 	// the finalPath's naming — dataPath's .regen suffix is
 	// irrelevant to the accessor filenames.
-	require.NoError(t, agg.BuildKVAccessors(ctx, kv.StorageDomain, dataPath, finalPath))
+	staged, err := agg.BuildKVAccessors(ctx, kv.StorageDomain, dataPath, finalPath)
+	require.NoError(t, err)
+	require.NoError(t, staged.Publish())
 
 	// Both sidecars must exist on disk with the paired v4 naming.
 	btPath := agg.d[kv.StorageDomain].kvBtAccessorNewFilePathV4(fromTxN, toTxN)
@@ -1176,7 +1178,9 @@ func TestAggregator_BuildKVAccessors_ProducesSidecarForHashMapDomain(t *testing.
 	require.NoError(t, comp.Compress())
 	comp.Close()
 
-	require.NoError(t, agg.BuildKVAccessors(ctx, kv.CommitmentDomain, dataPath, finalPath))
+	staged, err := agg.BuildKVAccessors(ctx, kv.CommitmentDomain, dataPath, finalPath)
+	require.NoError(t, err)
+	require.NoError(t, staged.Publish())
 
 	// Commitment default (no AGG_COMMITMENT_BT) uses hash-map accessor.
 	if agg.d[kv.CommitmentDomain].Accessors.Has(statecfg.AccessorHashMap) {
@@ -1217,7 +1221,9 @@ func TestAggregator_BuildKVAccessors_AcceptsStepAlignedBaseName(t *testing.T) {
 	require.NoError(t, comp.Compress())
 	comp.Close()
 
-	require.NoError(t, agg.BuildKVAccessors(ctx, kv.StorageDomain, dataPath, finalPath))
+	staged, err := agg.BuildKVAccessors(ctx, kv.StorageDomain, dataPath, finalPath)
+	require.NoError(t, err)
+	require.NoError(t, staged.Publish())
 
 	btPath := agg.d[kv.StorageDomain].kvBtAccessorNewFilePath(fromStep, toStep)
 	kveiPath := agg.d[kv.StorageDomain].kvExistenceIdxNewFilePath(fromStep, toStep)
@@ -1541,7 +1547,7 @@ func TestAggregator_BuildKVAccessors_RejectsUnparseableBaseName(t *testing.T) {
 	// A malformed name — missing the version prefix. Content doesn't
 	// matter; the parser gates before opening the file.
 	finalPath := filepath.Join(agg.d[kv.StorageDomain].dirs.SnapDomain, "storage.0-64.kv")
-	err := agg.BuildKVAccessors(ctx, kv.StorageDomain, finalPath, finalPath)
+	_, err := agg.BuildKVAccessors(ctx, kv.StorageDomain, finalPath, finalPath)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not a v4 .kv basename")
 }

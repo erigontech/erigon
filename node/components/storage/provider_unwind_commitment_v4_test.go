@@ -63,9 +63,10 @@ func TestWriteCommitmentBoundaryFileV4_EmitsBranchesThenAnchor(t *testing.T) {
 	anchor := []byte("encoded-commitment-state-blob")
 	outPath := filepath.Join(dir, "v4.0-commitment.0-100.kv")
 
-	require.NoError(t, WriteCommitmentBoundaryFileV4(
+	staged, err := WriteCommitmentBoundaryFileV4(
 		ctx, branches, anchor, outPath, dir, seg.CompressNone, &fakeAccessorBuilder{}, log.New(),
-	))
+	)
+	requireEmit(t, staged, err)
 
 	got := readKV(t, outPath)
 	require.Len(t, got, 4, "expected 3 branches + 1 anchor entry")
@@ -95,9 +96,10 @@ func TestWriteCommitmentBoundaryFileV4_EmptyBranches(t *testing.T) {
 	anchor := []byte("anchor-only")
 	outPath := filepath.Join(dir, "v4.0-commitment.0-100.kv")
 
-	require.NoError(t, WriteCommitmentBoundaryFileV4(
+	staged, err := WriteCommitmentBoundaryFileV4(
 		ctx, branches, anchor, outPath, dir, seg.CompressNone, &fakeAccessorBuilder{}, log.New(),
-	))
+	)
+	requireEmit(t, staged, err)
 
 	got := readKV(t, outPath)
 	require.Len(t, got, 1)
@@ -135,18 +137,18 @@ func TestWriteCommitmentBoundaryFileV4_ArgumentValidation(t *testing.T) {
 	outPath := filepath.Join(dir, "out.kv")
 
 	fab := &fakeAccessorBuilder{}
-	err := WriteCommitmentBoundaryFileV4(ctx, nil, anchor, outPath, dir, seg.CompressNone, fab, log.New())
+	_, err := WriteCommitmentBoundaryFileV4(ctx, nil, anchor, outPath, dir, seg.CompressNone, fab, log.New())
 	require.ErrorContains(t, err, "branches collector is required")
 
-	err = WriteCommitmentBoundaryFileV4(ctx, branches, nil, outPath, dir, seg.CompressNone, fab, log.New())
+	_, err = WriteCommitmentBoundaryFileV4(ctx, branches, nil, outPath, dir, seg.CompressNone, fab, log.New())
 	require.ErrorContains(t, err, "anchor blob is required")
 
-	err = WriteCommitmentBoundaryFileV4(ctx, branches, []byte{}, outPath, dir, seg.CompressNone, fab, log.New())
+	_, err = WriteCommitmentBoundaryFileV4(ctx, branches, []byte{}, outPath, dir, seg.CompressNone, fab, log.New())
 	require.ErrorContains(t, err, "anchor blob is required")
 
-	err = WriteCommitmentBoundaryFileV4(ctx, branches, anchor, "", dir, seg.CompressNone, fab, log.New())
+	_, err = WriteCommitmentBoundaryFileV4(ctx, branches, anchor, "", dir, seg.CompressNone, fab, log.New())
 	require.ErrorContains(t, err, "newKVPath is required")
 
-	err = WriteCommitmentBoundaryFileV4(ctx, branches, anchor, outPath, dir, seg.CompressNone, nil, log.New())
+	_, err = WriteCommitmentBoundaryFileV4(ctx, branches, anchor, outPath, dir, seg.CompressNone, nil, log.New())
 	require.ErrorContains(t, err, "accessors builder is required")
 }

@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -77,8 +78,8 @@ func (a *pathSpyAggregator) DomainKVFilePath(domain kv.Domain, fromStep, toStep 
 	a.calls = append(a.calls, pathSpyCall{domain: domain, fromTxN: uint64(fromStep) * a.stepSize, toTxN: uint64(toStep) * a.stepSize, returnedPathTag: tag})
 	return tag
 }
-func (a *pathSpyAggregator) BuildKVAccessors(_ context.Context, _ kv.Domain, _, _ string) error {
-	return nil
+func (a *pathSpyAggregator) BuildKVAccessors(_ context.Context, _ kv.Domain, _, _ string) (state.StagedAccessors, error) {
+	return nil, nil
 }
 func (a *pathSpyAggregator) HistoryFilePathV4(_ kv.Domain, _, _ uint64) string { return "" }
 func (a *pathSpyAggregator) EFFilePathV4(_ kv.Domain, _, _ uint64) string      { return "" }

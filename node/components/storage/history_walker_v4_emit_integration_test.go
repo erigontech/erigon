@@ -182,7 +182,7 @@ func TestV4EmitCoversInWindowTouches(t *testing.T) {
 		return roTx.GetAsOf(domain, key, ts+1)
 	}
 	outPath := filepath.Join(f.dirs.SnapDomain, "v4.0-accounts.16-25.kv")
-	require.NoError(t, WriteStateBoundaryFileV4(
+	staged, err := WriteStateBoundaryFileV4(
 		ctx,
 		kv.AccountsDomain,
 		historyKeyWalker(roTx, kv.AccountsDomain, fromTxN, targetTxN),
@@ -193,7 +193,8 @@ func TestV4EmitCoversInWindowTouches(t *testing.T) {
 		seg.CompressNone,
 		&fakeAccessorBuilder{},
 		log.New(),
-	))
+	)
+	requireEmit(t, staged, err)
 
 	got := readKV(t, outPath)
 	// Sort into a comparable map for stable assertion regardless of walker order.

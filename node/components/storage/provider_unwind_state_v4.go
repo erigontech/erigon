@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 )
 
 // v4EmitTrace toggles per-key trace logging for the v4-emit walker
@@ -52,7 +53,7 @@ var v4EmitTrace = dbg.EnvBool("ERIGON_V4EMIT_TRACE", false)
 // name FinalizeUnwind will rename the .kv to). The two are the same
 // when the writer targets the final path directly.
 type AccessorBuilder interface {
-	BuildKVAccessors(ctx context.Context, domain kv.Domain, dataPath, finalPath string) error
+	BuildKVAccessors(ctx context.Context, domain kv.Domain, dataPath, finalPath string) (state.StagedAccessors, error)
 }
 
 // StateKeyWalker enumerates every unique key that had at least one write
@@ -111,26 +112,26 @@ func WriteStateBoundaryFileV4(
 	compression seg.FileCompression,
 	accessors AccessorBuilder,
 	logger log.Logger,
-) error {
+) (state.StagedAccessors, error) {
 	if domain == kv.CommitmentDomain {
-		return fmt.Errorf("WriteStateBoundaryFileV4: commitment domain must use WriteCommitmentBoundaryFileV4")
+		return nil, fmt.Errorf("WriteStateBoundaryFileV4: commitment domain must use WriteCommitmentBoundaryFileV4")
 	}
 	if keys == nil {
-		return fmt.Errorf("WriteStateBoundaryFileV4: keys walker is required")
+		return nil, fmt.Errorf("WriteStateBoundaryFileV4: keys walker is required")
 	}
 	if lookup == nil {
-		return fmt.Errorf("WriteStateBoundaryFileV4: lookup is required")
+		return nil, fmt.Errorf("WriteStateBoundaryFileV4: lookup is required")
 	}
 	if newKVPath == "" {
-		return fmt.Errorf("WriteStateBoundaryFileV4: newKVPath is required")
+		return nil, fmt.Errorf("WriteStateBoundaryFileV4: newKVPath is required")
 	}
 	if accessors == nil {
-		return fmt.Errorf("WriteStateBoundaryFileV4: accessors builder is required (v4 .kv without accessors is invisible to state reads)")
+		return nil, fmt.Errorf("WriteStateBoundaryFileV4: accessors builder is required (v4 .kv without accessors is invisible to state reads)")
 	}
 
 	comp, err := seg.NewCompressor(ctx, "mode-C boundary-step regen", newKVPath, tmpDir, seg.DefaultCfg, log.LvlInfo, logger)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", newKVPath, err)
+		return nil, fmt.Errorf("create %s: %w", newKVPath, err)
 	}
 	defer comp.Close()
 	writer := seg.NewWriter(comp, compression)
@@ -177,29 +178,30 @@ func WriteStateBoundaryFileV4(
 			"path", newKVPath)
 	}
 	if emitErr != nil {
-		return emitErr
+		return nil, emitErr
 	}
 	if walkErr != nil {
-		return fmt.Errorf("walk history keys(%s): %w", domain, walkErr)
+		return nil, fmt.Errorf("walk history keys(%s): %w", domain, walkErr)
 	}
 
 	if err := comp.Compress(); err != nil {
-		return fmt.Errorf("compress %s: %w", newKVPath, err)
+		return nil, fmt.Errorf("compress %s: %w", newKVPath, err)
 	}
 	// Compress renames its temp file to newKVPath and releases the fd
 	// internally; the accessor builder can seg.NewDecompressor(newKVPath)
 	// directly. The final-naming trim lets callers pass a .regen path
 	// while accessors land at the eventual final .bt/.kvei/.kvi names.
 	finalKVPath := strings.TrimSuffix(newKVPath, ".regen")
-	if err := accessors.BuildKVAccessors(ctx, domain, newKVPath, finalKVPath); err != nil {
-		return fmt.Errorf("build v4 accessors for %s (final=%s): %w", newKVPath, finalKVPath, err)
+	staged, err := accessors.BuildKVAccessors(ctx, domain, newKVPath, finalKVPath)
+	if err != nil {
+		return nil, fmt.Errorf("build v4 accessors for %s (final=%s): %w", newKVPath, finalKVPath, err)
 	}
 
 	if logger != nil {
 		logger.Info("[storage] mode-C boundary-step regen v4",
 			"domain", domain, "path", newKVPath, "lastTxN", lastTxN, "kept", kept)
 	}
-	return nil
+	return staged, nil
 }
 
 // historyKeyWalker returns a StateKeyWalker backed by

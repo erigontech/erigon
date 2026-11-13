@@ -181,9 +181,19 @@ func (p *Provider) FinalizeUnwind() error {
 		var regenBaseNames []string
 		var removedBroadBaseNames []string
 		for _, pair := range regen.pairs {
-			if err := os.Rename(pair.regenPath, pair.finalPath); err != nil && p.logger != nil {
-				p.logger.Warn("[storage] Provider.FinalizeUnwind: rename .regen → .kv failed (continuing — restart will recover from .old)", "err", err, "regen", pair.regenPath, "final", pair.finalPath)
+			if err := os.Rename(pair.regenPath, pair.finalPath); err != nil {
+				if pair.staged != nil {
+					pair.staged.Discard()
+				}
+				if p.logger != nil {
+					p.logger.Warn("[storage] Provider.FinalizeUnwind: rename .regen → .kv failed (continuing — restart will recover from .old)", "err", err, "regen", pair.regenPath, "final", pair.finalPath)
+				}
 				continue
+			}
+			if pair.staged != nil {
+				if err := pair.staged.Publish(); err != nil && p.logger != nil {
+					p.logger.Warn("[storage] Provider.FinalizeUnwind: publishing the accessors staged with the regen failed", "err", err, "final", pair.finalPath)
+				}
 			}
 			// Regen rewrote the file; the seed's .torrent sidecar now claims
 			// a stale hash and the downloader would discard the .kv and re-fetch it.
@@ -777,6 +787,9 @@ func (p *Provider) AbortUnwind() {
 	if regen != nil {
 		for _, pair := range regen.pairs {
 			_ = dir.RemoveFile(pair.regenPath)
+			if pair.staged != nil {
+				pair.staged.Discard()
+			}
 			regenCount++
 		}
 		for i := range regen.historyPairs {

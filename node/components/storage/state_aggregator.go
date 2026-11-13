@@ -22,6 +22,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state"
 )
 
 // StateAggregator is the subset of db/state.Aggregator that the storage
@@ -117,7 +118,7 @@ type StateAggregator interface {
 	// iter 1 mode_b gas mismatch −135,654 root cause). Satisfies the
 	// AccessorBuilder interface in the storage package so the emit
 	// functions can call it directly.
-	BuildKVAccessors(ctx context.Context, domain kv.Domain, dataPath, finalPath string) error
+	BuildKVAccessors(ctx context.Context, domain kv.Domain, dataPath, finalPath string) (state.StagedAccessors, error)
 
 	// HistoryFilePathV4 returns the v4.0 raw-txnum-named .v path for the
 	// given domain's history file. Paired with DomainKVFilePathV4 for the
