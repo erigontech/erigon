@@ -132,6 +132,28 @@ func TestBuildMissedAccessors_RetiredAfterExternalDeleteGetsNoAccessors(t *testi
 	require.NoFileExists(t, kveiPath)
 }
 
+// Something outside the aggregator unlinked the primary — an unwind removing
+// files the aggregator still holds open. The item stays in dirtyFiles and its
+// mmap keeps reading the deleted inode, so the build succeeds and publishes
+// accessors for bytes that are no longer at any path. Nothing removes them.
+func TestBuildMissedAccessors_PrimaryGoneFromDiskGetsNoAccessors(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	d, item, btPath, kveiPath := oneBuiltStepWithMissedAccessors(t)
+
+	require.NoError(t, dir.RemoveFile(item.decompressor.FilePath()))
+	_, ok := d.dirtyFiles.Get(item)
+	require.True(t, ok, "the item must still be in dirtyFiles — that is the hazard")
+
+	runMissedAccessorBuild(t, d, missedBtreeOnly(item))
+
+	require.NoFileExists(t, btPath, "the .bt indexes a primary that is not on disk")
+	require.NoFileExists(t, kveiPath, "the .kvei indexes a primary that is not on disk")
+	require.NoFileExists(t, stagedAccessorPath(btPath))
+	require.NoFileExists(t, stagedAccessorPath(kveiPath))
+}
+
 // A v4 emit writes its .kv to a staging path and something else renames it
 // into place later. An accessor written straight to its live name in the
 // meantime belongs to a set that may never be published — and if the emit is

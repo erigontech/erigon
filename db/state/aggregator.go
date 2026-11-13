@@ -1095,17 +1095,21 @@ func (a *Aggregator) WaitForBuildAndMerge(ctx context.Context) chan struct{} {
 }
 
 // publishAccessors renames an item's finished accessors from their staging
-// paths into place, under the lock that retirement runs beneath. A primary
-// dropped from dirtyFiles while its accessors were being written has no set
-// left for them to join, so they are discarded instead: an accessor whose
-// primary is being deleted would index bytes that are going away, and nothing
-// would ever remove it. All of an item's accessors publish in one lock hold,
-// so a reader never sees part of a set.
+// paths into place, under the lock that retirement runs beneath. An accessor
+// whose primary is gone has no set left to join and nothing would ever remove
+// it, so it is discarded instead. All of an item's accessors publish in one
+// lock hold, so a reader never sees part of a set.
+//
+// Gone means either of two things, and the first does not imply the second:
+// dropped from dirtyFiles by a retirement, or unlinked from disk by whoever
+// else manages the directory. An mmap keeps a deleted inode readable, so a
+// build over one succeeds and would publish accessors for bytes that are at no
+// path at all.
 func (a *Aggregator) publishAccessors(dirtyFiles *DirtyFiles, item *FilesItem, finals ...string) error {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 
-	if live, ok := dirtyFiles.Get(item); !ok || live != item {
+	if !primaryStillExists(dirtyFiles, item) {
 		discardStagedAccessors(finals...)
 		return nil
 	}
@@ -1115,6 +1119,17 @@ func (a *Aggregator) publishAccessors(dirtyFiles *DirtyFiles, item *FilesItem, f
 		}
 	}
 	return nil
+}
+
+func primaryStillExists(dirtyFiles *DirtyFiles, item *FilesItem) bool {
+	if live, ok := dirtyFiles.Get(item); !ok || live != item {
+		return false
+	}
+	if item.decompressor == nil {
+		return false
+	}
+	_, err := os.Stat(item.decompressor.FilePath())
+	return err == nil
 }
 
 func (a *Aggregator) BuildMissedAccessors(ctx context.Context, db kv.RoDB, workers int, opts ...kv.BuildAccessorsOption) error {
