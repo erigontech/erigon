@@ -284,7 +284,24 @@ it has dropped — the orphan the disk-clean assertion counts, at the inventory
 level. The cascade runs one way: an accessor may still be dropped on its own,
 to be rebuilt, and a coordinate's other sets are untouched. What remains is to
 route the call sites through the named verbs, so a removal declares which
-destruction it belongs to.
+destruction it belongs to. That waits on §7.1: a call site can only name
+`Retire` or `Invalidate` once the set registry is the authority rather than a
+model kept alongside the three mark maps.
+
+**Advertising is gated on the set.** `MarkAdvertisable` refuses unless the
+inventory holds every member carrying bytes, so a peer is never offered a
+primary it cannot read or an accessor it cannot place. Two cautions for
+whoever extends this to `AdvanceTo`, which is the path production actually
+advertises through:
+
+- Producers disagree on the spelling of a state file's name — the lifecycle
+  scan registers layout paths, `Provider` normalises to the bare basename —
+  so membership must be matched by basename or a present member reads as
+  missing.
+- A refusal has to be retried. `BuildOnValidation` discards `AdvanceTo`'s
+  result, so a file refused once advances only when the sweep dispatches it
+  again. A gate that is not certainly retried is the publisher-silent failure
+  mode.
 
 ### 7.5 Staging
 
