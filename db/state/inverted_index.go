@@ -309,7 +309,7 @@ func (ii *InvertedIndex) buildEfAccessor(ctx context.Context, item *FilesItem, p
 	}
 	// v4-aware: v4-tail items rebuild their .efi at raw-txN paths.
 	idxPath := ii.efAccessorPathForItem(item)
-	if err := ii.buildMapAccessorAt(ctx, stagedAccessorPath(idxPath), item.decompressor, ps); err != nil {
+	if err := ii.buildMapAccessorAt(ctx, stagedPath(idxPath), item.decompressor, ps); err != nil {
 		discardStagedAccessors(idxPath)
 		return err
 	}

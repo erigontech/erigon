@@ -936,7 +936,7 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 	}()
 
 	coll.valuesPath = d.kvNewFilePathIn(dstDir, stepFrom, stepTo)
-	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", coll.valuesPath, d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
+	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", stagedPath(coll.valuesPath), d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
 		return Collation{}, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
 	}
 
@@ -1028,7 +1028,7 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 	}()
 
 	coll.valuesPath, coll.valuesFromTxN, coll.valuesIsV4Tail = d.domainRetireDestPaths(step)
-	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", coll.valuesPath, d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
+	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", stagedPath(coll.valuesPath), d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
 		return Collation{}, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
 	}
 
@@ -1221,6 +1221,7 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 			if existenceFilter != nil {
 				existenceFilter.Close()
 			}
+			_ = dir.RemoveFile(stagedPath(collation.valuesPath))
 		}
 	}()
 	if d.noFsync {
@@ -1231,7 +1232,7 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 	}
 	valuesComp.Close()
 	valuesComp = nil
-	valuesDecomp, err = seg.NewDecompressor(collation.valuesPath)
+	valuesDecomp, err = seg.NewDecompressor(stagedPath(collation.valuesPath))
 	if err != nil {
 		return StaticFiles{}, fmt.Errorf("open %s values decompressor: %w", d.FilenameBase, err)
 	}
@@ -1241,8 +1242,13 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 	if err != nil {
 		return StaticFiles{}, fmt.Errorf("build %s accessors: %w", d.FilenameBase, err)
 	}
-	if err = staged.Publish(); err != nil {
-		return StaticFiles{}, fmt.Errorf("publish %s accessors: %w", d.FilenameBase, err)
+	valuesDecomp.Close()
+	valuesDecomp = nil
+	if err = publishSet(collation.valuesPath, staged); err != nil {
+		return StaticFiles{}, fmt.Errorf("publish %s set: %w", d.FilenameBase, err)
+	}
+	if valuesDecomp, err = seg.NewDecompressor(collation.valuesPath); err != nil {
+		return StaticFiles{}, fmt.Errorf("open %s values decompressor: %w", d.FilenameBase, err)
 	}
 
 	if d.Accessors.Has(statecfg.AccessorHashMap) {
@@ -1329,6 +1335,7 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 			if bloom != nil {
 				bloom.Close()
 			}
+			_ = dir.RemoveFile(stagedPath(collation.valuesPath))
 		}
 	}()
 	if d.noFsync {
@@ -1339,7 +1346,7 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 	}
 	valuesComp.Close()
 	valuesComp = nil
-	if valuesDecomp, err = seg.NewDecompressor(collation.valuesPath); err != nil {
+	if valuesDecomp, err = seg.NewDecompressor(stagedPath(collation.valuesPath)); err != nil {
 		return StaticFiles{}, fmt.Errorf("open %s values decompressor: %w", d.FilenameBase, err)
 	}
 
@@ -1358,8 +1365,13 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 	if err != nil {
 		return StaticFiles{}, fmt.Errorf("build %s accessors: %w", d.FilenameBase, err)
 	}
-	if err = staged.Publish(); err != nil {
-		return StaticFiles{}, fmt.Errorf("publish %s accessors: %w", d.FilenameBase, err)
+	valuesDecomp.Close()
+	valuesDecomp = nil
+	if err = publishSet(collation.valuesPath, staged); err != nil {
+		return StaticFiles{}, fmt.Errorf("publish %s set: %w", d.FilenameBase, err)
+	}
+	if valuesDecomp, err = seg.NewDecompressor(collation.valuesPath); err != nil {
+		return StaticFiles{}, fmt.Errorf("open %s values decompressor: %w", d.FilenameBase, err)
 	}
 
 	if d.Accessors.Has(statecfg.AccessorHashMap) {

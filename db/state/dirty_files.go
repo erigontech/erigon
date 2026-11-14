@@ -61,16 +61,16 @@ type DirtyFiles struct {
 	btree2.BTreeG[*FilesItem]
 }
 
-// accessorStagingExt marks an accessor that is written but not yet published.
-// The directory sweeps match on a known extension, so a staged file is invisible
-// to them until it is renamed into place.
-const accessorStagingExt = ".building"
+// setStagingExt marks a member of a set that is written but not yet
+// published. The directory sweeps match on a known extension, so a staged
+// member is invisible to them until it is renamed into place.
+const setStagingExt = ".building"
 
-func stagedAccessorPath(final string) string { return final + accessorStagingExt }
+func stagedPath(final string) string { return final + setStagingExt }
 
 func discardStagedAccessors(finals ...string) {
 	for _, f := range finals {
-		_ = dir.RemoveFile(stagedAccessorPath(f))
+		_ = dir.RemoveFile(stagedPath(f))
 	}
 }
 
@@ -1158,7 +1158,7 @@ func (s stagedAccessors) Names() []string { return s }
 
 func (s stagedAccessors) Publish() error {
 	for _, f := range s {
-		if err := os.Rename(stagedAccessorPath(f), f); err != nil {
+		if err := os.Rename(stagedPath(f), f); err != nil {
 			return err
 		}
 	}

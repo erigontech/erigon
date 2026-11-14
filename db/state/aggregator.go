@@ -193,6 +193,10 @@ func newAggregator(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*
 
 		produce: true,
 	}
+	if err := discardStagedLeftovers(dirs); err != nil {
+		ctxCancel()
+		return nil, err
+	}
 	empty := &aggregatorVisible{}
 	a.visible.Store(empty)
 	a.oldestVisible = empty
@@ -1113,7 +1117,7 @@ func (a *Aggregator) publishAccessors(dirtyFiles *DirtyFiles, item *FilesItem, f
 		return nil
 	}
 	for _, f := range finals {
-		if err := os.Rename(stagedAccessorPath(f), f); err != nil {
+		if err := os.Rename(stagedPath(f), f); err != nil {
 			return err
 		}
 	}

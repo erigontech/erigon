@@ -299,7 +299,7 @@ func (h *History) buildVi(ctx context.Context, item *FilesItem, ps *background.P
 	// v4-aware: v4-tail items rebuild their .vi at raw-txN paths.
 	idxPath := h.vAccessorPathForItem(item)
 
-	err = h.buildVI(ctx, stagedAccessorPath(idxPath), item.decompressor, iiItem.decompressor, iiItem.startTxNum, ps)
+	err = h.buildVI(ctx, stagedPath(idxPath), item.decompressor, iiItem.decompressor, iiItem.startTxNum, ps)
 	if err != nil {
 		discardStagedAccessors(idxPath)
 		return fmt.Errorf("buildVI: %w", err)

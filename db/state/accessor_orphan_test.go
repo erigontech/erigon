@@ -158,8 +158,8 @@ func TestBuildMissedAccessors_PrimaryGoneFromDiskGetsNoAccessors(t *testing.T) {
 
 	require.NoFileExists(t, btPath, "the .bt indexes a primary that is not on disk")
 	require.NoFileExists(t, kveiPath, "the .kvei indexes a primary that is not on disk")
-	require.NoFileExists(t, stagedAccessorPath(btPath))
-	require.NoFileExists(t, stagedAccessorPath(kveiPath))
+	require.NoFileExists(t, stagedPath(btPath))
+	require.NoFileExists(t, stagedPath(kveiPath))
 }
 
 // A v4 emit writes its .kv to a staging path and something else renames it
@@ -182,13 +182,13 @@ func TestBuildKVAccessors_StagesUntilTheSetIsPublished(t *testing.T) {
 
 	for _, name := range staged.Names() {
 		require.NoFileExists(t, name, "accessor published before its primary was")
-		require.FileExists(t, stagedAccessorPath(name))
+		require.FileExists(t, stagedPath(name))
 	}
 
 	require.NoError(t, staged.Publish())
 	for _, name := range staged.Names() {
 		require.FileExists(t, name)
-		require.NoFileExists(t, stagedAccessorPath(name))
+		require.NoFileExists(t, stagedPath(name))
 	}
 }
 
@@ -210,7 +210,7 @@ func TestBuildKVAccessors_DiscardLeavesNothingBehind(t *testing.T) {
 	staged.Discard()
 	for _, name := range staged.Names() {
 		require.NoFileExists(t, name)
-		require.NoFileExists(t, stagedAccessorPath(name))
+		require.NoFileExists(t, stagedPath(name))
 	}
 }
 

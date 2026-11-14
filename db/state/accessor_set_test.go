@@ -22,7 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -36,14 +38,14 @@ func TestBuildAccessorSet_BTreeStagesEveryDeclaredMember(t *testing.T) {
 	require.ElementsMatch(t, []string{btPath, kveiPath}, staged.Names())
 
 	for _, name := range staged.Names() {
-		require.FileExists(t, stagedAccessorPath(name))
+		require.FileExists(t, stagedPath(name))
 		require.NoFileExists(t, name)
 	}
 
 	require.NoError(t, staged.Publish())
 	for _, name := range staged.Names() {
 		require.FileExists(t, name)
-		require.NoFileExists(t, stagedAccessorPath(name))
+		require.NoFileExists(t, stagedPath(name))
 	}
 }
 
@@ -59,8 +61,30 @@ func TestBuildAccessorSet_HashMapStagesItsOneMember(t *testing.T) {
 	staged, err := d.buildAccessorSet(t.Context(), paths, item.decompressor, background.NewProgressSet())
 	require.NoError(t, err)
 	require.Equal(t, []string{paths.kvi}, staged.Names())
-	require.FileExists(t, stagedAccessorPath(paths.kvi))
+	require.FileExists(t, stagedPath(paths.kvi))
 
 	require.NoError(t, staged.Publish())
 	require.FileExists(t, paths.kvi)
+}
+
+func TestBuildFiles_PrimaryIsNotLiveUntilItsAccessorsAre(t *testing.T) {
+	cfg := statecfg.Schema.AccountsDomain
+	cfg.Accessors = statecfg.AccessorHashMap
+	cfg.FileVersion.AccessorKVI = version.V1_0_standart
+	db, d := testDbAndDomainOfStep(t, cfg, 16, log.New())
+
+	kvPath := d.kvNewFilePath(0, 1)
+	liveWhileBuilding := false
+	d._testBuildAccessorHook = func(*recsplit.RecSplit) {
+		exists, err := dir.FileExist(kvPath)
+		require.NoError(t, err)
+		liveWhileBuilding = exists
+	}
+
+	item := collateOneStep(t, db, d)
+	require.NotNil(t, item)
+
+	require.False(t, liveWhileBuilding, "the .kv is at its live name while its accessor is still being built")
+	require.FileExists(t, kvPath)
+	require.FileExists(t, d.kviAccessorNewFilePath(0, 1))
 }
