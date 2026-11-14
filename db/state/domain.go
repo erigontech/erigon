@@ -1236,27 +1236,30 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 		return StaticFiles{}, fmt.Errorf("open %s values decompressor: %w", d.FilenameBase, err)
 	}
 
+	accessorPaths := d.accessorPathsIn(dstDir, stepFrom, stepTo)
+	staged, err := d.buildAccessorSet(ctx, accessorPaths, valuesDecomp, ps)
+	if err != nil {
+		return StaticFiles{}, fmt.Errorf("build %s accessors: %w", d.FilenameBase, err)
+	}
+	if err = staged.Publish(); err != nil {
+		return StaticFiles{}, fmt.Errorf("publish %s accessors: %w", d.FilenameBase, err)
+	}
+
 	if d.Accessors.Has(statecfg.AccessorHashMap) {
-		idxPath := d.kviAccessorNewFilePathIn(dstDir, stepFrom, stepTo)
-		if err = d.buildHashMapAccessorAt(ctx, idxPath, valuesDecomp, ps); err != nil {
-			return StaticFiles{}, fmt.Errorf("build %s values idx: %w", d.FilenameBase, err)
-		}
-		valuesIdx, err = d.openHashMapAccessor(idxPath)
+		valuesIdx, err = d.openHashMapAccessor(accessorPaths.kvi)
 		if err != nil {
 			return StaticFiles{}, err
 		}
 	}
 
 	if d.Accessors.Has(statecfg.AccessorBTree) {
-		btPath := d.kvBtAccessorNewFilePathIn(dstDir, stepFrom, stepTo)
-		kveiPath := d.kvExistenceIdxNewFilePathIn(dstDir, stepFrom, stepTo)
-		bt, err = btindex.CreateBtreeIndexWithDecompressor(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps, d.dirs.Tmp, d.logger, d.noFsync, d.Accessors)
+		bt, err = btindex.OpenBtreeIndexWithDecompressor(accessorPaths.bt, d.dataReader(valuesDecomp))
 		if err != nil {
-			return StaticFiles{}, fmt.Errorf("build %s .bt idx: %w", d.FilenameBase, err)
+			return StaticFiles{}, fmt.Errorf("open %s .bt idx: %w", d.FilenameBase, err)
 		}
 	}
 	if d.Accessors.Has(statecfg.AccessorExistence) {
-		fPath := d.kvExistenceIdxNewFilePathIn(dstDir, stepFrom, stepTo)
+		fPath := accessorPaths.kvei
 		exists, err := dir.FileExist(fPath)
 		if err != nil {
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
@@ -1346,39 +1349,39 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 	// data file would be invisible after restart and orphan the item
 	// (the merger's v4-pair detection walks visibleFiles, so an
 	// invisible v4 tail blocks composition indefinitely).
-	kviPath := d.kviAccessorNewFilePath(step, step+1)
-	kvBtPath := d.kvBtAccessorNewFilePath(step, step+1)
-	kveiPath := d.kvExistenceIdxNewFilePath(step, step+1)
+	accessorPaths := d.accessorPathsForStep(step, step+1)
 	if collation.valuesIsV4Tail {
-		stepEnd := (uint64(step) + 1) * d.stepSize
-		kviPath = d.kviAccessorNewFilePathV4(collation.valuesFromTxN, stepEnd)
-		kvBtPath = d.kvBtAccessorNewFilePathV4(collation.valuesFromTxN, stepEnd)
-		kveiPath = d.kvExistenceIdxNewFilePathV4(collation.valuesFromTxN, stepEnd)
+		accessorPaths = d.accessorPathsV4(collation.valuesFromTxN, (uint64(step)+1)*d.stepSize)
+	}
+
+	staged, err := d.buildAccessorSet(ctx, accessorPaths, valuesDecomp, ps)
+	if err != nil {
+		return StaticFiles{}, fmt.Errorf("build %s accessors: %w", d.FilenameBase, err)
+	}
+	if err = staged.Publish(); err != nil {
+		return StaticFiles{}, fmt.Errorf("publish %s accessors: %w", d.FilenameBase, err)
 	}
 
 	if d.Accessors.Has(statecfg.AccessorHashMap) {
-		if err = d.buildHashMapAccessorAt(ctx, kviPath, valuesDecomp, ps); err != nil {
-			return StaticFiles{}, fmt.Errorf("build %s values idx: %w", d.FilenameBase, err)
-		}
-		valuesIdx, err = d.openHashMapAccessor(kviPath)
+		valuesIdx, err = d.openHashMapAccessor(accessorPaths.kvi)
 		if err != nil {
 			return StaticFiles{}, err
 		}
 	}
 
 	if d.Accessors.Has(statecfg.AccessorBTree) {
-		bt, err = btindex.CreateBtreeIndexWithDecompressor(kvBtPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps, d.dirs.Tmp, d.logger, d.noFsync, d.Accessors)
+		bt, err = btindex.OpenBtreeIndexWithDecompressor(accessorPaths.bt, d.dataReader(valuesDecomp))
 		if err != nil {
-			return StaticFiles{}, fmt.Errorf("build %s .bt idx: %w", d.FilenameBase, err)
+			return StaticFiles{}, fmt.Errorf("open %s .bt idx: %w", d.FilenameBase, err)
 		}
 	}
 	if d.Accessors.Has(statecfg.AccessorExistence) {
-		exists, err := dir.FileExist(kveiPath)
+		exists, err := dir.FileExist(accessorPaths.kvei)
 		if err != nil {
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			bloom, err = existence.OpenFilter(kveiPath, false)
+			bloom, err = existence.OpenFilter(accessorPaths.kvei, false)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}
@@ -1392,10 +1395,6 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 		valuesBt:        bt,
 		existenceFilter: bloom,
 	}, nil
-}
-
-func (d *Domain) buildHashMapAccessor(ctx context.Context, fromStep, toStep kv.Step, data *seg.Decompressor, ps *background.ProgressSet) error {
-	return d.buildHashMapAccessorAt(ctx, d.kviAccessorNewFilePath(fromStep, toStep), data, ps)
 }
 
 func (d *Domain) buildHashMapAccessorAt(ctx context.Context, idxPath string, data *seg.Decompressor, ps *background.ProgressSet) error {
@@ -1464,37 +1463,17 @@ func (d *Domain) missedMapAccessors(source []*FilesItem, dl dirListing) (l []*Fi
 // BuildMissedAccessors - produce .efi/.vi/.kvi from .ef/.v/.kv
 func (d *Domain) BuildMissedAccessors(ctx context.Context, g *errgroup.Group, ps *background.ProgressSet, domainFiles *MissedAccessorDomainFiles, publish accessorPublisher) {
 	d.History.BuildMissedAccessors(ctx, g, ps, domainFiles.history, publish)
-	for _, item := range domainFiles.missedBtreeAccessors() {
+	for _, item := range domainFiles.missedSets() {
 		g.Go(func() error {
 			if item.decompressor == nil {
 				fromStep, toStep := item.StepRange(d.stepSize)
 				return fmt.Errorf("BuildMissedAccessors: item with nil decompressor %s %d-%d", d.FilenameBase, fromStep, toStep)
 			}
-			idxPath := d.kvBtAccessorPathForItem(item)
-			kveiPath := d.kvExistenceIdxPathForItem(item)
-			finals := []string{idxPath}
-			if d.Accessors.Has(statecfg.AccessorExistence) {
-				finals = append(finals, kveiPath)
+			staged, err := d.buildAccessorSet(ctx, d.accessorPathsForItem(item), item.decompressor, ps)
+			if err != nil {
+				return err
 			}
-			if err := btindex.BuildBtreeIndexWithDecompressor(stagedAccessorPath(idxPath), stagedAccessorPath(kveiPath), d.dataReader(item.decompressor), ps, d.dirs.Tmp, *d.salt.Load(), d.logger, d.noFsync, d.Accessors); err != nil {
-				discardStagedAccessors(idxPath, kveiPath)
-				return fmt.Errorf("failed to build btree index for %s:  %w", item.decompressor.FileName(), err)
-			}
-			return publish(d.dirtyFiles, item, finals...)
-		})
-	}
-	for _, item := range domainFiles.missedMapAccessors() {
-		g.Go(func() error {
-			if item.decompressor == nil {
-				fromStep, toStep := item.StepRange(d.stepSize)
-				return fmt.Errorf("BuildMissedAccessors: item with nil decompressor %s %d-%d", d.FilenameBase, fromStep, toStep)
-			}
-			idxPath := d.kviAccessorPathForItem(item)
-			if err := d.buildHashMapAccessorAt(ctx, stagedAccessorPath(idxPath), item.decompressor, ps); err != nil {
-				discardStagedAccessors(idxPath)
-				return fmt.Errorf("build %s values recsplit index: %w", d.FilenameBase, err)
-			}
-			return publish(d.dirtyFiles, item, idxPath)
+			return publish(d.dirtyFiles, item, staged...)
 		})
 	}
 }

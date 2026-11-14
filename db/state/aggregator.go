@@ -48,7 +48,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -1251,20 +1250,14 @@ func (a *Aggregator) BuildKVAccessors(ctx context.Context, domain kv.Domain, dat
 	d := a.d[domain]
 
 	base := filepath.Base(finalPath)
-	var (
-		btPath, kveiPath, kviPath string
-	)
+	var paths domainAccessorPaths
 	if fromTxN, toTxN, err := parseV4KVBaseName(base); err == nil {
-		btPath = d.kvBtAccessorNewFilePathV4(fromTxN, toTxN)
-		kveiPath = d.kvExistenceIdxNewFilePathV4(fromTxN, toTxN)
-		kviPath = d.kviAccessorNewFilePathV4(fromTxN, toTxN)
+		paths = d.accessorPathsV4(fromTxN, toTxN)
 	} else if fromStep, toStep, sErr := parseStepKVBaseName(base); sErr == nil {
 		// Step-aligned finalPath — mode-C split-emit's aligned wide file
 		// lands here. Accessor coords come from the step form; the
 		// non-V4 helpers produce the same naming retire/merge would.
-		btPath = d.kvBtAccessorNewFilePath(fromStep, toStep)
-		kveiPath = d.kvExistenceIdxNewFilePath(fromStep, toStep)
-		kviPath = d.kviAccessorNewFilePath(fromStep, toStep)
+		paths = d.accessorPathsForStep(fromStep, toStep)
 	} else {
 		return nil, fmt.Errorf("BuildKVAccessors(%s): %w", domain, err)
 	}
@@ -1275,25 +1268,10 @@ func (a *Aggregator) BuildKVAccessors(ctx context.Context, domain kv.Domain, dat
 	}
 	defer dec.Close()
 
-	ps := background.NewProgressSet()
-
-	var staged stagedAccessors
-	if d.Accessors.Has(statecfg.AccessorBTree) {
-		reader := seg.NewReader(dec.MakeGetter(), d.Compression)
-		if err := btindex.BuildBtreeIndexWithDecompressor(stagedAccessorPath(btPath), stagedAccessorPath(kveiPath), reader, ps, d.dirs.Tmp, *d.salt.Load(), d.logger, d.noFsync, d.Accessors); err != nil {
-			staged.Discard()
-			return nil, fmt.Errorf("BuildKVAccessors(%s): build BT+existence: %w", domain, err)
-		}
-		staged = append(staged, btPath, kveiPath)
+	staged, err := d.buildAccessorSet(ctx, paths, dec, background.NewProgressSet())
+	if err != nil {
+		return nil, fmt.Errorf("BuildKVAccessors(%s): %w", domain, err)
 	}
-	if d.Accessors.Has(statecfg.AccessorHashMap) {
-		if err := d.buildHashMapAccessorAt(ctx, stagedAccessorPath(kviPath), dec, ps); err != nil {
-			staged.Discard()
-			return nil, fmt.Errorf("BuildKVAccessors(%s): build hash-map: %w", domain, err)
-		}
-		staged = append(staged, kviPath)
-	}
-
 	return staged, nil
 }
 

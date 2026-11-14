@@ -40,6 +40,20 @@ func oneBuiltStepWithMissedAccessors(t *testing.T) (*Domain, *FilesItem, string,
 	db, d := testDbAndDomain(t, logger)
 	require.True(t, d.Accessors.Has(statecfg.AccessorBTree))
 
+	item := collateOneStep(t, db, d)
+
+	btPath, kveiPath := d.kvBtAccessorPathForItem(item), d.kvExistenceIdxPathForItem(item)
+	require.NoError(t, dir.RemoveFile(btPath))
+	_ = dir.RemoveFile(kveiPath)
+	require.NoFileExists(t, btPath)
+
+	return d, item, btPath, kveiPath
+}
+
+// collateOneStep writes two keys and collates step 0, leaving the domain with
+// one built step on disk and in dirtyFiles.
+func collateOneStep(t *testing.T, db kv.RwDB, d *Domain) *FilesItem {
+	t.Helper()
 	ctx := t.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -62,13 +76,7 @@ func oneBuiltStepWithMissedAccessors(t *testing.T) (*Domain, *FilesItem, string,
 		return true
 	})
 	require.NotNil(t, item, "collate must have produced a dirty file")
-
-	btPath, kveiPath := d.kvBtAccessorPathForItem(item), d.kvExistenceIdxPathForItem(item)
-	require.NoError(t, dir.RemoveFile(btPath))
-	_ = dir.RemoveFile(kveiPath)
-	require.NoFileExists(t, btPath)
-
-	return d, item, btPath, kveiPath
+	return item
 }
 
 func missedBtreeOnly(item *FilesItem) *MissedAccessorDomainFiles {

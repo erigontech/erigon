@@ -319,12 +319,22 @@ type MissedAccessorDomainFiles struct {
 	files   MissedFilesMap
 }
 
-func (m *MissedAccessorDomainFiles) missedBtreeAccessors() []*FilesItem {
-	return m.files[statecfg.AccessorBTree]
-}
-
-func (m *MissedAccessorDomainFiles) missedMapAccessors() []*FilesItem {
-	return m.files[statecfg.AccessorHashMap]
+// missedSets names the items missing any accessor their domain declares. A
+// primary short of one member is rebuilt with all of them, so the rebuild is
+// per set rather than per accessor kind.
+func (m *MissedAccessorDomainFiles) missedSets() []*FilesItem {
+	var out []*FilesItem
+	seen := make(map[*FilesItem]struct{})
+	for _, accessor := range []statecfg.Accessors{statecfg.AccessorBTree, statecfg.AccessorHashMap} {
+		for _, item := range m.files[accessor] {
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func (m *MissedAccessorDomainFiles) IsEmpty() bool {

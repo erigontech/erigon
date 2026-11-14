@@ -723,25 +723,29 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 		return nil, nil, nil, fmt.Errorf("merge %s decompressor [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 	}
 
+	accessorPaths := dt.d.accessorPathsForStep(fromStep, toStep)
+	staged, err := dt.d.buildAccessorSet(ctx, accessorPaths, valuesIn.decompressor, ps)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("merge %s accessors [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
+	}
+	if err = staged.Publish(); err != nil {
+		return nil, nil, nil, fmt.Errorf("merge %s publish accessors [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
+	}
+
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
-		btPath := dt.d.kvBtAccessorNewFilePath(fromStep, toStep)
-		kveiPath := dt.d.kvExistenceIdxNewFilePath(fromStep, toStep)
-		valuesIn.bindex, err = btindex.CreateBtreeIndexWithDecompressor(btPath, kveiPath, dt.dataReader(valuesIn.decompressor), *dt.salt, ps, dt.d.dirs.Tmp, dt.d.logger, dt.d.noFsync, dt.d.Accessors)
+		valuesIn.bindex, err = btindex.OpenBtreeIndexWithDecompressor(accessorPaths.bt, dt.dataReader(valuesIn.decompressor))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("merge %s btindex [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 		}
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorHashMap) {
-		if err = dt.d.buildHashMapAccessor(ctx, fromStep, toStep, valuesIn.decompressor, ps); err != nil {
-			return nil, nil, nil, fmt.Errorf("merge %s buildHashMapAccessor [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
-		}
-		if valuesIn.index, err = dt.d.openHashMapAccessor(dt.d.kviAccessorNewFilePath(fromStep, toStep)); err != nil {
+		if valuesIn.index, err = dt.d.openHashMapAccessor(accessorPaths.kvi); err != nil {
 			return nil, nil, nil, fmt.Errorf("merge %s buildHashMapAccessor [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 		}
 	}
 
 	if dt.d.Accessors.Has(statecfg.AccessorExistence) {
-		bloomIndexPath := dt.d.kvExistenceIdxNewFilePath(fromStep, toStep)
+		bloomIndexPath := accessorPaths.kvei
 		exists, err := dir.FileExist(bloomIndexPath)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("merge %s FileExist err [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
