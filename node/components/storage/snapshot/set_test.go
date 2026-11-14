@@ -503,3 +503,36 @@ func TestInventory_RemovingAPrimaryLeavesTheOtherSetsAtItsCoordinate(t *testing.
 		t.Fatal("removing the domain primary took the history set with it")
 	}
 }
+
+func TestInventory_APrimaryWithoutItsAccessorsIsNotAdvertisable(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, acctKV)
+
+	if inv.MarkAdvertisable(acctKV) {
+		t.Fatalf("a primary whose accessors are missing must not become advertisable")
+	}
+
+	addLocal(t, inv, memberNames(t, acctKV, RoleAccessor)...)
+	if !inv.MarkAdvertisable(acctKV) {
+		t.Fatalf("a complete set must become advertisable")
+	}
+}
+
+func TestInventory_AnAccessorIsNotAdvertisableWithoutItsPeers(t *testing.T) {
+	accessors := memberNames(t, acctKV, RoleAccessor)
+	if len(accessors) < 2 {
+		t.Fatalf("this test needs a set with more than one accessor, got %v", accessors)
+	}
+
+	inv := NewInventory()
+	addLocal(t, inv, acctKV, accessors[0])
+
+	if inv.MarkAdvertisable(accessors[0]) {
+		t.Fatalf("an accessor whose set is incomplete must not become advertisable")
+	}
+
+	addLocal(t, inv, accessors[1:]...)
+	if !inv.MarkAdvertisable(accessors[0]) {
+		t.Fatalf("a complete set's accessor must become advertisable")
+	}
+}

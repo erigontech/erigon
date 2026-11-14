@@ -813,15 +813,20 @@ func (inv *Inventory) Domains() []Domain {
 
 // MarkAdvertisable flips a file's Advertisable flag to true. Returns
 // true if the flag was actually changed (false if the file was
-// already advertisable, or no file with that name is in the
-// inventory).
+// already advertisable, no file with that name is in the inventory,
+// or its set is still short a member — a peer offered half a set can
+// use neither half).
 //
 // Callers run the producer-side validation chain BEFORE invoking
-// this — the inventory itself doesn't enforce the gate, it just
+// this — the inventory itself doesn't enforce that gate, it just
 // records the verdict. validation.Producer is the recommended
 // caller; tests may flip the flag directly.
 func (inv *Inventory) MarkAdvertisable(name string) bool {
 	inv.mu.Lock()
+	if !inv.setIsCompleteLocked(name) {
+		inv.mu.Unlock()
+		return false
+	}
 	changed := false
 	for _, slice := range [][]*FileEntry{inv.blocks, inv.caplin, inv.meta, inv.salt} {
 		if e := findByName(slice, name); e != nil {

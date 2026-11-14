@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -462,4 +463,95 @@ func (inv *Inventory) RewriteMember(a Actor, name string) error {
 	}
 	s.present[name] = s.gen
 	return nil
+}
+
+// setIsCompleteLocked reports whether the inventory holds every member of
+// this file's set that carries bytes. A name that declares no set carries no
+// such constraint.
+//
+// The metainfo is excluded: it is minted from a member once that member is
+// advertised, so requiring it here would be circular.
+func (inv *Inventory) setIsCompleteLocked(name string) bool {
+	if _, ok := SetKeyOf(name); !ok {
+		return true
+	}
+	primary, ok := inv.primaryOfLocked(name)
+	if !ok {
+		return false
+	}
+	members, ok := Members(primary)
+	if !ok {
+		return true
+	}
+	for _, m := range members {
+		if m.Role == RoleMetainfo {
+			continue
+		}
+		if !inv.holdsBasenameLocked(path.Base(m.Name)) {
+			return false
+		}
+	}
+	return true
+}
+
+// primaryOfLocked names the primary of this file's set, when the inventory
+// holds it.
+func (inv *Inventory) primaryOfLocked(name string) (string, bool) {
+	if HasAccessors(name) {
+		return name, true
+	}
+	key, ok := SetKeyOf(name)
+	if !ok {
+		return "", false
+	}
+	for _, slice := range [][]*FileEntry{inv.blocks, inv.caplin, inv.meta, inv.salt} {
+		if p, ok := primaryIn(slice, key); ok {
+			return p, true
+		}
+	}
+	for _, entries := range inv.domains {
+		if p, ok := primaryIn(entries, key); ok {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func primaryIn(entries []*FileEntry, key SetKey) (string, bool) {
+	for _, e := range entries {
+		if !HasAccessors(e.Name) {
+			continue
+		}
+		if k, ok := SetKeyOf(e.Name); ok && k == key {
+			return e.Name, true
+		}
+	}
+	return "", false
+}
+
+// holdsBasenameLocked finds a member whatever spelling it was registered
+// under. Producers disagree on whether a state file is named by its layout
+// path or its bare basename, so matching the layout path alone would read a
+// present member as missing.
+func (inv *Inventory) holdsBasenameLocked(base string) bool {
+	for _, slice := range [][]*FileEntry{inv.blocks, inv.caplin, inv.meta, inv.salt} {
+		if hasBasename(slice, base) {
+			return true
+		}
+	}
+	for _, entries := range inv.domains {
+		if hasBasename(entries, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBasename(entries []*FileEntry, base string) bool {
+	for _, e := range entries {
+		if path.Base(e.Name) == base {
+			return true
+		}
+	}
+	return false
 }
