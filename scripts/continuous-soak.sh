@@ -145,11 +145,38 @@ CONSUMER_STDERR_LOG="${CONSUMER_STDERR_LOG:-/tmp/erigon-hoodi.log}"
 # both of which the next cycle wipes. Keeping a copy beside the cycle's result
 # is what makes a passed cycle auditable afterwards — which route it
 # bootstrapped over, where its bytes came from, what it seeded back.
+# Erigon rotates logs/erigon.log mid-cycle, so the live file can hold only
+# the last minutes of a multi-hour run. Every reader of the consumer log
+# must take the rotated files too: reading one file turns a rotation into
+# an absence of evidence.
+consumer_log_files() {
+  local dir="$CONSUMER_DATADIR/logs" f
+  for f in "$dir"/erigon-*.log.gz "$dir"/erigon-*.log "$dir/erigon.log"; do
+    [[ -e "$f" ]] && echo "$f"
+  done
+  return 0
+}
+
+consumer_log_cat() {
+  local f
+  while read -r f; do
+    case "$f" in
+      *.gz) gzip -cd "$f" ;;
+      *) cat "$f" ;;
+    esac
+  done < <(consumer_log_files)
+  return 0
+}
+
 preserve_consumer_logs() {
-  local out="$1"
-  if [[ -f "$CONSUMER_DATADIR/logs/erigon.log" ]]; then
-    gzip -c "$CONSUMER_DATADIR/logs/erigon.log" >"$out/consumer-erigon.log.gz" || true
-  fi
+  local out="$1" f
+  while read -r f; do
+    case "$f" in
+      */erigon.log) gzip -c "$f" >"$out/consumer-erigon.log.gz" || true ;;
+      *.gz) cp -a "$f" "$out/consumer-$(basename "$f")" || true ;;
+      *) gzip -c "$f" >"$out/consumer-$(basename "$f").gz" || true ;;
+    esac
+  done < <(consumer_log_files)
   if [[ -f "$CONSUMER_STDERR_LOG" ]]; then
     gzip -c "$CONSUMER_STDERR_LOG" >"$out/consumer-stderr.log.gz" || true
   fi
@@ -161,14 +188,14 @@ preserve_consumer_logs() {
 # positive evidence of both halves: a peer manifest reached the orchestrator,
 # and bytes arrived from a peer.
 assert_publisher_route_used() {
-  local out="$1" log="$CONSUMER_DATADIR/logs/erigon.log"
-  if [[ ! -f "$log" ]]; then
-    echo "[continuous-soak] FAIL leg M: no consumer log at $log to verify the publisher route" | tee -a "$out/verdict.txt"
+  local out="$1" dir="$CONSUMER_DATADIR/logs"
+  if [[ -z "$(consumer_log_files)" ]]; then
+    echo "[continuous-soak] FAIL leg M: no consumer log under $dir to verify the publisher route" | tee -a "$out/verdict.txt"
     return 2
   fi
   local manifests peer_bytes
-  manifests=$(grep -c "onPeerManifestReceived" "$log" || true)
-  peer_bytes=$(grep -oE "peer-download=[0-9.]+[KMG]?B/s" "$log" | grep -cv "=0B/s" || true)
+  manifests=$(consumer_log_cat | grep -c "onPeerManifestReceived" || true)
+  peer_bytes=$(consumer_log_cat | grep -oE "peer-download=[0-9.]+[KMG]?B/s" | grep -cv "=0B/s" || true)
   echo "[continuous-soak] leg M route: peer manifests=$manifests peer-download samples=$peer_bytes" \
     | tee -a "$out/verdict.txt"
   if [[ "$manifests" -eq 0 || "$peer_bytes" -eq 0 ]]; then
