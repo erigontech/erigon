@@ -240,25 +240,36 @@ unwind unlinked their primaries, by a build whose mmap still read the deleted
 inode and whose gate only checked the btree.
 
 
-There are four domain-accessor creation sites. The publish-under-lock gate
-covers one:
+**The verb has landed.** `BuildKVAccessors` was itself added to fix an earlier
+incident: the regular path never fired for mode-C v4 emits and left a `.kv`
+with no accessors. The remedy for one incident created a second creation path
+outside the aggregator's bookkeeping, and that path went on to produce the
+orphans. Gating each site in turn would have been the third patch of the same
+invariant, and nothing would have stopped a sixth site being added for the next
+incident — the spec counted four, and routing them found a fifth.
 
-| Site | Gated |
+Under R2 and R9 these are not sites to gate. They are one verb with one owner,
+and `buildAccessorSet` is now it:
+
+| Site | Through the verb |
 | --- | --- |
-| `Domain.BuildMissedAccessors` | yes |
-| `Aggregator.BuildKVAccessors` | no — produced the 2026-11-12 orphans |
-| collate/build in `domain.go` | no |
-| post-merge `buildHashMapAccessor` in `merge.go` | no |
+| `Domain.BuildMissedAccessors` | yes — one sweep per set, not per accessor kind |
+| `Aggregator.BuildKVAccessors` | yes |
+| collate/build in `domain.go` | yes |
+| the v4-tail retire builder in `domain.go` | yes — the fifth site |
+| post-merge accessors in `merge.go` | yes |
 
-`BuildKVAccessors` was itself added to fix an earlier incident: the regular
-path never fired for mode-C v4 emits and left a `.kv` with no accessors. The
-remedy for one incident created a second creation path outside the aggregator's
-bookkeeping, and that path is now the one producing orphans. Gating it the same
-way would be the third patch of the same invariant with two sites still open,
-and nothing would stop a sixth being added for the next incident.
+The verb reads the entity's declared accessors, writes each at a staging path
+and returns them as one set, so no caller names a membership of its own or
+publishes half of one.
 
-Under R2 and R9 these are not four sites to gate. They are one verb with one
-owner.
+**The primary stages with them.** A collated or merged `.kv` used to appear at
+its live name when the compressor renamed it and its accessors minutes later;
+a scan landing in that window sees a primary with no accessors and schedules a
+global rebuild — §6.2's mechanism. The primary now takes the same staging name
+and publishes with the set, primary first, so an interruption leaves a primary
+whose accessors can be rebuilt rather than accessors with nothing to index. A
+member left staged by a dead process is dropped when the aggregator opens.
 
 ### 7.4 The removal sites
 
