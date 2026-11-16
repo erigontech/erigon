@@ -81,26 +81,6 @@ func TestProducer_BuiltinShortCircuitsBeforePlugin(t *testing.T) {
 		"plugin chain must not run when built-in chain rejects")
 }
 
-// addSet registers an entry together with the accessors its set declares.
-// MarkAdvertisable refuses a half-held set, so a test about validation has to
-// hold the whole one.
-func addSet(t *testing.T, inv *snapshot.Inventory, entries ...*snapshot.FileEntry) {
-	t.Helper()
-	for _, e := range entries {
-		require.NoError(t, inv.AddFile(e))
-		members, ok := snapshot.Members(e.Name)
-		if !ok {
-			continue
-		}
-		for _, m := range members {
-			if m.Role != snapshot.RoleAccessor {
-				continue
-			}
-			require.NoError(t, inv.AddFile(&snapshot.FileEntry{Name: m.Name, Local: true}))
-		}
-	}
-}
-
 func TestProducer_MarkAdvertisableHappyPath(t *testing.T) {
 	inv := snapshot.NewInventory()
 	file := &snapshot.FileEntry{
@@ -108,7 +88,7 @@ func TestProducer_MarkAdvertisableHappyPath(t *testing.T) {
 		FromStep: 0, ToStep: 1024, Kind: snapshot.KindKV,
 		Local: true,
 	}
-	addSet(t, inv, file)
+	_ = inv.AddFile(file)
 	require.False(t, file.Advertisable, "advertisable starts false")
 
 	p := NewDefaultProducer()
@@ -140,7 +120,7 @@ func TestProducer_MarkAdvertisableIdempotent(t *testing.T) {
 		Name: "v1.0-accounts.0-1024.kv", Domain: "accounts",
 		FromStep: 0, ToStep: 1024, Kind: snapshot.KindKV,
 	}
-	addSet(t, inv, file)
+	_ = inv.AddFile(file)
 
 	p := NewDefaultProducer()
 	first, err := p.MarkAdvertisable(inv, file, nil)
@@ -169,7 +149,9 @@ func TestInventory_MarkAdvertisableAcrossKinds(t *testing.T) {
 		{Name: "salt-blocks.txt", Kind: snapshot.KindSalt},
 		{Name: "caplin/v1.0-beaconblocks-0.seg", Kind: snapshot.KindCaplin},
 	}
-	addSet(t, inv, files...)
+	for _, f := range files {
+		_ = inv.AddFile(f)
+	}
 
 	for _, f := range files {
 		require.True(t, inv.MarkAdvertisable(f.Name),

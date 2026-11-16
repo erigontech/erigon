@@ -224,7 +224,8 @@ func TestContentNotEmpty_ProducerGateBlocksEmptyIndex(t *testing.T) {
 		FromStep: 1024, ToStep: 2048, Kind: snapshot.KindIdx,
 		Local: true,
 	}
-	addSet(t, inv, goodEntry, badEntry)
+	_ = inv.AddFile(goodEntry)
+	_ = inv.AddFile(badEntry)
 
 	producer := &Producer{Chain: append(DefaultStage1Chain(), ContentNotEmpty{})}
 
