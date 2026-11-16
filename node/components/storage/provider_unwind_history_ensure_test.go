@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
 
@@ -481,4 +482,106 @@ func TestWalkStepConsumersAgree(t *testing.T) {
 		"a file starting at the exclusive end covers no step the walk touches")
 	require.NotEmpty(t, neededPreverifiedHistoryForWalk(items(names), baselineStep, walkEndStep, testStepSize),
 		"a file covering the touched step must be selected")
+}
+
+// The contiguity extension downloads past the walk so HistorySeek reads an
+// unbroken file set, but it can only draw on the preverified registry. When
+// the registry stops below where the node's own history production starts,
+// the step between them is covered by nobody. The walk never touches that
+// step, so the walk-range starvation check cannot see it, yet HistorySeek
+// reads straight through it and the recompute returns a wrong root.
+func TestFindContiguityHoles_SeamBetweenRegistryAndLocalProduction(t *testing.T) {
+	t.Parallel()
+
+	const baselineStep, coverEndStep = uint64(372), uint64(377)
+
+	dir := t.TempDir()
+	historyDir := filepath.Join(dir, "history")
+	require.NoError(t, os.MkdirAll(historyDir, 0o755))
+	for _, dom := range []string{"accounts", "storage", "code"} {
+		base := "v2.1-" + dom + ".376-377.v"
+		require.NoError(t, os.WriteFile(filepath.Join(historyDir, base), []byte("x"), 0o644))
+	}
+
+	needed := items(map[string]string{
+		"history/v2.1-accounts.372-374.v": "accounts",
+		"history/v2.1-accounts.374-375.v": "accounts",
+		"history/v2.1-storage.372-374.v":  "storage",
+		"history/v2.1-storage.374-375.v":  "storage",
+		"history/v2.1-code.372-374.v":     "code",
+		"history/v2.1-code.374-375.v":     "code",
+	})
+
+	require.ElementsMatch(t,
+		[]historyHole{{"accounts", 375}, {"storage", 375}, {"code", 375}},
+		findContiguityHoles(needed, dir, baselineStep, coverEndStep, testStepSize),
+		"step 375 is covered by neither the registry nor local production")
+}
+
+// The converse, so closing the hole cannot degenerate into refusing every
+// unwind: a range the registry and local production cover between them has
+// no holes.
+func TestFindContiguityHoles_RegistryMeetingLocalProductionHasNone(t *testing.T) {
+	t.Parallel()
+
+	const baselineStep, coverEndStep = uint64(372), uint64(377)
+
+	dir := t.TempDir()
+	historyDir := filepath.Join(dir, "history")
+	require.NoError(t, os.MkdirAll(historyDir, 0o755))
+	for _, dom := range []string{"accounts", "storage", "code"} {
+		base := "v2.1-" + dom + ".376-377.v"
+		require.NoError(t, os.WriteFile(filepath.Join(historyDir, base), []byte("x"), 0o644))
+	}
+
+	needed := items(map[string]string{
+		"history/v2.1-accounts.372-374.v": "accounts",
+		"history/v2.1-accounts.374-375.v": "accounts",
+		"history/v2.1-accounts.375-376.v": "accounts",
+		"history/v2.1-storage.372-374.v":  "storage",
+		"history/v2.1-storage.374-375.v":  "storage",
+		"history/v2.1-storage.375-376.v":  "storage",
+		"history/v2.1-code.372-374.v":     "code",
+		"history/v2.1-code.374-375.v":     "code",
+		"history/v2.1-code.375-376.v":     "code",
+	})
+
+	require.Empty(t,
+		findContiguityHoles(needed, dir, baselineStep, coverEndStep, testStepSize),
+		"registry coverage meeting local production leaves nothing uncovered")
+}
+
+// The registry cannot carry the seam, but a peer holding that step can.
+// The inventory is where the node records what peers advertise, so it is
+// the source that closes the hole.
+func TestInventoryItemsForHoles_FillsSeamFromAPeerThatHoldsIt(t *testing.T) {
+	t.Parallel()
+
+	inv := snapshot.NewInventory()
+	hash := [20]byte{0xab}
+	for _, name := range []string{
+		"history/v2.1-accounts.375-376.v",
+		"idx/v3.1-accounts.375-376.ef",
+		"domain/v2.0-accounts.375-376.kv",
+	} {
+		require.NoError(t, inv.AddFile(&snapshot.FileEntry{Name: name, TorrentHash: hash}))
+	}
+
+	p := &Provider{Inventory: inv}
+	require.Equal(t,
+		[]string{"history/v2.1-accounts.375-376.v", "idx/v3.1-accounts.375-376.ef"},
+		namesOf(p.inventoryItemsForHoles([]historyHole{{"accounts", 375}})),
+		"the seam's history files come from the inventory; the domain .kv is not walked")
+}
+
+// An entry with no info-hash names a file nothing can fetch, so offering
+// it would turn a loud gap into a silent failed download.
+func TestInventoryItemsForHoles_SkipsAnEntryWithNoInfoHash(t *testing.T) {
+	t.Parallel()
+
+	inv := snapshot.NewInventory()
+	require.NoError(t, inv.AddFile(&snapshot.FileEntry{Name: "history/v2.1-accounts.375-376.v"}))
+
+	p := &Provider{Inventory: inv}
+	require.Empty(t, p.inventoryItemsForHoles([]historyHole{{"accounts", 375}}))
 }

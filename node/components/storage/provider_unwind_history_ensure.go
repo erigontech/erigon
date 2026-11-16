@@ -18,6 +18,7 @@ package storage
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // walkDomains lists the state domains whose history the mode-B unwind
@@ -163,8 +165,28 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 	// when neither preverified NOR local coverage exists (the real
 	// failure the guard was meant to catch: source publisher has no
 	// history retention AND we have no local production).
-	if localHistoryCoversWalk(p.snapDir, baselineStep, walkEndStep, stepSize) {
-		return skip("local history covers walk", "baselineStep", baselineStep, "walkEndStep", walkEndStep)
+	if localHistoryCoversWalk(p.snapDir, baselineStep, coverEndStep, stepSize) {
+		return skip("local history covers walk", "baselineStep", baselineStep, "coverEndStep", coverEndStep)
+	}
+
+	// The contiguity extension is only as good as what it can draw on.
+	// Where the registry's coverage ends below the node's own history
+	// production, the steps between are in neither, and HistorySeek
+	// reads through them to a later value. Fill them from what peers
+	// advertise; refuse the unwind if they cannot be filled, because
+	// the alternative is a recomputed root that is wrong rather than
+	// missing.
+	if holes := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(holes) > 0 {
+		needed = append(needed, p.inventoryItemsForHoles(holes)...)
+		if remaining := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(remaining) > 0 {
+			return noop, fmt.Errorf(
+				"history contiguity gap in [%d, %d): %s — no peer advertises these steps and the registry does not carry them",
+				baselineStep, coverEndStep, formatHoles(remaining))
+		}
+		if p.logger != nil {
+			p.logger.Info("[storage] Provider.Unwind: filled history contiguity gap from peers",
+				"toBlock", toBlock, "holes", formatHoles(holes))
+		}
 	}
 
 	if len(needed) == 0 {
@@ -327,42 +349,37 @@ func walkDomainHistoryStart(tx kv.TemporalDebugTx) uint64 {
 	return start
 }
 
-func localHistoryCoversWalk(snapDir string, baselineStep, walkEndStep, stepSize uint64) bool {
-	if baselineStep >= walkEndStep {
-		return true
-	}
-	historyDir := filepath.Join(snapDir, "history")
-	entries, err := os.ReadDir(historyDir)
-	if err != nil {
-		return false
-	}
-	// Per-domain coverage: coverage[domain][step] = true when at least
-	// one file on disk covers (domain, step). Domains use the same walk
-	// set as isWalkDomain — accounts/storage/code/receipt.
-	type domCov map[string]map[uint64]bool
-	coverage := make(domCov)
-	for _, dom := range []string{"accounts", "storage", "code", "receipt"} {
+// walkDomainNames is walkDomains in iteration order.
+var walkDomainNames = []string{"accounts", "storage", "code", "receipt"}
+
+// computeWalkDomainNames are the domains the commitment recompute reads.
+var computeWalkDomainNames = []string{"accounts", "storage", "code"}
+
+// localHistoryCoverage maps domain -> step -> covered, from the .v files
+// on disk.
+func localHistoryCoverage(snapDir string, stepSize uint64) map[string]map[uint64]bool {
+	coverage := make(map[string]map[uint64]bool, len(walkDomainNames))
+	for _, dom := range walkDomainNames {
 		coverage[dom] = make(map[uint64]bool)
+	}
+	entries, err := os.ReadDir(filepath.Join(snapDir, "history"))
+	if err != nil {
+		return coverage
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".v") {
-			continue
-		}
-		if !isWalkDomain("history/" + name) {
+		if !strings.HasSuffix(name, ".v") || !isWalkDomain("history/"+name) {
 			continue
 		}
 		fromStep, toStep, ok := parseStateFileStepRange(name, stepSize)
 		if !ok {
 			continue
 		}
-		// Identify which domain this file belongs to. isWalkDomain
-		// already gated us to one of the four; extract the substring.
 		var dom string
-		for _, d := range []string{"accounts", "storage", "code", "receipt"} {
+		for _, d := range walkDomainNames {
 			if strings.Contains(name, "-"+d+".") {
 				dom = d
 				break
@@ -375,7 +392,18 @@ func localHistoryCoversWalk(snapDir string, baselineStep, walkEndStep, stepSize 
 			coverage[dom][s] = true
 		}
 	}
-	for _, dom := range []string{"accounts", "storage", "code", "receipt"} {
+	return coverage
+}
+
+func localHistoryCoversWalk(snapDir string, baselineStep, walkEndStep, stepSize uint64) bool {
+	if baselineStep >= walkEndStep {
+		return true
+	}
+	if _, err := os.ReadDir(filepath.Join(snapDir, "history")); err != nil {
+		return false
+	}
+	coverage := localHistoryCoverage(snapDir, stepSize)
+	for _, dom := range walkDomainNames {
 		for s := baselineStep; s < walkEndStep; s++ {
 			if !coverage[dom][s] {
 				return false
@@ -521,6 +549,91 @@ func findStarvedCoverage(needed []snapcfg.PreverifiedItem, baselineStep, walkEnd
 		}
 	}
 	return missing
+}
+
+// findContiguityHoles reports (domain, step) pairs in [baselineStep,
+// coverEndStep) that neither the preverified selection nor the files on
+// disk cover. HistorySeek walks the whole visible file set, not just the
+// steps the compute touches, so an uncovered step in between makes it
+// answer with a later value and the recompute returns a wrong root.
+// Receipt is excluded: the compute reads accounts/storage/code only, and
+// a minimal node prunes receipt history by design.
+// historyHole is one (domain, step) the walk's file set does not cover.
+type historyHole struct {
+	domain string
+	step   uint64
+}
+
+func (h historyHole) String() string { return fmt.Sprintf("%s@%d", h.domain, h.step) }
+
+func formatHoles(holes []historyHole) string {
+	out := make([]string, len(holes))
+	for i, h := range holes {
+		out[i] = h.String()
+	}
+	return strings.Join(out, ", ")
+}
+
+// inventoryItemsForHoles returns download items for every file the
+// inventory knows that covers a hole. The preverified registry is a
+// fixed list; a peer holding a step the registry never carried is the
+// only source for the seam between the registry's end and the node's
+// own history production.
+func (p *Provider) inventoryItemsForHoles(holes []historyHole) []snapcfg.PreverifiedItem {
+	if p.Inventory == nil {
+		return nil
+	}
+	var zero [20]byte
+	seen := make(map[string]struct{}, len(holes)*2)
+	out := make([]snapcfg.PreverifiedItem, 0, len(holes)*2)
+	for _, h := range holes {
+		for _, e := range p.Inventory.FilesForRange(snapshot.Domain(h.domain), h.step, h.step+1) {
+			if !isHistoryOrIdxOrAccessor(e.Name) || !isWalkDomain(e.Name) {
+				continue
+			}
+			if e.TorrentHash == zero {
+				continue
+			}
+			if _, dup := seen[e.Name]; dup {
+				continue
+			}
+			seen[e.Name] = struct{}{}
+			out = append(out, snapcfg.PreverifiedItem{Name: e.Name, Hash: hex.EncodeToString(e.TorrentHash[:])})
+		}
+	}
+	return out
+}
+
+func findContiguityHoles(needed []snapcfg.PreverifiedItem, snapDir string, baselineStep, coverEndStep, stepSize uint64) []historyHole {
+	if baselineStep >= coverEndStep {
+		return nil
+	}
+	covered := localHistoryCoverage(snapDir, stepSize)
+	for _, item := range needed {
+		domain := historyDomainOf(item.Name)
+		if domain == "" {
+			continue
+		}
+		fromStep, toStep, ok := parseStateFileStepRange(item.Name, stepSizeFromName(item.Name))
+		if !ok {
+			continue
+		}
+		if covered[domain] == nil {
+			covered[domain] = make(map[uint64]bool)
+		}
+		for s := fromStep; s < toStep; s++ {
+			covered[domain][s] = true
+		}
+	}
+	var holes []historyHole
+	for _, domain := range computeWalkDomainNames {
+		for s := baselineStep; s < coverEndStep; s++ {
+			if !covered[domain][s] {
+				holes = append(holes, historyHole{domain: domain, step: s})
+			}
+		}
+	}
+	return holes
 }
 
 // historyDomainOf extracts the domain segment ("accounts"/"storage"/
