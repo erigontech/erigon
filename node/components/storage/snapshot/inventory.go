@@ -254,33 +254,10 @@ type Inventory struct {
 	stepBlockBoundaries map[uint64]uint64
 
 	// sets is the set-level half of the model: state, generation, declared
-	// membership and reader holds, keyed by the set rather than by a file
-	// name. See set.go.
+	// membership, reader holds and whose bytes are in flux, keyed by the
+	// set rather than by a file name. See set.go.
 	sets     map[SetKey]*setRecord
 	nextHold uint64
-
-	// producing names files the local node has removed with intent to
-	// rebuild — retire/FinalizeUnwind classifies past-boundary or
-	// merge-superseded files and unlinks them so recovery-exec can
-	// re-populate. Peer manifests may still declare these; the download
-	// orchestrator consults IsProducing to filter them out until AddFile
-	// clears the mark (file has been re-materialised locally).
-	producing map[string]struct{}
-
-	// building counts the files a local producer is part-way through
-	// writing. It is kept apart from producing because AddFile clears
-	// producing, and the producer's own output is what triggers AddFile:
-	// a shared mark would be dropped while the bytes were still moving.
-	// Refcounted so overlapping producers of one name cannot release it
-	// early.
-	building map[string]int
-
-	// retired names files consolidated away by a merge. Unlike
-	// producing, nothing will re-materialise them: they sit on disk
-	// only until the merger unlinks them, and the disk scan must not
-	// take that corpse for a newly discovered file. The driver's sweep
-	// clears the mark once the file is off disk.
-	retired map[string]struct{}
 
 	// nowFn lets tests inject deterministic timestamps. Production
 	// leaves this nil and time.Now() is used. Set via WithClock.
@@ -294,86 +271,90 @@ func NewInventory() *Inventory {
 		sets:           make(map[SetKey]*setRecord),
 		refcount:       make(map[string]int),
 		pendingDeletes: make(map[string]*FileEntry),
-		producing:      make(map[string]struct{}),
-		building:       make(map[string]int),
-		retired:        make(map[string]struct{}),
 	}
 }
 
-// IsProducing reports whether name is a file the local node has removed
-// with intent to rebuild. The download orchestrator uses this to skip
-// re-fetching what recovery-exec / retire / FinalizeUnwind will produce.
-// The mark is set by RemoveFile and cleared by AddFile.
+// IsProducing reports whether the set this file belongs to is being written
+// locally — either a producer is part-way through a member, or a member was
+// removed with intent to rebuild. The download orchestrator uses it to skip
+// fetching from a peer what the local node is about to produce.
 func (inv *Inventory) IsProducing(name string) bool {
 	inv.mu.RLock()
-	_, removed := inv.producing[name]
-	building := inv.building[name] > 0
-	inv.mu.RUnlock()
-	return removed || building
+	defer inv.mu.RUnlock()
+	s, ok := inv.sets[fluxKeyOf(name)]
+	return ok && (s.producers > 0 || len(s.inFlux) > 0)
 }
 
-// MarkProducing records that a local producer has started writing name.
-// Nothing may mint a torrent over the file or advertise it until the
-// matching ClearProducing: a hash taken while the bytes are still moving
-// describes a file that will not exist.
+// MarkProducing records that a local producer has started writing a member.
+// Nothing may mint a torrent over the set or advertise it until the matching
+// ClearProducing: a hash taken while the bytes are still moving describes a
+// file that will not exist.
 func (inv *Inventory) MarkProducing(name string) {
 	inv.mu.Lock()
-	inv.building[name]++
+	inv.setLocked(fluxKeyOf(name)).producers++
 	inv.mu.Unlock()
 }
 
-// ClearProducing records that the producer has finished with name,
-// whether it succeeded or failed. A failed producer must clear too, or
-// the file is never advertised again.
+// ClearProducing records that the producer has finished, whether it succeeded
+// or failed. A failed producer must clear too, or the set is never advertised
+// again. The count is held per set so overlapping producers of one set cannot
+// release it early.
 func (inv *Inventory) ClearProducing(name string) {
 	inv.mu.Lock()
-	if n := inv.building[name]; n > 1 {
-		inv.building[name] = n - 1
-	} else {
-		delete(inv.building, name)
+	if s, ok := inv.sets[fluxKeyOf(name)]; ok && s.producers > 0 {
+		s.producers--
 	}
 	inv.mu.Unlock()
 }
 
-// RetireFile removes name and marks it as consolidated away, so the disk
-// scan leaves it alone for as long as the file survives on disk. A primary
+// RetireFile removes name and marks its set as consolidated away, so the disk
+// scan leaves the remains alone for as long as they survive on disk. A primary
 // retires with the set built from it.
 func (inv *Inventory) RetireFile(name string) {
 	gone := inv.RemoveFile(name)
 	inv.mu.Lock()
 	for _, n := range gone {
-		inv.retired[n] = struct{}{}
+		inv.setLocked(fluxKeyOf(n)).state = SetRetiring
 	}
 	inv.mu.Unlock()
 }
 
-// IsRetired reports whether name was consolidated away by a merge.
+// IsRetired reports whether this file's set was consolidated away by a merge.
 func (inv *Inventory) IsRetired(name string) bool {
 	inv.mu.RLock()
-	_, ok := inv.retired[name]
-	inv.mu.RUnlock()
-	return ok
+	defer inv.mu.RUnlock()
+	s, ok := inv.sets[fluxKeyOf(name)]
+	return ok && s.state == SetRetiring
 }
 
-// RetiredNames lists the names currently marked retired.
+// RetiredNames lists the files whose sets a merge consolidated away and which
+// have not yet been cleared from disk.
 func (inv *Inventory) RetiredNames() []string {
 	inv.mu.RLock()
 	defer inv.mu.RUnlock()
-	if len(inv.retired) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(inv.retired))
-	for name := range inv.retired {
-		out = append(out, name)
+	var out []string
+	for _, s := range inv.sets {
+		if s.state != SetRetiring {
+			continue
+		}
+		for name := range s.inFlux {
+			out = append(out, name)
+		}
 	}
 	return out
 }
 
-// ClearRetired drops the retired mark, freeing the name for whatever
-// legitimately takes it next.
+// ClearRetired records that a corpse is off the disk, freeing the name for
+// whatever legitimately takes it next. The set ends its retirement once
+// nothing of it is left.
 func (inv *Inventory) ClearRetired(name string) {
 	inv.mu.Lock()
-	delete(inv.retired, name)
+	if s, ok := inv.sets[fluxKeyOf(name)]; ok {
+		delete(s.inFlux, name)
+		if s.state == SetRetiring && len(s.inFlux) == 0 {
+			s.state = SetAbsent
+		}
+	}
 	inv.mu.Unlock()
 }
 
@@ -433,7 +414,7 @@ func (inv *Inventory) AddFile(entry *FileEntry) error {
 	// File is back in the authoritative set — clear any producing mark
 	// left by a prior RemoveFile so the download orchestrator can once
 	// again serve peer requests for this name.
-	delete(inv.producing, entry.Name)
+	inv.clearInFluxLocked(entry.Name)
 	switch entry.Kind {
 	case KindCaplin:
 		inv.caplin = replaceOrAppend(inv.caplin, entry)
@@ -495,6 +476,7 @@ func setOf(name string) []string {
 }
 
 func (inv *Inventory) removeOneLocked(name string) {
+	present := inv.findByNameLocked(name) != nil
 	if inv.refcount[name] > 0 {
 		if e := inv.findByNameLocked(name); e != nil {
 			inv.pendingDeletes[name] = e.Clone()
@@ -514,8 +496,12 @@ func (inv *Inventory) removeOneLocked(name string) {
 	}
 	// Record that the local node has removed this file with intent to
 	// rebuild. AddFile clears the mark once the file is back in the
-	// authoritative set. See IsProducing for the read side.
-	inv.producing[name] = struct{}{}
+	// authoritative set. A name the inventory never held was not removed
+	// with intent to rebuild, so it leaves the set's flux alone and stays
+	// fetchable from a peer. See IsProducing for the read side.
+	if present {
+		inv.markInFluxLocked(name)
+	}
 }
 
 // Drain clears every file entry from the inventory while preserving

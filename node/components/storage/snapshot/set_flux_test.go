@@ -1,0 +1,75 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package snapshot
+
+import "testing"
+
+// Being in flux is a property of the set, not of the name that happened to be
+// marked. A primary removed for local rebuild takes its accessors with it, so
+// fetching one of them from a peer fetches a member of a set that is about to
+// be replaced.
+func TestInventory_ProducingCoversEveryMemberOfTheSet(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+	addLocal(t, inv, members...)
+
+	inv.RemoveFile(acctKV)
+
+	for _, name := range members {
+		if !inv.IsProducing(name) {
+			t.Errorf("IsProducing(%q) = false; the set is being rebuilt", name)
+		}
+	}
+}
+
+// The same for the other direction: a merge consolidating a primary away
+// consolidates away everything built from it, so a scan rediscovering an
+// accessor of a retired set has found a corpse.
+func TestInventory_RetiredCoversEveryMemberOfTheSet(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+	addLocal(t, inv, members...)
+
+	inv.RetireFile(acctKV)
+
+	for _, name := range members {
+		if !inv.IsRetired(name) {
+			t.Errorf("IsRetired(%q) = false; the set was consolidated away", name)
+		}
+	}
+}
+
+// A producer in flight covers the set it is producing: a torrent minted over
+// a sibling member describes bytes that are still moving.
+func TestInventory_BuildMarkCoversEveryMemberOfTheSet(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+
+	inv.MarkProducing(acctKV)
+	for _, name := range members {
+		if !inv.IsProducing(name) {
+			t.Errorf("IsProducing(%q) = false while its set is being written", name)
+		}
+	}
+
+	inv.ClearProducing(acctKV)
+	for _, name := range members {
+		if inv.IsProducing(name) {
+			t.Errorf("IsProducing(%q) = true after the producer finished", name)
+		}
+	}
+}

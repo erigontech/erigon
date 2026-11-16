@@ -186,6 +186,15 @@ type setRecord struct {
 	declared []SetMember
 	present  map[string]uint64 // member name -> the generation that wrote it
 	holds    map[uint64]uint64 // hold id -> the generation it pinned
+
+	// producers counts the local writers part-way through a member. The
+	// bytes of a set in flux are still moving, so nothing may hash or
+	// advertise any of its members, not only the one being written.
+	producers int
+	// inFlux names the members the set has lost and not yet regained. A
+	// Retiring set never regains them: a merge corpse reappearing on the
+	// disk scan is the same corpse, not a new file.
+	inFlux map[string]struct{}
 }
 
 func (s *setRecord) declares(name string) bool {
@@ -224,10 +233,34 @@ func (inv *Inventory) setLocked(key SetKey) *setRecord {
 			key:     key,
 			present: map[string]uint64{},
 			holds:   map[uint64]uint64{},
+			inFlux:  map[string]struct{}{},
 		}
 		inv.sets[key] = s
 	}
 	return s
+}
+
+// fluxKeyOf names the set whose flux a file shares. A file that declares no
+// set is a set of its own, so one registry answers for every name.
+func fluxKeyOf(name string) SetKey {
+	if key, ok := SetKeyOf(name); ok {
+		return key
+	}
+	return SetKey{Coordinate: Coordinate{Type: name}}
+}
+
+func (inv *Inventory) markInFluxLocked(name string) {
+	inv.setLocked(fluxKeyOf(name)).inFlux[name] = struct{}{}
+}
+
+// clearInFluxLocked records that a member is back. It is refused for a set a
+// merge consolidated away, which nothing re-materialises.
+func (inv *Inventory) clearInFluxLocked(name string) {
+	s, ok := inv.sets[fluxKeyOf(name)]
+	if !ok || s.state == SetRetiring {
+		return
+	}
+	delete(s.inFlux, name)
 }
 
 // StateOf reports a set's position in its existence lifecycle.
