@@ -73,3 +73,30 @@ func TestInventory_BuildMarkCoversEveryMemberOfTheSet(t *testing.T) {
 		}
 	}
 }
+
+// A reader holds a set, not a name. Dropping a primary under a live reader
+// defers the whole set: an accessor evicted while its primary is still being
+// read leaves the reader with a view it cannot resolve.
+func TestInventory_AHeldViewDefersTheWholeSet(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+	addLocal(t, inv, members...)
+
+	view := inv.View()
+	inv.RemoveFile(acctKV)
+
+	deferred := map[string]bool{}
+	for _, name := range inv.PendingDeletes() {
+		deferred[name] = true
+	}
+	for _, name := range members {
+		if !deferred[name] {
+			t.Errorf("%q was evicted while a reader held its set", name)
+		}
+	}
+
+	view.Close()
+	if left := inv.PendingDeletes(); len(left) != 0 {
+		t.Fatalf("closing the last reader left %v deferred", left)
+	}
+}

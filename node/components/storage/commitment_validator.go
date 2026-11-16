@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -589,38 +590,51 @@ func safeExtractCommitmentRecord(ctx context.Context, tx kv.TemporalTx, startTxN
 // point is to survive corruption at boot, not to make bootstrap fail on
 // a rename hiccup.
 func quarantineCorruptStateFileFamily(snapDir, primaryName, reason string, logger log.Logger) {
-	primaryPath := snapshot.PathForName(snapDir, primaryName)
+	// Producers spell a state file either as a layout path or as a bare
+	// basename. The stem is a property of the file, not of the spelling.
+	base := path.Base(primaryName)
+	primaryPath := snapshot.PathForName(snapDir, base)
 	dir := filepath.Dir(primaryPath)
-	stem := strings.TrimSuffix(primaryName, ".kv")
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+
+	renamed := make([]string, 0, 8)
+	quarantine := func(src, name string) {
+		if strings.HasSuffix(name, ".corrupt") {
+			return
+		}
+		if err := os.Rename(src, src+".corrupt"); err != nil {
+			if os.IsNotExist(err) {
+				return
+			}
+			if logger != nil {
+				logger.Warn("[storage] quarantine: rename failed", "src", src, "err", err)
+			}
+			return
+		}
+		renamed = append(renamed, name)
+	}
+
+	// The set the schema declares, whichever directory each member lives in.
+	if members, ok := snapshot.Members(base); ok {
+		for _, m := range members {
+			quarantine(snapshot.PathForName(snapDir, m.Name), path.Base(m.Name))
+		}
+	}
+	// Anything else on disk carrying the set's stem: a member an older
+	// schema declared is still a file left beside a primary that is gone.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if logger != nil {
 			logger.Warn("[storage] quarantine: read dir failed", "dir", dir, "err", err)
 		}
-		return
 	}
-	renamed := make([]string, 0, 8)
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), stem) {
 			continue
 		}
-		name := e.Name()
-		if !strings.HasPrefix(name, stem) {
-			continue
-		}
-		if strings.HasSuffix(name, ".corrupt") {
-			continue
-		}
-		src := filepath.Join(dir, name)
-		dst := src + ".corrupt"
-		if err := os.Rename(src, dst); err != nil && !os.IsNotExist(err) {
-			if logger != nil {
-				logger.Warn("[storage] quarantine: rename failed", "src", src, "err", err)
-			}
-			continue
-		}
-		renamed = append(renamed, name)
+		quarantine(filepath.Join(dir, e.Name()), e.Name())
 	}
+
 	if len(renamed) > 0 && logger != nil {
 		logger.Warn("[storage] quarantined corrupt commitment file family",
 			"primary", primaryName, "reason", reason, "renamed", renamed)

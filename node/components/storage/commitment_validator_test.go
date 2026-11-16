@@ -344,3 +344,40 @@ func TestQuarantineCorruptStateFileFamily_Idempotent(t *testing.T) {
 	_, statErr = os.Stat(filepath.Join(domainDir, stem+".kv.corrupt.corrupt"))
 	require.True(t, os.IsNotExist(statErr), "must not double-quarantine to .corrupt.corrupt")
 }
+
+// Producers disagree on the spelling of a state file's name: the lifecycle
+// scan registers layout paths, Provider normalises to the bare basename, and
+// the quarantine is driven from whichever spelling the inventory held. A
+// quarantine that matches names by string prefix moves nothing when handed a
+// layout path, and the entry is dropped from the inventory either way — which
+// is the orphan the disk-clean assertion counts.
+func TestQuarantineCorruptStateFileFamily_TakesTheSetWhateverTheSpelling(t *testing.T) {
+	t.Parallel()
+	for _, spelling := range []string{
+		"v2.1-commitment.300-301.kv",
+		"domain/v2.1-commitment.300-301.kv",
+	} {
+		t.Run(spelling, func(t *testing.T) {
+			t.Parallel()
+			snapDir := t.TempDir()
+			domainDir := filepath.Join(snapDir, "domain")
+			require.NoError(t, os.MkdirAll(domainDir, 0o755))
+
+			stem := "v2.1-commitment.300-301"
+			family := []string{stem + ".kv", stem + ".kv.torrent", stem + ".kvi", stem + ".kvi.torrent"}
+			for _, f := range family {
+				require.NoError(t, os.WriteFile(filepath.Join(domainDir, f), []byte("test"), 0o644))
+			}
+
+			quarantineCorruptStateFileFamily(snapDir, spelling, "test", log.New())
+
+			for _, f := range family {
+				orig := filepath.Join(domainDir, f)
+				_, err := os.Stat(orig)
+				require.True(t, os.IsNotExist(err), "%s was left on disk", f)
+				_, err = os.Stat(orig + ".corrupt")
+				require.NoError(t, err, "%s was not quarantined", f)
+			}
+		})
+	}
+}
