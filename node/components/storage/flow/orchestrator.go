@@ -1607,6 +1607,23 @@ func (o *Orchestrator) PeersOffering(name string) []string {
 	return out
 }
 
+// AdvertisedEntries returns the union of what trusted peers advertise,
+// one entry per file name. This answers availability — what some peer
+// will serve — and deliberately not canonicity, which is decided from
+// accumulated quorum and does not shrink when a holder goes away.
+func (o *Orchestrator) AdvertisedEntries() map[string]*snapshot.FileEntry {
+	o.peerMu.RLock()
+	defer o.peerMu.RUnlock()
+	out := make(map[string]*snapshot.FileEntry, len(o.peerFiles))
+	for name, claim := range o.peerFiles {
+		if claim == nil || claim.entry == nil {
+			continue
+		}
+		out[name] = claim.entry
+	}
+	return out
+}
+
 // PeerManifestFiles returns a snapshot of the file entries the given
 // trusted peer's latest manifest advertised, keyed by file name. Returns
 // nil if the peer has never sent a manifest (or was untrusted and

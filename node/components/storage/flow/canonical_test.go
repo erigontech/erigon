@@ -296,3 +296,33 @@ func waitForCanonicalEvent(t *testing.T, mu *sync.Mutex, events *[]CanonicalChan
 		return slices.ContainsFunc(*events, pred)
 	}, 2*time.Second, msg)
 }
+
+// Availability is the union, not the intersection. A file only one peer
+// holds can still be fetched from that peer; whether the swarm agrees it
+// belongs to the canonical history is a separate question with a separate
+// answer. Conflating the two leaves a file nobody will fetch although
+// somebody serves it.
+func TestOrchestrator_AdvertisedEntries_UnionNotIntersection(t *testing.T) {
+	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {
+				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
+				fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1),
+			},
+		},
+	})
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P2",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {
+				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
+			},
+		},
+	})
+	waitUntil(t, func() bool {
+		a := o.AdvertisedEntries()
+		return len(a) == 2 && a["A.kv"] != nil && a["X.kv"] != nil
+	}, 2*time.Second, "X is served by one peer, so it is available")
+}

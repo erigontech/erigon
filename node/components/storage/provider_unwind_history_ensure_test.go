@@ -552,36 +552,32 @@ func TestFindContiguityHoles_RegistryMeetingLocalProductionHasNone(t *testing.T)
 }
 
 // The registry cannot carry the seam, but a peer holding that step can.
-// The inventory is where the node records what peers advertise, so it is
-// the source that closes the hole.
-func TestInventoryItemsForHoles_FillsSeamFromAPeerThatHoldsIt(t *testing.T) {
+// What peers advertise is therefore the source that closes the hole.
+func TestItemsForHoles_FillsSeamFromAPeerThatHoldsIt(t *testing.T) {
 	t.Parallel()
 
-	inv := snapshot.NewInventory()
 	hash := [20]byte{0xab}
-	for _, name := range []string{
-		"history/v2.1-accounts.375-376.v",
-		"idx/v3.1-accounts.375-376.ef",
-		"domain/v2.0-accounts.375-376.kv",
-	} {
-		require.NoError(t, inv.AddFile(&snapshot.FileEntry{Name: name, TorrentHash: hash}))
+	advertised := map[string]*snapshot.FileEntry{
+		"history/v2.1-accounts.375-376.v": {Name: "history/v2.1-accounts.375-376.v", TorrentHash: hash},
+		"idx/v3.1-accounts.375-376.ef":    {Name: "idx/v3.1-accounts.375-376.ef", TorrentHash: hash},
+		"domain/v2.0-accounts.375-376.kv": {Name: "domain/v2.0-accounts.375-376.kv", TorrentHash: hash},
+		"history/v2.1-accounts.377-378.v": {Name: "history/v2.1-accounts.377-378.v", TorrentHash: hash},
 	}
 
-	p := &Provider{Inventory: inv}
 	require.Equal(t,
 		[]string{"history/v2.1-accounts.375-376.v", "idx/v3.1-accounts.375-376.ef"},
-		namesOf(p.inventoryItemsForHoles([]historyHole{{"accounts", 375}})),
-		"the seam's history files come from the inventory; the domain .kv is not walked")
+		namesOf(itemsForHoles(advertised, []historyHole{{"accounts", 375}}, testStepSize)),
+		"only the history files covering the hole are taken; the domain .kv is not walked "+
+			"and a file past the hole is not needed")
 }
 
 // An entry with no info-hash names a file nothing can fetch, so offering
 // it would turn a loud gap into a silent failed download.
-func TestInventoryItemsForHoles_SkipsAnEntryWithNoInfoHash(t *testing.T) {
+func TestItemsForHoles_SkipsAnEntryWithNoInfoHash(t *testing.T) {
 	t.Parallel()
 
-	inv := snapshot.NewInventory()
-	require.NoError(t, inv.AddFile(&snapshot.FileEntry{Name: "history/v2.1-accounts.375-376.v"}))
-
-	p := &Provider{Inventory: inv}
-	require.Empty(t, p.inventoryItemsForHoles([]historyHole{{"accounts", 375}}))
+	advertised := map[string]*snapshot.FileEntry{
+		"history/v2.1-accounts.375-376.v": {Name: "history/v2.1-accounts.375-376.v"},
+	}
+	require.Empty(t, itemsForHoles(advertised, []historyHole{{"accounts", 375}}, testStepSize))
 }

@@ -21,8 +21,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/erigontech/erigon/common/dir"
@@ -177,7 +179,7 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 	// the alternative is a recomputed root that is wrong rather than
 	// missing.
 	if holes := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(holes) > 0 {
-		needed = append(needed, p.inventoryItemsForHoles(holes)...)
+		needed = append(needed, itemsForHoles(p.availableFiles(), holes, stepSize)...)
 		if remaining := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(remaining) > 0 {
 			return noop, fmt.Errorf(
 				"history contiguity gap in [%d, %d): %s — no peer advertises these steps and the registry does not carry them",
@@ -574,31 +576,53 @@ func formatHoles(holes []historyHole) string {
 	return strings.Join(out, ", ")
 }
 
-// inventoryItemsForHoles returns download items for every file the
-// inventory knows that covers a hole. The preverified registry is a
-// fixed list; a peer holding a step the registry never carried is the
-// only source for the seam between the registry's end and the node's
-// own history production.
-func (p *Provider) inventoryItemsForHoles(holes []historyHole) []snapcfg.PreverifiedItem {
-	if p.Inventory == nil {
-		return nil
-	}
+// itemsForHoles returns download items for every advertised file that
+// covers a hole. The preverified registry is a fixed list; a peer holding
+// a step the registry never carried is the only source for the seam
+// between the registry's end and the node's own history production.
+func itemsForHoles(advertised map[string]*snapshot.FileEntry, holes []historyHole, stepSize uint64) []snapcfg.PreverifiedItem {
 	var zero [20]byte
-	seen := make(map[string]struct{}, len(holes)*2)
 	out := make([]snapcfg.PreverifiedItem, 0, len(holes)*2)
-	for _, h := range holes {
-		for _, e := range p.Inventory.FilesForRange(snapshot.Domain(h.domain), h.step, h.step+1) {
-			if !isHistoryOrIdxOrAccessor(e.Name) || !isWalkDomain(e.Name) {
-				continue
+	for name, e := range advertised {
+		if e == nil || e.TorrentHash == zero {
+			continue
+		}
+		if !isHistoryOrIdxOrAccessor(name) || !isWalkDomain(name) {
+			continue
+		}
+		domain := historyDomainOf(name)
+		if domain == "" {
+			continue
+		}
+		fromStep, toStep, ok := parseStateFileStepRange(name, stepSize)
+		if !ok {
+			continue
+		}
+		for _, h := range holes {
+			if h.domain == domain && h.step >= fromStep && h.step < toStep {
+				out = append(out, snapcfg.PreverifiedItem{Name: name, Hash: hex.EncodeToString(e.TorrentHash[:])})
+				break
 			}
-			if e.TorrentHash == zero {
-				continue
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// availableFiles is everything this node could fetch right now: what
+// trusted peers advertise, plus what the local registry already knows.
+func (p *Provider) availableFiles() map[string]*snapshot.FileEntry {
+	out := map[string]*snapshot.FileEntry{}
+	if p.Orchestrator != nil {
+		maps.Copy(out, p.Orchestrator.AdvertisedEntries())
+	}
+	if p.Inventory != nil {
+		for _, domain := range p.Inventory.Domains() {
+			for _, e := range p.Inventory.AllDomainFiles(domain) {
+				if _, ok := out[e.Name]; !ok {
+					out[e.Name] = e
+				}
 			}
-			if _, dup := seen[e.Name]; dup {
-				continue
-			}
-			seen[e.Name] = struct{}{}
-			out = append(out, snapcfg.PreverifiedItem{Name: e.Name, Hash: hex.EncodeToString(e.TorrentHash[:])})
 		}
 	}
 	return out
