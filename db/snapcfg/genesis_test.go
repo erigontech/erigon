@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/execution/chain/networkname"
 )
 
 func TestPinnedGenesisRoundTrip(t *testing.T) {
@@ -59,7 +61,10 @@ func TestQuorumConfigFor(t *testing.T) {
 	// Unknown chain → default policy.
 	require.Equal(t, DefaultQuorumConfig, QuorumConfigFor("no-such-chain"))
 	require.Equal(t, 0.5, DefaultQuorumConfig.F)
-	require.Equal(t, 2, DefaultQuorumConfig.QFloor)
+	require.Equal(t, 3, DefaultQuorumConfig.QFloor)
+
+	// A one-node dev chain can never reach a production floor.
+	require.Equal(t, 1, QuorumConfigFor(networkname.Dev).QFloor)
 
 	EmbeddedQuorumConfig["unit-test-chain"] = QuorumConfig{F: 0.75, QFloor: 5}
 	defer delete(EmbeddedQuorumConfig, "unit-test-chain")

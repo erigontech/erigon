@@ -585,6 +585,10 @@ func GetEmbeddedTrustRoots(chain string) string {
 // Q = max(QFloor, ceil(F * N_authorised)) distinct trust-verified
 // publisher advertisements, where N_authorised is the number of
 // distinct trust-verified UCAN issuers the consumer has observed.
+//
+// It is carried as chain config so the policy has one source. That
+// source is expected to move to the chain's archive contract, so
+// nothing downstream may hard-code these values.
 type QuorumConfig struct {
 	// F is the fraction of observed authorised publishers an entry must
 	// appear in to be promoted.
@@ -595,13 +599,17 @@ type QuorumConfig struct {
 }
 
 // DefaultQuorumConfig is the quorum policy for every chain not present
-// in EmbeddedQuorumConfig. F=0.5 / QFloor=2 degrades gracefully: small
-// swarms use the floor, large swarms the fraction.
-var DefaultQuorumConfig = QuorumConfig{F: 0.5, QFloor: 2}
+// in EmbeddedQuorumConfig. F=0.5 degrades gracefully: small swarms use
+// the floor, large swarms the fraction.
+var DefaultQuorumConfig = QuorumConfig{F: 0.5, QFloor: 3}
 
 // EmbeddedQuorumConfig holds per-chain quorum overrides. Chains absent
-// from the map use DefaultQuorumConfig.
-var EmbeddedQuorumConfig = map[string]QuorumConfig{}
+// from the map use DefaultQuorumConfig. A single-node dev chain has no
+// swarm to agree with it, so it carries an explicit floor of one rather
+// than inheriting a production floor it can never reach.
+var EmbeddedQuorumConfig = map[string]QuorumConfig{
+	networkname.Dev: {F: 0.5, QFloor: 1},
+}
 
 // QuorumConfigFor returns the quorum policy for a chain.
 func QuorumConfigFor(chain string) QuorumConfig {
