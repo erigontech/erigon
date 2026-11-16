@@ -1590,6 +1590,18 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 		}
 	}
 
+	// A file rebuilt in place keeps its name, so its sidecar survives and
+	// goes on measuring bytes the file no longer holds. Nothing downstream
+	// catches that on its own: BuildTorrentIfNeed declines to re-mint while
+	// any sidecar exists, and the registration below is rebuilt from that
+	// same stale metainfo, so the new bytes are never read.
+	if describes, dErr := metainfoDescribesFile(d.snapDir(), name); dErr == nil && !describes {
+		d.log(log.LvlWarn, "re-minting metainfo for a file whose content changed", "name", name)
+		if err := d.torrentFS.Delete(name); err != nil {
+			return fmt.Errorf("dropping stale metainfo: %w", err)
+		}
+	}
+
 	// if we don't have the torrent file we build it if we have the .seg file
 	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {

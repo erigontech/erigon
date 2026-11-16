@@ -154,6 +154,30 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 	return filepath.ToSlash(fName), nil // torrent names are slash-separated
 }
 
+// metainfoDescribesFile reports whether fName's .torrent sidecar still
+// describes the bytes on disk. A missing sidecar contradicts nothing and
+// counts as describing the file. Length is the affordable half of the
+// answer — re-hashing every seedable file on every Seed call is not —
+// and the infohash validator covers same-length divergence.
+func metainfoDescribesFile(root, fName string) (bool, error) {
+	mi, err := metainfo.LoadFromFile(filepath.Join(root, fName+".torrent"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return false, err
+	}
+	st, err := os.Stat(filepath.Join(root, fName))
+	if err != nil {
+		return false, err
+	}
+	return st.Size() == info.Length, nil
+}
+
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
