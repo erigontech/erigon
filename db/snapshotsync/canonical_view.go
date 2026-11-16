@@ -78,6 +78,16 @@ type CanonicalView struct {
 	observed map[canonicalEntry]map[string]time.Time // entry → issuer → last-seen
 	promoted map[canonicalEntry]struct{}             // entries past quorum (monotonic)
 	version  int
+
+	members func(name string) ([]string, bool)
+}
+
+// SetMembership supplies the declared members of the set a name belongs
+// to. Without it the view promotes each name on its own.
+func (v *CanonicalView) SetMembership(fn func(name string) ([]string, bool)) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.members = fn
 }
 
 // NewCanonicalView returns a view anchored at genesis with the given
@@ -134,20 +144,48 @@ func (v *CanonicalView) Observe(issuer []byte, items snapcfg.PreverifiedItems, n
 	}
 
 	q := v.quorum()
+	atQuorum := make(map[string]struct{}, len(v.observed))
+	for k, set := range v.observed {
+		if len(set) >= q {
+			atQuorum[k.name] = struct{}{}
+		}
+	}
+
 	promotedNew := false
 	for k, set := range v.observed {
 		if _, done := v.promoted[k]; done {
 			continue
 		}
-		if len(set) >= q {
-			v.promoted[k] = struct{}{}
-			promotedNew = true
+		if len(set) < q || !v.setCompleteLocked(k.name, atQuorum) {
+			continue
 		}
+		v.promoted[k] = struct{}{}
+		promotedNew = true
 	}
 	if promotedNew {
 		v.version++
 	}
 	return promotedNew
+}
+
+// setCompleteLocked reports whether every declared member of name's set has
+// some hash at quorum. A primary promoted without its accessors is a set a
+// reader cannot read, so the whole set clears the floor together or none of
+// it does.
+func (v *CanonicalView) setCompleteLocked(name string, atQuorum map[string]struct{}) bool {
+	if v.members == nil {
+		return true
+	}
+	members, ok := v.members(name)
+	if !ok {
+		return true
+	}
+	for _, m := range members {
+		if _, ok := atQuorum[m]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // GC drops every non-genesis entry whose newest observation is older
