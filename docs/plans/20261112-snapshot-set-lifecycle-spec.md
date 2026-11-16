@@ -288,15 +288,18 @@ destruction it belongs to. That waits on §7.1: a call site can only name
 `Retire` or `Invalidate` once the set registry is the authority rather than a
 model kept alongside the three mark maps.
 
-**Advertising is gated on the set.** `MarkAdvertisable` refuses unless the
-inventory holds every member carrying bytes, so a peer is never offered a
-primary it cannot read or an accessor it cannot place. Two cautions for
-whoever extends this to `AdvanceTo`, which is the path production actually
-advertises through:
+**Advertising is already gated on the set**, and a second gate was tried and
+removed. Every production path to Advertisable goes through `AdvanceTo`: for a
+primary that means first passing the Indexed gate, which asks the disk for
+every accessor §7.2 declares, and the aggregator's own callback is later still
+— a file is visible there only once its accessors opened. `MarkAdvertisable`,
+where the extra gate was put, has no production caller at all.
+
+Two findings worth keeping for anyone who revisits this:
 
 - Producers disagree on the spelling of a state file's name — the lifecycle
   scan registers layout paths, `Provider` normalises to the bare basename —
-  so membership must be matched by basename or a present member reads as
+  so any membership check must match by basename or a present member reads as
   missing.
 - A refusal has to be retried. `BuildOnValidation` discards `AdvanceTo`'s
   result, so a file refused once advances only when the sweep dispatches it
