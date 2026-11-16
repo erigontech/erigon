@@ -42,14 +42,14 @@ func writeSnapFile(t *testing.T, d *Downloader, name string) string {
 func TestInvalidateDataDiscardsThePrimarysAccessors(t *testing.T) {
 	require := require.New(t)
 	d, _, name, path := newLocalSnapshotTest(t)
-	accessor := writeSnapFile(t, d, "domain/v1.2-accounts.0-1024.kvi")
+	accessor := writeSnapFile(t, d, "domain/v1.2-accounts.0-1024.kvei")
 	bt := writeSnapFile(t, d, "domain/v2.0-accounts.0-1024.bt")
 
 	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
 	require.True(download)
 
 	require.NoFileExists(path)
-	require.NoFileExists(accessor, "the .kvi indexes bytes that are gone")
+	require.NoFileExists(accessor, "the .kvei indexes bytes that are gone")
 	require.NoFileExists(bt, "the .bt indexes bytes that are gone")
 }
 
@@ -89,9 +89,9 @@ func TestInvalidateDataKeepsIndependentPrimariesOfTheSameCoordinate(t *testing.T
 func TestInvalidateDataDiscardsTheMetainfoOfWhatItRemoved(t *testing.T) {
 	require := require.New(t)
 	d, _, name, path := newLocalSnapshotTest(t)
-	accessor := writeSnapFile(t, d, "domain/v1.2-accounts.0-1024.kvi")
+	accessor := writeSnapFile(t, d, "domain/v1.2-accounts.0-1024.kvei")
 
-	for _, n := range []string{string(name), "domain/v1.2-accounts.0-1024.kvi"} {
+	for _, n := range []string{string(name), "domain/v1.2-accounts.0-1024.kvei"} {
 		_, err := BuildTorrentIfNeed(t.Context(), n, d.snapDir(), d.torrentFS)
 		require.NoError(err)
 		require.FileExists(d.metainfoFilePathForName(snapshotName(n)))
