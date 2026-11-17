@@ -123,25 +123,64 @@ else
     echo "  no datadir-owning erigon"
 fi
 
-# Ports used by scripts/erigon-launch-hoodi-soak.sh. If any port is held
-# by an erigon (from another datadir) or anything else, kill it — abort
-# if we can't.
+# Ports used by scripts/erigon-launch-hoodi-soak.sh. Every one must be
+# free before Phase 2, and an unclearable port aborts the run: the
+# launcher would fail to bind and die quietly, leaving the driver
+# talking to whichever node already owns the port and attributing its
+# results to this build.
+#
+# This waits rather than sampling once. A SIGKILLed node releases its
+# listening socket some time after it stops being a process, so right
+# after a preceding leg's cleanup the port is still bound with no pid
+# left to kill.
 REQUIRED_PORTS=(19545 19551 11590 43369 31503 4750 4751 8490 6260 9260)
-for port in "${REQUIRED_PORTS[@]}"; do
-    holder_pid=$(ss -ltnp 2>/dev/null | awk -v p=":$port" '$4 ~ p {n=split($6,a,","); for(i=1;i<=n;i++) if(a[i] ~ /pid=/){split(a[i],b,"="); split(b[2],c,","); print c[1]; exit}}')
-    [[ -z "$holder_pid" ]] && holder_pid=$(ss -lunp 2>/dev/null | awk -v p=":$port" '$5 ~ p {n=split($7,a,","); for(i=1;i<=n;i++) if(a[i] ~ /pid=/){split(a[i],b,"="); split(b[2],c,","); print c[1]; exit}}')
-    if [[ -n "$holder_pid" ]]; then
-        cmd=$(ps -p "$holder_pid" -o comm= 2>/dev/null || echo "unknown")
-        echo "  port $port held by pid=$holder_pid ($cmd) — killing"
-        kill -9 "$holder_pid" 2>/dev/null || true
-        sleep 2
+PORT_FREE_TIMEOUT_S="${PORT_FREE_TIMEOUT_S:-60}"
+
+# ports_held prints one "<port> <pid>" line per still-bound required
+# port, with pid "-" when the socket has outlived its process. TCP and
+# UDP share the field layout: $4 local address, $6 process.
+ports_held() {
+    local bound port pid
+    bound=$( { ss -ltnp 2>/dev/null; ss -lunp 2>/dev/null; } )
+    for port in "${REQUIRED_PORTS[@]}"; do
+        pid=$(awk -v p=":$port\$" '$4 ~ p {n=split($6,a,","); for(i=1;i<=n;i++) if(a[i] ~ /pid=/){split(a[i],b,"="); print b[2]; exit}}' <<<"$bound")
+        if [[ -n "$pid" ]]; then
+            echo "$port $pid"
+        elif awk -v p=":$port\$" '$4 ~ p {found=1} END{exit !found}' <<<"$bound"; then
+            echo "$port -"
+        fi
+    done
+}
+
+port_wait_deadline=$((SECONDS + PORT_FREE_TIMEOUT_S))
+port_wait_pass=0
+while :; do
+    held=$(ports_held)
+    if [[ -z "$held" ]]; then
+        break
     fi
+    while read -r port pid; do
+        [[ -z "$port" ]] && continue
+        if [[ "$pid" == "-" ]]; then
+            (( port_wait_pass % 10 == 0 )) && echo "  port $port bound with no owning process — waiting for teardown"
+        else
+            cmd=$(ps -p "$pid" -o comm= 2>/dev/null || echo "unknown")
+            echo "  port $port held by pid=$pid ($cmd) — killing"
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    done <<<"$held"
+    if (( SECONDS >= port_wait_deadline )); then
+        echo "FAIL: required ports still held after ${PORT_FREE_TIMEOUT_S}s of Phase 0 cleanup — aborting"
+        while read -r port pid; do
+            [[ -z "$port" ]] && continue
+            cmd=$(ps -p "$pid" -o comm= 2>/dev/null || echo "-")
+            echo "  port $port held by pid=$pid ($cmd)"
+        done <<<"$(ports_held)"
+        exit 1
+    fi
+    port_wait_pass=$((port_wait_pass + 1))
+    sleep 1
 done
-# Final sanity: 19545 must be free before Phase 2.
-if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE ':19545$'; then
-    echo "FAIL: port 19545 still held after Phase 0 cleanup — aborting"
-    exit 1
-fi
 echo "  ports clear"
 
 # Phase 1: wipe.
