@@ -239,11 +239,10 @@ func RelPathForName(name string) string {
 //   - domain/    → .kv (primary), .kvi/.kvei/.bt (in-domain accessors)
 //   - history/   → .v
 //   - idx/       → .ef
-//   - accessor/  → .vi
+//   - accessor/  → .vi (history), .efi (idx)
 //
 // Note: the .kvi/.kvei/.bt accessor files live ALONGSIDE their .kv
-// primary in domain/, not in a separate accessor/ tree — Erigon
-// puts only .vi files (history accessors) in accessor/.
+// primary in domain/, not in a separate accessor/ tree.
 //
 // Public so the lifecycle driver and the bridge subscriber can
 // converge on the same layout without each maintaining its own
@@ -260,7 +259,8 @@ func SubdirForName(name string) string {
 		return "history"
 	case strings.HasSuffix(name, ".ef"):
 		return "idx"
-	case strings.HasSuffix(name, ".vi"):
+	case strings.HasSuffix(name, ".vi"),
+		strings.HasSuffix(name, ".efi"):
 		return "accessor"
 	default:
 		return ""

@@ -303,6 +303,9 @@ func TestRelPathForName_Idempotent(t *testing.T) {
 		// History accessors (.vi) live in accessor/.
 		{"v1.1-code.0-256.vi", "accessor/v1.1-code.0-256.vi"},
 		{"accessor/v1.1-code.0-256.vi", "accessor/v1.1-code.0-256.vi"},
+		// Idx accessors (.efi) live in accessor/ too, and outnumber .vi there.
+		{"v2.1-accounts.375-376.efi", "accessor/v2.1-accounts.375-376.efi"},
+		{"accessor/v2.1-accounts.375-376.efi", "accessor/v2.1-accounts.375-376.efi"},
 		// Top-level (block files + singletons).
 		{"v1.1-025020-025030-headers.seg", "v1.1-025020-025030-headers.seg"},
 		{"erigondb.toml", "erigondb.toml"},
