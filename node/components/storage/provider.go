@@ -615,13 +615,6 @@ func (p *Provider) Initialize(deps Deps) error {
 		go func() {
 			defer unsub()
 
-			// alreadySeeded tracks names we've handed to the downloader
-			// to avoid re-Seeding on every periodic scan (Seed is
-			// idempotent at the downloader level, but the periodic
-			// scan would still walk the whole inventory and fan out
-			// hundreds of no-op RPC calls).
-			alreadySeeded := make(map[string]struct{})
-
 			// scanAndSeed walks the inventory and Seeds every entry
 			// with Local=true that hasn't yet been handed to the
 			// downloader. The architectural rule (per docs) is that
@@ -644,6 +637,7 @@ func (p *Provider) Initialize(deps Deps) error {
 				}
 				snapDir := config.Dirs.Snap
 				var toSeed []string
+				queued := make(map[string]struct{})
 				visit := func(e *snapshot.FileEntry) {
 					if e == nil || !e.Local {
 						return
@@ -657,28 +651,23 @@ func (p *Provider) Initialize(deps Deps) error {
 						return
 					}
 					relPath := snapshot.RelPathForName(e.Name)
-					if _, seen := alreadySeeded[relPath]; seen {
+					if alreadySeeded(snapDir, relPath, queued) {
 						return
 					}
-					// Inventory-vs-disk drift guard: if inventory says
-					// Local but the file is missing from disk (typical
-					// after a merge supersedes a step file and the
-					// deletedFiles callback hasn't run yet, or after an
-					// out-of-band cleanup), don't hand the missing path
-					// to the downloader. Without this guard,
-					// BuildTorrentIfNeed's lstat fails inside Seed and
-					// the batch-rollback below re-queues every file in
-					// the batch every 10s, producing a noisy WARN loop
-					// that hides the real inventory-vs-disk drift.
-					// Treat the discovery as authoritative: remove the
-					// stale entry so the inventory converges to the
-					// on-disk truth.
+					// An entry marked Local whose file is gone — a merge
+					// superseded it, or something removed it out of band —
+					// must not reach the downloader: Seed's lstat would
+					// fail and take the whole batch with it. Disk is
+					// authoritative, so drop the entry.
 					if _, err := os.Lstat(filepath.Join(snapDir, relPath)); os.IsNotExist(err) {
 						p.logger.Debug("[snapshots] inventory entry missing on disk; removing", "name", e.Name)
 						inv.RemoveFile(e.Name)
 						return
 					}
-					alreadySeeded[relPath] = struct{}{}
+					if e.State == snapshot.LifecycleAdvertisable {
+						p.logger.Warn("[snapshots] advertised file has no metainfo; re-seeding", "name", relPath)
+					}
+					queued[relPath] = struct{}{}
 					toSeed = append(toSeed, relPath)
 				}
 				for _, domain := range snapshot.AllDomains {
@@ -711,10 +700,6 @@ func (p *Provider) Initialize(deps Deps) error {
 				p.logger.Info("[snapshots] inventory scan seed", "count", len(toSeed))
 				if err := downloaderClient.Seed(ctx, toSeed); err != nil {
 					p.logger.Warn("[snapshots] inventory scan seed", "err", err, "count", len(toSeed))
-					// Roll back so the next scan retries.
-					for _, n := range toSeed {
-						delete(alreadySeeded, n)
-					}
 					return
 				}
 				if deps.RepublishChainToml != nil {
@@ -746,14 +731,10 @@ func (p *Provider) Initialize(deps Deps) error {
 						return
 					}
 					var toSeed []string
+					queued := make(map[string]struct{})
 					for _, name := range cs.Files {
 						state, exists := inv.LifecycleState(name)
 						if !exists {
-							// File removed from the inventory (merge or
-							// retraction). Drop dead entries from caches
-							// so they don't accumulate over long-running
-							// publisher uptime.
-							delete(alreadySeeded, snapshot.RelPathForName(name))
 							p.pausedCommitmentCache.Forget(name)
 							continue
 						}
@@ -765,10 +746,10 @@ func (p *Provider) Initialize(deps Deps) error {
 							// basename and fails to find state files
 							// that live in subdirs.
 							relPath := snapshot.RelPathForName(name)
-							if _, seen := alreadySeeded[relPath]; seen {
+							if alreadySeeded(config.Dirs.Snap, relPath, queued) {
 								continue
 							}
-							alreadySeeded[relPath] = struct{}{}
+							queued[relPath] = struct{}{}
 							toSeed = append(toSeed, relPath)
 						}
 					}
@@ -780,9 +761,6 @@ func (p *Provider) Initialize(deps Deps) error {
 					}
 					if err := downloaderClient.Seed(ctx, toSeed); err != nil {
 						p.logger.Warn("[snapshots] post-advance Seed", "err", err)
-						for _, n := range toSeed {
-							delete(alreadySeeded, n)
-						}
 						continue
 					}
 					// Positive-confirmation signal — without this the only
