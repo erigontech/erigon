@@ -248,8 +248,15 @@ func fluxKeyOf(name string) SetKey {
 	return SetKey{Coordinate: Coordinate{Type: name}}
 }
 
+// markInFlux and clearInFlux key a member by its basename, because the
+// inventory holds the same file under either spelling. A mark left under one
+// spelling and cleared under the other is never cleared, and a set that stays
+// in flux is never hashed or advertised again. Nothing else touches inFlux.
+func (s *setRecord) markInFlux(name string)  { s.inFlux[filepath.Base(name)] = struct{}{} }
+func (s *setRecord) clearInFlux(name string) { delete(s.inFlux, filepath.Base(name)) }
+
 func (inv *Inventory) markInFluxLocked(name string) {
-	inv.setLocked(fluxKeyOf(name)).inFlux[name] = struct{}{}
+	inv.setLocked(fluxKeyOf(name)).markInFlux(name)
 }
 
 // clearInFluxLocked records that a member is back. It is refused for a set a
@@ -259,7 +266,7 @@ func (inv *Inventory) clearInFluxLocked(name string) {
 	if !ok || s.state == SetRetiring {
 		return
 	}
-	delete(s.inFlux, name)
+	s.clearInFlux(name)
 }
 
 // StateOf reports a set's position in its existence lifecycle.

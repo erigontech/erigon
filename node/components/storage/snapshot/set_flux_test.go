@@ -100,3 +100,28 @@ func TestInventory_AHeldViewDefersTheWholeSet(t *testing.T) {
 		t.Fatalf("closing the last reader left %v deferred", left)
 	}
 }
+
+// The inventory holds the same file under either spelling — the disk scan adds
+// "domain/x.kv", other paths add "x.kv" — so flux membership cannot be keyed by
+// the spelling a caller happened to use. A member removed under one and
+// regained under the other left its set in flux for good, and nothing may mint
+// a torrent for a set in flux.
+func TestInventory_FluxSurvivesARespellingOfTheName(t *testing.T) {
+	const (
+		bare     = "v4.0-accounts.146093750-146403419.kvei"
+		prefixed = "domain/" + bare
+	)
+
+	inv := NewInventory()
+	addLocal(t, inv, bare)
+	inv.RemoveFile(bare)
+	if !inv.IsProducing(prefixed) {
+		t.Fatalf("IsProducing = false right after the removal; the set is in flux")
+	}
+
+	addLocal(t, inv, prefixed)
+
+	if inv.IsProducing(prefixed) {
+		t.Errorf("IsProducing(%q) = true after the member came back; the set is stuck in flux and can never be advertised", prefixed)
+	}
+}
