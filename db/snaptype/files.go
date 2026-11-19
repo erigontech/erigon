@@ -36,53 +36,90 @@ import (
 	"github.com/erigontech/erigon/db/version"
 )
 
-func FileName(version Version, from, to uint64, fileType string) string {
-	if to < from {
-		panic(fmt.Errorf("snap file name to < from: %d < %d", to, from))
+// EpochMarker flags an epoch (era1-aligned) block segment in its file name, as a suffix on the type:
+// v1.0-000000-000008-headers-ep.seg. The marker makes the regime self-describing and independent of
+// the (content) version; decimal files carry no marker. It goes last, not next to the version, so that
+// a lookup mask — whose version is a wildcard, since an index's version may differ from its segment's
+// — cannot match across regimes: the two regimes print the same digits for the same tier index
+// (decimal [1000,2000) and epoch [1024,2048) are both "000001-000002"), and a wildcard sitting where
+// the marker is would swallow it.
+const EpochMarker = "ep"
+
+// fileNameBase is the divisor a file name encodes block numbers with: epoch block segments print
+// block/1024, decimal ones (Bor/Gnosis block segments, and every non-block type) block/1000.
+func fileNameBase(epoch bool) uint64 {
+	if epoch {
+		return 1_024
 	}
-	if to-from < 1000 {
+	return 1_000
+}
+
+func markedType(fileType string, epoch bool) string {
+	if epoch {
+		return fileType + "-" + EpochMarker
+	}
+	return fileType
+}
+
+func FileName(version Version, epoch bool, from, to uint64, fileType string) string {
+	base, spellOut := nameEncoding(epoch, from, to)
+	fileType = markedType(fileType, epoch)
+	if spellOut {
 		return fmt.Sprintf("%s-%09d-%09d-%s", version.String(), from, to, fileType)
 	}
-	return fmt.Sprintf("%s-%06d-%06d-%s", version.String(), from/1_000, to/1_000, fileType)
+	return fmt.Sprintf("%s-%06d-%06d-%s", version.String(), from/base, to/base, fileType)
 }
 
-func FileMask(from, to uint64, fileType string) string {
+func FileMask(epoch bool, from, to uint64, fileType string) string {
+	base, spellOut := nameEncoding(epoch, from, to)
+	fileType = markedType(fileType, epoch)
+	if spellOut {
+		return fmt.Sprintf("*-%09d-%09d-%s", from, to, fileType)
+	}
+	return fmt.Sprintf("*-%06d-%06d-%s", from/base, to/base, fileType)
+}
+
+func nameEncoding(epoch bool, from, to uint64) (base uint64, spellOut bool) {
 	if to < from {
 		panic(fmt.Errorf("snap file name to < from: %d < %d", to, from))
 	}
-	if to-from < 1000 {
-		return fmt.Sprintf("*-%09d-%09d-%s", from, to, fileType)
-	}
-	return fmt.Sprintf("*-%06d-%06d-%s", from/1_000, to/1_000, fileType)
+	base = fileNameBase(epoch)
+	return base, to-from < base
 }
 
-func SegmentFileName(version Version, from, to uint64, t Enum) string {
-	return FileName(version, from, to, t.String()) + ".seg"
-}
-func IdxFileName(version Version, from, to uint64, fType string) string {
-	return FileName(version, from, to, fType) + ".idx"
+func SegmentFileName(version Version, epoch bool, from, to uint64, t Enum) string {
+	return FileName(version, epoch, from, to, t.String()) + ".seg"
 }
 
-func SegmentFileMask(from, to uint64, t Enum) string {
-	return FileMask(from, to, t.String()) + ".seg"
-}
-func IdxFileMask(from, to uint64, fType string) string {
-	return FileMask(from, to, fType) + ".idx"
+func IdxFileName(version Version, epoch bool, from, to uint64, fType string) string {
+	return FileName(version, epoch, from, to, fType) + ".idx"
 }
 
-// FileNameV4 builds a v4 block-snapshot file name using literal
-// %07d-%07d raw block coordinates (no division by 1_000). The
-// 7-digit padding guarantees both endpoints are literally > 6 chars,
-// forcing ParseFileName's dual-mode branch into raw-block
-// interpretation regardless of magnitude.
-func FileNameV4(version Version, from, to uint64, fileType string) string {
-	return fmt.Sprintf("%s-%07d-%07d-%s", version.String(), from, to, fileType)
+func SegmentFileMask(epoch bool, from, to uint64, t Enum) string {
+	return FileMask(epoch, from, to, t.String()) + ".seg"
 }
-func SegmentFileNameV4(version Version, from, to uint64, t Enum) string {
-	return FileNameV4(version, from, to, t.String()) + ".seg"
+
+func IdxFileMask(epoch bool, from, to uint64, fType string) string {
+	return FileMask(epoch, from, to, fType) + ".idx"
 }
-func IdxFileNameV4(version Version, from, to uint64, fType string) string {
-	return FileNameV4(version, from, to, fType) + ".idx"
+
+// FileNameV4 builds a raw-block v4 file name: literal %07d-%07d block
+// coordinates, which ParseFileName always reads as literal.
+func FileNameV4(version Version, epoch bool, from, to uint64, fileType string) string {
+	return fmt.Sprintf("%s-%07d-%07d-%s", version.String(), from, to, markedType(fileType, epoch))
+}
+func SegmentFileNameV4(version Version, epoch bool, from, to uint64, t Enum) string {
+	return FileNameV4(version, epoch, from, to, t.String()) + ".seg"
+}
+func IdxFileNameV4(version Version, epoch bool, from, to uint64, fType string) string {
+	return FileNameV4(version, epoch, from, to, fType) + ".idx"
+}
+
+// IsRawBlockRange reports whether a block range cannot be written in its
+// regime's tier units, so its files take the raw-block v4 form.
+func IsRawBlockRange(epoch bool, from, to uint64) bool {
+	base := fileNameBase(epoch)
+	return from%base != 0 || to%base != 0
 }
 
 func FilterExt(in []FileInfo, expectExt string) (out []FileInfo) {
@@ -132,7 +169,7 @@ func FilesWithExt(dir string, expectExt string) ([]FileInfo, error) {
 
 func IsCorrectFileName(name string) bool {
 	parts := strings.Split(name, "-")
-	return len(parts) == 4
+	return len(parts) == 4 || len(parts) == 5
 }
 
 // check that filename w/o ext matches pattern: "<any>.<num>-<num>"
@@ -222,7 +259,13 @@ func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bo
 		if ok {
 			res.CaplinTypeString = res.Type.Name()
 		}
-	} else { // 1-2-bodies
+	} else { // 1-2-bodies  (or  1-2-bodies-ep for epoch)
+		// epoch (era1-aligned) block segments carry the "ep" marker as a type suffix; it makes the
+		// regime self-describing, independent of the version.
+		if trimmed, found := strings.CutSuffix(croppedFileName, "-"+EpochMarker); found {
+			res.Epoch = true
+			croppedFileName = trimmed
+		}
 		fromStr, rest, ok := strings.Cut(croppedFileName, "-")
 		if !ok || fromStr == "" {
 			return res, false, false
@@ -240,25 +283,13 @@ func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bo
 		if err != nil {
 			return res, false, false
 		}
-		// Dual-mode coordinate interpretation:
-		//   - Legacy rounded form: both strings are ≤6 chars (the
-		//     mainnet/sepolia 6-char zero-padded convention plus
-		//     short-form variants like "1-2"); represent steps; block
-		//     = step * 1000.
-		//   - Aligned literal form: either string is >6 chars (block
-		//     numbers past 1M with no padding); represents block
-		//     coordinates directly (no multiplier).
-		// The 6-char-or-less width is the legacy contract; new
-		// block/slot-aligned producers writing past-1M block numbers
-		// automatically fall into the literal branch. Devnet-scale
-		// aligned producers (blocks < 1M) need to zero-pad to >6
-		// chars to disambiguate. See
-		// memory/block-slot-aligned-storage-model-2026-05-24.
+		// Two short coordinates are tier indices in the regime's base; anything
+		// wider is literal block numbers (sub-base, raw-block v4, aligned past 1M).
+		multiplier := uint64(1)
 		if len(fromStr) <= 6 && len(toStr) <= 6 {
-			from *= 1_000
-			to *= 1_000
+			multiplier = fileNameBase(res.Epoch)
 		}
-		res.From, res.To, res.TypeString, res.CaplinTypeString = uint64(from), uint64(to), typeString, typeString
+		res.From, res.To, res.TypeString, res.CaplinTypeString = uint64(from)*multiplier, uint64(to)*multiplier, typeString, typeString
 		res.Type, ok = ParseFileType(typeString)
 		if ok {
 			res.CaplinTypeString = res.Type.Name()
@@ -360,9 +391,15 @@ func IsSeedableExtension(name string) bool {
 //   - avoiding having too much files:
 //     more files(shards) - means "more metadata", "more lookups for non-indexed queries", "more dictionaries", "more bittorrent connections", ...
 //     less files - means small files will be removed after merge (no peers for this files).
-const Erigon2OldMergeLimit = 500_000
-const Erigon2MergeLimit = 100_000
-const CaplinMergeLimit = 10_000
+const (
+	Erigon2OldMergeLimit = 500_000
+	Erigon2MergeLimit    = 100_000
+	// EpochMergeLimit is the frozen (top-tier) size of epoch-rounded block segments: 64 era1
+	// files of 8192 blocks each.
+	EpochMergeLimit       = 524_288
+	CaplinMergeLimit      = 10_000
+	Erigon2MinSegmentSize = 1_000
+)
 
 // MergedDirName holds files a merge has superseded. Peers that
 // handshaked on an earlier manifest generation still ask for these by
@@ -372,9 +409,46 @@ const CaplinMergeLimit = 10_000
 // which is what takes the file out of the canonical set.
 const MergedDirName = ".merged"
 
-const Erigon2MinSegmentSize = 1_000
+// EpochMinSegmentSize is the produce/round-down granularity of epoch-rounded segments
+// (the smallest tier, 2^10), analogous to Erigon2MinSegmentSize for the decimal scheme.
+const EpochMinSegmentSize = 1_024
+
+func MinSegmentSize(epoch bool) uint64 {
+	if epoch {
+		return EpochMinSegmentSize
+	}
+	return Erigon2MinSegmentSize
+}
 
 var MergeSteps = []uint64{100_000, 10_000}
+
+// EpochMergeSteps are the merge targets (largest first) for epoch-rounded segments: the
+// 1024-block produce tier merges up through 8192 (one era1 file), 65536, to 524288.
+var EpochMergeSteps = []uint64{524_288, 65_536, 8_192}
+
+// epochTypes is the set of segment types eligible for the epoch (era1-aligned) layout — the core eth
+// block segments. Whether a given file/production actually uses epoch is decided per chain (see
+// snaptype2.RegimeFor); this set only gates which types can ever be epoch. Written only at init.
+var epochTypes = map[Enum]bool{}
+
+// RegisterEpochType marks a segment type as epoch-eligible.
+func RegisterEpochType(t Enum) { epochTypes[t] = true }
+
+// EpochRegimeMismatch reports whether snapshot file `name` belongs to the block-segment regime
+// opposite to epochOn, so a chain in that regime must skip it: an epoch chain skips decimal
+// (no "ep" marker) block files and a decimal chain skips epoch ("ep"-marked) block files. Files
+// that are not core block segments (state, Caplin, Bor, salt) never mismatch.
+func EpochRegimeMismatch(name string, epochOn bool) bool {
+	fi, stateFile, ok := ParseFileName("", name)
+	if !ok || stateFile || fi.Type == nil {
+		return false
+	}
+	enum := fi.Type.Enum()
+	if enum == Unknown || !epochTypes[enum] {
+		return false
+	}
+	return fi.Epoch != epochOn
+}
 
 // FileInfo - parsed file metadata
 type FileInfo struct {
@@ -382,6 +456,7 @@ type FileInfo struct {
 	From, To        uint64
 	name, Path, Ext string
 	Type            Type
+	Epoch           bool // epoch (era1-aligned, "ep"-marked, block/1024) vs decimal (block/1000)
 
 	CaplinTypeString string // part of file-name - without version, range, ext
 	TypeString       string
@@ -395,7 +470,7 @@ func (f FileInfo) Base() string { return path.Base(f.Path) }
 func (f FileInfo) Len() uint64  { return f.To - f.From }
 
 // IsRawBlock reports whether this FileInfo sits on a raw-block
-// boundary (either endpoint non-aligned to Erigon2MinSegmentSize).
+// boundary (either endpoint non-aligned to its regime's name base).
 // Sentinel for the block-side v4 file classes emitted under the
 // two-v4-then-merge lifecycle: v4 #1 has aligned From and mid-chunk
 // To (unwind emission at target+1); v4 #2 has mid-chunk From and
@@ -403,7 +478,7 @@ func (f FileInfo) Len() uint64  { return f.To - f.From }
 // classify as v4 so the merge scheduler and read-side treat them
 // uniformly.
 func (f FileInfo) IsRawBlock() bool {
-	return f.From%Erigon2MinSegmentSize != 0 || f.To%Erigon2MinSegmentSize != 0
+	return IsRawBlockRange(f.Epoch, f.From, f.To)
 }
 
 func (f FileInfo) GetRange() (from, to uint64) { return f.From, f.To }
@@ -425,24 +500,22 @@ func (f FileInfo) CompareTo(o FileInfo) int {
 	return strings.Compare(f.name, o.name)
 }
 
+// As returns the same block range and version as f, for a different type. The name must come from
+// FileName: an epoch block segment encodes block/1024, and a hand-rolled /1000 here would address a
+// different range for every segment whose two encodings disagree (any tier from 8192 up).
 func (f FileInfo) As(t Type) FileInfo {
 	if f.To < f.From {
 		panic(fmt.Errorf("file info To < From: %d < %d", f.To, f.From))
 	}
-	// Literal block coordinates whenever the range cannot be written as
-	// whole thousands: raw-block v4 endpoints and sub-1000 ranges both
-	// parse through ParseFileName's literal branch.
 	var name string
-	switch {
-	case f.IsRawBlock():
-		name = fmt.Sprintf("%s-%07d-%07d-%s%s", f.Version.String(), f.From, f.To, t, f.Ext)
-	case f.To-f.From < 1_000:
-		name = fmt.Sprintf("%s-%09d-%09d-%s%s", f.Version.String(), f.From, f.To, t, f.Ext)
-	default:
-		name = fmt.Sprintf("%s-%06d-%06d-%s%s", f.Version.String(), f.From/1_000, f.To/1_000, t, f.Ext)
+	if f.IsRawBlock() {
+		name = fmt.Sprintf("%s-%07d-%07d-%s%s", f.Version.String(), f.From, f.To, markedType(t.Name(), f.Epoch), f.Ext)
+	} else {
+		name = FileName(f.Version, f.Epoch, f.From, f.To, t.Name()) + f.Ext
 	}
 	return FileInfo{
 		Version: f.Version,
+		Epoch:   f.Epoch,
 		From:    f.From,
 		To:      f.To,
 		Ext:     f.Ext,

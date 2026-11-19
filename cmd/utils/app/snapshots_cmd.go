@@ -3315,6 +3315,17 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 
 	chainConfig := fromdb.ChainConfig(chainDB)
 
+	// Most commands here run without the datadir lock, possibly beside a node, so they must not convert.
+	var unconverted bool
+	if unconverted, err = freezeblocks.EpochMigrationPending(ctx, chainDB, dirs, chainConfig); err != nil {
+		return
+	}
+	if unconverted {
+		err = fmt.Errorf("datadir %s has block segments still to convert to epoch: start erigon once (or run `erigon seg retire --datadir=%s`) to convert them",
+			dirs.DataDir, dirs.DataDir)
+		return
+	}
+
 	res.BlockSnaps = blocksnapshots.NewRoSnapshots(cfg, dirs.Snap, logger)
 	if err = res.BlockSnaps.OpenFolder(); err != nil {
 		return
@@ -3567,6 +3578,14 @@ func doUnmerge(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) erro
 	logger.Info("number of elements", "source", sourcefile, "count", decomp.Count())
 
 	blockFrom, blockTo := info.From, info.To
+
+	step := uint64(snaptype.Erigon2MinSegmentSize)
+	if info.Epoch {
+		step = snaptype.EpochMinSegmentSize
+	}
+	if segLen := info.To - info.From; step > segLen {
+		step = segLen
+	}
 	var compressor *seg.Compressor
 	compresCfg := seg.DefaultCfg
 	workers := estimate.CompressSnapshot.Workers()
@@ -3576,7 +3595,7 @@ func doUnmerge(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) erro
 	switch {
 	case info.Type.Enum() == snaptype2.Enums.Headers || info.Type.Enum() == snaptype2.Enums.Bodies:
 		for g.HasNext() {
-			if blockFrom%1000 == 0 {
+			if blockFrom%step == 0 {
 				if compressor != nil {
 					if err := compressor.Compress(); err != nil {
 						return err
@@ -3584,7 +3603,7 @@ func doUnmerge(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) erro
 					compressor.Close()
 				}
 
-				unmerged_fileinfo := info.Type.FileInfo(dirs.Snap, blockFrom, blockFrom+1000)
+				unmerged_fileinfo := info.Type.FileInfo(dirs.Snap, info.Epoch, blockFrom, blockFrom+step)
 				compressor, err = seg.NewCompressor(ctx, "unmerge", unmerged_fileinfo.Path, dirs.Tmp, compresCfg, log.LvlTrace, logger)
 				if err != nil {
 					return err
@@ -3608,8 +3627,8 @@ func doUnmerge(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) erro
 		return fmt.Errorf("unsupported type %s", info.Type.Enum().String())
 	default:
 		// tx unmerge
-		for ; blockFrom < blockTo; blockFrom += 1000 {
-			um_fileinfo := snaptype2.Enums.Bodies.Type().FileInfo(dirs.Snap, blockFrom, blockFrom+1000)
+		for ; blockFrom < blockTo; blockFrom += step {
+			um_fileinfo := snaptype2.Enums.Bodies.Type().FileInfo(dirs.Snap, info.Epoch, blockFrom, blockFrom+step)
 			bodiesSegment, err := seg.NewDecompressor(um_fileinfo.Path)
 			if err != nil {
 				return err
@@ -3679,6 +3698,14 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 	defer db.Close()
 	chainConfig := fromdb.ChainConfig(db)
 	cfg := ethconfig.NewSnapCfg(false, true, true, chainConfig.ChainName)
+
+	// The caller holds the datadir lock, so this is the one command here that converts.
+	if err := freezeblocks.CheckLegacyDownloadFinished(db, dirs, chainConfig); err != nil {
+		return err
+	}
+	if err := freezeblocks.MigrateDecimalToEpoch(ctx, dirs, db, chainConfig, estimate.CompressSnapshot.Workers(), logger); err != nil {
+		return err
+	}
 
 	res, clean, err := openSnaps(ctx, cfg, dirs, db, logger)
 	caplinSnaps, caplinStateSnaps, br, agg := res.CaplinSnaps, res.CaplinStateSnaps, res.BlockRetire, res.Aggregator

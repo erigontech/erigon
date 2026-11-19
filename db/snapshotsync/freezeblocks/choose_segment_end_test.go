@@ -44,18 +44,18 @@ func newTestCfg(aligned bool) *snapcfg.Cfg {
 }
 
 func TestChooseSegmentEnd_LegacyRoundsDownToNearest1k(t *testing.T) {
-	// Mid-merge-segment request: from=99_000, to=99_500 (within the
+	// Mid-merge-segment request: from=98_000, to=99_500 (within the
 	// default 100_000 merge segment, not on a 1k boundary). Legacy
 	// mode rounds DOWN to 99_000; aligned mode preserves 99_500.
 	cfg := newTestCfg(false)
-	got := chooseSegmentEnd(99_000, 99_500, snaptype2.Enums.Headers, cfg)
+	got := chooseSegmentEnd(false, 98_000, 99_500, snaptype2.Enums.Headers, cfg)
 	require.Equal(t, uint64(99_000), got,
 		"legacy mode rounds DOWN to nearest 1k")
 }
 
 func TestChooseSegmentEnd_AlignedReturnsLiteralBlock(t *testing.T) {
 	cfg := newTestCfg(true)
-	got := chooseSegmentEnd(99_000, 99_500, snaptype2.Enums.Headers, cfg)
+	got := chooseSegmentEnd(false, 99_000, 99_500, snaptype2.Enums.Headers, cfg)
 	require.Equal(t, uint64(99_500), got,
 		"aligned mode preserves the literal block coordinate")
 }
@@ -66,8 +66,8 @@ func TestChooseSegmentEnd_LegacyAtMergeBoundaryNoRoundingChange(t *testing.T) {
 	// return 100_000.
 	cfgLegacy := newTestCfg(false)
 	cfgAligned := newTestCfg(true)
-	require.Equal(t, uint64(100_000), chooseSegmentEnd(0, 100_000, snaptype2.Enums.Headers, cfgLegacy))
-	require.Equal(t, uint64(100_000), chooseSegmentEnd(0, 100_000, snaptype2.Enums.Headers, cfgAligned))
+	require.Equal(t, uint64(100_000), chooseSegmentEnd(false, 0, 100_000, snaptype2.Enums.Headers, cfgLegacy))
+	require.Equal(t, uint64(100_000), chooseSegmentEnd(false, 0, 100_000, snaptype2.Enums.Headers, cfgAligned))
 }
 
 func TestChooseSegmentEnd_LegacyBelowMinSegmentSizeReturnsTo(t *testing.T) {
@@ -76,8 +76,8 @@ func TestChooseSegmentEnd_LegacyBelowMinSegmentSizeReturnsTo(t *testing.T) {
 	// returns the literal too — both modes agree here.
 	cfgLegacy := newTestCfg(false)
 	cfgAligned := newTestCfg(true)
-	require.Equal(t, uint64(500), chooseSegmentEnd(0, 500, snaptype2.Enums.Headers, cfgLegacy))
-	require.Equal(t, uint64(500), chooseSegmentEnd(0, 500, snaptype2.Enums.Headers, cfgAligned))
+	require.Equal(t, uint64(500), chooseSegmentEnd(false, 0, 500, snaptype2.Enums.Headers, cfgLegacy))
+	require.Equal(t, uint64(500), chooseSegmentEnd(false, 0, 500, snaptype2.Enums.Headers, cfgAligned))
 }
 
 func TestChooseSegmentEnd_AlignedClampsToMergeBoundary(t *testing.T) {
@@ -89,7 +89,7 @@ func TestChooseSegmentEnd_AlignedClampsToMergeBoundary(t *testing.T) {
 	// preserves the boundary (no rounding needed since 100_000 is
 	// already aligned).
 	cfg := newTestCfg(true)
-	got := chooseSegmentEnd(0, 150_000, snaptype2.Enums.Headers, cfg)
+	got := chooseSegmentEnd(false, 0, 150_000, snaptype2.Enums.Headers, cfg)
 	require.Equal(t, uint64(100_000), got,
 		"aligned mode still clamps to merge boundary")
 }
@@ -101,8 +101,8 @@ func TestChooseSegmentEnd_AlignedSecondSegmentPreservesLiteral(t *testing.T) {
 	// Legacy: round 199_500 down to 199_000.
 	cfgAligned := newTestCfg(true)
 	cfgLegacy := newTestCfg(false)
-	require.Equal(t, uint64(199_500), chooseSegmentEnd(100_000, 199_500, snaptype2.Enums.Headers, cfgAligned))
-	require.Equal(t, uint64(199_000), chooseSegmentEnd(100_000, 199_500, snaptype2.Enums.Headers, cfgLegacy))
+	require.Equal(t, uint64(199_500), chooseSegmentEnd(false, 100_000, 199_500, snaptype2.Enums.Headers, cfgAligned))
+	require.Equal(t, uint64(199_000), chooseSegmentEnd(false, 100_000, 199_500, snaptype2.Enums.Headers, cfgLegacy))
 }
 
 func TestChooseSegmentEnd_DefaultCfgPreservesLegacyBehavior(t *testing.T) {
@@ -110,5 +110,5 @@ func TestChooseSegmentEnd_DefaultCfgPreservesLegacyBehavior(t *testing.T) {
 	// (zero value false) behaves as legacy. Guards the
 	// "no behaviour change" property on existing chains.
 	cfg := &snapcfg.Cfg{}
-	require.Equal(t, uint64(99_000), chooseSegmentEnd(99_000, 99_500, snaptype.Unknown, cfg))
+	require.Equal(t, uint64(99_000), chooseSegmentEnd(false, 98_000, 99_500, snaptype.Unknown, cfg))
 }

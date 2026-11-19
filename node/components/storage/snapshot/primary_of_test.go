@@ -29,6 +29,7 @@ func TestPrimaryOfAgreesWithMembership(t *testing.T) {
 		"history/v2.1-accounts.392-394.v",
 		"idx/v3.1-accounts.392-394.ef",
 		"v1.1-000000-000500-headers.seg",
+		"v1.1-000008-000016-transactions-ep.seg",
 	} {
 		members, ok := Members(primary)
 		require.True(t, ok, primary)

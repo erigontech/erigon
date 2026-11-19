@@ -48,7 +48,7 @@ func TestOpenRoSnapshotsWithOverrides(t *testing.T) {
 	// The staged variant of the second range lives in an isolated dir.
 	createTestSegmentFile(t, 10_000, 20_000, headers.Enum(), stagingDir, version.V1_0, logger)
 
-	stagedSeg := filepath.Join(stagingDir, snaptype.SegmentFileName(version.V1_0, 10_000, 20_000, headers.Enum()))
+	stagedSeg := filepath.Join(stagingDir, snaptype.SegmentFileName(version.V1_0, false, 10_000, 20_000, headers.Enum()))
 
 	s, err := OpenRoSnapshotsWithOverrides(cfg, liveDir, []string{stagedSeg}, []snaptype.Type{headers}, headers, true, logger)
 	require.NoError(t, err)
@@ -75,7 +75,7 @@ func TestOpenRoSnapshotsWithOverrides_NoCoveringRange(t *testing.T) {
 	// A staged segment for a range with no live counterpart.
 	createTestSegmentFile(t, 20_000, 30_000, headers.Enum(), stagingDir, version.V1_0, logger)
 
-	stagedSeg := filepath.Join(stagingDir, snaptype.SegmentFileName(version.V1_0, 20_000, 30_000, headers.Enum()))
+	stagedSeg := filepath.Join(stagingDir, snaptype.SegmentFileName(version.V1_0, false, 20_000, 30_000, headers.Enum()))
 
 	_, err := OpenRoSnapshotsWithOverrides(cfg, liveDir, []string{stagedSeg}, []snaptype.Type{headers}, headers, true, logger)
 	require.ErrorContains(t, err, "no live")

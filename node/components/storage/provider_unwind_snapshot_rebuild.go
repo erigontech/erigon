@@ -145,7 +145,7 @@ func (p *Provider) rebuildBlockStraddles(ctx context.Context, tx kv.RwTx, toBloc
 			// the straddle (FromBlock ≤ toBlock) — queue it here
 			// so the stale .seg doesn't survive the swap.
 			toRemoveStraddles = append(toRemoveStraddles, &storageSnapshotFileRef{Name: straddle.Name()})
-			for _, idxName := range straddle.Type.IdxFileNames(straddle.From, straddle.To) {
+			for _, idxName := range straddle.Type.IdxFileNames(straddle.Epoch, straddle.From, straddle.To) {
 				toRemoveStraddles = append(toRemoveStraddles, &storageSnapshotFileRef{Name: idxName})
 			}
 			continue
@@ -160,7 +160,7 @@ func (p *Provider) rebuildBlockStraddles(ctx context.Context, tx kv.RwTx, toBloc
 			return nil, nil, fmt.Errorf("rebuild %s straddle (%s → newTo=%d): %w", s.name, straddle.Name(), newToBlock, rerr)
 		}
 		rebuildPaths = append(rebuildPaths, newFI.Path)
-		for _, idxName := range newFI.Type.IdxFileNames(newFI.From, newFI.To) {
+		for _, idxName := range newFI.Type.IdxFileNames(newFI.Epoch, newFI.From, newFI.To) {
 			rebuildPaths = append(rebuildPaths, filepath.Join(newFI.Dir(), idxName))
 		}
 		// Inventory write-through: without this the LifecycleDriver's
@@ -181,7 +181,7 @@ func (p *Provider) rebuildBlockStraddles(ctx context.Context, tx kv.RwTx, toBloc
 			}
 		}
 		toRemoveStraddles = append(toRemoveStraddles, &storageSnapshotFileRef{Name: straddle.Name()})
-		for _, idxName := range straddle.Type.IdxFileNames(straddle.From, straddle.To) {
+		for _, idxName := range straddle.Type.IdxFileNames(straddle.Epoch, straddle.From, straddle.To) {
 			toRemoveStraddles = append(toRemoveStraddles, &storageSnapshotFileRef{Name: idxName})
 		}
 	}

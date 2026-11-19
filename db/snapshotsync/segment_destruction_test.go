@@ -38,12 +38,12 @@ func TestCloseAndRemoveFiles_RemovesIndexesItNeverOpened(t *testing.T) {
 
 	createTestSegmentFile(t, 0, 1000, snaptype2.Headers.Enum(), dir, ver, logger)
 
-	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, 0, 1000, snaptype2.Headers.Enum()))
-	idxPath := filepath.Join(dir, snaptype.IdxFileName(ver, 0, 1000, snaptype2.Headers.Enum().String()))
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, false, 0, 1000, snaptype2.Headers.Enum()))
+	idxPath := filepath.Join(dir, snaptype.IdxFileName(ver, false, 0, 1000, snaptype2.Headers.Enum().String()))
 	require.FileExists(t, segPath)
 	require.FileExists(t, idxPath)
 
-	s := NewDirtySegment(snaptype2.Headers, ver, 0, 1000, false)
+	s := NewDirtySegment(snaptype2.Headers, ver, false, 0, 1000, false)
 	require.NoError(t, s.Open(dir), "the segment opens its data without its indexes")
 
 	s.closeAndRemoveFiles()
@@ -61,9 +61,9 @@ func TestSegmentSetMemberPaths_NamesIndexesNoHandleWasHeldOn(t *testing.T) {
 	ver := snaptype2.Headers.Versions().Current
 
 	createTestSegmentFile(t, 0, 1000, snaptype2.Headers.Enum(), dir, ver, logger)
-	idxName := snaptype.IdxFileName(ver, 0, 1000, snaptype2.Headers.Enum().String())
+	idxName := snaptype.IdxFileName(ver, false, 0, 1000, snaptype2.Headers.Enum().String())
 
-	s := NewDirtySegment(snaptype2.Headers, ver, 0, 1000, false)
+	s := NewDirtySegment(snaptype2.Headers, ver, false, 0, 1000, false)
 	require.NoError(t, s.Open(dir))
 
 	require.Contains(t, s.SetMemberPaths(dir), idxName,

@@ -46,9 +46,9 @@ func openUnindexedSegment(t *testing.T, dirs datadir.Dirs, logger log.Logger) (*
 
 	createTestSegmentFile(t, 0, 1_000, snaptype2.Headers.Enum(), dirs.Snap, version.V1_0, logger)
 	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap,
-		snaptype.IdxFileName(version.V1_0, 0, 1_000, snaptype2.Headers.Enum().String()))))
+		snaptype.IdxFileName(version.V1_0, false, 0, 1_000, snaptype2.Headers.Enum().String()))))
 
-	names := snaptype2.Headers.IdxFileNames(0, 1_000)
+	names := snaptype2.Headers.IdxFileNames(false, 0, 1_000)
 	require.Len(t, names, 1)
 	idxPath := filepath.Join(dirs.Snap, names[0])
 	require.NoFileExists(t, idxPath)

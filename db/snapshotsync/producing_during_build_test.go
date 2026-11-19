@@ -86,7 +86,7 @@ func TestBuildMissedIndices_MarksItsIndexesWhileWriting(t *testing.T) {
 
 	createTestSegmentFile(t, 0, 1_000, snaptype2.Headers.Enum(), dirs.Snap, version.V1_0, logger)
 	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap,
-		snaptype.IdxFileName(version.V1_0, 0, 1_000, snaptype2.Headers.Enum().String()))))
+		snaptype.IdxFileName(version.V1_0, false, 0, 1_000, snaptype2.Headers.Enum().String()))))
 
 	s := NewBaseRoSnapshots(
 		ethconfig.BlocksFreezing{ChainName: networkname.Mainnet},
@@ -100,7 +100,7 @@ func TestBuildMissedIndices_MarksItsIndexesWhileWriting(t *testing.T) {
 	_, err = s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
 	require.NoError(t, err)
 
-	want := snaptype2.Headers.IdxFileNames(0, 1_000)
+	want := snaptype2.Headers.IdxFileNames(false, 0, 1_000)
 	require.Subset(t, marks.marked, want,
 		"the index being written must be declared before anything can hash it")
 	require.Empty(t, marks.stillOpen(),

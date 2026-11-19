@@ -199,7 +199,7 @@ func blockIndexes(info snaptype.FileInfo) []SetMember {
 		return nil
 	}
 	var out []SetMember
-	for _, name := range t.IdxFileNames(info.From, info.To) {
+	for _, name := range t.IdxFileNames(info.Epoch, info.From, info.To) {
 		out = append(out, SetMember{Name: name, Role: RoleAccessor})
 	}
 	return out
@@ -218,7 +218,8 @@ func PrimaryOf(member string) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		return t.Enum().FileName(key.From, key.To), true
+		info, _, _ := snaptype.ParseFileName("", member)
+		return t.Enum().FileName(info.Epoch, key.From, key.To), true
 	}
 	ver, ok := primaryVersion(key.Type, key.Primary)
 	if !ok {

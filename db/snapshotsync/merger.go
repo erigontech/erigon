@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/common/background"
@@ -42,6 +41,9 @@ func (m *Merger) DisableFsync() { m.noFsync = true }
 func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toMerge []Range) {
 	cfg := m.snCfg
 
+	epoch := snaptype2.RegimeFor(m.chainConfig)
+	minSeg := snaptype.MinSegmentSize(epoch)
+
 	// Ranges within MergeMinAgeSteps of the frontier are held back so peers
 	// can finish downloading them before they are consolidated away,
 	// mirroring the state-side clamp in Aggregator.mergeLoop; block files
@@ -51,7 +53,7 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toM
 	holdNearFrontier := dbg.MergeMinAgeSteps > 0
 	var mergeCeiling uint64
 	if holdNearFrontier {
-		clamp := uint64(dbg.MergeMinAgeSteps) * snaptype.Erigon2MinSegmentSize
+		clamp := uint64(dbg.MergeMinAgeSteps) * minSeg
 		if maxBlockNum > clamp {
 			mergeCeiling = maxBlockNum - clamp
 		}
@@ -62,7 +64,7 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toM
 	// internal boundary — the two-v4-then-merge lifecycle output on
 	// the block side. Both sub-files must exist (v4 #1 from unwind,
 	// v4 #2 from retire's tail); together they consolidate into the
-	// standard 1000-aligned .seg via the same merger pipeline that
+	// standard aligned .seg via the same merger pipeline that
 	// handles wider consolidation.
 	for i := 0; i+1 < len(currentRanges); i++ {
 		a := currentRanges[i]
@@ -70,15 +72,15 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toM
 		if a.To() != b.From() {
 			continue
 		}
-		if a.From()%snaptype.Erigon2MinSegmentSize != 0 || b.To()%snaptype.Erigon2MinSegmentSize != 0 {
+		if a.From()%minSeg != 0 || b.To()%minSeg != 0 {
 			continue
 		}
-		if a.To()%snaptype.Erigon2MinSegmentSize == 0 {
+		if a.To()%minSeg == 0 {
 			// Internal boundary is aligned — not a v4 pair. Legacy
 			// wider-merge algorithm below handles this case.
 			continue
 		}
-		if b.To()-a.From() != snaptype.Erigon2MinSegmentSize {
+		if b.To()-a.From() != minSeg {
 			continue
 		}
 		if holdNearFrontier && b.To() > mergeCeiling {
@@ -92,11 +94,11 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toM
 		if holdNearFrontier && r.To() > mergeCeiling {
 			continue
 		}
-		mergeLimit := cfg.MergeLimit(snaptype.Unknown, r.From())
+		mergeLimit := cfg.MergeLimit(snaptype.Unknown, epoch, r.From())
 		if r.To()-r.From() >= mergeLimit {
 			continue
 		}
-		for _, span := range snapcfg.MergeStepsFromCfg(cfg, snaptype.Unknown, r.From()) {
+		for _, span := range snapcfg.MergeStepsFromCfg(cfg, snaptype.Unknown, epoch, r.From()) {
 			if r.To()%span != 0 {
 				continue
 			}
@@ -163,6 +165,16 @@ func (m *Merger) filesByRangeOfType(view *View, from, to uint64, snapshotType sn
 	return
 }
 
+// removeMergeOutput deletes a merge target with its indexes and torrent files.
+func removeMergeOutput(sn snaptype.FileInfo) {
+	_ = dir.RemoveFile(sn.Path)
+	_ = dir.RemoveFile(sn.Path + ".torrent")
+	for _, idx := range sn.Type.IdxFileNames(sn.Epoch, sn.From, sn.To) {
+		_ = dir.RemoveFile(filepath.Join(sn.Dir(), idx))
+		_ = dir.RemoveFile(filepath.Join(sn.Dir(), idx+".torrent"))
+	}
+}
+
 func (m *Merger) mergeSubSegment(
 	ctx context.Context,
 	v *View,
@@ -179,18 +191,7 @@ func (m *Merger) mergeSubSegment(
 			}
 		}
 		if err != nil {
-			f := sn.Path
-			_ = dir.RemoveFile(f)
-			_ = dir.RemoveFile(f + ".torrent")
-			ext := filepath.Ext(f)
-			withoutExt := f[:len(f)-len(ext)]
-			_ = dir.RemoveFile(withoutExt + ".idx")
-			_ = dir.RemoveFile(withoutExt + ".idx.torrent")
-			isTxnType := strings.HasSuffix(withoutExt, snaptype2.Transactions.Name())
-			if isTxnType {
-				_ = dir.RemoveFile(withoutExt + "-to-block.idx")
-				_ = dir.RemoveFile(withoutExt + "-to-block.idx.torrent")
-			}
+			removeMergeOutput(sn)
 		}
 	}()
 	if len(toMerge) == 0 {
@@ -295,11 +296,12 @@ func (m *Merger) Merge(
 		}
 
 		produced := make([]*DirtySegment, 0, len(snapTypes))
+		epoch := snaptype2.RegimeFor(m.chainConfig)
 		for _, t := range snapTypes {
 			newDirtySegment, err := m.mergeSubSegment(
 				ctx,
 				v,
-				t.FileInfo(snapDir, r.From(), r.To()),
+				t.FileInfo(snapDir, epoch, r.From(), r.To()),
 				toMerge[t.Enum()],
 				snapDir,
 				doIndex,
@@ -474,6 +476,7 @@ func (m *Merger) merge(ctx context.Context, v *View, toMerge []*DirtySegment, ta
 	sn := &DirtySegment{
 		segType: targetFile.Type,
 		version: targetFile.Version,
+		epoch:   targetFile.Epoch,
 		Range:   Range{targetFile.From, targetFile.To},
 		frozen:  m.snCfg.IsFrozen(targetFile),
 	}

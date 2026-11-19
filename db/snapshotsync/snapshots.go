@@ -167,9 +167,13 @@ func findOverlapsInGroup[T SortedRange](group []T) (res []T, overlapped []T) {
 	return res, overlapped
 }
 
-func CanRetire(from, to uint64, snapType snaptype.Enum, snCfg *snapcfg.Cfg, retireStep uint64) (blockFrom, blockTo uint64, can bool) {
+func CanRetire(epoch bool, from, to uint64, snapType snaptype.Enum, snCfg *snapcfg.Cfg, retireStep uint64) (blockFrom, blockTo uint64, can bool) {
 	if to <= from {
 		return
+	}
+	// The epoch ladder is 1024 -> 8192 -> 65536 -> 524288; retireStep can lower only its smallest tier.
+	if epoch {
+		return canRetireEpoch(from, to, epochMinSegmentSize(retireStep))
 	}
 	if retireStep == 0 {
 		retireStep = 1_000
@@ -177,7 +181,7 @@ func CanRetire(from, to uint64, snapType snaptype.Enum, snCfg *snapcfg.Cfg, reti
 	blockFrom = (from / retireStep) * retireStep
 	roundedToRetireStep := (to / retireStep) * retireStep
 	maxJump := retireStep
-	mergeLimit := snapcfg.MergeLimitFromCfg(snCfg, snapType, blockFrom)
+	mergeLimit := snapcfg.MergeLimitFromCfg(snCfg, snapType, epoch, blockFrom)
 	switch {
 	case blockFrom%mergeLimit == 0:
 		maxJump = mergeLimit
@@ -200,6 +204,46 @@ func CanRetire(from, to uint64, snapType snaptype.Enum, snCfg *snapcfg.Cfg, reti
 		blockTo = blockFrom
 	}
 	return blockFrom, blockTo, blockTo-blockFrom >= retireStep
+}
+
+// canRetireEpoch is CanRetire's epoch-rounded variant: the ladder is 1024 -> 8192 -> 65536
+// -> 524288 (era1-derived) instead of the decimal 1k/10k/100k/mergeLimit.
+// epochMinSegmentSize resolves the smallest epoch tier to produce. retireStep may lower it below the
+// 1024 default, but only to a power of two that still divides the 8192 era1 tier — a step that never
+// lines up with a merge span would strand its segments below the ladder forever.
+func epochMinSegmentSize(retireStep uint64) uint64 {
+	era1 := snaptype.EpochMergeSteps[len(snaptype.EpochMergeSteps)-1]
+	if retireStep == 0 || retireStep > snaptype.EpochMinSegmentSize || era1%retireStep != 0 ||
+		retireStep&(retireStep-1) != 0 {
+		return snaptype.EpochMinSegmentSize
+	}
+	return retireStep
+}
+
+func canRetireEpoch(from, to, minSize uint64) (blockFrom, blockTo uint64, can bool) {
+	blockFrom = (from / minSize) * minSize
+	roundedTo := (to / minSize) * minSize
+
+	maxJump := minSize
+	for _, step := range snaptype.EpochMergeSteps { // largest first
+		if blockFrom%step == 0 {
+			maxJump = step
+			break
+		}
+	}
+
+	jump := min(maxJump, roundedTo-blockFrom)
+	blockTo = blockFrom
+	for _, step := range snaptype.EpochMergeSteps { // only next segment sizes are allowed
+		if jump >= step {
+			blockTo = blockFrom + step
+			break
+		}
+	}
+	if blockTo == blockFrom && jump >= minSize {
+		blockTo = blockFrom + minSize
+	}
+	return blockFrom, blockTo, blockTo-blockFrom >= minSize
 }
 
 type Range struct {
@@ -225,6 +269,7 @@ type DirtySegment struct {
 	indexes []*recsplit.Index
 	segType snaptype.Type
 	version snaptype.Version
+	epoch   bool // era1-aligned ("ep"-marked, block/1024) vs decimal (block/1000)
 
 	frozen bool
 
@@ -233,10 +278,11 @@ type DirtySegment struct {
 	keepIdxFiles atomic.Bool
 }
 
-func NewDirtySegment(segType snaptype.Type, version snaptype.Version, from uint64, to uint64, frozen bool) *DirtySegment {
+func NewDirtySegment(segType snaptype.Type, version snaptype.Version, epoch bool, from uint64, to uint64, frozen bool) *DirtySegment {
 	return &DirtySegment{
 		segType: segType,
 		version: version,
+		epoch:   epoch,
 		Range:   Range{from, to},
 		frozen:  frozen,
 	}
@@ -325,7 +371,7 @@ func (s *DirtySegment) FileName() string {
 	if s.Decompressor != nil {
 		return s.Decompressor.FileName()
 	}
-	return s.Type().FileName(s.version, s.from, s.to)
+	return s.Type().FileName(s.version, s.epoch, s.from, s.to)
 }
 
 func (s *DirtySegment) FilePaths(basePath string) (relativePaths []string) {
@@ -488,7 +534,7 @@ func indexFileOnDisk(dir string, names []string) (string, bool) {
 }
 
 func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []string) (err error) {
-	if len(s.Type().IdxFileNames(s.from, s.to)) == 0 {
+	if len(s.Type().IdxFileNames(s.epoch, s.from, s.to)) == 0 {
 		return nil
 	}
 
@@ -517,7 +563,7 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		s.indexes = append(s.indexes, nil)
 	}
 
-	for i, fileName := range s.Type().IdxFileNames(s.from, s.to) {
+	for i, fileName := range s.Type().IdxFileNames(s.epoch, s.from, s.to) {
 		if s.indexes[i] != nil {
 			continue
 		}
@@ -1411,7 +1457,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 		sn, exists := FindOpenSegment(segtype, fName)
 		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
+			sn = &DirtySegment{segType: f.Type, version: f.Version, epoch: f.Epoch, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
 		}
 
 		if open {
@@ -1742,7 +1788,7 @@ func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
 	if f.Type == nil {
 		return false
 	}
-	for _, name := range f.Type.IdxFileNames(f.From, f.To) {
+	for _, name := range f.Type.IdxFileNames(f.Epoch, f.From, f.To) {
 		ok, err := dir.FileExist(filepath.Join(dirPath, name))
 		if err != nil || !ok {
 			return false
@@ -1991,7 +2037,7 @@ func (s *BaseRoSnapshots) delete(fileName string) *DirtySegment {
 		// via removeOldFiles' os.ErrNotExist handling.
 		toRemove := []string{filepath.Join(s.dir, fName)}
 		if fi, _, ok := snaptype.ParseFileName(s.dir, fName); ok && fi.Type != nil {
-			for _, idxName := range fi.Type.IdxFileNames(fi.From, fi.To) {
+			for _, idxName := range fi.Type.IdxFileNames(fi.Epoch, fi.From, fi.To) {
 				toRemove = append(toRemove, filepath.Join(s.dir, idxName))
 			}
 		}
@@ -2272,7 +2318,7 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 				}
 
 				info := segment.FileInfo(dir)
-				idxNames := t.Type().IdxFileNames(from, to)
+				idxNames := t.Type().IdxFileNames(info.Epoch, from, to)
 				// onDisk is the fact that decides whether this is a real
 				// build or an overwrite of bytes someone else's hash
 				// already describes. Nothing logged it before, and

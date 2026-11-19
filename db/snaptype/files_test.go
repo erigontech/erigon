@@ -225,13 +225,13 @@ func TestParseFileName_StateFilesUnchanged(t *testing.T) {
 // (>6-char literal) even for legacy-scale (< 1M) block numbers.
 func TestFileNameV4_FormatIs7Digit(t *testing.T) {
 	v := version.V1_1
-	name := FileNameV4(v, 3_491_000, 3_491_691, "headers")
+	name := FileNameV4(v, false, 3_491_000, 3_491_691, "headers")
 	require.Equal(t, "v1.1-3491000-3491691-headers", name,
 		"v4 name uses %%07d-%%07d with raw block numbers")
 
 	// Small (devnet-scale) values also get padded to 7 chars so they
 	// still fall in the literal branch.
-	name = FileNameV4(v, 500, 691, "headers")
+	name = FileNameV4(v, false, 500, 691, "headers")
 	require.Equal(t, "v1.1-0000500-0000691-headers", name,
 		"v4 name always pads to 7 chars regardless of magnitude")
 }
@@ -250,7 +250,7 @@ func TestParseFileName_V4Literal_RoundTrip(t *testing.T) {
 		{0, 1},                 // tightest possible non-empty
 	}
 	for _, tc := range cases {
-		name := FileNameV4(version.V1_1, tc.from, tc.to, "headers") + ".seg"
+		name := FileNameV4(version.V1_1, false, tc.from, tc.to, "headers") + ".seg"
 		info, _, ok := ParseFileName("snapshots", name)
 		require.True(t, ok, "v4 name %q must parse", name)
 		require.Equal(t, tc.from, info.From, "%q: from round-trips", name)

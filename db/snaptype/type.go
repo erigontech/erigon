@@ -175,7 +175,7 @@ func (i Index) HasFile(info FileInfo, dirEntries []string, logger log.Logger) bo
 		return false
 	}
 
-	fNameMask := IdxFileMask(info.From, info.To, i.Name)
+	fNameMask := IdxFileMask(info.Epoch, info.From, info.To, i.Name)
 	fPath, fileVer, ok, err := version.MatchVersionedFile(fNameMask, dirEntries, dir)
 	if err != nil {
 		logger.Debug("[ind] HasFile: files by pattern didn't found", "f", fNameMask, "dir", dir, "err", err)
@@ -212,11 +212,11 @@ type Type interface {
 	Enum() Enum
 	Versions() Versions
 	Name() string
-	FileName(version Version, from uint64, to uint64) string
-	FileInfo(dir string, from uint64, to uint64) FileInfo
-	FileInfoByMask(dir string, from uint64, to uint64) FileInfo
-	IdxFileName(version Version, from uint64, to uint64, index ...Index) string
-	IdxFileNames(from uint64, to uint64) []string
+	FileName(version Version, epoch bool, from uint64, to uint64) string
+	FileInfo(dir string, epoch bool, from, to uint64) FileInfo
+	FileInfoByMask(dir string, epoch bool, from uint64, to uint64) FileInfo
+	IdxFileName(version Version, epoch bool, from uint64, to uint64, index ...Index) string
+	IdxFileNames(epoch bool, from uint64, to uint64) []string
 	Indexes() []Index
 	HasIndexFiles(info FileInfo, dirEntries []string, logger log.Logger) bool
 	BuildIndexes(ctx context.Context, info FileInfo, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error
@@ -303,47 +303,37 @@ func (s SnapType) RangeExtractor() RangeExtractor {
 	return s.rangeExtractor
 }
 
-func (s SnapType) FileName(version Version, from uint64, to uint64) string {
+func (s SnapType) FileName(version Version, epoch bool, from uint64, to uint64) string {
 	if version.Major == 0 && version.Minor == 0 {
 		version = s.versions.Current
 	}
 
-	// Auto-select naming per endpoint alignment (mirrors
-	// FileInfo.As and IdxFileName{,s}). Non-1000-aligned endpoints
-	// signal a block-side v4 file (mode-C/D emit or retire tail)
-	// whose on-disk name uses the raw-block v4 form so DirtySegment
-	// .Open resolves the correct path.
-	if from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0 {
-		return SegmentFileNameV4(version, from, to, s.enum)
+	if IsRawBlockRange(epoch, from, to) {
+		return SegmentFileNameV4(version, epoch, from, to, s.enum)
 	}
-
-	return SegmentFileName(version, from, to, s.enum)
+	return SegmentFileName(version, epoch, from, to, s.enum)
 }
 
-func (s SnapType) FileMask(from uint64, to uint64) string {
-	return SegmentFileMask(from, to, s.enum)
+func (s SnapType) FileMask(epoch bool, from uint64, to uint64) string {
+	return SegmentFileMask(epoch, from, to, s.enum)
 }
 
-func (s SnapType) FileInfo(dir string, from uint64, to uint64) FileInfo {
-	f, _, _ := ParseFileName(dir, s.FileName(s.versions.Current, from, to))
+func (s SnapType) FileInfo(dir string, epoch bool, from, to uint64) FileInfo {
+	f, _, _ := ParseFileName(dir, s.FileName(s.versions.Current, epoch, from, to))
 	return f
 }
 
 // FileInfoV4 mirrors FileInfo but emits the 7-digit raw-block v4
-// naming (%07d-%07d). Used by block-side unwind emit and retire tail
-// emission under the two-v4-then-merge lifecycle. The returned
-// FileInfo's From/To are the raw block coordinates supplied by the
-// caller — parsed back through ParseFileName's dual-mode literal
-// branch.
-func (s SnapType) FileInfoV4(dir string, from uint64, to uint64) FileInfo {
-	f, _, _ := ParseFileName(dir, SegmentFileNameV4(s.versions.Current, from, to, s.enum))
+// naming (%07d-%07d), parsed back through ParseFileName's literal branch.
+func (s SnapType) FileInfoV4(dir string, epoch bool, from uint64, to uint64) FileInfo {
+	f, _, _ := ParseFileName(dir, SegmentFileNameV4(s.versions.Current, epoch, from, to, s.enum))
 	return f
 }
 
-func (s SnapType) FileInfoByMask(dir string, from uint64, to uint64) FileInfo {
-	fName, _, ok, err := version.FindFilesWithVersionsByPattern(filepath.Join(dir, s.FileMask(from, to)))
+func (s SnapType) FileInfoByMask(dir string, epoch bool, from uint64, to uint64) FileInfo {
+	fName, _, ok, err := version.FindFilesWithVersionsByPattern(filepath.Join(dir, s.FileMask(epoch, from, to)))
 	if err != nil {
-		log.Debug("[snaptype] file mask error", "err", err, "fName", s.FileName(s.versions.Current, from, to))
+		log.Debug("[snaptype] file mask error", "err", err, "fName", s.FileName(s.versions.Current, epoch, from, to))
 		return FileInfo{}
 	}
 	if !ok {
@@ -389,27 +379,23 @@ func (s SnapType) HasIndexFiles(info FileInfo, dirEntries []string, logger log.L
 	return true
 }
 
-func (s SnapType) IdxFileNames(from uint64, to uint64) []string {
-	// Auto-select naming per endpoint alignment: production callers
-	// pass FileInfo.From/To (raw block coordinates). Non-1000-aligned
-	// endpoints are the block v4 signature emitted by mode-C/D unwind
-	// and retire tail — .idx names must match their sibling .seg's
-	// raw form so the accessor is discovered together with its data.
-	// Aligned endpoints continue to use the legacy step-divided form.
-	v4 := from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0
+func (s SnapType) IdxFileNames(epoch bool, from uint64, to uint64) []string {
+	// .idx names must match their sibling .seg's form (raw-block v4 or tiered)
+	// so the accessor is discovered together with its data.
+	raw := IsRawBlockRange(epoch, from, to)
 	fileNames := make([]string, len(s.indexes))
 	for i, index := range s.indexes {
-		if v4 {
-			fileNames[i] = IdxFileNameV4(index.Version.Current, from, to, index.Name)
+		if raw {
+			fileNames[i] = IdxFileNameV4(index.Version.Current, epoch, from, to, index.Name)
 		} else {
-			fileNames[i] = IdxFileName(index.Version.Current, from, to, index.Name)
+			fileNames[i] = IdxFileName(index.Version.Current, epoch, from, to, index.Name)
 		}
 	}
 
 	return fileNames
 }
 
-func (s SnapType) IdxFileName(ver version.Version, from uint64, to uint64, index ...Index) string {
+func (s SnapType) IdxFileName(ver version.Version, epoch bool, from uint64, to uint64, index ...Index) string {
 	if len(index) == 0 {
 		if len(s.indexes) == 0 {
 			return ""
@@ -425,11 +411,10 @@ func (s SnapType) IdxFileName(ver version.Version, from uint64, to uint64, index
 		}
 	}
 
-	// Auto-select naming per endpoint alignment (see IdxFileNames comment).
-	if from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0 {
-		return IdxFileNameV4(ver, from, to, index[0].Name)
+	if IsRawBlockRange(epoch, from, to) {
+		return IdxFileNameV4(ver, epoch, from, to, index[0].Name)
 	}
-	return IdxFileName(ver, from, to, index[0].Name)
+	return IdxFileName(ver, epoch, from, to, index[0].Name)
 }
 
 func ParseFileType(s string) (Type, bool) {
@@ -482,13 +467,12 @@ func (ft Enum) Type() Type {
 	return registeredTypes[ft]
 }
 
-func (e Enum) FileName(from uint64, to uint64) string {
-	return SegmentFileName(e.Type().Versions().Current, from, to, e)
+func (e Enum) FileName(epoch bool, from uint64, to uint64) string {
+	return SegmentFileName(e.Type().Versions().Current, epoch, from, to, e)
 }
 
-func (e Enum) FileInfo(dir string, from uint64, to uint64) FileInfo {
-	f, _, _ := ParseFileName(dir, e.FileName(from, to))
-	return f
+func (e Enum) FileInfo(dir string, epoch bool, from, to uint64) FileInfo {
+	return e.Type().FileInfo(dir, epoch, from, to)
 }
 
 func (e Enum) HasIndexFiles(info FileInfo, dirEntries []string, logger log.Logger) bool {
@@ -539,7 +523,7 @@ func BuildIndex(ctx context.Context, info FileInfo, indexVersion version.Version
 
 	cfg.KeyCount = d.Count()
 	idxVer := indexVersion.Current
-	cfg.IndexFile = filepath.Join(info.Dir(), info.Type.IdxFileName(idxVer, info.From, info.To))
+	cfg.IndexFile = filepath.Join(info.Dir(), info.Type.IdxFileName(idxVer, info.Epoch, info.From, info.To))
 	versionOfRs := version.DataStructureVersion(0)
 	if !idxVer.Eq(version.V1_0) { // inner version=1 incompatible with .efi v1.0
 		versionOfRs = recsplit.ExistenceFilterVersion
@@ -604,7 +588,7 @@ func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.Rec
 	defer d.Close()
 
 	cfg.KeyCount = d.Count()
-	cfg.IndexFile = filepath.Join(info.Dir(), IdxFileName(info.Version, info.From, info.To, info.CaplinTypeString))
+	cfg.IndexFile = filepath.Join(info.Dir(), IdxFileName(info.Version, info.Epoch, info.From, info.To, info.CaplinTypeString))
 	rs, err := recsplit.NewRecSplit(cfg, logger)
 	if err != nil {
 		return err

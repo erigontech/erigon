@@ -45,7 +45,7 @@ import (
 // merge emits a file whose name claims blocks it does not contain.
 func TestFindMergeRanges_SkipsRangeStraddledByWideV4(t *testing.T) {
 	t.Parallel()
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Gnosis.Config, log.New())
 
 	// Wide v4 #1 [3400000, 3442048) straddles the 3440000 boundary;
 	// v4 #2 tail closes it at 3443000; 1k chunks run to 3450000.
@@ -66,7 +66,7 @@ func TestFindMergeRanges_SkipsRangeStraddledByWideV4(t *testing.T) {
 // Guards against fixing the above by suppressing merges wholesale.
 func TestFindMergeRanges_ProposesFullyTiledRange(t *testing.T) {
 	t.Parallel()
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Gnosis.Config, log.New())
 
 	var ranges []Range
 	for from := uint64(3_440_000); from < 3_450_000; from += 1_000 {
@@ -99,7 +99,7 @@ func TestMerge_FailedMemberLeavesNoSiblings(t *testing.T) {
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Gnosis.Config, logger)
 	merger.DisableFsync()
 
 	// Fail the last type in snapTypes order, after the earlier members
@@ -109,7 +109,7 @@ func TestMerge_FailedMemberLeavesNoSiblings(t *testing.T) {
 	// the test pins the cleanup rather than one way of reaching it.
 	merged := NewRange(0, 20_000)
 	last := snaptype2.BlockSnapshotTypes[len(snaptype2.BlockSnapshotTypes)-1]
-	blocked := filepath.Join(dir, snaptype.SegmentFileName(last.Versions().Current, merged.From(), merged.To(), last.Enum()))
+	blocked := filepath.Join(dir, snaptype.SegmentFileName(last.Versions().Current, false, merged.From(), merged.To(), last.Enum()))
 	require.NoError(t, os.Mkdir(blocked, 0o755))
 
 	err := merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, []Range{merged}, s.Dir(), false, nil, nil)
@@ -119,7 +119,7 @@ func TestMerge_FailedMemberLeavesNoSiblings(t *testing.T) {
 		if snT.Enum() == last.Enum() {
 			continue // its destination is the injected blocker, not a merge output
 		}
-		p := filepath.Join(dir, snaptype.SegmentFileName(snT.Versions().Current, merged.From(), merged.To(), snT.Enum()))
+		p := filepath.Join(dir, snaptype.SegmentFileName(snT.Versions().Current, false, merged.From(), merged.To(), snT.Enum()))
 		exists, statErr := dir2.FileExist(p)
 		require.NoError(t, statErr)
 		require.False(t, exists,
@@ -176,7 +176,7 @@ func TestIntegrateMergedDirtyFiles_FrozenOutputRetiresOnlyContainedSegments(t *t
 	merged := &DirtySegment{segType: snaptype2.Transactions, version: v, Range: Range{3_500_000, 3_600_000}, frozen: true}
 	require.NoError(t, merged.Open(dir))
 
-	m := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Gnosis.Config, logger)
 	m.integrateMergedDirtyFiles(s, map[snaptype.Enum][]*DirtySegment{x: {merged}}, map[snaptype.Enum][]*DirtySegment{})
 
 	dirty := map[*DirtySegment]bool{}
@@ -188,7 +188,7 @@ func TestIntegrateMergedDirtyFiles_FrozenOutputRetiresOnlyContainedSegments(t *t
 	})
 
 	require.True(t, dirty[neighbour], "segment below the merged range must not be retired")
-	_, err := os.Stat(filepath.Join(dir, snaptype.SegmentFileName(v, 3_400_000, 3_500_000, x)))
+	_, err := os.Stat(filepath.Join(dir, snaptype.SegmentFileName(v, false, 3_400_000, 3_500_000, x)))
 	require.NoError(t, err, "segment below the merged range must stay on disk")
 
 	for _, sub := range inside {
@@ -208,7 +208,7 @@ func TestFindMergeRanges_HoldsRangesNearFrontier(t *testing.T) {
 	dbg.MergeMinAgeSteps = 6
 	t.Cleanup(func() { dbg.MergeMinAgeSteps = old })
 
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Gnosis.Config, log.New())
 	var ranges []Range
 	for from := uint64(3_600_000); from < 3_610_000; from += 1_000 {
 		ranges = append(ranges, NewRange(from, from+1_000))
@@ -227,7 +227,7 @@ func TestFindMergeRanges_WindowOffMergesAtFrontier(t *testing.T) {
 	dbg.MergeMinAgeSteps = 0
 	t.Cleanup(func() { dbg.MergeMinAgeSteps = old })
 
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Gnosis.Config, log.New())
 	var ranges []Range
 	for from := uint64(3_600_000); from < 3_610_000; from += 1_000 {
 		ranges = append(ranges, NewRange(from, from+1_000))

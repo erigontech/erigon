@@ -49,7 +49,7 @@ func writeHeadersSegment(t *testing.T, dir string, from, to uint64, word []byte,
 	cfg := seg.DefaultCfg
 	cfg.MinPatternScore = 100
 	c, err := seg.NewCompressor(t.Context(), "test",
-		filepath.Join(dir, snaptype.SegmentFileName(version.V1_0, from, to, enum)),
+		filepath.Join(dir, snaptype.SegmentFileName(version.V1_0, false, from, to, enum)),
 		dir, cfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	defer c.Close()
@@ -61,7 +61,7 @@ func writeHeadersSegment(t *testing.T, dir string, from, to uint64, word []byte,
 		KeyCount:   1,
 		BucketSize: 10,
 		TmpDir:     dir,
-		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(version.V1_0, from, to, enum.String())),
+		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(version.V1_0, false, from, to, enum.String())),
 		LeafSize:   8,
 	}, logger)
 	require.NoError(t, err)
@@ -88,8 +88,8 @@ func TestCutoverStagedBatch_SwapsLiveFile(t *testing.T) {
 
 	const from, to = uint64(0), uint64(1000)
 	enum := snaptype2.Headers.Enum()
-	segName := snaptype.SegmentFileName(version.V1_0, from, to, enum)
-	idxName := snaptype.IdxFileName(version.V1_0, from, to, enum.String())
+	segName := snaptype.SegmentFileName(version.V1_0, false, from, to, enum)
+	idxName := snaptype.IdxFileName(version.V1_0, false, from, to, enum.String())
 
 	// Live (minority) headers segment.
 	writeHeadersSegment(t, dirs.Snap, from, to, []byte{0xAA}, logger)

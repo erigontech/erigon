@@ -77,14 +77,14 @@ func TestFileNameBuilders(t *testing.T) {
 	t.Parallel()
 	v := version.Version{Major: 1, Minor: 0}
 
-	require.Equal(t, v.String()+"-001000-002000-headers", FileName(v, 1_000_000, 2_000_000, "headers"))
-	require.Equal(t, "*-001000-002000-headers", FileMask(1_000_000, 2_000_000, "headers"))
+	require.Equal(t, v.String()+"-001000-002000-headers", FileName(v, false, 1_000_000, 2_000_000, "headers"))
+	require.Equal(t, "*-001000-002000-headers", FileMask(false, 1_000_000, 2_000_000, "headers"))
 
 	enum := BeaconBlocks.Enum()
-	require.True(t, strings.HasSuffix(SegmentFileName(v, 1_000_000, 2_000_000, enum), ".seg"))
-	require.True(t, strings.HasSuffix(IdxFileName(v, 1_000_000, 2_000_000, "headers"), ".idx"))
-	require.True(t, strings.HasSuffix(SegmentFileMask(1_000_000, 2_000_000, enum), ".seg"))
-	require.True(t, strings.HasSuffix(IdxFileMask(1_000_000, 2_000_000, "headers"), ".idx"))
+	require.True(t, strings.HasSuffix(SegmentFileName(v, false, 1_000_000, 2_000_000, enum), ".seg"))
+	require.True(t, strings.HasSuffix(IdxFileName(v, false, 1_000_000, 2_000_000, "headers"), ".idx"))
+	require.True(t, strings.HasSuffix(SegmentFileMask(false, 1_000_000, 2_000_000, enum), ".seg"))
+	require.True(t, strings.HasSuffix(IdxFileMask(false, 1_000_000, 2_000_000, "headers"), ".idx"))
 }
 
 func TestIsStateFile(t *testing.T) {

@@ -75,25 +75,39 @@ import (
 // transaction_hash  -> transactions_segment_offset
 // transaction_hash  -> block_number
 
-func chooseSegmentEnd(from, to uint64, snapType snaptype.Enum, snCfg *snapcfg.Cfg) uint64 {
-	blocksPerFile := snapcfg.MergeLimitFromCfg(snCfg, snapType, from)
+func chooseSegmentEnd(epoch bool, from, to uint64, snapType snaptype.Enum, snCfg *snapcfg.Cfg) uint64 {
+	blocksPerFile := snapcfg.MergeLimitFromCfg(snCfg, snapType, epoch, from)
+
+	minSize := uint64(snaptype.Erigon2MinSegmentSize)
+	if epoch {
+		minSize = snaptype.EpochMinSegmentSize
+	}
 
 	next := (from/blocksPerFile + 1) * blocksPerFile
 	to = min(next, to)
 
 	// Block-aligned mode emits files whose To is the literal block
-	// requested — no rounding to 1k boundaries. Eliminates partial-
-	// block straddles by construction. snCfg can be nil in some test
-	// paths; treat nil as legacy (rounded).
+	// requested — no rounding to tier boundaries. snCfg can be nil in
+	// some test paths; treat nil as legacy (rounded).
 	if snCfg != nil && snCfg.BlockAlignedBoundaries {
 		return to
 	}
 
-	if to < snaptype.Erigon2MinSegmentSize {
+	if to-from < minSize { // shorter than the produce tier: one file, so the range never comes out empty
 		return to
 	}
 
-	return to - (to % snaptype.Erigon2MinSegmentSize) // round down to the nearest 1k
+	return to - (to % minSize) // round down to the nearest minSize
+}
+
+// segmentNoCompress leaves the produce tier uncompressed for the merger to compress later. On the
+// epoch ladder that is the 1024 tier only: every tier above it is also written by the migration, which
+// has to match the merger's output.
+func segmentNoCompress(epoch bool, size uint64) bool {
+	if epoch {
+		return size < snaptype.EpochMergeSteps[len(snaptype.EpochMergeSteps)-1]
+	}
+	return size < snaptype.Erigon2MergeLimit-1
 }
 
 type BlockRetire struct {
@@ -407,8 +421,7 @@ func (br *BlockRetire) snapshots() *blocksnapshots.RoSnapshots {
 func (br *BlockRetire) canRetire(blocksInSnapshots uint64, finalityCtx kv.FinalityContext, snapType snaptype.Enum) (blockFrom, blockTo uint64, can bool) {
 	blockTo = finalityCtx.RetireToBlockNum()
 	blockFrom = blocksInSnapshots + 1
-	blockFrom, blockTo, can = snapshotsync.CanRetire(blockFrom, blockTo, snapType, br.snCfg, br.config.Snapshot.E2RetireStep)
-	return blockFrom, blockTo, can
+	return snapshotsync.CanRetire(snaptype2.RegimeFor(br.chainConfig), blockFrom, blockTo, snapType, br.snCfg, br.config.Snapshot.E2RetireStep)
 }
 
 func CanDeleteTo(curBlockNum uint64, blocksInSnapshots uint64) (blockTo uint64) {
@@ -836,7 +849,18 @@ func (br *BlockRetire) BuildMissedIndicesIfNeed(ctx context.Context, logPrefix s
 // RetireTransactionFiles expires transaction segments ending below blockTo — the
 // minimal/full-node step that drops old bodies once state no longer needs them.
 func (br *BlockRetire) RetireTransactionFiles(blockTo uint64, onDelete func(l []string) error) (bool, error) {
+	if snaptype2.RegimeFor(br.chainConfig) {
+		blockTo = epochRetireTo(blockTo)
+	}
 	return br.snapshots().RetireFilesBelow(snaptype2.Transactions, blockTo, onDelete)
+}
+
+// epochRetireTo turns a pruning cutoff into a RetireFilesBelow bound that only takes whole top-tier
+// windows: every window ending at or below the cutoff, and nothing of the window holding it. A window
+// merges into its top-tier file only while all of its transactions are on disk, and headers and
+// bodies merge along with them.
+func epochRetireTo(blockTo uint64) uint64 {
+	return blockTo - blockTo%snaptype.EpochMergeLimit + 1
 }
 
 func (br *BlockRetire) RemoveOverlaps(onDelete func(l []string) error) error {
@@ -889,14 +913,15 @@ func DumpBlocks(ctx context.Context, blockFrom, blockTo uint64, chainConfig *cha
 			ErrRangeAheadOfHead, blockTo, bodiesProgress)
 	}
 
+	epoch := snaptype2.RegimeFor(chainConfig)
 	var produced []string
 	for i := blockFrom; i < blockTo; {
-		segEnd := chooseSegmentEnd(i, blockTo, snaptype2.Enums.Headers, snCfg)
+		segEnd := chooseSegmentEnd(epoch, i, blockTo, snaptype2.Enums.Headers, snCfg)
 		// Two-v4-then-merge tail detection: if a mode-C/D unwind emit
 		// left a v4 #1 for this chunk covering [i, cut), skip that
 		// prefix and emit v4 #2 covering [cut, segEnd) instead. The
 		// background merger later consolidates the pair into the
-		// standard 1000-aligned .seg. When no v4 #1 exists, emitFrom
+		// standard aligned .seg. When no v4 #1 exists, emitFrom
 		// stays == i and we produce the standard chunk output.
 		emitFrom := chooseRetireTailStart(snapDir, i, segEnd)
 		if emitFrom >= segEnd {
@@ -968,6 +993,7 @@ func chooseRetireTailStart(snapDir string, chunkFrom, chunkEnd uint64) uint64 {
 }
 
 func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, snapDir string, firstTxNum uint64, chainDB kv.RoDB, chainConfig *chain.Config, blockReader dbservices.FullBlockReader, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (lastTxNum uint64, producedFiles []string, err error) {
+	epoch := snaptype2.RegimeFor(chainConfig)
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
 
@@ -991,7 +1017,7 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 		producedFiles = nil
 	}()
 
-	hdrFI := snaptype2.Headers.FileInfo(snapDir, blockFrom, blockTo)
+	hdrFI := snaptype2.Headers.FileInfo(snapDir, epoch, blockFrom, blockTo)
 	headersDump := func(ctx context.Context, db kv.RoDB, cc *chain.Config, from, to uint64, fk firstKeyGetter, collect func([]byte) error, w int, l log.Lvl, lg log.Logger) (uint64, error) {
 		return DumpHeadersRaw(ctx, db, cc, from, to, fk, collect, w, l, lg, false, blockReader)
 	}
@@ -1002,7 +1028,7 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 	producedFiles = append(producedFiles, hdrFI.Name())
 	committed = append(committed, hdrFI)
 
-	bodyFI := snaptype2.Bodies.FileInfo(snapDir, blockFrom, blockTo)
+	bodyFI := snaptype2.Bodies.FileInfo(snapDir, epoch, blockFrom, blockTo)
 	if lastTxNum, err = dumpRange(ctx, bodyFI,
 		DumpBodies, func(context.Context) uint64 { return firstTxNum }, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
 		return lastTxNum, producedFiles, err
@@ -1010,7 +1036,7 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 	producedFiles = append(producedFiles, bodyFI.Name())
 	committed = append(committed, bodyFI)
 
-	txFI := snaptype2.Transactions.FileInfo(snapDir, blockFrom, blockTo)
+	txFI := snaptype2.Transactions.FileInfo(snapDir, epoch, blockFrom, blockTo)
 	if _, err = dumpRange(ctx, txFI,
 		DumpTxs, func(context.Context) uint64 { return firstTxNum }, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
 		return lastTxNum, producedFiles, err
@@ -1029,7 +1055,7 @@ func removeBlockTripleArtifacts(committed []snaptype.FileInfo) {
 	for i := range committed {
 		fi := &committed[i]
 		_ = dir2.RemoveFile(fi.Path)
-		for _, idxName := range fi.Type.IdxFileNames(fi.From, fi.To) {
+		for _, idxName := range fi.Type.IdxFileNames(fi.Epoch, fi.From, fi.To) {
 			_ = dir2.RemoveFile(filepath.Join(fi.Dir(), idxName))
 		}
 	}
@@ -1088,7 +1114,7 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 	// Means:
 	//  - build must be fast
 	//  - merge can be slow and expensive
-	noCompress := (f.To - f.From) < (snaptype.Erigon2MergeLimit - 1)
+	noCompress := segmentNoCompress(f.Epoch, f.To-f.From)
 
 	var emitted uint64
 	lastKeyValue, err = dumper(ctx, chainDB, chainConfig, f.From, f.To, firstKey, func(v []byte) error {
@@ -1144,7 +1170,7 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 		// looks valid by name but has no accessor).
 		sn.Close()
 		_ = dir2.RemoveFile(f.Path)
-		for _, idxName := range f.Type.IdxFileNames(f.From, f.To) {
+		for _, idxName := range f.Type.IdxFileNames(f.Epoch, f.From, f.To) {
 			_ = dir2.RemoveFile(filepath.Join(f.Dir(), idxName))
 		}
 		return lastKeyValue, err

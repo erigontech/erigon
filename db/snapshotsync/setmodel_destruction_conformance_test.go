@@ -101,7 +101,7 @@ func (d *segDriver) Publish(a setmodel.Actor, c setmodel.Coordinate) error {
 	if d.published[key] || d.destroyed[key] {
 		return errNotADestruction
 	}
-	s := NewDirtySegment(snaptype2.Headers, snaptype2.Headers.Versions().Current, c.From, c.To, false)
+	s := NewDirtySegment(snaptype2.Headers, snaptype2.Headers.Versions().Current, false, c.From, c.To, false)
 	require.NoError(d.t, s.Open(d.dir), "the segment opens its data without its indexes")
 	d.seg[key] = s
 	d.published[key] = true

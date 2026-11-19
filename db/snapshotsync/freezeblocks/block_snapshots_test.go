@@ -77,7 +77,7 @@ func TestBlockRetireUsesFinalityContext(t *testing.T) {
 		nil,
 		nil,
 		db,
-		&chain.Config{},
+		&chain.Config{Aura: &chain.AuRaConfig{}},
 		&cfg,
 		nil,
 		nil,
@@ -269,9 +269,9 @@ func TestRetireMergedTransactionFilesBelow(t *testing.T) {
 
 	// The seeder is told about the [0, mergeLimit) tx segment: its .seg + both indexes.
 	require.ElementsMatch(t, []string{
-		snaptype.SegmentFileName(ver, 0, testMergeLimit, snaptype2.Transactions.Enum()),
-		snaptype.IdxFileName(ver, 0, testMergeLimit, snaptype2.Transactions.Enum().String()),
-		snaptype.IdxFileName(ver, 0, testMergeLimit, snaptype2.Indexes.TxnHash2BlockNum.Name),
+		snaptype.SegmentFileName(ver, false, 0, testMergeLimit, snaptype2.Transactions.Enum()),
+		snaptype.IdxFileName(ver, false, 0, testMergeLimit, snaptype2.Transactions.Enum().String()),
+		snaptype.IdxFileName(ver, false, 0, testMergeLimit, snaptype2.Indexes.TxnHash2BlockNum.Name),
 	}, deleted)
 
 	// Gone from the live set...
@@ -300,7 +300,7 @@ func TestRemoveBlockTripleArtifacts_RemovesSegAndAccessors(t *testing.T) {
 
 	touched := func(fi snaptype.FileInfo) []string {
 		files := []string{fi.Path}
-		for _, idx := range fi.Type.IdxFileNames(fi.From, fi.To) {
+		for _, idx := range fi.Type.IdxFileNames(fi.Epoch, fi.From, fi.To) {
 			files = append(files, filepath.Join(fi.Dir(), idx))
 		}
 		for _, p := range files {
@@ -309,9 +309,9 @@ func TestRemoveBlockTripleArtifacts_RemovesSegAndAccessors(t *testing.T) {
 		return files
 	}
 
-	hdrFI := snaptype2.Headers.FileInfo(dir, 0, 1000)
-	bodyFI := snaptype2.Bodies.FileInfo(dir, 0, 1000)
-	txFI := snaptype2.Transactions.FileInfo(dir, 0, 1000)
+	hdrFI := snaptype2.Headers.FileInfo(dir, false, 0, 1000)
+	bodyFI := snaptype2.Bodies.FileInfo(dir, false, 0, 1000)
+	txFI := snaptype2.Transactions.FileInfo(dir, false, 0, 1000)
 
 	hdrFiles := touched(hdrFI)
 	bodyFiles := touched(bodyFI)
@@ -340,7 +340,7 @@ func TestDumpRangeErrorsWhenRangeAlreadyClaimed(t *testing.T) {
 	snapshots := blocksnapshots.NewRoSnapshots(cfg, dir, logger)
 	defer snapshots.Close()
 
-	f := snaptype2.Headers.FileInfo(dir, 0, 1000)
+	f := snaptype2.Headers.FileInfo(dir, false, 0, 1000)
 	require.True(t, snapshots.TryAcquireRange(f.Type.Enum(), f.From, f.To))
 
 	dumperCalled := false
@@ -365,8 +365,8 @@ func TestDumpRangeRejectsShortDump(t *testing.T) {
 		name string
 		fi   snaptype.FileInfo
 	}{
-		{"headers", snaptype2.Headers.FileInfo(t.TempDir(), 0, 1000)},
-		{"bodies", snaptype2.Bodies.FileInfo(t.TempDir(), 0, 1000)},
+		{"headers", snaptype2.Headers.FileInfo(t.TempDir(), false, 0, 1000)},
+		{"bodies", snaptype2.Bodies.FileInfo(t.TempDir(), false, 0, 1000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := tc.fi
@@ -397,7 +397,7 @@ func TestDumpRangeRejectsShortDump(t *testing.T) {
 // needs a salt this bare-tempdir fixture has no reason to provide — so
 // the assertion is that the gate specifically did not reject it.
 func TestDumpRangePassesCompleteDumpToIndexing(t *testing.T) {
-	f := snaptype2.Headers.FileInfo(t.TempDir(), 0, 1000)
+	f := snaptype2.Headers.FileInfo(t.TempDir(), false, 0, 1000)
 	dumper := func(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, firstKey firstKeyGetter, collector func(v []byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error) {
 		for i := uint64(0); i < blockTo-blockFrom; i++ {
 			if err := collector([]byte{byte(i)}); err != nil {
@@ -419,7 +419,7 @@ func TestDumpRangePassesCompleteDumpToIndexing(t *testing.T) {
 // transaction, not one per block, so any count is legitimate. Same
 // index-building caveat as above.
 func TestDumpRangeAllowsShortTransactions(t *testing.T) {
-	f := snaptype2.Transactions.FileInfo(t.TempDir(), 0, 1000)
+	f := snaptype2.Transactions.FileInfo(t.TempDir(), false, 0, 1000)
 	dumper := func(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, firstKey firstKeyGetter, collector func(v []byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error) {
 		return 0, collector([]byte{1})
 	}
@@ -451,7 +451,7 @@ func TestChooseRetireTailStart_V4OnePresentReturnsCut(t *testing.T) {
 
 	// Simulate mode-C emit output: v4 #1 headers file covering
 	// [3491000, 3491691) — non-1000-aligned To triggers the v4 name.
-	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, 3_491_000, 3_491_691, "headers") + ".seg"
+	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, false, 3_491_000, 3_491_691, "headers") + ".seg"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("stub"), 0o644))
 
 	got := chooseRetireTailStart(dir, 3_491_000, 3_492_000)
@@ -474,7 +474,7 @@ func TestChooseRetireTailStart_WideV4OnePartialOverlapReturnsCut(t *testing.T) {
 	// From is far below the retire chunk [3498000, 3499000); To lands
 	// inside the chunk at 3498391. Retire must emit the tail
 	// [3498391, 3499000).
-	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, 3_400_000, 3_498_391, "headers") + ".seg"
+	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, false, 3_400_000, 3_498_391, "headers") + ".seg"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("stub"), 0o644))
 
 	got := chooseRetireTailStart(dir, 3_498_000, 3_499_000)
@@ -492,7 +492,7 @@ func TestChooseRetireTailStart_WideV4OneFullCoverageReturnsChunkEnd(t *testing.T
 	dir := t.TempDir()
 
 	// Wide v4 #1 fully covers this chunk (and many others).
-	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, 3_400_000, 3_498_391, "headers") + ".seg"
+	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, false, 3_400_000, 3_498_391, "headers") + ".seg"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("stub"), 0o644))
 
 	// Retire chunk in the middle of the wide v4 #1's range.
@@ -513,9 +513,9 @@ func TestChooseRetireTailStart_V4OneFullCoverageReturnsChunkEnd(t *testing.T) {
 	// force it into the detection path (real emitters wouldn't
 	// produce a fully-aligned range as v4, but the detector must
 	// handle the edge).
-	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, 3_491_000, 3_491_500, "headers") + ".seg"
+	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, false, 3_491_000, 3_491_500, "headers") + ".seg"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("stub"), 0o644))
-	name2 := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, 3_491_000, 3_492_000, "headers") + ".seg"
+	name2 := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, false, 3_491_000, 3_492_000, "headers") + ".seg"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name2), []byte("stub"), 0o644))
 
 	// maxCut is 3_492_000 which >= chunkEnd, retire skips.
@@ -546,7 +546,7 @@ func TestDumpBlocks_FullyCoveredChunkProducesNothing(t *testing.T) {
 	require.NoError(t, snapshots.OpenFolder())
 
 	// A v4 #1 covering the whole chunk — the post-mode-D-emit shape.
-	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, 3_491_000, 3_492_000, "headers") + ".seg"
+	name := snaptype.FileNameV4(snaptype2.Headers.Versions().Current, false, 3_491_000, 3_492_000, "headers") + ".seg"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("stub"), 0o644))
 
 	// A temporal db: block reads go through a tx that pins a block-files
@@ -564,4 +564,43 @@ func TestDumpBlocks_FullyCoveredChunkProducesNothing(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, produced,
 		"chunk already covered by a v4 #1 must produce no files — retire has nothing to emit here")
+}
+
+// An epoch window reaches its top-tier file only while all of its transactions are on disk, and
+// headers and bodies merge along with them, so transaction files are retired a whole window at a time.
+func TestRetireTransactionFilesKeepsUnmergedEpochWindow(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	cfg := ethconfig.Defaults.Snapshot
+	cfg.ChainName = networkname.Mainnet
+	snapshots := blocksnapshots.NewRoSnapshots(cfg, dir, logger)
+	defer snapshots.Close()
+
+	const window = snaptype.EpochMergeLimit
+	for _, typ := range snaptype2.BlockSnapshotTypes {
+		createTestSegmentFileInRegime(t, true, 0, window, typ.Enum(), dir, version.V1_0, logger)
+		for from := uint64(window); from < 2*window; from += 65_536 {
+			createTestSegmentFileInRegime(t, true, from, from+65_536, typ.Enum(), dir, version.V1_0, logger)
+		}
+	}
+	require.NoError(t, snapshots.OpenFolder())
+
+	ethCfg := ethconfig.Defaults
+	br := NewBlockRetire(t.Context(), 1, datadir.New(t.TempDir()), NewBlockReader(snapshots), nil,
+		mdbxtest.NewTestDB(t, dbcfg.ChainDB), chain.AllProtocolChanges, &ethCfg, nil, nil, logger)
+	defer br.Close()
+
+	var deleted []string
+	_, err := br.RetireTransactionFiles(800_000, func(files []string) error {
+		deleted = append(deleted, files...)
+		return nil
+	})
+	require.NoError(t, err)
+
+	require.NotEmpty(t, deleted)
+	for _, f := range deleted {
+		fi, _, ok := snaptype.ParseFileName("", filepath.Base(f))
+		require.True(t, ok, f)
+		require.Equal(t, uint64(window), fi.To, "%s is in the window holding the cutoff, which has not merged yet", f)
+	}
 }
