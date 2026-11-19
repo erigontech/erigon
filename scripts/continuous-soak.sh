@@ -268,7 +268,14 @@ run_leg_m() {
     fi
   fi
   wait_publisher_tip || return 1
-  wait_publisher_manifest || return 1
+  if ! wait_publisher_manifest; then
+    # A publisher that never advertises is usually holding a file it cannot
+    # advertise: the set-atomicity rule withholds a whole set whose metainfo
+    # is incomplete, and the first manifest publish waits on that set. Name
+    # the files instead of leaving a bare 60m timeout.
+    assert_publisher_fully_seeded "$out" || true
+    return 1
+  fi
 
   eval "$(scripts/publisher-info.sh master)"
   echo "[continuous-soak] master ENR=$ENR" >"$out/publisher-info.txt"
