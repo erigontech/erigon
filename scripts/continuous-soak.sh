@@ -179,6 +179,53 @@ assert_publisher_route_used() {
   return 0
 }
 
+# GenerateChainToml builds the manifest by scanning .torrent sidecars, so a
+# data file without one is in no manifest at all, and set atomicity withholds
+# the rest of its set with it. The consumer cannot fill that step and a deep
+# unwind is refused. Sidecars are minted asynchronously after a file lands, so
+# only a name that survives two measurements counts as stuck.
+assert_publisher_fully_seeded() {
+  local out="$1"
+  local snap="${MASTER_PUBLISHER_DATADIR:-/erigon/tmp/erigon-hoodi-master-publisher}/snapshots"
+  if [[ ! -d "$snap" ]]; then
+    echo "[continuous-soak] FAIL leg M: no publisher snapshots dir at $snap" | tee -a "$out/verdict.txt"
+    return 2
+  fi
+  local first second stuck
+  first=$(unseeded_publisher_files "$snap")
+  if [[ -z "$first" ]]; then
+    echo "[continuous-soak] leg M publisher: every data file has its metainfo" | tee -a "$out/verdict.txt"
+    return 0
+  fi
+  sleep "${PUBLISHER_SEED_SETTLE_SEC:-30}"
+  second=$(unseeded_publisher_files "$snap")
+  stuck=$(comm -12 <(echo "$first") <(echo "$second"))
+  if [[ -z "$stuck" ]]; then
+    echo "[continuous-soak] leg M publisher: metainfo settled after a re-measure" | tee -a "$out/verdict.txt"
+    return 0
+  fi
+  {
+    echo "[continuous-soak] FAIL leg M: publisher data files with no metainfo (unadvertisable):"
+    echo "$stuck" | sed 's/^/    /'
+  } | tee -a "$out/verdict.txt"
+  return 2
+}
+
+# unseeded_publisher_files prints the snap-dir-relative name of every seedable
+# data file under snap that has no .torrent beside it. The merged directory
+# holds superseded bytes kept fetchable by info-hash, which carry no sidecar.
+unseeded_publisher_files() {
+  local snap="$1"
+  find "$snap" -type f \
+      \( -name '*.kv' -o -name '*.bt' -o -name '*.kvei' -o -name '*.kvi' \
+         -o -name '*.v' -o -name '*.vi' -o -name '*.ef' -o -name '*.efi' \
+         -o -name '*.seg' -o -name '*.idx' \) \
+      -not -path '*/merged/*' \
+    | while read -r f; do
+        [[ -e "$f.torrent" ]] || echo "${f#"$snap"/}"
+      done | sort
+}
+
 run_leg_p() {
   local cycle="$1"
   local out="$RESULTS_DIR/cycle-$(printf '%03d' "$cycle")-legP"
@@ -254,6 +301,11 @@ run_leg_m() {
 
   if [[ "$rc" == "0" ]]; then
     assert_publisher_route_used "$out" || return 2
+    assert_publisher_fully_seeded "$out" || return 2
+  else
+    # Diagnosis for the failing leg: record the publisher's side without
+    # changing the leg's own verdict.
+    assert_publisher_fully_seeded "$out" || true
   fi
 
   # Post-check: manifest path MUST have been the actual bootstrap route.
