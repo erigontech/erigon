@@ -1128,7 +1128,7 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedDomain, mergedHist, mergedIdx *Files
 	retired = append(retired, hRetired...)
 	outs := dt.garbage(mergedDomain)
 	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(dt.d.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(dt.d.dirs.Snap)...)
 	}
 	retire(mvcc.RetireReasonMerged, dt.d.dirtyFiles, outs, dt.d.FilenameBase, dt.d.logger)
 	retired = append(retired, outs...)
@@ -1147,7 +1147,7 @@ func (ht *HistoryRoTx) cleanAfterMerge(merged, mergedIdx *FilesItem) (deleted []
 	}
 	outs := ht.garbage(merged)
 	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(ht.h.dirs.Snap)...)
 	}
 	retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)
 	retired = append(retired, outs...)
@@ -1161,7 +1161,7 @@ func (iit *InvertedIndexRoTx) cleanAfterMerge(merged *FilesItem) (deleted []stri
 	}
 	outs := iit.garbage(merged)
 	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(iit.ii.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(iit.ii.dirs.Snap)...)
 	}
 	retire(mvcc.RetireReasonMerged, iit.ii.dirtyFiles, outs, iit.ii.FilenameBase, iit.ii.logger)
 	retired = append(retired, outs...)

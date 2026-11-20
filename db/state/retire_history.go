@@ -57,7 +57,7 @@ type agedFiles struct {
 func (iit *InvertedIndexRoTx) filesBeforeStep(cutoff kv.Step) (deleted []string, aged agedFiles) {
 	outs := entirelyBeforeStep(iit.files, iit.stepSize, cutoff)
 	for _, out := range outs {
-		deleted = append(deleted, out.FilePaths(iit.ii.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(iit.ii.dirs.Snap)...)
 	}
 	return deleted, agedFiles{iit.ii.dirtyFiles, iit.ii.FilenameBase, outs}
 }
@@ -70,7 +70,7 @@ func (ht *HistoryRoTx) filesBeforeStep(cutoff kv.Step) (deleted []string, aged [
 
 	outs := entirelyBeforeStep(ht.files, ht.stepSize, cutoff)
 	for _, out := range outs {
-		deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(ht.h.dirs.Snap)...)
 	}
 	return deleted, []agedFiles{iAged, agedFiles{ht.h.dirtyFiles, ht.h.FilenameBase, outs}}
 }

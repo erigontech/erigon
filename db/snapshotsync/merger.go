@@ -336,7 +336,7 @@ func (m *Merger) Merge(
 		toMergeFileNames := make([]string, 0, 16)
 		for _, segments := range toMerge {
 			for _, segment := range segments {
-				toMergeFileNames = append(toMergeFileNames, segment.FilePaths(snapDir)...)
+				toMergeFileNames = append(toMergeFileNames, segment.SetMemberPaths(snapDir)...)
 			}
 		}
 		if onDelete != nil {

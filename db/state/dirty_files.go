@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/fileset"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // filesItem is "dirty" file - means file which can be:
@@ -454,6 +455,10 @@ func (i *FilesItem) closeFilesAndQuarantine(quarantineDir string) {
 			_ = dir.RemoveFile(path)
 		}
 	}
+	for _, path := range i.accessorsLeftOnDisk() {
+		moveOrRemove(path)
+		moveOrRemove(path + ".torrent")
+	}
 	if i.index != nil {
 		i.index.Close()
 		moveOrRemove(i.index.FilePath())
@@ -480,13 +485,75 @@ func (i *FilesItem) closeFilesAndQuarantine(quarantineDir string) {
 	}
 }
 
+// snapLayoutDirs are the subdirectories a set member can live in. A member
+// found directly under the snapshot root has none of them in its path.
+var snapLayoutDirs = []string{"domain", "history", "idx", "accessor"}
+
+// snapDirOf recovers the snapshot root from the path of one member.
+func snapDirOf(memberPath string) string {
+	d := filepath.Dir(memberPath)
+	if slices.Contains(snapLayoutDirs, filepath.Base(d)) {
+		return filepath.Dir(d)
+	}
+	return d
+}
+
+// accessorsLeftOnDisk names the accessors of this item's primary that are on
+// disk, whether or not the item ever opened them. A member downloaded after
+// its item was opened, or built by something else, is on disk and absent from
+// the handle list, and enumerating only the handles is what lets it outlive
+// the bytes it describes. Matching is on coordinate because a member's version
+// prefix is independent of its primary's.
+func (i *FilesItem) accessorsLeftOnDisk() []string {
+	if i == nil || i.decompressor == nil {
+		return nil
+	}
+	primaryPath := i.decompressor.FilePath()
+	snapDir := snapDirOf(primaryPath)
+	rels := snapshotinv.AccessorsOnDisk(snapDir, filepath.Base(primaryPath))
+	paths := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		paths = append(paths, filepath.Join(snapDir, filepath.FromSlash(rel)))
+	}
+	return paths
+}
+
+// SetMemberPaths names every file whose life ends with this item's: the
+// members it holds open and the ones that only ever reached disk. Unlinking a
+// member is not enough on its own — the downloader seeds by name and keeps
+// advertising whatever it was not told to drop.
+func (i *FilesItem) SetMemberPaths(basePath string) []string {
+	paths := i.FilePaths(basePath)
+	for _, abs := range i.accessorsLeftOnDisk() {
+		rel, err := filepath.Rel(basePath, abs)
+		if err != nil {
+			log.Warn("FilesItem.SetMemberPaths: can't make basePath path", "err", err, "basePath", basePath, "path", abs)
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if !slices.Contains(paths, rel) {
+			paths = append(paths, rel)
+		}
+	}
+	return paths
+}
+
 func (i *FilesItem) closeFilesAndRemove() {
 	if i == nil {
 		return
 	}
+	leftOnDisk := i.accessorsLeftOnDisk()
 	// Delete accessors before the data file. If the process is killed between
 	// deleting the data file and accessors, the accessor files become
 	// permanently orphaned.
+	for _, path := range leftOnDisk {
+		if err := dir.RemoveFile(path); err != nil {
+			log.Trace("remove set member left on disk", "err", err, "file", path)
+		}
+		if err := dir.RemoveFile(path + ".torrent"); err != nil {
+			log.Trace("remove set member left on disk", "err", err, "file", path+".torrent")
+		}
+	}
 	if i.index != nil {
 		i.index.Close()
 		if err := dir.RemoveFile(i.index.FilePath()); err != nil {

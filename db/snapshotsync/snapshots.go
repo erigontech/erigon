@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/diaglib"
 	"github.com/erigontech/erigon/execution/chain"
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/views"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -404,6 +405,46 @@ func (s *DirtySegment) close() {
 	}
 }
 
+// indexesLeftOnDisk names the indexes of this segment that are on disk,
+// whether or not the segment ever opened them. An index that reached disk
+// without being opened is absent from the handle list, and enumerating only
+// the handles is what lets it outlive the bytes it points into. Matching is on
+// coordinate because an index carries its own version prefix, and a segment
+// may declare indexes named after the index rather than itself.
+func (s *DirtySegment) indexesLeftOnDisk() []string {
+	if s == nil || s.Decompressor == nil {
+		return nil
+	}
+	primaryPath := s.FilePath()
+	snapDir := filepath.Dir(primaryPath)
+	rels := snapshotinv.AccessorsOnDisk(snapDir, filepath.Base(primaryPath))
+	paths := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		paths = append(paths, filepath.Join(snapDir, filepath.FromSlash(rel)))
+	}
+	return paths
+}
+
+// SetMemberPaths names every file whose life ends with this segment's: the
+// indexes it holds open and the ones that only ever reached disk. Unlinking an
+// index is not enough on its own — the seeder advertises by name and keeps
+// serving whatever it was not told to drop.
+func (s *DirtySegment) SetMemberPaths(basePath string) []string {
+	paths := s.FilePaths(basePath)
+	for _, abs := range s.indexesLeftOnDisk() {
+		rel, err := filepath.Rel(basePath, abs)
+		if err != nil {
+			log.Warn("DirtySegment.SetMemberPaths: can't make basePath path", "err", err, "basePath", basePath, "path", abs)
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if !slices.Contains(paths, rel) {
+			paths = append(paths, rel)
+		}
+	}
+	return paths
+}
+
 func (s *DirtySegment) closeAndRemoveFiles() {
 	if s != nil {
 		toRemove := make([]string, 0, 1+len(s.indexes))
@@ -416,6 +457,11 @@ func (s *DirtySegment) closeAndRemoveFiles() {
 					continue
 				}
 				toRemove = append(toRemove, index.FilePath())
+			}
+			for _, path := range s.indexesLeftOnDisk() {
+				if !slices.Contains(toRemove, path) {
+					toRemove = append(toRemove, path)
+				}
 			}
 		}
 		s.closeIdx()
@@ -1974,7 +2020,7 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 			continue
 		}
 		names = append(names, sn.src.FileName())
-		paths = append(paths, sn.src.FilePaths(s.dir)...)
+		paths = append(paths, sn.src.SetMemberPaths(s.dir)...)
 	}
 	if len(names) == 0 {
 		return false, nil
@@ -2010,7 +2056,7 @@ func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []st
 				continue
 			}
 			names = append(names, sn.src.FileName())
-			paths = append(paths, sn.src.FilePaths(s.dir)...)
+			paths = append(paths, sn.src.SetMemberPaths(s.dir)...)
 		}
 	}
 	if len(names) == 0 {
