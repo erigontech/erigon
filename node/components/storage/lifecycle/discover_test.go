@@ -231,3 +231,32 @@ func TestDiscoverNewFiles_PicksUpConfigAndSubdirs(t *testing.T) {
 			"meta-path file must auto-advance to Advertisable: %s (got %s)", key, state)
 	}
 }
+
+// A destruction that removes the primary and leaves its accessors behind is
+// the orphan the soak's disk-clean assertion catches hours later. The sweep
+// walks the same ground every few seconds and can name it at once — the
+// surviving members, and the primary whose departure stranded them.
+func TestSweep_SurfacesMembersWhosePrimaryIsGone(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "domain"), 0o755))
+
+	primary := filepath.Join(dir, "domain", "v1.0-accounts.0-1.kv")
+	bt := filepath.Join(dir, "domain", "v1.0-accounts.0-1.bt")
+	kvei := filepath.Join(dir, "domain", "v1.0-accounts.0-1.kvei")
+	for _, p := range []string{primary, bt, kvei} {
+		require.NoError(t, os.WriteFile(p, []byte{}, 0o644))
+	}
+
+	inv := snapshot.NewInventory()
+	d := &Driver{Inv: inv, SnapDir: dir}
+	d.Sweep(context.Background(), nil)
+	require.Empty(t, d.OrphanedSetMembers(), "a whole set on disk is not an orphan")
+
+	require.NoError(t, dirutil.RemoveFile(primary))
+	d.Sweep(context.Background(), nil)
+
+	require.ElementsMatch(t,
+		[]string{"domain/v1.0-accounts.0-1.bt", "domain/v1.0-accounts.0-1.kvei"},
+		d.OrphanedSetMembers(),
+		"accessors left without their primary were not reported")
+}

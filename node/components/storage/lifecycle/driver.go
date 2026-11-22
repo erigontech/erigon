@@ -162,6 +162,11 @@ type Driver struct {
 	// blanket Info-level pause log produces (thousands per second on
 	// cold boot with many paused files).
 	pauseLogged map[string]bool
+
+	// orphanedMembers records, from the most recent sweep, members still on
+	// disk whose primary has left it. An accessor without the bytes it
+	// describes cannot be used and keeps its set from ever being advertised.
+	orphanedMembers []string
 }
 
 // Start launches the driver. It subscribes to inventory ChangeSets,
@@ -540,12 +545,21 @@ func (d *Driver) removeGoneFiles(logger log.Logger) {
 	}
 	view.Close()
 
+	orphans := d.orphansOf(gone)
+	d.mu.Lock()
+	d.orphanedMembers = orphans
+	d.mu.Unlock()
+
 	for _, name := range gone {
 		d.Inv.RemoveFile(name)
 	}
 	if len(gone) > 0 {
 		logger.Info("[storage-lifecycle] dropped inventory entries — files gone from disk (merge-retired)",
 			"count", len(gone), "first", gone[0])
+	}
+	if len(orphans) > 0 {
+		logger.Error("[storage-lifecycle] set members outlived the primary they describe",
+			"count", len(orphans), "first", orphans[0])
 	}
 }
 
