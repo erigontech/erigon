@@ -503,3 +503,67 @@ func TestInventory_RemovingAPrimaryLeavesTheOtherSetsAtItsCoordinate(t *testing.
 		t.Fatal("removing the domain primary took the history set with it")
 	}
 }
+
+// RetireFile and ClearRetired are the path production takes through the same
+// state machine the verbs guard. A destruction ends when the set is gone, not
+// when the first corpse is swept off the disk: FinishSet refuses to end one
+// that leaves members behind, and the production path must refuse it too.
+func TestSet_ClearRetiredLeavesADestructionOpenWhileMembersRemain(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+
+	inv.RetireFile(acctKV)
+	if got := inv.StateOf(key); got != SetRetiring {
+		t.Fatalf("state %s after RetireFile, want Retiring", got)
+	}
+
+	inv.ClearRetired(acctKV)
+
+	inv.mu.RLock()
+	left := inv.sets[key].remaining()
+	inv.mu.RUnlock()
+
+	if got := inv.StateOf(key); got == SetAbsent {
+		t.Fatalf("%s ended its destruction leaving %v behind", key, left)
+	}
+}
+
+// The other half of the same rule: once every member is off the disk the
+// destruction is over and the names are free for whatever takes them next.
+func TestSet_ClearRetiredEndsTheDestructionOnceNothingRemains(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+	inv.RetireFile(acctKV)
+
+	for _, m := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
+		inv.ClearRetired(m)
+	}
+
+	if got := inv.StateOf(key); got != SetAbsent {
+		t.Fatalf("state %s after the last member went, want Absent", got)
+	}
+}
+
+// A destruction is over when nothing of the set is left, and a reader holding
+// the generation is something left. FinishSet refuses on that ground; the
+// production path reaches the same end state and must refuse on it too.
+func TestSet_ClearRetiredLeavesADestructionOpenWhileAReaderHoldsIt(t *testing.T) {
+	inv := NewInventory()
+	key := establishedSet(t, inv, Builder, acctKV)
+	hold, err := inv.OpenSet(key)
+	if err != nil {
+		t.Fatalf("OpenSet: %v", err)
+	}
+	inv.RetireFile(acctKV)
+
+	for _, m := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
+		inv.ClearRetired(m)
+	}
+
+	if got := inv.StateOf(key); got == SetAbsent {
+		t.Fatalf("%s ended its destruction under a live reader", key)
+	}
+	if err := inv.CloseSet(hold); err != nil {
+		t.Fatalf("CloseSet: %v", err)
+	}
+}

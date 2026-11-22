@@ -225,6 +225,26 @@ func (s *setRecord) remaining() []string {
 	return out
 }
 
+// endOfLife names what still keeps a dying set alive, and under which
+// requirement. Nil means the destruction is over. Both ways a set can end —
+// the verb and the sweep that finds the last corpse gone — ask this.
+func (s *setRecord) endOfLife() error {
+	switch {
+	case len(s.holds) > 0:
+		return violate(ReqGenerationBinding,
+			"%s destroyed with %d reader(s) still holding it", s.key, len(s.holds))
+	case len(s.present) > 0:
+		return violate(ReqAtomicDestroy, "%s destroyed leaving %v behind", s.key, s.remaining())
+	}
+	return nil
+}
+
+// end releases a set's name and membership once its destruction is over.
+func (s *setRecord) end() {
+	s.state = SetAbsent
+	s.declared = nil
+}
+
 func (inv *Inventory) setLocked(key SetKey) *setRecord {
 	s, ok := inv.sets[key]
 	if !ok {
@@ -411,14 +431,10 @@ func (inv *Inventory) FinishSet(a Actor, key SetKey) error {
 	if !s.state.dying() {
 		return violate(ReqAtomicDestroy, "%s is %s, not being destroyed", key, s.state)
 	}
-	if n := len(s.holds); n > 0 {
-		return violate(ReqGenerationBinding, "%s destroyed with %d reader(s) still holding it", key, n)
+	if err := s.endOfLife(); err != nil {
+		return err
 	}
-	if left := s.remaining(); len(left) > 0 {
-		return violate(ReqAtomicDestroy, "%s destroyed leaving %v behind", key, left)
-	}
-	s.state = SetAbsent
-	s.declared = nil
+	s.end()
 	return nil
 }
 

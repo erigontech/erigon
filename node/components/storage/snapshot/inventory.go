@@ -351,8 +351,11 @@ func (inv *Inventory) ClearRetired(name string) {
 	inv.mu.Lock()
 	if s, ok := inv.sets[fluxKeyOf(name)]; ok {
 		s.clearInFlux(name)
-		if s.state == SetRetiring && len(s.inFlux) == 0 {
-			s.state = SetAbsent
+		if s.state.dying() {
+			delete(s.present, name)
+		}
+		if s.state == SetRetiring && len(s.inFlux) == 0 && s.endOfLife() == nil {
+			s.end()
 		}
 	}
 	inv.mu.Unlock()
