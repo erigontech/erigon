@@ -220,6 +220,27 @@ func domainSet(c Coordinate) []Member {
 // of, in the txNum spelling v4 files carry.
 var acct = Coordinate{Type: "accounts", From: 146093750, To: 146403419}
 
+// segName spells a member the way block snapshots are spelled: a thousand-block
+// range rather than a txNum one, and no layout subdirectory.
+func (c Coordinate) segName(version, ext string) string {
+	return fmt.Sprintf("%s-%06d-%06d-%s.%s", version, c.From/1000, c.To/1000, c.Type, ext)
+}
+
+// blockSegmentSet is a block snapshot's set, in the classic spelling
+// snaptype.SegmentFileName produces. The v4 spelling a domain uses is a
+// different shape, not a different version of this one.
+func blockSegmentSet(c Coordinate) []Member {
+	return withMetainfo([]Member{
+		{Kind: Primary, Name: c.segName("v1.1", "seg")},
+		{Kind: Accessor, Name: c.segName("v1.1", "idx")},
+	})
+}
+
+// blocks is the coordinate of a headers segment. A segment's set is smaller
+// than a domain's — one index, not three accessors — which is why the shape is
+// a parameter rather than something a scenario hard-codes.
+var blocks = Coordinate{Type: "headers", From: 0, To: 1000}
+
 func establishing(a Actor, c Coordinate, members []Member) []Step {
 	steps := make([]Step, 0, 1+len(members))
 	steps = append(steps, Step{Verb: VerbEstablish, Actor: a, Coord: c, Declared: members})
@@ -257,10 +278,15 @@ func namesOf(members []Member, kinds ...MemberKind) []string {
 // observed in production, and each is refused by a rule that interleaving
 // bought. Exported so the component under measurement can be driven through
 // the same eleven.
-func Scenarios() []Scenario {
-	acctSet := domainSet(acct)
-	kv := acctSet[0].Name
-	bt := acctSet[1].Name
+func Scenarios() []Scenario { return scenariosOver(acct, domainSet(acct)) }
+
+// BlockScenarios is the same interleavings over a block segment's set, so the
+// segment destruction path can be held to the requirements the domain one is.
+func BlockScenarios() []Scenario { return scenariosOver(blocks, blockSegmentSet(blocks)) }
+
+func scenariosOver(coord Coordinate, set []Member) []Scenario {
+	kv := set[0].Name
+	bt := set[1].Name
 
 	return []Scenario{
 		{
@@ -268,9 +294,9 @@ func Scenarios() []Scenario {
 			Came: "atomic-set-establishment-needs-state",
 			Pins: ReqAtomicEstablish,
 			Steps: []Step{
-				{Verb: VerbEstablish, Actor: Downloader, Coord: acct, Declared: acctSet},
-				{Verb: VerbAdd, Actor: Downloader, Coord: acct, Member: kv},
-				{Verb: VerbOpen, Coord: acct},
+				{Verb: VerbEstablish, Actor: Downloader, Coord: coord, Declared: set},
+				{Verb: VerbAdd, Actor: Downloader, Coord: coord, Member: kv},
+				{Verb: VerbOpen, Coord: coord},
 			},
 		},
 		{
@@ -278,10 +304,10 @@ func Scenarios() []Scenario {
 			Came: "atomic-set-establishment-needs-state",
 			Pins: ReqAtomicEstablish,
 			Steps: []Step{
-				{Verb: VerbEstablish, Actor: Downloader, Coord: acct, Declared: acctSet},
-				{Verb: VerbAdd, Actor: Downloader, Coord: acct, Member: kv},
-				{Verb: VerbAdd, Actor: Downloader, Coord: acct, Member: kv + ".torrent"},
-				{Verb: VerbPublish, Actor: Downloader, Coord: acct},
+				{Verb: VerbEstablish, Actor: Downloader, Coord: coord, Declared: set},
+				{Verb: VerbAdd, Actor: Downloader, Coord: coord, Member: kv},
+				{Verb: VerbAdd, Actor: Downloader, Coord: coord, Member: kv + ".torrent"},
+				{Verb: VerbPublish, Actor: Downloader, Coord: coord},
 			},
 		},
 		{
@@ -289,10 +315,10 @@ func Scenarios() []Scenario {
 			Came: "a1b9721af2",
 			Pins: ReqAtomicDestroy,
 			Steps: concat(
-				established(Downloader, acct, acctSet),
-				[]Step{{Verb: VerbInvalidate, Actor: Validator, Coord: acct}},
-				removing(Validator, acct, namesOf(acctSet, Primary, Accessor)...),
-				[]Step{{Verb: VerbFinish, Actor: Validator, Coord: acct}},
+				established(Downloader, coord, set),
+				[]Step{{Verb: VerbInvalidate, Actor: Validator, Coord: coord}},
+				removing(Validator, coord, namesOf(set, Primary, Accessor)...),
+				[]Step{{Verb: VerbFinish, Actor: Validator, Coord: coord}},
 			),
 		},
 		{
@@ -300,10 +326,10 @@ func Scenarios() []Scenario {
 			Came: "cycle-001-legM 2026-11-12, 8 v4 orphans",
 			Pins: ReqAtomicDestroy,
 			Steps: concat(
-				established(Builder, acct, acctSet),
-				[]Step{{Verb: VerbRetire, Actor: Merger, Coord: acct}},
-				removing(Merger, acct, kv, kv+".torrent"),
-				[]Step{{Verb: VerbFinish, Actor: Merger, Coord: acct}},
+				established(Builder, coord, set),
+				[]Step{{Verb: VerbRetire, Actor: Merger, Coord: coord}},
+				removing(Merger, coord, kv, kv+".torrent"),
+				[]Step{{Verb: VerbFinish, Actor: Merger, Coord: coord}},
 			),
 		},
 		{
@@ -311,10 +337,10 @@ func Scenarios() []Scenario {
 			Came: "2e9d0a4d56",
 			Pins: ReqNoBirthDuringDeath,
 			Steps: concat(
-				established(Builder, acct, acctSet),
-				[]Step{{Verb: VerbRetire, Actor: Merger, Coord: acct}},
-				removing(Merger, acct, kv),
-				[]Step{{Verb: VerbAdd, Actor: Builder, Coord: acct, Member: bt}},
+				established(Builder, coord, set),
+				[]Step{{Verb: VerbRetire, Actor: Merger, Coord: coord}},
+				removing(Merger, coord, kv),
+				[]Step{{Verb: VerbAdd, Actor: Builder, Coord: coord, Member: bt}},
 			),
 		},
 		{
@@ -322,7 +348,7 @@ func Scenarios() []Scenario {
 			Came: "Aggregator.BuildKVAccessors — two path strings, no set",
 			Pins: ReqNoBirthDuringDeath,
 			Steps: []Step{
-				{Verb: VerbAdd, Actor: Builder, Coord: acct, Member: bt},
+				{Verb: VerbAdd, Actor: Builder, Coord: coord, Member: bt},
 			},
 		},
 		{
@@ -330,10 +356,10 @@ func Scenarios() []Scenario {
 			Came: "63f5fbda79 / e60cff3e44 / 03200730c4",
 			Pins: ReqNoRewriteUnderRead,
 			Steps: concat(
-				established(Downloader, acct, acctSet),
+				established(Downloader, coord, set),
 				[]Step{
-					{Verb: VerbOpen, Coord: acct},
-					{Verb: VerbRewrite, Actor: Downloader, Coord: acct, Member: kv},
+					{Verb: VerbOpen, Coord: coord},
+					{Verb: VerbRewrite, Actor: Downloader, Coord: coord, Member: kv},
 				},
 			),
 		},
@@ -342,13 +368,13 @@ func Scenarios() []Scenario {
 			Came: "generation-mixing-primary-accessor",
 			Pins: ReqGenerationBinding,
 			Steps: concat(
-				established(Builder, acct, acctSet),
+				established(Builder, coord, set),
 				[]Step{
-					{Verb: VerbOpen, Coord: acct},
-					{Verb: VerbRetire, Actor: Merger, Coord: acct},
+					{Verb: VerbOpen, Coord: coord},
+					{Verb: VerbRetire, Actor: Merger, Coord: coord},
 				},
-				removing(Merger, acct, namesOf(acctSet, Primary, Accessor, Metainfo)...),
-				[]Step{{Verb: VerbFinish, Actor: Merger, Coord: acct}},
+				removing(Merger, coord, namesOf(set, Primary, Accessor, Metainfo)...),
+				[]Step{{Verb: VerbFinish, Actor: Merger, Coord: coord}},
 			),
 		},
 		{
@@ -356,8 +382,8 @@ func Scenarios() []Scenario {
 			Came: "generation-mixing-primary-accessor",
 			Pins: ReqGenerationBinding,
 			Steps: concat(
-				established(Builder, acct, acctSet),
-				[]Step{{Verb: VerbEstablish, Actor: Builder, Coord: acct, Declared: acctSet}},
+				established(Builder, coord, set),
+				[]Step{{Verb: VerbEstablish, Actor: Builder, Coord: coord, Declared: set}},
 			),
 		},
 		{
@@ -365,7 +391,7 @@ func Scenarios() []Scenario {
 			Came: "invalidation-left-the-metainfo",
 			Pins: ReqMetainfoIsMember,
 			Steps: []Step{
-				{Verb: VerbEstablish, Actor: Builder, Coord: acct, Declared: []Member{
+				{Verb: VerbEstablish, Actor: Builder, Coord: coord, Declared: []Member{
 					{Kind: Primary, Name: kv},
 					{Kind: Accessor, Name: bt},
 				}},
@@ -376,8 +402,8 @@ func Scenarios() []Scenario {
 			Came: "lifecycle sweep driving BuildMissedIndices",
 			Pins: ReqActorOwnsVerb,
 			Steps: concat(
-				established(Builder, acct, acctSet),
-				[]Step{{Verb: VerbAdd, Actor: Sweep, Coord: acct, Member: bt}},
+				established(Builder, coord, set),
+				[]Step{{Verb: VerbAdd, Actor: Sweep, Coord: coord, Member: bt}},
 			),
 		},
 	}

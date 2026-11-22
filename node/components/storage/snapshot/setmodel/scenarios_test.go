@@ -35,20 +35,23 @@ func segmentSet(c Coordinate) []Member {
 // The model must refuse every interleaving we have paid for, and must cite the
 // requirement that paid for it.
 func TestScenariosAreRefused(t *testing.T) {
-	for _, sc := range Scenarios() {
-		t.Run(sc.Name, func(t *testing.T) {
-			err := sc.Run(NewModelDriver(New()))
-			if err == nil {
-				t.Fatalf("model permitted %q (observed in %s)", sc.Name, sc.Came)
-			}
-			var v *Violation
-			if !errors.As(err, &v) {
-				t.Fatalf("want a Violation, got %v", err)
-			}
-			if v.Requirement != sc.Pins {
-				t.Fatalf("refused under %q, want %q (%s)", v.Requirement, sc.Pins, err)
-			}
-		})
+	shapes := map[string][]Scenario{"domain": Scenarios(), "block": BlockScenarios()}
+	for shape, scenarios := range shapes {
+		for _, sc := range scenarios {
+			t.Run(shape+"/"+sc.Name, func(t *testing.T) {
+				err := sc.Run(NewModelDriver(New()))
+				if err == nil {
+					t.Fatalf("model permitted %q (observed in %s)", sc.Name, sc.Came)
+				}
+				var v *Violation
+				if !errors.As(err, &v) {
+					t.Fatalf("want a Violation, got %v", err)
+				}
+				if v.Requirement != sc.Pins {
+					t.Fatalf("refused under %q, want %q (%s)", v.Requirement, sc.Pins, err)
+				}
+			})
+		}
 	}
 }
 
