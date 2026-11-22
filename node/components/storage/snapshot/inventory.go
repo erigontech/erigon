@@ -314,7 +314,11 @@ func (inv *Inventory) RetireFile(name string) {
 	gone := inv.RemoveFile(name)
 	inv.mu.Lock()
 	for _, n := range gone {
-		inv.setLocked(fluxKeyOf(n)).state = SetRetiring
+		s, known := inv.sets[fluxKeyOf(n)]
+		if !known || (s.state == SetAbsent && len(s.inFlux) == 0) {
+			continue
+		}
+		s.state = SetRetiring
 	}
 	inv.mu.Unlock()
 }

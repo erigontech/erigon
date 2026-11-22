@@ -567,3 +567,38 @@ func TestSet_ClearRetiredLeavesADestructionOpenWhileAReaderHoldsIt(t *testing.T)
 		t.Fatalf("CloseSet: %v", err)
 	}
 }
+
+// RetireFile is the merger reporting that a set it consolidated is on its way
+// off the disk. A name the inventory never held names no such set, and the
+// retirement it would start is one nothing can end: the sweep clears a
+// retirement through the members it marked in flux, and a set that lost
+// nothing marked none. The disk scan then skips the file for the life of the
+// process.
+func TestSet_RetireFileDoesNotRetireASetTheInventoryNeverHeld(t *testing.T) {
+	inv := NewInventory()
+
+	inv.RetireFile(acctKV)
+
+	if inv.IsRetired(acctKV) {
+		t.Fatalf("%s retired without the inventory ever having held it", acctKV)
+	}
+}
+
+// Every retirement must be endable. The sweep ends one by clearing the members
+// it marked in flux, so a Retiring set that names none can never leave that
+// state, and IsRetired hides its files from the disk scan forever.
+func TestSet_EveryRetirementNamesSomethingTheSweepCanClear(t *testing.T) {
+	inv := NewInventory()
+	if err := inv.AddFile(&FileEntry{Name: acctKV, Local: true}); err != nil {
+		t.Fatalf("AddFile: %v", err)
+	}
+
+	inv.RetireFile(acctKV)
+
+	if !inv.IsRetired(acctKV) {
+		t.Fatalf("%s was held and consolidated away, but is not retired", acctKV)
+	}
+	if len(inv.RetiredNames()) == 0 {
+		t.Fatalf("%s is retiring with nothing for the sweep to clear", acctKV)
+	}
+}
