@@ -544,21 +544,35 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
     # cap fires, the disk-clean assertion below counts remaining v4s
     # as a HARD failure — a real bug (unlike the previous
     # "informational" mode that let clean tests come out with residue).
-    MERGE_QUIESCE_CAP_SEC="${DISK_CLEAN_MERGE_QUIESCE_SEC:-600}"
+    # The v4 count answers whether the boundary pairs have been consumed. It
+    # says nothing about a legacy-spelled merge, which is most of them, so it
+    # cannot be the whole idle test: the node logs a merge's start and its
+    # completion, and an unmatched start is a merge still running.
+    MERGE_QUIESCE_CAP_SEC="${DISK_CLEAN_MERGE_QUIESCE_SEC:-900}"
     QUIESCE_POLL_SEC="${DISK_CLEAN_MERGE_POLL_SEC:-15}"
+    NODE_FILE_LOG="$DATADIR/logs/erigon.log"
+    MERGE_QUIESCE_TIMED_OUT=0
+    merge_in_flight() {
+        local last
+        last=$(grep -hE "snapshots\] merge state |snapshots\] state merge done " \
+            "$NODE_FILE_LOG" 2>/dev/null | tail -1)
+        [[ "$last" == *"] merge state "* ]]
+    }
     QUIESCE_START=$(date +%s)
     while true; do
         V4_KV_COUNT=$(ls "$SNAP_DIR"/domain/v[4-9]*.kv 2>/dev/null | wc -l)
-        if [[ "$V4_KV_COUNT" -eq 0 ]]; then
+        if merge_in_flight; then MERGING=1; else MERGING=0; fi
+        if [[ "$V4_KV_COUNT" -eq 0 && "$MERGING" -eq 0 ]]; then
             break
         fi
         ELAPSED=$(( $(date +%s) - QUIESCE_START ))
         if [[ "$ELAPSED" -ge "$MERGE_QUIESCE_CAP_SEC" ]]; then
-            echo "  merge-quiesce: cap ${MERGE_QUIESCE_CAP_SEC}s hit with $V4_KV_COUNT v4 .kv still on disk"
+            MERGE_QUIESCE_TIMED_OUT=1
+            echo "  merge-quiesce: cap ${MERGE_QUIESCE_CAP_SEC}s hit with $V4_KV_COUNT v4 .kv on disk, merge_in_flight=$MERGING"
             break
         fi
         if [[ "$ELAPSED" -gt 0 && $(( ELAPSED % 60 )) -lt "$QUIESCE_POLL_SEC" ]]; then
-            echo "  merge-quiesce: waiting ($V4_KV_COUNT v4 .kv on disk, elapsed=${ELAPSED}s cap=${MERGE_QUIESCE_CAP_SEC}s)"
+            echo "  merge-quiesce: waiting ($V4_KV_COUNT v4 .kv on disk, merge_in_flight=$MERGING, elapsed=${ELAPSED}s cap=${MERGE_QUIESCE_CAP_SEC}s)"
         fi
         sleep "$QUIESCE_POLL_SEC"
     done
@@ -704,7 +718,7 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
 
     TOTAL=$((OVERLAP_COUNT + GAP_COUNT + ORPHAN_COUNT))
     if [[ $TOTAL -gt 0 ]]; then
-        echo "FAIL: disk-clean assertion — overlaps=$OVERLAP_COUNT gaps=$GAP_COUNT orphans=$ORPHAN_COUNT v4_transient=$V4_TRANSIENT_COUNT (persisted across $DISK_CLEAN_TRY measurements ${DISK_CLEAN_SETTLE_SEC}s apart)"
+        echo "FAIL: disk-clean assertion — overlaps=$OVERLAP_COUNT gaps=$GAP_COUNT orphans=$ORPHAN_COUNT v4_transient=$V4_TRANSIENT_COUNT (persisted across $DISK_CLEAN_TRY measurements ${DISK_CLEAN_SETTLE_SEC}s apart, merge_quiesce_timed_out=$MERGE_QUIESCE_TIMED_OUT)"
         SOAK_RC=2
     elif [[ $V4_TRANSIENT_COUNT -gt 0 ]]; then
         # Under the launcher's default ERIGON_MERGE_MIN_AGE_STEPS=6
