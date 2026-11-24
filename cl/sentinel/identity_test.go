@@ -36,12 +36,21 @@ import (
 // fork choice attached, over a p2p manager that outlives it.
 func newDetachedTestSentinel(t *testing.T, peerDasStateReader peerdasstate.PeerDasStateReader) (*Sentinel, p2p.P2PManager, *clparams.BeaconChainConfig) {
 	t.Helper()
+	pm, ethClock, networkConfig, beaconConfig := newTestP2PStack(t)
+	sent := startTestSentinel(t, pm, ethClock, networkConfig, beaconConfig, peerDasStateReader)
+	return sent, pm, beaconConfig
+}
+
+// newTestP2PStack builds the stack that outlives a runtime: one libp2p host,
+// one pubsub router, one discv5 listener.
+func newTestP2PStack(t *testing.T) (p2p.P2PManager, eth_clock.EthereumClock, *clparams.NetworkConfig, *clparams.BeaconChainConfig) {
+	t.Helper()
 	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	st, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
 	require.NoError(t, err)
 	ethClock := eth_clock.NewEthereumClock(st.GenesisTime(), st.GenesisValidatorsRoot(), beaconConfig)
 
-	pm, _, err := p2p.NewP2Pmanager(t.Context(), &p2p.P2PConfig{
+	pm, stop, err := p2p.NewP2Pmanager(t.Context(), &p2p.P2PConfig{
 		NetworkConfig: networkConfig,
 		BeaconConfig:  beaconConfig,
 		IpAddr:        "127.0.0.1",
@@ -51,8 +60,15 @@ func newDetachedTestSentinel(t *testing.T, peerDasStateReader peerdasstate.PeerD
 		MaxPeerCount:  100,
 	}, log.New(), ethClock)
 	require.NoError(t, err)
-	t.Cleanup(func() { pm.Host().Close() })
+	t.Cleanup(stop)
+	return pm, ethClock, networkConfig, beaconConfig
+}
 
+// startTestSentinel starts one runtime's Sentinel over a stack it borrows.
+func startTestSentinel(t *testing.T, pm p2p.P2PManager, ethClock eth_clock.EthereumClock,
+	networkConfig *clparams.NetworkConfig, beaconConfig *clparams.BeaconChainConfig,
+	peerDasStateReader peerdasstate.PeerDasStateReader) *Sentinel {
+	t.Helper()
 	sent, err := New(t.Context(), &SentinelConfig{
 		P2PConfig: p2p.P2PConfig{
 			NetworkConfig: networkConfig,
@@ -65,7 +81,7 @@ func newDetachedTestSentinel(t *testing.T, peerDasStateReader peerdasstate.PeerD
 	t.Cleanup(sent.Stop)
 	_, err = sent.Start()
 	require.NoError(t, err)
-	return sent, pm, beaconConfig
+	return sent
 }
 
 // Identity is reachable from the beacon API and over gRPC, including before

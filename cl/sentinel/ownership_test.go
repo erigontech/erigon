@@ -47,3 +47,34 @@ func TestSentinel_StopLeavesTheBorrowedHostConnectable(t *testing.T) {
 		peer.AddrInfo{ID: peerHost.ID(), Addrs: peerHost.Addrs()}),
 		"the host belongs to the p2p manager, so it must still reach peers after the sentinel over it stops")
 }
+
+// The restart sequence itself: one runtime's Sentinel stops and the next
+// starts over the stack it left running. Re-registering the notifiee, the
+// stream handlers and the discv5 listener all have to succeed a second time.
+func TestSentinel_SecondRuntimeStartsOverTheSameStack(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	stateReader := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
+	stateReader.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
+	stateReader.EXPECT().GetEarliestAvailableSlot().Return(uint64(0)).AnyTimes()
+
+	pm, ethClock, networkConfig, beaconConfig := newTestP2PStack(t)
+
+	first := startTestSentinel(t, pm, ethClock, networkConfig, beaconConfig, stateReader)
+	firstID := pm.Host().ID()
+	first.Stop()
+
+	second := startTestSentinel(t, pm, ethClock, networkConfig, beaconConfig, stateReader)
+	require.Equal(t, firstID, pm.Host().ID(),
+		"the next runtime inherits the same libp2p identity, so peers see one node, not a new one")
+
+	pid, _, _, _, metadata := second.Identity()
+	require.NotEmpty(t, pid)
+	require.NotNil(t, metadata)
+
+	peerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { peerHost.Close() })
+	require.NoError(t, pm.Host().Connect(t.Context(),
+		peer.AddrInfo{ID: peerHost.ID(), Addrs: peerHost.Addrs()}),
+		"the stack is still connectable after a full stop/start cycle over it")
+}
