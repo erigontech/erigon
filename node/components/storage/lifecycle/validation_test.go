@@ -465,3 +465,61 @@ func (v *contentAssertingValidator) Validate(_ *snapshot.FileEntry, content vali
 	}
 	return nil
 }
+
+func TestBuildOnBatchValidation_BlockRangeAdvancesWhenTheBindingFallsInsideIt(t *testing.T) {
+	t.Parallel()
+	// The frontier range: the newest validated commitment step records
+	// state part-way through block 963_036, so the only binding anchors
+	// inside [900_000, 1_000_000) rather than at its end. That
+	// commitment file cannot advertise until this .seg does, so making
+	// the range wait for a binding at ToBlock holds both back until a
+	// later step lands.
+	inv := snapshot.NewInventory()
+	inv.RegisterStepBlockBoundary(390, 963_036)
+
+	headers := &snapshot.FileEntry{
+		Name:      "v1.1-000900-001000-headers.seg",
+		FromBlock: 900_000, ToBlock: 1_000_000,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	headersIdx := &snapshot.FileEntry{
+		Name:      "v1.1-000900-001000-headers.idx",
+		FromBlock: 900_000, ToBlock: 1_000_000,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	require.NoError(t, inv.AddFile(headers))
+	require.NoError(t, inv.AddFile(headersIdx))
+
+	v := &stubStepValidator{name: "presence"}
+	require.NoError(t, BuildOnBatchValidation(validation.StepChain{v}, inv, nil)(context.Background(), headers))
+
+	for _, name := range []string{headers.Name, headersIdx.Name} {
+		state, _ := inv.LifecycleState(name)
+		require.Equal(t, snapshot.LifecycleAdvertisable, state,
+			"%s holds the anchor block of a validated step and should advance", name)
+	}
+}
+
+func TestBuildOnBatchValidation_BlockRangeBeyondTheNewestAnchorStillWaits(t *testing.T) {
+	t.Parallel()
+	// Accepting an anchor inside a range must not accept a range that
+	// starts after the newest anchor: nothing attests those blocks yet,
+	// and no commitment file is waiting on them either.
+	inv := snapshot.NewInventory()
+	inv.RegisterStepBlockBoundary(390, 963_036)
+
+	headers := &snapshot.FileEntry{
+		Name:      "v1.1-001000-001100-headers.seg",
+		FromBlock: 1_000_000, ToBlock: 1_100_000,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	require.NoError(t, inv.AddFile(headers))
+
+	v := &stubStepValidator{name: "presence"}
+	require.NoError(t, BuildOnBatchValidation(validation.StepChain{v}, inv, nil)(context.Background(), headers))
+
+	state, _ := inv.LifecycleState(headers.Name)
+	require.Equal(t, snapshot.LifecycleIndexed, state,
+		"a range starting past the newest anchor has nothing attesting it")
+	require.Equal(t, 0, v.calls, "validator chain doesn't run for an unattested range")
+}

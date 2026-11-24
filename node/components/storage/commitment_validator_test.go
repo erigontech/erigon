@@ -219,10 +219,10 @@ func TestPausedCommitmentCache_NilSafe(t *testing.T) {
 //
 // This is the deadlock break: a partial-block commitment pauses until
 // its anchor block's .seg is Advertisable, and that .seg needs this
-// binding to advance (lifecycle.runBlockGroup gates block-file advance
-// on BlockToStep). Deferring binding registration until the pause
-// clears locks the pair forever — observed on the sepolia publisher,
-// ~300k-block band of block .seg files stuck at Indexed.
+// binding to advance. Deferring binding registration until the pause
+// clears locks the pair forever, so the test asserts the predicate
+// lifecycle.runBlockGroup actually gates on — the range holding the
+// anchor, not the anchor alone.
 func TestCommitmentDomainValidator_RegisterBindingBreaksDeadlock(t *testing.T) {
 	t.Parallel()
 
@@ -247,6 +247,13 @@ func TestCommitmentDomainValidator_RegisterBindingBreaksDeadlock(t *testing.T) {
 
 	step, ok := inv.BlockToStep(10_883_292)
 	require.True(t, ok, "partial-block commitment must register its binding even while paused")
+	require.Equal(t, uint64(2512), step)
+
+	// Recording the binding is only half of it: the .seg that holds the
+	// anchor has to become attestable, and its range ends well past the
+	// anchor block.
+	step, ok = inv.BlockToStep(10_880_000)
+	require.True(t, ok, "the block range holding the anchor must become attestable")
 	require.Equal(t, uint64(2512), step)
 
 	var got *snapshot.FileEntry

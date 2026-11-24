@@ -186,14 +186,19 @@ func runBlockGroup(ctx context.Context, e *snapshot.FileEntry, chain validation.
 	key := e.BlockKey()
 
 	// Block files advance only after a commitment-derived
-	// (step, block) binding covers their block range. Without that
-	// binding the publisher can't attest, and the consumer can't
+	// (step, block) binding reaches into their block range. Without
+	// that binding the publisher can't attest, and the consumer can't
 	// verify, that the block range corresponds to a known canonical
 	// step. Block files beyond the last validated step legitimately
 	// wait here — they either get a step from a future commitment
 	// binding (consumer path) or from local execution producing
 	// commitment for them (publisher path).
-	if _, hasBinding := inv.BlockToStep(key.ToBlock); !hasBinding {
+	//
+	// The query is the range's first block, not its last: a commitment
+	// step ending part-way through a block can't advertise until the
+	// range holding that block does, so asking for a binding past the
+	// range's end leaves the two waiting on each other.
+	if _, hasBinding := inv.BlockToStep(key.FromBlock); !hasBinding {
 		return nil
 	}
 
