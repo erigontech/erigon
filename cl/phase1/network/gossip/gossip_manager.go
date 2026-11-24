@@ -114,8 +114,23 @@ func (g *GossipManager) SetPeerBanner(pb PeerBanner) {
 // its owned goroutines (observeBandwidth, goCheckForkAndResubscribe,
 // TopicSubscriptions.expireCheck plus any per-fork transient
 // unsubscribe timers) to return.
+//
+// The pubsub router outlives the manager, and it rejects a second
+// validator or a second join for a topic that is still held, so every
+// topic this manager registered is released here.
 func (g *GossipManager) Close() error {
 	g.bundle.Stop()
+	var err error
+	for _, topic := range g.subscriptions.AllTopics() {
+		err = errors.Join(err, g.subscriptions.Remove(topic), g.unregisterTopicValidator(topic))
+	}
+	return err
+}
+
+func (g *GossipManager) unregisterTopicValidator(topic string) error {
+	if err := g.p2p.Pubsub().UnregisterTopicValidator(topic); err != nil {
+		return fmt.Errorf("unregister validator for %s: %w", topic, err)
+	}
 	return nil
 }
 
@@ -224,17 +239,17 @@ func (g *GossipManager) registerGossipService(service serviceintf.Service[any], 
 		}
 		topicHandle, joinErr := g.p2p.Pubsub().Join(topic)
 		if joinErr != nil {
-			err = joinErr
+			err = errors.Join(joinErr, g.unregisterTopicValidator(topic))
 			return
 		}
 		if params := g.topicScoreParams(name); params != nil {
 			if err = topicHandle.SetScoreParams(params); err != nil {
-				topicHandle.Close()
+				err = errors.Join(err, topicHandle.Close(), g.unregisterTopicValidator(topic))
 				return
 			}
 		}
 		if err = g.subscriptions.Add(topic, topicHandle, validator); err != nil {
-			topicHandle.Close()
+			err = errors.Join(err, topicHandle.Close(), g.unregisterTopicValidator(topic))
 			return
 		}
 		err = g.subscriptions.SubscribeWithExpiry(topic, g.defaultExpiryForTopic(name))
