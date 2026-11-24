@@ -214,7 +214,7 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
-	blockHeadersReady func() bool, localBlockTipFn func() uint64) error {
+	blockHeadersReady func() bool, localBlockTipFn func() uint64, network *NetworkSession) error {
 	logger := log.Root()
 	caplinGroup := lifecycle.NewGroup(logger)
 	defer caplinGroup.Stop()
@@ -453,7 +453,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 
-	p2p, p2pStop, err := clp2p.NewP2Pmanager(ctx, &clp2p.P2PConfig{
+	p2p, err := network.P2P(&clp2p.P2PConfig{
 		IpAddr:         config.CaplinDiscoveryAddr,
 		Port:           int(config.CaplinDiscoveryPort),
 		TCPPort:        uint(config.CaplinDiscoveryTCPPort),
@@ -475,7 +475,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	caplinGroup.OnStop("p2p-manager", p2pStop)
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
 	sentinel, localNode, err := service.StartSentinelService(ctx, &sentinel.SentinelConfig{

@@ -33,9 +33,8 @@ import (
 )
 
 // newDetachedTestSentinel builds a started Sentinel with no Caplin runtime
-// fork choice attached — the state it is in before the first launch, and
-// between a runtime teardown and the next attach.
-func newDetachedTestSentinel(t *testing.T, peerDasStateReader peerdasstate.PeerDasStateReader) (*Sentinel, *clparams.BeaconChainConfig) {
+// fork choice attached, over a p2p manager that outlives it.
+func newDetachedTestSentinel(t *testing.T, peerDasStateReader peerdasstate.PeerDasStateReader) (*Sentinel, p2p.P2PManager, *clparams.BeaconChainConfig) {
 	t.Helper()
 	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	st, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
@@ -66,18 +65,17 @@ func newDetachedTestSentinel(t *testing.T, peerDasStateReader peerdasstate.PeerD
 	t.Cleanup(sent.Stop)
 	_, err = sent.Start()
 	require.NoError(t, err)
-	return sent, beaconConfig
+	return sent, pm, beaconConfig
 }
 
-// The Sentinel outlives any single Caplin runtime: between a teardown and the
-// next attach it keeps its peers and must still answer for itself. Identity is
-// reachable from the beacon API and over gRPC throughout.
+// Identity is reachable from the beacon API and over gRPC, including before
+// the first Caplin runtime has attached a fork choice.
 func TestSentinel_IdentityWithNoForkChoiceAttached(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	stateReader := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
 	stateReader.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
 
-	sent, _ := newDetachedTestSentinel(t, stateReader)
+	sent, _, _ := newDetachedTestSentinel(t, stateReader)
 
 	require.NotPanics(t, func() {
 		pid, _, _, _, metadata := sent.Identity()
@@ -92,7 +90,7 @@ func TestSentinel_IdentityWithNoForkChoiceAttached(t *testing.T) {
 // Caplin's standalone entry point and the tests build a Sentinel without
 // PeerDAS state at all.
 func TestSentinel_IdentityFallsBackToTheCustodyFloor(t *testing.T) {
-	sent, beaconConfig := newDetachedTestSentinel(t, nil)
+	sent, _, beaconConfig := newDetachedTestSentinel(t, nil)
 
 	var cgc uint64
 	require.NotPanics(t, func() {

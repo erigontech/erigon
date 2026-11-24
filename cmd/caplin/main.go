@@ -106,6 +106,10 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	}
 
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
+	// The standalone binary never restarts the runtime, so its session opens
+	// the p2p stack once and closes it when the process ends.
+	network := caplin1.NewNetworkSession(ctx)
+	defer network.Stop()
 
 	return caplin1.RunCaplinService(ctx, executionEngine, clparams.CaplinConfig{
 		CaplinDiscoveryAddr:       cfg.Addr,
@@ -127,5 +131,6 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	}, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema,
 		nil, /* blockHeadersReady: standalone caplin runs without storage */
 		nil, /* localBlockTipFn: standalone caplin has no inventory; RunCaplinService falls back to DeriveManifestTips */
+		network,
 	)
 }

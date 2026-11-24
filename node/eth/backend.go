@@ -211,6 +211,9 @@ type Ethereum struct {
 	// the CL flow-orchestrator can Restart it on flow.UnwindCompleted.
 	// Nil when InternalCL is off or the network has no embedded support.
 	caplinService *caplincomp.CaplinService
+	// caplinNetwork holds the p2p stack Caplin runtimes share, so a
+	// restart keeps the peer set it took an hour to discover.
+	caplinNetwork *caplin1.NetworkSession
 
 	// manifestExchange is the consumer-side chain.toml v2 fetch
 	// component. Stored so SetFork Phase 2 can reach it during
@@ -1880,9 +1883,13 @@ func New(
 			}
 			return backend.execModule == nil || backend.execModule.FrozenBlocksQuiescent()
 		}
+		// Built from ctx, not from a launch context: the p2p stack has to
+		// survive every restart the launch contexts bound.
+		caplinNetwork := caplin1.NewNetworkSession(ctx)
+		backend.caplinNetwork = caplinNetwork
 		backend.caplinLaunchBuilder = func(_ *chain.Config) caplincomp.LaunchFn {
 			return func(launchCtx context.Context) error {
-				return caplin1.RunCaplinService(launchCtx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter, execReady, localBlockTipFn)
+				return caplin1.RunCaplinService(launchCtx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter, execReady, localBlockTipFn, caplinNetwork)
 			}
 		}
 		launchCaplin := backend.caplinLaunchBuilder(chainConfig)
@@ -2704,6 +2711,9 @@ func (s *Ethereum) Stop() error {
 	// before sentry teardown closes the underlying handles.
 	if s.caplinService != nil {
 		s.caplinService.Close()
+	}
+	if s.caplinNetwork != nil {
+		s.caplinNetwork.Stop()
 	}
 	// Stop all the peer-related stuff first.
 	s.sentryCancel()

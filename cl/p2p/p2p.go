@@ -162,7 +162,14 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 	bundle.Start(ctx)
 	bundle.Go(p.updateENR)
 	bundle.Go(p.peerMonitor)
-	return &p, bundle.Stop, nil
+	stop := func() {
+		bundle.Stop()
+		p.udpv5.Close()
+		if err := host.Close(); err != nil {
+			logger.Warn("[Caplin] closing libp2p host", "err", err)
+		}
+	}
+	return &p, stop, nil
 }
 
 func hostTCPPort(h host.Host) uint {
