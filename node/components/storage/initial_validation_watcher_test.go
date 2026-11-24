@@ -18,6 +18,8 @@ package storage
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -133,3 +135,65 @@ func TestWatchInitialValidation_TipFileOutsideInitialSet(t *testing.T) {
 	require.Less(t, tipState, snapshot.LifecycleAdvertisable,
 		"tip file deliberately left unsettled")
 }
+
+// TestWatchInitialValidation_NamesWhatItIsWaitingFor pins the gate's
+// diagnostic. A publisher blocked here advertises nothing, so silence
+// costs an operator a log dive through every sweep in the file.
+func TestWatchInitialValidation_NamesWhatItIsWaitingFor(t *testing.T) {
+	oldPoll := initialValidationPollInterval
+	initialValidationPollInterval = 10 * time.Millisecond
+	oldReport := initialValidationStallReport
+	initialValidationStallReport = 20 * time.Millisecond
+	t.Cleanup(func() {
+		initialValidationPollInterval = oldPoll
+		initialValidationStallReport = oldReport
+	})
+
+	var mu sync.Mutex
+	var lines []string
+	logger := log.New()
+	logger.SetHandler(&stallCaptureHandler{onLog: func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, msg)
+	}})
+
+	bus := event.NewEventBus(nil)
+	inv := snapshot.NewInventory()
+	const settling = "v1-000500-001000-headers.seg"
+	e := &snapshot.FileEntry{Name: settling, Local: true}
+	snapshot.PopulateFromName(e)
+	require.NoError(t, inv.AddFile(e))
+
+	p := &Provider{
+		eventBus:        bus,
+		Inventory:       inv,
+		LifecycleDriver: &lifecycle.Driver{Inv: inv},
+		logger:          logger,
+	}
+
+	downloadsComplete := make(chan struct{})
+	close(downloadsComplete)
+	go p.watchInitialValidation(context.Background(), downloadsComplete, snapshotsync.RevalidationRedownload, nil)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, l := range lines {
+			if strings.Contains(l, "first manifest publish still gated") {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond,
+		"a gate blocked past the report interval must name what it waits on")
+}
+
+type stallCaptureHandler struct{ onLog func(string) }
+
+func (h *stallCaptureHandler) Log(r *log.Record) error {
+	h.onLog(r.Msg)
+	return nil
+}
+
+func (h *stallCaptureHandler) Enabled(context.Context, log.Lvl) bool { return true }

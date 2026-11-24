@@ -18,6 +18,7 @@ package storage
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,6 +33,11 @@ import (
 // never foreground work, and the lifecycle driver advances on its own
 // clock. A var, not a const, so tests can shorten it.
 var initialValidationPollInterval = 2 * time.Second
+
+// How long the gate stays silent before naming what it is waiting on.
+// A publisher blocked here advertises nothing at all, so the blockers
+// have to be greppable without turning on Debug.
+var initialValidationStallReport = 5 * time.Minute
 
 // fileSettleState tracks one file's progress through the watcher.
 type fileSettleState int
@@ -93,6 +99,9 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 	ticker := time.NewTicker(initialValidationPollInterval)
 	defer ticker.Stop()
 
+	waitingSince := time.Now()
+	lastReport := waitingSince
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -101,6 +110,7 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 		}
 
 		allSettled := true
+		var waiting []string
 		for _, f := range p.Inventory.AllLocalFiles() {
 			name := f.Name
 			if initialSet != nil {
@@ -121,6 +131,7 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 			if !p.LifecycleDriver.IsQuarantined(name) {
 				// Still indexing / validating — keep waiting.
 				allSettled = false
+				waiting = append(waiting, name)
 				continue
 			}
 			// Quarantined: a validator (the infohash check among them)
@@ -173,6 +184,13 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 		}
 		if allSettled {
 			break
+		}
+		if len(waiting) > 0 && time.Since(lastReport) >= initialValidationStallReport {
+			lastReport = time.Now()
+			slices.Sort(waiting)
+			p.logger.Warn("[storage] first manifest publish still gated",
+				"waited", time.Since(waitingSince).Truncate(time.Second),
+				"files", len(waiting), "first", waiting[0])
 		}
 	}
 
