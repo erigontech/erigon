@@ -448,3 +448,59 @@ func TestPublisher_StateFile_RegistersBinding_UnblocksBlockFiles(t *testing.T) {
 	require.Contains(t, seeded, commitmentRel,
 		"the commitment file must be seeded too — without it the publisher can't share the binding with peers")
 }
+
+// TestPublisher_BindingInsideTheRange_UnblocksTheFrontierRange is the
+// partial-block case: the commitment step records state part-way
+// through a block, so its anchor lands inside the newest block range
+// instead of at that range's end. The commitment file can't advertise
+// until the range holding its anchor does, so a range that waits for a
+// binding past its own end leaves the publisher unable to advertise
+// anything until local execution produces a further step.
+func TestPublisher_BindingInsideTheRange_UnblocksTheFrontierRange(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	snapDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(snapDir, "domain"), 0o755))
+
+	binding := &fakeBindingValidator{}
+	binding.binding = func(toStep uint64) (uint64, bool) {
+		// Anchor strictly inside [25_020_000, 25_030_000) — not on its
+		// boundary, which is what a partial-block commitment produces.
+		if toStep == 8958 {
+			return 25_025_000, true
+		}
+		return 0, false
+	}
+	_, inv, _ := buildPublisherStackWithChain(t, ctx, snapDir,
+		validation.StepChain{binding})
+	binding.inv = inv
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(snapDir, "domain", "v1.1-commitment.8957-8958.kv"),
+		[]byte("x"), 0o644))
+
+	wantBlockFiles := []string{
+		"v1.1-025020-025030-headers.seg",
+		"v1.1-025020-025030-bodies.seg",
+	}
+	for _, n := range wantBlockFiles {
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, n), []byte("x"), 0o644))
+	}
+
+	require.Eventually(t, func() bool {
+		return binding.fired.Load() > 0
+	}, 5*time.Second, 50*time.Millisecond,
+		"binding validator should fire on the discovered commitment file")
+
+	require.Eventually(t, func() bool {
+		for _, n := range wantBlockFiles {
+			state, ok := inv.LifecycleState(n)
+			if !ok || state != snapshot.LifecycleAdvertisable {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 50*time.Millisecond,
+		"the range holding the anchor should advance without waiting for a later step")
+}
