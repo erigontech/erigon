@@ -62,11 +62,11 @@ func RederiveBlockAccessList(
 	// phaseErr returns the error of the phase that just ran. The node's own
 	// failures come first: the EVM folds failed state reads and header lookups
 	// into failed calls, and the executor recovers panics into errors.
-	phaseErr := func(err error) error {
+	phaseErr := func(cur *state.TransactionState, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if readErr := ibs.StateReadError(); readErr != nil {
+		if readErr := cur.StateReadError(); readErr != nil {
 			return readErr
 		}
 		if errors.Is(err, protocol.ErrExecPanic) {
@@ -84,22 +84,32 @@ func RederiveBlockAccessList(
 	// cross-tx carrier the parallel executor and block builder also use. Without
 	// it a later tx's balance write (e.g. the accumulating coinbase fee) can't
 	// see the running value and the per-tx BAL change is lost.
-	record := func() error {
-		writes, err := ibs.FinalizedWrites(blockRules)
+	record := func(cur *state.TransactionState) error {
+		writes, err := cur.FinalizedWrites(blockRules)
 		if err != nil {
 			return err
 		}
-		ibs.MergeTxIOInto(balIO, writes)
-		ibs.FlushWritesToVersionMap(writes)
-		ibs.ResetIO()
+		cur.MergeTxIOInto(balIO, writes)
+		cur.FlushWritesToVersionMap(writes)
+		cur.ResetIO()
 		return nil
 	}
-	ibs.SetTxContext(blockNum, -1)
-	err := protocol.InitializeBlockExecution(engine, chainReader, header, cfg, ibs, logger, nil)
-	if err = phaseErr(err); err != nil {
-		return nil, fmt.Errorf("bal.RederiveBlockAccessList: initialize block %d: %w", blockNum, err)
+	// Each phase runs in a fresh per-transaction state over the one shared block store,
+	// not a single reused state re-pointed across the block; record() publishes each
+	// phase's writes to that store so the next phase reads them.
+	bs, reader := ibs.BlockState(), ibs.StateReader()
+	runPhase := func(txIndex int, run func(cur *state.TransactionState) error) error {
+		cur := state.AcquireExec(reader, bs, blockNum, txIndex)
+		defer state.ReleaseExec(cur)
+		if err := phaseErr(cur, run(cur)); err != nil {
+			return err
+		}
+		return record(cur)
 	}
-	if err := record(); err != nil {
+
+	if err := runPhase(-1, func(cur *state.TransactionState) error {
+		return protocol.InitializeBlockExecution(engine, chainReader, header, cfg, cur, logger, nil)
+	}); err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: initialize block %d: %w", blockNum, err)
 	}
 	gasUsed := new(protocol.GasUsed)
@@ -107,29 +117,29 @@ func RederiveBlockAccessList(
 	vmCfg := vm.Config{}
 	receipts := make(types.Receipts, 0, len(txns))
 	for i, txn := range txns {
-		ibs.SetTxContext(blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, ibs, header, vmCfg)
-		stopCancelWatch := context.AfterFunc(ctx, evm.Cancel)
-		receipt, err := protocol.ApplyTransactionWithEVM(cfg, engine, gp, ibs, header, txn, gasUsed, vmCfg, evm)
-		stopCancelWatch()
-		if err = phaseErr(err); err != nil {
-			return nil, fmt.Errorf("bal.RederiveBlockAccessList: replay tx %d of block %d: %w", i, blockNum, err)
-		}
-		if err := record(); err != nil {
+		var receipt *types.Receipt
+		if err := runPhase(i, func(cur *state.TransactionState) error {
+			evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
+			stopCancelWatch := context.AfterFunc(ctx, evm.Cancel)
+			var err error
+			receipt, err = protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txn, gasUsed, vmCfg, evm)
+			stopCancelWatch()
+			return err
+		}); err != nil {
 			return nil, fmt.Errorf("bal.RederiveBlockAccessList: replay tx %d of block %d: %w", i, blockNum, err)
 		}
 		receipts = append(receipts, receipt)
 	}
-	ibs.SetTxContext(blockNum, len(txns))
-	ibs.ResetIO()
-	_, _, err = protocol.FinalizeBlockExecution(engine, header, txns, uncles, cfg, ibs, receipts, withdrawals, chainReader, false, logger)
-	if err = phaseErr(err); err != nil {
+	finState := state.AcquireExec(reader, bs, blockNum, len(txns))
+	defer state.ReleaseExec(finState)
+	_, _, err := protocol.FinalizeBlockExecution(engine, header, txns, uncles, cfg, finState, receipts, withdrawals, chainReader, false, logger)
+	if err = phaseErr(finState, err); err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: finalize block %d: %w", blockNum, err)
 	}
-	finalWrites, err := ibs.FinalizedWrites(blockRules)
+	finalWrites, err := finState.FinalizedWrites(blockRules)
 	if err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: finalize block %d: %w", blockNum, err)
 	}
-	ibs.MergeTxIOInto(balIO, finalWrites)
+	finState.MergeTxIOInto(balIO, finalWrites)
 	return balIO, nil
 }
