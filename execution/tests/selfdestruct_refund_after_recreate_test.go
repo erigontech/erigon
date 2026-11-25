@@ -78,7 +78,7 @@ func TestSelfdestructRefundAfterRecreate(t *testing.T) {
 				{to: factory, value: 1},
 			})
 			require.Equal(t, fork.gas, chainPack.Receipts[0][3].GasUsed, "the re-created X earns the SELFDESTRUCT refund")
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				exists, err := st.Exist(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.False(t, exists)
@@ -120,7 +120,7 @@ func TestSelfdestructRefundInTxAfterRecreate(t *testing.T) {
 			})
 			receipts := chainPack.Receipts[0]
 			require.Equal(t, receipts[1].GasUsed, receipts[4].GasUsed, "the re-created X earns the SELFDESTRUCT refund")
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				exists, err := st.Exist(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.False(t, exists)
@@ -172,7 +172,7 @@ func TestSelfdestructRefundOncePerTx(t *testing.T) {
 			})
 			receipts := chainPack.Receipts[0]
 			require.Equal(t, receipts[1].GasUsed, receipts[6].GasUsed, "the re-created X earns one refund, as the first did")
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				exists, err := st.Exist(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.False(t, exists)

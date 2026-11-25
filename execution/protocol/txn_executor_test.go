@@ -47,7 +47,7 @@ import (
 
 // newTestEVM creates a minimal EVM suitable for state transition tests.
 // Uses NoBaseFee + zero gas prices so no sender balance is required.
-func newTestEVM(ibs *state.IntraBlockState, cfg *chain.Config, blockGasLimit uint64) *vm.EVM {
+func newTestEVM(ibs *state.TransactionState, cfg *chain.Config, blockGasLimit uint64) *vm.EVM {
 	blockCtx := evmtypes.BlockContext{
 		CanTransfer: CanTransfer,
 		Transfer:    misc.Transfer,

@@ -467,7 +467,7 @@ func TestGasChangeV2CodeDeposit(t *testing.T) {
 			ibs := state.New(state.NewNoopReader())
 			defer ibs.Close()
 			recorder := &gasTraceRecorder{t: t}
-			evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(_ evmtypes.IntraBlockState, _ accounts.Address, value uint256.Int) (bool, error) {
+			evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(_ evmtypes.TransactionState, _ accounts.Address, value uint256.Int) (bool, error) {
 				return value.IsZero(), nil
 			}}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 			initial := mdgas.MdGas{Execution: 200_000, State: 50_000}
@@ -568,7 +568,7 @@ func TestGasChangeV2NestedCreate(t *testing.T) {
 }
 
 func gasTraceBlockContext() evmtypes.BlockContext {
-	return evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(ibs evmtypes.IntraBlockState, address accounts.Address, value uint256.Int) (bool, error) {
+	return evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(ibs evmtypes.TransactionState, address accounts.Address, value uint256.Int) (bool, error) {
 		balance, err := ibs.GetBalance(address)
 		return balance.Cmp(&value) >= 0, err
 	}}

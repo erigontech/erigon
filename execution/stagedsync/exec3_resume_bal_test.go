@@ -621,7 +621,7 @@ func TestResumedBlockWithWrongRequestsHashIsInvalid(t *testing.T) {
 // has had time to take the block's tx results.
 type panicFinalizeEngine struct{ rules.Engine }
 
-func (panicFinalizeEngine) Finalize(*chain.Config, *types.Header, *state.IntraBlockState, []*types.Header,
+func (panicFinalizeEngine) Finalize(*chain.Config, *types.Header, *state.TransactionState, []*types.Header,
 	types.Receipts, []*types.Withdrawal, rules.ChainReader, rules.SystemCall, bool, log.Logger,
 ) (types.FlatRequests, error) {
 	time.Sleep(50 * time.Millisecond)

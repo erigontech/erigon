@@ -67,7 +67,7 @@ func TestSnapshotRandom(t *testing.T) {
 	}
 }
 
-// A snapshotTest checks that reverting IntraBlockState snapshots properly undoes all changes
+// A snapshotTest checks that reverting TransactionState snapshots properly undoes all changes
 // captured by the snapshot. Instances of this test with pseudorandom content are created
 // by Generate.
 //
@@ -87,7 +87,7 @@ type snapshotTest struct {
 
 type testAction struct {
 	name   string
-	fn     func(testAction, *IntraBlockState) error
+	fn     func(testAction, *TransactionState) error
 	args   []int64
 	noAddr bool
 }
@@ -97,28 +97,28 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 	actions := []testAction{
 		{
 			name: "SetBalance",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.SetBalance(addr, u256.U64(uint64(a.args[0])), tracing.BalanceChangeUnspecified)
 			},
 			args: make([]int64, 1),
 		},
 		{
 			name: "AddBalance",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.AddBalance(addr, u256.U64(uint64(a.args[0])), tracing.BalanceChangeUnspecified)
 			},
 			args: make([]int64, 1),
 		},
 		{
 			name: "SetNonce",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.SetNonce(addr, uint64(a.args[0]), tracing.NonceChangeUnspecified)
 			},
 			args: make([]int64, 1),
 		},
 		{
 			name: "SetState",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				var key common.Hash
 				binary.BigEndian.PutUint16(key[:], uint16(a.args[0]))
 				val := uint256.NewInt(uint64(a.args[1]))
@@ -128,7 +128,7 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "SetCode",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				code := make([]byte, 16)
 				binary.BigEndian.PutUint64(code, uint64(a.args[0]))
 				binary.BigEndian.PutUint64(code[8:], uint64(a.args[1]))
@@ -138,20 +138,20 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "CreateAccount",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.CreateAccount(addr, true)
 			},
 		},
 		{
 			name: "Selfdestruct",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				_, err := s.Selfdestruct(addr, false)
 				return err
 			},
 		},
 		{
 			name: "AddRefund",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				s.AddRefund(uint64(a.args[0]))
 				return nil
 			},
@@ -160,7 +160,7 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "AddLog",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				data := make([]byte, 2)
 				binary.BigEndian.PutUint16(data, uint16(a.args[0]))
 				s.AddLog(&types.Log{Address: addr.Value(), Data: data})
@@ -170,14 +170,14 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "AddAddressToAccessList",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				s.AddAddressToAccessList(addr)
 				return nil
 			},
 		},
 		{
 			name: "AddSlotToAccessList",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				s.AddSlotToAccessList(addr,
 					accounts.InternKey(common.Hash{byte(a.args[0])}))
 				return nil
@@ -186,7 +186,7 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "SetTransientState",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				key := TransientKey(*uint256.NewInt(uint64(a.args[0])))
 				s.SetTransientState(addr, &key, uint256.NewInt(uint64(a.args[1])))
 				return nil
@@ -295,7 +295,7 @@ func (test *snapshotTest) run(t *testing.T) bool {
 }
 
 // checkEqual checks that methods of state and checkstate return the same values.
-func (test *snapshotTest) checkEqual(state, checkstate *IntraBlockState) error {
+func (test *snapshotTest) checkEqual(state, checkstate *TransactionState) error {
 	for _, addr := range test.addrs {
 		var err error
 		checkeq := func(op string, a, b any) bool {
@@ -639,7 +639,7 @@ func TestVersionMapReadWriteDelete(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -715,7 +715,7 @@ func TestVersionMapRevert(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -778,7 +778,7 @@ func TestEstimateDependencyCaughtAtCommit(t *testing.T) {
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -856,7 +856,7 @@ func TestVersionMapOverwrite(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -946,7 +946,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -1176,7 +1176,7 @@ func TestSetCodeReusesTheLastEqualCode(t *testing.T) {
 	require.NotSame(t, &stored[0][0], &stored[3][0], "a different code in between replaces the memo")
 }
 
-// A pooled IntraBlockState serves call after call: nothing of one call may be
+// A pooled TransactionState serves call after call: nothing of one call may be
 // visible to the next, while the read set keeps its maps.
 func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
@@ -1474,7 +1474,7 @@ func TestSetStorageOnNoMaterialize_AppliesOverride(t *testing.T) {
 	require.Equal(t, uint64(7), got.Uint64(), "the override must be recorded on the versioned path")
 }
 
-func finalizedWrites(t testing.TB, ibs *IntraBlockState, rules *chain.Rules) *WriteSet {
+func finalizedWrites(t testing.TB, ibs *TransactionState, rules *chain.Rules) *WriteSet {
 	t.Helper()
 	writes, err := ibs.FinalizedWrites(rules)
 	require.NoError(t, err)

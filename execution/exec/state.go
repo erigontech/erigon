@@ -144,7 +144,7 @@ type ibsReadCounters struct {
 	readCount, accountCount, storageCount, codeCount             int64
 }
 
-func readCountersOf(ibs *state.IntraBlockState) ibsReadCounters {
+func readCountersOf(ibs *state.TransactionState) ibsReadCounters {
 	return ibsReadCounters{
 		readDuration:    ibs.ReadDuration(),
 		accountDuration: ibs.AccountReadDuration(),
@@ -376,7 +376,7 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 
 // newRunState builds the committed-base reader for this worker and acquires a pooled
 // per-run state over it, bound to the task's block store; release with state.ReleaseExec.
-func (rw *WorkerContext) newRunState(txTask Task) *state.IntraBlockState {
+func (rw *WorkerContext) newRunState(txTask Task) *state.TransactionState {
 	reader := rw.stateReader
 	if rw.prevBlockReg != nil {
 		reader = state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg)

@@ -52,7 +52,7 @@ func BenchmarkSysCallContract(b *testing.B) {
 	chainConfig := chainspec.Mainnet.Config
 	engine := ethash.NewFaker()
 
-	newIBS := func(b *testing.B) *state.IntraBlockState {
+	newIBS := func(b *testing.B) *state.TransactionState {
 		b.Helper()
 		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
 		ibs.SetNoConflictDetection()

@@ -105,7 +105,7 @@ func (l *JSONLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost mdgas
 		StateGas:      gas.State,
 		MemorySize:    len(memory),
 		Depth:         depth,
-		RefundCounter: l.env.IntraBlockState.GetRefund(),
+		RefundCounter: l.env.TransactionState.GetRefund(),
 		OpName:        op.String(),
 	}
 	if err != nil {

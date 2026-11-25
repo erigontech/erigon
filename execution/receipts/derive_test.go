@@ -128,7 +128,7 @@ func TestDeriveForRangeVersionedSeesEarlierTxs(t *testing.T) {
 		txns = append(txns, txn)
 	}
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}
-	derive := func(ibs *state.IntraBlockState, fromIdx int) types.Receipts {
+	derive := func(ibs *state.TransactionState, fromIdx int) types.Receipts {
 		defer ibs.Close()
 		gp := new(protocol.GasPool).AddGas(header.GasLimit)
 		receipts, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, fromIdx, len(txns), ibs, gp, nil)

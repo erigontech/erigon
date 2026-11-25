@@ -39,10 +39,10 @@ import (
 type GetHeaderFunc = func(hash common.Hash, number uint64) (*types.Header, error)
 
 // DeriveForRange replays transactions fromIdx..toIdx-1 (0-based within the block)
-// against the provided IntraBlockState and returns receipts for each.
+// against the provided TransactionState and returns receipts for each.
 //
 // The caller is responsible for:
-//   - Creating the IntraBlockState with the correct state reader (history or live)
+//   - Creating the TransactionState with the correct state reader (history or live)
 //   - Providing a GasPool with the block's gas limit
 //   - Providing the GetHeader function for BLOCKHASH resolution
 //
@@ -55,7 +55,7 @@ func DeriveForRange(
 	txns types.Transactions,
 	fromIdx int,
 	toIdx int,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
@@ -124,7 +124,7 @@ func DeriveForRange(
 
 // EndTx publishes a versioned state's finished tx to its version map, where the next tx reads it.
 // A non-nil stateWriter also receives the tx's writes.
-func EndTx(ibs *state.IntraBlockState, rules *chain.Rules, stateWriter state.StateWriter) error {
+func EndTx(ibs *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
 	writes, err := ibs.FinalizedWrites(rules)
 	defer writes.ReleaseMaps() // the flush copies values into version-map cells
 	if err != nil {
@@ -156,7 +156,7 @@ func DeriveBlockReceipts(
 	engine rules.EngineReader,
 	header *types.Header,
 	txns types.Transactions,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
@@ -197,7 +197,7 @@ func DerivePriorReceipts(
 	startTxIndex int,
 	blockStartTxNum uint64,
 	tx kv.TemporalTx,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {

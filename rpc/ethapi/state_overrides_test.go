@@ -142,7 +142,7 @@ func TestStateOverridesBalanceDecoding(t *testing.T) {
 	require.Equal(t, maxU256, balance.Hex()[2:])
 }
 
-func newVersionedCallState(reader state.StateReader) *state.IntraBlockState {
+func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	ibs := state.New(reader)
 	ibs.SetNoConflictDetection()
 	ibs.SetTxContext(0, 0)

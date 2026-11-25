@@ -43,8 +43,8 @@ type OpContext interface {
 	CodeHash() accounts.CodeHash
 }
 
-// IntraBlockState gives tracers access to the whole state.
-type IntraBlockState interface {
+// TransactionState gives tracers access to the whole state.
+type TransactionState interface {
 	GetBalance(accounts.Address) (uint256.Int, error)
 	GetNonce(accounts.Address) (uint64, error)
 	GetCode(accounts.Address) ([]byte, error)
@@ -64,7 +64,7 @@ type VMContext struct {
 	// Effective txn gas price
 	GasPrice        uint256.Int
 	ChainConfig     *chain.Config
-	IntraBlockState IntraBlockState
+	TransactionState TransactionState
 
 	// Rules is the resolved rule set the EVM ran under. Tracers classify
 	// precompiles from it rather than rebuilding one, so a chain whose forks or

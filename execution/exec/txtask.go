@@ -48,7 +48,7 @@ type Task interface {
 	Execute(evm *vm.EVM,
 		engine rules.Engine,
 		genesis *types.Genesis,
-		ibs *state.IntraBlockState,
+		ibs *state.TransactionState,
 		chainConfig *chain.Config,
 		chainReader rules.ChainReader,
 		dirs datadir.Dirs,
@@ -58,8 +58,8 @@ type Task interface {
 	// BlockState returns the block's shared store the per-run state is constructed over,
 	// or nil for a standalone run that uses a private store.
 	BlockState() *state.BlockState
-	Reads(ibs *state.IntraBlockState) state.ReadSet
-	Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error
+	Reads(ibs *state.TransactionState) state.ReadSet
+	Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *calltracer.CallTracer) error
 
 	Tx() types.Transaction
 	TxType() uint8
@@ -108,7 +108,7 @@ type TxResult struct {
 	TraceTos   map[accounts.Address]struct{}
 
 	// Dep is the highest predecessor TxIndex this tx read as an in-flight or
-	// mid-execution-changed value (state.IntraBlockState.dep). >= 0 means the
+	// mid-execution-changed value (state.TransactionState.dep). >= 0 means the
 	// tx's reads were not against a single settled snapshot — an intra-tx
 	// read-consistency failure the version-set validator can't express — so the
 	// tx must re-execute once that predecessor commits. It is a validation
@@ -421,7 +421,7 @@ func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
 
-func (t *TxTask) Reads(ibs *state.IntraBlockState) state.ReadSet {
+func (t *TxTask) Reads(ibs *state.TransactionState) state.ReadSet {
 	return ibs.Reads()
 }
 
@@ -431,7 +431,7 @@ func (t *TxTask) BlockState() *state.BlockState { return nil }
 
 // Reset configures evm/ibs for this task. The per-run state is acquired already bound to
 // this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
-func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error {
+func (t *TxTask) Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *calltracer.CallTracer) error {
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
 		var vmCfg vm.Config
 		if callTracer != nil {
@@ -455,7 +455,7 @@ func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *call
 func (t *TxTask) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,
@@ -477,7 +477,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 
 			//fmt.Printf("txNum=%d, blockNum=%d, Genesis\n", t.TxNum, t.BlockNum)
 			if genesis != nil {
-				var genesisIbs *state.IntraBlockState
+				var genesisIbs *state.TransactionState
 				_, genesisIbs, err = genesiswrite.GenesisToBlock(genesis)
 				if err != nil {
 					panic(err)
@@ -494,7 +494,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", t.TxNum, t.BlockNum)
-		syscall := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+		syscall := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 			// Block initialisation runs between transactions, so the worker's EVM is
 			// free: reuse it instead of building one per system call.
 			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ibs, header, engine, constCall /* constCall */, evm.Config())

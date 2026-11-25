@@ -95,7 +95,7 @@ type TxnExecutor struct {
 	isFree                bool
 	value                 uint256.Int
 	data                  []byte
-	state                 *state.IntraBlockState
+	state                 *state.TransactionState
 	evm                   *vm.EVM
 
 	// If true, fee burning and tipping won't happen during transition. Instead, their values will be included in the
@@ -147,7 +147,7 @@ func NewTxnExecutor(evm *vm.EVM, msg Message, gp *GasPool) *TxnExecutor {
 		isFree:   msg.IsFree(),
 		value:    *msg.Value(),
 		data:     msg.Data(),
-		state:    evm.IntraBlockState(),
+		state:    evm.TransactionState(),
 	}
 }
 
@@ -173,7 +173,7 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 		blockContext := evm.Context
 		blockContext.Coinbase = params.SystemAddress
 		syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.IntraBlockState(), blockContext, true, evm.Config())
+			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.TransactionState(), blockContext, true, evm.Config())
 			return ret, err
 		}
 		st.isFree = engine.IsServiceTransaction(msg.From(), syscall)

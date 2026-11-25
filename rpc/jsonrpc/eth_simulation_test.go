@@ -390,7 +390,7 @@ func newTestSimulator(chainID *uint256.Int) *simulator {
 	}
 }
 
-// callArgs creates a CallArgs with a nonce pre-set (to avoid needing IntraBlockState).
+// callArgs creates a CallArgs with a nonce pre-set (to avoid needing TransactionState).
 func callArgs() ethapi.CallArgs {
 	nonce := hexutil.Uint64(0)
 	return ethapi.CallArgs{Nonce: &nonce}

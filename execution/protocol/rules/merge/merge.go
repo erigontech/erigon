@@ -154,7 +154,7 @@ func (s *Merge) CalculateRewards(config *chain.Config, header *types.Header, unc
 	return []rules.Reward{}, nil
 }
 
-func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -279,7 +279,7 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 	return rs, nil
 }
 
-func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
 	if !misc.IsPoSHeader(header) {
@@ -436,7 +436,7 @@ func (s *Merge) IsServiceTransaction(sender accounts.Address, syscall rules.Syst
 }
 
 func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	if !misc.IsPoSHeader(header) {
 		return s.eth1Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
@@ -484,7 +484,7 @@ func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, 
 			Time:            header.Time,
 			Random:          &random,
 			ChainConfig:     config,
-			IntraBlockState: state,
+			TransactionState: state,
 			Rules:           execCtx.Rules(config),
 		}
 	}

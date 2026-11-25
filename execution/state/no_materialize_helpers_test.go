@@ -25,7 +25,7 @@ import (
 )
 
 // staticAccountReader returns a fixed account without allocating, so an
-// AllocsPerRun loop measures only the IntraBlockState path.
+// AllocsPerRun loop measures only the TransactionState path.
 type staticAccountReader struct {
 	emptyReader
 	addr accounts.Address
@@ -39,13 +39,13 @@ func (r *staticAccountReader) ReadAccountData(addr accounts.Address) (*accounts.
 	return nil, nil
 }
 
-func newNoMaterializeIBS(reader StateReader) (*IntraBlockState, *VersionMap) {
+func newNoMaterializeIBS(reader StateReader) (*TransactionState, *VersionMap) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
 	return ibs, vm
 }
 
-func startNoMaterializeTx(ibs *IntraBlockState, vm *VersionMap, txIndex int) {
+func startNoMaterializeTx(ibs *TransactionState, vm *VersionMap, txIndex int) {
 	ibs.Reset()
 	ibs.setVersionMap(vm)
 	ibs.SetTxContext(1, txIndex)

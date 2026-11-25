@@ -28,7 +28,7 @@ func TestPushSnapshotHotPathNoAllocs(t *testing.T) {
 		}
 	})
 	if delta := constructAndPush - construct; delta >= 1 {
-		t.Fatalf("16 PushSnapshots on a fresh IntraBlockState allocated %.1f times", delta)
+		t.Fatalf("16 PushSnapshots on a fresh TransactionState allocated %.1f times", delta)
 	}
 }
 

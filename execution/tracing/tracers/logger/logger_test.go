@@ -118,7 +118,7 @@ func TestStructLoggerTxEndError(t *testing.T) {
 func TestJSONLoggerOnSystemCallStartSetsEnv(t *testing.T) {
 	var buf bytes.Buffer
 	logger := NewJSONLogger(nil, &buf)
-	logger.OnSystemCallStartV2(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}, IntraBlockState: &mockIBS{}})
+	logger.OnSystemCallStartV2(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}, TransactionState: &mockIBS{}})
 
 	scope := &mockOpContext{}
 	logger.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100, State: 200}, mdgas.MdGasCost{Execution: 10, State: -30}, scope, nil, 0, nil)
