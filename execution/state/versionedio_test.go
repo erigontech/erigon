@@ -394,7 +394,7 @@ func TestVersionedIO_StaleBalanceReadAfterWriteDoesNotCorruptNoOpCheck(t *testin
 // Pattern: a single user-tx balance write to an address (an EIP-1559 burnt
 // contract) followed by a *later* BalancePath read of the same address with the
 // same value. The later read is the one the parallel executor's block-end
-// finalize emits when it spins up a fresh IntraBlockState — the cached state
+// finalize emits when it spins up a fresh TransactionState — the cached state
 // objects from the per-tx execution aren't shared, so the finalize hits the
 // underlying state and observes the post-write value (or, in the validator
 // path, the value pre-populated into the version map from the BAL sidecar).
@@ -548,7 +548,7 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 }
 
 // TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths verifies
-// that IntraBlockState.VersionedWrites retains SelfDestructPath, BalancePath
+// that TransactionState.VersionedWrites retains SelfDestructPath, BalancePath
 // (including non-zero residual balances — EIP-7708 case 2), and IncarnationPath
 // after selfdestruct, and drops NoncePath/CodePath which selfdestruct resets.
 func TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
@@ -853,7 +853,7 @@ func TestVersionedRead_EIP8246_PriorTxSelfDestructReadsAsPreserved(t *testing.T)
 	// Post-EIP-6780 a self-destructed account was created in the same tx, so it
 	// has no pre-block record, and extraction drops its nonce/code/codeHash
 	// writes — the map carries only what a real destroying tx publishes.
-	newIBS := func(eip8246 bool) *IntraBlockState {
+	newIBS := func(eip8246 bool) *TransactionState {
 		reader := newAccountStateReader()
 		vm := NewVersionMap(nil)
 		tx3 := New(reader)

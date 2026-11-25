@@ -217,7 +217,7 @@ func headerHeapSize(h *types.Header) int64 {
 
 // shareCodeByHash lets a replay read committed code from the node's code store. A store keyed
 // by codeHash cannot mix snapshots: the hash itself comes from the replay's own tx.
-func (api *BaseAPI) shareCodeByHash(ibs *state.IntraBlockState) {
+func (api *BaseAPI) shareCodeByHash(ibs *state.TransactionState) {
 	if src, ok := api.stateCache.(interface{ CodeByHash() state.CodeByHash }); ok {
 		if store := src.CodeByHash(); store != nil {
 			ibs.SetCodeByHash(store)

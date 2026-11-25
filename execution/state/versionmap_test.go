@@ -1605,7 +1605,7 @@ func TestAccountBase_NoSynthesisFromEstimate(t *testing.T) {
 func TestAccountBase_NoSynthesisAfterSelfDestruct(t *testing.T) {
 	mvhm := NewVersionMap(nil)
 	addr := accounts.InternAddress([20]byte{0xba, 0x05})
-	runRevivalTx(t, mvhm, 2, func(ibs *IntraBlockState) {
+	runRevivalTx(t, mvhm, 2, func(ibs *TransactionState) {
 		require.NoError(t, ibs.CreateAccount(addr, true))
 		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeTransfer))
 		_, err := ibs.Selfdestruct(addr, false)
@@ -1736,21 +1736,21 @@ func TestCommittedReadsBeforeDestructWithBalanceOnlyRevival(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
-		read func(*IntraBlockState, accounts.Address) (bool, error)
+		read func(*TransactionState, accounts.Address) (bool, error)
 	}{
-		{"nonce", func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+		{"nonce", func(ibs *TransactionState, a accounts.Address) (bool, error) {
 			v, err := ibs.GetNonce(a)
 			return v != 0, err
 		}},
-		{"code hash", func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+		{"code hash", func(ibs *TransactionState, a accounts.Address) (bool, error) {
 			v, err := ibs.GetCodeHash(a)
 			return !v.IsEmpty(), err
 		}},
-		{"code size", func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+		{"code size", func(ibs *TransactionState, a accounts.Address) (bool, error) {
 			v, err := ibs.GetCodeSize(a)
 			return v != 0, err
 		}},
-		{"code", func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+		{"code", func(ibs *TransactionState, a accounts.Address) (bool, error) {
 			v, err := ibs.GetCode(a)
 			return len(v) != 0, err
 		}},
@@ -1979,14 +1979,14 @@ func TestMetamorphicShadowedDestruct_ReaderValidatorRoundTrip(t *testing.T) {
 		vm.WriteBalance(addr, Version{TxIndex: 3}, *uint256.NewInt(1), true)
 		return vm
 	}
-	newIBS := func(vm *VersionMap) *IntraBlockState {
+	newIBS := func(vm *VersionMap) *TransactionState {
 		ibs := NewWithVersionMap(&emptyReader{}, vm)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(0, 5)
 		ibs.SetVersion(0)
 		return ibs
 	}
-	validate := func(vm *VersionMap, ibs *IntraBlockState) VersionValidity {
+	validate := func(vm *VersionMap, ibs *TransactionState) VersionValidity {
 		io := NewVersionedIO(6)
 		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, ibs.reads)
 		return vm.ValidateVersion(5, io, validateEqualVersion, true, "")
@@ -2353,7 +2353,7 @@ func TestMarkWritesCompleteWaitsForReadersOfACreatedThenDestroyedEntry(t *testin
 // A read that records a dependency cancels the run; a cleared cancel is not called.
 func TestDependencyReadCancelsTheRun(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xca"))
-	read := func(set bool) (*IntraBlockState, int) {
+	read := func(set bool) (*TransactionState, int) {
 		vm := NewVersionMap(nil)
 		vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(1), false) // tx 1 still runs
 		ibs := NewWithVersionMap(NewNoopReader(), vm)

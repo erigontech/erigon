@@ -49,12 +49,12 @@ type workerTestTask struct {
 	execute func(*vm.EVM) *TxResult
 }
 
-func (task *workerTestTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, _ *calltracer.CallTracer) error {
+func (task *workerTestTask) Reset(evm *vm.EVM, ibs *state.TransactionState, _ *calltracer.CallTracer) error {
 	evm.Reset(evmtypes.TxContext{}, ibs)
 	return nil
 }
 
-func (task *workerTestTask) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, _ *state.IntraBlockState,
+func (task *workerTestTask) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, _ *state.TransactionState,
 	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs, _ bool,
 ) *TxResult {
 	return task.execute(evm)
@@ -112,7 +112,7 @@ type systemCallCancellationEngine struct {
 }
 
 func (e *systemCallCancellationEngine) Initialize(_ *chain.Config, _ rules.ChainHeaderReader, header *types.Header,
-	ibs *state.IntraBlockState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks,
+	ibs *state.TransactionState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks,
 ) error {
 	contract := accounts.InternAddress(common.HexToAddress("0xcafe"))
 	if err := ibs.CreateAccount(contract, false); err != nil {
@@ -200,7 +200,7 @@ func TestWorkerCancellationDuringExecutionReturnsOperationalError(t *testing.T) 
 
 type resetFailingTask struct{ TxTask }
 
-func (task *resetFailingTask) Reset(*vm.EVM, *state.IntraBlockState, *calltracer.CallTracer) error {
+func (task *resetFailingTask) Reset(*vm.EVM, *state.TransactionState, *calltracer.CallTracer) error {
 	return errors.New("reset failed")
 }
 

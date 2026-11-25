@@ -260,7 +260,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	msg := caller.Message()
 	plainTransfer := len(msg.Data()) == 0 && !msg.To().IsNil() && len(msg.Authorizations()) == 0
 
-	var initialState *state.IntraBlockState
+	var initialState *state.TransactionState
 	if feeCap.Sign() != 0 || plainTransfer {
 		initialState, _, err = caller.InitialState()
 		if err != nil {

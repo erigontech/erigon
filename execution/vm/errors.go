@@ -52,9 +52,9 @@ var (
 	// never returned to outside callers.
 	errStopToken = errors.New("stop token")
 	//
-	// ErrIntraBlockStateFailed indicates a fatal error when processing IBS
+	// ErrTransactionStateFailed indicates a fatal error when processing IBS
 	// requests
-	ErrIntraBlockStateFailed = errors.New("ibs fatal error")
+	ErrTransactionStateFailed = errors.New("ibs fatal error")
 )
 
 // ErrStackUnderflow wraps an evm error when the items on the stack less

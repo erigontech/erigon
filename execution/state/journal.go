@@ -135,7 +135,7 @@ func (j *journal) push(e journalEntry) {
 
 // revert undoes a batch of journalled modifications along with any reverted
 // dirty handling too.
-func (j *journal) revert(statedb *IntraBlockState, snapshot int) {
+func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	for i := len(j.entries) - 1; i >= snapshot; i-- {
 		// Undo the changes made by the operation. A revert error means a
 		// journalled account can no longer be loaded — the state would be left
@@ -284,7 +284,7 @@ func (je *journalEntry) dirtied() (accounts.Address, bool) {
 var ripemd = accounts.InternAddress(common.HexToAddress("0000000000000000000000000000000000000003"))
 
 // revert undoes the change recorded by this entry.
-func (je *journalEntry) revert(s *IntraBlockState) error {
+func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient

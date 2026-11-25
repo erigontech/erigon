@@ -38,7 +38,7 @@ func captureJSONLoggerStep(t *testing.T, cfg *LogConfig, scope *mockOpContext, r
 	t.Helper()
 	var buf bytes.Buffer
 	l := NewJSONLogger(cfg, &buf)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 	l.OnOpcodeV2(42, byte(vm.SSTORE), mdgas.MdGas{Execution: 1_000_000}, mdgas.MdGasCost{Execution: 2100}, scope, rData, 3, err)
 	return strings.TrimSuffix(buf.String(), "\n")
 }

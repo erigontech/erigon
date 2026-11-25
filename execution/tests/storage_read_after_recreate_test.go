@@ -103,7 +103,7 @@ func TestStorageReadAfterRecreate(t *testing.T) {
 			keys := revivalKeys(t, alloc, len(tc.calls))
 			gspec := &types.Genesis{Config: tc.config, GasLimit: 30_000_000, Alloc: alloc}
 			chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, tc.calls)
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				slot, err := st.GetState(accounts.InternAddress(x), accounts.InternKey(common.BytesToHash([]byte{5})))
 				require.NoError(t, err)
 				require.Equal(t, *uint256.NewInt(8), slot)
