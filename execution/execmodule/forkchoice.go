@@ -99,45 +99,59 @@ func checkForkchoiceRef(ref string, headNumber, refNumber uint64, canonical bool
 	return &forkchoiceRefusal{ref: ref, canonical: canonical, headNum: headNumber, refNum: refNumber}
 }
 
-// verifyForkchoiceHashes verifies the finalized and safe hash of the forkchoice state
-func (e *ExecModule) verifyForkchoiceHashes(ctx context.Context, tx kv.Tx, blockHash, finalizedHash, safeHash common.Hash) (bool, error) {
+// refuseForkchoice builds an InvalidForkchoice result that carries its reason,
+// and records it. Every caller of this path retries the same state every slot,
+// so a refusal that says nothing cannot be told apart from a node that will
+// never move again.
+func (e *ExecModule) refuseForkchoice(why string, kvs ...any) *ForkChoiceResult {
+	if e.logger != nil {
+		e.logger.Warn("[forkchoice] refusing state", append([]any{"why", why}, kvs...)...)
+	}
+	return &ForkChoiceResult{
+		LatestValidHash: common.Hash{},
+		Status:          ExecutionStatusInvalidForkchoice,
+		ValidationError: why,
+	}
+}
+
+// verifyForkchoiceHashes reports why the finalized and safe hash of the
+// forkchoice state cannot be adopted, or nil when they can.
+func (e *ExecModule) verifyForkchoiceHashes(ctx context.Context, tx kv.Tx, blockHash, finalizedHash, safeHash common.Hash) (*forkchoiceRefusal, error) {
 	// Client software MUST return -38002: Invalid forkchoice state error if the payload referenced by
 	// forkchoiceState.headBlockHash is VALID and a payload referenced by either forkchoiceState.finalizedBlockHash or
 	// forkchoiceState.safeBlockHash does not belong to the chain defined by forkchoiceState.headBlockHash
 	headNumber, err := e.blockReader.HeaderNumber(ctx, tx, blockHash)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	finalizedNumber, err := e.blockReader.HeaderNumber(ctx, tx, finalizedHash)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	safeNumber, err := e.blockReader.HeaderNumber(ctx, tx, safeHash)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
 	if finalizedHash != (common.Hash{}) && finalizedHash != blockHash {
 		canonical, err := e.isCanonicalHash(ctx, tx, finalizedHash)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if why := checkForkchoiceRef("finalized", *headNumber, *finalizedNumber, canonical); why != nil {
-			e.logger.Warn("[forkchoice] refusing state", "why", why.String(), "head", blockHash, "finalized", finalizedHash)
-			return false, nil
+			return why, nil
 		}
 	}
 	if safeHash != (common.Hash{}) && safeHash != blockHash {
 		canonical, err := e.isCanonicalHash(ctx, tx, safeHash)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if why := checkForkchoiceRef("safe", *headNumber, *safeNumber, canonical); why != nil {
-			e.logger.Warn("[forkchoice] refusing state", "why", why.String(), "head", blockHash, "safe", safeHash)
-			return false, nil
+			return why, nil
 		}
 	}
-	return true, nil
+	return nil, nil
 }
 
 func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (ForkChoiceResult, error) {
@@ -206,10 +220,9 @@ func (e *ExecModule) unwindIfNeeded(
 			return nil, err
 		}
 		if bn == nil {
-			return &ForkChoiceResult{
-				LatestValidHash: common.Hash{},
-				Status:          ExecutionStatusInvalidForkchoice,
-			}, nil
+			return e.refuseForkchoice(
+				fmt.Sprintf("stored finalized block %x is no longer in our chain", lastKnownFinalisedHash),
+				"head", blockHash), nil
 		}
 		finalisedBlockNum = *bn
 	}
@@ -220,15 +233,13 @@ func (e *ExecModule) unwindIfNeeded(
 	if fcuHeader.Number.Sign() > 0 && canonicalHash == blockHash &&
 		(fcuHeader.Number.Uint64() < finalisedBlockNum || fcuHeader.Number.Uint64() == finishProgressBefore) {
 		writeForkChoiceHashes(tx, blockHash, safeHash, finalizedHash)
-		valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+		why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
 		if err != nil {
 			return nil, err
 		}
-		if !valid {
-			return &ForkChoiceResult{
-				LatestValidHash: common.Hash{},
-				Status:          ExecutionStatusInvalidForkchoice,
-			}, nil
+		if why != nil {
+			return e.refuseForkchoice(why.String(),
+				"head", blockHash, "safe", safeHash, "finalized", finalizedHash), nil
 		}
 		return &ForkChoiceResult{
 			LatestValidHash: blockHash,
@@ -267,10 +278,9 @@ func (e *ExecModule) unwindIfNeeded(
 		}
 		for !isCanonicalHash || (txNumsTip > 0 && currentParentNumber > txNumsTip) {
 			if currentParentNumber < finalisedBlockNum {
-				return &ForkChoiceResult{
-					LatestValidHash: common.Hash{},
-					Status:          ExecutionStatusInvalidForkchoice,
-				}, nil
+				return e.refuseForkchoice(
+					fmt.Sprintf("head %x has no common ancestor above finalized block %d", blockHash, finalisedBlockNum),
+					"reachedBlock", currentParentNumber, "finalized", lastKnownFinalisedHash), nil
 			}
 			newCanonicals = append(newCanonicals, &canonicalEntry{
 				hash:   currentParentHash,
@@ -299,10 +309,9 @@ func (e *ExecModule) unwindIfNeeded(
 	}
 	unwindTarget := currentParentNumber
 	if canonicalHash != blockHash && unwindTarget < finalisedBlockNum {
-		return &ForkChoiceResult{
-			LatestValidHash: common.Hash{},
-			Status:          ExecutionStatusInvalidForkchoice,
-		}, nil
+		return e.refuseForkchoice(
+			fmt.Sprintf("head %x reconnects to our chain at %d, below finalized block %d", blockHash, unwindTarget, finalisedBlockNum),
+			"finalized", lastKnownFinalisedHash), nil
 	}
 	// Determine current canonical tip from TxNums. If unwindTarget is at or
 	// above the canonical tip, there's nothing above to roll back — skip the
@@ -625,14 +634,13 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if mergeExtendingFork {
 		e.logger.Debug("[updateForkchoice] Fork choice update: flushing in-memory state (built by previous newPayload)")
 		if stateFlushingInParallel {
-			valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+			why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
 			if err != nil {
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 			}
-			if !valid {
-				sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-					Status: ExecutionStatusInvalidForkchoice,
-				}, false)
+			if why != nil {
+				sendForkchoiceResultWithoutWaiting(outcomeCh, *e.refuseForkchoice(why.String(),
+					"head", blockHash, "safe", safeHash, "finalized", finalizedHash), false)
 				return nil
 			}
 			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
@@ -779,15 +787,13 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		// Update forks...
 		writeForkChoiceHashes(tx, blockHash, safeHash, finalizedHash)
 
-		valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+		why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
 		if err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
-		if !valid {
-			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-				Status:          ExecutionStatusInvalidForkchoice,
-				LatestValidHash: common.Hash{},
-			}, stateFlushingInParallel)
+		if why != nil {
+			sendForkchoiceResultWithoutWaiting(outcomeCh, *e.refuseForkchoice(why.String(),
+				"head", blockHash, "safe", safeHash, "finalized", finalizedHash), stateFlushingInParallel)
 			return nil
 		}
 		if err := rawdb.TruncateCanonicalChain(ctx, tx, *headNumber+1); err != nil {

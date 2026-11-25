@@ -72,15 +72,23 @@ func computeAndNotifyServicesOfNewForkChoice(ctx context.Context, logger log.Log
 	if cfg.forkChoice.Engine() != nil {
 		finalizedCheckpoint := cfg.forkChoice.FinalizedCheckpoint()
 		justifiedCheckpoint := cfg.forkChoice.JustifiedCheckpoint()
-		logger.Debug("Caplin is sending forkchoice")
+		// The execution layer stores the finalized hash durably and will not
+		// reorg below it, so the triple sent here is the only record of what
+		// this node claimed was final.
+		finalizedExecutionHash := cfg.forkChoice.GetFinalizedExecutionHash(finalizedCheckpoint.Root)
+		safeExecutionHash := cfg.forkChoice.GetFinalizedExecutionHash(justifiedCheckpoint.Root)
+		headExecutionHash := cfg.forkChoice.GetEth1Hash(headRoot)
+		logger.Debug("Caplin is sending forkchoice",
+			"head", headExecutionHash, "safe", safeExecutionHash, "finalized", finalizedExecutionHash,
+			"headSlot", headSlot, "finalizedEpoch", finalizedCheckpoint.Epoch)
 
 		// Run fork choice update with finalized checkpoint and head
 		headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
 		if _, err = cfg.forkChoice.Engine().ForkChoiceUpdate(
 			ctx,
-			cfg.forkChoice.GetFinalizedExecutionHash(finalizedCheckpoint.Root),
-			cfg.forkChoice.GetFinalizedExecutionHash(justifiedCheckpoint.Root),
-			cfg.forkChoice.GetEth1Hash(headRoot), nil, headVersion,
+			finalizedExecutionHash,
+			safeExecutionHash,
+			headExecutionHash, nil, headVersion,
 		); err != nil {
 			// A forkchoice update that ran out of time is not a rejection, and sync has no payload
 			// to lose by carrying on: the next head will send another one.
