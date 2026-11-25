@@ -74,6 +74,7 @@ type ReadHeader struct {
 	Version    Version
 	internal   bool // conflict-detection only; excluded from the block access list
 	fromRecord bool // a field read the account record served, as the field had no cell
+	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
 	accSource  AccountSource
 }
 
