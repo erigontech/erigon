@@ -107,7 +107,7 @@ func (p *Provider) onUnwindCompleted(e flow.UnwindCompleted) {
 	p.log.Info("[caplin-component] restart trigger",
 		"toBlock", e.ToBlock, "tipBlock", e.TipBlock)
 	if err := r.Restart(); err != nil {
-		p.log.Error("[caplin-component] Caplin restart failed", "err", err,
+		p.log.Error("[caplin-component] Caplin restart did not complete inline", "err", err,
 			"toBlock", e.ToBlock, "tipBlock", e.TipBlock)
 	}
 }
