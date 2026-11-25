@@ -74,6 +74,11 @@ func DeriveForRange(
 	hashFn := protocol.GetHashFn(header, getHeader)
 	vmCfg := vm.Config{}
 
+	// Each tx runs in a fresh per-transaction state over the one shared block store,
+	// not a single reused state re-pointed across the block; EndTx publishes each tx's
+	// writes to that store so the next tx reads them.
+	bs, reader := ibs.BlockState(), ibs.StateReader()
+
 	// If starting mid-block, we need to replay 0..fromIdx-1 first to get
 	// cumulative gas and state to the right point. We discard those receipts.
 	for i := 0; i < fromIdx; i++ {
@@ -82,12 +87,13 @@ func DeriveForRange(
 			return nil, ctx.Err()
 		default:
 		}
-		ibs.SetTxContext(blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, ibs, header, vmCfg)
-		_, err := protocol.ApplyTransactionWithEVM(cfg, engine, gp, ibs, header, txns[i], gasUsed, vmCfg, evm)
+		cur := state.AcquireExec(reader, bs, blockNum, i)
+		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
+		_, err := protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txns[i], gasUsed, vmCfg, evm)
 		if err == nil {
-			err = EndTx(ibs, evm.ChainRules(), nil)
+			err = EndTx(cur, evm.ChainRules(), nil)
 		}
+		state.ReleaseExec(cur)
 		if err != nil {
 			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d (warmup): %w", i, err)
 		}
@@ -101,19 +107,23 @@ func DeriveForRange(
 			return nil, ctx.Err()
 		default:
 		}
-		ibs.SetTxContext(blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, ibs, header, vmCfg)
+		cur := state.AcquireExec(reader, bs, blockNum, i)
+		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
 
 		receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
-			return protocol.ApplyTransactionWithEVM(cfg, engine, gp, ibs, header, txns[i], gasUsed, vmCfg, evm)
+			return protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txns[i], gasUsed, vmCfg, evm)
 		})
 		if err != nil {
+			state.ReleaseExec(cur)
 			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
 		}
 		if evm.Cancelled() {
+			state.ReleaseExec(cur)
 			return nil, fmt.Errorf("receipts.DeriveForRange: execution aborted (context cancelled)")
 		}
-		if err := EndTx(ibs, evm.ChainRules(), nil); err != nil {
+		err = EndTx(cur, evm.ChainRules(), nil)
+		state.ReleaseExec(cur)
+		if err != nil {
 			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
 		}
 		receipts = append(receipts, receipt)
