@@ -317,6 +317,13 @@ func (ibs *TransactionState) VersionMap() *VersionMap {
 	return ibs.blockState.VersionMap
 }
 
+// BlockState returns the shared block store this state reads and writes through, so a
+// caller can construct further per-transaction states over the same store (AcquireExec)
+// rather than re-pointing one reused state across a block's transactions.
+func (ibs *TransactionState) BlockState() *BlockState {
+	return ibs.blockState
+}
+
 func (ibs *TransactionState) SetHooks(hooks *tracing.Hooks) {
 	ibs.tracingHooks = hooks
 }
