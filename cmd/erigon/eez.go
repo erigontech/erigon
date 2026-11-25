@@ -66,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
 // exitDiverged is the exit status of a follower that halted because its
@@ -127,9 +128,10 @@ func configureFollowerEth(cfg *ethconfig.Config, sequencer bool) {
 // allInOneConfigs returns the configuration of the EEZ chain cfg.Chain that
 // an all-in-one node runs beside the L1 chain of l1Node and l1Eth: the L1's
 // settings under eez.AllInOneDirs, with its own devp2p network
-// (configureAllInOneNetwork) and HTTP-RPC port, without private API, engine
-// API, consensus layer, head moves on request, txpool, downloader or MCP
-// server, and with none of the L1's chain-specific settings.
+// (configureAllInOneNetwork) and HTTP-RPC port, driven as a follower or a
+// sequencer (configureFollowerEth), whose txpool takes Erigon's defaults, not
+// the L1's, without private API, downloader or MCP server, and with none of
+// the L1's chain-specific settings.
 func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconfig.Config, cfg *eez.Config, logger log.Logger) (*nodecfg.Config, *ethconfig.Config, error) {
 	if slices.Contains(cfg.HTTPAPI, "testing") {
 		return nil, nil, errTestingAPI
@@ -167,16 +169,15 @@ func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconf
 	e.EthDiscoveryURLs = nil
 	e.BadBlockHash = common.Hash{}
 	e.Snapshot.ChainName = spec.Name
-	e.Snapshot.NoDownloader = true
 	e.Snapshot.DownloaderAddr = ""
 	e.Downloader = nil
 	e.ExternalSnapshotDownloaderAddr = ""
 	e.Whitelist = nil
 	e.OverrideOsakaTime, e.OverrideAmsterdamTime = nil, nil
-	e.InternalCL = false
-	e.NoEngineAPI = true
-	e.SetHeadRefusal = setHeadRefusal
-	e.TxPool.Disable = true
+	e.TxPool = txpoolcfg.DefaultConfig
+	e.TxPool.DBDir = n.Dirs.TxPool
+	e.TxPool.LogEvery, e.TxPool.MdbxWriteMap = l1Eth.TxPool.LogEvery, l1Eth.TxPool.MdbxWriteMap
+	configureFollowerEth(&e, cfg.Sequencer != nil)
 	e.Shutter.Enabled = false
 	e.Ethstats, e.MCPAddress = "", ""
 	e.ExtraAPIs = nil

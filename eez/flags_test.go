@@ -182,14 +182,19 @@ func TestConfigFromCLI(t *testing.T) {
 		require.ErrorIs(t, err, ErrConfig, "%v", args)
 	}
 
+	// Beside its L1 too.
+	cfg, err = parse(t, "--eez.enabled", "--eez.chain=eez-devnet", "--eez.sequencer", "--eez.proof.time=5s")
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Sequencer)
+	require.NoError(t, cfg.CheckNode())
+
 	// init needs no L1 source; a running node needs exactly one, and a
-	// sequencer runs on its own node and follows no other.
+	// sequencer follows no other.
 	for _, args := range [][]string{
 		{"--eez.enabled"},
 		{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.l1.kv=l1:9090"},
 		{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.chain=eez-devnet"},
 		{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.sequencer.rpc=http://seq:8545"},
-		{"--eez.enabled", "--eez.chain=eez-devnet", "--eez.sequencer", "--eez.proof.time=5s"},
 	} {
 		cfg, err := parse(t, args...)
 		require.NoError(t, err, "%v", args)
@@ -521,6 +526,22 @@ func TestApplyGenesis(t *testing.T) {
 // --eez.attesters, which the attester --eez.attester.address signs for the
 // proof system --eez.proofsystem. Each flag needs it, and it needs the
 // sequencer and an L1 node to post through.
+// TestComposerBesideItsL1: a sequencer beside its L1 composes nothing; the
+// composer runs on a node of its own.
+func TestComposerBesideItsL1(t *testing.T) {
+	keyFile := filepath.Join(t.TempDir(), "poster")
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(keyFile, []byte(hex.EncodeToString(crypto.FromECDSA(key))), 0o600))
+	cfg, err := parse(t, "--eez.enabled", "--eez.chain=eez-devnet", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s",
+		"--eez.composer", "--eez.poster.keyfile="+keyFile, "--eez.attesters=http://127.0.0.1:50061",
+		"--eez.attester.address=0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "--eez.proofsystem=0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512")
+	require.NoError(t, err)
+	err = cfg.CheckNode()
+	require.ErrorIs(t, err, ErrConfig)
+	require.ErrorContains(t, err, "--eez.composer runs on a node of its own, not beside its L1 (--eez.chain)")
+}
+
 func TestComposerFlags(t *testing.T) {
 	dir := t.TempDir()
 	key, err := crypto.GenerateKey()

@@ -724,6 +724,9 @@ func InitGenesis(cmd *cli.Command, genesis *types.Genesis) error {
 // CheckNode reports what a running node lacks: its follower reads exactly
 // one L1 source, an L1 node or the L1 chain of the same process.
 func (c *Config) CheckNode() error {
+	if c.AllInOne() && c.Sequencer != nil && c.Sequencer.Composer != nil {
+		return fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerFlag.Name, ChainFlag.Name)
+	}
 	sources := 0
 	for _, s := range []string{c.L1RPC, c.L1KV, c.Chain} {
 		if s != "" {
@@ -733,13 +736,8 @@ func (c *Config) CheckNode() error {
 	if sources != 1 {
 		return fmt.Errorf("%w: the follower needs one L1 source, --%s, --%s or --%s", ErrConfig, L1RPCFlag.Name, L1KVFlag.Name, ChainFlag.Name)
 	}
-	if c.Sequencer != nil {
-		switch {
-		case c.SequencerRPC != "":
-			return fmt.Errorf("%w: --%s produces the chain --%s would follow", ErrConfig, SequencerFlag.Name, SequencerRPCFlag.Name)
-		case c.AllInOne():
-			return fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, SequencerFlag.Name, ChainFlag.Name)
-		}
+	if c.Sequencer != nil && c.SequencerRPC != "" {
+		return fmt.Errorf("%w: --%s produces the chain --%s would follow", ErrConfig, SequencerFlag.Name, SequencerRPCFlag.Name)
 	}
 	return nil
 }
