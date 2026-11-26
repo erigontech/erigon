@@ -464,7 +464,6 @@ func genesisStateRoot(writes *state.WriteSet, vm *state.VersionMap) ([]byte, err
 // state's version map.
 func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState, *state.WriteSet, error) {
 	statedb := state.New(state.NewNoopReader())
-	statedb.SetTxContext(0, 0)
 	statedb.SetTrace(false)
 
 	hasConstructorAllocation := false
