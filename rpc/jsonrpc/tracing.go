@@ -474,7 +474,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	var (
-		evm               *vm.EVM
 		blockCtx          evmtypes.BlockContext
 		txCtx             evmtypes.TxContext
 		overrideBlockHash map[uint64]common.Hash
@@ -505,8 +504,15 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	header := prepared.header
-	ibs := state.NewVersionedCall(prepared.reader)
-	defer ibs.Close()
+	// State overrides are the request's pre-block base state, read through a reader every
+	// bundle call sees; each call runs in a fresh per-transaction state over one shared store.
+	reader := prepared.reader
+	if config.StateOverrides != nil {
+		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+			return err
+		}
+	}
+	bs := state.NewBlockState(nil)
 
 	getHash := transactions.MakeBlockHashProvider(ctx, tx, canonicalViewReader{api._blockReader}, overrideBlockHash)
 
@@ -517,21 +523,11 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	if config.BlockOverrides != nil {
 		config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash)
 	}
-	// Get a new instance of the EVM
-	evm = vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
-	rules := evm.ChainRules()
-
-	// after replaying the txns, we want to overload the state
-	if config.StateOverrides != nil {
-		err = config.StateOverrides.Override(ibs, vm.ActivePrecompiledContracts(rules), rules)
-		if err != nil {
-			return err
-		}
-	}
+	rules := blockCtx.Rules(chainConfig)
 
 	stream.WriteArrayStart()
 	// Every transaction of the request gets the next index, so each sees the ones before it.
-	txIndex := ibs.TxnIndex()
+	txIndex := 0
 	for _, bundle := range bundles {
 		stream.WriteArrayStart()
 		// first change block context
@@ -542,7 +538,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		}
 		// A bundle is a block of its own, so its logs number from zero. Only the
 		// logs are reset: the overrides and state changes have to survive.
-		ibs.ResetLogs()
+		bs.ResetBlockLogs()
 		for txnIndex := range bundle.Transactions {
 			txn := &bundle.Transactions[txnIndex]
 			if txn.Gas == nil || *txn.Gas == 0 {
@@ -558,18 +554,20 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 				return err
 			}
 			txCtx = protocol.NewEVMTxContext(msg)
-			ibs := evm.TransactionState()
-			ibs.SetTxContext(blockCtx.BlockNumber, txIndex)
+			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, txIndex)
+			cur.SetNoConflictDetection()
+			cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 			txIndex++
-			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, evm.TransactionState(), config, chainConfig, stream, api.evmCallTimeout, precompiles)
+			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
+				state.ReleaseExec(cur)
 				return err
 			}
-
-			if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
+			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+				state.ReleaseExec(cur)
 				return err
 			}
-
+			state.ReleaseExec(cur)
 		}
 		stream.WriteArrayEnd()
 
