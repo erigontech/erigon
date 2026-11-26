@@ -189,7 +189,15 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		return nil, err
 	}
 
-	st := state.NewVersionedCall(stateReader)
+	// State overrides are this run's pre-block base state, applied through a reader the
+	// replayed transactions and the bundle calls all read.
+	var reader state.StateReader = stateReader
+	if stateOverride != nil && len(*stateOverride) > 0 {
+		if reader, err = ethapi.NewOverrideReader(stateReader, stateOverride); err != nil {
+			return nil, err
+		}
+	}
+	st := state.NewVersionedCall(reader)
 	defer st.Close()
 
 	header := block.HeaderNoCopy()
@@ -240,15 +248,9 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		}
 	}
 
-	// after replaying the txns, we want to overload the state
-	// overload state
+	// The bundle calls start after the replayed transactions; state overrides are
+	// already applied through the reader beneath them.
 	st.SetTxContext(blockNum, len(replayTransactions))
-	if stateOverride != nil {
-		err = stateOverride.Override(evm.TransactionState(), vm.ActivePrecompiledContracts(rules), rules)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	ret := make([][]map[string]any, len(bundles))
 
