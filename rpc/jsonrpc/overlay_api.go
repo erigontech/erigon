@@ -209,7 +209,9 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	rules := blockCtx.Rules(chainConfig)
 
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
-	statedb.SetTxContext(blockNum, transactionIndex)
+	bs, reader := statedb.BlockState(), statedb.StateReader()
+	cur := state.AcquireExec(reader, bs, blockNum, transactionIndex)
+	defer state.ReleaseExec(cur)
 
 	msg, err := creationTx.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
@@ -228,14 +230,14 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		if err != nil {
 			return nil, err
 		}
-		if err := statedb.SubBalance(msg.From(), u256.Add(gasFee, blobFee), tracing.BalanceDecreaseGasBuy); err != nil {
+		if err := cur.SubBalance(msg.From(), u256.Add(gasFee, blobFee), tracing.BalanceDecreaseGasBuy); err != nil {
 			return nil, err
 		}
 	}
 	api.applyGasBudget(msg)
 	txCtx := protocol.NewEVMTxContext(msg)
-	ct := OverlayCreateTracer{contractAddress: accounts.InternAddress(address), statedb: statedb}
-	evm := vm.NewEVM(blockCtx, txCtx, statedb, chainConfig, vm.Config{
+	ct := OverlayCreateTracer{contractAddress: accounts.InternAddress(address), statedb: cur}
+	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{
 		Tracer: ct.TracingHooks(),
 		OverrideInitCode: func(target accounts.Address) ([]byte, bool) {
 			return code, target == ct.contractAddress
@@ -245,21 +247,21 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	})
 
 	// The message is never finalized.
-	statedb.SetNoOrigins()
+	cur.SetNoOrigins()
 	_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, true /* gasBailout */, api.engine())
 	if err != nil {
 		return nil, cmp.Or(ct.err, err)
 	}
 	// A later rollback can undo a successful deployment. Read the surviving code
 	// from state, checking SELFDESTRUCT first because deletion happens at finalization.
-	selfdestructed, err := statedb.HasSelfdestructed(ct.contractAddress)
+	selfdestructed, err := cur.HasSelfdestructed(ct.contractAddress)
 	if err != nil {
 		return nil, err
 	}
 	if selfdestructed {
 		return nil, ct.err
 	}
-	runtimeCode, err := statedb.GetCode(ct.contractAddress)
+	runtimeCode, err := cur.GetCode(ct.contractAddress)
 	if err != nil {
 		return nil, err
 	}
