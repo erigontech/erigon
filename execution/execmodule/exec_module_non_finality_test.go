@@ -356,3 +356,23 @@ func TestExecModule_GivenReorgPastMaxReorgDepth_WhenNonFinality_ThenReorg(t *tes
 	defer tx.Rollback()
 	require.Equal(t, uint64(21), tx.Debug().TxNumsInFiles(kv.CommitmentDomain))
 }
+
+// A consensus layer that checkpoint-synced can name a finalized block the
+// execution layer has never downloaded. That state is unusable, but it has to
+// be refused as such — the lookup returns no number at all, so reading one is
+// a panic in the forkchoice goroutine.
+func TestExecModule_GivenFinalizedBlockWeDoNotHave_WhenFCU_ThenRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	emt := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	chainPart, err := emt.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, emt.InsertValidateAndUfc1By1(ctx, chainPart.Blocks))
+
+	unknown := common.Hash{0xde, 0xad, 0xbe, 0xef}
+	result, err := emt.UpdateForkChoice(ctx, chainPart.TopBlock.Header(),
+		execmoduletester.WithFinalisedHash(unknown))
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+	require.Contains(t, result.ValidationError, "finalized block is not in our chain")
+}

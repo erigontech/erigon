@@ -22,23 +22,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A refused forkchoice is retried unchanged every slot, so when one repeats the
-// reason is the only thing separating a reorg that will settle from a node that
-// can no longer move. The two causes need different fixes and the refusal must
-// say which it is.
 func TestForkchoiceRefusalNamesItsCause(t *testing.T) {
 	t.Parallel()
+	num := func(n uint64) *uint64 { return &n }
 
-	require.Nil(t, checkForkchoiceRef("finalized", 3797432, 3797366, true),
+	require.Nil(t, checkForkchoiceRef("finalized", num(3797432), num(3797366), true),
 		"head above a canonical finalized block is usable")
 
-	offChain := checkForkchoiceRef("finalized", 3797432, 3797366, false)
+	offChain := checkForkchoiceRef("finalized", num(3797432), num(3797366), false)
 	require.NotNil(t, offChain)
 	require.Contains(t, offChain.String(), "not on the head's chain")
 	require.Contains(t, offChain.String(), "3797366")
 
-	notBehind := checkForkchoiceRef("safe", 3797430, 3797430, true)
+	notBehind := checkForkchoiceRef("safe", num(3797430), num(3797430), true)
 	require.NotNil(t, notBehind)
 	require.Contains(t, notBehind.String(), "not above")
 	require.Contains(t, notBehind.String(), "safe")
+}
+
+func TestForkchoiceRefusalOfAnUnknownBlockNamesIt(t *testing.T) {
+	t.Parallel()
+	head := uint64(3797432)
+
+	unknown := checkForkchoiceRef("finalized", &head, nil, false)
+	require.NotNil(t, unknown)
+	require.Contains(t, unknown.String(), "finalized block is not in our chain")
 }

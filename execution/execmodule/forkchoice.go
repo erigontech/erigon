@@ -79,21 +79,29 @@ func sendForkchoiceErrorWithoutWaiting(logger log.Logger, ch chan forkchoiceOutc
 type forkchoiceRefusal struct {
 	ref       string
 	canonical bool
-	headNum   uint64
-	refNum    uint64
+	headNum   *uint64
+	refNum    *uint64
 }
 
 func (r *forkchoiceRefusal) String() string {
-	if !r.canonical {
-		return fmt.Sprintf("%s block %d is not on the head's chain (head %d)", r.ref, r.refNum, r.headNum)
+	head := "unknown"
+	if r.headNum != nil {
+		head = fmt.Sprint(*r.headNum)
 	}
-	return fmt.Sprintf("head %d is not above %s block %d", r.headNum, r.ref, r.refNum)
+	switch {
+	case r.refNum == nil:
+		return fmt.Sprintf("%s block is not in our chain (head %s)", r.ref, head)
+	case !r.canonical:
+		return fmt.Sprintf("%s block %d is not on the head's chain (head %s)", r.ref, *r.refNum, head)
+	default:
+		return fmt.Sprintf("head %s is not above %s block %d", head, r.ref, *r.refNum)
+	}
 }
 
 // checkForkchoiceRef reports why head cannot be adopted against this reference
 // block, or nil when it can.
-func checkForkchoiceRef(ref string, headNumber, refNumber uint64, canonical bool) *forkchoiceRefusal {
-	if canonical && headNumber > refNumber {
+func checkForkchoiceRef(ref string, headNumber, refNumber *uint64, canonical bool) *forkchoiceRefusal {
+	if canonical && headNumber != nil && refNumber != nil && *headNumber > *refNumber {
 		return nil
 	}
 	return &forkchoiceRefusal{ref: ref, canonical: canonical, headNum: headNumber, refNum: refNumber}
@@ -138,7 +146,7 @@ func (e *ExecModule) verifyForkchoiceHashes(ctx context.Context, tx kv.Tx, block
 		if err != nil {
 			return nil, err
 		}
-		if why := checkForkchoiceRef("finalized", *headNumber, *finalizedNumber, canonical); why != nil {
+		if why := checkForkchoiceRef("finalized", headNumber, finalizedNumber, canonical); why != nil {
 			return why, nil
 		}
 	}
@@ -147,7 +155,7 @@ func (e *ExecModule) verifyForkchoiceHashes(ctx context.Context, tx kv.Tx, block
 		if err != nil {
 			return nil, err
 		}
-		if why := checkForkchoiceRef("safe", *headNumber, *safeNumber, canonical); why != nil {
+		if why := checkForkchoiceRef("safe", headNumber, safeNumber, canonical); why != nil {
 			return why, nil
 		}
 	}
