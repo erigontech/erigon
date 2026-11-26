@@ -473,11 +473,27 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	signer := types.MakeSigner(chainConfig, blockNum, blockCtx.Time)
 	rules := blockCtx.Rules(chainConfig)
 
+	// Each transaction runs in a fresh per-transaction state over the one shared block
+	// store; FinalizeCallTx publishes its writes there so the next transaction reads them.
+	firstTxIndex := statedb.TxnIndex()
+	bs, reader := statedb.BlockState(), statedb.StateReader()
+
 	hasStateOverrides := stateOverride != nil && len(*stateOverride) > 0
 	if hasStateOverrides {
-		if err := stateOverride.Override(statedb, nil, rules); err != nil {
+		// The request's state overrides are this run's pre-block state: publish them to
+		// the shared store just before the first transaction, so every transaction reads
+		// them.
+		ov := state.AcquireExec(reader, bs, blockNum, firstTxIndex-1)
+		ov.SetNoConflictDetection()
+		if err := stateOverride.Override(ov, nil, rules); err != nil {
+			state.ReleaseExec(ov)
 			return nil, err
 		}
+		if err := ethapi.FinalizeCallTx(ov, rules); err != nil {
+			state.ReleaseExec(ov)
+			return nil, err
+		}
+		state.ReleaseExec(ov)
 	}
 
 	// Assertions can observe earlier transactions' fee effects, so any frame
@@ -488,12 +504,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	})
 	// Overrides may increase aggregate gas use, so the block gas pool is unrestricted.
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
-	evm = vm.NewEVM(blockCtx, evmtypes.TxContext{}, statedb, chainConfig, vm.Config{})
-	storeEVM(evm)
 
-	// Overrides use transaction index 0 in versioned state, when present.
-	// Replay starts after them so their writes are visible to the first transaction.
-	firstTxIndex := statedb.TxnIndex()
 	// try to replay all transactions in this block
 	for idx, txn := range replayTransactions {
 		log.Debug("[replayBlock] replaying transaction", "idx", idx, "transactionHash", txn.Hash())
@@ -509,35 +520,42 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 			// Unlimited per-transaction allowances must not exhaust the block pool.
 			gp.Reset(math.MaxUint64, math.MaxUint64)
 		}
-		statedb.SetTxContext(blockNum, firstTxIndex+idx)
+		cur := state.AcquireExec(reader, bs, blockNum, firstTxIndex+idx)
+		// Each tx's logs keep their block-wide index: seed from the running block count
+		// the finished transactions left in the shared store.
+		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 		txCtx = protocol.NewEVMTxContext(msg)
-		evm.TxContext = txCtx
+		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
+		storeEVM(evm)
 
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, relaxedReplay /* gasBailout */, api.engine())
 		if err != nil {
+			state.ReleaseExec(cur)
 			log.Error(err.Error())
 			return nil, err
 		}
 
-		err = ethapi.FinalizeCallTx(statedb, rules)
-		if err != nil {
+		if err = ethapi.FinalizeCallTx(cur, rules); err != nil {
+			state.ReleaseExec(cur)
 			log.Error(err.Error())
 			return nil, err
 		}
 
 		if evm.Cancelled() {
+			state.ReleaseExec(cur)
 			log.Error("EVM cancelled")
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
 
 		// Execution has already removed reverted logs. Collect the surviving logs
 		// independently of transaction status, as receipt construction does.
-		txLogs := statedb.GetLogs(statedb.TxnIndex(), txn.Hash(), blockNum, header.Hash())
+		txLogs := cur.GetLogs(cur.TxnIndex(), txn.Hash(), blockNum, header.Hash())
 		for _, l := range txLogs {
 			l.TxIndex = hexutil.Uint(idx)
 		}
 		log.Debug("[replayBlock]", "len(txLogs)", len(txLogs), "transactionHash", txn.Hash())
 		blockLogs = append(blockLogs, txLogs...)
+		state.ReleaseExec(cur)
 	}
 	return blockLogs, nil
 }
