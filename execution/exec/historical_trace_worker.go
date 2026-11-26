@@ -399,10 +399,9 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 					// (outputTxNum was already advanced past it). AuRa reward
 					// contracts must see post-tx state, not their own prior writes.
 					reader := state.NewHistoryReaderV3(tx, result.Version().TxNum)
-					ibs := state.New(reader)
+					ibs := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
 					defer ibs.Close()
 					ibs.SetNoConflictDetection()
-					ibs.SetTxContext(txTask.BlockNumber(), txTask.TxIndex)
 					getHash := protocol.GetHashFnFromChain(txTask.Header, chainReader)
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ibs, txTask.Header, cfg.Engine, false /* constCall */, vm.Config{}, getHash)
