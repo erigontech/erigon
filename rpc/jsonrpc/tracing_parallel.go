@@ -59,11 +59,10 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			if err != nil {
 				return err
 			}
-			ibs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, txNum))
+			ibs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, txNum)).WithTxContext(blockCtx.BlockNumber, txnIndex)
 			defer ibs.Close()
 			api.shareCodeByHash(ibs)
 			ibs.ResumeLogIndexAt(firstLogIndex)
-			ibs.SetTxContext(blockCtx.BlockNumber, txnIndex)
 
 			s := jsonstream.Get(&outs[txnIndex])
 			defer jsonstream.Put(s)
