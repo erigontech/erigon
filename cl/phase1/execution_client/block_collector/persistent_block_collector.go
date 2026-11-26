@@ -697,7 +697,10 @@ func (p *PersistentBlockCollector) insertBatch(ctx context.Context, blocksBatch 
 	return nil
 }
 
-// doForkChoiceUpdate sends a ForkChoiceUpdate to the EL for the given block.
+// doForkChoiceUpdate points the EL at the given block so execution and prune
+// can drain while the collector keeps inserting. It names a head only: the
+// collector has no view of what the consensus layer finalized, and the EL
+// keeps a non-zero finalized hash durably and will not reorg below it.
 func (p *PersistentBlockCollector) doForkChoiceUpdate(ctx context.Context, lastBlock *types.Block) {
 	lastBlockHash := lastBlock.Hash()
 	currentHeader, err := p.engine.CurrentHeader(ctx)
@@ -714,7 +717,7 @@ func (p *PersistentBlockCollector) doForkChoiceUpdate(ctx context.Context, lastB
 	if lastBlock.HeaderNoCopy().SlotNumber != nil {
 		fcuVersion = clparams.GloasVersion
 	}
-	if _, err := p.engine.ForkChoiceUpdate(ctx, lastBlockHash, lastBlockHash, lastBlockHash, nil, fcuVersion); err != nil {
+	if _, err := p.engine.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, lastBlockHash, nil, fcuVersion); err != nil {
 		p.logger.Warn("[BlockCollector] Failed to update fork choice", "err", err)
 	}
 }

@@ -78,9 +78,17 @@ func blockHash(bb *cltypes.BeaconBlock) common.Hash {
 // flushTestHarness wires a PersistentBlockCollector to a gomock ExecutionEngine
 // that records every batch passed to InsertBlocks (and every FCU call).
 type flushTestHarness struct {
-	collector *PersistentBlockCollector
-	inserted  []*types.Block
-	fcuHeads  []common.Hash
+	collector    *PersistentBlockCollector
+	inserted     []*types.Block
+	fcuHeads     []common.Hash
+	fcuFinalized []common.Hash
+	fcuSafe      []common.Hash
+}
+
+func (h *flushTestHarness) recordFCU(finalized, safe, head common.Hash) {
+	h.fcuFinalized = append(h.fcuFinalized, finalized)
+	h.fcuSafe = append(h.fcuSafe, safe)
+	h.fcuHeads = append(h.fcuHeads, head)
 }
 
 // insertedNumbers returns the block numbers of every inserted block in call order.
@@ -115,8 +123,8 @@ func newFlushTestHarnessWithElHead(t *testing.T, frozen uint64, elHead *types.He
 		}).AnyTimes()
 	engine.EXPECT().CurrentHeader(gomock.Any()).Return(elHead, nil).AnyTimes()
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, _, head common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
-			h.fcuHeads = append(h.fcuHeads, head)
+		func(_ context.Context, finalized, safe, head common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+			h.recordFCU(finalized, safe, head)
 			return nil, nil
 		},
 	).AnyTimes()
@@ -567,8 +575,8 @@ func pruneCaseCTestHarness(t *testing.T, elHead uint64) *flushTestHarness {
 	header := &types.Header{Number: *uint256.NewInt(elHead)}
 	engine.EXPECT().CurrentHeader(gomock.Any()).Return(header, nil).AnyTimes()
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, _, _, head common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
-			h.fcuHeads = append(h.fcuHeads, head)
+		func(_ context.Context, finalized, safe, head common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+			h.recordFCU(finalized, safe, head)
 			return nil, nil
 		}).AnyTimes()
 
@@ -644,4 +652,23 @@ func TestPruneCaseC_TrimsCacheTailPastMaxAhead(t *testing.T) {
 
 	// FCU still fires at the lowest cached block.
 	require.Len(t, h.fcuHeads, 1)
+}
+
+// TestFlushFCUAssertsHeadOnly pins that the collector's forkchoice updates
+// name a head and nothing else. The collector drives them so execution and
+// prune can drain while it inserts; it never learns what the consensus layer
+// finalized, and the execution layer keeps a non-zero finalized hash durably
+// and will not reorg below it.
+func TestFlushFCUAssertsHeadOnly(t *testing.T) {
+	h := newFlushTestHarness(t, 0)
+
+	b1 := makeBeaconBlock(t, 1, 'a', common.Hash{})
+	require.NoError(t, h.collector.AddBlock(b1))
+	require.NoError(t, h.collector.Flush(t.Context()))
+
+	require.Equal(t, []common.Hash{blockHash(b1)}, h.fcuHeads)
+	require.Equal(t, []common.Hash{{}}, h.fcuFinalized,
+		"the collector must not claim the block it just inserted is finalized")
+	require.Equal(t, []common.Hash{{}}, h.fcuSafe,
+		"the collector must not claim the block it just inserted is safe")
 }
