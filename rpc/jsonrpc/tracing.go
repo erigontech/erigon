@@ -143,10 +143,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 			return err
 		}
 	}
-	if config.StateOverrides != nil {
-		rules = blockCtx.Rules(chainConfig)
-		precompiles = vm.ActivePrecompiledContracts(rules)
-	}
 
 	stream.WriteArrayStart()
 
@@ -154,20 +150,17 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	firstTxIndex := ibs.TxnIndex()
 	bs, reader := ibs.BlockState(), ibs.StateReader()
 
-	// The request's state overrides are this run's pre-block state: publish them to the
-	// shared store just before the first transaction, so every transaction reads them.
+	// State overrides are a property of the base view: they apply through a reader every
+	// transaction reads, and precompile moves apply to the EVM's precompile set. Neither
+	// enters the version map as a synthetic transaction.
 	if config.StateOverrides != nil {
-		ov := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex-1)
-		ov.SetNoConflictDetection()
-		if err := config.StateOverrides.Override(ov, precompiles, rules); err != nil {
-			state.ReleaseExec(ov)
+		rules = blockCtx.Rules(chainConfig)
+		if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
 			return err
 		}
-		if err := ethapi.FinalizeCallTx(ov, rules); err != nil {
-			state.ReleaseExec(ov)
+		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
 			return err
 		}
-		state.ReleaseExec(ov)
 	}
 
 	var gasUsed protocol.GasUsed

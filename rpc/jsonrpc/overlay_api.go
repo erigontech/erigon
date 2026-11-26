@@ -480,22 +480,13 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	firstTxIndex := statedb.TxnIndex()
 	bs, reader := statedb.BlockState(), statedb.StateReader()
 
+	// State overrides are a property of the base view: they apply through a reader every
+	// transaction reads, not as a synthetic transaction in the version map.
 	hasStateOverrides := stateOverride != nil && len(*stateOverride) > 0
 	if hasStateOverrides {
-		// The request's state overrides are this run's pre-block state: publish them to
-		// the shared store just before the first transaction, so every transaction reads
-		// them.
-		ov := state.AcquireExec(reader, bs, blockNum, firstTxIndex-1)
-		ov.SetNoConflictDetection()
-		if err := stateOverride.Override(ov, nil, rules); err != nil {
-			state.ReleaseExec(ov)
+		if reader, err = ethapi.NewOverrideReader(reader, stateOverride); err != nil {
 			return nil, err
 		}
-		if err := ethapi.FinalizeCallTx(ov, rules); err != nil {
-			state.ReleaseExec(ov)
-			return nil, err
-		}
-		state.ReleaseExec(ov)
 	}
 
 	// Assertions can observe earlier transactions' fee effects, so any frame
