@@ -207,20 +207,27 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
 	// Replay the earlier transactions with their original messages to restore
-	// the state at the start of the deployment transaction.
+	// the state at the start of the deployment transaction. Each runs in a fresh
+	// per-transaction state over the one shared block store; FinalizeCallTx publishes
+	// its writes there so the next replay (and the deployment tx below) read them.
+	bs, reader := statedb.BlockState(), statedb.StateReader()
 	for idx, txn := range block.Transactions()[:transactionIndex] {
-		statedb.SetTxContext(blockNum, idx)
+		cur := state.AcquireExec(reader, bs, blockNum, idx)
 		msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
 		if err != nil {
+			state.ReleaseExec(cur)
 			return nil, err
 		}
 		txCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, txCtx, statedb, chainConfig, vm.Config{})
+		evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
 		if err != nil {
+			state.ReleaseExec(cur)
 			return nil, err
 		}
-		if err := ethapi.FinalizeCallTx(statedb, rules); err != nil {
+		err = ethapi.FinalizeCallTx(cur, rules)
+		state.ReleaseExec(cur)
+		if err != nil {
 			return nil, err
 		}
 	}
