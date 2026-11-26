@@ -232,7 +232,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		}
 	}
 
-	statedb.SetTxContext(blockNum, transactionIndex)
+	cur := state.AcquireExec(reader, bs, blockNum, transactionIndex)
+	defer state.ReleaseExec(cur)
 
 	msg, err := creationTx.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
@@ -246,8 +247,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	}
 	api.applyGasBudget(msg)
 	txCtx := protocol.NewEVMTxContext(msg)
-	ct := OverlayCreateTracer{contractAddress: accounts.InternAddress(address), statedb: statedb}
-	evm := vm.NewEVM(blockCtx, txCtx, statedb, chainConfig, vm.Config{
+	ct := OverlayCreateTracer{contractAddress: accounts.InternAddress(address), statedb: cur}
+	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{
 		Tracer: ct.TracingHooks(),
 		OverrideInitCode: func(target accounts.Address) ([]byte, bool) {
 			return code, target == ct.contractAddress
@@ -262,14 +263,14 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	}
 	// A later rollback can undo a successful deployment. Read the surviving code
 	// from state, checking SELFDESTRUCT first because deletion happens at finalization.
-	selfdestructed, err := statedb.HasSelfdestructed(ct.contractAddress)
+	selfdestructed, err := cur.HasSelfdestructed(ct.contractAddress)
 	if err != nil {
 		return nil, err
 	}
 	if selfdestructed {
 		return nil, ct.err
 	}
-	runtimeCode, err := statedb.GetCode(ct.contractAddress)
+	runtimeCode, err := cur.GetCode(ct.contractAddress)
 	if err != nil {
 		return nil, err
 	}
