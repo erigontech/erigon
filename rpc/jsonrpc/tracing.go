@@ -137,9 +137,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 			}
 		}
 	}
-	ibs.SetNoConflictDetection()
-	api.shareCodeByHash(ibs)
-
 	var precompiles vm.PrecompiledContracts
 	if config.BlockOverrides != nil {
 		if err := config.BlockOverrides.Override(&blockCtx); err != nil {
@@ -149,31 +146,52 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	if config.StateOverrides != nil {
 		rules = blockCtx.Rules(chainConfig)
 		precompiles = vm.ActivePrecompiledContracts(rules)
-		if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
-			return err
-		}
 	}
 
 	stream.WriteArrayStart()
 
 	txns := block.Transactions()
 	firstTxIndex := ibs.TxnIndex()
+	bs, reader := ibs.BlockState(), ibs.StateReader()
+
+	// The request's state overrides are this run's pre-block state: publish them to the
+	// shared store just before the first transaction, so every transaction reads them.
+	if config.StateOverrides != nil {
+		ov := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex-1)
+		ov.SetNoConflictDetection()
+		if err := config.StateOverrides.Override(ov, precompiles, rules); err != nil {
+			state.ReleaseExec(ov)
+			return err
+		}
+		if err := ethapi.FinalizeCallTx(ov, rules); err != nil {
+			state.ReleaseExec(ov)
+			return err
+		}
+		state.ReleaseExec(ov)
+	}
 
 	var gasUsed protocol.GasUsed
 	for txnIndex := range txns {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ibs.SetTxContext(blockCtx.BlockNumber, firstTxIndex+txnIndex)
-		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, ibs, blockCtx, rules, signer, config, chainConfig, precompiles)
+		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
+		cur.SetNoConflictDetection()
+		api.shareCodeByHash(cur)
+		// Each tx's logs keep their block-wide index: seed this state's log numbering
+		// from the running block count the finished transactions left in the shared store.
+		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
+		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
 		gasUsed.BlockExecution += usage.BlockExecutionGasUsed
 		gasUsed.BlockState += usage.BlockStateGasUsed
 
 		// Trace output can fail after execution. Finalize even then so the next
 		// transaction starts with its own storage originals, journal and refunds.
-		if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
+		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+			state.ReleaseExec(cur)
 			return err
 		}
+		state.ReleaseExec(cur)
 
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
 			return err
