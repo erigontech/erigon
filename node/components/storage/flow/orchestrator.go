@@ -1030,13 +1030,13 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 	// peer's manifest may still list pre-unwind wide files we
 	// deliberately trimmed, and re-fetching them re-materialises the
 	// visible-set drift that InsertBlocks's frozen-skip check depends on
-	// staying stable. Entries above our tip are kept — that is the
-	// peer-driven catch-up this path exists to serve, and it is why this
-	// filter is not the publish-side filterDiscoveredByLocalTip rule
-	// inverted: one decides what we can advertise, this one what we
+	// staying stable. Entries disjoint from local coverage are kept —
+	// that is the peer-driven catch-up this path exists to serve, and it
+	// is why this filter is not the publish-side filterDiscoveredByLocalTip
+	// rule inverted: one decides what we can advertise, this one what we
 	// still need to fetch.
 	if domain == "" {
-		peerEntries = filterPeerBlockEntriesByLocalTip(peerEntries, o.storage.Inventory())
+		peerEntries = filterPeerBlockEntriesByLocalCoverage(peerEntries, o.storage.Inventory())
 	}
 
 	// First pass: decide which entries to request and mark them pending under
@@ -1852,44 +1852,52 @@ func (o *Orchestrator) refreshReadersForLateArrival(name string) {
 	o.log.Info("[flow] refreshed readers after late file arrival", "file", name)
 }
 
-// filterPeerBlockEntriesByLocalTip drops peer block-file entries that
-// overlap what we already hold — pre-unwind wide files a peer still
-// lists, which would re-materialise into the aggregator's visible set.
-// Ranges are half-open, so an entry starting exactly at the tip is the
-// next range we lack and is kept; only FromBlock strictly below the tip
-// overlaps. Cold-start pass-through (no local block files) so first-time
-// bootstrap can still fetch every peer-advertised block file.
+// filterPeerBlockEntriesByLocalCoverage drops peer block-file entries whose
+// range overlaps a block file of the same kind we already hold — pre-unwind
+// wide files a peer still lists, which would re-materialise into the
+// aggregator's visible set. Ranges are half-open and coverage is per file
+// kind, so holding the headers for a range says nothing about its bodies.
+// An entry disjoint from local coverage is a range we lack, whether it sits
+// above our tip or in a hole below it. Cold-start pass-through (no local
+// block files) so first-time bootstrap can still fetch everything.
 //
 // Both sides are read on the block axis. Block files carry no step range
 // (snapshot.FileEntry documents FromStep/ToStep as zero for them until a
-// commitment binding establishes one), so comparing FromStep against a
-// ToBlock-derived tip reads every entry as 0 and drops the whole
-// manifest the moment a node holds any block file.
-func filterPeerBlockEntriesByLocalTip(peerEntries []*snapshot.FileEntry, inv *snapshot.Inventory) []*snapshot.FileEntry {
+// commitment binding establishes one), so reading FromStep here would see
+// every entry as 0.
+func filterPeerBlockEntriesByLocalCoverage(peerEntries []*snapshot.FileEntry, inv *snapshot.Inventory) []*snapshot.FileEntry {
 	if inv == nil {
 		return peerEntries
 	}
-	var localTip uint64
+	localByRole := make(map[string][]*snapshot.FileEntry)
 	for _, f := range inv.BlockFiles() {
-		if !f.Local {
+		if !f.Local || f.ToBlock <= f.FromBlock {
 			continue
 		}
-		if f.ToBlock > localTip {
-			localTip = f.ToBlock
-		}
+		role := fileRole(f.Name)
+		localByRole[role] = append(localByRole[role], f)
 	}
-	if localTip == 0 {
+	if len(localByRole) == 0 {
 		return peerEntries
 	}
-	out := peerEntries[:0]
+	out := make([]*snapshot.FileEntry, 0, len(peerEntries))
 	for _, e := range peerEntries {
 		if e == nil {
 			continue
 		}
-		if e.FromBlock < localTip {
+		if blockRangeOverlapsAny(e, localByRole[fileRole(e.Name)]) {
 			continue
 		}
 		out = append(out, e)
 	}
 	return out
+}
+
+func blockRangeOverlapsAny(e *snapshot.FileEntry, local []*snapshot.FileEntry) bool {
+	for _, f := range local {
+		if e.FromBlock < f.ToBlock && f.FromBlock < e.ToBlock {
+			return true
+		}
+	}
+	return false
 }

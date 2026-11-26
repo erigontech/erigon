@@ -37,7 +37,7 @@ func blockEntry(t *testing.T, name string) *snapshot.FileEntry {
 }
 
 // localBlockInventory returns an inventory holding one local block file
-// covering [from, to), which is what establishes the local tip.
+// covering [from, to), which is what establishes local coverage.
 func localBlockInventory(t *testing.T, name string) *snapshot.Inventory {
 	t.Helper()
 	inv := snapshot.NewInventory()
@@ -47,47 +47,46 @@ func localBlockInventory(t *testing.T, name string) *snapshot.Inventory {
 	return inv
 }
 
-// TestFilterPeerBlockEntriesByLocalTip_KeepsEntriesAboveTip pins the
-// filter's stated purpose: drop peer entries overlapping what we
-// already hold, keep the ones above our tip so peer-driven catch-up
-// still fetches the blocks we are missing.
+// TestFilterPeerBlockEntriesByLocalCoverage_KeepsEntriesAboveTip pins the
+// filter's stated purpose: drop peer entries overlapping what we already
+// hold, keep the ones above our tip so peer-driven catch-up still fetches
+// the blocks we are missing.
 //
-// The filter compares against a tip derived from local ToBlock, so the
-// entry side must be read on the same axis. Reading FromStep instead
+// Both sides must be read on the block axis. Reading FromStep instead
 // compares a step against a block number — and since block files never
-// carry a step axis, every entry reads as 0, falls at-or-below any
-// non-zero tip, and the filter drops the entire peer manifest.
-func TestFilterPeerBlockEntriesByLocalTip_KeepsEntriesAboveTip(t *testing.T) {
+// carry a step axis, every entry reads as 0 and the filter drops the
+// entire peer manifest.
+func TestFilterPeerBlockEntriesByLocalCoverage_KeepsEntriesAboveTip(t *testing.T) {
 	t.Parallel()
 	// Local holds [3400000, 3410000); tip is 3410000.
 	inv := localBlockInventory(t, "v1.1-003400-003410-headers.seg")
 
 	above := blockEntry(t, "v1.1-003410-003420-headers.seg")
-	got := filterPeerBlockEntriesByLocalTip([]*snapshot.FileEntry{above}, inv)
+	got := filterPeerBlockEntriesByLocalCoverage([]*snapshot.FileEntry{above}, inv)
 
 	require.Len(t, got, 1,
 		"entry starting at our tip is the next range we lack — dropping it kills peer-driven catch-up")
 	require.Equal(t, "v1.1-003410-003420-headers.seg", got[0].Name)
 }
 
-// TestFilterPeerBlockEntriesByLocalTip_DropsOverlappingEntries pins the
-// complement: an entry starting below our tip overlaps what we hold and
-// would re-materialise visible-set drift, so it must be dropped.
-func TestFilterPeerBlockEntriesByLocalTip_DropsOverlappingEntries(t *testing.T) {
+// TestFilterPeerBlockEntriesByLocalCoverage_DropsOverlappingEntries pins the
+// complement: a pre-unwind wide file overlaps what we hold and would
+// re-materialise visible-set drift, so it must be dropped.
+func TestFilterPeerBlockEntriesByLocalCoverage_DropsOverlappingEntries(t *testing.T) {
 	t.Parallel()
 	inv := localBlockInventory(t, "v1.1-003400-003410-headers.seg")
 
 	overlapping := blockEntry(t, "v1.1-003400-003500-headers.seg")
-	got := filterPeerBlockEntriesByLocalTip([]*snapshot.FileEntry{overlapping}, inv)
+	got := filterPeerBlockEntriesByLocalCoverage([]*snapshot.FileEntry{overlapping}, inv)
 
 	require.Empty(t, got,
 		"a pre-unwind wide file starting below our tip must not be re-fetched")
 }
 
-// TestFilterPeerBlockEntriesByLocalTip_ColdStartPassesThrough pins the
+// TestFilterPeerBlockEntriesByLocalCoverage_ColdStartPassesThrough pins the
 // bootstrap escape: with no local block files there is no tip, so every
 // peer entry survives and first-time sync can fetch the whole set.
-func TestFilterPeerBlockEntriesByLocalTip_ColdStartPassesThrough(t *testing.T) {
+func TestFilterPeerBlockEntriesByLocalCoverage_ColdStartPassesThrough(t *testing.T) {
 	t.Parallel()
 	inv := snapshot.NewInventory()
 
@@ -95,7 +94,39 @@ func TestFilterPeerBlockEntriesByLocalTip_ColdStartPassesThrough(t *testing.T) {
 		blockEntry(t, "v1.1-000000-000500-headers.seg"),
 		blockEntry(t, "v1.1-003410-003420-headers.seg"),
 	}
-	got := filterPeerBlockEntriesByLocalTip(entries, inv)
+	got := filterPeerBlockEntriesByLocalCoverage(entries, inv)
 
 	require.Len(t, got, 2, "cold start (no local block files) must be a pass-through")
+}
+
+// TestFilterPeerBlockEntriesByLocalCoverage_KeepsHoleBelowTip pins the case a
+// scalar tip cannot express: a node that acquired a later range before an
+// earlier one has a hole, and the peer entry filling it starts below the
+// tip. Dropping it leaves the gap unfillable from any peer.
+func TestFilterPeerBlockEntriesByLocalCoverage_KeepsHoleBelowTip(t *testing.T) {
+	t.Parallel()
+	// Local holds [3410000, 3420000) only — [3400000, 3410000) is a hole.
+	inv := localBlockInventory(t, "v1.1-003410-003420-headers.seg")
+
+	hole := blockEntry(t, "v1.1-003400-003410-headers.seg")
+	got := filterPeerBlockEntriesByLocalCoverage([]*snapshot.FileEntry{hole}, inv)
+
+	require.Len(t, got, 1,
+		"an entry disjoint from local coverage fills a gap, whether it sits above the tip or below it")
+	require.Equal(t, "v1.1-003400-003410-headers.seg", got[0].Name)
+}
+
+// TestFilterPeerBlockEntriesByLocalCoverage_RolesAreIndependent pins that one
+// file kind's coverage does not hide another's gap: holding headers for a
+// range says nothing about whether we hold its bodies.
+func TestFilterPeerBlockEntriesByLocalCoverage_RolesAreIndependent(t *testing.T) {
+	t.Parallel()
+	inv := localBlockInventory(t, "v1.1-003400-003410-headers.seg")
+
+	bodies := blockEntry(t, "v1.1-003400-003410-bodies.seg")
+	got := filterPeerBlockEntriesByLocalCoverage([]*snapshot.FileEntry{bodies}, inv)
+
+	require.Len(t, got, 1,
+		"holding the headers for a range is not holding its bodies")
+	require.Equal(t, "v1.1-003400-003410-bodies.seg", got[0].Name)
 }
