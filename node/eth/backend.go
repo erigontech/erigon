@@ -1851,6 +1851,19 @@ func New(
 		// available (test/dev paths), CL restart on user-initiated
 		// SetHead will not fire and SetHead's publish is a no-op.
 		caplinProvider := caplincomp.NewProvider(logger)
+		// Only an accepted forkchoice update moves this past the unwind
+		// target, and only Caplin issues one, so the component reads it as
+		// proof the consensus layer bridged the unwind by itself. Errors
+		// report no progress, which keeps the unconditional restart.
+		if backend.execModule != nil {
+			caplinProvider.SetExecutionHead(func() uint64 {
+				header, err := backend.execModule.CurrentHeader(ctx)
+				if err != nil || header == nil {
+					return 0
+				}
+				return header.Number.Uint64()
+			})
+		}
 		if storageBus := backend.components.Storage.Bus(); storageBus != nil {
 			if err := caplinProvider.BindBus(storageBus); err != nil {
 				return nil, fmt.Errorf("caplin component BindBus: %w", err)
