@@ -46,11 +46,11 @@ type Service struct {
 	envelopeSubmissions   sync.Map
 }
 
-// NewService creates a dev validator service.
-func NewService(beaconAPIURL string, seed string, validatorCount int,
+// NewService creates a dev validator service running validators [first, first+run) of a validatorCount set; run 0 runs through the last.
+func NewService(beaconAPIURL string, seed string, validatorCount, first, run int,
 	cfg *clparams.BeaconChainConfig, logger log.Logger,
 ) (*Service, error) {
-	keys, err := LoadKeys(seed, validatorCount)
+	keys, err := LoadKeyRange(seed, validatorCount, first, run)
 	if err != nil {
 		return nil, fmt.Errorf("load dev validator keys: %w", err)
 	}
@@ -79,8 +79,6 @@ func (s *Service) Start(ctx context.Context) {
 	if !s.resolveIndicesWithRetry(ctx) {
 		return
 	}
-
-	s.anchorClockToHead(ctx)
 
 	s.logger.Info(
 		"[dev-validator] started",
@@ -160,75 +158,6 @@ func (s *Service) waitForReady(ctx context.Context) {
 		}
 		time.Sleep(time.Second)
 	}
-}
-
-// anchorClockToHead re-anchors the slot clock to the chain head so a slow-booted sole producer
-// resumes at head+1 rather than a wall-clock slot far past genesis (which would 404 proposer
-// duties and deadlock at block 0). A boot already caught up to wall-clock is left untouched.
-func (s *Service) anchorClockToHead(ctx context.Context) {
-	secPerSlot := s.cfg.SecondsPerSlot
-	if secPerSlot == 0 {
-		return
-	}
-	headSlot, err := s.headSlot(ctx)
-	if err != nil {
-		// ⚠ A HEAD THE BEACON CANNOT NAME IS A CHAIN AT GENESIS — not a reason to give up, which is
-		// what leaving the clock on wall-clock amounts to. Booting from a CUSTOM genesis STATE gives
-		// Caplin a head root with no head BLOCK behind it, so /headers/head answers 404; this
-		// function then returned, the clock stayed slots ahead of a chain at genesis, and proposer
-		// duties 404ed on a dependent root that will never exist. That is precisely the deadlock
-		// this function was written to prevent, reached through its own error path.
-		//
-		// So a 404 is treated as head slot 0 and the clock is anchored there. Any other error (the
-		// beacon still starting, a 503, a refused connection) is transient and must NOT re-anchor —
-		// a chain that really is at slot 500 would be dragged back to 1 and propose over itself.
-		if !IsNotFound(err) {
-			s.logger.Warn("[dev-validator] head slot unavailable; leaving the clock alone", "err", err)
-			return
-		}
-		s.logger.Info("[dev-validator] beacon has no head block; anchoring the clock to genesis", "err", err)
-		headSlot = 0
-	}
-	if headSlot > 0 {
-		// A resumed chain proposes at the wall-clock slot; the slots it was down for stay empty.
-		return
-	}
-	now := uint64(time.Now().Unix())
-	if now < s.genesisTime {
-		return
-	}
-	wallSlot := (now - s.genesisTime) / secPerSlot
-	if wallSlot <= headSlot+1 {
-		return
-	}
-	s.genesisTime = now - headSlot*secPerSlot
-	// LOUD, because this is a compensation and not a fix. Re-anchoring shifts THIS validator's clock
-	// and never shifts it back, so whatever gap it absorbs here becomes a permanent skew between the
-	// validator and the beacon: every block is then produced that far after its own slot, the head
-	// sits that far behind the wall clock for the life of the run, and everything downstream inherits
-	// it — stage loop, state dumps, payload attributes, block production.
-	//
-	// It cost several rounds of debugging precisely because it announced itself at Info and looked
-	// like housekeeping. On a chain that stamps its genesis when its consensus layer is READY this
-	// cannot fire at boot, so if it does, the chain started late and that is the thing to fix.
-	s.logger.Warn("[dev-validator] RE-ANCHORED the slot clock to the head — the chain started LATE and this validator is now permanently skewed by that much",
-		"headSlot", headSlot, "wallSlotWas", wallSlot, "skewSeconds", wallSlot*secPerSlot,
-		"genesisTime", s.genesisTime)
-}
-
-// headSlot returns the beacon chain head slot.
-func (s *Service) headSlot(ctx context.Context) (uint64, error) {
-	var resp struct {
-		Header struct {
-			Message struct {
-				Slot string `json:"slot"`
-			} `json:"message"`
-		} `json:"header"`
-	}
-	if err := s.client.get(ctx, "/eth/v1/beacon/headers/head", &resp); err != nil {
-		return 0, err
-	}
-	return strconv.ParseUint(resp.Header.Message.Slot, 10, 64)
 }
 
 // resolveIndicesWithRetry retries resolveIndices until it succeeds, giving up on a beacon error response or shutdown.

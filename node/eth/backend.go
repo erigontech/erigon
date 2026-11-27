@@ -984,7 +984,8 @@ func New(
 					logger.Error("[dev-validator] failed to load beacon config", "err", err)
 					return
 				}
-				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount, &beaconCfg, logger)
+				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount,
+					config.CaplinConfig.DevValidatorFirst, config.CaplinConfig.DevValidatorRun, &beaconCfg, logger)
 				if err != nil {
 					logger.Error("[dev-validator] failed to create service", "err", err)
 					return
