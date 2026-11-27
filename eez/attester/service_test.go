@@ -1,0 +1,305 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package attester
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/eez/prove"
+	"github.com/erigontech/erigon/eez/prove/provepb"
+	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+// serve runs a Service for window w's deployment on a local port and returns
+// a client of it.
+func serve(t *testing.T, w *window, limits Limits) provepb.ProverClient {
+	t.Helper()
+	conn, err := grpc.NewClient(listen(t, w, limits), grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1<<30)))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return provepb.NewProverClient(conn)
+}
+
+// listen runs a Service for window w's deployment on a local port and
+// returns its address.
+func listen(t *testing.T, w *window, limits Limits) string {
+	t.Helper()
+	key, err := crypto.HexToECDSA(devnetAttesterKey)
+	require.NoError(t, err)
+	r := newRequest(t, w)
+	svc, err := New(Config{
+		Chain:       w.replayer(t).config,
+		RollupID:    r.profile.rollupID,
+		ProofSystem: r.profile.proofSystem,
+		VKey:        r.profile.vkey,
+		Key:         key,
+		Attester:    crypto.PubkeyToAddress(key.PublicKey),
+		Limits:      limits,
+		Logger:      log.New(),
+	})
+	require.NoError(t, err)
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(svc.ServerOptions()...)
+	svc.Register(server)
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(server.Stop)
+	return lis.Addr().String()
+}
+
+// transcripts are recorded ProveStream exchanges with the reference signer
+// over window 84 (eez/testdata/SOURCES.md).
+type transcripts struct {
+	Cases []struct {
+		Name    string `json:"name"`
+		Profile string `json:"profile"`
+		Steps   []struct {
+			Action string `json:"action"`
+			Stream string `json:"stream"`
+			Hex    string `json:"protobuf_hex"`
+		} `json:"steps"`
+	} `json:"cases"`
+}
+
+// TestConformanceBaseline replays the baseline transcripts, and the one of
+// pipelined blocks, against the service: every reply must be the recorded one, but for the server-issued
+// session ids and the diagnostic messages. The recorded signer supports
+// blobs: request 32 of finalize-boundaries, a blob over the validated
+// window, is UNIMPLEMENTED here where it was FAILED_PRECONDITION there.
+func TestConformanceBaseline(t *testing.T) {
+	data, err := testfixtures.ReadGzip("conformance", "rollup0-transcripts.json.gz")
+	require.NoError(t, err)
+	var tr transcripts
+	require.NoError(t, json.Unmarshal(data, &tr))
+	w := loadWindow(t, "captured-devnet-window-84")
+	var replayed int
+	for _, c := range tr.Cases {
+		if c.Profile != "baseline" && c.Name != "pipelined-gap-and-half-close" {
+			continue
+		}
+		replayed++
+		t.Run(c.Name, func(t *testing.T) {
+			client := serve(t, w, DefaultLimits)
+			streams := map[string]provepb.Prover_ProveStreamClient{}
+			ids := map[string][]byte{} // recorded session id → issued
+			sent := map[uint64]*provepb.ClientFrame{}
+			for i, s := range c.Steps {
+				raw, err := hex.DecodeString(s.Hex)
+				require.NoError(t, err)
+				switch s.Action {
+				case "open":
+					streams[s.Stream], err = client.ProveStream(t.Context())
+					require.NoError(t, err)
+				case "send":
+					f := new(provepb.ClientFrame)
+					require.NoError(t, proto.Unmarshal(raw, f))
+					if id, ok := ids[string(f.SessionId)]; ok {
+						f.SessionId = id
+					}
+					sent[f.RequestId] = f
+					require.NoError(t, streams[s.Stream].Send(f), "step %d", i)
+				case "receive":
+					want := new(provepb.ServerFrame)
+					require.NoError(t, proto.Unmarshal(raw, want))
+					got, err := streams[s.Stream].Recv()
+					require.NoError(t, err, "step %d", i)
+					if r := want.GetReady(); r != nil {
+						ids[string(want.SessionId)] = got.SessionId
+					}
+					if id, ok := ids[string(want.SessionId)]; ok {
+						want.SessionId = id
+					}
+					if r := want.GetRejected(); r != nil {
+						if c.Name == "finalize-boundaries" && want.RequestId == 32 {
+							require.NotEmpty(t, sent[32].GetFinalize().GetSettlement().GetBlobs())
+							r.Code = int32(codes.Unimplemented)
+						}
+						if g := got.GetRejected(); g != nil {
+							g.Message = ""
+						}
+						r.Message = ""
+					}
+					require.True(t, proto.Equal(want, got), "step %d: want %v, got %v", i, want, got)
+				case "half_close":
+					require.NoError(t, streams[s.Stream].CloseSend())
+				case "eof":
+					_, err := streams[s.Stream].Recv()
+					require.ErrorIs(t, err, io.EOF, "step %d", i)
+				default:
+					t.Fatalf("step %d: action %q", i, s.Action)
+				}
+			}
+		})
+	}
+	require.Equal(t, 7, replayed)
+}
+
+// TestOneSessionAtATime: a second Begin while a session is active is
+// refused, unbound, and does not disturb the first.
+func TestOneSessionAtATime(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	client := serve(t, w, DefaultLimits)
+	begin := func(s provepb.Prover_ProveStreamClient) *provepb.ServerFrame {
+		pre, root := w.anchor(t)
+		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+			RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
+		}}}))
+		f, err := s.Recv()
+		require.NoError(t, err)
+		return f
+	}
+	first, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, begin(first).GetReady())
+	second, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	r := begin(second).GetRejected()
+	require.NotNil(t, r)
+	require.Equal(t, int32(codes.ResourceExhausted), r.Code)
+	require.Zero(t, r.ValidatedThrough)
+	require.NoError(t, first.CloseSend())
+	_, err = first.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	third, err := client.ProveStream(context.Background())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return begin(third).GetReady() != nil }, 5e9, 1e7, "the slot frees once the first stream ends")
+}
+
+func TestSessionLimits(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Blocks = 2
+	client := serve(t, w, limits)
+	s, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	pre, root := w.anchor(t)
+	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}}))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	for i := range 3 {
+		require.NoError(t, s.Send(&provepb.ClientFrame{
+			SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i),
+			Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}},
+		}))
+		f, err := s.Recv()
+		require.NoError(t, err)
+		if i < 2 {
+			require.NotNil(t, f.GetValidated(), "block %d", i)
+			continue
+		}
+		require.Equal(t, int32(codes.ResourceExhausted), f.GetRejected().GetCode())
+		require.Equal(t, w.blocks[1].NumberU64(), f.GetRejected().GetValidatedThrough())
+	}
+}
+
+// TestClientRoundTrip: Erigon's composer client proves each recorded live
+// or timeless settlement against the service, and gets the mined proof.
+func TestClientRoundTrip(t *testing.T) {
+	for _, name := range []string{"captured-devnet-anchor-402", "captured-devnet-inbound-624", "captured-devnet-outbound-678", "captured-devnet-mixed-774"} {
+		t.Run(name, func(t *testing.T) {
+			w := loadWindow(t, name)
+			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey())
+			require.NoError(t, err)
+			defer client.Close()
+			_, root := w.anchor(t)
+			headers := w.Blocks[0].Witness.Headers
+			anchor := new(types.Header)
+			require.NoError(t, rlp.DecodeBytes(headers[len(headers)-1], anchor))
+			require.Equal(t, root, anchor.Root)
+			b := w.batch(t)
+			hashes := make([]common.Hash, len(w.blocks))
+			for i, block := range w.blocks {
+				hashes[i] = block.Hash()
+			}
+			win := &prove.Window{
+				RollupID: w.oracle.RollupID,
+				Batch:    b,
+				Anchor:   anchor,
+				From:     w.blocks[0].NumberU64(),
+				To:       w.blocks[len(w.blocks)-1].NumberU64(),
+				Hashes:   hashes,
+				Block: func(_ context.Context, n uint64) (*types.Block, *prove.Witness, error) {
+					i := int(n - w.blocks[0].NumberU64())
+					f := w.frame(i)
+					return w.blocks[i], &prove.Witness{State: f.Witness.State, Codes: f.Witness.Codes, Keys: f.Witness.Keys, Headers: f.Witness.Headers}, nil
+				},
+			}
+			if b.BlockNumber != 0 {
+				win.L1Parent, win.Time = w.oracle.L1ParentHash, w.terminal().Time
+			}
+			sig, err := client.Prove(t.Context(), win)
+			require.NoError(t, err)
+			require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
+		})
+	}
+}
+
+// TestFinalizeRefusalIsBound: a refused Finalize reports the session's
+// validated cursor, within the reply limit.
+func TestFinalizeRefusalIsBound(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	client := serve(t, w, DefaultLimits)
+	s, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	pre, root := w.anchor(t)
+	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}}))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	for i := range w.blocks {
+		require.NoError(t, s.Send(&provepb.ClientFrame{
+			SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i),
+			Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}},
+		}))
+		f, err := s.Recv()
+		require.NoError(t, err)
+		require.NotNil(t, f.GetValidated())
+	}
+	// The posting context binds another timestamp: the batch is refused
+	// before any gate.
+	terminal := w.terminal()
+	hash := terminal.Hash()
+	require.NoError(t, s.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 100, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
+		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
+		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: terminal.Time + 1, ParentHash: w.oracle.L1ParentHash[:]}},
+	}}}))
+	f, err := s.Recv()
+	require.NoError(t, err)
+	require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
+	require.Equal(t, terminal.Number.Uint64(), f.GetRejected().GetValidatedThrough())
+	require.LessOrEqual(t, proto.Size(f), maxReply)
+}

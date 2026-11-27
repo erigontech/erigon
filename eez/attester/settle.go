@@ -60,16 +60,9 @@ func admit(p *profile, window []*checked, pre common.Hash, in *provepb.Settlemen
 	if in == nil {
 		return nil, refuse(codes.InvalidArgument, "no settlement input")
 	}
-	if len(in.GetBlobs()) > 0 {
-		return nil, refuse(codes.Unimplemented, "blob settlement is not supported")
-	}
-	b, err := protocol.DecodePostAndVerifyBatch(in.GetAbiCalldata())
+	b, err := decodeCanonical(in.GetAbiCalldata())
 	if err != nil {
-		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch: %w", err)
-	}
-	enc, err := protocol.EncodePostAndVerifyBatch(b)
-	if err != nil || !bytes.Equal(enc, in.GetAbiCalldata()) {
-		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata is not canonical")
+		return nil, err
 	}
 	s := &settlement{profile: p, window: window, pre: pre, batch: b}
 	if ctx := in.GetPostingContext(); ctx != nil {
@@ -83,7 +76,24 @@ func admit(p *profile, window []*checked, pre common.Hash, in *provepb.Settlemen
 		}
 		s.live, s.parent = true, common.BytesToHash(ctx.GetParentHash())
 	}
+	if len(in.GetBlobs()) > 0 {
+		return nil, refuse(codes.Unimplemented, "blob settlement is not supported")
+	}
 	return s, nil
+}
+
+// decodeCanonical decodes postAndVerifyBatch calldata that is exactly the
+// canonical encoding of its argument (§7).
+func decodeCanonical(input []byte) (*protocol.ProofSystemBatch, error) {
+	b, err := protocol.DecodePostAndVerifyBatch(input)
+	if err != nil {
+		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch: %w", err)
+	}
+	enc, err := protocol.EncodePostAndVerifyBatch(b)
+	if err != nil || !bytes.Equal(enc, input) {
+		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata is not canonical")
+	}
+	return b, nil
 }
 
 // checkProfile requires the batch shape the deployment supports (§1.2,
