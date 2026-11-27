@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/longop"
@@ -606,6 +607,44 @@ type longOpService struct{}
 
 func (longOpService) InProgress() error {
 	return &longop.InProgressError{ID: "op-1", Op: "setHead to 100", Elapsed: 90 * time.Second}
+}
+
+// SetHead mirrors debug_setHead's signature: the operation id is a trailing
+// pointer, which is what makes it optional on the wire.
+func (longOpService) SetHead(_ context.Context, number hexutil.Uint64, operationID *string) (string, error) {
+	if operationID == nil {
+		return fmt.Sprintf("%d/none", uint64(number)), nil
+	}
+	return fmt.Sprintf("%d/%s", uint64(number), *operationID), nil
+}
+
+// The soak calls debug_setHead with an id and re-issues on -32002, so both
+// arities have to parse. A trailing pointer argument is only optional if
+// nothing rejects the shorter call.
+func TestOptionalOperationIdAcceptsBothArities(t *testing.T) {
+	logger := log.New()
+	srv := newTestServer(logger)
+	defer srv.Stop()
+	require.NoError(t, srv.RegisterName("longop", longOpService{}))
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	for _, tc := range []struct{ name, params, want string }{
+		{"without an id", `["0x64"]`, `"result":"100/none"`},
+		{"with an id", `["0x64","soak-2-mode_d"]`, `"result":"100/soak-2-mode_d"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"longop_setHead","params":%s}`, tc.params)
+			resp, err := ts.Client().Post(ts.URL, "application/json", strings.NewReader(body)) //nolint:noctx
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Contains(t, string(got), tc.want)
+		})
+	}
 }
 
 // A caller that has to ask again needs to recognise that from the reply alone,

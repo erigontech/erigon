@@ -86,17 +86,12 @@ if [[ -n "${PUBLISHER_ENR:-}" ]]; then
   EXTRA_ARGS+=(--snap.bootstrap-from-preverified=false)
 fi
 
-# The default write timeout is 30m, which a deep debug_setHead exceeds: the
-# commitment fold scales with how far the baseline sits below the target. The
-# server bound must stay above unwind-soak.sh's depth-scaled client bound, or
-# the socket closes mid-unwind and a completed unwind is reported as a failure.
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=minimal \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.p2p-manifest \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool \
-  --http.timeouts.write=4h \
   --http.port=19545 --authrpc.port=19551 --private.api.addr=127.0.0.1:11590 \
   --torrent.port=43369 --port=31503 \
   --caplin.discovery.port=4750 --caplin.discovery.tcpport=4751 \

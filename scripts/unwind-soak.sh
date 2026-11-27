@@ -480,9 +480,30 @@ scenario_test() {
     read -r pre_missing pre_extras <<< "$(inventory_drift)"
     inventory_drift_names "iter=$iter $phase pre"
     echo "iter $iter $phase: $(date +%T) pre_head=$pre_head depth=$depth target=$target ($target_hex)"
-    resp=$(curl -s --max-time "$sethead_timeout" -X POST -H "Content-Type: application/json" \
-        --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\"],\"id\":1}" \
-        "$RPC")
+    # debug_setHead takes an optional operation id. With one, the node owns the
+    # unwind instead of this connection: re-issuing the same call with the same
+    # id attaches to the unwind already running rather than starting a second
+    # one, so a lost reply costs a round trip and not the run. -32002 means
+    # "still going, ask again"; an empty body means the reply was lost. Both
+    # re-attach.
+    local op_id="soak-${iter}-${phase}-${target}" deadline=$(( start_ts + sethead_timeout )) remaining
+    while :; do
+        remaining=$(( deadline - $(date +%s) ))
+        if [[ $remaining -le 0 ]]; then
+            break
+        fi
+        resp=$(curl -s --max-time "$remaining" -X POST -H "Content-Type: application/json" \
+            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\"],\"id\":1}" \
+            "$RPC")
+        if echo "$resp" | grep -q '"code":-32002'; then
+            continue
+        fi
+        if [[ -z "$resp" ]]; then
+            sleep 5
+            continue
+        fi
+        break
+    done
     sethead_dur=$(( $(date +%s) - start_ts ))
     if ! echo "$resp" | grep -q '"result":'; then
         # An empty body is a lost reply, not a verdict: the server closes the
