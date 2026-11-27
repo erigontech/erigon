@@ -387,30 +387,34 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		written = &blockWrites{TemporalPutDel: sharedDomains.AsPutDel(tx), sd: sharedDomains, tx: tx, blockStart: minTxNum}
 		stateWriter = state.NewWriter(written, nil, latestTxNum)
 
+		reader := genEnv.ibs.StateReader()
+		bs := genEnv.ibs.BlockState()
 		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vm.Config{})
 		ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 		defer cancel()
 		defer context.AfterFunc(ctx, evm.Cancel)()
 
-		// re-run previous txs of the blocks
+		// re-run previous txs of the block, each on its own state over the shared store
 		for txnIndex := range index {
 			currTxn := postState.Txns[txnIndex]
 
-			genEnv.ibs.SetTxContext(blockNum, txnIndex)
-			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, genEnv.ibs, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
+			cur := state.AcquireExec(reader, bs, blockNum, txnIndex)
+			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
 			if err != nil {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
 			if evm.Cancelled() {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
 
-			if err := sharedreceipts.EndTx(genEnv.ibs, evm.ChainRules(), stateWriter); err != nil {
+			if err := sharedreceipts.EndTx(cur, evm.ChainRules(), stateWriter); err != nil {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
+			state.ReleaseExec(cur)
 		}
-
-		genEnv.ibs.SetTxContext(blockNum, index)
 	} else {
 		genEnv, err = g.PrepareEnv(ctx, header, cfg, tx, index)
 		if err != nil {
@@ -419,18 +423,27 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		genEnv.ibs.SetNoConflictDetection()
 	}
 
-	evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vm.Config{})
+	// In the commitment branch the earlier transactions ran on their own states, so
+	// the target tx reads their writes through the shared version map at its own index;
+	// otherwise it runs on the env's state as prepared.
+	targetState := genEnv.ibs
+	if calculatePostState && postState.CommitmentHistory {
+		targetState = state.AcquireExec(genEnv.ibs.StateReader(), genEnv.ibs.BlockState(), blockNum, index)
+		defer state.ReleaseExec(targetState)
+	}
+
+	evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, targetState, genEnv.header, vm.Config{})
 	ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 	defer cancel()
 	defer context.AfterFunc(ctx, evm.Cancel)()
 
-	receipt, err = protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, genEnv.ibs, genEnv.header, txn, genEnv.gasUsed, vm.Config{}, evm)
+	receipt, err = protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, targetState, genEnv.header, txn, genEnv.gasUsed, vm.Config{}, evm)
 	if err != nil {
 		return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, index, err)
 	}
 
 	if calculatePostState {
-		if err := sharedreceipts.EndTx(genEnv.ibs, evm.ChainRules(), stateWriter); err != nil {
+		if err := sharedreceipts.EndTx(targetState, evm.ChainRules(), stateWriter); err != nil {
 			return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, index, err)
 		}
 
@@ -620,6 +633,8 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 			stateWriter = state.NewWriter(written, nil, latestTxNum)
 		}
 
+		reader := genEnv.ibs.StateReader()
+		bs := genEnv.ibs.BlockState()
 		for i, txn := range block.Transactions() {
 			select {
 			case <-ctx.Done():
@@ -627,23 +642,27 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 			default:
 			}
 
-			evm := protocol.CreateEVM(cfg, hashFn, g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vmCfg)
-			genEnv.ibs.SetTxContext(blockNum, i)
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			evm := protocol.CreateEVM(cfg, hashFn, g.engine, accounts.NilAddress, cur, genEnv.header, vmCfg)
 			receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
-				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, genEnv.ibs, genEnv.header, txn, genEnv.gasUsed, vmCfg, evm)
+				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, txn, genEnv.gasUsed, vmCfg, evm)
 			})
 			if err != nil {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", block.NumberU64(), i, err)
 			}
 			if evm.Cancelled() {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
 
 			txNum := minTxNum + 1 + uint64(i)
 
-			if err := sharedreceipts.EndTx(genEnv.ibs, evm.ChainRules(), stateWriter); err != nil {
+			if err := sharedreceipts.EndTx(cur, evm.ChainRules(), stateWriter); err != nil {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, i, err)
 			}
+			state.ReleaseExec(cur)
 
 			var stateRoot []byte
 			if opts.CommitmentHistoryEnabled {
