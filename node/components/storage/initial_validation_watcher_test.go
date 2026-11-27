@@ -67,7 +67,7 @@ func TestWatchInitialValidation(t *testing.T) {
 	}))
 
 	downloadsComplete := make(chan struct{})
-	go p.watchInitialValidation(context.Background(), downloadsComplete, snapshotsync.RevalidationRedownload, nil)
+	startWatcher(t, p, downloadsComplete, nil)
 
 	// Not fired before the download set completes.
 	time.Sleep(40 * time.Millisecond)
@@ -122,7 +122,7 @@ func TestWatchInitialValidation_TipFileOutsideInitialSet(t *testing.T) {
 
 	downloadsComplete := make(chan struct{})
 	initialSet := map[string]struct{}{initial: {}} // tipFile deliberately excluded
-	go p.watchInitialValidation(context.Background(), downloadsComplete, snapshotsync.RevalidationRedownload, initialSet)
+	startWatcher(t, p, downloadsComplete, initialSet)
 	close(downloadsComplete)
 
 	// Fires even though tipFile never reaches Advertisable — it is
@@ -174,7 +174,7 @@ func TestWatchInitialValidation_NamesWhatItIsWaitingFor(t *testing.T) {
 
 	downloadsComplete := make(chan struct{})
 	close(downloadsComplete)
-	go p.watchInitialValidation(context.Background(), downloadsComplete, snapshotsync.RevalidationRedownload, nil)
+	startWatcher(t, p, downloadsComplete, nil)
 
 	require.Eventually(t, func() bool {
 		mu.Lock()
@@ -197,3 +197,21 @@ func (h *stallCaptureHandler) Log(r *log.Record) error {
 }
 
 func (h *stallCaptureHandler) Enabled(context.Context, log.Lvl) bool { return true }
+
+// startWatcher runs the watcher for the duration of the test and waits for it
+// to exit. Tests here rewind package-level timing knobs in a cleanup, so a
+// watcher still polling after the test ends would read them as they are
+// restored.
+func startWatcher(t *testing.T, p *Provider, downloadsComplete <-chan struct{}, initialSet map[string]struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.watchInitialValidation(ctx, downloadsComplete, snapshotsync.RevalidationRedownload, initialSet)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
