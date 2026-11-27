@@ -290,7 +290,7 @@ func TestSelfDestructKeepsDirtyStorageReadableSameTx(t *testing.T) {
 	ibs := New(&emptyReader{})
 	defer ibs.Close()
 	ibs.setVersionMap(vm)
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.CreateAccount(addr, true))

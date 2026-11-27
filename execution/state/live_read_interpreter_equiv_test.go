@@ -94,7 +94,7 @@ func TestLiveReadMatchesInterpreter(t *testing.T) {
 
 			ibs := New(tc.base())
 			defer ibs.Close()
-			ibs.SetTxContext(0, txIdx)
+			ibs.WithTxContext(0, txIdx)
 			ibs.SetVersion(0)
 			ibs.setVersionMap(vmLive)
 

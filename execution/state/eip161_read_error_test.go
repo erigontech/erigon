@@ -53,7 +53,7 @@ func TestEncodeExistingEmptyRemovals_BailsOnBaseReadError(t *testing.T) {
 	vm := NewVersionMap(nil)
 
 	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, reader))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 

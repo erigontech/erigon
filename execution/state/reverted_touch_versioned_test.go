@@ -21,7 +21,7 @@ func TestNoMaterialize_RevertedTouchNotPublished(t *testing.T) {
 
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(0, 5)
+	ibs.WithTxContext(0, 5)
 	ibs.SetVersion(0)
 
 	snap := ibs.PushSnapshot()

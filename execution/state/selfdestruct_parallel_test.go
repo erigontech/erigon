@@ -43,7 +43,7 @@ func TestSelfdestructParallel_NoMaterialize(t *testing.T) {
 	reader := &sdAccountReader{addr: addr, account: &acc}
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	destroyed, err := ibs.Selfdestruct(addr, false)
@@ -72,7 +72,7 @@ func TestSelfdestructParallel_RepeatedSameTx(t *testing.T) {
 
 	reader := &sdAccountReader{addr: addr, account: &acc}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	destroyed, err := ibs.Selfdestruct(addr, false)
@@ -100,7 +100,7 @@ func TestSelfdestructParallel_RepeatWithNothingChangedJournalsNothing(t *testing
 
 	reader := &sdAccountReader{addr: addr, account: &acc}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 
 	_, err := ibs.Selfdestruct(addr, false)
 	require.NoError(t, err)
@@ -120,7 +120,7 @@ func TestSelfdestructParallel_AbsentAccount(t *testing.T) {
 	reader := &sdAccountReader{addr: addr, account: nil}
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	destroyed, err := ibs.Selfdestruct(addr, false)
@@ -141,14 +141,14 @@ func TestHasSelfdestructed_EarlierTxDestruct(t *testing.T) {
 	vm := NewVersionMap(nil)
 
 	destroyer := NewWithVersionMap(reader, vm)
-	destroyer.SetTxContext(1, 0)
+	destroyer.WithTxContext(1, 0)
 	destroyed, err := destroyer.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	require.True(t, destroyed)
 	vm.FlushWrites(finalizedWrites(t, destroyer, rules), true)
 
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	// The first call records the destruct; the second is served from that record.
 	for range 2 {
 		destructed, err := ibs.HasSelfdestructed(addr)
@@ -204,13 +204,13 @@ func TestHasSelfdestructed_OwnDestructAfterEarlierTx(t *testing.T) {
 			vm := NewVersionMap(nil)
 			for i, run := range tc.earlier {
 				ibs := NewWithVersionMap(reader, vm)
-				ibs.SetTxContext(1, i)
+				ibs.WithTxContext(1, i)
 				run(t, ibs)
 				vm.FlushWrites(finalizedWrites(t, ibs, rules), true)
 			}
 
 			ibs := NewWithVersionMap(reader, vm)
-			ibs.SetTxContext(1, len(tc.earlier))
+			ibs.WithTxContext(1, len(tc.earlier))
 			if tc.before != nil {
 				tc.before(t, ibs)
 			}

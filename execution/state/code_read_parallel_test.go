@@ -29,7 +29,7 @@ func TestCodeReadParallel_NoMaterialize(t *testing.T) {
 
 	reader := &codeReader{addr: addr, account: &acc, code: code}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	got, err := ibs.GetCode(addr)
@@ -63,7 +63,7 @@ func TestCodeReadParallel_EmptyCodeHashIgnoresStaleCode(t *testing.T) {
 
 	reader := &codeReader{addr: addr, account: &acc, code: staleDelegation} // ...but CodeDomain still holds the stale bytes
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	got, err := ibs.GetCode(addr)
@@ -92,7 +92,7 @@ func TestCommittedCodeHashComesFromAccountRecord(t *testing.T) {
 	acc.CodeHash = recordHash
 
 	ibs := NewWithVersionMap(&codeReader{addr: addr, account: &acc, code: code}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 	got, err := ibs.GetCode(addr)
 	require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestPriorTxCodeWriteHashComesFromTheCell(t *testing.T) {
 	vm.WriteCode(addr, Version{TxIndex: 2, Incarnation: 0}, accounts.Code{Hash: cellHash, Bytes: priorCode}, true)
 
 	ibs := NewWithVersionMap(&codeReader{addr: addr, account: &acc, code: nil}, vm)
-	ibs.SetTxContext(100, 7)
+	ibs.WithTxContext(100, 7)
 	ibs.SetVersion(0)
 
 	code, err := ibs.ResolveCode(addr, true)
@@ -145,7 +145,7 @@ func TestPriorTxCodeWriteHashSurvivesReadSetHit(t *testing.T) {
 	vm.WriteCode(addr, Version{TxIndex: 2, Incarnation: 0}, accounts.Code{Hash: cellHash, Bytes: priorCode}, true)
 
 	ibs := NewWithVersionMap(&codeReader{addr: addr, account: &acc, code: nil}, vm)
-	ibs.SetTxContext(100, 7)
+	ibs.WithTxContext(100, 7)
 	ibs.SetVersion(0)
 
 	got, err := ibs.GetCode(addr)
@@ -199,7 +199,7 @@ func TestCodeSegment_DeclinedReadCountsOnce(t *testing.T) {
 	t.Cleanup(func() { dbg.KVReadLevelledMetrics = prev })
 	_, reader, addr, code := newSegmentRead(t, NewVersionMap(nil))
 	ibs := NewWithVersionMap(&decliningCodeReader{codeReader: reader.codeReader}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	got, err := segmentOf(ibs, addr, len(code))
@@ -238,7 +238,7 @@ func newSegmentRead(t *testing.T, vm *VersionMap) (*TransactionState, *segmentCo
 	acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	reader := &segmentCodeReader{codeReader: codeReader{addr: addr, account: &acc, code: code}}
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 	return ibs, reader, addr, code
 }

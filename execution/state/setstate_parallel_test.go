@@ -26,7 +26,7 @@ func TestSetStateParallel_NoMaterialize(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(5)},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(42)))
@@ -57,7 +57,7 @@ func TestSetStateParallel_NoOpToCommitted(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(9)},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(9)))
@@ -91,7 +91,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 
 	// tx0: SSTORE the slot, flushed Validated (pre-seal early-break state).
 	ibs0 := NewWithVersionMap(reader, vm)
-	ibs0.SetTxContext(100, 0)
+	ibs0.WithTxContext(100, 0)
 	ibs0.SetVersion(0)
 	require.NoError(t, ibs0.SetState(addr, key, *predVal))
 	writes0 := ibs0.Writes()
@@ -104,7 +104,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 
 	// tx1: committed read must see tx0's Validated write (42), not domain (5).
 	ibs1 := NewWithVersionMap(reader, vm)
-	ibs1.SetTxContext(100, 5)
+	ibs1.WithTxContext(100, 5)
 	ibs1.SetVersion(0)
 
 	committed, err := ibs1.GetCommittedState(addr, key)
@@ -141,7 +141,7 @@ func TestBaseStateReadConsistency_NoReResolve(t *testing.T) {
 	vm.WriteStorage(addr, key, Version{TxIndex: 0, Incarnation: 0}, *v1, true)
 
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	// First base read (as GetState/current would do in SSTORE gas): consumes v1,

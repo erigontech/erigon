@@ -320,7 +320,7 @@ func BenchmarkCreatedContractSetCode(b *testing.B) {
 	for b.Loop() {
 		ibs := NewPooled(reader)
 		ibs.setVersionMap(NewVersionMap(nil))
-		ibs.SetTxContext(1, 0)
+		ibs.WithTxContext(1, 0)
 		for _, a := range addrs {
 			if err := ibs.CreateAccount(a, true); err != nil {
 				b.Fatal(err)

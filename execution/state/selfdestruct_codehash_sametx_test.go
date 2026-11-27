@@ -21,7 +21,7 @@ func TestEIP6780_Selfdestruct_CodeHashSameTx(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x82474"))
 	vm := NewVersionMap(nil)
 	ibs := New(newAccountStateReader())
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 

@@ -26,7 +26,7 @@ func TestCreateOverAbsenceConsumedBeforeDestructFlush(t *testing.T) {
 			t.Parallel()
 			vm := NewVersionMap(nil)
 			ibs := NewWithVersionMap(&emptyReader{}, vm)
-			ibs.SetTxContext(0, 1)
+			ibs.WithTxContext(0, 1)
 			ibs.SetVersion(0)
 
 			addr := getAddress(8246)

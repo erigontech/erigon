@@ -145,7 +145,7 @@ func TestStateOverridesBalanceDecoding(t *testing.T) {
 func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	ibs := state.New(reader)
 	ibs.SetNoConflictDetection()
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	return ibs
 }
 
@@ -220,7 +220,7 @@ func TestStateOverrideReplacesSlotsOfEarlierTransactionsOnTheVersionedPath(t *te
 	defer ibs.Close()
 	require.NoError(t, ibs.SetState(addr, written, *uint256.NewInt(9)))
 	require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
-	ibs.SetTxContext(0, 1)
+	ibs.WithTxContext(0, 1)
 	storage := map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x2a")}
 	overrides := StateOverrides{addr: Account{State: &storage}}
 	require.NoError(t, overrides.Override(ibs, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}))
@@ -257,7 +257,7 @@ func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	ibs.AddLog(&types.Log{Address: addr.Value()})
 	require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
 
-	ibs.SetTxContext(0, 1)
+	ibs.WithTxContext(0, 1)
 	ibs.ResetTxLogs()
 	got, err := ibs.GetState(addr, key)
 	require.NoError(t, err)
@@ -290,14 +290,14 @@ func TestFinalizeCallTxRemovesTouchedEmptyAccount(t *testing.T) {
 			ibs := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 			defer ibs.Close()
 			ibs.SetNoConflictDetection()
-			ibs.SetTxContext(block, 0)
+			ibs.WithTxContext(block, 0)
 			exists, err := ibs.Exist(addr)
 			require.NoError(t, err)
 			require.True(t, exists)
 			require.NoError(t, ibs.TouchAccount(addr))
 			require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{IsSpuriousDragon: true}))
 
-			ibs.SetTxContext(block, 1)
+			ibs.WithTxContext(block, 1)
 			exists, err = ibs.Exist(addr)
 			require.NoError(t, err)
 			require.False(t, exists)
@@ -316,11 +316,11 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			ibs.SetNoConflictDetection()
 			rules := &chain.Rules{IsSpuriousDragon: true}
 
-			ibs.SetTxContext(block, 0)
+			ibs.WithTxContext(block, 0)
 			require.NoError(t, ibs.TouchAccount(addr))
 			require.NoError(t, FinalizeCallTx(ibs, rules))
 
-			ibs.SetTxContext(block, 1)
+			ibs.WithTxContext(block, 1)
 			exists, err := ibs.Exist(addr)
 			require.NoError(t, err)
 			require.False(t, exists)
@@ -328,7 +328,7 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			require.NoError(t, ibs.TouchAccount(addr))
 			require.NoError(t, FinalizeCallTx(ibs, rules))
 
-			ibs.SetTxContext(block, 2)
+			ibs.WithTxContext(block, 2)
 			exists, err = ibs.Exist(addr)
 			require.NoError(t, err)
 			require.False(t, exists)

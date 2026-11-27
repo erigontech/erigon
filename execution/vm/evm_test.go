@@ -273,7 +273,7 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 
 	ibs := state.NewWithVersionMap(state.NewNoopReader(), vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
 	_, _, _, err := evm.Call(accounts.ZeroAddress, callee, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)

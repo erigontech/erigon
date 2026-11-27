@@ -92,7 +92,7 @@ func TestExecute_VersionedPanicWrapsErrExecPanic(t *testing.T) {
 
 	ibs := state.NewWithVersionMap(panicOnBalanceReader{state.NewNoopReader()}, state.NewVersionMap(nil))
 	defer ibs.Close()
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	evm := newTestEVM(ibs, chain.TestChainOsakaConfig, blockGasLimit)
 	msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
 
@@ -1072,7 +1072,7 @@ func TestEIP2780ContractCreationNonceReadErrorIsExecutionFailure(t *testing.T) {
 		versionMap,
 	)
 	defer statedb.Close()
-	statedb.SetTxContext(1, 1)
+	statedb.WithTxContext(1, 1)
 	evm := newTestEVM(statedb, chain.AllProtocolChanges, blockGasLimit)
 	msg := types.NewMessage(
 		sender,
@@ -1815,7 +1815,7 @@ func TestApplyTransactionTxEndSeesTxWrites(t *testing.T) {
 	require.NoError(t, err)
 	ibs := state.New(state.NewNoopReader())
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
 	var balance uint256.Int
 	var nonce uint64

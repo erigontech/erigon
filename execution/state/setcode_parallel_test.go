@@ -86,7 +86,7 @@ func TestSetCodeParallel_RevertToOriginalBug(t *testing.T) {
 	// -----------------------------------------------------------
 	ibs88 := NewWithVersionMap(reader, vm)
 	defer ibs88.Close()
-	ibs88.SetTxContext(100, 88)
+	ibs88.WithTxContext(100, 88)
 	ibs88.SetVersion(0)
 
 	err := ibs88.SetCode(addr, nil, tracing.CodeChangeUnspecified) // clear code
@@ -107,7 +107,7 @@ func TestSetCodeParallel_RevertToOriginalBug(t *testing.T) {
 	// -----------------------------------------------------------
 	ibs90 := NewWithVersionMap(reader, vm)
 	defer ibs90.Close()
-	ibs90.SetTxContext(100, 90)
+	ibs90.WithTxContext(100, 90)
 	ibs90.SetVersion(0)
 
 	err = ibs90.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified)
@@ -169,7 +169,7 @@ func TestSetCodeParallel_ValidatedFloorNotSuppressed(t *testing.T) {
 	// TX 17: re-delegate to B, flushed as Validated (pre-seal early-break state).
 	ibs17 := NewWithVersionMap(reader, vm)
 	defer ibs17.Close()
-	ibs17.SetTxContext(100, 17)
+	ibs17.WithTxContext(100, 17)
 	ibs17.SetVersion(0)
 	require.NoError(t, ibs17.SetCode(addr, delegationCodeB, tracing.CodeChangeAuthorization))
 	writes17 := ibs17.Writes()
@@ -184,7 +184,7 @@ func TestSetCodeParallel_ValidatedFloorNotSuppressed(t *testing.T) {
 	// TX 46: re-delegate back to A. A != Validated floor B, so the write stands.
 	ibs46 := NewWithVersionMap(reader, vm)
 	defer ibs46.Close()
-	ibs46.SetTxContext(100, 46)
+	ibs46.WithTxContext(100, 46)
 	ibs46.SetVersion(0)
 	require.NoError(t, ibs46.SetCode(addr, delegationCodeA, tracing.CodeChangeAuthorization))
 
@@ -223,7 +223,7 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevoke(t *testing.T) {
 	reader := &codeReader{addr: addr, account: &acc}
 
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified))
@@ -269,7 +269,7 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevokeBALCreatedAccount(t *te
 	vm := NewVersionMap(bal)
 	vm.WriteAddress(addr, Version{TxIndex: 0}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(100, 1)
+	ibs.WithTxContext(100, 1)
 
 	require.NoError(t, ibs.SetCode(addr, delegation, tracing.CodeChangeAuthorization))
 	require.NoError(t, ibs.SetCode(addr, nil, tracing.CodeChangeAuthorizationClear))
@@ -294,7 +294,7 @@ func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 	reader := &codeReader{addr: addr, account: &acc}
 
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.SetCode(addr, delegationCode, tracing.CodeChangeAuthorization))
@@ -324,7 +324,7 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	vm.WriteCodeHash(authority, priorVersion, delegation.Hash, true)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	ibs.SetVersion(0)
 	hash, err := ibs.GetCodeHash(authority)
 	require.NoError(t, err)

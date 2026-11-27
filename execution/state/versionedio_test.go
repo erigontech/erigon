@@ -169,7 +169,7 @@ func TestPrepareRecordsSystemCoinbaseInBlockAccessList(t *testing.T) {
 
 	ibs := New(nil)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.Prepare(&chain.Rules{IsShanghai: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
 
 	io := NewVersionedIO(1)
@@ -517,7 +517,7 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 	acct := accounts.NewAccount()
 	sr := &fallthroughStateReader{acct: &acct, storageKey: key, storageVal: storageVal}
 	ibs := NewWithVersionMap(sr, NewVersionMap(nil))
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 
 	ibs.reads = ReadSet{}
 	ibs.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{
@@ -556,7 +556,7 @@ func TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
 
 	addr := accounts.InternAddress(common.HexToAddress("0xdead"))
 	ibs := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	// Create the contract in the same tx — CreateContractPath must survive the
 	// selfdestruct write-set filter (kept under SD).
@@ -728,7 +728,7 @@ func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T)
 		postWithdrawalBalance, true)
 
 	ibs := New(NewVersionedStateReader(1, ReadSet{}, vm, reader))
-	ibs.SetTxContext(0, 1)
+	ibs.WithTxContext(0, 1)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 
@@ -780,7 +780,7 @@ func TestAccountBase_PriorTxSelfDestruct_ReturnsNil(t *testing.T) {
 	// no versionMap-aware wrapper short-circuits the SD case. Only
 	// getAccount's versionMap check should convert that to nil.
 	ibs := New(reader)
-	ibs.SetTxContext(0, 4)
+	ibs.WithTxContext(0, 4)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 
@@ -825,7 +825,7 @@ func TestAccountBase_SameTxMetamorphicRecreate_ReturnsAccount(t *testing.T) {
 	// same-TxIdx Balance/Nonce/CodeHash; the AddressPath >= destructTxIndex
 	// branch is what surfaces the re-created account.
 	ibs := New(NewVersionedStateReader(4, ReadSet{}, vm, reader))
-	ibs.SetTxContext(0, 4)
+	ibs.WithTxContext(0, 4)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 
@@ -857,7 +857,7 @@ func TestVersionedRead_EIP8246_PriorTxSelfDestructReadsAsPreserved(t *testing.T)
 		reader := newAccountStateReader()
 		vm := NewVersionMap(nil)
 		tx3 := New(reader)
-		tx3.SetTxContext(0, 3)
+		tx3.WithTxContext(0, 3)
 		tx3.SetVersion(0)
 		tx3.setVersionMap(vm)
 		require.NoError(t, tx3.CreateAccount(addr, true))
@@ -870,7 +870,7 @@ func TestVersionedRead_EIP8246_PriorTxSelfDestructReadsAsPreserved(t *testing.T)
 		tx3.FlushWritesToVersionMap(writes)
 
 		ibs := New(reader)
-		ibs.SetTxContext(0, 4)
+		ibs.WithTxContext(0, 4)
 		ibs.SetVersion(0)
 		ibs.setVersionMap(vm)
 		return ibs
@@ -1298,7 +1298,7 @@ func TestCreateAccount_FundedThenCreated_SyntheticReadKeepsPreTxBalance(t *testi
 
 	ibs := New(&minimalStateReader{})
 	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.SetVersion(0)
 
 	addr := accounts.InternAddress(common.HexToAddress("0xf11577"))
@@ -1322,7 +1322,7 @@ func TestCreateAccount_InternalBalanceReadPromotedOnCreate_NoSpuriousBalanceChan
 
 	ibs := New(reader)
 	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 
 	// The rejected value-CALL reads the target's balance during gas calc;
@@ -1426,7 +1426,7 @@ func TestVersionedIO_RemovalFlushedDuringCodeHashReadEmptyCodeChangeOmitted(t *t
 	vm := NewVersionMap(types.BlockAccessList{{Address: authority.Value(), NonceChanges: []*types.NonceChange{{Index: 2, Value: 2}}}})
 	ibs := NewWithVersionMap(&emptyAccountReader{addr: authority, acc: &empty}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	removal := &WriteSet{}
 	removal.SetEmptyRemoval(authority, Version{TxIndex: 0})
 	vm.fieldMissHook = func() {
@@ -1988,7 +1988,7 @@ func TestCreateAccount_RecordsSelfDestructReadForOrdering(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := New(NewVersionedStateReader(1, ReadSet{}, vm, reader))
 	defer ibs.Close()
-	ibs.SetTxContext(0, 5)
+	ibs.WithTxContext(0, 5)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 	require.NoError(t, ibs.CreateAccount(addr, true))

@@ -20,7 +20,7 @@ func selfDestructBurnWrites(t *testing.T, addr accounts.Address, balance uint256
 	t.Helper()
 	vm := state.NewVersionMap(nil)
 	ibs := state.NewWithVersionMap(state.NewNoopReader(), vm)
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	require.NoError(t, ibs.AddBalance(addr, balance, tracing.BalanceChangeTransfer))
 	_, err := ibs.Selfdestruct(addr, false)

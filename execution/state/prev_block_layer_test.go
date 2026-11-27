@@ -147,7 +147,7 @@ func TestPrevBlockLayer_NextBlockSeesPreservedBalance(t *testing.T) {
 
 	ibs := NewWithVersionMap(base, NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	bal, err := ibs.GetBalance(addr)
 	require.NoError(t, err)

@@ -70,7 +70,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 
 			credit := NewWithVersionMap(reader, vm)
 			defer credit.Close()
-			credit.SetTxContext(1, 2)
+			credit.WithTxContext(1, 2)
 			require.NoError(t, credit.AddBalance(x, *uint256.NewInt(1), tracing.BalanceChangeTransfer))
 			ownNonce, err := credit.GetNonce(x)
 			require.NoError(t, err)
@@ -81,7 +81,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 
 			ibs := NewWithVersionMap(reader, vm)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 3)
+			ibs.WithTxContext(1, 3)
 			nonce, err := ibs.GetNonce(x)
 			require.NoError(t, err)
 			require.Zero(t, nonce)
@@ -134,7 +134,7 @@ func TestCreationWritesDoNotDependOnANonceCellBelow(t *testing.T) {
 
 				ibs := NewWithVersionMap(reader, vm)
 				defer ibs.Close()
-				ibs.SetTxContext(1, 2)
+				ibs.WithTxContext(1, 2)
 				require.NoError(t, tc.recreate(ibs, x))
 				ibs.EndTransaction()
 				var paths []AccountPath

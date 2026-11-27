@@ -87,7 +87,7 @@ func TestVersionedRead_RecordOnce_LoadKeepsRecordedAbsence(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 
 	empty, err := ibs.Empty(addr)
 	require.NoError(t, err)

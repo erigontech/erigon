@@ -108,7 +108,7 @@ func BenchmarkVersionedExecReads(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ibs.Reset()
 		ibs.setVersionMap(mvhm)
-		ibs.SetTxContext(1, 100)
+		ibs.WithTxContext(1, 100)
 		a := addrs[i%nAddrs]
 		bal, _ := ibs.GetBalance(a)
 		sinkU256 = bal
@@ -152,7 +152,7 @@ func BenchmarkWarmExtCodeHash(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ibs.Reset()
 		ibs.setVersionMap(mvhm)
-		ibs.SetTxContext(1, 100)
+		ibs.WithTxContext(1, 100)
 		a := addrs[i%nAddrs]
 		empty, _ := ibs.Empty(a)
 		sinkBool = empty

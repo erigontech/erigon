@@ -97,7 +97,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 // ComputeTxContext returns the execution environment of a certain transaction.
 func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
 	txn := block.Transactions()[txIndex]
-	statedb.SetTxContext(block.NumberU64(), txIndex)
+	statedb.WithTxContext(block.NumberU64(), txIndex)
 	msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
 		return nil, evmtypes.TxContext{}, fmt.Errorf("convert transaction at index %d (%s) to message: %w", txIndex, txn.Hash(), err)

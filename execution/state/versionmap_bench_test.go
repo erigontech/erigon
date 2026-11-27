@@ -206,7 +206,7 @@ func BenchmarkValidateAccountReads(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			ibs := NewWithVersionMap(reader, vm)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 			for _, addr := range tc.addrs {
 				_, err := ibs.Exist(addr)
 				require.NoError(b, err)

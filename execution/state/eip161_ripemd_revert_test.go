@@ -58,7 +58,7 @@ func touchThenRevertRemoves(t *testing.T, addr accounts.Address) bool {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.SetVersion(0)
 
 	snap := ibs.PushSnapshot()

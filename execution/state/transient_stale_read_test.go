@@ -84,7 +84,7 @@ func TestTransientStale_FieldGettersPreferCells(t *testing.T) {
 	vm.WriteIncarnation(addr, v1, uint64(3), true)
 
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 2)
+	ibs.WithTxContext(100, 2)
 	ibs.SetVersion(0)
 
 	nonce, err := ibs.GetNonce(addr)
@@ -142,7 +142,7 @@ func TestTransientStale_GetDelegatedDesignation(t *testing.T) {
 	vm.WriteCodeSize(authority, v1, len(delegationCode), true)
 
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 2)
+	ibs.WithTxContext(100, 2)
 	ibs.SetVersion(0)
 
 	got, ok, err := ibs.GetDelegatedDesignation(authority)
@@ -169,7 +169,7 @@ func TestCrossTxSelfDestruct_CodeReadsEmpty(t *testing.T) {
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1, Incarnation: 0}, true, true)
 
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 2)
+	ibs.WithTxContext(100, 2)
 	ibs.SetVersion(0)
 
 	gotCode, err := ibs.GetCode(addr)
@@ -207,7 +207,7 @@ func TestCrossTxIncarnationBump_CodeReadsEmpty(t *testing.T) {
 	vm.WriteCodeHash(addr, v1, accounts.EmptyCodeHash, true)
 
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 2)
+	ibs.WithTxContext(100, 2)
 	ibs.SetVersion(0)
 
 	gotCode, err := ibs.GetCode(addr)

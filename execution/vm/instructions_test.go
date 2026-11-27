@@ -1210,7 +1210,7 @@ func TestLogDataSurvivesMemoryAndArenaReuse(t *testing.T) {
 	scope := &CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})}
 	op := makeLog(3)
 	for i, size := range []int{1024 * 1024, 1024, 32, 0, 1024 * 1024} {
-		ibs.SetTxContext(1, 0)
+		ibs.WithTxContext(1, 0)
 		scope.Memory.Resize(uint64(size + 6))
 		data := bytes.Repeat([]byte{byte(i + 1)}, size)
 		scope.Memory.Set(6, uint64(size), data)
@@ -1415,7 +1415,7 @@ func runExtCodeCopy(t *testing.T, segments bool, memOffset, codeOffset, length u
 	}
 	reader := &segmentCodeReader{addr: addr, code: code, refuse: !segments}
 	ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	ibs.SetTxContext(100, 1)
+	ibs.WithTxContext(100, 1)
 	ibs.SetVersion(0)
 
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})

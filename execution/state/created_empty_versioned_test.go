@@ -77,7 +77,7 @@ func TestEncodeExistingEmptyRemovals_CreatedSelfDestructSkipsBaseRead(t *testing
 	addr := accounts.InternAddress([20]byte{0xc1})
 	vm := NewVersionMap(nil)
 	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, &failingBaseReader{err: errors.New("domain read failed")}))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 	ver := ibs.Version()
@@ -98,7 +98,7 @@ func TestFinalizedWritesWithholdCreatedEmptyAccount(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, uint256.Int{}, false)
 
 	require.NoError(t, ibs.TouchAccount(addr))
@@ -122,7 +122,7 @@ func TestFinalizedWritesWithholdCreatedEmptyAccount(t *testing.T) {
 
 	next := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(next.Close)
-	next.SetTxContext(1, 1)
+	next.WithTxContext(1, 1)
 	exists, err := next.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
@@ -139,13 +139,13 @@ func TestCreatedEmptyAccountTouchedByInFlightTxIsNoDependency(t *testing.T) {
 
 	first := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(first.Close)
-	first.SetTxContext(1, 0)
+	first.WithTxContext(1, 0)
 	require.NoError(t, first.TouchAccount(addr))
 	vm.FlushWrites(finalizedWrites(t, first, rules), false)
 
 	next := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(next.Close)
-	next.SetTxContext(1, 1)
+	next.WithTxContext(1, 1)
 	exists, err := next.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
@@ -171,7 +171,7 @@ func TestFinalizedWritesEmptyRemovalClearsWholeAccountCell(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	require.NoError(t, ibs.CreateAccount(addr, false))
 
@@ -195,7 +195,7 @@ func TestEmptyAccountTouchInvalidatedByFunding(t *testing.T) {
 	vm.WriteBalance(addr, Version{TxIndex: 0}, uint256.Int{}, true)
 	ibs := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 
 	empty, err := ibs.Empty(addr)
 	require.NoError(t, err)
@@ -223,7 +223,7 @@ func TestDestroyedAccountReadRemainsValid(t *testing.T) {
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 	ibs := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
@@ -246,7 +246,7 @@ func TestFinalizedWritesRemoveTouchedEmptyAccount(t *testing.T) {
 	newTx := func(txIndex int) *TransactionState {
 		ibs := NewWithVersionMap(reader, vm)
 		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, txIndex)
+		ibs.WithTxContext(1, txIndex)
 		return ibs
 	}
 
@@ -311,7 +311,7 @@ func TestFinalizedWritesAfterFinalizeTx(t *testing.T) {
 			empty := accounts.NewAccount()
 			ibs := NewWithVersionMap(&emptyAccountReader{addr: addr, acc: &empty}, NewVersionMap(nil))
 			t.Cleanup(ibs.Close)
-			ibs.SetTxContext(1, 0)
+			ibs.WithTxContext(1, 0)
 			rules := &chain.Rules{IsSpuriousDragon: true}
 
 			require.NoError(t, tc.apply(ibs, addr))
@@ -343,7 +343,7 @@ func TestFinalizedWritesRemovalFollowsEIP161(t *testing.T) {
 			empty := accounts.NewAccount()
 			ibs := NewWithVersionMap(&emptyAccountReader{addr: tc.addr, acc: &empty}, NewVersionMap(nil))
 			t.Cleanup(ibs.Close)
-			ibs.SetTxContext(1, 0)
+			ibs.WithTxContext(1, 0)
 			_, err := ibs.Exist(tc.addr)
 			require.NoError(t, err)
 			require.NoError(t, ibs.AddBalance(tc.addr, uint256.Int{}, 0))
@@ -359,7 +359,7 @@ func TestFinalizedWritesLeavesVersionMapForApplyLoop(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	require.NoError(t, ibs.TouchAccount(addr))
 	vm.FlushWrites(ibs.Writes(), false)
@@ -454,7 +454,7 @@ func TestCreatedEmptyRequiresNoOtherWrites(t *testing.T) {
 func TestFinalizedWritesKeepCreatedEmptyBeforeEIP161(t *testing.T) {
 	ibs := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	addr := accounts.InternAddress([20]byte{0xe1})
 	require.NoError(t, ibs.TouchAccount(addr))
@@ -467,7 +467,7 @@ func TestFinalizedWritesKeepCreatedEmptyBeforeEIP161(t *testing.T) {
 func TestFinalizedWritesKeepCreatedEmptyAtGenesis(t *testing.T) {
 	ibs := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 
 	addr := accounts.InternAddress([20]byte{0xe1})
 	require.NoError(t, ibs.TouchAccount(addr))
@@ -480,7 +480,7 @@ func TestFinalizedWritesKeepCreatedEmptyAtGenesis(t *testing.T) {
 func TestFinalizedWritesKeepCreatedEmptyAuraSystemAccount(t *testing.T) {
 	ibs := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	require.NoError(t, ibs.TouchAccount(params.SystemAddress))
 
@@ -520,7 +520,7 @@ func TestRecreateAfterEmptyRemovalShadowsBalanceDelete(t *testing.T) {
 
 			touch := NewWithVersionMap(&minimalStateReader{}, vm)
 			t.Cleanup(touch.Close)
-			touch.SetTxContext(1, 0)
+			touch.WithTxContext(1, 0)
 			vm.WriteBalance(addr, Version{TxIndex: 0}, uint256.Int{}, false)
 			require.NoError(t, touch.TouchAccount(addr))
 			removal := finalizedWrites(t, touch, rules)
@@ -530,7 +530,7 @@ func TestRecreateAfterEmptyRemovalShadowsBalanceDelete(t *testing.T) {
 
 			recreate := NewWithVersionMap(&minimalStateReader{}, vm)
 			t.Cleanup(recreate.Close)
-			recreate.SetTxContext(1, 1)
+			recreate.WithTxContext(1, 1)
 			require.NoError(t, tc.recreate(recreate, addr))
 			vm.FlushWrites(finalizedWrites(t, recreate, rules), true)
 
@@ -573,7 +573,7 @@ func TestFinalizedWritesCreatedSelfDestructKeepsCodeDeletedMarker(t *testing.T) 
 	addr := accounts.InternAddress([20]byte{0xd1})
 	ibs := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
 	_, err := ibs.Selfdestruct(addr, false)

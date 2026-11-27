@@ -37,7 +37,7 @@ func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 	_, tx, domains := NewTestRwTx(t)
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
-	ibs.SetTxContext(0, 1)
+	ibs.WithTxContext(0, 1)
 
 	contract := getAddress(1)
 	require.NoError(t, ibs.CreateAccount(contract, true))

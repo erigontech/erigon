@@ -24,7 +24,7 @@ func TestSelfdestruct_RevertPreservesPriorBalanceWrite(t *testing.T) {
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
 	ibs := New(reader)
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 
@@ -59,7 +59,7 @@ func TestEIP8246_Selfdestruct_PreservesBumpedNonce(t *testing.T) {
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
 	ibs := New(reader)
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 	ibs.setVersionMap(vm)
 
@@ -99,7 +99,7 @@ func TestSelfdestruct_RevertedNonceBumpAfterDestruct(t *testing.T) {
 					ibs = NewWithVersionMap(reader, NewVersionMap(nil))
 				}
 				defer ibs.Close()
-				ibs.SetTxContext(0, 0)
+				ibs.WithTxContext(0, 0)
 
 				if created {
 					require.NoError(t, ibs.CreateAccount(addr, true))

@@ -269,7 +269,7 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 			ibs := state.New(recorded)
 			defer ibs.Close()
 			transactions.VersionedBlockState(ibs)
-			ibs.SetTxContext(1, 0)
+			ibs.WithTxContext(1, 0)
 			read := func() error {
 				switch operation {
 				case "size":

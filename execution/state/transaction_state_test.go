@@ -512,7 +512,7 @@ func TestCloseReleasesWrites(t *testing.T) {
 	t.Parallel()
 	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
 	t.Cleanup(state.Close)
-	state.SetTxContext(1, 0)
+	state.WithTxContext(1, 0)
 
 	require.NoError(t, state.TouchAccount(accounts.InternAddress([20]byte{0xe1})))
 	require.NotZero(t, state.writes.Count())
@@ -1191,7 +1191,7 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	ibs.readSelfDestructMemo(addr)
 	require.NotEmpty(t, ibs.sdProbe)
 	require.NotNil(t, ibs.reads.address)
-	ibs.SetTxContext(5, 2)
+	ibs.WithTxContext(5, 2)
 	ibs.SetVersion(3)
 
 	require.True(t, ibs.resetForPool(true))
@@ -1300,7 +1300,7 @@ func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
 	ibs := NewPooled(NewNoopReader())
-	ibs.SetTxContext(5, 2)
+	ibs.WithTxContext(5, 2)
 	ReleasePooled(ibs)
 
 	// sync.Pool may drop the entry at any GC, so assert the release handed the
@@ -1398,14 +1398,14 @@ func TestFinalizeTxKeepsTouchedThenCreditedAccount(t *testing.T) {
 	ibs := NewWithVersionMap(newAccountStateReader(), vm)
 	defer ibs.Close()
 
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.TouchAccount(addr))
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	ibs.EndTransaction()
 	vm.FlushWrites(finalizedWrites(t, ibs, rules), true)
 	ibs.ResetIO()
 
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	bal, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(5), bal)
@@ -1461,7 +1461,7 @@ func TestResetForPoolCountsMapsLostToAnIntermediateReset(t *testing.T) {
 // it. It must record the override to the versionMap, not panic.
 func TestSetStorageOnNoMaterialize_AppliesOverride(t *testing.T) {
 	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 	defer ibs.Close()
 
@@ -1563,7 +1563,7 @@ func TestWriteFlushedToRemovesTouchedEmptyAccount(t *testing.T) {
 
 	versioned := NewWithVersionMap(reader, NewVersionMap(nil))
 	defer versioned.Close()
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	require.NoError(t, versioned.SubBalance(a, *uint256.NewInt(10), tracing.BalanceChangeTransfer))
 	require.NoError(t, versioned.AddBalance(b, *uint256.NewInt(10), tracing.BalanceChangeTransfer))
 	require.NoError(t, versioned.SetState(c, slot1, *uint256.NewInt(9)))
@@ -1609,11 +1609,11 @@ func TestWriteFlushedToAcrossTxs(t *testing.T) {
 		versioned.EndTransaction()
 		versioned.ResetIO()
 	}
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	require.NoError(t, versioned.SubBalance(a, *uint256.NewInt(10), tracing.BalanceChangeTransfer))
 	require.NoError(t, versioned.SetState(c, slot, *uint256.NewInt(9)))
 	finalize(newFinalStateWriter())
-	versioned.SetTxContext(1, 1)
+	versioned.WithTxContext(1, 1)
 	require.NoError(t, versioned.SubBalance(a, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	_, err := versioned.Selfdestruct(c, false)
 	require.NoError(t, err)
@@ -1640,7 +1640,7 @@ func TestWriteFlushedToPreservedBalance(t *testing.T) {
 
 	versioned := NewWithVersionMap(reader, NewVersionMap(nil))
 	defer versioned.Close()
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	_, err := versioned.Selfdestruct(c, true)
 	require.NoError(t, err)
 	writes, err := versioned.FinalizedWrites(rules)
@@ -1677,7 +1677,7 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 
 	versioned := NewWithVersionMap(reader, NewVersionMap(nil))
 	defer versioned.Close()
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	require.NoError(t, versioned.CreateAccount(c, true))
 	require.NoError(t, versioned.SetNonce(c, 1, tracing.NonceChangeContractCreator))
 	require.NoError(t, versioned.SetCode(c, []byte{0x60, 0x00}, tracing.CodeChangeContractCreation))

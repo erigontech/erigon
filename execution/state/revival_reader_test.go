@@ -346,7 +346,7 @@ func TestSelfdestructWriteSetShape(t *testing.T) {
 			base.Incarnation = 3
 
 			ibs := NewWithVersionMap(&sdAccountReader{addr: addr, account: &base}, NewVersionMap(nil))
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 			ibs.SetVersion(0)
 			require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
 			require.NoError(t, ibs.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
@@ -514,7 +514,7 @@ func TestSelfdestructRecordReadsBackWiped(t *testing.T) {
 
 			vm := NewVersionMap(nil)
 			ibs := NewWithVersionMap(&sdAccountReader{addr: addr, account: &base}, vm)
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 			ibs.SetVersion(0)
 			require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
 			require.NoError(t, ibs.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
@@ -588,7 +588,7 @@ func TestWipedReadAfterRevivalKeepsSelfDestructFalse(t *testing.T) {
 			writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 2}, &fresh, true)
 
 			ibs := NewWithVersionMap(newAccountStateReader(addr), vm)
-			ibs.SetTxContext(1, 3)
+			ibs.WithTxContext(1, 3)
 			ibs.SetVersion(0)
 			require.NoError(t, tc.read(ibs))
 			// Before HasSelfdestructed, which records the cell itself and ignores a

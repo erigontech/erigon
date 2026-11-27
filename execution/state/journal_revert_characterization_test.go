@@ -36,7 +36,7 @@ import (
 
 func revertIBS(reader StateReader) *TransactionState {
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 	return ibs
 }
