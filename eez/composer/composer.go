@@ -64,6 +64,12 @@ type Prover interface {
 	ProveBy(ctx context.Context, w *prove.Window, start time.Time, per time.Duration) ([]prove.Attestation, error)
 }
 
+// Prevalidator sends committed blocks to the provers ahead of their proofs;
+// load reads one, its witness and the anchor a session begins at.
+type Prevalidator interface {
+	Prevalidate(ctx context.Context, rollupID, number uint64, load func(ctx context.Context) (*types.Header, *types.Block, *prove.Witness, error))
+}
+
 // Poster signs postings and sends them to L1.
 type Poster interface {
 	// From is the postings' sender; Tip, the priority fee they pay.
@@ -137,6 +143,9 @@ type Composer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// closing, set by Close under closeMu, stops prevalidations starting.
+	closeMu sync.Mutex
+	closing bool
 }
 
 var _ sequencer.SyncSlotComposer = (*Composer)(nil)
@@ -170,10 +179,46 @@ func (c *Composer) Settlements(settlements func(from, to uint64) []deriver.Recor
 	c.settlements = settlements
 }
 
-// Close stops the observers.
+// Close stops the observers and prevalidations.
 func (c *Composer) Close() {
+	c.closeMu.Lock()
+	c.closing = true
+	c.closeMu.Unlock()
 	c.cancel()
 	c.wg.Wait()
+}
+
+// Prevalidate offers block h, whose witness the node just recorded, to the
+// provers' sessions without waiting; a session begins at the settled cursor.
+func (c *Composer) Prevalidate(h *types.Header) {
+	p, ok := c.prover.(Prevalidator)
+	if !ok {
+		return
+	}
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closing {
+		return
+	}
+	n, hash := h.Number.Uint64(), h.Hash()
+	c.wg.Go(func() {
+		p.Prevalidate(c.ctx, c.cfg.Batcher.RollupID, n, func(ctx context.Context) (*types.Header, *types.Block, *prove.Witness, error) {
+			cursor := c.cursor()
+			if n <= cursor {
+				return nil, nil, nil, nil
+			}
+			anchor, err := c.header(ctx, cursor)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			b, wit, err := c.windowBlock(ctx, n)
+			// A block replaced since is not offered.
+			if err != nil || b.Hash() != hash {
+				return nil, nil, nil, err
+			}
+			return anchor, b, wit, nil
+		})
+	})
 }
 
 type emitKind uint8
