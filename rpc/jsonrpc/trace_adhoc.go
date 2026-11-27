@@ -1371,9 +1371,6 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 			return nil, err
 		}
 	}
-	ibs := state.NewVersionedCall(reader)
-	defer ibs.Close()
-
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, api.evmCallTimeout)
 	defer cleanup()
 
@@ -1425,6 +1422,9 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 		}
 	}
 
+	ibs := state.NewVersionedCall(reader).WithTxContext(blockCtx.BlockNumber, 0)
+	defer ibs.Close()
+
 	args.zeroUnpricedBlobBaseFee(&blockCtx)
 	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ibs, chainConfig, vmConfig)
 	if precompiles != nil {
@@ -1434,7 +1434,6 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 	var execResult *evmtypes.ExecutionResult
-	ibs.SetTxContext(blockCtx.BlockNumber, ibs.TxnIndex())
 	ibs.SetHooks(vmConfig.Tracer)
 
 	if vmConfig.Tracer != nil && vmConfig.Tracer.OnTxStart != nil {
@@ -1662,6 +1661,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	}
 	var tracer *tracers.Tracer
 	var tracingHooks *tracing.Hooks
+	reader := ibs.StateReader()
 
 	for txIndex, msg := range msgs {
 		if isHistoricalStateReader && advanceTxNum {
@@ -1695,14 +1695,13 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			tracer = ot.Tracer()
 		}
 
-		// Reset and clone only needed when stateDiff is requested:
-		// stateDiff requires per-tx isolation to compute before/after state.
-		// For trace/vmTrace only, skip Reset to match whole-block replay semantics (issue #12607).
+		// stateDiff needs per-tx isolation; its "before" state comes from a cache snapshot.
+		// Every tx runs in its own per-transaction state over the cache-backed reader, and
+		// finalizeTraceTx hands the tx's changes to the cache the next tx reads — so the
+		// whole-block replay carries through the cache, not a reused state (issue #12607).
 		var cloneReader state.StateReader
 		var sd *StateDiff
 		if traceTypeStateDiff {
-			ibs.Reset()
-			transactions.VersionedBlockState(ibs)
 			cloneCache := stateCache.Clone()
 			cloneReader = state.NewCachedReader(stateReader, cloneCache)
 			sdMap := make(map[accounts.Address]*StateDiffAccount)
@@ -1710,16 +1709,17 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			sd = &StateDiff{sdMap: sdMap}
 		}
 
-		ibs.SetTxContext(blockCtx.BlockNumber, txIndex)
+		cur := state.AcquireExec(reader, state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+		cur.SetNoConflictDetection()
 		if tracer != nil {
-			ibs.SetHooks(tracer.Hooks)
+			cur.SetHooks(tracer.Hooks)
 		}
 		txCtx := protocol.NewEVMTxContext(msg)
 		txBlockCtx := blockCtx
 		if noBaseFee {
 			args.zeroUnpricedBlobBaseFee(&txBlockCtx)
 		}
-		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(txBlockCtx, txCtx, vmConfig), txCtx, ibs, chainConfig, vmConfig)
+		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(txBlockCtx, txCtx, vmConfig), txCtx, cur, chainConfig, vmConfig)
 		if precompiles != nil {
 			evm.SetPrecompiles(precompiles)
 		}
@@ -1730,6 +1730,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		}
 		execResult, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if err != nil {
+			state.ReleaseExec(cur)
 			if tracer != nil {
 				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 			}
@@ -1742,12 +1743,11 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
-		// The changes go to stateCache even when no stateDiff is requested: a later
-		// stateDiff call resets ibs and rebuilds its state from the cache, and the
-		// next tx's cloneReader takes its "before" state from it.
-		if err := finalizeTraceTx(ibs, chainRules, cloneReader, sd, cachedWriter); err != nil {
+		if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
+			state.ReleaseExec(cur)
 			return nil, nil, err
 		}
+		state.ReleaseExec(cur)
 		if !traceTypeTrace {
 			traceResult.Trace = []*ParityTrace{}
 		}
@@ -1850,11 +1850,10 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		sd = &StateDiff{sdMap: sdMap}
 	}
 
-	ibs.Reset()
-	transactions.VersionedCallState(ibs)
-	ibs.SetTxContext(blockCtx.BlockNumber, txIndex)
+	cur := state.AcquireExec(ibs.StateReader(), state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+	cur.SetNoConflictDetection()
 	txCtx := protocol.NewEVMTxContext(msg)
-	evm := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vmConfig)
+	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vmConfig)
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 
 	if vmConfig.Tracer != nil && vmConfig.Tracer.OnTxStart != nil {
@@ -1862,15 +1861,18 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 	}
 	execResult, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	if err != nil {
+		state.ReleaseExec(cur)
 		vmConfig.Tracer.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 		return nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
 	}
 	vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
-	if err := finalizeTraceTx(ibs, chainRules, cloneReader, sd, cachedWriter); err != nil {
+	if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
+		state.ReleaseExec(cur)
 		return nil, err
 	}
+	state.ReleaseExec(cur)
 	if !traceTypeTrace {
 		traceResult.Trace = []*ParityTrace{}
 	}
@@ -2037,9 +2039,6 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		traceResult.VmTrace = &VmTrace{Ops: []*VmTraceOp{}}
 	}
 
-	ibs := state.NewVersionedCall(stateReader)
-	defer ibs.Close()
-
 	var ot OeTracer
 	ot.config, err = parseOeTracerConfig(nil)
 	if err != nil {
@@ -2067,12 +2066,13 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 
 	txCtx := protocol.NewEVMTxContext(msg)
 
+	ibs := state.NewVersionedCall(stateReader).WithTxContext(blockCtx.BlockNumber, 0)
+	defer ibs.Close()
 	evm := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vmConfig)
 	storeEVM(evm)
 
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 	var execResult *evmtypes.ExecutionResult
-	ibs.SetTxContext(blockCtx.BlockNumber, 0)
 	ibs.SetHooks(vmConfig.Tracer)
 
 	if vmConfig.Tracer != nil && vmConfig.Tracer.OnTxStart != nil {
