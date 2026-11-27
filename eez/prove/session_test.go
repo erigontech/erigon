@@ -1,0 +1,487 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package prove
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/prove/provepb"
+	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+// held is a session the test prover retains: its anchor first, then the
+// blocks it validated.
+type held struct {
+	epoch  uint64
+	prefix []cursor
+}
+
+func (h *held) tip() cursor { return h.prefix[len(h.prefix)-1] }
+
+func (h *held) find(hash common.Hash) int {
+	return slices.IndexFunc(h.prefix, func(c cursor) bool { return c.hash == hash })
+}
+
+// sessions is a prover of the optional session controls (control-RPC SPEC
+// §4): it retains sessions across streams, resumes, rewinds and cancels
+// them, and finalizes subranges. Each control can be left unimplemented, as
+// a baseline prover leaves it.
+type sessions struct {
+	provepb.UnimplementedProverServer
+	answer                                   func(call int) (*provepb.Proof, *provepb.Rejected, error)
+	noResume, noRewind, noCancel, noSubrange bool
+	// evicted has Resume answer NOT_FOUND.
+	evicted bool
+	// lose, when set, ends the stream without the reply to a request.
+	lose func(f *provepb.ClientFrame) bool
+
+	mu      sync.Mutex
+	held    map[string]*held
+	streams [][]*provepb.ClientFrame
+	calls   int
+	next    uint64
+}
+
+func newSessions(answer func(int) (*provepb.Proof, *provepb.Rejected, error)) *sessions {
+	return &sessions{answer: answer, held: map[string]*held{}}
+}
+
+// stream returns the requests of stream i, in order of opening.
+func (p *sessions) stream(i int) []*provepb.ClientFrame {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.streams[i]
+}
+
+func (p *sessions) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.streams)
+}
+
+func reject(r *provepb.ServerFrame, code codes.Code, h *held) *provepb.ServerFrame {
+	rej := &provepb.Rejected{Code: int32(code), Message: code.String()}
+	if h == nil {
+		r.SessionId, r.Epoch = nil, 0
+	} else {
+		tip := h.tip()
+		rej.ValidatedThrough, rej.ValidatedHash = tip.number, tip.hash[:]
+	}
+	r.Kind = &provepb.ServerFrame_Rejected{Rejected: rej}
+	return r
+}
+
+func ready(r *provepb.ServerFrame, c cursor) *provepb.ServerFrame {
+	r.Kind = &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: c.number, ValidatedHash: c.hash[:]}}
+	return r
+}
+
+func (p *sessions) ProveStream(s provepb.Prover_ProveStreamServer) error {
+	p.mu.Lock()
+	index := len(p.streams)
+	p.streams = append(p.streams, nil)
+	p.mu.Unlock()
+	var bound []byte
+	defer func() {
+		// Without Resume, a session lives as long as its stream.
+		if p.noResume && bound != nil {
+			p.mu.Lock()
+			delete(p.held, string(bound))
+			p.mu.Unlock()
+		}
+	}()
+	for {
+		f, err := s.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p.mu.Lock()
+		p.streams[index] = append(p.streams[index], f)
+		r, done := p.serve(f, &bound)
+		lose := p.lose != nil && p.lose(f)
+		p.mu.Unlock()
+		if lose {
+			return nil
+		}
+		if err := s.Send(r); err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
+}
+
+// serve answers f on a stream bound to session *bound; done ends the
+// stream.
+func (p *sessions) serve(f *provepb.ClientFrame, bound *[]byte) (*provepb.ServerFrame, bool) {
+	r := &provepb.ServerFrame{RequestId: f.RequestId, SessionId: *bound}
+	h := p.held[string(*bound)]
+	if h != nil {
+		r.Epoch = h.epoch
+	}
+	switch k := f.Kind.(type) {
+	case *provepb.ClientFrame_Begin:
+		if *bound != nil {
+			return reject(r, codes.FailedPrecondition, h), false
+		}
+		p.next++
+		id := binary.BigEndian.AppendUint64(bytes.Repeat([]byte{0x5e}, 24), p.next)
+		h = &held{epoch: 1, prefix: []cursor{{k.Begin.AnchorNumber, common.BytesToHash(k.Begin.AnchorHash)}}}
+		p.held[string(id)], *bound = h, id
+		r.SessionId, r.Epoch = id, h.epoch
+		return ready(r, h.tip()), false
+	case *provepb.ClientFrame_Resume:
+		if p.noResume {
+			return reject(r, codes.Unimplemented, nil), false
+		}
+		h = p.held[string(f.SessionId)]
+		if h == nil || p.evicted || *bound != nil {
+			return reject(r, codes.NotFound, nil), false
+		}
+		h.epoch++
+		*bound = f.SessionId
+		r.SessionId, r.Epoch = f.SessionId, h.epoch
+		return ready(r, h.tip()), false
+	}
+	if h == nil || !bytes.Equal(f.SessionId, *bound) || f.Epoch != h.epoch {
+		return reject(r, codes.FailedPrecondition, nil), false
+	}
+	switch k := f.Kind.(type) {
+	case *provepb.ClientFrame_Block:
+		d := k.Block.Data
+		b := new(types.Block)
+		if err := rlp.DecodeBytes(d.Rlp, b); err != nil {
+			return reject(r, codes.InvalidArgument, h), false
+		}
+		c := cursor{d.Number, common.BytesToHash(d.Hash)}
+		if i := h.find(c.hash); i < 0 {
+			tip := h.tip()
+			if d.Number != tip.number+1 || common.BytesToHash(d.ParentHash) != tip.hash {
+				return reject(r, codes.FailedPrecondition, h), false
+			}
+			h.prefix = append(h.prefix, c)
+		}
+		root := b.Root()
+		r.Kind = &provepb.ServerFrame_Validated{Validated: &provepb.Validated{Number: d.Number, Hash: d.Hash, PostStateRoot: root[:]}}
+		return r, false
+	case *provepb.ClientFrame_Rewind:
+		if p.noRewind {
+			return reject(r, codes.Unimplemented, h), false
+		}
+		i := h.find(common.BytesToHash(k.Rewind.AncestorHash))
+		if i < 0 {
+			return reject(r, codes.FailedPrecondition, h), false
+		}
+		h.prefix, h.epoch = h.prefix[:i+1], h.epoch+1
+		r.Epoch = h.epoch
+		return ready(r, h.tip()), false
+	case *provepb.ClientFrame_Cancel:
+		if p.noCancel {
+			return reject(r, codes.Unimplemented, h), false
+		}
+		delete(p.held, string(*bound))
+		r.Kind = &provepb.ServerFrame_Cancelled{Cancelled: &provepb.Cancelled{}}
+		return r, true
+	case *provepb.ClientFrame_Finalize:
+		fin := k.Finalize
+		anchor := h.prefix[0].number
+		switch {
+		case fin.FromBlock <= anchor:
+			return reject(r, codes.OutOfRange, h), false
+		case p.noSubrange && fin.FromBlock != anchor+1:
+			return reject(r, codes.Unimplemented, h), false
+		}
+		i := h.find(common.BytesToHash(fin.TerminalHash))
+		if i < 0 || h.prefix[i].number != fin.ToBlock {
+			return reject(r, codes.FailedPrecondition, h), false
+		}
+		p.calls++
+		proof, rej, _ := p.answer(p.calls)
+		if rej != nil {
+			r.Kind = &provepb.ServerFrame_Rejected{Rejected: rej}
+			return r, false
+		}
+		// The selected predecessor becomes the anchor.
+		h.prefix = h.prefix[fin.FromBlock-1-anchor:]
+		r.Kind = &provepb.ServerFrame_Proof{Proof: proof}
+		return r, true
+	}
+	return reject(r, codes.Unimplemented, h), false
+}
+
+// span is the window from..to of f's blocks, or of blocks where it has them.
+func (f *fixture) span(from, to uint64, blocks map[uint64]*types.Block) *Window {
+	block := func(n uint64) *types.Block {
+		if b, ok := blocks[n]; ok {
+			return b
+		}
+		return f.blocks[n]
+	}
+	w := f.window()
+	w.From, w.To, w.Hashes = from, to, nil
+	if from > f.From {
+		w.Anchor = block(from - 1).Header()
+	}
+	for n := from; n <= to; n++ {
+		w.Hashes = append(w.Hashes, block(n).Hash())
+	}
+	w.Block = func(_ context.Context, n uint64) (*types.Block, *Witness, error) {
+		return block(n), f.wit[n], nil
+	}
+	return w
+}
+
+// fork returns f's blocks from on, rebuilt as another branch.
+func (f *fixture) fork(from uint64) map[uint64]*types.Block {
+	out := map[uint64]*types.Block{}
+	parent := f.blocks[from].ParentHash()
+	for n := from; n <= f.To; n++ {
+		h := types.CopyHeader(f.blocks[n].Header())
+		h.ParentHash, h.Extra = parent, append(bytes.Clone(h.Extra), 0xf0)
+		out[n] = f.blocks[n].WithSeal(h)
+		parent = out[n].Hash()
+	}
+	return out
+}
+
+// kinds names the requests of a stream.
+func kinds(frames []*provepb.ClientFrame) []string {
+	out := make([]string, len(frames))
+	for i, f := range frames {
+		switch k := f.Kind.(type) {
+		case *provepb.ClientFrame_Begin:
+			out[i] = "begin"
+		case *provepb.ClientFrame_Resume:
+			out[i] = "resume"
+		case *provepb.ClientFrame_Block:
+			out[i] = "block " + string(rune('0'+k.Block.Data.Number%10))
+		case *provepb.ClientFrame_Rewind:
+			out[i] = "rewind"
+		case *provepb.ClientFrame_Finalize:
+			out[i] = "finalize"
+		case *provepb.ClientFrame_Cancel:
+			out[i] = "cancel"
+		}
+	}
+	return out
+}
+
+func proveOK(t *testing.T, c *Client, f *fixture, w *Window) {
+	t.Helper()
+	sig, err := c.Prove(t.Context(), w)
+	require.NoError(t, err)
+	require.Equal(t, f.proof, sig)
+}
+
+// TestProveResumesTheSession: the session a proof leaves is resumed on a new
+// stream for the next window, which is finalized as a subrange from the
+// last block proven, sending only its own blocks. A prover that resumes no
+// session, or no longer holds it, has a new one begun at the window's
+// anchor; one that finalizes no subrange has the window backfilled on one.
+func TestProveResumesTheSession(t *testing.T) {
+	f := anchor402(t) // blocks 397..402
+	for _, c := range []struct {
+		name  string
+		shape func(p *sessions)
+		want  []string
+	}{
+		{"resumed", func(*sessions) {}, []string{"resume", "block 0", "block 1", "block 2", "finalize"}},
+		{"no resume", func(p *sessions) { p.noResume = true }, []string{"begin", "block 0", "block 1", "block 2", "finalize"}},
+		{"evicted", func(p *sessions) { p.evicted = true }, []string{"begin", "block 0", "block 1", "block 2", "finalize"}},
+		{"no subrange", func(p *sessions) { p.noSubrange = true }, []string{"begin", "block 0", "block 1", "block 2", "finalize"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newSessions(f.proves)
+			c.shape(p)
+			cl := dial(t, serve(t, p), f)
+			proveOK(t, cl, f, f.span(397, 399, nil))
+			proveOK(t, cl, f, f.span(400, 402, nil))
+			last := p.stream(p.count() - 1)
+			require.Equal(t, c.want, kinds(last))
+			require.Equal(t, uint64(400), last[len(last)-1].GetFinalize().GetFromBlock())
+			if c.want[0] == "begin" {
+				require.Equal(t, uint64(399), last[0].GetBegin().GetAnchorNumber(), "begun at the window's anchor")
+			}
+		})
+	}
+}
+
+// TestProveFinalizesWhatTheSessionHolds: a window the session validated, its
+// terminal below the session's last block, is finalized with no block sent.
+func TestProveFinalizesWhatTheSessionHolds(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(func(call int) (*provepb.Proof, *provepb.Rejected, error) {
+		if call == 1 {
+			return nil, &provepb.Rejected{Code: int32(codes.InvalidArgument), Message: "not this batch"}, nil
+		}
+		return f.proves(call)
+	})
+	cl := dial(t, serve(t, p), f)
+	_, err := cl.Prove(t.Context(), f.span(397, 402, nil))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	proveOK(t, cl, f, f.span(397, 399, nil))
+	require.Equal(t, 1, p.count(), "the refusal left the stream bound")
+	frames := p.stream(0)
+	require.Equal(t, []string{"finalize", "finalize"}, kinds(frames[len(frames)-2:]))
+	require.Equal(t, uint64(399), frames[len(frames)-1].GetFinalize().GetToBlock())
+}
+
+// TestProveRewindsToTheBranch: a window on another branch than the session's
+// blocks rewinds the session to the last block they share and sends the
+// window's from there; a prover that rewinds nothing has the window
+// backfilled on a new session, the old one cancelled.
+func TestProveRewindsToTheBranch(t *testing.T) {
+	f := anchor402(t)
+	branch := f.fork(400)
+	for _, c := range []struct {
+		name     string
+		noRewind bool
+		want     []string
+	}{
+		{"rewound", false, []string{"resume", "rewind", "block 0", "block 1", "block 2", "finalize"}},
+		{"no rewind", true, []string{"begin", "block 7", "block 8", "block 9", "block 0", "block 1", "block 2", "finalize"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newSessions(func(call int) (*provepb.Proof, *provepb.Rejected, error) {
+				if call == 1 {
+					return nil, &provepb.Rejected{Code: int32(codes.Unavailable), Message: "later"}, nil
+				}
+				return f.proves(call)
+			})
+			p.noRewind = c.noRewind
+			cl := dial(t, serve(t, p), f)
+			// The session validates 397..402, and finalizes none of it.
+			_, err := cl.Prove(t.Context(), f.span(397, 402, nil))
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			cl.drop(cl.sess.live)
+			proveOK(t, cl, f, f.span(397, 402, branch))
+			last := p.stream(p.count() - 1)
+			require.Equal(t, c.want, kinds(last))
+			if !c.noRewind {
+				want := f.blocks[399].Hash()
+				require.Equal(t, want[:], last[1].GetRewind().GetAncestorHash())
+				return
+			}
+			require.Equal(t, []string{"resume", "rewind", "cancel"}, kinds(p.stream(p.count()-2)))
+		})
+	}
+}
+
+// TestProveResumesPastALostReply: a block the prover validated whose reply
+// was lost is not sent again on the resumed session.
+func TestProveResumesPastALostReply(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	p.lose = func(fr *provepb.ClientFrame) bool { return fr.GetBlock().GetData().GetNumber() == 399 }
+	cl := dial(t, serve(t, p), f)
+	_, err := cl.Prove(t.Context(), f.span(397, 402, nil))
+	require.True(t, Retryable(err), err)
+	p.mu.Lock()
+	p.lose = nil
+	p.mu.Unlock()
+	proveOK(t, cl, f, f.span(397, 402, nil))
+	require.Equal(t, []string{"resume", "block 0", "block 1", "block 2", "finalize"}, kinds(p.stream(p.count()-1)))
+}
+
+// TestProveResumesAfterTheProverEndsTheStream: a stream the session kept,
+// which the prover then ended, gives way to a resumed one in the same
+// request.
+func TestProveResumesAfterTheProverEndsTheStream(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(func(call int) (*provepb.Proof, *provepb.Rejected, error) {
+		if call == 1 {
+			return nil, &provepb.Rejected{Code: int32(codes.Unavailable), Message: "later"}, nil
+		}
+		return f.proves(call)
+	})
+	cl := dial(t, serve(t, p), f)
+	_, err := cl.Prove(t.Context(), f.span(397, 402, nil))
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	// The prover ends the stream on its next request.
+	p.mu.Lock()
+	once := true
+	p.lose = func(*provepb.ClientFrame) bool {
+		lost := once
+		once = false
+		return lost
+	}
+	p.mu.Unlock()
+	proveOK(t, cl, f, f.span(397, 402, nil))
+	require.Equal(t, 2, p.count())
+	require.Equal(t, []string{"resume", "finalize"}, kinds(p.stream(1)))
+}
+
+// TestProveCancelsAnAbandonedSession: a session given up with its stream
+// live is cancelled: when the client closes, or proves another rollup's
+// window.
+func TestProveCancelsAnAbandonedSession(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(func(int) (*provepb.Proof, *provepb.Rejected, error) {
+		return nil, &provepb.Rejected{Code: int32(codes.Unavailable), Message: "later"}, nil
+	})
+	cl := dial(t, serve(t, p), f)
+	_, err := cl.Prove(t.Context(), f.span(397, 402, nil))
+	require.Error(t, err)
+	other := f.span(397, 402, nil)
+	other.RollupID++
+	_, err = cl.Prove(t.Context(), other)
+	require.Error(t, err)
+	require.Equal(t, "cancel", kinds(p.stream(0))[len(p.stream(0))-1])
+	require.NoError(t, cl.Close())
+	require.Equal(t, "cancel", kinds(p.stream(1))[len(p.stream(1))-1])
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Empty(t, p.held)
+}
+
+// TestProveNamesNoEffectOutsideFinalize: details naming an effect refuse it
+// only in the rejection of the window's Finalize.
+func TestProveNamesNoEffectOutsideFinalize(t *testing.T) {
+	f := anchor402(t)
+	details, err := proto.Marshal(&provepb.ProveFailure{ActionableFailure: &provepb.ProveFailure_Inbound{
+		Inbound: &provepb.InboundFailure{EntryIndex: 2, EntryHash: bytes.Repeat([]byte{0xf0}, 32)},
+	}})
+	require.NoError(t, err)
+	p := &prover{answer: f.proves, reply: func(i int, _ *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
+		if i == 2 {
+			r.Kind = &provepb.ServerFrame_Rejected{Rejected: &provepb.Rejected{Code: int32(codes.FailedPrecondition), Details: details}}
+		}
+		return r, nil
+	}}
+	_, err = dial(t, serve(t, p), f).Prove(t.Context(), f.window())
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	_, ok := Refusal(err)
+	require.False(t, ok, "a block's rejection")
+}

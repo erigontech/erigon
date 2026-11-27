@@ -380,6 +380,15 @@ func (c *Composer) blocks(ctx context.Context, cursor, to uint64) ([]*types.Bloc
 	return blocks, nil
 }
 
+// blockHashes returns the hashes of blocks.
+func blockHashes(blocks []*types.Block) []common.Hash {
+	hashes := make([]common.Hash, len(blocks))
+	for i, b := range blocks {
+		hashes[i] = b.Hash()
+	}
+	return hashes
+}
+
 // post proves, signs and sends the anchor-only batch of cursor+1..terminal,
 // an anchor or a chunk by kind, proving with start and per as ProveBy takes
 // them, and watches it.
@@ -415,7 +424,7 @@ func (c *Composer) postBlocks(ctx context.Context, kind emitKind, cursor uint64,
 	if err != nil {
 		return err
 	}
-	w := &prove.Window{RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: cursor + 1, To: to, Block: c.windowBlock}
+	w := &prove.Window{RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: cursor + 1, To: to, Hashes: blockHashes(blocks), Block: c.windowBlock}
 	atts, err := c.prover.ProveBy(ctx, w, start, per)
 	if err != nil {
 		return fmt.Errorf("prove %d..%d: %w", cursor+1, to, err)

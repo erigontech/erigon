@@ -380,7 +380,7 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	}
 	start := time.Unix(int64(e.target.Time), 0).Add(-c.cfg.Slack - c.cfg.Proof)
 	w2 := &prove.Window{
-		RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: e.cursor + 1, To: e.sync, Block: c.windowBlock,
+		RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: e.cursor + 1, To: e.sync, Hashes: blockHashes(blocks), Block: c.windowBlock,
 		L1Parent: e.fx.anchor, Time: sync.Time,
 	}
 	atts, err := c.prover.ProveBy(ctx, w2, start, c.cfg.Proof)
