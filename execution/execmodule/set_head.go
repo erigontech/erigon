@@ -136,8 +136,8 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 			return modeBErr
 		}
 		if modeB {
-			e.unwinder.BlockBuildFiles(true)
-			defer e.unwinder.BlockBuildFiles(false)
+			e.unwinder.SetUnwindInProgress(true)
+			defer e.unwinder.SetUnwindInProgress(false)
 			if qErr := e.unwinder.WaitForBuildAndMergeQuiescence(modeBBuildQuiescenceTimeout); qErr != nil {
 				e.unwinder.AbortUnwind()
 				return fmt.Errorf("SetHead mode B: %w", qErr)

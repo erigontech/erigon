@@ -49,10 +49,10 @@ type writeProbeUnwinder struct {
 	writeAcquired bool
 }
 
-func (u *writeProbeUnwinder) BlockAligned() bool    { return true }
-func (u *writeProbeUnwinder) BlockBuildFiles(bool)  {}
-func (u *writeProbeUnwinder) FinalizeUnwind() error { return nil }
-func (u *writeProbeUnwinder) AbortUnwind()          {}
+func (u *writeProbeUnwinder) BlockAligned() bool       { return true }
+func (u *writeProbeUnwinder) SetUnwindInProgress(bool) {}
+func (u *writeProbeUnwinder) FinalizeUnwind() error    { return nil }
+func (u *writeProbeUnwinder) AbortUnwind()             {}
 
 func (u *writeProbeUnwinder) WaitForBuildAndMergeQuiescence(time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

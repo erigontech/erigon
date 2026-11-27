@@ -85,10 +85,10 @@ type Unwinder interface {
 	// Safe to call when nothing is staged.
 	AbortUnwind()
 
-	// BlockBuildFiles toggles the aggregator gate on background
-	// build+merge for the mode-B unwind window. No-op when no
-	// aggregator is wired.
-	BlockBuildFiles(v bool)
+	// SetUnwindInProgress opens or closes the window in which the
+	// unwind owns both the snapshot files and the DB. It gates
+	// background build+merge and the reader reconcile.
+	SetUnwindInProgress(v bool)
 
 	// WaitForBuildAndMergeQuiescence blocks until in-flight
 	// build/merge goroutines exit.

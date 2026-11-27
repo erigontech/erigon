@@ -110,6 +110,14 @@ type Provider struct {
 	// Initialize until Stop; SetChainConfig requires false.
 	started bool
 
+	// reconcileMu serialises the reader reconcile against the unwind
+	// window. It is held across postIndexedBody so an unwind that is
+	// opening its window waits for a reconcile already in flight.
+	reconcileMu       sync.Mutex
+	unwinding         bool
+	reconcileDeferred bool
+	postIndexedBody   func(ctx context.Context) error
+
 	// eventBus + Orchestrator + InitialStateReady are constructed
 	// together in Initialize when storage owns the lifecycle. The
 	// channel is exposed so backend.go can plumb it into
@@ -1092,7 +1100,7 @@ func (p *Provider) Initialize(deps Deps) error {
 			return fmt.Errorf("storage: orchestrator.SetProofRootVerifier: %w", err)
 		}
 
-		if err := p.Orchestrator.SetPostIndexed(func(ctx context.Context) error {
+		p.postIndexedBody = func(ctx context.Context) error {
 			if blockReader != nil {
 				if err := blockReader.Snapshots().OpenFolder(); err != nil {
 					return fmt.Errorf("storage.postIndexed: snapshots.OpenFolder: %w", err)
@@ -1110,7 +1118,8 @@ func (p *Provider) Initialize(deps Deps) error {
 			}
 			logger.Info("[storage] postIndexed: OpenFolder + aggregator.OpenFolder + seed done")
 			return nil
-		}); err != nil {
+		}
+		if err := p.Orchestrator.SetPostIndexed(p.postIndexed); err != nil {
 			p.LifecycleDriver.Stop()
 			return fmt.Errorf("storage: orchestrator.SetPostIndexed: %w", err)
 		}
@@ -1706,13 +1715,44 @@ func (p *Provider) BlockAligned() bool {
 	return p.blockAlignedBoundaries
 }
 
-// BlockBuildFiles toggles the aggregator gate on background
-// build+merge for the mode-B unwind window. No-op without aggregator.
-func (p *Provider) BlockBuildFiles(v bool) {
-	if p == nil || p.Aggregator == nil {
+// SetUnwindInProgress opens or closes the window in which an unwind owns both
+// the snapshot files and the DB. It gates background build+merge and the
+// reader reconcile; closing it replays a reconcile the window deferred.
+func (p *Provider) SetUnwindInProgress(v bool) {
+	if p == nil {
 		return
 	}
-	p.Aggregator.SetUnwindInProgress(v)
+	if p.Aggregator != nil {
+		p.Aggregator.SetUnwindInProgress(v)
+	}
+	p.reconcileMu.Lock()
+	defer p.reconcileMu.Unlock()
+	p.unwinding = v
+	if v || !p.reconcileDeferred || p.postIndexedBody == nil {
+		return
+	}
+	p.reconcileDeferred = false
+	if err := p.postIndexedBody(context.Background()); err != nil && p.logger != nil {
+		p.logger.Warn("[storage] reader reconcile deferred by the unwind failed", "err", err)
+	}
+}
+
+// postIndexed reconciles the open readers and the DB's txNum index with the
+// files on disk. An unwind holds those two out of step until it commits, so a
+// reconcile started inside that window reads one side before the cut and the
+// other after, and the txNum append refuses the result. Remember it and replay
+// when the window closes — the files that arrived meanwhile still need opening.
+func (p *Provider) postIndexed(ctx context.Context) error {
+	p.reconcileMu.Lock()
+	defer p.reconcileMu.Unlock()
+	if p.unwinding {
+		p.reconcileDeferred = true
+		return nil
+	}
+	if p.postIndexedBody == nil {
+		return nil
+	}
+	return p.postIndexedBody(ctx)
 }
 
 // WaitForBuildAndMergeQuiescence blocks until in-flight build/merge

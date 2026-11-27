@@ -58,7 +58,7 @@ func (a providerUnwinderAdapter) FinalizeUnwind() error { return a.p.FinalizeUnw
 
 func (a providerUnwinderAdapter) AbortUnwind() { a.p.AbortUnwind() }
 
-func (a providerUnwinderAdapter) BlockBuildFiles(v bool) { a.p.BlockBuildFiles(v) }
+func (a providerUnwinderAdapter) SetUnwindInProgress(v bool) { a.p.SetUnwindInProgress(v) }
 
 func (a providerUnwinderAdapter) WaitForBuildAndMergeQuiescence(timeout time.Duration) error {
 	return a.p.WaitForBuildAndMergeQuiescence(timeout)
