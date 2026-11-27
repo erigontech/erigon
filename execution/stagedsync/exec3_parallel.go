@@ -1254,9 +1254,8 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 	for i, txTask := range execRequest.tasks {
 		t := &execTask{
-			Task:               txTask,
-			index:              i,
-			shouldDelayFeeCalc: true,
+			Task:  txTask,
+			index: i,
 		}
 
 		blockNum := t.Version().BlockNum
@@ -1870,8 +1869,7 @@ const (
 
 type execTask struct {
 	exec.Task
-	index              int
-	shouldDelayFeeCalc bool
+	index int
 }
 
 type execResult struct {
@@ -2424,8 +2422,10 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 		// The cancel must not reach this worker's next task, which may run without a Reset.
 		evm.Reset(evm.TxContext, evm.TransactionState())
 	}()
+
+	// The parallel path always delays fee calculation to finalize.
 	result = ev.execTask.Execute(evm, engine, genesis, ibs,
-		chainConfig, chainReader, dirs, !ev.shouldDelayFeeCalc)
+		chainConfig, chainReader, dirs, false)
 
 	// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
 	// mid-execution-changed value and must re-execute once that predecessor commits
