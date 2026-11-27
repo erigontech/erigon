@@ -1363,7 +1363,15 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 		return nil, err
 	}
 
-	ibs := state.NewVersionedCall(stateReader)
+	// State overrides are the request's base state, read through a reader rather than
+	// written onto the execution state.
+	reader := state.StateReader(stateReader)
+	if traceConfig != nil && traceConfig.StateOverrides != nil {
+		if reader, err = ethapi.NewOverrideReader(stateReader, traceConfig.StateOverrides); err != nil {
+			return nil, err
+		}
+	}
+	ibs := state.NewVersionedCall(reader)
 	defer ibs.Close()
 
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, api.evmCallTimeout)
@@ -1411,7 +1419,7 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 
 	var precompiles vm.PrecompiledContracts
 	if traceConfig != nil && traceConfig.StateOverrides != nil {
-		precompiles, err = applyStateOverrides(ibs, traceConfig.StateOverrides, blockCtx.Rules(chainConfig))
+		precompiles, err = traceConfig.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return nil, err
 		}
@@ -1449,13 +1457,8 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 			return nil, err
 		}
 		// Create initial TransactionState, we will compare it with ibs (TransactionState after the transaction)
-		initialIbs := state.NewVersionedCall(stateReader)
+		initialIbs := state.NewVersionedCall(reader)
 		defer initialIbs.Close()
-		if traceConfig != nil && traceConfig.StateOverrides != nil {
-			if _, err := applyStateOverrides(initialIbs, traceConfig.StateOverrides, blockCtx.Rules(chainConfig)); err != nil {
-				return nil, err
-			}
-		}
 		if err := sd.CompareStates(initialIbs, ibs); err != nil {
 			return nil, err
 		}
@@ -1470,46 +1473,6 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	}
 
 	return traceResult, nil
-}
-
-// applyStateOverrides applies overrides as synthetic pre-state. Each call needs its own
-// precompile set: Override consumes it via MovePrecompileTo, so a reused set fails.
-func applyStateOverrides(ibs *state.TransactionState, overrides *ethapi.StateOverrides, rules *chain.Rules) (vm.PrecompiledContracts, error) {
-	precompiles := vm.ActivePrecompiledContracts(rules)
-	if err := overrides.Override(ibs, precompiles, rules); err != nil {
-		return nil, err
-	}
-	return precompiles, nil
-}
-
-// overriddenStorageReader serves the storage of accounts with a full `state`
-// override, so slots missing from the override read as zero instead of falling
-// through to the database.
-type overriddenStorageReader struct {
-	state.StateReader
-	storage map[accounts.Address]map[common.Hash]common.Hash
-}
-
-func withOverriddenStorage(r state.StateReader, overrides *ethapi.StateOverrides) state.StateReader {
-	storage := make(map[accounts.Address]map[common.Hash]common.Hash)
-	for addr, account := range *overrides {
-		if account.State != nil {
-			storage[addr] = *account.State
-		}
-	}
-	if len(storage) == 0 {
-		return r
-	}
-	return &overriddenStorageReader{StateReader: r, storage: storage}
-}
-
-func (r *overriddenStorageReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
-	slots, ok := r.storage[address]
-	if !ok {
-		return r.StateReader.ReadAccountStorage(address, key)
-	}
-	value, ok := slots[key.Value()]
-	return *new(uint256.Int).SetBytes32(value[:]), ok, nil
 }
 
 // CallMany implements trace_callMany.
@@ -1626,7 +1589,10 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	var overrides *ethapi.StateOverrides
 	if traceConfig != nil && traceConfig.StateOverrides != nil {
 		overrides = traceConfig.StateOverrides
-		stateReader = withOverriddenStorage(stateReader, overrides)
+		// Overrides are the request's base state, read through a reader every call sees.
+		if stateReader, err = ethapi.NewOverrideReader(stateReader, overrides); err != nil {
+			return nil, err
+		}
 	}
 	stateCache := shards.NewStateCache(
 		32, 0, /* no limit */
@@ -1686,14 +1652,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	}
 	var precompiles vm.PrecompiledContracts
 	if overrides != nil {
-		rules := blockCtx.Rules(chainConfig)
-		// Committed to the cache because a stateDiff call resets ibs.
-		precompiles = vm.ActivePrecompiledContracts(rules)
-		if err := overrides.OverrideTo(ibs, precompiles, rules, cachedWriter); err != nil {
+		if precompiles, err = overrides.ActivePrecompiles(blockCtx.Rules(chainConfig)); err != nil {
 			return nil, nil, err
 		}
-		ibs.Reset()
-		transactions.VersionedBlockState(ibs)
 	}
 	oeConfig, err := parseOeTracerConfig(traceConfig)
 	if err != nil {
