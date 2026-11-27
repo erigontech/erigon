@@ -748,28 +748,28 @@ func (s *simulator) simulateBlock(
 			return nil, nil, err
 		}
 	}
-	intraBlockState := state.NewVersionedBlock(stateReader)
-	defer intraBlockState.Close()
-	intraBlockState.SetTxContext(blockNumber, -1)
+	// The block's phases each run on their own state over this shared store, so a
+	// phase's writes reach the next through the version map and the state writer.
+	bs := state.NewBlockState(nil)
 
 	var balIO *state.VersionedIO
 	if balMode {
 		balIO = &state.VersionedIO{}
 	}
-	recordPhase := func() error {
+	recordPhase := func(cur *state.TransactionState) error {
 		// The finalized writes carry the EIP-161 removals, so the next call reads them from the version map.
-		writes, err := intraBlockState.FinalizedWrites(rules)
+		writes, err := cur.FinalizedWrites(rules)
 		if err != nil {
 			return err
 		}
 		if balMode {
-			intraBlockState.MergeTxIOInto(balIO, writes)
+			cur.MergeTxIOInto(balIO, writes)
 		}
-		intraBlockState.FlushWritesToVersionMap(writes)
-		if err := intraBlockState.WriteFlushedTo(writes, stateWriter); err != nil {
+		cur.FlushWritesToVersionMap(writes)
+		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		intraBlockState.ResetIO()
+		cur.ResetIO()
 		return nil
 	}
 
@@ -777,7 +777,6 @@ func (s *simulator) simulateBlock(
 	if s.traceTransfers {
 		// Transfers must be recorded as if they were logs: use a tracer that records all logs and ether transfers
 		vmConfig.Tracer = tracer.Hooks()
-		intraBlockState.SetHooks(vmConfig.Tracer)
 	}
 
 	// Apply pre-transaction state modifications before block execution.
@@ -792,30 +791,44 @@ func (s *simulator) simulateBlock(
 		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
 		parent: parent,
 	}
-	err = engine.Initialize(s.chainConfig, chainReader, header, intraBlockState, systemCallCustom, s.logger, vmConfig.Tracer)
+	startState := state.AcquireExec(stateReader, bs, blockNumber, -1)
+	if s.traceTransfers {
+		startState.SetHooks(vmConfig.Tracer)
+	}
+	err = engine.Initialize(s.chainConfig, chainReader, header, startState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
-	intraBlockState.EndTransaction()
-	if err := recordPhase(); err != nil {
+	startState.EndTransaction()
+	if err := recordPhase(startState); err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
+	state.ReleaseExec(startState)
 
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
 		call := &bsc.Calls[callIndex]
-		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, intraBlockState, callIndex, call, header,
+		callCur := state.AcquireExec(stateReader, bs, blockNumber, callIndex)
+		if s.traceTransfers {
+			callCur.SetHooks(vmConfig.Tracer)
+		}
+		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, callCur, callIndex, call, header,
 			&gasUsed, tracer, vmConfig, activePrecompiles)
 		if err != nil {
+			state.ReleaseExec(callCur)
 			return nil, nil, err
 		}
 		txnList = append(txnList, txn)
 		receiptList = append(receiptList, receipt)
 		callResults = append(callResults, *callResult)
-		intraBlockState.EndTransaction()
-		if err := recordPhase(); err != nil {
+		callCur.EndTransaction()
+		if err := recordPhase(callCur); err != nil {
+			state.ReleaseExec(callCur)
 			return nil, nil, err
 		}
+		state.ReleaseExec(callCur)
 	}
 	header.GasUsed = gasUsed.BlockGasUsed()
 	if s.chainConfig.IsCancun(header.Time) {
@@ -829,22 +842,25 @@ func (s *simulator) simulateBlock(
 			withdrawals = *bsc.BlockOverrides.Withdrawals
 		}
 	}
-	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		return systemCallCustom(contract, data, intraBlockState, header, false)
+	endState := state.AcquireExec(stateReader, bs, blockNumber, len(bsc.Calls))
+	defer state.ReleaseExec(endState)
+	if s.traceTransfers {
+		endState.SetHooks(vmConfig.Tracer)
 	}
-	intraBlockState.SetTxContext(blockNumber, len(bsc.Calls))
-	intraBlockState.ResetIO()
 	if balMode {
 		// Withdrawal recipients left absent still belong in the BAL as accessed.
-		intraBlockState.StartAccessRecording()
+		endState.StartAccessRecording()
 	}
-	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, intraBlockState, txnList, nil,
+	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
+		return systemCallCustom(contract, data, endState, header, false)
+	}
+	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
 		receiptList, withdrawals, nil, systemCall, nil, s.logger)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if err := recordPhase(); err != nil {
+	if err := recordPhase(endState); err != nil {
 		return nil, nil, err
 	}
 	if balMode {
@@ -1005,8 +1021,6 @@ func (s *simulator) simulateCall(
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
 	// before London; only the fields the caller named make a dynamic fee call.
 	dynamicFeeArgs := call.MaxFeePerGas != nil || call.MaxPriorityFeePerGas != nil
-	// sanitizeCall reads the nonce, which a versioned state resolves at the current index.
-	intraBlockState.SetTxContext(header.Number.Uint64(), callIndex)
 	err := s.sanitizeCall(call, intraBlockState, &blockCtx, header.BaseFee, *gasUsed, globalGasCap)
 	if err != nil {
 		return nil, nil, nil, err
