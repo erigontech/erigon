@@ -1740,14 +1740,33 @@ func TestSetHead(t *testing.T) {
 		require.False(t, mock.setHeadCalled, "backend must not be called for a future block")
 	})
 
-	t.Run("overlay-only head is rejected", func(t *testing.T) {
+	// The precondition bounds the target against the overlay, not against
+	// what MDBX has committed. During a forkchoice flush the committed head
+	// lags the executed one by seconds, and bounding against the committed
+	// head rejected targets that were really behind the head — soak iter-14
+	// died that way. Nothing at this layer can tell an overlay block that is
+	// about to be committed from one that never will, so the committed-view
+	// check belongs to the backend, which runs inside the write transaction
+	// the flush serialises against and so cannot race it.
+	t.Run("overlay head reaches the backend rather than being pre-rejected", func(t *testing.T) {
 		base, overlayTester, overlayHeader := newOverlayAheadTestAPI(t)
 		mock := &mockEthBackend{}
 		api := makeAPIWithBase(overlayTester, base, mock)
 
 		err := api.SetHead(overlayTester.Ctx, hexutil.Uint64(overlayHeader.Number.Uint64()), nil)
+		require.NoError(t, err)
+		require.True(t, mock.setHeadCalled, "the committed-view check is the backend's to make")
+	})
+
+	// Past the overlay too, and it is in the future by every view we have.
+	t.Run("above the overlay head is rejected", func(t *testing.T) {
+		base, overlayTester, overlayHeader := newOverlayAheadTestAPI(t)
+		mock := &mockEthBackend{}
+		api := makeAPIWithBase(overlayTester, base, mock)
+
+		err := api.SetHead(overlayTester.Ctx, hexutil.Uint64(overlayHeader.Number.Uint64()+1), nil)
 		require.ErrorContains(t, err, "in the future")
-		require.False(t, mock.setHeadCalled, "backend must not be called for an uncommitted block")
+		require.False(t, mock.setHeadCalled, "backend must not be called for a block no view has")
 	})
 
 	// A far-future block number must be rejected.
