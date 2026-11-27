@@ -780,10 +780,8 @@ func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.A
 	}
 }
 
-// SeedOrigin publishes acc as addr's committed origin (at originIndex) for the one
-// write path that obtains a committed account outside the read path: calcFees credits
-// the fee recipients' Balance via a versionedStateReader with no seeding read, so
-// without this their whole-account base is absent and the apply compose wipes it.
+// SeedOrigin publishes the committed account base for writes computed outside the
+// execution read path, so account composition preserves the other fields.
 func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 	if vm == nil || acc == nil {
 		return

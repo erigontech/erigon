@@ -1943,8 +1943,8 @@ func (result *execResult) calcFees(
 	taskVersion := task.Version()
 
 	// Read at txIndex (floor txIndex-1): strictly prior tx, excluding this tx's own
-	// prior incarnations that would double-apply the tip on re-execution. Current-tx
-	// worker writes are picked up below via TxOut.
+	// prior incarnations that would double-apply the tip on re-execution. TxOut also
+	// includes sender charges and deferred credits applied during validation.
 	vsReader := state.NewVersionedStateReader(txIndex, state.ReadSet{}, vm, stateReader)
 
 	coinbaseAcc, err := vsReader.ReadAccountData(result.Coinbase)
@@ -1981,9 +1981,8 @@ func (result *execResult) calcFees(
 			newBurntBalance = burntAcc.Balance
 		}
 	}
-	// The worker writes coinbase/burnt to TxOut when sender matches. Track Nonce /
-	// CodeHash alongside Balance so the EIP-161 empty-removal check below sees the
-	// worker's post-write coinbase state, not the stale pre-tx snapshot.
+	// TxOut can contain worker writes, sender charges and deferred credits. Track
+	// Nonce and CodeHash alongside Balance for the EIP-161 empty-removal check.
 	coinbaseNonce := uint64(0)
 	coinbaseHasCodeHashWrite := false
 	if coinbaseAcc != nil {
@@ -2070,10 +2069,8 @@ func (result *execResult) calcFees(
 		newBurntBalance.Add(&newBurntBalance, &result.ExecutionResult.FeeBurnt)
 	}
 
-	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
-	// (the gas debit). calcFees must then re-materialize the coinbase (Balance + its
-	// AddressPath sibling) even when the net change is zero, else the worker's raw
-	// gas-debit value is left behind and a later whole-account read gets a stale balance.
+	// cbOverride means TxOut supplies the post-transaction balance. The fee write
+	// must replace it even when the net balance change is zero.
 	// The worker destroyed the coinbase (its balance write is stamped ValueDeleted) and
 	// the destruct leaves it gone: either the fee left it empty, or it was a tip-burning
 	// destruct (burnCoinbaseTip), which removes the account regardless of a non-zero
@@ -2144,7 +2141,7 @@ func (result *execResult) calcFees(
 			_, cbDeferred := result.DeferredCredits[result.Coinbase]
 			_, cbNonceWritten := result.TxOut.GetNonce(result.Coinbase)
 			stableCoinbase := burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
-			skipAddress := ((vm.HasBAL || stableCoinbase) && !cbOverride || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
+			skipAddress := (((vm.HasBAL || stableCoinbase) && !cbOverride) || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
 			addrAcc := &accounts.Account{Balance: newCoinbaseBalance}
 			if coinbaseAcc != nil && !coinbaseNetDestructed {
 				addrAcc.Nonce = coinbaseAcc.Nonce

@@ -655,11 +655,6 @@ func (ibs *IntraBlockState) Empty(addr accounts.Address) (empty bool, err error)
 	return ibs.emptyFromFields(addr, account)
 }
 
-// emptyFromFields computes the EIP-161 emptiness verdict for an
-// account that accountBase resolved as existing, reading the current
-// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
-// field) instead of reconstructing the whole account. The per-field refresh
-// reads apply the same self-destruct gate as the whole-account path.
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
 // repeat Empty looks each one up once. ok is false when the full path must decide: addr
 // has an own write, a read is missing, or the account read found no account (a field cell
@@ -693,6 +688,8 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
+// emptyFromFields checks the account fields for EIP-161 emptiness. When credits
+// are deferred, code and nonce are checked before balance to avoid an unnecessary read.
 func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
 	if ibs.deferCredits {
 		codeHash, _, _, err := refreshCodeHash(ibs, addr, account.CodeHash)

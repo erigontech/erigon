@@ -1699,12 +1699,9 @@ func (vm *VersionMap) MarkWritesComplete(writes *WriteSet) {
 	vm.markWrites(writes, FlagDone, nil)
 }
 
-// MarkWritesValidated flips every cell named by writes Estimate->Validated: the tx
-// validated its read-set out-of-order but is not yet sealed, so a reader continues on it
-// (early break) while it stays revertible until the in-order seal. A fee recipient's cells
-// are left Estimate, so readers keep pausing until the seal. calcFees credits its fee, and
-// may undo its EIP-161 removal, at the same version; while its SelfDestruct cell is Estimate,
-// a reader cannot tell that the destruct wipes the tx's other writes.
+// MarkWritesValidated promotes writes to Validated while keeping fee-recipient cells
+// as estimates until the ordered fee credit and seal. Deferred credits have no balance
+// cell at this point, so their other writes can be promoted normally.
 func (vm *VersionMap) MarkWritesValidated(writes *WriteSet, holdFeeRecipient func(accounts.Address) bool) {
 	vm.markWrites(writes, FlagValidated, holdFeeRecipient)
 }
