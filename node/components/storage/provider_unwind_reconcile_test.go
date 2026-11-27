@@ -19,6 +19,7 @@ package storage
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -95,4 +96,52 @@ func TestUnwindWithNothingDeferredReplaysNothing(t *testing.T) {
 	require.NoError(t, p.reconcile(t.Context(), "post-indexed", counterFn(&calls)))
 
 	require.Equal(t, 1, calls, "the reconcile after the window should run inline, not replay")
+}
+
+// Aggregator.OpenFolder fires OnFilesChange synchronously and that callback
+// re-enters the Provider, so a reconciler runs another reconciler on its own
+// goroutine. Holding a lock across the body deadlocks the post-index path on
+// the first call, and a stub body never shows it.
+func TestReconcileSurvivesAReentrantReconciler(t *testing.T) {
+	p := &Provider{}
+	inner := 0
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.reconcile(t.Context(), "post-indexed", func(ctx context.Context) error {
+			return p.reconcile(ctx, "seed-extend", counterFn(&inner))
+		})
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		require.Equal(t, 1, inner)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a reconciler that runs another reconciler deadlocked")
+	}
+}
+
+// The replay runs the same reconcilers, so it re-enters the same way.
+func TestDeferredReplaySurvivesAReentrantReconciler(t *testing.T) {
+	p := &Provider{}
+	inner := 0
+
+	p.SetUnwindInProgress(true)
+	require.NoError(t, p.reconcile(t.Context(), "post-indexed", func(ctx context.Context) error {
+		return p.reconcile(ctx, "seed-extend", counterFn(&inner))
+	}))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.SetUnwindInProgress(false)
+	}()
+
+	select {
+	case <-done:
+		require.Equal(t, 1, inner)
+	case <-time.After(5 * time.Second):
+		t.Fatal("replaying a reconciler that runs another reconciler deadlocked")
+	}
 }

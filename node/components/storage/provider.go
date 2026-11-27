@@ -110,10 +110,10 @@ type Provider struct {
 	// Initialize until Stop; SetChainConfig requires false.
 	started bool
 
-	// reconcileMu serialises reconcilers against the unwind window. It is
-	// held across the reconciler so an unwind opening its window waits for
-	// one already in flight. owed holds the work a window deferred, keyed
-	// so repeats of the same reconciler collapse into one replay.
+	// reconcileMu guards the unwind window's state. It is never held across
+	// a reconciler — those re-enter (see reconcile). owed holds the work a
+	// window deferred, keyed so repeats of one reconciler collapse into a
+	// single replay.
 	reconcileMu sync.Mutex
 	unwinding   bool
 	owed        map[string]func(ctx context.Context) error
@@ -1732,13 +1732,15 @@ func (p *Provider) SetUnwindInProgress(v bool) {
 		p.Aggregator.SetUnwindInProgress(v)
 	}
 	p.reconcileMu.Lock()
-	defer p.reconcileMu.Unlock()
 	p.unwinding = v
-	if v {
-		return
+	var replay map[string]func(context.Context) error
+	if !v {
+		replay, p.owed = p.owed, nil
 	}
-	for name, fn := range p.owed {
-		delete(p.owed, name)
+	p.reconcileMu.Unlock()
+
+	// Outside the lock: a reconciler re-enters reconcile (see there).
+	for name, fn := range replay {
 		if err := fn(context.Background()); err != nil && p.logger != nil {
 			p.logger.Warn("[storage] reconcile deferred by the unwind failed", "reconciler", name, "err", err)
 		}
@@ -1751,19 +1753,27 @@ func (p *Provider) SetUnwindInProgress(v bool) {
 // after, and may re-enter the DB while the unwind holds its write tx. Remember
 // it under name and replay when the window closes — dropping it would strand
 // the files that arrived meanwhile, since nothing else opens them.
+//
+// The lock covers the decision, never the reconciler. Aggregator.OpenFolder
+// fires OnFilesChange synchronously and that callback re-enters the Provider,
+// so a reconciler runs another reconciler on the same goroutine and a lock
+// held across the body is a deadlock. A window opening against a reconciler
+// already running is harmless: the unwind declares itself before it opens its
+// write transaction, long before it touches either side.
 func (p *Provider) reconcile(ctx context.Context, name string, fn func(context.Context) error) error {
 	if fn == nil {
 		return nil
 	}
 	p.reconcileMu.Lock()
-	defer p.reconcileMu.Unlock()
 	if p.unwinding {
 		if p.owed == nil {
 			p.owed = map[string]func(context.Context) error{}
 		}
 		p.owed[name] = fn
+		p.reconcileMu.Unlock()
 		return nil
 	}
+	p.reconcileMu.Unlock()
 	return fn(ctx)
 }
 
