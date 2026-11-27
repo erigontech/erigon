@@ -35,6 +35,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/longop"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/stretchr/testify/require"
@@ -599,4 +600,32 @@ func TestHTTPSlowMethodKeepsItsConnection(t *testing.T) {
 	got, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Contains(t, string(got), `"result"`)
+}
+
+type longOpService struct{}
+
+func (longOpService) InProgress() error {
+	return &longop.InProgressError{ID: "op-1", Op: "setHead to 100", Elapsed: 90 * time.Second}
+}
+
+// A caller that has to ask again needs to recognise that from the reply alone,
+// so the in-progress error has to survive the wire as a code, not as prose.
+func TestInProgressReachesTheClientAsACode(t *testing.T) {
+	logger := log.New()
+	srv := newTestServer(logger)
+	defer srv.Stop()
+	require.NoError(t, srv.RegisterName("longop", longOpService{}))
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"longop_inProgress","params":[]}`
+	resp, err := ts.Client().Post(ts.URL, "application/json", strings.NewReader(body)) //nolint:noctx
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `"code":-32002`)
+	require.Contains(t, string(got), `"id":"op-1"`)
 }

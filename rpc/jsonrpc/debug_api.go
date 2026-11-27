@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/debug"
+	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -40,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/longop"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -71,7 +73,7 @@ type PrivateDebugAPI interface {
 	GetRawTransaction(ctx context.Context, hash common.Hash) (hexutil.Bytes, error)
 	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error)
 	ExecutionWitnesses(ctx context.Context, opts *WitnessSubscriptionOpts) (*rpc.Subscription, error)
-	SetHead(ctx context.Context, number hexutil.Uint64) error
+	SetHead(ctx context.Context, number hexutil.Uint64, operationID *string) error
 	SetFork(ctx context.Context, chainName string, authorityUCAN string) (*rpchelper.SetForkResult, error)
 	FreeOSMemory()
 	SetGCPercent(v int) int
@@ -91,6 +93,10 @@ type DebugAPIImpl struct {
 	// witnessCache serves recent legacy-mode debug_executionWitness results from
 	// memory, keyed by block hash; nil disables it (only the embedded node wires one).
 	witnessCache *witnessResultCache
+	// longOps owns the operations that outlive the request asking for them.
+	// APIList replaces it with one bound to the node's lifetime.
+	longOps     *longop.Registry
+	setHeadWait time.Duration
 }
 
 // NewPrivateDebugAPI returns PrivateDebugAPIImpl instance
@@ -101,6 +107,8 @@ func NewPrivateDebugAPI(base *BaseAPI, db kv.TemporalRoDB, ethBackend rpchelper.
 		ethBackend:        ethBackend,
 		GasCap:            cfg.GasCap,
 		gethCompatibility: cfg.GethCompatibility,
+		longOps:           longop.NewRegistry(context.Background()),
+		setHeadWait:       setHeadAttachWait,
 	}
 }
 
@@ -130,8 +138,18 @@ func (api *DebugAPIImpl) GetRawBlockAccessList(ctx context.Context, numberOrHash
 	return bytes.Clone(data), nil
 }
 
+// setHeadAttachWait bounds how long a call that supplied an operation id waits
+// before telling the caller to ask again. The unwind is unaffected either way.
+const setHeadAttachWait = 2 * time.Minute
+
 // SetHead implements debug_setHead. Rewinds the local chain to the specified block number.
-func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) error {
+//
+// The unwind can take far longer than the caller's connection survives, so it
+// runs on the node's context rather than the request's: a caller that goes away
+// loses its reply, never the unwind. Passing operationID makes the call
+// resumable — repeat it with the same id to wait for the same unwind again, and
+// see ErrCodeOperationInProgress while it is still going.
+func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, operationID *string) error {
 	blockNum := number.Uint64()
 
 	tx, err := api.db.BeginTemporalRo(ctx)
@@ -157,8 +175,14 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) err
 
 	tx.Rollback() // release read tx before the backend opens write tx
 
-	_, err = api.ethBackend.SetHead(ctx, &remoteproto.SetHeadRequest{BlockNumber: blockNum})
-	return err
+	unwind := func(opCtx context.Context) error {
+		_, err := api.ethBackend.SetHead(opCtx, &remoteproto.SetHeadRequest{BlockNumber: blockNum})
+		return err
+	}
+	if operationID == nil {
+		return api.longOps.Await(ctx, "", fmt.Sprintf("setHead to %d", blockNum), 0, unwind)
+	}
+	return api.longOps.Await(ctx, *operationID, fmt.Sprintf("setHead to %d", blockNum), api.setHeadWait, unwind)
 }
 
 // SetFork implements debug_setFork. Transitions this node onto a

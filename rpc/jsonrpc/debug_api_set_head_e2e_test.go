@@ -206,14 +206,14 @@ func TestSetHead_E2E_LimitedRange(t *testing.T) {
 	require.Greater(t, head, uint64(1), "test chain must have at least 2 blocks")
 
 	t.Run("target equals current head is no-op success", func(t *testing.T) {
-		require.NoError(t, api.SetHead(ctx, hexutil.Uint64(head)))
+		require.NoError(t, api.SetHead(ctx, hexutil.Uint64(head), nil))
 		// SetHead short-circuits the targetBlock == currentHead branch
 		// before touching anything; head must stay put.
 		require.Equal(t, head, canonicalHead(t, m), "head must be unchanged after no-op SetHead")
 	})
 
 	t.Run("target one past head is rejected as future", func(t *testing.T) {
-		err := api.SetHead(ctx, hexutil.Uint64(head+1))
+		err := api.SetHead(ctx, hexutil.Uint64(head+1), nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "future")
 	})
@@ -273,7 +273,7 @@ func TestSetHead_E2E_WithinDB_ExecutesPastNewHead(t *testing.T) {
 	roTx.Rollback()
 
 	// --- Phase 1: the RPC call ---
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(target)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(target), nil),
 		"debug_setHead via RPC + real ExecModule must succeed for an in-db target")
 
 	// Verify the rewind actually happened end-to-end through the
@@ -447,7 +447,7 @@ func TestSetHead_E2E_ModeB_SnapshotsAlignedCut(t *testing.T) {
 	}
 	roTx.Rollback()
 
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock), nil),
 		"mode B end-to-end (snapshot-trim + SD-less recompute + shadow-wipe + DB-reset) must succeed at an aligned cut")
 
 	// Verify the rewind landed:
@@ -587,7 +587,7 @@ func TestSetHead_E2E_ModeB_NoSnapshotTrim(t *testing.T) {
 	require.NotEqual(t, common.Hash{}, nextBlockHash, "fixture must have block targetBlock+1")
 	roTx.Rollback()
 
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock), nil),
 		"mode B without snapshot trim must succeed (state diff lives in writable shadow)")
 
 	roTx, err = m.DB.BeginRo(ctx)
@@ -693,7 +693,7 @@ func TestSetHead_E2E_ModeB_NonAlignedCut(t *testing.T) {
 	require.NotEqual(t, common.Hash{}, nextBlockHash, "fixture must have block targetBlock+1")
 	roTx.Rollback()
 
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock), nil),
 		"mode B at a non-aligned cut must succeed (boundary-step diff-replay folds in the post-toBlock writes)")
 
 	roTx, err = m.DB.BeginRo(ctx)
@@ -844,7 +844,7 @@ func TestSetHead_E2E_ModeB_WipesOrphanRowsPastTarget(t *testing.T) {
 	}
 
 	api := newSetHeadE2EAPI(t, m)
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock), nil),
 		"mode B must succeed (orphan-row cleanup is part of unwindDBPastBlock)")
 
 	// The fix's core contract: no block-data rows past targetBlock,
@@ -938,7 +938,7 @@ func TestSetHead_E2E_ModeB_SequentialUnwinds(t *testing.T) {
 	api := newSetHeadE2EAPI(t, m)
 
 	// First unwind: head → t1.
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(t1)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(t1), nil),
 		"first mode-B unwind (head → t1=%d) must succeed", t1)
 	{
 		roTx, err := m.DB.BeginRo(ctx)
@@ -963,7 +963,7 @@ func TestSetHead_E2E_ModeB_SequentialUnwinds(t *testing.T) {
 	// mismatch in RecomputeAtTxNumWithoutSD. This test reproduces
 	// the scenario in-process so the regression can be debugged
 	// without a hoodi-sized datadir.
-	err = api.SetHead(ctx, hexutil.Uint64(t2))
+	err = api.SetHead(ctx, hexutil.Uint64(t2), nil)
 	if err != nil {
 		t.Fatalf("second mode-B unwind (t1=%d → t2=%d) failed: %v\n\n"+
 			"This is the live-rig issue #2: post-mode-B state must be a valid starting point for the next mode-B.\n"+
@@ -1079,7 +1079,7 @@ func TestSetHead_E2E_ModeB_SequentialUnwinds_NonAligned(t *testing.T) {
 
 	api := newSetHeadE2EAPI(t, m)
 
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(t1)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(t1), nil),
 		"first non-aligned mode-B unwind (head → t1=%d) must succeed", t1)
 	{
 		roTx, err := m.DB.BeginRo(ctx)
@@ -1092,7 +1092,7 @@ func TestSetHead_E2E_ModeB_SequentialUnwinds_NonAligned(t *testing.T) {
 	}
 	assertNoBlockDataPastTarget(t, m, t1)
 
-	err = api.SetHead(ctx, hexutil.Uint64(t2))
+	err = api.SetHead(ctx, hexutil.Uint64(t2), nil)
 	if err != nil {
 		t.Fatalf("second non-aligned mode-B unwind (t1=%d → t2=%d) failed: %v\n\n"+
 			"Live-rig issue #2 reproduced. The first unwind's boundary-step diff-replay "+
@@ -1190,7 +1190,7 @@ func TestSetHead_E2E_PublishesUnwindCompleted(t *testing.T) {
 
 	api := newSetHeadE2EAPI(t, m)
 	const targetBlock uint64 = 5
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock)))
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock), nil))
 
 	events := bus.snapshot()
 	require.Len(t, events, 1, "exactly one flow.UnwindCompleted must publish per SetHead")
@@ -1239,7 +1239,7 @@ func TestSetHead_E2E_NoEventOnNoOp(t *testing.T) {
 
 	api := newSetHeadE2EAPI(t, m)
 	// SetHead to current head = no-op.
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(tipBlock)))
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(tipBlock), nil))
 
 	require.Empty(t, bus.snapshot(),
 		"no-op SetHead (target == currentHead) must NOT publish flow.UnwindCompleted")
@@ -1288,7 +1288,7 @@ func TestSetHead_E2E_RejectsBeyondWSWindow(t *testing.T) {
 
 	// Depth 3: target=5, current=8, 8-5=3 > cap → reject with the
 	// weak-subjectivity error.
-	err = api.SetHead(ctx, hexutil.Uint64(5))
+	err = api.SetHead(ctx, hexutil.Uint64(5), nil)
 	require.Error(t, err, "depth 3 must be rejected against a cap of 2")
 	require.Contains(t, err.Error(), "weak-subjectivity",
 		"reject error must name the constraint so the operator knows what to do")
@@ -1296,7 +1296,7 @@ func TestSetHead_E2E_RejectsBeyondWSWindow(t *testing.T) {
 		"head must NOT move when the cap rejects the request")
 
 	// Depth 2: target=6, current=8, 8-6=2 == cap → accepted.
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(6)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(6), nil),
 		"depth exactly equal to cap must be accepted (cap is strict-greater-than)")
 	require.Equal(t, uint64(6), canonicalHead(t, m),
 		"head must have moved to the target when SetHead is accepted")
@@ -1342,7 +1342,7 @@ func TestSetHead_E2E_WSWindowZeroDisablesCheck(t *testing.T) {
 
 	// Target 1 = depth 7. Would be rejected if the cap were small;
 	// with cap=0 the check is disabled and SetHead proceeds.
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(1)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(1), nil),
 		"with cap=0 the check must be disabled regardless of depth")
 }
 
@@ -1396,7 +1396,7 @@ func TestSetHead_E2E_RejectsBeyondModeBGapWindow(t *testing.T) {
 
 	// Target=2, currentHead=8, depth=6 > cap=3 AND target>frozenBlocks=0 →
 	// reject with the bridgeable-window diagnostic.
-	err = api.SetHead(ctx, hexutil.Uint64(2))
+	err = api.SetHead(ctx, hexutil.Uint64(2), nil)
 	require.Error(t, err, "depth 6 must be rejected against a Mode-B gap cap of 3")
 	require.Contains(t, err.Error(), "bridgeable window",
 		"reject error must name the constraint so the operator knows what to do")
@@ -1406,7 +1406,7 @@ func TestSetHead_E2E_RejectsBeyondModeBGapWindow(t *testing.T) {
 		"head must NOT move when the cap rejects the request")
 
 	// Target=5, currentHead=8, depth=3 == cap → accepted (strict-greater-than).
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(5)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(5), nil),
 		"depth exactly equal to cap must be accepted")
 	require.Equal(t, uint64(5), canonicalHead(t, m))
 }
@@ -1451,6 +1451,6 @@ func TestSetHead_E2E_ModeBGapWindowZeroDisablesCheck(t *testing.T) {
 
 	// Target=1, depth=7. With gap-cap=0 the check is disabled and
 	// SetHead proceeds.
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(1)),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(1), nil),
 		"with gap-cap=0 the check must be disabled regardless of depth")
 }

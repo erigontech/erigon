@@ -1713,7 +1713,7 @@ func TestSetHead(t *testing.T) {
 	t.Run("set head one below current", func(t *testing.T) {
 		mock := &mockEthBackend{}
 		api := makeAPI(mock)
-		err := api.SetHead(ctx, hexutil.Uint64(head-1))
+		err := api.SetHead(ctx, hexutil.Uint64(head-1), nil)
 		require.NoError(t, err)
 		require.True(t, mock.setHeadCalled)
 		require.Equal(t, head-1, mock.setHeadBlock)
@@ -1724,7 +1724,7 @@ func TestSetHead(t *testing.T) {
 	t.Run("set head to current block is allowed", func(t *testing.T) {
 		mock := &mockEthBackend{}
 		api := makeAPI(mock)
-		err := api.SetHead(ctx, hexutil.Uint64(head))
+		err := api.SetHead(ctx, hexutil.Uint64(head), nil)
 		require.NoError(t, err)
 		require.True(t, mock.setHeadCalled)
 		require.Equal(t, head, mock.setHeadBlock)
@@ -1734,7 +1734,7 @@ func TestSetHead(t *testing.T) {
 	t.Run("block exactly one past head is rejected", func(t *testing.T) {
 		mock := &mockEthBackend{}
 		api := makeAPI(mock)
-		err := api.SetHead(ctx, hexutil.Uint64(head+1))
+		err := api.SetHead(ctx, hexutil.Uint64(head+1), nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "in the future")
 		require.False(t, mock.setHeadCalled, "backend must not be called for a future block")
@@ -1745,7 +1745,7 @@ func TestSetHead(t *testing.T) {
 		mock := &mockEthBackend{}
 		api := makeAPIWithBase(overlayTester, base, mock)
 
-		err := api.SetHead(overlayTester.Ctx, hexutil.Uint64(overlayHeader.Number.Uint64()))
+		err := api.SetHead(overlayTester.Ctx, hexutil.Uint64(overlayHeader.Number.Uint64()), nil)
 		require.ErrorContains(t, err, "in the future")
 		require.False(t, mock.setHeadCalled, "backend must not be called for an uncommitted block")
 	})
@@ -1754,7 +1754,7 @@ func TestSetHead(t *testing.T) {
 	t.Run("far future block is rejected", func(t *testing.T) {
 		mock := &mockEthBackend{}
 		api := makeAPI(mock)
-		err := api.SetHead(ctx, hexutil.Uint64(99999))
+		err := api.SetHead(ctx, hexutil.Uint64(99999), nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "in the future")
 		require.False(t, mock.setHeadCalled, "backend must not be called for a future block")
@@ -1764,7 +1764,7 @@ func TestSetHead(t *testing.T) {
 	t.Run("backend error propagates", func(t *testing.T) {
 		mock := &mockEthBackend{setHeadErr: fmt.Errorf("execution module is busy")}
 		api := makeAPI(mock)
-		err := api.SetHead(ctx, hexutil.Uint64(5))
+		err := api.SetHead(ctx, hexutil.Uint64(5), nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "execution module is busy")
 	})
@@ -1775,7 +1775,7 @@ func TestSetHead(t *testing.T) {
 	t.Run("low block passes when not pruned", func(t *testing.T) {
 		mock := &mockEthBackend{}
 		api := makeAPI(mock)
-		err := api.SetHead(ctx, hexutil.Uint64(1))
+		err := api.SetHead(ctx, hexutil.Uint64(1), nil)
 		require.NoError(t, err)
 		require.True(t, mock.setHeadCalled)
 		require.Equal(t, uint64(1), mock.setHeadBlock)
