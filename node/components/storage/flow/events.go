@@ -197,6 +197,14 @@ type PeerManifestReceived struct {
 	Caplin     []*snapshot.FileEntry
 	Meta       []*snapshot.FileEntry
 	Salt       []*snapshot.FileEntry
+
+	// Coverage is the [from, to) step range the peer declares it serves per
+	// domain. It decides which ranges the peer is qualified to vote on: a
+	// minimal-prune publisher and an archive publisher cover different
+	// ranges by design, and a peer's silence about a range it never claimed
+	// is not disagreement. Absent for a peer that declares none, in which
+	// case the orchestrator derives it from the ranges the peer advertises.
+	Coverage map[snapshot.Domain][2]uint64
 }
 
 // PeerDeparted fires when a peer leaves; its manifest is no longer authoritative.

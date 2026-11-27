@@ -55,16 +55,29 @@ func newScenario(t *testing.T) *scenario {
 // hash seed. Every filename in one call carries the same hash byte, so
 // two producers with the same hashSeed agree.
 func (s *scenario) producer(peerID string, hashSeed byte, names ...string) {
+	s.producerCovering(peerID, hashSeed, [2]uint64{}, names...)
+}
+
+// producerCovering is producer with a declared step range. A publisher is a
+// voter only on the ranges it declares it serves, so a scenario where one
+// publisher's silence must remove a file has to say that it serves that
+// file's range. A zero span declares nothing and leaves the orchestrator to
+// read coverage off the advertised entries.
+func (s *scenario) producerCovering(peerID string, hashSeed byte, span [2]uint64, names ...string) {
 	entries := make([]*snapshot.FileEntry, len(names))
 	for i, n := range names {
 		entries[i] = fe(n, snapshot.DomainCommitment, uint64(i), uint64(i+1), hashSeed)
 	}
-	s.bus.Publish(PeerManifestReceived{
+	e := PeerManifestReceived{
 		PeerID: peerID,
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: entries,
 		},
-	})
+	}
+	if span != [2]uint64{} {
+		e.Coverage = map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: span}
+	}
+	s.bus.Publish(e)
 }
 
 // producerDivergent records that peer P advertises a name with a
@@ -148,8 +161,9 @@ func TestScenario_PartialRotation_UnanimityRequirement(t *testing.T) {
 	s.waitForCanonical("A.kv", "X.kv")
 	s.waitForRequest("X.kv")
 
-	// Only master rotates; archive still advertises X.
-	s.producer("master", 0xA1, "A.kv")
+	// Only master rotates; archive still advertises X. Master still serves
+	// X's range, so dropping X is a disagreement, not a narrower claim.
+	s.producerCovering("master", 0xA1, [2]uint64{0, 2}, "A.kv")
 
 	s.waitForCanonical("A.kv")
 	s.waitForCancel("X.kv")
@@ -169,7 +183,7 @@ func TestScenario_Bootstrap_ProgressiveQuorum(t *testing.T) {
 	s.waitForRequest("A.kv")
 	s.waitForRequest("B.kv")
 
-	s.producer("P2", 0xA1, "A.kv")
+	s.producerCovering("P2", 0xA1, [2]uint64{0, 2}, "A.kv")
 	s.waitForCanonical("A.kv")
 	s.waitForCancel("B.kv")
 }

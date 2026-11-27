@@ -149,6 +149,11 @@ type Orchestrator struct {
 	// by canonical computation.
 	peerManifests map[string]map[string]*snapshot.FileEntry
 
+	// peerCoverage records the step range each trusted peer serves per
+	// domain, so a quorum can be scoped to the peers qualified to vote on
+	// a range. Kept in step with peerManifests.
+	peerCoverage map[string]map[snapshot.Domain][2]uint64
+
 	// canonical is the file set unanimously advertised by all trusted
 	// peers with matching hash. Recomputed via recomputeCanonical
 	// (debounced by canonicalDebounce after each PeerManifestReceived
@@ -310,7 +315,7 @@ func (o *Orchestrator) scheduleCanonicalRecomputeLocked() {
 // rather than retry indefinitely against peers that no longer serve it).
 func (o *Orchestrator) recomputeCanonical() {
 	o.peerMu.Lock()
-	next := computeCanonicalLocked(o.peerManifests)
+	next := computeCanonicalLocked(o.peerManifests, o.peerCoverage)
 	prev := o.canonical
 	added, removed := diffCanonical(prev, next)
 	o.canonical = next
@@ -433,11 +438,16 @@ func collectSupersededPendingLocked(
 // One divergent hash or one missing peer → false. Used by requestGapsFor
 // to gate downloads on live quorum without waiting for the debounced
 // canonical recompute.
-func isUnanimouslyAdvertisedLocked(entry *snapshot.FileEntry, peerManifests map[string]map[string]*snapshot.FileEntry) bool {
+func isUnanimouslyAdvertisedLocked(entry *snapshot.FileEntry, peerManifests map[string]map[string]*snapshot.FileEntry, peerCoverage map[string]map[snapshot.Domain][2]uint64) bool {
 	if entry == nil || len(peerManifests) == 0 {
 		return false
 	}
-	for _, files := range peerManifests {
+	voters := 0
+	for peerID, files := range peerManifests {
+		if !votesOn(peerCoverage[peerID], entry) {
+			continue
+		}
+		voters++
 		other, ok := files[entry.Name]
 		if !ok {
 			return false
@@ -446,39 +456,81 @@ func isUnanimouslyAdvertisedLocked(entry *snapshot.FileEntry, peerManifests map[
 			return false
 		}
 	}
-	return true
+	return voters > 0
+}
+
+// effectiveCoverage is what the peer declared, falling back to the ranges it
+// advertises. A peer that declares nothing is taken at the word of its own
+// manifest rather than being excluded from every quorum.
+func effectiveCoverage(e PeerManifestReceived) map[snapshot.Domain][2]uint64 {
+	cov := make(map[snapshot.Domain][2]uint64, len(e.Domains))
+	for domain, entries := range e.Domains {
+		if declared, ok := e.Coverage[domain]; ok && declared != [2]uint64{} {
+			cov[domain] = declared
+			continue
+		}
+		var span [2]uint64
+		seen := false
+		for _, entry := range entries {
+			// Coverage is defined by the domain primary; the history and
+			// index files align to the same ranges but do not extend them.
+			if entry == nil || entry.Kind != snapshot.KindKV {
+				continue
+			}
+			if !seen || entry.FromStep < span[0] {
+				span[0] = entry.FromStep
+			}
+			if !seen || entry.ToStep > span[1] {
+				span[1] = entry.ToStep
+			}
+			seen = true
+		}
+		if seen {
+			cov[domain] = span
+		}
+	}
+	return cov
+}
+
+// votesOn reports whether a peer with this coverage is in the quorum for
+// entry. A quorum is taken among the peers that serve the range, so a peer
+// whose coverage excludes it was never qualified to vote and its silence
+// cannot veto. Files outside the domain axis keep the whole-population rule.
+func votesOn(coverage map[snapshot.Domain][2]uint64, entry *snapshot.FileEntry) bool {
+	if entry.Domain == "" || len(coverage) == 0 {
+		return true
+	}
+	span, ok := coverage[entry.Domain]
+	if !ok {
+		return false
+	}
+	return span[0] <= entry.FromStep && entry.ToStep <= span[1]
 }
 
 // computeCanonicalLocked builds the canonical set from per-peer manifests.
 // Zero trusted peers → empty canonical. One trusted peer → its manifest
 // (trivial quorum). More peers → intersection by name, with hash-match
 // gate rejecting divergent-hash files.
-func computeCanonicalLocked(peerManifests map[string]map[string]*snapshot.FileEntry) map[string]*snapshot.FileEntry {
+func computeCanonicalLocked(peerManifests map[string]map[string]*snapshot.FileEntry, peerCoverage map[string]map[snapshot.Domain][2]uint64) map[string]*snapshot.FileEntry {
 	out := make(map[string]*snapshot.FileEntry)
 	if len(peerManifests) == 0 {
 		return out
 	}
-	// Seed the candidate set from any one peer (map iteration is fine).
-	var seed map[string]*snapshot.FileEntry
+	// Every name any peer advertises is a candidate: a range only one peer
+	// serves still has a quorum, its own. Seeding from a single peer would
+	// lose the other peer's ranges entirely.
+	candidates := make(map[string]*snapshot.FileEntry)
 	for _, files := range peerManifests {
-		seed = files
-		break
-	}
-	// For each candidate name, verify every other peer also advertises
-	// it with the same TorrentHash. First mismatch → excluded.
-CANDIDATE:
-	for name, entry := range seed {
-		hash := entry.TorrentHash
-		for _, files := range peerManifests {
-			other, ok := files[name]
-			if !ok {
-				continue CANDIDATE
-			}
-			if other.TorrentHash != hash {
-				continue CANDIDATE
+		for name, entry := range files {
+			if _, dup := candidates[name]; !dup {
+				candidates[name] = entry
 			}
 		}
-		out[name] = entry
+	}
+	for name, entry := range candidates {
+		if isUnanimouslyAdvertisedLocked(entry, peerManifests, peerCoverage) {
+			out[name] = entry
+		}
 	}
 	return out
 }
@@ -668,6 +720,7 @@ func NewWithStorage(bus event.EventBus, storage Storage, logger log.Logger) *Orc
 		redownloadTimers:   make(map[string]*time.Timer),
 		redownloadAttempts: make(map[string]int),
 		peerManifests:      make(map[string]map[string]*snapshot.FileEntry),
+		peerCoverage:       make(map[string]map[snapshot.Domain][2]uint64),
 		canonical:          make(map[string]*snapshot.FileEntry),
 		canonicalDebounce:  defaultCanonicalDebounce,
 		stateDomainsSeen:   make(map[snapshot.Domain]struct{}),
@@ -875,6 +928,7 @@ func (o *Orchestrator) onPeerManifestReceived(e PeerManifestReceived) {
 		}
 		o.peerMu.Lock()
 		o.peerManifests[e.PeerID] = files
+		o.peerCoverage[e.PeerID] = effectiveCoverage(e)
 		o.scheduleCanonicalRecomputeLocked()
 		o.peerMu.Unlock()
 	}
@@ -1087,7 +1141,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 		if inv != nil && inv.IsProducing(entry.Name) {
 			continue
 		}
-		if gateOnCanonical && !isUnanimouslyAdvertisedLocked(entry, o.peerManifests) {
+		if gateOnCanonical && !isUnanimouslyAdvertisedLocked(entry, o.peerManifests, o.peerCoverage) {
 			continue
 		}
 		role := fileRole(entry.Name)
@@ -1570,6 +1624,7 @@ func (o *Orchestrator) onPeerDeparted(e PeerDeparted) {
 	defer o.peerMu.Unlock()
 	if _, existed := o.peerManifests[e.PeerID]; existed {
 		delete(o.peerManifests, e.PeerID)
+		delete(o.peerCoverage, e.PeerID)
 		o.scheduleCanonicalRecomputeLocked()
 	}
 	for name, claim := range o.peerFiles {

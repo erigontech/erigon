@@ -73,6 +73,9 @@ func TestOrchestrator_CancelOnTransition_PendingRemovedFromCanonical_Fires(t *te
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { _, ok := o.Canonical()["X.kv"]; return !ok }, 2*time.Second, "X removed from canonical")
 
@@ -111,6 +114,9 @@ func TestOrchestrator_CancelOnTransition_NonPendingRemoved_NoEvent(t *testing.T)
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { _, ok := o.Canonical()["X.kv"]; return !ok }, 2*time.Second, "X removed from canonical")
 
@@ -132,6 +138,9 @@ func TestOrchestrator_CancelOnTransition_PeerDepartOrphansPending_Fires(t *testi
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return slices.Contains(getReqs(), "A.kv") }, 2*time.Second, "A.kv requested")
 	waitUntil(t, func() bool { _, ok := o.Canonical()["A.kv"]; return ok }, 2*time.Second, "canonical has A")
@@ -157,6 +166,9 @@ func TestOrchestrator_CancelOnTransition_ReAdvertiseRerequests(t *testing.T) {
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return slices.Contains(getReqs(), "A.kv") }, 2*time.Second, "A requested")
 
@@ -172,6 +184,9 @@ func TestOrchestrator_CancelOnTransition_ReAdvertiseRerequests(t *testing.T) {
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return len(getReqs()) > initialReqCount }, 2*time.Second, "A re-requested after cancel")
 	waitUntil(t, func() bool { _, ok := o.Canonical()["A.kv"]; return ok }, 2*time.Second, "canonical restored to include A")

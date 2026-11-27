@@ -70,6 +70,9 @@ func TestOrchestrator_Canonical_SinglePeerMirrors(t *testing.T) {
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return len(o.Canonical()) == 1 }, 2*time.Second, "canonical settles")
 	c := o.Canonical()
@@ -116,6 +119,9 @@ func TestOrchestrator_Canonical_TwoPeersIntersectionOnly(t *testing.T) {
 				fe("B.kv", snapshot.DomainCommitment, 1, 2, 0xB1),
 			},
 		},
+		// P2 serves steps 0-3 and does not have X, so it is a voter on
+		// X's range and its silence is a genuine disagreement.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool {
 		c := o.Canonical()
@@ -181,6 +187,9 @@ func TestOrchestrator_Canonical_PeerJoinShrinksAndFiresChanged(t *testing.T) {
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return len(o.Canonical()) == 1 }, 2*time.Second, "canonical shrinks to {A}")
 
@@ -216,6 +225,9 @@ func TestOrchestrator_Canonical_PeerDepartsGrowsAndFires(t *testing.T) {
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
+		// Declares it serves X's range too, so being silent about X is a
+		// disagreement rather than a range it never claimed.
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return len(o.Canonical()) == 1 }, 2*time.Second, "canonical = {A} with both peers")
 
@@ -325,4 +337,69 @@ func TestOrchestrator_AdvertisedEntries_UnionNotIntersection(t *testing.T) {
 		a := o.AdvertisedEntries()
 		return len(a) == 2 && a["A.kv"] != nil && a["X.kv"] != nil
 	}, 2*time.Second, "X is served by one peer, so it is available")
+}
+
+// A quorum is taken among the peers that serve a range. A minimal-prune
+// publisher and an archive publisher cover different ranges by design, so
+// counting a peer's silence about a range it never claimed as disagreement
+// intersects complementary publishers down to nothing.
+func TestOrchestrator_Canonical_PeerOutsideItsCoverageDoesNotVeto(t *testing.T) {
+	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
+
+	// P1 serves the whole span and holds both files.
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {
+				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
+				fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1),
+			},
+		},
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
+	})
+	// P2 serves only the tail of the span, so it has nothing to say about X.
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P2",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
+		},
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 1}},
+	})
+
+	waitUntil(t, func() bool {
+		c := o.Canonical()
+		return len(c) == 2 && c["A.kv"] != nil && c["X.kv"] != nil
+	}, 2*time.Second, "X stays canonical on P1's own quorum; A is agreed by both")
+}
+
+// Coverage is read off the advertised ranges when a peer declares none, so a
+// manifest from before the field existed keeps the whole-population rule.
+func TestOrchestrator_Canonical_UndeclaredCoverageFallsBackToAdvertised(t *testing.T) {
+	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
+
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {
+				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
+				fe("B.kv", snapshot.DomainCommitment, 1, 2, 0xB1),
+			},
+		},
+	})
+	// Same span, divergent hash on B — a disagreement between peers that
+	// both cover it, which still excludes the file.
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P2",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {
+				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
+				fe("B.kv", snapshot.DomainCommitment, 1, 2, 0xB2),
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		c := o.Canonical()
+		return len(c) == 1 && c["A.kv"] != nil && c["B.kv"] == nil
+	}, 2*time.Second, "divergent hash still excludes B")
 }

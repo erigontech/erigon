@@ -54,12 +54,15 @@ func captureRequests(t *testing.T, bus interface {
 func TestOrchestrator_CanonicalGate_PostSettleRejectsNonCanonicalFile(t *testing.T) {
 	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
 
-	// Establish canonical with {A.kv} — both peers agree, only A.
+	// Establish canonical with {A.kv} — both peers agree, only A. Both
+	// declare they serve steps 0-3, so each is a voter on anything either
+	// one later advertises in that span.
 	m := map[snapshot.Domain][]*snapshot.FileEntry{
 		snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 	}
-	bus.Publish(PeerManifestReceived{PeerID: "P1", Domains: m})
-	bus.Publish(PeerManifestReceived{PeerID: "P2", Domains: m})
+	cov := map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}}
+	bus.Publish(PeerManifestReceived{PeerID: "P1", Domains: m, Coverage: cov})
+	bus.Publish(PeerManifestReceived{PeerID: "P2", Domains: m, Coverage: cov})
 	waitUntil(t, func() bool { return len(o.Canonical()) == 1 }, 2*time.Second, "canonical settled at {A}")
 
 	// Now record only NEW requests going forward — subscribe after settle.
@@ -76,6 +79,7 @@ func TestOrchestrator_CanonicalGate_PostSettleRejectsNonCanonicalFile(t *testing
 				fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1),
 			},
 		},
+		Coverage: cov,
 	})
 	time.Sleep(100 * time.Millisecond)
 

@@ -68,6 +68,12 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 			if len(entries) > 0 {
 				out.Domains[domain] = entries
 			}
+			if dm.Coverage != [2]uint64{} {
+				if out.Coverage == nil {
+					out.Coverage = make(map[snapshot.Domain][2]uint64, len(m.Domains))
+				}
+				out.Coverage[domain] = dm.Coverage
+			}
 		}
 	}
 
