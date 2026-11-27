@@ -23,14 +23,29 @@ import (
 )
 
 func TestParallelHubCreditMatchesSerial(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		balance uint64
+	}{
+		{"credit", []byte{0x00}, 120},
+		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120},
+		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc.code, tc.balance) })
+	}
+}
+
+func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64) {
+	t.Helper()
 	const n = 20
 	oldWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
 	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = oldWorkers })
 	ethconfig.Defaults.Sync.ExecWorkerCount = 8
 	hub := common.HexToAddress("0x00000000000000000000000000000000000000d3")
 	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, hub[:]...)
-	code = append(code, 0x61, 0x27, 0x10, 0xf1, 0x50, 0x00)
-	alloc := types.GenesisAlloc{hub: {Balance: big.NewInt(100), Code: []byte{0x00}}}
+	code = append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
+	alloc := types.GenesisAlloc{hub: {Balance: big.NewInt(100), Code: hubCode}}
 	keys := make([]*ecdsa.PrivateKey, n)
 	routers := make([]common.Address, n)
 	for i := range n {
@@ -57,7 +72,8 @@ func TestParallelHubCreditMatchesSerial(t *testing.T) {
 	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
 		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(hub))
 		require.NoError(t, err)
-		require.Equal(t, uint64(100+n), account.Balance.Uint64())
+		require.NotNil(t, account)
+		require.Equal(t, expectedBalance, account.Balance.Uint64())
 		history, _, err := rawdb.ReadDBCommitmentHistoryEnabled(tx)
 		require.NoError(t, err)
 		actual, err := m.ReceiptsReader.GetReceipts(context.Background(), config, tx, blocks.Blocks[0], eth.ReceiptsOpts{CommitmentHistoryEnabled: history})

@@ -65,3 +65,51 @@ func TestParallelBalanceDeltaCredits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }
+
+func balanceCreditHubCode(t *testing.T, fx *blockreplay.Fixture, code []byte, gas uint64) {
+	t.Helper()
+	block, err := fx.Block()
+	require.NoError(t, err)
+	account := fx.Accounts[counterAddr]
+	account.CodeHash = crypto.Keccak256Hash(code)
+	fx.Accounts[counterAddr] = account
+	fx.Code[counterAddr] = code
+	receipts := make([]*types.Receipt, len(block.Transactions()))
+	for i := range receipts {
+		receipts[i] = &types.Receipt{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: uint64(i+1) * gas}
+	}
+	h := types.CopyHeader(block.HeaderNoCopy())
+	h.GasUsed = uint64(len(receipts)) * gas
+	updated := types.NewBlock(h, block.Transactions(), nil, receipts, block.Withdrawals(), nil)
+	var buf bytes.Buffer
+	require.NoError(t, updated.EncodeRLP(&buf))
+	fx.BlockRLP = buf.Bytes()
+}
+
+func TestParallelBalanceDeltaObservedCredit(t *testing.T) {
+	const txs = 20
+	fx := balanceCreditFixture(t, txs)
+	balanceCreditHubCode(t, fx, []byte{0x47, 0x50, 0x00}, 30326)
+	c := countPool(t)
+	err := runPoolReplay(t, context.Background(), fx, "16", func(r *state.ReaderV3) {
+		account, err := r.ReadAccountData(accounts.InternAddress(counterAddr))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, uint64(100+txs), account.Balance.Uint64())
+	})
+	require.NoError(t, err)
+	require.Greater(t, c.runs(), 1, "an observed balance must re-run")
+}
+
+func TestParallelBalanceDeltaRevertedCredit(t *testing.T) {
+	const txs = 20
+	fx := balanceCreditFixture(t, txs)
+	balanceCreditHubCode(t, fx, []byte{0x5f, 0x5f, 0xfd}, 30323)
+	err := runPoolReplay(t, context.Background(), fx, "16", func(r *state.ReaderV3) {
+		account, err := r.ReadAccountData(accounts.InternAddress(counterAddr))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, uint64(100), account.Balance.Uint64())
+	})
+	require.NoError(t, err)
+}
