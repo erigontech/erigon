@@ -29,19 +29,21 @@ func TestParallelHubCreditMatchesSerial(t *testing.T) {
 		balance  uint64
 		coinbase bool
 		nonce    uint64
+		feeFirst bool
 	}{
-		{"credit", []byte{0x00}, 120, false, 0},
-		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120, false, 0},
-		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100, false, 0},
-		{"coinbase", []byte{0x00}, 120, true, 0},
-		{"coinbase-eoa", nil, 120, true, 1},
-		{"coinbase-eoa-zero-nonce", nil, 120, true, 0},
+		{"credit", []byte{0x00}, 120, false, 0, false},
+		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120, false, 0, false},
+		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100, false, 0, false},
+		{"coinbase", []byte{0x00}, 120, true, 0, false},
+		{"coinbase-eoa", nil, 120, true, 1, false},
+		{"coinbase-eoa-zero-nonce", nil, 120, true, 0, false},
+		{"coinbase-after-fee", []byte{0x00}, 119, true, 0, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc.code, tc.balance, tc.coinbase, tc.nonce) })
+		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc.code, tc.balance, tc.coinbase, tc.nonce, tc.feeFirst) })
 	}
 }
 
-func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64, coinbase bool, nonce uint64) {
+func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64, coinbase bool, nonce uint64, feeFirst bool) {
 	t.Helper()
 	const n = 20
 	oldWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
@@ -59,7 +61,11 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 		keys[i] = key
 		alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 		routers[i] = common.BigToAddress(big.NewInt(int64(0x6e0000 + i)))
-		alloc[routers[i]] = types.GenesisAccount{Balance: big.NewInt(100), Code: code}
+		routerCode := code
+		if feeFirst && i == 0 {
+			routerCode = []byte{0x00}
+		}
+		alloc[routers[i]] = types.GenesisAccount{Balance: big.NewInt(100), Code: routerCode}
 	}
 	config := chain.TestChainOsakaConfig
 	m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
@@ -91,6 +97,11 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 		require.NoError(t, err)
 		require.Len(t, actual, n)
 		for i := range n {
+			serialReceipt, err := blocks.Receipts[0][i].MarshalBinary()
+			require.NoError(t, err)
+			parallelReceipt, err := actual[i].MarshalBinary()
+			require.NoError(t, err)
+			require.Equal(t, serialReceipt, parallelReceipt)
 			require.Equal(t, blocks.Receipts[0][i].Status, actual[i].Status)
 			require.Equal(t, blocks.Receipts[0][i].CumulativeGasUsed, actual[i].CumulativeGasUsed)
 			require.Equal(t, blocks.Receipts[0][i].Logs, actual[i].Logs)

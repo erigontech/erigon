@@ -2143,9 +2143,11 @@ func (result *execResult) calcFees(
 			// a freshly-credited coinbase and Empty() returns true — charging a stale
 			// CallNewAccountGas for a mid-tx CALL-with-value to the coinbase.
 			cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
-			// A live coinbase can keep its account record when the balance credit is deferred.
+			// A live coinbase can keep its existing account record.
 			_, cbDeferred := result.DeferredCredits[result.Coinbase]
-			skipAddress := (vm.HasBAL && !cbOverride || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
+			_, cbNonceWritten := result.TxOut.GetNonce(result.Coinbase)
+			stableCoinbase := burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
+			skipAddress := ((vm.HasBAL || stableCoinbase) && !cbOverride || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
 			addrAcc := &accounts.Account{Balance: newCoinbaseBalance}
 			if coinbaseAcc != nil && !coinbaseNetDestructed {
 				addrAcc.Nonce = coinbaseAcc.Nonce
