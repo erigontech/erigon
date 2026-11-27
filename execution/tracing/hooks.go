@@ -62,8 +62,8 @@ type VMContext struct {
 	Time        uint64
 	Random      *common.Hash
 	// Effective txn gas price
-	GasPrice        uint256.Int
-	ChainConfig     *chain.Config
+	GasPrice         uint256.Int
+	ChainConfig      *chain.Config
 	TransactionState TransactionState
 
 	// Rules is the resolved rule set the EVM ran under. Tracers classify

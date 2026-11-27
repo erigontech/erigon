@@ -899,15 +899,15 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
 		rules.ChainID = rules.ChainID.Clone()
 	}
 	return &tracing.VMContext{
-		Coinbase:        evm.Context.Coinbase,
-		BlockNumber:     evm.Context.BlockNumber,
-		Time:            evm.Context.Time,
-		Random:          evm.Context.PrevRanDao,
-		GasPrice:        evm.TxContext.GasPrice,
-		ChainConfig:     evm.ChainConfig(),
+		Coinbase:         evm.Context.Coinbase,
+		BlockNumber:      evm.Context.BlockNumber,
+		Time:             evm.Context.Time,
+		Random:           evm.Context.PrevRanDao,
+		GasPrice:         evm.TxContext.GasPrice,
+		ChainConfig:      evm.ChainConfig(),
 		TransactionState: evm.TransactionState(),
-		Rules:           &rules,
-		TxHash:          evm.TxHash,
+		Rules:            &rules,
+		TxHash:           evm.TxHash,
 	}
 }
 

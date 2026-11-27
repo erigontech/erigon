@@ -479,13 +479,13 @@ func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, 
 		execCtx := evmtypes.BlockContext{BlockNumber: header.Number.Uint64(), Time: header.Time}
 		// GasPrice is intentionally zero — system calls have no gas price.
 		vmContext = &tracing.VMContext{
-			Coinbase:        accounts.InternAddress(header.Coinbase),
-			BlockNumber:     header.Number.Uint64(),
-			Time:            header.Time,
-			Random:          &random,
-			ChainConfig:     config,
+			Coinbase:         accounts.InternAddress(header.Coinbase),
+			BlockNumber:      header.Number.Uint64(),
+			Time:             header.Time,
+			Random:           &random,
+			ChainConfig:      config,
 			TransactionState: state,
-			Rules:           execCtx.Rules(config),
+			Rules:            execCtx.Rules(config),
 		}
 	}
 	if config.IsCancun(header.Time) && header.ParentBeaconBlockRoot != nil {

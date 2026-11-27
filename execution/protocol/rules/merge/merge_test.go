@@ -174,7 +174,7 @@ func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
 		return nil, nil
 	}
 	var intraBlockState state.TransactionState // don't care
-	var tracer tracing.Hooks                  // don't care
+	var tracer tracing.Hooks                   // don't care
 	var eth1Engine rules.Engine
 	mergeEngine := New(eth1Engine)
 	err := mergeEngine.Initialize(chainConfig, chainReader, header, &intraBlockState, systemCallCustom, logger, &tracer)

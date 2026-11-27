@@ -170,7 +170,7 @@ func (al accessList) accessListSorted() types.AccessList {
 type AccessListTracer struct {
 	excl               map[common.Address]struct{} // Set of account to exclude from the list
 	list               accessList                  // Set of accounts and storage slots touched
-	state              *state.TransactionState      // State for nonce calculation of created contracts
+	state              *state.TransactionState     // State for nonce calculation of created contracts
 	createdContracts   map[common.Address]struct{} // Set of all addresses of contracts created during txn execution
 	usedBeforeCreation map[common.Address]struct{} // Set of all contract addresses first used before creation
 }
