@@ -23,7 +23,9 @@ import (
 	"math"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -302,7 +304,8 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	}
 
 	t.Parallel()
-	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), 10)
+	const aggStep = 10
+	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), aggStep)
 
 	rwTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
@@ -384,34 +387,58 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		return false
 	}
 
+	var notifyMu sync.Mutex
 	onChangeCalls, onDelCalls := 0, 0
+	var announced, deleted, firstChange, firstDelete []string
 	agg.OnFilesChange(func(newFiles []string) {
 		if len(newFiles) == 0 {
 			return
 		}
 
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
 		onChangeCalls++
+		announced = append(announced, newFiles...)
 		if onChangeCalls == 1 {
-			mustSeeFile(newFiles, "domain", "accounts.0-64.kv")
-			require.False(t, filepath.IsAbs(newFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+			firstChange = slices.Clone(newFiles)
 		}
 	}, func(deletedFiles []string) {
 		if len(deletedFiles) == 0 {
 			return
 		}
 
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
 		onDelCalls++
+		deleted = append(deleted, deletedFiles...)
 		if onDelCalls == 1 {
-			mustSeeFile(deletedFiles, "history", "accounts.0-1.v")
-			mustSeeFile(deletedFiles, "accessor", "accounts.0-1.vi")
-			require.False(t, filepath.IsAbs(deletedFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+			firstDelete = slices.Clone(deletedFiles)
 		}
 	})
 
 	err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
 	require.NoError(t, err)
-	require.Equal(t, 6, onChangeCalls)
+
+	// Every file written to disk is announced, not only merged ones, so a
+	// step's build notifies as well as a merge round. The merge rounds are
+	// the domain and the history/index halves of ranges 0-64, 64-96, 96-100.
+	const mergeRounds = 6
+	require.Equal(t, int(txs/aggStep)+mergeRounds, onChangeCalls)
 	require.Equal(t, 7, onDelCalls)
+
+	// The first notification is the first step's build; the merged files
+	// arrive later in the run but must still be announced.
+	require.True(t, mustSeeFile(firstChange, "domain", "accounts.0-1.kv"))
+	require.False(t, filepath.IsAbs(firstChange[0])) // relative to the snapshots dir
+	require.True(t, mustSeeFile(announced, "domain", "accounts.0-64.kv"))
+
+	// Deletions are batched per merge round, so the per-step history and
+	// accessor files the merge replaced are announced by a later round than
+	// the domain files. What matters is that every one of them is announced.
+	require.False(t, filepath.IsAbs(firstDelete[0]))
+	require.True(t, mustSeeFile(deleted, "domain", "accounts.0-1.kv"))
+	require.True(t, mustSeeFile(deleted, "history", "accounts.0-1.v"))
+	require.True(t, mustSeeFile(deleted, "accessor", "accounts.0-1.vi"))
 
 	{ //prune
 		rwTx, err = db.BeginTemporalRw(t.Context())
