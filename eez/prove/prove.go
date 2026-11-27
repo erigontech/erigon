@@ -121,9 +121,11 @@ type Client struct {
 	lock chan struct{}
 	// endedAt is when the client last ended a stream.
 	endedAt atomic.Int64
-	// Guarded by lock.
-	sess    *retained
-	request uint64
+	// Guarded by lock. lockstep is set once the prover refused requests
+	// sent ahead.
+	sess     *retained
+	request  uint64
+	lockstep bool
 }
 
 // Dial returns a client of the prover at url, http://host:port or

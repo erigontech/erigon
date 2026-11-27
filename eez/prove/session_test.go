@@ -24,7 +24,9 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -484,4 +486,121 @@ func TestProveNamesNoEffectOutsideFinalize(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	_, ok := Refusal(err)
 	require.False(t, ok, "a block's rejection")
+}
+
+// long is a window of n blocks on f's anchor, each a copy of f's first block
+// at its height, linked as a chain.
+func (f *fixture) long(n int) *Window {
+	blocks := map[uint64]*types.Block{}
+	parent := f.anchor.Hash()
+	first := f.blocks[f.From]
+	w := f.window()
+	w.To, w.Hashes = f.From+uint64(n)-1, nil
+	for number := f.From; number <= w.To; number++ {
+		h := types.CopyHeader(first.Header())
+		h.Number.SetUint64(number)
+		h.ParentHash = parent
+		blocks[number] = first.WithSeal(h)
+		parent = blocks[number].Hash()
+		w.Hashes = append(w.Hashes, parent)
+	}
+	w.Block = func(_ context.Context, n uint64) (*types.Block, *Witness, error) {
+		return blocks[n], f.wit[f.From], nil
+	}
+	return w
+}
+
+// pipe serves sessions reading requests as they arrive. Before the first
+// block it waits for hold requests to be outstanding; a block that finds
+// more than limit outstanding is refused with RESOURCE_EXHAUSTED.
+type pipe struct {
+	*sessions
+	hold, limit int
+	// most is the most requests outstanding at a block.
+	most atomic.Int64
+}
+
+func (p *pipe) ProveStream(s provepb.Prover_ProveStreamServer) error {
+	p.mu.Lock()
+	index := len(p.streams)
+	p.streams = append(p.streams, nil)
+	p.mu.Unlock()
+	var received atomic.Int64
+	frames := make(chan *provepb.ClientFrame, 1024)
+	go func() {
+		defer close(frames)
+		for {
+			f, err := s.Recv()
+			if err != nil {
+				return
+			}
+			received.Add(1)
+			frames <- f
+		}
+	}()
+	var bound []byte
+	answered, first := int64(0), true
+	for f := range frames {
+		if f.GetBlock() != nil {
+			if first && p.hold > 0 {
+				for deadline := time.Now().Add(time.Second); received.Load()-answered < int64(p.hold) && time.Now().Before(deadline); {
+					time.Sleep(time.Millisecond)
+				}
+				// Time for a request beyond the bound to arrive.
+				time.Sleep(50 * time.Millisecond)
+			}
+			first = false
+			out := received.Load() - answered
+			for m := p.most.Load(); out > m && !p.most.CompareAndSwap(m, out); m = p.most.Load() {
+			}
+			if p.limit > 0 && out > int64(p.limit) {
+				p.mu.Lock()
+				r := reject(&provepb.ServerFrame{RequestId: f.RequestId, SessionId: bound, Epoch: p.held[string(bound)].epoch}, codes.ResourceExhausted, p.held[string(bound)])
+				p.mu.Unlock()
+				answered++
+				if err := s.Send(r); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		p.mu.Lock()
+		p.streams[index] = append(p.streams[index], f)
+		r, done := p.serve(f, &bound)
+		p.mu.Unlock()
+		answered++
+		if err := s.Send(r); err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
+	return nil
+}
+
+// TestProvePipelinesTheWindow: the window's requests go out ahead of their
+// replies, 8 of them at most, as the reference composer sends them.
+func TestProvePipelinesTheWindow(t *testing.T) {
+	f := anchor402(t)
+	p := &pipe{sessions: newSessions(f.proves), hold: 8}
+	cl := dial(t, serve(t, p), f)
+	proveOK(t, cl, f, f.long(20))
+	require.EqualValues(t, 8, p.most.Load())
+	require.Len(t, p.stream(0), 22)
+}
+
+// TestProveSendsOneAtATimeToAProverThatAsks: a prover refusing requests sent
+// ahead has the window sent again on a new session, one request at a time,
+// and every later one.
+func TestProveSendsOneAtATimeToAProverThatAsks(t *testing.T) {
+	f := anchor402(t)
+	p := &pipe{sessions: newSessions(f.proves), hold: 2, limit: 1}
+	cl := dial(t, serve(t, p), f)
+	proveOK(t, cl, f, f.long(12))
+	require.True(t, cl.lockstep)
+	require.Equal(t, 2, p.count(), "the refused session, then the new one")
+	last := p.stream(p.count() - 1)
+	require.Equal(t, "begin", kinds(last)[0])
+	require.Len(t, last, 14)
 }

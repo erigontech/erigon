@@ -303,6 +303,11 @@ func (p *prover) ProveStream(s provepb.Prover_ProveStreamServer) error {
 			}
 		}
 		if err := s.Send(r); err != nil {
+			// The client ended the stream while requests sent ahead were
+			// answered.
+			p.mu.Lock()
+			p.aborted++
+			p.mu.Unlock()
 			return err
 		}
 		if done {
@@ -630,7 +635,7 @@ func TestProveWaitsForEachReply(t *testing.T) {
 	defer func(d time.Duration) { exchange = d }(exchange)
 	exchange = 200 * time.Millisecond
 	p := &prover{answer: f.proves, reply: func(i int, _ *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
-		if i == 2 {
+		if i >= 2 {
 			return nil, nil
 		}
 		return r, nil

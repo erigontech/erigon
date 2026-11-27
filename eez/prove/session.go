@@ -37,8 +37,9 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// depth bounds the requests outstanding on a stream.
-const depth = 1
+// depth bounds the requests outstanding on a stream, as the reference
+// composer bounds them (control-RPC SPEC §4, §5).
+const depth = 8
 
 // cursor is a block of a session's validated prefix.
 type cursor struct {
@@ -424,6 +425,9 @@ func (c *Client) discard() {
 	}
 	a := s.live
 	defer a.end(nil)
+	if a.ended() != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.life, min(exchange, time.Second))
 	defer cancel()
 	out, err := c.exchange(ctx, a, s.id, s.epoch, 1, 1, func(context.Context, int) (*pending, error) {
@@ -510,7 +514,11 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 	terminal := w.Hashes[len(w.Hashes)-1]
 	n := int(w.To-from+1) + 1
 	parent := a.cursor.hash
-	return c.exchange(ctx, a, s.id, s.epoch, depth, n, func(ctx context.Context, i int) (*pending, error) {
+	width := depth
+	if c.lockstep {
+		width = 1
+	}
+	return c.exchange(ctx, a, s.id, s.epoch, width, n, func(ctx context.Context, i int) (*pending, error) {
 		if i == n-1 {
 			return &pending{frame: &provepb.ClientFrame{Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
 				FromBlock: w.From, ToBlock: w.To, TerminalHash: terminal[:], Settlement: settlement,
@@ -585,6 +593,12 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 		case code == codes.ResourceExhausted && !began && retry:
 			// An abandoned prefix the session holds may fill its quota.
 			c.log().Debug("[eez] prover session over its limits, beginning another", "event", "eez.prover_client.session.fallback", "op", out.req.name(), "code", code)
+			c.discard()
+			continue
+		case code == codes.ResourceExhausted && out.req.block != nil && !c.lockstep && retry:
+			// A prover taking one request at a time.
+			c.log().Info("[eez] prover refuses requests sent ahead, sending one at a time", "event", "eez.prover_client.lockstep", "code", code)
+			c.lockstep = true
 			c.discard()
 			continue
 		case a.ended() != nil:
