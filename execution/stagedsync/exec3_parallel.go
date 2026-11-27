@@ -1874,13 +1874,10 @@ type execResult struct {
 	cumulativeBlobGasUsed uint64
 }
 
-// isFeeRecipient reports addresses whose writes remain provisional until ordered finalization.
-func (be *blockExecutor) isFeeRecipient(result *execResult) func(accounts.Address) bool {
+// isProvisionalFeeRecipient reports addresses whose writes remain provisional until ordered finalization.
+func (be *blockExecutor) isProvisionalFeeRecipient(result *execResult) func(accounts.Address) bool {
 	burnt := result.ExecutionResult.BurntContractAddress
-	return func(addr accounts.Address) bool {
-		_, deferred := result.DeferredCredits[addr]
-		return addr == be.coinbase || addr == burnt || deferred
-	}
+	return func(addr accounts.Address) bool { return addr == be.coinbase || addr == burnt }
 }
 
 func (result *execResult) finalize(cumulativeGasUsed uint64, firstLogIndex uint32, engine rules.Engine, vm *state.VersionMap, stateReader state.StateReader) (*types.Receipt, state.ReadSet, *state.WriteSet, error) {
@@ -3294,7 +3291,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				if txVersion.TxIndex < 0 || be.tasks[tx].Task.IsBlockEnd() {
 					be.versionMap.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
 				} else {
-					be.versionMap.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
+					be.versionMap.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isProvisionalFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
 				be.signalValidated(tx)

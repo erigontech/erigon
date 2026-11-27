@@ -1560,7 +1560,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
+		vm.MarkWritesValidated(r.TxOut, be.isProvisionalFeeRecipient(r))
 
 		for addr, want := range map[accounts.Address]int{
 			s.coinbase:  state.MVReadResultDependency,
@@ -1587,7 +1587,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
+		vm.MarkWritesValidated(r.TxOut, be.isProvisionalFeeRecipient(r))
 		_, res, ok := vm.ReadSelfDestruct(s.burntAddr, 1)
 		require.True(t, ok)
 		require.Equal(t, state.MVReadResultDependency, res.Status())
@@ -1894,4 +1894,21 @@ func TestCalcFees_RemovedContractBurntIsContractRemoval(t *testing.T) {
 	writes, err := result.calcFees(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	requireContractRemoval(t, writes, burnt)
+}
+
+func TestValidatedDeferredCreditDoesNotHoldStorage(t *testing.T) {
+	s := londonTransferScenario()
+	hub := fAddr("deferred-hub")
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	r := s.buildExecResult()
+	r.DeferredCredits = map[accounts.Address]uint256.Int{hub: *uint256.NewInt(1)}
+	r.TxOut = newWS().stor(hub, key, state.Version{TxIndex: 0}, *uint256.NewInt(7)).build()
+	vm := state.NewVersionMap(nil)
+	vm.FlushWrites(r.TxOut, false)
+	be := &blockExecutor{coinbase: s.coinbase}
+	vm.MarkWritesValidated(r.TxOut, be.isProvisionalFeeRecipient(r))
+	value, result, ok := vm.ReadStorage(hub, key, 1)
+	require.True(t, ok)
+	require.Equal(t, uint64(7), value.Uint64())
+	require.Equal(t, state.MVReadResultValidated, result.Status())
 }

@@ -416,6 +416,7 @@ func TestJournalRevert_DeferredCredit(t *testing.T) {
 	got, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(107), got)
+	require.Empty(t, ibs.DeferredCredits())
 	ibs.RevertToSnapshot(inner, nil)
 	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])
 	ibs.RevertToSnapshot(snap, nil)

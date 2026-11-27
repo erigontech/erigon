@@ -1705,22 +1705,22 @@ func (vm *VersionMap) MarkWritesComplete(writes *WriteSet) {
 // are left Estimate, so readers keep pausing until the seal. calcFees credits its fee, and
 // may undo its EIP-161 removal, at the same version; while its SelfDestruct cell is Estimate,
 // a reader cannot tell that the destruct wipes the tx's other writes.
-func (vm *VersionMap) MarkWritesValidated(writes *WriteSet, isFeeRecipient func(accounts.Address) bool) {
-	vm.markWrites(writes, FlagValidated, isFeeRecipient)
+func (vm *VersionMap) MarkWritesValidated(writes *WriteSet, holdFeeRecipient func(accounts.Address) bool) {
+	vm.markWrites(writes, FlagValidated, holdFeeRecipient)
 }
 
 type cellMarks struct {
-	vm     *VersionMap
-	flag   statusFlag
-	fee    func(accounts.Address) bool
-	locked map[accounts.Address]struct{}
+	vm               *VersionMap
+	flag             statusFlag
+	holdFeeRecipient func(accounts.Address) bool
+	locked           map[accounts.Address]struct{}
 }
 
-func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipient func(accounts.Address) bool) {
+func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, holdFeeRecipient func(accounts.Address) bool) {
 	if writes == nil {
 		return
 	}
-	m := cellMarks{vm: vm, flag: flag, fee: isFeeRecipient}
+	m := cellMarks{vm: vm, flag: flag, holdFeeRecipient: holdFeeRecipient}
 	for addr, vw := range writes.address {
 		markCell(&m, addr, vw)
 	}
@@ -1764,7 +1764,7 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 }
 
 func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T]) {
-	if m.fee != nil && m.fee(addr) {
+	if m.holdFeeRecipient != nil && m.holdFeeRecipient(addr) {
 		return
 	}
 	c, e := vw.cell, vw.entry
