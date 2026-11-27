@@ -129,6 +129,19 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 			case settleGood, settleFailed:
 				continue
 			}
+			// A block range above the newest commitment anchor has no
+			// (step, block) binding, and lifecycle.runBlockGroup advances
+			// block files only once one reaches into their range. Block
+			// retirement follows the chain tip while commitment steps close
+			// on txNum boundaries, so a freshly-synced publisher holds such
+			// ranges as a matter of course. They settle when a later step
+			// closes and join the manifest it produces; waiting for that
+			// here holds the first manifest for a step boundary.
+			if key := f.BlockKey(); !key.IsZero() {
+				if anchor, any := p.Inventory.NewestBlockAnchor(); any && key.FromBlock > anchor {
+					continue
+				}
+			}
 			state, haveState := p.Inventory.LifecycleState(name)
 			if haveState && state >= snapshot.LifecycleAdvertisable {
 				status[name] = settleGood

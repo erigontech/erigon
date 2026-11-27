@@ -224,3 +224,48 @@ func startWatcher(t *testing.T, p *Provider, downloadsComplete <-chan struct{}, 
 		<-done
 	})
 }
+
+// Block retirement follows the chain tip; commitment steps close on txNum
+// boundaries. So a publisher that has just synced routinely holds block ranges
+// above its newest commitment anchor, and those have no (step, block) binding
+// to advance on — lifecycle.runBlockGroup leaves them where they are until a
+// later step closes. Holding the first manifest for them means waiting out a
+// step boundary, which on a live chain is far longer than any caller's bound.
+func TestWatchInitialValidation_DoesNotWaitForABlockRangeWithNoBinding(t *testing.T) {
+	old := initialValidationPollInterval
+	initialValidationPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { initialValidationPollInterval = old })
+
+	bus := event.NewEventBus(nil)
+	inv := snapshot.NewInventory()
+
+	bound := "v1-004094-004095-headers.seg"   // covered by the anchor below
+	unbound := "v1-004095-004096-headers.seg" // starts past every anchor
+	for _, n := range []string{bound, unbound} {
+		e := &snapshot.FileEntry{Name: n, Local: true}
+		snapshot.PopulateFromName(e)
+		require.NoError(t, inv.AddFile(e))
+	}
+	// The newest commitment anchor sits inside the first range.
+	inv.RegisterStepBlockBoundary(395, 4094489)
+	inv.AdvanceTo(bound, snapshot.LifecycleAdvertisable)
+
+	p := &Provider{
+		eventBus:        bus,
+		Inventory:       inv,
+		LifecycleDriver: &lifecycle.Driver{Inv: inv},
+		logger:          log.Root(),
+	}
+
+	var done atomic.Int32
+	require.NoError(t, bus.Subscribe(func(flow.InitialValidationComplete) { done.Add(1) }))
+
+	downloadsComplete := make(chan struct{})
+	initialSet := map[string]struct{}{bound: {}, unbound: {}}
+	startWatcher(t, p, downloadsComplete, initialSet)
+	close(downloadsComplete)
+
+	require.Eventually(t, func() bool { return done.Load() == 1 },
+		2*time.Second, 10*time.Millisecond,
+		"the gate must not wait on a block range whose binding needs a step that has not closed")
+}

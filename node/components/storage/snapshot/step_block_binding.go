@@ -106,3 +106,21 @@ func (inv *Inventory) StepBlockBoundaries() []StepBlockBoundary {
 	}
 	return out
 }
+
+// NewestBlockAnchor returns the highest block any registered binding anchors
+// to. A block range starting past it has no binding yet and cannot get one
+// until a later commitment step closes. Reports false when nothing is bound,
+// which is a different state from "everything is past the anchor".
+func (inv *Inventory) NewestBlockAnchor() (uint64, bool) {
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+	var newest uint64
+	found := false
+	for _, b := range inv.stepBlockBoundaries {
+		if !found || b > newest {
+			newest = b
+			found = true
+		}
+	}
+	return newest, found
+}
