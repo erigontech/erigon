@@ -82,9 +82,8 @@ func ExecuteBlockEphemerally(
 	logger log.Logger,
 ) (res *EphemeralExecResult, executeBlockErr error) {
 	defer blockExecutionTimer.ObserveDuration(time.Now())
-	ibs := state.New(stateReader)
-	defer ibs.Close()
-	ibs.SetHooks(vmConfig.Tracer)
+	bs := state.NewBlockState(nil)
+	blockTracer := vmConfig.Tracer
 	header := block.Header()
 	blockNum := block.NumberU64()
 	blockContext := NewEVMBlockContext(header, GetHashFn(header, nil), engine, accounts.NilAddress, chainConfig)
@@ -92,7 +91,7 @@ func ExecuteBlockEphemerally(
 	_, noopWriter := stateWriter.(*state.NoopWriter)
 	writesState := stateWriter != nil && !noopWriter
 	// endPhase writes the finished phase to stateWriter and publishes it to the version map for the next one.
-	endPhase := func() error {
+	endPhase := func(ibs *state.TransactionState) error {
 		writes, err := ibs.FinalizedWrites(blockRules)
 		if err != nil {
 			return err
@@ -126,32 +125,36 @@ func ExecuteBlockEphemerally(
 		}()
 	}
 
-	ibs.SetTxContext(blockNum, -1)
-	ibs.ResetTxLogs()
-	if err := InitializeBlockExecution(engine, chainReader, block.Header(), chainConfig, ibs, logger, vmConfig.Tracer); err != nil {
+	startState := state.AcquireExec(stateReader, bs, blockNum, -1)
+	startState.SetHooks(blockTracer)
+	if err := InitializeBlockExecution(engine, chainReader, block.Header(), chainConfig, startState, logger, vmConfig.Tracer); err != nil {
+		state.ReleaseExec(startState)
 		return nil, err
 	}
-	if err := endPhase(); err != nil {
+	if err := endPhase(startState); err != nil {
+		state.ReleaseExec(startState)
 		return nil, fmt.Errorf("init of block %d: %w", blockNum, err)
 	}
+	state.ReleaseExec(startState)
 
 	var rejectedTxs []*RejectedTx
 	includedTxs := make(types.Transactions, 0, block.Transactions().Len())
 	receipts := make(types.Receipts, 0, block.Transactions().Len())
 
 	for i, txn := range block.Transactions() {
-		ibs.SetTxContext(blockNum, i)
-		ibs.ResetTxLogs()
+		cur := state.AcquireExec(stateReader, bs, blockNum, i)
+		cur.SetHooks(blockTracer)
 		writeTrace := false
 		if vmConfig.Tracer == nil && getTracer != nil {
 			tracer, err := getTracer(i, txn.Hash())
 			if err != nil {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not obtain tracer: %w", err)
 			}
 			vmConfig.Tracer = tracer
 			writeTrace = true
 		}
-		receipt, err := ApplyTransaction(chainConfig, blockHashFunc, engine, accounts.NilAddress, gp, ibs, header, txn, gasUsed, *vmConfig)
+		receipt, err := ApplyTransaction(chainConfig, blockHashFunc, engine, accounts.NilAddress, gp, cur, header, txn, gasUsed, *vmConfig)
 		if writeTrace && vmConfig.Tracer != nil && vmConfig.Tracer.Flush != nil {
 			vmConfig.Tracer.Flush(txn)
 			vmConfig.Tracer = nil
@@ -159,12 +162,14 @@ func ExecuteBlockEphemerally(
 
 		if err != nil {
 			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
-			ibs.ResetIO()
+			cur.ResetIO()
 			rejectedTxs = append(rejectedTxs, &RejectedTx{i, err.Error()})
 		} else {
-			if err := endPhase(); err != nil {
+			if err := endPhase(cur); err != nil {
+				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, blockNum, txn.Hash().Hex(), err)
 			}
 			includedTxs = append(includedTxs, txn)
@@ -172,6 +177,7 @@ func ExecuteBlockEphemerally(
 				receipts = append(receipts, receipt)
 			}
 		}
+		state.ReleaseExec(cur)
 	}
 
 	receiptSha := types.DeriveSha(receipts)
@@ -207,14 +213,18 @@ func ExecuteBlockEphemerally(
 	var err error
 	if !vmConfig.ReadOnly {
 		txs := block.Transactions()
-		ibs.SetTxContext(blockNum, len(txs))
-		newBlock, _, err = FinalizeBlockExecution(engine, block.Header(), txs, block.Uncles(), chainConfig, ibs, receipts, block.Withdrawals(), chainReader, true, logger)
+		endState := state.AcquireExec(stateReader, bs, blockNum, len(txs))
+		endState.SetHooks(blockTracer)
+		newBlock, _, err = FinalizeBlockExecution(engine, block.Header(), txs, block.Uncles(), chainConfig, endState, receipts, block.Withdrawals(), chainReader, true, logger)
 		if err != nil {
+			state.ReleaseExec(endState)
 			return nil, err
 		}
-		if err := endPhase(); err != nil {
+		if err := endPhase(endState); err != nil {
+			state.ReleaseExec(endState)
 			return nil, fmt.Errorf("finalize of block %d: %w", blockNum, err)
 		}
+		state.ReleaseExec(endState)
 	}
 	newRoot := newBlock.Root()
 	execRs := &EphemeralExecResult{
@@ -222,7 +232,7 @@ func ExecuteBlockEphemerally(
 		TxRoot:      types.DeriveSha(includedTxs),
 		ReceiptRoot: receiptSha,
 		Bloom:       bloom,
-		LogsHash:    ibs.LogsRlpHash(),
+		LogsHash:    bs.BlockLogsRlpHash(),
 		Receipts:    receipts,
 		Difficulty:  (*math.HexOrDecimal256)(header.Difficulty.ToBig()),
 		GasUsed:     math.HexOrDecimal64(blockGasUsed),
