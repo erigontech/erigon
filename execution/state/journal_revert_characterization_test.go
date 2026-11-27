@@ -459,3 +459,15 @@ func TestJournalRevertCoverageComplete(t *testing.T) {
 	}
 	require.Len(t, journalKindRevertCoverage, int(kindEnd), "coverage map has an entry for a kind that no longer exists")
 }
+
+func TestJournalDeferredCreditKeepsWarmReads(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xba, 0x56})
+	ibs := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ibs.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	snap := ibs.PushSnapshot()
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.True(t, ibs.warmReadable(addr))
+	ibs.RevertToSnapshot(snap, nil)
+	require.True(t, ibs.warmReadable(addr))
+	require.Empty(t, ibs.DeferredCredits())
+}

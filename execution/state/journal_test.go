@@ -99,6 +99,9 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			// revert decrements exactly once, for exactly the address dirtied()
 			// names, so the constructor must have incremented exactly that.
 			wantAddr, wantDirty := j.entries[0].dirtied()
+			if tc.kind == kindDeferredCredit && wantDirty {
+				t.Fatal("deferred credit must not mark an account dirty")
+			}
 			if !wantDirty {
 				if len(j.dirties) != 0 {
 					t.Errorf("dirtied %d accounts, but dirtied() reports the kind is clean", len(j.dirties))

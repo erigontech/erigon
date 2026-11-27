@@ -227,7 +227,6 @@ func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasC
 
 func (j *journal) deferredCredit(account accounts.Address, prev uint256.Int) {
 	j.push(journalEntry{kind: kindDeferredCredit, account: account, value: prev})
-	j.dirties[account]++
 }
 
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
@@ -277,11 +276,11 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindTransientStorage, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
-	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindDeferredCredit, kindNonce, kindStorage, kindCode, kindTouch:
+	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindNonce, kindStorage, kindCode, kindTouch:
 		return je.account, true
 	}
 	panic("dirtied: unknown journal entry kind")
