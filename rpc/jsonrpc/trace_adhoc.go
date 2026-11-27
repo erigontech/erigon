@@ -1542,10 +1542,8 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	cachedReader := state.NewCachedReader(stateReader, stateCache)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.NewVersionedBlock(cachedReader)
-	defer ibs.Close()
 
-	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, ibs,
+	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, cachedReader,
 		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), parentNrOrHash.RequireCanonical, false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides)
 	if err != nil {
 		return nil, callError(err)
@@ -1557,7 +1555,7 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 // replay needs it; an ad-hoc bundle must not, or a call reads state left by a
 // real transaction it never executed.
 func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
-	stateCache *shards.StateCache, cachedWriter state.StateWriter, ibs *state.TransactionState,
+	stateCache *shards.StateCache, cachedWriter state.StateWriter, cachedReader state.StateReader,
 	txns []types.Transaction, msgs []*types.Message, callParams []TraceCallParam,
 	header *types.Header, requireCanonical, advanceTxNum, noBaseFee bool,
 	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides,
@@ -1600,7 +1598,6 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	}
 	var tracer *tracers.Tracer
 	var tracingHooks *tracing.Hooks
-	reader := ibs.StateReader()
 
 	for txIndex, msg := range msgs {
 		if isHistoricalStateReader && advanceTxNum {
@@ -1651,7 +1648,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			sd = &StateDiff{sdMap: sdMap}
 		}
 
-		cur := state.AcquireExec(reader, state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+		cur := state.AcquireExec(cachedReader, state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
 		cur.SetNoConflictDetection()
 		if tracer != nil {
 			cur.SetHooks(tracer.Hooks)
