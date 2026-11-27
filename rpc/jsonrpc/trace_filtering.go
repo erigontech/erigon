@@ -762,20 +762,21 @@ func (api *TraceAPIImpl) callBlock(
 	cachedReader := state.NewCachedReader(stateReader, stateCache)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.NewVersionedBlock(cachedReader)
-	defer ibs.Close()
-	// The block-start system calls come before tx 0, as block execution runs them.
-	ibs.SetTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering")
 	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, ibs, logger, nil)
+	// The block-start system calls come before tx 0, as block execution runs them.
+	startState := state.AcquireExec(cachedReader, nil, block.NumberU64(), -1)
+	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, startState, logger, nil)
 	if err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter); err != nil {
+	if err := ethapi.FinalizeCallTxTo(startState, rules, cachedWriter); err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
+	state.ReleaseExec(startState)
 
 	msgs := make([]*types.Message, len(txs))
 	for i, txn := range txs {
@@ -839,7 +840,7 @@ func (api *TraceAPIImpl) callBlock(
 	}
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		advanceTxNum := !freezeHistoryForOverrides
-		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
+		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, txs, msgs, callParams,
 			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
 	}
 
@@ -847,7 +848,8 @@ func (api *TraceAPIImpl) callBlock(
 		return nil, nil, cmErr
 	}
 	// Withdrawals and the block-end system calls see every tx.
-	ibs.SetTxContext(block.NumberU64(), len(txs))
+	endState := state.AcquireExec(cachedReader, nil, block.NumberU64(), len(txs))
+	defer state.ReleaseExec(endState)
 
 	// Collect balance diffs for beacon chain withdrawals; prev is read only when stateDiff is requested.
 	wdiffs := make([]withdrawalBalanceDiff, 0, len(block.Withdrawals()))
@@ -857,11 +859,11 @@ func (api *TraceAPIImpl) callBlock(
 		if hasStateDiff {
 			addr := accounts.InternAddress(w.Address)
 			var err error
-			prev, err = ibs.GetBalance(addr)
+			prev, err = endState.GetBalance(addr)
 			if err != nil {
 				return nil, nil, err
 			}
-			existed, err = ibs.Exist(addr)
+			existed, err = endState.Exist(addr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -883,7 +885,7 @@ func (api *TraceAPIImpl) callBlock(
 	// IBS only on the first syscall. Ethash and post-Merge CalculateRewards
 	// often never call syscall, so eager allocation would be wasted on every
 	// mainnet trace_block (issue #26963).
-	syscallIbs := ibs
+	syscallIbs := endState
 	var parallelRewardIbs *state.TransactionState
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		ibsForCall := syscallIbs
@@ -891,8 +893,7 @@ func (api *TraceAPIImpl) callBlock(
 			if parallelRewardIbs == nil {
 				// History at baseTxNum+len(txs) is the block-end txNum: after all
 				// user txs, before the reward call's own writes.
-				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
-				parallelRewardIbs.SetTxContext(block.NumberU64(), len(txs))
+				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs)))).WithTxContext(block.NumberU64(), len(txs))
 			}
 			ibsForCall = parallelRewardIbs
 		}
