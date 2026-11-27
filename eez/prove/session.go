@@ -546,12 +546,13 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 // rewind it refuses, a window starting where it cannot finalize, it begins
 // one at w's anchor and backfills w, the same request (control-RPC SPEC §1,
 // §4).
-func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *provepb.SettlementInput) (*provepb.Proof, error) {
+// It returns the proof with the number of blocks it sent.
+func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *provepb.SettlementInput) (*provepb.Proof, uint64, error) {
 	for tries := 0; ; tries++ {
 		kept := c.sess != nil && c.sess.live != nil && c.sess.rollupID == w.RollupID
 		a, began, err := c.attach(ctx, w.RollupID, w.Anchor)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		replies := a.replies
 		from, err := c.reconcile(ctx, a, w)
@@ -567,7 +568,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 		case errors.Is(err, ErrReply):
 			c.drop(a)
 			c.sess = nil
-			return nil, err
+			return nil, 0, err
 		// The stream the session kept had ended at the prover's end: the
 		// session resumes on a new one.
 		case err != nil && kept && a.replies == replies && ctx.Err() == nil && retry:
@@ -575,11 +576,12 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 			continue
 		case err != nil:
 			c.drop(a)
-			return nil, err
+			return nil, 0, err
 		}
 		rej, code := out.rejected()
 		if rej == nil {
-			return c.closeAfterProof(a, w, out)
+			proof, err := c.closeAfterProof(a, w, out)
+			return proof, w.To + 1 - from, err
 		}
 		switch {
 		case out.unbound() || code == codes.NotFound:
@@ -604,7 +606,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 		case a.ended() != nil:
 			c.drop(a)
 		}
-		return nil, rejection(rej, out.req.finalize)
+		return nil, 0, rejection(rej, out.req.finalize)
 	}
 }
 

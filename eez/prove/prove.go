@@ -241,11 +241,12 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	start := time.Now()
 	defer c.priority.enter()()
 	if err := c.acquire(ctx); err != nil {
 		return nil, ended(ctx)
 	}
-	proof, err := c.proveOnSession(ctx, w, settlement)
+	proof, sent, err := c.proveOnSession(ctx, w, settlement)
 	c.release()
 	if err != nil {
 		return nil, err
@@ -257,6 +258,7 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if got != want {
 		return nil, fmt.Errorf("%w: signed %x, the batch's public inputs hash is %x", ErrAttestation, got, want)
 	}
+	c.log().Info("[eez] prover attested the window", "event", "eez.prover_client.attested", "from", w.From, "to", w.To, "sent", sent, "elapsed", time.Since(start))
 	return proof.Proof, nil
 }
 
