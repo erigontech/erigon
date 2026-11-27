@@ -148,6 +148,38 @@ eth_block_number() {
     rpc_call eth_blockNumber '[]' | jq -r '.result // "null"'
 }
 
+# sethead_landed reports whether a setHead whose reply was lost nevertheless
+# took effect, by waiting for the head to move below where it started. A node
+# that never unwound keeps following the chain upwards; one that is gone stops
+# answering, which fails immediately rather than burning the budget.
+sethead_landed() {
+    local iter=$1 phase=$2 pre_head=$3 budget=$4
+    local deadline now head_hex head
+    if [[ $budget -lt 60 ]]; then
+        budget=60
+    fi
+    deadline=$(( $(date +%s) + budget ))
+    echo "iter $iter $phase: setHead reply lost; asking the node whether it unwound (up to ${budget}s)"
+    while :; do
+        head_hex=$(eth_block_number)
+        if [[ "$head_hex" == "null" || -z "$head_hex" ]]; then
+            echo "iter $iter $phase: node is not answering eth_blockNumber"
+            return 1
+        fi
+        head=$(hex_to_dec "$head_hex")
+        if [[ $head -lt $pre_head ]]; then
+            echo "iter $iter $phase: setHead landed — head=$head is below pre_head=$pre_head"
+            return 0
+        fi
+        now=$(date +%s)
+        if [[ $now -ge $deadline ]]; then
+            echo "iter $iter $phase: head=$head never fell below pre_head=$pre_head"
+            return 1
+        fi
+        sleep "$POLL_INTERVAL_SEC"
+    done
+}
+
 hex_to_dec() {
     printf '%d\n' "$1"
 }
@@ -453,11 +485,19 @@ scenario_test() {
         "$RPC")
     sethead_dur=$(( $(date +%s) - start_ts ))
     if ! echo "$resp" | grep -q '"result":'; then
-        echo "iter $iter $phase: FAILED setHead — $resp"
-        echo "$iter,$phase,$target,$pre_head,,${sethead_dur},0,fail:setHead-$resp" >> "$OUT"
-        PHASE_RC=1
-        OVERALL_RC=1
-        return
+        # An empty body is a lost reply, not a verdict: the server closes the
+        # socket when its write deadline expires, and the unwind keeps running
+        # to completion behind it. Ask the node what happened instead of
+        # guessing. A JSON error is a real refusal and still fails here.
+        if [[ -n "$resp" ]] || ! sethead_landed "$iter" "$phase" "$pre_head" \
+            $(( sethead_timeout - sethead_dur )); then
+            echo "iter $iter $phase: FAILED setHead — $resp"
+            echo "$iter,$phase,$target,$pre_head,,${sethead_dur},0,fail:setHead-$resp" >> "$OUT"
+            PHASE_RC=1
+            OVERALL_RC=1
+            return
+        fi
+        sethead_dur=$(( $(date +%s) - start_ts ))
     fi
     # Recovery polling. Success requires:
     #   (a) head reached at least target + RECOVERY_WINDOW_BLOCKS, AND
