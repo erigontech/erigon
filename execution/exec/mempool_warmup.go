@@ -211,7 +211,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			}
 			ibs := state.New(state.NewReaderV3(getter))
 			defer ibs.Close()
-			ibs.SetTxContext(child.Number.Uint64(), 0)
+			ibs.WithTxContext(child.Number.Uint64(), 0)
 			blockHash := func(number uint64) (common.Hash, error) {
 				hash, _, err := reader.CanonicalHash(workerCtx, tx, number)
 				return hash, err

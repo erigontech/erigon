@@ -39,14 +39,14 @@ func TestLogsRlpHash(t *testing.T) {
 
 	t.Run("logs across transactions", func(t *testing.T) {
 		ibs := New(nil)
-		ibs.SetTxContext(1, 0)
+		ibs.WithTxContext(1, 0)
 		ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
 		ibs.AddLog(&types.Log{
 			Address: common.HexToAddress("0x2"),
 			Topics:  []common.Hash{common.HexToHash("0xaa"), common.HexToHash("0xbb")},
 			Data:    bytes.Repeat([]byte{0x11}, 100),
 		})
-		ibs.SetTxContext(1, 2)
+		ibs.WithTxContext(1, 2)
 		ibs.AddLog(&types.Log{
 			Address: common.HexToAddress("0x3"),
 			Topics:  []common.Hash{common.HexToHash("0xcc")},
@@ -64,7 +64,7 @@ func TestAllocLogClearsReusedEntry(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	lp := ibs.AllocLog(common.HexToAddress("0xaa"), 2, 4)
 	lp.Topics[0], lp.Topics[1] = common.HexToHash("0x11"), common.HexToHash("0x22")
 	copy(lp.Data, []byte{1, 2, 3, 4})
@@ -73,7 +73,7 @@ func TestAllocLogClearsReusedEntry(t *testing.T) {
 	ibs.NotifyLog(lp)
 
 	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 	reused := ibs.AllocLog(common.HexToAddress("0xbb"), 1, 1)
 	require.Same(t, lp, reused, "entry is reused")
 	require.Equal(t, common.HexToAddress("0xbb"), reused.Address)
@@ -110,7 +110,7 @@ func TestLogsIsNilWhenEmpty(t *testing.T) {
 	ibs := New(nil)
 	require.Nil(t, ibs.Logs())
 
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
 	ibs.Reset()
 	require.Nil(t, ibs.Logs(), "the reused buffer must not surface as an empty slice")
@@ -120,7 +120,7 @@ func TestAddLogKeepsCallerTxAndBlockHash(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AddLog(&types.Log{
 		Address:   common.HexToAddress("0x1"),
 		TxHash:    common.HexToHash("0xde"),
@@ -139,7 +139,7 @@ func TestRevertDropsOversizedLogData(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	snap := ibs.PushSnapshot()
 	ibs.AddLog(&types.Log{
@@ -149,7 +149,7 @@ func TestRevertDropsOversizedLogData(t *testing.T) {
 	ibs.RevertToSnapshot(snap, nil)
 
 	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 	lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, 1)
 	require.LessOrEqual(t, cap(lp.Data), maxPooledLogDataCap)
 }
@@ -163,7 +163,7 @@ func TestResetBoundsRetainedLogMemory(t *testing.T) {
 	const blocks, burst = 32, 1024
 	ibs := New(nil)
 	for blockNum := range blocks {
-		ibs.SetTxContext(uint64(blockNum+1), blockNum)
+		ibs.WithTxContext(uint64(blockNum+1), blockNum)
 		for range burst {
 			ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 256)})
 		}
@@ -186,7 +186,7 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 
 	const burst = 512
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	for range burst {
 		ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 64)})
 	}
@@ -196,7 +196,7 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 	}
 
 	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 	for i := range burst {
 		require.Contains(t, before, ibs.AllocLog(common.HexToAddress("0x2"), 0, 64), "entry %d", i)
 	}
@@ -210,7 +210,7 @@ func TestLogPoolBytesMatchPooledData(t *testing.T) {
 	ibs := New(nil)
 	for blockNum := range 4 {
 		for txIndex := range 8 {
-			ibs.SetTxContext(uint64(blockNum+1), txIndex)
+			ibs.WithTxContext(uint64(blockNum+1), txIndex)
 			snap := ibs.PushSnapshot()
 			for i := range txIndex%3 + 1 {
 				ibs.AddLog(&types.Log{
@@ -241,13 +241,13 @@ func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 
 	const dataSize = maxPooledLogDataCap / 2
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	first := ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize)
 	firstData := &first.Data[0]
 	ibs.Reset()
 
 	for txIndex := 1; txIndex < 64; txIndex++ {
-		ibs.SetTxContext(1, txIndex)
+		ibs.WithTxContext(1, txIndex)
 		lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
 		require.Same(t, first, lp, "tx %d", txIndex)
 		require.Equal(t, firstData, &lp.Data[0], "tx %d reallocated the buffer", txIndex)
@@ -263,11 +263,11 @@ func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
 
 	const dataSize = maxLogBytesPerTxn / 2
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	first := [2]*byte{&ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0], &ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0]}
 	ibs.Reset()
 
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	for i := range 2 {
 		lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
 		p := &lp.Data[0]
@@ -281,7 +281,7 @@ func TestLogPoolRejectsOversizedData(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AllocLog(common.HexToAddress("0x1"), 0, maxPooledLogDataCap+1)
 	ibs.Reset()
 
@@ -295,7 +295,7 @@ func TestResetDropsOutsizedLogSlots(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	for range maxRetainedLogSlots + 1 {
 		ibs.AllocLog(common.HexToAddress("0x1"), 0, 8)
 	}
@@ -322,7 +322,7 @@ func TestRevertKeepsNormalLogBufferForReuse(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	snap := ibs.PushSnapshot()
 	ibs.AddLog(&types.Log{
@@ -352,12 +352,12 @@ func TestOnLogValueSurvivesBufferReuse(t *testing.T) {
 
 	first := common.HexToAddress("0x1")
 	firstTopic := common.HexToHash("0xaa")
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AddLog(&types.Log{Address: first, Topics: []common.Hash{firstTopic}, Data: []byte{1, 2, 3}})
 	require.NotNil(t, retained)
 
 	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 	ibs.AddLog(&types.Log{
 		Address: common.HexToAddress("0x2"),
 		Topics:  []common.Hash{common.HexToHash("0xbb")},
@@ -381,7 +381,7 @@ func TestAddLogOnLogHookCopyContract(t *testing.T) {
 		OnLog: func(l *types.Log) { copied = append(copied, l.Copy()) },
 	})
 
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AddLog(&types.Log{Address: common.Address{0x11}, Topics: []common.Hash{{0x01}}, Data: []byte{0x01}})
 	require.Len(t, copied, 1)
 
@@ -389,7 +389,7 @@ func TestAddLogOnLogHookCopyContract(t *testing.T) {
 		ibs.AddLog(&types.Log{Address: common.Address{0x22}, Data: []byte{byte(i)}})
 	}
 	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 	ibs.AddLog(&types.Log{Address: common.Address{0x33}, Data: []byte{0x99}})
 
 	require.Equal(t, common.Address{0x11}, copied[0].Address)
@@ -417,12 +417,12 @@ func TestNotifyLogHookGetsStableCopy(t *testing.T) {
 		return lp
 	}
 
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	lp := emit(common.Address{0xaa}, common.Hash{0x01}, []byte{0x11, 0x22})
 	require.NotSame(t, lp, handed[0])
 
 	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ibs.WithTxContext(2, 0)
 	require.Same(t, lp, emit(common.Address{0xbb}, common.Hash{0x99}, []byte{0xde, 0xad}))
 
 	require.Equal(t, common.Hash{0x01}, handed[0].Topics[0])
@@ -438,7 +438,7 @@ func TestAddLogKeepsCallerBlockNumber(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(NewNoopReader())
-	ibs.SetTxContext(7, 0)
+	ibs.WithTxContext(7, 0)
 	ibs.AddLog(&types.Log{Address: common.Address{0x01}, BlockNumber: 42})
 	ibs.AddLog(&types.Log{Address: common.Address{0x02}})
 
@@ -456,7 +456,7 @@ func TestAllocLogPreservesCapacityAcrossRevert(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(NewNoopReader())
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	snap := ibs.PushSnapshot()
 	for i := range 8 {
 		ibs.AddLog(&types.Log{Address: common.Address{byte(i)}})
@@ -476,7 +476,7 @@ func TestLogTakesNoJournalEntry(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(NewNoopReader())
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AddLog(&types.Log{Address: common.Address{0x01}})
 	require.Zero(t, ibs.journal.length())
 }
@@ -517,9 +517,9 @@ func TestGetLogsOfPastTxPanics(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x2")})
 
 	require.Len(t, ibs.GetRawLogs(5), 1, "the tail")
@@ -535,7 +535,7 @@ func TestGetLogsOfPastTxPanicsWithoutAsserts(t *testing.T) {
 	dbg.AssertEnabled = false
 
 	ibs := New(nil)
-	ibs.SetTxContext(1, 3)
+	ibs.WithTxContext(1, 3)
 	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
 
 	require.Panics(t, func() { ibs.GetRawLogs(2) }, "tx 2 is older than the tail")
@@ -560,7 +560,7 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 	for blockNum := range 200 {
 		s := shapes[blockNum%len(shapes)]
 		for txIndex := range s.txs {
-			ibs.SetTxContext(uint64(blockNum+1), txIndex)
+			ibs.WithTxContext(uint64(blockNum+1), txIndex)
 			for range s.logsPerTx {
 				ibs.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
 			}

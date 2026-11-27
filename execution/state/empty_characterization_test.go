@@ -33,7 +33,7 @@ import (
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
 func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
 	ibs := NewWithVersionMap(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader), vm)
-	ibs.SetTxContext(0, txIndex)
+	ibs.WithTxContext(0, txIndex)
 	ibs.SetVersion(0)
 	return ibs
 }
@@ -218,7 +218,7 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	vm := NewVersionMap(nil)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), true)
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(0, 3)
+	ibs.WithTxContext(0, 3)
 
 	balance, err := ibs.GetBalance(addr)
 	require.NoError(t, err)

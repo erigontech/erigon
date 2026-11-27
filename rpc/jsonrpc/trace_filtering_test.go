@@ -123,7 +123,7 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	ibs := state.New(cachedReader)
 	defer ibs.Close()
 	transactions.VersionedBlockState(ibs)
-	ibs.SetTxContext(block.NumberU64(), -1)
+	ibs.WithTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering_test")
 	consensusHeaderReader := consensuschain.NewReader(cfg, tx, api._blockReader, logger)

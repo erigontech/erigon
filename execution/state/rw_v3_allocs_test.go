@@ -575,7 +575,7 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			runBlock1Tx := func(txIdx int, txNum uint64, body func(*TransactionState) error) {
 				ibs := NewWithVersionMap(reader, block1)
 				t.Cleanup(ibs.Close)
-				ibs.SetTxContext(1, txIdx)
+				ibs.WithTxContext(1, txIdx)
 				require.NoError(t, body(ibs))
 				writes := finalizedWrites(t, ibs, rules)
 				block1.FlushWrites(writes, true)
@@ -616,7 +616,7 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			block2 := NewVersionMap(nil)
 			ibs := NewWithVersionMap(block2Reader, block2)
 			t.Cleanup(ibs.Close)
-			ibs.SetTxContext(2, 0)
+			ibs.WithTxContext(2, 0)
 			require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(7)))
 			writes := finalizedWrites(t, ibs, rules)
 

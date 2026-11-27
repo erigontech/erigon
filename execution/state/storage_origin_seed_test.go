@@ -47,7 +47,7 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	v, err := ibs.GetState(addr, key)
@@ -85,7 +85,7 @@ func TestStorageCommittedReadSeedsOrigin(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	v, err := ibs.GetCommittedState(addr, key)
@@ -115,7 +115,7 @@ func TestFinalizedWritesHandsOverOrigins(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 
 	_, err := ibs.GetState(addr, key)
 	require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	acc.Balance = *uint256.NewInt(11)
 
 	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 
 	_, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
@@ -167,7 +167,7 @@ func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 	ibs.SetNoOrigins()
 
 	got, err := ibs.GetState(addr, key)
@@ -190,7 +190,7 @@ func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
 	acc := accounts.NewAccount()
 	acc.Nonce = 1
 	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 	ibs.SetNoOrigins()
 	_, err := ibs.GetBalance(addr)
 	require.NoError(t, err)

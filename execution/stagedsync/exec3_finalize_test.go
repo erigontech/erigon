@@ -1306,7 +1306,7 @@ func TestCalcFees_EIP8246PreservedCoinbase(t *testing.T) {
 
 			vm := state.NewVersionMap(nil)
 			destructor := state.NewWithVersionMap(state.NewNoopReader(), vm)
-			destructor.SetTxContext(1, 0)
+			destructor.WithTxContext(1, 0)
 			require.NoError(t, destructor.CreateAccount(coinbase, true))
 			require.NoError(t, destructor.AddBalance(coinbase, *uint256.NewInt(kept), tracing.BalanceChangeTransfer))
 			_, err := destructor.Selfdestruct(coinbase, tc.rules.IsAmsterdam)
@@ -1370,7 +1370,7 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 			// The worker creates and destroys the coinbase in THIS tx, so result.TxOut
 			// carries the destruction with the balance stamped ValueDeleted.
 			worker := state.NewWithVersionMap(state.NewNoopReader(), vm)
-			worker.SetTxContext(1, 1)
+			worker.WithTxContext(1, 1)
 			worker.SetVersion(0)
 			require.NoError(t, worker.CreateAccount(coinbase, true))
 			require.NoError(t, worker.AddBalance(coinbase, *uint256.NewInt(500), tracing.BalanceChangeTransfer))
@@ -1427,7 +1427,7 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 
 	vm := state.NewVersionMap(nil)
 	worker := state.NewWithVersionMap(state.NewNoopReader(), vm)
-	worker.SetTxContext(1, 1)
+	worker.WithTxContext(1, 1)
 	require.NoError(t, worker.CreateAccount(burnt, true))
 	require.NoError(t, worker.AddBalance(burnt, *uint256.NewInt(500), tracing.BalanceChangeTransfer))
 	_, err := worker.Selfdestruct(burnt, rules.IsAmsterdam)
@@ -1479,7 +1479,7 @@ func TestCalcFees_TipUndoesEIP161RemovalOfCoinbase(t *testing.T) {
 
 			vm := state.NewVersionMap(nil)
 			worker := state.NewWithVersionMap(reader, vm)
-			worker.SetTxContext(1, 1)
+			worker.WithTxContext(1, 1)
 			require.NoError(t, worker.TouchAccount(coinbase))
 			result.TxOut = finalizedWrites(t, worker, rules)
 			wbw := findBalance(result.TxOut, coinbase)
@@ -1519,7 +1519,7 @@ func TestFinalizedBlockWritesReturnsStateReadError(t *testing.T) {
 	vm := state.NewVersionMap(nil)
 	ibs := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, vm, reader), vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	// A storage-only write carries no balance, nonce or code hash, so emptiness comes from the base read.
 	addr := accounts.InternAddress(common.HexToAddress("0x01"))
@@ -1648,7 +1648,7 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 
 			vm.FlushWrites(writes, true)
 			next := state.NewWithVersionMap(reader, vm)
-			next.SetTxContext(1, 2)
+			next.WithTxContext(1, 2)
 			bal, err := next.GetBalance(coinbase)
 			require.NoError(t, err)
 			require.Equal(t, *new(uint256.Int).AddUint64(&want.Balance, tip), bal)
@@ -1675,7 +1675,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 
 	later := state.NewWithVersionMap(reader, vm)
 	t.Cleanup(later.Close)
-	later.SetTxContext(1, 2)
+	later.WithTxContext(1, 2)
 	exists, err := later.Exist(coinbase)
 	require.NoError(t, err)
 	require.True(t, exists)
@@ -1812,7 +1812,7 @@ func TestCalcFees_RevivedCoinbaseKeepsStorageForLaterTxs(t *testing.T) {
 
 	later := state.NewWithVersionMap(base, vm)
 	defer later.Close()
-	later.SetTxContext(1, task.Version().TxIndex+1)
+	later.WithTxContext(1, task.Version().TxIndex+1)
 	got, err := later.GetState(coinbase, slot)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), got)

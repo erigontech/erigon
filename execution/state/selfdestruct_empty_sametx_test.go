@@ -21,7 +21,7 @@ func TestEIP6780_Selfdestruct_NotEmptySameTx(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x82472"))
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(newAccountStateReader(), vm)
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.CreateAccount(addr, true))

@@ -452,7 +452,7 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 			versionMap := state.NewVersionMap(nil)
 			ibs := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, reader), versionMap)
 			defer ibs.Close()
-			ibs.SetTxContext(1, txIndex)
+			ibs.WithTxContext(1, txIndex)
 
 			// A storage-only write carries no balance, nonce or code hash, so only
 			// FinalizedWrites reads the account, to decide EIP-161 removal; that base read fails.

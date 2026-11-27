@@ -23,7 +23,7 @@ func createdOverStorage(t *testing.T) (accounts.Address, accounts.StorageKey, *s
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.SetVersion(1)
 	require.NoError(t, ibs.CreateAccount(x, true))
 	require.NoError(t, ibs.SetNonce(x, 1, tracing.NonceChangeUnspecified))
@@ -55,7 +55,7 @@ func TestOldSlotReadsZeroAfterACreation(t *testing.T) {
 
 			ibs := NewWithVersionMap(reader, vm)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 			current, err := ibs.GetState(x, k5)
 			require.NoError(t, err)
 			require.True(t, current.IsZero())
@@ -78,7 +78,7 @@ func TestOldSlotReadDependsOnAnInFlightCreation(t *testing.T) {
 
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	original, err := ibs.GetCommittedState(x, k5)
 	require.NoError(t, err)
 	require.Equal(t, 0, ibs.DepTxIndex())
@@ -98,7 +98,7 @@ func TestCreatingTxReadsOldSlotAsZero(t *testing.T) {
 
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.CreateAccount(x, true))
 	current, err := ibs.GetState(x, k5)
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 
 			creating := NewWithVersionMap(reader, vm)
 			defer creating.Close()
-			creating.SetTxContext(1, 1)
+			creating.WithTxContext(1, 1)
 			if tc.readFirst {
 				v, err := creating.GetState(x, k5)
 				require.NoError(t, err)
@@ -170,7 +170,7 @@ func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 
 			earlier := NewWithVersionMap(reader, vm)
 			defer earlier.Close()
-			earlier.SetTxContext(1, 0)
+			earlier.WithTxContext(1, 0)
 			v, err := earlier.GetState(x, k5)
 			require.NoError(t, err)
 			require.Equal(t, preBlock, v)
@@ -205,7 +205,7 @@ func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
 			newTx := func(txIndex int, inc Incarnation) *TransactionState {
 				ibs := NewWithVersionMap(reader, vm)
 				t.Cleanup(ibs.Close)
-				ibs.SetTxContext(1, txIndex)
+				ibs.WithTxContext(1, txIndex)
 				ibs.SetVersion(inc)
 				return ibs
 			}
@@ -270,7 +270,7 @@ func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
 				list.PushHead(1, 10, vm)
 				next := NewWithVersionMap(PrevBlockBase(reader, list, 2), NewVersionMap(nil))
 				defer next.Close()
-				next.SetTxContext(2, 0)
+				next.WithTxContext(2, 0)
 				v, err := next.GetState(x, slot)
 				require.NoError(t, err)
 				require.Equal(t, preBlock, v)
@@ -293,7 +293,7 @@ func TestSlotWrittenBetweenADestructAndACreationReadsZero(t *testing.T) {
 
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 3)
+	ibs.WithTxContext(1, 3)
 	v, err := ibs.GetState(x, k)
 	require.NoError(t, err)
 	require.True(t, v.IsZero())
@@ -359,7 +359,7 @@ func slotRead(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Addre
 	t.Helper()
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, txIdx)
+	ibs.WithTxContext(1, txIdx)
 	_, err := ibs.GetState(x, k)
 	require.NoError(t, err)
 	read, ok := ibs.Reads().storage[x][k]
@@ -383,7 +383,7 @@ func TestRevertedSelfdestructKeepsCreatedContract(t *testing.T) {
 			x, _, k5, reader := slotsBeforeTheBlock()
 			ibs := tc.new(reader)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 0)
+			ibs.WithTxContext(1, 0)
 			beforeCreate := ibs.PushSnapshot()
 			require.NoError(t, ibs.CreateAccount(x, true))
 			snap := ibs.PushSnapshot()
@@ -412,7 +412,7 @@ func TestRevertedSelfdestructKeepsEarlierTxOrigin(t *testing.T) {
 	rules := &chain.Rules{}
 	ibs := New(reader)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.CreateAccount(x, true))
 	require.NoError(t, ibs.SetState(x, k5, *uint256.NewInt(7)))
 	writes, err := ibs.FinalizedWrites(rules)
@@ -420,7 +420,7 @@ func TestRevertedSelfdestructKeepsEarlierTxOrigin(t *testing.T) {
 	ibs.FlushWritesToVersionMap(writes)
 	ibs.ResetIO()
 
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	snap := ibs.PushSnapshot()
 	_, err = ibs.Selfdestruct(x, false)
 	require.NoError(t, err)
@@ -439,7 +439,7 @@ func TestRevertedSelfdestructCommitsSlotEqualToPreCreationValue(t *testing.T) {
 	rules := &chain.Rules{}
 	ibs := New(reader)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.CreateAccount(x, true))
 	snap := ibs.PushSnapshot()
 	_, err := ibs.Selfdestruct(x, false)
@@ -463,7 +463,7 @@ func TestRevertedSelfdestructUndoesWriteToZero(t *testing.T) {
 	rules := &chain.Rules{}
 	ibs := New(reader)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.CreateAccount(x, true))
 	snap := ibs.PushSnapshot()
 	_, err := ibs.Selfdestruct(x, false)

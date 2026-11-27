@@ -141,7 +141,7 @@ func TestCrossBlockTimingRace(t *testing.T) {
 
 	// Simulate ApplyStateWrites completing (domain apply catches up).
 	ibsApply := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibsApply.SetTxContext(1, 0)
+	ibsApply.WithTxContext(1, 0)
 	err = ibsApply.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
 	err = ibsApply.SetNonce(addr, 7, tracing.NonceChangeUnspecified)

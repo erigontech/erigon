@@ -61,7 +61,7 @@ func frameTraceTestEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction) {
 	cfg.BogotaTime = common.NewUint64(0)
 	ibs := state.New(state.NewNoopReader())
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	sender, target := common.HexToAddress("0x1000"), common.HexToAddress("0x2000")
 	require.NoError(t, ibs.SetBalance(accounts.InternAddress(sender), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(sender), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))

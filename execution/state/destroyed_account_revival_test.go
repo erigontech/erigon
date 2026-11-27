@@ -35,7 +35,7 @@ var amsterdamRules = &chain.Rules{IsAmsterdam: true, IsSpuriousDragon: true}
 
 func newAmsterdamIBS(reader *accountStateReader, vm *VersionMap, txIdx int) *TransactionState {
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(1, txIdx)
+	ibs.WithTxContext(1, txIdx)
 	ibs.SetVersion(0)
 	return ibs
 }
@@ -247,7 +247,7 @@ func TestCommittedFallbackDependsOnInFlightDestruct(t *testing.T) {
 	flushing := &flushOnReadReader{accountStateReader: reader, onRead: func() { redestruct(vm, addr, 0) }}
 
 	ibs := NewWithVersionMap(flushing, vm)
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	ibs.SetVersion(0)
 	defer ibs.Close()
 	_, err := ibs.Exist(addr)

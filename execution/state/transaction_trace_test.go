@@ -49,7 +49,7 @@ func TestTransactionTraceNonceIncludesEarlierTransactions(t *testing.T) {
 	versions.WriteNonce(address, Version{TxIndex: 0}, 1, true)
 	ibs := NewWithVersionMap(&fieldReader{addr: address, account: &account}, versions)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	ctx := ibs.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
 	require.NoError(t, ibs.SetNonce(address, 2, 0))
 	trace, err := ctx.TransactionTrace(ibs)

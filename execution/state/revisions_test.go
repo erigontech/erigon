@@ -43,7 +43,7 @@ func TestVersionedRevertFirstStorageWriteAfterRead(t *testing.T) {
 			keyA := accounts.InternKey(common.HexToHash("0xA"))
 			keyB := accounts.InternKey(common.HexToHash("0xB"))
 			ibs := New(newAccountStateReader())
-			ibs.SetTxContext(0, 0)
+			ibs.WithTxContext(0, 0)
 			ibs.SetVersion(0)
 
 			_, err := ibs.GetState(addr, keyA)

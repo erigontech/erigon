@@ -58,7 +58,7 @@ func TestVersionedWritesMatchStateObjects(t *testing.T) {
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	addr1 := accounts.InternAddress(common.HexToAddress("0x1111"))
 	addr2 := accounts.InternAddress(common.HexToAddress("0x2222"))
@@ -149,7 +149,7 @@ func TestSnapshotRandomWithVersionMap(t *testing.T) {
 
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	// Pre-snapshot state
 	err := ibs.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
@@ -229,7 +229,7 @@ func TestCommittedStateWithVersionMap(t *testing.T) {
 	// — tx0 (txIndex 0) — writes val1, flushes to versionMap —
 	ibs0 := NewWithVersionMap(reader, mvhm)
 	defer ibs0.Close()
-	ibs0.SetTxContext(1, 0)
+	ibs0.WithTxContext(1, 0)
 
 	err := ibs0.SetState(addr, key, val1)
 	require.NoError(t, err)
@@ -241,7 +241,7 @@ func TestCommittedStateWithVersionMap(t *testing.T) {
 	// — tx1 (txIndex 1) — reads committed state before modifying —
 	ibs1 := NewWithVersionMap(reader, mvhm)
 	defer ibs1.Close()
-	ibs1.SetTxContext(1, 1)
+	ibs1.WithTxContext(1, 1)
 
 	// Before tx1 writes anything, committed state must be val1.
 	committed, err := ibs1.GetCommittedState(addr, key)
@@ -283,7 +283,7 @@ func TestCrossBlockStateReadConsistency(t *testing.T) {
 	{
 		ibsN := New(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
 		defer ibsN.Close()
-		ibsN.SetTxContext(1, 0)
+		ibsN.WithTxContext(1, 0)
 
 		err := ibsN.SetBalance(addr, *wantBalance, tracing.BalanceChangeUnspecified)
 		require.NoError(t, err)

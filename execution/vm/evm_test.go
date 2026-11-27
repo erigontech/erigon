@@ -278,7 +278,7 @@ func TestSpeculativeRunStopsAtTheJumpAfterADependency(t *testing.T) {
 	run := func(inc state.Incarnation) (*state.TransactionState, mdgas.MdGas) {
 		ibs := state.NewWithVersionMap(state.NewNoopReader(), vmap)
 		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 2)
+		ibs.WithTxContext(1, 2)
 		ibs.SetVersion(inc)
 		require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
 		evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
@@ -323,7 +323,7 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 
 	ibs := state.NewWithVersionMap(state.NewNoopReader(), vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
 	_, _, _, err := evm.Call(accounts.ZeroAddress, callee, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)

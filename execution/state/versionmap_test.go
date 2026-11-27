@@ -624,7 +624,7 @@ func TestNoBump_CreateAccountMarker(t *testing.T) {
 	t.Parallel()
 	createWrites := func(vm *VersionMap, addr accounts.Address, inc Incarnation) *WriteSet {
 		ibs := NewWithVersionMap(newAccountStateReader(), vm)
-		ibs.SetTxContext(1, 5)
+		ibs.WithTxContext(1, 5)
 		ibs.SetVersion(inc)
 		require.NoError(t, ibs.CreateAccount(addr, true))
 		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(100), tracing.BalanceChangeUnspecified))
@@ -1170,7 +1170,7 @@ func TestVersionedWritePoolReuse_NoStaleFields(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsGetter(tx)), vm)
 	defer ibs.Close()
-	ibs.SetTxContext(0, 3)
+	ibs.WithTxContext(0, 3)
 
 	// Seed the pool so the recorder's getVWBalance hands back a poisoned cell.
 	vwPoolBalance.Put(&VersionedWrite[uint256.Int]{
@@ -1317,7 +1317,7 @@ func TestGetCodeAfterDestructThenRevivalIsEmpty(t *testing.T) {
 
 	reader := newAccountStateReader(addr)
 	ibs := NewWithVersionMap(NewVersionedStateReader(3, ReadSet{}, vm, reader), vm)
-	ibs.SetTxContext(0, 3)
+	ibs.WithTxContext(0, 3)
 	ibs.SetVersion(0)
 
 	code, err := ibs.GetCode(addr)
@@ -1531,7 +1531,7 @@ func TestColdFieldReadAfterReconciledLoadValidates(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 60)
+	ibs.WithTxContext(1, 60)
 	ibs.SetVersion(0)
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
@@ -1673,7 +1673,7 @@ func TestValidateRead_WipedSlotReadInvalidatedWhenLaterDestructGoes(t *testing.T
 	vm := newVM(true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 30)
+	ibs.WithTxContext(1, 30)
 	ibs.SetVersion(0)
 	a, err := ibs.GetState(addr, keyA)
 	require.NoError(t, err)
@@ -1768,7 +1768,7 @@ func TestCommittedReadsBeforeDestructWithBalanceOnlyRevival(t *testing.T) {
 			vm := NewVersionMap(nil)
 			ibs := NewWithVersionMap(reader, vm)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 			ibs.SetVersion(0)
 			nonEmpty, err := tt.read(ibs, addr)
 			require.NoError(t, err)
@@ -1809,7 +1809,7 @@ func TestCodeHashReadAfterSelfDestruct(t *testing.T) {
 
 			ibs := NewWithVersionMap(&minimalStateReader{}, vm)
 			t.Cleanup(ibs.Close)
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 			codeHash, err := ibs.GetCodeHash(addr)
 			require.NoError(t, err)
 			require.Equal(t, accounts.EmptyCodeHash, codeHash)
@@ -1987,7 +1987,7 @@ func TestMetamorphicShadowedDestruct_ReaderValidatorRoundTrip(t *testing.T) {
 	newIBS := func(vm *VersionMap) *TransactionState {
 		ibs := NewWithVersionMap(&emptyReader{}, vm)
 		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(0, 5)
+		ibs.WithTxContext(0, 5)
 		ibs.SetVersion(0)
 		return ibs
 	}
@@ -2363,7 +2363,7 @@ func TestDependencyReadCancelsTheRun(t *testing.T) {
 		vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(1), false) // tx 1 still runs
 		ibs := NewWithVersionMap(NewNoopReader(), vm)
 		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 2)
+		ibs.WithTxContext(1, 2)
 		var cancels int
 		ibs.SetCancel(func() { cancels++ })
 		if !set {
@@ -2888,7 +2888,7 @@ func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
 			runTx1 := func(inc Incarnation, deploy bool) *WriteSet {
 				ibs := NewWithVersionMap(base, vm)
 				defer ibs.Close()
-				ibs.SetTxContext(1, 1)
+				ibs.WithTxContext(1, 1)
 				ibs.SetVersion(inc)
 				if deploy {
 					require.NoError(t, ibs.CreateAccount(x, true))
@@ -2903,7 +2903,7 @@ func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
 			readInTx2 := func() (uint64, ReadSet) {
 				ibs := NewWithVersionMap(base, vm)
 				defer ibs.Close()
-				ibs.SetTxContext(1, 2)
+				ibs.WithTxContext(1, 2)
 				v, err := tc.read(ibs, x)
 				require.NoError(t, err)
 				return v, ibs.Reads()

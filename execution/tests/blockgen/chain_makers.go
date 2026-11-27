@@ -136,7 +136,7 @@ func (b *BlockGen) AddTxWithChain(getHeader func(hash common.Hash, number uint64
 	// with the previous tx's txIndex and must not pollute the next tx's read set.
 	b.ibs.ResetIO()
 	txVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: len(b.txs)}
-	b.ibs.SetTxContext(txVersion.BlockNum, txVersion.TxIndex)
+	b.ibs.WithTxContext(txVersion.BlockNum, txVersion.TxIndex)
 	if b.gasUsed == nil {
 		b.gasUsed = new(protocol.GasUsed)
 	}
@@ -175,7 +175,7 @@ func (b *BlockGen) AddFailedTxWithChain(getHeader func(hash common.Hash, number 
 	}
 	b.ibs.ResetIO()
 	txVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: len(b.txs)}
-	b.ibs.SetTxContext(txVersion.BlockNum, txVersion.TxIndex)
+	b.ibs.WithTxContext(txVersion.BlockNum, txVersion.TxIndex)
 	if b.gasUsed == nil {
 		b.gasUsed = new(protocol.GasUsed)
 	}
@@ -231,7 +231,7 @@ func (b *BlockGen) AddUncheckedReceipt(receipt *types.Receipt) {
 func (b *BlockGen) TxNonce(addr common.Address) uint64 {
 	// Read with the "next tx" txIndex so that versionedRead's floor(txIdx-1) sees all
 	// previously completed txs' writes, including the previous tx's nonce write.
-	b.ibs.SetTxContext(b.header.Number.Uint64(), len(b.txs))
+	b.ibs.WithTxContext(b.header.Number.Uint64(), len(b.txs))
 	exist, err := b.ibs.Exist(accounts.InternAddress(addr))
 	if err != nil {
 		panic(fmt.Sprintf("can't get account: %s", err))
@@ -494,7 +494,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 		if b.engine != nil {
 			// Set tx context for system init call (txIndex -1)
 			ibs.ResetIO()
-			ibs.SetTxContext(b.header.Number.Uint64(), -1)
+			ibs.WithTxContext(b.header.Number.Uint64(), -1)
 			err := protocol.InitializeBlockExecution(b.engine, chainreader, b.header, config, ibs, logger, nil)
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to InitializeBlockExecution: %w", err)
@@ -519,7 +519,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			// Advance the txIndex to the end-of-block position so FinalizeAndAssemble (e.g.
 			// the Ethash block reward via AddBalance) reads the last tx's writes; versionedRead
 			// uses floor(txIdx-1).
-			b.ibs.SetTxContext(b.header.Number.Uint64(), len(b.txs))
+			b.ibs.WithTxContext(b.header.Number.Uint64(), len(b.txs))
 			// Reset versioned I/O before finalize to capture system call I/O cleanly
 			ibs.ResetIO()
 			ibs.StartAccessRecording()

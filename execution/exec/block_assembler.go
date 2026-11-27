@@ -179,14 +179,9 @@ func (ba *BlockAssembler) AddTransactions(
 	logPrefix string,
 	logger log.Logger,
 ) (types.Logs, bool, error) {
-	// Use len(ba.Txns) instead of ibs.TxnIndex()+1 to avoid gaps in the
-	// BAL access index sequence. When a batch ends with a failed tx,
-	// ibs.TxnIndex() reflects the failed tx's index (set by SetTxContext
-	// before execution). Since failed txs don't increment txnIdx, the
-	// next batch would start at failedIdx+1, skipping one index. Using
-	// the actual included tx count ensures gap-free numbering that
-	// matches the validator's parallel executor (which assigns txIndex
-	// based on position in the block's transaction list).
+	// Number transactions by their included-count position so the BAL access index
+	// is gap-free (a rejected tx advances nothing), matching the validator's parallel
+	// executor, which assigns txIndex from position in the block's transaction list.
 	txnIdx := len(ba.Txns)
 	inclusionError := func(txn types.Transaction, err error) error {
 		return fmt.Errorf("transaction %d (%s): %w", txnIdx, txn.Hash(), err)
@@ -373,7 +368,7 @@ func (ba *BlockAssembler) AssembleBlock(ibs *state.TransactionState, tx kv.Tempo
 
 	// Set block-end tx context so that system-call I/O (withdrawals, EIP-7002,
 	// EIP-7251, etc.) is recorded at TxIndex = len(userTxns), matching the
-	// validator path (exec3_parallel.go: ibs.SetTxContext(finalVersion.BlockNum, finalVersion.TxIndex)).
+	// validator path (exec3_parallel.go: ibs.WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)).
 	cur := state.AcquireExec(ibs.StateReader(), ibs.BlockState(), ba.Header.Number.Uint64(), len(ba.Txns))
 	defer state.ReleaseExec(cur)
 	block, ba.Requests, err = protocol.FinalizeBlockExecution(ba.cfg.Engine, ba.Header, ba.Txns, ba.Uncles,

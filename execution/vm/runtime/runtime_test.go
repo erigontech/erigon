@@ -1094,8 +1094,8 @@ func TestSystemCallZeroValueTouchesCallerOnAura(t *testing.T) {
 	require.Zero(t, balChanges, "no balance-change events expected for SYSTEM_ADDRESS on zero-value syscall")
 }
 
-// LOG's BlockNumber comes from the EVM context. Entry points that do not go
-// through SetTxContext leave the state's block number at zero, so the opcode
+// LOG's BlockNumber comes from the EVM context. Entry points that do not set a
+// transaction context leave the state's block number at zero, so the opcode
 // must not source it from there.
 func TestLogBlockNumberFromEVMContext(t *testing.T) {
 	t.Parallel()
@@ -1420,7 +1420,7 @@ func TestExecuteKeepsCallerTxIndexOnFirstRun(t *testing.T) {
 	tx, sd := temporaltest.NewTestTxSD(t, db)
 	ibs := state.NewWithVersionMap(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewVersionMap(nil))
 	defer ibs.Close()
-	ibs.SetTxContext(42, 7)
+	ibs.WithTxContext(42, 7)
 	_, _, err := Execute(program.New().Push(0).Push(0).Op(vm.LOG0).Bytes(), nil, &Config{State: ibs})
 	require.NoError(t, err)
 	require.Equal(t, 7, ibs.TxnIndex())

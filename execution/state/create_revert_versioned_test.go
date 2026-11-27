@@ -20,7 +20,7 @@ func TestNoMaterialize_CreateRevertDropsCells(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x11})
 	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 
 	snap := ibs.PushSnapshot()
@@ -52,7 +52,7 @@ func TestNoMaterialize_RecreateRevertRestoresPrior(t *testing.T) {
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	reader := &fieldReader{addr: addr, account: &committed, code: code}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 
 	snap := ibs.PushSnapshot()
@@ -128,18 +128,18 @@ func TestMaterialized_CreditedCreateRevertKeepsBalance(t *testing.T) {
 		ibs.ResetIO()
 	}
 
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	finalizeTx()
 
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
 	snap := ibs.PushSnapshot()
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	ibs.RevertToSnapshot(snap, nil)
 	finalizeTx()
 
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	balance, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), balance.Uint64())
@@ -153,12 +153,12 @@ func TestMaterialized_UncachedCreateRevertKeepsBalance(t *testing.T) {
 	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
 	funder := NewWithVersionMap(&emptyReader{}, vm)
-	funder.SetTxContext(1, 0)
+	funder.WithTxContext(1, 0)
 	require.NoError(t, funder.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	vm.FlushWrites(finalizedWrites(t, funder, rules), true)
 
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
 	snap := ibs.PushSnapshot()
 	require.NoError(t, ibs.CreateAccount(addr, true))
@@ -167,7 +167,7 @@ func TestMaterialized_UncachedCreateRevertKeepsBalance(t *testing.T) {
 	vm.FlushWrites(finalizedWrites(t, ibs, rules), true)
 	ibs.ResetIO()
 
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	balance, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), balance.Uint64())
@@ -258,7 +258,7 @@ func TestNoMaterialize_RecreateWithOriginalCodeKeepsCodeWrite(t *testing.T) {
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = codeHash
 	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	// Create the account and set code X, then self-destruct it, then (post-snapshot)
 	// clear the code and revert. The revert must restore code X. The net-zero skip
@@ -326,7 +326,7 @@ func TestNoMaterialize_SetStorageRecordsCurrentIncarnation(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0xee})
 	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	require.NoError(t, ibs.CreateAccount(addr, true))
 
 	require.NoError(t, ibs.SetStorage(addr, Storage{accounts.InternKey([32]byte{0x01}): *uint256.NewInt(7)}))
@@ -372,7 +372,7 @@ func TestNoMaterialize_SetCodeTracksEarlierTxCodeRead(t *testing.T) {
 
 func newNoMaterializeTx(vm *VersionMap, txIndex int) *TransactionState {
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(1, txIndex)
+	ibs.WithTxContext(1, txIndex)
 	return ibs
 }
 
@@ -383,7 +383,7 @@ func TestNoMaterialize_CreatedAccountSetCode(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xc0, 0x44})
 	code := []byte("created-contract-code")
 	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.CreateAccount(addr, true))
@@ -412,7 +412,7 @@ func TestNoMaterialize_RevertedCreditAfterBurnKeepsBalanceDeleted(t *testing.T) 
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	_, err := ibs.Selfdestruct(addr, false)
 	require.NoError(t, err)
@@ -437,7 +437,7 @@ func TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted(t *tes
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	_, err := ibs.Selfdestruct(addr, false)
 	require.NoError(t, err)
@@ -463,7 +463,7 @@ func TestNoMaterialize_RevertedDestructRestoresLiveBalance(t *testing.T) {
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	snap := ibs.PushSnapshot()
@@ -509,7 +509,7 @@ func TestRevertedCreateOfAbsentAddressSkipsQuietBaseReads(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xc0, 0x44})
 	reads := func() ReadSet {
 		ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-		ibs.SetTxContext(0, 3)
+		ibs.WithTxContext(0, 3)
 		ibs.SetVersion(0)
 		snap := ibs.PushSnapshot()
 		require.NoError(t, ibs.CreateAccount(addr, true))

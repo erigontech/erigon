@@ -65,7 +65,7 @@ func TestVersionedRead_B_DeletedStateObjectReturnsDefault(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	addr := accounts.InternAddress(common.HexToAddress("0xdead"))
 	// Create + selfdestruct → state object marked deleted at FinalizeTx
@@ -99,7 +99,7 @@ func warmReadIBS(t *testing.T, addr accounts.Address) (*TransactionState, *Versi
 	mvhm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), mvhm)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 	return ibs, mvhm
 }
 
@@ -179,7 +179,7 @@ func newTouchTestIBS(t *testing.T, addr accounts.Address, acc accounts.Account) 
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := New(reader)
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 	return ibs
 }
 
@@ -226,7 +226,7 @@ func TestVersionedRead_C5_DestructedCommittedReturnsZero(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xc5})
 	key := accounts.InternKey([32]byte{0x01})
@@ -251,7 +251,7 @@ func TestVersionedRead_C6_DestructedRecordsDepAndReturnsZero(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xc6})
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
@@ -273,7 +273,7 @@ func TestVersionedRead_DestructedStorageRecordsBALReadAfterRevert(t *testing.T) 
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	snapshot := ibs.PushSnapshot()
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	value, err := ibs.GetState(addr, key)
@@ -308,7 +308,7 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	vm.WriteBalance(addr, Version{TxIndex: 2}, revived.Balance, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 3)
+	ibs.WithTxContext(1, 3)
 	codeHash, err := ibs.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, codeHash)
@@ -377,7 +377,7 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 			vm.FlushWrites(destructor.Writes(), true)
 			ibs := NewWithVersionMap(&emptyReader{}, vm)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 3)
+			ibs.WithTxContext(1, 3)
 			zero, err := tt.read(ibs, addr)
 			require.NoError(t, err)
 			require.True(t, zero)
@@ -402,7 +402,7 @@ func TestVersionedRead_C4_CodePathBypassesSelfDestruct(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xc4})
 	code := []byte{0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
@@ -426,7 +426,7 @@ func TestVersionedRead_C1_RevivalViaBalance(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 10)
+	ibs.WithTxContext(1, 10)
 
 	addr := accounts.InternAddress([20]byte{0xc1})
 	revivedBalance := uint256.NewInt(777)
@@ -460,7 +460,7 @@ func TestVersionedRead_C7_RefreshReturnsZeroPastSelfDestruct(t *testing.T) {
 	mvhm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(r, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xc7})
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
@@ -494,7 +494,7 @@ func TestVersionedRead_D2_WriteSetHit(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	addr := accounts.InternAddress([20]byte{0xd2})
 	target := uint256.NewInt(123)
@@ -519,7 +519,7 @@ func TestVersionedRead_E1_MapHitThenReadSetSameVersion(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xe1})
 	target := uint256.NewInt(42)
@@ -545,7 +545,7 @@ func TestVersionedRead_E3a_CodePathTrumpedBySelfDestruct(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 10)
+	ibs.WithTxContext(1, 10)
 
 	addr := accounts.InternAddress([20]byte{0xe3})
 	code := []byte{0xfe, 0xfe}
@@ -571,7 +571,7 @@ func TestVersionedRead_G1_ReadSetReadOnSecondCall(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0x91})
 	key := accounts.InternKey([32]byte{0x99})
@@ -602,7 +602,7 @@ func TestVersionedRead_G6_StorageZeroOnIncarnationWritten(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0x96})
 	key := accounts.InternKey([32]byte{0xab})
@@ -627,7 +627,7 @@ func TestVersionedRead_G7_BalanceViaResolvedAddressPath(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0x97})
 	priorAcc := &accounts.Account{Balance: *uint256.NewInt(555), Nonce: 3}
@@ -728,7 +728,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			vm := NewVersionMap(nil)
 			ibs := NewWithVersionMap(&emptyReader{}, vm)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 1)
+			ibs.WithTxContext(1, 1)
 
 			hdr := WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 0}}
 			ws := &WriteSet{}
@@ -779,7 +779,7 @@ func TestVersionedRead_RevivalFlushedAfterAbsentAccountRead(t *testing.T) {
 
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	account, _, _, err := ibs.accountBase(addr, true)
 	require.NoError(t, err)
 	require.Nil(t, vm.absentAccountHook, "the flush must land after the account read")
@@ -799,7 +799,7 @@ func TestVersionedRead_DestructFlushedAfterMemoIsRecorded(t *testing.T) {
 	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(109), true)
 	ibs := NewWithVersionMap(newAccountStateReader(addr), vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 3)
+	ibs.WithTxContext(1, 3)
 	_, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 
@@ -831,7 +831,7 @@ func TestVersionedRead_KeptBalanceSurvivesWithdrawnRecreation(t *testing.T) {
 	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(5), true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists)
@@ -869,7 +869,7 @@ func TestVersionedRead_DeletedBalanceKeepsRecordedAbsence(t *testing.T) {
 
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	account, _, _, err := ibs.accountBase(addr, true)
 	require.NoError(t, err)
 	require.Nil(t, vm.absentAccountHook, "the flush must land after the account read")
@@ -885,7 +885,7 @@ func TestVersionedRead_RepeatedCommittedAbsenceKeepsRecordedRead(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
@@ -915,13 +915,13 @@ func TestVersionedRead_RepeatedCommittedAbsenceSkipsVersionMap(t *testing.T) {
 
 	once := NewWithVersionMap(&emptyReader{}, vm)
 	defer once.Close()
-	once.SetTxContext(1, 2)
+	once.WithTxContext(1, 2)
 	_, err := once.Empty(addr)
 	require.NoError(t, err)
 
 	repeated := NewWithVersionMap(&emptyReader{}, vm)
 	defer repeated.Close()
-	repeated.SetTxContext(1, 2)
+	repeated.WithTxContext(1, 2)
 	_, err = repeated.Empty(addr)
 	require.NoError(t, err)
 
@@ -956,7 +956,7 @@ func TestVersionedRead_G8_StorageFallbackEmptyReader(t *testing.T) {
 	mvhm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(&emptyReader{}, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0x98})
 	bal, err := ibs.GetBalance(addr)
@@ -997,7 +997,7 @@ func TestVersionedRead_G4_RefreshRecordsTypedDefaultInReadSet(t *testing.T) {
 	mvhm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(r, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xa4})
 
@@ -1064,7 +1064,7 @@ func TestVersionedRead_B_TouchReadsAnAbsentAccountOnce(t *testing.T) {
 	r := &refreshReader{}
 	ibs := NewWithVersionMap(r, NewVersionMap(nil))
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 	addr := accounts.InternAddress([20]byte{0xb9})
 
 	require.NoError(t, ibs.TouchAccount(addr))
@@ -1082,7 +1082,7 @@ func TestVersionedRead_C2_RevivalViaNonce(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 10)
+	ibs.WithTxContext(1, 10)
 
 	addr := accounts.InternAddress([20]byte{0xc2})
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
@@ -1101,7 +1101,7 @@ func TestVersionedRead_C3_RevivalViaCodeHash(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 10)
+	ibs.WithTxContext(1, 10)
 
 	addr := accounts.InternAddress([20]byte{0xc3})
 	revivedHash := accounts.InternCodeHash([32]byte{0xab, 0xcd, 0xef})
@@ -1123,7 +1123,7 @@ func TestVersionedRead_E2_StaleMapReadCaughtAtCommit(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 10)
+	ibs.WithTxContext(1, 10)
 
 	addr := accounts.InternAddress([20]byte{0xe2})
 	// Two writes at different versions; the later version wins in versionMap.
@@ -1167,7 +1167,7 @@ func TestVersionedRead_F_MVReadResultDependencyRecordsDep(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xf0})
 	// Estimate entry (complete=false) at txIndex 2 < 5 → Dependency.
@@ -1188,7 +1188,7 @@ func TestVersionedRead_InFlightSelfDestructWithoutWaitRecordsDep(t *testing.T) {
 	mvhm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsGetter(tx)), mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xf1})
 	writer := Version{TxIndex: 2}
@@ -1216,7 +1216,7 @@ func TestVersionedRead_D1_WriteSetHitWithStaleReadSetRecordsDep(t *testing.T) {
 	reader := NewReaderV3(domains.AsGetter(tx))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xd1})
 	// versionMap Done at tx 3 — higher than the readSet's stale tx-1 entry.
@@ -1248,7 +1248,7 @@ func TestVersionedRead_E2_StorageOnWrittenAddressCaughtAtCommit(t *testing.T) {
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xe3})
 	written, read := accounts.InternKey([32]byte{0x01}), accounts.InternKey([32]byte{0x02})
@@ -1276,7 +1276,7 @@ func TestVersionedRead_E2_CodeSizeOnWrittenAddressCaughtAtCommit(t *testing.T) {
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := NewWithVersionMap(reader, mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	addr := accounts.InternAddress([20]byte{0xe4})
 	mvhm.WriteCodeSize(addr, Version{TxIndex: 3, Incarnation: 0}, 30, true)
@@ -1311,7 +1311,7 @@ func TestVersionedRead_B_CommittedStorageAfterCreateIsZero(t *testing.T) {
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, append(addrValue[:], keyValue[:]...), []byte{0x07}, 10, nil))
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	v, err := ibs.GetState(addr, key)
 	require.NoError(t, err)
@@ -1338,7 +1338,7 @@ func TestVersionedRead_B_DirtyAddressServesRecordedRead(t *testing.T) {
 	mvhm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), mvhm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	nonce, err := ibs.GetNonce(addr)
 	require.NoError(t, err)
@@ -1376,7 +1376,7 @@ func TestVersionedRead_B_RepeatedTouchIsNoop(t *testing.T) {
 	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addrValue[:], accounts.SerialiseV3(&acc), 10, nil))
 	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), NewVersionMap(nil))
 	defer ibs.Close()
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 
 	require.NoError(t, ibs.TouchAccount(addr))
 	n := ibs.journal.length()
@@ -1401,7 +1401,7 @@ func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *t
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 			ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
 			t.Cleanup(ibs.Close)
-			ibs.SetTxContext(1, 2)
+			ibs.WithTxContext(1, 2)
 
 			var err error
 			switch firstRead {
@@ -1461,7 +1461,7 @@ func newSharedCodeReplay(t *testing.T) (*TransactionState, *countingCodeReader, 
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
 	ibs.SetNoConflictDetection()
 	ibs.SetCodeByHash(codeStoreMap{codeHash: code})
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 	return ibs, reader, addr, code
 }
 

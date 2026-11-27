@@ -387,7 +387,7 @@ func BenchmarkLog3(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				ibs.SetTxContext(1, 0)
+				ibs.WithTxContext(1, 0)
 				for range 3 {
 					scope.Stack.push(uint256.Int{})
 				}
@@ -418,7 +418,7 @@ func BenchmarkLog3Interpreter(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				ibs.SetTxContext(1, 0)
+				ibs.WithTxContext(1, 0)
 				if _, _, _, err := evm.Run(*contract, mdgas.MdGas{Execution: 16_777_216}, nil, false); err != nil {
 					b.Fatal(err)
 				}

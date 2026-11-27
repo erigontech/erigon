@@ -39,7 +39,7 @@ func runEmptiness(t *testing.T, sc emptinessScenario, addr accounts.Address) boo
 
 	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
 	defer ibs.Close()
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 	ibs.SetVersion(0)
 
 	sc.steps(t, ibs, addr)

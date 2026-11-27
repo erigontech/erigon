@@ -171,7 +171,7 @@ func TestAccountLifecycle_LayersOwnTxWrites(t *testing.T) {
 	newIBS := func() (*TransactionState, *VersionMap) {
 		vm := NewVersionMap(nil)
 		ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
-		ibs.SetTxContext(0, 5)
+		ibs.WithTxContext(0, 5)
 		return ibs, vm
 	}
 	ownSD := func(ibs *TransactionState, addr accounts.Address, val bool) {

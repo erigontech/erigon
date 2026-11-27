@@ -327,7 +327,7 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	stateReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := state.New(stateReader)
 	defer ibs.Close()
-	ibs.SetTxContext(header.Number.Uint64(), -1)
+	ibs.WithTxContext(header.Number.Uint64(), -1)
 
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{ChainConfig: fx.config, Engine: fx.engine}, &exec.AssembledBlock{
 		Header:      header,

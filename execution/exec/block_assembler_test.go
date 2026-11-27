@@ -324,7 +324,7 @@ func TestBlockAssemblerRemovesTouchedEmptyAccountBeforeNextTx(t *testing.T) {
 		domains.SetTxNum(2)
 		ibs := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
 		defer ibs.Close()
-		ibs.SetTxContext(1, -1)
+		ibs.WithTxContext(1, -1)
 
 		header := types.NewEmptyHeaderForAssembling()
 		header.Coinbase = common.Address{1}

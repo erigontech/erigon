@@ -44,7 +44,7 @@ func TestSpeculativeRunPanicClearsWorkerCancellation(t *testing.T) {
 	versions.WriteBalance(addr, state.Version{TxIndex: 1}, *uint256.NewInt(1), false)
 	ibs := state.NewWithVersionMap(state.NewNoopReader(), versions)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 
 	evm := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{})
 	task := &panicsAfterDependencyRead{readsUnfinishedWrite: readsUnfinishedWrite{addr: addr}}

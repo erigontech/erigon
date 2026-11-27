@@ -275,7 +275,7 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 			ibs := state.New(recorded)
 			defer ibs.Close()
 			transactions.VersionedBlockState(ibs)
-			ibs.SetTxContext(1, 0)
+			ibs.WithTxContext(1, 0)
 			read := func() error {
 				switch operation {
 				case "size":
@@ -304,7 +304,7 @@ func TestWitnessReplayRevertsCodeWrites(t *testing.T) {
 	replay := &witnessStateless{t: trie.NewInMemoryTrie(nil), codeUpdates: make(map[common.Hash][]byte)}
 	ibs := state.NewVersionedBlock(replay)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	code := accounts.NewCode([]byte{byte(vm.STOP)})
 	outer := ibs.PushSnapshot()
@@ -322,7 +322,7 @@ func TestWitnessReplayRevertsRedelegation(t *testing.T) {
 	replay := &witnessStateless{t: trie.NewInMemoryTrie(nil), codeUpdates: make(map[common.Hash][]byte)}
 	ibs := state.NewVersionedBlock(replay)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	authority := accounts.InternAddress(common.Address{1})
 	first := accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))

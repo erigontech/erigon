@@ -61,7 +61,7 @@ func callWhilePublishing(t *testing.T, cfg *chain.Config, vmap *state.VersionMap
 	t.Helper()
 	ibs := state.NewWithVersionMap(state.NewNoopReader(), vmap)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
+	ibs.WithTxContext(1, 2)
 	onEnter := func(depth int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
 		if depth == 0 {
 			publish()

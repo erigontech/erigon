@@ -53,7 +53,7 @@ func TestEncodeExistingEmptyRemovals_BailsOnBaseReadError(t *testing.T) {
 	vm := NewVersionMap(nil)
 
 	ibs := NewWithVersionMap(NewVersionedStateReader(0, ReadSet{}, vm, reader), vm)
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	ibs.SetVersion(0)
 
 	// A storage write puts the account in the write set without carrying any

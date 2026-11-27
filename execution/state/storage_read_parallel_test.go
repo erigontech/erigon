@@ -53,7 +53,7 @@ func TestStorageReadParallel_NoMaterialize(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(42)},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	v, err := ibs.GetState(addr, key)
@@ -80,7 +80,7 @@ func TestStorageReadParallel_CommittedRead(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(7)},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	v, err := ibs.GetCommittedState(addr, key)
@@ -101,7 +101,7 @@ func TestStorageReadParallel_CommittedReadAfterWriteUsesReadSet(t *testing.T) {
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(42)},
 	}
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ibs.WithTxContext(100, 0)
 	ibs.SetVersion(0)
 
 	_, err := ibs.GetState(addr, key)

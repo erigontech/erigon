@@ -88,7 +88,7 @@ func TestSetCodeParallel_RevertToOriginalBug(t *testing.T) {
 	// -----------------------------------------------------------
 	ibs88 := NewWithVersionMap(reader, vm)
 	defer ibs88.Close()
-	ibs88.SetTxContext(100, 88)
+	ibs88.WithTxContext(100, 88)
 	ibs88.SetVersion(0)
 
 	err := ibs88.SetCode(addr, nil, tracing.CodeChangeUnspecified) // clear code
@@ -109,7 +109,7 @@ func TestSetCodeParallel_RevertToOriginalBug(t *testing.T) {
 	// -----------------------------------------------------------
 	ibs90 := NewWithVersionMap(reader, vm)
 	defer ibs90.Close()
-	ibs90.SetTxContext(100, 90)
+	ibs90.WithTxContext(100, 90)
 	ibs90.SetVersion(0)
 
 	err = ibs90.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified)
@@ -171,7 +171,7 @@ func TestSetCodeParallel_ValidatedFloorNotSuppressed(t *testing.T) {
 	// TX 17: re-delegate to B, flushed as Validated (pre-seal early-break state).
 	ibs17 := NewWithVersionMap(reader, vm)
 	defer ibs17.Close()
-	ibs17.SetTxContext(100, 17)
+	ibs17.WithTxContext(100, 17)
 	ibs17.SetVersion(0)
 	require.NoError(t, ibs17.SetCode(addr, delegationCodeB, tracing.CodeChangeAuthorization))
 	writes17 := ibs17.Writes()
@@ -186,7 +186,7 @@ func TestSetCodeParallel_ValidatedFloorNotSuppressed(t *testing.T) {
 	// TX 46: re-delegate back to A. A != Validated floor B, so the write stands.
 	ibs46 := NewWithVersionMap(reader, vm)
 	defer ibs46.Close()
-	ibs46.SetTxContext(100, 46)
+	ibs46.WithTxContext(100, 46)
 	ibs46.SetVersion(0)
 	require.NoError(t, ibs46.SetCode(addr, delegationCodeA, tracing.CodeChangeAuthorization))
 
@@ -225,7 +225,7 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevoke(t *testing.T) {
 	reader := &codeReader{addr: addr, account: &acc}
 
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified))
@@ -271,7 +271,7 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevokeBALCreatedAccount(t *te
 	vm := NewVersionMap(bal)
 	vm.WriteAddress(addr, Version{TxIndex: 0}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(100, 1)
+	ibs.WithTxContext(100, 1)
 
 	require.NoError(t, ibs.SetCode(addr, delegation, tracing.CodeChangeAuthorization))
 	require.NoError(t, ibs.SetCode(addr, nil, tracing.CodeChangeAuthorizationClear))
@@ -296,7 +296,7 @@ func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 	reader := &codeReader{addr: addr, account: &acc}
 
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ibs.WithTxContext(100, 5)
 	ibs.SetVersion(0)
 
 	require.NoError(t, ibs.SetCode(addr, delegationCode, tracing.CodeChangeAuthorization))
@@ -326,7 +326,7 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	vm.WriteCodeHash(authority, priorVersion, delegation.Hash, true)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	ibs.SetVersion(0)
 	hash, err := ibs.GetCodeHash(authority)
 	require.NoError(t, err)
@@ -371,7 +371,7 @@ func TestAdoptedCodeWriteOwnsReaderBytes(t *testing.T) {
 	reader := &codeReader{addr: source, account: &accounts.Account{CodeHash: want.Hash}, code: bytes.Clone(want.Bytes)}
 	ibs := New(reader)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	code, err := ibs.ResolveCode(source, false)
 	require.NoError(t, err)
@@ -391,7 +391,7 @@ func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
 	other := accounts.InternAddress([20]byte{3})
 	ibs := New(NewNoopReader())
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 	adopt := func(addr accounts.Address, code accounts.Code) *byte {
 		t.Helper()
 		require.NoError(t, ibs.AdoptCode(addr, code))
@@ -408,7 +408,7 @@ func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
 	require.Same(t, firstCopy, adopt(other, sameCodeFromAnotherRead))
 
 	ibs.EndTransaction()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	nextCopy := adopt(other, second)
 	require.NotSame(t, secondCopy, nextCopy, "copies are scoped to one transaction")
 	ibs.Reset()
@@ -426,7 +426,7 @@ func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
 	vm.WriteCodeHash(addr, Version{TxIndex: 0}, preceding.Hash, true)
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	var previous accounts.Code
 	ibs.SetHooks(&tracing.Hooks{OnCodeChangeV2: func(_ accounts.Address, hash accounts.CodeHash, code []byte, _ accounts.CodeHash, _ []byte, _ tracing.CodeChangeReason) {
 		previous = accounts.Code{Hash: hash, Bytes: code}
@@ -442,7 +442,7 @@ func TestRevertOfAdoptionBackToOriginalCode(t *testing.T) {
 	account.CodeHash = original.Hash
 	ibs := NewWithVersionMap(&codeReader{addr: addr, account: &account, code: original.Bytes}, NewVersionMap(nil))
 	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ibs.WithTxContext(1, 0)
 
 	require.NoError(t, ibs.AdoptCode(addr, adopted))
 	snapshot := ibs.PushSnapshot()

@@ -227,7 +227,7 @@ func VersionedCallState(ibs *state.TransactionState) {
 // the read that carries the balance it was given in between. The caller establishes the
 // fresh version map (via New/NewPooled or Reset) before calling this.
 func VersionedBlockState(ibs *state.TransactionState) {
-	ibs.SetTxContext(0, 0)
+	ibs.WithTxContext(0, 0)
 }
 
 // InitialState returns the state every call runs against, rewound to the request's

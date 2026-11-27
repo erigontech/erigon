@@ -20,7 +20,7 @@ func TestDestructWipe_WipedStorageReadRecorded(t *testing.T) {
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	snapshot := ibs.PushSnapshot()
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	value, err := ibs.GetState(addr, key)

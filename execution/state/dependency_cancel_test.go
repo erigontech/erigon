@@ -11,7 +11,7 @@ func TestInFlightCreationCancelsAnOldSlotReader(t *testing.T) {
 	addr, slot, reader, versions, _ := createdOverStorage(t)
 	ibs := NewWithVersionMap(reader, versions)
 	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ibs.WithTxContext(1, 1)
 	var cancels int
 	ibs.SetCancel(func() { cancels++ })
 

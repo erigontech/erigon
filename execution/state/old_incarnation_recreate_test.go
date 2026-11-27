@@ -30,7 +30,7 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 
 	runTx := func(txIdx int, f func(ibs *TransactionState)) {
 		ibs := NewWithVersionMap(reader, vm)
-		ibs.SetTxContext(100, txIdx)
+		ibs.WithTxContext(100, txIdx)
 		ibs.SetVersion(0)
 		f(ibs)
 		vm.FlushWrites(finalizedWrites(t, ibs, &chain.Rules{}), true)
@@ -49,7 +49,7 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 	})
 
 	ibs3 := NewWithVersionMap(reader, vm)
-	ibs3.SetTxContext(100, 3)
+	ibs3.WithTxContext(100, 3)
 	ibs3.SetVersion(0)
 	v, err := ibs3.GetState(addr, key)
 	require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ibs *TransactionState)) *WriteSet {
 	t.Helper()
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(100, txIdx)
+	ibs.WithTxContext(100, txIdx)
 	f(ibs)
 	writes := finalizedWrites(t, ibs, &chain.Rules{})
 	vm.FlushWrites(writes, true)

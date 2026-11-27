@@ -205,6 +205,6 @@ func EndCallTx(ibs *state.TransactionState, rules *chain.Rules, stateWriter stat
 	if err := FinalizeCallTxTo(ibs, rules, stateWriter); err != nil {
 		return err
 	}
-	ibs.SetTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
+	ibs.WithTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
 	return nil
 }

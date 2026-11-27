@@ -211,7 +211,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 			}
 			ibs := state.New(reader)
 			defer ibs.Close()
-			ibs.SetTxContext(1, 0)
+			ibs.WithTxContext(1, 0)
 			evm := NewEVM(evmtypes.BlockContext{Coinbase: coinbase}, evmtypes.TxContext{}, ibs, config, Config{})
 			var accessList types.AccessList
 			if tc.warm {

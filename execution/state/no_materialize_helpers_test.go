@@ -48,7 +48,7 @@ func newNoMaterializeIBS(reader StateReader) (*TransactionState, *VersionMap) {
 func startNoMaterializeTx(ibs *TransactionState, vm *VersionMap, txIndex int) {
 	ibs.Reset()
 	ibs.setVersionMap(vm)
-	ibs.SetTxContext(1, txIndex)
+	ibs.WithTxContext(1, txIndex)
 }
 
 type countingAccountReader struct {

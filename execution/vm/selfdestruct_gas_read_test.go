@@ -23,7 +23,7 @@ func runSelfdestructGasFn(t *testing.T, gasFn gasFunc) *state.TransactionState {
 	beneficiary := accounts.InternAddress(common.HexToAddress("0x4444444444444444444444444444444444444444"))
 	ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
 	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 5)
+	ibs.WithTxContext(1, 5)
 	ibs.SetVersion(0)
 	require.NoError(t, ibs.AddBalance(self, *uint256.NewInt(1000), 0))
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, Config{})
@@ -66,7 +66,7 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 	for _, transfersValue := range []bool{false, true} {
 		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
 		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 5)
+		ibs.WithTxContext(1, 5)
 		ibs.StartAccessRecording()
 		evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, Config{})
 		scope := &CallContext{}

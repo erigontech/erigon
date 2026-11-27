@@ -190,7 +190,7 @@ type TransactionState struct {
 
 	// Per-attempt memo of the shared-versionMap SelfDestruct probe: it reads only
 	// prior-tx SD writes, stable within one execution attempt. sdProbeEpoch is
-	// bumped on Reset/SetTxContext to discard the memo without a per-tx map clear.
+	// bumped on Reset/WithTxContext to discard the memo without a per-tx map clear.
 	sdProbe      map[accounts.Address]sdProbeEntry
 	sdProbeEpoch uint64
 
@@ -234,6 +234,8 @@ func New(stateReader StateReader) *TransactionState {
 	// materializes a stateObject. Callers that need a shared block-level map construct
 	// with NewWithVersionMap; the rest get a private empty map.
 	ibs.setVersionMap(NewVersionMap(nil))
+	// A fresh state is positioned at (0, 0) by its zero values; a caller that wants
+	// another transaction's context chains WithTxContext onto construction.
 	return ibs
 }
 
@@ -438,7 +440,7 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ibs.stateReader = stateReader
 		ibs.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
-	ibs.SetTxContext(blockNum, txIndex)
+	ibs.blockNum, ibs.txIndex = blockNum, txIndex
 	if bs != nil {
 		ibs.blockState = bs
 	}
@@ -2396,30 +2398,15 @@ func (ibs *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateW
 	return nil
 }
 
-// SetTxContext sets the current transaction index which
-// used when the EVM emits new state logs. It should be invoked before
-// transaction execution.
-func (ibs *TransactionState) SetTxContext(bn uint64, ti int) {
-	/* Not sure what this test is for it seems to break some tests
-	if len(ibs.logs.entries) > 0 && ti == 0 {
-		err := fmt.Errorf("seems you forgot `ibs.Reset` or `ibs.TxIndex()`. len(ibs.logs.entries)=%d, ti=%d", len(ibs.logs.entries), ti)
-		panic(err)
-	}
-	if ibs.txIndex >= 0 && ibs.txIndex > ti {
-		err := fmt.Errorf("seems you forgot `ibs.Reset` or `ibs.TxIndex()`. ibs.txIndex=%d, ti=%d", ibs.txIndex, ti)
-		panic(err)
-	}
-	*/
-	ibs.txIndex = ti
-	ibs.blockNum = bn
-	ibs.sdProbeEpoch++
-}
-
-// WithTxContext binds a freshly constructed state to its transaction's (blockNum,
-// txIndex) context and returns it, so a per-tx state is created already positioned
-// rather than positioned afterward. Chain it onto a constructor at the call site.
+// WithTxContext binds a state to its transaction's (blockNum, txIndex) context and
+// returns it, so a per-tx state is created already positioned. Chain it onto a
+// constructor at the call site; it is the only way to set the context, which a state
+// otherwise carries unchanged from construction.
 func (ibs *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
-	ibs.SetTxContext(blockNum, txIndex)
+	ibs.blockNum, ibs.txIndex = blockNum, txIndex
+	// Bump the probe-cache generation so a state reused for another transaction
+	// does not read the previous transaction's cached self-destruct probes.
+	ibs.sdProbeEpoch++
 	return ibs
 }
 
