@@ -1,0 +1,73 @@
+package executiontests
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"math/big"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/p2p/protocols/eth"
+)
+
+func TestParallelHubCreditMatchesSerial(t *testing.T) {
+	const n = 20
+	oldWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
+	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = oldWorkers })
+	ethconfig.Defaults.Sync.ExecWorkerCount = 8
+	hub := common.HexToAddress("0x00000000000000000000000000000000000000d3")
+	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, hub[:]...)
+	code = append(code, 0x61, 0x27, 0x10, 0xf1, 0x50, 0x00)
+	alloc := types.GenesisAlloc{hub: {Balance: big.NewInt(100), Code: []byte{0x00}}}
+	keys := make([]*ecdsa.PrivateKey, n)
+	routers := make([]common.Address, n)
+	for i := range n {
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
+		require.NoError(t, err)
+		keys[i] = key
+		alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+		routers[i] = common.BigToAddress(big.NewInt(int64(0x6e0000 + i)))
+		alloc[routers[i]] = types.GenesisAccount{Balance: big.NewInt(100), Code: code}
+	}
+	config := chain.TestChainOsakaConfig
+	m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
+	signer := types.LatestSignerForChainID(config.ChainID)
+	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for i := range n {
+			tx := types.NewTransaction(0, routers[i], uint256.NewInt(0), 100_000, uint256.NewInt(10_000_000_000), nil)
+			signed, err := types.SignTx(tx, *signer, keys[i])
+			require.NoError(t, err)
+			b.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(hub))
+		require.NoError(t, err)
+		require.Equal(t, uint64(100+n), account.Balance.Uint64())
+		history, _, err := rawdb.ReadDBCommitmentHistoryEnabled(tx)
+		require.NoError(t, err)
+		actual, err := m.ReceiptsReader.GetReceipts(context.Background(), config, tx, blocks.Blocks[0], eth.ReceiptsOpts{CommitmentHistoryEnabled: history})
+		require.NoError(t, err)
+		require.Len(t, actual, n)
+		for i := range n {
+			require.Equal(t, blocks.Receipts[0][i].Status, actual[i].Status)
+			require.Equal(t, blocks.Receipts[0][i].CumulativeGasUsed, actual[i].CumulativeGasUsed)
+			require.Equal(t, blocks.Receipts[0][i].Logs, actual[i].Logs)
+		}
+		return nil
+	}))
+}
