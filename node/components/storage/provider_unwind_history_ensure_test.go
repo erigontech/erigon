@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
@@ -580,4 +581,51 @@ func TestItemsForHoles_SkipsAnEntryWithNoInfoHash(t *testing.T) {
 		"history/v2.1-accounts.375-376.v": {Name: "history/v2.1-accounts.375-376.v"},
 	}
 	require.Empty(t, itemsForHoles(advertised, []historyHole{{"accounts", 375}}, testStepSize))
+}
+
+// TestWalkDomainHistoryStartIgnoresASparseDomain pins that a domain nobody
+// wrote to early in the range does not move where history begins.
+//
+// With no history files, a domain reports the first txNum recorded in MDBX.
+// That is where the domain last changed, not where it becomes readable: a step
+// whose opening transactions deploy no contract has its earliest code key
+// hundreds of txNums in, and code history for the txNums before it reads
+// correctly as "no change". Taking the latest of the per-domain firsts calls a
+// walk unreadable that MDBX serves in full, and the ensure step then demands a
+// file for the step still being produced — which no publisher can ever have.
+func TestWalkDomainHistoryStartIgnoresASparseDomain(t *testing.T) {
+	t.Parallel()
+
+	stepStart := 395 * testStepSize
+	starts := map[kv.Domain]uint64{
+		kv.AccountsDomain: stepStart,
+		kv.StorageDomain:  stepStart + 6,
+		kv.CodeDomain:     stepStart + 237,
+		kv.ReceiptDomain:  stepStart,
+	}
+
+	got := walkDomainHistoryStart(func(d kv.Domain) uint64 { return starts[d] })
+
+	require.Equal(t, stepStart, got, "history begins where the DB was pruned to, not at the sparsest domain's first write")
+	require.False(t, walkNeedsHistoryFiles(stepStart, got),
+		"a walk starting at the step boundary is readable from MDBX")
+}
+
+// A floor every domain sits above is a real floor: the walk below it needs
+// files, and saying so is what stops the compute running on missing history.
+func TestWalkDomainHistoryStartFollowsThePruneFloor(t *testing.T) {
+	t.Parallel()
+
+	floor := 395 * testStepSize
+	starts := map[kv.Domain]uint64{
+		kv.AccountsDomain: floor,
+		kv.StorageDomain:  floor + 6,
+		kv.CodeDomain:     floor + 237,
+		kv.ReceiptDomain:  floor,
+	}
+
+	got := walkDomainHistoryStart(func(d kv.Domain) uint64 { return starts[d] })
+
+	require.True(t, walkNeedsHistoryFiles(394*testStepSize, got),
+		"a walk below the floor still needs files")
 }

@@ -141,7 +141,7 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 		return skip("no preverified config for chain", "chain", chainName)
 	}
 
-	historyStart := walkDomainHistoryStart(opts.Tx.Debug())
+	historyStart := walkDomainHistoryStart(opts.Tx.Debug().HistoryStartFrom)
 	if !walkNeedsHistoryFiles(baselineStep*stepSize, historyStart) {
 		return skip("walk already readable",
 			"walkStartTxNum", baselineStep*stepSize, "historyStartTxNum", historyStart)
@@ -339,12 +339,17 @@ func walkNeedsHistoryFiles(walkStartTxNum, historyStartTxNum uint64) bool {
 	return walkStartTxNum < historyStartTxNum
 }
 
-// walkDomainHistoryStart is the lowest txNum from which every walk domain is
-// readable. The walk needs all of them, so the highest per-domain start binds.
-func walkDomainHistoryStart(tx kv.TemporalDebugTx) uint64 {
-	var start uint64
-	for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.ReceiptDomain} {
-		if s := tx.HistoryStartFrom(d); s > start {
+// walkDomainHistoryStart is the lowest txNum the walk can read. With no
+// history files a domain reports its first txNum recorded in MDBX, which is
+// where it last changed and not where it becomes readable — a domain written
+// sparsely (code above all) reports a txNum well past the prune floor, and
+// the txNums before it read correctly as "no change". Every per-domain first
+// is therefore an upper bound on the one floor pruning left behind, so the
+// earliest binds. Same definition as state.StateHistoryStartTxNum.
+func walkDomainHistoryStart(startOf func(kv.Domain) uint64) uint64 {
+	start := startOf(kv.AccountsDomain)
+	for _, d := range []kv.Domain{kv.StorageDomain, kv.CodeDomain} {
+		if s := startOf(d); s < start {
 			start = s
 		}
 	}
