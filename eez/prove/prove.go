@@ -118,7 +118,8 @@ type Client struct {
 	stop context.CancelFunc
 	// lock serializes the requests of the session; a channel, so that a
 	// wait for it ends with the waiter's context.
-	lock chan struct{}
+	lock     chan struct{}
+	priority priority
 	// endedAt is when the client last ended a stream.
 	endedAt atomic.Int64
 	// Guarded by lock. lockstep is set once the prover refused requests
@@ -240,6 +241,7 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer c.priority.enter()()
 	if err := c.acquire(ctx); err != nil {
 		return nil, ended(ctx)
 	}
@@ -278,18 +280,25 @@ func rejection(r *provepb.Rejected, finalize bool) error {
 	return sentByProver(s.Err())
 }
 
-// blockChunk is window block n, the child of parent, with its state root.
-func blockChunk(ctx context.Context, w *Window, n uint64, parent common.Hash) (*provepb.BlockWitness, common.Hash, error) {
+// windowBlock is window block n, the child of parent, with its state root.
+func windowBlock(ctx context.Context, w *Window, n uint64, parent common.Hash) (*provepb.BlockWitness, common.Hash, error) {
 	block, wit, err := w.Block(ctx, n)
 	switch {
 	case err != nil:
 		return nil, common.Hash{}, err
 	case block == nil || block.NumberU64() != n:
 		return nil, common.Hash{}, errors.New("not the block of that height")
-	case wit == nil:
-		return nil, common.Hash{}, errors.New("no witness")
 	case block.ParentHash() != parent:
 		return nil, common.Hash{}, fmt.Errorf("parent %x, not the previous block %x", block.ParentHash(), parent)
+	}
+	return blockWitness(block, wit)
+}
+
+// blockWitness is block with its witness, as a Block request carries it, and
+// its state root.
+func blockWitness(block *types.Block, wit *Witness) (*provepb.BlockWitness, common.Hash, error) {
+	if wit == nil {
+		return nil, common.Hash{}, errors.New("no witness")
 	}
 	enc, err := rlp.EncodeToBytes(block)
 	if err != nil {
@@ -297,7 +306,7 @@ func blockChunk(ctx context.Context, w *Window, n uint64, parent common.Hash) (*
 	}
 	hash, parentHash := block.Hash(), block.ParentHash()
 	return &provepb.BlockWitness{
-		Number:     n,
+		Number:     block.NumberU64(),
 		Hash:       hash[:],
 		ParentHash: parentHash[:],
 		Rlp:        enc,

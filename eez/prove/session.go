@@ -525,7 +525,7 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 			}}}, finalize: true}, nil
 		}
 		number := from + uint64(i)
-		chunk, root, err := blockChunk(ctx, w, number, parent)
+		chunk, root, err := windowBlock(ctx, w, number, parent)
 		if err == nil && !bytes.Equal(chunk.Hash, w.Hashes[number-w.From][:]) {
 			err = fmt.Errorf("hash %x, not the window's %x", chunk.Hash, w.Hashes[number-w.From])
 		}
@@ -631,4 +631,114 @@ func (c *Client) closeAfterProof(a *attachment, w *Window, out outcome) (*provep
 	// The prover keeps the window's anchor and what follows it.
 	maps.DeleteFunc(s.sent, func(k uint64, _ common.Hash) bool { return k+1 < w.From })
 	return out.reply.GetProof(), nil
+}
+
+// priority counts the proofs waiting for the session or holding it, which
+// prevalidation yields to.
+type priority struct {
+	mu sync.Mutex
+	n  int
+	// busy is closed while n > 0.
+	busy chan struct{}
+}
+
+func (p *priority) channel() chan struct{} {
+	if p.busy == nil {
+		p.busy = make(chan struct{})
+	}
+	return p.busy
+}
+
+// enter counts a proof until the function it returns is called.
+func (p *priority) enter() func() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n++; p.n == 1 {
+		close(p.channel())
+	}
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.n--; p.n == 0 {
+			p.busy = nil
+		}
+	}
+}
+
+// proofs returns a channel closed once a proof waits for the session or
+// holds it.
+func (p *priority) proofs() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.channel()
+}
+
+// Prevalidate sends block b, with its witness, to the client's session for
+// rollupID ahead of a proof, beginning a session at anchor without one. It
+// is best effort: it yields to a proof, ending the stream it is on, and
+// sends b only when b extends the blocks the session validated; a proof
+// backfills what it skips. It reports whether the prover validated b.
+func (c *Client) Prevalidate(ctx context.Context, rollupID uint64, anchor *types.Header, b *types.Block, wit *Witness) (bool, error) {
+	proofs := c.priority.proofs()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-proofs:
+			cancel(errYielded)
+		case <-ctx.Done():
+		}
+	}()
+	n := b.NumberU64()
+	yielded := func(err error) (bool, error) {
+		if errors.Is(err, errYielded) || errors.Is(context.Cause(ctx), errYielded) {
+			c.log().Debug("[eez] prevalidation yielded to a proof, which backfills the block", "event", "eez.prover_client.prevalidation_yielded", "number", n)
+			return false, nil
+		}
+		return false, err
+	}
+	if err := c.acquire(ctx); err != nil {
+		return yielded(ended(ctx))
+	}
+	defer c.release()
+	if ctx.Err() != nil {
+		return yielded(ended(ctx))
+	}
+	a, _, err := c.attach(ctx, rollupID, anchor)
+	if err != nil {
+		return yielded(err)
+	}
+	// A block late, beside one the session holds, or past a gap: a proof
+	// reconciles or backfills it.
+	if cur := a.cursor; n != cur.number+1 || b.ParentHash() != cur.hash {
+		if n > cur.number+1 {
+			c.log().Debug("[eez] prevalidation skips a gap, which the proof backfills", "event", "eez.prover_client.prevalidation_gap", "number", n, "validated", cur.number)
+		}
+		return false, nil
+	}
+	chunk, root, err := blockWitness(b, wit)
+	if err != nil {
+		return false, err
+	}
+	s := c.sess
+	s.keep(n - 1)
+	s.sent[n] = b.Hash()
+	out, err := c.exchange(ctx, a, s.id, s.epoch, 1, 1, func(context.Context, int) (*pending, error) {
+		return &pending{frame: &provepb.ClientFrame{Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: chunk}}}, block: chunk, root: root}, nil
+	})
+	if err != nil {
+		c.drop(a)
+		if errors.Is(err, ErrReply) {
+			c.sess = nil
+		}
+		return yielded(err)
+	}
+	if rej, code := out.rejected(); rej != nil {
+		if out.unbound() || code == codes.NotFound {
+			c.drop(a)
+			c.sess = nil
+		}
+		return false, rejection(rej, false)
+	}
+	return true, nil
 }

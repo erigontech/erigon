@@ -64,6 +64,8 @@ type sessions struct {
 	evicted bool
 	// lose, when set, ends the stream without the reply to a request.
 	lose func(f *provepb.ClientFrame) bool
+	// stall, when set, holds the reply to a request until the stream ends.
+	stall func(f *provepb.ClientFrame) bool
 
 	mu      sync.Mutex
 	held    map[string]*held
@@ -132,9 +134,14 @@ func (p *sessions) ProveStream(s provepb.Prover_ProveStreamServer) error {
 		p.streams[index] = append(p.streams[index], f)
 		r, done := p.serve(f, &bound)
 		lose := p.lose != nil && p.lose(f)
+		stall := p.stall != nil && p.stall(f)
 		p.mu.Unlock()
 		if lose {
 			return nil
+		}
+		if stall {
+			<-s.Context().Done()
+			return s.Context().Err()
 		}
 		if err := s.Send(r); err != nil {
 			return err
@@ -603,4 +610,112 @@ func TestProveSendsOneAtATimeToAProverThatAsks(t *testing.T) {
 	last := p.stream(p.count() - 1)
 	require.Equal(t, "begin", kinds(last)[0])
 	require.Len(t, last, 14)
+}
+
+// prevalidate offers f's blocks from..to to c's session at f's anchor.
+func (f *fixture) prevalidate(t *testing.T, c *Client, from, to uint64) []bool {
+	t.Helper()
+	var out []bool
+	for n := from; n <= to; n++ {
+		ok, err := c.Prevalidate(t.Context(), f.RollupID, f.anchor, f.blocks[n], f.wit[n])
+		require.NoError(t, err)
+		out = append(out, ok)
+	}
+	return out
+}
+
+// TestPrevalidateFillsTheSession: blocks prevalidated as they come are not
+// sent again by the proof, which finalizes on the same stream.
+func TestPrevalidateFillsTheSession(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	cl := dial(t, serve(t, p), f)
+	require.Equal(t, []bool{true, true, true, true, true, true}, f.prevalidate(t, cl, 397, 402))
+	proveOK(t, cl, f, f.window())
+	require.Equal(t, 1, p.count())
+	require.Equal(t, []string{"begin", "block 7", "block 8", "block 9", "block 0", "block 1", "block 2", "finalize"}, kinds(p.stream(0)))
+}
+
+// TestPrevalidateOnlyExtends: a block that does not extend what the session
+// validated, past a gap, already sent or beside one, is not sent; the proof
+// sends what the session lacks.
+func TestPrevalidateOnlyExtends(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	cl := dial(t, serve(t, p), f)
+	require.Equal(t, []bool{true}, f.prevalidate(t, cl, 397, 397))
+	require.Equal(t, []bool{false}, f.prevalidate(t, cl, 399, 399), "a gap")
+	require.Equal(t, []bool{false}, f.prevalidate(t, cl, 397, 397), "late")
+	beside := f.fork(397)[397]
+	ok, err := cl.Prevalidate(t.Context(), f.RollupID, f.anchor, beside, f.wit[397])
+	require.NoError(t, err)
+	require.False(t, ok, "beside a block the session holds")
+	proveOK(t, cl, f, f.window())
+	require.Equal(t, []string{"begin", "block 7", "block 8", "block 9", "block 0", "block 1", "block 2", "finalize"}, kinds(p.stream(0)))
+}
+
+// TestPrevalidateYieldsToAProof: a proof ends a prevalidation stalled on
+// its reply, then resumes the session from the block the prover validated,
+// without waiting for the reply.
+func TestPrevalidateYieldsToAProof(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	p.stall = func(fr *provepb.ClientFrame) bool { return fr.GetBlock().GetData().GetNumber() == 397 }
+	cl := dial(t, serve(t, p), f)
+	done := make(chan error, 1)
+	go func() {
+		ok, err := cl.Prevalidate(t.Context(), f.RollupID, f.anchor, f.blocks[397], f.wit[397])
+		if ok {
+			err = errors.New("validated")
+		}
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return p.count() == 1 && len(p.stream(0)) == 2 }, 5*time.Second, time.Millisecond)
+	p.mu.Lock()
+	p.stall = nil
+	p.mu.Unlock()
+	start := time.Now()
+	proveOK(t, cl, f, f.window())
+	require.Less(t, time.Since(start), exchange)
+	require.NoError(t, <-done)
+	require.Equal(t, []string{"resume", "block 8", "block 9", "block 0", "block 1", "block 2", "finalize"}, kinds(p.stream(1)))
+}
+
+// TestPrevalidateDefersToAWaitingProof: a proof waiting for the session
+// keeps a prevalidation from starting.
+func TestPrevalidateDefersToAWaitingProof(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	cl := dial(t, serve(t, p), f)
+	leave := cl.priority.enter()
+	require.Equal(t, []bool{false}, f.prevalidate(t, cl, 397, 397))
+	leave()
+	require.Zero(t, p.count())
+	require.Equal(t, []bool{true}, f.prevalidate(t, cl, 397, 397))
+}
+
+// TestQuorumPrevalidates: a block goes to each idle member, read once; a
+// member busy with an earlier block skips it.
+func TestQuorumPrevalidates(t *testing.T) {
+	f := anchor402(t)
+	pa, pb := newSessions(f.proves), newSessions(f.proves)
+	q := &Quorum{Members: []*Member{{Client: dial(t, serve(t, pa), f)}, {Client: dial(t, serve(t, pb), f)}}}
+	reads := 0
+	load := func(n uint64) func(context.Context) (*types.Header, *types.Block, *Witness, error) {
+		return func(context.Context) (*types.Header, *types.Block, *Witness, error) {
+			reads++
+			return f.anchor, f.blocks[n], f.wit[n], nil
+		}
+	}
+	q.Prevalidate(t.Context(), f.RollupID, 397, load(397))
+	q.Members[0].prevalidating.Store(true)
+	q.Prevalidate(t.Context(), f.RollupID, 398, load(398))
+	q.Members[0].prevalidating.Store(false)
+	require.Equal(t, 2, reads)
+	require.Equal(t, []string{"begin", "block 7"}, kinds(pa.stream(0)))
+	require.Equal(t, []string{"begin", "block 7", "block 8"}, kinds(pb.stream(0)))
+	q.Members[0].prevalidating.Store(true)
+	q.Members[1].prevalidating.Store(true)
+	q.Prevalidate(t.Context(), f.RollupID, 399, load(399))
+	require.Equal(t, 2, reads, "no member to read for")
 }
