@@ -26,9 +26,13 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	eezconfig "github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/prove/provepb"
+	eezrules "github.com/erigontech/erigon/eez/rules"
 	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -108,5 +112,54 @@ func (w *window) batch(t *testing.T) *protocol.ProofSystemBatch {
 }
 
 func (w *window) terminal() *types.Header { return w.blocks[len(w.blocks)-1].Header() }
+
+// replayer executes the window's blocks under the devnet's chain config.
+func (w *window) replayer(t *testing.T) *replayer {
+	t.Helper()
+	config := new(chain.Config)
+	require.NoError(t, json.Unmarshal(w.ChainConfig, config))
+	config.L2 = &eezconfig.L2Config{
+		RollupID:      w.oracle.RollupID,
+		L1ChainID:     7331,
+		Registry:      common.HexToAddress("0x01"),
+		BlockInterval: 2,
+		L1BlockTime:   12,
+		BlockGasLimit: w.blocks[0].GasLimit(),
+	}
+	engine, err := eezrules.New(config)
+	require.NoError(t, err)
+	return &replayer{config: config, engine: engine}
+}
+
+// frame is window block i as a composer streams it.
+func (w *window) frame(i int) *provepb.BlockWitness {
+	b, fw := w.blocks[i], w.Blocks[i].Witness
+	conv := func(in []hexutil.Bytes) [][]byte {
+		out := make([][]byte, len(in))
+		for j := range in {
+			out[j] = in[j]
+		}
+		return out
+	}
+	hash, parent := b.Hash(), b.ParentHash()
+	return &provepb.BlockWitness{
+		Number:     b.NumberU64(),
+		Hash:       hash[:],
+		ParentHash: parent[:],
+		Rlp:        w.Blocks[i].RLP,
+		Witness:    &provepb.ExecutionWitness{State: conv(fw.State), Codes: conv(fw.Codes), Keys: conv(fw.Keys), Headers: conv(fw.Headers)},
+	}
+}
+
+// anchor returns the hash and state root of the window's parent, from the
+// first block's witness.
+func (w *window) anchor(t *testing.T) (common.Hash, common.Hash) {
+	t.Helper()
+	headers := w.Blocks[0].Witness.Headers
+	h := new(types.Header)
+	require.NoError(t, rlp.DecodeBytes(headers[len(headers)-1], h))
+	require.Equal(t, w.blocks[0].ParentHash(), h.Hash())
+	return h.Hash(), h.Root
+}
 
 func (w *window) vkey() common.Hash { return w.vkeyWord }
