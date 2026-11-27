@@ -472,38 +472,11 @@ func ConfigFromCLI(cmd *cli.Command) (*Config, error) {
 	if err := c.readOverlay(cmd); err != nil {
 		return nil, err
 	}
-	uintFlag := func(f *cli.Uint64Flag) *uint64 {
-		if !cmd.IsSet(f.Name) {
-			return nil
-		}
-		v := cmd.Uint64(f.Name)
-		return &v
+	l2, err := L2FlagsFromCLI(cmd)
+	if err != nil {
+		return nil, err
 	}
-	c.L2.L1ChainID = uintFlag(&L1ChainIDFlag)
-	c.L2.RegistryDeployBlock = uintFlag(&RegistryDeployBlockFlag)
-	c.L2.RollupID = uintFlag(&RollupIDFlag)
-	if cmd.IsSet(RegistryFlag.Name) {
-		s := cmd.String(RegistryFlag.Name)
-		if !common.IsHexAddress(s) {
-			return nil, fmt.Errorf("%w: --%s %q is not an address", ErrConfig, RegistryFlag.Name, s)
-		}
-		a := common.HexToAddress(s)
-		c.L2.Registry = &a
-	}
-	for _, d := range []struct {
-		flag *cli.DurationFlag
-		out  **uint64
-	}{{&L1BlockTimeFlag, &c.L2.L1BlockTime}, {&L2BlockTimeFlag, &c.L2.BlockInterval}} {
-		if !cmd.IsSet(d.flag.Name) {
-			continue
-		}
-		v := cmd.Duration(d.flag.Name)
-		if v <= 0 || v%time.Second != 0 {
-			return nil, fmt.Errorf("%w: --%s %s is not a whole number of seconds", ErrConfig, d.flag.Name, v)
-		}
-		s := uint64(v / time.Second)
-		*d.out = &s
-	}
+	c.L2 = *l2
 	if c.L1Poll <= 0 || c.L1LogChunk == 0 || c.L1ReorgDepth <= 0 {
 		return nil, fmt.Errorf("%w: --%s, --%s and --%s must be positive", ErrConfig, L1PollFlag.Name, L1LogChunkFlag.Name, L1ReorgDepthFlag.Name)
 	}
@@ -691,6 +664,48 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 	}
 	return c, nil
 }
+
+// L2FlagsFromCLI reads the l2 section fields set on cmd's command line.
+func L2FlagsFromCLI(cmd *cli.Command) (*L2Flags, error) {
+	var l2 L2Flags
+	uintFlag := func(f *cli.Uint64Flag) *uint64 {
+		if !cmd.IsSet(f.Name) {
+			return nil
+		}
+		v := cmd.Uint64(f.Name)
+		return &v
+	}
+	l2.L1ChainID = uintFlag(&L1ChainIDFlag)
+	l2.RegistryDeployBlock = uintFlag(&RegistryDeployBlockFlag)
+	l2.RollupID = uintFlag(&RollupIDFlag)
+	if cmd.IsSet(RegistryFlag.Name) {
+		s := cmd.String(RegistryFlag.Name)
+		if !common.IsHexAddress(s) {
+			return nil, fmt.Errorf("%w: --%s %q is not an address", ErrConfig, RegistryFlag.Name, s)
+		}
+		a := common.HexToAddress(s)
+		l2.Registry = &a
+	}
+	for _, d := range []struct {
+		flag *cli.DurationFlag
+		out  **uint64
+	}{{&L1BlockTimeFlag, &l2.L1BlockTime}, {&L2BlockTimeFlag, &l2.BlockInterval}} {
+		if !cmd.IsSet(d.flag.Name) {
+			continue
+		}
+		v := cmd.Duration(d.flag.Name)
+		if v <= 0 || v%time.Second != 0 {
+			return nil, fmt.Errorf("%w: --%s %s is not a whole number of seconds", ErrConfig, d.flag.Name, v)
+		}
+		s := uint64(v / time.Second)
+		*d.out = &s
+	}
+	return &l2, nil
+}
+
+// LoadKey reads the hex private key in file, which other users must not be
+// able to access.
+func LoadKey(file string) (*ecdsa.PrivateKey, error) { return loadKey(file) }
 
 // loadKey reads the hex private key in file, which other users must not be
 // able to access.
