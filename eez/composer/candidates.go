@@ -51,12 +51,9 @@ func PairEnds(txs types.Transactions) []int {
 // prefix. They are executed on w, the witness of sync, which holds all the
 // state a prefix reads.
 func Candidates(config *chain.Config, engine rules.Engine, sync *types.Block, w *stateless.Witness, ends []int) ([]common.Hash, error) {
-	full, err := stateless.Execute(config, engine, sync, w)
+	full, hashes, err := stateless.Siblings(config, engine, sync, w, append([]int{0}, ends...))
 	if err != nil {
 		return nil, fmt.Errorf("sync block %d: %w", sync.NumberU64(), err)
-	}
-	if full.StateRoot != sync.Root() {
-		return nil, fmt.Errorf("%w: sync block %d", stateless.ErrStateRoot, sync.NumberU64())
 	}
 	// A failed effect is no effect a batch could claim.
 	for i, r := range full.Receipts {
@@ -64,29 +61,5 @@ func Candidates(config *chain.Config, engine rules.Engine, sync *types.Block, w 
 			return nil, fmt.Errorf("%w: sync block %d transaction %d", ErrFailedEffect, sync.NumberU64(), i)
 		}
 	}
-	txs := sync.Transactions()
-	out := make([]common.Hash, 0, len(ends)+1)
-	for _, n := range append([]int{0}, ends...) {
-		if n > len(txs) {
-			return nil, fmt.Errorf("prefix of %d of %d transactions", n, len(txs))
-		}
-		receipts := full.Receipts[:n]
-		h := types.CopyHeader(sync.Header())
-		h.TxHash = types.DeriveSha(txs[:n])
-		h.ReceiptHash = types.DeriveSha(receipts)
-		h.Bloom = types.CreateBloom(receipts)
-		h.GasUsed = 0
-		if n > 0 {
-			h.GasUsed = receipts[n-1].CumulativeGasUsed
-		}
-		res, err := stateless.Execute(config, engine, types.NewBlockFromStorage(h.Hash(), h, txs[:n], nil, sync.Withdrawals(), nil), w)
-		if err != nil {
-			return nil, fmt.Errorf("prefix of %d: %w", n, err)
-		}
-		// A copy: Hash caches, and the root changes after the first.
-		sealed := types.CopyHeader(h)
-		sealed.Root = res.StateRoot
-		out = append(out, sealed.Hash())
-	}
-	return out, nil
+	return hashes, nil
 }
