@@ -2370,7 +2370,8 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	})
 	// A run that skipped the transfer frame left the recipient credit to validation.
 	if to := msg.To(); !to.IsNil() && to != sender && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
-		if _, credited := result.TxOut.GetBalance(to); !credited {
+		_, deferred := result.DeferredCredits[to]
+		if _, credited := result.TxOut.GetBalance(to); !credited && !deferred {
 			recipient, err := reader.ReadAccountData(to)
 			if err != nil {
 				return nil, nil, err

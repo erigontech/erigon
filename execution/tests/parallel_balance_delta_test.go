@@ -30,20 +30,24 @@ func TestParallelHubCreditMatchesSerial(t *testing.T) {
 		coinbase bool
 		nonce    uint64
 		feeFirst bool
+		direct   bool
 	}{
-		{"credit", []byte{0x00}, 120, false, 0, false},
-		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120, false, 0, false},
-		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100, false, 0, false},
-		{"coinbase", []byte{0x00}, 120, true, 0, false},
-		{"coinbase-eoa", nil, 120, true, 1, false},
-		{"coinbase-eoa-zero-nonce", nil, 120, true, 0, false},
-		{"coinbase-after-fee", []byte{0x00}, 119, true, 0, true},
+		{"credit", []byte{0x00}, 120, false, 0, false, false},
+		{"top-level", []byte{0x60, 0x00, 0x50, 0x00}, 120, false, 0, false, true},
+		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120, false, 0, false, false},
+		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100, false, 0, false, false},
+		{"coinbase", []byte{0x00}, 120, true, 0, false, false},
+		{"coinbase-eoa", nil, 120, true, 1, false, false},
+		{"coinbase-eoa-zero-nonce", nil, 120, true, 0, false, false},
+		{"coinbase-after-fee", []byte{0x00}, 119, true, 0, true, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc.code, tc.balance, tc.coinbase, tc.nonce, tc.feeFirst) })
+		t.Run(tc.name, func(t *testing.T) {
+			checkParallelHubCredit(t, tc.code, tc.balance, tc.coinbase, tc.nonce, tc.feeFirst, tc.direct)
+		})
 	}
 }
 
-func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64, coinbase bool, nonce uint64, feeFirst bool) {
+func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64, coinbase bool, nonce uint64, feeFirst bool, direct bool) {
 	t.Helper()
 	const n = 20
 	oldWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
@@ -75,7 +79,11 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 			b.SetCoinbase(hub)
 		}
 		for i := range n {
-			tx := types.NewTransaction(0, routers[i], uint256.NewInt(0), 100_000, uint256.NewInt(10_000_000_000), nil)
+			destination, value := routers[i], uint256.NewInt(0)
+			if direct {
+				destination, value = hub, uint256.NewInt(1)
+			}
+			tx := types.NewTransaction(0, destination, value, 100_000, uint256.NewInt(10_000_000_000), nil)
 			signed, err := types.SignTx(tx, *signer, keys[i])
 			require.NoError(t, err)
 			b.AddTx(signed)

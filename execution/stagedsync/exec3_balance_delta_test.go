@@ -113,3 +113,39 @@ func TestParallelBalanceDeltaRevertedCredit(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
+	const txs = 20
+	fx := balanceCreditFixture(t, txs)
+	block, err := fx.Block()
+	require.NoError(t, err)
+	code := []byte{0x60, 0x00, 0x50, 0x00}
+	account := fx.Accounts[counterAddr]
+	account.CodeHash = crypto.Keccak256Hash(code)
+	fx.Accounts[counterAddr] = account
+	fx.Code[counterAddr] = code
+	transactions := make([]types.Transaction, txs)
+	receipts := make([]*types.Receipt, txs)
+	for i, original := range block.Transactions() {
+		prev := original.(*types.LegacyTx)
+		tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &counterAddr, Value: *uint256.NewInt(1), GasLimit: prev.GasLimit, V: prev.V, R: prev.R, S: prev.S}, GasPrice: prev.GasPrice}
+		tx.SetSender(accounts.InternAddress(fx.Senders[i]))
+		transactions[i] = tx
+		receipts[i] = &types.Receipt{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: uint64(i+1) * 21005}
+	}
+	h := types.CopyHeader(block.HeaderNoCopy())
+	h.GasUsed = txs * 21005
+	updated := types.NewBlock(h, transactions, nil, receipts, block.Withdrawals(), nil)
+	var buf bytes.Buffer
+	require.NoError(t, updated.EncodeRLP(&buf))
+	fx.BlockRLP = buf.Bytes()
+	c := countPool(t)
+	err = runPoolReplay(t, context.Background(), fx, "16", func(r *state.ReaderV3) {
+		account, err := r.ReadAccountData(accounts.InternAddress(counterAddr))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, uint64(100+txs), account.Balance.Uint64())
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+}
