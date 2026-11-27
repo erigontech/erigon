@@ -576,3 +576,27 @@ func TestHTTPContentLengthForBufferedResponse(t *testing.T) {
 	require.Equal(t, int64(-1), length)
 	require.Equal(t, []string{"chunked"}, encoding)
 }
+
+// http.Server's WriteTimeout starts when the request headers are read, so it
+// bounds computing the response as well as writing it. A method that is merely
+// slow then loses a connection that is perfectly healthy, and the caller sees
+// an empty body rather than a verdict.
+func TestHTTPSlowMethodKeepsItsConnection(t *testing.T) {
+	logger := log.New()
+	srv := newTestServer(logger)
+	defer srv.Stop()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Config.WriteTimeout = 200 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"test_sleep","params":[%d]}`, 800*time.Millisecond)
+	resp, err := ts.Client().Post(ts.URL, "application/json", strings.NewReader(body)) //nolint:noctx
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `"result"`)
+}

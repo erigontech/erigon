@@ -20,6 +20,7 @@
 package rpc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -28,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -309,6 +311,59 @@ func WriteOverloadedResponse(w http.ResponseWriter) {
 	_, _ = w.Write(overloadedBody)
 }
 
+// perWriteDeadlineWriter re-arms the connection's write deadline on each write.
+type perWriteDeadlineWriter struct {
+	http.ResponseWriter
+	rc    *http.ResponseController
+	bound time.Duration
+}
+
+// withPerWriteDeadline moves http.Server's write deadline off the call and onto
+// each write. The server arms that deadline when it reads the request headers,
+// so it bounds producing the response as well as sending it, and a method that
+// is merely slow loses a connection that is perfectly healthy. Re-armed per
+// write it means what it says: how long sending the response may take.
+func withPerWriteDeadline(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+	srv, ok := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if !ok || srv.WriteTimeout <= 0 {
+		return w
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+		return w
+	}
+	return &perWriteDeadlineWriter{ResponseWriter: w, rc: rc, bound: srv.WriteTimeout}
+}
+
+func (w *perWriteDeadlineWriter) arm() {
+	_ = w.rc.SetWriteDeadline(time.Now().Add(w.bound))
+}
+
+func (w *perWriteDeadlineWriter) Write(b []byte) (int, error) {
+	w.arm()
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *perWriteDeadlineWriter) WriteHeader(code int) {
+	w.arm()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *perWriteDeadlineWriter) Flush() {
+	w.arm()
+	_ = w.rc.Flush()
+}
+
+// Unwrap lets http.NewResponseController reach the real writer.
+func (w *perWriteDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *perWriteDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, errors.New("http.Hijacker interface is not supported")
+}
+
 // ServeHTTP serves JSON-RPC requests over HTTP.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Permit dumb empty requests for remote health-checks (AWS)
@@ -356,6 +411,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("content-type", contentType)
+	w = withPerWriteDeadline(w, r)
 	codec := newHTTPServerConn(r, w)
 	defer codec.Close()
 	var stream jsonstream.Stream
