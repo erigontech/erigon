@@ -163,12 +163,13 @@ type IntraBlockState struct {
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
 	// at the block level.
-	versionMap      *VersionMap
-	writes          WriteSet
-	reads           ReadSet
-	deferredCredits map[accounts.Address]uint256.Int
-	deferCredits    bool
-	deferredSender  accounts.Address
+	versionMap       *VersionMap
+	writes           WriteSet
+	reads            ReadSet
+	deferredCredits  map[accounts.Address]uint256.Int
+	deferCredits     bool
+	deferredSender   accounts.Address
+	deferredCoinbase accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -701,6 +702,13 @@ func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *acco
 		if !codeHash.IsEmpty() {
 			return false, nil
 		}
+		nonce, _, _, err := refreshNonce(ibs, addr, account.Nonce)
+		if err != nil {
+			return false, err
+		}
+		if nonce != 0 {
+			return false, nil
+		}
 	}
 	balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
 	if err != nil {
@@ -991,6 +999,7 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 		_, accountWritten := ibs.writes.GetAddress(addr)
 		_, codeWritten := ibs.writes.GetCodeHash(addr)
 		_, destructed := ibs.writes.GetSelfDestruct(addr)
+		_, nonceWritten := ibs.writes.GetNonce(addr)
 		if !read && !written && !accountWritten && !codeWritten && !destructed {
 			base, _, _, err := ibs.accountBase(addr, true)
 			if err != nil {
@@ -1001,7 +1010,15 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 				if err != nil {
 					return err
 				}
-				if !hash.IsEmpty() {
+				eligible := !hash.IsEmpty()
+				if !eligible && addr == ibs.deferredCoinbase && !nonceWritten {
+					nonce, _, _, err := refreshNonce(ibs, addr, base.Nonce)
+					if err != nil {
+						return err
+					}
+					eligible = nonce != 0
+				}
+				if eligible {
 					prev := ibs.deferredCredits[addr]
 					next, overflow := u256.AddOverflow(prev, amount)
 					if !overflow {
@@ -1041,9 +1058,10 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 	return ibs.writeBalance(addr, &prev, update, wasCommited, reason)
 }
 
-func (ibs *IntraBlockState) EnableDeferredCredits(sender accounts.Address) {
+func (ibs *IntraBlockState) EnableDeferredCredits(sender, coinbase accounts.Address) {
 	ibs.deferCredits = true
 	ibs.deferredSender = sender
+	ibs.deferredCoinbase = coinbase
 }
 
 func (ibs *IntraBlockState) DeferredCredits() map[accounts.Address]uint256.Int {
@@ -1394,6 +1412,9 @@ func (ibs *IntraBlockState) SetBalance(addr accounts.Address, amount uint256.Int
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetNonce %x, %d\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, nonce)
 	}

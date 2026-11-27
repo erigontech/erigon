@@ -408,7 +408,7 @@ func TestSelfdestructThenNonceKeepsRecord(t *testing.T) {
 func TestJournalRevert_DeferredCredit(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xba, 0x55})
 	ibs := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
-	ibs.EnableDeferredCredits(accounts.NilAddress)
+	ibs.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
 	snap := ibs.PushSnapshot()
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])

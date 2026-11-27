@@ -517,7 +517,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		result.Coinbase = evm.Context.Coinbase
 		if !calcFees && !rules.IsAmsterdam {
 			if sender, err := t.TxSender(); err == nil {
-				ibs.EnableDeferredCredits(sender)
+				ibs.EnableDeferredCredits(sender, result.Coinbase)
 			}
 		}
 

@@ -24,19 +24,24 @@ import (
 
 func TestParallelHubCreditMatchesSerial(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		code    []byte
-		balance uint64
+		name     string
+		code     []byte
+		balance  uint64
+		coinbase bool
+		nonce    uint64
 	}{
-		{"credit", []byte{0x00}, 120},
-		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120},
-		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100},
+		{"credit", []byte{0x00}, 120, false, 0},
+		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120, false, 0},
+		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100, false, 0},
+		{"coinbase", []byte{0x00}, 120, true, 0},
+		{"coinbase-eoa", nil, 120, true, 1},
+		{"coinbase-eoa-zero-nonce", nil, 120, true, 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc.code, tc.balance) })
+		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc.code, tc.balance, tc.coinbase, tc.nonce) })
 	}
 }
 
-func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64) {
+func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64, coinbase bool, nonce uint64) {
 	t.Helper()
 	const n = 20
 	oldWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
@@ -45,7 +50,7 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 	hub := common.HexToAddress("0x00000000000000000000000000000000000000d3")
 	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, hub[:]...)
 	code = append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
-	alloc := types.GenesisAlloc{hub: {Balance: big.NewInt(100), Code: hubCode}}
+	alloc := types.GenesisAlloc{hub: {Balance: big.NewInt(100), Code: hubCode, Nonce: nonce}}
 	keys := make([]*ecdsa.PrivateKey, n)
 	routers := make([]common.Address, n)
 	for i := range n {
@@ -60,6 +65,9 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 	m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
 	signer := types.LatestSignerForChainID(config.ChainID)
 	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		if coinbase {
+			b.SetCoinbase(hub)
+		}
 		for i := range n {
 			tx := types.NewTransaction(0, routers[i], uint256.NewInt(0), 100_000, uint256.NewInt(10_000_000_000), nil)
 			signed, err := types.SignTx(tx, *signer, keys[i])
@@ -68,6 +76,9 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 		}
 	})
 	require.NoError(t, err)
+	if coinbase {
+		expectedBalance += (10_000_000_000 - blocks.Blocks[0].BaseFee().Uint64()) * blocks.Blocks[0].GasUsed()
+	}
 	require.NoError(t, m.InsertChain(blocks))
 	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
 		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(hub))
