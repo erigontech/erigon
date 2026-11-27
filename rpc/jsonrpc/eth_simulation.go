@@ -626,17 +626,6 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 	return nil
 }
 
-// simOverrideReader serves overridden accounts from a separate state that holds the
-// overrides, so a versioned state sees them as pre-state: the version map cannot hold
-// writes below the system-call index, and versioned reads skip cached state objects.
-type simOverrideReader struct {
-	state.StateReader
-	overrides  *state.TransactionState
-	overridden map[accounts.Address]struct{}
-}
-
-var _ state.StateReader = (*simOverrideReader)(nil)
-
 // maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
 const maxSimReplacedSlots = 100_000
 
@@ -692,80 +681,25 @@ func visitStorageSlotsAsOf(ctx context.Context, tx kv.TemporalTx, prefix []byte,
 	return nil
 }
 
-func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateReader, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) (*simOverrideReader, error) {
-	overridden := make(map[accounts.Address]struct{}, len(*stateOverrides))
+// commitSimOverrides applies a simulated block's state overrides to its state writer, so
+// they enter the block access list and the computed state root, and returns a reader that
+// serves them to execution through the base view. Execution reads the overrides through
+// the reader; it does not re-derive them from the version map.
+func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateReader, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) (state.StateReader, error) {
 	for addr, account := range *stateOverrides {
-		overridden[addr] = struct{}{}
-		// The version map hides the replaced storage from this block only; the writer must drop the stored slots.
+		// The reader hides the replaced storage from this block only; the writer must drop the stored slots.
 		if account.State != nil {
 			if err := stateWriter.CreateContract(addr); err != nil {
 				return nil, err
 			}
 		}
 	}
-	overrides := state.NewVersionedBlock(base)
-	if err := stateOverrides.OverrideTo(overrides, precompiles, rules, stateWriter); err != nil {
-		overrides.Close()
+	writeSide := state.NewVersionedBlock(base)
+	defer writeSide.Close()
+	if err := stateOverrides.OverrideTo(writeSide, precompiles, rules, stateWriter); err != nil {
 		return nil, err
 	}
-	return &simOverrideReader{StateReader: base, overrides: overrides, overridden: overridden}, nil
-}
-
-func (r *simOverrideReader) Close() { r.overrides.Close() }
-
-func (r *simOverrideReader) isOverridden(address accounts.Address) bool {
-	_, ok := r.overridden[address]
-	return ok
-}
-
-func (r *simOverrideReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountData(address)
-	}
-	exists, err := r.overrides.Exist(address)
-	if err != nil || !exists {
-		return nil, err
-	}
-	account := accounts.NewAccount()
-	if account.Balance, err = r.overrides.GetBalance(address); err != nil {
-		return nil, err
-	}
-	if account.Nonce, err = r.overrides.GetNonce(address); err != nil {
-		return nil, err
-	}
-	if account.CodeHash, err = r.overrides.GetCodeHash(address); err != nil {
-		return nil, err
-	}
-	if account.Incarnation, err = r.overrides.GetIncarnation(address); err != nil {
-		return nil, err
-	}
-	return &account, nil
-}
-
-func (r *simOverrideReader) ReadAccountDataForDebug(address accounts.Address) (*accounts.Account, error) {
-	return r.ReadAccountData(address)
-}
-
-func (r *simOverrideReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountStorage(address, key)
-	}
-	value, err := r.overrides.GetState(address, key)
-	return value, !value.IsZero(), err
-}
-
-func (r *simOverrideReader) ReadAccountCode(address accounts.Address) ([]byte, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountCode(address)
-	}
-	return r.overrides.GetCode(address)
-}
-
-func (r *simOverrideReader) ReadAccountCodeSize(address accounts.Address) (int, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountCodeSize(address)
-	}
-	return r.overrides.GetCodeSize(address)
+	return ethapi.NewOverrideReader(base, stateOverrides)
 }
 
 func (s *simulator) simulateBlock(
@@ -830,12 +764,10 @@ func (s *simulator) simulateBlock(
 		if err := s.checkStorageReplacements(ctx, bsc.StateOverrides, sharedDomains, tx, latest, firstMinTxNum, maxSimReplacedSlots); err != nil {
 			return nil, nil, err
 		}
-		overrideReader, err := commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)
+		stateReader, err = commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)
 		if err != nil {
 			return nil, nil, err
 		}
-		defer overrideReader.Close()
-		stateReader = overrideReader
 	}
 	intraBlockState := state.NewVersionedBlock(stateReader)
 	defer intraBlockState.Close()
