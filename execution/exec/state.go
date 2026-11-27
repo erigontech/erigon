@@ -438,7 +438,9 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 		rw.installWorkerGetHash(txTask)
 	}
 
+	execStart := time.Now()
 	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs, true)
+	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
 		return &TxResult{Task: txTask, Err: err, Operational: true}
@@ -447,6 +449,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	if result.Task == nil {
 		result.Task = txTask
 	}
+	result.Duration = execDuration
 
 	if callTracer != nil {
 		result.TraceFroms = callTracer.Froms()

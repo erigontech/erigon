@@ -115,6 +115,10 @@ type TxResult struct {
 	// verdict (a blocker to wait for), not an execution error. UnknownDep (< 0)
 	// means every read was settled.
 	Dep int
+
+	// Duration is the wall-clock time the worker spent in Execute, for the
+	// parallel executor's occupancy accounting and per-tx profiling.
+	Duration time.Duration
 }
 
 func (r *TxResult) compare(other *TxResult) int {
