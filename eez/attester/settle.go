@@ -1,0 +1,159 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package attester
+
+import (
+	"bytes"
+	"slices"
+
+	"google.golang.org/grpc/codes"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/prove/provepb"
+)
+
+// profile is the deployment a batch must be shaped for: one rollup under
+// one ECDSA proof system (proof-signer SPEC §7).
+type profile struct {
+	rollupID    uint64
+	proofSystem common.Address
+	vkey        common.Hash
+	// chainID is the L2's EIP-155 chain id, which system transactions carry.
+	chainID uint64
+}
+
+// settlement is a checked window and the batch submitted to settle it.
+type settlement struct {
+	profile *profile
+	window  []*checked
+	// pre is the window's parent, the session anchor.
+	pre   common.Hash
+	batch *protocol.ProofSystemBatch
+	// live binds the batch to the L1 parent its posting extends, with the
+	// terminal block's timestamp (§7).
+	live   bool
+	parent common.Hash
+}
+
+func (s *settlement) terminal() *checked { return s.window[len(s.window)-1] }
+
+// admit decodes in, the settlement input of a Finalize, for window, which
+// pre parents: the calldata must be exactly the canonical
+// postAndVerifyBatch encoding (§7), a posting context the live one of the
+// terminal block (control-RPC SPEC §3). Blobs are not supported.
+func admit(p *profile, window []*checked, pre common.Hash, in *provepb.SettlementInput) (*settlement, error) {
+	if in == nil {
+		return nil, refuse(codes.InvalidArgument, "no settlement input")
+	}
+	if len(in.GetBlobs()) > 0 {
+		return nil, refuse(codes.Unimplemented, "blob settlement is not supported")
+	}
+	b, err := protocol.DecodePostAndVerifyBatch(in.GetAbiCalldata())
+	if err != nil {
+		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch: %w", err)
+	}
+	enc, err := protocol.EncodePostAndVerifyBatch(b)
+	if err != nil || !bytes.Equal(enc, in.GetAbiCalldata()) {
+		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata is not canonical")
+	}
+	s := &settlement{profile: p, window: window, pre: pre, batch: b}
+	if ctx := in.GetPostingContext(); ctx != nil {
+		switch {
+		case ctx.GetChainId() != 0 || ctx.GetParentNumber() != 0:
+			return nil, refuse(codes.InvalidArgument, "posting context with chain id %d, parent number %d", ctx.GetChainId(), ctx.GetParentNumber())
+		case len(ctx.GetParentHash()) != 32 || common.BytesToHash(ctx.GetParentHash()) == (common.Hash{}):
+			return nil, refuse(codes.InvalidArgument, "posting context parent must be a nonzero 32-byte hash")
+		case ctx.GetTargetTimestamp() != s.terminal().block.Time():
+			return nil, refuse(codes.InvalidArgument, "posting context timestamp %d, terminal block's %d", ctx.GetTargetTimestamp(), s.terminal().block.Time())
+		}
+		s.live, s.parent = true, common.BytesToHash(ctx.GetParentHash())
+	}
+	return s, nil
+}
+
+// checkProfile requires the batch shape the deployment supports (§1.2,
+// §7): the configured proof system and rollup alone, every mutable entry
+// for that rollup, no static entries or expected roots, the leading
+// zero-proxy run immediate, no blobs, no sender binding, and the block
+// number of a timeless batch, or of a live one when the posting context
+// binds one. A terminal system transaction needs the live profile.
+func (s *settlement) checkProfile() error {
+	b, p := s.batch, s.profile
+	switch {
+	case len(b.ProofSystems) != 1 || b.ProofSystems[0] != p.proofSystem:
+		return refuse(codes.FailedPrecondition, "proof systems %v, not %x alone", b.ProofSystems, p.proofSystem)
+	case len(b.RollupIDsWithProofSystems) != 1 || b.RollupIDsWithProofSystems[0].RollupID != p.rollupID ||
+		!slices.Equal(b.RollupIDsWithProofSystems[0].ProofSystemIndexes, []uint64{0}):
+		return refuse(codes.FailedPrecondition, "rollups %v, not rollup %d under proof system 0 alone", b.RollupIDsWithProofSystems, p.rollupID)
+	case len(b.ExpectedRootPerRollup) != 0:
+		return refuse(codes.FailedPrecondition, "expected roots are not supported")
+	case len(b.StaticEntries) != 0 || b.ImmediateStaticEntryCount.Sign() != 0:
+		return refuse(codes.FailedPrecondition, "static entries are not supported")
+	case len(b.BlobIndices) != 0:
+		return refuse(codes.FailedPrecondition, "blob indices without blobs")
+	case b.BindMsgSenderInPublicInput:
+		return refuse(codes.FailedPrecondition, "sender binding is not supported")
+	}
+	immediate := 0
+	for immediate < len(b.Entries) && b.Entries[immediate].ProxyEntryHash == (common.Hash{}) {
+		immediate++
+	}
+	if !b.ImmediateEntryCount.IsUint64() || b.ImmediateEntryCount.Uint64() != uint64(immediate) {
+		return refuse(codes.FailedPrecondition, "immediateEntryCount %v, not the leading %d entries without a proxy", b.ImmediateEntryCount, immediate)
+	}
+	for i := range b.Entries {
+		if b.Entries[i].DestinationRollupID != p.rollupID {
+			return refuse(codes.FailedPrecondition, "entry %d for rollup %d", i, b.Entries[i].DestinationRollupID)
+		}
+	}
+	want := uint64(0)
+	if s.live {
+		want = protocol.LiveBlockNumber
+	}
+	if b.BlockNumber != want {
+		return refuse(codes.FailedPrecondition, "blockNumber %d, live context %t", b.BlockNumber, s.live)
+	}
+	if !s.live && slices.ContainsFunc(s.terminal().system, func(sys bool) bool { return sys }) {
+		return refuse(codes.FailedPrecondition, "a terminal system transaction needs the live profile")
+	}
+	return nil
+}
+
+// checkStateChain requires one update of the rollup per entry, chaining
+// from the window's parent to its terminal block (§8.1).
+func (s *settlement) checkStateChain() error {
+	entries := s.batch.Entries
+	if len(entries) == 0 {
+		return refuse(codes.FailedPrecondition, "no entries")
+	}
+	prev := s.pre
+	for i := range entries {
+		u := entries[i].RollupUpdates
+		if len(u) != 1 || u[0].RollupID != s.profile.rollupID {
+			return refuse(codes.FailedPrecondition, "entry %d: %d updates, not one of rollup %d", i, len(u), s.profile.rollupID)
+		}
+		if u[0].CurrentRoot != prev {
+			return refuse(codes.FailedPrecondition, "entry %d: current root %x, not %x", i, u[0].CurrentRoot, prev)
+		}
+		prev = u[0].NewRoot
+	}
+	if post := s.terminal().block.Hash(); prev != post {
+		return refuse(codes.FailedPrecondition, "last new root %x, not the terminal block %x", prev, post)
+	}
+	return nil
+}
