@@ -163,9 +163,12 @@ type IntraBlockState struct {
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
 	// at the block level.
-	versionMap *VersionMap
-	writes     WriteSet
-	reads      ReadSet
+	versionMap      *VersionMap
+	writes          WriteSet
+	reads           ReadSet
+	deferredCredits map[accounts.Address]uint256.Int
+	deferCredits    bool
+	deferredSender  accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -322,6 +325,8 @@ func (ibs *IntraBlockState) hasWrite(addr accounts.Address, path AccountPath, ke
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
 func (ibs *IntraBlockState) Reset() {
+	clear(ibs.deferredCredits)
+	ibs.deferCredits = false
 	ibs.lastCode = accounts.Code{}
 	ibs.logs.reset()
 	ibs.clearJournalAndRefund()
@@ -688,6 +693,15 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 }
 
 func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
+	if ibs.deferCredits {
+		codeHash, _, _, err := refreshCodeHash(ibs, addr, account.CodeHash)
+		if err != nil {
+			return false, err
+		}
+		if !codeHash.IsEmpty() {
+			return false, nil
+		}
+	}
 	balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
 	if err != nil {
 		return false, err
@@ -717,6 +731,9 @@ func (ibs *IntraBlockState) GetBalance(addr accounts.Address) (uint256.Int, erro
 }
 
 func (ibs *IntraBlockState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return uint256.Int{}, false, err
+	}
 	balance, source, _, err := readBalance(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -968,6 +985,38 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 	if amount.IsZero() {
 		return ibs.TouchAccount(addr)
 	}
+	if ibs.deferCredits && reason == tracing.BalanceChangeTransfer && addr != ibs.deferredSender && ibs.tracingHooks == nil && !ibs.trace && !dbg.TraceTransactionIO && !dbg.TraceAccount(addr.Value()) {
+		_, read := ibs.reads.GetBalance(addr)
+		_, written := ibs.writes.GetBalance(addr)
+		_, accountWritten := ibs.writes.GetAddress(addr)
+		_, codeWritten := ibs.writes.GetCodeHash(addr)
+		_, destructed := ibs.writes.GetSelfDestruct(addr)
+		if !read && !written && !accountWritten && !codeWritten && !destructed {
+			base, _, _, err := ibs.accountBase(addr, true)
+			if err != nil {
+				return err
+			}
+			if base != nil {
+				hash, _, _, err := refreshCodeHash(ibs, addr, base.CodeHash)
+				if err != nil {
+					return err
+				}
+				if !hash.IsEmpty() {
+					prev := ibs.deferredCredits[addr]
+					next, overflow := u256.AddOverflow(prev, amount)
+					if !overflow {
+						ibs.journal.deferredCredit(addr, prev)
+						if ibs.deferredCredits == nil {
+							ibs.deferredCredits = make(map[accounts.Address]uint256.Int)
+						}
+						ibs.deferredCredits[addr] = next
+						ibs.MarkAddressAccess(addr, true)
+						return nil
+					}
+				}
+			}
+		}
+	}
 
 	prev, wasCommited, err := ibs.getBalance(addr)
 	if err != nil {
@@ -990,6 +1039,29 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 	update := u256.Add(prev, amount)
 
 	return ibs.writeBalance(addr, &prev, update, wasCommited, reason)
+}
+
+func (ibs *IntraBlockState) EnableDeferredCredits(sender accounts.Address) {
+	ibs.deferCredits = true
+	ibs.deferredSender = sender
+}
+
+func (ibs *IntraBlockState) DeferredCredits() map[accounts.Address]uint256.Int {
+	return maps.Clone(ibs.deferredCredits)
+}
+
+func (ibs *IntraBlockState) materializeDeferredCredit(addr accounts.Address) error {
+	credit := ibs.deferredCredits[addr]
+	if credit.IsZero() {
+		return nil
+	}
+	base, source, _, err := readBalance(ibs, addr)
+	if err != nil {
+		return err
+	}
+	ibs.journal.deferredCredit(addr, credit)
+	delete(ibs.deferredCredits, addr)
+	return ibs.writeBalance(addr, &base, u256.Add(base, credit), source == StorageRead || source == MapRead, tracing.BalanceChangeTransfer)
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
@@ -1310,6 +1382,9 @@ func (ibs *IntraBlockState) SubBalance(addr accounts.Address, amount uint256.Int
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		amount := amount
 		fmt.Printf("%d (%d.%d) SetBalance %x, %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, amount.String())
@@ -1380,6 +1455,9 @@ func printCode(c []byte) (int, string) {
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		lenc, cs := printCode(code)
 		fmt.Printf("%d (%d.%d) SetCode %x, %d: %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, lenc, cs)
@@ -1647,6 +1725,9 @@ func (ibs *IntraBlockState) GetIncarnation(addr accounts.Address) (uint64, error
 // the balance is left untouched (EIP-8246) and only cleared at finalization if
 // the account ends up empty.
 func (ibs *IntraBlockState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return false, err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ibs.blockNum, ibs.txIndex, ibs.version, addr)
 	}
@@ -1811,6 +1892,9 @@ func (ibs *IntraBlockState) traceCreateAccount(addr accounts.Address, contractCr
 // self-destruct, carried balance, prior incarnation) from the version map and
 // base reader.
 func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreation bool) (err error) {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	var hadPrevious, prevSelfdestructed bool
 	var prevIncarnation, prevPrevIncarnation uint64
 	var prevBalance uint256.Int
@@ -2842,6 +2926,8 @@ func (ibs *IntraBlockState) Reads() ReadSet {
 }
 
 func (ibs *IntraBlockState) ResetIO() {
+	clear(ibs.deferredCredits)
+	ibs.deferCredits = false
 	ibs.reads = ReadSet{}
 	ibs.writes.recycle()
 	ibs.dep = UnknownDep

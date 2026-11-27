@@ -92,10 +92,11 @@ type TxResult struct {
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
-	Operational bool
-	Coinbase    accounts.Address
-	TxIn        state.ReadSet
-	TxOut       *state.WriteSet
+	Operational     bool
+	Coinbase        accounts.Address
+	TxIn            state.ReadSet
+	TxOut           *state.WriteSet
+	DeferredCredits map[accounts.Address]uint256.Int
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
@@ -514,6 +515,11 @@ func (t *TxTask) Execute(evm *vm.EVM,
 	default:
 
 		result.Coinbase = evm.Context.Coinbase
+		if !calcFees && !rules.IsAmsterdam {
+			if sender, err := t.TxSender(); err == nil {
+				ibs.EnableDeferredCredits(sender)
+			}
+		}
 
 		// MA applytx
 		result.ExecutionResult, result.Err = func() (evmtypes.ExecutionResult, error) {
@@ -574,6 +580,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TxOut = nil
 		} else {
 			result.TxIn = ibs.Reads()
+			result.DeferredCredits = ibs.DeferredCredits()
 		}
 	}
 

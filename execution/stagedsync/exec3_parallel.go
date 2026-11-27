@@ -1874,11 +1874,13 @@ type execResult struct {
 	cumulativeBlobGasUsed uint64
 }
 
-// isFeeRecipient returns a predicate that reports whether calcFees credits an address after the
-// tx of result is validated: the coinbase, or the burnt-fee recipient.
+// isFeeRecipient reports addresses whose writes remain provisional until ordered finalization.
 func (be *blockExecutor) isFeeRecipient(result *execResult) func(accounts.Address) bool {
 	burnt := result.ExecutionResult.BurntContractAddress
-	return func(addr accounts.Address) bool { return addr == be.coinbase || addr == burnt }
+	return func(addr accounts.Address) bool {
+		_, deferred := result.DeferredCredits[addr]
+		return addr == be.coinbase || addr == burnt || deferred
+	}
 }
 
 func (result *execResult) finalize(cumulativeGasUsed uint64, firstLogIndex uint32, engine rules.Engine, vm *state.VersionMap, stateReader state.StateReader) (*types.Receipt, state.ReadSet, *state.WriteSet, error) {
@@ -2963,6 +2965,32 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
+				txResult.TxOut = ownedWrites
+			}
+			if len(txResult.DeferredCredits) > 0 {
+				credits := &state.WriteSet{}
+				reader := state.NewVersionedStateReader(txVersion.TxIndex, state.ReadSet{}, be.versionMap, *stateReader)
+				for addr, amount := range txResult.DeferredCredits {
+					acc, err := reader.ReadAccountData(addr)
+					if err != nil {
+						return nil, err
+					}
+					if acc == nil {
+						return nil, fmt.Errorf("deferred credit to absent account %x", addr.Value())
+					}
+					state.SeedOrigin(be.versionMap, addr, acc)
+					balance := acc.Balance
+					balance.Add(&balance, &amount)
+					credits.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: txVersion}, Val: balance})
+				}
+				be.versionMap.FlushWrites(credits, false)
+				if ownedWrites != nil {
+					ownedWrites.MergeFrom(credits)
+				} else {
+					ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(credits)
+				}
+				be.blockIO.RecordWrites(txVersion, ownedWrites)
+				be.markReadersDirty(tx, credits)
 				txResult.TxOut = ownedWrites
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.versionMap, *stateReader, txTask.Rules())

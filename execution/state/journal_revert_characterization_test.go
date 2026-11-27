@@ -405,12 +405,33 @@ func TestSelfdestructThenNonceKeepsRecord(t *testing.T) {
 	require.Equal(t, uint64(7), nonce, "revert restores the pre-write nonce")
 }
 
+func TestJournalRevert_DeferredCredit(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xba, 0x55})
+	ibs := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ibs.EnableDeferredCredits(accounts.NilAddress)
+	snap := ibs.PushSnapshot()
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])
+	inner := ibs.PushSnapshot()
+	got, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(107), got)
+	ibs.RevertToSnapshot(inner, nil)
+	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])
+	ibs.RevertToSnapshot(snap, nil)
+	require.Empty(t, ibs.DeferredCredits())
+	got, err = ibs.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(100), got)
+}
+
 // journalKindRevertCoverage maps every journal entry kind to the test that pins its
 // revert behaviour (or the reason it needs none). TestJournalRevertCoverageComplete
 // asserts the map covers every kind in [0, kindEnd) so a newly added kind cannot land
 // without a revert test.
 var journalKindRevertCoverage = map[entryKind]string{
 	kindBalance:              "TestJournalRevert_Balance",
+	kindDeferredCredit:       "TestJournalRevert_DeferredCredit",
 	kindNonce:                "TestJournalRevert_Nonce",
 	kindStorage:              "TestJournalRevert_Storage",
 	kindCode:                 "TestJournalRevert_Code",
