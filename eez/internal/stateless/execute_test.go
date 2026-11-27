@@ -46,12 +46,16 @@ import (
 // windowTiming is the block interval and L1 block time of the deployment
 // each window was recorded on.
 var windowTiming = map[string][2]uint64{
-	"stateless-block-13":         {1, 5},
-	"stateless-checkpoint-2175":  {1, 5},
-	"nonzero-outbound-630":       {1, 5},
-	"captured-devnet-window-84":  {2, 12},
-	"captured-devnet-window-468": {2, 12},
-	"captured-devnet-anchor-402": {2, 12},
+	"stateless-block-13":           {1, 5},
+	"stateless-checkpoint-2175":    {1, 5},
+	"nonzero-outbound-630":         {1, 5},
+	"captured-devnet-window-84":    {2, 12},
+	"captured-devnet-window-468":   {2, 12},
+	"captured-devnet-anchor-402":   {2, 12},
+	"captured-devnet-inbound-624":  {2, 12},
+	"captured-devnet-outbound-630": {2, 12},
+	"captured-devnet-outbound-678": {2, 12},
+	"captured-devnet-mixed-774":    {2, 12},
 }
 
 type window struct {

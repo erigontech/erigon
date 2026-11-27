@@ -45,6 +45,15 @@ License: `MIT OR Apache-2.0` (eez-rollup0).
 
 License: `LGPL-3.0-only` (nethermind).
 
+`captured-devnet-inbound-624`, `captured-devnet-outbound-630`, `captured-devnet-outbound-678` and `captured-devnet-mixed-774` were recorded on 2026-11-27 from a Kurtosis devnet of eez-rollup0 `4e806552a2abe1f8eca50e3a0ce5a0c32ddda5af` (deployment and `eez-proof-signer` images built locally) with core protocol `143d87e62cade98bfc122d612638dcaaf1c85633`, an Erigon sequencer and composer at `afe4da2c5a` sequencing the chain. Blocks come from Erigon's `debug_getRawBlock`, witnesses from its `eez_executionWitnessByNumber`, `postbatch.hex` is the mined L1 transaction's input, `shared_public_input` its `BatchPosted` event, `l1_parent_hash` and `l1_timestamp` its inclusion block, `public_inputs_hash` the reference signer's `window_signed` record, and `chain-config.json` the `config` of the devnet genesis. Each batch is live (`blockNumber` 2^64 − 1).
+
+| Window | L2 chain id | Content |
+|---|---|---|
+| `captured-devnet-inbound-624` | 6290 | blocks 607 to 624; block 624 carries one `executeIncomingCrossChainCall` system transaction, a bridge deposit |
+| `captured-devnet-outbound-630` | 6290 | blocks 625 to 630; block 630 carries one `loadExecutionTable` system transaction and its user transaction, a withdrawal |
+| `captured-devnet-outbound-678` | 6290 | blocks 673 to 678; block 678 carries four outbound pairs; its posting creates the L1 proxies they call through |
+| `captured-devnet-mixed-774` | 6290 | blocks 769 to 774; block 774 carries four outbound pairs, then four inbound deliveries |
+
 ## chiado/
 
 `anchor-23507949.json` is a settlement mined on the eez.dev Chiado testnet (L1 Gnosis Chiado, chain id 10200; L2 chain id 699069), read from `https://eez.dev/rpc/l1` on 2026-10-14. The file is curated, not a raw RPC dump:

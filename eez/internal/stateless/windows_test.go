@@ -92,9 +92,13 @@ func TestOutbound630(t *testing.T) {
 	require.NotZero(t, seen)
 }
 
-// TestDevnetWindows is T-WIT-4 on the 855fe06 devnet recordings.
+// TestDevnetWindows is T-WIT-4 on the devnet recordings: 855fe06 with reth
+// witnesses, 143d87e with witnesses an Erigon sequencer stored.
 func TestDevnetWindows(t *testing.T) {
-	for _, name := range []string{"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402"} {
+	for _, name := range []string{
+		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",
+		"captured-devnet-inbound-624", "captured-devnet-outbound-630", "captured-devnet-outbound-678", "captured-devnet-mixed-774",
+	} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			verifyWindow(t, w)
