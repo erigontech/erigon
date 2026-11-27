@@ -110,13 +110,13 @@ type Provider struct {
 	// Initialize until Stop; SetChainConfig requires false.
 	started bool
 
-	// reconcileMu serialises the reader reconcile against the unwind
-	// window. It is held across postIndexedBody so an unwind that is
-	// opening its window waits for a reconcile already in flight.
-	reconcileMu       sync.Mutex
-	unwinding         bool
-	reconcileDeferred bool
-	postIndexedBody   func(ctx context.Context) error
+	// reconcileMu serialises reconcilers against the unwind window. It is
+	// held across the reconciler so an unwind opening its window waits for
+	// one already in flight. owed holds the work a window deferred, keyed
+	// so repeats of the same reconciler collapse into one replay.
+	reconcileMu sync.Mutex
+	unwinding   bool
+	owed        map[string]func(ctx context.Context) error
 
 	// eventBus + Orchestrator + InitialStateReady are constructed
 	// together in Initialize when storage owns the lifecycle. The
@@ -473,8 +473,12 @@ func (p *Provider) Initialize(deps Deps) error {
 
 			// Frozen coverage may have grown; seed MDBX for whatever
 			// arrived since the last seed. No-op when unchanged.
+			// seedExtend opens its own write tx, and this callback fires
+			// from inside the unwind's own OpenFolder, which already holds
+			// one. Deferring it keeps the re-entrant BeginRw out of the
+			// window instead of losing the extend to MDBX_BUSY.
 			if seedExtend := deps.SnapshotSeedExtend; seedExtend != nil {
-				if err := seedExtend(ctx); err != nil {
+				if err := p.reconcile(ctx, "seed-extend", seedExtend); err != nil {
 					p.logger.Warn("[storage] snapshot seed extend failed — will retry on next file change", "err", err)
 				}
 			}
@@ -1100,7 +1104,7 @@ func (p *Provider) Initialize(deps Deps) error {
 			return fmt.Errorf("storage: orchestrator.SetProofRootVerifier: %w", err)
 		}
 
-		p.postIndexedBody = func(ctx context.Context) error {
+		postIndexedBody := func(ctx context.Context) error {
 			if blockReader != nil {
 				if err := blockReader.Snapshots().OpenFolder(); err != nil {
 					return fmt.Errorf("storage.postIndexed: snapshots.OpenFolder: %w", err)
@@ -1119,7 +1123,9 @@ func (p *Provider) Initialize(deps Deps) error {
 			logger.Info("[storage] postIndexed: OpenFolder + aggregator.OpenFolder + seed done")
 			return nil
 		}
-		if err := p.Orchestrator.SetPostIndexed(p.postIndexed); err != nil {
+		if err := p.Orchestrator.SetPostIndexed(func(ctx context.Context) error {
+			return p.reconcile(ctx, "post-indexed", postIndexedBody)
+		}); err != nil {
 			p.LifecycleDriver.Stop()
 			return fmt.Errorf("storage: orchestrator.SetPostIndexed: %w", err)
 		}
@@ -1716,8 +1722,8 @@ func (p *Provider) BlockAligned() bool {
 }
 
 // SetUnwindInProgress opens or closes the window in which an unwind owns both
-// the snapshot files and the DB. It gates background build+merge and the
-// reader reconcile; closing it replays a reconcile the window deferred.
+// the snapshot files and the DB. It gates background build+merge and every
+// reconciler; closing it replays the work the window deferred.
 func (p *Provider) SetUnwindInProgress(v bool) {
 	if p == nil {
 		return
@@ -1728,31 +1734,37 @@ func (p *Provider) SetUnwindInProgress(v bool) {
 	p.reconcileMu.Lock()
 	defer p.reconcileMu.Unlock()
 	p.unwinding = v
-	if v || !p.reconcileDeferred || p.postIndexedBody == nil {
+	if v {
 		return
 	}
-	p.reconcileDeferred = false
-	if err := p.postIndexedBody(context.Background()); err != nil && p.logger != nil {
-		p.logger.Warn("[storage] reader reconcile deferred by the unwind failed", "err", err)
+	for name, fn := range p.owed {
+		delete(p.owed, name)
+		if err := fn(context.Background()); err != nil && p.logger != nil {
+			p.logger.Warn("[storage] reconcile deferred by the unwind failed", "reconciler", name, "err", err)
+		}
 	}
 }
 
-// postIndexed reconciles the open readers and the DB's txNum index with the
-// files on disk. An unwind holds those two out of step until it commits, so a
-// reconcile started inside that window reads one side before the cut and the
-// other after, and the txNum append refuses the result. Remember it and replay
-// when the window closes — the files that arrived meanwhile still need opening.
-func (p *Provider) postIndexed(ctx context.Context) error {
+// reconcile runs a reconciler that reads the snapshot files and the DB
+// together. An unwind holds those two out of step until it commits, so one
+// started inside that window reads one side before the cut and the other
+// after, and may re-enter the DB while the unwind holds its write tx. Remember
+// it under name and replay when the window closes — dropping it would strand
+// the files that arrived meanwhile, since nothing else opens them.
+func (p *Provider) reconcile(ctx context.Context, name string, fn func(context.Context) error) error {
+	if fn == nil {
+		return nil
+	}
 	p.reconcileMu.Lock()
 	defer p.reconcileMu.Unlock()
 	if p.unwinding {
-		p.reconcileDeferred = true
+		if p.owed == nil {
+			p.owed = map[string]func(context.Context) error{}
+		}
+		p.owed[name] = fn
 		return nil
 	}
-	if p.postIndexedBody == nil {
-		return nil
-	}
-	return p.postIndexedBody(ctx)
+	return fn(ctx)
 }
 
 // WaitForBuildAndMergeQuiescence blocks until in-flight build/merge

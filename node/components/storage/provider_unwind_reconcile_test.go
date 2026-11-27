@@ -23,58 +23,76 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func providerWithReconcileCounter() (*Provider, *int) {
-	calls := 0
-	p := &Provider{}
-	p.postIndexedBody = func(context.Context) error {
-		calls++
+func counterFn(calls *int) func(context.Context) error {
+	return func(context.Context) error {
+		*calls++
 		return nil
 	}
-	return p, &calls
 }
 
-func TestPostIndexedRunsOutsideAnUnwind(t *testing.T) {
-	p, calls := providerWithReconcileCounter()
+func TestReconcileRunsOutsideAnUnwind(t *testing.T) {
+	p := &Provider{}
+	calls := 0
 
-	require.NoError(t, p.postIndexed(t.Context()))
+	require.NoError(t, p.reconcile(t.Context(), "post-indexed", counterFn(&calls)))
 
-	require.Equal(t, 1, *calls)
+	require.Equal(t, 1, calls)
 }
 
-// An unwind holds the snapshot view and the DB's txNum index out of step on
-// purpose until it commits. A reconcile that starts inside that window reads
-// one side before the cut and the other after, and the txNum append refuses
-// the result.
-func TestPostIndexedIsDeferredWhileUnwinding(t *testing.T) {
-	p, calls := providerWithReconcileCounter()
+// An unwind holds the snapshot files and the DB out of step on purpose until
+// it commits. Reconciling inside that window reads one side before the cut and
+// the other after, and can re-enter the DB while the unwind holds its write tx.
+func TestReconcileIsDeferredWhileUnwinding(t *testing.T) {
+	p := &Provider{}
+	calls := 0
 
 	p.SetUnwindInProgress(true)
-	require.NoError(t, p.postIndexed(t.Context()))
-	require.Equal(t, 0, *calls, "reconcile ran while the unwind owned both sides")
+	require.NoError(t, p.reconcile(t.Context(), "post-indexed", counterFn(&calls)))
+	require.Equal(t, 0, calls, "reconcile ran while the unwind owned both sides")
 
 	p.SetUnwindInProgress(false)
-	require.Equal(t, 1, *calls, "the files that arrived during the unwind were never opened")
+	require.Equal(t, 1, calls, "the work deferred by the unwind was dropped")
 }
 
-// Several arrivals during one unwind are one reconcile afterwards: the body
-// re-reads the whole directory, so replaying it per skipped call is waste.
-func TestDeferredReconcileReplaysOnce(t *testing.T) {
-	p, calls := providerWithReconcileCounter()
+// Several arrivals during one unwind are one reconcile afterwards: the work
+// re-reads the whole directory, so replaying it per deferred call is waste.
+func TestRepeatedDeferredReconcileReplaysOnce(t *testing.T) {
+	p := &Provider{}
+	calls := 0
 
 	p.SetUnwindInProgress(true)
 	for range 5 {
-		require.NoError(t, p.postIndexed(t.Context()))
+		require.NoError(t, p.reconcile(t.Context(), "post-indexed", counterFn(&calls)))
 	}
 	p.SetUnwindInProgress(false)
 
-	require.Equal(t, 1, *calls)
+	require.Equal(t, 1, calls)
 }
 
-func TestUnwindWithNoArrivalsReplaysNothing(t *testing.T) {
-	p, calls := providerWithReconcileCounter()
+// Distinct reconcilers are distinct work — replaying one must not stand in for
+// the other.
+func TestEachDeferredReconcilerReplays(t *testing.T) {
+	p := &Provider{}
+	postIndexed, seedExtend := 0, 0
+
+	p.SetUnwindInProgress(true)
+	require.NoError(t, p.reconcile(t.Context(), "post-indexed", counterFn(&postIndexed)))
+	require.NoError(t, p.reconcile(t.Context(), "seed-extend", counterFn(&seedExtend)))
+	require.Equal(t, 0, postIndexed)
+	require.Equal(t, 0, seedExtend)
+
+	p.SetUnwindInProgress(false)
+	require.Equal(t, 1, postIndexed)
+	require.Equal(t, 1, seedExtend)
+}
+
+func TestUnwindWithNothingDeferredReplaysNothing(t *testing.T) {
+	p := &Provider{}
+	calls := 0
 
 	p.SetUnwindInProgress(true)
 	p.SetUnwindInProgress(false)
+	require.NoError(t, p.reconcile(t.Context(), "post-indexed", counterFn(&calls)))
 
-	require.Equal(t, 0, *calls)
+	require.Equal(t, 1, calls, "the reconcile after the window should run inline, not replay")
 }

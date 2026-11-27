@@ -33,6 +33,13 @@ func alreadySeeded(snapDir, relPath string, queued map[string]struct{}) bool {
 	if _, dup := queued[relPath]; dup {
 		return true
 	}
+	// A file the unwind's trim deleted after the ChangeSet named it has
+	// nothing left to seed. The downloader lstats every member of a batch
+	// and rejects the whole batch on the first miss, taking the files that
+	// are still there down with it.
+	if _, err := os.Lstat(filepath.Join(snapDir, relPath)); err != nil {
+		return true
+	}
 	_, err := os.Lstat(filepath.Join(snapDir, relPath+".torrent"))
 	return err == nil
 }

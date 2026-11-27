@@ -71,3 +71,17 @@ func TestAlreadySeededIgnoresUnseededFile(t *testing.T) {
 	require.False(t, alreadySeeded(snapDir, relPath, map[string]struct{}{}),
 		"a file with no metainfo has not been seeded")
 }
+
+// The unwind's trim deletes files between the ChangeSet that named them and
+// the Seed call that would hand them over. The downloader lstats every member
+// and fails the whole batch on the first miss, so the survivors are dropped
+// too — a gone file must never reach it.
+func TestAlreadySeededSkipsAFileThatIsGone(t *testing.T) {
+	t.Parallel()
+	const relPath = "accessor/v2.1-accounts.392-393.efi"
+	snapDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(snapDir, "accessor"), 0o755))
+
+	require.True(t, alreadySeeded(snapDir, relPath, map[string]struct{}{}),
+		"a file the trim already deleted must not be handed to the downloader")
+}
