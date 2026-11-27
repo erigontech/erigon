@@ -266,7 +266,22 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
+	result := wk.w.RunTxTask(tv)
+	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
+	// per-tx stats keep the last successful run.
+	if logNpPhases {
+		be.execCpuNanos.Add(result.Duration.Nanoseconds())
+	}
+	if be.profile && result.Err == nil {
+		be.Mutex.Lock()
+		be.stats[tv.version.TxIndex] = ExecutionStat{
+			TxIdx:       tv.version.TxIndex,
+			Incarnation: int(tv.version.Incarnation),
+			Duration:    result.Duration,
+		}
+		be.Mutex.Unlock()
+	}
+	return pt.afterRun(p, result, finalExec)
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.

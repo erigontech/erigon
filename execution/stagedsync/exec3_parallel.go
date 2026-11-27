@@ -2395,12 +2395,8 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 
 type taskVersion struct {
 	*execTask
-	version      state.Version
-	blockState   *state.BlockState
-	profile      bool
-	stats        map[int]ExecutionStat
-	statsMutex   *sync.Mutex
-	execCpuNanos *atomic.Int64
+	version    state.Version
+	blockState *state.BlockState
 }
 
 func (ev *taskVersion) Trace() bool {
@@ -2416,11 +2412,6 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 	dirs datadir.Dirs,
 	calcFees bool,
 ) (result *exec.TxResult) {
-	var start time.Time
-	if ev.profile || logNpPhases {
-		start = time.Now()
-	}
-
 	// Don't run post apply message during the state transition it is handled in finalize
 	postApplyMessage := evm.Context.PostApplyMessage
 	evm.Context.PostApplyMessage = nil
@@ -2436,31 +2427,10 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 	result = ev.execTask.Execute(evm, engine, genesis, ibs,
 		chainConfig, chainReader, dirs, !ev.shouldDelayFeeCalc)
 
-	// Occupancy accounting: sum every incarnation's exec CPU (including aborts) so
-	// occupancy reveals whether workers are starved or compute-bound.
-	if logNpPhases && ev.execCpuNanos != nil {
-		ev.execCpuNanos.Add(time.Since(start).Nanoseconds())
-	}
-
 	// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
 	// mid-execution-changed value and must re-execute once that predecessor commits
 	// — a scheduler verdict, not an execution error.
 	result.Dep = ibs.DepTxIndex()
-
-	if result.Err != nil {
-		return result
-	}
-
-	if ev.profile {
-		end := time.Now()
-		ev.statsMutex.Lock()
-		ev.stats[ev.version.TxIndex] = ExecutionStat{
-			TxIdx:       ev.version.TxIndex,
-			Incarnation: int(ev.version.Incarnation),
-			Duration:    end.Sub(start),
-		}
-		ev.statsMutex.Unlock()
-	}
 
 	return result
 }
@@ -3716,12 +3686,8 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			isNextValidated := nextTx == maxValidated+1
 
 			tv := &taskVersion{
-				execTask:     execTask,
-				blockState:   be.blockState,
-				profile:      be.profile,
-				stats:        be.stats,
-				statsMutex:   &be.Mutex,
-				execCpuNanos: &be.execCpuNanos,
+				execTask:   execTask,
+				blockState: be.blockState,
 			}
 
 			// Re-execution reuses the existing pool task, so the scheduler must not
