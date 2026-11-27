@@ -19,10 +19,13 @@ package jsonrpc
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/rpc/longop"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -52,7 +55,7 @@ func TestDebugSetFork_UnavailableWhenBackendLacksForkController(t *testing.T) {
 	t.Parallel()
 
 	api := &DebugAPIImpl{ethBackend: bareBackend{}}
-	result, err := api.SetFork(context.Background(), "target-chain", "any-ucan")
+	result, err := api.SetFork(context.Background(), "target-chain", "any-ucan", nil)
 	require.Nil(t, result)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not available in this deployment")
@@ -74,8 +77,8 @@ func TestDebugSetFork_DelegatesToForkController(t *testing.T) {
 			Message:         "restart with --chain=hoodi-fork-42",
 		},
 	}
-	api := &DebugAPIImpl{ethBackend: fc}
-	result, err := api.SetFork(context.Background(), "hoodi-fork-42", "b64-ucan-blob")
+	api := &DebugAPIImpl{ethBackend: fc, longOps: longop.NewRegistry(t.Context())}
+	result, err := api.SetFork(context.Background(), "hoodi-fork-42", "b64-ucan-blob", nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, "hoodi-fork-42", fc.got, "RPC must forward chainName")
@@ -94,8 +97,8 @@ func TestDebugSetFork_PropagatesControllerError(t *testing.T) {
 	t.Parallel()
 
 	fc := &forkControllerBackend{err: errors.New("target chain has no direct parent relationship with current")}
-	api := &DebugAPIImpl{ethBackend: fc}
-	result, err := api.SetFork(context.Background(), "some-fork", "b64-ucan-blob")
+	api := &DebugAPIImpl{ethBackend: fc, longOps: longop.NewRegistry(t.Context())}
+	result, err := api.SetFork(context.Background(), "some-fork", "b64-ucan-blob", nil)
 	require.Nil(t, result)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no direct parent relationship")
@@ -104,3 +107,46 @@ func TestDebugSetFork_PropagatesControllerError(t *testing.T) {
 // bareBackend embeds rpchelper.ApiBackend without implementing
 // ForkController — exercises the type-assert-fail branch.
 type bareBackend struct{ rpchelper.ApiBackend }
+
+// blockingForkController holds the transition open so a caller can be made to
+// give up on it while it is still running.
+type blockingForkController struct {
+	rpchelper.ApiBackend
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingForkController) SetFork(_ context.Context, chainName, _ string) (*rpchelper.SetForkResult, error) {
+	b.calls.Add(1)
+	<-b.release
+	return &rpchelper.SetForkResult{ToChain: chainName, RestartRequired: true}, nil
+}
+
+// setFork stops every Restartable and starts it again, so it outlives a
+// connection even more readily than setHead. Asking again with the same id
+// must return the transition's own answer, not start a second one.
+func TestSetForkWithAnIdIsResumable(t *testing.T) {
+	t.Parallel()
+
+	fc := &blockingForkController{release: make(chan struct{})}
+	api := &DebugAPIImpl{
+		ethBackend: fc,
+		longOps:    longop.NewRegistry(t.Context()),
+		attachWait: 50 * time.Millisecond,
+	}
+	id := "fork-transition-1"
+
+	result, err := api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id)
+	require.Nil(t, result)
+	require.ErrorIs(t, err, longop.ErrInProgress)
+	var inProgress *longop.InProgressError
+	require.ErrorAs(t, err, &inProgress)
+	require.Equal(t, longop.ErrCodeOperationInProgress, inProgress.ErrorCode())
+
+	close(fc.release)
+	result, err = api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id)
+	require.NoError(t, err)
+	require.Equal(t, "hoodi-fork-42", result.ToChain)
+	require.True(t, result.RestartRequired)
+	require.Equal(t, int32(1), fc.calls.Load(), "the fork transition ran twice")
+}

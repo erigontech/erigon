@@ -46,6 +46,7 @@ func (e *InProgressError) ErrorData() any {
 type job struct {
 	op       string
 	done     chan struct{}
+	result   any
 	err      error
 	started  time.Time
 	finished time.Time
@@ -70,9 +71,34 @@ func NewRegistry(ctx context.Context) *Registry {
 // An empty id runs the operation without registering it, so it is detached but
 // cannot be attached to later.
 func (r *Registry) Await(ctx context.Context, id, op string, wait time.Duration, fn func(context.Context) error) error {
+	_, err := r.await(ctx, id, op, wait, func(opCtx context.Context) (any, error) {
+		return nil, fn(opCtx)
+	})
+	return err
+}
+
+// AwaitValue is Await for an operation that answers with a value. The value is
+// held with the job, so a caller that had to ask again gets the answer the
+// operation already produced instead of running it a second time.
+func AwaitValue[T any](r *Registry, ctx context.Context, id, op string, wait time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	v, err := r.await(ctx, id, op, wait, func(opCtx context.Context) (any, error) {
+		return fn(opCtx)
+	})
+	if err != nil {
+		return zero, err
+	}
+	typed, ok := v.(T)
+	if !ok {
+		return zero, fmt.Errorf("id %q holds a %T, which is not the expected result of %s", id, v, op)
+	}
+	return typed, nil
+}
+
+func (r *Registry) await(ctx context.Context, id, op string, wait time.Duration, fn func(context.Context) (any, error)) (any, error) {
 	j, err := r.attach(ctx, id, op, fn)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var expired <-chan time.Time
@@ -84,15 +110,15 @@ func (r *Registry) Await(ctx context.Context, id, op string, wait time.Duration,
 
 	select {
 	case <-j.done:
-		return j.err
+		return j.result, j.err
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-expired:
-		return &InProgressError{ID: id, Op: op, Elapsed: time.Since(j.started)}
+		return nil, &InProgressError{ID: id, Op: op, Elapsed: time.Since(j.started)}
 	}
 }
 
-func (r *Registry) attach(callerCtx context.Context, id, op string, fn func(context.Context) error) (*job, error) {
+func (r *Registry) attach(callerCtx context.Context, id, op string, fn func(context.Context) (any, error)) (*job, error) {
 	if id == "" {
 		return r.start(callerCtx, op, fn), nil
 	}
@@ -116,7 +142,7 @@ func (r *Registry) attach(callerCtx context.Context, id, op string, fn func(cont
 // start runs fn under the caller's context values but not its cancellation, so
 // a caller that goes away loses its reply and not the work. The registry's own
 // context still stops the operation, which is how shutdown reaches it.
-func (r *Registry) start(callerCtx context.Context, op string, fn func(context.Context) error) *job {
+func (r *Registry) start(callerCtx context.Context, op string, fn func(context.Context) (any, error)) *job {
 	j := &job{op: op, done: make(chan struct{}), started: time.Now()}
 	opCtx, cancel := context.WithCancel(context.WithoutCancel(callerCtx))
 	stopWatchingShutdown := context.AfterFunc(r.ctx, cancel)
@@ -124,9 +150,9 @@ func (r *Registry) start(callerCtx context.Context, op string, fn func(context.C
 		defer close(j.done)
 		defer stopWatchingShutdown()
 		defer cancel()
-		err := fn(opCtx)
+		result, err := fn(opCtx)
 		r.mu.Lock()
-		j.err, j.finished = err, time.Now()
+		j.result, j.err, j.finished = result, err, time.Now()
 		r.mu.Unlock()
 	}()
 	return j

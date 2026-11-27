@@ -142,3 +142,39 @@ func TestShutdownStopsARunningOperation(t *testing.T) {
 	shutdown()
 	require.ErrorIs(t, <-opErr, context.Canceled)
 }
+
+// debug_setFork answers with a value, not just an error, so a caller that has
+// to ask again must get that value back rather than re-running the transition.
+func TestAValueOperationReturnsItsResultToTheSecondCaller(t *testing.T) {
+	t.Parallel()
+	reg := NewRegistry(t.Context())
+
+	release := make(chan struct{})
+	var runs atomic.Int32
+	transition := func(context.Context) (string, error) {
+		runs.Add(1)
+		<-release
+		return "restart-required", nil
+	}
+
+	_, err := AwaitValue(reg, t.Context(), "fork-1", "setFork", time.Millisecond, transition)
+	require.ErrorIs(t, err, ErrInProgress)
+
+	close(release)
+	got, err := AwaitValue(reg, t.Context(), "fork-1", "setFork", 0, transition)
+	require.NoError(t, err)
+	require.Equal(t, "restart-required", got)
+	require.Equal(t, int32(1), runs.Load(), "the transition ran twice")
+}
+
+func TestAValueOperationPropagatesItsError(t *testing.T) {
+	t.Parallel()
+	reg := NewRegistry(t.Context())
+
+	boom := errors.New("boom")
+	got, err := AwaitValue(reg, t.Context(), "fork-2", "setFork", 0,
+		func(context.Context) (*string, error) { return nil, boom })
+
+	require.ErrorIs(t, err, boom)
+	require.Nil(t, got)
+}

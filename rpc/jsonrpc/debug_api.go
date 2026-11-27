@@ -74,7 +74,7 @@ type PrivateDebugAPI interface {
 	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error)
 	ExecutionWitnesses(ctx context.Context, opts *WitnessSubscriptionOpts) (*rpc.Subscription, error)
 	SetHead(ctx context.Context, number hexutil.Uint64, operationID *string) error
-	SetFork(ctx context.Context, chainName string, authorityUCAN string) (*rpchelper.SetForkResult, error)
+	SetFork(ctx context.Context, chainName string, authorityUCAN string, operationID *string) (*rpchelper.SetForkResult, error)
 	FreeOSMemory()
 	SetGCPercent(v int) int
 	SetMemoryLimit(limit int64) int64
@@ -95,8 +95,8 @@ type DebugAPIImpl struct {
 	witnessCache *witnessResultCache
 	// longOps owns the operations that outlive the request asking for them.
 	// APIList replaces it with one bound to the node's lifetime.
-	longOps     *longop.Registry
-	setHeadWait time.Duration
+	longOps    *longop.Registry
+	attachWait time.Duration
 }
 
 // NewPrivateDebugAPI returns PrivateDebugAPIImpl instance
@@ -108,7 +108,7 @@ func NewPrivateDebugAPI(base *BaseAPI, db kv.TemporalRoDB, ethBackend rpchelper.
 		GasCap:            cfg.GasCap,
 		gethCompatibility: cfg.GethCompatibility,
 		longOps:           longop.NewRegistry(context.Background()),
-		setHeadWait:       setHeadAttachWait,
+		attachWait:        longOpAttachWait,
 	}
 }
 
@@ -138,9 +138,9 @@ func (api *DebugAPIImpl) GetRawBlockAccessList(ctx context.Context, numberOrHash
 	return bytes.Clone(data), nil
 }
 
-// setHeadAttachWait bounds how long a call that supplied an operation id waits
-// before telling the caller to ask again. The unwind is unaffected either way.
-const setHeadAttachWait = 2 * time.Minute
+// longOpAttachWait bounds how long a call that supplied an operation id waits
+// before telling the caller to ask again. The operation is unaffected either way.
+const longOpAttachWait = 2 * time.Minute
 
 // SetHead implements debug_setHead. Rewinds the local chain to the specified block number.
 //
@@ -182,7 +182,7 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, ope
 	if operationID == nil {
 		return api.longOps.Await(ctx, "", fmt.Sprintf("setHead to %d", blockNum), 0, unwind)
 	}
-	return api.longOps.Await(ctx, *operationID, fmt.Sprintf("setHead to %d", blockNum), api.setHeadWait, unwind)
+	return api.longOps.Await(ctx, *operationID, fmt.Sprintf("setHead to %d", blockNum), api.attachWait, unwind)
 }
 
 // SetFork implements debug_setFork. Transitions this node onto a
@@ -194,15 +194,24 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, ope
 // authorityUCAN is the caller's proof of authority — a base64-encoded
 // CBOR UCAN carrying fork:transition:<chainName>. See
 // rpchelper.ForkController.
-func (api *DebugAPIImpl) SetFork(ctx context.Context, chainName string, authorityUCAN string) (*rpchelper.SetForkResult, error) {
-	if api.forkController != nil {
-		return api.forkController.SetFork(ctx, chainName, authorityUCAN)
+func (api *DebugAPIImpl) SetFork(ctx context.Context, chainName string, authorityUCAN string, operationID *string) (*rpchelper.SetForkResult, error) {
+	fc := api.forkController
+	if fc == nil {
+		backendFC, ok := api.ethBackend.(rpchelper.ForkController)
+		if !ok {
+			return nil, errors.New("debug_setFork is not available in this deployment (requires in-process erigon backend)")
+		}
+		fc = backendFC
 	}
-	fc, ok := api.ethBackend.(rpchelper.ForkController)
-	if !ok {
-		return nil, errors.New("debug_setFork is not available in this deployment (requires in-process erigon backend)")
+
+	transition := func(opCtx context.Context) (*rpchelper.SetForkResult, error) {
+		return fc.SetFork(opCtx, chainName, authorityUCAN)
 	}
-	return fc.SetFork(ctx, chainName, authorityUCAN)
+	op := fmt.Sprintf("setFork to %s", chainName)
+	if operationID == nil {
+		return longop.AwaitValue(api.longOps, ctx, "", op, 0, transition)
+	}
+	return longop.AwaitValue(api.longOps, ctx, *operationID, op, api.attachWait, transition)
 }
 
 // StorageRangeAt implements debug_storageRangeAt. Returns information about a range of storage locations (if any) for the given address.

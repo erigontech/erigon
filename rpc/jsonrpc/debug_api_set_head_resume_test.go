@@ -54,7 +54,7 @@ func TestSetHeadWithAnIdIsResumable(t *testing.T) {
 	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB,
 		rpcservices.NewRemoteBackend(direct.NewEthBackendClientDirect(server), m.DB, m.BlockReader),
 		&rpccfg.DebugApiConfig{})
-	api.setHeadWait = 50 * time.Millisecond
+	api.attachWait = 50 * time.Millisecond
 
 	id := "soak-iter-3"
 	target := hexutil.Uint64(head - 1)
