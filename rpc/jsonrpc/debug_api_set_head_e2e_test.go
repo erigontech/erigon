@@ -126,10 +126,14 @@ func assertNoBlockDataPastTarget(t *testing.T, m *execmoduletester.ExecModuleTes
 	// HeaderNumber is hash-keyed (no block-number prefix on the row
 	// key), so it can't participate in a "first row past target" walk.
 	// The other tables are block-number-prefixed and walk cleanly.
+	//
+	// kv.HeaderTD is deliberately absent: mode B leaves it alone so
+	// Caplin can still read parent.TD for the first block past the
+	// target. TestUnwindDBPastBlock_PreservesHeaderTDForCaplinParentLookup
+	// pins that side.
 	tables := []string{
 		kv.Headers,
 		kv.BlockBody,
-		kv.HeaderTD,
 		kv.Senders,
 	}
 	for _, table := range tables {

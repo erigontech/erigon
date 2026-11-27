@@ -49,8 +49,9 @@ import (
 //   - TxNums truncated to [0, lastTxNum(toBlock)].
 //   - Canonical hashes for > toBlock removed.
 //   - Block-data tables — Headers, BlockBody, BlockTransaction (EthTx),
-//     TxSender, BlockAccessList, HeadersTotalDifficulty — truncated
-//     past toBlock. The CL can have pushed forward NewPayloads while
+//     TxSender, BlockAccessList — truncated past toBlock.
+//     HeadersTotalDifficulty is the one carve-out; see below. The CL can
+//     have pushed forward NewPayloads while
 //     mode B was preparing the unwind; those headers/bodies land in
 //     the writable DB independently of stage progress and would
 //     otherwise survive as orphans past the new tip. The
