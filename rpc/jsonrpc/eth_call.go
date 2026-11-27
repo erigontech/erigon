@@ -1066,9 +1066,23 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
+	reader := stateReader
+	var activePrecompiles vm.PrecompiledContracts
+	if stateOverrides != nil {
+		reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		if activePrecompiles, err = stateOverrides.ActivePrecompiles(rules); err != nil {
+			return nil, err
+		}
+	}
+
 	// Convergence re-runs the whole message, so the state is reset per iteration
 	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
-	ibs := state.NewPooled(stateReader)
+	ibs := state.NewPooled(reader)
 	defer state.ReleasePooled(ibs)
 
 	// One convergence iteration: a non-nil result means the access list converged,
@@ -1076,16 +1090,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
 		ibs.Reset()
 		transactions.VersionedCallState(ibs)
-
-		// Override the fields of specified contracts before execution. Override
-		// edits the precompile set it is given, so each iteration starts fresh.
-		var activePrecompiles vm.PrecompiledContracts
-		if stateOverrides != nil {
-			activePrecompiles = vm.ActivePrecompiledContracts(rules)
-			if err := stateOverrides.Override(ibs, activePrecompiles, rules); err != nil {
-				return nil, nil, err
-			}
-		}
 
 		// The message needs the list; the next tracer is seeded from the maps.
 		accessList := prevTracer.AccessList()

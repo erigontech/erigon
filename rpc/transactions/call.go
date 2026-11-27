@@ -63,7 +63,16 @@ func DoCall(
 		}
 	*/
 
-	ibs := state.NewPooled(stateReader)
+	reader := stateReader
+	if stateOverrides != nil {
+		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		reader = overrideReader
+	}
+
+	ibs := state.NewPooled(reader)
 	defer state.ReleasePooled(ibs)
 	VersionedCallState(ibs)
 
@@ -107,11 +116,11 @@ func DoCall(
 	})
 	defer stop()
 
-	// Override the fields of specified contracts before execution.
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
 	if stateOverrides != nil {
-		rules := blockCtx.Rules(chainConfig)
-		precompiles := vm.ActivePrecompiledContracts(rules)
-		if err := stateOverrides.Override(ibs, precompiles, rules); err != nil {
+		precompiles, err := stateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
+		if err != nil {
 			return nil, err
 		}
 		evm.SetPrecompiles(precompiles)
@@ -232,8 +241,8 @@ func (r *ReusableCaller) InitialState() (*state.TransactionState, vm.Precompiled
 	if r.stateOverrides == nil {
 		return ibs, nil, nil
 	}
-	precompiles := vm.ActivePrecompiledContracts(r.rules)
-	if err := r.stateOverrides.Override(ibs, precompiles, r.rules); err != nil {
+	precompiles, err := r.stateOverrides.ActivePrecompiles(r.rules)
+	if err != nil {
 		return nil, nil, err
 	}
 	return ibs, precompiles, nil
@@ -334,14 +343,23 @@ func NewReusableCaller(
 	txCtx := protocol.NewEVMTxContext(msg)
 	vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
 
-	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, state.NewPooled(stateReader), chainConfig, vmConfig)
+	reader := stateReader
+	if stateOverrides != nil {
+		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		reader = overrideReader
+	}
+
+	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, state.NewPooled(reader), chainConfig, vmConfig)
 
 	return &ReusableCaller{
 		evm:            evm,
 		baseFee:        baseFee,
 		gasCap:         gasCap,
 		callTimeout:    callTimeout,
-		stateReader:    stateReader,
+		stateReader:    reader,
 		stateOverrides: stateOverrides,
 		rules:          blockCtx.Rules(chainConfig),
 		message:        msg,

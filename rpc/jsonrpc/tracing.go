@@ -289,21 +289,11 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
+	ibs, blockCtx, reader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
 	if err != nil {
 		return err
 	}
 	defer ibs.Close()
-	ibs.SetNoConflictDetection()
-	api.shareCodeByHash(ibs)
-
-	// The state is built from history at txnIndex, so the earlier transactions of
-	// the block never ran and the log counter they left has to be handed in.
-	firstLogIndex, err := rawtemporaldb.FirstLogIndex(tx, txNum, txnIndex)
-	if err != nil {
-		return err
-	}
-	ibs.ResumeLogIndexAt(firstLogIndex)
 
 	var precompiles vm.PrecompiledContracts
 	if config != nil {
@@ -312,26 +302,40 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 				return err
 			}
 		}
+		// State overrides are a property of the base view the transaction reads through;
+		// only precompile moves change the EVM's precompile set.
 		if config.StateOverrides != nil {
 			rules = blockCtx.Rules(chainConfig)
-			precompiles = vm.ActivePrecompiledContracts(rules)
+			if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
+				return err
+			}
+			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+				return err
+			}
 		}
 	}
 
-	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, txnIndex)
+	cur := state.AcquireExec(reader, ibs.BlockState(), blockCtx.BlockNumber, txnIndex)
+	defer state.ReleaseExec(cur)
+	cur.SetNoConflictDetection()
+	api.shareCodeByHash(cur)
+
+	// The state is built from history at txnIndex, so the earlier transactions of
+	// the block never ran and the log counter they left has to be handed in.
+	firstLogIndex, err := rawtemporaldb.FirstLogIndex(tx, txNum, txnIndex)
+	if err != nil {
+		return err
+	}
+	cur.ResumeLogIndexAt(firstLogIndex)
+
+	msg, txCtx, err := transactions.ComputeTxContext(cur, rules, signer, block, txnIndex)
 	if err != nil {
 		return err
 	}
 	txCtx.TxHash = hash
-	// The overrides take the transaction's index, so the transaction runs after them.
-	if config != nil && config.StateOverrides != nil {
-		if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
-			return err
-		}
-	}
 
 	// Trace the transaction and return
-	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ibs, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err
 }
 
@@ -420,8 +424,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 		return err
 	}
 	header := prepared.header
-	ibs := state.NewVersionedCall(prepared.reader)
-	defer ibs.Close()
+	reader := prepared.reader
 
 	baseFee := overrideBaseFee(config, header.BaseFee)
 
@@ -441,21 +444,26 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 	blockCtx := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, chainConfig)
 	if config != nil {
 		if config.BlockOverrides != nil {
-			err := config.BlockOverrides.Override(&blockCtx)
-			if err != nil {
+			if err := config.BlockOverrides.Override(&blockCtx); err != nil {
 				return err
 			}
 		}
 
-		// Override the state before block execution.
+		// State overrides are a property of the base view the call reads through;
+		// only precompile moves change the EVM's precompile set.
 		if config.StateOverrides != nil {
 			rules := blockCtx.Rules(chainConfig)
-			precompiles = vm.ActivePrecompiledContracts(rules)
-			if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
+			if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
+				return err
+			}
+			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
 				return err
 			}
 		}
 	}
+
+	ibs := state.NewVersionedCall(reader)
+	defer ibs.Close()
 
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	txCtx := protocol.NewEVMTxContext(msg)
