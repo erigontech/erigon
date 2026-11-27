@@ -157,3 +157,47 @@ func (s *settlement) checkStateChain() error {
 	}
 	return nil
 }
+
+// settle runs every settlement gate, in order, over window, which pre
+// parents, and in, and returns the public-inputs hash the batch's proof
+// system verifies (proof-signer SPEC §7–§12). Only a batch every gate passes
+// yields a hash.
+func settle(p *profile, window []*checked, pre common.Hash, in *provepb.SettlementInput) (common.Hash, error) {
+	s, err := admit(p, window, pre, in)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if err := s.checkProfile(); err != nil {
+		return common.Hash{}, err
+	}
+	if err := s.checkStateChain(); err != nil {
+		return common.Hash{}, err
+	}
+	cands, err := s.checkFraming()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if err := s.checkBinding(cands); err != nil {
+		return common.Hash{}, err
+	}
+	inbound, err := s.checkInbound(cands)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	outbound, err := s.checkOutbound(cands)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if err := s.checkDA(cands, outbound, inbound); err != nil {
+		return common.Hash{}, err
+	}
+	custom, err := protocol.SettlementCustomData(s.batch.BlockNumber, s.terminal().block.Time(), s.parent)
+	if err != nil {
+		return common.Hash{}, refuse(codes.Internal, "custom data: %w", err)
+	}
+	hash, err := publicInputsHash(s.batch, p.rollupID, p.vkey, custom)
+	if err != nil {
+		return common.Hash{}, refuse(codes.Internal, "public inputs: %w", err)
+	}
+	return hash, nil
+}

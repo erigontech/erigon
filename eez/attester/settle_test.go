@@ -174,3 +174,26 @@ func TestGatesRefuse(t *testing.T) {
 		})
 	}
 }
+
+// TestSettleRecordedBatches runs every gate over each recorded settlement:
+// the hash must be the reference signer's and, signed, the mined proof. Window
+// 468, timeless with system transactions, is refused under the live profile.
+func TestSettleRecordedBatches(t *testing.T) {
+	s := devnetSigner(t)
+	for _, name := range settledWindows {
+		t.Run(name, func(t *testing.T) {
+			w := loadWindow(t, name)
+			r := newRequest(t, w)
+			hash, err := settle(r.profile, r.window, r.pre, r.input)
+			if name == "captured-devnet-window-468" {
+				require.ErrorContains(t, err, "needs the live profile")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, w.publicInputsHash, hash)
+			sig, err := s.sign(hash)
+			require.NoError(t, err)
+			require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
+		})
+	}
+}
