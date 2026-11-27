@@ -780,7 +780,7 @@ func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.A
 	}
 }
 
-// SeedOrigin publishes the committed account base for writes computed outside the
+// SeedOrigin publishes the account base for writes computed outside the
 // execution read path, so account composition preserves the other fields.
 func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 	if vm == nil || acc == nil {
