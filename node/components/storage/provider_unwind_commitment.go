@@ -195,11 +195,13 @@ func (p *Provider) ensureCommitmentAtBlockCompute(ctx context.Context, tx kv.Tem
 		branches:         branches,
 	}
 
-	// Aligned compute — only when the target lands mid-step. A
-	// step-aligned target has no head-step content, so a single
-	// emit covering [baselineStep*stepSize .. lastTxNum+1] IS
-	// already step-aligned; the split would produce an empty stub.
-	if (lastTxNum+1)%stepSize != 0 {
+	// Aligned compute — only when the target lands mid-step with a
+	// completed step below it. A step-aligned target has no head-step
+	// content, so a single emit covering
+	// [baselineStep*stepSize .. lastTxNum+1] IS already step-aligned;
+	// the split would produce an empty stub. A target inside step 0 has
+	// no boundary to split at, and computing one underflows.
+	if stepBoundary > 0 && (lastTxNum+1)%stepSize != 0 {
 		alignedTxNum := uint64(stepBoundary)*stepSize - 1
 		alignedMaxStep := stepBoundary
 		alignedRoot, alignedEncoded, _, alignedBranches, err := commitmentdb.RecomputeAtTxNumWithoutSD(
