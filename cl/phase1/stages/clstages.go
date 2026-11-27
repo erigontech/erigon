@@ -121,7 +121,7 @@ type Args struct {
 	headUnpublished bool
 	// atForwardSyncTip is set for less than an epoch after ForwardSync imported a Gloas tip without a successor, while no newer block is seen.
 	atForwardSyncTip bool
-	soleProducer     bool
+	httpSyncSource   bool
 }
 
 func ClStagesCfg(
@@ -213,13 +213,8 @@ func MetaCatchingUp(args Args) StageName {
 	if args.atForwardSyncTip {
 		return ""
 	}
-	// ForwardSync can work without peers via the beacon API HTTP fallback,
-	// so allow it even when peers == 0 — EXCEPT for a sole producer, which has no
-	// source to sync from and must instead resume producing its own chain. Without
-	// this guard a 2s-slot dev L2 whose wall-clock ran an epoch ahead during a slow
-	// boot is diverted here forever (ForwardSync makes no progress with zero peers,
-	// so seenEpoch stays 0 and every transition re-selects ForwardSync).
-	if args.seenEpoch < args.targetEpoch && !args.soleProducer {
+	// ForwardSync makes no progress without a peer or the beacon API fallback to fetch from.
+	if args.seenEpoch < args.targetEpoch && (args.peers > 0 || args.httpSyncSource) {
 		return ForwardSync
 	}
 	// ChainTipSync relies on gossip for real-time updates, skip it without peers.
@@ -365,7 +360,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 				args.peers = 0
 			}
 			args.hasDownloaded = cfg.hasDownloaded
-			args.soleProducer = cfg.caplinConfig.LocalDiscovery && cfg.caplinConfig.DevValidatorSeed != ""
+			args.httpSyncSource = len(clparams.ConfigurableCheckpointsURLs) > 0
 			args.seenSlot = cfg.forkChoice.HighestSeen()
 			args.seenEpoch = args.seenSlot / cfg.beaconCfg.SlotsPerEpoch
 			args.targetSlot = cfg.ethClock.GetCurrentSlot()
@@ -409,17 +404,15 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if err != nil {
 						return err
 					}
-					// A SOLE-PRODUCER node (embedded dev validator + LocalDiscovery, i.e. no peers to
-					// backfill from) must anchor on its OWN loaded state and resume producing, exactly
-					// like the genesis path — at cold start the loaded state is genesis (slot 0), on a
-					// WARM RESTART it is the persisted checkpoint (slot > 0). Without this it drops into
-					// the peer-based backward/forward sync below, which never completes with zero peers:
-					// the VC gets 503 "beacon node is syncing" forever, head_slot stays 0, and the chain
-					// stalls (no block production). A networked node still backward-syncs history from
-					// peers as before. See warm-restart: the checkpoint IS the head; nothing to backfill.
-					soleProducer := cfg.caplinConfig.LocalDiscovery && cfg.caplinConfig.DevValidatorSeed != ""
-					if cfg.state.Slot() == 0 || soleProducer {
-						return anchorOnLoadedState(ctx, logger, cfg, startingRoot, soleProducer)
+					var ownChain bool
+					if err := cfg.indiciesDB.View(ctx, func(tx kv.Tx) error {
+						ownChain, err = resumesOwnChain(tx, cfg.state.Slot())
+						return err
+					}); err != nil {
+						return err
+					}
+					if ownChain {
+						return anchorOnLoadedState(ctx, logger, cfg, startingRoot)
 					}
 
 					startingSlot := cfg.state.LatestBlockHeader().Slot
@@ -577,7 +570,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 	}
 }
 
-func anchorOnLoadedState(ctx context.Context, logger log.Logger, cfg *Cfg, startingRoot common.Hash, soleProducer bool) error {
+func anchorOnLoadedState(ctx context.Context, logger log.Logger, cfg *Cfg, startingRoot common.Hash) error {
 	checkpointSlot := cfg.state.Slot()
 	// Set the loaded state (genesis, or the resumed checkpoint) as the head so
 	// Syncing() returns false and the VC produces on top of it at the current slot.
@@ -592,27 +585,18 @@ func anchorOnLoadedState(ctx context.Context, logger log.Logger, cfg *Cfg, start
 		if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
 			return fmt.Errorf("failed to write genesis beacon block: %w", err)
 		}
-		if !soleProducer {
-			return nil
-		}
 	}
 	// The persisted chain head can be ahead of the loaded state, genesis included before anything
 	// finalizes, so replay the persisted blocks the EL already holds to bring the fork choice head up to it.
-	if err := replaySoleProducerToHead(ctx, logger, cfg, checkpointSlot); err != nil {
-		return fmt.Errorf("sole-producer warm resume replay: %w", err)
+	if err := replayPersistedToHead(ctx, logger, cfg, checkpointSlot); err != nil {
+		return fmt.Errorf("warm resume replay: %w", err)
 	}
 	return nil
 }
 
-// replaySoleProducerToHead brings a warm-restarted sole-producer node from its
-// loaded checkpoint state (slot checkpointSlot) up to the true persisted chain head
-// by replaying the beacon blocks already on disk (caplin/indexing). The persisted
-// blocks checkpointSlot+1..N are NOT orphans — they are the canonical continuation
-// the (lagging) head-state save simply didn't capture; the EL already holds them.
-// Replaying them advances the fork choice + synced head to N so production resumes
-// at the real tip instead of sticking at the stale checkpoint and unwind-thrashing
-// the EL. See the call site in DownloadHistoricalBlocks.
-func replaySoleProducerToHead(ctx context.Context, logger log.Logger, cfg *Cfg, checkpointSlot uint64) error {
+// replayPersistedToHead replays the beacon blocks persisted above the loaded checkpoint, which the EL already holds,
+// so production resumes at the persisted head rather than the checkpoint the last state save captured.
+func replayPersistedToHead(ctx context.Context, logger log.Logger, cfg *Cfg, checkpointSlot uint64) error {
 	// Advance the fork-choice clock to the current wall-clock slot; otherwise OnBlock
 	// rejects the replayed blocks as "too early compared to current_slot".
 	cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(cfg.ethClock.GenesisTime() + cfg.ethClock.GetCurrentSlot()*cfg.beaconCfg.SecondsPerSlot))
@@ -627,7 +611,7 @@ func replaySoleProducerToHead(ctx context.Context, logger log.Logger, cfg *Cfg, 
 	}
 	if headSlot <= checkpointSlot {
 		// The checkpoint already IS the head (clean/graceful shutdown) — nothing to replay.
-		logger.Info("[Caplin] sole-producer warm resume: anchored on persisted checkpoint head",
+		logger.Info("[Caplin] warm resume: anchored on persisted checkpoint head",
 			"slot", checkpointSlot)
 		return nil
 	}
@@ -649,7 +633,7 @@ func replaySoleProducerToHead(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		if err := processBlock(ctx, cfg, blk, false); err != nil {
 			// Don't hard-fail the whole resume — anchor at whatever we reached (>=
 			// checkpoint) and let normal production continue from there.
-			logger.Warn("[Caplin] sole-producer warm resume: replay stopped early", "slot", s, "err", err)
+			logger.Warn("[Caplin] warm resume: replay stopped early", "slot", s, "err", err)
 			break
 		}
 		replayed++
@@ -659,7 +643,7 @@ func replaySoleProducerToHead(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		// on the real head (not the stale checkpoint).
 		setHeadStateFromForkChoice(cfg, logger)
 	}
-	logger.Info("[Caplin] sole-producer warm resume: replayed persisted blocks to head",
+	logger.Info("[Caplin] warm resume: replayed persisted blocks to head",
 		"fromSlot", checkpointSlot, "toSlot", headSlot, "replayed", replayed)
 	return nil
 }
