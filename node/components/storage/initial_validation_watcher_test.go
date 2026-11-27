@@ -18,6 +18,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,19 +181,27 @@ func TestWatchInitialValidation_NamesWhatItIsWaitingFor(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, l := range lines {
-			if strings.Contains(l, "first manifest publish still gated") {
+			// Naming the count alone leaves an operator guessing which
+			// files are stuck and how far each one got.
+			if strings.Contains(l, "first manifest publish still gated") &&
+				strings.Contains(l, settling+"@") {
 				return true
 			}
 		}
 		return false
 	}, 2*time.Second, 10*time.Millisecond,
-		"a gate blocked past the report interval must name what it waits on")
+		"a gate blocked past the report interval must name what it waits on, with each file's state")
 }
 
 type stallCaptureHandler struct{ onLog func(string) }
 
 func (h *stallCaptureHandler) Log(r *log.Record) error {
-	h.onLog(r.Msg)
+	var b strings.Builder
+	b.WriteString(r.Msg)
+	for _, kv := range r.Ctx {
+		fmt.Fprintf(&b, " %v", kv)
+	}
+	h.onLog(b.String())
 	return nil
 }
 

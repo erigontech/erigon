@@ -19,6 +19,7 @@ package storage
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +72,10 @@ const (
 // re-fetches it (the torrent client re-verifies and heals the on-disk
 // bytes), warn excludes it from the first manifest, stop halts the
 // first publish entirely (the event is never published).
+// gatedReportMaxFiles bounds the stall report so a wide gate does not emit an
+// unbounded log line. The count is reported in full either way.
+const gatedReportMaxFiles = 24
+
 func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete <-chan struct{}, policy snapshotsync.RevalidationPolicy, initialSet map[string]struct{}) {
 	select {
 	case <-ctx.Done():
@@ -124,14 +129,21 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 			case settleGood, settleFailed:
 				continue
 			}
-			if state, ok := p.Inventory.LifecycleState(name); ok && state >= snapshot.LifecycleAdvertisable {
+			state, haveState := p.Inventory.LifecycleState(name)
+			if haveState && state >= snapshot.LifecycleAdvertisable {
 				status[name] = settleGood
 				continue
 			}
 			if !p.LifecycleDriver.IsQuarantined(name) {
-				// Still indexing / validating — keep waiting.
+				// Still indexing / validating — keep waiting. Carry the
+				// state: which files are stuck and how far each one got is
+				// the whole question when this gate does not clear.
 				allSettled = false
-				waiting = append(waiting, name)
+				stateName := "unknown"
+				if haveState {
+					stateName = state.String()
+				}
+				waiting = append(waiting, name+"@"+stateName)
 				continue
 			}
 			// Quarantined: a validator (the infohash check among them)
@@ -188,9 +200,13 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 		if len(waiting) > 0 && time.Since(lastReport) >= initialValidationStallReport {
 			lastReport = time.Now()
 			slices.Sort(waiting)
+			shown := waiting
+			if len(shown) > gatedReportMaxFiles {
+				shown = shown[:gatedReportMaxFiles]
+			}
 			p.logger.Warn("[storage] first manifest publish still gated",
 				"waited", time.Since(waitingSince).Truncate(time.Second),
-				"files", len(waiting), "first", waiting[0])
+				"files", len(waiting), "waiting", strings.Join(shown, " "))
 		}
 	}
 
