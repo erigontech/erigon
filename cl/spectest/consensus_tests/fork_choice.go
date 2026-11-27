@@ -81,7 +81,7 @@ func (*forkChoiceSpectestEngine) ForkChoiceUpdate(context.Context, common.Hash, 
 	return nil, nil
 }
 
-func (*forkChoiceSpectestEngine) NewPayloadAttrs(context.Context, common.Hash, *engine_types.PayloadAttributes) error {
+func (*forkChoiceSpectestEngine) NewPayloadAttrs(context.Context, common.Hash, *engine_types.PayloadAttributes, uint64) error {
 	return nil
 }
 

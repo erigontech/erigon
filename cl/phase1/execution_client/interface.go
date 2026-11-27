@@ -71,7 +71,7 @@ type ExecutionEngine interface {
 	// NewPayloadAttrs delivers the next block's payload attributes (built per slot from the head beacon state,
 	// on every client) to the EL ahead of block production, so a DAG-L2 based rollup can start executing the
 	// block early. head is the parent (fork-choice head) execution hash. No-op on engines that don't support it.
-	NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) error
+	NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes, proposerIndex uint64) error
 	SupportInsertion() bool
 	InsertBlocks(ctx context.Context, blocks []*types.Block) error
 	InsertBlock(ctx context.Context, block *types.Block) error

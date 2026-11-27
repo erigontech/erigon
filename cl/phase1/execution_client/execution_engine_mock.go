@@ -672,17 +672,17 @@ func (c *MockExecutionEngineNewPayloadCall) DoAndReturn(f func(context.Context, 
 }
 
 // NewPayloadAttrs mocks base method.
-func (m *MockExecutionEngine) NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) error {
+func (m *MockExecutionEngine) NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes, proposerIndex uint64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NewPayloadAttrs", ctx, head, attributes)
+	ret := m.ctrl.Call(m, "NewPayloadAttrs", ctx, head, attributes, proposerIndex)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // NewPayloadAttrs indicates an expected call of NewPayloadAttrs.
-func (mr *MockExecutionEngineMockRecorder) NewPayloadAttrs(ctx, head, attributes any) *MockExecutionEngineNewPayloadAttrsCall {
+func (mr *MockExecutionEngineMockRecorder) NewPayloadAttrs(ctx, head, attributes, proposerIndex any) *MockExecutionEngineNewPayloadAttrsCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NewPayloadAttrs", reflect.TypeOf((*MockExecutionEngine)(nil).NewPayloadAttrs), ctx, head, attributes)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NewPayloadAttrs", reflect.TypeOf((*MockExecutionEngine)(nil).NewPayloadAttrs), ctx, head, attributes, proposerIndex)
 	return &MockExecutionEngineNewPayloadAttrsCall{Call: call}
 }
 
@@ -698,13 +698,13 @@ func (c *MockExecutionEngineNewPayloadAttrsCall) Return(arg0 error) *MockExecuti
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockExecutionEngineNewPayloadAttrsCall) Do(f func(context.Context, common.Hash, *engine_types.PayloadAttributes) error) *MockExecutionEngineNewPayloadAttrsCall {
+func (c *MockExecutionEngineNewPayloadAttrsCall) Do(f func(context.Context, common.Hash, *engine_types.PayloadAttributes, uint64) error) *MockExecutionEngineNewPayloadAttrsCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockExecutionEngineNewPayloadAttrsCall) DoAndReturn(f func(context.Context, common.Hash, *engine_types.PayloadAttributes) error) *MockExecutionEngineNewPayloadAttrsCall {
+func (c *MockExecutionEngineNewPayloadAttrsCall) DoAndReturn(f func(context.Context, common.Hash, *engine_types.PayloadAttributes, uint64) error) *MockExecutionEngineNewPayloadAttrsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

@@ -326,7 +326,7 @@ func (c ChainReaderWriterEth1) HasBlock(ctx context.Context, hash common.Hash) (
 // NewPayloadAttrs forwards the CL-delivered next-block attributes to the execution module ahead of AssembleBlock
 // so the DAG boundary assembler can open the block on baseHash and start executing it. Maps the CL attributes into
 // builder.Parameters exactly as AssembleBlock does (same CustomTxnProvider for the based-rollup body source).
-func (c ChainReaderWriterEth1) NewPayloadAttrs(ctx context.Context, baseHash common.Hash, attributes *engine_types.PayloadAttributes) error {
+func (c ChainReaderWriterEth1) NewPayloadAttrs(ctx context.Context, baseHash common.Hash, attributes *engine_types.PayloadAttributes, proposerIndex uint64) error {
 	params := &builder.Parameters{
 		ParentHash:            baseHash,
 		Timestamp:             uint64(attributes.Timestamp),
@@ -336,6 +336,7 @@ func (c ChainReaderWriterEth1) NewPayloadAttrs(ctx context.Context, baseHash com
 		SlotNumber:            (*uint64)(attributes.SlotNumber),
 		TargetGasLimit:        (*uint64)(attributes.TargetGasLimit),
 		ParentBeaconBlockRoot: attributes.ParentBeaconBlockRoot,
+		ProposerIndex:         &proposerIndex,
 		CustomTxnProvider:     c.clAssemblyTxnProvider,
 	}
 	return c.executionModule.NewPayloadAttrs(ctx, params)

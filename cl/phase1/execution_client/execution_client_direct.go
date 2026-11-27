@@ -269,11 +269,11 @@ func notValidatedBelow(head *types.Header) uint64 {
 	return head.Number.Uint64() - reorgTooDeepDepth
 }
 
-func (cc *ExecutionClientDirect) NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) error {
+func (cc *ExecutionClientDirect) NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes, proposerIndex uint64) error {
 	if attributes == nil {
 		return nil
 	}
-	return cc.chainRW.NewPayloadAttrs(ctx, head, attributes)
+	return cc.chainRW.NewPayloadAttrs(ctx, head, attributes, proposerIndex)
 }
 
 func (cc *ExecutionClientDirect) SupportInsertion() bool {

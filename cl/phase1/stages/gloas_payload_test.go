@@ -2133,7 +2133,7 @@ func (t *testExecutionEngine) NewPayload(ctx context.Context, payload *cltypes.E
 	return t.payloadStatus, nil
 }
 
-func (t *testExecutionEngine) NewPayloadAttrs(context.Context, common.Hash, *engine_types.PayloadAttributes) error {
+func (t *testExecutionEngine) NewPayloadAttrs(context.Context, common.Hash, *engine_types.PayloadAttributes, uint64) error {
 	return nil
 }
 
