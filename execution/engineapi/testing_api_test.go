@@ -77,6 +77,7 @@ type stubExecutionModule struct {
 	readyFunc              func(ctx context.Context) (bool, error)
 	isCanonicalHashFunc    func(ctx context.Context, hash common.Hash) (bool, error)
 	isValidatedFunc        func(hash common.Hash) bool
+	getTDFunc              func(hash common.Hash) *uint256.Int
 
 	getPayloadBodiesByHashFunc func(ctx context.Context, hashes []common.Hash) ([]*execmodule.PayloadBody, error)
 }
@@ -203,7 +204,10 @@ func (s *stubExecutionModule) GetHeaderHashNumber(ctx context.Context, hash comm
 	return nil, nil
 }
 
-func (s *stubExecutionModule) GetTD(_ context.Context, _ *common.Hash, _ *uint64) (*uint256.Int, error) {
+func (s *stubExecutionModule) GetTD(_ context.Context, hash *common.Hash, _ *uint64) (*uint256.Int, error) {
+	if s.getTDFunc != nil && hash != nil {
+		return s.getTDFunc(*hash), nil
+	}
 	return nil, nil
 }
 
