@@ -323,6 +323,81 @@ run:
 					pc++
 					continue run
 				}
+			case RETURNDATASIZE:
+				if jt[RETURNDATASIZE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					callContext.Stack.pushRef().SetUint64(uint64(len(evm.returnData)))
+					pc++
+					continue run
+				}
+			case TIMESTAMP:
+				if sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					callContext.Stack.pushRef().SetUint64(evm.Context.Time)
+					pc++
+					continue run
+				}
+			case NUMBER:
+				if sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					callContext.Stack.pushRef().SetUint64(evm.Context.BlockNumber)
+					pc++
+					continue run
+				}
+			case DIFFICULTY:
+				if sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					if evm.Context.PrevRanDao != nil {
+
+						callContext.Stack.pushRef().SetBytes32(evm.Context.PrevRanDao[:])
+					} else {
+						*callContext.Stack.pushRef() = evm.Context.Difficulty
+					}
+					pc++
+					continue run
+				}
+			case GASLIMIT:
+				if sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					if evm.Context.MaxGasLimit {
+						callContext.Stack.pushRef().SetAllOne()
+					} else {
+						callContext.Stack.pushRef().SetUint64(evm.Context.GasLimit)
+					}
+					pc++
+					continue run
+				}
+			case CHAINID:
+				if jt[CHAINID].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					chainId := evm.ChainRules().ChainID
+					callContext.Stack.pushRef().Set(chainId)
+					pc++
+					continue run
+				}
+			case BASEFEE:
+				if jt[BASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					baseFee := evm.Context.BaseFee
+					callContext.Stack.push(baseFee)
+					pc++
+					continue run
+				}
+			case BLOBBASEFEE:
+				if jt[BLOBBASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					blobBaseFee := evm.Context.BlobBaseFee
+					callContext.Stack.push(blobBaseFee)
+					pc++
+					continue run
+				}
+			case MSIZE:
+				if sLen < stackLimit && gasLeft >= GasQuickStep {
+					gasLeft -= GasQuickStep
+					callContext.Stack.pushRef().SetUint64(uint64(callContext.Memory.Len()))
+					pc++
+					continue run
+				}
 			case PUSH3, PUSH4, PUSH5, PUSH6, PUSH7, PUSH8, PUSH9, PUSH10, PUSH11, PUSH12, PUSH13, PUSH14, PUSH15, PUSH16, PUSH17, PUSH18, PUSH19, PUSH20, PUSH21, PUSH22, PUSH23, PUSH24, PUSH25, PUSH26, PUSH27, PUSH28, PUSH29, PUSH30, PUSH31, PUSH32:
 				if sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
@@ -614,13 +689,6 @@ run:
 						pc++
 						continue run
 					}
-				case RETURNDATASIZE:
-					if jt[RETURNDATASIZE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						callContext.Stack.pushRef().SetUint64(uint64(len(evm.returnData)))
-						pc++
-						continue run
-					}
 				case COINBASE:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
@@ -630,78 +698,10 @@ run:
 						pc++
 						continue run
 					}
-				case TIMESTAMP:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						callContext.Stack.pushRef().SetUint64(evm.Context.Time)
-						pc++
-						continue run
-					}
-				case NUMBER:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						callContext.Stack.pushRef().SetUint64(evm.Context.BlockNumber)
-						pc++
-						continue run
-					}
-				case DIFFICULTY:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						if evm.Context.PrevRanDao != nil {
-
-							callContext.Stack.pushRef().SetBytes32(evm.Context.PrevRanDao[:])
-						} else {
-							*callContext.Stack.pushRef() = evm.Context.Difficulty
-						}
-						pc++
-						continue run
-					}
-				case GASLIMIT:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						if evm.Context.MaxGasLimit {
-							callContext.Stack.pushRef().SetAllOne()
-						} else {
-							callContext.Stack.pushRef().SetUint64(evm.Context.GasLimit)
-						}
-						pc++
-						continue run
-					}
-				case CHAINID:
-					if jt[CHAINID].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						chainId := evm.ChainRules().ChainID
-						callContext.Stack.pushRef().Set(chainId)
-						pc++
-						continue run
-					}
-				case BASEFEE:
-					if jt[BASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						baseFee := evm.Context.BaseFee
-						callContext.Stack.push(baseFee)
-						pc++
-						continue run
-					}
-				case BLOBBASEFEE:
-					if jt[BLOBBASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						blobBaseFee := evm.Context.BlobBaseFee
-						callContext.Stack.push(blobBaseFee)
-						pc++
-						continue run
-					}
 				case PC:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.Stack.pushRef().SetUint64(pc)
-						pc++
-						continue run
-					}
-				case MSIZE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
-						gasLeft -= GasQuickStep
-						callContext.Stack.pushRef().SetUint64(uint64(callContext.Memory.Len()))
 						pc++
 						continue run
 					}
@@ -980,17 +980,8 @@ var isColdOp = [256]bool{
 	CALLDATALOAD:   true,
 	CODESIZE:       true,
 	GASPRICE:       true,
-	RETURNDATASIZE: true,
 	COINBASE:       true,
-	TIMESTAMP:      true,
-	NUMBER:         true,
-	DIFFICULTY:     true,
-	GASLIMIT:       true,
-	CHAINID:        true,
-	BASEFEE:        true,
-	BLOBBASEFEE:    true,
 	PC:             true,
-	MSIZE:          true,
 	GAS:            true,
 	CALLDATACOPY:   true,
 	CODECOPY:       true,

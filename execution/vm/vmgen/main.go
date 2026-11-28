@@ -86,6 +86,15 @@ func fastOps() []fastOp {
 		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
 		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)"},
+		{name: "RETURNDATASIZE", execute: "opReturnDataSize", gas: "GasQuickStep", push: 1, fork: true},
+		op("TIMESTAMP", "opTimestamp", "GasQuickStep", 0, 1),
+		op("NUMBER", "opNumber", "GasQuickStep", 0, 1),
+		op("DIFFICULTY", "opDifficulty", "GasQuickStep", 0, 1),
+		op("GASLIMIT", "opGasLimit", "GasQuickStep", 0, 1),
+		{name: "CHAINID", execute: "opChainID", gas: "GasQuickStep", push: 1, fork: true},
+		{name: "BASEFEE", execute: "opBaseFee", gas: "GasQuickStep", push: 1, fork: true},
+		{name: "BLOBBASEFEE", execute: "opBlobBaseFee", gas: "GasQuickStep", push: 1, fork: true},
+		op("MSIZE", "opMsize", "GasQuickStep", 0, 1),
 	}
 	for n := 3; n <= 32; n++ {
 		ops = append(ops, op(fmt.Sprintf("PUSH%d", n), "", "GasFastestStep", 0, 1))
@@ -130,17 +139,8 @@ func coldOps() []fastOp {
 		alu("CALLDATALOAD", "opCallDataLoad", 1),
 		op("CODESIZE", "opCodeSize"),
 		op("GASPRICE", "opGasprice"),
-		forked(op("RETURNDATASIZE", "opReturnDataSize")),
 		op("COINBASE", "opCoinbase"),
-		op("TIMESTAMP", "opTimestamp"),
-		op("NUMBER", "opNumber"),
-		op("DIFFICULTY", "opDifficulty"),
-		op("GASLIMIT", "opGasLimit"),
-		forked(op("CHAINID", "opChainID")),
-		forked(op("BASEFEE", "opBaseFee")),
-		forked(op("BLOBBASEFEE", "opBlobBaseFee")),
 		op("PC", "opPc"),
-		op("MSIZE", "opMsize"),
 		op("GAS", "opGas"),
 		copyOp("CALLDATACOPY", "opCallDataCopy", "memoryCallDataCopy", "gasCallDataCopy"),
 		copyOp("CODECOPY", "opCodeCopy", "memoryCodeCopy", "gasCodeCopy"),
