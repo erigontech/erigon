@@ -650,11 +650,11 @@ func TestHeldPoolKeepsComposedOutbound(t *testing.T) {
 	require.False(t, p.Holds(in.Hash))
 }
 
-// TestHeldPoolRequeue: a transaction of a settlement the final chain left
-// out returns to the front unless a copy sent again since owns its hash,
-// in flight or settled; its own reservation, still in flight, is released;
-// a queued copy takes what it counted.
-func TestHeldPoolRequeue(t *testing.T) {
+// TestHeldPoolPushFrontLeavesALaterCopy: a transaction drained earlier
+// returns to the front unless a copy sent again since owns its hash, in
+// flight or settled; its own reservation, still in flight, is released; a
+// queued copy takes what it counted.
+func TestHeldPoolPushFrontLeavesALaterCopy(t *testing.T) {
 	a := addr(0xa)
 	for _, c := range []struct {
 		name string
@@ -691,7 +691,7 @@ func TestHeldPoolRequeue(t *testing.T) {
 			if c.later != nil {
 				c.later(p, copy)
 			}
-			p.Requeue([]*Held{old})
+			p.PushFront([]*Held{old})
 			var want []*Held
 			if c.queued != nil {
 				want = c.queued(old, copy)
@@ -714,6 +714,9 @@ func TestHeldPoolRequeue(t *testing.T) {
 				require.True(t, (inFlight && r.owner == c.holder(old, copy)) || s == c.holder(old, copy), "the later copy keeps its hold")
 				p.Drop([]*Held{old})
 				require.True(t, p.Holds(old.Hash), "dropping the old copy leaves the later one's")
+				p.Drop([]*Held{copy})
+				p.Forget([]*Held{copy})
+				require.False(t, p.Holds(old.Hash), "the old copy holds nothing")
 			}
 		})
 	}
@@ -721,7 +724,8 @@ func TestHeldPoolRequeue(t *testing.T) {
 
 // TestHeldPoolReserveLeavesALaterCopy: an L1 reorg that rolls out a
 // settlement takes back its reservations, but not one a copy sent again
-// since holds; releasing the old copy keeps the later one's hold.
+// since holds; recovering or releasing the old copy keeps the later one's
+// hold.
 func TestHeldPoolReserveLeavesALaterCopy(t *testing.T) {
 	p := NewHeldPool()
 	old := held(addr(0xa), 0, Outbound, 1)
@@ -731,6 +735,12 @@ func TestHeldPoolReserveLeavesALaterCopy(t *testing.T) {
 	require.NoError(t, p.Push(later, 0))
 	p.PopN(1)
 	p.Reserve([]*Held{old})
+	p.mu.Lock()
+	require.Same(t, later, p.inFlight[old.Hash].owner)
+	require.Nil(t, p.settled[old.Hash], "the old copy's settled hold ends")
+	p.mu.Unlock()
+	p.PushFront([]*Held{old})
+	require.Zero(t, p.Len(), "the old copy is not queued beside the later one")
 	p.mu.Lock()
 	require.Same(t, later, p.inFlight[old.Hash].owner)
 	p.mu.Unlock()
@@ -743,6 +753,62 @@ func TestHeldPoolReserveLeavesALaterCopy(t *testing.T) {
 	require.True(t, p.Holds(old.Hash), "the later copy is held until its own finality")
 	p.Forget([]*Held{later})
 	require.False(t, p.Holds(old.Hash))
+}
+
+// TestHeldPoolYieldsToALaterCopy: a transaction whose hash a copy sent
+// again since holds is left to that copy: its own reservation, taken back
+// once an eviction freed the hash, ends; the copy takes the Sync block it
+// composed in, tombed when the copy is evicted in flight or queued; a
+// replacement of its nonce drops the rest of its chain, as in Reserve.
+func TestHeldPoolYieldsToALaterCopy(t *testing.T) {
+	a := addr(0xa)
+	t.Run("its reservation ends", func(t *testing.T) {
+		p := NewHeldPool()
+		old := held(a, 0, Outbound, 1)
+		push(t, p, old, 0)
+		p.Release(p.PopN(1))
+		later := held(a, 0, Outbound, 1)
+		push(t, p, later, 0)
+		p.PopN(1)
+		p.Evict(a, Outbound, 0)
+		p.Reserve([]*Held{old})
+		p.Release([]*Held{later})
+		p.PushFront([]*Held{old})
+		p.Forget([]*Held{later})
+		require.False(t, p.Holds(old.Hash), "nothing holds the hash once the later copy is final")
+	})
+	for _, requeued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the copy takes the Sync block, requeued=%v", requeued), func(t *testing.T) {
+			p := NewHeldPool()
+			old := held(a, 0, Outbound, 1)
+			push(t, p, old, 0)
+			p.Composed(p.PopN(1), 7)
+			p.Release([]*Held{old})
+			later := held(a, 0, Outbound, 1)
+			push(t, p, later, 0)
+			p.PopN(1)
+			p.Reserve([]*Held{old})
+			p.PushFront([]*Held{old})
+			if requeued {
+				p.PushFront([]*Held{later})
+			}
+			p.Evict(a, Outbound, 0)
+			require.True(t, p.Holds(old.Hash), "Sync block 7 held it")
+		})
+	}
+	t.Run("a replacement drops the chain behind it", func(t *testing.T) {
+		p := NewHeldPool()
+		x, y := held(a, 0, Outbound, 1), held(a, 1, Outbound, 2)
+		push(t, p, x, 0)
+		push(t, p, y, 0)
+		p.Release(p.PopN(2))
+		push(t, p, held(a, 0, Outbound, 1), 0)
+		p.Release(p.PopN(1))
+		// Admitted on a nonce read before the settlement.
+		push(t, p, held(a, 0, Outbound, 9), 0)
+		p.PushFront([]*Held{x, y})
+		require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(math.MaxInt)))
+	})
 }
 
 // TestHeldPoolPushesConcurrently: the fronts push at once; each admitted

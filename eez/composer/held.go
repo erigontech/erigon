@@ -334,31 +334,11 @@ func (tx *Held) chainKey() chainKey { return chainKey{tx.Sender, tx.Direction} }
 
 // PushFront returns recovered, drained earlier, to the front in their order,
 // releasing their reservations. A replacement of one of them, queued or in
-// flight, wins: that one and the rest of its chain are dropped.
+// flight, wins: that one and the rest of its chain are dropped. One sent
+// again since and in flight or settled belongs to that copy, which keeps it.
 func (p *HeldPool) PushFront(recovered []*Held) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pushFront(recovered)
-}
-
-// Requeue returns txs, of a settlement the final chain did not keep them
-// in, to the front as PushFront does. One sent again since and in flight or
-// settled belongs to that copy, which keeps it.
-func (p *HeldPool) Requeue(txs []*Held) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	own := make([]*Held, 0, len(txs))
-	for _, tx := range txs {
-		if p.heldByLater(tx) {
-			p.unsettle(tx)
-			continue
-		}
-		own = append(own, tx)
-	}
-	p.pushFront(own)
-}
-
-func (p *HeldPool) pushFront(recovered []*Held) {
 	conflict := p.replaced(recovered)
 	front := make([]*Held, 0, len(recovered))
 	for _, tx := range recovered {
@@ -370,7 +350,7 @@ func (p *HeldPool) pushFront(recovered []*Held) {
 			continue
 		}
 		p.unsettle(tx)
-		if p.resubmitted(tx) {
+		if p.resubmitted(tx) || p.yieldToLater(tx) {
 			continue
 		}
 		p.byHash[tx.Hash] = true
@@ -435,15 +415,27 @@ func (p *HeldPool) Reserve(txs []*Held) {
 			p.tomb(tx.Hash, tx.chainKey(), tx.Nonce, tx.sync)
 			continue
 		}
-		if p.resubmitted(tx) {
-			continue
-		}
-		if p.heldByLater(tx) {
-			p.unsettle(tx)
+		if p.resubmitted(tx) || p.yieldToLater(tx) {
 			continue
 		}
 		p.inFlight[tx.Hash] = reservation{tx.chainKey(), tx.Nonce, slotsOf(tx.Raw), tx.Cost, tx.sync, tx}
 	}
+}
+
+// yieldToLater reports whether a copy of tx sent again since holds its
+// hash and leaves it to that copy: tx lets go of its settled hold, and a
+// copy in flight takes the Sync block tx last composed in, which its
+// eviction tombs. A settled copy's own Sync block is the later.
+func (p *HeldPool) yieldToLater(tx *Held) bool {
+	if !p.heldByLater(tx) {
+		return false
+	}
+	if r, ok := p.inFlight[tx.Hash]; ok && r.owner != tx {
+		r.sync, r.owner.sync = max(r.sync, tx.sync), max(r.owner.sync, tx.sync)
+		p.inFlight[tx.Hash] = r
+	}
+	p.unsettle(tx)
+	return true
 }
 
 // heldByLater reports whether a copy of tx sent again since holds its

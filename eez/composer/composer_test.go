@@ -965,10 +965,20 @@ func TestComposerReleasesSettledTransactions(t *testing.T) {
 // TestComposerRequeuesRolledOutTransactions: a settlement an L1 reorg rolls
 // out, whether derivation had confirmed it or not, is watched again with its
 // transactions reserved; once its posting has left L1 for good, recovery
-// requeues them uncharged for the next drain to revalidate.
+// requeues them uncharged for the next drain to revalidate, but for one a
+// copy sent again since holds.
 func TestComposerRequeuesRolledOutTransactions(t *testing.T) {
-	for _, confirmed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("confirmed=%v", confirmed), func(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		confirmed bool
+		// resent sends the trigger again once derivation released it.
+		resent bool
+	}{
+		{name: "unconfirmed"},
+		{name: "confirmed", confirmed: true},
+		{name: "a trigger sent again in flight", confirmed: true, resent: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			node := &rolling{}
 			node.head.Store(1)
 			h := newHarness(t, newTestChain(t, 8), 8, node)
@@ -981,9 +991,14 @@ func TestComposerRequeuesRolledOutTransactions(t *testing.T) {
 			h.c.RecoverFailed(t.Context())
 			h.c.ledger.Begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: h.chain.header(8), Txs: pool.PopN(2)})
 			h.c.ledger.MarkSettled(8, common.Hash{0xf})
-			if confirmed {
+			if c.confirmed {
 				h.cursor.Store(8)
 				h.c.RecoverFailed(t.Context())
+			}
+			again := held(addr(0xa), 0, Inbound, 1)
+			if c.resent {
+				require.NoError(t, pool.Push(again, 0))
+				require.Equal(t, []*Held{again}, pool.PopN(math.MaxInt))
 			}
 			h.cursor.Store(4)
 			h.c.RecoverFailed(t.Context())
@@ -997,7 +1012,14 @@ func TestComposerRequeuesRolledOutTransactions(t *testing.T) {
 				return !ok
 			}, 5*time.Second, time.Millisecond)
 			require.True(t, pool.Holds(out.Hash), "never a plain transaction once composed")
-			require.Equal(t, []*Held{in, out}, pool.PopN(math.MaxInt))
+			if c.resent {
+				require.Equal(t, []*Held{out}, pool.PopN(math.MaxInt), "the copy in flight holds the trigger's hash")
+				pool.mu.Lock()
+				require.Same(t, again, pool.inFlight[in.Hash].owner)
+				pool.mu.Unlock()
+			} else {
+				require.Equal(t, []*Held{in, out}, pool.PopN(math.MaxInt))
+			}
 			require.Zero(t, in.Attempts+out.Attempts)
 		})
 	}

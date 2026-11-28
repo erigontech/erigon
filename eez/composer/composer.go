@@ -901,7 +901,7 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 	requeue := func(event, msg string, args ...any) {
 		c.logger.Error(msg, append([]any{"event", event, "to", p.Height, "post", p.Post, "held", len(p.Txs)}, args...)...)
 		if c.pool != nil {
-			c.pool.Requeue(p.Txs)
+			c.pool.PushFront(p.Txs)
 		}
 	}
 	checkFailed := func(err error) {
@@ -949,7 +949,7 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 	if len(rest) > 0 {
 		c.logger.Warn("[eez] finalized height left transactions out, requeued", "event", "eez.composer.finality_audit.requeued",
 			"to", p.Height, "post", p.Post, "requeued", len(rest))
-		c.pool.Requeue(rest)
+		c.pool.PushFront(rest)
 	}
 	c.pool.Forget(ran)
 	if len(unfinal) > 0 {
