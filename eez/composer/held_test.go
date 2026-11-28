@@ -634,8 +634,8 @@ func TestHeldPoolKeepsComposedOutbound(t *testing.T) {
 	require.True(t, p.Holds(x.Hash), "dropped for the replacement, still composed")
 	require.Equal(t, []*Held{y}, p.PopN(math.MaxInt))
 	p.mu.Lock()
-	_, tombed := p.discarded[x.Hash]
-	require.True(t, tombed, "tombstoned")
+	_, discarded := p.discarded[x.Hash]
+	require.True(t, discarded, "tombstoned")
 	require.Nil(t, p.settled[x.Hash], "no ledger entry is left to forget it")
 	p.mu.Unlock()
 

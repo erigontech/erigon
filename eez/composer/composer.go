@@ -126,13 +126,13 @@ type Composer struct {
 	// last is the cursor RecoverFailed saw last.
 	last uint64
 	// settlements returns derivation's settlements of a range of blocks.
-	// Once attributing, attributed holds the settlements attributed that
-	// derivation keeps, oldest first, and attributedTo the block
+	// Once attribution started, attributed holds the settlements attributed
+	// that derivation keeps, oldest first, and attributedTo the block
 	// attribution resumes after when none is left.
-	settlements  func(from, to uint64) []deriver.Record
-	attributed   []deriver.Record
-	attributedTo uint64
-	attributing  bool
+	settlements        func(from, to uint64) []deriver.Record
+	attributed         []deriver.Record
+	attributedTo       uint64
+	attributionStarted bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -794,11 +794,11 @@ func (c *Composer) attribute(cursor uint64) {
 	if c.settlements == nil {
 		return
 	}
-	if !c.attributing {
-		c.attributing, c.attributedTo = true, cursor
+	if !c.attributionStarted {
+		c.attributionStarted, c.attributedTo = true, cursor
 		return
 	}
-	for _, r := range c.settlements(c.unreplaced(cursor)+1, cursor) {
+	for _, r := range c.settlements(c.lastAttributedBlock(cursor)+1, cursor) {
 		// A settlement derivation has yet to pass whole waits for a later
 		// call.
 		if r.LastL2Block > cursor {
@@ -809,17 +809,18 @@ func (c *Composer) attribute(cursor uint64) {
 			c.confirmed(r)
 			continue
 		}
-		c.wg.Go(func() { c.attributeAfar(r) })
+		c.wg.Go(func() { c.attributeByReceipt(r) })
 	}
 }
 
-// unreplaced drops from attributed the settlements L1 finalized and those
-// derivation no longer holds as attributed, and returns the block
-// attribution resumes after. A reorg replaces the latest settlements: the
-// last one held as attributed, so are those before it. Finality, not a
-// settlement missing below the cursor, marks one final: derivation drops
-// those a reorg retreats from before it moves the cursor back.
-func (c *Composer) unreplaced(cursor uint64) uint64 {
+// lastAttributedBlock drops from attributed the settlements L1 finalized
+// and those derivation no longer holds as attributed, and returns the last
+// block attributed, which attribution resumes after. A reorg replaces the
+// latest settlements: the last one held as attributed, so are those before
+// it. Finality, not a settlement missing below the cursor, marks one final:
+// derivation drops those a reorg retreats from before it moves the cursor
+// back.
+func (c *Composer) lastAttributedBlock(cursor uint64) uint64 {
 	finalized := c.finalized()
 	for len(c.attributed) > 0 && c.attributed[0].LastL2Block <= finalized {
 		c.attributedTo, c.attributed = c.attributed[0].LastL2Block, c.attributed[1:]
@@ -835,9 +836,9 @@ func (c *Composer) unreplaced(cursor uint64) uint64 {
 	return c.attributedTo
 }
 
-// attributeAfar attributes r, a settlement the ledger did not post, by the
-// sender of its posting.
-func (c *Composer) attributeAfar(r deriver.Record) {
+// attributeByReceipt attributes r, a settlement the ledger did not post, by
+// the sender of its posting.
+func (c *Composer) attributeByReceipt(r deriver.Record) {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
 	defer cancel()
 	receipt, err := c.observer.Node.Receipt(ctx, r.TxHash)
@@ -1074,7 +1075,7 @@ func partialCulprit(txs []*Held, spent func(*Held) bool) *Held {
 // leaves p for the next call, a read having failed or derivation having
 // replaced or rolled out the settlement during the reads.
 func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
-	settler, derived := c.settledBy(p.Height)
+	settlement, derived := c.settledBy(p.Height)
 	spent, reverted, err := c.ranAt(ctx, p.Txs, p.Height)
 	if err != nil {
 		return false
@@ -1088,10 +1089,10 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 			rest = append(rest, tx)
 		}
 	}
-	if now, ok := c.settledBy(p.Height); c.cursor() < p.Height || ok != derived || now != settler {
+	if now, ok := c.settledBy(p.Height); c.cursor() < p.Height || ok != derived || now != settlement {
 		return false
 	}
-	own := derived && settler.TxHash == p.Post
+	own := derived && settlement.TxHash == p.Post
 	// A reorg during the reads may have taken the batch and requeued it, or
 	// the verdict settled it whole, for the cursor to release.
 	if !c.ledger.ClaimPartial(p.Height, p.Post, ran, derived && !own) {

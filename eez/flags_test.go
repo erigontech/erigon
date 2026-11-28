@@ -623,7 +623,6 @@ func TestComposerFlags(t *testing.T) {
 	cfg, err = parse(t, append(listed()[:len(listed())-1], entries(16))...)
 	require.NoError(t, err)
 	require.Len(t, cfg.Sequencer.Composer.Attesters, 16)
-	seventeen := entries(17)
 	for name, c := range map[string]struct {
 		args []string
 		want string
@@ -634,7 +633,7 @@ func TestComposerFlags(t *testing.T) {
 		"entry without a key":      {append(listed()[:len(listed())-1], "--eez.attesters=http://a:1="+attester), "--eez.attesters"},
 		"entry with a bad address": {append(listed()[:len(listed())-1], "--eez.attesters=http://a:1=0x12="+proofSystem), "--eez.attesters"},
 		"entry with a bad URL":     {append(listed()[:len(listed())-1], "--eez.attesters=a:1="+attester+"="+proofSystem), "--eez.attesters"},
-		"seventeen attesters":      {append(listed()[:len(listed())-1], seventeen), "16"},
+		"seventeen attesters":      {append(listed()[:len(listed())-1], entries(17)), "16"},
 		"zero attester":            {append(listed()[:len(listed())-1], "--eez.attesters=http://a:1=0x0000000000000000000000000000000000000000="+proofSystem), "--eez.attesters"},
 		"poster is a listed one":   {append(without("--eez.poster.keyfile", "--eez.attesters", "--eez.attester.address", "--eez.proofsystem"), "--eez.poster.keyfile="+attesterKey, "--eez.attesters=http://b:2="+second+"=0x0000000000000000000000000000000000000042,http://a:1="+attester+"="+proofSystem), "attester's key"},
 	} {
