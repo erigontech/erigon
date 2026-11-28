@@ -282,7 +282,6 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 		// take the blobs by the versioned hashes: one blob per requested hash,
 		// at the first index of its commitment, even if the block repeats it
 		filtered := make([]uint64, 0, len(selectedHashes))
-		taken := make(map[common.Hash]struct{}, len(selectedHashes))
 		commitments.Range(func(index int, value *cltypes.KZGCommitment, length int) bool {
 			hash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*value))
 			if err != nil {
@@ -291,10 +290,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 			if _, ok := selectedHashes[hash]; !ok {
 				return true
 			}
-			if _, ok := taken[hash]; ok {
-				return true
-			}
-			taken[hash] = struct{}{}
+			delete(selectedHashes, hash) // later repeats of this commitment are skipped
 			filtered = append(filtered, uint64(index))
 			return true
 		})
