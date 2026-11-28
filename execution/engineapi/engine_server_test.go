@@ -429,15 +429,19 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 }
 
 // A payload with more transactions than its gas limit allows is INVALID. When its parent is
-// validated and the payload is well formed, the parent is the latest valid ancestor and
-// latestValidHash must name it. When the parent is not validated, a transaction is zero-length or
-// malformed, the block hash is wrong, the blob hashes do not match or the block access list is
-// malformed, latestValidHash stays null.
+// validated or canonical and the payload is well formed, the parent is the latest valid ancestor and
+// latestValidHash must name it, also when the block access list is too large for the gas limit. A
+// known bad parent reports its latest valid ancestor and a pre-TTD parent the zero hash. When the
+// parent is not validated, a transaction is zero-length or malformed, the block hash is wrong, the
+// blob hashes do not match or the block access list is malformed, latestValidHash stays null.
 func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 	t.Parallel()
 
 	const gasLimit = 1
 	parentHash := common.Hash{0x1}
+	// One well-encoded account is over the access list budget of gasLimit/BalItemCost = 0 items.
+	oneAccountBAL, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{Address: common.Address{0x1}}})
+	require.NoError(t, err)
 	for _, test := range []struct {
 		name            string
 		parentValidated bool
@@ -447,7 +451,11 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 		blobHashes      []common.Hash // passed to engine_newPayloadV4
 		amsterdam       bool
 		bal             hexutil.Bytes // the block access list of engine_newPayloadV5
+		parentCanonical bool
+		badParent       *common.Hash // reports the parent bad with this latest valid ancestor
+		preTTDParent    bool
 		wantParent      bool
+		wantLatestValid *common.Hash // overrides wantParent
 	}{
 		{name: "validated parent", parentValidated: true, wantParent: true},
 		{name: "parent not validated", parentValidated: false},
@@ -458,6 +466,10 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 		{name: "wrong blob hashes on Prague", parentValidated: true, prague: true, blobHashes: []common.Hash{{0x01}}},
 		{name: "validated parent on Amsterdam", parentValidated: true, amsterdam: true, bal: hexutil.Bytes{0xc0}, wantParent: true},
 		{name: "malformed block access list on Amsterdam", parentValidated: true, amsterdam: true, bal: hexutil.Bytes{0xc1, 0x80}},
+		{name: "block access list over the gas limit budget on Amsterdam", parentValidated: true, amsterdam: true, bal: oneAccountBAL, wantParent: true},
+		{name: "canonical parent", parentCanonical: true, wantParent: true},
+		{name: "known bad parent", badParent: &common.Hash{0x09}, wantLatestValid: &common.Hash{0x09}},
+		{name: "pre-TTD parent", parentValidated: true, preTTDParent: true, wantLatestValid: &common.Hash{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -504,8 +516,23 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 
 			stub := &stubExecutionModule{
 				isValidatedFunc: func(hash common.Hash) bool { return test.parentValidated && hash == parentHash },
+				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+					return test.parentCanonical && hash == parentHash, nil
+				},
+			}
+			if test.preTTDParent {
+				cfg.TerminalTotalDifficulty = uint256.NewInt(2)
+				stub.getTDFunc = func(hash common.Hash) *uint256.Int {
+					if hash == parentHash {
+						return uint256.NewInt(1)
+					}
+					return nil
+				}
 			}
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+			if test.badParent != nil {
+				downloader.ReportBadHeader(parentHash, *test.badParent, "invalid block")
+			}
 			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
 			srv.test = true
 
@@ -521,10 +548,15 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached")
-			if test.wantParent {
+			// A malformed payload is answered by the check that rejects it.
+			wantLatestValid := test.wantLatestValid
+			if wantLatestValid == nil && test.wantParent {
+				wantLatestValid = &parentHash
+			}
+			if wantLatestValid != nil {
+				require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached")
 				require.NotNil(t, status.LatestValidHash)
-				require.Equal(t, parentHash, *status.LatestValidHash)
+				require.Equal(t, *wantLatestValid, *status.LatestValidHash)
 			} else {
 				require.Nil(t, status.LatestValidHash)
 			}
