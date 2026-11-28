@@ -179,7 +179,7 @@ func newCrossFixture(t *testing.T) *crossFixture {
 	// The posting buys its gas.
 	f.l1.m.fund(poster.From(), 1e18)
 	none := func() uint64 { return 0 }
-	f.c = New(Config{MaxGas: MaxPostBatchGas, Batcher: devnetBatcher(w.batch.ProofSystems[0])}, nil, nil, nil, poster, nil, none, none, nil, log.New())
+	f.c = New(Config{MaxGas: MaxPostBatchGas, Batcher: devnetBatcher(w.batch.ProofSystems[0])}, nil, nil, nil, poster, nil, none, none, none, nil, log.New())
 	t.Cleanup(f.c.Close)
 	f.c.CrossChain(&CrossChain{
 		Pool: f.pool, L1: f.l1, L1Config: chain.TestChainOsakaConfig, Manager: protocol.EEZL2Address,
@@ -1676,7 +1676,7 @@ func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Composer, *test
 		f.rewound = append(f.rewound, hash)
 		return nil
 	}
-	c := New(cfg, chain, witnesses, prover, poster, obs, func() uint64 { return 462 }, func() uint64 { return 0 }, headTo, log.New())
+	c := New(cfg, chain, witnesses, prover, poster, obs, func() uint64 { return 462 }, func() uint64 { return 0 }, func() uint64 { return 0 }, headTo, log.New())
 	t.Cleanup(c.Close)
 	// The window's slot is a minute away.
 	c.now = func() time.Time { return time.Unix(int64(f.w.sync.Time())-60, 0) }

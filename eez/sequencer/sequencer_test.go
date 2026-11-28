@@ -1207,7 +1207,7 @@ func TestFullCatchupSettlesInChunks(t *testing.T) {
 		K:       k, MaxBlocks: composer.GridCap(300, k), MaxGas: composer.MaxPostBatchGas, Proof: time.Second,
 	}, h.chain, noWitnesses{}, prover, &chunkPoster{key: key},
 		&composer.Observer{Node: idleL1{}, Every: time.Millisecond, Logger: log.New()},
-		func() uint64 { return 0 }, func() uint64 { return 0 }, h.follower.HeadTo, log.New())
+		func() uint64 { return 0 }, func() uint64 { return 0 }, func() uint64 { return 0 }, h.follower.HeadTo, log.New())
 	t.Cleanup(c.Close)
 	s, err := sequencer.New(cc, sequencer.Config{Timing: devnet(), Composer: c}, h.follower, newFull(t, h), log.New())
 	require.NoError(t, err)

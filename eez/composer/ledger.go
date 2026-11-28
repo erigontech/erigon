@@ -77,6 +77,9 @@ type Posted[T any] struct {
 	// Superseded reports a batch another posting settled: no posting of it
 	// is looked for at finality.
 	Superseded bool
+	// AuditAt, on a batch audited before L1 finalized the receipt of one of
+	// its triggers, is the L1 block whose finality its next audit awaits.
+	AuditAt uint64
 }
 
 type entry[T any] struct {
@@ -338,6 +341,14 @@ func (l *Ledger[T]) ReinsertFailed(p Posted[T]) {
 	l.entries[p.Height] = &entry[T]{Posted: p, resolution: Failed}
 }
 
+// ReinsertFinalized puts back p, a batch TakeFinalized returned, for an
+// audit once L1 finalizes block p.AuditAt.
+func (l *Ledger[T]) ReinsertFinalized(p Posted[T]) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries[p.Height] = &entry[T]{Posted: p, resolution: Settled, confirmed: true}
+}
+
 // TakeRolledOut removes the Settled and SettledPartial batches above
 // cursor, which an L1 reorg moved back, and returns their transactions.
 // Pending and Failed batches keep their own paths.
@@ -357,13 +368,14 @@ func (l *Ledger[T]) TakeRolledOut(cursor uint64) []T {
 // TakeFinalized removes and returns the Settled batches at or below
 // finalized for an audit of the postings that landed. One derivation has
 // yet to confirm stays for the cursor to release its transactions: the
-// audit does not.
-func (l *Ledger[T]) TakeFinalized(finalized uint64) []Posted[T] {
+// audit does not. One whose audit awaits an L1 block above l1Finalized
+// stays as well.
+func (l *Ledger[T]) TakeFinalized(finalized, l1Finalized uint64) []Posted[T] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []Posted[T]
 	for _, h := range l.heights(0, finalized) {
-		if e := l.entries[h]; e.resolution == Settled && e.confirmed {
+		if e := l.entries[h]; e.resolution == Settled && e.confirmed && e.AuditAt <= l1Finalized {
 			delete(l.entries, h)
 			out = append(out, e.Posted)
 		}

@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
+	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/l1/post"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
@@ -104,8 +105,9 @@ type Composer struct {
 	prover    Prover
 	poster    Poster
 	observer  *Observer
-	// cursor is derivation's last settled block; finalized its last final one.
-	cursor, finalized func() uint64
+	// cursor is derivation's last settled block, finalized its last final
+	// one, l1Finalized L1's last finalized block.
+	cursor, finalized, l1Finalized func() uint64
 	// headTo moves the head back to a block.
 	headTo func(ctx context.Context, hash common.Hash) error
 	// pool holds the cross-chain transactions; substitute replaces a failed
@@ -142,14 +144,14 @@ var _ sequencer.SyncSlotComposer = (*Composer)(nil)
 // New returns a composer of chain, whose sends and observers run until
 // Close. headTo rewinds the chain below a block with no witness, which no
 // batch can prove.
-func New(cfg Config, chain Chain, witnesses Witnesses, prover Prover, poster Poster, observer *Observer, cursor, finalized func() uint64, headTo func(context.Context, common.Hash) error, logger log.Logger) *Composer {
+func New(cfg Config, chain Chain, witnesses Witnesses, prover Prover, poster Poster, observer *Observer, cursor, finalized, l1Finalized func() uint64, headTo func(context.Context, common.Hash) error, logger log.Logger) *Composer {
 	if cfg.L1Read == 0 {
 		cfg.L1Read = DefaultL1Read
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Composer{
 		cfg: cfg, chain: chain, witnesses: witnesses, prover: prover, poster: poster, observer: observer,
-		cursor: cursor, finalized: finalized, headTo: headTo, logger: logger,
+		cursor: cursor, finalized: finalized, l1Finalized: l1Finalized, headTo: headTo, logger: logger,
 		ledger: NewLedger[*Held](), ctx: ctx, cancel: cancel, now: time.Now,
 	}
 }
@@ -582,8 +584,9 @@ func (c *Composer) RecoverFailed(ctx context.Context) {
 			c.recoverHeld(ctx, p)
 		}
 	}
-	for _, p := range c.ledger.TakeFinalized(c.finalized()) {
-		c.wg.Go(func() { c.audit(p) })
+	l1Final := c.l1Finalized()
+	for _, p := range c.ledger.TakeFinalized(c.finalized(), l1Final) {
+		c.wg.Go(func() { c.audit(p, l1Final) })
 	}
 }
 
@@ -614,9 +617,10 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 		c.ledger.ReinsertFailed(p)
 		return
 	}
+	ran := func(tx *Held) bool { _, ok := landed[tx.Hash]; return ok }
 	var keep, spent []*Held
 	for _, tx := range p.Txs {
-		if landed[tx.Hash] {
+		if ran(tx) {
 			spent = append(spent, tx)
 			continue
 		}
@@ -625,7 +629,7 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 	c.burned(spent)
 	c.pool.Release(spent)
 	switch {
-	case p.Culprit != nil && landed[p.Culprit.Hash]:
+	case p.Culprit != nil && ran(p.Culprit):
 		// The refused trigger ran on L1 anyway: its nonce is spent, the
 		// rest of its chain stands.
 	case p.Culprit != nil:
@@ -884,8 +888,13 @@ func (c *Composer) release(txs []*Held) {
 // or the chain cannot be read. Otherwise the final chain decides, whichever
 // posting settled the height and whatever a reorg made of the settlement
 // since it was confirmed: what the block at its height holds, and the
-// triggers L1 has, ran and are final; the rest returns to the pool.
-func (c *Composer) audit(p Posted[*Held]) {
+// triggers L1 has, ran and are final; the rest returns to the pool. A
+// trigger whose receipt the node holds above l1Final, the follower's L1
+// finality read before the receipts, may still roll out: p keeps it for an
+// audit once L1 finalizes the receipt's block, which finds it final, moved
+// or gone; when that audit cannot read L1, p keeps it for one once L1
+// finality advances, as requeued it would no longer be tracked.
+func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
 	defer cancel()
 	requeue := func(event, msg string, args ...any) {
@@ -894,11 +903,21 @@ func (c *Composer) audit(p Posted[*Held]) {
 			c.pool.Requeue(p.Txs)
 		}
 	}
+	checkFailed := func(err error) {
+		if p.AuditAt > 0 {
+			c.logger.Warn("[eez] finality audit failed, retried once L1 finality advances", "event", "eez.composer.finality_audit.check_failed",
+				"to", p.Height, "post", p.Post, "held", len(p.Txs), "err", err)
+			p.AuditAt = l1Final + 1
+			c.ledger.ReinsertFinalized(p)
+			return
+		}
+		requeue("eez.composer.finality_audit.check_failed", "[eez] finality audit failed, its transactions are requeued", "err", err)
+	}
 	if p.Landed {
 		r, err := c.observer.Node.Receipt(ctx, p.Post)
 		switch {
 		case err != nil:
-			requeue("eez.composer.finality_audit.check_failed", "[eez] finality audit failed, its transactions are requeued", "err", err)
+			checkFailed(err)
 			return
 		case r == nil && !p.Superseded && !c.superseded(p):
 			requeue("eez.composer.finality_audit.rolled_out", "[eez] finalized settlement's posting is not on L1")
@@ -908,17 +927,22 @@ func (c *Composer) audit(p Posted[*Held]) {
 	if c.pool == nil || len(p.Txs) == 0 {
 		return
 	}
-	spent, _, err := c.ranAt(ctx, p.Txs, p.Height)
+	at, _, err := c.ranAt(ctx, p.Txs, p.Height)
 	if err != nil {
-		requeue("eez.composer.finality_audit.check_failed", "[eez] finality audit failed, its transactions are requeued", "err", err)
+		checkFailed(err)
 		return
 	}
-	var ran, rest []*Held
+	var ran, unfinal, rest []*Held
+	var auditAt uint64
 	for _, tx := range p.Txs {
-		if spent[tx.Hash] {
-			ran = append(ran, tx)
-		} else {
+		switch b, ok := at[tx.Hash]; {
+		case !ok:
 			rest = append(rest, tx)
+		case b > l1Final:
+			unfinal = append(unfinal, tx)
+			auditAt = max(auditAt, b)
+		default:
+			ran = append(ran, tx)
 		}
 	}
 	if len(rest) > 0 {
@@ -927,13 +951,18 @@ func (c *Composer) audit(p Posted[*Held]) {
 		c.pool.Requeue(rest)
 	}
 	c.pool.Forget(ran)
+	if len(unfinal) > 0 {
+		p.Txs, p.Landed, p.Culprit, p.AuditAt = unfinal, false, nil, auditAt
+		c.ledger.ReinsertFinalized(p)
+	}
 }
 
-// ranAt reports which of txs ran in the batch settled at height: the
-// outbound ones the block derivation rebuilt there holds, the triggers L1
-// has a receipt of; and whether one of those triggers reverted.
-func (c *Composer) ranAt(ctx context.Context, txs []*Held, height uint64) (map[common.Hash]bool, bool, error) {
-	spent, reverted, err := c.landed(ctx, bundled(txs))
+// ranAt returns the transactions of txs that ran in the batch settled at
+// height, each with the L1 block holding it: the outbound ones the block
+// derivation rebuilt there holds, at 0, the triggers L1 has a receipt of,
+// at the receipt's block; and whether one of those triggers reverted.
+func (c *Composer) ranAt(ctx context.Context, txs []*Held, height uint64) (map[common.Hash]uint64, bool, error) {
+	at, reverted, err := c.landed(ctx, bundled(txs))
 	if err != nil {
 		return nil, false, err
 	}
@@ -947,42 +976,46 @@ func (c *Composer) ranAt(ctx context.Context, txs []*Held, height uint64) (map[c
 			rebuilt[t.Hash()] = true
 		}
 		for _, tx := range txs {
-			if tx.Direction == Outbound {
-				spent[tx.Hash] = rebuilt[tx.Hash]
+			if tx.Direction == Outbound && rebuilt[tx.Hash] {
+				at[tx.Hash] = 0
 			}
 		}
 	}
-	return spent, reverted, nil
+	return at, reverted, nil
 }
 
 // receiptReads bounds the receipt reads a recovery runs at once.
 const receiptReads = 16
 
-// landed reports which of txs have an L1 receipt, and whether one of those
-// reverted, read receiptReads at a time, all within one L1Read: the
-// sequencer waits on L1 for one L1Read at most, and a node answering each
-// read in time is not held to all of them.
-func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]bool, bool, error) {
+// landed returns the L1 block of the receipt of each of txs L1 has one of,
+// and whether one of those reverted, read receiptReads at a time, all
+// within one L1Read: the sequencer waits on L1 for one L1Read at most, and
+// a node answering each read in time is not held to all of them.
+func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]uint64, bool, error) {
 	rctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
 	defer cancel()
 	g, gctx := errgroup.WithContext(rctx)
 	g.SetLimit(receiptReads)
-	has, failed := make([]bool, len(txs)), make([]bool, len(txs))
+	receipts := make([]*l1.Receipt, len(txs))
 	for i, tx := range txs {
 		g.Go(func() error {
-			r, err := c.observer.Node.Receipt(gctx, tx.Hash)
-			has[i], failed[i] = r != nil, r != nil && r.Status != 1
+			var err error
+			receipts[i], err = c.observer.Node.Receipt(gctx, tx.Hash)
 			return err
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return nil, false, err
 	}
-	out := make(map[common.Hash]bool, len(txs))
-	for i, tx := range txs {
-		out[tx.Hash] = has[i]
+	out := make(map[common.Hash]uint64, len(txs))
+	reverted := false
+	for i, r := range receipts {
+		if r != nil {
+			out[txs[i].Hash] = r.BlockNumber
+			reverted = reverted || r.Status != 1
+		}
 	}
-	return out, slices.Contains(failed, true), nil
+	return out, reverted, nil
 }
 
 // bundled returns the transactions of txs a bundle carries to L1: an
@@ -1012,15 +1045,15 @@ func (c *Composer) settledBy(n uint64) (deriver.Record, bool) {
 // txs, given those spent: its first unspent outbound transaction, else its
 // first inbound one when unspent, as one behind a spent trigger may only be
 // stuck behind it. Nil names none.
-func partialCulprit(txs []*Held, spent map[common.Hash]bool) *Held {
+func partialCulprit(txs []*Held, spent func(*Held) bool) *Held {
 	for _, tx := range txs {
-		if tx.Direction == Outbound && !spent[tx.Hash] {
+		if tx.Direction == Outbound && !spent(tx) {
 			return tx
 		}
 	}
 	for _, tx := range txs {
 		if tx.Direction == Inbound {
-			if spent[tx.Hash] {
+			if spent(tx) {
 				return nil
 			}
 			return tx
@@ -1046,9 +1079,10 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 	if err != nil {
 		return false
 	}
+	isSpent := func(tx *Held) bool { _, ok := spent[tx.Hash]; return ok }
 	var ran, rest []*Held
 	for _, tx := range p.Txs {
-		if spent[tx.Hash] {
+		if isSpent(tx) {
 			ran = append(ran, tx)
 		} else {
 			rest = append(rest, tx)
@@ -1070,7 +1104,7 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 	}
 	var culprit *Held
 	if p.Culprit == nil && own {
-		culprit = partialCulprit(p.Txs, spent)
+		culprit = partialCulprit(p.Txs, isSpent)
 	}
 	charged := common.Hash{}
 	if culprit != nil {
@@ -1081,7 +1115,7 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 	c.burned(ran)
 	c.release(ran)
 	switch {
-	case p.Culprit != nil && !spent[p.Culprit.Hash]:
+	case p.Culprit != nil && !isSpent(p.Culprit):
 		rest = c.eject(rest, p.Culprit)
 	case culprit != nil:
 		rest = c.charge(c.pool, rest, culprit)

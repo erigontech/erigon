@@ -103,7 +103,7 @@ func TestLedger(t *testing.T) {
 		require.True(t, ok)
 		l.MarkSettled(10, posting(0xa))
 		l.ResolveBelowCursor(10)
-		out := l.TakeFinalized(10)
+		out := l.TakeFinalized(10, 0)
 		require.Len(t, out, 1)
 		require.False(t, out[0].Superseded, "settled again by its own posting")
 	})
@@ -116,7 +116,7 @@ func TestLedger(t *testing.T) {
 			if p, ok := l.PartialToDispose(10); ok {
 				require.True(t, l.ClaimPartial(p.Height, p.Post, nil, false))
 			}
-			out := l.TakeFinalized(10)
+			out := l.TakeFinalized(10, 0)
 			require.Len(t, out, 1)
 			return out[0].Landed
 		}
@@ -206,9 +206,9 @@ func TestLedger(t *testing.T) {
 		require.True(t, ok)
 		l.Report(10, posting(0xa), watch, Settled, false)
 		require.False(t, l.ClaimPartial(p.Height, p.Post, []int{1}, false))
-		require.Empty(t, l.TakeFinalized(10), "the audit does not release")
+		require.Empty(t, l.TakeFinalized(10, 0), "the audit does not release")
 		require.Equal(t, []int{1, 2}, l.ResolveBelowCursor(10))
-		require.Len(t, l.TakeFinalized(10), 1)
+		require.Len(t, l.TakeFinalized(10, 0), 1)
 	})
 	t.Run("a partial settlement waits for derivation", func(t *testing.T) {
 		l := NewLedger[int]()
@@ -293,6 +293,14 @@ func TestLedger(t *testing.T) {
 		l.ResolveBelowCursor(10)
 		require.False(t, l.Unsettle(10, posting(0xc)), "derivation confirmed it")
 	})
+	t.Run("an audit awaiting L1 finality waits for it", func(t *testing.T) {
+		l := NewLedger[int]()
+		l.ReinsertFinalized(Posted[int]{Height: 10, Post: posting(0xa), Txs: []int{1}, AuditAt: 101})
+		require.Empty(t, l.TakeFinalized(12, 100))
+		final := l.TakeFinalized(12, 101)
+		require.Len(t, final, 1)
+		require.Equal(t, uint64(101), final[0].AuditAt)
+	})
 	t.Run("finality hands settlements to the audit", func(t *testing.T) {
 		l := NewLedger[int]()
 		begin(l, 10, 0xa, 1)
@@ -300,14 +308,14 @@ func TestLedger(t *testing.T) {
 		begin(l, 11, 0xc, 3)
 		l.MarkSettledPartial(11, posting(0xc))
 		begin(l, 15, 0xb, 2)
-		require.Empty(t, l.TakeFinalized(12), "the cursor releases it first")
+		require.Empty(t, l.TakeFinalized(12, 0), "the cursor releases it first")
 		require.Equal(t, []int{1}, l.ResolveBelowCursor(12))
-		final := l.TakeFinalized(12)
+		final := l.TakeFinalized(12, 0)
 		require.Len(t, final, 1)
 		require.Equal(t, uint64(10), final[0].Height)
 		require.Equal(t, posting(0xa), final[0].Post)
 		require.Equal(t, []int{1}, final[0].Txs)
-		require.Empty(t, l.TakeFinalized(12))
+		require.Empty(t, l.TakeFinalized(12, 0))
 		_, ok := l.PartialToDispose(12)
 		require.True(t, ok, "disposal owns a partial settlement")
 		require.Equal(t, []int{3}, l.TakeRolledOut(0))
@@ -366,7 +374,7 @@ func TestLedgerInvariants(t *testing.T) {
 					l.ReinsertFailed(failed)
 				}
 			case 5:
-				l.TakeFinalized(cursor)
+				l.TakeFinalized(cursor, 0)
 			default:
 				l.TakeRolledOut(cursor)
 			}

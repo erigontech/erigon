@@ -305,6 +305,8 @@ type harness struct {
 	cursor atomic.Uint64
 	final  atomic.Uint64
 	c      *Composer
+	// l1Final is L1's last finalized block.
+	l1Final atomic.Uint64
 	// rewound are the blocks headTo moved the head back to.
 	rewound []common.Hash
 }
@@ -326,7 +328,7 @@ func newHarness(t *testing.T, chain *testChain, maxBlocks uint64, node Receipts)
 		h.rewound = append(h.rewound, hash)
 		return nil
 	}
-	h.c = New(cfg, chain, witnessStore{}, h.prover, h.poster, obs, h.cursor.Load, h.final.Load, headTo, log.New())
+	h.c = New(cfg, chain, witnessStore{}, h.prover, h.poster, obs, h.cursor.Load, h.final.Load, h.l1Final.Load, headTo, log.New())
 	t.Cleanup(h.c.Close)
 	return h
 }
@@ -1164,12 +1166,8 @@ func TestComposerDisposesOfAPartialBatchLedByOutbound(t *testing.T) {
 // inbound transaction may only be stuck behind one that ran and reverted.
 func TestPartialCulprit(t *testing.T) {
 	a, b := addr(0xa), addr(0xb)
-	spentOf := func(txs ...*Held) map[common.Hash]bool {
-		m := map[common.Hash]bool{}
-		for _, tx := range txs {
-			m[tx.Hash] = true
-		}
-		return m
+	spentOf := func(txs ...*Held) func(*Held) bool {
+		return func(tx *Held) bool { return slices.ContainsFunc(txs, func(s *Held) bool { return s.Hash == tx.Hash }) }
 	}
 	t.Run("the first unspent outbound", func(t *testing.T) {
 		keptOut, cutOut := held(a, 5, Outbound, 1), held(a, 6, Outbound, 2)
@@ -1457,9 +1455,11 @@ func TestComposerForgetsAFinalizedBatchThatNeverLanded(t *testing.T) {
 	require.Zero(t, pool.Len())
 }
 
-// triggers is an L1 on which the held transactions in landed have receipts.
+// triggers is an L1 on which the held transactions in landed have receipts,
+// in the L1 blocks at gives.
 type triggers struct {
 	landed map[common.Hash]bool
+	at     map[common.Hash]uint64
 	failed error
 	// read, when set, runs on each receipt read.
 	read func()
@@ -1485,7 +1485,7 @@ func (l *triggers) Receipt(_ context.Context, h common.Hash) (*l1.Receipt, error
 		return nil, l.failed
 	}
 	if l.landed[h] {
-		return &l1.Receipt{Status: 1}, nil
+		return &l1.Receipt{Status: 1, BlockNumber: l.at[h]}, nil
 	}
 	return nil, nil
 }
@@ -2250,6 +2250,129 @@ func TestComposerEjectsARefusedCulpritL1Settled(t *testing.T) {
 			require.False(t, tombed, "never composed")
 		})
 	}
+}
+
+// auditing returns a harness, its L1 and its pool, whose ledger holds a
+// batch settled at height 8 by a posting at L1 block 90, carrying a trigger
+// landing at each of the L1 blocks at, with L1 final at 100.
+func auditing(t *testing.T, at ...uint64) (*harness, *triggers, *HeldPool, []*Held) {
+	t.Helper()
+	post := common.Hash{0xf}
+	node := &triggers{landed: map[common.Hash]bool{post: true}, at: map[common.Hash]uint64{post: 90}}
+	h := newHarness(t, newTestChain(t, 8), 8, node)
+	h.l1Final.Store(100)
+	pool := NewHeldPool()
+	h.c.Recover(pool, nil)
+	var txs []*Held
+	for i, b := range at {
+		tx := held(addr(0xa), uint64(i), Inbound, byte(i+1))
+		node.landed[tx.Hash], node.at[tx.Hash] = true, b
+		require.NoError(t, pool.Push(tx, 0))
+		txs = append(txs, tx)
+	}
+	h.c.ledger.Begin(Posted[*Held]{Height: 8, Post: post, Txs: pool.PopN(len(at))})
+	h.c.ledger.MarkSettled(8, post)
+	h.cursor.Store(8)
+	h.final.Store(8)
+	return h, node, pool, txs
+}
+
+// audit runs RecoverFailed and waits for the audits it starts.
+func (h *harness) audit(t *testing.T) {
+	h.c.RecoverFailed(t.Context())
+	h.c.wg.Wait()
+}
+
+// idle audits with L1's finality unchanged and requires no read of node.
+func (h *harness) idle(t *testing.T, node *triggers, msg string) {
+	t.Helper()
+	reads := len(node.asked)
+	h.audit(t)
+	require.Len(t, node.asked, reads, msg)
+}
+
+// TestComposerAuditWaitsForTheTriggersFinality: a trigger whose receipt L1
+// has yet to finalize at the audit, landing after its settlement, is
+// audited again once L1 finalizes the receipt's block, not before:
+// forgotten once final, returned to the pool once a reorg drops it, kept
+// for the block a reorg moves it to, kept for the next finality when a read
+// fails.
+func TestComposerAuditWaitsForTheTriggersFinality(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		at   uint64
+		// during finalizes the receipt's block during the first audit.
+		during bool
+		// then changes L1 before it finalizes the receipt's block.
+		then func(node *triggers, trigger *Held)
+		// next is the L1 block the batch then waits for.
+		next           uint64
+		kept, requeued bool
+	}{
+		{name: "final at the audit", at: 100},
+		{name: "finalized after", at: 101},
+		// Finality read after the receipt would vouch for a block a reorg
+		// may have replaced since.
+		{name: "finalized during the reads", at: 101, during: true},
+		{name: "rolled out", at: 101, then: func(node *triggers, trigger *Held) { node.landed[trigger.Hash] = false }, requeued: true},
+		{name: "moved", at: 101, then: func(node *triggers, trigger *Held) { node.at[trigger.Hash] = 102 }, next: 102},
+		// Requeued, the trigger would no longer be tracked.
+		{name: "unread", at: 101, then: func(node *triggers, _ *Held) { node.failed = errors.New("node down") }, next: 102, kept: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, node, pool, txs := auditing(t, c.at)
+			if c.during {
+				var reads atomic.Int32
+				// The posting's receipt, then the trigger's.
+				node.read = func() {
+					if reads.Add(1) == 2 {
+						h.l1Final.Store(101)
+					}
+				}
+			}
+			h.audit(t)
+			if c.at > 100 {
+				_, ok := h.resolution(8)
+				require.True(t, ok, "kept for another audit")
+				if !c.during {
+					h.idle(t, node, "audited again before L1 finalized the receipt's block")
+				}
+				if c.then != nil {
+					c.then(node, txs[0])
+				}
+				h.l1Final.Store(101)
+				h.audit(t)
+			}
+			if c.next > 0 {
+				h.idle(t, node, "audited again before L1 finalized the block it waits for")
+				reads := len(node.asked)
+				h.l1Final.Store(c.next)
+				h.audit(t)
+				require.Greater(t, len(node.asked), reads, "audited once L1 finalized it")
+			}
+			h.c.Close()
+			_, ok := h.resolution(8)
+			require.Equal(t, c.kept, ok)
+			require.Equal(t, c.requeued, pool.Len() == 1)
+		})
+	}
+}
+
+// TestComposerAuditAwaitsTheLatestTrigger: a batch kept for triggers L1 has
+// yet to finalize is audited again once L1 finalizes the latest of their
+// receipts' blocks, reading those receipts alone.
+func TestComposerAuditAwaitsTheLatestTrigger(t *testing.T) {
+	h, node, pool, _ := auditing(t, 101, 103, 102)
+	h.audit(t)
+	h.l1Final.Store(102)
+	h.idle(t, node, "audited again before L1 finalized the latest receipt's block")
+	reads := len(node.asked)
+	h.l1Final.Store(103)
+	h.audit(t)
+	require.Len(t, node.asked, reads+3, "the triggers' receipts, not the posting's")
+	h.c.Close()
+	require.Empty(t, h.c.ledger.entries)
+	require.Zero(t, pool.Len())
 }
 
 // TestComposerAuditFailureRequeues: a finality audit that cannot read L1
