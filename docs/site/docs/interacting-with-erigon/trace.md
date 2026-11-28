@@ -94,7 +94,7 @@ The trace settings object accepts the following members. Member names are matche
 Members of the object used by the `debug_trace*` methods, such as `timeout` or `noRefunds`, are accepted and ignored.
 
 :::warning
-`trace_call` and `trace_callMany` take state overrides in two forms: wrapped in the trace settings object, `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`, or as an address-keyed map passed directly as the fourth parameter of `trace_call` (the third of `trace_callMany`). An object that mixes account addresses with settings members is rejected with `-32602`. The replay, block and filter methods accept `stateOverrides` without applying it.
+`trace_call` and `trace_callMany` take state overrides in two forms: wrapped in the trace settings object, `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`, or as an address-keyed map passed directly as the fourth parameter of `trace_call` (the third of `trace_callMany`). An object that mixes account addresses with settings members is rejected with `-32602`. Block overrides are taken in the same two forms: as `blockOverrides` in the trace settings, or as the next positional parameter (the fifth of `trace_call`, the fourth of `trace_callMany`); setting both returns `-32602`. The replay, block and filter methods accept `stateOverrides` without applying it.
 :::
 
 ## Precompile frames
@@ -384,7 +384,8 @@ The call runs on the state at the end of the selected block, with the block envi
 1. `Object` - Call object. Supported fields: `from`, `to`, `gas`, `gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`, `maxFeePerBlobGas`, `value`, `data` or `input`, `accessList`, `nonce`, `chainId`, `blobVersionedHashes`, `authorizationList`. All fields are optional, and `null` is the same as omitting a field. An omitted or `null` `to` creates a contract. `data` and `input` must be equal when both are set. `nonce` is accepted but neither checked nor used, so a creation derives its address from the sender's nonce in the state. `type` and unknown fields are ignored.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 3. `Quantity`, `Tag` or `Hash` - (optional) Block number, one of the tags `"latest"` (default), `"earliest"`, `"safe"`, `"finalized"`, or a block hash, as a string or as an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`). `null` is the same as `"latest"`. A hash selects its block even if it is not canonical, but the node keeps no state for such a block, so the call returns `4444`; with `requireCanonical: true` it returns `-32001`. `"pending"` is not supported and returns `-32602`: the call is executed against committed state, so there is no pending block to execute on top of.
-4. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+4. `Object` - (optional) Trace settings, or an address-keyed state override map; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+5. `Object` - (optional) Block overrides, with the members of `blockOverrides` in the trace settings.
 
 Fees and gas follow `eth_call`:
 
@@ -435,6 +436,12 @@ With a state override, wrapped in the trace settings:
 curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db089934071355e5743bf21d60","to":"0x000000000000000000000000000000000000dead","value":"0x1"},["stateDiff"],"latest",{"stateOverrides":{"0x28c6c06298d514db089934071355e5743bf21d60":{"balance":"0x100"}}}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
+With a positional state override map and positional block overrides:
+
+```bash
+curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db089934071355e5743bf21d60","to":"0x000000000000000000000000000000000000dead","value":"0x1"},["stateDiff"],"latest",{"0x28c6c06298d514db089934071355e5743bf21d60":{"balance":"0x100"}},{"number":"0x3e7","time":"0x6553f100"}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+```
+
 ***
 
 ### trace\_callMany
@@ -449,7 +456,8 @@ If a call fails validation, the whole request returns one error and no results. 
 
 1. `Array` - List of `[call, traceTypes]` pairs: a call object as in `trace_call` and its trace types, zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 2. `Quantity`, `Tag` or `Hash` - (optional) Block selector as in `trace_call`, default `"latest"`. `'pending'` is not supported and returns `-32602`: the calls are executed against committed state, so there is no pending block to execute on top of.
-3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+3. `Object` - (optional) Trace settings, or an address-keyed state override map, as in `trace_call`.
+4. `Object` - (optional) Block overrides, as in `trace_call`.
 
 ```js
 params: [

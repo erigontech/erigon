@@ -125,6 +125,23 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 }
 
+// withBlockOverrides returns the configuration with the positional block overrides, which must not
+// duplicate block overrides given inside the configuration wrapper.
+func (c *TraceCallConfig) withBlockOverrides(blockOverrides *ethapi.BlockOverrides) (*config.TraceConfig, error) {
+	if blockOverrides == nil {
+		return (*config.TraceConfig)(c), nil
+	}
+	var merged config.TraceConfig
+	if c != nil {
+		if c.BlockOverrides != nil {
+			return nil, &rpc.InvalidParamsError{Message: "block overrides given both in the configuration and as a parameter"}
+		}
+		merged = config.TraceConfig(*c)
+	}
+	merged.BlockOverrides = blockOverrides
+	return &merged, nil
+}
+
 // TraceCallResult is the response to `trace_call` method
 type TraceCallResult struct {
 	Output          hexutil.Bytes                          `json:"output"`
@@ -1292,8 +1309,11 @@ func (api *TraceAPIImpl) ReplayBlockTransactions(ctx context.Context, blockNrOrH
 }
 
 // Call implements trace_call.
-func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTypes []string, blockNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig) (_ *TraceCallResult, err error) {
-	traceConfig := (*config.TraceConfig)(callConfig)
+func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTypes []string, blockNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *ethapi.BlockOverrides) (_ *TraceCallResult, err error) {
+	traceConfig, err := callConfig.withBlockOverrides(blockOverrides)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
@@ -1369,7 +1389,6 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	}
 
 	// Get a new instance of the EVM.
-	var blockOverrides *ethapi.BlockOverrides
 	if traceConfig != nil {
 		blockOverrides = traceConfig.BlockOverrides
 	}
@@ -1495,8 +1514,11 @@ func (r *overriddenStorageReader) ReadAccountStorage(address accounts.Address, k
 }
 
 // CallMany implements trace_callMany.
-func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, parentNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig) (_ []*TraceCallResult, err error) {
-	traceConfig := (*config.TraceConfig)(callConfig)
+func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, parentNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *ethapi.BlockOverrides) (_ []*TraceCallResult, err error) {
+	traceConfig, err := callConfig.withBlockOverrides(blockOverrides)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {

@@ -2956,7 +2956,7 @@ func TestExecutionGasCapAmsterdam(t *testing.T) {
 	})
 	t.Run("trace_call", func(t *testing.T) {
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: gasCap})
-		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil)
+		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil, nil)
 		require.NoError(t, err)
 		requireGasLeft(t, res.Output)
 	})
