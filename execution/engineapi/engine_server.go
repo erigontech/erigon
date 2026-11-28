@@ -510,31 +510,23 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return nil, &rpc.UnsupportedForkError{Message: "Unsupported fork"}
 	}
 
+	// A payload over the transaction count bound is INVALID. Its latest valid ancestor is known only when its
+	// parent is valid or known bad, and then only once the payload is well formed, so the checks below still run
+	// and the payload is answered after the blob checks. Otherwise latestValidHash is null.
+	var gasLimitErr error
+	var gasLimitLatestValid *common.Hash
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
 	if uint64(len(req.Transactions)) > header.GasLimit/minTxBlockGas {
-		// A validated parent is the latest valid ancestor of this payload, but only once the payload is
-		// well formed: latestValidHash must stay null for a zero-length or malformed transaction, a wrong
-		// block hash, blob hashes that do not match the transactions and a malformed block access list.
-		// Otherwise it cannot be determined here, and it stays null too.
-		var latestValidHash common.Hash
-		if e.chainRW.IsValidated(req.ParentHash) && blockAccessListErr == nil {
-			transactions, wellFormed := payloadIsWellFormed(&header, req.BlockHash, req.Transactions)
-			if wellFormed && blockAccessList != nil && blockAccessList.ValidateForBlock(header.GasLimit, len(transactions)) != nil {
-				wellFormed = false
-			}
-			if wellFormed && version >= clparams.DenebVersion && !deriveBlobHashes {
-				err := misc.ValidateBlobs(req.BlobGasUsed.Uint64(), e.config.GetMaxBlobGasPerBlock(header.Time), e.config.GetMaxBlobsPerBlock(header.Time), expectedBlobHashes, &transactions)
-				wellFormed = !errors.Is(err, misc.ErrMismatchBlobHashes) && !errors.Is(err, misc.ErrInvalidVersionedHash)
-			}
-			if wellFormed {
-				latestValidHash = req.ParentHash
-			}
+		gasLimitErr = fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
+		if gasLimitLatestValid, err = e.parentLatestValidHash(ctx, req.ParentHash, uint64(req.BlockNumber)); err != nil {
+			return nil, err
 		}
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			LatestValidHash: latestValidOrNull(latestValidHash),
-			ValidationError: engine_types.NewStringifiedError(fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)),
-		}, nil
+		if gasLimitLatestValid == nil {
+			return &engine_types.PayloadStatus{
+				Status:          engine_types.InvalidStatus,
+				ValidationError: engine_types.NewStringifiedError(gasLimitErr),
+			}, nil
+		}
 	}
 
 	// A header error only skips the early sender recovery, as the block validation rejects the header
@@ -556,10 +548,15 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if deriveBlobHashes {
 		expectedBlobHashes = make([]common.Hash, 0, e.config.GetMaxBlobsPerBlock(header.Time))
 	}
-	txs, transactions, expectedBlobHashes, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)), deriveBlobHashes, expectedBlobHashes)
+	// The payload is already rejected for its gas limit, so its transactions are only decoded.
+	txGasLimit := uint64(req.GasLimit)
+	if gasLimitErr != nil {
+		txGasLimit = math.MaxUint64
+	}
+	txs, transactions, expectedBlobHashes, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, txGasLimit, e.config.IsAmsterdam(uint64(req.Timestamp)), deriveBlobHashes, expectedBlobHashes)
 
 	var sendersRecovery *exec.SendersRecovery
-	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
+	if headerErr == nil && gasLimitErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
 		sendersRecovery = exec.StartSendersRecovery(ctx, types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
 	}
 	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
@@ -581,7 +578,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if invalidTransactionStatus != nil {
 		return invalidTransactionStatus, nil
 	}
-	if blockAccessListErr != nil {
+	// An access list over the gas limit budget is not decoded past the budget. Only its decoding without the
+	// budget tells whether it is well formed.
+	if blockAccessListErr != nil && (gasLimitErr == nil || !errors.Is(blockAccessListErr, types.ErrBlockAccessListTooLarge) || !blockAccessListIsWellFormed(*req.BlockAccessList)) {
 		return &engine_types.PayloadStatus{
 			Status:          engine_types.InvalidStatus,
 			ValidationError: engine_types.NewStringifiedError(blockAccessListErr),
@@ -618,6 +617,13 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 				ValidationError: engine_types.NewStringifiedErrorFromString(err.Error()),
 			}, nil
 		}
+	}
+	if gasLimitErr != nil {
+		return &engine_types.PayloadStatus{
+			Status:          engine_types.InvalidStatus,
+			LatestValidHash: gasLimitLatestValid,
+			ValidationError: engine_types.NewStringifiedError(gasLimitErr),
+		}, nil
 	}
 
 	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait)
@@ -1321,25 +1327,33 @@ func ancestorRejected(ancestor common.Hash, ancestorErr string) string {
 	return fmt.Sprintf("ancestor %s rejected: %s", ancestor, ancestorErr)
 }
 
-// payloadIsWellFormed reports whether every transaction of a payload decodes and its block hash
-// matches the header built from the payload, and returns the decoded transactions. It sets
-// header.TxHash. It does not recover senders or check gas.
-func payloadIsWellFormed(header *types.Header, blockHash common.Hash, raw []hexutil.Bytes) ([]types.Transaction, bool) {
-	txs := make([][]byte, len(raw))
-	transactions := make([]types.Transaction, len(raw))
-	for i, transaction := range raw {
-		if len(transaction) == 0 || types.TypedTransactionMarshalledAsRlpString(transaction) {
-			return nil, false
+// parentLatestValidHash returns the latest valid ancestor of a payload that is invalid on its own: the zero hash
+// for a pre-TTD parent, the latest valid ancestor of a known bad parent, the parent when it is canonical or
+// validated, as getQuickPayloadStatusIfPossible decides, and nil when it cannot be determined.
+func (e *EngineServer) parentLatestValidHash(ctx context.Context, parentHash common.Hash, blockNumber uint64) (*common.Hash, error) {
+	if e.config.TerminalTotalDifficulty != nil {
+		if td := e.chainRW.GetTd(ctx, parentHash, blockNumber-1); td != nil && td.Cmp(e.config.TerminalTotalDifficulty) < 0 {
+			return &common.Hash{}, nil
 		}
-		txn, err := types.UnmarshalTransactionFromBinary(transaction, false /* blobTxnsAreWrappedWithBlobs */)
-		if err != nil {
-			return nil, false
-		}
-		txs[i] = transaction
-		transactions[i] = txn
 	}
-	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
-	return transactions, header.Hash() == blockHash
+	if bad, lastValidHash, _ := e.blockDownloader.IsBadHeader(parentHash); bad {
+		return latestValidOrNull(lastValidHash), nil
+	}
+	isCanonical, err := e.chainRW.IsCanonicalHash(ctx, parentHash)
+	if err != nil {
+		return nil, err
+	}
+	if isCanonical || e.chainRW.IsValidated(parentHash) {
+		return &parentHash, nil
+	}
+	return nil, nil
+}
+
+// blockAccessListIsWellFormed reports whether a block access list decodes and keeps its EIP-7928 ordering,
+// whatever its size.
+func blockAccessListIsWellFormed(raw []byte) bool {
+	blockAccessList, err := types.DecodeBlockAccessListSidecar(raw)
+	return err == nil && blockAccessList.BlockAccessList().Validate() == nil
 }
 
 func latestValidOrNull(h common.Hash) *common.Hash {
