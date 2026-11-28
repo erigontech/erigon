@@ -190,8 +190,9 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 	respVersion := clparams.Phase0Version
 	if resp.Header.Get("REQRESP-TOPIC") == communication2.StatusProtocolV2 {
 		respVersion = clparams.FuluVersion
+		responseStatus.EarliestAvailableSlot = new(uint64)
 	}
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(resp.Body, responseStatus, respVersion); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(resp.Body, responseStatus, respVersion, uint64(responseStatus.EncodingSizeSSZ())); err != nil {
 		log.Debug("DecodeAndReadNoForkDigest", "error", err)
 		return false, nil
 	}
