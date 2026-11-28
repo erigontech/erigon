@@ -523,9 +523,9 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 			gp.Reset(math.MaxUint64, math.MaxUint64)
 		}
 		cur := state.AcquireExec(reader, bs, blockNum, firstTxIndex+idx)
-		// Each tx's logs keep their block-wide index: seed from the running block count
-		// the finished transactions left in the shared store.
-		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
+		// Each tx's logs take their block-wide index from the running block count the
+		// finished transactions left in the shared store.
+		firstLogIndex := bs.Receipts().LogIndex()
 		txCtx = protocol.NewEVMTxContext(msg)
 		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 		storeEVM(evm)
@@ -552,6 +552,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		// Execution has already removed reverted logs. Collect the surviving logs
 		// independently of transaction status, as receipt construction does.
 		txLogs := cur.GetLogs(cur.TxnIndex(), txn.Hash(), blockNum, header.Hash())
+		txLogs.Reindex(firstLogIndex)
 		for _, l := range txLogs {
 			l.TxIndex = hexutil.Uint(idx)
 		}

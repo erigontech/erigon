@@ -169,9 +169,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
 		cur.SetNoConflictDetection()
 		api.shareCodeByHash(cur)
-		// Each tx's logs keep their block-wide index: seed this state's log numbering
-		// from the running block count the finished transactions left in the shared store.
-		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
 		gasUsed.BlockExecution += usage.BlockExecutionGasUsed
 		gasUsed.BlockState += usage.BlockStateGasUsed
@@ -321,12 +318,13 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	api.shareCodeByHash(cur)
 
 	// The state is built from history at txnIndex, so the earlier transactions of
-	// the block never ran and the log counter they left has to be handed in.
+	// the block never ran and the log count they left has to be handed in, on the
+	// block context, for this transaction's logs to take their block-wide index.
 	firstLogIndex, err := rawtemporaldb.FirstLogIndex(tx, txNum, txnIndex)
 	if err != nil {
 		return err
 	}
-	cur.ResumeLogIndexAt(firstLogIndex)
+	cur.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
 
 	msg, txCtx, err := transactions.ComputeTxContext(cur, rules, signer, block, txnIndex)
 	if err != nil {
@@ -564,7 +562,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			txCtx = protocol.NewEVMTxContext(msg)
 			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, txIndex)
 			cur.SetNoConflictDetection()
-			cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 			txIndex++
 			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {

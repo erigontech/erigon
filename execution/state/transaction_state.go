@@ -534,7 +534,12 @@ func (ibs *TransactionState) NotifyLog(lp *types.Log) {
 	}
 	if ibs.tracingHooks != nil && ibs.tracingHooks.OnLog != nil {
 		// The hook may retain the value; the arena entry is reused by later blocks.
-		ibs.tracingHooks.OnLog(lp.Copy())
+		logCopy := lp.Copy()
+		// The arena numbers a transaction's logs from zero; the block-wide index the
+		// hook expects is that local position offset by the block count so far, which
+		// the shared receipt accumulator — not this transaction's state — carries.
+		logCopy.Index = hexutil.Uint(ibs.blockState.receipts.LogIndex() + uint32(lp.Index))
+		ibs.tracingHooks.OnLog(logCopy)
 	}
 }
 
@@ -2329,14 +2334,6 @@ func (ibs *TransactionState) WithTxContext(blockNum uint64, txIndex int) *Transa
 	// does not read the previous transaction's cached self-destruct probes.
 	ibs.sdProbeEpoch++
 	return ibs
-}
-
-// ResumeLogIndexAt continues a block's log numbering at idx, for a caller that
-// starts execution in the middle of a block and has to hand in the count the
-// transactions it skipped left behind. It seeds the per-transaction arena, where a
-// log's block-wide Index is stamped as it is emitted — which is what a tracer reads.
-func (ibs *TransactionState) ResumeLogIndexAt(idx uint32) {
-	ibs.logs.indexInBlock = uint(idx)
 }
 
 // ResetLogs empties the block's aggregated logs and the per-tx logs and takes the
