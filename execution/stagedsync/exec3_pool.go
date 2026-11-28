@@ -191,6 +191,15 @@ func (pt *poolTask) rerunAfterPredecessor() bool {
 	return pt.waitThen(t, psReexec)
 }
 
+// rerunStale re-runs a task whose read set failed validation: after its blocker validates, or after
+// tx-1 commits when the scan stopped at a check that names no writer.
+func (pt *poolTask) rerunStale(blocker int, scanned bool) bool {
+	if !scanned {
+		return pt.rerunAfterPredecessor()
+	}
+	return pt.rerunAfter(blocker)
+}
+
 func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 	be, tv := pt.be, pt.tv
 	defer func() {
@@ -207,9 +216,9 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			}
 			pt.next = psRun
 		case psRecheck:
-			valid, _, blocker := be.selfLoopEvaluate(tv, pt.result)
+			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
-				if !pt.rerunAfter(blocker) {
+				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
 				continue
@@ -270,9 +279,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	be.selfLoopFlush(tv.version, result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
-	valid, target, blocker := be.selfLoopEvaluate(tv, result)
+	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
-		return pt.rerunAfter(blocker)
+		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
 }

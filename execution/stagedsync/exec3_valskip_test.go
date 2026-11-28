@@ -51,7 +51,7 @@ func newArrivalExecutor(t *testing.T) (*blockExecutor, *exec.TxResult) {
 	}
 	tv := &taskVersion{execTask: &execTask{index: arrivalReader + 1}, version: state.Version{TxIndex: arrivalReader}}
 	res := &exec.TxResult{TxIn: rs}
-	valid, _, _ := be.selfLoopEvaluate(tv, res)
+	valid, _, _, _ := be.selfLoopEvaluate(tv, res)
 	require.True(t, valid)
 	return be, res
 }
@@ -72,6 +72,5 @@ func TestArrivalValidRejectsStaleRead(t *testing.T) {
 	t.Cleanup(func() { dbg.AssertEnabled = prev })
 	be, _ := newArrivalExecutor(t)
 	writeBalanceBelowReader(be.versionMap)
-	valid, _ := be.validateNow(arrivalReader)
-	require.False(t, valid)
+	require.False(t, be.validateNow(arrivalReader))
 }

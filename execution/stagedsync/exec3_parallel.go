@@ -1789,15 +1789,15 @@ func (be *blockExecutor) taskIndexOf(versionTxIndex int) int {
 // returns the commit target (task-index space) the tx must reach to be stable — the
 // highest task it actually read from, so it can commit as soon as those deps commit,
 // out of order rather than behind the whole linear prefix. valid=false forces
-// re-exec; blocker is the highest stale writer to wait for.
-func (be *blockExecutor) selfLoopEvaluate(tv *taskVersion, result *exec.TxResult) (valid bool, target int, blocker int) {
+// re-exec; blocker is the highest stale writer to wait for, and scanned=false means
+// a check that names no writer stopped the scan, so the re-run waits for tx-1.
+func (be *blockExecutor) selfLoopEvaluate(tv *taskVersion, result *exec.TxResult) (valid bool, target int, blocker int, scanned bool) {
 	stale, blocker, scanned := be.staleReadSet(tv.version.TxIndex, result.TxIn)
 	if stale {
-		if blocker == -1 || !scanned {
-			// No writer named, or the scan stopped at a check that names none: take the
-			// highest in-flight ESTIMATE writer so the caller waits for it — re-executing
-			// now would re-read the estimate and busy-loop. Validation also cross-checks
-			// the account's AddressPath and SelfDestructPath.
+		if blocker == -1 && scanned {
+			// No writer named: take the highest in-flight ESTIMATE writer so the caller
+			// waits for it — re-executing now would re-read the estimate and busy-loop.
+			// Validation also cross-checks the account's AddressPath and SelfDestructPath.
 			noteEstimate := func(a accounts.Address, p state.AccountPath, k accounts.StorageKey) {
 				rr := be.versionMap.ReadStatus(a, p, k, tv.version.TxIndex)
 				if rr.Status() == state.MVReadResultDependency {
@@ -1813,7 +1813,7 @@ func (be *blockExecutor) selfLoopEvaluate(tv *taskVersion, result *exec.TxResult
 				return true
 			})
 		}
-		return false, -1, blocker
+		return false, -1, blocker, scanned
 	}
 	target = -1
 	result.TxIn.EachHeader(func(hdr state.ReadHeader) bool {
@@ -1825,7 +1825,7 @@ func (be *blockExecutor) selfLoopEvaluate(tv *taskVersion, result *exec.TxResult
 		}
 		return true
 	})
-	return true, target, -1
+	return true, target, -1, true
 }
 
 // blockRequest is the commitment calculator's per-block heads-up, sent on its own
@@ -2911,7 +2911,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
 			dirty := be.revalidate[tx]
 			if dirty || dbg.AssertEnabled {
-				if valid, _ := be.validateNow(txVersion.TxIndex); !valid {
+				if !be.validateNow(txVersion.TxIndex) {
 					if !dirty {
 						panic(fmt.Sprintf("revalidate oracle: clean tx %d failed finalize re-validation", tx))
 					}
@@ -3134,7 +3134,7 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 			continue
 		}
 		txVersion := txResult.Task.Version()
-		valid, blocker := be.validateNow(txVersion.TxIndex)
+		valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
 		if valid {
 			continue
 		}
@@ -3178,7 +3178,17 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 	return slices.Sorted(maps.Keys(set))
 }
 
-func (be *blockExecutor) validateNow(txIdx int) (bool, int) {
+func (be *blockExecutor) validateNow(txIdx int) bool {
+	return be.versionMap.ValidateVersion(txIdx, be.blockIO,
+		func(rv, wv state.Version) state.VersionValidity {
+			if rv != wv {
+				return state.VersionInvalid
+			}
+			return state.VersionValid
+		}, false, "") == state.VersionValid
+}
+
+func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
 	stale, blocker, scanned := be.staleReadSet(txIdx, be.blockIO.ReadSet(txIdx))
 	if !scanned || blocker < 0 {
 		blocker = be.taskIndexOf(txIdx) - 1
@@ -3194,7 +3204,6 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 			if rv == wv {
 				return state.VersionValid
 			}
-			stale = true
 			// A same-writer re-publication (same TxIndex, new incarnation) names no
 			// blocker: parking would wait on a writer that will just re-publish, so
 			// re-execute at once — the new value is already published. Only a version
@@ -3209,10 +3218,9 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 				}
 				blocker = b
 			}
-			return state.VersionValid
+			return state.VersionStale
 		}, false, "")
-	scanned = v == state.VersionValid
-	return stale || !scanned, blocker, scanned
+	return v != state.VersionValid, blocker, v == state.VersionValid || v == state.VersionStale
 }
 
 // runDepOrderValidation is the dependency-ordered validation pass. It finalizes the
@@ -3242,7 +3250,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 
 			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
 			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateNow(txVersion.TxIndex)
+			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader

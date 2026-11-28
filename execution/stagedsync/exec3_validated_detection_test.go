@@ -590,7 +590,7 @@ func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {
 	be.versionMap.FlushWrites(stale, false)
 	be.versionMap.MarkWritesValidated(stale, nil)
 
-	valid, blocker := be.validateNow(3)
+	valid, blocker := be.validateWithBlocker(3)
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "the blocker must be the highest stale writer, not the first one the scan meets")
 }
@@ -614,7 +614,7 @@ func TestValidateNowNamesTheReadsOwnEstimateWriter(t *testing.T) {
 	be.blockIO.RecordWrites(state.Version{TxIndex: 1, Incarnation: 1}, rerun)
 	be.versionMap.FlushWrites(rerun, false)
 
-	valid, blocker := be.validateNow(3)
+	valid, blocker := be.validateWithBlocker(3)
 	require.False(t, valid)
 	require.Equal(t, 1, blocker, "a read whose own writer is re-running must wait for that writer")
 }
@@ -635,7 +635,7 @@ func TestSelfLoopEvaluateNamesHighestEstimateWriter(t *testing.T) {
 	be.versionMap.FlushWrites(high, false)
 	tv := &taskVersion{execTask: be.tasks[3], version: state.Version{BlockNum: 1, TxIndex: 3}}
 
-	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: reads})
+	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: reads})
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "a run that read two estimates must wait for the higher writer")
 }
@@ -654,9 +654,30 @@ func TestValidateNowWaitsForPredecessorWhenAnUnnamedCheckFails(t *testing.T) {
 	be.versionMap.FlushWrites(validated, false)
 	be.versionMap.MarkWritesValidated(validated, nil)
 
-	valid, blocker := be.validateNow(3)
+	valid, blocker := be.validateWithBlocker(3)
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "a scan stopped by a check that names no writer must fall back to tx-1")
+}
+
+func TestSelfLoopWaitsForPredecessorCommitWhenAnUnnamedCheckFails(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	be.versionMap = state.NewVersionMap(nil)
+	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -1}})
+	reads.SetHeader(addrB, state.NoncePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
+	validated := newWS().bal(addrA, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
+	be.versionMap.FlushWrites(validated, false)
+	be.versionMap.MarkWritesValidated(validated, nil)
+	pt := newPoolUnitTask(be, 3)
+	pt.next = psRecheck
+	pt.result = &exec.TxResult{TxIn: reads}
+
+	pt.step(pe.pool, nil)
+
+	require.Empty(t, be.wakeValidated[0], "a scan stopped by a check that names no writer must not wait for the writer it saw first")
+	require.Equal(t, []*poolTask{pt}, be.wakeAt[2], "a scan stopped by a check that names no writer must wait for tx-1 to commit")
 }
 
 func TestValidateNowWaitsForTheWriterThatDroppedTheRead(t *testing.T) {
@@ -673,7 +694,7 @@ func TestValidateNowWaitsForTheWriterThatDroppedTheRead(t *testing.T) {
 	be.versionMap.FlushWrites(low, false)
 	be.versionMap.MarkWritesValidated(low, nil)
 
-	valid, blocker := be.validateNow(3)
+	valid, blocker := be.validateWithBlocker(3)
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "a read whose writer dropped the write must wait for that writer")
 }
