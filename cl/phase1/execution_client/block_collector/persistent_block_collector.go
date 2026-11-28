@@ -556,15 +556,6 @@ func (p *PersistentBlockCollector) decodeBlock(v []byte) (*types.Block, error) {
 	return types.NewBlockFromStorageWithBinaryTxs(executionPayload.BlockHash, header, txs, body.Transactions, nil, body.Withdrawals, bal), nil
 }
 
-// caseCMaxCachedAhead bounds how many blocks past the lowest cached
-// entry the gap-prune keeps in the cache while waiting for EL to catch
-// up via the snapshot-backed Execution stage. Anything beyond is
-// dropped to prevent unbounded growth if EL never catches up. Sized to
-// comfortably cover typical mode-B unwind soak depths (≤ 90k blocks
-// gap) without exhausting memory (~1 GB at ~100 KB/block). Declared as
-// a var so tests can override.
-var caseCMaxCachedAhead uint64 = 16384
-
 // pruneStaleCachedBlocks reconciles the cached beacon-block queue against
 // the EL's current head. Three cases on the entry seeked to (elHead+1):
 //
@@ -581,9 +572,10 @@ var caseCMaxCachedAhead uint64 = 16384
 // through the snapshot-backed blocks. On the next Flush the gap has
 // closed (or shrunk past Case-B) and InsertBlocks proceeds normally.
 //
-// An upper-bound trim deletes cached entries past firstPast +
-// caseCMaxCachedAhead so the queue can't grow without bound if EL never
-// catches up.
+// Nothing is dropped. The collector is the only holder of the blocks it
+// caches — Caplin appends at the live tip and never re-walks a collected
+// slot — so trimming the run to bound its size leaves a hole the EL
+// cannot cross and nothing refills.
 //
 // Idempotent and cheap on the steady-state path (Case A returns
 // immediately after one cursor Seek; Case B does one comparison).
@@ -614,11 +606,10 @@ func (p *PersistentBlockCollector) pruneStaleCachedBlocks(ctx context.Context) e
 
 	var (
 		firstPast    uint64
-		trimmedTail  int
 		lowestCached *types.Block
 	)
-	if err := p.db.Update(ctx, func(tx kv.RwTx) error {
-		cursor, err := tx.RwCursor(kv.Headers)
+	if err := p.db.View(ctx, func(tx kv.Tx) error {
+		cursor, err := tx.Cursor(kv.Headers)
 		if err != nil {
 			return err
 		}
@@ -645,33 +636,13 @@ func (p *PersistentBlockCollector) pruneStaleCachedBlocks(ctx context.Context) e
 			return fmt.Errorf("pruneStaleCachedBlocks: decode lowest cached block: %w", decErr)
 		}
 		lowestCached = block
-		// Trim the tail past firstPast + caseCMaxCachedAhead to bound
-		// memory growth while EL catches up.
-		trimAt := firstPast + caseCMaxCachedAhead
-		trimCutoff := make([]byte, 8)
-		binary.BigEndian.PutUint64(trimCutoff, trimAt)
-		k2, _, err := cursor.Seek(trimCutoff)
-		if err != nil {
-			return err
-		}
-		for ; k2 != nil; k2, _, err = cursor.Next() {
-			if err != nil {
-				return err
-			}
-			if err := cursor.DeleteCurrent(); err != nil {
-				return err
-			}
-			trimmedTail++
-		}
 		return nil
 	}); err != nil {
 		return err
 	}
 	if lowestCached != nil {
-		gap := firstPast - elHead
 		p.logger.Info("[BlockCollector] gap-prune Case C: FCU nudge",
-			"elHead", elHead, "firstPast", firstPast, "gap", gap,
-			"trimmedTail", trimmedTail, "trimAt", firstPast+caseCMaxCachedAhead)
+			"elHead", elHead, "firstPast", firstPast, "gap", firstPast-elHead)
 		// Fire FCU at the lowest cached block's hash so EL's
 		// engineapi initialCycle path runs the Execution stage
 		// forward through snapshot-backed blocks until the gap closes.

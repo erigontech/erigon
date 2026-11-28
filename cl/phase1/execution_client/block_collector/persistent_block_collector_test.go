@@ -618,23 +618,21 @@ func TestPruneCaseC_FCUNudgePreservesCache(t *testing.T) {
 		"FCU target must be the lowest cached block's hash so engineapi initialCycle drives Execution forward to it")
 }
 
-// TestPruneCaseC_TrimsCacheTailPastMaxAhead pins the upper-bound
-// guard: if the cache grows past firstPast + caseCMaxCachedAhead (EL
-// not catching up), the tail is trimmed to bound memory growth.
-func TestPruneCaseC_TrimsCacheTailPastMaxAhead(t *testing.T) {
-	const elHead = uint64(100)
-	// Use a tiny cap for the test so we don't have to add 16k+ blocks.
-	origMax := caseCMaxCachedAhead
-	caseCMaxCachedAhead = 3
-	t.Cleanup(func() { caseCMaxCachedAhead = origMax })
-
+// Case C must keep the whole cached run, however far it reaches past the EL's
+// head. The collector is the only holder of those blocks: Caplin appends at the
+// live tip and never re-walks a slot it has already collected, so a row dropped
+// here is a hole in the chain that nothing refills, and the EL wedges on the
+// missing parent when it finally gets there.
+func TestPruneCaseC_KeepsTheWholeCachedRun(t *testing.T) {
+	const (
+		elHead = uint64(100)
+		first  = uint64(200)
+		last   = first + 20_000
+	)
 	h := pruneCaseCTestHarness(t, elHead)
 
-	// 6 cached blocks at 200..205. With cap=3, blocks 200,201,202,203
-	// are kept (firstPast=200, trimAt=200+3=203 inclusive on Seek);
-	// blocks 204,205 trimmed.
 	var prev common.Hash = common.HexToHash("0xdead")
-	for n := uint64(200); n <= 205; n++ {
+	for n := first; n <= last; n++ {
 		bb := makeBeaconBlock(t, n, 'a', prev)
 		require.NoError(t, h.collector.AddBlock(bb))
 		prev = blockHash(bb)
@@ -642,16 +640,9 @@ func TestPruneCaseC_TrimsCacheTailPastMaxAhead(t *testing.T) {
 
 	require.NoError(t, h.collector.pruneStaleCachedBlocks(t.Context()))
 
-	// firstPast + cap = 200 + 3 = 203 is the trim threshold; the Seek
-	// hits 203 first and deletes everything from there onward.
-	// Expected survivors: 200, 201, 202 (3 rows).
-	require.Equal(t, 3, countRowsAtOrAbove(t, h.collector.db, 200),
-		"trim cap must keep exactly cap blocks: 200..(200+cap-1)")
-	require.Equal(t, 0, countRowsAtOrAbove(t, h.collector.db, 203),
-		"rows past firstPast + cap must be trimmed (cap=3 means rows ≥ 203 deleted)")
-
-	// FCU still fires at the lowest cached block.
-	require.Len(t, h.fcuHeads, 1)
+	require.Equal(t, int(last-first+1), countRowsAtOrAbove(t, h.collector.db, first),
+		"a cached run far ahead of the EL is still the only copy of those blocks")
+	require.Len(t, h.fcuHeads, 1, "Case C must fire exactly one FCU nudge per prune cycle")
 }
 
 // TestFlushFCUAssertsHeadOnly pins that the collector's forkchoice updates
