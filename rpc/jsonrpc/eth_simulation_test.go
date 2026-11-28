@@ -115,8 +115,8 @@ func TestCountStorageSlotsCountsSimulatedAndBaseSlotsOnce(t *testing.T) {
 	}
 	require.NoError(t, putDel.DomainDel(kv.StorageDomain, key(5), 7, []byte{9}))
 	newSim := func() *simulator {
-		touched := storageKeys{accounts.InternKey(common.Hash{31: 2}), accounts.InternKey(common.Hash{31: 4}), accounts.InternKey(common.Hash{31: 2}), accounts.InternKey(common.Hash{31: 5})}
-		return &simulator{touchedKeys: keysByAccount{accounts.InternAddress(addr): touched}}
+		live := map[accounts.StorageKey]struct{}{accounts.InternKey(common.Hash{31: 2}): {}, accounts.InternKey(common.Hash{31: 4}): {}, accounts.InternKey(common.Hash{31: 5}): {}}
+		return &simulator{liveSlots: map[accounts.Address]map[accounts.StorageKey]struct{}{accounts.InternAddress(addr): live}}
 	}
 
 	require.NoError(t, newSim().countStorageSlots(t.Context(), addr[:], sd, rwTx, false, 2, 3))
@@ -156,7 +156,7 @@ func TestCountStorageSlotsSkipsBaseSlotsTheSimulationCleared(t *testing.T) {
 	t.Cleanup(sd.Close)
 	require.NoError(t, sd.AsPutDel(rwTx).DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 1}), 6, []byte{1}))
 	for _, latest := range []bool{true, false} {
-		sim := &simulator{touchedKeys: keysByAccount{accounts.InternAddress(addr): storageKeys{accounts.InternKey(common.Hash{31: 1})}}}
+		sim := &simulator{liveSlots: map[accounts.Address]map[accounts.StorageKey]struct{}{accounts.InternAddress(addr): {accounts.InternKey(common.Hash{31: 1}): {}}}}
 		require.NoError(t, sim.countStorageSlots(t.Context(), addr[:], sd, rwTx, latest, 2, 2), "latest=%t", latest)
 		require.Equal(t, 2, sim.removedSlots, "latest=%t", latest)
 	}
@@ -196,12 +196,14 @@ func TestHistoricalRemovalSkipsHeadOnlySlots(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(sd.Close)
 
-			sim := &simulator{touchedKeys: keysByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
-			hist := &simulationPutDel{TemporalPutDel: sd.AsPutDel(rwTx), view: newSimulationIntraBlockStateReader(rwTx, sd, 2), touched: sim.touchedKeys, sweptStorage: sim.sweptStorage}
-			bound := &storageBoundPutDel{TemporalPutDel: hist, count: func(a []byte) error {
-				return sim.countStorageSlots(t.Context(), a, sd, rwTx, false, 2, 1)
-			}}
-			require.NoError(t, tc.remove(state.NewWriter(bound, nil, 10), accounts.InternAddress(addr)))
+			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: map[accounts.Address]map[accounts.StorageKey]struct{}{}, sweptStorage: map[accounts.Address]struct{}{}}
+			hist := &simulationPutDel{
+				TemporalPutDel: sd.AsPutDel(rwTx), ctx: t.Context(), view: newSimulationIntraBlockStateReader(rwTx, sd, 2),
+				touched: sim.touchedKeys, live: sim.liveSlots, sweptStorage: sim.sweptStorage, count: func(a []byte) error {
+					return sim.countStorageSlots(t.Context(), a, sd, rwTx, false, 2, 1)
+				},
+			}
+			require.NoError(t, tc.remove(state.NewWriter(hist, nil, 10), accounts.InternAddress(addr)))
 			for slot := byte(1); slot <= 2; slot++ {
 				_, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
 				require.False(t, ok, "slot %d exists only at head", slot)
@@ -265,21 +267,24 @@ func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 
 			walks := 0
 			tx := storageWalkCountingTx{TemporalTx: rwTx, walks: &walks}
-			sim := &simulator{touchedKeys: keysByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: map[accounts.Address]map[accounts.StorageKey]struct{}{}, sweptStorage: map[accounts.Address]struct{}{}}
 			putDel := &simulationPutDel{
 				TemporalPutDel: sd.AsPutDel(tx),
+				ctx:            t.Context(),
 				view:           newSimulationIntraBlockStateReader(tx, sd, 2),
 				latest:         latest,
 				touched:        sim.touchedKeys,
+				live:           sim.liveSlots,
 				sweptStorage:   sim.sweptStorage,
+				count: func(a []byte) error {
+					return sim.countStorageSlots(t.Context(), a, sd, tx, latest, 2, maxSimRemovedSlots)
+				},
 			}
-			bound := &storageBoundPutDel{TemporalPutDel: putDel, count: func(a []byte) error {
-				return sim.countStorageSlots(t.Context(), a, sd, tx, latest, 2, maxSimRemovedSlots)
-			}}
-			w := newDiffTrackingWriter(bound, 10, sim.touchedKeys)
+			w := newDiffTrackingWriter(putDel, 10, sim.touchedKeys, sim.liveSlots)
 			for removal := range 3 {
 				require.NoError(t, w.WriteAccountStorage(interned, 1, accounts.InternKey(common.Hash{31: 9}), uint256.Int{}, *uint256.NewInt(9)))
 				require.NoError(t, w.DeleteAccount(interned, nil))
+				require.NotContains(t, sim.liveSlots, interned, "removal %d", removal)
 				for _, slot := range []byte{1, 2, 3, 9} {
 					v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
 					require.True(t, ok && len(v) == 0, "removal %d: slot %d is not removed", removal, slot)
@@ -306,8 +311,38 @@ func TestCountStorageSlotsCountsRemovedSlotsOnce(t *testing.T) {
 	require.Equal(t, 2, sim.removedSlots)
 }
 
-// Every write that removes all of an account's slots is counted before it runs, and a refused one leaves them.
-func TestStorageBoundPutDelCountsBeforeRemoving(t *testing.T) {
+// A cancelled request stops the count and the removal, also when no stored slot is walked.
+func TestStorageRemovalStopsOnCanceledContext(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr, empty := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
+	interned := accounts.InternAddress(addr)
+	putSlots(t, sd.AsPutDel(rwTx), addr, 2)
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(sd.Close)
+	require.NoError(t, sd.AsPutDel(rwTx).DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 9}), []byte{9}, 6, nil))
+	live := map[accounts.Address]map[accounts.StorageKey]struct{}{interned: {accounts.InternKey(common.Hash{31: 9}): {}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.ErrorIs(t, (&simulator{}).countStorageSlots(ctx, empty[:], sd, rwTx, false, 2, 10), context.Canceled, "no stored slots")
+	require.ErrorIs(t, visitSimulatedSlots(ctx, sd, interned, live[interned], func(_, _ []byte) bool { return true }), context.Canceled)
+
+	putDel := &simulationPutDel{
+		TemporalPutDel: sd.AsPutDel(rwTx), ctx: ctx, view: newSimulationIntraBlockStateReader(rwTx, sd, 2),
+		touched: keysByAccount{}, live: map[accounts.Address]map[accounts.StorageKey]struct{}{}, sweptStorage: map[accounts.Address]struct{}{},
+		count: func([]byte) error { return nil },
+	}
+	require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled, "the walk of the base block's slots")
+	_, _, removed := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 1}))
+	require.False(t, removed)
+}
+
+// Every write that removes all of an account's slots is counted before it runs, and a refused one leaves them, and
+// for an account delete also its code.
+func TestSimulationPutDelCountsBeforeRemoving(t *testing.T) {
 	t.Parallel()
 	addr := common.HexToAddress("0xaa")
 	interned := accounts.InternAddress(addr)
@@ -326,8 +361,8 @@ func TestStorageBoundPutDelCountsBeforeRemoving(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-			putDel := sd.AsPutDel(rwTx)
-			putSlots(t, putDel, addr, 2)
+			putSlots(t, sd.AsPutDel(rwTx), addr, 2)
+			require.NoError(t, sd.AsPutDel(rwTx).DomainPut(kv.CodeDomain, addr[:], []byte{0x60}, 1, nil))
 			countSlots := func() int {
 				n := 0
 				require.NoError(t, sd.IteratePrefix(kv.StorageDomain, addr[:], rwTx, func([]byte, []byte) (bool, error) {
@@ -338,16 +373,24 @@ func TestStorageBoundPutDelCountsBeforeRemoving(t *testing.T) {
 			}
 			refused := errors.New("refused")
 			var counted [][]byte
-			bound := &storageBoundPutDel{TemporalPutDel: putDel, count: func(a []byte) error {
-				counted = append(counted, a)
-				return refused
-			}}
-			require.ErrorIs(t, tc.remove(state.NewWriter(bound, nil, 2)), refused)
+			putDel := &simulationPutDel{
+				TemporalPutDel: sd.AsPutDel(rwTx), ctx: t.Context(), view: newSimulationIntraBlockStateReader(rwTx, sd, 0),
+				latest: true, touched: keysByAccount{}, live: map[accounts.Address]map[accounts.StorageKey]struct{}{}, sweptStorage: map[accounts.Address]struct{}{},
+				count: func(a []byte) error {
+					counted = append(counted, a)
+					return refused
+				},
+			}
+			require.ErrorIs(t, tc.remove(state.NewWriter(putDel, nil, 2)), refused)
 			require.Equal(t, [][]byte{addr[:]}, counted)
 			require.Equal(t, 2, countSlots())
+			if tc.name == "delete account" {
+				code, _, _ := sd.GetMemBatch().GetLatest(kv.CodeDomain, addr[:])
+				require.NotEmpty(t, code, "a refused count removed the code")
+			}
 
-			bound.count = func([]byte) error { return nil }
-			require.NoError(t, tc.remove(state.NewWriter(bound, nil, 2)))
+			putDel.count = func([]byte) error { return nil }
+			require.NoError(t, tc.remove(state.NewWriter(putDel, nil, 2)))
 			require.Zero(t, countSlots())
 		})
 	}
