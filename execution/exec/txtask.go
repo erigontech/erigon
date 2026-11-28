@@ -44,27 +44,6 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-// Executable is a task's runnable aspect: the state transition. TxTask is the sole
-// production implementation; executor unit tests supply their own (op-replay
-// scheduler simulation, worker cancellation) by embedding *TxTask for the config and
-// overriding Execute. It is the one extensibility point the executor needs.
-type Executable interface {
-	Execute(evm *vm.EVM,
-		engine rules.Engine,
-		genesis *types.Genesis,
-		ibs *state.TransactionState,
-		chainConfig *chain.Config,
-		chainReader rules.ChainReader,
-		dirs datadir.Dirs) *TxResult
-
-	// Reset configures evm/ibs for this task before Execute; a test wrapper may
-	// override it to inject a reset failure.
-	Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *calltracer.CallTracer) error
-
-	// Task returns the concrete per-transaction config this runnable executes.
-	Task() *TxTask
-}
-
 // TxResult is the ouput of the task execute process
 type TxResult struct {
 	*TxTask
@@ -181,48 +160,61 @@ type BlockResult struct {
 
 type ApplyMessage func(evm *vm.EVM, msg protocol.Message, gp *protocol.GasPool, refunds bool, gasBailout bool) (*evmtypes.ExecutionResult, error)
 
-// TxTask is one transaction, or the init or end of a block, run by an execution worker.
-type TxTask struct {
-	TxNum            uint64
-	TxIndex          int // -1 for block initialisation
-	Header           *types.Header
-	Txs              types.Transactions
-	Uncles           []*types.Header
-	Withdrawals      types.Withdrawals
-	EvmBlockContext  evmtypes.BlockContext
-	HistoryExecution bool // use history reader for that txn instead of state reader
+// BlockContext is the per-block configuration shared by every task of a block: the
+// immutable block inputs, the execution mode, and the block's shared store. It is
+// built once and embedded (by pointer) into each TxTask, and so into each TxResult,
+// giving a config -> task -> result flow without copying the block fields per tx.
+type BlockContext struct {
+	Header          *types.Header
+	Txs             types.Transactions
+	Uncles          []*types.Header
+	Withdrawals     types.Withdrawals
+	EvmBlockContext evmtypes.BlockContext
+	// HistoryExecution routes reads through the history reader (catch-up before the
+	// committed txNum) instead of the state reader.
+	HistoryExecution bool
 
-	Tracer *calltracer.CallTracer
 	Hooks  *tracing.Hooks
 	Config *chain.Config
 	Engine rules.Engine
 	Logger log.Logger
-	Trace  bool
 
-	// Index, Incarnation, DeferFinalization and BlockState are the parallel
-	// executor's per-dispatch fields; zero/nil on serial, historical and standalone
-	// runs. DeferFinalization, when set, defers fee calculation and PostApplyMessage
-	// to the apply loop and carries the read-dependency verdict.
-	Index             int
-	Incarnation       state.Incarnation
+	// DeferFinalization selects the parallel execution mode: fee calculation and
+	// PostApplyMessage are deferred to the apply loop and the read-dependency verdict
+	// is carried out of Execute.
 	DeferFinalization bool
 	// BlockState is the block's shared store the per-run state is constructed over,
 	// or nil for a standalone run that uses a private store.
 	BlockState *state.BlockState
 
+	rules *chain.Rules
+}
+
+// TxTask is one transaction, or the init or end of a block, run by an execution worker.
+type TxTask struct {
+	*BlockContext
+	TxNum   uint64
+	TxIndex int // -1 for block initialisation
+
+	Tracer *calltracer.CallTracer
+	Trace  bool
+
+	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
+	// serial, historical and standalone runs.
+	Index       int
+	Incarnation state.Incarnation
+
 	message      *types.Message
 	signer       *types.Signer
 	dependencies []int
-	rules        *chain.Rules
 }
 
-// Task implements Executable: TxTask is its own config.
-func (t *TxTask) Task() *TxTask { return t }
-
-// SetDependencies presets the predecessor task indexes Dependencies returns, instead
-// of deriving them from the engine. Used by executor unit tests to drive the
-// scheduler's dependency handling with a fixed conflict graph.
-func (t *TxTask) SetDependencies(d []int) { t.dependencies = d }
+// NewTask builds the per-transaction task the executor runs: the shared block config
+// plus this tx's position. The executor constructs tasks this way as it initializes a
+// block, so TxTask is never assembled field-by-field outside the exec package.
+func (bc *BlockContext) NewTask(txNum uint64, txIndex int) *TxTask {
+	return &TxTask{BlockContext: bc, TxNum: txNum, TxIndex: txIndex}
+}
 
 func (t *TxTask) compare(other *TxTask) int {
 	switch {
@@ -480,6 +472,14 @@ func (t *TxTask) Execute(evm *vm.EVM,
 ) *TxResult {
 	var result TxResult
 
+	if t.DeferFinalization {
+		// Don't run PostApplyMessage during the state transition; the apply loop
+		// handles it in finalize.
+		postApplyMessage := evm.Context.PostApplyMessage
+		evm.Context.PostApplyMessage = nil
+		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+	}
+
 	ibs.SetTrace(t.Trace)
 
 	rules := t.Rules()
@@ -596,6 +596,13 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		} else {
 			result.TxIn = ibs.Reads()
 		}
+	}
+
+	if t.DeferFinalization {
+		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
+		// mid-execution-changed value and must re-execute once that predecessor commits
+		// — a scheduler verdict, not an execution error.
+		result.Dep = ibs.DepTxIndex()
 	}
 
 	return &result

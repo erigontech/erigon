@@ -81,12 +81,14 @@ func TestHistoryTaskSeedsTheFirstTaskOrigin(t *testing.T) {
 			ibs := state.New(sr)
 			defer ibs.Close()
 			task := &exec.TxTask{
-				Header:     &types.Header{Number: *uint256.NewInt(1)},
-				TxNum:      blockStart + uint64(txIndex) + 1,
-				TxIndex:    -1,
-				Index:      txIndex - c.firstTask,
-				Logger:     log.New(),
-				BlockState: &state.BlockState{VersionMap: versionMap},
+				BlockContext: &exec.BlockContext{
+					Header:     &types.Header{Number: *uint256.NewInt(1)},
+					Logger:     log.New(),
+					BlockState: &state.BlockState{VersionMap: versionMap},
+				},
+				TxNum:   blockStart + uint64(txIndex) + 1,
+				TxIndex: -1,
+				Index:   txIndex - c.firstTask,
 			}
 			reader.SetTxNum(task.TxNum)
 			require.NoError(t, task.Reset(&vm.EVM{}, ibs, nil))

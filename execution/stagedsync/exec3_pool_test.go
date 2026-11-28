@@ -202,7 +202,7 @@ func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	pe.pool = newTaskPool(pe, nil)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
 	be.pool = pe.pool
-	pt := &poolTask{be: be, tv: &exec.TxTask{Index: 0}, next: psReexec, parked: true}
+	pt := &poolTask{be: be, tv: &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 0}, next: psReexec, parked: true}
 	be.poolTasks = []*poolTask{pt}
 
 	be.signalSelfLoopReexec(0, -1)
@@ -260,14 +260,14 @@ func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	be.poolTasks = make([]*poolTask, tasks)
 	be.runInc = make([]atomic.Int64, tasks)
 	for i := range tasks {
-		be.tasks = append(be.tasks, &exec.TxTask{TxIndex: i, Index: i})
+		be.tasks = append(be.tasks, &exec.TxTask{BlockContext: &exec.BlockContext{}, TxIndex: i, Index: i})
 	}
 	return pe, be
 }
 
 func newPoolUnitTask(be *blockExecutor, i int) *poolTask {
-	tv := *be.tasks[i].Task()
-	tv.Header = &types.Header{Number: *uint256.NewInt(1)}
+	tv := *be.tasks[i]
+	tv.BlockContext = &exec.BlockContext{Header: &types.Header{Number: *uint256.NewInt(1)}}
 	tv.TxIndex = i
 	pt := &poolTask{be: be, tv: &tv}
 	be.poolTasks[i] = pt

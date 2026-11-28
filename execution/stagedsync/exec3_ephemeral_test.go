@@ -292,13 +292,14 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 
 	be := &blockExecutor{
 		blockState: &state.BlockState{VersionMap: vm},
-		tasks:      []exec.Executable{&exec.TxTask{TxIndex: startTxIndex, Index: 0}},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: startTxIndex, Index: 0}},
 	}
 	// The reader is task (readerTxIndex - startTxIndex) in dense task-list space;
 	// selfLoopEvaluate reads tv.Index for the forward-dep guard.
 	tv := &exec.TxTask{
-		Index:   readerTxIndex - startTxIndex,
-		TxIndex: readerTxIndex,
+		BlockContext: &exec.BlockContext{},
+		Index:        readerTxIndex - startTxIndex,
+		TxIndex:      readerTxIndex,
 	}
 
 	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
@@ -326,9 +327,9 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 	})
 	be := &blockExecutor{
 		blockState: &state.BlockState{VersionMap: vm},
-		tasks:      []exec.Executable{&exec.TxTask{TxIndex: -1, Index: 0}},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
 	}
-	tv := &exec.TxTask{Index: 2, TxIndex: 1}
+	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 2, TxIndex: 1}
 
 	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid)

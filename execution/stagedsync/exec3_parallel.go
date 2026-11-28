@@ -1250,9 +1250,18 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 	var scheduleable *blockExecutor
 	var executor *blockExecutor
 
-	for i, txTask := range execRequest.tasks {
-		t := txTask.Task()
+	bc := execRequest.blockContext
+	txCount := len(bc.Txs)
+	i := 0
+	for txIndex := -1; txIndex <= txCount; txIndex++ {
+		txNum := execRequest.firstTxNum + uint64(txIndex+1)
+		// Catch-up: skip tasks already executed before the resume point.
+		if txNum > 0 && txNum <= execRequest.initialTxNum {
+			continue
+		}
+		t := bc.NewTask(txNum, txIndex)
 		t.Index = i
+		t.Trace = dbg.TraceTx(execRequest.blockNum, txIndex)
 
 		blockNum := t.Version().BlockNum
 
@@ -1269,9 +1278,13 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 					executor.coinbase = accounts.InternAddress(h.Coinbase)
 				}
 			}
+			// Bind the block's shared store into the config once, and warm the rules
+			// cache single-threaded before workers race to read it.
+			bc.BlockState = executor.blockState
+			t.Rules()
 		}
 
-		executor.tasks = append(executor.tasks, txTask)
+		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
 			executor.blockState.SetBaseTxNum(t.Version().BlockStartTxNum())
 		}
@@ -1360,6 +1373,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 			executor = nil
 		}
+		i++
 	}
 
 	if scheduleable != nil {
@@ -1372,7 +1386,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 	if be.execStarted.IsZero() && be.blockState.HasBAL {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
-		first := be.tasks[0].Task()
+		first := be.tasks[0]
 		v := first.Version()
 		blockStartTxNum := v.BlockStartTxNum()
 		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
@@ -1785,7 +1799,7 @@ func (be *blockExecutor) dropUnwritten(version state.Version, prev, cur *state.W
 // task TxIndex. Without it a dependency's park target lands in versionMap space and
 // can exceed the frontier's reach on a partial block, deadlocking the worker.
 func (be *blockExecutor) taskIndexOf(versionTxIndex int) int {
-	return versionTxIndex - be.tasks[0].Task().TxIndex
+	return versionTxIndex - be.tasks[0].TxIndex
 }
 
 // selfLoopEvaluate validates tv's read-set against the versionMap and, when valid,
@@ -1875,14 +1889,8 @@ func (be *blockExecutor) isFeeRecipient(result *execResult) func(accounts.Addres
 	return func(addr accounts.Address) bool { return addr == be.coinbase || addr == burnt }
 }
 
-func (result *execResult) finalize(exe exec.Executable, cumulativeGasUsed uint64, firstLogIndex uint32, engine rules.Engine, vm *state.VersionMap, stateReader state.StateReader) (*types.Receipt, state.ReadSet, *state.WriteSet, error) {
+func (result *execResult) finalize(cumulativeGasUsed uint64, firstLogIndex uint32, engine rules.Engine, vm *state.VersionMap, stateReader state.StateReader) (*types.Receipt, state.ReadSet, *state.WriteSet, error) {
 	task := result.TxTask
-
-	// A synthetic test task is an Executable wrapper, not a plain *exec.TxTask; it
-	// carries no real transaction to finalize.
-	if _, isTx := exe.(*exec.TxTask); !isTx {
-		return nil, state.ReadSet{}, nil, nil
-	}
 
 	blockNum := task.Version().BlockNum
 	txIndex := task.Version().TxIndex
@@ -2405,11 +2413,15 @@ type execRequest struct {
 	blockHash  common.Hash
 	gasPool    *protocol.GasPool
 	accessList types.BlockAccessList
-	tasks      []exec.Executable
-	consumers  *resultStream
-	profile    bool
-	exhausted  *ErrLoopExhausted
-	balSidecar *types.BlockAccessListSidecar
+	// blockContext is the per-block config; the executor builds the block's tasks from
+	// it on init (txIndex -1..len(Txs)), skipping those at or below initialTxNum (catch-up).
+	blockContext *exec.BlockContext
+	firstTxNum   uint64
+	initialTxNum uint64
+	consumers    *resultStream
+	profile      bool
+	exhausted    *ErrLoopExhausted
+	balSidecar   *types.BlockAccessListSidecar
 }
 
 type blockExecutor struct {
@@ -2418,7 +2430,7 @@ type blockExecutor struct {
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
 
-	tasks   []exec.Executable
+	tasks   []*exec.TxTask
 	results []*execResult
 
 	// Execution tasks stores the state of each execution task
@@ -2629,7 +2641,7 @@ func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 			continue
 		}
 		for _, r := range readers {
-			if r.paths&paths != 0 && !be.revalidate[r.tx] && be.blockIO.ReadSet(be.tasks[r.tx].Task().TxIndex).DependsOnAt(ws, addr) {
+			if r.paths&paths != 0 && !be.revalidate[r.tx] && be.blockIO.ReadSet(be.tasks[r.tx].TxIndex).DependsOnAt(ws, addr) {
 				be.revalidate[r.tx] = true
 			}
 		}
@@ -2686,10 +2698,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 
 	var cumulativeGasUsed uint64
 	var firstLogIndex uint32
-	// Receipt offsets only exist for real chain txs; other task types (tests) carry
-	// no receipt. A real tx is a plain *exec.TxTask; a synthetic test task is a wrapper.
-	_, isChainTx := be.tasks[tx].(*exec.TxTask)
-	if isChainTx && txVersion.TxIndex > 0 && !txTask.IsBlockEnd() {
+	if txVersion.TxIndex > 0 && !txTask.IsBlockEnd() {
 		if tx > 0 {
 			// In-order finalization guarantees the previous regular tx already has its
 			// receipt; a miss would persist corrupted offsets, so fail loudly.
@@ -2745,7 +2754,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		}
 	}
 
-	_, addReads, finalizeWrites, err := txResult.finalize(be.tasks[tx], cumulativeGasUsed, firstLogIndex, pe.cfg.engine, be.blockState.VersionMap, *stateReader)
+	_, addReads, finalizeWrites, err := txResult.finalize(cumulativeGasUsed, firstLogIndex, pe.cfg.engine, be.blockState.VersionMap, *stateReader)
 	if err != nil {
 		return nil, err
 	}
@@ -2795,7 +2804,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 	for tx := be.coinbaseFlushedUpTo + 1; tx <= maxValidated; tx++ {
 		// Use the validated snapshot, not be.results[tx]: a concurrent worker may
 		// have overwritten be.results[tx] with a later incarnation between passes.
-		txTask := be.tasks[tx].Task()
+		txTask := be.tasks[tx]
 		txResult := be.finalizedResults[tx]
 		txVersion := txResult.TxTask.Version()
 
@@ -2986,13 +2995,13 @@ func (be *blockExecutor) checkWaitTarget(tx, target int) {
 	if target >= len(be.tasks) {
 		panic(fmt.Sprintf("[self-loop] block %d: park target %d out of task range [-1,%d) for task %d — "+
 			"a dependency reached requeueAt in versionMap space (missing taskIndexOf translation); "+
-			"block start TxIndex=%d", be.blockNum, target, len(be.tasks), tx, be.tasks[0].Task().TxIndex))
+			"block start TxIndex=%d", be.blockNum, target, len(be.tasks), tx, be.tasks[0].TxIndex))
 	}
 	// Invariant: a task never waits for a HIGHER task — a forward dependency the
 	// in-order frontier can never satisfy (deadlock). Fail loud.
 	if target > tx {
 		panic(fmt.Sprintf("[self-loop] block %d: task %d waiting for HIGHER target %d (forward dependency — invariant violation); "+
-			"block start TxIndex=%d", be.blockNum, tx, target, be.tasks[0].Task().TxIndex))
+			"block start TxIndex=%d", be.blockNum, tx, target, be.tasks[0].TxIndex))
 	}
 }
 
@@ -3006,13 +3015,13 @@ func (be *blockExecutor) checkWaitTarget(tx, target int) {
 func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites *state.WriteSet) {
 	// be.tasks / status lists are keyed by task index; be.blockIO by block-level
 	// TxIndex. They differ by the block's leading system tx, so blockIO reads map
-	// through be.tasks[i].Task.Version().TxIndex.
-	newWrites := be.blockIO.WriteSet(be.tasks[changedTx].Task().TxIndex)
+	// through be.tasks[i].TxIndex.
+	newWrites := be.blockIO.WriteSet(be.tasks[changedTx].TxIndex)
 	for _, tx := range be.revalCandidates(changedTx, newWrites, oldWrites) {
 		if !be.validateTasks.checkComplete(tx) || be.publishTasks.checkComplete(tx) {
 			continue
 		}
-		rs := be.blockIO.ReadSet(be.tasks[tx].Task().TxIndex)
+		rs := be.blockIO.ReadSet(be.tasks[tx].TxIndex)
 		hasDep := state.HasReadDep(newWrites, rs) || (oldWrites != nil && state.HasReadDep(oldWrites, rs))
 		// A task past the coinbase/finalize frontier is final: un-committing it would
 		// leave coinbaseFlushedUpTo ahead of maxValidated and the sweep could never
@@ -3146,7 +3155,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				// continues on them (early break) but they stay revertible until the
 				// in-order seal promotes them to Done. System and block-end txs are
 				// seal-exempt and final now.
-				if txVersion.TxIndex < 0 || be.tasks[tx].Task().IsBlockEnd() {
+				if txVersion.TxIndex < 0 || be.tasks[tx].IsBlockEnd() {
 					be.blockState.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
 				} else {
 					be.blockState.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
@@ -3282,7 +3291,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 		for i := 0; i < len(toPublish); i++ {
 			tx := toPublish[i]
-			task := be.tasks[tx].Task()
+			task := be.tasks[tx]
 			// Use the finalized snapshot — be.results[tx] may have been
 			// overwritten by a later incarnation from a concurrent worker.
 			result := be.finalizedResults[tx]
@@ -3323,8 +3332,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 
 			// The final task's sets are recorded again at block end, so it is left to the block result.
-			finalIndex := be.tasks[len(be.tasks)-1].Task().TxIndex
-			if (task.Rules().IsAmsterdam || pe.cfg.experimentalBAL) && be.tasks[0].Task().TxIndex == -1 {
+			finalIndex := be.tasks[len(be.tasks)-1].TxIndex
+			if (task.Rules().IsAmsterdam || pe.cfg.experimentalBAL) && be.tasks[0].TxIndex == -1 {
 				applyResult.txIO = be.blockIO
 				applyResult.balSealed = min(task.Version().TxIndex+2, finalIndex+1)
 			}
@@ -3352,9 +3361,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			deps = state.BuildDAG(be.blockIO, pe.logger)
 		}
 
-		isPartial := len(be.tasks) > 0 && be.tasks[0].Task().TxIndex != -1
+		isPartial := len(be.tasks) > 0 && be.tasks[0].TxIndex != -1
 
-		txTask := be.tasks[len(be.tasks)-1].Task()
+		txTask := be.tasks[len(be.tasks)-1]
 
 		var blockReceipts types.Receipts
 		for i := range be.results {
@@ -3370,14 +3379,12 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 		}
 
-		var header *types.Header
-		var txs types.Transactions
-		header = txTask.Header
-		txs = txTask.Txs
+		header := txTask.Header
+		txs := txTask.Txs
 
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
-			first := be.tasks[0].Task()
+			first := be.tasks[0]
 			startTxIndex := first.TxIndex
 			blockStartTxNum := first.BlockStartTxNum()
 			receiptsComplete = startTxIndex == 0
@@ -3426,8 +3433,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		var blockEndLogs []*types.Log
 		if be.blockNum > 0 {
 			lastResult := be.results[len(be.results)-1]
-			finalExe := be.tasks[len(be.tasks)-1]
-			finalTask := finalExe.Task()
+			finalTask := be.tasks[len(be.tasks)-1]
 			finalVersion := finalTask.Version()
 
 			pe.RLock()
@@ -3445,8 +3451,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			ibs.SetVersion(finalVersion.Incarnation)
 			ibs.StartAccessRecording()
 
-			if _, isTx := finalExe.(*exec.TxTask); isTx {
-				tt := lastResult.TxTask
+			if tt := finalTask; tt != nil {
 				// Syscalls share the main ibs so their writes land in
 				// ibs.VersionedWrites and reach finalizeWrites. A separate syscallIBS
 				// would strand those writes and never feed them to the commitment
@@ -3555,7 +3560,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			execStartedAt:    be.execStarted,
 			execEndedAt:      time.Now(),
 		}
-		if !isPartial && len(be.tasks) > 0 && commitmentdb.ParentReadsWanted() && !slices.ContainsFunc(be.tasks, func(t exec.Executable) bool { return t.Task().IsHistoric() }) {
+		if !isPartial && len(be.tasks) > 0 && commitmentdb.ParentReadsWanted() && !slices.ContainsFunc(be.tasks, func(t *exec.TxTask) bool { return t.IsHistoric() }) {
 			be.result.parentState = parentStateFromReads(be.blockIO)
 		}
 		return be.result, nil
@@ -3594,8 +3599,6 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 				break
 			}
 			be.execTasks.takeNextPending()
-			exe := be.tasks[nextTx]
-			tv := exe.Task()
 			isNextValidated := nextTx == maxValidated+1
 
 			// Re-execution reuses the existing pool task, so the scheduler must not
@@ -3606,10 +3609,9 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 				continue
 			}
 			be.selfLoopDispatched[nextTx] = true
-			tv.BlockState = be.blockState
-			tv.Incarnation = 0
-			tv.DeferFinalization = true
-			pe.dispatchPoolTask(be, exe)
+			// The task is already fully configured at build (Index set; the shared
+			// BlockContext carries BlockState and DeferFinalization).
+			pe.dispatchPoolTask(be, be.tasks[nextTx])
 			budget--
 
 			if !isNextValidated {

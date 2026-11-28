@@ -210,14 +210,16 @@ func (s *testFinalizeScenario) buildExecResult() *execResult {
 	blockNum := s.header.Number.Uint64()
 
 	txTask := &exec.TxTask{
-		Header:  s.header,
+		BlockContext: &exec.BlockContext{
+			Header: s.header,
+			Config: s.config,
+			Txs:    s.txs, // nil when scenario doesn't need TxMessage().From()
+			EvmBlockContext: evmtypes.BlockContext{
+				BlockNumber: blockNum,
+			},
+		},
 		TxNum:   1,
 		TxIndex: 0,
-		Config:  s.config,
-		Txs:     s.txs, // nil when scenario doesn't need TxMessage().From()
-		EvmBlockContext: evmtypes.BlockContext{
-			BlockNumber: blockNum,
-		},
 	}
 
 	txResult := &exec.TxResult{
@@ -280,11 +282,13 @@ func TestSignSelfSendTx_SmokeTestForScaffolding(t *testing.T) {
 	// TxMessage() — same path finalizeTxSimple uses.
 	header := &types.Header{Number: *uint256.NewInt(1)}
 	txTask := &exec.TxTask{
-		Header:  header,
+		BlockContext: &exec.BlockContext{
+			Header: header,
+			Config: config,
+			Txs:    []types.Transaction{signedTx},
+		},
 		TxNum:   1,
 		TxIndex: 0,
-		Config:  config,
-		Txs:     []types.Transaction{signedTx},
 	}
 
 	msg, err := txTask.TxMessage()
@@ -1342,9 +1346,13 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 			version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 			txTask := &exec.TxTask{
-				Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-				Config:          chain.TestChainBerlinConfig,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				BlockContext: &exec.BlockContext{
+					Header:          header,
+					Config:          chain.TestChainBerlinConfig,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				},
+				TxNum:   version.TxNum,
+				TxIndex: version.TxIndex,
 			}
 			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
@@ -1401,9 +1409,13 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 	version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 	txTask := &exec.TxTask{
-		Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-		Config:          chain.TestChainBerlinConfig,
-		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		BlockContext: &exec.BlockContext{
+			Header:          header,
+			Config:          chain.TestChainBerlinConfig,
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		},
+		TxNum:   version.TxNum,
+		TxIndex: version.TxIndex,
 	}
 	task := txTask
 	result := &execResult{TxResult: &exec.TxResult{
@@ -1453,9 +1465,13 @@ func TestCalcFees_TipUndoesEIP161RemovalOfCoinbase(t *testing.T) {
 			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 			version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 			txTask := &exec.TxTask{
-				Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-				Config:          chain.TestChainBerlinConfig,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				BlockContext: &exec.BlockContext{
+					Header:          header,
+					Config:          chain.TestChainBerlinConfig,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				},
+				TxNum:   version.TxNum,
+				TxIndex: version.TxIndex,
 			}
 			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
@@ -1617,10 +1633,13 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 
 			version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 			txTask := &exec.TxTask{
-				Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000},
-				TxNum:  version.TxNum, TxIndex: version.TxIndex,
-				Config:          chain.TestChainBerlinConfig,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				BlockContext: &exec.BlockContext{
+					Header:          &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000},
+					Config:          chain.TestChainBerlinConfig,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				},
+				TxNum:   version.TxNum,
+				TxIndex: version.TxIndex,
 			}
 			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
@@ -1696,9 +1715,13 @@ func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *exe
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 	version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 	txTask := &exec.TxTask{
-		Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-		Config:          chain.TestChainBerlinConfig,
-		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		BlockContext: &exec.BlockContext{
+			Header:          header,
+			Config:          chain.TestChainBerlinConfig,
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		},
+		TxNum:   version.TxNum,
+		TxIndex: version.TxIndex,
 	}
 	task := txTask
 	result := &execResult{TxResult: &exec.TxResult{

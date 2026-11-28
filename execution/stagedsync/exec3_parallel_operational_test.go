@@ -104,15 +104,17 @@ func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chai
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 10_000_000}
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(header.GasLimit), nil, discardConsumers(16), false, nil)
 	txTask := &exec.TxTask{
-		Header:          header,
-		TxNum:           1,
-		TxIndex:         0,
-		Config:          config,
-		Txs:             txs,
-		Logger:          log.New(),
-		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		BlockContext: &exec.BlockContext{
+			Header:          header,
+			Config:          config,
+			Txs:             txs,
+			Logger:          log.New(),
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		},
+		TxNum:   1,
+		TxIndex: 0,
 	}
-	be.tasks = []exec.Executable{txTask}
+	be.tasks = []*exec.TxTask{txTask}
 	be.results = make([]*execResult, 1)
 	be.execTasks.pushPending(0)
 	be.validateTasks.pushPending(0)
@@ -141,12 +143,14 @@ func TestParallelInitializeRulesEngineErrorUsesVerdictPath(t *testing.T) {
 	engineErr := fmt.Errorf("epoch database read failed")
 	engine := rulesEngineWithInitError{Engine: ethash.NewFaker(), initializeErr: engineErr}
 	task := &exec.TxTask{
-		Header:            &types.Header{Number: *uint256.NewInt(1)},
-		TxIndex:           -1,
-		Config:            config,
-		Logger:            log.New(),
-		EvmBlockContext:   evmtypes.BlockContext{BlockNumber: 1},
-		DeferFinalization: true,
+		BlockContext: &exec.BlockContext{
+			Header:            &types.Header{Number: *uint256.NewInt(1)},
+			Config:            config,
+			Logger:            log.New(),
+			EvmBlockContext:   evmtypes.BlockContext{BlockNumber: 1},
+			DeferFinalization: true,
+		},
+		TxIndex: -1,
 	}
 	ibs := state.New(state.NewNoopReader())
 	t.Cleanup(ibs.Close)

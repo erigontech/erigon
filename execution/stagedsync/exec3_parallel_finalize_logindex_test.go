@@ -73,7 +73,7 @@ func newLogIndexTestBlock(tasks []*exec.TxTask) (*blockExecutor, chan applyResul
 	consumers.register("applyResults", applyResults)
 	be := newBlockExec(tasks[0].Version().BlockNum, tasks[0].BlockHash(),
 		new(protocol.GasPool).AddGas(tasks[0].BlockGasLimit()), nil, consumers, false, nil)
-	be.tasks = make([]exec.Executable, len(tasks))
+	be.tasks = make([]*exec.TxTask, len(tasks))
 	be.results = make([]*execResult, len(tasks))
 	for i, task := range tasks {
 		task.Index = i
@@ -120,7 +120,7 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 		txTask.Txs = txs
 	}
 	be, applyResults := newLogIndexTestBlock(tasks)
-	regularTask, finalTask := be.tasks[0].Task(), be.tasks[1].Task()
+	regularTask, finalTask := be.tasks[0], be.tasks[1]
 	regularVersion := regularTask.Version()
 	regularResultTask := *regularTask
 	regularResultTask.Incarnation = 1
@@ -207,7 +207,7 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 	be, applyResults := newLogIndexTestBlock(tasks)
 	for i, taskExe := range be.tasks {
 		be.execTasks.setInProgress(i)
-		task := taskExe.Task()
+		task := taskExe
 		resultTask := *task
 		resultTask.Incarnation = 1
 		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
@@ -264,7 +264,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		txTask.Header.Coinbase = coinbase
 	}
 	be, _ := newLogIndexTestBlock(tasks)
-	regular := be.tasks[0].Task()
+	regular := be.tasks[0]
 
 	created := accounts.InternAddress(recipient)
 	workerWrites := &state.WriteSet{}
@@ -327,9 +327,8 @@ func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
 		txTask.EvmBlockContext.BlockNumber = 3
 	}
 	be, _ := newLogIndexTestBlock(tasks)
-	for i, taskExe := range be.tasks {
+	for i, task := range be.tasks {
 		be.execTasks.setInProgress(i)
-		task := taskExe.Task()
 		task.Incarnation = 1
 		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{TxTask: task}, rwTx)
 		require.NoError(t, err)

@@ -135,6 +135,39 @@ type WorkerContext struct {
 	// a non-blocking TrySend hands them off; Close flushes the rest.
 	collectorAcc *kvmetrics.DomainMetrics
 	codeBuf      []byte
+
+	// execute runs a task's state transition. It defaults to runTransition (the real
+	// transition); the executor's Block-STM scheduler-simulation tests replace it with
+	// a synthetic one (controlled reads/writes and timing) via SetExecuteOverride.
+	execute func(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult
+}
+
+// runTransition is the default executer: it runs the task's real state transition.
+func (rw *WorkerContext) runTransition(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult {
+	return txTask.Execute(evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
+}
+
+// SetExecuteOverride replaces the worker's executer with a synthetic transition, for
+// the executor's scheduler-simulation tests.
+func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult) {
+	rw.execute = fn
+}
+
+// runWithDepCancel runs the task's transition with read-dependency cancellation wired
+// for the parallel path: a read of an in-flight write cancels the EVM mid-run (the run
+// is re-executed anyway, so recordDep cancels it), and the EVM is reset afterwards —
+// even on a recovered panic — so the cancellation does not leak to the worker's next
+// task, which may run without a Reset. PostApplyMessage deferral and the Dep verdict
+// are carried inside TxTask.Execute.
+func (rw *WorkerContext) runWithDepCancel(txTask *TxTask, ibs *state.TransactionState) *TxResult {
+	if txTask.DeferFinalization {
+		ibs.SetCancel(rw.evm.Cancel)
+		defer func() {
+			ibs.SetCancel(nil)
+			rw.evm.Reset(rw.evm.TxContext, rw.evm.TransactionState())
+		}()
+	}
+	return rw.execute(txTask, rw.evm, ibs)
 }
 
 // ibsReadCounters snapshots a per-run state's read metrics at the end of a run, before
@@ -160,8 +193,8 @@ func readCountersOf(ibs *state.TransactionState) ibsReadCounters {
 // installWorkerGetHash points the EVM's BLOCKHASH lookup at the worker's own
 // chainTx, avoiding sharing the executeBlocks goroutine's roTx across workers.
 // chainTx is overlay-aware, so headers staged in the BlockOverlay are visible.
-func (rw *WorkerContext) installWorkerGetHash(txTask Executable) {
-	header := txTask.Task().BlockHeader()
+func (rw *WorkerContext) installWorkerGetHash(txTask *TxTask) {
+	header := txTask.BlockHeader()
 	if header == nil {
 		return
 	}
@@ -193,6 +226,7 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		readMetrics:  kvmetrics.NewDomainMetrics(),
 		collectorAcc: kvmetrics.NewDomainMetrics(),
 	}
+	w.execute = w.runTransition
 	w.watchCtx(ctx)
 	return w
 }
@@ -322,7 +356,7 @@ func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 	return nil
 }
 
-func (rw *WorkerContext) RunTxTask(txTask Executable) (result *TxResult) {
+func (rw *WorkerContext) RunTxTask(txTask *TxTask) (result *TxResult) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 
@@ -412,48 +446,16 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 
 // newRunState builds the committed-base reader for this worker and acquires a pooled
 // per-run state over it, bound to the task's block store; release with state.ReleaseExec.
-func (rw *WorkerContext) newRunState(txTask Executable) *state.TransactionState {
+func (rw *WorkerContext) newRunState(txTask *TxTask) *state.TransactionState {
 	reader := rw.stateReader
 	if rw.prevBlockReg != nil {
 		reader = state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg)
 	}
-	task := txTask.Task()
-	return state.AcquireExec(reader, task.BlockState, task.Version().BlockNum, task.Version().TxIndex)
+	return state.AcquireExec(reader, txTask.BlockState, txTask.Version().BlockNum, txTask.Version().TxIndex)
 }
 
-// ExecuteWithDepCancel runs the task with read-dependency cancellation wired for the
-// parallel path: a read of an in-flight write cancels the EVM mid-run (the run is
-// re-executed anyway, so recordDep cancels it), and the EVM is reset afterwards — even on
-// a recovered panic — so the cancellation does not leak to the worker's next task, which
-// may run without a Reset.
-func ExecuteWithDepCancel(exe Executable, evm *vm.EVM, engine rules.Engine, genesis *types.Genesis,
-	ibs *state.TransactionState, chainConfig *chain.Config, chainReader rules.ChainReader, dirs datadir.Dirs,
-) *TxResult {
-	if exe.Task().DeferFinalization {
-		// Don't run PostApplyMessage during the state transition; the apply loop
-		// handles it in finalize.
-		postApplyMessage := evm.Context.PostApplyMessage
-		evm.Context.PostApplyMessage = nil
-		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
-
-		ibs.SetCancel(evm.Cancel)
-		defer func() {
-			ibs.SetCancel(nil)
-			evm.Reset(evm.TxContext, evm.TransactionState())
-		}()
-	}
-	result := exe.Execute(evm, engine, genesis, ibs, chainConfig, chainReader, dirs)
-	if exe.Task().DeferFinalization {
-		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
-		// mid-execution-changed value and must re-execute once that predecessor commits
-		// — a scheduler verdict, not an execution error.
-		result.Dep = ibs.DepTxIndex()
-	}
-	return result
-}
-
-func (rw *WorkerContext) RunTxTaskNoLock(txTask Executable) *TxResult {
-	task := txTask.Task()
+func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
+	task := txTask
 	if task.IsHistoric() && !rw.historyMode {
 		// in case if we cancelled execution and commitment happened in the middle of the block, we have to process block
 		// from the beginning until committed txNum and only then disable history mode.
@@ -509,7 +511,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Executable) *TxResult {
 	}
 
 	execStart := time.Now()
-	result := ExecuteWithDepCancel(txTask, rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
+	result := rw.runWithDepCancel(txTask, ibs)
 	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {

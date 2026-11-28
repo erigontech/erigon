@@ -633,38 +633,27 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				return src.header(ctx, hash, number)
 			}), te.cfg.engine, te.cfg.author, te.cfg.chainConfig)
 
-			var txTasks []exec.Executable
+			// Ship the block's config; the executor builds the per-tx tasks from it on
+			// init. Every task of a block that starts at or before the last frozen txNum
+			// reads history, so all of them seed origins from one pinned base.
+			blockCtx := &exec.BlockContext{
+				Header:            header,
+				Uncles:            b.Uncles(),
+				Txs:               txs,
+				EvmBlockContext:   blockContext,
+				Withdrawals:       b.Withdrawals(),
+				HistoryExecution:  lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
+				Config:            te.cfg.chainConfig,
+				Engine:            te.cfg.engine,
+				Hooks:             te.hooks,
+				Logger:            te.logger,
+				DeferFinalization: true,
+			}
 
 			blockStartTxNum := inputTxNum
-			for txIndex := -1; txIndex <= len(txs); txIndex++ {
-				if inputTxNum > 0 && inputTxNum <= initialTxNum {
-					inputTxNum++
-					continue
-				}
-
-				// Do not oversend, wait for the result heap to go under certain size
-				txTask := &exec.TxTask{
-					TxNum:           inputTxNum,
-					TxIndex:         txIndex,
-					Header:          header,
-					Uncles:          b.Uncles(),
-					Txs:             txs,
-					EvmBlockContext: blockContext,
-					Withdrawals:     b.Withdrawals(),
-					// use history reader instead of state reader to catch up to the tx where we left off
-					// Every task of a block that starts at or before the last frozen txNum reads history, so all of them
-					// seed origins from one pinned base.
-					HistoryExecution: lastFrozenTxNum > 0 && blockStartTxNum <= lastFrozenTxNum,
-					Config:           te.cfg.chainConfig,
-					Engine:           te.cfg.engine,
-					Trace:            dbg.TraceTx(blockNum, txIndex),
-					Hooks:            te.hooks,
-					Logger:           te.logger,
-				}
-
-				txTasks = append(txTasks, txTask)
-				inputTxNum++
-			}
+			// txIndex runs -1..len(txs); inputTxNum advances past the whole block even
+			// for the tasks the executor will skip (txNum <= initialTxNum).
+			inputTxNum += uint64(len(txs) + 2)
 
 			lastExecutedStep := kv.Step(inputTxNum / te.doms.StepSize())
 
@@ -695,9 +684,17 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			}
 			select {
 			case te.execRequests <- &execRequest{
-				b.NumberU64(), b.Hash(),
-				protocol.NewGasPool(b.GasLimit(), te.cfg.chainConfig.GetMaxBlobGasPerBlock(b.Time())),
-				dbBAL, txTasks, consumers, false, exhausted, b.BlockAccessListSidecar(),
+				blockNum:     b.NumberU64(),
+				blockHash:    b.Hash(),
+				gasPool:      protocol.NewGasPool(b.GasLimit(), te.cfg.chainConfig.GetMaxBlobGasPerBlock(b.Time())),
+				accessList:   dbBAL,
+				blockContext: blockCtx,
+				firstTxNum:   blockStartTxNum,
+				initialTxNum: initialTxNum,
+				consumers:    consumers,
+				profile:      false,
+				exhausted:    exhausted,
+				balSidecar:   b.BlockAccessListSidecar(),
 			}:
 			case <-ctx.Done():
 				return ctx.Err()
