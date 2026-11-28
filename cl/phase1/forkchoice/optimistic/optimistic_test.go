@@ -159,15 +159,66 @@ func (t *optimisticTestSuite) TestValidateBlock() {
 	}, node)
 }
 
-func (t *optimisticTestSuite) TestValidateBlockSweepsLowerNumberedRoots() {
-	err := t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1)
-	t.Require().NoError(err)
+func (t *optimisticTestSuite) TestValidateBlockKeepsLowerNumberedRootsOfOtherForks() {
+	// mock1 -> mock2 -> mock3_1
+	//       -> side2
+	side2Root := common.Hash{15}
+	side2 := &cltypes.BeaconBlock{
+		Slot:       2,
+		StateRoot:  common.Hash{5},
+		ParentRoot: mockBlock1Root,
+		Body: &cltypes.BeaconBody{
+			ExecutionPayload: &cltypes.Eth1Block{
+				BlockNumber: 2,
+			},
+		},
+	}
+	for _, blockWithRoot := range []struct {
+		root  common.Hash
+		block *cltypes.BeaconBlock
+	}{
+		{root: mockBlock1Root, block: mockBlock1},
+		{root: mockBlock2Root, block: mockBlock2},
+		{root: mockBlock3Root, block: mockBlock3_1},
+		{root: side2Root, block: side2},
+	} {
+		t.Require().NoError(t.opStore.AddOptimisticCandidate(blockWithRoot.root, blockWithRoot.block))
+	}
 
-	// mockBlock4Root was never added, so the ancestor walk stops at once and only the
-	// execution-block-number sweep can remove the candidate.
-	err = t.opStore.ValidateBlock(mockBlock4Root, mockBlock3_2)
-	t.Require().NoError(err)
-	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 0))
+	t.Require().NoError(t.opStore.ValidateBlock(mockBlock3Root, mockBlock3_1))
+	// side2 has a lower execution block number, but it is not an ancestor of mock3_1,
+	// so its payload is still not validated.
+	t.Require().True(t.opStore.IsOptimistic(side2Root))
+	t.Require().False(t.opStore.IsOptimistic(mockBlock1Root))
+	t.Require().False(t.opStore.IsOptimistic(mockBlock2Root))
+	t.Require().False(t.opStore.IsOptimistic(mockBlock3Root))
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
+}
+
+func (t *optimisticTestSuite) TestPruneFinalizedDropsOtherForks() {
+	// mock1 (slot 1) -> mock2 (slot 2) -> mock3_1 (slot 3)
+	//                                  -> mock3_2 (slot 3)
+	for i, blockWithRoot := range []struct {
+		root  common.Hash
+		block *cltypes.BeaconBlock
+	}{
+		{root: mockBlock1Root, block: mockBlock1},
+		{root: mockBlock2Root, block: mockBlock2},
+		{root: mockBlock3Root, block: mockBlock3_1},
+		{root: mockBlock4Root, block: mockBlock3_2},
+	} {
+		block := *blockWithRoot.block
+		block.Slot = uint64(min(i, 2) + 1)
+		t.Require().NoError(t.opStore.AddOptimisticCandidate(blockWithRoot.root, &block))
+	}
+
+	// Finalizing mock3_1 keeps it and its ancestors, and drops mock3_2 at the finalized slot.
+	t.opStore.PruneFinalized(mockBlock3Root, 3)
+	t.Require().True(t.opStore.IsOptimistic(mockBlock1Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock2Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock3Root))
+	t.Require().False(t.opStore.IsOptimistic(mockBlock4Root))
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 3))
 }
 
 func (t *optimisticTestSuite) TestInvalidateBlock() {

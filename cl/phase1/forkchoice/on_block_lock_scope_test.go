@@ -257,8 +257,8 @@ func TestOnBlockKeepsELVerdictWhenFinalityMovesDuringNewPayload(t *testing.T) {
 }
 
 // A NOT_VALIDATED verdict is kept even when finality drops the block: the payload really
-// is unvalidated, so the root stays optimistic. Cleanup is not finality-driven — it waits
-// for a later validated payload with a higher execution block number.
+// is unvalidated, so the root stays optimistic. The entry is pruned once finality reaches
+// its slot, since the block is not an ancestor of the finalized block.
 func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *testing.T) {
 	store, block, run := startOnBlockInsideEL(t, execution_client.PayloadStatusNotValidated, nil)
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: block.Block.ParentRoot})
@@ -270,9 +270,8 @@ func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *tes
 	require.NoError(t, err)
 	require.True(t, store.IsRootOptimistic(blockRoot), "an unvalidated payload stays optimistic")
 
-	block.Block.Body.ExecutionPayload.BlockNumber++
-	require.NoError(t, store.optimisticStore.ValidateBlock(common.HexToHash("0xfeed"), block.Block))
-	require.False(t, store.IsRootOptimistic(blockRoot), "a later validated payload sweeps the entry")
+	store.optimisticStore.PruneFinalized(common.HexToHash("0xfeed"), block.Block.Slot)
+	require.False(t, store.IsRootOptimistic(blockRoot), "finality prunes the entry")
 }
 
 // The VALID result must be published before the admission token is released. Pinning f.mu

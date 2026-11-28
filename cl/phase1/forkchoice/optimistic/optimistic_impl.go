@@ -34,6 +34,7 @@ func NewOptimisticStore() OptimisticStore {
 
 type opNode struct {
 	execBlockNum uint64
+	slot         uint64
 	parent       common.Hash
 	children     []common.Hash
 }
@@ -54,6 +55,7 @@ func (impl *optimisticStoreImpl) AddOptimisticCandidate(blockRoot common.Hash, b
 	}
 	blockNode := &opNode{
 		execBlockNum: block.Body.ExecutionPayload.BlockNumber,
+		slot:         block.Slot,
 		parent:       parentRoot,
 		children:     []common.Hash{},
 	}
@@ -76,29 +78,7 @@ func (impl *optimisticStoreImpl) ValidateBlock(blockRoot common.Hash, block *clt
 	if block.Body.ExecutionPayload == nil || *block.Body.ExecutionPayload == (cltypes.Eth1Block{}) {
 		return nil
 	}
-	blockNum := block.Body.ExecutionPayload.BlockNumber
-	impl.opMutex.Lock()
-	defer impl.opMutex.Unlock()
-	impl.validateChainLocked(blockRoot)
-	// and try to clean up all nodes with block number less than blockNum
-	toRemoves := []common.Hash{}
-	// for root, node := range impl.optimisticRoots {
-	// 	if node.execBlockNum < blockNum {
-	// 		toRemoves = append(toRemoves, root)
-	// 	}
-	// }
-	// for _, root := range toRemoves {
-	// 	delete(impl.optimisticRoots, root)
-	// }
-	impl.optimisticRoots.Range(func(root, node any) bool {
-		if node.(*opNode).execBlockNum < blockNum {
-			toRemoves = append(toRemoves, root.(common.Hash))
-		}
-		return true
-	})
-	for _, root := range toRemoves {
-		impl.optimisticRoots.Delete(root)
-	}
+	impl.ValidateChain(blockRoot)
 	return nil
 }
 
@@ -116,6 +96,26 @@ func (impl *optimisticStoreImpl) validateChainLocked(blockRoot common.Hash) {
 		}
 		root = node.(*opNode).parent
 	}
+}
+
+func (impl *optimisticStoreImpl) PruneFinalized(finalizedRoot common.Hash, finalizedSlot uint64) {
+	impl.opMutex.Lock()
+	defer impl.opMutex.Unlock()
+	keep := map[common.Hash]struct{}{}
+	for root := finalizedRoot; ; {
+		node, ok := impl.optimisticRoots.Load(root)
+		if !ok {
+			break
+		}
+		keep[root] = struct{}{}
+		root = node.(*opNode).parent
+	}
+	impl.optimisticRoots.Range(func(root, node any) bool {
+		if _, ok := keep[root.(common.Hash)]; !ok && node.(*opNode).slot <= finalizedSlot {
+			impl.optimisticRoots.Delete(root)
+		}
+		return true
+	})
 }
 
 func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {

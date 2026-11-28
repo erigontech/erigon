@@ -137,8 +137,10 @@ func TestInvalidPayloadInvalidatesAncestorsDroppedFromOptimisticStore(t *testing
 	sibling.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, 9}
 	sibling.Block.Body.ExecutionPayload.BlockNumber = 9
 	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, sibling.Block))
-	require.NoError(t, store.optimisticStore.ValidateBlock(common.Hash{9}, sibling.Block))
+	// Finalizing the sibling prunes the optimistic roots of the other fork.
+	store.optimisticStore.PruneFinalized(common.Hash{9}, sibling.Block.Slot)
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
+	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
 	newPayloadErr := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}}
 
 	require.NoError(t, store.invalidateOptimisticAncestorsLocked(newPayloadErr, invalidChildOf3(store)))

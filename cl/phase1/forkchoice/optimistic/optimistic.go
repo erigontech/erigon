@@ -26,6 +26,9 @@ type OptimisticStore interface {
 	ValidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
 	// ValidateChain removes the block and its optimistic ancestors, and keeps the blocks of other forks.
 	ValidateChain(blockRoot common.Hash)
+	// PruneFinalized removes the blocks at or below the finalized slot that are not the finalized
+	// block or its ancestors: they are on forks that can not become canonical anymore.
+	PruneFinalized(finalizedRoot common.Hash, finalizedSlot uint64)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
 	IsOptimistic(root common.Hash) bool
 }
