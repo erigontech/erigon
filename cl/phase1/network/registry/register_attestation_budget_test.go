@@ -104,37 +104,7 @@ func TestAttestationGossipBudgetScalesWithExpectedTraffic(t *testing.T) {
 			)
 			t.Cleanup(func() { require.NoError(t, gm.Close()) })
 
-			blockService := service_mock.NewMockBlockService(ctrl)
-			syncContributionService := service_mock.NewMockSyncContributionService(ctrl)
-			aggregateAndProofService := service_mock.NewMockAggregateAndProofService(ctrl)
-			syncCommitteeMessagesService := service_mock.NewMockSyncCommitteeMessagesService(ctrl)
-			attesterSlashingService := service_mock.NewMockAttesterSlashingService(ctrl)
-			voluntaryExitService := service_mock.NewMockVoluntaryExitService(ctrl)
-			blsToExecutionChangeService := service_mock.NewMockBLSToExecutionChangeService(ctrl)
-			proposerSlashingService := service_mock.NewMockProposerSlashingService(ctrl)
 			attestationService := service_mock.NewMockAttestationService(ctrl)
-			blobService := service_mock.NewMockBlobSidecarsService(ctrl)
-			dataColumnSidecarService := service_mock.NewMockDataColumnSidecarService(ctrl)
-			executionPayloadService := service_mock.NewMockExecutionPayloadService(ctrl)
-			payloadAttestationService := service_mock.NewMockPayloadAttestationService(ctrl)
-			proposerPreferencesService := service_mock.NewMockProposerPreferencesService(ctrl)
-			executionPayloadBidService := service_mock.NewMockExecutionPayloadBidService(ctrl)
-
-			blockService.EXPECT().Names().Return(nil)
-			syncContributionService.EXPECT().Names().Return(nil)
-			aggregateAndProofService.EXPECT().Names().Return(nil)
-			syncCommitteeMessagesService.EXPECT().Names().Return(nil)
-			attesterSlashingService.EXPECT().Names().Return(nil)
-			voluntaryExitService.EXPECT().Names().Return(nil)
-			blsToExecutionChangeService.EXPECT().Names().Return(nil)
-			proposerSlashingService.EXPECT().Names().Return(nil)
-			blobService.EXPECT().Names().Return(nil)
-			dataColumnSidecarService.EXPECT().Names().Return(nil)
-			executionPayloadService.EXPECT().Names().Return(nil)
-			payloadAttestationService.EXPECT().Names().Return(nil)
-			proposerPreferencesService.EXPECT().Names().Return(nil)
-			executionPayloadBidService.EXPECT().Names().Return(nil)
-
 			attestationNames := make([]string, 0, tt.networkConfig.AttestationSubnetCount)
 			for subnet := range tt.networkConfig.AttestationSubnetCount {
 				attestationNames = append(attestationNames, clgossip.TopicNameBeaconAttestation(subnet))
@@ -148,14 +118,7 @@ func TestAttestationGossipBudgetScalesWithExpectedTraffic(t *testing.T) {
 				}).AnyTimes()
 			attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
-			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
-			RegisterGossipServices(
-				gm, forkChoice, clock, &tt.beaconConfig, func() uint64 { return tt.activeValidators }, blockService,
-				attesterSlashingService, blobService, dataColumnSidecarService, syncCommitteeMessagesService,
-				syncContributionService, aggregateAndProofService, attestationService, voluntaryExitService,
-				blsToExecutionChangeService, proposerSlashingService, executionPayloadService,
-				payloadAttestationService, proposerPreferencesService, executionPayloadBidService,
-			)
+			registerWithAttestationService(t, ctrl, gm, clock, &tt.beaconConfig, func() uint64 { return tt.activeValidators }, attestationService)
 
 			expiry := time.Now().Add(time.Minute)
 			require.NoError(t, gm.SubscribeWithExpiry(attestationNames[0], expiry))
@@ -181,4 +144,49 @@ func TestAttestationGossipBudgetScalesWithExpectedTraffic(t *testing.T) {
 			require.Equal(t, int64(tt.budget), decoded.Load())
 		})
 	}
+}
+
+// registerWithAttestationService registers the gossip services with attestationService and no other topics.
+func registerWithAttestationService(
+	t *testing.T, ctrl *gomock.Controller, gm *gossip.GossipManager, clock eth_clock.EthereumClock,
+	beaconConfig *clparams.BeaconChainConfig, activeValidators func() uint64, attestationService services.AttestationService,
+) {
+	t.Helper()
+	blockService := service_mock.NewMockBlockService(ctrl)
+	syncContributionService := service_mock.NewMockSyncContributionService(ctrl)
+	aggregateAndProofService := service_mock.NewMockAggregateAndProofService(ctrl)
+	syncCommitteeMessagesService := service_mock.NewMockSyncCommitteeMessagesService(ctrl)
+	attesterSlashingService := service_mock.NewMockAttesterSlashingService(ctrl)
+	voluntaryExitService := service_mock.NewMockVoluntaryExitService(ctrl)
+	blsToExecutionChangeService := service_mock.NewMockBLSToExecutionChangeService(ctrl)
+	proposerSlashingService := service_mock.NewMockProposerSlashingService(ctrl)
+	blobService := service_mock.NewMockBlobSidecarsService(ctrl)
+	dataColumnSidecarService := service_mock.NewMockDataColumnSidecarService(ctrl)
+	executionPayloadService := service_mock.NewMockExecutionPayloadService(ctrl)
+	payloadAttestationService := service_mock.NewMockPayloadAttestationService(ctrl)
+	proposerPreferencesService := service_mock.NewMockProposerPreferencesService(ctrl)
+	executionPayloadBidService := service_mock.NewMockExecutionPayloadBidService(ctrl)
+
+	blockService.EXPECT().Names().Return(nil)
+	syncContributionService.EXPECT().Names().Return(nil)
+	aggregateAndProofService.EXPECT().Names().Return(nil)
+	syncCommitteeMessagesService.EXPECT().Names().Return(nil)
+	attesterSlashingService.EXPECT().Names().Return(nil)
+	voluntaryExitService.EXPECT().Names().Return(nil)
+	blsToExecutionChangeService.EXPECT().Names().Return(nil)
+	proposerSlashingService.EXPECT().Names().Return(nil)
+	blobService.EXPECT().Names().Return(nil)
+	dataColumnSidecarService.EXPECT().Names().Return(nil)
+	executionPayloadService.EXPECT().Names().Return(nil)
+	payloadAttestationService.EXPECT().Names().Return(nil)
+	proposerPreferencesService.EXPECT().Names().Return(nil)
+	executionPayloadBidService.EXPECT().Names().Return(nil)
+
+	RegisterGossipServices(
+		gm, forkchoice_mock.NewForkChoiceStorageMock(t), clock, beaconConfig, activeValidators, blockService,
+		attesterSlashingService, blobService, dataColumnSidecarService, syncCommitteeMessagesService,
+		syncContributionService, aggregateAndProofService, attestationService, voluntaryExitService,
+		blsToExecutionChangeService, proposerSlashingService, executionPayloadService,
+		payloadAttestationService, proposerPreferencesService, executionPayloadBidService,
+	)
 }

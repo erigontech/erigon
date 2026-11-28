@@ -71,3 +71,17 @@ func TestTokenBucketRateLimiterSweepKeepsActiveBuckets(t *testing.T) {
 	require.True(t, limiter.acquire("c"))
 	require.NotContains(t, limiter.limiter, "a")
 }
+
+func TestPeerTimeBasedRateLimiterKeepsABudgetPerPeer(t *testing.T) {
+	limiter := newPeerTimeBasedRateLimiter(time.Minute, func() int { return 2 })
+	require.True(t, limiter.tryAcquire("a"))
+	require.True(t, limiter.tryAcquire("a"))
+	require.False(t, limiter.tryAcquire("a"))
+	require.True(t, limiter.tryAcquire("b"))
+
+	limiter.limiters["a"].lastAccess = time.Now().Add(-4 * time.Minute)
+	limiter.lastSweep = time.Time{}
+	require.True(t, limiter.tryAcquire("c"))
+	require.NotContains(t, limiter.limiters, "a")
+	require.Contains(t, limiter.limiters, "b")
+}

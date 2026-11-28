@@ -44,6 +44,47 @@ func (r *timeBasedRateLimiter) tryAcquire() bool {
 	return false
 }
 
+// peerTimeBasedRateLimiter gives every key its own window and limit, read from the shared limit function.
+type peerTimeBasedRateLimiter struct {
+	mu          sync.Mutex
+	duration    time.Duration
+	maxRequests func() int
+	limiters    map[string]*peerTimeBasedLimiter
+	lastSweep   time.Time
+}
+
+type peerTimeBasedLimiter struct {
+	limiter    *timeBasedRateLimiter
+	lastAccess time.Time
+}
+
+func newPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) *peerTimeBasedRateLimiter {
+	return &peerTimeBasedRateLimiter{
+		duration:    duration,
+		maxRequests: maxRequests,
+		limiters:    make(map[string]*peerTimeBasedLimiter),
+	}
+}
+
+func (r *peerTimeBasedRateLimiter) tryAcquire(key string) bool {
+	r.mu.Lock()
+	now := time.Now()
+	if now.Sub(r.lastSweep) > 10*time.Second {
+		r.lastSweep = now
+		maps.DeleteFunc(r.limiters, func(_ string, l *peerTimeBasedLimiter) bool {
+			return now.Sub(l.lastAccess) > 3*time.Minute
+		})
+	}
+	limiter, ok := r.limiters[key]
+	if !ok {
+		limiter = &peerTimeBasedLimiter{limiter: newTimeBasedRateLimiter(r.duration, r.maxRequests)}
+		r.limiters[key] = limiter
+	}
+	limiter.lastAccess = now
+	r.mu.Unlock()
+	return limiter.limiter.tryAcquire()
+}
+
 type tokenBucketLimiter struct {
 	limiter    *rate.Limiter
 	lastAccess time.Time
