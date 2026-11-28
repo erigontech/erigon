@@ -152,3 +152,44 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 		}
 	}
 }
+
+// An EIP-7702 delegation to a precompile runs empty code. A code override on the precompile
+// replaces it for its own block only, so a later block runs the native precompile again and a
+// delegation to it runs empty code, although the overridden code stays in the state.
+func TestSimulateV1DelegationToRestoredPrecompileRunsEmptyCode(t *testing.T) {
+	sha256Addr := common.BytesToAddress([]byte{0x02})
+	delegator := common.HexToAddress("0xc300000000000000000000000000000000000000")
+	precompileCode := hexutil.Bytes(returningByte(0x2a))
+	delegation := hexutil.Bytes(types.AddressToDelegation(accounts.InternAddress(sha256Addr)))
+	input := hexutil.Bytes{0x12, 0x34}
+	for _, cfg := range simulateOverrideConfigs {
+		for _, base := range simulateBases {
+			t.Run(cfg.name+"/"+base.name, func(t *testing.T) {
+				m, bankAddr := contractGenesis(t, cfg.cfg, common.HexToAddress("0xc0ffee"), types.GenesisAccount{Balance: new(big.Int)})
+				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+				gas := hexutil.Uint64(100_000)
+				toDelegator := ethapi.CallArgs{From: &bankAddr, To: &delegator, Gas: &gas, Input: &input}
+				toPrecompile := ethapi.CallArgs{From: &bankAddr, To: &sha256Addr, Gas: &gas, Input: &input}
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{
+					BlockStateCalls: []SimulatedBlock{
+						{
+							StateOverrides: &ethapi.StateOverrides{
+								accounts.InternAddress(sha256Addr): {Code: &precompileCode},
+								accounts.InternAddress(delegator):  {Code: &delegation},
+							},
+							Calls: []ethapi.CallArgs{toDelegator},
+						},
+						{Calls: []ethapi.CallArgs{toDelegator, toPrecompile}},
+					},
+				}, base.base)
+				require.NoError(t, err)
+				require.Len(t, result, 2)
+				require.Len(t, result[0].Calls, 1)
+				require.Equal(t, hexutil.Encode(common.LeftPadBytes([]byte{0x2a}, 32)), result[0].Calls[0].ReturnData)
+				require.Len(t, result[1].Calls, 2)
+				require.Equal(t, "0x", result[1].Calls[0].ReturnData)
+				require.Equal(t, "0x3a103a4e5729ad68c02a678ae39accfbc0ae208096437401b7ceab63cca0622f", result[1].Calls[1].ReturnData)
+			})
+		}
+	}
+}
