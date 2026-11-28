@@ -95,9 +95,9 @@ func (e rulesEngineWithFinalizeBalance) Finalize(_ *chain.Config, _ *types.Heade
 // newParallelResultTestBlock builds a single-task blockExecutor directly,
 // avoiding the scheduler: processRequest only registers an executor
 // once a block-end task arrives, so a tx-carrying task would leave pe.blockExecutors empty.
-// The taskVersion carries the executor's versionMap so a direct task.Execute writes into the
-// same map nextResult validates against.
-func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chain.Config, txs ...types.Transaction) (*blockExecutor, *taskVersion) {
+// The returned in-flight task carries the executor's versionMap so a direct task.Execute writes
+// into the same map nextResult validates against.
+func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chain.Config, txs ...types.Transaction) (*blockExecutor, *exec.TxTask) {
 	t.Helper()
 	pe.workersCtx = t.Context()
 
@@ -112,25 +112,22 @@ func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chai
 		Logger:          log.New(),
 		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
 	}
-	eTask := &execTask{Task: txTask, index: 0}
-	be.tasks = []*execTask{eTask}
+	be.tasks = []exec.Executable{txTask}
 	be.results = make([]*execResult, 1)
 	be.execTasks.pushPending(0)
 	be.validateTasks.pushPending(0)
 	be.publishTasks.pushPending(0)
 
-	task := &taskVersion{
-		execTask:   eTask,
-		version:    state.Version{BlockNum: 1, TxNum: 1, TxIndex: 0},
-		blockState: be.blockState,
-	}
-	return be, task
+	txTask.Index = 0
+	txTask.BlockState = be.blockState
+	txTask.DeferFinalization = true
+	return be, txTask
 }
 
 // driveToFinalize marks the single task complete and seeds the finalized snapshot so
 // nextResult enters its block-completion/finalize branch.
-func driveToFinalize(be *blockExecutor, task *taskVersion) {
-	res := &execResult{TxResult: &exec.TxResult{Task: task}}
+func driveToFinalize(be *blockExecutor, task *exec.TxTask) {
+	res := &execResult{TxResult: &exec.TxResult{TxTask: task}}
 	be.results[0] = res
 	be.finalizedResults[0] = res
 	be.execTasks.setComplete(0)
@@ -143,21 +140,18 @@ func TestParallelInitializeRulesEngineErrorUsesVerdictPath(t *testing.T) {
 	config := chain.TestChainBerlinConfig
 	engineErr := fmt.Errorf("epoch database read failed")
 	engine := rulesEngineWithInitError{Engine: ethash.NewFaker(), initializeErr: engineErr}
-	txTask := &exec.TxTask{
-		Header:          &types.Header{Number: *uint256.NewInt(1)},
-		TxIndex:         -1,
-		Config:          config,
-		Logger:          log.New(),
-		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
-	}
-	task := &taskVersion{
-		execTask: &execTask{Task: txTask},
-		version:  state.Version{BlockNum: 1, TxIndex: -1},
+	task := &exec.TxTask{
+		Header:            &types.Header{Number: *uint256.NewInt(1)},
+		TxIndex:           -1,
+		Config:            config,
+		Logger:            log.New(),
+		EvmBlockContext:   evmtypes.BlockContext{BlockNumber: 1},
+		DeferFinalization: true,
 	}
 	ibs := state.New(state.NewNoopReader())
 	t.Cleanup(ibs.Close)
 
-	result := task.Execute(&vm.EVM{}, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
+	result := task.Execute(&vm.EVM{}, engine, nil, ibs, config, nil, datadir.Dirs{})
 
 	require.False(t, result.Operational)
 	require.ErrorIs(t, result.Err, engineErr)
@@ -188,9 +182,9 @@ func TestParallelFinalizeClassifiesRulesEngineError(t *testing.T) {
 			driveToFinalize(be, task)
 
 			result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
-				Task:  task,
-				TxIn:  state.ReadSet{},
-				TxOut: &state.WriteSet{},
+				TxTask: task,
+				TxIn:   state.ReadSet{},
+				TxOut:  &state.WriteSet{},
 			}, roTx)
 
 			require.NoError(t, err)
@@ -217,9 +211,9 @@ func TestParallelFinalizeStateReadErrorUsesOperationalBlockResult(t *testing.T) 
 	driveToFinalize(be, task)
 
 	result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
-		Task:  task,
-		TxIn:  state.ReadSet{},
-		TxOut: &state.WriteSet{},
+		TxTask: task,
+		TxIn:   state.ReadSet{},
+		TxOut:  &state.WriteSet{},
 	}, failingAccountTemporalTx{TemporalTx: roTx, address: beneficiary.Value(), err: cause})
 
 	require.NoError(t, err)
@@ -244,8 +238,8 @@ func TestParallelStateReadErrorUsesOperationalBlockResult(t *testing.T) {
 	t.Cleanup(ibs.Close)
 	evm := &vm.EVM{}
 	require.NoError(t, task.Reset(evm, ibs, nil))
-	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{}, false)
-	result.Task = task
+	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{})
+	result.TxTask = task
 	require.Zero(t, result.TxIn.Len())
 	require.True(t, result.Operational)
 
@@ -272,7 +266,7 @@ func TestParallelBlockhashHeaderReadErrorUsesOperationalBlockResult(t *testing.T
 	createTx, err := types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 100_000, Data: initCode}}, *types.MakeSigner(config, 1, 0), senderIsCoinbaseKey.key)
 	require.NoError(t, err)
 	be, task := newParallelResultTestBlock(t, pe, config, createTx)
-	task.Task.(*exec.TxTask).EvmBlockContext = evmtypes.BlockContext{
+	task.EvmBlockContext = evmtypes.BlockContext{
 		BlockNumber: 1,
 		CanTransfer: protocol.CanTransfer,
 		Transfer:    misc.Transfer,
@@ -283,8 +277,8 @@ func TestParallelBlockhashHeaderReadErrorUsesOperationalBlockResult(t *testing.T
 	t.Cleanup(ibs.Close)
 	evm := &vm.EVM{}
 	require.NoError(t, task.Reset(evm, ibs, nil))
-	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{}, false)
-	result.Task = task
+	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{})
+	result.TxTask = task
 	require.True(t, result.Operational)
 	require.ErrorIs(t, result.Err, cause)
 
@@ -311,8 +305,8 @@ func TestParallelTransitionPanicUsesOperationalBlockResult(t *testing.T) {
 	t.Cleanup(ibs.Close)
 	evm := &vm.EVM{}
 	require.NoError(t, task.Reset(evm, ibs, nil))
-	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{}, false)
-	result.Task = task
+	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{})
+	result.TxTask = task
 	require.True(t, result.Operational)
 
 	blockResult, err := be.nextResult(context.Background(), pe, result, roTx)
@@ -337,9 +331,9 @@ func TestNextResultDropsAResultForAPublishedTx(t *testing.T) {
 	be.blockIO.RecordWrites(task.Version(), sealed)
 
 	result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
-		Task:  task,
-		TxIn:  state.ReadSet{},
-		TxOut: &state.WriteSet{},
+		TxTask: task,
+		TxIn:   state.ReadSet{},
+		TxOut:  &state.WriteSet{},
 	}, roTx)
 
 	require.NoError(t, err)

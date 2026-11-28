@@ -44,20 +44,17 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
+// workerTestTask is an Executable whose Execute is a test closure, used to drive
+// worker cancellation paths. It embeds *TxTask for the config (Task() promotes).
 type workerTestTask struct {
-	TxTask
+	*TxTask
 	execute func(*vm.EVM) *TxResult
 }
 
-func (task *workerTestTask) Reset(evm *vm.EVM, ibs *state.TransactionState, _ *calltracer.CallTracer) error {
-	evm.Reset(evmtypes.TxContext{}, ibs)
-	return nil
-}
-
-func (task *workerTestTask) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, _ *state.TransactionState,
-	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs, _ bool,
+func (t *workerTestTask) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, _ *state.TransactionState,
+	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs,
 ) *TxResult {
-	return task.execute(evm)
+	return t.execute(evm)
 }
 
 func TestWorkerCancellationStopsRunningEVM(t *testing.T) {
@@ -85,7 +82,7 @@ func TestWorkerCancellationStopsRunningEVM(t *testing.T) {
 				w.evm.ResetBetweenBlocks(blockCtx, evmtypes.TxContext{}, state.New(state.NewNoopReader()), vmConfig, blockCtx.Rules(chain.AllProtocolChanges))
 				var executionErr error
 				result := w.RunTxTask(&workerTestTask{
-					TxTask: TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
+					TxTask: &TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
 					execute: func(evm *vm.EVM) *TxResult {
 						if !traced {
 							cancelWorker()
@@ -168,7 +165,7 @@ func TestCancelledWorkerDoesNotInvalidateBlock(t *testing.T) {
 	w.SetReader(state.NewNoopReader())
 	executed := false
 	result := w.RunTxTask(&workerTestTask{
-		TxTask: TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
+		TxTask: &TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
 		execute: func(*vm.EVM) *TxResult {
 			executed = true
 			return &TxResult{}
@@ -187,7 +184,7 @@ func TestWorkerCancellationDuringExecutionReturnsOperationalError(t *testing.T) 
 	defer w.Close()
 	w.SetReader(state.NewNoopReader())
 	result := w.RunTxTask(&workerTestTask{
-		TxTask: TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
+		TxTask: &TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
 		execute: func(*vm.EVM) *TxResult {
 			cancel()
 			return &TxResult{}

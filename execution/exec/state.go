@@ -160,8 +160,8 @@ func readCountersOf(ibs *state.TransactionState) ibsReadCounters {
 // installWorkerGetHash points the EVM's BLOCKHASH lookup at the worker's own
 // chainTx, avoiding sharing the executeBlocks goroutine's roTx across workers.
 // chainTx is overlay-aware, so headers staged in the BlockOverlay are visible.
-func (rw *WorkerContext) installWorkerGetHash(txTask Task) {
-	header := txTask.BlockHeader()
+func (rw *WorkerContext) installWorkerGetHash(txTask Executable) {
+	header := txTask.Task().BlockHeader()
 	if header == nil {
 		return
 	}
@@ -322,7 +322,7 @@ func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 	return nil
 }
 
-func (rw *WorkerContext) RunTxTask(txTask Task) (result *TxResult) {
+func (rw *WorkerContext) RunTxTask(txTask Executable) (result *TxResult) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 
@@ -412,43 +412,76 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 
 // newRunState builds the committed-base reader for this worker and acquires a pooled
 // per-run state over it, bound to the task's block store; release with state.ReleaseExec.
-func (rw *WorkerContext) newRunState(txTask Task) *state.TransactionState {
+func (rw *WorkerContext) newRunState(txTask Executable) *state.TransactionState {
 	reader := rw.stateReader
 	if rw.prevBlockReg != nil {
 		reader = state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg)
 	}
-	return state.AcquireExec(reader, txTask.BlockState(), txTask.Version().BlockNum, txTask.Version().TxIndex)
+	task := txTask.Task()
+	return state.AcquireExec(reader, task.BlockState, task.Version().BlockNum, task.Version().TxIndex)
 }
 
-func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
-	if txTask.IsHistoric() && !rw.historyMode {
+// ExecuteWithDepCancel runs the task with read-dependency cancellation wired for the
+// parallel path: a read of an in-flight write cancels the EVM mid-run (the run is
+// re-executed anyway, so recordDep cancels it), and the EVM is reset afterwards — even on
+// a recovered panic — so the cancellation does not leak to the worker's next task, which
+// may run without a Reset.
+func ExecuteWithDepCancel(exe Executable, evm *vm.EVM, engine rules.Engine, genesis *types.Genesis,
+	ibs *state.TransactionState, chainConfig *chain.Config, chainReader rules.ChainReader, dirs datadir.Dirs,
+) *TxResult {
+	if exe.Task().DeferFinalization {
+		// Don't run PostApplyMessage during the state transition; the apply loop
+		// handles it in finalize.
+		postApplyMessage := evm.Context.PostApplyMessage
+		evm.Context.PostApplyMessage = nil
+		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+
+		ibs.SetCancel(evm.Cancel)
+		defer func() {
+			ibs.SetCancel(nil)
+			evm.Reset(evm.TxContext, evm.TransactionState())
+		}()
+	}
+	result := exe.Execute(evm, engine, genesis, ibs, chainConfig, chainReader, dirs)
+	if exe.Task().DeferFinalization {
+		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
+		// mid-execution-changed value and must re-execute once that predecessor commits
+		// — a scheduler verdict, not an execution error.
+		result.Dep = ibs.DepTxIndex()
+	}
+	return result
+}
+
+func (rw *WorkerContext) RunTxTaskNoLock(txTask Executable) *TxResult {
+	task := txTask.Task()
+	if task.IsHistoric() && !rw.historyMode {
 		// in case if we cancelled execution and commitment happened in the middle of the block, we have to process block
 		// from the beginning until committed txNum and only then disable history mode.
 		// Needed to correctly evaluate spent gas and other things.
 		// Chain sd.mem → chainTx so historic-mode reads see prior-tx writes
 		// from the current batch.
-		rw.SetReader(state.NewHistoryReaderV3WithSharedDomains(rw.chainTx, rw.rs.Domains(), txTask.Version().TxNum))
-	} else if !txTask.IsHistoric() && (rw.stateReader == nil || rw.historyMode) {
+		rw.SetReader(state.NewHistoryReaderV3WithSharedDomains(rw.chainTx, rw.rs.Domains(), task.Version().TxNum))
+	} else if !task.IsHistoric() && (rw.stateReader == nil || rw.historyMode) {
 		rw.SetReader(state.NewReaderV3(rw.getter(rw.chainTx)))
 	}
 
 	if rw.background && rw.chainTx == nil {
 		return &TxResult{
-			Task:        txTask,
+			TxTask:      task,
 			Err:         fmt.Errorf("worker run without a bound roTx: the dispatch goroutine must bind a roTx before RunTxTask"),
 			Operational: true,
 		}
 	}
 
-	txIndex := txTask.Version().TxIndex
+	txIndex := task.Version().TxIndex
 
 	var callTracer *calltracer.CallTracer
 
-	if txIndex != -1 && !txTask.IsBlockEnd() {
-		callTracer = calltracer.NewCallTracer(txTask.TracingHooks())
+	if txIndex != -1 && !task.IsBlockEnd() {
+		callTracer = calltracer.NewCallTracer(task.TracingHooks())
 	}
 
-	rw.resetTxNum(txTask.Version().TxNum)
+	rw.resetTxNum(task.Version().TxNum)
 
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
 	// read set, so the release hands those maps over (Reset rebinds fresh) rather than
@@ -461,14 +494,14 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 
 	if err := txTask.Reset(rw.evm, ibs, callTracer); err != nil {
 		return &TxResult{
-			Task: txTask,
-			Err:  err,
-			Dep:  state.UnknownDep,
+			TxTask: task,
+			Err:    err,
+			Dep:    state.UnknownDep,
 		}
 	}
 	// Task reset may clear EVM cancellation, so check the worker context afterward.
 	if err := rw.ctx.Err(); err != nil {
-		return &TxResult{Task: txTask, Err: err, Operational: true}
+		return &TxResult{TxTask: task, Err: err, Operational: true}
 	}
 
 	if rw.background && rw.chainTx != nil && rw.blockReader != nil {
@@ -476,15 +509,15 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	}
 
 	execStart := time.Now()
-	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs, true)
+	result := ExecuteWithDepCancel(txTask, rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
 	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
-		return &TxResult{Task: txTask, Err: err, Operational: true}
+		return &TxResult{TxTask: task, Err: err, Operational: true}
 	}
 
-	if result.Task == nil {
-		result.Task = txTask
+	if result.TxTask == nil {
+		result.TxTask = task
 	}
 	result.Duration = execDuration
 

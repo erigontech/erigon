@@ -20,7 +20,7 @@ import (
 
 // readsUnfinishedWrite is a tx whose run reads a balance that an earlier, unfinished tx wrote.
 type readsUnfinishedWrite struct {
-	exec.Task
+	*exec.TxTask
 	addr accounts.Address
 }
 
@@ -30,7 +30,7 @@ type panicsAfterDependencyRead struct {
 }
 
 func (r *panicsAfterDependencyRead) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, ibs *state.TransactionState,
-	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs, _ bool,
+	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs,
 ) *exec.TxResult {
 	_, _ = ibs.GetBalance(r.addr)
 	r.cancelledBeforePanic = evm.Cancelled()
@@ -47,11 +47,13 @@ func TestSpeculativeRunPanicClearsWorkerCancellation(t *testing.T) {
 	ibs.WithTxContext(1, 2)
 
 	evm := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{})
-	task := &panicsAfterDependencyRead{readsUnfinishedWrite: readsUnfinishedWrite{addr: addr}}
-	tv := &taskVersion{execTask: &execTask{Task: task}, version: state.Version{TxIndex: 2}, blockState: &state.BlockState{VersionMap: versions}}
+	task := &panicsAfterDependencyRead{readsUnfinishedWrite: readsUnfinishedWrite{
+		TxTask: &exec.TxTask{TxIndex: 2, DeferFinalization: true, BlockState: &state.BlockState{VersionMap: versions}},
+		addr:   addr,
+	}}
 
 	require.Panics(t, func() {
-		tv.Execute(evm, nil, nil, ibs, chain.AllProtocolChanges, nil, datadir.Dirs{}, false)
+		exec.ExecuteWithDepCancel(task, evm, nil, nil, ibs, chain.AllProtocolChanges, nil, datadir.Dirs{})
 	})
 	require.Equal(t, 1, ibs.DepTxIndex())
 	require.True(t, task.cancelledBeforePanic, "the dependency read must cancel the run")

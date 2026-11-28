@@ -220,19 +220,8 @@ func (s *testFinalizeScenario) buildExecResult() *execResult {
 		},
 	}
 
-	task := &taskVersion{
-		execTask: &execTask{
-			Task: txTask,
-		},
-		version: state.Version{
-			BlockNum: blockNum,
-			TxNum:    1,
-			TxIndex:  0,
-		},
-	}
-
 	txResult := &exec.TxResult{
-		Task: task,
+		TxTask: txTask,
 		ExecutionResult: evmtypes.ExecutionResult{
 			TxnGasUsage: mdgas.TxnGasUsage{
 				BlockExecutionGasUsed: 21000,
@@ -528,7 +517,7 @@ func (s *testFinalizeScenario) runFinalizeTx(t *testing.T, priorCoinbaseBalance 
 
 	vm.FlushWrites(result.TxOut, true)
 
-	task := result.Task.(*taskVersion)
+	task := result.TxTask
 
 	writes, err := result.calcFees(task, vm, reader, s.rules)
 	require.NoError(t, err)
@@ -679,8 +668,10 @@ func TestFinalizeTxSimple_SenderIsCoinbase_AccumulatedAcrossTxs(t *testing.T) {
 
 		// Set this tx's version explicitly so versionMap reads land on
 		// the right tx-index for the floor-read semantics.
-		task := result.Task.(*taskVersion)
-		task.version = iterVersion
+		task := result.TxTask
+		task.TxNum = iterVersion.TxNum
+		task.TxIndex = iterVersion.TxIndex
+		task.Incarnation = iterVersion.Incarnation
 
 		// The worker's coinbase debit is held as an Estimate until calcFees
 		// materializes the tip-inclusive Done — mirroring the real exec hold — so this
@@ -727,8 +718,8 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ReExecutedIncarnation(t *testing.T) {
 	result.TxIn = copyReadSet(s.txIn)
 	result.TxOut = copyWrites(s.txOut)
 
-	task := result.Task.(*taskVersion)
-	task.version.Incarnation = 1
+	task := result.TxTask
+	task.Incarnation = 1
 
 	vm := state.NewVersionMap(nil)
 	reader := s.makeReader()
@@ -781,7 +772,7 @@ func TestFinalizeTx_BurntRecipient_HeldEstimateUntilSeal(t *testing.T) {
 	r := s.buildExecResult()
 	r.TxIn = copyReadSet(s.txIn)
 	r.TxOut = copyWrites(s.txOut)
-	task := r.Task.(*taskVersion)
+	task := r.TxTask
 
 	vm := state.NewVersionMap(nil)
 	// Worker flushes every write as an Estimate — nothing is Done before seal.
@@ -901,8 +892,8 @@ func TestFinalizeTxSimple_AccumulatedFees(t *testing.T) {
 		result.TxOut = copyWrites(s.txOut)
 		result.ExecutionResult.FeeTipped = *tipPerTx
 
-		task := result.Task.(*taskVersion)
-		task.version.TxIndex = txIdx
+		task := result.TxTask
+		task.TxIndex = txIdx
 
 		// Flush TxOut to versionMap (simulates line 1928).
 		vm.FlushWrites(result.TxOut, true)
@@ -1355,9 +1346,9 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 				Config:          chain.TestChainBerlinConfig,
 				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
 			}
-			task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
-				Task: task,
+				TxTask: task,
 				ExecutionResult: evmtypes.ExecutionResult{
 					FeeTipped:            *uint256.NewInt(0), // zero tip — does not revive the destroyed coinbase
 					BurntContractAddress: accounts.NilAddress,
@@ -1414,9 +1405,9 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 		Config:          chain.TestChainBerlinConfig,
 		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
 	}
-	task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+	task := txTask
 	result := &execResult{TxResult: &exec.TxResult{
-		Task: task,
+		TxTask: task,
 		ExecutionResult: evmtypes.ExecutionResult{
 			FeeBurnt:             *uint256.NewInt(1_000),
 			BurntContractAddress: burnt,
@@ -1466,9 +1457,9 @@ func TestCalcFees_TipUndoesEIP161RemovalOfCoinbase(t *testing.T) {
 				Config:          chain.TestChainBerlinConfig,
 				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
 			}
-			task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
-				Task: task,
+				TxTask: task,
 				ExecutionResult: evmtypes.ExecutionResult{
 					FeeTipped:            *uint256.NewInt(tc.tip),
 					BurntContractAddress: accounts.NilAddress,
@@ -1590,7 +1581,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, state.MVReadResultDependency, res.Status())
 
-		writes, err := r.calcFees(r.Task.(*taskVersion), vm, s.makeReader(), s.rules)
+		writes, err := r.calcFees(r.TxTask, vm, s.makeReader(), s.rules)
 		require.NoError(t, err)
 		revived, ok := writes.GetSelfDestruct(s.burntAddr)
 		require.True(t, ok)
@@ -1631,9 +1622,9 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 				Config:          chain.TestChainBerlinConfig,
 				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
 			}
-			task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
-				Task:            task,
+				TxTask:          task,
 				ExecutionResult: evmtypes.ExecutionResult{FeeTipped: *uint256.NewInt(tip), BurntContractAddress: accounts.NilAddress},
 				Coinbase:        coinbase,
 				TxOut:           &state.WriteSet{},
@@ -1701,7 +1692,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 
 // coinbaseTipResult is the result of tx 1 of block 1 whose only fee is a tip of
 // tip wei to coinbase, ready for calcFees.
-func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *taskVersion) {
+func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *exec.TxTask) {
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 	version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 	txTask := &exec.TxTask{
@@ -1709,9 +1700,9 @@ func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *tas
 		Config:          chain.TestChainBerlinConfig,
 		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
 	}
-	task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+	task := txTask
 	result := &execResult{TxResult: &exec.TxResult{
-		Task: task,
+		TxTask: task,
 		ExecutionResult: evmtypes.ExecutionResult{
 			FeeTipped:            *uint256.NewInt(tip),
 			BurntContractAddress: accounts.NilAddress,

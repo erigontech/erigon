@@ -47,9 +47,9 @@ func newArrivalExecutor(t *testing.T) (*blockExecutor, *exec.TxResult) {
 	be := &blockExecutor{
 		blockState: &state.BlockState{VersionMap: vm},
 		blockIO:    io,
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: -1}, index: 0}},
+		tasks:      []exec.Executable{&exec.TxTask{TxIndex: -1, Index: 0}},
 	}
-	tv := &taskVersion{execTask: &execTask{index: arrivalReader + 1}, version: state.Version{TxIndex: arrivalReader}}
+	tv := &exec.TxTask{Index: arrivalReader + 1, TxIndex: arrivalReader}
 	res := &exec.TxResult{TxIn: rs}
 	valid, _, _, _ := be.selfLoopEvaluate(tv, res)
 	require.True(t, valid)

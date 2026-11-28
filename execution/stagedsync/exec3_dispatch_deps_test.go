@@ -95,7 +95,7 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 	t.Cleanup(pe.runWG.Wait)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(10_000_000), nil, discardConsumers(16), false, nil)
 	pe.blockExecutors = map[uint64]*blockExecutor{1: be}
-	tasks := make([]exec.Task, len(txs))
+	tasks := make([]exec.Executable, len(txs))
 	for i := range txs {
 		tasks[i] = &exec.TxTask{
 			Header:          header,
@@ -112,11 +112,11 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 	be.scheduleExecution(pe)
 	d := &depsTest{t: t, pe: pe, be: be, accountReads: readsTx.reads}
 	d.deliverTx = func(tx, inc int, reads state.ReadSet) {
+		resultTask := *be.tasks[tx].Task()
+		resultTask.Index = tx
+		resultTask.Incarnation = state.Incarnation(inc)
 		res := &exec.TxResult{
-			Task: &taskVersion{
-				execTask: be.tasks[tx],
-				version:  state.Version{BlockNum: 1, TxIndex: tx, Incarnation: state.Incarnation(inc), TxNum: uint64(tx + 1)},
-			},
+			TxTask:          &resultTask,
 			TxIn:            reads,
 			TxOut:           &state.WriteSet{},
 			ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000},
