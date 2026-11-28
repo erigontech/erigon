@@ -1416,7 +1416,7 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 			}
 			body, err := encodeNewPayloadEnvelope(tc.version, payload, common.Hash{}, nil)
 			require.NoError(t, err)
-			srv := newTestEngineServer(allForksConfig(), true)
+			srv := newBodiesTestEngineServer(t, &stubExecutionModule{}) // the gas limit check asks the downloader for a bad parent
 			handler := srv.SSZRESTHandler()
 			var rec *httptest.ResponseRecorder
 			allocs := testing.AllocsPerRun(1, func() {
