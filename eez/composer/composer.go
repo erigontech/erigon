@@ -1075,7 +1075,8 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 		return false
 	}
 	own := derived && settler.TxHash == p.Post
-	// A reorg during the reads may have taken the batch and requeued it.
+	// A reorg during the reads may have taken the batch and requeued it, or
+	// the verdict settled it whole, for the cursor to release.
 	if !c.ledger.ClaimPartial(p.Height, p.Post, ran, derived && !own) {
 		return true
 	}

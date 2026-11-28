@@ -1381,6 +1381,29 @@ func TestComposerDisposesOfPartialSettlements(t *testing.T) {
 	require.Empty(t, h.c.ledger.entries)
 }
 
+// TestComposerReleasesABatchSettledDuringItsDisposal: a partial batch whose
+// verdict settles it whole while its disposal reads L1 is released by the
+// cursor before its finality audit.
+func TestComposerReleasesABatchSettledDuringItsDisposal(t *testing.T) {
+	trigger := held(addr(0xa), 0, Inbound, 1)
+	post := common.Hash{0xf}
+	node := &triggers{landed: map[common.Hash]bool{post: true, trigger.Hash: true}}
+	h := newHarness(t, newTestChain(t, 8), 8, node)
+	pool := NewHeldPool()
+	h.c.Recover(pool, nil)
+	require.NoError(t, pool.Push(trigger, 0))
+	watch := h.c.ledger.Begin(Posted[*Held]{Height: 8, Post: post, Txs: pool.PopN(1)})
+	var once sync.Once
+	node.read = func() { once.Do(func() { h.c.ledger.Report(8, post, watch, Settled, false) }) }
+	h.cursor.Store(8)
+	h.final.Store(8)
+	h.c.RecoverFailed(t.Context())
+	h.c.RecoverFailed(t.Context())
+	h.c.Close()
+	require.Empty(t, h.c.ledger.entries)
+	require.False(t, pool.Holds(trigger.Hash), "reserved still")
+}
+
 // TestComposerAuditsFinality: a finalized settlement's posting is looked up
 // on L1 before it leaves the ledger; one missing returns the settlement's
 // transactions to the pool. Until then a settled outbound transaction stays

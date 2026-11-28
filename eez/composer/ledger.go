@@ -248,13 +248,13 @@ func (l *Ledger[T]) PartialToDispose(cursor uint64) (Posted[T], bool) {
 
 // ClaimPartial settles post's partial batch, keeping spent, the
 // transactions that ran, and whether another posting settled it; false
-// when a reorg or a rebuild took it first. The disposal dealt with its
-// culprit: a later roll-out recovers spent alone.
+// when a reorg, a rebuild or a verdict settling it whole took it first. The
+// disposal dealt with its culprit: a later roll-out recovers spent alone.
 func (l *Ledger[T]) ClaimPartial(height uint64, post common.Hash, spent []T, superseded bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e := l.find(height, post)
-	if e == nil {
+	if e == nil || e.resolution != SettledPartial {
 		return false
 	}
 	var none T
@@ -355,13 +355,15 @@ func (l *Ledger[T]) TakeRolledOut(cursor uint64) []T {
 }
 
 // TakeFinalized removes and returns the Settled batches at or below
-// finalized for an audit of the postings that landed.
+// finalized for an audit of the postings that landed. One derivation has
+// yet to confirm stays for the cursor to release its transactions: the
+// audit does not.
 func (l *Ledger[T]) TakeFinalized(finalized uint64) []Posted[T] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []Posted[T]
 	for _, h := range l.heights(0, finalized) {
-		if e := l.entries[h]; e.resolution == Settled {
+		if e := l.entries[h]; e.resolution == Settled && e.confirmed {
 			delete(l.entries, h)
 			out = append(out, e.Posted)
 		}
