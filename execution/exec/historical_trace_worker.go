@@ -534,23 +534,22 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 			return f(n)
 		}
 		blockContext := protocol.NewEVMBlockContext(header, getHashFn, cfg.Engine, accounts.NilAddress /* author */, chainConfig)
+		bc := &BlockContext{
+			Header:          header,
+			Uncles:          b.Uncles(),
+			Txs:             txs,
+			EvmBlockContext: blockContext,
+			Withdrawals:     b.Withdrawals(),
+			Config:          cfg.ChainConfig,
+			// use history reader instead of state reader to catch up to the tx where we left off
+			HistoryExecution: true,
+		}
+		// Workers consume this block's tasks concurrently and share bc, so precompute
+		// the rules rather than let Rules() race to cache them.
+		bc.rules = bc.EvmBlockContext.Rules(bc.Config)
 		for txIndex := -1; txIndex <= len(txs); txIndex++ {
 			// Do not oversend, wait for the result heap to go under certain size
-			txTask := &TxTask{
-				Header:          header,
-				Uncles:          b.Uncles(),
-				Txs:             txs,
-				TxNum:           inputTxNum,
-				TxIndex:         txIndex,
-				EvmBlockContext: blockContext,
-				Withdrawals:     b.Withdrawals(),
-				Config:          cfg.ChainConfig,
-				// use history reader instead of state reader to catch up to the tx where we left off
-				HistoryExecution: true,
-				// Trace:            true,
-			}
-
-			in.Add(ctx, txTask)
+			in.Add(ctx, bc.NewTask(inputTxNum, txIndex))
 			inputTxNum++
 		}
 

@@ -143,11 +143,13 @@ func TestCreateReceiptTxIndex(t *testing.T) {
 	txs := make(types.Transactions, txIndex+1)
 	txs[txIndex] = signedTx
 	txTask := &TxTask{
+		BlockContext: &BlockContext{
+			Header: &types.Header{Number: *uint256.NewInt(blockNumber)},
+			Txs:    txs,
+			Config: config,
+		},
 		TxNum:   txNum,
 		TxIndex: txIndex,
-		Header:  &types.Header{Number: *uint256.NewInt(blockNumber)},
-		Txs:     txs,
-		Config:  config,
 	}
 	result := &TxResult{
 		TxTask: txTask,
@@ -248,21 +250,23 @@ func TestHistoricalBlockEndLogs(t *testing.T) {
 			}
 			var completions int
 			txTask := &TxTask{
-				TxNum:   1,
-				TxIndex: 0,
-				Header: &types.Header{
-					Number:   *uint256.NewInt(1),
-					GasLimit: 10_000_000,
-				},
-				Config: chain.TestChainBerlinConfig,
-				Engine: engine,
-				Hooks: &tracing.Hooks{
-					OnTxEndV2: func(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
-						require.Nil(t, receipt)
-						require.Zero(t, txnGasUsage)
-						completions++
+				BlockContext: &BlockContext{
+					Header: &types.Header{
+						Number:   *uint256.NewInt(1),
+						GasLimit: 10_000_000,
+					},
+					Config: chain.TestChainBerlinConfig,
+					Engine: engine,
+					Hooks: &tracing.Hooks{
+						OnTxEndV2: func(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
+							require.Nil(t, receipt)
+							require.Zero(t, txnGasUsage)
+							completions++
+						},
 					},
 				},
+				TxNum:   1,
+				TxIndex: 0,
 			}
 			result := &TxResult{TxTask: txTask}
 
@@ -296,7 +300,7 @@ func TestChargesSenderAtValidationIncludesValueCall(t *testing.T) {
 	task := func(value uint64) *TxTask {
 		txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, Value: *uint256.NewInt(value), GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 		txn.SetSender(sender)
-		return &TxTask{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}
+		return &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}}
 	}
 	require.True(t, task(0).ChargesSenderAtValidation(0))
 	require.True(t, task(1).ChargesSenderAtValidation(0))
@@ -306,7 +310,7 @@ func TestChargesSenderAtValidationIncludesValueCall(t *testing.T) {
 func TestTxSenderInvalidSignatureInvalidatesBlock(t *testing.T) {
 	to := common.HexToAddress("0xbb")
 	txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000, V: *uint256.NewInt(27)}, GasPrice: *uint256.NewInt(1)}
-	task := &TxTask{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}}
 	_, err := task.TxSender()
 	require.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
@@ -315,7 +319,7 @@ func TestTxSenderInvalidSignatureInvalidatesBlock(t *testing.T) {
 func TestTxMessageReportsBadSignatureFirst(t *testing.T) {
 	to := common.HexToAddress("0xbb")
 	txn := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to, GasLimit: 21000, V: *uint256.NewInt(1)}, ChainID: *uint256.NewInt(1)}}
-	task := &TxTask{Header: &types.Header{BaseFee: uint256.NewInt(1)}, Config: chain.AllProtocolChanges, Txs: types.Transactions{txn}}
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{BaseFee: uint256.NewInt(1)}, Config: chain.AllProtocolChanges, Txs: types.Transactions{txn}}}
 	_, err := task.TxMessage()
 	require.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
@@ -327,7 +331,7 @@ func TestChargesSenderAtValidationIncludesCreation(t *testing.T) {
 	task := func(value uint64) *TxTask {
 		txn := &types.LegacyTx{CommonTx: types.CommonTx{Value: *uint256.NewInt(value), GasLimit: 100000}, GasPrice: *uint256.NewInt(1)}
 		txn.SetSender(sender)
-		return &TxTask{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}
+		return &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}}
 	}
 	require.True(t, task(0).ChargesSenderAtValidation(0))
 	require.True(t, task(1).ChargesSenderAtValidation(0))
@@ -386,7 +390,7 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 			txn.SetSender(sender)
-			task := &TxTask{TxNum: 1, TxIndex: txIndex, Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}
+			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}, TxNum: 1, TxIndex: txIndex}
 			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{})
 
 			require.ErrorIs(t, result.Err, want)
@@ -431,9 +435,11 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 			require.NoError(t, err)
 			result := &TxResult{
 				TxTask: &TxTask{
-					Header: &types.Header{Number: *uint256.NewInt(1)},
-					Txs:    types.Transactions{signedTx},
-					Config: config,
+					BlockContext: &BlockContext{
+						Header: &types.Header{Number: *uint256.NewInt(1)},
+						Txs:    types.Transactions{signedTx},
+						Config: config,
+					},
 				},
 			}
 			receipt, err := result.CreateReceipt(0, 21_000, 0)

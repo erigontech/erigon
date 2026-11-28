@@ -135,6 +135,22 @@ type WorkerContext struct {
 	// a non-blocking TrySend hands them off; Close flushes the rest.
 	collectorAcc *kvmetrics.DomainMetrics
 	codeBuf      []byte
+
+	// execute runs a task's state transition. It defaults to runTransition (the real
+	// transition); the executor's Block-STM scheduler-simulation tests replace it with
+	// a synthetic one (controlled reads/writes and timing) via SetExecuteOverride.
+	execute func(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult
+}
+
+// runTransition is the default executer: it runs the task's real state transition.
+func (rw *WorkerContext) runTransition(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult {
+	return txTask.Execute(evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
+}
+
+// SetExecuteOverride replaces the worker's executer with a synthetic transition, for
+// the executor's scheduler-simulation tests.
+func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult) {
+	rw.execute = fn
 }
 
 // ibsReadCounters snapshots a per-run state's read metrics at the end of a run, before
@@ -194,6 +210,7 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		readMetrics:  kvmetrics.NewDomainMetrics(),
 		collectorAcc: kvmetrics.NewDomainMetrics(),
 	}
+	w.execute = w.runTransition
 	w.stopCancel = context.AfterFunc(ctx, w.evm.Cancel)
 	return w
 }
@@ -286,7 +303,7 @@ func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 	return nil
 }
 
-func (rw *WorkerContext) RunTxTask(exe Executable) (result *TxResult) {
+func (rw *WorkerContext) RunTxTask(txTask *TxTask) (result *TxResult) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 
@@ -314,7 +331,7 @@ func (rw *WorkerContext) RunTxTask(exe Executable) (result *TxResult) {
 		}()
 	}
 
-	result = rw.RunTxTaskNoLock(exe)
+	result = rw.RunTxTaskNoLock(txTask)
 	return result
 }
 
@@ -384,8 +401,7 @@ func (rw *WorkerContext) newRunState(txTask *TxTask) *state.TransactionState {
 	return state.AcquireExec(reader, txTask.BlockState, txTask.Version().BlockNum, txTask.Version().TxIndex)
 }
 
-func (rw *WorkerContext) RunTxTaskNoLock(exe Executable) *TxResult {
-	txTask := exe.Task()
+func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	if txTask.IsHistoric() && !rw.historyMode {
 		// in case if we cancelled execution and commitment happened in the middle of the block, we have to process block
 		// from the beginning until committed txNum and only then disable history mode.
@@ -440,7 +456,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(exe Executable) *TxResult {
 	}
 
 	execStart := time.Now()
-	result := exe.Execute(rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
+	result := rw.execute(txTask, rw.evm, ibs)
 	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {

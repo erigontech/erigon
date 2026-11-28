@@ -16,7 +16,9 @@ import (
 
 func mkDetTask(txIndex int) *exec.TxTask {
 	return &exec.TxTask{
-		Header:  &types.Header{Number: *uint256.NewInt(1)},
+		BlockContext: &exec.BlockContext{
+			Header: &types.Header{Number: *uint256.NewInt(1)},
+		},
 		TxNum:   uint64(txIndex + 1),
 		TxIndex: txIndex,
 	}
@@ -24,7 +26,7 @@ func mkDetTask(txIndex int) *exec.TxTask {
 
 func newDetExecutor(t *testing.T, n int) *blockExecutor {
 	t.Helper()
-	tasks := make([]exec.Executable, n)
+	tasks := make([]*exec.TxTask, n)
 	poolTasks := make([]*poolTask, n)
 	for i := range tasks {
 		tasks[i] = mkDetTask(i)
@@ -75,7 +77,7 @@ func TestValidated_ReaderReExecutedWhenWriterChangesAfterReaderCommits(t *testin
 	rReads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
 	be.blockIO.RecordReads(state.Version{TxIndex: 1, Incarnation: 0}, rReads)
 	be.indexReads(1, rReads)
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1].Task()}}
+	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
 	markValidated(be, 1)
 	require.True(t, be.validateTasks.checkComplete(1))
 
@@ -113,7 +115,7 @@ func TestValidated_CrossPathLifecycleWriteReExecutesReader(t *testing.T) {
 	rReads.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
 	be.blockIO.RecordReads(state.Version{TxIndex: 2, Incarnation: 0}, rReads)
 	be.indexReads(2, rReads)
-	be.finalizedResults[2] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[2].Task()}}
+	be.finalizedResults[2] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[2]}}
 	markValidated(be, 2)
 	require.True(t, be.validateTasks.checkComplete(2))
 
@@ -153,7 +155,7 @@ func TestValidated_ReaderCommittingAfterWriterChange(t *testing.T) {
 	rReads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
 	be.blockIO.RecordReads(state.Version{TxIndex: 1, Incarnation: 0}, rReads)
 	be.indexReads(1, rReads)
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1].Task()}}
+	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
 
 	// W re-executes to v2 BEFORE R commits; revalidate fires now (R not committed).
 	newW := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2).build()
@@ -377,9 +379,9 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 				seed := c.seed(at.index)
 				seed.Address = addr.Value()
 				be.blockState.VersionMap = state.NewVersionMap(types.BlockAccessList{seed})
-				run := &exec.TxResult{TxTask: be.tasks[1].Task(), TxOut: c.earlier}
+				run := &exec.TxResult{TxTask: be.tasks[1], TxOut: c.earlier}
 				be.selfLoopFlush(earlier, run, nil)
-				be.selfLoopFlush(dropping, &exec.TxResult{TxTask: be.tasks[1].Task(), TxOut: &state.WriteSet{}}, run.TxOut)
+				be.selfLoopFlush(dropping, &exec.TxResult{TxTask: be.tasks[1], TxOut: &state.WriteSet{}}, run.TxOut)
 
 				key := accounts.NilKey
 				if c.paths[0] == state.StoragePath {

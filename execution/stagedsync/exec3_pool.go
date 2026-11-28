@@ -19,9 +19,9 @@ const (
 )
 
 type poolTask struct {
-	be         *blockExecutor
-	tv         *exec.TxTask
-	exe        exec.Executable
+	be *blockExecutor
+	tv *exec.TxTask
+
 	next       int
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
@@ -141,9 +141,8 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 	return nil
 }
 
-func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, exe exec.Executable) {
-	tv := exe.Task()
-	pt := &poolTask{be: be, tv: tv, exe: exe, next: psRun}
+func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask) {
+	pt := &poolTask{be: be, tv: tv, next: psRun}
 	be.poolTasks[tv.Index] = pt
 	pe.pool.push(pt)
 }
@@ -240,7 +239,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.Incarnation) + 1)
 	}
-	result := wk.w.RunTxTask(pt.exe)
+	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
