@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -173,16 +174,36 @@ func (s *syncContributionService) DecodeGossipMessage(pid peer.ID, data []byte, 
 	return obj, nil
 }
 
-// ProcessMessage processes a sync contribution message
-func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *uint64, signedContribution *SignedContributionAndProofForGossip) error {
+// ProcessMessage processes a sync contribution message. A gossip contribution is accepted, and forwarded, only once its
+// signatures are verified; the verdict is awaited without the service lock or the head state.
+func (s *syncContributionService) ProcessMessage(ctx context.Context, _ *uint64, signedContribution *SignedContributionAndProofForGossip) error {
+	aggregateVerificationData, err := s.checkContribution(signedContribution)
+	if err != nil || aggregateVerificationData == nil {
+		return err
+	}
+	if signedContribution.ImmediateVerification {
+		err = s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData)
+	} else {
+		err = s.batchSignatureVerifier.VerifySyncContribution(ctx, aggregateVerificationData)
+	}
+	if err != nil {
+		return err
+	}
+	return s.storeVerifiedContribution(signedContribution)
+}
+
+// checkContribution runs the gossip checks before the signature check and returns the signatures to verify, or nil for
+// a contribution submitted through the Beacon API that was already verified.
+func (s *syncContributionService) checkContribution(signedContribution *SignedContributionAndProofForGossip) (*AggregateVerificationData, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var aggregateVerificationData *AggregateVerificationData
 
 	contributionAndProof := signedContribution.SignedContributionAndProof.Message
 	selectionProof := contributionAndProof.SelectionProof
 	aggregationBits := contributionAndProof.Contribution.AggregationBits
 
-	return s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// [IGNORE] The contribution's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. contribution.slot == current_slot.
 		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(contributionAndProof.Contribution.Slot) {
 			return ErrIgnore
@@ -225,7 +246,10 @@ func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *ui
 
 		// [IGNORE] The sync committee contribution is the first valid contribution received for the aggregator with index contribution_and_proof.aggregator_index for the slot contribution.slot and subcommittee index contribution.subcommittee_index (this requires maintaining a cache of size SYNC_COMMITTEE_SIZE for this topic that can be flushed after each slot).
 		if s.wasContributionSeen(contributionAndProof) {
-			return nil
+			if signedContribution.ImmediateVerification {
+				return nil
+			}
+			return ErrIgnore
 		}
 
 		// Check if any local validator is a proposer in this or the next epoch
@@ -240,42 +264,38 @@ func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *ui
 			return ErrIgnore
 		}
 
-		// aggregate signatures for later verification
-		aggregateVerificationData, err := s.GetSignaturesOnContributionSignatures(headState, contributionAndProof, signedContribution, subcommiteePubsKeys)
+		aggregateVerificationData, err = s.GetSignaturesOnContributionSignatures(headState, contributionAndProof, signedContribution, subcommiteePubsKeys)
 		if err != nil {
 			return err
 		}
-
 		aggregateVerificationData.SendingPeer = signedContribution.Receiver
-
-		// further processing will be done after async signature verification
-		aggregateVerificationData.F = func() {
-			// mark the valid contribution as seen
-			s.markContributionAsSeen(contributionAndProof)
-
-			// emit contribution_and_proof
-
-			s.emitters.Operation().SendContributionProof(signedContribution.SignedContributionAndProof)
-			// add the contribution to the pool
-			err = s.syncContributionPool.AddSyncContribution(headState, contributionAndProof.Contribution)
-			if errors.Is(err, sync_contribution_pool.ErrIsSuperset) {
-				return
-			}
-		}
-
-		if signedContribution.ImmediateVerification {
-			return s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData)
-		}
-
-		// push the signatures to verify asynchronously and run final functions after that.
-		s.batchSignatureVerifier.AsyncVerifySyncContribution(aggregateVerificationData)
-
-		// As the logic goes, if we return ErrIgnore there will be no peer banning and further publishing
-		// gossip data into the network by the gossip manager. That's what we want because we will be doing that ourselves
-		// in BatchVerification function. After validating signatures, if they are valid we will publish the
-		// gossip ourselves or ban the peer which sent that particular invalid signature.
+		aggregateVerificationData.F = func() {}
 		return nil
 	})
+	return aggregateVerificationData, err
+}
+
+// storeVerifiedContribution records a verified contribution as the first valid one of its aggregator, slot and
+// subcommittee, and ignores a gossip contribution if another one was verified at the same time and recorded first.
+func (s *syncContributionService) storeVerifiedContribution(signedContribution *SignedContributionAndProofForGossip) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	contributionAndProof := signedContribution.SignedContributionAndProof.Message
+	if s.wasContributionSeen(contributionAndProof) {
+		if signedContribution.ImmediateVerification {
+			return nil
+		}
+		return ErrIgnore
+	}
+	s.markContributionAsSeen(contributionAndProof)
+	s.emitters.Operation().SendContributionProof(signedContribution.SignedContributionAndProof)
+	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		return s.syncContributionPool.AddSyncContribution(headState, contributionAndProof.Contribution)
+	}); err != nil && !errors.Is(err, sync_contribution_pool.ErrIsSuperset) {
+		log.Debug("failed to add sync contribution to pool", "err", err)
+	}
+	return nil
 }
 
 func (s *syncContributionService) GetSignaturesOnContributionSignatures(

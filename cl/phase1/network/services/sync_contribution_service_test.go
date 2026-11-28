@@ -18,6 +18,7 @@ package services
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -273,4 +274,49 @@ func TestSyncContributionServiceLateMarkDoesNotEvict(t *testing.T) {
 	service.markContributionAsSeen(contribution(currentSlot-3, 0))
 	require.True(t, service.wasContributionSeen(contribution(currentSlot, 0)))
 	require.False(t, service.wasContributionSeen(contribution(currentSlot-3, 0)))
+}
+
+// setupGossipContributionTest returns a service whose local validators include every validator of the state, so a
+// gossip contribution is verified instead of ignored for having no local proposer.
+func setupGossipContributionTest(t *testing.T, ctrl *gomock.Controller, verify bool) (SyncContributionService, *SignedContributionAndProofForGossip) {
+	t.Helper()
+	mockFuncs := &mockFuncs{ctrl: ctrl}
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(mockFuncs.BlsVerifyMultipleSignatures)
+	ctrl.RecordCall(mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(verify, nil).AnyTimes()
+
+	cfg := &clparams.MainnetBeaconConfig
+	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
+	ethClock := eth_clock.NewMockEthereumClock(ctrl)
+	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
+	syncContributionPool := syncpoolmock.NewMockSyncContributionPool(ctrl)
+	syncContributionPool.EXPECT().AddSyncContribution(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	go verifier.Start()
+	state, msg := getObjectsForSyncContributionServiceTest()
+	require.NoError(t, syncedDataManager.OnHeadState(state))
+	params := validator_params.NewValidatorParams()
+	for i := range state.ValidatorLength() {
+		params.AddAttachedValidator(uint64(i))
+	}
+	msg.ImmediateVerification = false
+	return NewSyncContributionService(syncedDataManager, cfg, syncContributionPool, ethClock, beaconevents.NewEventEmitter(), verifier, params, true), msg
+}
+
+func TestSyncContributionGossipRejectsInvalidSignatureBeforeAccepting(t *testing.T) {
+	s, msg := setupGossipContributionTest(t, gomock.NewController(t), false)
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, msg), ErrInvalidBlsSignature)
+}
+
+func TestSyncContributionGossipIgnoresAnotherContributionOfTheAggregator(t *testing.T) {
+	s, msg := setupGossipContributionTest(t, gomock.NewController(t), true)
+	require.NoError(t, s.ProcessMessage(t.Context(), nil, msg))
+
+	other := *msg.SignedContributionAndProof.Message.Contribution
+	other.AggregationBits = slices.Clone(other.AggregationBits)
+	other.AggregationBits[0] = 3
+	second := &SignedContributionAndProofForGossip{SignedContributionAndProof: &cltypes.SignedContributionAndProof{
+		Message: &cltypes.ContributionAndProof{AggregatorIndex: msg.SignedContributionAndProof.Message.AggregatorIndex, Contribution: &other},
+	}}
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, second), ErrIgnore)
 }
