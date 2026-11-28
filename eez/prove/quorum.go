@@ -244,13 +244,44 @@ func (e *QuorumError) named() (Refused, int) {
 
 // lost reports a threshold out of reach whose verdict the pending members
 // cannot change: enough members name one effect to block the threshold, or
-// the pending ones are too few to make up that many.
+// the pending ones are too few to make up that many, nor enough refusals
+// to charge a composition the verdict leaves uncharged, which would meet the
+// same failure again. A pending node failure discharging a transient
+// verdict is not waited for.
 func (e *QuorumError) lost(attested, pending int) bool {
 	if uint64(attested+pending) >= e.Threshold {
 		return false
 	}
-	_, n := e.named()
-	return n >= e.blocking() || n+pending < e.blocking()
+	b := e.blocking()
+	switch _, n := e.named(); {
+	case n >= b:
+		return true
+	case n+pending >= b:
+		return false
+	}
+	refusals, node, _, _ := e.tally()
+	return refusals >= b || !node || refusals+pending < b
+}
+
+// tally counts the refusals, failures a prover sent that no retry clears,
+// reports whether a failure lies with the node, and returns the first
+// refusal and the first transient failure by proof system.
+func (e *QuorumError) tally() (refusals int, node bool, refusal, transient error) {
+	failures := slices.SortedFunc(slices.Values(e.Failures), func(x, y MemberFailure) int { return x.ProofSystem.Cmp(y.ProofSystem) })
+	for _, f := range failures {
+		switch {
+		case !charged(f.Err):
+			node = true
+		case !Retryable(f.Err):
+			refusals++
+			if refusal == nil {
+				refusal = f.Err
+			}
+		case transient == nil:
+			transient = f.Err
+		}
+	}
+	return refusals, node, refusal, transient
 }
 
 func (e *QuorumError) Unwrap() []error {
@@ -277,28 +308,12 @@ func (e *QuorumError) verdict() (*status.Status, bool) {
 	if e.Refused != nil {
 		return status.New(codes.FailedPrecondition, e.Error()), true
 	}
-	failures := slices.SortedFunc(slices.Values(e.Failures), func(x, y MemberFailure) int { return x.ProofSystem.Cmp(y.ProofSystem) })
-	var refusal, transient *status.Status
-	refusals, node := 0, false
-	for _, f := range failures {
-		s := status.Convert(f.Err)
-		switch {
-		case !charged(f.Err):
-			node = true
-		case !Retryable(f.Err):
-			refusals++
-			if refusal == nil {
-				refusal = status.New(s.Code(), e.Error())
-			}
-		case transient == nil:
-			transient = status.New(s.Code(), e.Error())
-		}
-	}
+	refusals, node, refusal, transient := e.tally()
 	switch {
-	case uint64(refusals) > uint64(e.Usable)-min(e.Threshold, uint64(e.Usable)):
-		return refusal, true
+	case refusals >= e.blocking():
+		return status.New(status.Code(refusal), e.Error()), true
 	case node || transient == nil:
 		return status.New(codes.Unknown, e.Error()), false
 	}
-	return transient, true
+	return status.New(status.Code(transient), e.Error()), true
 }

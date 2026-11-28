@@ -343,6 +343,39 @@ func TestQuorumErrorStatus(t *testing.T) {
 	}
 }
 
+// TestQuorumStopsOnceTheVerdictIsSettled: a threshold out of reach stops
+// collection unless a pending answer could name the refused effect or
+// charge the composition the verdict leaves uncharged.
+func TestQuorumStopsOnceTheVerdictIsSettled(t *testing.T) {
+	refused := status.Error(codes.InvalidArgument, "window refused")
+	named := &RefusedError{Refused: Refused{Index: 1, Hash: common.Hash{0x11}}, Status: status.New(codes.FailedPrecondition, "effect refused")}
+	down := status.Error(codes.Unavailable, "down")
+	local := errors.New("window block 9: no witness")
+	for _, c := range []struct {
+		name              string
+		errs              []error
+		attested, pending int
+		lost              bool
+	}{
+		{"a refusal that would charge is awaited", []error{refused, local}, 0, 1, false},
+		{"no answer can charge", []error{local, local}, 0, 1, true},
+		{"refusals charge", []error{refused, refused}, 0, 1, true},
+		{"an effect one more could name is awaited", []error{named, local}, 0, 1, false},
+		{"an effect named", []error{named, named}, 0, 1, true},
+		{"an outage charges, a refusal is not awaited", []error{refused, down}, 0, 1, true},
+		{"an outage charges, a node failure is not awaited", []error{down, down}, 0, 1, true},
+		{"within reach", []error{refused}, 1, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := &QuorumError{Threshold: 2, Usable: 3}
+			for i, err := range c.errs {
+				e.Failures = append(e.Failures, MemberFailure{ProofSystem: common.Address{byte(i + 1)}, Err: err})
+			}
+			require.Equal(t, c.lost, e.lost(c.attested, c.pending))
+		})
+	}
+}
+
 // TestQuorumGivesUp: once the members left can neither reach the threshold
 // nor name an effect with enough of the rest to block it, the quorum fails
 // without waiting for them.
