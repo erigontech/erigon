@@ -60,6 +60,7 @@ func encodedMetadata(t *testing.T, size int) []byte {
 	return body.Bytes()
 }
 
+// MetaData v1, v2 and v3 encode to 16, 17 and 25 bytes; any other length carries trailing bytes.
 func TestPeerMetadataRequestAcceptsOnlyMetadataSizes(t *testing.T) {
 	metadata, err := requestMetadata(t, encodedMetadata(t, 25))
 	require.NoError(t, err)
@@ -67,8 +68,13 @@ func TestPeerMetadataRequestAcceptsOnlyMetadataSizes(t *testing.T) {
 	metadata, err = requestMetadata(t, encodedMetadata(t, 17))
 	require.NoError(t, err)
 	require.Nil(t, metadata.CustodyGroupCount)
-	_, err = requestMetadata(t, encodedMetadata(t, 26))
-	require.Error(t, err)
+	for size := 18; size <= 26; size++ {
+		if size == 25 {
+			continue
+		}
+		_, err = requestMetadata(t, encodedMetadata(t, size))
+		require.Error(t, err, "size %d", size)
+	}
 }
 
 func TestPeerMetadataRequestRejectsOversizedResponseBeforeDecompressing(t *testing.T) {
