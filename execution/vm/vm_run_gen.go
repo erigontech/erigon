@@ -361,59 +361,10 @@ run:
 					pc++
 					continue run
 				}
-			case DUP1:
-				if sLen >= 1 && sLen < stackLimit && gasLeft >= GasFastestStep {
+			case DUP1, DUP2, DUP3, DUP4, DUP5, DUP6, DUP7, DUP8, DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
+				if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
-					callContext.Stack.dup(0)
-					pc++
-					continue run
-				}
-			case DUP2:
-				if sLen >= 2 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(1)
-					pc++
-					continue run
-				}
-			case DUP3:
-				if sLen >= 3 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(2)
-					pc++
-					continue run
-				}
-			case DUP4:
-				if sLen >= 4 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(3)
-					pc++
-					continue run
-				}
-			case DUP5:
-				if sLen >= 5 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(4)
-					pc++
-					continue run
-				}
-			case DUP6:
-				if sLen >= 6 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(5)
-					pc++
-					continue run
-				}
-			case DUP7:
-				if sLen >= 7 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(6)
-					pc++
-					continue run
-				}
-			case DUP8:
-				if sLen >= 8 && sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.dup(7)
+					callContext.Stack.dup(int(op - DUP1))
 					pc++
 					continue run
 				}
@@ -873,13 +824,6 @@ run:
 						pc++
 						continue run
 					}
-				case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
-					if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						callContext.Stack.dup(int(op - DUP1))
-						pc++
-						continue run
-					}
 				}
 			}
 			callContext.gas = gasLeft
@@ -1000,12 +944,4 @@ var isColdOp = [256]bool{
 	DUPN:           true,
 	SWAPN:          true,
 	EXCHANGE:       true,
-	DUP9:           true,
-	DUP10:          true,
-	DUP11:          true,
-	DUP12:          true,
-	DUP13:          true,
-	DUP14:          true,
-	DUP15:          true,
-	DUP16:          true,
 }
