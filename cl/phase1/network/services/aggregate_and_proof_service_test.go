@@ -1727,47 +1727,28 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 	}
 }
 
+// TestAggregateAndProofGossipSlotWindow checks that ProcessMessage applies inGossipSlotWindow before and after Electra.
+// TestInGossipSlotWindow covers the window itself.
 func TestAggregateAndProofGossipSlotWindow(t *testing.T) {
-	const (
-		inMargin   = 400 * time.Millisecond
-		pastMargin = 600 * time.Millisecond
-	)
 	farFuture := clparams.MainnetBeaconConfig.FarFutureEpoch
 	for _, tc := range []struct {
-		name          string
-		slotsPerEpoch uint64
-		denebEpoch    uint64
-		electra       bool
-		slot          uint64
-		nowSlot       uint64
-		nowOffset     time.Duration
-		inWindow      bool
+		name       string
+		denebEpoch uint64
+		electra    bool
+		slot       uint64
+		nowSlot    uint64
+		nowOffset  time.Duration
+		inWindow   bool
 	}{
 		{name: "capella within range", denebEpoch: farFuture, slot: 288, nowSlot: 320, inWindow: true},
 		{name: "capella previous epoch beyond range", denebEpoch: farFuture, slot: 288, nowSlot: 351},
-		{name: "capella range end within disparity", denebEpoch: farFuture, slot: 288, nowSlot: 321, nowOffset: inMargin, inWindow: true},
-		{name: "capella range end past disparity", denebEpoch: farFuture, slot: 288, nowSlot: 321, nowOffset: pastMargin},
-		{name: "capella future slot", denebEpoch: farFuture, slot: 288, nowSlot: 287},
 		{name: "deneb previous epoch beyond range", slot: 288, nowSlot: 351, inWindow: true},
-		{name: "deneb current epoch", slot: 320, nowSlot: 351, inWindow: true},
-		{name: "deneb two epochs old within disparity", slot: 319, nowSlot: 352, nowOffset: inMargin, inWindow: true},
-		{name: "deneb two epochs old past disparity", slot: 319, nowSlot: 352, nowOffset: pastMargin},
-		{name: "deneb future slot within disparity", slot: 288, nowSlot: 288, nowOffset: -inMargin, inWindow: true},
-		{name: "deneb future slot past disparity", slot: 288, nowSlot: 288, nowOffset: -pastMargin},
-		{name: "deneb future slot in the current epoch", slot: 300, nowSlot: 290},
-		{name: "first deneb epoch accepts previous capella epoch", denebEpoch: 10, slot: 288, nowSlot: 340, inWindow: true},
+		{name: "deneb before genesis", slot: 0, nowOffset: -time.Hour},
 		{name: "electra previous epoch beyond range", electra: true, slot: 288, nowSlot: 351, inWindow: true},
-		{name: "electra two epochs old past disparity", electra: true, slot: 319, nowSlot: 352, nowOffset: pastMargin},
-		{name: "16-slot epoch two epochs old within disparity", slotsPerEpoch: 16, slot: 143, nowSlot: 160, nowOffset: inMargin, inWindow: true},
-		{name: "16-slot epoch two epochs old past disparity", slotsPerEpoch: 16, slot: 143, nowSlot: 160, nowOffset: pastMargin},
-		{name: "8-slot epoch previous epoch", slotsPerEpoch: 8, slot: 8, nowSlot: 23, inWindow: true},
-		{name: "8-slot epoch two epochs old within range", slotsPerEpoch: 8, slot: 8, nowSlot: 31},
+		{name: "electra two epochs old past disparity", electra: true, slot: 319, nowSlot: 352, nowOffset: 501 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
-			if tc.slotsPerEpoch != 0 {
-				cfg.SlotsPerEpoch = tc.slotsPerEpoch
-			}
 			cfg.AltairForkEpoch = 0
 			cfg.BellatrixForkEpoch = 0
 			cfg.CapellaForkEpoch = 0
