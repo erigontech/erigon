@@ -501,6 +501,14 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 	}
 }
 
+// TestRunTakesEnvOpsOnHotPath fails when a cheap environment op is left to the second fast-path switch.
+func TestRunTakesEnvOpsOnHotPath(t *testing.T) {
+	t.Parallel()
+	for _, op := range []OpCode{RETURNDATASIZE, TIMESTAMP, NUMBER, DIFFICULTY, GASLIMIT, CHAINID, BASEFEE, BLOBBASEFEE, MSIZE} {
+		require.False(t, isColdOp[op], op.String())
+	}
+}
+
 func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	t.Parallel()
 	ibs := state.New(state.NewNoopReader())
