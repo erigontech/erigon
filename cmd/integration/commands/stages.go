@@ -1045,7 +1045,7 @@ func stageExecReplay(db kv.TemporalRwDB, ctx context.Context, logger log.Logger)
 			if result.Err != nil {
 				return result.Err
 			}
-			txTask := result.Task.(*exec.TxTask)
+			txTask := result.TxTask
 			lastBlockNum = txTask.BlockNumber()
 			return nil
 		},

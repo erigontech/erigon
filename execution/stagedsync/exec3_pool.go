@@ -20,7 +20,8 @@ const (
 
 type poolTask struct {
 	be         *blockExecutor
-	tv         *taskVersion
+	tv         *exec.TxTask
+	exe        exec.Executable
 	next       int
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
@@ -44,7 +45,7 @@ func (h taskHeap) Less(i, j int) bool {
 	if h[i].be.blockNum != h[j].be.blockNum {
 		return h[i].be.blockNum < h[j].be.blockNum
 	}
-	return h[i].tv.index < h[j].tv.index
+	return h[i].tv.Index < h[j].tv.Index
 }
 func (h taskHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 func (h *taskHeap) Push(x any)   { *h = append(*h, x.(*poolTask)) }
@@ -140,9 +141,10 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 	return nil
 }
 
-func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *taskVersion) {
-	pt := &poolTask{be: be, tv: tv, next: psRun}
-	be.poolTasks[tv.index] = pt
+func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, exe exec.Executable) {
+	tv := exe.Task()
+	pt := &poolTask{be: be, tv: tv, exe: exe, next: psRun}
+	be.poolTasks[tv.Index] = pt
 	pe.pool.push(pt)
 }
 
@@ -154,15 +156,15 @@ func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
 }
 
 func (pt *poolTask) sendOperational(p *taskPool, err error) {
-	pt.send(p, &exec.TxResult{Task: pt.tv, Err: err, Operational: true})
+	pt.send(p, &exec.TxResult{TxTask: pt.tv, Err: err, Operational: true})
 }
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
-	tv.version.Incarnation++
-	if int(tv.version.Incarnation) > len(be.tasks)+8 {
+	tv.Incarnation++
+	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
-			be.blockNum, tv.index, len(be.tasks)+8))
+			be.blockNum, tv.Index, len(be.tasks)+8))
 		return false
 	}
 	return true
@@ -170,13 +172,13 @@ func (pt *poolTask) bumpInc(p *taskPool) bool {
 
 func (pt *poolTask) waitThen(t, next int) bool {
 	pt.next = next
-	return !pt.be.requeueAt(pt.tv.index, t, pt)
+	return !pt.be.requeueAt(pt.tv.Index, t, pt)
 }
 
 const poolNamedReruns = 3
 
 func (pt *poolTask) rerunAfter(named int) bool {
-	t := pt.tv.index - 1
+	t := pt.tv.Index - 1
 	if pt.reruns < poolNamedReruns {
 		t = named
 	}
@@ -189,7 +191,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			pt.sendOperational(p, fmt.Errorf("self-loop worker panic (block %d tx %d): %v\n%s",
-				be.blockNum, tv.index, rec, dbg.Stack()))
+				be.blockNum, tv.Index, rec, dbg.Stack()))
 		}
 	}()
 	for {
@@ -220,25 +222,25 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
-	finalExec := be.frontier() >= tv.index-1
+	finalExec := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
-		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.index, err))
+		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.Index, err))
 		return false
 	}
 	for {
-		last := be.runInc[tv.index].Load()
-		if int64(tv.version.Incarnation) <= last {
+		last := be.runInc[tv.Index].Load()
+		if int64(tv.Incarnation) <= last {
 			panic(fmt.Sprintf("self-loop: tx %d run at incarnation %d <= last-run %d (two runs share an incarnation)",
-				tv.index, tv.version.Incarnation, last))
+				tv.Index, tv.Incarnation, last))
 		}
-		if be.runInc[tv.index].CompareAndSwap(last, int64(tv.version.Incarnation)) {
+		if be.runInc[tv.Index].CompareAndSwap(last, int64(tv.Incarnation)) {
 			break
 		}
 	}
 	if poolOnRun != nil {
-		poolOnRun(int(tv.version.Incarnation) + 1)
+		poolOnRun(int(tv.Incarnation) + 1)
 	}
-	result := wk.w.RunTxTask(tv)
+	result := wk.w.RunTxTask(pt.exe)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
@@ -246,28 +248,28 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	}
 	if be.profile && result.Err == nil {
 		be.Mutex.Lock()
-		be.stats[tv.version.TxIndex] = ExecutionStat{
-			TxIdx:       tv.version.TxIndex,
-			Incarnation: int(tv.version.Incarnation),
+		be.stats[tv.TxIndex] = ExecutionStat{
+			TxIdx:       tv.TxIndex,
+			Incarnation: int(tv.Incarnation),
 			Duration:    result.Duration,
 		}
 		be.Mutex.Unlock()
 	}
-	if txTask, ok := tv.Task.(*exec.TxTask); ok && txTask.ChargesSenderAtValidation(int(tv.version.Incarnation)) &&
-		(result.Err != nil || touchedSenderAccount(txTask, result)) {
-		return pt.rerunAfter(tv.index - 1)
+	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
+		(result.Err != nil || touchedSenderAccount(tv, result)) {
+		return pt.rerunAfter(tv.Index - 1)
 	}
 	if result.Err != nil {
 		if finalExec {
 			pt.send(p, result)
 			return false
 		}
-		return pt.rerunAfter(tv.index - 1)
+		return pt.rerunAfter(tv.Index - 1)
 	}
 	if result.Dep >= 0 {
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
-	be.selfLoopFlush(tv.version, result, pt.prevWrites)
+	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
 	valid, target, blocker := be.selfLoopEvaluate(tv, result)
@@ -293,7 +295,7 @@ func (pt *poolTask) publish(p *taskPool) bool {
 	if pt.pending {
 		pt.pending = false
 		pt.mu.Unlock()
-		return pt.rerunAfter(pt.tv.index - 1)
+		return pt.rerunAfter(pt.tv.Index - 1)
 	}
 	pt.parked = true
 	pt.mu.Unlock()

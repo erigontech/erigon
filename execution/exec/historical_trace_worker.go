@@ -118,7 +118,7 @@ func (rw *HistoricalTraceWorker) Run() (err error) {
 	}()
 	defer rw.LogStats()
 	for txTask, ok := rw.in.Next(rw.ctx); ok; txTask, ok = rw.in.Next(rw.ctx) {
-		result := rw.RunTxTask(txTask.(*TxTask))
+		result := rw.RunTxTask(txTask)
 		if err := rw.out.Add(rw.ctx, result); err != nil {
 			return err
 		}
@@ -128,7 +128,7 @@ func (rw *HistoricalTraceWorker) Run() (err error) {
 
 func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result := TxResult{
-		Task: txTask,
+		TxTask: txTask,
 	}
 
 	if rw.background && rw.chainTx == nil {
@@ -358,7 +358,7 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 	outputTxNum = outputTxNumIn
 	for rwsIt.Has(outputTxNum) {
 		result := rwsIt.PopNext()
-		txTask := result.Task.(*TxTask)
+		txTask := result.TxTask
 		outputTxNum++
 
 		hooks := result.TracingHooks()

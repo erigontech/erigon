@@ -80,12 +80,15 @@ func TestHistoryTaskSeedsTheFirstTaskOrigin(t *testing.T) {
 			}
 			ibs := state.New(sr)
 			defer ibs.Close()
-			task := &taskVersion{
-				execTask:   &execTask{Task: &exec.TxTask{Header: &types.Header{Number: *uint256.NewInt(1)}, TxIndex: -1, Logger: log.New()}, index: txIndex - c.firstTask},
-				version:    state.Version{BlockNum: 1, TxNum: blockStart + uint64(txIndex) + 1, TxIndex: txIndex},
-				blockState: &state.BlockState{VersionMap: versionMap},
+			task := &exec.TxTask{
+				Header:     &types.Header{Number: *uint256.NewInt(1)},
+				TxNum:      blockStart + uint64(txIndex) + 1,
+				TxIndex:    -1,
+				Index:      txIndex - c.firstTask,
+				Logger:     log.New(),
+				BlockState: &state.BlockState{VersionMap: versionMap},
 			}
-			reader.SetTxNum(task.version.TxNum)
+			reader.SetTxNum(task.TxNum)
 			require.NoError(t, task.Reset(&vm.EVM{}, ibs, nil))
 			nonce, err := ibs.GetNonce(addr)
 			require.NoError(t, err)

@@ -64,7 +64,7 @@ func TestAwaitDrainExitsOnContextCancel(t *testing.T) {
 	// Simulate a worker that produced txnum=5 but the worker responsible for
 	// txnum=0 already panicked without producing a result.
 	bgCtx := context.Background()
-	err := q.Add(bgCtx, &TxResult{Task: &TxTask{TxNum: 5}})
+	err := q.Add(bgCtx, &TxResult{TxTask: &TxTask{TxNum: 5}})
 	require.NoError(t, err)
 
 	// Let AwaitDrain move the item from the channel into the heap.
@@ -150,7 +150,7 @@ func TestCreateReceiptTxIndex(t *testing.T) {
 		Config:  config,
 	}
 	result := &TxResult{
-		Task: txTask,
+		TxTask: txTask,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: receiptGasUsed,
 		},
@@ -264,7 +264,7 @@ func TestHistoricalBlockEndLogs(t *testing.T) {
 					},
 				},
 			}
-			result := &TxResult{Task: txTask}
+			result := &TxResult{TxTask: txTask}
 
 			rws := NewResultsQueue(1, 1)
 			_, err = rws.Drain(t.Context(), result)
@@ -386,8 +386,8 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 			txn.SetSender(sender)
-			task := &TxTask{TxNum: 1, TxIndex: txIndex, Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext}
-			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
+			task := &TxTask{TxNum: 1, TxIndex: txIndex, Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}
+			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{})
 
 			require.ErrorIs(t, result.Err, want)
 			require.True(t, result.Operational)
@@ -430,7 +430,7 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 			signedTx, err := types.SignTx(tc.tx, *signer, key)
 			require.NoError(t, err)
 			result := &TxResult{
-				Task: &TxTask{
+				TxTask: &TxTask{
 					Header: &types.Header{Number: *uint256.NewInt(1)},
 					Txs:    types.Transactions{signedTx},
 					Config: config,

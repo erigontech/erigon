@@ -160,7 +160,7 @@ func readCountersOf(ibs *state.TransactionState) ibsReadCounters {
 // installWorkerGetHash points the EVM's BLOCKHASH lookup at the worker's own
 // chainTx, avoiding sharing the executeBlocks goroutine's roTx across workers.
 // chainTx is overlay-aware, so headers staged in the BlockOverlay are visible.
-func (rw *WorkerContext) installWorkerGetHash(txTask Task) {
+func (rw *WorkerContext) installWorkerGetHash(txTask *TxTask) {
 	header := txTask.BlockHeader()
 	if header == nil {
 		return
@@ -286,7 +286,7 @@ func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 	return nil
 }
 
-func (rw *WorkerContext) RunTxTask(txTask Task) (result *TxResult) {
+func (rw *WorkerContext) RunTxTask(exe Executable) (result *TxResult) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 
@@ -314,7 +314,7 @@ func (rw *WorkerContext) RunTxTask(txTask Task) (result *TxResult) {
 		}()
 	}
 
-	result = rw.RunTxTaskNoLock(txTask)
+	result = rw.RunTxTaskNoLock(exe)
 	return result
 }
 
@@ -376,15 +376,16 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 
 // newRunState builds the committed-base reader for this worker and acquires a pooled
 // per-run state over it, bound to the task's block store; release with state.ReleaseExec.
-func (rw *WorkerContext) newRunState(txTask Task) *state.TransactionState {
+func (rw *WorkerContext) newRunState(txTask *TxTask) *state.TransactionState {
 	reader := rw.stateReader
 	if rw.prevBlockReg != nil {
 		reader = state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg)
 	}
-	return state.AcquireExec(reader, txTask.BlockState(), txTask.Version().BlockNum, txTask.Version().TxIndex)
+	return state.AcquireExec(reader, txTask.BlockState, txTask.Version().BlockNum, txTask.Version().TxIndex)
 }
 
-func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
+func (rw *WorkerContext) RunTxTaskNoLock(exe Executable) *TxResult {
+	txTask := exe.Task()
 	if txTask.IsHistoric() && !rw.historyMode {
 		// in case if we cancelled execution and commitment happened in the middle of the block, we have to process block
 		// from the beginning until committed txNum and only then disable history mode.
@@ -398,7 +399,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 
 	if rw.background && rw.chainTx == nil {
 		return &TxResult{
-			Task:        txTask,
+			TxTask:      txTask,
 			Err:         fmt.Errorf("worker run without a bound roTx: the dispatch goroutine must bind a roTx before RunTxTask"),
 			Operational: true,
 		}
@@ -425,13 +426,13 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 
 	if err := txTask.Reset(rw.evm, ibs, callTracer); err != nil {
 		return &TxResult{
-			Task: txTask,
-			Err:  err,
+			TxTask: txTask,
+			Err:    err,
 		}
 	}
 	// Task reset may clear EVM cancellation, so check the worker context afterward.
 	if err := rw.ctx.Err(); err != nil {
-		return &TxResult{Task: txTask, Err: err, Operational: true}
+		return &TxResult{TxTask: txTask, Err: err, Operational: true}
 	}
 
 	if rw.background && rw.chainTx != nil && rw.blockReader != nil {
@@ -439,15 +440,15 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	}
 
 	execStart := time.Now()
-	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs, true)
+	result := exe.Execute(rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
 	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
-		return &TxResult{Task: txTask, Err: err, Operational: true}
+		return &TxResult{TxTask: txTask, Err: err, Operational: true}
 	}
 
-	if result.Task == nil {
-		result.Task = txTask
+	if result.TxTask == nil {
+		result.TxTask = txTask
 	}
 	result.Duration = execDuration
 
