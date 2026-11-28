@@ -48,7 +48,9 @@ func RegisterGossipServices(
 	}
 
 	// register services
-	add(gossip.RegisterGossipService(gm, blockService, withRateLimiterByPeer(1, 2)))
+	// No per-peer limiter: gossipsub marks a message as seen before it is validated, so a block ignored
+	// for one peer would also be dropped when honest peers relay it.
+	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, withRateLimiterByPeer(8, 16)))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
