@@ -533,7 +533,7 @@ func TestBlocksByRangeRejectsMoreChunksThanRequested(t *testing.T) {
 func TestBlobsRejectMoreChunksThanRequested(t *testing.T) {
 	client, sentinel := excessChunksClient(t)
 
-	_, pid, err := client.sendBlobsSidecar(t.Context(), "topic", nil, 0, 1)
+	_, pid, err := client.sendBlobsSidecar(t.Context(), "topic", nil, 1)
 	require.ErrorContains(t, err, "more chunks than requested")
 	require.Equal(t, pid, sentinel.bannedPeer, "blob callers do not ban, so the request must")
 }
@@ -720,7 +720,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 			ethClock:     clock,
 		}
 		envelopes, pid, err := request(client)
-		require.ErrorContains(t, err, "received message too big")
+		require.ErrorContains(t, err, "exceeds the item size")
 		require.ErrorIs(t, err, ErrInvalidResponse)
 		require.Empty(t, envelopes)
 		require.Equal(t, "malicious-peer", pid)
@@ -767,7 +767,7 @@ func TestParseResponseDataRejectsOversizedCompressedChunk(t *testing.T) {
 			chunks, pid, err := client.parseResponseData(t.Context(), &sentinelproto.ResponseData{
 				Data: response,
 				Peer: &sentinelproto.Peer{Pid: "malicious-peer"},
-			}, math.MaxUint64)
+			}, int(clparams.MaxPayloadSize), math.MaxUint64)
 			if tc.wantError {
 				require.ErrorContains(t, err, "read error")
 				require.ErrorIs(t, err, ErrInvalidResponse)
@@ -800,7 +800,7 @@ func TestParseResponseDataAcceptsMaxPayloadSize(t *testing.T) {
 	chunks, pid, err := client.parseResponseData(t.Context(), &sentinelproto.ResponseData{
 		Data: response.Bytes(),
 		Peer: &sentinelproto.Peer{Pid: "peer"},
-	}, math.MaxUint64)
+	}, int(clparams.MaxPayloadSize), math.MaxUint64)
 	require.NoError(t, err)
 	require.Len(t, chunks, 1)
 	require.Len(t, chunks[0].raw, int(clparams.MaxPayloadSize))
