@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/protocol"
 )
@@ -42,10 +44,14 @@ type Registration struct {
 	Keys      map[common.Address]Key
 }
 
+// registrationReads bounds the reads of a registration run at once.
+const registrationReads = 16
+
 // ReadRegistration reads, after blockHash, the registration of proofSystems
 // by the manager of rollupID: threshold(), each proof system's
 // verificationKey and, for one the manager keys, its signer(). A zero key
-// leaves a proof system out.
+// leaves a proof system out. Once the manager is known, the reads run
+// registrationReads at a time.
 func ReadRegistration(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, proofSystems []common.Address, blockHash common.Hash) (Registration, error) {
 	out, err := sr.CallAt(ctx, Call{To: registry, Data: protocol.EncodeRollups(rollupID)}, blockHash)
 	if err != nil {
@@ -59,41 +65,58 @@ func ReadRegistration(ctx context.Context, sr StateReader, registry common.Addre
 	if manager == (common.Address{}) {
 		return Registration{}, fmt.Errorf("%w: rollup %d", ErrNoManager, rollupID)
 	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(registrationReads)
 	read := func(to common.Address, data []byte, what string) ([]byte, error) {
-		out, err := sr.CallAt(ctx, Call{To: to, Data: data}, blockHash)
+		// A read failed: those queued are not sent.
+		if err := gctx.Err(); err != nil {
+			return nil, err
+		}
+		out, err := sr.CallAt(gctx, Call{To: to, Data: data}, blockHash)
 		if err != nil {
 			return nil, fmt.Errorf("%s of %x: %w", what, to, err)
 		}
 		return out, nil
 	}
-	out, err = read(manager, protocol.EncodeThreshold(), "threshold")
-	if err != nil {
+	var threshold uint64
+	g.Go(func() error {
+		out, err := read(manager, protocol.EncodeThreshold(), "threshold")
+		if err != nil {
+			return err
+		}
+		threshold, err = protocol.DecodeThreshold(out)
+		return err
+	})
+	keys := make([]Key, len(proofSystems))
+	for i, ps := range proofSystems {
+		g.Go(func() error {
+			out, err := read(manager, protocol.EncodeVerificationKey(ps), "verificationKey")
+			if err != nil {
+				return err
+			}
+			vkey, err := protocol.DecodeVerificationKey(out)
+			if err != nil || vkey == (common.Hash{}) {
+				return err
+			}
+			if out, err = read(ps, protocol.EncodeSigner(), "signer"); err != nil {
+				return err
+			}
+			signer, err := protocol.DecodeSigner(out)
+			if err != nil {
+				return err
+			}
+			keys[i] = Key{VKey: vkey, Signer: signer}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return Registration{}, err
 	}
-	reg := Registration{Keys: map[common.Address]Key{}}
-	if reg.Threshold, err = protocol.DecodeThreshold(out); err != nil {
-		return Registration{}, err
-	}
-	for _, ps := range proofSystems {
-		out, err := read(manager, protocol.EncodeVerificationKey(ps), "verificationKey")
-		if err != nil {
-			return Registration{}, err
+	reg := Registration{Threshold: threshold, Keys: map[common.Address]Key{}}
+	for i, k := range keys {
+		if k.VKey != (common.Hash{}) {
+			reg.Keys[proofSystems[i]] = k
 		}
-		vkey, err := protocol.DecodeVerificationKey(out)
-		if err != nil {
-			return Registration{}, err
-		}
-		if vkey == (common.Hash{}) {
-			continue
-		}
-		if out, err = read(ps, protocol.EncodeSigner(), "signer"); err != nil {
-			return Registration{}, err
-		}
-		signer, err := protocol.DecodeSigner(out)
-		if err != nil {
-			return Registration{}, err
-		}
-		reg.Keys[ps] = Key{VKey: vkey, Signer: signer}
 	}
 	return reg, nil
 }
