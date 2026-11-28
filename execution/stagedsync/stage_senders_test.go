@@ -26,7 +26,10 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
@@ -186,4 +189,58 @@ func TestSenders(t *testing.T) {
 		require.NoError(err)
 		assert.Len(t, txs, 3)
 	}
+}
+
+const (
+	sndFrozen   = uint64(4_100_000) // blocks in snapshots
+	sndProgress = uint64(4_002_631) // senders stage, after a deep unwind
+)
+
+// sndBlockReader serves the one method the frozen-tip shortcut uses; anything
+// else is a nil-panic, which is the point.
+type sndBlockReader struct {
+	dbservices.FullBlockReader
+	frozen uint64
+}
+
+func (r sndBlockReader) FrozenBlocks() uint64 { return r.frozen }
+
+func sndRun(t *testing.T, sendersProgress, bodiesProgress uint64) uint64 {
+	t.Helper()
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	require.NoError(t, stages.SaveStageProgress(tx, stages.Bodies, bodiesProgress))
+	require.NoError(t, stages.SaveStageProgress(tx, stages.Senders, sendersProgress))
+
+	cfg := stagedsync.StageSendersCfg(chain.AllProtocolChanges, ethconfig.Defaults.Sync, false,
+		t.TempDir(), prune.DefaultMode, sndBlockReader{frozen: sndFrozen}, nil)
+	s := &stagedsync.StageState{ID: stages.Senders, BlockNumber: sendersProgress}
+
+	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, s, nil, tx, 0, t.Context(), log.New()))
+
+	got, err := stages.GetStageProgress(tx, stages.Senders)
+	require.NoError(t, err)
+	return got
+}
+
+// A request that ends at or below the frozen tip recovers no senders — the
+// snapshot files already carry them — but the range IS covered, and the stage
+// has to record that. The execution stage bounds its own work by the senders
+// stage's recorded progress, so a silent skip leaves execution unable to move
+// at all: every forkchoice below the frozen tip no-ops the whole pipeline.
+func TestSendersRecordsCoverageBelowTheFrozenTip(t *testing.T) {
+	const bodies = uint64(4_013_680)
+
+	require.Equal(t, bodies, sndRun(t, sndProgress, bodies),
+		"senders below the frozen tip come from the files; the stage must still record the range as covered")
+}
+
+// Coverage is recorded, never un-recorded: a request that ends below where the
+// stage already is leaves it where it is.
+func TestSendersDoesNotRewindOnALowerRequest(t *testing.T) {
+	require.Equal(t, sndProgress, sndRun(t, sndProgress, sndProgress-1_000))
 }

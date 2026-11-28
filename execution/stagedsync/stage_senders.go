@@ -70,6 +70,7 @@ func StageSendersCfg(chainCfg *chain.Config, syncCfg ethconfig.Sync, badBlockHal
 }
 
 func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.RwTx, toBlock uint64, ctx context.Context, logger log.Logger) error {
+	progress := s.BlockNumber
 	if s.BlockNumber < cfg.blockReader.FrozenBlocks() {
 		s.BlockNumber = cfg.blockReader.FrozenBlocks()
 	}
@@ -86,6 +87,14 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 		to = min(prevStageProgress, toBlock)
 	}
 	if to < s.BlockNumber {
+		// Nothing to recover: the request ends at or below the frozen tip,
+		// where senders come from the files. The range is covered all the
+		// same, and the execution stage bounds its own work by this stage's
+		// recorded progress — skipping without recording leaves execution
+		// unable to advance at all.
+		if to > progress {
+			return s.Update(tx, to)
+		}
 		return nil
 	}
 	logPrefix := s.LogPrefix()
