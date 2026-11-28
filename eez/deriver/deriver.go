@@ -123,6 +123,10 @@ func (d *Deriver) Seed(ctx context.Context, r Record) error {
 // safe to call concurrently with derivation.
 func (d *Deriver) Settlement(number uint64) (Record, bool) { return d.index.Covering(number) }
 
+// Settling returns the settlements that settled L2 blocks from..to, in
+// order. It is safe to call concurrently with derivation.
+func (d *Deriver) Settling(from, to uint64) []Record { return d.index.Settling(from, to) }
+
 // Last returns the latest derived settlement.
 func (d *Deriver) Last() (Record, bool) { return d.index.Last() }
 

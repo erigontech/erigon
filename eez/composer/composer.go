@@ -123,11 +123,11 @@ type Composer struct {
 	pending emission
 	// last is the cursor RecoverFailed saw last.
 	last uint64
-	// settlement returns derivation's settlement covering a block. Once
-	// attributing, attributed holds the settlements attributed that
+	// settlements returns derivation's settlements of a range of blocks.
+	// Once attributing, attributed holds the settlements attributed that
 	// derivation keeps, oldest first, and attributedTo the block
 	// attribution resumes after when none is left.
-	settlement   func(number uint64) (deriver.Record, bool)
+	settlements  func(from, to uint64) []deriver.Record
 	attributed   []deriver.Record
 	attributedTo uint64
 	attributing  bool
@@ -161,10 +161,11 @@ func (c *Composer) Recover(pool *HeldPool, substitute func(ctx context.Context, 
 	c.pool, c.substitute = pool, substitute
 }
 
-// Settlements sets derivation's index of settlements, which attributes
-// each one derivation passes to its poster.
-func (c *Composer) Settlements(settlement func(number uint64) (deriver.Record, bool)) {
-	c.settlement = settlement
+// Settlements sets derivation's index of settlements, which returns those
+// that settled blocks from..to in order, and attributes each one
+// derivation passes to its poster.
+func (c *Composer) Settlements(settlements func(from, to uint64) []deriver.Record) {
+	c.settlements = settlements
 }
 
 // Close stops the observers.
@@ -786,36 +787,19 @@ func (c *Composer) head() (uint64, bool) {
 // cursor was seen to move back. Settlements before the first call are not
 // attributed.
 func (c *Composer) attribute(cursor uint64) {
-	if c.settlement == nil {
+	if c.settlements == nil {
 		return
 	}
 	if !c.attributing {
 		c.attributing, c.attributedTo = true, cursor
 		return
 	}
-	n := c.unreplaced(cursor) + 1
-	// A settlement derivation has yet to pass whole waits for a later call.
-	for n <= cursor {
-		r, ok := c.settlement(n)
-		if !ok {
-			// Derivation prunes final settlements: attribution resumes at
-			// the first it keeps.
-			m := n + 1
-			for ; m <= cursor; m++ {
-				if _, ok := c.settlement(m); ok {
-					break
-				}
-			}
-			if m > cursor {
-				break
-			}
-			n = m
-			continue
-		}
+	for _, r := range c.settlements(c.unreplaced(cursor)+1, cursor) {
+		// A settlement derivation has yet to pass whole waits for a later
+		// call.
 		if r.LastL2Block > cursor {
 			break
 		}
-		n = r.LastL2Block + 1
 		c.attributed = append(c.attributed, r)
 		if c.ledger.Posts(r.LastL2Block, r.TxHash) {
 			c.confirmed(r)
@@ -838,7 +822,7 @@ func (c *Composer) unreplaced(cursor uint64) uint64 {
 	}
 	for len(c.attributed) > 0 {
 		r := c.attributed[len(c.attributed)-1]
-		if now, ok := c.settlement(r.LastL2Block); ok && now == r && r.LastL2Block <= cursor {
+		if now, ok := c.settledBy(r.LastL2Block); ok && now == r && r.LastL2Block <= cursor {
 			return r.LastL2Block
 		}
 		c.attributed = c.attributed[:len(c.attributed)-1]
@@ -873,10 +857,7 @@ func (c *Composer) confirmed(r deriver.Record) {
 
 // superseded reports whether another posting than p's settled its height.
 func (c *Composer) superseded(p Posted[*Held]) bool {
-	if c.settlement == nil {
-		return false
-	}
-	r, ok := c.settlement(p.Height)
+	r, ok := c.settledBy(p.Height)
 	return ok && r.TxHash != p.Post
 }
 
@@ -1019,10 +1000,12 @@ func bundled(txs []*Held) []*Held {
 // settledBy returns derivation's settlement record covering block n, if it
 // holds one.
 func (c *Composer) settledBy(n uint64) (deriver.Record, bool) {
-	if c.settlement == nil {
-		return deriver.Record{}, false
+	if c.settlements != nil {
+		if rs := c.settlements(n, n); len(rs) > 0 {
+			return rs[0], true
+		}
 	}
-	return c.settlement(n)
+	return deriver.Record{}, false
 }
 
 // partialCulprit returns the transaction where L1 stopped a partial batch of

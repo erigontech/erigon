@@ -1113,10 +1113,7 @@ func TestComposerRestartsADisposalDerivationMoved(t *testing.T) {
 			h := newHarness(t, newTestChain(t, 8), 8, node)
 			var settler atomic.Pointer[deriver.Record]
 			settler.Store(&deriver.Record{TxHash: common.Hash{0xf}, LastL2Block: 8})
-			h.c.Settlements(func(n uint64) (deriver.Record, bool) {
-				r := settler.Load()
-				return *r, n <= r.LastL2Block
-			})
+			h.c.Settlements(func(from, to uint64) []deriver.Record { return settlements(*settler.Load())(from, to) })
 			pool := NewHeldPool()
 			h.c.Recover(pool, nil)
 			ran, cut := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
@@ -1800,16 +1797,19 @@ func captureLogs(c *Composer) *logLines {
 	return lines
 }
 
-// settlements is derivation's index: each record settles up to its last block.
-func settlements(records ...deriver.Record) func(uint64) (deriver.Record, bool) {
-	return func(n uint64) (deriver.Record, bool) {
-		for _, r := range records {
-			if n <= r.LastL2Block {
-				return r, true
-			}
-		}
-		return deriver.Record{}, false
+// newIndex is derivation's index of records, in L1 order.
+func newIndex(records ...deriver.Record) *deriver.Index {
+	x := new(deriver.Index)
+	for _, r := range records {
+		x.Append(r)
 	}
+	return x
+}
+
+// settlements is derivation's index of records, in L1 order, as the
+// composer reads it.
+func settlements(records ...deriver.Record) func(from, to uint64) []deriver.Record {
+	return newIndex(records...).Settling
 }
 
 // TestComposerAttributesSettlements: each settlement derivation passes is
@@ -1917,7 +1917,7 @@ func TestComposerAuditsASettlementReplaced(t *testing.T) {
 				first = common.Hash{0xe}
 			}
 			settler.Store(&deriver.Record{TxHash: first, LastL2Block: 8})
-			h.c.Settlements(func(n uint64) (deriver.Record, bool) { return settlements(*settler.Load())(n) })
+			h.c.Settlements(func(from, to uint64) []deriver.Record { return settlements(*settler.Load())(from, to) })
 			pool := NewHeldPool()
 			h.c.Recover(pool, nil)
 			kept := held(addr(0xa), 0, Outbound, 1)
@@ -1983,11 +1983,11 @@ func TestComposerAuditsAPostingSupersededAndPruned(t *testing.T) {
 	h := newHarness(t, chain, 8, node)
 	var pruned atomic.Bool
 	rival := settlements(deriver.Record{TxHash: common.Hash{0xe}, LastL2Block: 8})
-	h.c.Settlements(func(n uint64) (deriver.Record, bool) {
+	h.c.Settlements(func(from, to uint64) []deriver.Record {
 		if pruned.Load() {
-			return deriver.Record{}, false
+			return nil
 		}
-		return rival(n)
+		return rival(from, to)
 	})
 	pool := NewHeldPool()
 	h.c.Recover(pool, nil)
@@ -2013,23 +2013,17 @@ func TestComposerAuditsAPostingSupersededAndPruned(t *testing.T) {
 // finalized after are no longer watched for replacement.
 func TestComposerAttributesPastPrunedSettlements(t *testing.T) {
 	h := newHarness(t, newTestChain(t, 12), 12, senders{from: map[common.Hash]common.Address{}})
-	var from atomic.Uint64
-	all := settlements(
-		deriver.Record{TxHash: common.Hash{0x4}, LastL2Block: 4},
-		deriver.Record{TxHash: common.Hash{0x8}, LastL2Block: 8},
-		deriver.Record{TxHash: common.Hash{0xc}, LastL2Block: 12},
+	x := newIndex(
+		deriver.Record{L1Block: 1, TxHash: common.Hash{0x4}, LastL2Block: 4},
+		deriver.Record{L1Block: 2, TxHash: common.Hash{0x8}, LastL2Block: 8},
+		deriver.Record{L1Block: 3, TxHash: common.Hash{0xc}, LastL2Block: 12},
 	)
-	h.c.Settlements(func(n uint64) (deriver.Record, bool) {
-		if n < from.Load() {
-			return deriver.Record{}, false
-		}
-		return all(n)
-	})
+	h.c.Settlements(x.Settling)
 	h.c.ledger.Begin(Posted[*Held]{Height: 12, Post: common.Hash{0xc}})
 	lines := captureLogs(h.c)
 	h.cursor.Store(4)
 	h.c.RecoverFailed(t.Context())
-	from.Store(9)
+	x.Prune(3)
 	h.cursor.Store(12)
 	h.c.RecoverFailed(t.Context())
 	require.Len(t, h.c.attributed, 1)
@@ -2294,12 +2288,13 @@ func TestComposerPostsTheQuorum(t *testing.T) {
 
 // TestComposerAttributesEachSettlementOnce: a settlement is attributed once,
 // when derivation has passed all of it; those before the first call are
-// not.
+// not, nor one ending at an earlier one's block, which settled none.
 func TestComposerAttributesEachSettlementOnce(t *testing.T) {
 	h := newHarness(t, newTestChain(t, 12), 12, senders{from: map[common.Hash]common.Address{}})
 	h.c.Settlements(settlements(
 		deriver.Record{TxHash: common.Hash{0x4}, LastL2Block: 4},
 		deriver.Record{TxHash: common.Hash{0x8}, LastL2Block: 8},
+		deriver.Record{TxHash: common.Hash{0x9}, LastL2Block: 8},
 		deriver.Record{TxHash: common.Hash{0xc}, LastL2Block: 12},
 	))
 	for _, height := range []uint64{4, 8, 12} {
@@ -2315,6 +2310,33 @@ func TestComposerAttributesEachSettlementOnce(t *testing.T) {
 	require.NotContains(t, out, "event=eez.composer.batch.confirmed to=4 ", "before the first call")
 	require.Equal(t, 1, strings.Count(out, "event=eez.composer.batch.confirmed to=8 "), out)
 	require.Equal(t, 1, strings.Count(out, "event=eez.composer.batch.confirmed to=12 "), out)
+	require.NotContains(t, out, "eez.composer.batch.unattributed", out)
+}
+
+// TestComposerAttributesPastAPrunedPrefix: attribution resumes at the first
+// settlement derivation keeps, however many blocks it pruned before it,
+// without reading the index once per block.
+func TestComposerAttributesPastAPrunedPrefix(t *testing.T) {
+	h := newHarness(t, newTestChain(t, 12), 12, senders{from: map[common.Hash]common.Address{}})
+	x := newIndex(deriver.Record{L1Block: 1, TxHash: common.Hash{0x1}, LastL2Block: 4})
+	reads := 0
+	h.c.Settlements(func(from, to uint64) []deriver.Record {
+		reads++
+		return x.Settling(from, to)
+	})
+	h.c.ledger.Begin(Posted[*Held]{Height: 100_004, Post: common.Hash{0xd}})
+	lines := captureLogs(h.c)
+	h.cursor.Store(4)
+	h.c.RecoverFailed(t.Context())
+	x.Append(deriver.Record{L1Block: 2, TxHash: common.Hash{0x2}, LastL2Block: 100_000})
+	x.Append(deriver.Record{L1Block: 3, TxHash: common.Hash{0xd}, LastL2Block: 100_004})
+	x.Prune(3)
+	h.cursor.Store(100_004)
+	reads = 0
+	h.c.RecoverFailed(t.Context())
+	h.c.Close()
+	require.Equal(t, 1, strings.Count(lines.String(), "event=eez.composer.batch.confirmed to=100004 "), lines.String())
+	require.Less(t, reads, 10)
 }
 
 // TestComposerAttributesReplacedSettlements: a settlement an L1 reorg
@@ -2332,7 +2354,7 @@ func TestComposerAttributesReplacedSettlements(t *testing.T) {
 	}
 	var index atomic.Pointer[[]deriver.Record]
 	index.Store(&ours)
-	h.c.Settlements(func(n uint64) (deriver.Record, bool) { return settlements(*index.Load()...)(n) })
+	h.c.Settlements(func(from, to uint64) []deriver.Record { return settlements(*index.Load()...)(from, to) })
 	for _, r := range ours[1:] {
 		h.c.ledger.Begin(Posted[*Held]{Height: r.LastL2Block, Post: r.TxHash})
 	}
