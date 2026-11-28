@@ -236,41 +236,47 @@ func TestBlockWarmsTheJustifiedStateOnlyWhenItCanGetTheBoost(t *testing.T) {
 	require.False(t, warm, "a block applied in a later slot gets no boost")
 }
 
-// onJustifiedHeaderForkGraph runs onJustifiedHeader once, when the head computation looks up the justified block.
-type onJustifiedHeaderForkGraph struct {
+// onHeaderForkGraph runs onHeader once, when the store looks up the header of root.
+type onHeaderForkGraph struct {
 	productionTestForkGraph
-	justifiedRoot     common.Hash
-	onJustifiedHeader func()
+	root     common.Hash
+	onHeader func()
 }
 
-func (g *onJustifiedHeaderForkGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
-	if root == g.justifiedRoot && g.onJustifiedHeader != nil {
-		g.onJustifiedHeader()
-		g.onJustifiedHeader = nil
+func (g *onHeaderForkGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	if root == g.root && g.onHeader != nil {
+		g.onHeader()
+		g.onHeader = nil
 	}
 	return g.productionTestForkGraph.GetHeader(root)
 }
 
-// A tick can advance the store time to the next slot while the head before a block is computed under f.mu.
-// The block must not get the boost then: the tick resets it once it takes f.mu, and a head computed before
-// that must not count it.
-func TestTimeReachingNextSlotDuringHeadBeforeBlockSetsNoBoost(t *testing.T) {
+// A tick can advance the store time to the next slot while the block import holds f.mu: while the head
+// before the block is computed, or while the dependent roots of the boost are read. The block must not get
+// the boost then: the tick resets it once it takes f.mu, and a head computed before that must not count it.
+func TestTimeReachingNextSlotDuringBlockImportSetsNoBoost(t *testing.T) {
 	for _, test := range []struct {
-		name          string
-		reachNextSlot bool
+		name string
+		// lookedUpRoot returns the root whose header lookup moves the time to the next slot, or no root.
+		lookedUpRoot func(f *ForkChoiceStore, blockRoot common.Hash) common.Hash
 	}{
 		{name: "same slot"},
-		{name: "next slot", reachNextSlot: true},
+		{
+			name:         "next slot during the head before the block",
+			lookedUpRoot: func(f *ForkChoiceStore, _ common.Hash) common.Hash { return f.JustifiedCheckpoint().Root },
+		},
+		{
+			name:         "next slot during the dependent roots",
+			lookedUpRoot: func(_ *ForkChoiceStore, blockRoot common.Hash) common.Hash { return blockRoot },
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, block := importUntilHeadCountsVotes(t)
 			blockRoot := mustRoot(t, block)
-			graph := &onJustifiedHeaderForkGraph{
-				productionTestForkGraph: f.forkGraph.(productionTestForkGraph),
-				justifiedRoot:           f.JustifiedCheckpoint().Root,
-			}
-			if test.reachNextSlot {
-				graph.onJustifiedHeader = func() { f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot+1) + 100) }
+			graph := &onHeaderForkGraph{productionTestForkGraph: f.forkGraph.(productionTestForkGraph)}
+			if test.lookedUpRoot != nil {
+				graph.root = test.lookedUpRoot(f, blockRoot)
+				graph.onHeader = func() { f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot+1) + 100) }
 			}
 			func() {
 				f.mu.Lock()
@@ -283,8 +289,8 @@ func TestTimeReachingNextSlotDuringHeadBeforeBlockSetsNoBoost(t *testing.T) {
 				_, err = f.applyBlockImportLocked(block.Block, blockRoot, common.Hash{}, f.timeMs.Load(), postState, prepared)
 				require.NoError(t, err)
 			}()
-			require.Nil(t, graph.onJustifiedHeader, "the head before the block must look up the justified block")
-			if test.reachNextSlot {
+			require.Nil(t, graph.onHeader, "the import must look up the header")
+			if test.lookedUpRoot != nil {
 				require.Zero(t, f.ProposerBoostRoot())
 			} else {
 				require.Equal(t, blockRoot, f.ProposerBoostRoot())
