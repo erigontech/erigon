@@ -200,6 +200,31 @@ func TestQuorumStopsWithItsContext(t *testing.T) {
 	require.False(t, Charged(err))
 }
 
+// TestQuorumReadsTheRegistrationBeforeTheStart: the registration is read
+// only while a request can still start, and by then; either way the
+// failure is the node's.
+func TestQuorumReadsTheRegistrationBeforeTheStart(t *testing.T) {
+	a := newAttester(t, 0xa, 0, nil)
+	reads := 0
+	hung := func(ctx context.Context) (l1.Registration, error) {
+		reads++
+		<-ctx.Done()
+		return l1.Registration{}, ctx.Err()
+	}
+	q := &Quorum{Members: members(a), Register: hung}
+	_, err := q.ProveBy(t.Context(), quorumWindow(t, a.ps), time.Now().Add(-time.Millisecond), 0)
+	require.ErrorIs(t, err, ErrTooLate)
+	require.False(t, Charged(err))
+	require.Zero(t, reads, "past the start")
+
+	begin := time.Now()
+	_, err = q.ProveBy(t.Context(), quorumWindow(t, a.ps), time.Now().Add(100*time.Millisecond), 0)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.False(t, Charged(err))
+	require.Equal(t, 1, reads)
+	require.Less(t, time.Since(begin), time.Second)
+}
+
 // TestQuorumChargesWhatProversSent: an UNKNOWN a member sent is its
 // refusal, which with another blocks the threshold; the registration, even
 // failing with a gRPC status, a threshold the members cannot reach and a

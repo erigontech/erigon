@@ -77,8 +77,14 @@ type Quorum struct {
 // its proof system verifies in the assembled batch. A failed quorum refuses
 // an effect when as many members name it as it takes to block the
 // threshold, waiting for the members that could still make up that many.
+// The registration is read by start, the members' requests needing it.
 func (q *Quorum) ProveBy(ctx context.Context, w *Window, start time.Time, per time.Duration) ([]Attestation, error) {
-	reg, err := q.Register(ctx)
+	if time.Now().After(start) {
+		return nil, ErrTooLate
+	}
+	rctx, rcancel := context.WithDeadline(ctx, start)
+	reg, err := q.Register(rctx)
+	rcancel()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRegistration, err)
 	}
