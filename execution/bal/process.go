@@ -62,18 +62,16 @@ func writeBALToFile(bal types.BlockAccessList, dataDir string, name string, logg
 // once Amsterdam is active, cross-checks it against the header commitment. It
 // returns the computed BAL so callers (e.g. the pre-Amsterdam experimental
 // path, where the header carries no BAL hash) can capture it. blockBal is the
-// block's BAL sidecar, nil when absent.
-func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO, isEIP7928 bool, experimental bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
+// block's BAL sidecar, nil when absent. built or check, when not nil, holds a
+// prefix of the block's txs: check when the block has a sidecar.
+func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, check *state.BlockAccessListCheck, vio *state.VersionedIO, isEIP7928 bool, experimental bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
 	if !isEIP7928 && !experimental {
 		return nil, nil
 	}
 	if h == nil {
 		return nil, nil
 	}
-	if built == nil {
-		built = state.NewBlockAccessListBuilder()
-	}
-	if isEIP7928 && matchesSidecar(blockBal, h, built, vio) {
+	if isEIP7928 && matchesSidecar(blockBal, h, check, vio) {
 		return blockBal.BlockAccessList(), nil
 	}
 	blockNum := h.Number.Uint64()
@@ -117,7 +115,7 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	return computedBlockBal, nil
 }
 
-func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO) bool {
+func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, check *state.BlockAccessListCheck, vio *state.VersionedIO) bool {
 	if blockBal == nil || h.BlockAccessListHash == nil || dbg.TraceBlockAccessLists {
 		return false
 	}
@@ -127,8 +125,11 @@ func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, bui
 	if blockBal.ValidateForHeader(h.GasLimit) != nil {
 		return false
 	}
-	built.AddRemaining(vio)
-	return built.Matches(blockBal.BlockAccessList())
+	if check == nil {
+		check = state.NewBlockAccessListCheck(blockBal.BlockAccessList())
+	}
+	check.AddRemaining(vio)
+	return check.Matches()
 }
 
 // reportBALMismatch logs a BAL hash mismatch and dumps the block's BAL and the

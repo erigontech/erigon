@@ -402,7 +402,7 @@ func TestProcessChecksBALSidecarAndComputedBAL(t *testing.T) {
 
 	process := func(headerHash common.Hash, stored *types.BlockAccessListSidecar) error {
 		h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
-		_, err := balpkg.Process(stored, h, nil, state.NewVersionedIO(0), true, false, "", log.New())
+		_, err := balpkg.Process(stored, h, nil, nil, state.NewVersionedIO(0), true, false, "", log.New())
 		return err
 	}
 	require.NoError(t, process(computed.Hash(), sidecar(computedBytes)))
@@ -435,7 +435,7 @@ func TestProcessReturnsTheSidecarListWhenItMatches(t *testing.T) {
 	headerHash := computed.Hash()
 	h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
 
-	got, err := balpkg.Process(sidecar, h, nil, io, true, false, "", log.New())
+	got, err := balpkg.Process(sidecar, h, nil, nil, io, true, false, "", log.New())
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Same(t, &sidecar.BlockAccessList()[0], &got[0])
@@ -445,7 +445,7 @@ func TestProcessRejectsAMatchingSidecarTheHeaderDoesNotAllow(t *testing.T) {
 	process := func(headerHash *common.Hash, gasLimit uint64) error {
 		io, _, sidecar := executedBALSidecar(t)
 		h := &types.Header{Number: *uint256.NewInt(1), GasLimit: gasLimit, BlockAccessListHash: headerHash}
-		_, err := balpkg.Process(sidecar, h, nil, io, true, false, "", log.New())
+		_, err := balpkg.Process(sidecar, h, nil, nil, io, true, false, "", log.New())
 		return err
 	}
 	_, computed, _ := executedBALSidecar(t)

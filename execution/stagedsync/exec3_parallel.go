@@ -504,7 +504,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		// Collect per-tx writes to notify the accumulator AFTER StartChange (which
 		// arrives with the blockResult, after all txResults).
 		var pendingAccumulatorWrites []state.WriteSetView
-		// balBuilder holds the current block's access list up to its last published tx.
+		// balCheck compares the current block's published txs with its access list sidecar;
+		// balBuilder builds the list of a block without one.
+		var balCheck *state.BlockAccessListCheck
 		var balBuilder *state.BlockAccessListBuilder
 		// foldErr is the first per-tx fold error of the current block, surfaced at
 		// its blockResult.
@@ -668,12 +670,23 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						foldErr = pe.foldTx(ctx, rwTx, applyResult)
 					}
 					if applyResult.txIO != nil {
-						if balBuilder == nil {
-							balBuilder = state.NewBlockAccessListBuilder()
+						if balCheck == nil && balBuilder == nil {
+							if applyResult.balSidecar != nil {
+								balCheck = state.NewBlockAccessListCheck(applyResult.balSidecar.BlockAccessList())
+							} else {
+								balBuilder = state.NewBlockAccessListBuilder()
+							}
 						}
-						for balBuilder.Next()+1 < applyResult.balSealed {
-							i := balBuilder.Next()
-							balBuilder.Add(i, applyResult.txIO.ReadSet(i), applyResult.txIO.WriteSet(i))
+						if balCheck != nil {
+							for balCheck.Next()+1 < applyResult.balSealed {
+								i := balCheck.Next()
+								balCheck.Add(i, applyResult.txIO.ReadSet(i), applyResult.txIO.WriteSet(i))
+							}
+						} else {
+							for balBuilder.Next()+1 < applyResult.balSealed {
+								i := balBuilder.Next()
+								balBuilder.Add(i, applyResult.txIO.ReadSet(i), applyResult.txIO.WriteSet(i))
+							}
 						}
 					}
 					if pe.accumulator != nil {
@@ -682,8 +695,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					blockApplyCount += writeCount
 					pe.rs.SetTrace(false)
 				case *blockResult:
-					built := balBuilder
-					balBuilder = nil
+					built, check := balBuilder, balCheck
+					balBuilder, balCheck = nil, nil
 					if finalized {
 						appliedBlocks[applyResult.BlockNum] = struct{}{}
 						continue
@@ -770,7 +783,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					h, txIO, blockBAL := lastHeader, applyResult.TxIO, applyResult.BAL
 					go func() {
 						defer close(balDone)
-						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
+						computedBAL, balErr = bal.Process(blockBAL, h, built, check, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
 					}()
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
@@ -1738,8 +1751,9 @@ type txResult struct {
 	rules                 *chain.Rules
 	// txIO and balSealed hand over the block's sealed reads and writes, tx indexes
 	// −1..balSealed−2, so the apply loop builds the block access list while the block runs.
-	txIO      *state.VersionedIO
-	balSealed int
+	txIO       *state.VersionedIO
+	balSealed  int
+	balSidecar *types.BlockAccessListSidecar
 	// isFinalize marks block-end writes and logs, which have no receipt.
 	// The apply loop indexes these logs without changing the receipt cache.
 	isFinalize bool
@@ -3444,6 +3458,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			if (task.Rules().IsAmsterdam || pe.cfg.experimentalBAL) && be.tasks[0].Task.Version().TxIndex == -1 {
 				applyResult.txIO = be.blockIO
 				applyResult.balSealed = min(task.Version().TxIndex+2, finalIndex+1)
+				applyResult.balSidecar = be.balSidecar
 			}
 
 			pe.lastExecutedTxNum.Store(int64(applyResult.txNum))
@@ -3527,7 +3542,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					vio, err = bal.RederiveFromHistory(ctx, pe.cfg.chainConfig, pe.cfg.engine, pe.cfg.blockReader, applyTx, block, blockStartTxNum, pe.logger)
 				}
 				if err == nil {
-					_, err = bal.Process(be.balSidecar, header, nil, vio, true, false, pe.cfg.dirs.DataDir, pe.logger)
+					_, err = bal.Process(be.balSidecar, header, nil, nil, vio, true, false, pe.cfg.dirs.DataDir, pe.logger)
 				}
 				if errors.Is(err, rules.ErrInvalidBlock) {
 					return be.invalidBlockResult(fmt.Errorf("block %d resumed mid-block: %w", be.blockNum, err)), nil
