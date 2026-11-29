@@ -261,3 +261,46 @@ func TestCursorNextNoDupSkipsTombstones(t *testing.T) {
 		require.Equal(t, want, string(k))
 	}
 }
+
+func TestCursorNextDupStaysOnKey(t *testing.T) {
+	_, tx := newTestTx(t)
+	require.NoError(t, tx.Put(kv.TblAccountVals, []byte("z"), []byte("z")))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("k"), []byte("c")))
+	c, err := batch.CursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer c.Close()
+	k, _, err := c.SeekExact([]byte("k"))
+	require.NoError(t, err)
+	require.Equal(t, "k", string(k))
+	k, v, err := c.NextDup()
+	require.NoError(t, err)
+	require.Nil(t, k, "NextDup crossed to %s=%s", k, v)
+	k, v, err = c.Next()
+	require.NoError(t, err)
+	require.Equal(t, "z=z", fmt.Sprintf("%s=%s", k, v))
+}
+
+func TestCursorNextDupStaysOnKeyRewrittenAfterDelete(t *testing.T) {
+	_, tx := newTestTx(t)
+	for _, v := range []string{"a", "c", "e"} {
+		require.NoError(t, tx.Put(kv.TblAccountVals, []byte("k"), []byte(v)))
+	}
+	require.NoError(t, tx.Put(kv.TblAccountVals, []byte("z"), []byte("z")))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Delete(kv.TblAccountVals, []byte("k")))
+	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("k"), []byte("c")))
+	c, err := batch.CursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer c.Close()
+	k, v, err := c.SeekExact([]byte("k"))
+	require.NoError(t, err)
+	require.Equal(t, "k=c", fmt.Sprintf("%s=%s", k, v))
+	k, v, err = c.NextDup()
+	require.NoError(t, err)
+	require.Nil(t, k, "NextDup after the only live pair: got %s=%s", k, v)
+}

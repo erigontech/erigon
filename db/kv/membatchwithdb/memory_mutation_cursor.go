@@ -58,12 +58,6 @@ type memoryMutationCursor struct {
 	pureDupSort     bool
 }
 
-func (m *memoryMutationCursor) isTableCleared() bool {
-	m.memCursor.store.rlock()
-	defer m.memCursor.store.runlock()
-	return m.memCursor.table.cleared
-}
-
 func (m *memoryMutationCursor) isEntryDeleted(key []byte, value []byte) bool {
 	m.memCursor.store.rlock()
 	defer m.memCursor.store.runlock()
@@ -72,7 +66,7 @@ func (m *memoryMutationCursor) isEntryDeleted(key []byte, value []byte) bool {
 
 // First move cursor to first position and return key and value accordingly.
 func (m *memoryMutationCursor) First() ([]byte, []byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.First()
 	}
 	mem := memCursorEntry(m.memCursor.firstRaw())
@@ -140,7 +134,7 @@ func (m *memoryMutationCursor) getNextOnDb(t NextType) (key []byte, value []byte
 
 // Current return the current key and values the cursor is on.
 func (m *memoryMutationCursor) Current() ([]byte, []byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.Current()
 	}
 	return bytes.Clone(m.currentPair.key), bytes.Clone(m.currentPair.value), nil
@@ -228,7 +222,7 @@ func (m *memoryMutationCursor) resolveCursorPriority(mem cursorEntry, dbKey, dbV
 
 // Next returns the next element of the mutation.
 func (m *memoryMutationCursor) Next() ([]byte, []byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.Next()
 	}
 
@@ -243,12 +237,22 @@ func (m *memoryMutationCursor) Next() ([]byte, []byte, error) {
 	return m.resolveCursorPriority(memCursorEntry(m.memCursor.nextRaw()), m.currentDbEntry.key, m.currentDbEntry.value, Normal)
 }
 
-// NextDup returns the next element of the mutation.
+// NextDup returns the next value of the current key.
 func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.NextDup()
 	}
+	saved, savedMem := *m, *m.memCursor
+	k, v, err := m.nextDupMerged()
+	if err != nil || k == nil || bytes.Equal(k, saved.currentPair.key) {
+		return k, v, err
+	}
+	// The merge resolved to a later key: stay on the current pair, as MDBX does when no value is left.
+	*m, *m.memCursor = saved, savedMem
+	return nil, nil, nil
+}
 
+func (m *memoryMutationCursor) nextDupMerged() ([]byte, []byte, error) {
 	if m.isPrevFromDb {
 		k, v, err := m.getNextOnDb(Dup)
 		if err != nil {
@@ -267,7 +271,7 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 
 // Seek move pointer to a key at a certain position.
 func (m *memoryMutationCursor) Seek(seek []byte) ([]byte, []byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.Seek(seek)
 	}
 
@@ -347,7 +351,7 @@ func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
 
 // Seek move pointer to a key at a certain position.
 func (m *memoryMutationCursor) SeekBothRange(key, value []byte) ([]byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.SeekBothRange(key, value)
 	}
 
@@ -373,7 +377,7 @@ func (m *memoryMutationCursor) SeekBothRange(key, value []byte) ([]byte, error) 
 
 func (m *memoryMutationCursor) Last() ([]byte, []byte, error) {
 	memKey, memValue, err := m.memCursor.Last()
-	if err != nil || m.isTableCleared() {
+	if err != nil || m.memCursor.store.isCleared(m.table) {
 		return memKey, memValue, err
 	}
 
@@ -479,7 +483,7 @@ func (m *memoryMutationCursor) FirstDup() ([]byte, error) {
 }
 
 func (m *memoryMutationCursor) NextNoDup() ([]byte, []byte, error) {
-	if m.isTableCleared() {
+	if m.memCursor.store.isCleared(m.table) {
 		return m.memCursor.NextNoDup()
 	}
 
@@ -504,7 +508,7 @@ func (m *memoryMutationCursor) CountDuplicates() (uint64, error) {
 
 func (m *memoryMutationCursor) SeekBothExact(key, value []byte) ([]byte, []byte, error) {
 	memKey, memValue, err := m.memCursor.SeekBothExact(key, value)
-	if err != nil || m.isTableCleared() {
+	if err != nil || m.memCursor.store.isCleared(m.table) {
 		return memKey, memValue, err
 	}
 

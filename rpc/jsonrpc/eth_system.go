@@ -761,11 +761,6 @@ func (b *GasPriceOracleBackend) keepsParentIdentities(tx kv.TemporalTx) (bool, e
 	return hash == b.parentTip.hash, nil
 }
 
-// overlayRebinder is a pinned tx that can pin another tx to its overlay snapshot.
-type overlayRebinder interface {
-	Rebind(tx kv.TemporalTx) kv.TemporalTx
-}
-
 func (b *GasPriceOracleBackend) Fork(ctx context.Context) (gasprice.OracleBackend, func(), error) {
 	if b.db == nil {
 		return nil, nil, nil // Fork not supported; caller falls back to sequential
@@ -796,10 +791,9 @@ func (b *GasPriceOracleBackend) Fork(ctx context.Context) (gasprice.OracleBacken
 		}
 	}
 	// Reuse the parent's overlay snapshot: a new one could hold later overlay writes.
-	pinned, ok := b.tx.(overlayRebinder)
+	pinned, ok := b.tx.(interface{ Rebind(kv.TemporalTx) kv.TemporalTx })
 	if !ok {
-		tx.Rollback()
-		return nil, nil, nil
+		panic(fmt.Sprintf("GasPriceOracleBackend.Fork: pinned tx %T has no Rebind", b.tx))
 	}
 	return &GasPriceOracleBackend{db: b.db, tx: pinned.Rebind(tx), baseApi: b.baseApi, parentViewID: tx.ViewID(), parentTip: b.parentTip, forkPrepared: true},
 		func() { tx.Rollback() },
