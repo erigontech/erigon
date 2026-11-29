@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -72,10 +73,45 @@ func (s Subprocess) Identity() (string, error) {
 func (s Subprocess) Run(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
 	cmd := exec.CommandContext(ctx, s.Path, s.Args...)
 	cmd.Env = []string{}
+	return run(cmd, s.Path, stdin, stdout)
+}
+
+// Container runs an image, pinned by digest, with no network, a read-only root filesystem and no
+// capabilities.
+type Container struct {
+	Image string // repository@sha256:<digest>, or the image ID sha256:<digest>
+	Args  []string
+}
+
+// Identity hashes the image digest and the arguments.
+func (c Container) Identity() (string, error) {
+	digest := c.Image
+	if _, d, ok := strings.Cut(c.Image, "@"); ok {
+		digest = d
+	}
+	hexDigest, ok := strings.CutPrefix(digest, "sha256:")
+	if _, err := hex.DecodeString(hexDigest); !ok || err != nil || len(hexDigest) != 2*sha256.Size {
+		return "", fmt.Errorf("image %s is not pinned by a sha256 digest", c.Image)
+	}
+	h := sha256.New()
+	hashField(h, digest)
+	for _, arg := range c.Args {
+		hashField(h, arg)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (c Container) Run(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	args := append([]string{"run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges", c.Image}, c.Args...)
+	return run(exec.CommandContext(ctx, "docker", args...), c.Image, stdin, stdout)
+}
+
+func run(cmd *exec.Cmd, name string, stdin io.Reader, stdout io.Writer) error {
 	var stderr bytes.Buffer
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %w: %s", s.Path, err, bytes.TrimSpace(stderr.Bytes()))
+		return fmt.Errorf("%s: %w: %s", name, err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	return nil
 }

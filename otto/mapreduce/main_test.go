@@ -17,11 +17,16 @@
 package mapreduce
 
 import (
+	"context"
 	"io"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -41,6 +46,16 @@ var testMaps = map[string]func() int{
 		return 0
 	},
 	"sum": sumCounts,
+	"dial": func() int {
+		conn, err := net.DialTimeout("tcp", "1.1.1.1:53", 5*time.Second)
+		if err != nil {
+			_, _ = os.Stderr.WriteString(err.Error())
+			return 1
+		}
+		_ = conn.Close()
+		_, _ = os.Stdout.WriteString("an answer that depends on the network")
+		return 0
+	},
 	"fail": func() int {
 		_, _ = os.Stdout.WriteString("half a partial")
 		_, _ = os.Stderr.WriteString("map gave up")
@@ -142,4 +157,21 @@ func readCounts(t *testing.T, path string) map[string]int64 {
 	}
 	require.NoError(t, r.Err())
 	return got
+}
+
+// testMapImage packages the test binary, built static, as a container image and returns its ID.
+func testMapImage(t *testing.T) string {
+	t.Helper()
+	buildCtx := t.TempDir()
+	build := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", filepath.Join(buildCtx, "map"), ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := build.CombinedOutput()
+	require.NoError(t, err, string(out))
+	dockerfile := "FROM scratch\nCOPY map /map\nENTRYPOINT [\"/map\"]\n"
+	require.NoError(t, os.WriteFile(filepath.Join(buildCtx, "Dockerfile"), []byte(dockerfile), 0o644))
+	out, err = exec.CommandContext(t.Context(), "docker", "build", "-q", buildCtx).CombinedOutput()
+	require.NoError(t, err, string(out))
+	id := strings.TrimSpace(string(out))
+	t.Cleanup(func() { _ = exec.CommandContext(context.Background(), "docker", "rmi", "-f", id).Run() })
+	return id
 }
