@@ -403,7 +403,9 @@ func ReadDiffSetHashes(tx kv.Tx, blockNumber uint64) ([]common.Hash, error) {
 	var next []byte
 	k, _, err := c.Seek(prefix)
 	for ; err == nil && bytes.HasPrefix(k, prefix); k, _, err = c.Seek(next) {
-		hashes = append(hashes, common.BytesToHash(k[8:40]))
+		if len(k) == 40 { // chunk rows without a count key are leftovers of a partial prune
+			hashes = append(hashes, common.BytesToHash(k[8:40]))
+		}
 		next, _ = kv.NextSubtree(k[:40]) // skip the chunk rows of this hash
 	}
 	return hashes, err

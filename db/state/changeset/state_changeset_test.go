@@ -264,3 +264,27 @@ func TestReadDiffSetHashes(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, hashes)
 }
+
+func TestReadDiffSetHashesSkipsChunksWithoutCountKey(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.Root()), dirs.Chaindata).PageSize(ethconfig.DefaultChainDBPageSize).MustOpen()
+	t.Cleanup(db.Close)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	orphan, complete := common.Hash{0x01}, common.Hash{0xff}
+	for _, h := range []common.Hash{orphan, complete} {
+		cs := &changeset.StateChangeSet{}
+		for i := range 500 {
+			cs.Diffs[kv.AccountsDomain].DomainUpdate(binary.BigEndian.AppendUint64(make([]byte, 12), uint64(i)), kv.Step(0), nil)
+		}
+		require.NoError(t, changeset.WriteDiffSet(tx, 5, h, cs))
+	}
+	countKey := append(binary.BigEndian.AppendUint64(nil, 5), orphan[:]...)
+	require.NoError(t, tx.Delete(kv.ChangeSets3, countKey))
+
+	hashes, err := changeset.ReadDiffSetHashes(tx, 5)
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{complete}, hashes)
+}
