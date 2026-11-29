@@ -375,3 +375,47 @@ func TestCanonicalView_EvenSplitPromotesNeither(t *testing.T) {
 	require.True(t, canonicalHas(v, "y.seg", "ha"))
 	require.Equal(t, 1, countName(v, "y.seg"))
 }
+
+// The static-to-dynamic bootstrap: a node pins its chain's preverified set as
+// canonical genesis v0, and from that moment settled history is canonical with
+// no observations at all — a thin peer set limits what the node can ADD to the
+// view, never what it can fetch from it. Quorum then only has to cover what has
+// evolved since.
+func TestCanonicalView_StaticToDynamicBootstrap(t *testing.T) {
+	snapDir := t.TempDir()
+	pinned := items(
+		"v1.1-000000-000500-headers.seg", "1111111111111111111111111111111111111111",
+		"v1.1-000000-000500-bodies.seg", "2222222222222222222222222222222222222222",
+	)
+	require.NoError(t, snapcfg.WritePinnedGenesis(snapDir, pinned))
+
+	genesis, present, err := snapcfg.LoadPinnedGenesis(snapDir)
+	require.NoError(t, err)
+	require.True(t, present, "a pinned v0 is what enables the canonical view at all")
+
+	v := NewCanonicalView(genesis, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
+
+	// Static half: canonical before any peer has said anything.
+	require.True(t, canonicalHas(v, "v1.1-000000-000500-headers.seg",
+		"1111111111111111111111111111111111111111"))
+	require.True(t, canonicalHas(v, "v1.1-000000-000500-bodies.seg",
+		"2222222222222222222222222222222222222222"))
+
+	// Dynamic half: anything past v0 has to earn its place.
+	const (
+		evolving = "v1.1-000500-001000-headers.seg"
+		hash     = "3333333333333333333333333333333333333333"
+	)
+	v.Observe(issuer(1), items(evolving, hash), viewT0)
+	require.False(t, canonicalHas(v, evolving, hash), "one issuer is not a quorum")
+
+	v.Observe(issuer(2), items(evolving, hash), viewT0)
+	require.True(t, canonicalHas(v, evolving, hash), "quorum promotes it")
+
+	// Aging demotes neither half.
+	v.SetGCWindow(time.Hour)
+	v.GC(viewT0.Add(2 * time.Hour))
+	require.True(t, canonicalHas(v, "v1.1-000000-000500-headers.seg",
+		"1111111111111111111111111111111111111111"), "genesis is never demoted")
+	require.True(t, canonicalHas(v, evolving, hash), "a promoted binding outlives its advertisers")
+}

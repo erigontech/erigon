@@ -710,6 +710,7 @@ var snapshotCommand = cli.Command{
 				&utils.DataDirFlag,
 				&utils.ChainFlag,
 				&genesisLocationFlag,
+				&PreverifiedFlag,
 			}),
 		},
 	},
