@@ -43,18 +43,3 @@ func GossipPeer(ctx context.Context) (peer.ID, bool) {
 	pid, _ := ctx.Value(gossipPeerKey{}).(peer.ID)
 	return pid, pid != ""
 }
-
-type apiSubmissionKey struct{}
-
-// WithAPISubmission marks ctx as carrying an operation submitted through the Beacon API. Such an
-// operation is validated in full even when the node already knows it; every other caller may
-// ignore known operations before validating them.
-func WithAPISubmission(ctx context.Context) context.Context {
-	return context.WithValue(ctx, apiSubmissionKey{}, true)
-}
-
-// IsAPISubmission reports whether ctx was marked by WithAPISubmission.
-func IsAPISubmission(ctx context.Context) bool {
-	marked, _ := ctx.Value(apiSubmissionKey{}).(bool)
-	return marked
-}
