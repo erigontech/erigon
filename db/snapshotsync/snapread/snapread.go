@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
@@ -77,6 +78,7 @@ type Reader struct {
 	Spec   chainspec.Spec
 	Served Served
 
+	txNums    rawdbv3.TxNumsReader
 	closeOnce sync.Once
 	closers   []func()
 }
@@ -129,6 +131,7 @@ func Open(ctx context.Context, opts Options, logger log.Logger) (_ *Reader, err 
 		return nil, err
 	}
 	r.Blocks = freezeblocks.NewBlockReader(allSnapshots)
+	r.txNums = newHeldTxNums(r.Blocks)
 	view := allSnapshots.View()
 	genesis, err := r.Blocks.HeaderFromView(view, 0)
 	view.Close()

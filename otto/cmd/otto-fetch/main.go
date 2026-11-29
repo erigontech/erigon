@@ -96,6 +96,11 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 	}
 	defer r.Close()
 	fmt.Printf("served head %d, receipts %v, log index %v\n", r.Served.Head.Number.Uint64(), r.Served.Receipts, r.Served.LogIndex)
+	txNums, err := r.TxNums(ctx, snapread.BlockNum(blocks.From), snapread.BlockNum(blocks.To))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("txNums [%d, %d), steps [%d, %d]\n", txNums.From, txNums.To, txNums.From/r.DB.StepSize(), (txNums.To-1)/r.DB.StepSize())
 	for b, err := range r.Bundles(ctx, snapread.BlockNum(blocks.From), snapread.BlockNum(blocks.To)) {
 		if err != nil {
 			return err

@@ -64,7 +64,7 @@ func (r *Reader) bundle(ctx context.Context, tx kv.TemporalTx, n, head BlockNum)
 	if block == nil {
 		return Bundle{}, fmt.Errorf("block %d not found in block segments", n)
 	}
-	receipts, err := rawdb.ReadReceiptsCacheV2(tx, block, r.Blocks.TxnumReader())
+	receipts, err := rawdb.ReadReceiptsCacheV2(tx, block, r.txNums)
 	if err != nil {
 		return Bundle{}, err
 	}
@@ -82,11 +82,11 @@ func (r *Reader) TxNums(ctx context.Context, from, to BlockNum) (txNums TxNumRan
 		return TxNumRange{}, fmt.Errorf("block %d is past the served head %d", to-1, head)
 	}
 	err = r.DB.View(ctx, func(tx kv.Tx) (viewErr error) {
-		txNums.From, viewErr = r.Blocks.TxnumReader().Min(ctx, tx, uint64(from))
+		txNums.From, viewErr = r.txNums.Min(ctx, tx, uint64(from))
 		if viewErr != nil {
 			return viewErr
 		}
-		txNums.To, viewErr = r.Blocks.TxnumReader().Max(ctx, tx, uint64(to-1))
+		txNums.To, viewErr = r.txNums.Max(ctx, tx, uint64(to-1))
 		txNums.To++
 		return viewErr
 	})

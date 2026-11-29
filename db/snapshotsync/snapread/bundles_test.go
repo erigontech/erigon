@@ -105,6 +105,12 @@ func TestTxNums(t *testing.T) {
 func TestOpenWithoutBlockZeroWhenTheChainIsNamed(t *testing.T) {
 	ctx := t.Context()
 	dirs := snapreadtest.EraImport(t, true)
+	const firstHeld = BlockNum(8 * 1024)
+	full, err := Open(ctx, Options{Dirs: dirs, DBReadConcurrency: 4}, log.New())
+	require.NoError(t, err)
+	wantTxNums, err := full.TxNums(ctx, firstHeld, firstHeld+2)
+	full.Close()
+	require.NoError(t, err)
 	segs, err := filepath.Glob(filepath.Join(dirs.Snap, "*-000000-000008-*"))
 	require.NoError(t, err)
 	require.NotEmpty(t, segs)
@@ -120,10 +126,15 @@ func TestOpenWithoutBlockZeroWhenTheChainIsNamed(t *testing.T) {
 	require.NoError(t, err)
 	defer r.Close()
 	require.Equal(t, snapreadtest.ChainName, r.Spec.Name)
+	gotTxNums, err := r.TxNums(ctx, firstHeld, firstHeld+2)
+	require.NoError(t, err)
+	require.Equal(t, wantTxNums, gotTxNums, "the first held block's txNums come from its own body")
 	head := BlockNum(r.Served.Head.Number.Uint64())
-	for b, err := range r.Bundles(ctx, head-1, head+1) {
-		require.NoError(t, err)
-		require.Len(t, b.Receipts, 2)
+	for _, from := range []BlockNum{firstHeld, head - 1} {
+		for b, err := range r.Bundles(ctx, from, from+2) {
+			require.NoError(t, err)
+			require.Len(t, b.Receipts, 2)
+		}
 	}
 }
 
