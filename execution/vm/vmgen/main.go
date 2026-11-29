@@ -93,6 +93,9 @@ func fastOps() []fastOp {
 	for n := 1; n <= 8; n++ {
 		ops = append(ops, op(fmt.Sprintf("DUP%d", n), "", "GasFastestStep", n, n+1))
 	}
+	for n := 9; n <= 16; n++ {
+		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1"})
+	}
 	for n := 1; n <= 16; n++ {
 		ops = append(ops, fastOp{name: fmt.Sprintf("SWAP%d", n), execute: fmt.Sprintf("opSwap%d", n), gas: "GasFastestStep", pop: n + 1, push: n + 1, index: "int(op-SWAP1)", minStack: "int(op-SWAP1)+2"})
 	}
@@ -101,7 +104,7 @@ func fastOps() []fastOp {
 
 // coldOps are cheap constant-gas ops that run inline in a second switch after
 // the fastOps one. A separate switch keeps the hot ops' compare tree as shallow
-// as it was; DUP9-16 share one case, or Go compiles it to a jump table.
+// as it was.
 func coldOps() []fastOp {
 	op := func(name, execute string) fastOp {
 		return fastOp{name: name, execute: execute, gas: "GasQuickStep", push: 1}
@@ -151,9 +154,6 @@ func coldOps() []fastOp {
 		forked(fastOp{name: "DUPN", execute: "opDupN", gas: "GasFastestStep", push: 1}),
 		forked(fastOp{name: "SWAPN", execute: "opSwapN", gas: "GasFastestStep"}),
 		forked(fastOp{name: "EXCHANGE", execute: "opExchange", gas: "GasFastestStep"}),
-	}
-	for n := 9; n <= 16; n++ {
-		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1"})
 	}
 	return ops
 }

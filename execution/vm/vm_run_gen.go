@@ -417,6 +417,13 @@ run:
 					pc++
 					continue run
 				}
+			case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
+				if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
+					gasLeft -= GasFastestStep
+					callContext.Stack.dup(int(op - DUP1))
+					pc++
+					continue run
+				}
 			case SWAP1, SWAP2, SWAP3, SWAP4, SWAP5, SWAP6, SWAP7, SWAP8, SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
 				if sLen >= int(op-SWAP1)+2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
@@ -881,13 +888,6 @@ run:
 						pc++
 						continue run
 					}
-				case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
-					if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						callContext.Stack.dup(int(op - DUP1))
-						pc++
-						continue run
-					}
 				}
 			}
 			callContext.gas = gasLeft
@@ -1009,12 +1009,4 @@ var isColdOp = [256]bool{
 	DUPN:           true,
 	SWAPN:          true,
 	EXCHANGE:       true,
-	DUP9:           true,
-	DUP10:          true,
-	DUP11:          true,
-	DUP12:          true,
-	DUP13:          true,
-	DUP14:          true,
-	DUP15:          true,
-	DUP16:          true,
 }

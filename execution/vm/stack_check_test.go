@@ -522,6 +522,14 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	require.ErrorIs(t, err, errJumpTable)
 }
 
+// TestRunTakesDupOnHotPath fails when a DUP is left to the second fast-path switch.
+func TestRunTakesDupOnHotPath(t *testing.T) {
+	t.Parallel()
+	for op := DUP1; op <= DUP16; op++ {
+		require.False(t, isColdOp[op], op.String())
+	}
+}
+
 func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	t.Parallel()
 	ibs := state.New(state.NewNoopReader())
