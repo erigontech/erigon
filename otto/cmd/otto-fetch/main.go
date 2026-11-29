@@ -125,7 +125,8 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 		fmt.Printf("block %d %x txs=%d receipts=%d logs=%d\n", b.Block.NumberU64(), b.Block.Hash(), len(b.Block.Transactions()), len(b.Receipts), logs)
 	}
 	if pqFile != "" {
-		if err = writeParquet(ctx, r, blocks, pqFile); err != nil {
+		err = writeParquet(ctx, r, blocks, pqFile)
+		if err != nil {
 			return err
 		}
 		fmt.Println("parquet", pqFile)
