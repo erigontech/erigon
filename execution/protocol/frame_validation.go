@@ -49,6 +49,10 @@ type FrameValidation struct {
 	Dependencies   []common.Address
 	CreationNonces []FrameCreationNonce
 	RecentRoots    []RecentRootReference
+	// CanonicalPaymaster marks a payer running CanonicalPaymasterCode. Its funds leave
+	// only as fee payments or delayed withdrawals, so it may back many transactions.
+	CanonicalPaymaster bool
+	PendingWithdrawal  uint256.Int
 }
 
 // FrameCreationNonce bounds the creator nonce that preserves validation. CREATE
@@ -92,6 +96,12 @@ const (
 var errFrameValidationPrefix = errors.New("unrecognized frame validation prefix")
 
 var frameExpiryCode = common.FromHex("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
+
+// CanonicalPaymasterCode authorizes payment when signature 1 names the signer in
+// storage slot 0. Slot 1 holds the amount of a pending delayed withdrawal.
+var CanonicalPaymasterCode = common.FromHex("0x3461002e57366100355760016001b41561005a575f6001b45f54141561005a5760026001b461005a5760015f5faa5b3661005a57005b5f3560f81c8060011461005e57806002146100a557806003146100ec57600414610123575b5f5ffd5b50335f54146100875760016001b41561005a575f6001b45f54141561005a5760026001b461005a575b60025461005a57600135801561005a57600155426201518001600255005b50335f54146100ce5760016001b41561005a575f6001b45f54141561005a5760026001b461005a575b60025461005a57600135801561005a57600355426201518001600255005b50335f54146101155760016001b41561005a575f6001b45f54141561005a5760026001b461005a575b5f6001555f6002555f600355005b600254801561005a57421061005a576001548015610153575f6001555f6002555f5f5f5f845f545af11561005a57005b506003545f555f6003555f60025500")
+
+var canonicalPaymasterWithdrawalSlot = accounts.InternKey(common.Hash{31: 1})
 
 // FrameValidationSlot uses the canonical head slot plus one, even after empty slots.
 // A missing header slot or overflow yields zero, so no recent root can be valid.
@@ -303,11 +313,17 @@ func (v *frameValidationTracer) beforeFrame() error {
 			return err
 		}
 		if f.Flags == types.FrameApprovePayment {
-			hash, err := v.evm.IntraBlockState().GetCodeHash(target)
+			code, err := v.evm.IntraBlockState().GetCode(target)
 			if err != nil {
 				return err
 			}
-			v.Paymaster = !hash.IsEmpty()
+			v.Paymaster = len(code) != 0
+			if v.CanonicalPaymaster = bytes.Equal(code, CanonicalPaymasterCode); v.CanonicalPaymaster {
+				v.PendingWithdrawal, err = v.evm.IntraBlockState().GetState(target, canonicalPaymasterWithdrawalSlot)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return v.err
@@ -342,6 +358,9 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 		return
 	}
 	ctx := v.evm.FrameContext
+	if v.CanonicalPaymaster && ctx.Index == v.paymentFrame {
+		return
+	}
 	deploying := ctx.Index == v.deploymentFrame
 	inRecentRootVerifier := ctx.Index == v.recentRootFrame && depth == 1
 	stack := scope.StackData()

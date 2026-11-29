@@ -46,6 +46,11 @@ type frameReservation struct {
 	paymasters uint64
 }
 
+// limitedPaymaster reports whether the payer may back only one pooled transaction.
+func limitedPaymaster(v *protocol.FrameValidation) bool {
+	return v.Paymaster && !v.CanonicalPaymaster
+}
+
 // State-dependent rejections expire with state; sender-policy rejections expire when
 // the conflicting transaction leaves the pool. Cache access and blocker membership
 // checks require p.lock; copied rejection values can be used after unlocking.
@@ -389,6 +394,12 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		Paymaster:    reply.Paymaster,
 		Deadline:     reply.Deadline,
 	}
+	if v.CanonicalPaymaster = reply.CanonicalPaymaster; v.CanonicalPaymaster {
+		if reply.PendingWithdrawal.GetHi() == nil || reply.PendingWithdrawal.GetLo() == nil {
+			return frameValidationResult{}, errors.New("invalid frame validation reply")
+		}
+		v.PendingWithdrawal = *gointerfaces.ConvertH256ToUint256Int(reply.PendingWithdrawal)
+	}
 	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
 	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress, v.Payer)
 	for _, dependency := range reply.Dependencies {
@@ -457,18 +468,21 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 	if previous != nil {
 		if old := previous.TxnSlot.frameValidation; old != nil && old.Payer == v.Payer {
 			reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
-			if old.Paymaster {
+			if limitedPaymaster(old) {
 				reserved.paymasters--
 			}
 		}
 	}
-	// All coded paymasters use the non-canonical pool policy: one pending frame
-	// transaction per paymaster, even when its balance could cover more.
-	if v.Paymaster && reserved.paymasters != 0 {
+	if limitedPaymaster(v) && reserved.paymasters != 0 {
 		return txpoolcfg.InvalidFrame
 	}
-	var total uint256.Int
-	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&v.PayerBalance) {
+	// A pending withdrawal leaves a canonical paymaster only after a delay, but
+	// the pool must not promise those funds to transactions that may outlive it.
+	var available, total uint256.Int
+	if _, underflow := available.SubOverflow(&v.PayerBalance, &v.PendingWithdrawal); underflow {
+		return txpoolcfg.InsufficientFunds
+	}
+	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&available) {
 		return txpoolcfg.InsufficientFunds
 	}
 	// Ordinary transactions spend the same balance. Include their pooled costs,
@@ -480,7 +494,7 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 				return true
 			}
 			_, overflow := total.AddOverflow(&total, requiredBalance(mt.TxnSlot))
-			funded = !overflow && !total.Gt(&v.PayerBalance)
+			funded = !overflow && !total.Gt(&available)
 			return funded
 		})
 	}
@@ -540,7 +554,7 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Add(&r.cost, frameMaxFee(txn))
-	if v.Paymaster {
+	if limitedPaymaster(v) {
 		r.paymasters++
 	}
 	p.frameReservations[v.Payer] = r
@@ -554,7 +568,7 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))
-	if v.Paymaster {
+	if limitedPaymaster(v) {
 		r.paymasters--
 	}
 	if r.cost.IsZero() && r.paymasters == 0 {

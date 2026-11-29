@@ -633,6 +633,7 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
 		Paymaster: result.Paymaster, Deadline: result.Deadline, Dependencies: dependencies, CreationNonces: creationNonces,
+		CanonicalPaymaster: result.CanonicalPaymaster, PendingWithdrawal: gointerfaces.ConvertUint256IntToH256(&result.PendingWithdrawal),
 	}, nil
 }
 
