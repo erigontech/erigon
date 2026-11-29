@@ -153,13 +153,11 @@ func (m *TorrentPeerManager) sync() {
 		}
 	}
 
+	m.mu.Unlock()
+
 	// Re-publish every still-known peer to every current torrent. Picks
 	// up torrents added since each peer's first-discovery sync.
-	pis := make([]torrent.PeerInfo, 0, len(m.knownPeers))
-	for _, info := range m.knownPeers {
-		pis = append(pis, info.addrs...)
-	}
-	m.mu.Unlock()
+	pis := m.Peers()
 
 	// Skip torrents we have completely — snapshot files are one-off.
 	// Re-adding a peer to a completed torrent is worse than a no-op:
@@ -177,6 +175,17 @@ func (m *TorrentPeerManager) sync() {
 			t.AddPeers(pis)
 		}
 	}
+}
+
+// Peers returns the dial candidates of every tracked torrent peer.
+func (m *TorrentPeerManager) Peers() []torrent.PeerInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var pis []torrent.PeerInfo
+	for _, info := range m.knownPeers {
+		pis = append(pis, info.addrs...)
+	}
+	return pis
 }
 
 // PeerCount returns the number of tracked torrent peers.

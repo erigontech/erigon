@@ -263,7 +263,7 @@ type Downloader struct {
 	nodeSourceFn func() NodeSource
 
 	// peerManager synchronizes torrent peers with the DevP2P peer set.
-	peerManager *TorrentPeerManager
+	peerManager atomic.Pointer[TorrentPeerManager]
 
 	// staticPeers is a list of torrent peers applied to every new torrent
 	// the Downloader creates, in addition to DHT / tracker / TorrentPeerManager
@@ -846,7 +846,7 @@ func (d *Downloader) SetParentSection(section *ParentSection) {
 func (d *Downloader) SetSelfIP(ip net.IP) {
 	d.lock.Lock()
 	d.selfIP = ip
-	pm := d.peerManager
+	pm := d.peerManager.Load()
 	d.lock.Unlock()
 	if pm != nil {
 		pm.SetSelfIP(ip)
@@ -1304,9 +1304,10 @@ func (d *Downloader) StartTorrentPeerManager(ctx context.Context) {
 		return
 	}
 
-	d.peerManager = NewTorrentPeerManager(d.torrentClient, fn, d.logger)
+	pm := NewTorrentPeerManager(d.torrentClient, fn, d.logger)
+	d.peerManager.Store(pm)
 	d.wg.Go(func() {
-		d.peerManager.Run(ctx)
+		pm.Run(ctx)
 	})
 }
 
@@ -3001,6 +3002,10 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 		t.AddPeers(peers)
 	} else {
 		d.staticPeersMu.Unlock()
+	}
+	// Without this a torrent waits for the peer manager's next sync for its first peer.
+	if pm := d.peerManager.Load(); pm != nil {
+		t.AddPeers(pm.Peers())
 	}
 	return
 }

@@ -3,9 +3,10 @@ package downloader
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -119,4 +120,22 @@ func TestTorrentPeerManager_NilNodeSource(t *testing.T) {
 	// Should not panic when node source returns nil.
 	m.sync()
 	assert.Equal(t, 0, m.PeerCount())
+}
+
+func TestTorrentAddedBetweenSyncsStartsWithTheKnownPeers(t *testing.T) {
+	d := newDownloaderTest(t).downloader
+	key, _ := crypto.GenerateKey()
+	peer := makeNodeWithBT(t, key, []byte{198, 51, 100, 7}, &enr.ChainToml{KnownBlocks: 100}, enr.BT(42069))
+	pm := NewTorrentPeerManager(d.torrentClient, func() NodeSource { return &mockNodeSource{nodes: []*enode.Node{peer}} }, log.New())
+	d.peerManager.Store(pm)
+	pm.sync()
+
+	tor, isNew, err := d.addTorrent("v1.1-000000-000500-headers.seg", metainfo.Hash{1})
+	require.NoError(t, err)
+	require.True(t, isNew)
+	var addrs []string
+	for _, p := range tor.KnownSwarm() {
+		addrs = append(addrs, p.Addr.String())
+	}
+	require.Contains(t, addrs, "198.51.100.7:42069")
 }
