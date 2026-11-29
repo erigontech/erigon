@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -101,10 +102,15 @@ func (s *GrpcServer) Seed(ctx context.Context, request *downloaderproto.SeedRequ
 		return
 	}
 	for _, name := range names {
-		err = s.d.AddNewSeedableFile(ctx, name)
-		if err != nil {
-			err = fmt.Errorf("adding %q: %w", name, err)
-			return
+		addErr := s.d.AddNewSeedableFile(ctx, name)
+		switch {
+		case addErr == nil:
+		case errors.Is(addErr, fs.ErrNotExist):
+			// Callers pass a list a disk scan produced, so a delete can land
+			// between the scan and here. Unseedable, but not a fault.
+			s.d.log(log.LvlDebug, "Downloader.Seed: file is no longer on disk", "name", name)
+		default:
+			err = errors.Join(err, fmt.Errorf("adding %q: %w", name, addErr))
 		}
 	}
 	return
