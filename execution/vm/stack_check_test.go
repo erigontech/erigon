@@ -340,7 +340,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		"memory":   prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH1, 0, MLOAD, PUSH1, 16, MLOAD, PUSH1, 32, MLOAD, PUSH1, 0xbb, PUSH1, 8, MSTORE, PUSH1, 33, MLOAD, PUSH1, 8, MLOAD),
 		"memhuge":  prog(PUSH8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, MLOAD),
 		"memover":  prog(PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, PUSH1, 1, SWAP1, MSTORE),
-		"mstore8":  prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH2, 0x12, 0x34, PUSH1, 31, MSTORE8, PUSH1, 0xcd, PUSH1, 32, MSTORE8, PUSH1, 0xef, PUSH1, 0, MSTORE8, PUSH1, 0, MLOAD, PUSH1, 32, MLOAD),
+		"mstore8":  prog(pushes(2), PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH2, 0x12, 0x34, PUSH1, 31, MSTORE8, PUSH1, 0xcd, PUSH1, 32, MSTORE8, PUSH1, 0xef, PUSH1, 0, MSTORE8, PUSH1, 0, MLOAD, PUSH1, 32, MLOAD),
 		"m8over":   prog(PUSH1, 0, PUSH1, 0, MSTORE, PUSH1, 1, PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, MSTORE8),
 		"push1end": {byte(PUSH1)},
 		"push2end": {byte(PUSH1), 1, byte(PUSH2), 0x12},
