@@ -69,22 +69,23 @@ func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, 
 // ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) the slot must not be in the future and its epoch must
 // be the current or the previous one. The rule follows the fork of the current epoch, because the spec defines it
 // relative to the current time.
-func inGossipSlotWindow(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig, clock eth_clock.EthereumClock, slot, currentSlot uint64) bool {
-	// The disparity is shorter than a slot, so a slot after the next one is always in the future. Checking that first
-	// also keeps the slot arithmetic below from overflowing.
-	if slot > currentSlot+1 {
+func inGossipSlotWindow(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig, clock eth_clock.EthereumClock, slot uint64) bool {
+	now := clock.Now()
+	disparity := time.Duration(netCfg.MaximumGossipClockDisparity)
+	genesis := clock.GetSlotTime(0)
+	// The slot must start by now + disparity. Comparing slot numbers keeps GetSlotTime below from overflowing.
+	if now.Add(disparity).Before(genesis) || slot > clock.GetSlotByTime(now.Add(disparity)) {
 		return false
 	}
-	// Before genesis the current slot reads 0, so slot 0 needs the clock too.
-	if slot >= currentSlot && !clock.IsSlotCurrentSlotWithMaximumClockDisparity(slot) {
-		return false
+	currentSlot := uint64(0)
+	if now.After(genesis) {
+		currentSlot = clock.GetSlotByTime(now)
 	}
 	endSlot := slot + netCfg.AttestationPropagationSlotRange + 1
 	if beaconCfg.GetCurrentStateVersion(currentSlot / beaconCfg.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
 		endSlot = (slot/beaconCfg.SlotsPerEpoch + 2) * beaconCfg.SlotsPerEpoch
 	}
-	// The clock widens the future side by its own MAXIMUM_GOSSIP_CLOCK_DISPARITY, the same 500 ms on every network.
-	return !clock.Now().Add(-time.Duration(netCfg.MaximumGossipClockDisparity)).After(clock.GetSlotTime(endSlot))
+	return !now.Add(-disparity).After(clock.GetSlotTime(endSlot))
 }
 
 func beaconCommittee(
@@ -327,8 +328,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
-	currentSlot := s.ethClock.GetCurrentSlot()
-	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot, currentSlot) {
+	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
@@ -339,7 +339,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, s.beaconCfg.SlotsPerEpoch)
+		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), s.ethClock.GetCurrentSlot(), s.beaconCfg.SlotsPerEpoch)
 		if attEpoch < prevEpoch || attEpoch > currEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
 				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)

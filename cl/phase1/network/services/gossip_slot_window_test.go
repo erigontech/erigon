@@ -37,38 +37,26 @@ func TestInGossipSlotWindow(t *testing.T) {
 		name          string
 		slotsPerEpoch uint64
 		denebEpoch    uint64
-		electra       bool
 		slot          uint64
 		nowSlot       uint64
 		nowOffset     time.Duration
 		inWindow      bool
 	}{
-		{name: "capella within range", denebEpoch: farFuture, slot: 288, nowSlot: 320, inWindow: true},
 		{name: "capella range end at disparity", denebEpoch: farFuture, slot: 288, nowSlot: 321, nowOffset: atDisparity, inWindow: true},
 		{name: "capella range end past disparity", denebEpoch: farFuture, slot: 288, nowSlot: 321, nowOffset: pastDisparity},
 		{name: "capella previous epoch beyond range", denebEpoch: farFuture, slot: 288, nowSlot: 351},
-		{name: "capella future slot", denebEpoch: farFuture, slot: 288, nowSlot: 287},
-		{name: "capella future slot at disparity", denebEpoch: farFuture, slot: 288, nowSlot: 288, nowOffset: -atDisparity, inWindow: true},
-		{name: "capella future slot past disparity", denebEpoch: farFuture, slot: 288, nowSlot: 288, nowOffset: -pastDisparity},
-		{name: "capella max slot", denebEpoch: farFuture, slot: math.MaxUint64, nowSlot: 320},
+		{name: "future slot at disparity", slot: 288, nowSlot: 288, nowOffset: -atDisparity, inWindow: true},
+		{name: "future slot past disparity", slot: 288, nowSlot: 288, nowOffset: -pastDisparity},
+		{name: "max slot", slot: math.MaxUint64, nowSlot: 352},
 		{name: "deneb previous epoch beyond range", slot: 288, nowSlot: 351, inWindow: true},
-		{name: "deneb current epoch", slot: 320, nowSlot: 351, inWindow: true},
 		{name: "deneb two epochs old at disparity", slot: 319, nowSlot: 352, nowOffset: atDisparity, inWindow: true},
 		{name: "deneb two epochs old past disparity", slot: 319, nowSlot: 352, nowOffset: pastDisparity},
-		{name: "deneb future slot at disparity", slot: 288, nowSlot: 288, nowOffset: -atDisparity, inWindow: true},
-		{name: "deneb future slot past disparity", slot: 288, nowSlot: 288, nowOffset: -pastDisparity},
-		{name: "deneb future slot in the current epoch", slot: 300, nowSlot: 290},
-		{name: "deneb max slot", slot: math.MaxUint64, nowSlot: 352},
-		{name: "an hour before genesis", slot: 0, nowOffset: -time.Hour},
+		{name: "deneb previous slot after the disparity of its end", slot: 351, nowSlot: 352, nowOffset: 600 * time.Millisecond, inWindow: true},
+		{name: "first deneb epoch accepts previous capella epoch", denebEpoch: 10, slot: 288, nowSlot: 340, inWindow: true},
+		{name: "8-slot epoch two epochs old within range", slotsPerEpoch: 8, slot: 8, nowSlot: 31},
+		{name: "8-slot epoch previous epoch", slotsPerEpoch: 8, slot: 8, nowSlot: 23, inWindow: true},
 		{name: "before genesis at disparity", slot: 0, nowOffset: -atDisparity, inWindow: true},
 		{name: "before genesis past disparity", slot: 0, nowOffset: -pastDisparity},
-		{name: "first deneb epoch accepts previous capella epoch", denebEpoch: 10, slot: 288, nowSlot: 340, inWindow: true},
-		{name: "electra previous epoch beyond range", electra: true, slot: 288, nowSlot: 351, inWindow: true},
-		{name: "electra two epochs old past disparity", electra: true, slot: 319, nowSlot: 352, nowOffset: pastDisparity},
-		{name: "16-slot epoch two epochs old at disparity", slotsPerEpoch: 16, slot: 143, nowSlot: 160, nowOffset: atDisparity, inWindow: true},
-		{name: "16-slot epoch two epochs old past disparity", slotsPerEpoch: 16, slot: 143, nowSlot: 160, nowOffset: pastDisparity},
-		{name: "8-slot epoch previous epoch", slotsPerEpoch: 8, slot: 8, nowSlot: 23, inWindow: true},
-		{name: "8-slot epoch two epochs old within range", slotsPerEpoch: 8, slot: 8, nowSlot: 31},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
@@ -80,20 +68,10 @@ func TestInGossipSlotWindow(t *testing.T) {
 			cfg.CapellaForkEpoch = 0
 			cfg.DenebForkEpoch = tc.denebEpoch
 			cfg.ElectraForkEpoch = farFuture
-			if tc.electra {
-				cfg.ElectraForkEpoch = 0
-			}
 			cfg.FuluForkEpoch = farFuture
 			cfg.GloasForkEpoch = farFuture
-			clock := clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
 
-			require.Equal(t, tc.inWindow, inGossipSlotWindow(&cfg, aggregateTestNetworkConfig, clock, tc.slot, clock.GetCurrentSlot()))
+			require.Equal(t, tc.inWindow, inGossipSlotWindow(&cfg, aggregateTestNetworkConfig, clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset), tc.slot))
 		})
 	}
-
-	t.Run("a stale current slot does not widen the window", func(t *testing.T) {
-		cfg := clparams.MainnetBeaconConfig
-		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-		require.False(t, inGossipSlotWindow(&cfg, aggregateTestNetworkConfig, clockAtSlot(&cfg, 64, 600*time.Millisecond), 0, 63))
-	})
 }

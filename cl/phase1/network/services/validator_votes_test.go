@@ -131,8 +131,8 @@ func TestValidatorVotesKeepEveryEpochTheGossipWindowAdmits(t *testing.T) {
 			cfg.GloasForkEpoch = farFuture
 			clock := clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
 			netCfg := aggregateTestNetworkConfig
-			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.oldSlot, clock.GetCurrentSlot()))
-			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.newSlot, clock.GetCurrentSlot()))
+			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.oldSlot))
+			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.newSlot))
 			oldEpoch, newEpoch := tc.oldSlot/cfg.SlotsPerEpoch, tc.newSlot/cfg.SlotsPerEpoch
 			require.Equal(t, oldEpoch+2, newEpoch)
 

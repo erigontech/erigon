@@ -208,8 +208,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	target := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Target
 	slot := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Slot
 	committeeIndex := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex
-	currentSlot := a.ethClock.GetCurrentSlot()
-	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot, currentSlot) {
+	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
 		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	}
 
@@ -264,7 +263,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		// with wrong target.Epoch still reach the reject check below.
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, a.beaconCfg.SlotsPerEpoch)
+		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), a.ethClock.GetCurrentSlot(), a.beaconCfg.SlotsPerEpoch)
 		if epoch < prevEpoch || epoch > currEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
 		}

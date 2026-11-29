@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -71,11 +72,11 @@ var (
 	}
 )
 
-// expectClockInGossipWindow lets a mock clock pass inGossipSlotWindow, for tests of the checks after it.
-func expectClockInGossipWindow(clock *eth_clock.MockEthereumClock) {
-	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
+// expectClockInGossipWindow makes a mock clock place every slot up to *latestSlot in inGossipSlotWindow.
+func expectClockInGossipWindow(clock *eth_clock.MockEthereumClock, latestSlot *uint64) {
 	clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
 	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Unix(0, 0)).AnyTimes()
+	clock.EXPECT().GetSlotByTime(gomock.Any()).DoAndReturn(func(time.Time) uint64 { return *latestSlot }).AnyTimes()
 }
 
 type attestationTestSuite struct {
@@ -85,6 +86,7 @@ type attestationTestSuite struct {
 	syncedData      synced_data.SyncedData
 	aggregationPool *mockAggregation.MockAggregationPool
 	ethClock        *eth_clock.MockEthereumClock
+	latestSlot      uint64
 	attService      AttestationService
 	beaconConfig    *clparams.BeaconChainConfig
 	emitters        *beaconevents.EventEmitter
@@ -100,7 +102,8 @@ func (t *attestationTestSuite) SetupTest() {
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.aggregationPool = mockAggregation.NewMockAggregationPool(t.gomockCtrl)
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
-	expectClockInGossipWindow(t.ethClock)
+	t.latestSlot = math.MaxUint64
+	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
 	t.beaconConfig = &clparams.BeaconChainConfig{
 		SlotsPerEpoch:    mockSlotsPerEpoch,
 		ElectraForkEpoch: 100000,
@@ -183,7 +186,7 @@ func (t *attestationTestSuite) TestAttestationProcessMessage() {
 					return 1
 				}
 				t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-				t.ethClock.EXPECT().GetCurrentSlot().Return(uint64(1)).Times(1)
+				t.latestSlot = 1
 			},
 			args: args{
 				ctx:    context.Background(),
@@ -438,7 +441,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.
 		Ancestors:                make(map[uint64]forkchoice.ForkChoiceNode),
 	}
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
-	expectClockInGossipWindow(t.ethClock)
+	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
 	slot := headState.Slot()
 	epoch := slot / cfg.SlotsPerEpoch
 	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch).Times(1)
@@ -1583,10 +1586,7 @@ func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
 
 	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	expectClockInGossipWindow(clock)
-	clock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(mockSlot).AnyTimes()
+	clock := clockAtSlot(&clparams.MainnetBeaconConfig, mockSlot, 0)
 	processed := make(chan struct{})
 	aggregationPool := mockAggregation.NewMockAggregationPool(ctrl)
 	aggregationPool.EXPECT().AddVerifiedAttestation(att, gomock.Any()).DoAndReturn(func(*solid.Attestation, *bls.Signature) error {
@@ -1649,10 +1649,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	}
 
 	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	expectClockInGossipWindow(clock)
-	clock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(mockSlot).AnyTimes()
+	clock := clockAtSlot(&clparams.MainnetBeaconConfig, mockSlot, 0)
 	received := make(chan *bls.Signature, 1)
 	aggregationPool := mockAggregation.NewMockAggregationPool(ctrl)
 	aggregationPool.EXPECT().AddVerifiedAttestation(att, gomock.Any()).DoAndReturn(func(_ *solid.Attestation, sig *bls.Signature) error {
