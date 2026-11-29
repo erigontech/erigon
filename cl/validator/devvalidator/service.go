@@ -496,7 +496,8 @@ func (s *Service) proposeBlock(ctx context.Context, slot uint64, key *ValidatorK
 		s.submitExecutionPayloadEnvelope(ctx, slot, signedEnvelope, headers)
 	}
 
-	s.logger.Debug("[dev-validator] proposed block", "slot", slot, "validator", key.ValidatorIndex)
+	s.logger.Info("[dev-validator] proposed block", "slot", slot, "validator", key.ValidatorIndex,
+		"totalMs", time.Since(t0).Milliseconds(), "templateMs", templateMs, "publishMs", publishMs)
 	return nil
 }
 
