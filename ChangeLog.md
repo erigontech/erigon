@@ -61,7 +61,7 @@
 
 ### Security
 
-- caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget and make the node drop honest attestations (#27023) — by @lystopad
+- caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
 
 ---
 

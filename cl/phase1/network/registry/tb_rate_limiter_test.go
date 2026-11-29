@@ -17,6 +17,8 @@
 package registry
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,15 +75,53 @@ func TestTokenBucketRateLimiterSweepKeepsActiveBuckets(t *testing.T) {
 }
 
 func TestPeerTimeBasedRateLimiterKeepsABudgetPerPeer(t *testing.T) {
-	limiter := newPeerTimeBasedRateLimiter(time.Minute, func() int { return 2 })
+	now := time.Unix(1000, 0)
+	limit, limitCalls := 2, 0
+	limiter := newPeerTimeBasedRateLimiter(time.Minute, func() int { limitCalls++; return limit })
+	limiter.now = func() time.Time { return now }
+
 	require.True(t, limiter.tryAcquire("a"))
 	require.True(t, limiter.tryAcquire("a"))
 	require.False(t, limiter.tryAcquire("a"))
 	require.True(t, limiter.tryAcquire("b"))
+	require.Equal(t, 1, limitCalls, "the limit is read once per window, not once per peer")
 
-	limiter.limiters["a"].lastAccess = time.Now().Add(-4 * time.Minute)
-	limiter.lastSweep = time.Time{}
+	now = now.Add(30 * time.Second)
 	require.True(t, limiter.tryAcquire("c"))
-	require.NotContains(t, limiter.limiters, "a")
-	require.Contains(t, limiter.limiters, "b")
+	require.False(t, limiter.tryAcquire("a"))
+
+	limit = 3
+	now = now.Add(31 * time.Second)
+	require.True(t, limiter.tryAcquire("a"), "a peer's window refreshes after the duration")
+	require.True(t, limiter.tryAcquire("a"))
+	require.True(t, limiter.tryAcquire("a"))
+	require.False(t, limiter.tryAcquire("a"))
+	require.Equal(t, 2, limitCalls)
+	require.NotContains(t, limiter.windows, "b", "expired windows are dropped")
+	require.Contains(t, limiter.windows, "c")
+
+	require.True(t, limiter.tryAcquire("c"))
+	require.True(t, limiter.tryAcquire("c"))
+	require.False(t, limiter.tryAcquire("c"))
+	now = now.Add(30 * time.Second)
+	require.True(t, limiter.tryAcquire("c"), "a peer's window refreshes after the duration, before the shared one")
+	require.Equal(t, 2, limitCalls)
+}
+
+func TestPeerTimeBasedRateLimiterConcurrentAcquiresOnOneKey(t *testing.T) {
+	const limit = 100
+	limiter := newPeerTimeBasedRateLimiter(time.Hour, func() int { return limit })
+	var acquired atomic.Int64
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			for range 10 {
+				if limiter.tryAcquire("a") {
+					acquired.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	require.EqualValues(t, limit, acquired.Load())
 }
