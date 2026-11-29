@@ -135,18 +135,41 @@ func hashField(h hash.Hash, field string) {
 	h.Write([]byte(field))
 }
 
+// reuseOrWrite returns the partial at path, writing it first if it does not exist.
 func reuseOrWrite(path string, write func(io.Writer) error) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	return path, writeAtomically(path, write)
+	return path, writeAtomically(path, func(f *os.File) error {
+		if err := write(f); err != nil {
+			return err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return checkArrowStream(f)
+	})
+}
+
+func checkArrowStream(r io.Reader) error {
+	ir, err := ipc.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("output is not an Arrow IPC stream: %w", err)
+	}
+	defer ir.Release()
+	for ir.Next() {
+	}
+	if err := ir.Err(); err != nil {
+		return fmt.Errorf("output is not an Arrow IPC stream: %w", err)
+	}
+	return nil
 }
 
 // writeAtomically makes path appear only once write has succeeded, so that a partial that exists
 // is a complete one.
-func writeAtomically(path string, write func(io.Writer) error) (err error) {
+func writeAtomically(path string, write func(*os.File) error) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err

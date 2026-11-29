@@ -17,6 +17,7 @@
 package mapreduce
 
 import (
+	"bytes"
 	"os"
 	"strings"
 	"testing"
@@ -43,11 +44,12 @@ func TestContainerRunsAMapWithoutNetwork(t *testing.T) {
 	image := testMapImage(t)
 	dir := t.TempDir()
 
-	path, err := Map(t.Context(), Container{Image: image, Args: []string{testMapArg, "copy"}}, Range{From: 0, To: 10}, strings.NewReader("partition"), dir)
+	partition := countStream(t, []string{"swap"}, []int64{1})
+	path, err := Map(t.Context(), Container{Image: image, Args: []string{testMapArg, "copy"}}, Range{From: 0, To: 10}, bytes.NewReader(partition), dir)
 	require.NoError(t, err)
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, "partition", string(got))
+	require.Equal(t, partition, got)
 
 	_, err = Map(t.Context(), Container{Image: image, Args: []string{testMapArg, "dial"}}, Range{From: 10, To: 20}, strings.NewReader("partition"), dir)
 	require.ErrorContains(t, err, "network is unreachable", "a map that can call out produces a partial nobody else can verify")

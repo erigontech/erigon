@@ -17,6 +17,7 @@
 package mapreduce
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -127,6 +128,13 @@ func writeCounts(w io.Writer, keys []string, counts []int64) error {
 		return err
 	}
 	return iw.Close()
+}
+
+func countStream(t *testing.T, keys []string, counts []int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, writeCounts(&buf, keys, counts))
+	return buf.Bytes()
 }
 
 func writePartial(t *testing.T, dir, name string, keys []string, counts []int64) string {

@@ -17,6 +17,7 @@
 package mapreduce
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,12 +32,13 @@ func TestMapNamesThePartialByRangeAndMap(t *testing.T) {
 	id, err := m.Identity()
 	require.NoError(t, err)
 
-	path, err := Map(t.Context(), m, Range{From: 100, To: 200}, strings.NewReader("partition"), dir)
+	partition := countStream(t, []string{"swap"}, []int64{1})
+	path, err := Map(t.Context(), m, Range{From: 100, To: 200}, bytes.NewReader(partition), dir)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(dir, PartialName(Range{From: 100, To: 200}, id)), path)
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, "partition", string(got))
+	require.Equal(t, partition, got)
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -54,15 +56,13 @@ func TestMapIdentityCoversTheArguments(t *testing.T) {
 func TestMapReusesAnExistingPartial(t *testing.T) {
 	dir := t.TempDir()
 	r := Range{From: 0, To: 10}
-	first, err := Map(t.Context(), testMap("copy"), r, strings.NewReader("first"), dir)
+	first, err := Map(t.Context(), testMap("copy"), r, bytes.NewReader(countStream(t, []string{"first"}, []int64{1})), dir)
 	require.NoError(t, err)
 
-	second, err := Map(t.Context(), testMap("copy"), r, strings.NewReader("second"), dir)
+	second, err := Map(t.Context(), testMap("copy"), r, bytes.NewReader(countStream(t, []string{"second"}, []int64{1})), dir)
 	require.NoError(t, err)
 	require.Equal(t, first, second)
-	got, err := os.ReadFile(second)
-	require.NoError(t, err)
-	require.Equal(t, "first", string(got), "a partial is a pure function of (partition, map): it is not mapped again")
+	require.Equal(t, map[string]int64{"first": 1}, readCounts(t, second), "a partial is a pure function of (partition, map): it is not mapped again")
 }
 
 func TestMapThatFailsLeavesNoPartial(t *testing.T) {
@@ -72,4 +72,13 @@ func TestMapThatFailsLeavesNoPartial(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries, "a partial that exists is a complete one")
+}
+
+func TestMapRefusesOutputThatIsNotArrow(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Map(t.Context(), testMap("copy"), Range{From: 0, To: 10}, strings.NewReader("not a record batch"), dir)
+	require.ErrorContains(t, err, "Arrow IPC stream", "a partial that cannot be reduced is no partial")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
