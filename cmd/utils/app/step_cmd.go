@@ -347,7 +347,8 @@ func collectRenameList(domainPath string, decr bool, factor, keepToStep uint64) 
 			return nil
 		}
 		if !decr && (from%factor != 0 || to%factor != 0) {
-			return fmt.Errorf("%s does not start and end at a multiple of %d steps", filepath.Join(domainPath, path), factor)
+			// the alignment merges leave every visible file below the end aligned, so this one is not read
+			return fmt.Errorf("%s does not start and end at a multiple of %d steps; the node does not read it: delete it and run the command again", filepath.Join(domainPath, path), factor)
 		}
 
 		// decreasing step size -> 1 step will contain more steps;

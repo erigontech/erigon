@@ -93,7 +93,7 @@ func TestStepRebaseIncreaseMergesStateFiles(t *testing.T) {
 
 	stray := filepath.Join(dirs.SnapDomain, "v1.0-strayfile.3-5.kv")
 	writeTestFile(t, stray)
-	require.ErrorContains(t, applyStepRebasePlan(t.Context(), dirs, plan, logger), "does not start and end at a multiple of 10 steps")
+	require.ErrorContains(t, applyStepRebasePlan(t.Context(), dirs, plan, logger), stray+" does not start and end at a multiple of 10 steps; the node does not read it: delete it and run the command again")
 	for _, path := range tail {
 		require.FileExists(t, path)
 	}
