@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	networkgossip "github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -346,7 +347,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 		return
 	}
 
-	err = a.voluntaryExitService.ProcessMessage(r.Context(), nil, &services.SignedVoluntaryExitForGossip{
+	err = a.voluntaryExitService.ProcessMessage(serviceinterface.WithAPISubmission(r.Context()), nil, &services.SignedVoluntaryExitForGossip{
 		SignedVoluntaryExit:   &req,
 		ImmediateVerification: true,
 	})
@@ -416,7 +417,7 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 }
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
+	if err := a.forkchoiceStore.OnAttesterSlashing(serviceinterface.WithAPISubmission(r.Context()), req, false); errors.Is(err, forkchoice.ErrIgnore) {
 		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
 		if !ok {
 			w.WriteHeader(http.StatusOK)
@@ -448,7 +449,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, &req)
+	err := a.proposerSlashingService.ProcessMessage(serviceinterface.WithAPISubmission(r.Context()), nil, &req)
 	if errors.Is(err, services.ErrIgnore) {
 		w.WriteHeader(http.StatusOK)
 		return

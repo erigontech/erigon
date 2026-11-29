@@ -83,7 +83,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 	}
 	h1 := msg.Header1.Header
 	pIndex := h1.ProposerIndex
-	if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
+	if !serviceinterface.IsAPISubmission(ctx) {
 		if _, seen := s.seenProposers.Load(pIndex); seen {
 			return ErrIgnore
 		}

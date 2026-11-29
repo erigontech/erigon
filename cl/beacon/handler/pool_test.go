@@ -52,6 +52,7 @@ import (
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -65,7 +66,10 @@ type attesterSlashingStore struct {
 	onAttesterSlashing func(*cltypes.AttesterSlashing, bool) error
 }
 
-func (s *attesterSlashingStore) OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
+func (s *attesterSlashingStore) OnAttesterSlashing(ctx context.Context, slashing *cltypes.AttesterSlashing, test bool) error {
+	if !serviceinterface.IsAPISubmission(ctx) {
+		return errors.New("attester slashing is not marked as an API submission")
+	}
 	return s.onAttesterSlashing(slashing, test)
 }
 

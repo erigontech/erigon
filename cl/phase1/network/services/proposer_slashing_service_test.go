@@ -273,7 +273,7 @@ func (t *proposerSlashingTestSuite) TestProcessMessage() {
 		log.Printf("Running test case: %s", tt.name)
 		t.SetupTest()
 		tt.mock()
-		err := t.proposerSlashingService.ProcessMessage(context.Background(), nil, tt.msg)
+		err := t.proposerSlashingService.ProcessMessage(apiCtx, nil, tt.msg)
 		if tt.wantErr {
 			t.Error(err)
 			if tt.errIs != nil {
@@ -304,11 +304,11 @@ func TestProposerSlashingServiceAcceptsSpecSignedHeaders(t *testing.T) {
 func TestProposerSlashingServiceRejectsMalformedAfterAccepted(t *testing.T) {
 	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	valid := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
-	require.NoError(t, service.ProcessMessage(context.Background(), nil, valid))
+	require.NoError(t, service.ProcessMessage(apiCtx, nil, valid))
 
 	malformed := signedSlashing(proposerIndex, common.Hash{3}, common.Hash{4})
 	malformed.Header2.Header.Slot++
-	err := service.ProcessMessage(t.Context(), nil, malformed)
+	err := service.ProcessMessage(apiCtx, nil, malformed)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.Len(t, operationsPool.ProposerSlashingsPool.Raw(), 1)
@@ -319,11 +319,11 @@ func TestProposerSlashingServiceRejectsMalformedAfterAccepted(t *testing.T) {
 func TestProposerSlashingServiceRejectsInvalidSignatureAfterAccepted(t *testing.T) {
 	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	valid := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
-	require.NoError(t, service.ProcessMessage(t.Context(), nil, valid))
+	require.NoError(t, service.ProcessMessage(apiCtx, nil, valid))
 
 	invalidSignature := signedSlashing(proposerIndex, common.Hash{3}, common.Hash{4})
 	invalidSignature.Header2.Signature = invalidSignature.Header1.Signature
-	err := service.ProcessMessage(t.Context(), nil, invalidSignature)
+	err := service.ProcessMessage(apiCtx, nil, invalidSignature)
 	require.ErrorContains(t, err, "invalid signature")
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.Len(t, operationsPool.ProposerSlashingsPool.Raw(), 1)

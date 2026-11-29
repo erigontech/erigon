@@ -1449,7 +1449,7 @@ func TestAttesterSlashingIgnoresPooledSlashingBeforeValidation(t *testing.T) {
 	}
 	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(invalid), valid)
 
-	require.ErrorIs(t, store.OnAttesterSlashing(invalid, false, false), ErrIgnore)
+	require.ErrorIs(t, store.OnAttesterSlashing(t.Context(), invalid, false), ErrIgnore)
 }
 
 func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
@@ -1509,7 +1509,7 @@ func TestOnAttesterSlashingRejectsIncompleteOperation(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		require.Error(t, store.OnAttesterSlashing(&cltypes.AttesterSlashing{}, false, false))
+		require.Error(t, store.OnAttesterSlashing(t.Context(), &cltypes.AttesterSlashing{}, false))
 	})
 }
 
@@ -1571,7 +1571,7 @@ func TestOnAttesterSlashingIgnoresMissingJustifiedStateWhileSyncing(t *testing.T
 
 			for _, slashingCase := range slashings {
 				t.Run(slashingCase.name, func(t *testing.T) {
-					err := store.OnAttesterSlashing(slashingCase.slashing, true, false)
+					err := store.OnAttesterSlashing(t.Context(), slashingCase.slashing, true)
 					require.ErrorIs(t, err, synced_data.ErrNotSynced)
 				})
 			}
@@ -1646,7 +1646,7 @@ func TestOnAttesterSlashingRejectsInvalidSlashingWhileSyncing(t *testing.T) {
 					}
 					store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
 
-					err := store.OnAttesterSlashing(slashingCase.slashing, true, false)
+					err := store.OnAttesterSlashing(t.Context(), slashingCase.slashing, true)
 					require.ErrorContains(t, err, slashingCase.errorContains)
 					require.NotErrorIs(t, err, ErrIgnore)
 					require.NotErrorIs(t, err, synced_data.ErrNotSynced)

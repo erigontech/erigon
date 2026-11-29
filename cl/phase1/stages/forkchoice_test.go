@@ -562,7 +562,7 @@ func requireLockOrderOperationCompletes(t *testing.T, fixture lockOrderFixture, 
 	slashing.Attestation_2.AttestingIndices.Append(0)
 	slashingDone := make(chan error, 1)
 	go func() {
-		slashingDone <- fixture.cfg.forkChoice.OnAttesterSlashing(slashing, true, false)
+		slashingDone <- fixture.cfg.forkChoice.OnAttesterSlashing(t.Context(), slashing, true)
 	}()
 	select {
 	case err := <-slashingDone:

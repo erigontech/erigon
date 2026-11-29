@@ -479,8 +479,9 @@ func (f *ForkChoiceStorageMock) OnAttestation(
 }
 
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
+	ctx context.Context,
 	attesterSlashing *cltypes.AttesterSlashing,
-	test, validateKnown bool,
+	test bool,
 ) error {
 	f.Pool.AttesterSlashingsPool.Insert(
 		pool.ComputeKeyForAttesterSlashing(attesterSlashing),

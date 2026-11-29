@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -33,8 +35,8 @@ import (
 
 var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
 
-// OnAttesterSlashing ignores an already known slashing without validating it, unless validateKnown is set.
-func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
+// OnAttesterSlashing ignores an already known slashing without validating it, unless ctx carries an API submission.
+func (f *ForkChoiceStore) OnAttesterSlashing(ctx context.Context, attesterSlashing *cltypes.AttesterSlashing, test bool) error {
 	if attesterSlashing == nil ||
 		attesterSlashing.Attestation_1 == nil ||
 		attesterSlashing.Attestation_2 == nil ||
@@ -45,6 +47,7 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 	if _, err := attesterSlashingIntersection(attesterSlashing); err != nil {
 		return err
 	}
+	validateKnown := serviceinterface.IsAPISubmission(ctx)
 	if !validateKnown && f.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(attesterSlashing)) {
 		return ErrIgnore
 	}
