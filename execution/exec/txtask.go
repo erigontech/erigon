@@ -110,7 +110,9 @@ type TxResult struct {
 	// tx must re-execute once that predecessor commits. It is a validation
 	// verdict (a blocker to wait for), not an execution error. UnknownDep (< 0)
 	// means every read was settled.
-	Dep int
+	Dep     int
+	DepAddr accounts.Address
+	DepPath state.AccountPath
 }
 
 func (r *TxResult) compare(other *TxResult) int {

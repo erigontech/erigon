@@ -218,6 +218,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 		case psRecheck:
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
+				be.balofFail("rchk", tv.index, &pt.result.TxIn, 0, blocker)
 				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
@@ -254,7 +255,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
+	start := be.balofRunStart(tv.index)
+	result := wk.w.RunTxTask(tv)
+	be.balofRunEnd(tv.index, start)
+	return pt.afterRun(p, result, finalExec)
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
@@ -263,10 +267,12 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.version.TxIndex && !result.Operational {
+		be.balofFail("dep", tv.index, nil, be.balofKeyClass(tv.index, result.DepAddr, result.DepPath), be.taskIndexOf(result.Dep))
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if txTask, ok := tv.Task.(*exec.TxTask); ok && txTask.ChargesSenderAtValidation(int(tv.version.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(txTask, result)) {
+		be.balofFail("chg", tv.index, nil, bCharge, tv.index-1)
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -274,6 +280,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			pt.send(p, result)
 			return false
 		}
+		be.balofFail("err", tv.index, nil, errClass(result.Err), tv.index-1)
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.version, result, pt.prevWrites)
@@ -281,6 +288,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
+		be.balofFail("self", tv.index, &result.TxIn, 0, blocker)
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)

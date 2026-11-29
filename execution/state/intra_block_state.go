@@ -184,6 +184,8 @@ type IntraBlockState struct {
 	codeReadCount       int64
 	version             Incarnation
 	dep                 int
+	depAddr             accounts.Address
+	depPath             AccountPath
 	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 
@@ -2783,6 +2785,11 @@ func (ibs *IntraBlockState) HadInvalidRead() bool {
 
 func (ibs *IntraBlockState) DepTxIndex() int {
 	return ibs.dep
+}
+
+// ProbeDepKey is the key of the highest recorded dependency; a lifecycle dependency reports SelfDestructPath.
+func (ibs *IntraBlockState) ProbeDepKey() (accounts.Address, AccountPath) {
+	return ibs.depAddr, ibs.depPath
 }
 
 func (ibs *IntraBlockState) StateReadError() error {

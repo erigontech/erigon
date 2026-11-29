@@ -393,7 +393,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 			if res.Status() == MVReadResultDone {
 				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
 					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
-						s.recordDep(hdr.Version.TxIndex)
+						s.recordDepKey(hdr.Version.TxIndex, addr, path)
 						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
 								s.blockNum, s.txIndex, s.version,
@@ -498,7 +498,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 		}
 		// The predecessor write is in flight (Estimate): record the dependency verdict
 		// and fall back to the in-flight value.
-		s.recordDep(res.DepIdx())
+		s.recordDepKey(res.DepIdx(), addr, path)
 		hdr.Source = MapRead
 		s.reads.SetHeader(addr, path, key, hdr)
 		r.outcome = outcomeMapDone
@@ -545,7 +545,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 					// on the vanished writer to force re-execution rather than committing a
 					// torn result the version-only validator can't catch. Only a real (>=0)
 					// writer forces the re-exec.
-					s.recordDep(prHeader.Version.TxIndex)
+					s.recordDepKey(prHeader.Version.TxIndex, addr, path)
 					// Fall through to storage read.
 				}
 			}
@@ -1589,7 +1589,17 @@ func (ibs *IntraBlockState) ReadStamp() (ReadStamp, bool) {
 // recordDep records that this run read through tx dep's unfinished or vanished write: its result is void, so
 // its run is cancelled: a call made after that fails, and each frame stops at its next jump. Writes made before a
 // frame stops are thrown away with the run.
+func (ibs *IntraBlockState) recordDepKey(dep int, addr accounts.Address, path AccountPath) {
+	ibs.recordDep(dep)
+	if ibs.dep == dep {
+		ibs.depAddr, ibs.depPath = addr, path
+	}
+}
+
 func (ibs *IntraBlockState) recordDep(dep int) {
+	if dep > ibs.dep {
+		ibs.depAddr, ibs.depPath = accounts.NilAddress, SelfDestructPath
+	}
 	ibs.dep = max(ibs.dep, dep)
 	if ibs.HadInvalidRead() && ibs.cancel != nil {
 		ibs.cancel()

@@ -1117,6 +1117,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
+				blockExecutor.balofBlockEnd()
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
 					wall := npWait + npProc
@@ -1762,6 +1763,7 @@ func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxRes
 	// Flush as ESTIMATE (complete=false) so a downstream read observes the in-flight
 	// dependency and re-runs once this tx validates.
 	be.versionMap.FlushWrites(result.TxOut, false)
+	be.balofFlush(be.taskIndexOf(version.TxIndex))
 }
 
 // dropUnwritten drops the writes that an earlier run made and the run at version does not (see
@@ -2438,6 +2440,7 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 	// mid-execution-changed value and must re-execute once that predecessor commits
 	// — a scheduler verdict, not an execution error.
 	result.Dep = ibs.DepTxIndex()
+	result.DepAddr, result.DepPath = ibs.ProbeDepKey()
 
 	if result.Err != nil {
 		return result
@@ -2620,6 +2623,7 @@ type blockExecutor struct {
 	// runInc[i] is the highest incarnation ever RUN for task i, enforcing that each
 	// execution uses a strictly ascending incarnation. Init -1.
 	runInc []atomic.Int64
+	balof  *balofProbe
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -2915,6 +2919,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					if !dirty {
 						panic(fmt.Sprintf("revalidate oracle: clean tx %d failed finalize re-validation", tx))
 					}
+					be.balofFail("fin", tx, new(be.blockIO.ReadSet(txVersion.TxIndex)), 0, -1)
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)
 					break
@@ -2941,6 +2946,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					return nil, err
 				}
 				if senderWrites == nil {
+					be.balofFail("fchg", tx, nil, bCharge, tx-1)
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)
 					break
@@ -2957,6 +2963,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(senderWrites)
 				be.blockIO.RecordWrites(txVersion, ownedWrites)
 				be.markReadersDirty(tx, senderWrites)
+				be.balofFlush(tx)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
@@ -2976,6 +2983,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
 				}
 				be.markReadersDirty(tx, tipWrites)
+				be.balofFlush(tx)
 			}
 		}
 		be.coinbaseFlushedUpTo = tx
@@ -2999,6 +3007,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 // signalCommitted advances the commit frontier to tx and wakes exactly the tasks
 // waiting for that frontier value — directed, no broadcast.
 func (be *blockExecutor) signalCommitted(tx int) {
+	be.balofMark(be.balofCommitted(), tx)
 	be.wakeMu.Lock()
 	be.committedFrontier.Store(int64(tx))
 	waiters := be.wakeAt[tx]
@@ -3051,6 +3060,7 @@ func (be *blockExecutor) finishTask(tx int) {
 // signalValidated wakes the named re-runs waiting for tx: its writes are now
 // Validated, which a reader continues on.
 func (be *blockExecutor) signalValidated(tx int) {
+	be.balofMark(be.balofValidated(), tx)
 	be.wakeMu.Lock()
 	waiters := be.wakeValidated[tx]
 	delete(be.wakeValidated, tx)
@@ -3139,6 +3149,7 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 			continue
 		}
 		be.cntValidationFail++
+		be.balofFail("rcd", tx, new(be.blockIO.ReadSet(txVersion.TxIndex)), 0, blocker)
 		be.execFailed[tx]++
 		be.validateTasks.clearComplete(tx)
 		// Signal the parked worker to re-execute in place; leave execTasks complete so
@@ -3281,6 +3292,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			}
 
 			be.cntValidationFail++
+			be.balofFail("dov", tx, new(be.blockIO.ReadSet(txVersion.TxIndex)), 0, blocker)
 			be.execFailed[tx]++
 			be.validateTasks.clearInProgress(tx)
 			be.revalidateCommittedDependents(tx, nil)
@@ -3682,6 +3694,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}
+		be.balofInit()
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
