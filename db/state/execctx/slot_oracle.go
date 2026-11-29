@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,12 @@ func init() {
 		f.Close()
 		if err != nil {
 			panic(err)
+		}
+		switch os.Getenv("STUB_SLOT_ORACLE_ONLY") {
+		case "absent":
+			maps.DeleteFunc(m, func(_ string, a slotAnswer) bool { return len(a.v) > 0 })
+		case "present":
+			maps.DeleteFunc(m, func(_ string, a slotAnswer) bool { return len(a.v) == 0 })
 		}
 		slotOracle = m
 		fmt.Fprintf(os.Stderr, "[slot-oracle] loaded records=%d keys=%d conflicts=%d\n", recs, len(m), conflicts)
