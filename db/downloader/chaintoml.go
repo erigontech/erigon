@@ -14,7 +14,6 @@ import (
 
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/db/snapcfg"
-	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -190,74 +189,6 @@ func buildChainTomlTorrentByName(fileName, snapDir string, torrentFS *AtomicTorr
 	return spec.InfoHash, nil
 }
 
-// PreverifiedFilter narrows a preverified item list before it's folded
-// into the published chain.toml. Nil means no filter (advertise every
-// preverified item). Bootstrap publishers under a distance-pruning
-// prune mode wire this to snapshotsync.FilterPreverifiedByPruneMode so
-// the published manifest doesn't claim files the local node
-// deliberately never downloads (e.g. CL beaconblocks under
-// --prune.mode=minimal): advertising them lies to peers who then ask
-// for pieces the local torrent client cannot serve.
-type PreverifiedFilter func(snapcfg.PreverifiedItems) snapcfg.PreverifiedItems
-
-// mergeBootstrapPreverified folds preverified into a local chain.toml.
-// filter is applied to items first when non-nil. Two further gates then
-// drop preverified entries we cannot actually serve, both expressions of
-// the "local-overrides-external" invariant:
-//
-// Coverage — entries whose block range is subsumed by locally-held files
-// of the same class (snaptype.LocalCoverageIndex). Without this, retire's
-// wider merged output (e.g. v1.1-003500-003510-headers.seg) would coexist
-// in chain.toml with the ten preverified 1k chunks it subsumes.
-//
-// Local tip — entries describing blocks past our own processed tip
-// (entryWithinLocalTip, the same rule the consume side applies to
-// peer-discovered manifests). A deep unwind lowers the tip and the
-// block-side sweep deletes the files; without this gate the next publish
-// re-injects their names straight from the registry.
-//
-// Both gates exist because a published manifest is a claim about what
-// this node can serve. localTomlBytes is the local-files-only manifest,
-// so it is the disk truth the tip is derived from — deriving it from the
-// published chain.toml instead would read back the stale entries this
-// gate exists to remove.
-//
-// snapDir == "" makes the coverage filter a pass-through (test-only
-// callers that don't have a real snap directory).
-func mergeBootstrapPreverified(localTomlBytes []byte, items snapcfg.PreverifiedItems, filter PreverifiedFilter, snapDir string) []byte {
-	if filter != nil {
-		items = filter(items)
-	}
-	localMap, _ := ParseChainToml(localTomlBytes)
-	if len(items) > 0 {
-		cov := snaptype.LocalCoverageIndex{}
-		if snapDir != "" {
-			cov = snaptype.BuildLocalCoverageIndex(snapDir)
-		}
-		localTip := deriveBlockTipFromMap(localMap)
-		out := items[:0]
-		for _, p := range items {
-			if cov.Covers(p.Name) {
-				continue
-			}
-			if localTip > 0 && !entryWithinLocalTip(p.Name, localTip) {
-				continue
-			}
-			out = append(out, p)
-		}
-		items = out
-	}
-	if len(items) == 0 {
-		return localTomlBytes
-	}
-	preverified := make(map[string]string, len(items))
-	for _, item := range items {
-		preverified[item.Name] = item.Hash
-	}
-	merged, _ := MergeChainToml(localMap, preverified)
-	return BuildTomlFromMap(merged)
-}
-
 // PublishChainToml orchestrates the full chain.toml publish flow:
 // 1. Generate chain.toml from local .torrent files + preverified registry
 // 2. Save chain.toml to disk
@@ -274,7 +205,7 @@ func mergeBootstrapPreverified(localTomlBytes []byte, items snapcfg.PreverifiedI
 // chain rollout's seed to peers. When false (regular V2 nodes), the
 // published manifest = local files only — preverified is invisible to
 // the network. See completion plan §5b.
-func PublishChainToml(snapDir string, torrentFS *AtomicTorrentFS, chainName string, bootstrapFromPreverified bool, preverifiedFilter PreverifiedFilter, servable map[metainfo.Hash]struct{}, enrUpdater func(enr.ChainToml)) error {
+func PublishChainToml(snapDir string, torrentFS *AtomicTorrentFS, chainName string, servable map[metainfo.Hash]struct{}, enrUpdater func(enr.ChainToml)) error {
 	// Start from local .torrent files. servable filters to only those
 	// the torrent client is ready to seed (validation gate).
 	tomlBytes, err := GenerateChainToml(snapDir, servable)
@@ -282,16 +213,12 @@ func PublishChainToml(snapDir string, torrentFS *AtomicTorrentFS, chainName stri
 		return fmt.Errorf("generating chain.toml: %w", err)
 	}
 
-	// Read AuthoritativeBlocks from the registry regardless — it's chain
-	// metadata, not preverified file content. Optionally merge in
-	// preverified entries when bootstrapping.
+	// AuthoritativeBlocks is chain metadata, not file content, so it is read
+	// from the registry regardless.
 	var authoritativeTx uint64
 	if chainName != "" {
 		if cfg, known := snapcfg.KnownCfg(chainName); known {
 			authoritativeTx = cfg.ExpectBlocks
-			if bootstrapFromPreverified {
-				tomlBytes = mergeBootstrapPreverified(tomlBytes, cfg.Preverified.Items, preverifiedFilter, snapDir)
-			}
 		}
 	}
 

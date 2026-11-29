@@ -12,7 +12,6 @@ import (
 
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
-	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -259,7 +258,7 @@ func TestPublishChainToml(t *testing.T) {
 		receivedENR = ct
 	}
 
-	err := PublishChainToml(snapDir, torrentFS, "", false, nil, nil, updater)
+	err := PublishChainToml(snapDir, torrentFS, "", nil, updater)
 	require.NoError(t, err)
 
 	// Verify chain.toml was created.
@@ -279,7 +278,7 @@ func TestPublishChainToml_NilUpdater(t *testing.T) {
 	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
 
 	// Should not panic with nil updater.
-	err := PublishChainToml(snapDir, torrentFS, "", false, nil, nil, nil)
+	err := PublishChainToml(snapDir, torrentFS, "", nil, nil)
 	require.NoError(t, err)
 }
 
@@ -453,199 +452,22 @@ func TestIsAcceptedChainTomlName(t *testing.T) {
 	}
 }
 
-// TestMergeBootstrapPreverified_FilterAppliedBeforeMerge pins that the
-// bootstrap-from-preverified merge applies the caller-supplied filter
-// callback before folding preverified entries into local chain.toml.
-// Motivating case: a --prune.mode=minimal publisher must not advertise
-// CL beaconblocks (which it deliberately never downloads and cannot
-// serve). Without the filter, chain.toml claims files the local node
-// doesn't have on disk and peers get denied when they ask for them.
-func TestMergeBootstrapPreverified_FilterAppliedBeforeMerge(t *testing.T) {
-	local := []byte(`"local-file.seg" = "1111111111111111111111111111111111111111"` + "\n")
-	items := snapcfg.PreverifiedItems{
-		{Name: "v1.1-000000-000010-beaconblocks.seg", Hash: "aabbccddeeff00112233445566778899aabbccdd"},
-		{Name: "v1.1-000000-000500-headers.seg", Hash: "112233445566778899aabbccddeeff0011223344"},
-		{Name: "v1.1-000000-000500-bodies.seg", Hash: "223344556677889900aabbccddeeff0011223344"},
-	}
-	filter := func(in snapcfg.PreverifiedItems) snapcfg.PreverifiedItems {
-		var out snapcfg.PreverifiedItems
-		for _, it := range in {
-			if strings.Contains(it.Name, "beaconblocks") {
-				continue
-			}
-			out = append(out, it)
-		}
-		return out
-	}
-
-	got := mergeBootstrapPreverified(local, items, filter, "")
-	gotStr := string(got)
-
-	assert.Contains(t, gotStr, "local-file.seg", "local entry must survive the merge")
-	assert.Contains(t, gotStr, "v1.1-000000-000500-headers.seg", "non-filtered preverified must land in output")
-	assert.Contains(t, gotStr, "v1.1-000000-000500-bodies.seg", "non-filtered preverified must land in output")
-	assert.NotContains(t, gotStr, "beaconblocks", "filter removed beaconblocks — merged output must not contain them")
-}
-
-// TestMergeBootstrapPreverified_NilFilterPassesEverything: legacy
-// no-filter path stays byte-compatible with the pre-fix behaviour.
-func TestMergeBootstrapPreverified_NilFilterPassesEverything(t *testing.T) {
-	local := []byte(`"local-file.seg" = "1111111111111111111111111111111111111111"` + "\n")
-	items := snapcfg.PreverifiedItems{
-		{Name: "v1.1-000000-000010-beaconblocks.seg", Hash: "aabbccddeeff00112233445566778899aabbccdd"},
-		{Name: "v1.1-000000-000500-headers.seg", Hash: "112233445566778899aabbccddeeff0011223344"},
-	}
-
-	got := mergeBootstrapPreverified(local, items, nil, "")
-	gotStr := string(got)
-
-	assert.Contains(t, gotStr, "beaconblocks", "nil filter must preserve every preverified entry")
-	assert.Contains(t, gotStr, "headers.seg")
-	assert.Contains(t, gotStr, "local-file.seg")
-}
-
-// TestMergeBootstrapPreverified_LocalWiderSubsumesPreverifiedNarrower
-// pins the cycle-16 shape: local retire produced a 10k-block merged
-// headers .seg; preverified still lists ten 1k-block sub-chunks with
-// different filenames but overlapping ranges. The merged chain.toml
-// must contain only the local wider form — publishing the preverified
-// narrower names would tell peers we can serve files we don't have
-// on disk.
-func TestMergeBootstrapPreverified_LocalWiderSubsumesPreverifiedNarrower(t *testing.T) {
+// The published chain.toml is an offer: it lists what this node can serve and
+// nothing else, so it is exactly what the local scan produces. The canonical
+// catalogue is a separate document — folding it in here tells peers we can
+// supply bytes we do not have.
+func TestPublishChainToml_IsExactlyTheLocalScan(t *testing.T) {
 	snapDir := t.TempDir()
-	// Local 10k headers on disk (torrent sidecar is what
-	// GenerateChainToml scans, but BuildLocalCoverageIndex reads the
-	// primary data file). Write both.
-	createTestTorrent(t, snapDir, "v1.1-003400-003500-headers.seg")
+	torrentFS := NewAtomicTorrentFS(snapDir)
+	createTestTorrent(t, snapDir, "v1.1-000000-000500-headers.seg")
 
-	// Preverified lists the same range at 1k granularity — ten
-	// entries that should all be subsumed by the local wider file.
-	items := snapcfg.PreverifiedItems{
-		{Name: "v1.1-003400-003410-headers.seg", Hash: "1010101010101010101010101010101010101010"},
-		{Name: "v1.1-003410-003420-headers.seg", Hash: "2020202020202020202020202020202020202020"},
-		{Name: "v1.1-003420-003430-headers.seg", Hash: "3030303030303030303030303030303030303030"},
-		{Name: "v1.1-003490-003500-headers.seg", Hash: "9090909090909090909090909090909090909090"},
-	}
+	want, err := GenerateChainToml(snapDir, nil)
+	require.NoError(t, err)
 
-	local := []byte(`"local-baseline.seg" = "0000000000000000000000000000000000000000"` + "\n")
-	got := mergeBootstrapPreverified(local, items, nil, snapDir)
-	gotStr := string(got)
+	require.NoError(t, PublishChainToml(snapDir, torrentFS, "hoodi", nil, nil))
 
-	assert.NotContains(t, gotStr, "v1.1-003400-003410-headers.seg",
-		"preverified 1k entry subsumed by local 10k merged headers must be dropped")
-	assert.NotContains(t, gotStr, "v1.1-003410-003420-headers.seg", "same")
-	assert.NotContains(t, gotStr, "v1.1-003420-003430-headers.seg", "same")
-	assert.NotContains(t, gotStr, "v1.1-003490-003500-headers.seg", "same")
-	assert.Contains(t, gotStr, "local-baseline.seg",
-		"unrelated local entry must survive")
-}
-
-// TestMergeBootstrapPreverified_PreverifiedFillsGap pins the
-// complement: preverified entries whose range is NOT covered by any
-// local file survive the merge — they fill genuine gaps in the local
-// set. Peer download of those entries is the intended bootstrap flow.
-func TestMergeBootstrapPreverified_PreverifiedFillsGap(t *testing.T) {
-	snapDir := t.TempDir()
-	// Local has headers 3400-3500 (10k merged) but nothing past 3500.
-	createTestTorrent(t, snapDir, "v1.1-003400-003500-headers.seg")
-
-	items := snapcfg.PreverifiedItems{
-		// Subsumed by local — must be dropped.
-		{Name: "v1.1-003400-003410-headers.seg", Hash: "1010101010101010101010101010101010101010"},
-		// Past the local coverage — must survive.
-		{Name: "v1.1-003500-003600-headers.seg", Hash: "5050505050505050505050505050505050505050"},
-	}
-
-	got := mergeBootstrapPreverified(nil, items, nil, snapDir)
-	gotStr := string(got)
-
-	assert.NotContains(t, gotStr, "v1.1-003400-003410-headers.seg",
-		"subsumed preverified must be dropped")
-	assert.Contains(t, gotStr, "v1.1-003500-003600-headers.seg",
-		"preverified filling a gap past local coverage must survive")
-}
-
-// TestMergeBootstrapPreverified_DifferentTypeIndependent pins the
-// per-type partition: a local BODIES file does NOT suppress a
-// preverified HEADERS file at the same range. Range subsumption is
-// keyed by (subdir, typeString, ext) — cross-type match is rejected.
-func TestMergeBootstrapPreverified_DifferentTypeIndependent(t *testing.T) {
-	snapDir := t.TempDir()
-	// Local has bodies at 3400-3500 but no headers.
-	createTestTorrent(t, snapDir, "v1.1-003400-003500-bodies.seg")
-
-	items := snapcfg.PreverifiedItems{
-		{Name: "v1.1-003400-003500-headers.seg", Hash: "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"},
-		{Name: "v1.1-003400-003500-bodies.seg", Hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-	}
-
-	got := mergeBootstrapPreverified(nil, items, nil, snapDir)
-	gotStr := string(got)
-
-	assert.Contains(t, gotStr, "v1.1-003400-003500-headers.seg",
-		"preverified headers must survive — local BODIES doesn't cover headers")
-	assert.NotContains(t, gotStr, "v1.1-003400-003500-bodies.seg",
-		"preverified bodies covered by same-range local bodies must be dropped")
-}
-
-// TestMergeBootstrapPreverified_DropsEntriesAboveLocalTip pins the
-// publish-side half of the local-tip rule. The consume side already
-// rejects peer entries above our tip (filterDiscoveredByLocalTip):
-// blocks we haven't advanced past are ours to produce via forward exec
-// + retire, from anyone's manifest. Preverified is another external
-// manifest and gets the same treatment — otherwise a deep unwind drops
-// our tip, the block-side sweep deletes the files, and the next
-// publish re-injects their names from the registry, advertising files
-// no longer on disk.
-func TestMergeBootstrapPreverified_DropsEntriesAboveLocalTip(t *testing.T) {
-	snapDir := t.TempDir()
-	// Local holds all three block types through 3430000 — a complete
-	// set, so a tip is derivable (deriveBlockTipFromMap needs all
-	// three). Post-unwind state: everything above was swept.
-	for _, typ := range []string{"headers", "bodies", "transactions"} {
-		createTestTorrent(t, snapDir, "v1.1-003420-003430-"+typ+".seg")
-	}
-	local := []byte(`"v1.1-003420-003430-headers.seg" = "1111111111111111111111111111111111111111"
-"v1.1-003420-003430-bodies.seg" = "2222222222222222222222222222222222222222"
-"v1.1-003420-003430-transactions.seg" = "3333333333333333333333333333333333333333"
-`)
-
-	// Registry still lists the ranges the unwind swept.
-	items := snapcfg.PreverifiedItems{
-		{Name: "v1.1-003400-003500-headers.seg", Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-		{Name: "v1.1-003500-003501-headers.seg", Hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-		{Name: "v1.1-003501-003502-headers.seg", Hash: "cccccccccccccccccccccccccccccccccccccccc"},
-	}
-
-	got := mergeBootstrapPreverified(local, items, nil, snapDir)
-	gotStr := string(got)
-
-	assert.NotContains(t, gotStr, "v1.1-003400-003500-headers.seg",
-		"preverified range extending past local tip must not be advertised — the file is not on disk")
-	assert.NotContains(t, gotStr, "v1.1-003500-003501-headers.seg",
-		"preverified range entirely past local tip must not be advertised")
-	assert.NotContains(t, gotStr, "v1.1-003501-003502-headers.seg", "same")
-	assert.Contains(t, gotStr, "v1.1-003420-003430-headers.seg",
-		"local entry at-or-below the tip must survive")
-}
-
-// TestMergeBootstrapPreverified_ColdStartIgnoresTip pins the
-// bootstrap escape: with no complete local block set there is no
-// derivable tip, so the gate is a pass-through and the registry seeds
-// the published manifest as before. Without this a fresh node would
-// advertise nothing and never seed peers.
-func TestMergeBootstrapPreverified_ColdStartIgnoresTip(t *testing.T) {
-	snapDir := t.TempDir()
-
-	items := snapcfg.PreverifiedItems{
-		{Name: "v1.1-003400-003500-headers.seg", Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-		{Name: "v1.1-003500-003501-headers.seg", Hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-	}
-
-	got := mergeBootstrapPreverified(nil, items, nil, snapDir)
-	gotStr := string(got)
-
-	assert.Contains(t, gotStr, "v1.1-003400-003500-headers.seg",
-		"cold start (no derivable tip) must pass preverified through")
-	assert.Contains(t, gotStr, "v1.1-003500-003501-headers.seg", "same")
+	got, err := LoadChainToml(snapDir)
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(got),
+		"publication must add nothing to what the node holds locally")
 }
