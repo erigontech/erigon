@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 
@@ -83,8 +84,23 @@ func NewStateCache(accountBytes, storageBytes, codeBytes, addrBytes datasize.Byt
 		sc.disableFills = true
 		log.Info("[cache] STATE_CACHE_FILLS=false — read fills disabled, only post-commit publication populates the cache")
 	}
-	sc.caches[kv.AccountsDomain] = NewDomainCacheMode(accountBytes, mode)
-	sc.caches[kv.StorageDomain] = NewDomainCacheMode(storageBytes, mode)
+	if dbg.EnvBool("STATE_CACHE_FLAT", false) {
+		sc.caches[kv.AccountsDomain] = NewFlatCache(accountBytes, flatAccountWidth)
+		sc.caches[kv.StorageDomain] = NewFlatCache(storageBytes, flatStorageWidth)
+		log.Info("[cache] STATE_CACHE_FLAT=true — pointer-free Account/Storage caches")
+	} else {
+		sc.caches[kv.AccountsDomain] = NewDomainCacheMode(accountBytes, mode)
+		sc.caches[kv.StorageDomain] = NewDomainCacheMode(storageBytes, mode)
+	}
+	if dbg.EnvBool("STATE_CACHE_PREFILL", false) {
+		go func() {
+			time.Sleep(30 * time.Second) // after the startup Clear
+			sc.prefill()
+		}()
+	}
+	if dbg.EnvBool("STATE_CACHE_STATS_LOG", false) {
+		go sc.logHitRates()
+	}
 	sc.caches[kv.CodeDomain] = NewCodeCache(codeBytes, addrBytes)
 	// CommitmentDomain deliberately gets no cache: commitment data lives in the
 	// BranchCache, and the nil slot short-circuits every StateCache path for it
@@ -578,11 +594,16 @@ func (c *StateCache) PrintStatsAndReset() {
 	if c == nil {
 		return
 	}
-	if acc, ok := c.caches[kv.AccountsDomain].(*DomainCache); ok {
-		acc.PrintStatsAndReset("Account")
-	}
-	if stor, ok := c.caches[kv.StorageDomain].(*DomainCache); ok {
-		stor.PrintStatsAndReset("Storage")
+	for _, d := range []struct {
+		domain kv.Domain
+		name   string
+	}{{kv.AccountsDomain, "Account"}, {kv.StorageDomain, "Storage"}} {
+		switch dc := c.caches[d.domain].(type) {
+		case *DomainCache:
+			dc.PrintStatsAndReset(d.name)
+		case *FlatCache:
+			dc.PrintStatsAndReset(d.name)
+		}
 	}
 	if code, ok := c.caches[kv.CodeDomain].(*CodeCache); ok {
 		code.PrintStatsAndReset()
