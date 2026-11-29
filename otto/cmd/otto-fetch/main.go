@@ -21,15 +21,22 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"time"
+
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snapshotsync/snapread"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/otto/extract"
 	"github.com/erigontech/erigon/otto/fetch"
+	"github.com/erigontech/erigon/otto/mapreduce"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
 )
@@ -43,6 +50,8 @@ func main() {
 		to      = flag.Uint64("to", 0, "block after the last")
 		timeout = flag.Duration("timeout", 30*time.Minute, "give up after")
 		verb    = flag.String("verbosity", "info", "log level")
+		mapBin  = flag.String("map", "", "map binary to run over the range")
+		outDir  = flag.String("out", "", "directory for the map's partial")
 	)
 	flag.Parse()
 	lvl, err := log.LvlFromString(*verb)
@@ -51,13 +60,13 @@ func main() {
 		os.Exit(1)
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(lvl, log.StreamHandler(os.Stderr, log.TerminalFormat())))
-	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout); err != nil {
+	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout, *mapBin, *outDir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration) error {
+func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration, mapBin, outDir string) error {
 	if dataDir == "" || peer == "" || blocks.To <= blocks.From {
 		return fmt.Errorf("need --datadir, --peer and --from < --to")
 	}
@@ -111,5 +120,44 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 		}
 		fmt.Printf("block %d %x txs=%d receipts=%d logs=%d\n", b.Block.NumberU64(), b.Block.Hash(), len(b.Block.Transactions()), len(b.Receipts), logs)
 	}
-	return nil
+	if mapBin == "" {
+		return nil
+	}
+	partial, err := extract.MapRange(ctx, r, mapreduce.Subprocess{Path: mapBin}, mapreduce.Range(blocks), outDir)
+	if err != nil {
+		return err
+	}
+	fmt.Println("partial", partial)
+	return summarise(partial)
+}
+
+// summarise prints the rows and summed gas_used of a partial per value of its bucket column.
+func summarise(partial string) error {
+	f, err := os.Open(partial)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	rd, err := ipc.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer rd.Release()
+	bucketCol, gasCol := rd.Schema().FieldIndices("bucket"), rd.Schema().FieldIndices("gas_used")
+	if len(bucketCol) != 1 || len(gasCol) != 1 {
+		return nil
+	}
+	rows, gas := map[string]int{}, map[string]uint64{}
+	for rd.Next() {
+		rec := rd.RecordBatch()
+		buckets, gases := rec.Column(bucketCol[0]).(*array.String), rec.Column(gasCol[0]).(*array.Uint64)
+		for i := range int(rec.NumRows()) {
+			rows[buckets.Value(i)]++
+			gas[buckets.Value(i)] += gases.Value(i)
+		}
+	}
+	for _, b := range slices.Sorted(maps.Keys(rows)) {
+		fmt.Printf("%-18s txs=%-5d gas=%d\n", b, rows[b], gas[b])
+	}
+	return rd.Err()
 }
