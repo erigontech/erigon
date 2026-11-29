@@ -250,21 +250,28 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 					return nil
 				}
 				unwind := func(u *UnwindState, _ *StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
-					flow = append(flow, unwindOf(stages.Bodies))
-					if u.UnwindPoint == firstTarget {
+					flow = append(flow, unwindOf(u.ID))
+					if u.ID == stages.Senders || u.UnwindPoint == firstTarget {
 						return u.Done(tx)
 					}
+					sendersProgress, err := stages.GetStageProgress(tx, stages.Senders)
+					require.NoError(t, err)
+					require.Equal(t, failingTarget, sendersProgress, "Senders must reach the target before Bodies fails")
 					if panics {
 						panic(unwindErr)
 					}
 					return unwindErr
 				}
+				unwindOrder := UnwindOrder{stages.Senders, stages.Bodies}
 				state := New(ethconfig.Defaults.Sync, []*Stage{
 					{ID: stages.Headers, Forward: forward},
 					{ID: stages.Bodies, Forward: forward, Unwind: unwind},
-				}, UnwindOrder{stages.Bodies}, nil, log.New(), stages.ModeApplyingBlocks)
+					{ID: stages.Senders, Forward: forward, Unwind: unwind},
+				}, unwindOrder, nil, log.New(), stages.ModeApplyingBlocks)
 				db, setup := temporaltest.NewTestTx(t)
-				require.NoError(t, stages.SaveStageProgress(setup, stages.Bodies, startHeight))
+				for _, id := range unwindOrder {
+					require.NoError(t, stages.SaveStageProgress(setup, id, startHeight))
+				}
 				require.NoError(t, setup.Commit())
 
 				if tc.fromForward {
@@ -284,19 +291,21 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 				require.Nil(t, state.PrevUnwindPoint(), "no unwind from the rolled-back transaction should be reported")
 				require.Zero(t, state.currentStage)
 
-				want := []stages.SyncStage{unwindOf(stages.Bodies)}
+				want := []stages.SyncStage{unwindOf(stages.Senders), unwindOf(stages.Bodies)}
 				if tc.fromForward {
-					want = append(want, stages.Headers, stages.Bodies, unwindOf(stages.Bodies))
+					want = append(want, stages.Headers, stages.Bodies, unwindOf(stages.Senders), unwindOf(stages.Bodies))
 				}
 				require.Equal(t, want, flow)
 				flow = nil
 				require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
-					progress, err := stages.GetStageProgress(tx, stages.Bodies)
-					require.NoError(t, err)
-					require.Equal(t, startHeight, progress)
+					for _, id := range unwindOrder {
+						progress, err := stages.GetStageProgress(tx, id)
+						require.NoError(t, err)
+						require.Equalf(t, startHeight, progress, "%s progress after rollback", id)
+					}
 					return tc.resume(state, tx)
 				}))
-				require.Equal(t, []stages.SyncStage{stages.Headers, stages.Bodies}, flow)
+				require.Equal(t, []stages.SyncStage{stages.Headers, stages.Bodies, stages.Senders}, flow)
 			})
 		}
 	}
