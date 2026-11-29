@@ -111,6 +111,12 @@ type FileEntry struct {
 	// Trust indicates how this file's integrity has been established.
 	Trust TrustLevel
 
+	// ProducedBy is the identity of the subsystem whose work put these bytes
+	// here. Set by that subsystem, which is the only place the answer is
+	// known: by the time an entry reaches the inventory the caller is anybody.
+	// The zero value says nobody claimed it.
+	ProducedBy ActorID
+
 	// Local is true if the file exists on this node's disk and is available for
 	// reading by the aggregator/blockReader. A file can have Trust=TrustVerified
 	// but Local=false (e.g. a preverified entry not yet downloaded).

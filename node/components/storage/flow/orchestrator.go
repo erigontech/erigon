@@ -113,6 +113,10 @@ type Orchestrator struct {
 	storage Storage
 	log     log.Logger
 
+	// actor is the identity this orchestrator records its work under. Bytes it
+	// registers came from a peer, so it acts as the downloader.
+	actor snapshot.ActorID
+
 	mu               sync.Mutex
 	started          bool
 	lastFlushedBlock atomic.Uint64
@@ -661,6 +665,11 @@ func NewWithStorage(bus event.EventBus, storage Storage, logger log.Logger) *Orc
 		offeredDebounce:    defaultOfferedDebounce,
 		stateDomainsSeen:   make(map[snapshot.Domain]struct{}),
 		phase1Files:        make(map[string]struct{}),
+	}
+	if storage != nil {
+		if inv := storage.Inventory(); inv != nil {
+			o.actor = inv.IssueActor(snapshot.Downloader, "flow-orchestrator")
+		}
 	}
 	o.hBlocksFlushed = o.onBlocksFlushed
 	o.hPeerManifestReceived = o.onPeerManifestReceived
@@ -1713,6 +1722,7 @@ func (o *Orchestrator) recordExternalDownload(e DownloadComplete) {
 		TorrentHash: e.InfoHash,
 		Trust:       snapshot.TrustVerified,
 		Local:       true,
+		ProducedBy:  o.actor,
 	}
 	snapshot.PopulateFromName(entry)
 	if err := o.storage.RecordFile(entry); err != nil {
@@ -1755,6 +1765,7 @@ func (o *Orchestrator) onDownloadComplete(e DownloadComplete) {
 	localEntry.TorrentHash = e.InfoHash
 	localEntry.Trust = snapshot.TrustVerified
 	localEntry.Local = true
+	localEntry.ProducedBy = o.actor
 
 	// Consumer-side proof-root re-verification: when the manifest
 	// claimed a ProofRoot (Anchors non-zero) AND a verifier is wired,
