@@ -18,6 +18,7 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -118,14 +119,20 @@ func TestSyncContributionServiceBadAggregationBits(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestSyncContributionServiceRejectsShortAggregationBits(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	s, sd, clock := setupSyncContributionServiceTest(ctrl)
-	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
-	state, msg := getObjectsForSyncContributionServiceTest()
-	require.NoError(t, sd.OnHeadState(state))
-	msg.SignedContributionAndProof.Message.Contribution.AggregationBits = []byte{1}
-	require.NotPanics(t, func() { require.Error(t, s.ProcessMessage(t.Context(), nil, msg)) })
+func TestSyncContributionServiceRejectsAggregationBitsOfTheWrongLength(t *testing.T) {
+	for _, length := range []int{1, cltypes.DefaultSyncCommitteeAggregationBitsSize + 1} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			s, sd, clock := setupSyncContributionServiceTest(ctrl)
+			clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
+			state, msg := getObjectsForSyncContributionServiceTest()
+			require.NoError(t, sd.OnHeadState(state))
+			bits := make([]byte, length)
+			bits[0] = 1
+			msg.SignedContributionAndProof.Message.Contribution.AggregationBits = bits
+			require.NotPanics(t, func() { require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, msg), errContributionBitsLength) })
+		})
+	}
 }
 
 func TestSyncContributionServiceBadAggregator(t *testing.T) {
