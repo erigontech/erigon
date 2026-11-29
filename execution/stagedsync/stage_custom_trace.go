@@ -147,11 +147,27 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	}
 
 	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce)
-	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
 
 	// what this re-derives lags the state until it finishes, and must not clamp the files it
 	// re-executes from
-	defer unalignProduced(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce)()
+	return produceUnaligned(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce, func() error {
+		return produceCustomTrace(cfg, ctx, logger)
+	})
+}
+
+// produceUnaligned runs produce with the lists it re-derives unaligned, and realigns them only when it succeeds:
+// after an error their rows may not all be in files yet, and an aligned receipt cache is pruned past them.
+func produceUnaligned(agg *dbstate.Aggregator, lists Produce, produce func() error) error {
+	realign := unalignProduced(agg, lists)
+	if err := produce(); err != nil {
+		return err
+	}
+	realign()
+	return nil
+}
+
+func produceCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
+	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
 
 	// 1. Require stage_exec > 0: means don't need handle "half-block execution case here"
 	// 2. Require stage_exec > 0: means has enough state-history
