@@ -309,7 +309,7 @@ func TestDeriveBlockTipFromDisk(t *testing.T) {
 
 // TestDeriveBlockTipFromDisk_RequiresCompleteTriple pins that a partial
 // triple yields no tip: a range is only ours to serve when all three
-// block types cover it. Mirrors deriveBlockTipFromMap.
+// block types cover it.
 func TestDeriveBlockTipFromDisk_RequiresCompleteTriple(t *testing.T) {
 	snapDir := t.TempDir()
 	require.NoError(t, os.WriteFile(

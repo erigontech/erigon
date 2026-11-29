@@ -333,27 +333,9 @@ func (a ipPortAddr) String() string {
 	return net.JoinHostPort(a.IP.String(), strconv.Itoa(a.Port))
 }
 
-// deriveBlockTipFromMap returns the highest contiguous block whose
-// headers + bodies + transactions are all present in the chain.toml
-// entry set. Mirrors snapshotsync.DeriveManifestTips's block-tip
-// computation, inlined here to avoid the snapshotsync → downloader
-// import cycle. CL entries (caplin/, beaconblocks, blobsidecars,
-// blocksidecars) and state-domain entries are excluded — block tip
-// is purely about EL .seg files.
-//
-// Returns 0 when the map has no qualifying entries (empty registry
-// or only CL/state data). Used as the gate input for discovery
-// filtering: discovered entries whose FromBlock <= tip overlap our
-// local coverage and are rejected.
-//
-// Uses snaptype.ParseRange — block types register their enums in
-// freezeblocks's init() which isn't a dependency of downloader, so
-// ParseFileName returns ok=false here even though From/To/TypeString
-// parse cleanly. ParseRange exposes those range-only fields without
-// requiring the enum registration.
 // deriveBlockTipFromDisk returns the local block tip from the .seg
-// files actually present in snapDir, using the same complete-triple
-// rule as deriveBlockTipFromMap.
+// files actually present in snapDir: the highest block whose headers,
+// bodies and transactions are all present.
 //
 // chain.toml cannot serve as this input even though it is our own file:
 // the bootstrap-preverified merge folds registry entries into it and
