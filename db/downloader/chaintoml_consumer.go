@@ -397,41 +397,6 @@ func deriveBlockTipFromDisk(snapDir string) uint64 {
 	return tip - 1
 }
 
-func deriveBlockTipFromMap(m map[string]string) uint64 {
-	var maxHeaders, maxBodies, maxTxs uint64
-	for name := range m {
-		if isCLDataName(name) {
-			continue
-		}
-		if !strings.HasSuffix(name, ".seg") {
-			continue
-		}
-		typeString, _, to, ok := snaptype.ParseRange(name)
-		if !ok {
-			continue
-		}
-		switch typeString {
-		case "headers":
-			if to > maxHeaders {
-				maxHeaders = to
-			}
-		case "bodies":
-			if to > maxBodies {
-				maxBodies = to
-			}
-		case "transactions":
-			if to > maxTxs {
-				maxTxs = to
-			}
-		}
-	}
-	if maxHeaders == 0 || maxBodies == 0 || maxTxs == 0 {
-		return 0
-	}
-	minOfMax := min(maxTxs, min(maxBodies, maxHeaders))
-	return minOfMax - 1
-}
-
 // isCLDataName mirrors snapshotsync.isCLData inline (avoid import
 // cycle). Three substring patterns plus the BlobSidecarSlot accessor's
 // counterintuitive K-not-B spelling.
