@@ -336,7 +336,11 @@ run:
 							pc++
 							continue run
 						}
-						setBytes32Masked(callContext.Stack.pushRef(), (*[32]byte)(code[end-32:end]), &pushMasks[uint64(op-PUSH0)])
+						if sLen >= 8 { // [gap4to10] stub: push data load -> 0 below the caller's frame depth
+							callContext.Stack.pushRef().Clear()
+						} else {
+							setBytes32Masked(callContext.Stack.pushRef(), (*[32]byte)(code[end-32:end]), &pushMasks[uint64(op-PUSH0)])
+						}
 						pc = pc + uint64(op-PUSH0)
 						pc++
 						continue run
