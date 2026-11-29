@@ -222,6 +222,7 @@ func initSeparatedLogging(
 	dirJson bool,
 ) {
 	var consoleHandler log.Handler
+	consoleLevel = log.LvlCrit
 
 	if consoleJson {
 		consoleHandler = log.LvlFilterHandler(consoleLevel, log.StreamHandler(os.Stderr, log.JsonFormat()))
