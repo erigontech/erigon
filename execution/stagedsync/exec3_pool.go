@@ -304,7 +304,7 @@ func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool 
 
 func (pt *poolTask) rerunTarget(t int) (int, bool) {
 	pt.reruns++
-	if pt.reruns > poolNamedReruns {
+	if pt.reruns > poolNamedReruns || balofStubSerialRerun {
 		return pt.tv.index - 1, false
 	}
 	return t, true

@@ -321,6 +321,8 @@ func (be *blockExecutor) balofValidated() []atomic.Int64 {
 	return be.balof.validated
 }
 
+var balofStubSerialRerun = strings.Contains(dbg.EnvString("BALOF_STUB", ""), "sr")
+
 var balofStubMask = func() (m uint32) {
 	for _, n := range strings.Split(dbg.EnvString("BALOF_STUB", ""), ",") {
 		for i, k := range balofNames {

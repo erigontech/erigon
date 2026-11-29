@@ -1,8 +1,14 @@
 package state
 
 import (
+	"strings"
+
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
+
+// StubReadThrough lets a run read a finished but unvalidated write instead of aborting on it (measurement stub).
+var StubReadThrough = strings.Contains(dbg.EnvString("BALOF_STUB", ""), "rt")
 
 // ProbeStaleReads visits every read of rs that fails validation at txIdx, without stopping at the first.
 // writer is the cell's current version; dep reports an Estimate cell; same reports a resolved cell that holds the value read.

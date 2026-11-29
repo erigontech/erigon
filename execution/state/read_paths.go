@@ -498,7 +498,9 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 		}
 		// The predecessor write is in flight (Estimate): record the dependency verdict
 		// and fall back to the in-flight value.
-		s.recordDepKey(res.DepIdx(), addr, path)
+		if !StubReadThrough {
+			s.recordDepKey(res.DepIdx(), addr, path)
+		}
 		hdr.Source = MapRead
 		s.reads.SetHeader(addr, path, key, hdr)
 		r.outcome = outcomeMapDone

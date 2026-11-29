@@ -2249,6 +2249,9 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		}
 	case MVReadResultDependency:
 		valid = VersionInvalid
+		if StubReadThrough && source == MapRead && version == rr.Version() {
+			valid = VersionValid
+		}
 		if version != rr.Version() && checkVersion(version, rr.Version()) == VersionStale {
 			valid = VersionStale
 		}
