@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/validation"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
@@ -639,6 +640,7 @@ func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode
 			DialRatio:       2,
 			NoDiscovery:     true,
 			ListenAddr:      "127.0.0.1:0",
+			ProtocolVersion: []uint{direct.ETH68},
 			NodeDatabase:    t.TempDir(),
 		},
 		Chain:    &snapfetch.Chain{DB: chainDB, Genesis: genesisBlock, Blocks: blockReader},

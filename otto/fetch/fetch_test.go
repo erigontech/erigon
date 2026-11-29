@@ -35,6 +35,7 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/components/integration/snapshot/harness"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
@@ -61,6 +62,7 @@ func TestEnsureFetchesTheBlocksAndReceiptsOfARange(t *testing.T) {
 			NoDiscovery:     true,
 			ListenAddr:      "127.0.0.1:0",
 			StaticNodes:     []*enode.Node{publisher.DevP2PSelf()},
+			ProtocolVersion: []uint{direct.ETH68},
 		},
 		Logger: quiet(),
 	}, blocks)

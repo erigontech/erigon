@@ -39,8 +39,8 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/validation"
-	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
 )
@@ -49,7 +49,7 @@ type Config struct {
 	Dirs  datadir.Dirs
 	Chain chainspec.Spec
 	// P2P is used as given, except that a missing private key is generated and missing protocol
-	// versions default to eth/68.
+	// versions default to the node's.
 	P2P p2p.Config
 	// Wanted, when set, limits the files fetched to those it reports true for.
 	Wanted func(*snapshot.FileEntry) bool
@@ -264,7 +264,7 @@ func StartSentry(ctx context.Context, cfg SentryConfig) (_ *sentrycomp.Provider,
 		}
 	}
 	if len(p2pCfg.ProtocolVersion) == 0 {
-		p2pCfg.ProtocolVersion = []uint{direct.ETH68}
+		p2pCfg.ProtocolVersion = nodecfg.DefaultConfig.P2P.ProtocolVersion
 	}
 	sp := &sentrycomp.Provider{}
 	sp.Configure(sentrycomp.Config{

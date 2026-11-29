@@ -19,8 +19,10 @@ package snapfetch_test
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -34,6 +36,8 @@ import (
 	"github.com/erigontech/erigon/node/components/integration/snapshot/harness"
 	"github.com/erigontech/erigon/node/components/snapfetch"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -117,6 +121,19 @@ func TestStartKnowsTheFilesItAlreadyHolds(t *testing.T) {
 	require.Equal(t, offered[0].hash, got[0].TorrentHash)
 }
 
+func TestStartSpeaksTheNodesDefaultProtocols(t *testing.T) {
+	node := start(t, datadir.New(t.TempDir()), nil, nil)
+	versions := map[uint]bool{}
+	for _, srv := range node.Sentry.Servers {
+		for _, p := range srv.GetP2PServer().Protocols {
+			if p.Name == "eth" {
+				versions[p.Version] = true
+			}
+		}
+	}
+	require.ElementsMatch(t, nodecfg.DefaultConfig.P2P.ProtocolVersion, slices.Collect(maps.Keys(versions)))
+}
+
 type offeredFile struct {
 	name    string
 	content []byte
@@ -158,6 +175,7 @@ func start(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, wanted f
 			NoDiscovery:     true,
 			ListenAddr:      "127.0.0.1:0",
 			StaticNodes:     staticNodes(publisher),
+			ProtocolVersion: protocols(publisher),
 		},
 		Wanted: wanted,
 		Logger: quiet(),
@@ -165,6 +183,14 @@ func start(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, wanted f
 	require.NoError(t, err)
 	t.Cleanup(node.Close)
 	return node
+}
+
+// protocols is what the harness publisher speaks, or the default without one.
+func protocols(publisher *harness.P2PNode) []uint {
+	if publisher == nil {
+		return nil
+	}
+	return []uint{direct.ETH68}
 }
 
 func staticNodes(publisher *harness.P2PNode) []*enode.Node {
