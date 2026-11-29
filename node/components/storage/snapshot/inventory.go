@@ -356,7 +356,7 @@ func (inv *Inventory) ClearRetired(name string) {
 	if s, ok := inv.sets[fluxKeyOf(name)]; ok {
 		s.clearInFlux(name)
 		if s.state.dying() {
-			delete(s.present, name)
+			delete(s.present, memberKey(name))
 		}
 		if s.state == SetRetiring && len(s.inFlux) == 0 && s.endOfLife() == nil {
 			s.end()

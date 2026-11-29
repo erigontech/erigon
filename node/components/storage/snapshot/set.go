@@ -196,9 +196,15 @@ type setRecord struct {
 	inFlux map[string]struct{}
 }
 
+// memberKey normalises a member's spelling. The lifecycle scan registers
+// layout paths and Provider normalises to the bare basename, so a set keyed by
+// either one recognises half its own members and never completes.
+func memberKey(name string) string { return filepath.Base(name) }
+
 func (s *setRecord) declares(name string) bool {
+	want := memberKey(name)
 	for _, m := range s.declared {
-		if m.Name == name {
+		if memberKey(m.Name) == want {
 			return true
 		}
 	}
@@ -208,7 +214,7 @@ func (s *setRecord) declares(name string) bool {
 func (s *setRecord) missing() []string {
 	var out []string
 	for _, m := range s.declared {
-		if _, ok := s.present[m.Name]; !ok {
+		if _, ok := s.present[memberKey(m.Name)]; !ok {
 			out = append(out, m.Name)
 		}
 	}
@@ -268,12 +274,11 @@ func fluxKeyOf(name string) SetKey {
 	return SetKey{Coordinate: Coordinate{Type: name}}
 }
 
-// markInFlux and clearInFlux key a member by its basename, because the
-// inventory holds the same file under either spelling. A mark left under one
-// spelling and cleared under the other is never cleared, and a set that stays
-// in flux is never hashed or advertised again. Nothing else touches inFlux.
-func (s *setRecord) markInFlux(name string)  { s.inFlux[filepath.Base(name)] = struct{}{} }
-func (s *setRecord) clearInFlux(name string) { delete(s.inFlux, filepath.Base(name)) }
+// Nothing else touches inFlux. A mark left under one spelling and cleared
+// under the other is never cleared, and a set that stays in flux is never
+// hashed or advertised again.
+func (s *setRecord) markInFlux(name string)  { s.inFlux[memberKey(name)] = struct{}{} }
+func (s *setRecord) clearInFlux(name string) { delete(s.inFlux, memberKey(name)) }
 
 func (inv *Inventory) markInFluxLocked(name string) {
 	inv.setLocked(fluxKeyOf(name)).markInFlux(name)
@@ -359,7 +364,7 @@ func (inv *Inventory) AddMember(a Actor, name string) error {
 	case !s.declares(name):
 		return violate(ReqMembershipDeclared, "%s is not a declared member of %s", name, key)
 	}
-	s.present[name] = s.gen
+	s.present[memberKey(name)] = s.gen
 	return nil
 }
 
@@ -418,7 +423,7 @@ func (inv *Inventory) RemoveMember(a Actor, name string) error {
 	if !s.state.dying() {
 		return violate(ReqAtomicDestroy, "%s removed while %s is %s", name, key, s.state)
 	}
-	delete(s.present, name)
+	delete(s.present, memberKey(name))
 	return nil
 }
 
@@ -516,6 +521,6 @@ func (inv *Inventory) RewriteMember(a Actor, name string) error {
 		return violate(ReqNoRewriteUnderRead,
 			"%s rewritten with %d reader(s) holding %s", name, len(s.holds), key)
 	}
-	s.present[name] = s.gen
+	s.present[memberKey(name)] = s.gen
 	return nil
 }
