@@ -44,6 +44,9 @@ func (r *timeBasedRateLimiter) tryAcquire() bool {
 	return false
 }
 
+// peerLimiterNow is the clock of new per-peer limiters, so that a test can keep a registered limiter in one window.
+var peerLimiterNow = time.Now
+
 // peerTimeBasedRateLimiter gives every key its own counter. All keys share one window and one limit, read once per
 // window.
 type peerTimeBasedRateLimiter struct {
@@ -61,7 +64,7 @@ func newPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int)
 		duration:    duration,
 		maxRequests: maxRequests,
 		counters:    make(map[string]int),
-		now:         time.Now,
+		now:         peerLimiterNow,
 	}
 }
 

@@ -116,6 +116,10 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 			accepted.Add(1)
 			return nil
 		}).AnyTimes()
+	// A fixed clock keeps every message in one budget window, however slow the delivery.
+	fixed := time.Now()
+	peerLimiterNow = func() time.Time { return fixed }
+	t.Cleanup(func() { peerLimiterNow = time.Now })
 	registerWithAttestationService(t, ctrl, gm, clock, &beaconConfig, func() uint64 { return 0 }, attestationService)
 	require.NoError(t, gm.SubscribeWithExpiry(name, time.Now().Add(time.Minute)))
 
