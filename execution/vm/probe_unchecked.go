@@ -13,7 +13,8 @@ func (st *Stack) uAt(i int) *uint256.Int {
 }
 
 func (st *Stack) dupU(top, n int) {
-	*st.uAt(top) = *st.uAt(top - n - 1)
+	v := *st.uAt(top - n - 1)
+	*st.uAt(top) = v
 	st.top = top + 1
 }
 
