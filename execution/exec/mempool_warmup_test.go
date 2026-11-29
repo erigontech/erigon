@@ -431,8 +431,10 @@ func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	created := types.CreateAddress(from, 0)
+	var started atomic.Bool
 	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.AccountsDomain, onRead: func(key []byte, _ kv.GetLatestOptions) {
 		if bytes.Equal(key, created[:]) {
+			started.Store(true)
 			cancel()
 		}
 	}}
@@ -440,22 +442,19 @@ func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
 	txn := types.NewContractCreation(0, new(uint256.Int), child.GasLimit, new(uint256.Int), loop)
 	txn.SetSender(accounts.InternAddress(from))
 
-	var output bytes.Buffer
-	logger := log.New()
-	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
 	passDone := make(chan struct{})
 	go func() {
 		defer close(passDone)
 		NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 			return types.Transactions{txn}, nil
-		}, logger)
+		}, log.New())
 	}()
 	select {
 	case <-passDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancellation did not stop a transaction that runs until its gas is gone")
 	}
-	require.Contains(t, output.String(), "txs=1 ", "the transaction must start before the cancellation")
+	require.True(t, started.Load(), "the transaction must start before the cancellation")
 	require.Zero(t, tracked.open.Load(), "every worker must release its read transaction")
 }
 
@@ -615,4 +614,77 @@ func TestMempoolWarmupRetriesAfterHeadReadError(t *testing.T) {
 		return types.Transactions{txn}, nil
 	}, log.New())
 	require.Equal(t, 2, rounds, "a failed head read must not end the pass as a head change")
+}
+
+func TestMempoolWarmupRetriesCommitmentRead(t *testing.T) {
+	db, head, txn, _, storageNode := newMempoolV3Contract(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	readErr := errors.New("temporary commitment read error")
+	var storageRead bool
+	var failedReads int
+	tracked := &mempoolWarmupReadDB{
+		TemporalRoDB: db,
+		domain:       kv.CommitmentDomain,
+		readErr:      readErr,
+	}
+	tracked.onRead = func(key []byte, _ kv.GetLatestOptions) {
+		if tracked.readErr != nil {
+			failedReads++
+			return
+		}
+		storageRead = storageRead || bytes.Equal(storageNode, key)
+	}
+	rounds := 0
+	NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(_ context.Context, _ common.Hash, _, _ uint64, _ int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
+		rounds++
+		if rounds == 2 {
+			tracked.readErr = nil
+		}
+		if rounds == 3 {
+			cancel()
+			return nil, nil
+		}
+		if seen.Contains(txn.Hash()) {
+			return nil, nil
+		}
+		return types.Transactions{txn}, nil
+	}, log.New())
+	require.Equal(t, 3, rounds)
+	require.Positive(t, failedReads)
+	require.True(t, storageRead, "the round after a temporary commitment read error must reach the storage branch")
+}
+
+func TestMempoolWarmupSharesBranchKeyBudget(t *testing.T) {
+	db, _, _, _, _ := newMempoolV3Contract(t)
+	ctx := t.Context()
+	tx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	walked := mapset.NewSet[string]()
+	for i := range mempoolWarmupMaxBranchKeys - 1 {
+		walked.Add(string(rune(i)))
+	}
+	first := &mempoolWarmupStats{branchKeys: make(map[string]struct{})}
+	second := &mempoolWarmupStats{branchKeys: make(map[string]struct{})}
+	from := common.Address{19: 1}
+	to := common.Address{18: 1}
+	for _, worker := range []struct {
+		address common.Address
+		stats   *mempoolWarmupStats
+	}{{from, first}, {to, second}} {
+		getter := &mempoolWarmupGetter{
+			StateGetter:  readAheadGetter(tx, nil, false),
+			ctx:          ctx,
+			stats:        worker.stats,
+			seenBranches: walked,
+		}
+		_, _, err := getter.GetLatest(kv.AccountsDomain, worker.address[:], kv.GetLatestOptions{})
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, walkMempoolV3Branches(ctx, tx, first, walked))
+	require.NoError(t, walkMempoolV3Branches(ctx, tx, second, walked))
+	require.LessOrEqual(t, walked.Cardinality(), mempoolWarmupMaxBranchKeys)
 }

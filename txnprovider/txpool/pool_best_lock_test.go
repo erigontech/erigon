@@ -353,3 +353,27 @@ func TestWarmupTxnsReturnsBlobTxnWithoutSidecar(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, warmed)
 }
+
+func TestWarmupTxnsFindsCandidateAfterSkippedPrefix(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	first := newTestSenderTxnSlot(t, sender, 0)
+	second := newTestTxnSlot(1, 0, 1, 2, 50_000)
+	second.Txn.SetSender(accounts.InternAddress(sender))
+	second = encodeRemoteTxn(t, second)
+	var slots TxnSlots
+	slots.Append(first, sender[:], true)
+	slots.Append(second, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, slots)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	txns, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 50_000, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, txns, 1)
+	require.Equal(t, common.Hash(second.IDHash), txns[0].Hash())
+
+	txns, err = pool.WarmupTxns(ctx, common.Hash{}, 0, 50_000, 1, mapset.NewSet[[32]byte]())
+	require.NoError(t, err)
+	require.Len(t, txns, 1, "an empty seen set must still allow selection after a skipped candidate")
+	require.Equal(t, common.Hash(second.IDHash), txns[0].Hash())
+}

@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -58,6 +59,7 @@ const (
 var mempoolWarmupTxGas uint64 = 500_000
 
 // mempoolWarmupMaxBranchKeys bounds the v3 branch keys a pass keeps, since pending transactions choose them.
+// Each worker may queue only its share of the budget that is left.
 const mempoolWarmupMaxBranchKeys = 50_000
 
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
@@ -90,7 +92,7 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		return g.StateGetter.GetLatest(domain, key, opts)
 	}
 	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
-	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+len(g.stats.branchKeys) < mempoolWarmupMaxBranchKeys {
+	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchKeys)+1) <= mempoolWarmupMaxBranchKeys {
 		plainKey := string(key)
 		if !g.seenBranches.Contains(plainKey) {
 			g.stats.branchKeys[plainKey] = struct{}{}
@@ -166,7 +168,15 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
 	for worker := range min(mempoolWarmupWorkers, len(txns)) {
-		group.Go(func() error {
+		group.Go(func() (err error) {
+			var claimed []common.Hash
+			defer func() {
+				if err != nil {
+					for _, hash := range claimed {
+						seen.Remove(hash)
+					}
+				}
+			}()
 			tx, err := db.BeginTemporalRo(workerCtx)
 			if err != nil {
 				if errors.Is(err, kv.ErrReadTxLimitExceeded) {
@@ -203,6 +213,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if !seen.Add(txn.Hash()) {
 					continue
 				}
+				claimed = append(claimed, txn.Hash())
 				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
 				if err != nil {
 					continue
@@ -219,7 +230,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				ibs.SetNoConflictDetection()
 				if txn.IsContractDeploy() {
 					if err := ibs.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
-						seen.Remove(txn.Hash())
 						return err
 					}
 				}
@@ -235,7 +245,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return applyErr
 				}
 				if err := ibs.StateReadError(); err != nil {
-					seen.Remove(txn.Hash())
 					return err
 				}
 			}
@@ -277,10 +286,10 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 			continue
 		}
 		key := []byte(plainKey)
-		account := commitmentv3.HashPrefetchKey(key[:length.Addr])
+		account := crypto.Keccak256Hash(key[:length.Addr])
 		var slotHash []byte
 		if len(key) > length.Addr {
-			slot := commitmentv3.HashPrefetchKey(key)
+			slot := crypto.Keccak256Hash(key[length.Addr:])
 			slotHash = slot[:]
 		}
 		commitmentv3.PrefetchPath(read, account[:], slotHash)
