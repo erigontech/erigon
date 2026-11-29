@@ -626,9 +626,11 @@ type QuorumConfig struct {
 	QFloor int
 }
 
-// DefaultQuorumConfig is the quorum policy for every chain not present
-// in EmbeddedQuorumConfig. F=0.5 degrades gracefully: small swarms use
-// the floor, large swarms the fraction.
+// DefaultQuorumConfig is the quorum policy for every chain not present in
+// EmbeddedQuorumConfig. F=0.5 degrades gracefully: small swarms use the
+// floor, large swarms the fraction. A floor of three keeps one operator
+// running a pair of nodes from promoting on its own; a single-publisher test
+// swarm lowers it with --snapshot.quorum.
 var DefaultQuorumConfig = QuorumConfig{F: 0.5, QFloor: 3}
 
 // EmbeddedQuorumConfig holds per-chain quorum overrides. Chains absent

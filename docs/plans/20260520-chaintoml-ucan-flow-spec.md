@@ -67,8 +67,11 @@ free; minting UCAN audiences that chain to the configured trust root is not.
 where `N_authorised` is the count of distinct UCAN audiences the trust root has
 delegated advertise capability to (knowable because delegations chain to a
 configured root), `F` is a configured fraction (default `0.5`), and `Q_floor`
-is a configured absolute minimum (default `2` — one buggy node can never
-self-promote). `F` and `Q_floor` ship in `snapcfg` next to `preverified.toml`.
+is a configured absolute minimum (default `3` — one buggy node can never
+self-promote, and neither can one operator running a pair). `F` and `Q_floor`
+ship in `snapcfg` next to `preverified.toml`; `--snapshot.quorum` overrides
+the floor per deployment, which is how a single-publisher test swarm runs at
+`1`.
 This degrades gracefully: small chains use the floor, large chains the fraction.
 
 **Monotonic growth**: the view only ever adds. Layer 1 never demotes — a file
