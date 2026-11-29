@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
@@ -1318,6 +1319,22 @@ type RCacheV2Query struct {
 	DontCalcBloom bool // avoid calculating bloom (can be bottleneck)
 }
 
+// receiptCacheHolds reports whether the receipt cache value seen at txNum+1 is the one written at txNum. A history
+// seek returns the value before the first change at or after its txNum, so in a hole of the cache it is a later
+// transaction's receipt. With no change after txNum, files and DB have nothing to return, only the block overlay.
+func receiptCacheHolds(tx kv.TemporalTx, txNum uint64) (bool, error) {
+	changes, err := tx.IndexRange(kv.RCacheHistoryIdx, rawtemporaldb.ReceiptCacheKey, int(txNum+1), -1, order.Asc, 1)
+	if err != nil {
+		return false, err
+	}
+	defer changes.Close()
+	if !changes.HasNext() {
+		return true, nil
+	}
+	next, err := changes.Next()
+	return next == txNum+1, err
+}
+
 // doesn't do DeriveFieldsV4ForCachedReceipt
 func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.Duo[uint64, *types.Receipt], error) {
 	it, err := tx.Debug().TraceKey(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, fromTxNum, toTxNum)
@@ -1328,6 +1345,9 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 	return stream.TransformDuoV(it, func(txNum uint64, v []byte) (uint64, *types.Receipt, error) {
 		if len(v) == 0 {
 			return txNum, nil, nil
+		}
+		if holds, err := receiptCacheHolds(tx, txNum); err != nil || !holds {
+			return txNum, nil, err
 		}
 
 		//fmt.Println("stream", "txnum", txNum, "v", len(v))
@@ -1343,6 +1363,9 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 }
 
 func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*types.Receipt, bool, error) {
+	if holds, err := receiptCacheHolds(tx, query.TxNum); err != nil || !holds {
+		return nil, false, err
+	}
 	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, query.TxNum+1 /*history storing value BEFORE-change*/)
 	if err != nil {
 		return nil, false, err
@@ -1440,6 +1463,13 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 	for txNum := minTxNum; txNum < maxTxNum+1; txNum++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		holds, err := receiptCacheHolds(tx, txNum)
+		if err != nil {
+			return nil, err
+		}
+		if !holds {
+			continue
 		}
 		v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, txNum+1)
 		if err != nil {

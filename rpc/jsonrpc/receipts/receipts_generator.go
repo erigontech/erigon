@@ -862,17 +862,6 @@ func (g *Generator) readRetainedReceipt(tx kv.TemporalTx, header *types.Header, 
 	if !PersistedReceiptsServed() {
 		return nil, nil
 	}
-	// Each cache write records the previous receipt. A seek past the
-	// following transaction could return a receipt from a later block.
-	afterTx := txNum + 1
-	start, err := tx.Debug().HistoryStartFrom(kv.RCacheDomain)
-	if err != nil || afterTx < start {
-		return nil, err
-	}
-	next, err := firstHistoryChange(tx, kv.RCacheHistoryIdx, rawtemporaldb.ReceiptCacheKey, afterTx)
-	if err != nil || next != afterTx {
-		return nil, err
-	}
 	receipt, _, err := readPersistedReceipt(tx, header.Number.Uint64(), hash, txn.Hash(), txNum, index)
 	return receipt, err
 }
