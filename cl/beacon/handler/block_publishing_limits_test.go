@@ -269,3 +269,13 @@ func TestPublishedBlockJSONLimitRejectsOverflow(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestPublishedBlockRejectsTrailingJSON(t *testing.T) {
+	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	body, err := json.Marshal(cltypes.NewDenebSignedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion))
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", bytes.NewReader(append(body, "{}"...)))
+	req.Header.Set("Content-Type", "application/json")
+	_, err = h.parseRequestBeaconBlock(clparams.ElectraVersion, req)
+	require.Error(t, err)
+}

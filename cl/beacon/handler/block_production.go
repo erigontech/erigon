@@ -2890,7 +2890,7 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.NewDecoder(bytes.NewReader(body)).Decode(block)
+		err = json.Unmarshal(body, block)
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -2994,14 +2994,26 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil {
-		return nil, err
+	// Fixed chunks, not io.ReadAll: its regrowth of large slices allocates about 5x the body.
+	body := io.LimitReader(r.Body, limit+1)
+	var chunks [][]byte
+	var n int64
+	for {
+		c := make([]byte, 1<<20)
+		k, err := io.ReadFull(body, c)
+		chunks = append(chunks, c[:k])
+		n += int64(k)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	if int64(len(b)) > limit {
+	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	return b, nil
+	return bytes.Join(chunks, nil), nil
 }
 
 func (a *ApiHandler) broadcastBlockWithIntegrationWait(ctx context.Context, blk *cltypes.SignedBeaconBlock, validation BlockPublishingValidation, waitForIntegration bool) error {
