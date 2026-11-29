@@ -175,3 +175,36 @@ func TestOrchestrator_CanonicalGate_ProducingLocallyNotRequested(t *testing.T) {
 	require.NotContains(t, getAll(), "A.kv",
 		"producing-locally file must not be requested")
 }
+
+// With a canonical ledger wired, the gate asks it rather than re-deriving
+// canonicity from whoever is connected. Two publishers with complementary
+// holdings — the shape leg M runs by design — intersect to nothing, so the
+// live rule drops a file one of them serves and the other never claimed. The
+// ledger knows it is canonical, so it is requested.
+func TestOrchestrator_CanonicalGate_LedgerAdmitsComplementaryPeer(t *testing.T) {
+	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
+	getAll := captureRequests(t, bus)
+
+	onlyOnP1 := fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1)
+	o.SetCanonicalOracle(func(name, _ string) bool { return name == "X.kv" || name == "A.kv" })
+
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1), onlyOnP1},
+		},
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
+	})
+	// P2 covers the same span and does not carry X — under the live rule its
+	// silence vetoes X.
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P2",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
+		},
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
+	})
+
+	waitUntil(t, func() bool { return slices.Contains(getAll(), "X.kv") }, 2*time.Second,
+		"X.kv is canonical per the ledger and served by P1, so it must be requested")
+}

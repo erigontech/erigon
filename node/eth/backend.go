@@ -1013,6 +1013,14 @@ func New(
 					"genesis_entries", len(genesisItems), "quorum_floor", qc.QFloor,
 					"restored_version", canonicalView.Version())
 
+				// The download gate asks the ledger instead of re-deriving
+				// canonicity from connected peers, which is only ever a
+				// partial view of the network.
+				if st := backend.components.Storage; st != nil && st.Orchestrator != nil {
+					cv := canonicalView
+					st.Orchestrator.SetCanonicalOracle(cv.IsCanonical)
+				}
+
 				view := canonicalView
 				go func() {
 					t := time.NewTicker(2 * time.Minute)

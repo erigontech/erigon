@@ -18,6 +18,7 @@ package flow
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -148,6 +149,13 @@ type Orchestrator struct {
 	// enter this map. PeerDeparted removes the peer's entry. Consumed
 	// by canonical computation.
 	peerManifests map[string]map[string]*snapshot.FileEntry
+
+	// canonicalOracle answers whether a (name, hex hash) binding is canonical
+	// per the node's ledger — genesis v0 plus quorum-promoted entries. When it
+	// is set the gate asks it instead of re-deriving canonicity from connected
+	// peers, which is only ever a partial view of the network. Nil until a
+	// genesis has been pinned, and the live-intersection rule stands in.
+	canonicalOracle func(name, hash string) bool
 
 	// peerCoverage records the step range each trusted peer serves per
 	// domain, so a quorum can be scoped to the peers qualified to vote on
@@ -282,6 +290,13 @@ func (o *Orchestrator) SetCanonicalDebounce(d time.Duration) {
 	if d > 0 {
 		o.canonicalDebounce = d
 	}
+}
+
+// SetCanonicalOracle installs the ledger lookup the download gate prefers.
+func (o *Orchestrator) SetCanonicalOracle(fn func(name, hash string) bool) {
+	o.peerMu.Lock()
+	defer o.peerMu.Unlock()
+	o.canonicalOracle = fn
 }
 
 // Canonical returns a snapshot of the file entries unanimously
@@ -431,6 +446,19 @@ func collectSupersededPendingLocked(
 	}
 	sort.Strings(cancels)
 	return cancels
+}
+
+// isCanonicalForDownloadLocked gates a fetch on canonicity. With a ledger the
+// question is already answered durably, so it is asked directly; the entry
+// reaching us from a peer manifest is the availability half. Without one there
+// is no anchor to consult and the live intersection stands in, which is wrong
+// in both directions — it erases complementary peers and trusts a lone stale
+// one — but it is the only gate an unanchored node has.
+func (o *Orchestrator) isCanonicalForDownloadLocked(entry *snapshot.FileEntry, gateOnCanonical bool) bool {
+	if o.canonicalOracle != nil {
+		return o.canonicalOracle(entry.Name, hex.EncodeToString(entry.TorrentHash[:]))
+	}
+	return !gateOnCanonical || isUnanimouslyAdvertisedLocked(entry, o.peerManifests, o.peerCoverage)
 }
 
 // isUnanimouslyAdvertisedLocked reports whether every peer whose manifest
@@ -1141,7 +1169,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 		if inv != nil && inv.IsProducing(entry.Name) {
 			continue
 		}
-		if gateOnCanonical && !isUnanimouslyAdvertisedLocked(entry, o.peerManifests, o.peerCoverage) {
+		if !o.isCanonicalForDownloadLocked(entry, gateOnCanonical) {
 			continue
 		}
 		role := fileRole(entry.Name)

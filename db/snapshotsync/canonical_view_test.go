@@ -419,3 +419,19 @@ func TestCanonicalView_StaticToDynamicBootstrap(t *testing.T) {
 		"1111111111111111111111111111111111111111"), "genesis is never demoted")
 	require.True(t, canonicalHas(v, evolving, hash), "a promoted binding outlives its advertisers")
 }
+
+// IsCanonical is the per-entry lookup the download gate needs: it answers for
+// one (name, hash) without building the whole set, and a wrong hash for a
+// canonical name is not canonical.
+func TestCanonicalView_IsCanonical(t *testing.T) {
+	v := NewCanonicalView(items("g.seg", "gh"), snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
+
+	require.True(t, v.IsCanonical("g.seg", "gh"), "genesis needs no quorum")
+	require.False(t, v.IsCanonical("g.seg", "wrong"), "a name is not canonical at any hash")
+	require.False(t, v.IsCanonical("p.seg", "ph"), "unpromoted")
+
+	v.Observe(issuer(1), items("p.seg", "ph"), viewT0)
+	v.Observe(issuer(2), items("p.seg", "ph"), viewT0)
+	require.True(t, v.IsCanonical("p.seg", "ph"), "promoted")
+	require.False(t, v.IsCanonical("p.seg", "other"), "only the promoted binding")
+}

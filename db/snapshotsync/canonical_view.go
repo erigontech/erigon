@@ -73,6 +73,8 @@ type CanonicalView struct {
 	q        snapcfg.QuorumConfig
 	gcWindow time.Duration
 
+	genesisSet map[canonicalEntry]struct{} // genesis as a lookup, for IsCanonical
+
 	issuers  map[string]struct{}                     // distinct verified issuers — N
 	observed map[canonicalEntry]map[string]time.Time // entry → issuer → last-seen
 	promoted map[canonicalEntry]struct{}             // entries past quorum (monotonic)
@@ -92,13 +94,18 @@ func (v *CanonicalView) SetMembership(fn func(name string) ([]string, bool)) {
 // NewCanonicalView returns a view anchored at genesis with the given
 // quorum policy and the default GC window.
 func NewCanonicalView(genesis snapcfg.PreverifiedItems, q snapcfg.QuorumConfig) *CanonicalView {
+	genesisSet := make(map[canonicalEntry]struct{}, len(genesis))
+	for _, it := range genesis {
+		genesisSet[canonicalEntry{it.Name, it.Hash}] = struct{}{}
+	}
 	return &CanonicalView{
-		genesis:  genesis,
-		q:        q,
-		gcWindow: DefaultCanonicalGCWindow,
-		issuers:  map[string]struct{}{},
-		observed: map[canonicalEntry]map[string]time.Time{},
-		promoted: map[canonicalEntry]struct{}{},
+		genesis:    genesis,
+		genesisSet: genesisSet,
+		q:          q,
+		gcWindow:   DefaultCanonicalGCWindow,
+		issuers:    map[string]struct{}{},
+		observed:   map[canonicalEntry]map[string]time.Time{},
+		promoted:   map[canonicalEntry]struct{}{},
 	}
 }
 
@@ -238,6 +245,21 @@ func (v *CanonicalView) GC(now time.Time) int {
 // entries, sorted by name. A name may appear more than once with
 // distinct hashes — that is a merge transition, and both forms are
 // canonical.
+// IsCanonical reports whether this exact (name, hash) binding is canonical —
+// pinned in genesis or promoted by quorum. The download gate asks per entry,
+// so this avoids materialising the whole set for one lookup. A canonical name
+// at a different hash is not canonical.
+func (v *CanonicalView) IsCanonical(name, hash string) bool {
+	k := canonicalEntry{name, hash}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, ok := v.promoted[k]; ok {
+		return true
+	}
+	_, ok := v.genesisSet[k]
+	return ok
+}
+
 func (v *CanonicalView) Canonical() snapcfg.PreverifiedItems {
 	v.mu.Lock()
 	defer v.mu.Unlock()
