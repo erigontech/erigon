@@ -146,7 +146,9 @@ func (j *journal) revert(statedb *IntraBlockState, snapshot int) {
 
 		// Drop any dirty tracking induced by the change
 		if addr, isdirty := j.entries[i].dirtied(); isdirty {
+			mcHit(mcJ)
 			if j.dirties[addr]--; j.dirties[addr] == 0 {
+				mcHit(mcJ)
 				delete(j.dirties, addr)
 			}
 		}
@@ -160,6 +162,7 @@ func (j *journal) revert(statedb *IntraBlockState, snapshot int) {
 // otherwise suggest it as clean. CreateAccount uses it to keep a resurrected
 // address dirty across an intra-tx revert.
 func (j *journal) dirty(addr accounts.Address) {
+	mcHit(mcJ)
 	j.dirties[addr]++
 }
 
@@ -186,11 +189,13 @@ func (je *journalEntry) committed() bool { return je.flags&flagCommitted != 0 }
 
 func (j *journal) createObjectChange(account accounts.Address) {
 	j.push(journalEntry{kind: kindCreateObject, account: account})
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 
 func (j *journal) resetObjectChange(account accounts.Address, prevWrites *createWriteSnapshot) {
 	j.push(journalEntry{kind: kindResetObject, account: account, extra: &journalExtra{prevWrites: prevWrites}})
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 
@@ -212,6 +217,7 @@ func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBa
 		}
 	}
 	j.push(e)
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 
@@ -221,16 +227,19 @@ func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasC
 		flags |= flagBalanceDeleted
 	}
 	j.push(journalEntry{kind: kindBalance, account: account, value: prev, flags: flags})
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
 	j.push(journalEntry{kind: kindNonce, account: account, aux: prev, flags: commitFlag(wasCommitted)})
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 
 func (j *journal) storageChange(account accounts.Address, key accounts.StorageKey, prevalue uint256.Int, wasCommitted bool) {
 	j.push(journalEntry{kind: kindStorage, account: account, key: key, value: prevalue, flags: commitFlag(wasCommitted)})
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 
@@ -240,6 +249,7 @@ func (j *journal) codeChange(account accounts.Address, prevcode []byte, prevhash
 		extra = &journalExtra{prevcode: prevcode, prevhash: prevhash}
 	}
 	j.push(journalEntry{kind: kindCode, account: account, flags: commitFlag(wasCommitted), extra: extra})
+	mcHit(mcJ)
 	j.dirties[account]++
 	return &j.entries[len(j.entries)-1]
 }
@@ -250,6 +260,7 @@ func (j *journal) refundChange(prev uint64) {
 
 func (j *journal) touchAccount(account accounts.Address, wasCommitted bool, prev uint256.Int) {
 	j.push(journalEntry{kind: kindTouch, account: account, value: prev, flags: commitFlag(wasCommitted)})
+	mcHit(mcJ)
 	j.dirties[account]++
 }
 

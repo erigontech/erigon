@@ -106,6 +106,7 @@ func (al *accessList) dropMemo() {
 
 // ContainsAddress returns true if the address is in the access list.
 func (al *accessList) ContainsAddress(address accounts.Address) bool {
+	mcHit(mcAL)
 	_, ok := al.addresses[address]
 	return ok
 }
@@ -113,6 +114,8 @@ func (al *accessList) ContainsAddress(address accounts.Address) bool {
 // Contains checks if a slot within an account is present in the access list, returning
 // separate flags for the presence of the account and the slot respectively.
 func (al *accessList) Contains(address accounts.Address, slot accounts.StorageKey) (addressPresent bool, slotPresent bool) {
+	mcHit(mcAL)
+	mcHit(mcAL)
 	if al.lastSlots != nil && al.lastAddr == address {
 		if slot == al.lastWarmSlot {
 			return true, true
@@ -146,6 +149,7 @@ func (al *accessList) Copy() *accessList {
 // AddAddress adds an address to the access list, and returns 'true' if the operation
 // caused a change (addr was not previously in the list).
 func (al *accessList) AddAddress(address accounts.Address) bool {
+	mcHit(mcAL)
 	if _, present := al.addresses[address]; present {
 		return false
 	}
@@ -159,6 +163,7 @@ func (al *accessList) AddAddress(address accounts.Address) bool {
 // - slot added
 // For any 'true' value returned, a corresponding journal entry must be made.
 func (al *accessList) AddSlot(address accounts.Address, slot accounts.StorageKey) (addrChange bool, slotChange bool) {
+	mcHit(mcAL)
 	if al.lastSlots != nil && al.lastAddr == address {
 		if slot == al.lastWarmSlot {
 			return false, false
@@ -177,6 +182,8 @@ func (al *accessList) AddSlot(address accounts.Address, slot accounts.StorageKey
 }
 
 func (al *accessList) addSlotSlow(address accounts.Address, slot accounts.StorageKey) (addrChange bool, slotChange bool) {
+	mcHit(mcAL)
+	mcHit(mcAL)
 	idx, addrPresent := al.addresses[address]
 	if !addrPresent || idx == -1 {
 		// Address not present, or addr present but no slots yet.

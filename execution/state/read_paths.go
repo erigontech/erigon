@@ -90,6 +90,7 @@ func (ibs *IntraBlockState) originCodeDirect(addr accounts.Address) (accounts.Co
 // through the tracked code reader, so the comparison SetCode makes against it is covered
 // by an OCC read and resolves estimate cells like a normal read.
 func (ibs *IntraBlockState) codeSeed(addr accounts.Address, currentHash accounts.CodeHash) (accounts.Code, error) {
+	mcHit(mcJ)
 	if _, isDirty := ibs.journal.dirties[addr]; isDirty {
 		if vw, ok := ibs.writes.GetCode(addr); ok {
 			return vw.Val, nil
@@ -856,6 +857,7 @@ func warmSource(src ReadSource) bool { return src == MapRead || src == StorageRe
 // of it is a stable snapshot the read-once fast path can serve (own writes take
 // precedence and must go through the full path). Same gate as writeHit.
 func (ibs *IntraBlockState) warmReadable(addr accounts.Address) bool {
+	mcHit(mcJ)
 	_, dirty := ibs.journal.dirties[addr]
 	return !dirty
 }

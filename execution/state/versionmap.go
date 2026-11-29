@@ -397,6 +397,7 @@ func (vm *VersionMap) StoreOriginAccount(addr accounts.Address, acc *accounts.Ac
 
 // LoadOriginAccount returns the committed base account and whether it was seeded.
 func (vm *VersionMap) LoadOriginAccount(addr accounts.Address) (*accounts.Account, bool) {
+	mcHit(mcVMo)
 	m := vm.originAccounts.Load()
 	if m == nil {
 		return nil, false
@@ -411,6 +412,7 @@ func (vm *VersionMap) StoreOriginStorage(addr accounts.Address, key accounts.Sto
 
 // LoadOriginStorage returns the committed base slot value and whether it was seeded.
 func (vm *VersionMap) LoadOriginStorage(addr accounts.Address, key accounts.StorageKey) (uint256.Int, bool) {
+	mcHit(mcVMo)
 	m := vm.originStorage.Load()
 	if m == nil {
 		return uint256.Int{}, false
@@ -777,6 +779,7 @@ func flagFor(complete bool) statusFlag {
 // for the highest write strictly below txIdx and returns its value plus the depIdx and
 // (for a Done/Validated floor) incarnation. sel returns nil when the path is unset.
 func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AddressEntry) *btree.Map[int, *WriteCell[T]]) (val T, res ReadResult, ok bool) {
+	mcHit(mcVM)
 	res.depIdx = UnknownDep
 	res.incarnation = -1
 	if vm == nil {
@@ -949,6 +952,7 @@ type lifecycleVerdict struct {
 // (post-SELFDESTRUCT staleness) takes one lock instead of two. A never-written
 // account (no entry) reports LifecycleLive without locking.
 func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AddressEntry) *btree.Map[int, *WriteCell[T]]) (val T, res ReadResult, ok bool, life lifecycleVerdict) {
+	mcHit(mcVM)
 	res.depIdx = UnknownDep
 	res.incarnation = -1
 	life.state = LifecycleLive
