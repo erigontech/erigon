@@ -268,6 +268,8 @@ type VersionMap struct {
 	// nonEmpty latches before the first entry is taken: nothing removes entries.
 	nonEmpty atomic.Bool
 	HasBAL   bool // When true, all significant writes are pre-populated from BAL
+	// ProbeSkip, when set, makes validation and in-run dependencies ignore the reads it matches (measurement stub).
+	ProbeSkip func(txIdx int, addr accounts.Address, path AccountPath) bool
 	bal      types.BlockAccessList
 	// derivedRemovals holds the account and tx of each removal that SeedEmptyRemovals derives from
 	// bal and the pre-block state, where it seeds a deleted balance. Seeding writes it before
@@ -2402,6 +2404,9 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	// authoritative basis for every path except storage, which needs the wipe-aware
 	// liveStorageValue reader.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
+		if vm.ProbeSkip != nil && vm.ProbeSkip(txIdx, addr, path) {
+			return VersionValid
+		}
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}
@@ -2441,6 +2446,9 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 	}
 	for a, inner := range rs.storage {
+		if vm.ProbeSkip != nil && vm.ProbeSkip(txIdx, a, StoragePath) {
+			continue
+		}
 		quiet := vm.hasNoCells(a, StoragePath)
 		for k, tr := range inner {
 			if quiet && tr.Version.TxIndex == originIndex {

@@ -3693,6 +3693,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			be.runInc[i].Store(-1)
 		}
 		be.balofInit()
+		be.balofStub()
 	}
 
 	maxValidated := be.validateTasks.maxComplete()

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -280,8 +281,10 @@ func (t *TxTask) TxSender() (accounts.Address, error) {
 }
 
 // ChargesSenderAtValidation reports whether this run skips the sender charge (nonce, gas, value) and validation applies it.
+var StubNoValidationCharge = strings.Contains(dbg.EnvString("BALOF_STUB", ""), "chg")
+
 func (t *TxTask) ChargesSenderAtValidation(incarnation int) bool {
-	if incarnation != 0 || t.Config.Aura != nil || t.Rules().IsAmsterdam {
+	if StubNoValidationCharge || incarnation != 0 || t.Config.Aura != nil || t.Rules().IsAmsterdam {
 		return false
 	}
 	txn := t.Tx()

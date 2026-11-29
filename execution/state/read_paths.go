@@ -1590,6 +1590,9 @@ func (ibs *IntraBlockState) ReadStamp() (ReadStamp, bool) {
 // its run is cancelled: a call made after that fails, and each frame stops at its next jump. Writes made before a
 // frame stops are thrown away with the run.
 func (ibs *IntraBlockState) recordDepKey(dep int, addr accounts.Address, path AccountPath) {
+	if ibs.versionMap != nil && ibs.versionMap.ProbeSkip != nil && ibs.versionMap.ProbeSkip(ibs.txIndex, addr, path) {
+		return
+	}
 	ibs.recordDep(dep)
 	if ibs.dep == dep {
 		ibs.depAddr, ibs.depPath = addr, path

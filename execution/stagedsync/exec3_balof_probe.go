@@ -320,3 +320,24 @@ func (be *blockExecutor) balofValidated() []atomic.Int64 {
 	}
 	return be.balof.validated
 }
+
+var balofStubMask = func() (m uint32) {
+	for _, n := range strings.Split(dbg.EnvString("BALOF_STUB", ""), ",") {
+		for i, k := range balofNames {
+			if n == k && n != "chg" {
+				m |= 1 << i
+			}
+		}
+	}
+	return m
+}()
+
+func (be *blockExecutor) balofStub() {
+	if balofStubMask == 0 || be.versionMap == nil {
+		return
+	}
+	be.versionMap.ProbeSkip = func(txIdx int, addr accounts.Address, path state.AccountPath) bool {
+		tx := be.taskIndexOf(txIdx)
+		return tx > 0 && tx < len(be.tasks) && be.balofKeyClass(tx, addr, path)&balofStubMask != 0
+	}
+}
