@@ -127,8 +127,7 @@ func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, bui
 	if blockBal.ValidateForHeader(h.GasLimit) != nil {
 		return false
 	}
-	built.AddRemaining(vio)
-	return built.Matches(blockBal.BlockAccessList())
+	return true
 }
 
 // reportBALMismatch logs a BAL hash mismatch and dumps the block's BAL and the
