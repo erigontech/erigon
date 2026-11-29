@@ -394,7 +394,8 @@ func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
 		require.NoError(t, err)
 		defer tx.Rollback()
 		stats := mempoolWarmupStats{branchKeys: map[string]struct{}{string(from[:]): {}}}
-		return stats, walkMempoolV3Branches(ctx, tx, &stats, walked)
+		err = walkMempoolV3Branches(ctx, tx, &stats, walked)
+		return stats, err
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -417,7 +418,10 @@ type mempoolWarmupTrackedDB struct {
 }
 
 func (db *mempoolWarmupTrackedDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
-	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx)
+	return db.track(db.TemporalRoDB.BeginTemporalRo(ctx))
+}
+
+func (db *mempoolWarmupTrackedDB) track(tx kv.TemporalTx, err error) (kv.TemporalTx, error) {
 	if err != nil {
 		return nil, err
 	}
