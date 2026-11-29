@@ -100,7 +100,7 @@ func TestDownloadFailedIsRetried(t *testing.T) {
 	// A long canonical debounce isolates the retry under test: the
 	// canonical recompute also re-requests missing files, but only
 	// when a manifest arrives to trigger it.
-	o.canonicalDebounce = time.Hour
+	o.offeredDebounce = time.Hour
 	o.redownloadBackoff = 50 * time.Millisecond
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })

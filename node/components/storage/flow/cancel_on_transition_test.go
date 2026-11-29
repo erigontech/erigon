@@ -47,47 +47,12 @@ func captureSuperseded(t *testing.T, bus interface {
 	}
 }
 
-// P4-1: file in pending removed from canonical → DownloadSuperseded fires
-// (Provider will call downloader.Delete on this signal in production).
-func TestOrchestrator_CancelOnTransition_PendingRemovedFromCanonical_Fires(t *testing.T) {
-	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
-	getReqs := captureRequests(t, bus)
-	getCanc := captureSuperseded(t, bus)
-
-	// P1 alone: canonical = P1's set. Requests fire additively.
-	bus.Publish(PeerManifestReceived{
-		PeerID: "P1",
-		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
-			snapshot.DomainCommitment: {
-				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
-				fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1),
-			},
-		},
-	})
-	waitUntil(t, func() bool { return slices.Contains(getReqs(), "X.kv") }, 2*time.Second, "X.kv requested via P1 alone")
-	waitUntil(t, func() bool { _, ok := o.Canonical()["X.kv"]; return ok }, 2*time.Second, "X in canonical")
-
-	// P2 arrives without X → canonical shrinks; X is in pending.
-	bus.Publish(PeerManifestReceived{
-		PeerID: "P2",
-		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
-			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
-		},
-		// Declares it serves X's range too, so being silent about X is a
-		// disagreement rather than a range it never claimed.
-		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
-	})
-	waitUntil(t, func() bool { _, ok := o.Canonical()["X.kv"]; return !ok }, 2*time.Second, "X removed from canonical")
-
-	// DownloadSuperseded fires for X.
-	waitUntil(t, func() bool { return slices.Contains(getCanc(), "X.kv") }, 2*time.Second, "X.kv superseded event")
-}
-
-// P4-2: file NOT in pending removed from canonical → NO cancel fires.
+// P4-2: a file that leaves the offered set but was never pending fires no
+// cancel — there is nothing in flight to stop.
 func TestOrchestrator_CancelOnTransition_NonPendingRemoved_NoEvent(t *testing.T) {
 	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
 
-	// Seed X.kv as local already — haveLocally gate prevents adding to pending.
+	// X.kv is already local, so the haveLocally gate keeps it out of pending.
 	inv := o.storage.Inventory()
 	_ = inv.AddFile(&snapshot.FileEntry{
 		Domain: snapshot.DomainCommitment, FromStep: 2, ToStep: 3,
@@ -96,7 +61,6 @@ func TestOrchestrator_CancelOnTransition_NonPendingRemoved_NoEvent(t *testing.T)
 
 	getCanc := captureSuperseded(t, bus)
 
-	// P1 alone: canonical grows to include X, but X is local so pending stays empty for X.
 	bus.Publish(PeerManifestReceived{
 		PeerID: "P1",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
@@ -106,19 +70,16 @@ func TestOrchestrator_CancelOnTransition_NonPendingRemoved_NoEvent(t *testing.T)
 			},
 		},
 	})
-	waitUntil(t, func() bool { _, ok := o.Canonical()["X.kv"]; return ok }, 2*time.Second, "X in canonical")
+	waitUntil(t, func() bool { _, ok := o.Offered()["X.kv"]; return ok }, 2*time.Second, "X offered")
 
-	// P2 arrives without X → canonical drops X. Not-in-pending → no cancel.
+	// P1 rotates X out of its manifest — nobody serves it now.
 	bus.Publish(PeerManifestReceived{
-		PeerID: "P2",
+		PeerID: "P1",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
 			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
 		},
-		// Declares it serves X's range too, so being silent about X is a
-		// disagreement rather than a range it never claimed.
-		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
-	waitUntil(t, func() bool { _, ok := o.Canonical()["X.kv"]; return !ok }, 2*time.Second, "X removed from canonical")
+	waitUntil(t, func() bool { _, ok := o.Offered()["X.kv"]; return !ok }, 2*time.Second, "X no longer offered")
 
 	time.Sleep(100 * time.Millisecond)
 	require.NotContains(t, getCanc(), "X.kv",
@@ -143,11 +104,11 @@ func TestOrchestrator_CancelOnTransition_PeerDepartOrphansPending_Fires(t *testi
 		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return slices.Contains(getReqs(), "A.kv") }, 2*time.Second, "A.kv requested")
-	waitUntil(t, func() bool { _, ok := o.Canonical()["A.kv"]; return ok }, 2*time.Second, "canonical has A")
+	waitUntil(t, func() bool { _, ok := o.Offered()["A.kv"]; return ok }, 2*time.Second, "canonical has A")
 
 	// P1 departs → canonical shrinks to empty (no peers left).
 	bus.Publish(PeerDeparted{PeerID: "P1"})
-	waitUntil(t, func() bool { return len(o.Canonical()) == 0 }, 2*time.Second, "canonical drops A")
+	waitUntil(t, func() bool { return len(o.Offered()) == 0 }, 2*time.Second, "canonical drops A")
 
 	// Pending A must be cancelled.
 	waitUntil(t, func() bool { return slices.Contains(getCanc(), "A.kv") }, 2*time.Second, "supersede event for A")
@@ -189,6 +150,39 @@ func TestOrchestrator_CancelOnTransition_ReAdvertiseRerequests(t *testing.T) {
 		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
 	})
 	waitUntil(t, func() bool { return len(getReqs()) > initialReqCount }, 2*time.Second, "A re-requested after cancel")
-	waitUntil(t, func() bool { _, ok := o.Canonical()["A.kv"]; return ok }, 2*time.Second, "canonical restored to include A")
-	require.Contains(t, o.Canonical(), "A.kv")
+	waitUntil(t, func() bool { _, ok := o.Offered()["A.kv"]; return ok }, 2*time.Second, "canonical restored to include A")
+	require.Contains(t, o.Offered(), "A.kv")
+}
+
+// A peer that does not list a file is not a veto over it. One trusted peer
+// still offers X, and nothing has said X is off the chain's history, so the
+// download must continue — intersecting the connected peers would cancel it.
+func TestOrchestrator_CancelOnTransition_SilentPeerDoesNotSupersede(t *testing.T) {
+	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
+	getReqs := captureRequests(t, bus)
+	getCanc := captureSuperseded(t, bus)
+
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {
+				fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1),
+				fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1),
+			},
+		},
+	})
+	waitUntil(t, func() bool { return slices.Contains(getReqs(), "X.kv") }, 2*time.Second, "X.kv requested")
+
+	bus.Publish(PeerManifestReceived{
+		PeerID: "P2",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
+			snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
+		},
+		Coverage: map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}},
+	})
+
+	time.Sleep(150 * time.Millisecond)
+	require.NotContains(t, getCanc(), "X.kv",
+		"P1 still offers X — a second peer's silence must not cancel the fetch")
+	require.Contains(t, o.Offered(), "X.kv", "X is offered by P1")
 }

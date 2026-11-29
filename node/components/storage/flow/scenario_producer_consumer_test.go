@@ -17,6 +17,7 @@
 package flow
 
 import (
+	"encoding/hex"
 	"slices"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func (s *scenario) peerDepart(peerID string) {
 func (s *scenario) waitForCanonical(names ...string) {
 	s.t.Helper()
 	waitUntil(s.t, func() bool {
-		c := s.o.Canonical()
+		c := s.o.Offered()
 		if len(c) != len(names) {
 			return false
 		}
@@ -112,7 +113,7 @@ func (s *scenario) waitForCanonical(names ...string) {
 			}
 		}
 		return true
-	}, 2*time.Second, "canonical settles at expected set")
+	}, 2*time.Second, "offered settles at expected set")
 }
 
 func (s *scenario) waitForRequest(name string) {
@@ -149,11 +150,11 @@ func TestScenario_PublisherRotation_ConsumerCancelsRetired(t *testing.T) {
 	s.waitForCancel("X.kv")
 }
 
-// SCENARIO: only ONE publisher rotates; the other still advertises the
-// old file. Under file-identity quorum, the file drops out of canonical
-// as soon as unanimity breaks. Consumer cancels — even though one
-// publisher would still serve it.
-func TestScenario_PartialRotation_UnanimityRequirement(t *testing.T) {
+// SCENARIO: only ONE publisher rotates; the other still advertises the old
+// file. The file is still served, so the fetch continues — intersecting the
+// connected publishers would cancel a download that one of them would have
+// completed.
+func TestScenario_PartialRotation_RemainingPublisherKeepsItOffered(t *testing.T) {
 	s := newScenario(t)
 
 	s.producer("master", 0xA1, "A.kv", "X.kv")
@@ -161,22 +162,21 @@ func TestScenario_PartialRotation_UnanimityRequirement(t *testing.T) {
 	s.waitForCanonical("A.kv", "X.kv")
 	s.waitForRequest("X.kv")
 
-	// Only master rotates; archive still advertises X. Master still serves
-	// X's range, so dropping X is a disagreement, not a narrower claim.
+	// Only master rotates; archive still advertises X.
 	s.producerCovering("master", 0xA1, [2]uint64{0, 2}, "A.kv")
 
-	s.waitForCanonical("A.kv")
-	s.waitForCancel("X.kv")
+	time.Sleep(150 * time.Millisecond)
+	require.Contains(t, s.o.Offered(), "X.kv", "archive still serves X")
+	require.NotContains(t, s.cancels(), "X.kv")
 }
 
-// SCENARIO: bootstrap. Consumer starts with 0 peers → canonical empty.
-// First peer joins with {A, B} → canonical trivially becomes {A, B}
-// (single-peer quorum). Second peer joins with {A} only → canonical
-// shrinks to {A} (intersection); consumer cancels B.
-func TestScenario_Bootstrap_ProgressiveQuorum(t *testing.T) {
+// SCENARIO: bootstrap. Consumer starts with 0 peers → nothing offered. The
+// first peer joins with {A, B} and both are fetched. A second peer joining
+// with {A} alone adds nothing and takes nothing away — B is still served.
+func TestScenario_Bootstrap_SecondPeerAddsNothingAndRemovesNothing(t *testing.T) {
 	s := newScenario(t)
 
-	require.Empty(t, s.o.Canonical(), "start: canonical empty")
+	require.Empty(t, s.o.Offered(), "start: nothing offered")
 
 	s.producer("P1", 0xA1, "A.kv", "B.kv")
 	s.waitForCanonical("A.kv", "B.kv")
@@ -184,29 +184,36 @@ func TestScenario_Bootstrap_ProgressiveQuorum(t *testing.T) {
 	s.waitForRequest("B.kv")
 
 	s.producerCovering("P2", 0xA1, [2]uint64{0, 2}, "A.kv")
-	s.waitForCanonical("A.kv")
-	s.waitForCancel("B.kv")
+
+	time.Sleep(150 * time.Millisecond)
+	s.waitForCanonical("A.kv", "B.kv")
+	require.NotContains(t, s.cancels(), "B.kv")
 }
 
-// SCENARIO: content divergence. Two publishers advertise the same
-// filename but hash to different bytes. Divergence rejection excludes
-// the filename from canonical entirely; if it was in pending it gets
-// cancelled. Publishers that agree on other files keep those in
-// canonical.
-func TestScenario_ContentDivergence_ExcludedFromCanonical(t *testing.T) {
+// SCENARIO: content divergence. Two publishers advertise one filename with
+// different bytes. The ledger decides which binding is the chain's, so the
+// copy it names is the one fetched — even when the other publisher claimed
+// the name first.
+func TestScenario_ContentDivergence_LedgerPicksTheBinding(t *testing.T) {
 	s := newScenario(t)
 
-	// Both agree on A, disagree on X.
+	canonicalX := fe("X.kv", snapshot.DomainCommitment, 1, 2, 0xC2)
+	s.o.SetCanonicalOracle(func(name, hash string) bool {
+		if name != "X.kv" {
+			return true
+		}
+		return hash == hex.EncodeToString(canonicalX.TorrentHash[:])
+	})
+
+	// master claims X first, with the bytes the ledger does not accept.
 	s.producerDivergent("master", 0xA1, 0xC1, "A.kv", "X.kv")
 	s.producerDivergent("archive", 0xA1, 0xC2, "A.kv", "X.kv")
 
-	// A is unanimous → canonical + requested.
-	s.waitForCanonical("A.kv")
 	s.waitForRequest("A.kv")
-
-	// X was request via bootstrap-additive but is NOT in canonical due
-	// to hash divergence. Should be cancelled.
-	s.waitForCancel("X.kv")
+	waitUntil(t, func() bool {
+		x := s.o.Offered()["X.kv"]
+		return x != nil && x.TorrentHash == canonicalX.TorrentHash
+	}, 2*time.Second, "the ledger's binding for X is the one offered")
 }
 
 // SCENARIO: peer departure orphans a pending file that only that peer
@@ -287,6 +294,6 @@ func TestScenario_PeerFlap_ReconvergesCleanly(t *testing.T) {
 	s.producer("master", 0xA1, "A.kv")
 	s.waitForCanonical("A.kv")
 
-	require.Contains(t, s.o.Canonical(), "A.kv",
+	require.Contains(t, s.o.Offered(), "A.kv",
 		"re-connection restores full quorum with same canonical")
 }

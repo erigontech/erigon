@@ -48,29 +48,14 @@ func captureRequests(t *testing.T, bus interface {
 	}
 }
 
-// P3-4: after canonical has settled, a peer manifest with a file NOT
-// in canonical must NOT trigger a request. Split concern: cancel of
-// already-requested files that fall off canonical is Phase 4.
-func TestOrchestrator_CanonicalGate_PostSettleRejectsNonCanonicalFile(t *testing.T) {
+// A file a peer serves but the ledger does not recognise must not be
+// requested. Availability is not permission.
+func TestOrchestrator_CanonicalGate_LedgerRejectsUnknownFile(t *testing.T) {
 	o, bus := canonicalTestOrch(t, 20*time.Millisecond)
+	o.SetCanonicalOracle(func(name, _ string) bool { return name != "X.kv" })
 
-	// Establish canonical with {A.kv} — both peers agree, only A. Both
-	// declare they serve steps 0-3, so each is a voter on anything either
-	// one later advertises in that span.
-	m := map[snapshot.Domain][]*snapshot.FileEntry{
-		snapshot.DomainCommitment: {fe("A.kv", snapshot.DomainCommitment, 0, 1, 0xA1)},
-	}
-	cov := map[snapshot.Domain][2]uint64{snapshot.DomainCommitment: {0, 3}}
-	bus.Publish(PeerManifestReceived{PeerID: "P1", Domains: m, Coverage: cov})
-	bus.Publish(PeerManifestReceived{PeerID: "P2", Domains: m, Coverage: cov})
-	waitUntil(t, func() bool { return len(o.Canonical()) == 1 }, 2*time.Second, "canonical settled at {A}")
-
-	// Now record only NEW requests going forward — subscribe after settle.
 	getAll := captureRequests(t, bus)
 
-	// P1 re-sends its manifest but now WITH X.kv (gap file — P2 doesn't
-	// advertise it). Canonical stays at {A} because P2's set hasn't
-	// changed. X must NOT be requested.
 	bus.Publish(PeerManifestReceived{
 		PeerID: "P1",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
@@ -79,21 +64,17 @@ func TestOrchestrator_CanonicalGate_PostSettleRejectsNonCanonicalFile(t *testing
 				fe("X.kv", snapshot.DomainCommitment, 2, 3, 0xC1),
 			},
 		},
-		Coverage: cov,
 	})
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, func() bool { return slices.Contains(getAll(), "A.kv") }, 2*time.Second, "A.kv requested")
 
-	reqs := getAll()
-	for _, name := range reqs {
-		require.NotEqual(t, "X.kv", name,
-			"X.kv must NOT be requested — canonical excludes it (only P1 advertises)")
-	}
+	time.Sleep(100 * time.Millisecond)
+	require.NotContains(t, getAll(), "X.kv", "the ledger does not carry X.kv")
+	require.NotContains(t, o.Offered(), "X.kv")
 }
 
-// P3-5: bootstrap (no manifests received yet) → additive fallback lets the
-// first manifest's files be requested. Once quorum can form (any peer's
-// manifest recorded), canonical takes over.
-func TestOrchestrator_CanonicalGate_BootstrapAdditiveFallback(t *testing.T) {
+// With no ledger configured there is nothing to ask, so a trusted peer's
+// first manifest is fetched on its own word.
+func TestOrchestrator_CanonicalGate_NoLedgerTakesPeerAtItsWord(t *testing.T) {
 	o, bus := canonicalTestOrch(t, 10*time.Millisecond)
 	getAll := captureRequests(t, bus)
 
@@ -106,7 +87,7 @@ func TestOrchestrator_CanonicalGate_BootstrapAdditiveFallback(t *testing.T) {
 		},
 	})
 	waitUntil(t, func() bool {
-		_, ok := o.Canonical()["A.kv"]
+		_, ok := o.Offered()["A.kv"]
 		return ok
 	}, 2*time.Second, "canonical populates with A.kv")
 	waitUntil(t, func() bool {
@@ -135,7 +116,7 @@ func TestOrchestrator_CanonicalGate_LocalFileNotRerequested(t *testing.T) {
 		},
 	})
 	waitUntil(t, func() bool {
-		_, ok := o.Canonical()["A.kv"]
+		_, ok := o.Offered()["A.kv"]
 		return ok
 	}, 2*time.Second, "canonical contains A.kv")
 
@@ -167,7 +148,7 @@ func TestOrchestrator_CanonicalGate_ProducingLocallyNotRequested(t *testing.T) {
 		},
 	})
 	waitUntil(t, func() bool {
-		_, ok := o.Canonical()["A.kv"]
+		_, ok := o.Offered()["A.kv"]
 		return ok
 	}, 2*time.Second, "canonical contains A.kv")
 

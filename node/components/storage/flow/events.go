@@ -212,12 +212,11 @@ type PeerDeparted struct {
 	PeerID string
 }
 
-// CanonicalChanged fires when the orchestrator's canonical view (files
-// unanimously advertised by all trusted peers with matching hash)
-// transitions. Recompute is debounced so bursts of peer manifests
-// during a rotation window batch into one event where possible.
+// OfferedChanged fires when the set of files some trusted peer serves and
+// the ledger accepts transitions. Recompute is debounced so bursts of peer
+// manifests during a rotation window batch into one event where possible.
 // Added / Removed are keyed by file name.
-type CanonicalChanged struct {
+type OfferedChanged struct {
 	Added   []string
 	Removed []string
 }
@@ -273,11 +272,10 @@ type DownloadFailed struct {
 	Reason   string
 }
 
-// DownloadSuperseded fires when the orchestrator determines a pending
-// download is no longer needed: either it was dropped from the
-// canonical view (peers moved on) or its last advertising peer
-// departed. Provider subscribes and asks the downloader to drop the
-// torrent so the retry loop terminates.
+// DownloadSuperseded fires when a pending download is no longer wanted:
+// its last advertiser dropped it or departed, or the ledger stopped
+// accepting the binding. Provider subscribes and asks the downloader to
+// drop the torrent so the retry loop terminates.
 type DownloadSuperseded struct {
 	FileName string
 	Reason   string

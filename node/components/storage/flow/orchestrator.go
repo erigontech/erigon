@@ -135,7 +135,7 @@ type Orchestrator struct {
 	pending   map[string]*snapshot.FileEntry
 
 	// A failed download cannot tell "gone for good" — merged away by
-	// the publisher — from "in the canonical set but not served yet",
+	// the publisher — from "canonical but not served yet",
 	// so a file a peer still claims is re-requested on a widening
 	// backoff instead of being abandoned. Guarded by peerMu.
 	redownloadBackoff  time.Duration
@@ -146,29 +146,24 @@ type Orchestrator struct {
 	// advertises — keyed by peerID, valued by (filename → entry). Each
 	// PeerManifestReceived replaces the peer's entry (peers publish
 	// self-contained snapshots, not diffs). Untrusted peers do not
-	// enter this map. PeerDeparted removes the peer's entry. Consumed
-	// by canonical computation.
+	// enter this map. PeerDeparted removes the peer's entry.
 	peerManifests map[string]map[string]*snapshot.FileEntry
 
-	// canonicalOracle answers whether a (name, hex hash) binding is canonical
-	// per the node's ledger — genesis v0 plus quorum-promoted entries. When it
-	// is set the gate asks it instead of re-deriving canonicity from connected
-	// peers, which is only ever a partial view of the network. Nil until a
-	// genesis has been pinned, and the live-intersection rule stands in.
+	// canonicalOracle answers whether a (name, hex hash) binding belongs to
+	// the chain's history, per the node's ledger — genesis v0 plus the
+	// entries quorum has promoted. Canonicity is never derived from the
+	// connected peers, which are only ever a sample of the network. Nil
+	// only where no ledger is configured, and then a trusted peer's offer
+	// stands on its own.
 	canonicalOracle func(name, hash string) bool
 
-	// peerCoverage records the step range each trusted peer serves per
-	// domain, so a quorum can be scoped to the peers qualified to vote on
-	// a range. Kept in step with peerManifests.
-	peerCoverage map[string]map[snapshot.Domain][2]uint64
-
-	// canonical is the file set unanimously advertised by all trusted
-	// peers with matching hash. Recomputed via recomputeCanonical
-	// (debounced by canonicalDebounce after each PeerManifestReceived
-	// / PeerDeparted). CanonicalChanged fires with the diff on transition.
-	canonical         map[string]*snapshot.FileEntry
-	canonicalDebounce time.Duration
-	canonicalTimer    *time.Timer
+	// offered is what some trusted peer currently serves AND the ledger
+	// accepts. Recomputed via recomputeOffered (debounced by
+	// offeredDebounce after each PeerManifestReceived / PeerDeparted).
+	// OfferedChanged fires with the diff on transition.
+	offered         map[string]*snapshot.FileEntry
+	offeredDebounce time.Duration
+	offeredTimer    *time.Timer
 
 	// Phased scheduling: state-domain files are requested first; block
 	// files are held in blocksQueued until the last state download
@@ -268,72 +263,71 @@ type Orchestrator struct {
 	proofVerifier ProofRootVerifier
 }
 
-// defaultCanonicalDebounce batches bursts of peer manifests within a
-// rotation window into a single canonical recompute. Long enough to
-// absorb sub-second inter-peer skew; short enough to keep canonical
-// responsive under normal cadence.
-const defaultCanonicalDebounce = 3 * time.Second
+// defaultOfferedDebounce batches bursts of peer manifests within a
+// rotation window into a single recompute. Long enough to absorb
+// sub-second inter-peer skew; short enough to track the swarm under
+// normal cadence.
+const defaultOfferedDebounce = 3 * time.Second
 
 // defaultPostIndexedRecheck bounds how long a dropped inventory ChangeSet can
 // delay the post-Indexed gate.
 const defaultPostIndexedRecheck = 5 * time.Second
 
-// SetCanonicalDebounce overrides the default canonical-recompute
-// debounce. Must be called before Start. Tests use tiny values (tens of
-// milliseconds) for fast convergence; production leaves the default.
-func (o *Orchestrator) SetCanonicalDebounce(d time.Duration) {
+// SetOfferedDebounce overrides the default recompute debounce. Must be
+// called before Start. Tests use tiny values (tens of milliseconds) for
+// fast convergence; production leaves the default.
+func (o *Orchestrator) SetOfferedDebounce(d time.Duration) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if d > 0 {
-		o.canonicalDebounce = d
+		o.offeredDebounce = d
 	}
 }
 
-// SetCanonicalOracle installs the ledger lookup the download gate prefers.
+// SetCanonicalOracle installs the ledger the download gate asks. Without
+// one the orchestrator cannot tell canonical from merely offered, and
+// takes a trusted peer's offer at face value.
 func (o *Orchestrator) SetCanonicalOracle(fn func(name, hash string) bool) {
 	o.peerMu.Lock()
 	defer o.peerMu.Unlock()
 	o.canonicalOracle = fn
 }
 
-// Canonical returns a snapshot of the file entries unanimously
-// advertised by all trusted peers with matching hash. The returned map
-// is a clone; callers may mutate without affecting orchestrator state.
-// An empty map means no quorum has formed (zero trusted peers, or the
-// intersection is currently empty).
-func (o *Orchestrator) Canonical() map[string]*snapshot.FileEntry {
+// Offered returns the file entries some trusted peer currently serves and
+// the ledger accepts. The returned map is a clone; callers may mutate it
+// without affecting orchestrator state. Empty means no trusted peer is
+// advertising anything this node is allowed to fetch.
+func (o *Orchestrator) Offered() map[string]*snapshot.FileEntry {
 	o.peerMu.RLock()
 	defer o.peerMu.RUnlock()
-	return maps.Clone(o.canonical)
+	return maps.Clone(o.offered)
 }
 
-// scheduleCanonicalRecompute (re)arms the debounce timer. On fire it
-// runs recomputeCanonical. Timer is reset on each subsequent call so a
+// scheduleOfferedRecomputeLocked (re)arms the debounce timer. On fire it
+// runs recomputeOffered. Timer is reset on each subsequent call so a
 // burst of peer manifests batches into one recompute. Must be called
 // with peerMu held.
-func (o *Orchestrator) scheduleCanonicalRecomputeLocked() {
-	if o.canonicalTimer != nil {
-		o.canonicalTimer.Stop()
+func (o *Orchestrator) scheduleOfferedRecomputeLocked() {
+	if o.offeredTimer != nil {
+		o.offeredTimer.Stop()
 	}
-	o.canonicalTimer = time.AfterFunc(o.canonicalDebounce, o.recomputeCanonical)
+	o.offeredTimer = time.AfterFunc(o.offeredDebounce, o.recomputeOffered)
 }
 
-// recomputeCanonical intersects all trusted peers' manifests by file
-// name, then verifies TorrentHash matches across all advertisers.
-// Files with a divergent hash are excluded (divergence rejection).
-// Publishes CanonicalChanged if the resulting set differs from the
-// prior canonical, and DownloadSuperseded for each removed file that
-// was in the pending set (so the Downloader can drop the torrent
-// rather than retry indefinitely against peers that no longer serve it).
-func (o *Orchestrator) recomputeCanonical() {
+// recomputeOffered re-derives what the swarm serves and the ledger
+// accepts. Publishes OfferedChanged on a transition, and
+// DownloadSuperseded for each removed file that was still pending, so the
+// Downloader drops the torrent rather than retrying against peers that no
+// longer serve it.
+func (o *Orchestrator) recomputeOffered() {
 	o.peerMu.Lock()
-	next := computeCanonicalLocked(o.peerManifests, o.peerCoverage)
-	prev := o.canonical
-	added, removed := diffCanonical(prev, next)
-	o.canonical = next
+	next := o.computeOfferedLocked()
+	prev := o.offered
+	added, removed := diffEntries(prev, next)
+	o.offered = next
 	cancels := collectSupersededPendingLocked(o.pending, next)
 	for _, name := range cancels {
 		delete(o.pending, name)
@@ -342,7 +336,7 @@ func (o *Orchestrator) recomputeCanonical() {
 		}
 	}
 	// After cancels have freed the coverage those narrower files held,
-	// re-request added-to-canonical files that a fresh requestGapsFor
+	// re-request newly offered files that a fresh requestGapsFor
 	// would now admit. Handles the merge-transition case where the
 	// added wider file was previously skipped as covered by the
 	// narrower files sitting in pending.
@@ -376,10 +370,10 @@ func (o *Orchestrator) recomputeCanonical() {
 		if merges := detectMergeTransitions(added, removed, next, prev); len(merges) > 0 {
 			o.log.Info("[flow] merge-transition detected", "count", len(merges), "first", merges[0])
 		}
-		o.bus.Publish(CanonicalChanged{Added: added, Removed: removed})
+		o.bus.Publish(OfferedChanged{Added: added, Removed: removed})
 	}
 	for _, name := range cancels {
-		o.bus.Publish(DownloadSuperseded{FileName: name, Reason: "not-in-canonical"})
+		o.bus.Publish(DownloadSuperseded{FileName: name, Reason: "no-longer-offered"})
 	}
 	for _, entry := range toRequest {
 		o.bus.Publish(DownloadRequested{
@@ -426,21 +420,19 @@ func detectMergeTransitions(
 	return merges
 }
 
-// collectSupersededPendingLocked returns the names of pending files
-// absent from the current canonical set. Runs on every canonical
-// recompute — once canonical excludes a name, the file is no longer
-// authoritative for us and continuing to fetch it wastes work and
+// collectSupersededPendingLocked returns the names of pending files no
+// longer offered. Continuing to fetch a file nobody serves wastes work and
 // blocks statePending from draining.
 func collectSupersededPendingLocked(
 	pending map[string]*snapshot.FileEntry,
-	canonical map[string]*snapshot.FileEntry,
+	offered map[string]*snapshot.FileEntry,
 ) []string {
 	if len(pending) == 0 {
 		return nil
 	}
 	var cancels []string
 	for name := range pending {
-		if _, ok := canonical[name]; !ok {
+		if _, ok := offered[name]; !ok {
 			cancels = append(cancels, name)
 		}
 	}
@@ -448,124 +440,41 @@ func collectSupersededPendingLocked(
 	return cancels
 }
 
-// isCanonicalForDownloadLocked gates a fetch on canonicity. With a ledger the
-// question is already answered durably, so it is asked directly; the entry
-// reaching us from a peer manifest is the availability half. Without one there
-// is no anchor to consult and the live intersection stands in, which is wrong
-// in both directions — it erases complementary peers and trusts a lone stale
-// one — but it is the only gate an unanchored node has.
-func (o *Orchestrator) isCanonicalForDownloadLocked(entry *snapshot.FileEntry, gateOnCanonical bool) bool {
-	if o.canonicalOracle != nil {
-		return o.canonicalOracle(entry.Name, hex.EncodeToString(entry.TorrentHash[:]))
-	}
-	return !gateOnCanonical || isUnanimouslyAdvertisedLocked(entry, o.peerManifests, o.peerCoverage)
-}
-
-// isUnanimouslyAdvertisedLocked reports whether every peer whose manifest
-// we've seen currently advertises entry.Name with the same TorrentHash.
-// One divergent hash or one missing peer → false. Used by requestGapsFor
-// to gate downloads on live quorum without waiting for the debounced
-// canonical recompute.
-func isUnanimouslyAdvertisedLocked(entry *snapshot.FileEntry, peerManifests map[string]map[string]*snapshot.FileEntry, peerCoverage map[string]map[snapshot.Domain][2]uint64) bool {
-	if entry == nil || len(peerManifests) == 0 {
+// isCanonicalForDownloadLocked asks the ledger whether this binding belongs
+// to the chain's history. The entry reached us from a trusted peer's manifest,
+// so availability is already answered; canonicity never is, by anything the
+// connected peers can be made to say. Where no ledger is configured there is
+// nothing to ask and a trusted peer's offer stands on its own.
+func (o *Orchestrator) isCanonicalForDownloadLocked(entry *snapshot.FileEntry) bool {
+	if entry == nil {
 		return false
 	}
-	voters := 0
-	for peerID, files := range peerManifests {
-		if !votesOn(peerCoverage[peerID], entry) {
-			continue
-		}
-		voters++
-		other, ok := files[entry.Name]
-		if !ok {
-			return false
-		}
-		if other.TorrentHash != entry.TorrentHash {
-			return false
-		}
-	}
-	return voters > 0
-}
-
-// effectiveCoverage is what the peer declared, falling back to the ranges it
-// advertises. A peer that declares nothing is taken at the word of its own
-// manifest rather than being excluded from every quorum.
-func effectiveCoverage(e PeerManifestReceived) map[snapshot.Domain][2]uint64 {
-	cov := make(map[snapshot.Domain][2]uint64, len(e.Domains))
-	for domain, entries := range e.Domains {
-		if declared, ok := e.Coverage[domain]; ok && declared != [2]uint64{} {
-			cov[domain] = declared
-			continue
-		}
-		var span [2]uint64
-		seen := false
-		for _, entry := range entries {
-			// Coverage is defined by the domain primary; the history and
-			// index files align to the same ranges but do not extend them.
-			if entry == nil || entry.Kind != snapshot.KindKV {
-				continue
-			}
-			if !seen || entry.FromStep < span[0] {
-				span[0] = entry.FromStep
-			}
-			if !seen || entry.ToStep > span[1] {
-				span[1] = entry.ToStep
-			}
-			seen = true
-		}
-		if seen {
-			cov[domain] = span
-		}
-	}
-	return cov
-}
-
-// votesOn reports whether a peer with this coverage is in the quorum for
-// entry. A quorum is taken among the peers that serve the range, so a peer
-// whose coverage excludes it was never qualified to vote and its silence
-// cannot veto. Files outside the domain axis keep the whole-population rule.
-func votesOn(coverage map[snapshot.Domain][2]uint64, entry *snapshot.FileEntry) bool {
-	if entry.Domain == "" || len(coverage) == 0 {
+	if o.canonicalOracle == nil {
 		return true
 	}
-	span, ok := coverage[entry.Domain]
-	if !ok {
-		return false
-	}
-	return span[0] <= entry.FromStep && entry.ToStep <= span[1]
+	return o.canonicalOracle(entry.Name, hex.EncodeToString(entry.TorrentHash[:]))
 }
 
-// computeCanonicalLocked builds the canonical set from per-peer manifests.
-// Zero trusted peers → empty canonical. One trusted peer → its manifest
-// (trivial quorum). More peers → intersection by name, with hash-match
-// gate rejecting divergent-hash files.
-func computeCanonicalLocked(peerManifests map[string]map[string]*snapshot.FileEntry, peerCoverage map[string]map[snapshot.Domain][2]uint64) map[string]*snapshot.FileEntry {
-	out := make(map[string]*snapshot.FileEntry)
-	if len(peerManifests) == 0 {
-		return out
-	}
-	// Every name any peer advertises is a candidate: a range only one peer
-	// serves still has a quorum, its own. Seeding from a single peer would
-	// lose the other peer's ranges entirely.
-	candidates := make(map[string]*snapshot.FileEntry)
-	for _, files := range peerManifests {
-		for name, entry := range files {
-			if _, dup := candidates[name]; !dup {
-				candidates[name] = entry
-			}
+// computeOfferedLocked is what some trusted peer still serves and the ledger
+// still accepts. A claim kept alive only by an in-flight download has no
+// advertiser left and is not offered.
+func (o *Orchestrator) computeOfferedLocked() map[string]*snapshot.FileEntry {
+	out := make(map[string]*snapshot.FileEntry, len(o.peerFiles))
+	for name, claim := range o.peerFiles {
+		if claim == nil || claim.entry == nil || len(claim.peers) == 0 {
+			continue
 		}
-	}
-	for name, entry := range candidates {
-		if isUnanimouslyAdvertisedLocked(entry, peerManifests, peerCoverage) {
-			out[name] = entry
+		if !o.isCanonicalForDownloadLocked(claim.entry) {
+			continue
 		}
+		out[name] = claim.entry
 	}
 	return out
 }
 
-// diffCanonical returns names added and removed between the prior and
-// next canonical maps. Sorted for deterministic event payloads.
-func diffCanonical(prev, next map[string]*snapshot.FileEntry) (added, removed []string) {
+// diffEntries returns names added and removed between the prior and next
+// entry maps. Sorted for deterministic event payloads.
+func diffEntries(prev, next map[string]*snapshot.FileEntry) (added, removed []string) {
 	for name := range next {
 		if _, ok := prev[name]; !ok {
 			added = append(added, name)
@@ -748,9 +657,8 @@ func NewWithStorage(bus event.EventBus, storage Storage, logger log.Logger) *Orc
 		redownloadTimers:   make(map[string]*time.Timer),
 		redownloadAttempts: make(map[string]int),
 		peerManifests:      make(map[string]map[string]*snapshot.FileEntry),
-		peerCoverage:       make(map[string]map[snapshot.Domain][2]uint64),
-		canonical:          make(map[string]*snapshot.FileEntry),
-		canonicalDebounce:  defaultCanonicalDebounce,
+		offered:            make(map[string]*snapshot.FileEntry),
+		offeredDebounce:    defaultOfferedDebounce,
 		stateDomainsSeen:   make(map[snapshot.Domain]struct{}),
 		phase1Files:        make(map[string]struct{}),
 	}
@@ -924,7 +832,7 @@ func (o *Orchestrator) onPeerManifestReceived(e PeerManifestReceived) {
 
 	// Record the peer's current view — self-replacing snapshot semantics.
 	// Untrusted peers are excluded so an untrusted advertiser cannot
-	// pollute the canonical intersection.
+	// pollute what this node believes the swarm serves.
 	if o.trust == nil || o.trust.Trusted(e.PeerID) {
 		files := make(map[string]*snapshot.FileEntry, totalEntries)
 		for _, entries := range e.Domains {
@@ -956,8 +864,8 @@ func (o *Orchestrator) onPeerManifestReceived(e PeerManifestReceived) {
 		}
 		o.peerMu.Lock()
 		o.peerManifests[e.PeerID] = files
-		o.peerCoverage[e.PeerID] = effectiveCoverage(e)
-		o.scheduleCanonicalRecomputeLocked()
+		o.dropStaleClaimsLocked(e.PeerID, files)
+		o.scheduleOfferedRecomputeLocked()
 		o.peerMu.Unlock()
 	}
 
@@ -1147,13 +1055,6 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 	// re-fetched whole, so holding the name is not enough to skip it.
 	stale := staleCoordinates(peerEntries, o.heldHashes(domain))
 	o.peerMu.Lock()
-	// Canonical gate against the LIVE intersection: file must be
-	// advertised by every trusted peer with matching hash. Using the
-	// live check (not the debounce-lagged o.canonical) admits merge-
-	// transition wider files the moment every peer has published them,
-	// without waiting for recompute. Bootstrap (zero peers with a
-	// manifest, first-time) still falls back to additive behaviour.
-	gateOnCanonical := len(o.peerManifests) > 0
 	for _, entry := range peerEntries {
 		eligibleForPhase1 := domain != "" || entry.Kind != snapshot.KindCaplin
 		if o.haveLocally(domain, entry.Name) && !coordinateIsStale(stale, entry.Name) {
@@ -1169,7 +1070,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 		if inv != nil && inv.IsProducing(entry.Name) {
 			continue
 		}
-		if !o.isCanonicalForDownloadLocked(entry, gateOnCanonical) {
+		if !o.isCanonicalForDownloadLocked(entry) {
 			continue
 		}
 		role := fileRole(entry.Name)
@@ -1619,16 +1520,20 @@ func (o *Orchestrator) PeerFilesCount() int {
 }
 
 // recordPeerClaimLocked adds peerID's claim for entry. Caller must hold
-// o.peerMu. The first claim wires up the file shape; subsequent claims
-// only add to the peer set (entries are immutable here — the orchestrator
-// trusts that two honest advertisers of the same name agree on the
-// shape; mismatches are a validation-phase concern).
+// o.peerMu. The first claim wires up the file shape and subsequent claims
+// only add to the peer set, since two honest advertisers of one name agree
+// on its shape. Where they do not, the ledger breaks the tie: a canonical
+// binding replaces a shape the ledger does not accept, so the first peer to
+// advertise a divergent copy cannot keep the real one from being fetched.
 func (o *Orchestrator) recordPeerClaimLocked(entry *snapshot.FileEntry, peerID, generation string) {
 	claim, ok := o.peerFiles[entry.Name]
 	if !ok {
 		o.warnOnMixedGeneration(entry, generation)
 		claim = &peerFileClaim{entry: entry, peers: map[string]struct{}{}, generation: generation}
 		o.peerFiles[entry.Name] = claim
+	} else if claim.entry.TorrentHash != entry.TorrentHash &&
+		!o.isCanonicalForDownloadLocked(claim.entry) && o.isCanonicalForDownloadLocked(entry) {
+		claim.entry = entry
 	}
 	if generation != "" && claim.generation != generation {
 		o.warnOnMixedGeneration(entry, generation)
@@ -1636,6 +1541,31 @@ func (o *Orchestrator) recordPeerClaimLocked(entry *snapshot.FileEntry, peerID, 
 	}
 	if peerID != "" {
 		claim.peers[peerID] = struct{}{}
+	}
+}
+
+// dropStaleClaimsLocked removes peerID from the claims for files its latest
+// manifest no longer advertises. Manifests replace rather than accumulate, so
+// a name the peer dropped is a name it no longer serves; a claim left behind
+// would keep a file offered that nobody holds. A claim whose last advertiser
+// goes while a download is in flight is kept so onDownloadComplete can still
+// resolve the file shape.
+func (o *Orchestrator) dropStaleClaimsLocked(peerID string, current map[string]*snapshot.FileEntry) {
+	for name, claim := range o.peerFiles {
+		if _, still := current[name]; still {
+			continue
+		}
+		if _, had := claim.peers[peerID]; !had {
+			continue
+		}
+		delete(claim.peers, peerID)
+		if len(claim.peers) > 0 {
+			continue
+		}
+		if _, inflight := o.pending[name]; inflight {
+			continue
+		}
+		delete(o.peerFiles, name)
 	}
 }
 
@@ -1652,8 +1582,7 @@ func (o *Orchestrator) onPeerDeparted(e PeerDeparted) {
 	defer o.peerMu.Unlock()
 	if _, existed := o.peerManifests[e.PeerID]; existed {
 		delete(o.peerManifests, e.PeerID)
-		delete(o.peerCoverage, e.PeerID)
-		o.scheduleCanonicalRecomputeLocked()
+		o.scheduleOfferedRecomputeLocked()
 	}
 	for name, claim := range o.peerFiles {
 		if _, had := claim.peers[e.PeerID]; !had {
