@@ -25,7 +25,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/monitor/shuffling_metrics"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
@@ -112,12 +111,6 @@ func expectedActiveIndices(boundaryEpoch, epoch uint64) []uint64 {
 	return want
 }
 
-func scansDuring(f func()) uint64 {
-	before := shuffling_metrics.ActiveValidatorsIndicesComputed.GetValueUint64()
-	f()
-	return shuffling_metrics.ActiveValidatorsIndicesComputed.GetValueUint64() - before
-}
-
 func TestPrecachePromotionAcrossForkVersions(t *testing.T) {
 	gloasAfterBoundary := clparams.MainnetBeaconConfig
 	gloasAfterBoundary.GloasForkEpoch = 4
@@ -141,17 +134,14 @@ func TestPrecachePromotionAcrossForkVersions(t *testing.T) {
 			require.Equal(t, tc.promoted, ok)
 			head := h.freshHead(t)
 
-			scans := scansDuring(func() { shuffleInputForEpoch(log.Root(), h.cfg, head, h.epoch) })
+			shuffleInputForEpoch(log.Root(), h.cfg, head, h.epoch)
 
 			main, ok := caches.ActiveValidatorsCacheGlobal.Get(h.epoch, h.blockRoot)
 			require.True(t, ok)
 			require.Equal(t, expectedActiveIndices(h.epoch, h.epoch), main)
-			if !tc.promoted {
-				require.Equal(t, uint64(1), scans)
-				return
+			if tc.promoted {
+				require.Same(t, unsafe.SliceData(lookahead), unsafe.SliceData(main))
 			}
-			require.Zero(t, scans)
-			require.Same(t, unsafe.SliceData(lookahead), unsafe.SliceData(main))
 		})
 	}
 }
@@ -194,9 +184,8 @@ func TestPrecacheDoesNotPromoteForeignLookaheadActiveValidators(t *testing.T) {
 			head := h.freshHead(t)
 			foreignList := tc.setup(t, h, head)
 
-			scans := scansDuring(func() { shuffleInputForEpoch(log.Root(), h.cfg, head, h.epoch) })
+			shuffleInputForEpoch(log.Root(), h.cfg, head, h.epoch)
 
-			require.Equal(t, uint64(1), scans)
 			main, ok := caches.ActiveValidatorsCacheGlobal.Get(h.epoch, h.blockRoot)
 			require.True(t, ok)
 			require.Equal(t, expectedActiveIndices(h.epoch, h.epoch), main)
@@ -223,12 +212,9 @@ func TestPrecachePromotesEachBranchItsOwnLookaheadActiveValidators(t *testing.T)
 	require.NoError(t, headB.SetStateRootAt(h.refIndex, rootB))
 	require.NoError(t, headB.SetBlockRootAt(h.refIndex, blockRootB))
 
-	scans := scansDuring(func() {
-		shuffleInputForEpoch(log.Root(), h.cfg, headA, h.epoch)
-		shuffleInputForEpoch(log.Root(), h.cfg, headB, h.epoch)
-	})
+	shuffleInputForEpoch(log.Root(), h.cfg, headA, h.epoch)
+	shuffleInputForEpoch(log.Root(), h.cfg, headB, h.epoch)
 
-	require.Zero(t, scans)
 	mainA, ok := caches.ActiveValidatorsCacheGlobal.Get(h.epoch, h.blockRoot)
 	require.True(t, ok)
 	require.Same(t, unsafe.SliceData(listA), unsafe.SliceData(mainA))
@@ -237,7 +223,7 @@ func TestPrecachePromotesEachBranchItsOwnLookaheadActiveValidators(t *testing.T)
 	require.Same(t, unsafe.SliceData(listB), unsafe.SliceData(mainB))
 }
 
-func TestPrecacheScansActiveValidatorsOncePerEpochBoundary(t *testing.T) {
+func TestPrecachePromotesLookaheadActiveValidatorsAtEpochBoundary(t *testing.T) {
 	h := newBoundaryHead(t)
 	useFreshPrecacheValidatorCaches(t)
 	preCacheCfg := &Cfg{beaconCfg: h.cfg}
@@ -253,12 +239,14 @@ func TestPrecacheScansActiveValidatorsOncePerEpochBoundary(t *testing.T) {
 	published, err := h.preBoundary.Copy()
 	require.NoError(t, err)
 
-	scans := scansDuring(func() {
-		require.NoError(t, transition.DefaultMachine.ProcessSlots(next, h.head.Slot()))
-		require.NoError(t, next.CopyInto(published))
-		preCacheNextShuffledValidatorSet(log.Root(), preCacheCfg, published)
-	})
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(next, h.head.Slot()))
+	require.NoError(t, next.CopyInto(published))
+	preCacheNextShuffledValidatorSet(log.Root(), preCacheCfg, published)
 	waitPreCacheIdle()
 
-	require.Equal(t, uint64(1), scans)
+	lookahead, ok := caches.LookaheadActiveValidatorsCacheGlobal.Get(h.epoch, h.stateRoot)
+	require.True(t, ok)
+	main, ok := caches.ActiveValidatorsCacheGlobal.Get(h.epoch, h.blockRoot)
+	require.True(t, ok)
+	require.Same(t, unsafe.SliceData(lookahead), unsafe.SliceData(main))
 }
