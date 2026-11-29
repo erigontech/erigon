@@ -895,6 +895,11 @@ func newGraphQLHandler(cfg *httpcfg.HttpCfg, graphQLSrv http.Handler, rpcConcurr
 
 func createHandler(cfg *httpcfg.HttpCfg, apiList []rpc.API, httpHandler http.Handler, wsHandler http.Handler, graphQLHandler http.Handler, jwtSecret []byte) (http.Handler, error) {
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpT0 := time.Now()
+		defer func() {
+			t1 := time.Now()
+			go log.Info("[np-split] http", "entryUs", httpT0.UnixMicro(), "endUs", t1.UnixMicro(), "bytes", r.ContentLength)
+		}()
 		if cfg.GraphQLEnabled && graphQLHandler != nil && graphql.ProcessGraphQLcheckIfNeeded(graphQLHandler, w, r) {
 			return
 		}
