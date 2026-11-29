@@ -46,7 +46,10 @@ type warmupStorageReadDB struct {
 }
 
 func (db warmupStorageReadDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
-	tx, err := db.TemporalRwDB.BeginTemporalRo(ctx)
+	return db.wrap(db.TemporalRwDB.BeginTemporalRo(ctx))
+}
+
+func (db warmupStorageReadDB) wrap(tx kv.TemporalTx, err error) (kv.TemporalTx, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -102,8 +105,9 @@ func TestMempoolWarmupReadsStorageAtNextAmsterdamSlot(t *testing.T) {
 
 	select {
 	case key := <-keys:
-		want := append(to[:], make([]byte, 32)...)
-		want[len(want)-1] = 20
+		var slot common.Hash
+		slot[len(slot)-1] = 20
+		want := append(bytes.Clone(to[:]), slot[:]...)
 		require.Equal(t, want, key, "SLOTNUM should resolve to the predicted child slot")
 	case <-time.After(time.Second):
 		t.Fatal("warmup did not read contract storage")
