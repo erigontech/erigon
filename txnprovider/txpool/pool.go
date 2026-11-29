@@ -1730,9 +1730,9 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 	}
 }
 
-// Each admission stays at its original input index through preparation, insertion
-// and promotion. Keeping the installed entry ties an eviction to the input that
-// added it, even when another input has the same hash.
+// Each request owns its admission records. They stay at their original input
+// indices through preparation, insertion and promotion. Keeping the installed
+// entry ties an eviction to the input that added it, even when inputs share a hash.
 type txnAdmission struct {
 	txn              *TxnSlot
 	sender           common.Address
@@ -1740,6 +1740,7 @@ type txnAdmission struct {
 	frame            frameValidationResult
 	installed        *metaTxn
 	reason           txpoolcfg.DiscardReason
+	fixedReason      txpoolcfg.DiscardReason // preparation failure or sender penalty that survives admission retries
 	local            bool
 	needsPreparation bool // authorization recovery or sidecar verification still pending
 }
@@ -1809,16 +1810,22 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		// Admission registers the full batch later. Registering every sender here
 		// would allocate temporary IDs even for inputs that skip this precheck.
 		var senderIDs []uint64
+		defer func() { p.forgetUnusedSenders(senderIDs) }()
 		for i := range batch.txns {
 			a := &batch.txns[i]
-			if a.needsPreparation {
-				a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
-				senderIDs = append(senderIDs, a.txn.SenderID)
+			if !a.needsPreparation {
+				continue
+			}
+			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
+			senderIDs = append(senderIDs, a.txn.SenderID)
+			if err := p.precheckCandidate(a, &batch, view); err != nil {
+				return err
+			}
+			if a.reason == txpoolcfg.Spammer {
+				p.punishSpammer(a)
 			}
 		}
-		defer p.forgetUnusedSenders(senderIDs)
-		_, err := p.precheckUnprepared(&batch, view)
-		return err
+		return nil
 	})
 	if err != nil {
 		return admissionBatch{}, err
@@ -1827,35 +1834,19 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	return batch, nil
 }
 
-// Nonce, balance and pool limits can defer expensive preparation. Recheck deferred
-// inputs under the admission lock. Return true if any input is ready for signature
-// recovery or sidecar verification outside that lock.
-func (p *TxPool) precheckUnprepared(batch *admissionBatch, view kvcache.CacheView) (bool, error) {
-	var ready bool
-	for i := range batch.txns {
-		a := &batch.txns[i]
-		if !a.needsPreparation {
-			continue
-		}
-		a.reason = txpoolcfg.NotSet
-		if err := p.validateCandidate(a, view, nil, false); err != nil {
-			return false, err
-		}
-		if a.reason == txpoolcfg.Spammer {
-			// This attempt already triggered the sender penalty. Its own evictions
-			// can make the next input eligible, so keep this decision.
-			a.needsPreparation = false
-		}
-		if a.reason == txpoolcfg.NotSet && a.txn.TxType() == BlobTxnType && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
-			reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
-			if err != nil {
-				return false, err
-			}
-			a.reason = reason
-		}
-		ready = ready || a.reason == txpoolcfg.NotSet
+// Check whether the nonce, balance and pool limits allow expensive preparation.
+// The caller holds the pool lock and decides when to charge a sender penalty.
+func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view kvcache.CacheView) error {
+	a.reason = txpoolcfg.NotSet
+	if err := p.validateCandidate(a, view, nil, false); err != nil {
+		return err
 	}
-	return ready, nil
+	if a.reason == txpoolcfg.NotSet && a.txn.TxType() == BlobTxnType && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
+		reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
+		a.reason = reason
+		return err
+	}
+	return nil
 }
 
 func (p *TxPool) precheckBlobNonceGap(txn *TxnSlot, view kvcache.CacheView, batchLen int) (txpoolcfg.DiscardReason, error) {
@@ -1881,7 +1872,11 @@ func (p *TxPool) prepareCandidates(batch *admissionBatch) {
 	var offenders kzgOffenders
 	for i := range batch.txns {
 		a := &batch.txns[i]
-		if a.needsPreparation && a.reason == txpoolcfg.NotSet {
+		if !a.needsPreparation {
+			// Admission opens a fresh state view after preparation. Only a fixed
+			// rejection can carry over from the previous validation pass.
+			a.reason = a.fixedReason
+		} else if a.reason == txpoolcfg.NotSet {
 			a.needsPreparation = false
 			switch {
 			case a.txn.TxType() == SetCodeTxnType:
@@ -1893,6 +1888,7 @@ func (p *TxPool) prepareCandidates(batch *admissionBatch) {
 					a.reason = reason
 				}
 			}
+			a.fixedReason = a.reason
 		}
 		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
@@ -1918,22 +1914,43 @@ func (o *kzgOffenders) add(source remoteSource) {
 	}
 }
 
-func (p *TxPool) validateTxns(txns []txnAdmission, stateCache kvcache.CacheView, cells blobCells) error {
+func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) error {
 	var offenders kzgOffenders
-	for i := range txns {
-		a := &txns[i]
-		if a.reason == txpoolcfg.NotSet {
-			if !a.local && offenders.skip(a.source) {
-				a.reason = txpoolcfg.SkippedAfterKZGFailure
-				continue
-			}
-			if err := p.validateCandidate(a, stateCache, cells, false); err != nil {
+	var needPreparation bool
+	for i := range batch.txns {
+		a := &batch.txns[i]
+		if a.needsPreparation {
+			if err := p.precheckCandidate(a, batch, view); err != nil {
 				return err
 			}
 		}
-		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
+		if needPreparation {
+			// Collect the other eligible inputs for the same preparation pass.
+			// A pending blob proof can cause later inputs from its peer to be skipped.
+			continue
+		}
+		pendingPenalty := a.needsPreparation && a.reason == txpoolcfg.Spammer
+		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && !a.local && offenders.skip(a.source) {
+			a.reason = txpoolcfg.SkippedAfterKZGFailure
+			continue
+		}
+		if a.reason == txpoolcfg.NotSet {
+			if a.needsPreparation {
+				needPreparation = true
+				continue
+			}
+			if err := p.validateCandidate(a, view, batch.preparedCells, false); err != nil {
+				return err
+			}
+		}
+		if a.reason == txpoolcfg.Spammer && a.fixedReason != txpoolcfg.Spammer {
+			p.punishSpammer(a)
+		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
+	}
+	if needPreparation {
+		return errPreparationRequired
 	}
 	return nil
 }
@@ -1957,9 +1974,6 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		}
 		p.logger.Warn("[txpool] validateTxns: sender info", "err", err)
 	}
-	if reason == txpoolcfg.Spammer {
-		p.punishSpammer(a.txn.SenderID)
-	}
 	if reason != txpoolcfg.Success {
 		a.reason = reason
 	}
@@ -1967,7 +1981,11 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.
-func (p *TxPool) punishSpammer(spammer uint64) {
+// Keep this input's rejection across retries. Its own evictions can make it look eligible.
+func (p *TxPool) punishSpammer(a *txnAdmission) {
+	a.fixedReason = txpoolcfg.Spammer
+	a.needsPreparation = false
+	spammer := a.txn.SenderID
 	count := p.all.count(spammer) / 2
 	if count > 0 {
 		txnsToDelete := make([]*metaTxn, 0, count)
@@ -2062,25 +2080,14 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			frameGeneration = p.prepareFrames(simulationCtx, batch.txns)
 			needFrameSimulation = false
 		}
-		// Only this admission request changes the flags, so scan them before taking the pool lock.
-		checkPreparation := batch.hasUnprepared()
 		var reasons []txpoolcfg.DiscardReason
 		err = p.withLockedState(ctx, &newTxns, func(_ kv.TemporalTx, cacheView kvcache.CacheView) error {
-			if checkPreparation {
-				ready, err := p.precheckUnprepared(&batch, cacheView)
-				if err != nil {
-					return err
-				}
-				if ready {
-					return errPreparationRequired
-				}
-			}
 			if batch.hasFrames {
 				if err := p.applyFrameValidation(simulationCtx, batch.txns, frameGeneration, cacheView); err != nil {
 					return err
 				}
 			}
-			if err := p.validateTxns(batch.txns, cacheView, batch.preparedCells); err != nil {
+			if err := p.validateTxns(&batch, cacheView); err != nil {
 				return err
 			}
 			announcements, err := p.addTxns(cacheView, batch.txns, batch.preparedCells, false)
