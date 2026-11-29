@@ -2692,6 +2692,29 @@ func TestTraceCallManyRejectsCustomTracerWithoutTraceType(t *testing.T) {
 	require.Contains(t, err.Error(), "does not support custom tracers")
 }
 
+func TestReplayRejectsCustomTracerWithoutTraceType(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	var block *types.Block
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) (err error) {
+		block, err = m.BlockReader.BlockByNumber(m.Ctx, tx, 6)
+		return err
+	}))
+	tracer := "callTracer"
+	traceConfig := &config.TraceConfig{Tracer: &tracer}
+
+	t.Run("trace_replayTransaction", func(t *testing.T) {
+		_, err := api.ReplayTransaction(m.Ctx, block.Transactions()[5].Hash(), []string{TraceTypeStateDiff}, traceConfig)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not support custom tracers")
+	})
+	t.Run("trace_replayBlockTransactions", func(t *testing.T) {
+		_, err := api.ReplayBlockTransactions(m.Ctx, rpc.BlockNumberOrHashWithNumber(6), []string{TraceTypeStateDiff}, traceConfig)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not support custom tracers")
+	})
+}
+
 func TestReplayTransactionInvalidType(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newTraceApiForTest(m)
