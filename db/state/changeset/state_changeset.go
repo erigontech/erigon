@@ -390,6 +390,26 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 	return deserializeKeys(val), true, nil
 }
 
+// ReadDiffSetHashes returns the hashes of the blocks at blockNumber that have a diffset.
+func ReadDiffSetHashes(tx kv.Tx, blockNumber uint64) ([]common.Hash, error) {
+	it, err := tx.Prefix(kv.ChangeSets3, dbutils.EncodeBlockNumber(blockNumber))
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var hashes []common.Hash
+	for it.HasNext() {
+		k, _, err := it.Next()
+		if err != nil {
+			return nil, err
+		}
+		if len(k) == 40 { // chunk keys carry an extra 8-byte index
+			hashes = append(hashes, common.BytesToHash(k[8:]))
+		}
+	}
+	return hashes, nil
+}
+
 func ReadLowestUnwindableBlock(tx kv.Tx) (uint64, error) {
 	// TODO: move this function somewhere from `commitment`/`state` pkg
 	changesetsCursor, err := tx.Cursor(kv.ChangeSets3)

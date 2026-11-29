@@ -19,6 +19,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/shards"
 )
 
 // Pins that the unwind early-return (u.UnwindPoint >= s.BlockNumber) prunes
@@ -180,38 +182,77 @@ func makeHeader(number uint64, root common.Hash) *types.Header {
 	}
 }
 
+func newUnwindTx(t *testing.T, top uint64) (kv.TemporalRwTx, *execctx.SharedDomains, *freezeblocks.BlockReader) {
+	t.Helper()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	br := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+	tx, doms := temporaltest.NewTestTxSD(t, db)
+	for number := uint64(0); number <= top; number++ {
+		require.NoError(t, rawdbv3.TxNums.Append(tx, number, number*3+2))
+	}
+	doms.SetTxNum(top*3 + 2)
+	return tx, doms, br
+}
+
+// writeBlock stores a header and, when touched is not nil, a diffset that changes that account.
+func writeBlock(t *testing.T, tx kv.RwTx, parent common.Hash, number uint64, root byte, touched *common.Address) common.Hash {
+	t.Helper()
+	header := makeHeader(number, common.Hash{root})
+	header.ParentHash = parent
+	require.NoError(t, rawdb.WriteHeader(tx, header))
+	cs := &changeset.StateChangeSet{}
+	if touched != nil {
+		cs.Diffs[kv.AccountsDomain].DomainUpdate(touched[:], kv.Step(0), nil)
+		require.NoError(t, changeset.WriteDiffSet(tx, number, header.Hash(), cs))
+	}
+	return header.Hash()
+}
+
+func unwindTo(t *testing.T, tx kv.TemporalRwTx, doms *execctx.SharedDomains, br *freezeblocks.BlockReader, unwindPoint, top uint64) (*shards.Accumulator, error) {
+	t.Helper()
+	acc := &shards.Accumulator{}
+	acc.StartChange(makeHeader(unwindPoint, common.Hash{}), nil, true)
+	err := unwindExec3(
+		&UnwindState{ID: stages.Execution, UnwindPoint: unwindPoint, CurrentBlockNumber: top},
+		&StageState{ID: stages.Execution, BlockNumber: top}, doms, tx, t.Context(),
+		ExecuteBlockCfg{blockReader: br}, acc, log.New(),
+	)
+	return acc, err
+}
+
 func TestUnwindExec3RequiresExecutedDiffsets(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		stored  []uint64
 		missing uint64
+		sibling uint64 // height of a fork block that has a diffset, 0 for none
 	}{
-		{"all_missing", nil, 3},
-		{"executed_tip_missing", []uint64{1}, 3},
-		{"complete", []uint64{1, 2, 3}, 0},
-		{"interior_missing", []uint64{1, 3}, 2},
+		{"all_missing", nil, 3, 0},
+		{"executed_tip_missing", []uint64{1}, 3, 0},
+		{"complete", []uint64{1, 2, 3}, 0, 0},
+		{"interior_missing", []uint64{1, 3}, 2, 0},
+		{"interior_missing_sibling_has_diffset", []uint64{1, 3}, 2, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := t.Context()
-			logger := log.New()
-			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
-			br := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
-			tx, doms := temporaltest.NewTestTxSD(t, db)
+			tx, doms, br := newUnwindTx(t, 3)
+			touched := common.Address{0x01}
+			var hashes [4]common.Hash
 			for number := uint64(0); number <= 3; number++ {
-				header := makeHeader(number, common.Hash{1})
-				require.NoError(t, rawdb.WriteCanonicalHash(tx, header.Hash(), number))
-				require.NoError(t, rawdbv3.TxNums.Append(tx, number, number*3+2))
+				var parent common.Hash
+				if number > 0 {
+					parent = hashes[number-1]
+				}
+				var diffset *common.Address
+				if slices.Contains(test.stored, number) {
+					diffset = &touched
+				}
+				hashes[number] = writeBlock(t, tx, parent, number, 0x01, diffset)
+				require.NoError(t, rawdb.WriteCanonicalHash(tx, hashes[number], number))
 			}
-			for _, number := range test.stored {
-				hash := makeHeader(number, common.Hash{1}).Hash()
-				require.NoError(t, changeset.WriteDiffSet(tx, number, hash, &changeset.StateChangeSet{}))
+			if test.sibling > 0 {
+				writeBlock(t, tx, hashes[test.sibling-1], test.sibling, 0x02, &touched)
 			}
-			doms.SetTxNum(11)
-			err := unwindExec3(
-				&UnwindState{ID: stages.Execution, UnwindPoint: 0, CurrentBlockNumber: 3},
-				&StageState{ID: stages.Execution, BlockNumber: 3}, doms, tx, ctx,
-				ExecuteBlockCfg{blockReader: br}, nil, logger,
-			)
+			_, err := unwindTo(t, tx, doms, br, 0, 3)
 			if test.missing > 0 {
 				require.ErrorContains(t, err, fmt.Sprintf("missing diffset for executed block %d", test.missing))
 				require.Equal(t, uint64(11), doms.TxNum(), "a failed unwind must not move the state boundary")
@@ -223,137 +264,77 @@ func TestUnwindExec3RequiresExecutedDiffsets(t *testing.T) {
 	}
 }
 
-// TestFindExecutedDiffsetAtHeight_FallsBackAfterCanonicalReorg pins the unwind diffset
-// lookup. After a reorg clears the canonical hash for the unwound range, a lookup keyed
-// on the canonical hash misses; without the fallback to the stored header the diffset is
-// never found, the unwind silently no-ops, and the unwound block's state survives as
-// phantom data.
-func TestFindExecutedDiffsetAtHeight_FallsBackAfterCanonicalReorg(t *testing.T) {
-	t.Parallel()
+// Two forks at height 10 both have a diffset; only the parent of the executed block at 11 tells which one to unwind.
+func TestUnwindExec3FollowsParentChain(t *testing.T) {
+	executed, other, top := common.Address{0x0a}, common.Address{0x0b}, common.Address{0x0c}
+	for _, test := range []struct {
+		name             string
+		otherIsCanonical bool
+	}{
+		{"canonical_is_other_fork", true},
+		{"no_canonical_hash", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tx, doms, br := newUnwindTx(t, 11)
+			base := writeBlock(t, tx, common.Hash{}, 9, 0x09, nil)
+			otherHash := writeBlock(t, tx, base, 10, 0x0b, &other)
+			executedHash := writeBlock(t, tx, base, 10, 0x0a, &executed)
+			writeBlock(t, tx, executedHash, 11, 0x0c, &top)
+			if test.otherIsCanonical {
+				require.NoError(t, rawdb.WriteCanonicalHash(tx, otherHash, 10))
+			}
 
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
-	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(16))
-
-	// Block reader backed only by MDBX — the unwind range is at the tip, above any
-	// frozen snapshot boundary, so no snapshots are needed.
-	snaps := db.(freezeblocks.HasBlockFiles).DebugBlockFiles()
-	br := freezeblocks.NewBlockReader(snaps)
-
-	ctx := context.Background()
-	tx, err := db.BeginTemporalRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	doms, err := execctx.NewSharedDomains(ctx, tx, logger)
-	require.NoError(t, err)
-	defer doms.Close()
-
-	const height = uint64(10)
-	hOld := makeHeader(height, common.Hash{0x01})
-	require.NoError(t, rawdb.WriteHeader(tx, hOld))
-
-	// Diffset is stored under hOld — the block actually executed at this height.
-	addr := common.Address{0xde, 0xad}
-	cs := &changeset.StateChangeSet{}
-	cs.Diffs[kv.AccountsDomain].DomainUpdate(addr[:], kv.Step(0), nil)
-	require.NoError(t, changeset.WriteDiffSet(tx, height, hOld.Hash(), cs))
-
-	// Phase 1: hOld is canonical → direct hit under the canonical hash.
-	require.NoError(t, rawdb.WriteCanonicalHash(tx, hOld.Hash(), height))
-	diffs, executed, found, err := findExecutedDiffsetAtHeight(ctx, tx, br, doms, height)
-	require.NoError(t, err)
-	require.True(t, found, "diffset must be found when the canonical hash matches the stored hash")
-	require.Equal(t, hOld.Hash(), executed, "executedHash must be hOld when canonical points at hOld")
-	require.NotEmpty(t, diffs[kv.AccountsDomain], "AccountsDomain diff list must be non-empty")
-
-	// Phase 2: a reorg clears the canonical hash for the unwound range. A canonical-hash
-	// lookup now misses (the pre-fix failure mode); the diffset must still be located by
-	// falling back to the stored header.
-	require.NoError(t, rawdb.TruncateCanonicalHash(tx, height, false))
-	_, canonOk, err := br.CanonicalHash(ctx, tx, height)
-	require.NoError(t, err)
-	require.False(t, canonOk, "sanity: canonical hash must be cleared at the unwound height — the pre-fix lookup keys on this and misses")
-
-	diffs, executed, found, err = findExecutedDiffsetAtHeight(ctx, tx, br, doms, height)
-	require.NoError(t, err)
-	require.True(t, found, "diffset must be located via the stored-header fallback after the canonical hash was cleared")
-	require.Equal(t, hOld.Hash(), executed, "executedHash must remain hOld (the actually-executed block) after the canonical flip")
-	require.NotEmpty(t, diffs[kv.AccountsDomain], "AccountsDomain diff list must survive the fallback")
-
-	// Phase 3: a height whose canonical header has no stored diffset — found must be
-	// false (no spurious match, no error).
-	const heightEmpty = uint64(11)
-	hEmpty := makeHeader(heightEmpty, common.Hash{0x03})
-	require.NoError(t, rawdb.WriteHeader(tx, hEmpty))
-	require.NoError(t, rawdb.WriteCanonicalHash(tx, hEmpty.Hash(), heightEmpty))
-	_, _, found, err = findExecutedDiffsetAtHeight(ctx, tx, br, doms, heightEmpty)
-	require.NoError(t, err)
-	require.False(t, found, "must report not-found when no diffset is stored at this height")
+			acc, err := unwindTo(t, tx, doms, br, 9, 11)
+			require.NoError(t, err)
+			require.True(t, acc.HasAccountChange(top), "diffset of the executed block at 11 must be unwound")
+			require.True(t, acc.HasAccountChange(executed), "diffset of the parent of the executed block must be unwound")
+			require.False(t, acc.HasAccountChange(other), "diffset of the other fork must not be unwound")
+		})
+	}
 }
 
-func newFindDiffsetTx(t *testing.T) (kv.TemporalRwTx, *freezeblocks.BlockReader, *execctx.SharedDomains) {
-	t.Helper()
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
-	br := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+func TestUnwindExec3TopHeightManyDiffsets(t *testing.T) {
+	a, b := common.Address{0x0a}, common.Address{0x0b}
+	t.Run("canonical", func(t *testing.T) {
+		tx, doms, br := newUnwindTx(t, 11)
+		writeBlock(t, tx, common.Hash{}, 11, 0x0a, &a)
+		bHash := writeBlock(t, tx, common.Hash{}, 11, 0x0b, &b)
+		require.NoError(t, rawdb.WriteCanonicalHash(tx, bHash, 11))
 
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(tx.Rollback)
+		acc, err := unwindTo(t, tx, doms, br, 10, 11)
+		require.NoError(t, err)
+		require.True(t, acc.HasAccountChange(b))
+		require.False(t, acc.HasAccountChange(a))
+	})
+	t.Run("no_canonical_hash", func(t *testing.T) {
+		tx, doms, br := newUnwindTx(t, 11)
+		writeBlock(t, tx, common.Hash{}, 11, 0x0a, &a)
+		writeBlock(t, tx, common.Hash{}, 11, 0x0b, &b)
+
+		_, err := unwindTo(t, tx, doms, br, 10, 11)
+		require.ErrorContains(t, err, "diffsets ambiguous for: 11")
+	})
+}
+
+func TestUnwindExec3TopDiffsetOnlyInParentMemory(t *testing.T) {
+	tx, parent, br := newUnwindTx(t, 11)
+	executed, top := common.Address{0x0a}, common.Address{0x0c}
+	executedHash := writeBlock(t, tx, common.Hash{}, 10, 0x0a, &executed)
+	header := makeHeader(11, common.Hash{0x0c})
+	header.ParentHash = executedHash
+	require.NoError(t, rawdb.WriteHeader(tx, header))
+	cs := &changeset.StateChangeSet{}
+	cs.Diffs[kv.AccountsDomain].DomainUpdate(top[:], kv.Step(0), nil)
+	parent.SavePastChangesetAccumulator(header.Hash(), 11, cs)
 
 	doms, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 	require.NoError(t, err)
 	t.Cleanup(doms.Close)
-	return tx, br, doms
-}
+	doms.SetParent(parent)
+	doms.SetTxNum(parent.TxNum())
 
-func writeHeaderAtHeight(t *testing.T, tx kv.TemporalRwTx, height uint64, root common.Hash, withDiffset bool) common.Hash {
-	t.Helper()
-	h := makeHeader(height, root)
-	require.NoError(t, rawdb.WriteHeader(tx, h))
-	if withDiffset {
-		addr := common.Address{0xde, 0xad}
-		cs := &changeset.StateChangeSet{}
-		cs.Diffs[kv.AccountsDomain].DomainUpdate(addr[:], kv.Step(0), nil)
-		require.NoError(t, changeset.WriteDiffSet(tx, height, h.Hash(), cs))
-	}
-	return h.Hash()
-}
-
-func TestFindExecutedDiffsetAtHeight_MultiHeaderOneDiffset(t *testing.T) {
-	t.Parallel()
-	tx, br, doms := newFindDiffsetTx(t)
-
-	const height = uint64(20)
-	writeHeaderAtHeight(t, tx, height, common.Hash{0x01}, false)
-	want := writeHeaderAtHeight(t, tx, height, common.Hash{0x02}, true)
-	writeHeaderAtHeight(t, tx, height, common.Hash{0x03}, false)
-
-	diffs, executed, found, err := findExecutedDiffsetAtHeight(t.Context(), tx, br, doms, height)
+	acc, err := unwindTo(t, tx, doms, br, 9, 11)
 	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, want, executed)
-	require.NotEmpty(t, diffs[kv.AccountsDomain])
-}
-
-func TestFindExecutedDiffsetAtHeight_MultiHeaderManyDiffsets(t *testing.T) {
-	t.Parallel()
-	tx, br, doms := newFindDiffsetTx(t)
-
-	const height = uint64(20)
-	writeHeaderAtHeight(t, tx, height, common.Hash{0x01}, true)
-	writeHeaderAtHeight(t, tx, height, common.Hash{0x02}, false)
-	writeHeaderAtHeight(t, tx, height, common.Hash{0x03}, true)
-
-	_, _, _, err := findExecutedDiffsetAtHeight(t.Context(), tx, br, doms, height)
-	require.ErrorContains(t, err, "diffsets ambiguous")
-}
-
-func TestFindExecutedDiffsetAtHeight_NoHeader(t *testing.T) {
-	t.Parallel()
-	tx, br, doms := newFindDiffsetTx(t)
-
-	_, _, found, err := findExecutedDiffsetAtHeight(t.Context(), tx, br, doms, 20)
-	require.ErrorContains(t, err, "can't find diffsets")
-	require.False(t, found)
+	require.True(t, acc.HasAccountChange(top))
+	require.True(t, acc.HasAccountChange(executed))
 }

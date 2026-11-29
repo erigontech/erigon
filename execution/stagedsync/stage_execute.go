@@ -183,47 +183,27 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
-// findExecutedDiffsetAtHeight returns the diffset of the block executed at currentBlock.
-// When no canonical hash is recorded at that height (e.g. the block is no longer canonical
-// after a reorg) it falls back to the stored header that has a diffset.
-func findExecutedDiffsetAtHeight(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, currentBlock uint64) (diffSet [kv.DomainLen][]kv.DomainEntryDiff, executedHash common.Hash, found bool, err error) {
-	executedHash, ok, err := br.CanonicalHash(ctx, rwTx, currentBlock)
+// topDiffsetHash returns the hash of the block executed at the top of an unwind,
+// or a zero hash when no block at blockNum has a diffset.
+func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
+	hashes, err := doms.DiffsetHashes(rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
+	}
+	switch len(hashes) {
+	case 0:
+		return common.Hash{}, nil
+	case 1:
+		return hashes[0], nil
+	}
+	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
+	if err != nil {
+		return common.Hash{}, err
 	}
 	if !ok {
-		// we may have executed blocks which are not in the canonical chain
-		nonCanonicalHeaders, err := rawdb.ReadHeadersByNumber(rwTx, currentBlock)
-		if err != nil {
-			return diffSet, common.Hash{}, false, err
-		}
-		if len(nonCanonicalHeaders) == 0 {
-			return diffSet, common.Hash{}, false, fmt.Errorf("can't find diffsets for: %d", currentBlock)
-		}
-		// Fork siblings share the height, but only the executed block has a diffset.
-		for _, h := range nonCanonicalHeaders {
-			d, has, err := doms.GetDiffset(rwTx, h.Hash(), currentBlock)
-			if err != nil {
-				return diffSet, common.Hash{}, false, err
-			}
-			if !has {
-				continue
-			}
-			if found {
-				return diffSet, common.Hash{}, false, fmt.Errorf("diffsets ambiguous for: %d, more than one of %d headers has a diffset", currentBlock, len(nonCanonicalHeaders))
-			}
-			diffSet, executedHash, found = d, h.Hash(), true
-		}
-		if !found {
-			executedHash = nonCanonicalHeaders[0].Hash()
-		}
-		return diffSet, executedHash, found, nil
+		return common.Hash{}, fmt.Errorf("diffsets ambiguous for: %d, %d blocks have a diffset and none is canonical", blockNum, len(hashes))
 	}
-	diffSet, found, err = doms.GetDiffset(rwTx, executedHash, currentBlock)
-	if err != nil {
-		return diffSet, common.Hash{}, false, err
-	}
-	return diffSet, executedHash, found, nil
+	return canonical, nil
 }
 
 func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwTx kv.TemporalRwTx, ctx context.Context, cfg ExecuteBlockCfg, accumulator *shards.Accumulator, logger log.Logger) (err error) {
@@ -236,8 +216,23 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	var changeSet *[kv.DomainLen][]kv.DomainEntryDiff
 	// Each executed block in the range needs a changeset, even if it is empty.
 	// Skipping a missing record could leave state changes from an unwound block.
+	var executedHash common.Hash
 	for currentBlock := u.CurrentBlockNumber; currentBlock >= dropStateFromBlockNum; currentBlock-- {
-		currentKeys, executedHash, found, err := findExecutedDiffsetAtHeight(ctx, rwTx, br, doms, currentBlock)
+		if currentBlock == u.CurrentBlockNumber {
+			if executedHash, err = topDiffsetHash(ctx, rwTx, br, doms, currentBlock); err != nil {
+				return err
+			}
+		} else {
+			unwound, err := br.Header(ctx, rwTx, executedHash, currentBlock+1)
+			if err != nil {
+				return err
+			}
+			if unwound == nil {
+				return fmt.Errorf("missing header of executed block %d (%s)", currentBlock+1, executedHash)
+			}
+			executedHash = unwound.ParentHash
+		}
+		currentKeys, found, err := doms.GetDiffset(rwTx, executedHash, currentBlock)
 		if err != nil {
 			return err
 		}
