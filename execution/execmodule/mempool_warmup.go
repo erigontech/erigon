@@ -32,6 +32,7 @@ type mempoolWarmup struct {
 	mu         sync.Mutex
 	active     int
 	generation uint64
+	pending    *types.Header // committed head that waits for the active payloads to return
 	cancel     context.CancelFunc
 	done       chan struct{}
 }
@@ -66,12 +67,18 @@ func (e *ExecModule) BeginPayload() func() {
 	p.mu.Lock()
 	p.active++
 	p.generation++
+	p.pending = nil
 	p.stopLocked()
 	p.mu.Unlock()
 	return func() {
 		p.mu.Lock()
+		defer p.mu.Unlock()
 		p.active--
-		p.mu.Unlock()
+		if p.active == 0 && p.pending != nil {
+			head := p.pending
+			p.pending = nil
+			e.startMempoolWarmupLocked(head)
+		}
 	}
 }
 
@@ -94,17 +101,29 @@ func (e *ExecModule) prepareMempoolWarmup() func(*types.Header) {
 	return func(head *types.Header) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.active != 0 || p.generation != generation || p.cancel != nil || e.backgroundCtx.Err() != nil {
+		if p.generation != generation {
 			return
 		}
-		child := builder.MakeEmptyHeader(head, e.config, head.Time+e.config.SecondsPerSlot(), nil)
-		ctx, cancel := context.WithCancel(e.backgroundCtx)
-		done := make(chan struct{})
-		p.cancel, p.done = cancel, done
-		go func() {
-			defer close(done)
-			defer cancel()
-			e.readAheader.WarmMempool(ctx, e.db, e.blockReader, e.config, e.engine, child, p.provide, e.logger)
-		}()
+		if p.active != 0 {
+			p.pending = head
+			return
+		}
+		e.startMempoolWarmupLocked(head)
 	}
+}
+
+func (e *ExecModule) startMempoolWarmupLocked(head *types.Header) {
+	p := e.mempoolWarmup
+	if p.cancel != nil || e.backgroundCtx.Err() != nil {
+		return
+	}
+	child := builder.MakeEmptyHeader(head, e.config, head.Time+e.config.SecondsPerSlot(), nil)
+	ctx, cancel := context.WithCancel(e.backgroundCtx)
+	done := make(chan struct{})
+	p.cancel, p.done = cancel, done
+	go func() {
+		defer close(done)
+		defer cancel()
+		e.readAheader.WarmMempool(ctx, e.db, e.blockReader, e.config, e.engine, child, p.provide, e.logger)
+	}()
 }

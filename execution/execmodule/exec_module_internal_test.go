@@ -516,3 +516,35 @@ func TestMempoolWarmupSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
 		require.Nil(t, module.mempoolWarmup.done)
 	})
 }
+
+func TestMempoolWarmupStartsCommittedHeadAfterOverlappingPayload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := &ExecModule{
+			backgroundCtx: t.Context(),
+			config:        chain.TestChainBerlinConfig,
+			readAheader:   exec.NewBlockReadAheader(),
+			logger:        log.New(),
+			mempoolWarmup: &mempoolWarmup{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+				rounds++
+				return nil, nil
+			}},
+		}
+		defer module.stopMempoolWarmup()
+		end := module.BeginPayload()
+		module.prepareMempoolWarmup()(&types.Header{})
+		synctest.Wait()
+		require.Zero(t, rounds, "a pass must not start while a payload is active")
+		end()
+		synctest.Wait()
+		require.Equal(t, 1, rounds, "the last payload to return must start the committed head's pass")
+
+		end = module.BeginPayload()
+		start := module.prepareMempoolWarmup()
+		module.BeginPayload()()
+		start(&types.Header{})
+		end()
+		synctest.Wait()
+		require.Equal(t, 1, rounds, "a payload that began after the forkchoice must supersede its head")
+	})
+}
