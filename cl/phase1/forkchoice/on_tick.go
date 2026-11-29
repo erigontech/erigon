@@ -92,7 +92,8 @@ func (f *ForkChoiceStore) deferSlotStarts(from, through uint64) {
 	}
 }
 
-// runDeferredSlotStarts runs the deferred slot starts in slot order until none is left.
+// runDeferredSlotStarts runs the deferred slot starts in slot order until none is left. It sends the queued events
+// only after it has stopped: an event can wait on a stalled subscriber, and later ticks must then run their own work.
 func (f *ForkChoiceStore) runDeferredSlotStarts() {
 	d := &f.deferredSlotStarts
 	for {
@@ -100,18 +101,19 @@ func (f *ForkChoiceStore) runDeferredSlotStarts() {
 		if !d.pending {
 			d.running = false
 			d.mu.Unlock()
-			return
+			break
 		}
 		from, through := d.from, d.through
 		d.pending = false
 		d.mu.Unlock()
 
 		f.mu.Lock()
-		for slot := from; slot < through; slot++ {
+		for slot := from; slot <= through; slot++ {
 			f.slotStartWorkLocked(slot)
 		}
-		f.runSlotStartLocked(through)
+		f.mu.Unlock()
 	}
+	f.drainQueuedWork()
 }
 
 // runSlotStart runs the work of on_tick_per_slot for the start of currentSlot. The tick advances the

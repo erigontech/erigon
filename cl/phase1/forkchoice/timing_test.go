@@ -443,6 +443,29 @@ func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
 	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
 }
 
+// The deferred slot-start worker sends the queued events after it stops, so an event stuck on a stalled subscriber
+// does not keep later ticks from running their slot-start work.
+func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	release := make(chan struct{})
+	defer close(release)
+	f.mu.Lock()
+	f.queueEmit(func() { <-release })
+	f.OnTick(slotStartTimeMs(f, slot) + 2)
+	f.mu.Unlock()
+	resetSlot := func() uint64 {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.proposerBoostResetSlot
+	}
+	require.Eventually(t, func() bool { return resetSlot() == slot }, lockScopeTimeout, time.Millisecond)
+
+	f.OnTick(slotStartTimeMs(f, slot+1) + 2)
+	require.Eventually(t, func() bool { return resetSlot() == slot+1 }, lockScopeTimeout, time.Millisecond,
+		"the next slot start must run while the earlier event is stuck")
+}
+
 // A Gloas block called in its slot whose import takes f.mu after the next slot's tick advanced the
 // time must end without the boost, as on_block followed by that tick does.
 func TestGloasBlockLockedAfterNextSlotTickEndsWithoutBoost(t *testing.T) {
