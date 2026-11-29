@@ -20,6 +20,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -61,6 +62,49 @@ func TestWantedScopesRequestsNotTheOffer(t *testing.T) {
 	defer mu.Unlock()
 	require.ElementsMatch(t, []string{"v1.0-accounts.2048-4096.kv", "v1.0-000500-001000-headers.seg", "salt-state.txt"}, requested)
 	require.Equal(t, []string{"peer-A"}, o.PeersOffering("v1.0-accounts.0-2048.kv"), "an unwanted file is still part of the peer's offer")
+}
+
+func TestWantedHoldsThroughTheOfferedRecompute(t *testing.T) {
+	bus := newBusForTest()
+	o := NewWithStorage(bus, &recordingStorage{inv: snapshot.NewInventory()}, logger())
+	o.SetOfferedDebounce(time.Millisecond)
+	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry) bool { return e.Name == "v1.0-accounts.2048-4096.kv" }))
+	require.NoError(t, o.Start(context.Background()))
+	t.Cleanup(func() { _ = o.Close() })
+
+	var (
+		mu        sync.Mutex
+		requested []string
+		changed   = make(chan struct{}, 1)
+	)
+	require.NoError(t, bus.Subscribe(func(e DownloadRequested) {
+		mu.Lock()
+		requested = append(requested, e.FileName)
+		mu.Unlock()
+	}))
+	require.NoError(t, bus.Subscribe(func(OfferedChanged) {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}))
+	bus.Publish(PeerManifestReceived{
+		PeerID: "peer-A",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{testDomain: {
+			{Domain: testDomain, FromStep: 0, ToStep: 2048, Name: "v1.0-accounts.0-2048.kv"},
+			{Domain: testDomain, FromStep: 2048, ToStep: 4096, Name: "v1.0-accounts.2048-4096.kv"},
+		}},
+	})
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the offered set was never recomputed")
+	}
+	bus.WaitAsync()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"v1.0-accounts.2048-4096.kv"}, requested)
 }
 
 func TestWantedIsFixedAtStart(t *testing.T) {

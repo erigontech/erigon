@@ -361,6 +361,9 @@ func (o *Orchestrator) recomputeOffered() {
 		if inv != nil && inv.IsProducing(name) {
 			continue
 		}
+		if !o.wants(entry) {
+			continue
+		}
 		role := fileRole(name)
 		if o.coverageForRoleLocked(entry.Domain, role).IsComplete(entry.FromStep, entry.ToStep) {
 			continue
