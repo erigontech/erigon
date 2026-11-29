@@ -17,10 +17,11 @@
 package mapreduce
 
 import (
-	"bytes"
+	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,7 +34,7 @@ func TestMapNamesThePartialByRangeAndMap(t *testing.T) {
 	require.NoError(t, err)
 
 	partition := countStream(t, []string{"swap"}, []int64{1})
-	path, err := Map(t.Context(), m, Range{From: 100, To: 200}, bytes.NewReader(partition), dir)
+	path, err := Map(t.Context(), m, Range{From: 100, To: 200}, input(partition), dir)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(dir, PartialName(Range{From: 100, To: 200}, id)), path)
 	got, err := os.ReadFile(path)
@@ -56,10 +57,10 @@ func TestMapIdentityCoversTheArguments(t *testing.T) {
 func TestMapReusesAnExistingPartial(t *testing.T) {
 	dir := t.TempDir()
 	r := Range{From: 0, To: 10}
-	first, err := Map(t.Context(), testMap("copy"), r, bytes.NewReader(countStream(t, []string{"first"}, []int64{1})), dir)
+	first, err := Map(t.Context(), testMap("copy"), r, input(countStream(t, []string{"first"}, []int64{1})), dir)
 	require.NoError(t, err)
 
-	second, err := Map(t.Context(), testMap("copy"), r, bytes.NewReader(countStream(t, []string{"second"}, []int64{1})), dir)
+	second, err := Map(t.Context(), testMap("copy"), r, input(countStream(t, []string{"second"}, []int64{1})), dir)
 	require.NoError(t, err)
 	require.Equal(t, first, second)
 	require.Equal(t, map[string]int64{"first": 1}, readCounts(t, second), "a partial is a pure function of (partition, map): it is not mapped again")
@@ -67,7 +68,7 @@ func TestMapReusesAnExistingPartial(t *testing.T) {
 
 func TestMapThatFailsLeavesNoPartial(t *testing.T) {
 	dir := t.TempDir()
-	_, err := Map(t.Context(), testMap("fail"), Range{From: 0, To: 10}, strings.NewReader("partition"), dir)
+	_, err := Map(t.Context(), testMap("fail"), Range{From: 0, To: 10}, input([]byte("partition")), dir)
 	require.ErrorContains(t, err, "map gave up")
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -76,9 +77,36 @@ func TestMapThatFailsLeavesNoPartial(t *testing.T) {
 
 func TestMapRefusesOutputThatIsNotArrow(t *testing.T) {
 	dir := t.TempDir()
-	_, err := Map(t.Context(), testMap("copy"), Range{From: 0, To: 10}, strings.NewReader("not a record batch"), dir)
+	_, err := Map(t.Context(), testMap("copy"), Range{From: 0, To: 10}, input([]byte("not a record batch")), dir)
 	require.ErrorContains(t, err, "Arrow IPC stream", "a partial that cannot be reduced is no partial")
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestMapOfAnInputThatFailsLeavesNoPartial(t *testing.T) {
+	dir := t.TempDir()
+	stream := countStream(t, []string{"swap"}, []int64{1})
+	broken := func(w io.Writer) error {
+		if _, err := w.Write(stream); err != nil {
+			return err
+		}
+		return errors.New("partition ended early")
+	}
+	_, err := Map(t.Context(), forgivingMap{}, Range{From: 0, To: 10}, broken, dir)
+	require.ErrorContains(t, err, "partition ended early", "the map saw a well-formed stream, but not the whole partition")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// forgivingMap copies what it reads up to a read error and succeeds regardless.
+type forgivingMap struct{}
+
+func (forgivingMap) Identity() (string, error) { return "forgiving", nil }
+
+func (forgivingMap) Run(_ context.Context, stdin io.Reader, stdout io.Writer) error {
+	b, _ := io.ReadAll(stdin)
+	_, err := stdout.Write(b)
+	return err
 }

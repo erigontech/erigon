@@ -130,6 +130,13 @@ func writeCounts(w io.Writer, keys []string, counts []int64) error {
 	return iw.Close()
 }
 
+func input(b []byte) Input {
+	return func(w io.Writer) error {
+		_, err := w.Write(b)
+		return err
+	}
+}
+
 func countStream(t *testing.T, keys []string, counts []int64) []byte {
 	t.Helper()
 	var buf bytes.Buffer

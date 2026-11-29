@@ -120,14 +120,35 @@ func PartialName(r Range, id string) string {
 	return fmt.Sprintf("%012d-%012d-%s.arrow", r.From, r.To, id)
 }
 
-// Map runs m over the partition r read from input and returns the path of its partial in dir.
+// Map runs m over the partition r that input writes and returns the path of its partial in dir.
 // An existing partial of the same partition and map is returned without running m.
-func Map(ctx context.Context, m Runner, r Range, input io.Reader, dir string) (string, error) {
+func Map(ctx context.Context, m Runner, r Range, input Input, dir string) (string, error) {
 	id, err := m.Identity()
 	if err != nil {
 		return "", err
 	}
-	return reuseOrWrite(filepath.Join(dir, PartialName(r, id)), func(w io.Writer) error { return m.Run(ctx, input, w) })
+	return reuseOrWrite(filepath.Join(dir, PartialName(r, id)), func(w io.Writer) error { return feed(ctx, m, input, w) })
+}
+
+// Input writes a runner's input. It runs only when the runner does.
+type Input func(w io.Writer) error
+
+// feed runs runner on what input writes. An input that fails fails the run, whatever the runner
+// made of the input it got.
+func feed(ctx context.Context, runner Runner, input Input, w io.Writer) error {
+	pr, pw := io.Pipe()
+	written := make(chan error, 1)
+	go func() {
+		err := input(pw)
+		pw.CloseWithError(err)
+		written <- err
+	}()
+	runErr := runner.Run(ctx, pr, w)
+	_ = pr.Close()
+	if err := <-written; err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		return err
+	}
+	return runErr
 }
 
 func hashField(h hash.Hash, field string) {
@@ -233,19 +254,7 @@ func reduceGroup(ctx context.Context, red Runner, id string, group []string, dir
 		hashField(h, filepath.Base(p))
 	}
 	return reuseOrWrite(filepath.Join(dir, "reduce-"+hex.EncodeToString(h.Sum(nil))+".arrow"), func(w io.Writer) error {
-		pr, pw := io.Pipe()
-		merged := make(chan error, 1)
-		go func() {
-			err := concat(group, pw)
-			pw.CloseWithError(err)
-			merged <- err
-		}()
-		runErr := red.Run(ctx, pr, w)
-		_ = pr.Close()
-		if err := <-merged; err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			return err
-		}
-		return runErr
+		return feed(ctx, red, func(pw io.Writer) error { return concat(group, pw) }, w)
 	})
 }
 
