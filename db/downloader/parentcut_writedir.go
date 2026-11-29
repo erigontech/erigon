@@ -23,6 +23,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/anacrolix/torrent/metainfo"
+
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -99,7 +102,35 @@ func WriteForkDatadir(opts WriteForkDatadirOpts) (filesCopied int, bytesCopied i
 		return filesCopied, bytesCopied, fmt.Errorf("write derived chain.Config: %w", err)
 	}
 
+	if err := pinForkGenesis(opts.ParentSnapDir, opts.ForkSnapDir, opts.Plan.Copy); err != nil {
+		return filesCopied, bytesCopied, fmt.Errorf("pin fork canonical genesis v0: %w", err)
+	}
+
 	return filesCopied, bytesCopied, nil
+}
+
+// pinForkGenesis records the inherited pre-cut set as the fork's canonical
+// genesis v0 — the history the fork does not have to earn quorum on. The
+// binding is the parent's own infohash, so a copied file the parent never
+// published has none and stays out. Nothing is written when no copied file
+// carries one: an empty v0 would read as "nothing is canonical here".
+func pinForkGenesis(parentSnapDir, forkSnapDir string, copied []CopyPlanEntry) error {
+	items := make(snapcfg.PreverifiedItems, 0, len(copied))
+	for _, e := range copied {
+		mi, err := metainfo.LoadFromFile(filepath.Join(parentSnapDir, e.RelPath+".torrent"))
+		if err != nil {
+			continue
+		}
+		hash := mi.HashInfoBytes()
+		items = append(items, snapcfg.PreverifiedItem{
+			Name: filepath.ToSlash(e.RelPath),
+			Hash: hash.HexString(),
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return snapcfg.WritePinnedGenesis(forkSnapDir, items)
 }
 
 // validateWriteOpts ensures the required fields are populated.

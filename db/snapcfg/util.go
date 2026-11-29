@@ -677,6 +677,31 @@ func LoadPinnedGenesis(snapDir string) (items PreverifiedItems, present bool, er
 	return preverified.ItemsFromMap(outMap), true, nil
 }
 
+// EnsurePinnedGenesis returns the pinned canonical genesis v0, pinning the
+// chain's preverified set on first call. A canonical view has to be anchored
+// on a v0 that no later change to the shipped preverified set can move, so a
+// datadir that has never pinned one gets it here. Chains with no preverified
+// set must pin explicitly with `erigon snapshots genesis --location`.
+func EnsurePinnedGenesis(snapDir, chain string) (PreverifiedItems, error) {
+	items, present, err := LoadPinnedGenesis(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	if present {
+		return items, nil
+	}
+	cfg, known := KnownCfg(chain)
+	if !known || cfg == nil || len(cfg.Preverified.Items) == 0 {
+		return nil, fmt.Errorf("no preverified set for chain %q to pin as canonical genesis v0: "+
+			"pin one with `erigon snapshots genesis --location <preverified.toml>`", chain)
+	}
+	items = cfg.Preverified.Items
+	if err := WritePinnedGenesis(snapDir, items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const RemotePreverifiedEnvKey = "ERIGON_REMOTE_PREVERIFIED"
 
 // FetchChainToml fetches a single chain's TOML file from the snapshot CDN.

@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -186,4 +187,46 @@ func TestCopyOneFile_RefusesToOverwrite(t *testing.T) {
 
 	_, err := copyOneFile(src, dst, "x")
 	require.Error(t, err, "O_EXCL must prevent silent overwrite")
+}
+
+// A fork's canonical genesis v0 is the pre-cut set it inherits. The hashes
+// come from the parent's own metainfo, so the fork's ledger names exactly the
+// files the parent swarm already serves.
+func TestWriteForkDatadir_PinsCanonicalGenesisFromParentMetainfo(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(t.TempDir(), "fork-snapshots")
+
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "a.seg"), []byte("AAAA"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(parent, "domain"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "domain", "b.kv"), []byte("BB"), 0o644))
+	// A copied file the parent never published has no metainfo and so no
+	// canonical binding — it stays out of v0.
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "c.seg"), []byte("C"), 0o644))
+
+	hashA := writeMetainfo(t, filepath.Join(parent, "a.seg.torrent"), 4)
+	hashB := writeMetainfo(t, filepath.Join(parent, "domain", "b.kv.torrent"), 2)
+
+	plan := &CopyPlan{
+		Copy: []CopyPlanEntry{
+			{RelPath: "a.seg", Classification: CopyPreCut},
+			{RelPath: "domain/b.kv", Classification: CopyPreCut},
+			{RelPath: "c.seg", Classification: CopyPreCut},
+		},
+	}
+
+	_, _, err := WriteForkDatadir(WriteForkDatadirOpts{
+		ParentSnapDir:   parent,
+		ForkSnapDir:     target,
+		ForkChainConfig: minimalForkChainConfig(),
+		Plan:            plan,
+	})
+	require.NoError(t, err)
+
+	items, present, err := snapcfg.LoadPinnedGenesis(target)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, snapcfg.PreverifiedItems{
+		{Name: "a.seg", Hash: hashA.HexString()},
+		{Name: "domain/b.kv", Hash: hashB.HexString()},
+	}, items)
 }

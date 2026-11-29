@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/forkexport"
 	"github.com/erigontech/erigon/common/log/v3"
 	dl "github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -308,6 +309,17 @@ func action(cmdCtx context.Context, ctx *cli.Command) error {
 		"datadir", newDatadir,
 		"files_copied", files,
 		"bytes_copied", bytes)
+
+	genesisItems, genesisPinned, err := snapcfg.LoadPinnedGenesis(forkSnapDir)
+	if err != nil {
+		return fmt.Errorf("read pinned canonical genesis v0: %w", err)
+	}
+	if !genesisPinned {
+		return fmt.Errorf("no copied file carries a parent metainfo, so the fork has no canonical genesis v0; "+
+			"let the parent finish publishing %s, or pin one with `erigon snapshots genesis --location`", parentSnapDir)
+	}
+	logger.Info("[fork-from] pinned canonical genesis v0",
+		"entries", len(genesisItems), "of_copied", len(plan.Copy))
 
 	// Emit cl-config.<fork-name>.yaml via the shared forkexport writer
 	// so this offline path and the in-process debug_setFork post-swap

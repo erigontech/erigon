@@ -669,13 +669,65 @@ func New(
 		return nil, err
 	}
 
-	// canonicalView + canonicalGenesis are assigned below in the
-	// manifest_exchange block when a genesis is pinned. The producer
-	// self-check closure and the adoption trigger (set just below)
-	// close over them and read them at publish time, long after
-	// assignment, so the forward reference is safe.
+	// Layer 1 canonical quorum view
+	// (docs/plans/20260520-chaintoml-ucan-flow-spec.md). The view is the
+	// node's ledger: a pinned genesis v0 — the settled history it never has
+	// to earn quorum on — plus the entries quorum has promoted on top. A
+	// datadir that has never pinned a v0 takes the chain's preverified set;
+	// a fork takes the pre-cut set `snapshots fork-from` pinned for it.
+	// Both snapshot-distribution branches below require the view, so a
+	// chain with no v0 source at all is a configuration error, not a
+	// reason to fall back to guessing canonicity from connected peers.
 	var canonicalView *snapshotsync.CanonicalView
 	var canonicalGenesis snapcfg.PreverifiedItems
+	if config.Snapshot.P2PManifest || config.Snapshot.LifecycleDrivenByStorage {
+		canonicalGenesis, err = snapcfg.EnsurePinnedGenesis(dirs.Snap, chainConfig.ChainName)
+		if err != nil {
+			return nil, fmt.Errorf("canonical genesis v0: %w", err)
+		}
+		qc := snapcfg.QuorumConfigFor(chainConfig.ChainName)
+		if config.Snapshot.QuorumFloor > 0 {
+			qc.QFloor = config.Snapshot.QuorumFloor
+		}
+		canonicalView = snapshotsync.NewCanonicalView(canonicalGenesis, qc)
+
+		// Restore quorum progress across restarts: the view's observations
+		// and promotions are persisted to the snapshot dir and reloaded
+		// here so a restart does not reset the view to bare genesis.
+		viewStatePath := filepath.Join(dirs.Snap, snapshotsync.CanonicalViewStateFile)
+		if data, rerr := os.ReadFile(viewStatePath); rerr == nil {
+			if rerr := canonicalView.RestoreState(data); rerr != nil {
+				logger.Warn("manifest_exchange: discarding unreadable canonical view state", "err", rerr)
+			}
+		}
+		logger.Info("manifest_exchange: canonical quorum view enabled",
+			"genesis_entries", len(canonicalGenesis), "quorum_floor", qc.QFloor,
+			"restored_version", canonicalView.Version())
+
+		go func() {
+			t := time.NewTicker(2 * time.Minute)
+			defer t.Stop()
+			flush := func() {
+				data, merr := canonicalView.MarshalState()
+				if merr != nil {
+					logger.Warn("manifest_exchange: marshal canonical view state", "err", merr)
+					return
+				}
+				if werr := os.WriteFile(viewStatePath, data, 0o644); werr != nil {
+					logger.Warn("manifest_exchange: persist canonical view state", "err", werr)
+				}
+			}
+			for {
+				select {
+				case <-ctx.Done():
+					flush()
+					return
+				case <-t.C:
+					flush()
+				}
+			}
+		}()
+	}
 
 	// Hand the storage component's inventory to the downloader so
 	// PublishLocalChainToml emits V2 sidecars alongside V1. Required
@@ -716,10 +768,7 @@ func New(
 			if !adoptionRunning.CompareAndSwap(false, true) {
 				return // an adoption is already in flight
 			}
-			version := 0
-			if canonicalView != nil {
-				version = canonicalView.Version()
-			}
+			version := canonicalView.Version()
 			go func() {
 				defer adoptionRunning.Store(false)
 				res, err := backend.components.Storage.RunStagedAdoption(backend.sentryCtx, storagecomp.AdoptionRequest{
@@ -747,20 +796,13 @@ func New(
 		adoptionGate := snapshotsync.NewAdoptionGraceGate(config.Snapshot.AdoptionGrace, triggerAdoption)
 
 		backend.components.Downloader.Downloader.SetManifestSelfCheck(func(m *downloader.ChainTomlV2) error {
-			// Check against the live canonical quorum view when a
-			// genesis is pinned; otherwise fall back to the static
-			// canonicalView is the runtime source of truth. Post-bootstrap,
-			// every published advertisement is validated against the
-			// canonical-view's current set, not the compiled-in preverified
-			// data — falling back to preverified at runtime would advertise
-			// stale genesis/tip.
-			if canonicalView == nil {
-				return nil // canonical-view not yet initialized → defensive no-op
-			}
-			genesis := canonicalGenesis
+			// The canonical view is the runtime source of truth: every
+			// published advertisement is checked against what quorum
+			// currently says, not against the preverified set the node
+			// started from, which would advertise a stale tip.
 			canonicals := []snapcfg.PreverifiedItems{canonicalView.Canonical()}
 			verdict, err := snapshotsync.CheckOwnAdvertisement(
-				downloader.ChainTomlV2ToItems(m), genesis, canonicals)
+				downloader.ChainTomlV2ToItems(m), canonicalGenesis, canonicals)
 			if err != nil {
 				return err
 			}
@@ -979,98 +1021,34 @@ func New(
 			// offline.
 			mxChainName := config.Genesis.Config.ChainName
 
-			// Layer 1 canonical quorum view
-			// (docs/plans/20260520-chaintoml-ucan-flow-spec.md). When a
-			// genesis v0 has been pinned into the datadir by
-			// `erigon snapshots genesis`, the consumer-side filter runs
-			// against a live view: genesis ∪ entries quorum-promoted
-			// from trust-verified peer advertisements. Absent a pinned
-			// genesis the filter uses the static embedded preverified
-			// set, unchanged.
-			genesisItems, genesisPinned, gerr := snapcfg.LoadPinnedGenesis(dirs.Snap)
-			if gerr != nil {
-				return nil, fmt.Errorf("loading pinned canonical genesis: %w", gerr)
+			// The download gate asks the ledger instead of re-deriving
+			// canonicity from connected peers, which is only ever a
+			// partial view of the network.
+			if st := backend.components.Storage; st != nil && st.Orchestrator != nil {
+				st.Orchestrator.SetCanonicalOracle(canonicalView.IsCanonical)
 			}
-			if genesisPinned {
-				canonicalGenesis = genesisItems
-				qc := snapcfg.QuorumConfigFor(mxChainName)
-				if config.Snapshot.QuorumFloor > 0 {
-					qc.QFloor = config.Snapshot.QuorumFloor
+
+			// CanonicalHeadRewound → demote orphaned entries. The
+			// consumer-side canonical view subordinates to consensus:
+			// when storage emits a rewind, the block-axis predicate
+			// drops every promoted block file whose range includes
+			// any block above ToBlock, and the observation record is
+			// dropped so a stale re-Observe cannot re-promote it.
+			// State-domain files are deferred (their step-axis
+			// ranges need a step→block binding); the predicate is
+			// composable via snapshotsync.Or so a future state-axis
+			// predicate can stack here. See
+			// docs/plans/20260522-canonical-layer-revision.md §5.
+			_ = bus.Subscribe(func(e flow.CanonicalHeadRewound) {
+				dropped := canonicalView.Demote(snapshotsync.DemoteByRewindPredicate(e.ToBlock))
+				if dropped > 0 {
+					logger.Info("[canonical-view] demoted on rewind",
+						"toBlock", e.ToBlock, "dropped", dropped)
 				}
-				canonicalView = snapshotsync.NewCanonicalView(genesisItems, qc)
-
-				// Restore quorum progress across restarts: the view's
-				// observations and promotions are persisted to the
-				// snapshot dir and reloaded here so a restart does not
-				// reset the canonical view to bare genesis.
-				viewStatePath := filepath.Join(dirs.Snap, snapshotsync.CanonicalViewStateFile)
-				if data, rerr := os.ReadFile(viewStatePath); rerr == nil {
-					if rerr := canonicalView.RestoreState(data); rerr != nil {
-						logger.Warn("manifest_exchange: discarding unreadable canonical view state", "err", rerr)
-					}
-				}
-				logger.Info("manifest_exchange: canonical quorum view enabled",
-					"genesis_entries", len(genesisItems), "quorum_floor", qc.QFloor,
-					"restored_version", canonicalView.Version())
-
-				// The download gate asks the ledger instead of re-deriving
-				// canonicity from connected peers, which is only ever a
-				// partial view of the network.
-				if st := backend.components.Storage; st != nil && st.Orchestrator != nil {
-					cv := canonicalView
-					st.Orchestrator.SetCanonicalOracle(cv.IsCanonical)
-				}
-
-				view := canonicalView
-				go func() {
-					t := time.NewTicker(2 * time.Minute)
-					defer t.Stop()
-					flush := func() {
-						data, merr := view.MarshalState()
-						if merr != nil {
-							logger.Warn("manifest_exchange: marshal canonical view state", "err", merr)
-							return
-						}
-						if werr := os.WriteFile(viewStatePath, data, 0o644); werr != nil {
-							logger.Warn("manifest_exchange: persist canonical view state", "err", werr)
-						}
-					}
-					for {
-						select {
-						case <-ctx.Done():
-							flush()
-							return
-						case <-t.C:
-							flush()
-						}
-					}
-				}()
-
-				// CanonicalHeadRewound → demote orphaned entries. The
-				// consumer-side canonical view subordinates to consensus:
-				// when storage emits a rewind, the block-axis predicate
-				// drops every promoted block file whose range includes
-				// any block above ToBlock, and the observation record is
-				// dropped so a stale re-Observe cannot re-promote it.
-				// State-domain files are deferred (their step-axis
-				// ranges need a step→block binding); the predicate is
-				// composable via snapshotsync.Or so a future state-axis
-				// predicate can stack here. See
-				// docs/plans/20260522-canonical-layer-revision.md §5.
-				_ = bus.Subscribe(func(e flow.CanonicalHeadRewound) {
-					dropped := view.Demote(snapshotsync.DemoteByRewindPredicate(e.ToBlock))
-					if dropped > 0 {
-						logger.Info("[canonical-view] demoted on rewind",
-							"toBlock", e.ToBlock, "dropped", dropped)
-					}
-				})
-			}
+			})
 
 			mx.SetCanonicalValidator(func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
 				advItems := downloader.ChainTomlV2ToItems(adv)
-				if canonicalView == nil {
-					return adv // canonical-view not yet initialized → pass through (defensive)
-				}
 				if len(issuer) > 0 {
 					// Quorum accumulates only on non-transitional entries —
 					// jagged-step files from a fork-from non-aligned cut
