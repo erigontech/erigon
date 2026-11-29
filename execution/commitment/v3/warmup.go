@@ -17,8 +17,8 @@
 package v3
 
 import (
-	keccak "github.com/erigontech/fastkeccak"
-
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
@@ -62,11 +62,11 @@ func warmupStepV3(data, hashedKey []byte, depth int) (nextDepth int, stop bool) 
 	return nextDepth, false
 }
 
-func HashPrefetchKey(plainKey []byte) [32]byte {
+func HashPrefetchKey(plainKey []byte) common.Hash {
 	if len(plainKey) > length.Addr {
 		plainKey = plainKey[length.Addr:]
 	}
-	return keccak.Sum256(plainKey)
+	return crypto.Keccak256Hash(plainKey)
 }
 
 func PrefetchPath(read func(key []byte) []byte, addrHash, slotHash []byte) {
