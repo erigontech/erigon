@@ -96,7 +96,7 @@ func (impl *optimisticStoreImpl) validateChainLocked(root common.Hash, parentOf 
 // walkAncestorsLocked calls visit for root and each of its ancestors that is in the store. A block that is not
 // in the store (it was VALID when imported, or was imported without newPayload) is passed through with
 // parentOf. The walk ends when it is at or below the lowest slot of the store, where no ancestor can be in the
-// store anymore. Without parentOf, only the ancestors linked inside the store are visited.
+// store anymore.
 func (impl *optimisticStoreImpl) walkAncestorsLocked(root common.Hash, parentOf ParentLookup, visit func(common.Hash)) {
 	var minSlot uint64
 	hasMinSlot := false
@@ -105,9 +105,6 @@ func (impl *optimisticStoreImpl) walkAncestorsLocked(root common.Hash, parentOf 
 			visit(root)
 			root = node.(*opNode).parent
 			continue
-		}
-		if parentOf == nil {
-			return
 		}
 		if !hasMinSlot {
 			if minSlot, hasMinSlot = impl.minSlotLocked(); !hasMinSlot {
