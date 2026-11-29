@@ -19,14 +19,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -64,4 +67,26 @@ func TestCollectFilesKeepsAPipe(t *testing.T) {
 	files, err := collectFiles(path)
 	require.NoError(t, err)
 	require.Equal(t, []string{path}, files)
+}
+
+// Opening a FIFO waits for a writer, and a writer serves one open only.
+func TestCollectArgFilesDoesNotOpenAFIFO(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "fixtures.json")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	done := make(chan []string, 1)
+	cmd := &cli.Command{Action: func(_ context.Context, cmd *cli.Command) error {
+		files, err := collectArgFiles(cmd, testFilter{})
+		done <- files
+		return err
+	}}
+	go func() { _ = cmd.Run(t.Context(), []string{"evm", fifo}) }()
+	select {
+	case files := <-done:
+		require.Equal(t, []string{fifo}, files)
+	case <-time.After(5 * time.Second):
+		if w, err := os.OpenFile(fifo, os.O_WRONLY, 0); err == nil {
+			w.Close()
+		}
+		t.Fatal("collectArgFiles opened the FIFO")
+	}
 }
