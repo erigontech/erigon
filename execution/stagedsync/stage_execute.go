@@ -216,13 +216,12 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	var changeSet *[kv.DomainLen][]kv.DomainEntryDiff
 	// Each executed block in the range needs a changeset, even if it is empty.
 	// Skipping a missing record could leave state changes from an unwound block.
-	var executedHash common.Hash
+	executedHash, err := topDiffsetHash(ctx, rwTx, br, doms, u.CurrentBlockNumber)
+	if err != nil {
+		return err
+	}
 	for currentBlock := u.CurrentBlockNumber; currentBlock >= dropStateFromBlockNum; currentBlock-- {
-		if currentBlock == u.CurrentBlockNumber {
-			if executedHash, err = topDiffsetHash(ctx, rwTx, br, doms, currentBlock); err != nil {
-				return err
-			}
-		} else {
+		if currentBlock < u.CurrentBlockNumber {
 			unwound, err := br.Header(ctx, rwTx, executedHash, currentBlock+1)
 			if err != nil {
 				return err
