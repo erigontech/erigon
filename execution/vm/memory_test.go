@@ -169,3 +169,23 @@ func TestMemoryLargeCopies(t *testing.T) {
 		}
 	}
 }
+
+// TestMemorySetAliasedValue pins Set against plain copy when the value is
+// memory at a lower address that overlaps the destination.
+func TestMemorySetAliasedValue(t *testing.T) {
+	t.Parallel()
+	length := 2*memmoveChunk + 3
+	for _, shift := range []int{1, memmoveChunk + 1} {
+		var m Memory
+		m.Resize(uint64(length + shift))
+		for i := range m.store {
+			m.store[i] = byte(i*7 + i>>8)
+		}
+		want := bytes.Clone(m.store)
+		copy(want[shift:], want[:length])
+		m.Set(uint64(shift), uint64(length), m.store[:length])
+		if !bytes.Equal(m.store, want) {
+			t.Fatalf("Set %d bytes from %d bytes lower", length, shift)
+		}
+	}
+}

@@ -21,6 +21,7 @@ package vm
 
 import (
 	"sync"
+	"unsafe"
 
 	"github.com/holiman/uint256"
 )
@@ -189,8 +190,7 @@ func (m *Memory) Copy(dst, src, len uint64) {
 	if len == 0 {
 		return
 	}
-	// Forward chunks would overwrite the source of an overlapping copy to a higher address.
-	if len <= memmoveChunk || (dst > src && dst-src < len) {
+	if len <= memmoveChunk {
 		copy(m.store[dst:], m.store[src:src+len])
 		return
 	}
@@ -200,8 +200,13 @@ func (m *Memory) Copy(dst, src, len uint64) {
 // shortcut: works around https://github.com/golang/go/issues/49058 (Go's amd64 memmove uses non-temporal stores from 1 MiB on AMD); drop when Go fixes it.
 const memmoveChunk = 512 * 1024
 
-// copyChunked is copy for non-overlapping or downward-overlapping slices.
+// copyChunked is copy.
 func copyChunked(dst, src []byte) {
+	// Forward chunks would overwrite the source of an overlapping copy to a higher address.
+	if d, s := uintptr(unsafe.Pointer(unsafe.SliceData(dst))), uintptr(unsafe.Pointer(unsafe.SliceData(src))); d > s && d-s < uintptr(len(src)) {
+		copy(dst, src)
+		return
+	}
 	for min(len(dst), len(src)) > memmoveChunk {
 		copy(dst, src[:memmoveChunk])
 		dst, src = dst[memmoveChunk:], src[memmoveChunk:]
