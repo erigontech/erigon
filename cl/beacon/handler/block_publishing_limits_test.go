@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -278,4 +279,11 @@ func TestPublishedBlockRejectsTrailingJSON(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	_, err = h.parseRequestBeaconBlock(clparams.ElectraVersion, req)
 	require.Error(t, err)
+}
+
+func TestReadBoundedBodyReturnsTruncationError(t *testing.T) {
+	truncated := io.MultiReader(bytes.NewReader([]byte("{}")), iotest.ErrReader(io.ErrUnexpectedEOF))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", truncated)
+	_, err := readBoundedBody(req, 1<<20)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }

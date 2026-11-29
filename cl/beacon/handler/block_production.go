@@ -2998,18 +2998,23 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	body := io.LimitReader(r.Body, limit+1)
 	var chunks [][]byte
 	var n int64
+	c := make([]byte, 0, 1<<20)
 	for {
-		c := make([]byte, 1<<20)
-		k, err := io.ReadFull(body, c)
-		chunks = append(chunks, c[:k])
+		k, err := body.Read(c[len(c):cap(c)])
+		c = c[:len(c)+k]
 		n += int64(k)
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
+		if len(c) == cap(c) {
+			chunks = append(chunks, c)
+			c = make([]byte, 0, 1<<20)
+		}
 	}
+	chunks = append(chunks, c)
 	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
