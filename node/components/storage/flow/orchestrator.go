@@ -258,7 +258,8 @@ type Orchestrator struct {
 	// trust gates DownloadRequested publication. Nil means trust-
 	// everyone (default). Set via SetTrust before Start; mid-flight
 	// reconfiguration is not supported.
-	trust TrustFilter
+	trust  TrustFilter
+	wanted func(*snapshot.FileEntry) bool
 
 	// proofVerifier re-checks a downloaded file's content against the
 	// manifest's claimed ProofRoot before the orchestrator promotes the
@@ -963,6 +964,9 @@ func (o *Orchestrator) requestSimpleGaps(peerEntries []*snapshot.FileEntry, peer
 	toRequest := make([]*snapshot.FileEntry, 0, len(peerEntries))
 	o.peerMu.Lock()
 	for _, entry := range peerEntries {
+		if !o.wants(entry) {
+			continue
+		}
 		// Track phase-1 file names regardless of locality so the
 		// post-Indexed gate in tryFireInitialStateReady waits for the
 		// lifecycle to advance EVERY known phase-1 file to Indexed —
@@ -1077,6 +1081,9 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 		// rename over an open reader mmap surfaces as a decompressor
 		// SIGSEGV mid-recovery-exec (retire-race fix).
 		if inv != nil && inv.IsProducing(entry.Name) {
+			continue
+		}
+		if !o.wants(entry) {
 			continue
 		}
 		if !o.isCanonicalForDownloadLocked(entry) {
@@ -1923,4 +1930,20 @@ func blockRangeOverlapsAny(e *snapshot.FileEntry, local []*snapshot.FileEntry) b
 		}
 	}
 	return false
+}
+
+// SetWanted limits the files the orchestrator requests to those wanted reports true for. Peers'
+// offers are recorded whole. Must be called before Start.
+func (o *Orchestrator) SetWanted(wanted func(*snapshot.FileEntry) bool) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.started {
+		return fmt.Errorf("flow.SetWanted: orchestrator already started")
+	}
+	o.wanted = wanted
+	return nil
+}
+
+func (o *Orchestrator) wants(e *snapshot.FileEntry) bool {
+	return o.wanted == nil || o.wanted(e)
 }
