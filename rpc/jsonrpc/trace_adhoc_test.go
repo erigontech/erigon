@@ -3615,7 +3615,7 @@ func TestTraceCallManyZeroesBlobBaseFeePerCall(t *testing.T) {
 	require.Positive(t, readFeeProbe(t, results[2].Output).blobBaseFee.Sign(), "priced blobs keep the block's BLOBBASEFEE")
 }
 
-func TestTraceCallStateOverrideForms(t *testing.T) {
+func TestTraceCallOverrideForms(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
 	server := rpc.NewServer(50, false, false, true, log.New(), 100)
 	require.NoError(t, server.RegisterName("trace", newTraceApiForTest(m)))
@@ -3624,36 +3624,61 @@ func TestTraceCallStateOverrideForms(t *testing.T) {
 
 	const target = "0x00000000000000000000000000000000cafe0001"
 	stateMap := map[string]any{target: map[string]any{"code": hexutil.Bytes(returningByte(42))}}
-	const wantOutput = "0x000000000000000000000000000000000000000000000000000000000000002a"
+	const want42 = "0x000000000000000000000000000000000000000000000000000000000000002a"
 	call := map[string]any{"from": bankAddr.Hex(), "to": target, "gas": "0x10000"}
+
+	const numberTarget = "0x00000000000000000000000000000000cafe0002"
+	returningNumber := []byte{byte(vm.NUMBER), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
+	numberStateMap := map[string]any{numberTarget: map[string]any{"code": hexutil.Bytes(returningNumber)}}
+	blockOverrides := map[string]any{"number": "0x3e7"}
+	const wantNumber = "0x00000000000000000000000000000000000000000000000000000000000003e7"
+	numberCall := map[string]any{"from": bankAddr.Hex(), "to": numberTarget, "gas": "0x10000"}
+	// Without state overrides, the init code of a creation returns NUMBER as the call output.
+	numberCreate := map[string]any{"from": bankAddr.Hex(), "gas": "0x10000", "data": hexutil.Bytes(returningNumber)}
+
 	traceTypes := []string{TraceTypeTrace}
 
 	for _, tc := range []struct {
-		name      string
-		overrides any
+		name           string
+		call           any
+		overrides      any
+		blockOverrides any
+		want           string
 	}{
-		{name: "positional state map", overrides: stateMap},
-		{name: "configuration wrapper", overrides: map[string]any{"stateOverrides": stateMap}},
+		{name: "positional state map", call: call, overrides: stateMap, want: want42},
+		{name: "configuration wrapper", call: call, overrides: map[string]any{"stateOverrides": stateMap}, want: want42},
+		{name: "positional block overrides with positional state map", call: numberCall, overrides: numberStateMap, blockOverrides: blockOverrides, want: wantNumber},
+		{name: "positional block overrides with configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap}, blockOverrides: blockOverrides, want: wantNumber},
+		{name: "positional block overrides without state overrides", call: numberCreate, blockOverrides: blockOverrides, want: wantNumber},
+		{name: "block overrides in the configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap, "blockOverrides": blockOverrides}, want: wantNumber},
 	} {
 		t.Run("trace_call "+tc.name, func(t *testing.T) {
 			var result TraceCallResult
-			require.NoError(t, client.CallContext(t.Context(), &result, "trace_call", call, traceTypes, "latest", tc.overrides))
-			require.Equal(t, wantOutput, result.Output.String())
+			require.NoError(t, client.CallContext(t.Context(), &result, "trace_call", tc.call, traceTypes, "latest", tc.overrides, tc.blockOverrides))
+			require.Equal(t, tc.want, result.Output.String())
 		})
 		t.Run("trace_callMany "+tc.name, func(t *testing.T) {
 			var results []TraceCallResult
-			calls := []any{[]any{call, traceTypes}}
-			require.NoError(t, client.CallContext(t.Context(), &results, "trace_callMany", calls, "latest", tc.overrides))
+			calls := []any{[]any{tc.call, traceTypes}}
+			require.NoError(t, client.CallContext(t.Context(), &results, "trace_callMany", calls, "latest", tc.overrides, tc.blockOverrides))
 			require.Len(t, results, 1)
-			require.Equal(t, wantOutput, results[0].Output.String())
+			require.Equal(t, tc.want, results[0].Output.String())
 		})
 	}
 
-	t.Run("addresses mixed with configuration fields", func(t *testing.T) {
-		mixed := map[string]any{target: stateMap[target], "stateOverrides": stateMap}
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", mixed), -32602)
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", mixed), -32602)
-	})
+	for _, tc := range []struct {
+		name           string
+		overrides      any
+		blockOverrides any
+	}{
+		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}},
+		{name: "block overrides in both the wrapper and the positional parameter", overrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: blockOverrides},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", tc.overrides, tc.blockOverrides), -32602)
+			requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", tc.overrides, tc.blockOverrides), -32602)
+		})
+	}
 }
 
 func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
@@ -3668,54 +3693,4 @@ func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
 		var c TraceCallConfig
 		require.Error(t, json.Unmarshal([]byte(in), &c), "trace_call accepts %s", in)
 	}
-}
-
-func TestTraceCallPositionalBlockOverrides(t *testing.T) {
-	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
-	server := rpc.NewServer(50, false, false, true, log.New(), 100)
-	require.NoError(t, server.RegisterName("trace", newTraceApiForTest(m)))
-	client := rpc.DialInProc(server, log.New())
-	t.Cleanup(func() { client.Close(); server.Stop() })
-
-	const target = "0x00000000000000000000000000000000cafe0002"
-	returningNumber := []byte{byte(vm.NUMBER), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
-	stateMap := map[string]any{target: map[string]any{"code": hexutil.Bytes(returningNumber)}}
-	blockOverrides := map[string]any{"number": "0x3e7"}
-	const wantOutput = "0x00000000000000000000000000000000000000000000000000000000000003e7"
-	call := map[string]any{"from": bankAddr.Hex(), "to": target, "gas": "0x10000"}
-	traceTypes := []string{TraceTypeTrace}
-
-	// Without state overrides, the init code of a creation returns NUMBER as the call output.
-	create := map[string]any{"from": bankAddr.Hex(), "gas": "0x10000", "data": hexutil.Bytes(returningNumber)}
-
-	for _, tc := range []struct {
-		name           string
-		call           any
-		stateOverrides any
-		blockOverrides any
-	}{
-		{name: "positional state map", call: call, stateOverrides: stateMap, blockOverrides: blockOverrides},
-		{name: "configuration wrapper", call: call, stateOverrides: map[string]any{"stateOverrides": stateMap}, blockOverrides: blockOverrides},
-		{name: "no state overrides", call: create, stateOverrides: nil, blockOverrides: blockOverrides},
-		{name: "block overrides only in the wrapper", call: call, stateOverrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: nil},
-	} {
-		t.Run("trace_call "+tc.name, func(t *testing.T) {
-			var result TraceCallResult
-			require.NoError(t, client.CallContext(t.Context(), &result, "trace_call", tc.call, traceTypes, "latest", tc.stateOverrides, tc.blockOverrides))
-			require.Equal(t, wantOutput, result.Output.String())
-		})
-		t.Run("trace_callMany "+tc.name, func(t *testing.T) {
-			var results []TraceCallResult
-			calls := []any{[]any{tc.call, traceTypes}}
-			require.NoError(t, client.CallContext(t.Context(), &results, "trace_callMany", calls, "latest", tc.stateOverrides, tc.blockOverrides))
-			require.Len(t, results, 1)
-			require.Equal(t, wantOutput, results[0].Output.String())
-		})
-	}
-
-	t.Run("block overrides in both the wrapper and the positional parameter", func(t *testing.T) {
-		wrapper := map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", wrapper, blockOverrides), -32602)
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", wrapper, blockOverrides), -32602)
-	})
 }

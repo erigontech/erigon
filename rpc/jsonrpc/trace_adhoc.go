@@ -133,10 +133,10 @@ func (c *TraceCallConfig) withBlockOverrides(blockOverrides *ethapi.BlockOverrid
 	}
 	var merged config.TraceConfig
 	if c != nil {
-		if c.BlockOverrides != nil {
-			return nil, &rpc.InvalidParamsError{Message: "block overrides given both in the configuration and as a parameter"}
-		}
 		merged = config.TraceConfig(*c)
+	}
+	if merged.BlockOverrides != nil {
+		return nil, &rpc.InvalidParamsError{Message: "block overrides given both in the configuration and as a parameter"}
 	}
 	merged.BlockOverrides = blockOverrides
 	return &merged, nil
@@ -1389,12 +1389,9 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	}
 
 	// Get a new instance of the EVM.
-	if traceConfig != nil {
-		blockOverrides = traceConfig.BlockOverrides
-	}
-	effectiveHeader := blockOverrides.OverrideHeader(header)
+	effectiveHeader := overrideHeader(traceConfig, header)
 	blockCtx := transactions.NewEVMBlockContext(engine, effectiveHeader, blockNrOrHash.RequireCanonical, tx, api._blockReader, chainConfig)
-	if err := blockOverrides.Override(&blockCtx); err != nil {
+	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, err
 	}
 
