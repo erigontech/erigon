@@ -196,3 +196,28 @@ func rawTxs(t *testing.T, txs ...types.Transaction) [][]byte {
 	require.NoError(t, err)
 	return raw
 }
+
+// A sealed block whose height re-opens stays out of the chain but promotable, until the committed head passes it.
+func TestPreExecFrontier_AnOrphanedSealedBlockStaysPromotableUntilTheHeadPassesIt(t *testing.T) {
+	f := newPreExecFrontier()
+	openGen(f, 4, common.Hash{4})
+	sealedSD := openGen(f, 5, common.Hash{5})
+	require.NoError(t, f.SealActive(common.Hash{5}, common.Hash{55}, 5, nil))
+	openGen(f, 6, common.Hash{6})
+
+	assert.Equal(t, 1, f.DropFrom(5), "only the unsealed successor is closed")
+	reopened := openGen(f, 5, common.Hash{7})
+	_, _, active := f.Active()
+	assert.Same(t, reopened, active, "the re-opened height is the active block")
+	gotSD, _ := f.Gen(common.Hash{55}, 5)
+	assert.Same(t, sealedSD, gotSD, "the orphan is still promotable")
+	assert.Same(t, sealedSD, f.ParentFor(6, common.Hash{55}), "a successor of the orphan chains onto it")
+	assert.Empty(t, f.SealedAbove(4), "the orphan is not served as pre-confirmed")
+
+	f.NotifyCommitted(5)
+	gotSD, _ = f.Gen(common.Hash{55}, 5)
+	assert.Same(t, sealedSD, gotSD, "a head at the orphan's height may be the orphan itself")
+	f.NotifyCommitted(6)
+	gotSD, _ = f.Gen(common.Hash{55}, 5)
+	assert.Nil(t, gotSD, "a head past the orphan's height retires it")
+}

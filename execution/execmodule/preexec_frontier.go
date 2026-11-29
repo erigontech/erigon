@@ -54,6 +54,9 @@ type preExecFrontier struct {
 	// ancestors, kept alive as read-through parents because the just-committed DB can still be incomplete
 	// for a successor's commitment read. Empty in steady state only before the first block opens.
 	gens []*preExecGen
+	// orphans are sealed blocks whose height the frontier re-opened: out of the chain, but the consensus layer may
+	// still choose one, so they stay findable by hash until the canonical head passes them.
+	orphans []*preExecGen
 	// txHashes are the tx hashes already executed into the ACTIVE generation, for prefix detection on the
 	// next accumulation round.
 	txHashes []common.Hash
@@ -154,8 +157,8 @@ func (f *preExecFrontier) unpin(g *preExecGen) {
 // release instead.
 func (f *preExecFrontier) PinAll() func() {
 	f.mu.Lock()
-	gens := make([]*preExecGen, 0, len(f.gens))
-	for _, g := range f.gens {
+	gens := make([]*preExecGen, 0, len(f.gens)+len(f.orphans))
+	for _, g := range append(append([]*preExecGen(nil), f.gens...), f.orphans...) {
 		if g.sd != nil {
 			g.pins++
 			gens = append(gens, g)
@@ -223,6 +226,13 @@ func (f *preExecFrontier) Active() (common.Hash, uint64, *execctx.SharedDomains)
 func (f *preExecFrontier) ParentFor(number uint64, parent common.Hash) *execctx.SharedDomains {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if number > 0 {
+		for _, g := range f.orphans {
+			if g.sd != nil && g.number == number-1 && g.headHash == parent {
+				return g.sd
+			}
+		}
+	}
 	var best *preExecGen
 	for _, g := range f.gens {
 		if g.sd == nil || g.number >= number {
@@ -279,20 +289,23 @@ func (f *preExecFrontier) AbandonInProgress() {
 	f.txHashes = nil
 }
 
-// DropFrom closes and drops every generation at or above number, sealed or not — blocks the consensus layer
-// did not build on. Returns how many were dropped.
+// DropFrom takes every generation at or above number out of the chain: a sealed one moves to the orphans, since
+// the chain may still choose it, and the rest are closed. Returns how many were closed.
 func (f *preExecFrontier) DropFrom(number uint64) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	kept := f.gens[:0]
 	dropped := 0
 	for _, g := range f.gens {
-		if g.number >= number {
+		switch {
+		case g.number < number:
+			kept = append(kept, g)
+		case g.sealed && g.sd != nil:
+			f.orphans = append(f.orphans, g)
+		default:
 			f.closeGen(g)
 			dropped++
-			continue
 		}
-		kept = append(kept, g)
 	}
 	f.gens = kept
 	if dropped > 0 {
@@ -324,9 +337,11 @@ func (f *preExecFrontier) Find(hash common.Hash, number uint64) *execctx.SharedD
 }
 
 func (f *preExecFrontier) findLocked(hash common.Hash, number uint64) *preExecGen {
-	for _, g := range f.gens {
-		if g.sd != nil && g.headHash == hash && g.number == number {
-			return g
+	for _, list := range [][]*preExecGen{f.gens, f.orphans} {
+		for _, g := range list {
+			if g.sd != nil && g.headHash == hash && g.number == number {
+				return g
+			}
 		}
 	}
 	return nil
@@ -349,6 +364,20 @@ func (f *preExecFrontier) Gen(hash common.Hash, number uint64) (*execctx.SharedD
 	return nil, nil
 }
 
+// KeepsOnOrphan reports whether sd is a sealed generation, which DropFrom keeps for the chain to choose.
+func (f *preExecFrontier) KeepsOnOrphan(sd *execctx.SharedDomains) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, list := range [][]*preExecGen{f.gens, f.orphans} {
+		for _, g := range list {
+			if g.sd == sd {
+				return g.sealed
+			}
+		}
+	}
+	return false
+}
+
 // Owns reports whether sd is one of the live generations. The FCU merge asks this to decide whether it
 // may CLOSE the SharedDomains it merged: a generation is still the read-through parent of the block
 // above it, so closing it there would break the chain — the frontier releases it later, in order, once
@@ -360,9 +389,11 @@ func (f *preExecFrontier) Owns(sd *execctx.SharedDomains) bool {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, g := range f.gens {
-		if g.sd == sd {
-			return true
+	for _, list := range [][]*preExecGen{f.gens, f.orphans} {
+		for _, g := range list {
+			if g.sd == sd {
+				return true
+			}
 		}
 	}
 	return false
@@ -384,6 +415,19 @@ func (f *preExecFrontier) NotifyCommitted(height uint64) {
 	if height > f.committedHeight {
 		f.committedHeight = height
 	}
+	f.retireOrphansBelowLocked(height)
+}
+
+func (f *preExecFrontier) retireOrphansBelowLocked(upTo uint64) {
+	kept := f.orphans[:0]
+	for _, g := range f.orphans {
+		if g.number < upTo {
+			f.closeGen(g)
+			continue
+		}
+		kept = append(kept, g)
+	}
+	f.orphans = kept
 }
 
 // CommittedHeight is the last block whose state is durable.
@@ -413,6 +457,7 @@ func (f *preExecFrontier) RetireBelow(ctx context.Context, tx kv.TemporalTx, upT
 		kept = append(kept, g)
 	}
 	f.gens = kept
+	f.retireOrphansBelowLocked(upTo)
 }
 
 // Depth is the number of live generations — 1 when the producer is caught up with consensus, higher

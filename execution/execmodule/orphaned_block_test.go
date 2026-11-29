@@ -285,3 +285,105 @@ func TestAnotherBuildersBlockReplacesTheOneThisNodeSealed(t *testing.T) {
 		})
 	}
 }
+
+// The node re-opened a height it had sealed, and the chain then adopts the block it orphaned, as another builder
+// built the same block from the same stream.
+func TestTheChainAdoptsTheBlockThisNodeOrphaned(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		opts             []execmoduletester.Option
+		successorOpen    bool
+		replacementAdopt bool
+	}{
+		{"txn ids allocated", nil, false, false},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, false, false},
+		{"successor open, txn ids allocated", nil, true, false},
+		{"successor open, txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, true, false},
+		{"replacement was head, txn ids allocated", nil, true, true},
+		{"replacement was head, txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			h := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := h.m.ExecModule.CurrentHeader(h.ctx)
+			require.NoError(t, err)
+
+			late, lateIn := h.attrs(head, head.Time+1)
+			_, err = h.m.ExecModule.AssembleBlock(h.ctx, late)
+			require.NoError(t, err)
+			h.preExec(lateIn, 0, 1)
+			orphan := h.sealBlock(late, 2)
+			if tc.successorOpen {
+				_, nextIn := h.attrs(orphan.Header(), orphan.Time()+1)
+				h.preExec(nextIn, 2)
+			}
+
+			again, againIn := h.attrs(head, head.Time+3)
+			_, err = h.m.ExecModule.AssembleBlock(h.ctx, again)
+			require.NoError(t, err)
+			h.preExec(againIn)
+			replacement := h.seal(again, 0)
+			if tc.replacementAdopt {
+				h.adopt(replacement)
+			}
+
+			_, err = insertBlocks(h.ctx, h.m.ExecModule, []*types.Block{orphan})
+			require.NoError(t, err)
+			h.adoptBlock(orphan)
+			after, afterIn := h.attrs(orphan.Header(), orphan.Time()+1)
+			h.preExec(afterIn, 2)
+			h.adopt(h.seal(after, 1))
+			got, err := h.m.ExecModule.CurrentHeader(h.ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), got.Number.Uint64())
+		})
+	}
+}
+
+// The chain's newPayload for the block this node sealed lands before the node re-opens the height, and its fork
+// choice for that block after.
+func TestABlockValidatedBeforeItWasOrphanedStillBecomesTheHead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			h := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := h.m.ExecModule.CurrentHeader(h.ctx)
+			require.NoError(t, err)
+
+			late, lateIn := h.attrs(head, head.Time+1)
+			_, err = h.m.ExecModule.AssembleBlock(h.ctx, late)
+			require.NoError(t, err)
+			h.preExec(lateIn, 0, 1)
+			sealed := h.sealBlock(late, 2)
+			_, nextIn := h.attrs(sealed.Header(), sealed.Time()+1)
+			h.preExec(nextIn, 2)
+
+			_, err = insertBlocks(h.ctx, h.m.ExecModule, []*types.Block{sealed})
+			require.NoError(t, err)
+			vr, err := validateChain(h.ctx, h.m.ExecModule, sealed)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+
+			again, againIn := h.attrs(head, head.Time+3)
+			_, err = h.m.ExecModule.AssembleBlock(h.ctx, again)
+			require.NoError(t, err)
+			h.preExec(againIn)
+			h.seal(again, 0)
+
+			ur, err := forkChoiceTo(h.ctx, h.m.ExecModule, sealed.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status)
+			after, afterIn := h.attrs(sealed.Header(), sealed.Time()+1)
+			h.preExec(afterIn, 2)
+			h.adopt(h.seal(after, 1))
+		})
+	}
+}

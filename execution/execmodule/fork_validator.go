@@ -461,7 +461,7 @@ func (fv *ForkValidator) adoptPreExecutedLocked(hash common.Hash, number uint64)
 func (fv *ForkValidator) ReleaseOrphanedPreExec(number uint64) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
-	if fv.sharedDom == nil || fv.extendingForkNumber < number || !fv.preExec.Owns(fv.sharedDom) {
+	if fv.sharedDom == nil || fv.extendingForkNumber < number || !fv.preExec.Owns(fv.sharedDom) || fv.preExec.KeepsOnOrphan(fv.sharedDom) {
 		return
 	}
 	fv.sharedDom = nil
