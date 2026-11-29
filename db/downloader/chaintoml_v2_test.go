@@ -1204,3 +1204,31 @@ func TestParseV2_KeepsTheSidecarHashes(t *testing.T) {
 	require.Equal(t, "aa", back.AuthorityUCANHash)
 	require.Equal(t, "bb", back.IdentityLogHash)
 }
+
+// An epoch block file crosses the manifest with its name intact and its range
+// in blocks, so a consumer requests the same file and plans the same coverage.
+func TestGenerateV2_EpochBlockFileRoundTrips(t *testing.T) {
+	const name = "v1.1-000001-000002-headers-ep.seg"
+	inv := snapshotinv.NewInventory()
+	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
+		Name:        name,
+		TorrentHash: [20]byte{0xab, 0xcd},
+		Local:       true,
+		Trust:       snapshotinv.TrustVerified,
+	}))
+
+	data, err := MarshalV2(GenerateV2(inv))
+	require.NoError(t, err)
+	parsed, err := ParseV2(data)
+	require.NoError(t, err)
+
+	require.Len(t, parsed.Blocks, 1)
+	require.Equal(t, name, parsed.Blocks[0].Name)
+	require.Equal(t, [2]uint64{1_024, 2_048}, parsed.Blocks[0].Range)
+
+	var names []string
+	for _, it := range ChainTomlV2ToItems(parsed) {
+		names = append(names, it.Name)
+	}
+	require.Contains(t, names, name)
+}

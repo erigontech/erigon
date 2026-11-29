@@ -175,3 +175,30 @@ func TestMembers_AgreesWithAccessorsOf(t *testing.T) {
 		})
 	}
 }
+
+// An epoch block set's indexes carry the marker of its segment; a member
+// spelled without it would be another regime's file and never complete the set.
+func TestMembers_EpochBlockSetMembersCarryTheMarker(t *testing.T) {
+	const primary = "v1.1-000001-000002-transactions-ep.seg"
+	key, ok := SetKeyOf(primary)
+	if !ok {
+		t.Fatalf("SetKeyOf(%q) declined the name", primary)
+	}
+	if key.From != 1_024 || key.To != 2_048 {
+		t.Fatalf("epoch coordinate = [%d,%d), want [1024,2048)", key.From, key.To)
+	}
+
+	accessors := namesByRole(membersOf(t, primary), RoleAccessor)
+	if len(accessors) == 0 {
+		t.Fatal("transactions set declares no indexes")
+	}
+	for _, name := range accessors {
+		if !strings.HasSuffix(name, "-ep.idx") {
+			t.Errorf("accessor %q of an epoch segment lacks the marker", name)
+		}
+		got, ok := SetKeyOf(name)
+		if !ok || got != key {
+			t.Errorf("SetKeyOf(%q) = %+v, %v; want %+v", name, got, ok, key)
+		}
+	}
+}
