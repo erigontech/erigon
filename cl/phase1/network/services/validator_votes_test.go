@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -61,12 +62,12 @@ func TestValidatorVotesDropsEpochsBeforeThePreviousOne(t *testing.T) {
 	require.Len(t, votes.byEpoch, 2)
 }
 
-// The propagation range spans more than two epochs when an epoch is shorter than the range.
+// The gossip window spans three epochs on mainnet, and more when an epoch is shorter than the range.
 func TestValidatorVoteEpochsCoverThePropagationRange(t *testing.T) {
-	require.Equal(t, uint64(2), validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
+	require.Equal(t, uint64(3), validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
 	minimal := clparams.MainnetBeaconConfig
 	minimal.SlotsPerEpoch = 8
-	require.Equal(t, uint64(5), validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
+	require.Equal(t, uint64(6), validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
 	require.Equal(t, uint64(3), validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 9}))
 }
 
@@ -76,7 +77,7 @@ func TestAttestationServiceSizesTheVoteWindowFromItsConfigs(t *testing.T) {
 	netCfg, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	service := NewAttestationService(ctx, nil, nil, nil, nil, beaconCfg, netCfg, nil, nil).(*attestationService)
 
-	require.Equal(t, uint64(2), service.validatorVotes.epochs)
+	require.Equal(t, uint64(3), service.validatorVotes.epochs)
 }
 
 func TestValidatorVotesKeepTheOldestEpochOfTheWindow(t *testing.T) {
@@ -99,4 +100,45 @@ func TestValidatorVotesRefuseVotesOlderThanTheWindow(t *testing.T) {
 
 	require.False(t, votes.claim(7, 8))
 	require.False(t, votes.claim(7, 8))
+}
+
+// Within MAXIMUM_GOSSIP_CLOCK_DISPARITY of an epoch boundary the gossip window admits votes for three target epochs at
+// once. A vote for the oldest of them must still be new after a vote for the newest one.
+func TestValidatorVotesKeepEveryEpochTheGossipWindowAdmits(t *testing.T) {
+	const disparity = 400 * time.Millisecond
+	farFuture := clparams.MainnetBeaconConfig.FarFutureEpoch
+	for _, tc := range []struct {
+		name       string
+		denebEpoch uint64
+		oldSlot    uint64
+		newSlot    uint64
+		nowSlot    uint64
+		nowOffset  time.Duration
+	}{
+		{name: "deneb past disparity", oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: disparity},
+		{name: "deneb future disparity", oldSlot: 288, newSlot: 352, nowSlot: 352, nowOffset: -disparity},
+		{name: "capella past disparity", denebEpoch: farFuture, oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: disparity},
+		{name: "capella future disparity", denebEpoch: farFuture, oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: -disparity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.AltairForkEpoch = 0
+			cfg.BellatrixForkEpoch = 0
+			cfg.CapellaForkEpoch = 0
+			cfg.DenebForkEpoch = tc.denebEpoch
+			cfg.ElectraForkEpoch = farFuture
+			cfg.FuluForkEpoch = farFuture
+			cfg.GloasForkEpoch = farFuture
+			clock := clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
+			netCfg := aggregateTestNetworkConfig
+			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.oldSlot, clock.GetCurrentSlot()))
+			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.newSlot, clock.GetCurrentSlot()))
+			oldEpoch, newEpoch := tc.oldSlot/cfg.SlotsPerEpoch, tc.newSlot/cfg.SlotsPerEpoch
+			require.Equal(t, oldEpoch+2, newEpoch)
+
+			votes := newValidatorVotes(validatorVoteEpochs(&cfg, netCfg))
+			require.True(t, votes.claim(1, newEpoch))
+			require.True(t, votes.claim(2, oldEpoch))
+		})
+	}
 }
