@@ -37,24 +37,13 @@ func (a *Aggregator) StepAlignedEnd(stepSize uint64) (uint64, error) {
 	defer dirty.Close()
 	at := a.BeginFilesRo()
 	defer at.Close()
-	end, endErr := at.stepAlignedEnd(stepSize)
 	check := func(name string, files []*FilesItem, visible visibleFiles, accessors statecfg.Accessors) error {
 		srcs := make([]*FilesItem, 0, len(visible))
 		for _, f := range visible {
 			srcs = append(srcs, f.src)
 		}
 		for _, item := range files {
-			if item.canDelete.Load() {
-				continue
-			}
-			// the merges remove a hidden file only when one merged file holds it, and a file kept below the end is renamed
-			if endErr == nil && item.endTxNum <= end && (item.startTxNum%stepSize != 0 || item.endTxNum%stepSize != 0) &&
-				slices.ContainsFunc(srcs, func(f *FilesItem) bool {
-					return f.endTxNum%stepSize == 0 && item.startTxNum < f.endTxNum && f.endTxNum < item.endTxNum
-				}) {
-				return fmt.Errorf("%s snapshot [%d,%d) is hidden and crosses a step boundary of the new step size; finish its merge or remove it before rebasing", name, item.startTxNum, item.endTxNum)
-			}
-			if checkForVisibility(item, accessors, false) {
+			if item.canDelete.Load() || checkForVisibility(item, accessors, false) {
 				continue
 			}
 			if !slices.ContainsFunc(srcs, item.isProperSubsetOf) && !coveredByVisibleFiles(item, srcs, accessors) {
@@ -105,7 +94,7 @@ func (a *Aggregator) StepAlignedEnd(stepSize uint64) (uint64, error) {
 	if visibleEnd < filesEnd {
 		return 0, fmt.Errorf("files are not readable past txNum %d, a gap before their end %d: a rebase would delete them; repair the files first", visibleEnd, filesEnd)
 	}
-	return end, endErr
+	return at.stepAlignedEnd(stepSize)
 }
 
 func (a *Aggregator) AlignFilesToStepSize(ctx context.Context, stepSize uint64) (uint64, error) {

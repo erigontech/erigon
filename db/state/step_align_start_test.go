@@ -147,20 +147,6 @@ func TestStepAlignedEndSkipsInterruptedCommitmentMerge(t *testing.T) {
 	require.Equal(t, uint64(80), end)
 }
 
-// The merges remove a hidden file only when one merged file holds it; this one crosses the new boundary at step 3.
-func TestStepAlignedEndRefusesHiddenFileAcrossNewStep(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(false))
-	db, agg := testDbAndAggregatorv3(t, 10)
-	dirs := agg.Dirs()
-	split := []testFileRange{{0, 2}, {2, 3}, {3, 4}, {4, 6}}
-	generateAccountsFile(t, dirs, split)
-	generateStorageFile(t, dirs, split)
-	generatePlainCommitmentFile(t, dirs, append(split, testFileRange{2, 4}))
-	require.NoError(t, agg.OpenFolder(db))
-	_, err := agg.StepAlignedEnd(30)
-	require.ErrorContains(t, err, "commitment snapshot [20,40) is hidden")
-}
-
 func TestStepAlignedMergesPlanEveryGroupOfEveryList(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
