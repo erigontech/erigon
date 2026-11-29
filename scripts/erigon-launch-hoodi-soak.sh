@@ -79,6 +79,10 @@ fi
 if [[ -n "$TRUST_ROOTS" ]]; then
   EXTRA_ARGS+=(--snapshot.trust-roots="$TRUST_ROOTS")
 fi
+# One operator runs every publisher in this swarm, so the per-chain floor of
+# three authorities can never be reached and nothing above genesis would ever
+# become canonical. SNAPSHOT_QUORUM=0 restores the chain default.
+EXTRA_ARGS+=(--snapshot.quorum="${SNAPSHOT_QUORUM:-1}")
 # Leg M: manifest MUST come from the publisher; preverified is disabled
 # so any failure to reach the publisher surfaces as a hang, not silent
 # degradation to preverified.

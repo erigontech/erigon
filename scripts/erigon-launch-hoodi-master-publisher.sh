@@ -77,6 +77,7 @@ exec "$BIN" \
   --snap.bootstrap-from-preverified \
   --snap.p2p-manifest \
   --snapshot.trust-roots="$TRUST_ROOT_PUB" \
+  --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --nodekey="$TRUST_ROOT_KEY" \
   --nat="extip:$PUB_ADVERTISE_IP" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \

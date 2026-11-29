@@ -53,6 +53,7 @@ exec "$BIN" \
   --snap.p2p-manifest \
   --snap.lifecycle-driven-by-storage \
   --snapshot.trust-roots="$TRUST_ROOT_PUB" \
+  --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   "${DELEGATION_FLAG[@]}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
   --http.port=19745 --authrpc.port=19751 --private.api.addr=127.0.0.1:11790 \

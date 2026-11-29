@@ -37,6 +37,7 @@ exec "$BIN" \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.p2p-manifest \
   --snapshot.trust-roots="$TRUST_ROOT_PUB" \
+  --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool \
   --http.port=19645 --authrpc.port=19651 --private.api.addr=127.0.0.1:11690 \
   --torrent.port=43469 --port=31603 \
