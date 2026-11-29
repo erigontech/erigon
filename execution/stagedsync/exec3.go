@@ -260,9 +260,6 @@ func ExecV3(ctx context.Context,
 		pe.lastCommittedBlockNum.Store(blockNum - 1)
 	}
 
-	defer func() {
-		pe.LogComplete(stepsInDb)
-	}()
 
 	var lastHeader *types.Header
 	lastHeader, applyTx, execErr = pe.exec(ctx, startBlockNum, offsetFromBlockBeginning, maxBlockNum, blockLimit,
