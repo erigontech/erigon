@@ -132,6 +132,7 @@ func (v *CanonicalView) Observe(issuer []byte, items snapcfg.PreverifiedItems, n
 	defer v.mu.Unlock()
 
 	v.issuers[issuerKey] = struct{}{}
+	advertised := make(map[string]string, len(items))
 	for _, it := range items {
 		k := canonicalEntry{it.Name, it.Hash}
 		set := v.observed[k]
@@ -140,6 +141,15 @@ func (v *CanonicalView) Observe(issuer []byte, items snapcfg.PreverifiedItems, n
 			v.observed[k] = set
 		}
 		set[issuerKey] = now
+		advertised[it.Name] = it.Hash
+	}
+	// An issuer backs one hash per name. A new advertisement moves its vote off
+	// any other hash it gave that name, so it cannot carry two competing
+	// bindings towards quorum at once. Promotions already made are unaffected.
+	for k, set := range v.observed {
+		if h, ok := advertised[k.name]; ok && h != k.hash {
+			delete(set, issuerKey)
+		}
 	}
 
 	q := v.quorum()

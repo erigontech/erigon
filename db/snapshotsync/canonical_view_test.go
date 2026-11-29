@@ -321,3 +321,25 @@ func TestCanonicalView_Digest(t *testing.T) {
 	a.Demote(func(name string) bool { return name == "v1.0-x.100-200.seg" })
 	require.NotEqual(t, before, a.Digest(), "demotion changes the digest")
 }
+
+// An issuer gets one vote per name. Advertising a second hash for a name it
+// already backed moves its vote rather than adding one, so a hostile or
+// flip-flopping issuer cannot carry two competing bindings towards quorum at
+// the same time.
+func TestCanonicalView_IssuerVotesOncePerName(t *testing.T) {
+	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0, QFloor: 3})
+
+	v.Observe(issuer(1), items("x.seg", "ha"), viewT0)
+	v.Observe(issuer(2), items("x.seg", "ha"), viewT0)
+
+	// Issuer 1 switches to a different hash for the same name.
+	v.Observe(issuer(1), items("x.seg", "hb"), viewT0.Add(time.Minute))
+
+	// Issuer 3 joins ha. Counting issuer 1's withdrawn vote would take ha to
+	// three and promote it; counting it once leaves ha at two.
+	v.Observe(issuer(3), items("x.seg", "ha"), viewT0.Add(2*time.Minute))
+
+	require.False(t, canonicalHas(v, "x.seg", "ha"),
+		"issuer 1 moved its vote to hb; ha has only two backers")
+	require.Equal(t, 0, countName(v, "x.seg"), "split vote promotes nothing")
+}
