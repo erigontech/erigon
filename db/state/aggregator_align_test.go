@@ -868,3 +868,43 @@ func TestPrune_ReceiptCacheReachesStateEnd(t *testing.T) {
 		})
 	}
 }
+
+// a receipt cache without history snapshots keeps its recent transactions in the DB
+func TestPrune_ReceiptCacheWithoutSnapshotsKeepsRecentTxns(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	ranges := []testFileRange{{0, 2}, {2, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	agg.EnableDomain(kv.RCacheDomain) // what stage_custom_trace does: history snapshots stay disabled
+	rcache := agg.d[kv.RCacheDomain]
+	require.True(t, rcache.HistCfg.SnapshotsDisabled)
+	rcache.History.KeepRecentTxnInDB = 100
+	require.NoError(t, agg.OpenFolder(db))
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		at := agg.BeginFilesRo()
+		defer at.Close()
+		w := at.d[kv.RCacheDomain].NewWriter(db)
+		defer w.Close()
+		var prev []byte
+		for _, txNum := range []uint64{15, 35, 45} {
+			v := fmt.Appendf(nil, "receipt %d", txNum)
+			if err := w.PutWithPrev([]byte("key"), v, txNum, prev); err != nil {
+				return err
+			}
+			prev = v
+		}
+		return w.Flush(t.Context(), tx)
+	}))
+
+	testAggregatorPrune(t, db, agg)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		first, err := rcache.History.InvertedIndex.minTxNumInDB(tx)
+		require.NoError(t, err)
+		require.EqualValues(t, 15, first)
+		return nil
+	}))
+}

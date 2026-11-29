@@ -1643,7 +1643,7 @@ func (at *AggregatorRoTx) prune(ctx context.Context, tx kv.RwTx, limit uint64, a
 			return aggStat, ctx.Err()
 		default:
 		}
-		if kv.Domain(id) == kv.RCacheDomain && rcacheAligned {
+		if kv.Domain(id) == kv.RCacheDomain && rcacheAligned && !d.ht.h.SnapshotsDisabled {
 			// a cache: re-execution rebuilds what is pruned, so the state's end bounds it, not its own files
 			aggStat.Domains[at.d[id].d.FilenameBase], err = d.prune(ctx, tx, step, txFrom, txTo, limit, true, logEvery)
 		} else {
