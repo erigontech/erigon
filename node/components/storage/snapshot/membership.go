@@ -204,3 +204,54 @@ func blockIndexes(info snaptype.FileInfo) []SetMember {
 	}
 	return out
 }
+
+// PrimaryOf names the primary of the set a file belongs to. Members reach the
+// inventory in whatever order they finish, so the set a member joins has to be
+// nameable from the member itself rather than only from its primary.
+func PrimaryOf(member string) (string, bool) {
+	key, ok := SetKeyOf(member)
+	if !ok {
+		return "", false
+	}
+	if key.Primary == ".seg" {
+		t, ok := snaptype.ParseFileType(key.Type)
+		if !ok {
+			return "", false
+		}
+		return t.Enum().FileName(key.From, key.To), true
+	}
+	ver, ok := primaryVersion(key.Type, key.Primary)
+	if !ok {
+		return "", false
+	}
+	if info, _, _ := snaptype.ParseFileName("", member); info.Version.GreaterOrEqual(version.V4_0) {
+		ver = version.V4_0
+	}
+	name := fmt.Sprintf("%s-%s.%d-%d%s", ver.String(), key.Type, key.From, key.To, key.Primary)
+	return layoutPath(primaryDir(key.Primary), name), true
+}
+
+// primaryVersion is the version the schema writes a primary of this kind at.
+func primaryVersion(typeString, primaryExt string) (version.Version, bool) {
+	switch primaryExt {
+	case ".kv":
+		d, err := kv.String2Domain(typeString)
+		if err != nil {
+			return version.Version{}, false
+		}
+		return statecfg.Schema.GetDomainCfg(d).KVVersion(), true
+	case ".v":
+		d, err := kv.String2Domain(typeString)
+		if err != nil {
+			return version.Version{}, false
+		}
+		return statecfg.Schema.GetDomainCfg(d).Hist.FileVersion.DataV.Current, true
+	case ".ef":
+		ii, ok := invertedIdxCfg(typeString)
+		if !ok {
+			return version.Version{}, false
+		}
+		return ii.FileVersion.DataEF.Current, true
+	}
+	return version.Version{}, false
+}

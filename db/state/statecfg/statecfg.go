@@ -29,6 +29,16 @@ type DomainCfg struct {
 	KVWriteVersion func(*DomainCfg) version.Version
 }
 
+// KVVersion is the version stamped on a new .kv file for this domain: the
+// KVWriteVersion hook when set, else DataKV.Current. DataKV.Current is a read
+// ceiling, so anything deriving a .kv name must ask here rather than read it.
+func (d DomainCfg) KVVersion() version.Version {
+	if d.KVWriteVersion != nil {
+		return d.KVWriteVersion(&d)
+	}
+	return d.FileVersion.DataKV.Current
+}
+
 func (d DomainCfg) Tables() []string {
 	return []string{d.ValuesTable, d.Hist.ValuesTable, d.Hist.IiCfg.KeysTable, d.Hist.IiCfg.ValuesTable}
 }

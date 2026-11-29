@@ -156,12 +156,8 @@ func (d *Domain) AdaptivePinController() *commitment.AdaptivePinController {
 	return d.adaptivePinController
 }
 
-// kvWriteVersion is the version stamped on a new .kv file: the domain's KVWriteVersion hook if set, else DataKV.Current.
 func (d *Domain) kvWriteVersion() version.Version {
-	if d.KVWriteVersion != nil {
-		return d.KVWriteVersion(&d.DomainCfg)
-	}
-	return d.FileVersion.DataKV.Current
+	return d.DomainCfg.KVVersion()
 }
 
 func (d *Domain) kvNewFilePath(fromStep, toStep kv.Step) string {
