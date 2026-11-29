@@ -108,6 +108,7 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	storagecomp "github.com/erigontech/erigon/node/components/storage"
 	"github.com/erigontech/erigon/node/components/storage/flow"
+	"github.com/erigontech/erigon/node/components/storage/ops"
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/views"
 	"github.com/erigontech/erigon/node/direct"
@@ -207,6 +208,7 @@ type Ethereum struct {
 	shutterPool               *shutter.Pool
 	blockBuilderNotifyNewTxns chan struct{}
 	components                *nodebuilder.Builder
+	mergeOp                   *ops.Merge
 	// caplinService owns the in-process Caplin goroutine lifecycle so
 	// the CL flow-orchestrator can Restart it on flow.UnwindCompleted.
 	// Nil when InternalCL is off or the network has no embedded support.
@@ -1944,17 +1946,16 @@ func New(
 	}
 
 	if !dbg.NoBackgroundMaintenance() {
-		// Track the MergeLoop goroutine in bgComponentsEg so that Stop() →
-		// bgComponentsEg.Wait() waits for it to exit before chainDB.Close().
-		// Without this, there is a data race between the goroutine reading
-		// Aggregator fields (in wg.TryAdd) and Close() writing them after
-		// wg.Wait() returns.
-		backend.bgComponentsEg.Go(func() error {
-			if err := temporalDb.Debug().MergeLoop(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Error("snapshot merge loop error", "err", err)
-			}
-			return nil
-		})
+		var inv *snapshotinv.Inventory
+		if backend.components != nil && backend.components.Storage != nil {
+			inv = backend.components.Storage.Inventory
+		}
+		backend.mergeOp = ops.NewMerge(inv, temporalDb.Debug(), logger)
+		// Stop drains this before chainDB.Close(), otherwise the merge
+		// goroutine reads Aggregator fields that Close() is writing.
+		if err := backend.mergeOp.Start(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	return backend, nil
@@ -2758,6 +2759,10 @@ func (s *Ethereum) Stop() error {
 	_ = s.engine.Close()
 	if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
 		s.logger.Error("sentry component close", "err", err)
+	}
+
+	if s.mergeOp != nil {
+		_ = s.mergeOp.Close()
 	}
 
 	// Wait for background goroutines to release DB transactions before closing DB.
