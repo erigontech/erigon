@@ -53,6 +53,15 @@ func TestKeepsAllHistoryWithNoStoredPruneMode(t *testing.T) {
 	require.False(t, readKeepsAllHistory(t, db))
 }
 
+// The node treats an empty stored value as no value.
+func TestKeepsAllHistoryWithEmptyStoredPruneMode(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.DatabaseInfo, kv.PruneHistory, []byte{})
+	}))
+	require.False(t, readKeepsAllHistory(t, db))
+}
+
 func readKeepsAllHistory(t *testing.T, db kv.RoDB) (keepsAll bool) {
 	t.Helper()
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {

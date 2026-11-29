@@ -1204,7 +1204,7 @@ func readChainConfigFromDB(ctx context.Context, db kv.RoDB) (*chain.Config, erro
 // keepsAllHistory reports whether the prune mode stored in the chaindata keeps all history.
 // prune.Get returns the archive default when no mode is stored yet, and the node may still store a pruned one.
 func keepsAllHistory(tx kv.Getter) (bool, error) {
-	if stored, err := tx.GetOne(kv.DatabaseInfo, kv.PruneHistory); err != nil || stored == nil {
+	if stored, err := tx.GetOne(kv.DatabaseInfo, kv.PruneHistory); err != nil || len(stored) == 0 {
 		return false, err
 	}
 	pm, err := prune.Get(tx)
