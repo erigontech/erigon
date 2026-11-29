@@ -14,6 +14,8 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -142,6 +144,18 @@ func (opts AggOpts) BuildsMissedAccessorsAfterOpen() AggOpts { //nolint:gocritic
 
 // KeepsAllHistory tells the aggregator that the node never retires history and index files.
 func (opts AggOpts) KeepsAllHistory() AggOpts { opts.keepsAllHistory = true; return opts } //nolint:gocritic
+
+// KeepsAllHistoryFrom sets KeepsAllHistory when the prune mode stored in the chaindata keeps all history.
+func (opts AggOpts) KeepsAllHistoryFrom(tx kv.Getter) (AggOpts, error) { //nolint:gocritic
+	pm, err := prune.Get(tx)
+	if err != nil {
+		return opts, err
+	}
+	if !pm.History.Enabled() {
+		opts = opts.KeepsAllHistory()
+	}
+	return opts, nil
+}
 
 func (opts AggOpts) DisableBranchCache() AggOpts { //nolint:gocritic
 	opts.disableBranchCache = true

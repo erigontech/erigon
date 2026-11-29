@@ -1834,6 +1834,7 @@ type aggregatorVisible struct {
 // Per-entity visibility is not mutated; readers atomically observe one
 // cross-entity-consistent generation.
 func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
+	startWarned := false
 	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
@@ -1844,9 +1845,13 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 		}
 		// a node that keeps all history never retires, so its index lists start at 0
-		startAtZero := func(visible visibleFiles) {
+		startAtZero := func(name string, visible visibleFiles) {
 			if a.keepsAllHistory && len(visible) > 0 && visible[0].startTxNum > 0 {
 				lowestEnd = 0
+				if !startWarned {
+					startWarned = true
+					a.logger.Warn("[agg] an index list starts past 0 on a node that keeps all history", "list", name, "startTxNum", visible[0].startTxNum)
+				}
 			}
 		}
 		// values files are never retired, so an optional values list (receipt, rcache) must not start
@@ -1886,7 +1891,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lower(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
 				// commitment history may be published without its first files
 				if slices.Contains([]kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}, kv.Domain(id)) {
-					startAtZero(next.dhii[id].files)
+					startAtZero(d.InvertedIndex.FilenameBase, next.dhii[id].files)
 				}
 			}
 		}
@@ -1897,7 +1902,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
 				lower(ii.dirtyFiles, next.iis[id].files)
-				startAtZero(next.iis[id].files)
+				startAtZero(ii.FilenameBase, next.iis[id].files)
 			}
 		}
 		return next, lowestEnd

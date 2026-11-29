@@ -422,7 +422,14 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
-		agg, err := dbstate.New(cfg.Dirs).Logger(logger).WithErigonDBSettings(erigonDBSettings).Open(ctx)
+		aggOpts := dbstate.New(cfg.Dirs).Logger(logger).WithErigonDBSettings(erigonDBSettings)
+		if err := rawDB.View(ctx, func(tx kv.Tx) (err error) {
+			aggOpts, err = aggOpts.KeepsAllHistoryFrom(tx)
+			return err
+		}); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, ff, err
+		}
+		agg, err := aggOpts.Open(ctx)
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("create aggregator: %w", err)
 		}

@@ -17,6 +17,7 @@
 package state
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -851,4 +853,43 @@ func TestVisibleFilesReopenAfterRetire(t *testing.T) {
 	}
 	at.Close()
 	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
+}
+
+// The startup gap error names a values list, so the warning must name the index list that starts past 0.
+func TestVisibleFilesArchiveWarningNamesTheIndexList(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	agg.keepsAllHistory = true
+	var buf bytes.Buffer
+	agg.logger.SetHandler(log.StreamHandler(&buf, log.LogfmtFormat()))
+	generateAllFiles(t, agg.Dirs(), []testFileRange{{0, 2}, {2, 3}, {3, 4}})
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapIdx, "logaddrs", testFileRange{0, 2})
+	require.NoError(t, agg.OpenFolder(db))
+
+	require.Contains(t, buf.String(), "list=logaddrs startTxNum=20")
+}
+
+func TestKeepsAllHistoryFromStoredPruneMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode prune.Mode
+		want bool
+	}{
+		{"archive", prune.ArchiveMode, true},
+		{"full", prune.FullMode, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := testDbAndAggregatorv3(t, alignStepSize)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				_, err := prune.EnsureNotChanged(tx, tc.mode)
+				return err
+			}))
+			var opts AggOpts
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {
+				opts, err = New(datadir.New(t.TempDir())).KeepsAllHistoryFrom(tx)
+				return err
+			}))
+			require.Equal(t, tc.want, opts.keepsAllHistory)
+		})
+	}
 }
