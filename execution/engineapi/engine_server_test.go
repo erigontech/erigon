@@ -488,6 +488,7 @@ func TestNewPayloadVerifiesTheHeaderAgainstTheParent(t *testing.T) {
 		headerCheckFails bool
 		blobHashes       []common.Hash
 		l2               bool
+		known            bool
 	}{
 		{name: "gas limit above the parent's", gasLimit: 2 * parent.GasLimit, time: 1001, parentValidated: true, headerCheckFails: true},
 		{name: "time of the parent", gasLimit: parent.GasLimit, time: 1000, parentValidated: true, headerCheckFails: true},
@@ -496,6 +497,7 @@ func TestNewPayloadVerifiesTheHeaderAgainstTheParent(t *testing.T) {
 		{name: "valid header on a validated parent", gasLimit: parent.GasLimit, time: 1001, parentValidated: true},
 		{name: "valid Cancun header on a validated parent", gasLimit: parent.GasLimit, time: 1001, parentValidated: true, blobHashes: []common.Hash{}},
 		{name: "L2 chain, gas limit above the parent's", gasLimit: 2 * parent.GasLimit, time: 1001, parentValidated: true, l2: true},
+		{name: "payload validated before", gasLimit: parent.GasLimit, time: 1001, parentValidated: true, known: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -530,9 +532,19 @@ func TestNewPayloadVerifiesTheHeaderAgainstTheParent(t *testing.T) {
 
 			var recovered bool
 			stub := &stubExecutionModule{
-				getHeaderFunc:          getHeaderReturning(parentHash, parent),
-				currentHeaderFunc:      func(context.Context) (*types.Header, error) { return parent, nil },
-				isValidatedFunc:        func(hash common.Hash) bool { return test.parentValidated && hash == parentHash },
+				getHeaderFunc: func(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+					if hash != nil && *hash == parentHash {
+						return parent, nil
+					}
+					if test.known && hash != nil && *hash == block.Hash() {
+						return header, nil
+					}
+					return nil, nil
+				},
+				currentHeaderFunc: func(context.Context) (*types.Header, error) { return parent, nil },
+				isValidatedFunc: func(hash common.Hash) bool {
+					return test.parentValidated && hash == parentHash || test.known && hash == block.Hash()
+				},
 				addSendersRecoveryFunc: func(common.Hash, *exec.SendersRecovery) { recovered = true },
 			}
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
@@ -546,8 +558,12 @@ func TestNewPayloadVerifiesTheHeaderAgainstTheParent(t *testing.T) {
 				status, err = srv.NewPayloadV2(t.Context(), payload)
 			}
 			require.NoError(t, err)
-			require.Equal(t, engine_types.AcceptedStatus, status.Status)
-			require.Equal(t, !test.headerCheckFails, recovered, "senders are recovered early only for a payload that can be valid")
+			if test.known {
+				require.Equal(t, engine_types.ValidStatus, status.Status)
+			} else {
+				require.Equal(t, engine_types.AcceptedStatus, status.Status)
+			}
+			require.Equal(t, !test.headerCheckFails && !test.known, recovered, "senders are recovered early only for a payload that can be valid and is not validated yet")
 		})
 	}
 }

@@ -540,7 +540,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	txs, transactions, expectedBlobHashes, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)), deriveBlobHashes, expectedBlobHashes)
 
 	var sendersRecovery *exec.SendersRecovery
-	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
+	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 && !e.chainRW.IsValidated(req.BlockHash) {
 		sendersRecovery = exec.StartSendersRecovery(ctx, types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
 	}
 	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
