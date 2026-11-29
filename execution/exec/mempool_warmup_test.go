@@ -41,6 +41,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -484,4 +486,25 @@ func offerOnce(cancel context.CancelFunc, txn types.Transaction) MempoolTransact
 		offered = true
 		return types.Transactions{txn}, nil
 	}
+}
+
+type mempoolWarmupServiceEngine struct {
+	rules.EngineReader
+	asked atomic.Bool
+}
+
+func (e *mempoolWarmupServiceEngine) IsServiceTransaction(accounts.Address, rules.SystemCall) bool {
+	e.asked.Store(true)
+	return false
+}
+
+func TestMempoolWarmupSkipsServiceTransactionCheck(t *testing.T) {
+	db, bra, head, from, _ := newMempoolWarmupTestState(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	txn := types.NewTransaction(0, common.Address{18: 1}, new(uint256.Int), 21_000, new(uint256.Int), nil)
+	txn.SetSender(accounts.InternAddress(from))
+	engine := &mempoolWarmupServiceEngine{EngineReader: ethash.NewFaker()}
+	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, engine, mempoolWarmupChild(head), offerOnce(cancel, txn), log.New())
+	require.False(t, engine.asked.Load(), "the service-transaction check runs a system call that cancellation cannot stop")
 }

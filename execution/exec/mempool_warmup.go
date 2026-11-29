@@ -207,7 +207,8 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				gp.Reset(child.GasLimit, txn.GetBlobGas())
 				evm.Reset(protocol.NewEVMTxContext(msg), ibs)
 				stop := context.AfterFunc(workerCtx, evm.Cancel)
-				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, engine)
+				// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
+				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
 				if !stop() {
 					return workerCtx.Err()
 				}
