@@ -44,9 +44,9 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 }
 
 // resolveCode returns the code a call to the non-precompile addr executes. From Prague it follows
-// an EIP-7702 delegation, and a delegation to a precompile active at its fork address runs empty
-// code, even when the state holds code there (as a state override in an earlier simulated block
-// can leave it). A delegation to a movePrecompileToAddress destination runs the account code.
+// an EIP-7702 delegation. A delegation to a precompile active at its fork address runs empty code,
+// even when the state holds code there. A delegation to a movePrecompileToAddress destination runs
+// the account code.
 func (evm *EVM) resolveCode(addr accounts.Address) (accounts.Code, error) {
 	code, err := evm.intraBlockState.ResolveCode(addr)
 	if err != nil || !evm.chainRules.IsPrague {

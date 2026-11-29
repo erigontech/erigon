@@ -195,7 +195,7 @@ func TestSimulateV1DelegationToRestoredPrecompileRunsEmptyCode(t *testing.T) {
 }
 
 // A delegation to a movePrecompileToAddress destination that is not a fork precompile address runs
-// the account code there, not empty code (execution-apis#987).
+// the account code there, not empty code.
 func TestSimulateV1DelegationToMovedPrecompileRunsAccountCode(t *testing.T) {
 	sha256Addr := common.BytesToAddress([]byte{0x02})
 	dest := common.HexToAddress("0xc400000000000000000000000000000000000000")
