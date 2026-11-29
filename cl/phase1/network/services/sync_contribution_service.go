@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -56,15 +55,13 @@ type syncContributionService struct {
 	syncedDataManager              *synced_data.SyncedDataManager
 	beaconCfg                      *clparams.BeaconChainConfig
 	syncContributionPool           sync_contribution_pool.SyncContributionPool
-	seenSyncCommitteeContributions *lru.Cache[seenSyncCommitteeContribution, struct{}]
+	seenSyncCommitteeContributions *lru.Cache[seenSyncCommitteeContribution, common.Hash] // the root of the verified contribution
 	emitters                       *beaconevents.EventEmitter
 	ethClock                       eth_clock.EthereumClock
 	batchSignatureVerifier         *BatchSignatureVerifier
 	validatorParams                *validator_params.ValidatorParams
 	proposerIndicesCache           *lru.Cache[uint64, []uint64]
 	test                           bool
-
-	mu sync.Mutex
 }
 
 // SignedContributionAndProofWithGossipData type represents SignedContributionAndProof with the gossip data where it's coming from.
@@ -93,7 +90,7 @@ func NewSyncContributionService(
 	if err != nil {
 		panic(err)
 	}
-	seenSyncCommitteeContributions, err := lru.New[seenSyncCommitteeContribution, struct{}]("seenSyncCommitteeContributions", int(beaconCfg.SyncCommitteeSize)*seenContributionSlots)
+	seenSyncCommitteeContributions, err := lru.New[seenSyncCommitteeContribution, common.Hash]("seenSyncCommitteeContributions", int(beaconCfg.SyncCommitteeSize)*seenContributionSlots)
 	if err != nil {
 		panic(err)
 	}
@@ -175,8 +172,8 @@ func (s *syncContributionService) DecodeGossipMessage(pid peer.ID, data []byte, 
 }
 
 // ProcessMessage processes a sync contribution message. A gossip contribution is accepted, and forwarded, only once its
-// signatures are verified; the verdict is awaited without the service lock or the head state.
-func (s *syncContributionService) ProcessMessage(ctx context.Context, _ *uint64, signedContribution *SignedContributionAndProofForGossip) error {
+// signatures are verified; the verdict is awaited without the head state.
+func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *uint64, signedContribution *SignedContributionAndProofForGossip) error {
 	aggregateVerificationData, err := s.checkContribution(signedContribution)
 	if err != nil || aggregateVerificationData == nil {
 		return err
@@ -193,10 +190,8 @@ func (s *syncContributionService) ProcessMessage(ctx context.Context, _ *uint64,
 }
 
 // checkContribution runs the gossip checks before the signature check and returns the signatures to verify, or nil for
-// a contribution submitted through the Beacon API that was already verified.
+// a Beacon API resubmission of the verified contribution.
 func (s *syncContributionService) checkContribution(signedContribution *SignedContributionAndProofForGossip) (*AggregateVerificationData, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var aggregateVerificationData *AggregateVerificationData
 
 	contributionAndProof := signedContribution.SignedContributionAndProof.Message
@@ -245,11 +240,8 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 		}
 
 		// [IGNORE] The sync committee contribution is the first valid contribution received for the aggregator with index contribution_and_proof.aggregator_index for the slot contribution.slot and subcommittee index contribution.subcommittee_index (this requires maintaining a cache of size SYNC_COMMITTEE_SIZE for this topic that can be flushed after each slot).
-		if s.wasContributionSeen(contributionAndProof) {
-			if signedContribution.ImmediateVerification {
-				return nil
-			}
-			return ErrIgnore
+		if verified, seen := s.seenSyncCommitteeContributions.Peek(contributionKey(contributionAndProof)); seen {
+			return duplicateContribution(signedContribution, verified)
 		}
 
 		// Check if any local validator is a proposer in this or the next epoch
@@ -276,19 +268,20 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 }
 
 // storeVerifiedContribution records a verified contribution as the first valid one of its aggregator, slot and
-// subcommittee, and ignores a gossip contribution if another one was verified at the same time and recorded first.
+// subcommittee, and ignores it if another one was recorded first.
 func (s *syncContributionService) storeVerifiedContribution(signedContribution *SignedContributionAndProofForGossip) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	contributionAndProof := signedContribution.SignedContributionAndProof.Message
-	if s.wasContributionSeen(contributionAndProof) {
-		if signedContribution.ImmediateVerification {
-			return nil
-		}
-		return ErrIgnore
+	root, err := signedContribution.SignedContributionAndProof.HashSSZ()
+	if err != nil {
+		return err
 	}
-	s.markContributionAsSeen(contributionAndProof)
+	contributionAndProof := signedContribution.SignedContributionAndProof.Message
+	verified, seen, err := s.recordContribution(contributionAndProof, root)
+	if err != nil {
+		return err
+	}
+	if seen {
+		return duplicateContribution(signedContribution, verified)
+	}
 	s.emitters.Operation().SendContributionProof(signedContribution.SignedContributionAndProof)
 	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		return s.syncContributionPool.AddSyncContribution(headState, contributionAndProof.Contribution)
@@ -296,6 +289,17 @@ func (s *syncContributionService) storeVerifiedContribution(signedContribution *
 		log.Debug("failed to add sync contribution to pool", "err", err)
 	}
 	return nil
+}
+
+// duplicateContribution ignores a contribution whose aggregator, slot and subcommittee have a verified contribution,
+// except a Beacon API resubmission of that same contribution.
+func duplicateContribution(signedContribution *SignedContributionAndProofForGossip, verified common.Hash) error {
+	if signedContribution.ImmediateVerification {
+		if root, err := signedContribution.SignedContributionAndProof.HashSSZ(); err == nil && root == verified {
+			return nil
+		}
+	}
+	return ErrIgnore
 }
 
 func (s *syncContributionService) GetSignaturesOnContributionSignatures(
@@ -341,29 +345,23 @@ func (s *syncContributionService) getSyncSubcommitteePubkeys(st *state.CachingBe
 	return syncCommittee.GetCommittee()[i : i+syncSubcommitteeSize], nil
 }
 
-// wasContributionSeen checks if the contribution was seen before.
-func (s *syncContributionService) wasContributionSeen(contribution *cltypes.ContributionAndProof) bool {
-	key := seenSyncCommitteeContribution{
+func contributionKey(contribution *cltypes.ContributionAndProof) seenSyncCommitteeContribution {
+	return seenSyncCommitteeContribution{
 		aggregatorIndex:   contribution.AggregatorIndex,
 		slot:              contribution.Contribution.Slot,
 		subCommitteeIndex: contribution.Contribution.SubcommitteeIndex,
 	}
-
-	return s.seenSyncCommitteeContributions.Contains(key)
 }
 
-// markContributionAsSeen marks the contribution as seen. A late verification callback for a
-// slot the clock no longer admits is skipped, so it cannot evict a key that is still live.
-func (s *syncContributionService) markContributionAsSeen(contribution *cltypes.ContributionAndProof) {
+// recordContribution records the root of a verified contribution unless its key has one, and returns the recorded root
+// and whether it was there before. A contribution whose slot the clock no longer admits is ignored and not recorded,
+// so it cannot evict a key that is still live.
+func (s *syncContributionService) recordContribution(contribution *cltypes.ContributionAndProof, root common.Hash) (common.Hash, bool, error) {
 	if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(contribution.Contribution.Slot) {
-		return
+		return common.Hash{}, false, ErrIgnore
 	}
-	key := seenSyncCommitteeContribution{
-		aggregatorIndex:   contribution.AggregatorIndex,
-		slot:              contribution.Contribution.Slot,
-		subCommitteeIndex: contribution.Contribution.SubcommitteeIndex,
-	}
-	s.seenSyncCommitteeContributions.Add(key, struct{}{})
+	verified, seen, _ := s.seenSyncCommitteeContributions.PeekOrAdd(contributionKey(contribution), root)
+	return verified, seen, nil
 }
 
 // verifySyncContributionProof verifies the sync contribution proof.
