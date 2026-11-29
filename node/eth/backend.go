@@ -683,6 +683,7 @@ func New(
 	// reason to fall back to guessing canonicity from connected peers.
 	var canonicalView *snapshotsync.CanonicalView
 	var canonicalGenesis snapcfg.PreverifiedItems
+	var quorumShortfall *snapshotsync.QuorumShortfall
 	if config.Snapshot.P2PManifest || config.Snapshot.LifecycleDrivenByStorage {
 		canonicalGenesis, err = snapcfg.EnsurePinnedGenesis(dirs.Snap, chainConfig.ChainName)
 		if err != nil {
@@ -703,6 +704,7 @@ func New(
 				logger.Warn("manifest_exchange: discarding unreadable canonical view state", "err", rerr)
 			}
 		}
+		quorumShortfall = snapshotsync.NewQuorumShortfall(10 * time.Minute)
 		logger.Info("manifest_exchange: canonical quorum view enabled",
 			"genesis_entries", len(canonicalGenesis), "quorum_floor", qc.QFloor,
 			"restored_version", canonicalView.Version())
@@ -1085,6 +1087,14 @@ func New(
 					logger.Info("[canonical-view] peer advertisement filtered",
 						"kept", len(validItems), "dropped", dropped,
 						"issuers", seen, "quorum", required)
+					// A node short of authorities adopts nothing while every
+					// other sign of health stays normal. Say it, or the only
+					// symptom is a sync that never starts.
+					if len(validItems) == 0 && quorumShortfall.Reportable(seen, required) {
+						logger.Warn("[canonical-view] adopting no snapshot: too few authorities have advertised",
+							"issuers", seen, "needed", required,
+							"hint", "a swarm with fewer publishers lowers the floor with --snapshot.quorum")
+					}
 				}
 				if len(validItems) == 0 {
 					return nil // every entry filtered → reject wholesale
