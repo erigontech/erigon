@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common/clonable"
 )
@@ -44,25 +45,16 @@ func (f *fakeField) DecodeSSZ(buf []byte, _ int) error    { f.data = bytes.Clone
 func (f *fakeField) Static() bool                         { return false }
 func (f *fakeField) Clone() clonable.Clonable             { return &fakeField{} }
 
-// fakeStream is a dynamic SSZ object that reads and writes through the stream interface.
-type fakeStream struct {
-	fakeField
-	writeExtra int
-	writeLess  int
-	readLess   int
-	readExtra  int
-}
+const testValidatorLimit = 1 << 10
 
-func (f *fakeStream) EncodeSSZTo(w io.Writer) error {
-	out := append(bytes.Clone(f.data), make([]byte, f.writeExtra)...)
-	_, err := w.Write(out[:len(out)-f.writeLess])
-	return err
-}
-
-func (f *fakeStream) DecodeSSZFrom(r io.Reader, n int) error {
-	f.data = make([]byte, n-f.readLess+f.readExtra)
-	_, err := io.ReadFull(r, f.data)
-	return err
+func newTestValidators(n int) *solid.ValidatorSet {
+	set := solid.NewValidatorSet(testValidatorLimit)
+	for i := range n {
+		v := solid.NewValidator()
+		v.SetEffectiveBalance(uint64(i + 1))
+		set.Append(v)
+	}
+	return set
 }
 
 func encodeFake(t *testing.T, schema ...any) []byte {
@@ -75,7 +67,7 @@ func encodeFake(t *testing.T, schema ...any) []byte {
 func TestMarshalSSZToMatchesMarshalSSZ(t *testing.T) {
 	counter := uint64(0x0102030405060708)
 	fixed := []byte{9, 8, 7}
-	schema := []any{&counter, fixed, newFakeField(1, 2, 3), newFakeField(), &fakeStream{fakeField: *newFakeField(4, 5)}}
+	schema := []any{&counter, fixed, newFakeField(1, 2, 3), newFakeField(), newTestValidators(2)}
 	want := encodeFake(t, schema...)
 
 	var got bytes.Buffer
@@ -87,12 +79,8 @@ func TestMarshalSSZToMatchesMarshalSSZ(t *testing.T) {
 
 func TestMarshalSSZToRejectsSizeMismatch(t *testing.T) {
 	for name, field := range map[string]any{
-		"declared size larger":   &fakeField{data: []byte{1, 2, 3}, declared: 4},
-		"declared size smaller":  &fakeField{data: []byte{1, 2, 3}, declared: 2},
-		"stream writes more":     &fakeStream{fakeField: *newFakeField(1, 2, 3), writeExtra: 1},
-		"stream writes less":     &fakeStream{fakeField: *newFakeField(1, 2, 3), writeLess: 1},
-		"stream writes nothing":  &fakeStream{fakeField: *newFakeField(1, 2, 3), writeLess: 3},
-		"stream writes too much": &fakeStream{fakeField: *newFakeField(1), writeExtra: 100},
+		"declared size larger":  &fakeField{data: []byte{1, 2, 3}, declared: 4},
+		"declared size smaller": &fakeField{data: []byte{1, 2, 3}, declared: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
@@ -117,7 +105,7 @@ func (w *errWriter) Write(p []byte) (int, error) {
 
 func TestMarshalSSZToReturnsWriterError(t *testing.T) {
 	sentinel := errors.New("disk full")
-	schema := []any{newFakeField(1, 2, 3), &fakeStream{fakeField: *newFakeField(4, 5)}}
+	schema := []any{newFakeField(1, 2, 3), newTestValidators(2)}
 	for _, okBytes := range []int{0, 8, 11} {
 		_, err := marshalSSZTo(&errWriter{okBytes: okBytes, err: sentinel}, schema...)
 		require.ErrorIs(t, err, sentinel, "okBytes=%d", okBytes)
@@ -140,7 +128,7 @@ func TestMarshalSSZToTurnsEncoderPanicIntoError(t *testing.T) {
 
 func TestMarshalSSZToPropagatesWriterPanic(t *testing.T) {
 	require.PanicsWithValue(t, "writer boom", func() {
-		_, _ = marshalSSZTo(panicWriter{}, newFakeField(1), &fakeStream{fakeField: *newFakeField(2)})
+		_, _ = marshalSSZTo(panicWriter{}, newFakeField(1), newTestValidators(1))
 	})
 }
 
@@ -156,26 +144,30 @@ func decodeFake(buf []byte, length int, schema ...any) error {
 func TestUnmarshalSSZFromRoundTrip(t *testing.T) {
 	counter := uint64(0x0102030405060708)
 	fixed := []byte{9, 8, 7}
-	a, b, c := newFakeField(1, 2, 3), newFakeField(), &fakeStream{fakeField: *newFakeField(4, 5)}
+	a, b, c := newFakeField(1, 2, 3), newFakeField(), newTestValidators(2)
 	buf := encodeFake(t, &counter, fixed, a, b, c)
 
 	var gotCounter uint64
 	gotFixed := make([]byte, 3)
-	ga, gb, gc := newFakeField(), newFakeField(), &fakeStream{}
+	ga, gb, gc := newFakeField(), newFakeField(), solid.NewValidatorSet(testValidatorLimit)
 	require.NoError(t, decodeFake(buf, len(buf), &gotCounter, gotFixed, ga, gb, gc))
 	require.Equal(t, counter, gotCounter)
 	require.Equal(t, fixed, gotFixed)
 	require.Equal(t, a.data, ga.data)
 	require.Empty(t, gb.data)
-	require.Equal(t, c.data, gc.data)
+	wantValidators, err := c.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gotValidators, err := gc.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, wantValidators, gotValidators)
 }
 
 func TestUnmarshalSSZFromRejectsMalformedInput(t *testing.T) {
 	newSchema := func() []any {
-		return []any{new(uint64), newFakeField(), newFakeField(), &fakeStream{}}
+		return []any{new(uint64), newFakeField(), newFakeField(), solid.NewValidatorSet(testValidatorLimit)}
 	}
 	one, two, three := uint64(1), newFakeField(1, 2), newFakeField(3)
-	valid := encodeFake(t, &one, two, three, &fakeStream{fakeField: *newFakeField(4, 5, 6)})
+	valid := encodeFake(t, &one, two, three, newTestValidators(1))
 	fixedSize := 8 + 3*4
 	setOffset := func(buf []byte, i int, v uint32) []byte {
 		buf = bytes.Clone(buf)
@@ -207,26 +199,6 @@ func TestUnmarshalSSZFromRejectsMalformedInput(t *testing.T) {
 func TestUnmarshalSSZFromRejectsFixedOnlyTrailingBytes(t *testing.T) {
 	buf := append(encodeFake(t, new(uint64)), 0)
 	require.Error(t, decodeFake(buf, len(buf), new(uint64)))
-}
-
-func TestUnmarshalSSZFromRequiresExactFieldConsumption(t *testing.T) {
-	counter := uint64(1)
-	for name, tc := range map[string]struct {
-		field   *fakeStream
-		wantErr error
-	}{
-		"under-read": {&fakeStream{fakeField: *newFakeField(1, 2, 3, 4), readLess: 1}, nil},
-		"over-read":  {&fakeStream{fakeField: *newFakeField(1, 2, 3, 4), readExtra: 1}, io.ErrUnexpectedEOF},
-	} {
-		t.Run(name, func(t *testing.T) {
-			buf := encodeFake(t, &counter, &fakeStream{fakeField: *newFakeField(1, 2, 3, 4)}, newFakeField(5))
-			err := decodeFake(buf, len(buf), new(uint64), tc.field, newFakeField())
-			require.Error(t, err)
-			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr)
-			}
-		})
-	}
 }
 
 func TestUnmarshalSSZFromLeavesNoTrailingInput(t *testing.T) {

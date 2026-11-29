@@ -24,15 +24,10 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common/ssz"
 )
-
-// streamCodec is implemented by dynamic fields that read and write straight from the stream.
-type streamCodec interface {
-	EncodeSSZTo(w io.Writer) error
-	DecodeSSZFrom(r io.Reader, n int) error
-}
 
 type countingWriter struct {
 	w io.Writer
@@ -122,8 +117,8 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 	var scratch []byte
 	for i, obj := range dynamic {
 		before := cw.n
-		if codec, ok := obj.(streamCodec); ok {
-			err = codec.EncodeSSZTo(cw)
+		if validators, ok := obj.(*solid.ValidatorSet); ok {
+			err = validators.EncodeSSZTo(cw)
 		} else {
 			if scratch, err = encodeSSZ(obj, scratch[:0]); err == nil {
 				_, err = cw.Write(scratch)
@@ -206,8 +201,8 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 		}
 		span := end - offsets[i]
 		field := &io.LimitedReader{R: total, N: int64(span)}
-		if codec, ok := obj.(streamCodec); ok {
-			err = codec.DecodeSSZFrom(field, span)
+		if validators, ok := obj.(*solid.ValidatorSet); ok {
+			err = validators.DecodeSSZFrom(field, span)
 		} else {
 			scratch = slices.Grow(scratch[:0], span)[:span]
 			if _, err = io.ReadFull(field, scratch); err == nil {

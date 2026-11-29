@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/snappypool"
-	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
 // maxSSZObjectSize leaves room for beacon-state growth while rejecting corrupt lengths before allocation.
@@ -127,17 +126,6 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 	return
 }
 
-// fullWriter turns a short write without an error into io.ErrShortWrite, which snappy.Writer does not check.
-type fullWriter struct{ w io.Writer }
-
-func (w fullWriter) Write(p []byte) (int, error) {
-	n, err := w.w.Write(p)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	return n, err
-}
-
 // DumpBeaconStateOnDisk streams a beacon state to disk in ssz snappy format.
 // The file is written under a temporary name and renamed, so a failed dump keeps the previous file.
 func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.CachingBeaconState, forced bool) (err error) {
@@ -184,7 +172,7 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 }
 
 func (f *forkGraphDisk) writeBeaconState(file io.Writer, blockRoot common.Hash, bs *state.CachingBeaconState) error {
-	sw := snappypool.Writer(fullWriter{file})
+	sw := snappypool.Writer(file)
 	defer snappypool.PutWriter(sw)
 
 	length := bs.EncodingSizeSSZ()
@@ -199,7 +187,6 @@ func (f *forkGraphDisk) writeBeaconState(file io.Writer, blockRoot common.Hash, 
 		log.Error("failed to write ssz state", "err", err)
 		return err
 	}
-	metrics.NewHistTimer("encode_ssz_beacon_state_size").Observe(float64(length))
 	// A skipped-slot state root differs from the latest block header's state root.
 	var stateRootToWrite common.Hash
 	if bs.Version() >= clparams.GloasVersion && bs.LatestBlockHeader().Slot < bs.Slot() {

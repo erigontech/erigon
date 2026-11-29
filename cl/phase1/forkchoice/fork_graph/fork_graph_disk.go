@@ -793,9 +793,6 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 		if removeErr := f.fs.Remove(getBeaconStateFilename(root)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 			log.Debug("failed to remove pruned beacon state file", "root", root, "err", removeErr)
 		}
-		if removeErr := f.fs.Remove(getBeaconStateTempFilename(root)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
-			log.Debug("failed to remove pruned beacon state temp file", "root", root, "err", removeErr)
-		}
 		if removeErr := f.fs.Remove(getEnvelopeFilename(root)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 			err = errors.Join(err, fmt.Errorf("remove envelope for root %x: %w", root, removeErr))
 		}

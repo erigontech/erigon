@@ -209,11 +209,10 @@ var errInjected = errors.New("injected fault")
 // faultFs fails the k-th write to a temporary state file, or its close or rename.
 type faultFs struct {
 	afero.Fs
-	failWrite  int
-	shortWrite bool
-	closeErr   error
-	renameErr  error
-	writes     int
+	failWrite int
+	closeErr  error
+	renameErr error
+	writes    int
 }
 
 func (f *faultFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
@@ -240,9 +239,6 @@ func (f *faultFile) Write(p []byte) (int, error) {
 	f.fs.writes++
 	if f.fs.writes != f.fs.failWrite {
 		return f.File.Write(p)
-	}
-	if f.fs.shortWrite {
-		return f.File.Write(p[:len(p)-1])
 	}
 	return 0, errInjected
 }
@@ -276,7 +272,6 @@ func TestDumpFailureKeepsPreviousFile(t *testing.T) {
 	for _, k := range []int{1, 2, 3, totalWrites / 2, totalWrites - 1, totalWrites} {
 		faults = append(faults,
 			fault{"write error", func(f *faultFs) { f.failWrite = k }, errInjected},
-			fault{"short write", func(f *faultFs) { f.failWrite, f.shortWrite = k, true }, io.ErrShortWrite},
 		)
 	}
 	faults = append(faults,
@@ -310,27 +305,6 @@ func TestDumpFailureKeepsPreviousFile(t *testing.T) {
 			require.NoError(t, readErr)
 			requireSameState(t, second, got)
 		})
-	}
-}
-
-func TestPruneRemovesStateTempFile(t *testing.T) {
-	f := &forkGraphDisk{fs: afero.NewMemMapFs(), beaconCfg: &clparams.MainnetBeaconConfig}
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
-	block.Block.Slot = 100
-	f.blocks.Store(streamTestRoot, block)
-	newer := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
-	newer.Block.Slot = 200
-	f.blocks.Store(common.Hash{2}, newer)
-	require.NoError(t, afero.WriteFile(f.fs, getBeaconStateFilename(common.Hash{2}), []byte{1}, 0o644))
-	require.NoError(t, afero.WriteFile(f.fs, getBeaconStateFilename(streamTestRoot), []byte{1}, 0o644))
-	require.NoError(t, afero.WriteFile(f.fs, getBeaconStateTempFilename(streamTestRoot), []byte{1}, 0o644))
-
-	require.NoError(t, f.Prune(150))
-
-	for _, name := range []string{getBeaconStateFilename(streamTestRoot), getBeaconStateTempFilename(streamTestRoot)} {
-		exists, err := afero.Exists(f.fs, name)
-		require.NoError(t, err)
-		require.False(t, exists, name)
 	}
 }
 

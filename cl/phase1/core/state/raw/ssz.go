@@ -245,7 +245,7 @@ func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 	return nil
 }
 
-// DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r without buffering them.
+// DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
 func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
 	if err := b.prepareDecode(length, version); err != nil {
 		return err
