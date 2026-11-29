@@ -60,6 +60,16 @@ func (g graftSignal) Trace(event *pubsubpb.TraceEvent) {
 	}
 }
 
+// validatedTrace counts the messages a node finished validating, accepted or not.
+type validatedTrace struct{ n atomic.Int64 }
+
+func (v *validatedTrace) Trace(event *pubsubpb.TraceEvent) {
+	switch event.GetType() {
+	case pubsubpb.TraceEvent_DELIVER_MESSAGE, pubsubpb.TraceEvent_REJECT_MESSAGE:
+		v.n.Add(1)
+	}
+}
+
 // A peer that sends a window's worth of attestations that end in IGNORE must not use up the budget of other peers:
 // an attestation ignored by the budget is also dropped when other peers relay it.
 func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
@@ -86,7 +96,8 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 		require.NoError(t, err)
 		return h, ps
 	}
-	node, nodePubsub := newHost(nil)
+	validated := &validatedTrace{}
+	node, nodePubsub := newHost(validated)
 
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
@@ -144,11 +155,12 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 	}
 	attacker, honest := join(), join()
 
+	// One message at a time: a burst overflows the node's validation queue, which drops messages before any validator.
 	for i := range budget + 10 {
 		require.NoError(t, attacker.Publish(t.Context(), utils.CompressSnappy([]byte(fmt.Sprintf("ignored-%d", i)))))
+		require.Eventually(t, func() bool { return validated.n.Load() == int64(i+1) }, 5*time.Second, time.Millisecond)
 	}
-	require.Eventually(t, func() bool { return decoded.Load() == budget }, 5*time.Second, 10*time.Millisecond,
-		"the attacker's messages beyond its budget are ignored before decoding")
+	require.EqualValues(t, budget, decoded.Load(), "the attacker's messages beyond its budget are ignored before decoding")
 
 	require.NoError(t, honest.Publish(t.Context(), utils.CompressSnappy([]byte("attestation"))))
 	require.Eventually(t, func() bool { return accepted.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
