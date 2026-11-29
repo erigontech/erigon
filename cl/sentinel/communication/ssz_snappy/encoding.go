@@ -115,6 +115,12 @@ func DecodeAndReadNoForkDigestExact(r io.Reader, val ssz.EncodableSSZ, version c
 	return decodeAndReadNoForkDigest(r, val, version, &expectedSize, clparams.MaxPayloadSize, true)
 }
 
+// DecodeAndReadNoForkDigestExactPayload decodes a payload with an exact uncompressed size. It reads only the payload and
+// does not wait for the end of the stream, which a responder may keep open after its last chunk.
+func DecodeAndReadNoForkDigestExactPayload(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, expectedSize uint64) error {
+	return decodeAndReadNoForkDigest(r, val, version, &expectedSize, clparams.MaxPayloadSize, false)
+}
+
 func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, expectedSize *uint64, maxSize uint64, rejectTrailing bool) error {
 	// Read varint for length of message.
 	encodedLn, err := ReadUvarint(r)

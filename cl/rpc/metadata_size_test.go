@@ -19,11 +19,9 @@ package rpc
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"runtime"
 	"testing"
 
-	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
@@ -45,8 +43,8 @@ func (s *metadataResponseSentinel) SendPeerRequest(_ context.Context, req *senti
 func requestMetadata(t *testing.T, response []byte) (*cltypes.Metadata, error) {
 	t.Helper()
 	peers := &columnDataPeers{sentinel: &metadataResponseSentinel{response: response}}
-	metadata := &cltypes.Metadata{}
-	return metadata, peers.simpleReuqest(t.Context(), "peer", "topic", metadata, nil, maxMetadataSize)
+	metadata := &cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}
+	return metadata, peers.simpleReuqest(t.Context(), "peer", "topic", metadata, nil)
 }
 
 func encodedMetadata(t *testing.T, size int) []byte {
@@ -60,15 +58,12 @@ func encodedMetadata(t *testing.T, size int) []byte {
 	return body.Bytes()
 }
 
-// MetaData v1, v2 and v3 encode to 16, 17 and 25 bytes; any other length carries trailing bytes.
-func TestPeerMetadataRequestAcceptsOnlyMetadataSizes(t *testing.T) {
+// The peer selector requests MetaData v3, which encodes to 25 bytes.
+func TestPeerMetadataRequestAcceptsOnlyMetadataV3Size(t *testing.T) {
 	metadata, err := requestMetadata(t, encodedMetadata(t, 25))
 	require.NoError(t, err)
 	require.Equal(t, uint64(4), *metadata.CustodyGroupCount)
-	metadata, err = requestMetadata(t, encodedMetadata(t, 17))
-	require.NoError(t, err)
-	require.Nil(t, metadata.CustodyGroupCount)
-	for size := 18; size <= 26; size++ {
+	for size := 16; size <= 26; size++ {
 		if size == 25 {
 			continue
 		}
@@ -79,15 +74,11 @@ func TestPeerMetadataRequestAcceptsOnlyMetadataSizes(t *testing.T) {
 
 func TestPeerMetadataRequestRejectsOversizedResponseBeforeDecompressing(t *testing.T) {
 	var body bytes.Buffer
-	body.Write(binary.AppendUvarint(nil, clparams.MaxPayloadSize))
-	sw := snappy.NewBufferedWriter(&body)
-	_, err := sw.Write(make([]byte, clparams.MaxPayloadSize))
-	require.NoError(t, err)
-	require.NoError(t, sw.Close())
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&body, rawSSZBytes(make([]byte, clparams.MaxPayloadSize))))
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err = requestMetadata(t, body.Bytes())
+	_, err := requestMetadata(t, body.Bytes())
 	runtime.ReadMemStats(&after)
 	require.Error(t, err)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(clparams.MaxPayloadSize)/4, "the response must not be decompressed")

@@ -192,7 +192,7 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 		respVersion = clparams.FuluVersion
 		responseStatus.EarliestAvailableSlot = new(uint64)
 	}
-	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(resp.Body, responseStatus, respVersion, uint64(responseStatus.EncodingSizeSSZ())); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestExactPayload(resp.Body, responseStatus, respVersion, uint64(responseStatus.EncodingSizeSSZ())); err != nil {
 		log.Debug("DecodeAndReadNoForkDigest", "error", err)
 		return false, nil
 	}

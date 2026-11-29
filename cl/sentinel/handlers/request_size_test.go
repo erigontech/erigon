@@ -18,19 +18,18 @@ package handlers
 
 import (
 	"bytes"
-	"encoding/binary"
 	"io"
 	"runtime"
 	"testing"
 	"time"
 
-	"github.com/golang/snappy"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
@@ -46,18 +45,6 @@ func (s *requestStream) Write(p []byte) (int, error)      { return s.w.Write(p) 
 func (s *requestStream) SetWriteDeadline(time.Time) error { return nil }
 func (s *requestStream) SetReadDeadline(time.Time) error  { return nil }
 
-// zeroPayloadRequest declares MAX_PAYLOAD_SIZE bytes of zeros, which snappy compresses about 21 times.
-func zeroPayloadRequest(t *testing.T) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	buf.Write(binary.AppendUvarint(nil, clparams.MaxPayloadSize))
-	sw := snappy.NewBufferedWriter(&buf)
-	_, err := sw.Write(make([]byte, clparams.MaxPayloadSize))
-	require.NoError(t, err)
-	require.NoError(t, sw.Close())
-	return buf.Bytes()
-}
-
 func TestRequestHandlersRejectOversizedRequestBeforeDecompressing(t *testing.T) {
 	_, mainnetCfg := clparams.GetConfigsByNetwork(1)
 	cfg := *mainnetCfg
@@ -67,23 +54,33 @@ func TestRequestHandlersRejectOversizedRequestBeforeDecompressing(t *testing.T) 
 		clparams.InitGlobalStaticConfig(&cfg)
 	}
 	c := &ConsensusHandlers{ctx: t.Context(), beaconConfig: &cfg, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, &cfg), now: time.Now}
-	request := zeroPayloadRequest(t)
+	// MAX_PAYLOAD_SIZE bytes of zeros, which snappy compresses about 21 times.
+	var request bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, rawSSZ(make([]byte, clparams.MaxPayloadSize))))
 
 	for _, test := range []struct {
 		name    string
 		handler func(network.Stream) error
+		// returnsError: the handler returns the decode error and its caller answers InvalidRequest.
+		returnsError bool
 	}{
 		{name: "data column sidecars by range", handler: c.dataColumnSidecarsByRangeHandler},
 		{name: "data column sidecars by root", handler: c.dataColumnSidecarsByRootHandler},
-		{name: "execution payload envelopes by root", handler: c.executionPayloadEnvelopesByRootHandler},
+		{name: "execution payload envelopes by root", handler: c.executionPayloadEnvelopesByRootHandler, returnsError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stream := &requestStream{r: bytes.NewReader(request)}
+			stream := &requestStream{r: bytes.NewReader(request.Bytes())}
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			_ = test.handler(stream)
+			err := test.handler(stream)
 			runtime.ReadMemStats(&after)
 			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(clparams.MaxPayloadSize)/4, "the request must not be decompressed")
+			if test.returnsError {
+				require.ErrorIs(t, err, ssz_snappy.ErrPayloadExceedsLimit)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []byte{InvalidRequestPrefix}, stream.w.Bytes()[:1])
+			}
 		})
 	}
 }

@@ -18,12 +18,10 @@ package handshake
 
 import (
 	"bytes"
-	"encoding/binary"
 	"net/http"
 	"runtime"
 	"testing"
 
-	"github.com/golang/snappy"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -73,11 +71,7 @@ func TestValidatePeerAcceptsOnlyStatusOfItsVersionSize(t *testing.T) {
 
 func TestValidatePeerRejectsOversizedStatusBeforeDecompressing(t *testing.T) {
 	var body bytes.Buffer
-	body.Write(binary.AppendUvarint(nil, clparams.MaxPayloadSize))
-	sw := snappy.NewBufferedWriter(&body)
-	_, err := sw.Write(make([]byte, clparams.MaxPayloadSize))
-	require.NoError(t, err)
-	require.NoError(t, sw.Close())
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&body, rawSSZ(make([]byte, clparams.MaxPayloadSize))))
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)

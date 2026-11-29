@@ -25,6 +25,7 @@ import (
 	"math/rand"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/golang/snappy"
@@ -320,4 +321,21 @@ func TestDecodeAndReadNoForkDigestIgnoresTrailingData(t *testing.T) {
 	decoded := solid.NewHashList(16)
 	require.NoError(t, DecodeAndReadNoForkDigest(bytes.NewReader(wire), decoded, clparams.Phase0Version))
 	require.Equal(t, 1, decoded.Length())
+}
+
+func TestDecodeAndReadNoForkDigestExactPayloadDoesNotWaitForTheEndOfTheStream(t *testing.T) {
+	r, w := io.Pipe()
+	t.Cleanup(func() { _ = w.Close() })
+	go func() { _ = EncodeAndWrite(w, &cltypes.Ping{Id: 7}) }()
+
+	decoded := make(chan error, 1)
+	ping := &cltypes.Ping{}
+	go func() { decoded <- DecodeAndReadNoForkDigestExactPayload(r, ping, clparams.Phase0Version, 8) }()
+	select {
+	case err := <-decoded:
+		require.NoError(t, err)
+		require.Equal(t, uint64(7), ping.Id)
+	case <-time.After(time.Second):
+		t.Fatal("the decoder waits for the stream to close")
+	}
 }

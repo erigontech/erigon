@@ -104,15 +104,10 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 			}
 
 			// request metadata
-			metadata := &cltypes.Metadata{}
-			// Prefer v3 but accept v2 for peers that haven't upgraded yet.
-			metadataTopic := communication.MetadataProtocolV3 + "," + communication.MetadataProtocolV2
-			if err := c.simpleReuqest(ctx, pid, metadataTopic, metadata, []byte{}, maxMetadataSize); err != nil {
+			// Only MetaData v3 carries the custody group count.
+			metadata := &cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}
+			if err := c.simpleReuqest(ctx, pid, communication.MetadataProtocolV3, metadata, []byte{}); err != nil {
 				log.Debug("[peerSelector] failed to request peer metadata", "peer", pid, "err", err)
-				continue
-			}
-			if metadata.CustodyGroupCount == nil {
-				log.Debug("[peerSelector] empty cgc", "peer", pid)
 				continue
 			}
 			var custodyIndices map[cltypes.CustodyIndex]bool
@@ -165,10 +160,7 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 	}
 }
 
-// maxMetadataSize is the SSZ size of the largest MetaData version.
-var maxMetadataSize = uint64((&cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}).EncodingSizeSSZ())
-
-func (c *columnDataPeers) simpleReuqest(ctx context.Context, pid string, topic string, respContainer ssz.EncodableSSZ, payload []byte, maxSize uint64) error {
+func (c *columnDataPeers) simpleReuqest(ctx context.Context, pid string, topic string, respContainer ssz.EncodableSSZ, payload []byte) error {
 	resp, err := c.sentinel.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{
 		Pid:   pid,
 		Data:  payload,
@@ -178,7 +170,7 @@ func (c *columnDataPeers) simpleReuqest(ctx context.Context, pid string, topic s
 		return err
 	}
 	rawData := resp.GetData()
-	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(bytes.NewReader(rawData), respContainer, clparams.FuluVersion, maxSize); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(bytes.NewReader(rawData), respContainer, clparams.FuluVersion, uint64(respContainer.EncodingSizeSSZ())); err != nil {
 		return err
 	}
 	return nil
