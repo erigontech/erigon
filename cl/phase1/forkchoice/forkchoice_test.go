@@ -43,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
-	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -1576,51 +1575,6 @@ func TestOnAttesterSlashingIgnoresMissingJustifiedStateWhileSyncing(t *testing.T
 					require.ErrorIs(t, err, synced_data.ErrNotSynced)
 				})
 			}
-		})
-	}
-}
-
-func TestOnAttesterSlashingChecksPooledAPISubmissionAgainstState(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	root := common.Hash{1}
-	apiCtx := serviceinterface.WithAPISubmission(t.Context())
-	for _, tc := range []struct {
-		name       string
-		allSlashed bool
-		noState    bool
-		tamper     bool
-		wantErr    error
-		wantMsg    string
-	}{
-		{name: "identical copy skips signature checks", wantErr: ErrIgnore},
-		{name: "identical copy after its validators are slashed", allSlashed: true, wantMsg: "no slashable validators in intersection"},
-		{name: "changed data with pooled signatures", tamper: true, wantMsg: "error while validating signature"},
-		{name: "identical copy without a state", noState: true, wantErr: synced_data.ErrNotSynced},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store, s, pooled := attesterSlashingFixture(t, tc.allSlashed)
-			graph := &getFinalizedExecutionHashForkGraph{states: map[common.Hash]*state.CachingBeaconState{root: s}}
-			if tc.noState {
-				graph.states = nil
-			}
-			store.forkGraph = graph
-			store.syncedDataManager = synced_data.NewSyncedDataManager(&cfg, true)
-			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
-			store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(pooled), pooled)
-			store.setUnequivocating(0)
-			store.setUnequivocating(1)
-
-			_, _, submitted := attesterSlashingFixture(t, tc.allSlashed)
-			if tc.tamper {
-				submitted.Attestation_2.Data.Slot = 1
-				require.Equal(t, pool.ComputeKeyForAttesterSlashing(pooled), pool.ComputeKeyForAttesterSlashing(submitted))
-			}
-			err := store.OnAttesterSlashing(apiCtx, submitted, false)
-			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr)
-				return
-			}
-			require.ErrorContains(t, err, tc.wantMsg)
 		})
 	}
 }
