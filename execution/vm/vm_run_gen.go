@@ -720,6 +720,15 @@ run:
 						pc++
 						continue run
 					}
+				case KECCAK256: // [gap4to10] stub: KECCAK256 over allocated memory skips the jump table
+					if sLen >= 2 && (stack.back(1).IsZero() || callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1))) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
+						gasLeft -= params.Keccak256Gas + params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64())
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						keccakTop(callContext)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
 				case CALLDATACOPY:
 					if sLen >= 3 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
@@ -1001,6 +1010,7 @@ var isColdOp = [256]bool{
 	MSIZE:          true,
 	MSTORE8:        true,
 	GAS:            true,
+	KECCAK256:      true,
 	CALLDATACOPY:   true,
 	CODECOPY:       true,
 	RETURNDATACOPY: true,

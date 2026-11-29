@@ -440,6 +440,17 @@ func opSAR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, nil
 }
 
+// keccakTop is opKeccak256 for the fast path of run, which has checked the range is allocated or empty. [gap4to10] stub
+func keccakTop(scope *CallContext) {
+	offset, size := scope.Stack.pop1Peek1()
+	var data []byte
+	if !size.IsZero() {
+		data = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
+	}
+	hash := crypto.Keccak256Hash(data)
+	size.SetBytes32(hash[:])
+}
+
 func opKeccak256(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
 	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
