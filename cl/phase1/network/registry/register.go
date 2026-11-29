@@ -100,13 +100,12 @@ func withGlobalTimeBasedRateLimiter(duration time.Duration, maxRequests func() i
 	}
 }
 
-// withPeerTimeBasedRateLimiter gives every peer its own budget per window. A message over the budget is ignored after
-// gossipsub has marked it as seen, so it is also dropped from other peers: a shared budget would let one peer use up
-// the budget of all of them.
+// withPeerTimeBasedRateLimiter gives every peer its own budget per window: as with payload attestations, a message
+// ignored here cannot be redelivered by another peer.
 func withPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) gossip.ConditionFunc {
 	limiter := newPeerTimeBasedRateLimiter(duration, maxRequests)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return limiter.tryAcquire(pid.String())
+		return limiter.tryAcquire(string(pid))
 	}
 }
 

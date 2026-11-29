@@ -88,24 +88,20 @@ func TestPeerTimeBasedRateLimiterKeepsABudgetPerPeer(t *testing.T) {
 
 	now = now.Add(30 * time.Second)
 	require.True(t, limiter.tryAcquire("c"))
+	require.True(t, limiter.tryAcquire("c"))
+	require.False(t, limiter.tryAcquire("c"))
 	require.False(t, limiter.tryAcquire("a"))
 
 	limit = 3
 	now = now.Add(31 * time.Second)
-	require.True(t, limiter.tryAcquire("a"), "a peer's window refreshes after the duration")
-	require.True(t, limiter.tryAcquire("a"))
-	require.True(t, limiter.tryAcquire("a"))
-	require.False(t, limiter.tryAcquire("a"))
+	for _, key := range []string{"a", "c"} {
+		require.True(t, limiter.tryAcquire(key), "every budget refreshes with the window")
+		require.True(t, limiter.tryAcquire(key))
+		require.True(t, limiter.tryAcquire(key))
+		require.False(t, limiter.tryAcquire(key))
+	}
 	require.Equal(t, 2, limitCalls)
-	require.NotContains(t, limiter.windows, "b", "expired windows are dropped")
-	require.Contains(t, limiter.windows, "c")
-
-	require.True(t, limiter.tryAcquire("c"))
-	require.True(t, limiter.tryAcquire("c"))
-	require.False(t, limiter.tryAcquire("c"))
-	now = now.Add(30 * time.Second)
-	require.True(t, limiter.tryAcquire("c"), "a peer's window refreshes after the duration, before the shared one")
-	require.Equal(t, 2, limitCalls)
+	require.NotContains(t, limiter.counters, "b", "the counters of the last window are dropped")
 }
 
 func TestPeerTimeBasedRateLimiterConcurrentAcquiresOnOneKey(t *testing.T) {

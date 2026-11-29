@@ -44,27 +44,23 @@ func (r *timeBasedRateLimiter) tryAcquire() bool {
 	return false
 }
 
-// peerTimeBasedRateLimiter gives every key its own window. All keys share one limit, read once per window.
+// peerTimeBasedRateLimiter gives every key its own counter. All keys share one window and one limit, read once per
+// window.
 type peerTimeBasedRateLimiter struct {
 	mu          sync.Mutex
 	duration    time.Duration
 	maxRequests func() int
 	start       time.Time
 	limit       int
-	windows     map[string]*peerWindow
+	counters    map[string]int
 	now         func() time.Time
-}
-
-type peerWindow struct {
-	start   time.Time
-	counter int
 }
 
 func newPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) *peerTimeBasedRateLimiter {
 	return &peerTimeBasedRateLimiter{
 		duration:    duration,
 		maxRequests: maxRequests,
-		windows:     make(map[string]*peerWindow),
+		counters:    make(map[string]int),
 		now:         time.Now,
 	}
 }
@@ -77,18 +73,13 @@ func (r *peerTimeBasedRateLimiter) tryAcquire(key string) bool {
 	if now.Sub(r.start) > r.duration {
 		r.start = now
 		r.limit = r.maxRequests()
-		maps.DeleteFunc(r.windows, func(_ string, w *peerWindow) bool { return now.Sub(w.start) > r.duration })
+		r.counters = make(map[string]int)
 	}
 
-	w, ok := r.windows[key]
-	if !ok || now.Sub(w.start) > r.duration {
-		w = &peerWindow{start: now}
-		r.windows[key] = w
-	}
-	if w.counter >= r.limit {
+	if r.counters[key] >= r.limit {
 		return false
 	}
-	w.counter++
+	r.counters[key]++
 	return true
 }
 

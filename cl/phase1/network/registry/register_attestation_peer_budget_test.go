@@ -26,24 +26,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/host"
-	"github.com/libp2p/go-libp2p/core/metrics"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
-	p2p_mock "github.com/erigontech/erigon/cl/p2p/mock_services"
-	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	service_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -99,20 +94,7 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 	validated := &validatedTrace{}
 	node, nodePubsub := newHost(validated)
 
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(digest).Return(clparams.Phase0Version, nil).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(digest, nil).AnyTimes()
-	p2pManager := p2p_mock.NewMockP2PManager(ctrl)
-	p2pManager.EXPECT().Pubsub().Return(nodePubsub).AnyTimes()
-	p2pManager.EXPECT().Host().Return(nil).AnyTimes()
-	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
-	p2pManager.EXPECT().MarkPeerUseful(gomock.Any()).AnyTimes()
-	gm := gossip.NewGossipManager(t.Context(), p2pManager, &beaconConfig, &networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
-	t.Cleanup(func() { _ = gm.Close() })
+	gm, clock := newTestGossipManager(t, ctrl, nodePubsub, &beaconConfig, &networkConfig, digest)
 
 	// Messages starting with "ignored" end in IGNORE, as an attestation for an old slot does; others are accepted.
 	attestationService := service_mock.NewMockAttestationService(ctrl)
