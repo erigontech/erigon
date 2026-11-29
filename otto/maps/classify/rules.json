@@ -1,0 +1,17 @@
+{
+  "version": "2026-11-29.1",
+  "l2_batch_inboxes": [
+    {"name": "optimism", "address": "0xff00000000000000000000000000000000000010"},
+    {"name": "base", "address": "0xff00000000000000000000000000000000008453"}
+  ],
+  "dex_swap_topics": [
+    {"name": "uniswap-v2-swap", "signature": "Swap(address,uint256,uint256,uint256,uint256,address)", "topic": "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"},
+    {"name": "uniswap-v3-swap", "signature": "Swap(address,address,int256,int256,uint160,uint128,int24)", "topic": "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"}
+  ],
+  "token_transfer_topics": [
+    {"name": "erc20-transfer", "signature": "Transfer(address,address,uint256)", "topic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"}
+  ],
+  "token_approval_topics": [
+    {"name": "erc20-approval", "signature": "Approval(address,address,uint256)", "topic": "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"}
+  ]
+}

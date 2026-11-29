@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -29,53 +28,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/otto/schema"
 )
-
-var (
-	hash    = &arrow.FixedSizeBinaryType{ByteWidth: 32}
-	address = &arrow.FixedSizeBinaryType{ByteWidth: 20}
-	u256    = &arrow.FixedSizeBinaryType{ByteWidth: 32} // big-endian: no Arrow number type holds 2^256-1
-
-	logType = arrow.StructOf(
-		arrow.Field{Name: "index", Type: arrow.PrimitiveTypes.Uint32},
-		arrow.Field{Name: "address", Type: address},
-		arrow.Field{Name: "topics", Type: arrow.ListOf(hash)},
-		arrow.Field{Name: "data", Type: arrow.BinaryTypes.Binary},
-	)
-	txType = arrow.StructOf(
-		arrow.Field{Name: "hash", Type: hash},
-		arrow.Field{Name: "index", Type: arrow.PrimitiveTypes.Uint32},
-		arrow.Field{Name: "type", Type: arrow.PrimitiveTypes.Uint8},
-		arrow.Field{Name: "from", Type: address},
-		arrow.Field{Name: "to", Type: address, Nullable: true},
-		arrow.Field{Name: "value", Type: u256},
-		arrow.Field{Name: "input", Type: arrow.BinaryTypes.Binary},
-		arrow.Field{Name: "gas_limit", Type: arrow.PrimitiveTypes.Uint64},
-		arrow.Field{Name: "max_fee_per_gas", Type: u256},
-		arrow.Field{Name: "max_priority_fee_per_gas", Type: u256},
-		arrow.Field{Name: "status", Type: arrow.PrimitiveTypes.Uint8},
-		arrow.Field{Name: "gas_used", Type: arrow.PrimitiveTypes.Uint64},
-		arrow.Field{Name: "cumulative_gas_used", Type: arrow.PrimitiveTypes.Uint64},
-		arrow.Field{Name: "blob_gas_used", Type: arrow.PrimitiveTypes.Uint64},
-		arrow.Field{Name: "contract_address", Type: address, Nullable: true},
-		arrow.Field{Name: "logs", Type: arrow.ListOf(logType)},
-	)
-)
-
-// Schema is one row per block, its transactions with their receipts nested in it.
-var Schema = arrow.NewSchema([]arrow.Field{
-	{Name: "number", Type: arrow.PrimitiveTypes.Uint64},
-	{Name: "hash", Type: hash},
-	{Name: "parent_hash", Type: hash},
-	{Name: "timestamp", Type: arrow.PrimitiveTypes.Uint64},
-	{Name: "gas_limit", Type: arrow.PrimitiveTypes.Uint64},
-	{Name: "gas_used", Type: arrow.PrimitiveTypes.Uint64},
-	{Name: "base_fee_per_gas", Type: u256, Nullable: true},
-	{Name: "miner", Type: address},
-	{Name: "transactions", Type: arrow.ListOf(txType)},
-}, &bundleMetadata)
-
-var bundleMetadata = arrow.NewMetadata([]string{"otto.bundle.version"}, []string{"1"})
 
 // Writer writes blocks as record batches of up to blocksPerBatch rows.
 type Writer struct {
@@ -86,8 +40,8 @@ type Writer struct {
 
 func NewWriter(w io.Writer, blocksPerBatch int) *Writer {
 	return &Writer{
-		iw:             ipc.NewWriter(w, ipc.WithSchema(Schema)),
-		b:              array.NewRecordBuilder(memory.DefaultAllocator, Schema),
+		iw:             ipc.NewWriter(w, ipc.WithSchema(schema.Bundle)),
+		b:              array.NewRecordBuilder(memory.DefaultAllocator, schema.Bundle),
 		blocksPerBatch: max(blocksPerBatch, 1),
 	}
 }

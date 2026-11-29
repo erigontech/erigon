@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/otto/schema"
 )
 
 var (
@@ -67,7 +68,7 @@ func TestWriterRoundTripsBlocksWithTheirReceipts(t *testing.T) {
 	r, err := ipc.NewReader(&buf)
 	require.NoError(t, err)
 	defer r.Release()
-	require.True(t, r.Schema().Equal(Schema), "the stream carries the declared schema")
+	require.True(t, r.Schema().Equal(schema.Bundle), "the stream carries the declared schema")
 	var rows int
 	for r.Next() {
 		rec := r.RecordBatch()
