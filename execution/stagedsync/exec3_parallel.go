@@ -909,26 +909,23 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 func (pe *parallelExecutor) LogExecution() {
 	pe.progress.LogExecution(pe.rs.StateV3, pe)
 	pe.doms.PrintCacheStats()
-	pe.logDomainMetrics("domain reads")
-}
-
-func (pe *parallelExecutor) logDomainMetrics(msg string) {
-	if pe.logger.Enabled(context.Background(), log.LvlInfo) {
-		if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
-			pe.logger.Info(fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
-		}
+	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
+		pe.logger.Info(fmt.Sprintf("[%s] domain reads", pe.logPrefix), domainMetrics...)
 	}
-	if pe.logger.Enabled(context.Background(), log.LvlDebug) {
-		for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
-			pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
-		}
+	for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
+		pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
 	}
 }
 
 func (pe *parallelExecutor) LogCommitments(committedTransactions uint64, stepsInDb float64, lastProgress commitment.CommitProgress) {
 	pe.txExecutor.lastCommittedTxNum.Add(committedTransactions)
 	pe.progress.LogCommitments(pe.rs.StateV3, pe, stepsInDb, lastProgress)
-	pe.logDomainMetrics("domain reads")
+	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
+		pe.logger.Info(fmt.Sprintf("[%s] domain reads", pe.logPrefix), domainMetrics...)
+	}
+	for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
+		pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
+	}
 }
 
 // triggerBatchCommitment queues the final commitment request before the exec loop
@@ -944,7 +941,12 @@ func (pe *parallelExecutor) triggerBatchCommitment() {
 
 func (pe *parallelExecutor) LogComplete(stepsInDb float64) {
 	pe.progress.LogComplete(pe.rs.StateV3, pe, stepsInDb)
-	pe.logDomainMetrics("domains")
+	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
+		pe.logger.Info(fmt.Sprintf("[%s] domains", pe.logPrefix), domainMetrics...)
+	}
+	for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
+		pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
+	}
 }
 
 func (pe *parallelExecutor) resetWorkers(rs *state.StateV3Buffered) {
