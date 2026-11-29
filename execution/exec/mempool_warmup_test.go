@@ -19,6 +19,7 @@ package exec
 import (
 	"bytes"
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -407,6 +408,9 @@ func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
 }
 
 func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
+	previousTxGas := mempoolWarmupTxGas
+	mempoolWarmupTxGas = math.MaxUint64
+	t.Cleanup(func() { mempoolWarmupTxGas = previousTxGas })
 	db, _, head, from, _ := newMempoolWarmupTestState(t)
 	child := mempoolWarmupChild(head)
 	child.GasLimit = 1 << 40
@@ -507,4 +511,19 @@ func TestMempoolWarmupSkipsServiceTransactionCheck(t *testing.T) {
 	engine := &mempoolWarmupServiceEngine{EngineReader: ethash.NewFaker()}
 	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, engine, mempoolWarmupChild(head), offerOnce(cancel, txn), log.New())
 	require.False(t, engine.asked.Load(), "the service-transaction check runs a system call that cancellation cannot stop")
+}
+
+func TestMempoolWarmupBoundsPrecompileCall(t *testing.T) {
+	db, bra, head, from, _ := newMempoolWarmupTestState(t)
+	child := mempoolWarmupChild(head)
+	child.GasLimit = 1 << 40
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	input := make([]byte, 213)
+	input[0] = 1 << 6
+	txn := types.NewTransaction(0, common.Address{19: 9}, new(uint256.Int), child.GasLimit, new(uint256.Int), input)
+	txn.SetSender(accounts.InternAddress(from))
+	start := time.Now()
+	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, nil, child, offerOnce(cancel, txn), log.New())
+	require.Less(t, time.Since(start), 2*time.Second, "cancellation cannot stop a precompile, so the warmup must not give it a long run")
 }

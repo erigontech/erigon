@@ -55,6 +55,9 @@ const (
 	mempoolWarmupMaxTxs   = 20_000
 )
 
+// mempoolWarmupTxGas bounds each transaction: evm.Cancel cannot stop a running precompile, and its gas bounds its time.
+var mempoolWarmupTxGas uint64 = 500_000
+
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
@@ -197,6 +200,9 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					continue
 				}
 				msg.SetCheckNonce(false)
+				if msg.Gas() > mempoolWarmupTxGas {
+					msg.ChangeGas(0, mempoolWarmupTxGas)
+				}
 				ibs.Reset()
 				ibs.SetNoConflictDetection()
 				if txn.IsContractDeploy() {
