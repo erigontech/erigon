@@ -1694,6 +1694,25 @@ func TestDeleteExactRemovesPairWrittenInOverlay(t *testing.T) {
 	}
 }
 
+func TestDeleteExactHidesOverlayOnlyPairFromForEach(t *testing.T) {
+	_, tx := newTestTx(t)
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	key, value := []byte("key2"), []byte("value2.1")
+	require.NoError(t, batch.Put(kv.TblAccountVals, key, value))
+	c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.DeleteExact(key, value))
+	var rows []string
+	require.NoError(t, batch.ForEach(kv.TblAccountVals, nil, func(k, v []byte) error {
+		rows = append(rows, fmt.Sprintf("%s=%s", k, v))
+		return nil
+	}))
+	require.Empty(t, rows)
+}
+
 func TestPutNilAfterDeleteHidesBackingRow(t *testing.T) {
 	_, tx := newTestTx(t)
 	key := []byte("key")
