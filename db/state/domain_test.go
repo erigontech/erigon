@@ -2382,7 +2382,7 @@ func TestDomain_PruneProgress(t *testing.T) {
 	err = SavePruneValProgress(rwTx, d.ValuesTable, injected)
 	require.NoError(t, err)
 
-	stat, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
+	stat, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat.Progress, "prune must complete the rotation from midpoint")
 	// Keys 0..keyCount/2-1 were skipped (before cursor); only keyCount/2..keyCount-1 deleted.
@@ -2402,7 +2402,7 @@ func TestDomain_PruneProgress(t *testing.T) {
 	// --- Part 2: early-exit ------------------------------------------------
 	//
 	// prg.TxTo == txTo && Done → prune must return Done immediately (no work).
-	stat2, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
+	stat2, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat2.Progress)
 	require.Zero(t, stat2.Values+stat2.Dups, "early-exit must do no deletions")
@@ -2413,7 +2413,7 @@ func TestDomain_PruneProgress(t *testing.T) {
 	//
 	// Previous rotation completed with TxTo=stepSize. A call with TxTo=stepSize+1
 	// triggers a new rotation starting from First, cleaning the remaining keys.
-	stat3, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize+1, math.MaxUint64, logEvery)
+	stat3, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize+1, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat3.Progress)
 	require.EqualValues(t, keyCount/2, stat3.Values+stat3.Dups,
@@ -2483,7 +2483,7 @@ func TestDomain_PruneRollingCursorProgress(t *testing.T) {
 	// TableScanningPrune uses NextNoDup which returns only the first dup per
 	// key; writing step 1 first would place its dup ahead, hiding step 0.
 	writeStep(0)
-	stat0, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
+	stat0, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat0.Progress)
 	require.NotZero(t, stat0.Values+stat0.Dups, "step-0 entries must have been deleted")
@@ -2495,7 +2495,7 @@ func TestDomain_PruneRollingCursorProgress(t *testing.T) {
 	require.EqualValues(t, stepSize, prg.TxTo)
 
 	// Same txTo again → early-exit, no work.
-	statEarly, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
+	statEarly, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, statEarly.Progress)
 	require.Zero(t, statEarly.Values+statEarly.Dups, "early-exit must delete nothing")
@@ -2505,7 +2505,7 @@ func TestDomain_PruneRollingCursorProgress(t *testing.T) {
 	// key: ^1 || v1, txNum=16), then call with TxTo=2*stepSize.
 	// The code resets cursor to First (new rotation) and deletes step-1 entries.
 	writeStep(1)
-	stat1, err := domRoTx.prune(ctx, rwTx, 1, stepSize, stepSize*2, math.MaxUint64, logEvery)
+	stat1, err := domRoTx.prune(ctx, rwTx, 1, stepSize, stepSize*2, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat1.Progress)
 	require.NotZero(t, stat1.Values+stat1.Dups, "step-1 entries must be deleted in new rotation")
@@ -2535,7 +2535,7 @@ func TestDomain_PruneRollingCursorProgress(t *testing.T) {
 	require.NoError(t, SavePruneValProgress(rwTx, d.ValuesTable, injected))
 
 	// Call with the same txTo2 (InProgress, not Done → no reset).
-	stat2, err := domRoTx.prune(ctx, rwTx, 2, txFrom2, txTo2, math.MaxUint64, logEvery)
+	stat2, err := domRoTx.prune(ctx, rwTx, 2, txFrom2, txTo2, math.MaxUint64, false, logEvery)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat2.Progress)
 	// Only keys >= keyCount/2 were visited → at most keyCount/2 deletions.

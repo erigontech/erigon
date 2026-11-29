@@ -374,3 +374,52 @@ func TestPrefetchReceiptsLeavesReExecutionUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 }
+
+// TestPrunedReceiptCacheIsReExecuted pins that a block whose receipt cache rows are pruned, with no file
+// behind them, gets the same receipts again by re-execution.
+func TestPrunedReceiptCacheIsReExecuted(t *testing.T) {
+	servePersistedReceipts(t)
+	signer := types.LatestSignerForChainID(nil)
+	runtime := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00} // SSTORE(0, 1) LOG0 STOP
+	initCode := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, byte(len(runtime)), 0x60, 0x00, 0xf3}, runtime...)
+	contract := types.CreateAddress(testAddr, 0)
+	m := mockWithGenerator(t, 2, func(i int, block *blockgen.BlockGen) {
+		txn := types.Transaction(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), initCode))
+		if i > 0 {
+			txn = types.NewTransaction(block.TxNonce(testAddr), contract, uint256.NewInt(0), 100_000, uint256.NewInt(1), nil)
+		}
+		signed, err := types.SignTx(txn, *signer, testKey)
+		require.NoError(t, err)
+		block.AddTx(signed)
+	}, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	block := readBlock(t, m, tx, 2)
+	cached, err := rawdb.ReadReceiptsCacheV2(tx, block, m.BlockReader.TxnumReader())
+	require.NoError(t, err)
+	require.Len(t, cached, 1, "fixture: the receipt is served from the cache")
+	want, err := newPrefetchGenerator(m, shards.NewEvents()).GetReceipts(m.Ctx, m.ChainConfig, tx, block, eth.ReceiptsOpts{})
+	require.NoError(t, err)
+	require.Len(t, want[0].Logs, 1)
+	tx.Rollback()
+
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		for _, table := range []string{kv.TblRCacheVals, kv.TblRCacheHistoryKeys, kv.TblRCacheHistoryVals, kv.TblRCacheIdx} {
+			if err := tx.ClearTable(table); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	tx, err = m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	cached, err = rawdb.ReadReceiptsCacheV2(tx, block, m.BlockReader.TxnumReader())
+	require.NoError(t, err)
+	require.Empty(t, cached, "fixture: the pruned rows must leave nothing to serve")
+	got, err := newPrefetchGenerator(m, shards.NewEvents()).GetReceipts(m.Ctx, m.ChainConfig, tx, block, eth.ReceiptsOpts{})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}

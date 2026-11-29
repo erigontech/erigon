@@ -1616,6 +1616,9 @@ func (at *AggregatorRoTx) prune(ctx context.Context, tx kv.RwTx, limit uint64, a
 		defer logEvery.Stop()
 	}
 	aggStat := newAggregatorPruneStat()
+	at.a.dirtyFilesLock.Lock()
+	rcacheAligned := !at.a.unalignedDomain[kv.RCacheDomain]
+	at.a.dirtyFilesLock.Unlock()
 	for id, d := range at.d {
 		//if _, ok := invalidateOnce[fmt.Sprintf("domain%s", d.d.ValuesTable)]; !ok {
 		//	if true { //d.d.Name != kv.CommitmentDomain {
@@ -1640,7 +1643,12 @@ func (at *AggregatorRoTx) prune(ctx context.Context, tx kv.RwTx, limit uint64, a
 			return aggStat, ctx.Err()
 		default:
 		}
-		aggStat.Domains[at.d[id].d.FilenameBase], err = d.Prune(ctx, tx, step, txFrom, txTo, limit, logEvery)
+		if kv.Domain(id) == kv.RCacheDomain && rcacheAligned {
+			// a cache: re-execution rebuilds what is pruned, so the state's end bounds it, not its own files
+			aggStat.Domains[at.d[id].d.FilenameBase], err = d.prune(ctx, tx, step, txFrom, txTo, limit, true, logEvery)
+		} else {
+			aggStat.Domains[at.d[id].d.FilenameBase], err = d.Prune(ctx, tx, step, txFrom, txTo, limit, logEvery)
+		}
 		if err != nil {
 			return aggStat, err
 		}
@@ -1770,7 +1778,7 @@ func (a *Aggregator) FirstTxNumOfStep(step kv.Step) uint64 { // could have some 
 // dirtyFilesEndTxNumMinimax is the ceiling shared by all visible files: no entity is visible
 // past a range another one misses. Left out: entities with no files at all (a fresh node, or
 // optional indexes never downloaded, would otherwise see nothing), unaligned ones, and the
-// optional lists (receipts, receipt cache, commitment history), which are cut on their own.
+// receipt cache, which is cut on its own.
 func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
 	// end == 0 means "entity has no files", it does not lower the ceiling
 	_min := func(ceiling, end uint64) uint64 {
@@ -1782,11 +1790,7 @@ func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
 
 	ceiling := uint64(math.MaxUint64)
 	for id, d := range a.d {
-		if d == nil || !d.Enabled || a.unalignedDomain[id] || !slices.Contains(kv.StateDomains, kv.Domain(id)) {
-			continue
-		}
-		if kv.Domain(id) == kv.CommitmentDomain {
-			ceiling = _min(ceiling, d.dirtyFiles.EndTxNumMax())
+		if d == nil || !d.Enabled || a.unalignedDomain[id] || kv.Domain(id) == kv.RCacheDomain {
 			continue
 		}
 		ceiling = _min(ceiling, d.dirtyFilesEndTxNumMinimax())
@@ -1823,7 +1827,7 @@ type aggregatorVisible struct {
 	dhii         [kv.DomainLen]*iiVisible        // per-domain History.InvertedIndex visible
 	iis          [kv.StandaloneIdxLen]*iiVisible // top-level inverted indexes (aligned with a.iis)
 	minimaxTxNum uint64                          // min of domain file EndTxNum across kv.StateDomains
-	visibleEnd   uint64                          // every list but the optional ones is cut here; below filesEnd means a gap
+	visibleEnd   uint64                          // every list but the receipt cache is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
 	refcnt  atomic.Int32       // live readers
@@ -1860,7 +1864,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		}
 		return end
 	}
-	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned, not optional lists that have files.
+	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files, except the receipt cache.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
 		for id, d := range a.d {
@@ -1868,16 +1872,20 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				continue
 			}
 			next.d[id], next.dh[id], next.dhii[id] = d.calcVisibleFiles(toTxNum)
-			if !d.Enabled || a.unalignedDomain[id] || !slices.Contains(kv.StateDomains, kv.Domain(id)) {
+			if !d.Enabled || a.unalignedDomain[id] || kv.Domain(id) == kv.RCacheDomain {
 				continue
 			}
 			lowestEnd = listEnd(lowestEnd, d.dirtyFiles, next.d[id].files)
-			// state values always start at 0, and a state domain with history has values files:
-			// a missing first or only values file is not on disk for listEnd to see
-			if files := next.d[id].files; (len(files) > 0 && files[0].startTxNum > 0) || (d.dirtyFiles.Len() == 0 && d.History.dirtyFiles.Len() > 0) {
-				lowestEnd = 0
+			if slices.Contains(kv.StateDomains, kv.Domain(id)) {
+				// state values always start at 0, and a state domain with history has values files:
+				// a missing first or only values file is not on disk for firstFileEnd to see
+				if files := next.d[id].files; (len(files) > 0 && files[0].startTxNum > 0) || (d.dirtyFiles.Len() == 0 && d.History.dirtyFiles.Len() > 0) {
+					lowestEnd = 0
+				}
+			} else {
+				lowestEnd = firstFileEnd(lowestEnd, d.dirtyFiles, next.d[id].files)
 			}
-			if kv.Domain(id) != kv.CommitmentDomain && !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
+			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
 				lowestEnd = listEnd(lowestEnd, d.History.dirtyFiles, next.dh[id])
 				lowestEnd = listEnd(lowestEnd, d.InvertedIndex.dirtyFiles, next.dhii[id].files)
 			}
@@ -1902,31 +1910,20 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		toTxNum = end
 		next, end = buildVisible(toTxNum)
 	}
-	// An optional list (receipts, receipt cache, commitment history) is cut to its own end, never above the state's end.
-	for id, d := range a.d {
-		if d == nil || !d.Enabled || a.unalignedDomain[id] {
-			continue
-		}
-		values := !slices.Contains(kv.StateDomains, kv.Domain(id))
-		history := !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled
-		if !values && (kv.Domain(id) != kv.CommitmentDomain || !history) {
-			continue
-		}
-		for cut := toTxNum; ; {
-			dv, hv, iv := d.calcVisibleFiles(cut)
-			end := cut
-			if values {
-				next.d[id] = dv
-				end = firstFileEnd(listEnd(end, d.dirtyFiles, dv.files), d.dirtyFiles, dv.files)
-			}
-			if history {
-				end = listEnd(listEnd(end, d.History.dirtyFiles, hv), d.InvertedIndex.dirtyFiles, iv.files)
-			}
-			next.dh[id], next.dhii[id] = hv, iv
+	// The receipt cache is cut to its own end, never above the state's end: its readers re-execute what it misses.
+	if d := a.d[kv.RCacheDomain]; d != nil && d.Enabled && !a.unalignedDomain[kv.RCacheDomain] {
+		id, cut := kv.RCacheDomain, toTxNum
+		for {
+			end := firstFileEnd(listEnd(cut, d.dirtyFiles, next.d[id].files), d.dirtyFiles, next.d[id].files)
+			end = listEnd(listEnd(end, d.History.dirtyFiles, next.dh[id]), d.InvertedIndex.dirtyFiles, next.dhii[id].files)
 			if end >= cut {
 				break
 			}
 			cut = end
+			next.d[id], next.dh[id], next.dhii[id] = d.calcVisibleFiles(cut)
+		}
+		if cut < toTxNum {
+			a.logger.Warn("[agg] an optional list stops before the state files", "list", d.FilenameBase, "end", cut, "stateEnd", toTxNum)
 		}
 	}
 	if toTxNum < dirtyEnd {
@@ -2576,7 +2573,7 @@ func (at *AggregatorRoTx) AssertRetired(tx kv.Tx) error {
 // erigon without `integration stage_exec --reset`. Meant to run once at startup.
 func (at *AggregatorRoTx) CheckFilesDBGap(tx kv.Tx) error {
 	for _, dt := range at.d {
-		if dt == nil || !dt.d.Enabled {
+		if dt == nil || !dt.d.Enabled || dt.name == kv.RCacheDomain { // pruned to the state's end, past its own files
 			continue
 		}
 		if err := dt.checkFilesDBGap(tx); err != nil {

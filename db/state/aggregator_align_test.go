@@ -17,6 +17,7 @@
 package state
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -433,7 +435,7 @@ func TestUnalign_KeepsStateVisibleWhileReceiptsLag(t *testing.T) {
 	generateDomainFiles(t, "receipt", agg.Dirs(), []testFileRange{{0, 1}})
 	require.NoError(t, agg.OpenFolder(db))
 
-	requireVisibleEnd(t, agg, 2*alignStepSize)
+	requireVisibleEnd(t, agg, alignStepSize)
 
 	realign := agg.Unalign(kv.ReceiptDomain)
 	at := agg.BeginFilesRo()
@@ -443,7 +445,7 @@ func TestUnalign_KeepsStateVisibleWhileReceiptsLag(t *testing.T) {
 	at.Close()
 
 	realign()
-	requireVisibleEnd(t, agg, 2*alignStepSize)
+	requireVisibleEnd(t, agg, alignStepSize)
 }
 
 // commitment rebuild reads accounts and storage while commitment covers only what it
@@ -761,13 +763,15 @@ func TestVisibleFilesAligned_HistoryGapLowersEveryListWithoutDependencies(t *tes
 	requireVisibleEnd(t, agg, alignStepSize)
 }
 
-// an optional list that ends inside the last state files is cut on its own, the state stays visible to its end
+// the receipt cache, ending inside the last state files, is cut on its own: the state stays visible to its end
 func TestVisibleFilesAligned_LaggingReceiptCacheKeepsStateVisible(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	schema := statecfg.Schema
 	t.Cleanup(func() { statecfg.Schema = schema })
 	statecfg.EnableHistoricalRCache()
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	var logs bytes.Buffer
+	agg.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
 
 	ranges := []testFileRange{{0, 2}, {2, 4}}
 	generateStateFiles(t, agg.Dirs(), ranges)
@@ -777,6 +781,7 @@ func TestVisibleFilesAligned_LaggingReceiptCacheKeepsStateVisible(t *testing.T) 
 	require.NoError(t, agg.OpenFolder(db))
 
 	requireVisibleEnd(t, agg, 4*alignStepSize)
+	require.Contains(t, logs.String(), "list=rcache end=30 stateEnd=40")
 	at := agg.BeginFilesRo()
 	defer at.Close()
 	rcache := at.d[kv.RCacheDomain]
@@ -786,31 +791,7 @@ func TestVisibleFilesAligned_LaggingReceiptCacheKeepsStateVisible(t *testing.T) 
 	require.NoError(t, at.AssertFilesGap())
 }
 
-func TestVisibleFilesAligned_LaggingCommitmentHistoryKeepsStateVisible(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(false))
-	schema := statecfg.Schema
-	t.Cleanup(func() { statecfg.Schema = schema })
-	statecfg.EnableHistoricalCommitment()
-	db, agg := testDbAndAggregatorv3(t, alignStepSize)
-
-	ranges := []testFileRange{{0, 2}, {2, 4}, {4, 5}}
-	generateStateFiles(t, agg.Dirs(), ranges)
-	generateCommitmentFile(t, agg.Dirs(), ranges)
-	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
-	generateCommitmentHistoryAndIndexFiles(t, agg.Dirs(), []testFileRange{{2, 3}})
-	require.NoError(t, agg.OpenFolder(db))
-
-	// opening the commitment domain closes its values files that start past its history
-	requireVisibleEnd(t, agg, 4*alignStepSize)
-	at := agg.BeginFilesRo()
-	defer at.Close()
-	commitment := at.d[kv.CommitmentDomain]
-	require.EqualValues(t, 3*alignStepSize, commitment.ht.files.EndTxNum())
-	require.EqualValues(t, 3*alignStepSize, commitment.ht.iit.files.EndTxNum())
-	require.NoError(t, at.AssertFilesGap())
-}
-
-// a gap in an optional list cuts only that list
+// a gap in the receipt cache cuts only the receipt cache
 func TestVisibleFilesAligned_ReceiptCacheGapCutsOnlyReceiptCache(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	schema := statecfg.Schema
@@ -832,4 +813,58 @@ func TestVisibleFilesAligned_ReceiptCacheGapCutsOnlyReceiptCache(t *testing.T) {
 	require.EqualValues(t, alignStepSize, rcache.files.EndTxNum())
 	require.EqualValues(t, alignStepSize, rcache.ht.files.EndTxNum())
 	require.EqualValues(t, alignStepSize, rcache.ht.iit.files.EndTxNum())
+}
+
+// the receipt cache is rebuilt by re-execution, so its DB is pruned up to the state's end, past a gap in its own files
+func TestPrune_ReceiptCacheReachesStateEnd(t *testing.T) {
+	for _, unaligned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unaligned=%t", unaligned), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(false))
+			schema := statecfg.Schema
+			t.Cleanup(func() { statecfg.Schema = schema })
+			statecfg.EnableHistoricalRCache()
+			db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+			ranges := []testFileRange{{0, 2}, {2, 4}}
+			generateStateFiles(t, agg.Dirs(), ranges)
+			generateCommitmentFile(t, agg.Dirs(), ranges)
+			generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+			generateRCacheFiles(t, agg.Dirs(), []testFileRange{{0, 1}})
+			require.NoError(t, agg.OpenFolder(db))
+			if unaligned { // stage_custom_trace builds the receipt cache from these rows
+				t.Cleanup(agg.Unalign(kv.RCacheDomain))
+			}
+
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				at := agg.BeginFilesRo()
+				defer at.Close()
+				w := at.d[kv.RCacheDomain].NewWriter(db)
+				defer w.Close()
+				var prev []byte
+				for _, txNum := range []uint64{15, 35, 45} {
+					v := fmt.Appendf(nil, "receipt %d", txNum)
+					if err := w.PutWithPrev([]byte("key"), v, txNum, prev); err != nil {
+						return err
+					}
+					prev = v
+				}
+				return w.Flush(t.Context(), tx)
+			}))
+
+			testAggregatorPrune(t, db, agg)
+
+			want := uint64(15)
+			if !unaligned {
+				want = 45
+			}
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				first, err := agg.d[kv.RCacheDomain].History.InvertedIndex.minTxNumInDB(tx)
+				require.NoError(t, err)
+				require.Equal(t, want, first)
+				at := agg.BeginFilesRo()
+				defer at.Close()
+				return at.CheckFilesDBGap(tx)
+			}))
+		})
+	}
 }
