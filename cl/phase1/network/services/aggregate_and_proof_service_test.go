@@ -600,6 +600,24 @@ func TestAggregateAndProofRejectsAggregatorOutsideTargetCommittee(t *testing.T) 
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestAggregateAndProofRejectsAggregatorIndexAliasingCommitteeMember(t *testing.T) {
+	aggregate, s := getAggregateAndProofAndState()
+	service, syncedDataManager, fc := setupAggregateAndProofTest(t)
+	require.NoError(t, syncedDataManager.OnHeadState(s))
+	data := aggregate.SignedAggregateAndProof.Message.Aggregate.Data
+	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	require.NotEmpty(t, committee)
+	fc.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	fc.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fc.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = 1<<32 + uint64(committee[0])
+
+	err = service.ProcessMessage(context.Background(), nil, aggregate)
+	require.ErrorContains(t, err, "committee index not in committee")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
 func TestAggregateAndProofElectraUsesCommitteeBitsIndexForTargetShuffling(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch = 0
