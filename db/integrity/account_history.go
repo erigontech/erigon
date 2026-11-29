@@ -283,6 +283,8 @@ func accountHistoryFiles(ctx context.Context, db kv.TemporalRoDB, fromStep uint6
 	return files, nil
 }
 
+const batchChanges = 4096
+
 func scanAccountHistoryFile(ctx context.Context, sampler *Sampler, db kv.TemporalRoDB, f kv.VisibleFile, work chan<- []accountChanges, progress func()) error {
 	tx, err := db.BeginTemporalRo(ctx)
 	if err != nil {
@@ -295,7 +297,6 @@ func scanAccountHistoryFile(ctx context.Context, sampler *Sampler, db kv.Tempora
 	}
 	defer it.Close()
 
-	const batchChanges = 4096
 	var batch []accountChanges
 	var batchLen int
 	send := func() error {
@@ -310,7 +311,9 @@ func scanAccountHistoryFile(ctx context.Context, sampler *Sampler, db kv.Tempora
 		batch, batchLen = nil, 0
 		return nil
 	}
-	sampled := false
+	// A full batch is sent even in the middle of an account: visitAccountChanges reads the
+	// before-value of each part's first change, so an account can span batches.
+	sampled, inBatch := false, false
 	var addr []byte
 	for it.HasNext() {
 		k, txNum, err := it.Next()
@@ -320,20 +323,24 @@ func scanAccountHistoryFile(ctx context.Context, sampler *Sampler, db kv.Tempora
 		if !bytes.Equal(k, addr) {
 			addr = bytes.Clone(k)
 			progress()
-			if sampled = !sampler.CanSkip(); sampled {
-				if batchLen >= batchChanges {
-					if err := send(); err != nil {
-						return err
-					}
-				}
-				batch = append(batch, accountChanges{addr: addr})
+			sampled, inBatch = !sampler.CanSkip(), false
+		}
+		if !sampled {
+			continue
+		}
+		if batchLen >= batchChanges {
+			if err := send(); err != nil {
+				return err
 			}
+			inBatch = false
 		}
-		if sampled {
-			last := &batch[len(batch)-1]
-			last.txNums = append(last.txNums, txNum)
-			batchLen++
+		if !inBatch {
+			batch = append(batch, accountChanges{addr: addr})
+			inBatch = true
 		}
+		last := &batch[len(batch)-1]
+		last.txNums = append(last.txNums, txNum)
+		batchLen++
 	}
 	return send()
 }
