@@ -22,7 +22,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -48,12 +47,12 @@ import (
 	"github.com/erigontech/erigon/node/components/downloader"
 	"github.com/erigontech/erigon/node/components/manifest_exchange"
 	sentrycomp "github.com/erigontech/erigon/node/components/sentry"
+	"github.com/erigontech/erigon/node/components/snapfetch"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	storagecomp "github.com/erigontech/erigon/node/components/storage"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/validation"
-	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
@@ -546,34 +545,9 @@ func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode
 	dirs := datadir.New(baseDir)
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// --- Downloader (anacrolix/torrent) -----------------------------------
-	cfg, err := downloadercfg.New(
-		ctx, dirs, "", log.LvlInfo,
-		0,   // ListenPort — 0 = OS-assigned
-		20,  // EstablishedConnsPerTorrent
-		nil, // webseeds
-		"testnet",
-		false, // verify torrent data
-		downloadercfg.NewCfgOpts{},
-	)
+	fetchDL, err := snapfetch.NewDownloader(ctx, dirs, "testnet", snapfetch.TorrentConfig{MaxUnverifiedBytes: 16 << 20}, logger)
 	require.NoError(t, err)
-	cfg.ClientConfig.NoDHT = true
-	cfg.ClientConfig.DisableTrackers = true
-	cfg.ClientConfig.Seed = true
-	cfg.ClientConfig.ListenPort = 0
-	cfg.ClientConfig.MaxUnverifiedBytes = 16 << 20
-	if runtime.GOOS == "windows" {
-		cfg.ClientConfig.DisableUTP = true
-	}
-
-	d, err := dl.New(ctx, cfg, logger)
-	require.NoError(t, err)
-	bts, err := dl.NewGrpcServer(d)
-	require.NoError(t, err)
-	client := dl.NewRpcClient(dl.DirectGrpcServerClient(bts), dirs.Snap)
-
-	dlProvider := &downloader.Provider{Downloader: d, Client: client}
-	dlProvider.Configure(cfg, ethconfig.BlocksFreezing{}, dirs, logger, nil)
+	d, cfg, client, dlProvider := fetchDL.Core, fetchDL.Cfg, fetchDL.Provider.Client, fetchDL.Provider
 
 	// --- Chain stack ------------------------------------------------------
 	chainDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -645,13 +619,9 @@ func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode
 		orch = flow.NewWithStorage(bus, orchStorage, logger)
 	}
 
-	// --- Sentry (real eth/68, ephemeral DevP2P listener) ------------------
 	privKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-
-	sp := &sentrycomp.Provider{}
-	sp.Configure(sentrycomp.Config{
-		SentryCtx: ctx,
+	sp, unregPeer, err := snapfetch.StartSentry(ctx, snapfetch.SentryConfig{
 		P2P: p2p.Config{
 			PrivateKey: privKey,
 			// Harness caps sized for a fully-meshed swarm — every
@@ -669,40 +639,14 @@ func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode
 			DialRatio:       2,
 			NoDiscovery:     true,
 			ListenAddr:      "127.0.0.1:0",
-			ProtocolVersion: []uint{direct.ETH68},
 			NodeDatabase:    t.TempDir(),
-			DiscoveryV4:     false,
-			DiscoveryV5:     false,
 		},
-		ChainDB:     chainDB,
-		ChainConfig: spec.Config,
-		GenesisHash: spec.GenesisHash,
-		NetworkID:   spec.Config.ChainID.Uint64(),
-		Genesis:     genesisBlock,
-		BlockReader: blockReader,
-		ChainName:   spec.Name,
-		NodesDir:    t.TempDir(),
-		Logger:      logger,
+		Chain:    &snapfetch.Chain{DB: chainDB, Genesis: genesisBlock, Blocks: blockReader},
+		Spec:     spec,
+		NodesDir: t.TempDir(),
+		Bus:      bus,
+		Logger:   logger,
 	})
-	require.NoError(t, sp.Initialize(ctx))
-	require.NoError(t, sp.BindBus(bus))
-
-	// Start background goroutines + p2p listeners.
-	require.NoError(t, sp.Start(ctx))
-
-	// Push an initial status so each sentry GrpcServer starts its
-	// underlying p2p.Server — SetStatus is the lazy trigger. Build the
-	// status via the production StatusDataProvider so the fork digest
-	// lines up with what peers expect during eth/68 handshake.
-	statusData, err := sp.StatusDataProvider.GetStatusData(ctx)
-	require.NoError(t, err)
-	for _, srv := range sp.Servers {
-		_, err := srv.SetStatus(ctx, statusData)
-		require.NoError(t, err)
-	}
-
-	// Enable peer-event auto-wire now that the servers are live.
-	unregPeer, err := sp.EnablePeerEventAutoWire(ctx)
 	require.NoError(t, err)
 
 	// Wire the rest of the stack.
