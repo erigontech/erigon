@@ -1874,7 +1874,8 @@ type execResult struct {
 	cumulativeBlobGasUsed uint64
 }
 
-// isProvisionalFeeRecipient reports addresses whose writes remain provisional until ordered finalization.
+// isProvisionalFeeRecipient returns a predicate that reports whether calcFees credits an address after the
+// tx of result is validated: the coinbase, or the burnt-fee recipient.
 func (be *blockExecutor) isProvisionalFeeRecipient(result *execResult) func(accounts.Address) bool {
 	burnt := result.ExecutionResult.BurntContractAddress
 	return func(addr accounts.Address) bool { return addr == be.coinbase || addr == burnt }

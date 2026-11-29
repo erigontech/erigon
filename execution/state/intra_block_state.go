@@ -688,8 +688,6 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
-// emptyFromFields checks the account fields for EIP-161 emptiness. When credits
-// are deferred, code and nonce are checked before balance to avoid an unnecessary read.
 func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
 	if ibs.deferCredits {
 		codeHash, _, _, err := refreshCodeHash(ibs, addr, account.CodeHash)
