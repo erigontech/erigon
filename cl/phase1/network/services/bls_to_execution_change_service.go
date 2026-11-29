@@ -152,28 +152,18 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		return err
 	}
 
-	stored := false
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedBLSToExecutionChange.Signature[:]},
 		SignRoots:   [][]byte{signedRoot[:]},
 		Pks:         [][]byte{change.From[:]},
 		SendingPeer: msg.Receiver,
-		F: func() {
-			stored = s.storeVerifiedChange(msg.SignedBLSToExecutionChange)
-		},
 	}
-
-	if !msg.ImmediateVerification {
-		return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
+	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange) }
+	if msg.ImmediateVerification {
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-	if err := s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData); err != nil {
-		return err
-	}
-	// Only ImmediateVerification runs F before it returns; the batch path runs F on another goroutine.
-	if !stored {
-		return ErrIgnore
-	}
-	return nil
+	aggregateVerificationData.F = func() { store() }
+	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 
 func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange) bool {

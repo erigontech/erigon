@@ -18,6 +18,7 @@ package pool
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -28,8 +29,7 @@ const lifeSpan = 30 * time.Minute
 type OperationPool[K comparable, T any] struct {
 	pool         *lru.Cache[K, T] // Map the Signature to the underlying object
 	recentlySeen sync.Map         // map from K to time.Time
-	pruneMu      sync.Mutex
-	lastPruned   time.Time // guarded by pruneMu
+	lastPruned   atomic.Int64     // unix nanoseconds
 }
 
 func NewOperationPool[K comparable, T any](capacity int, matricName string) *OperationPool[K, T] {
@@ -46,21 +46,18 @@ func NewOperationPool[K comparable, T any](capacity int, matricName string) *Ope
 // Insert reports whether it stored the operation. A key inserted within lifeSpan is skipped,
 // even if the pool has dropped it since.
 func (o *OperationPool[K, T]) Insert(k K, operation T) bool {
-	if _, ok := o.recentlySeen.Load(k); ok {
+	now := time.Now()
+	if _, loaded := o.recentlySeen.LoadOrStore(k, now); loaded {
 		return false
 	}
 	o.pool.Add(k, operation)
-	o.recentlySeen.Store(k, time.Now())
-	o.pruneMu.Lock()
-	defer o.pruneMu.Unlock()
-	if time.Since(o.lastPruned) > lifeSpan {
+	if last := o.lastPruned.Load(); now.Sub(time.Unix(0, last)) > lifeSpan && o.lastPruned.CompareAndSwap(last, now.UnixNano()) {
 		o.recentlySeen.Range(func(k, v any) bool {
-			if time.Since(v.(time.Time)) > lifeSpan {
+			if now.Sub(v.(time.Time)) > lifeSpan {
 				o.recentlySeen.Delete(k)
 			}
 			return true
 		})
-		o.lastPruned = time.Now()
 	}
 	return true
 }

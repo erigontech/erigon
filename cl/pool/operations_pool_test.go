@@ -19,6 +19,7 @@ package pool
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -379,6 +380,30 @@ func TestOperationPoolConcurrentInsert(t *testing.T) {
 	wg.Wait()
 
 	require.Equal(t, goroutines*perGoroutine, pool.Len())
+}
+
+func TestOperationPoolConcurrentInsertOfOneKeyStoresOnce(t *testing.T) {
+	const keys = 1000
+	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](keys, "test")
+	start := make(chan struct{})
+	var stored [keys]atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			for key := range uint64(keys) {
+				if pool.Insert(key, blsChange(key, 0)) {
+					stored[key].Add(1)
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for key := range stored {
+		require.Equal(t, int32(1), stored[key].Load(), "key %d", key)
+	}
 }
 
 func proposerSlashing(validatorIndex uint64, signatureByte byte) *cltypes.ProposerSlashing {
