@@ -39,9 +39,11 @@ const (
 	bErrOther
 	bUnknown
 	bRepublish
+	bSameValue
+	bDiffValue
 )
 
-var balofNames = []string{"cb", "sb", "rb", "ob", "sn", "on", "st", "cd", "ac", "lc", "chg", "enonce", "efunds", "eother", "uk", "rp"}
+var balofNames = []string{"cb", "sb", "rb", "ob", "sn", "on", "st", "cd", "ac", "lc", "chg", "enonce", "efunds", "eother", "uk", "rp", "sv", "dv"}
 
 type balofEvent struct {
 	site          string
@@ -172,8 +174,13 @@ func (be *blockExecutor) balofFail(site string, tx int, rs *state.ReadSet, mask 
 	}
 	if rs != nil {
 		own := be.tasks[tx].Version().TxIndex
-		be.versionMap.ProbeStaleReads(own, *rs, func(addr accounts.Address, path state.AccountPath, read, w state.Version, _ bool) {
+		be.versionMap.ProbeStaleReads(own, *rs, func(addr accounts.Address, path state.AccountPath, read, w state.Version, _, same bool) {
 			mask |= be.balofKeyClass(tx, addr, path)
+			if same {
+				mask |= bSameValue
+			} else {
+				mask |= bDiffValue
+			}
 			if read.TxIndex == w.TxIndex && read.TxIndex >= 0 {
 				mask |= bRepublish
 			}
