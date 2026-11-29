@@ -290,19 +290,18 @@ run:
 					continue run
 				}
 			case MLOAD:
-				if sLen >= 1 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
+				if sLen >= 1 && callContext.Memory.allocated32(stack.uAt(sLen-1)) && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
-					v := callContext.Stack.peek()
-					offset := v.Uint64()
-					v.SetBytes32(callContext.Memory.GetPtr(offset, 32))
+					v := stack.uAt(sLen - 1)
+					v.SetBytes32(callContext.Memory.u32(v[0])[:])
 					pc++
 					continue run
 				}
 			case MSTORE:
-				if sLen >= 2 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
+				if sLen >= 2 && callContext.Memory.allocated32(stack.uAt(sLen-1)) && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
-					mStart, val := callContext.Stack.pop2()
-					callContext.Memory.Set32(mStart.Uint64(), val)
+					stack.top = sLen - 2
+					stack.uAt(sLen - 2).PutUint256(callContext.Memory.u32(stack.uAt(sLen - 1)[0])[:])
 					pc++
 					continue run
 				}
@@ -364,14 +363,14 @@ run:
 			case DUP1:
 				if sLen >= 1 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
-					callContext.Stack.dup(0)
+					stack.dupU(sLen, 0)
 					pc++
 					continue run
 				}
 			case DUP2:
 				if sLen >= 2 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
-					callContext.Stack.dup(1)
+					stack.dupU(sLen, 1)
 					pc++
 					continue run
 				}
