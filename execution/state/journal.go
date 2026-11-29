@@ -100,6 +100,10 @@ type journal struct {
 	dirties map[accounts.Address]int // Dirty accounts and the number of changes
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
+
+	memoAddr  accounts.Address
+	memoDirty bool
+	memoValid bool
 }
 
 // newJournal gets a journal from the pool.
@@ -114,6 +118,7 @@ func (j *journal) release() {
 }
 
 func (j *journal) Reset() {
+	j.memoValid = false
 	j.epoch++
 	clear(j.entries)
 	j.entries = j.entries[:0]
@@ -146,6 +151,7 @@ func (j *journal) revert(statedb *IntraBlockState, snapshot int) {
 
 		// Drop any dirty tracking induced by the change
 		if addr, isdirty := j.entries[i].dirtied(); isdirty {
+			j.memoValid = false
 			if j.dirties[addr]--; j.dirties[addr] == 0 {
 				delete(j.dirties, addr)
 			}
@@ -161,6 +167,7 @@ func (j *journal) revert(statedb *IntraBlockState, snapshot int) {
 // address dirty across an intra-tx revert.
 func (j *journal) dirty(addr accounts.Address) {
 	j.dirties[addr]++
+	j.memoAddr, j.memoDirty, j.memoValid = addr, true, true
 }
 
 // length returns the current number of entries in the journal.
@@ -187,11 +194,13 @@ func (je *journalEntry) committed() bool { return je.flags&flagCommitted != 0 }
 func (j *journal) createObjectChange(account accounts.Address) {
 	j.push(journalEntry{kind: kindCreateObject, account: account})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 func (j *journal) resetObjectChange(account accounts.Address, prevWrites *createWriteSnapshot) {
 	j.push(journalEntry{kind: kindResetObject, account: account, extra: &journalExtra{prevWrites: prevWrites}})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 // selfdestructChange records a self-destruct, capturing the balance/incarnation
@@ -213,6 +222,7 @@ func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBa
 	}
 	j.push(e)
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasCommitted, prevDeleted bool) {
@@ -222,16 +232,19 @@ func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasC
 	}
 	j.push(journalEntry{kind: kindBalance, account: account, value: prev, flags: flags})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
 	j.push(journalEntry{kind: kindNonce, account: account, aux: prev, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 func (j *journal) storageChange(account accounts.Address, key accounts.StorageKey, prevalue uint256.Int, wasCommitted bool) {
 	j.push(journalEntry{kind: kindStorage, account: account, key: key, value: prevalue, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 func (j *journal) codeChange(account accounts.Address, prevcode []byte, prevhash accounts.CodeHash, wasCommitted bool) *journalEntry {
@@ -241,6 +254,7 @@ func (j *journal) codeChange(account accounts.Address, prevcode []byte, prevhash
 	}
 	j.push(journalEntry{kind: kindCode, account: account, flags: commitFlag(wasCommitted), extra: extra})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 	return &j.entries[len(j.entries)-1]
 }
 
@@ -251,6 +265,7 @@ func (j *journal) refundChange(prev uint64) {
 func (j *journal) touchAccount(account accounts.Address, wasCommitted bool, prev uint256.Int) {
 	j.push(journalEntry{kind: kindTouch, account: account, value: prev, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
+	j.memoAddr, j.memoDirty, j.memoValid = account, true, true
 }
 
 func (j *journal) accessListAddAccountChange(address accounts.Address) {
@@ -324,7 +339,7 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 		prev := je.flags&flagSelfdestructPrev != 0
 		if je.committed() {
 			s.writes.DelSelfDestruct(je.account)
-		} else if _, ok := s.writes.GetSelfDestruct(je.account); ok {
+		} else if _, ok := s.writes.mGetSelfDestruct(je.account); ok {
 			s.writes.updateSelfDestruct(je.account, prev)
 		}
 		// The self-destruct records BalancePath=0; restore the pre-destruct
@@ -349,7 +364,7 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 	case kindBalance:
 		if je.committed() {
 			s.writes.DelBalance(je.account)
-		} else if _, ok := s.writes.GetBalance(je.account); ok {
+		} else if _, ok := s.writes.mGetBalance(je.account); ok {
 			s.writes.updateBalance(je.account, je.value, je.flags&flagBalanceDeleted != 0)
 		}
 		return nil
@@ -357,7 +372,7 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 	case kindNonce:
 		if je.committed() {
 			s.writes.DelNonce(je.account)
-		} else if _, ok := s.writes.GetNonce(je.account); ok {
+		} else if _, ok := s.writes.mGetNonce(je.account); ok {
 			s.writes.updateNonce(je.account, je.aux)
 		}
 		return nil
@@ -372,13 +387,13 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 			s.writes.DelCode(je.account)
 			s.writes.DelCodeSize(je.account)
 		} else {
-			if _, ok := s.writes.GetCode(je.account); ok {
+			if _, ok := s.writes.mGetCode(je.account); ok {
 				s.writes.updateCode(je.account, accounts.Code{Hash: prevhash, Bytes: prevcode})
 			}
-			if _, ok := s.writes.GetCodeHash(je.account); ok {
+			if _, ok := s.writes.mGetCodeHash(je.account); ok {
 				s.writes.updateCodeHash(je.account, prevhash)
 			}
-			if _, ok := s.writes.GetCodeSize(je.account); ok {
+			if _, ok := s.writes.mGetCodeSize(je.account); ok {
 				s.writes.updateCodeSize(je.account, len(prevcode))
 			}
 		}
@@ -390,7 +405,7 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 	case kindStorage:
 		if je.committed() {
 			s.writes.DelStorage(je.account, je.key)
-		} else if _, ok := s.writes.GetStorage(je.account, je.key); ok {
+		} else if _, ok := s.writes.mGetStorage(je.account, je.key); ok {
 			s.writes.updateStorage(je.account, je.key, je.value)
 		}
 		return nil
@@ -422,7 +437,7 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 		if je.account != ripemd {
 			if je.committed() {
 				s.writes.DelBalance(je.account)
-			} else if _, ok := s.writes.GetBalance(je.account); ok {
+			} else if _, ok := s.writes.mGetBalance(je.account); ok {
 				s.writes.updateBalance(je.account, je.value, false)
 			}
 		}

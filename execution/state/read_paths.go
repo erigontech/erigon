@@ -90,8 +90,8 @@ func (ibs *IntraBlockState) originCodeDirect(addr accounts.Address) (accounts.Co
 // through the tracked code reader, so the comparison SetCode makes against it is covered
 // by an OCC read and resolves estimate cells like a normal read.
 func (ibs *IntraBlockState) codeSeed(addr accounts.Address, currentHash accounts.CodeHash) (accounts.Code, error) {
-	if _, isDirty := ibs.journal.dirties[addr]; isDirty {
-		if vw, ok := ibs.writes.GetCode(addr); ok {
+	if isDirty := ibs.journal.isDirty(addr); isDirty {
+		if vw, ok := ibs.writes.mGetCode(addr); ok {
 			return vw.Val, nil
 		}
 	}
@@ -248,9 +248,9 @@ func wipedFieldOutcome(s *IntraBlockState, addr accounts.Address) readPathOutcom
 // miss, for callers that resolve the value themselves. Result is written into *r
 // (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func (ibs *IntraBlockState) wroteAccountLifecycle(addr accounts.Address) bool {
-	_, created := ibs.writes.GetCreateContract(addr)
-	_, destructed := ibs.writes.GetSelfDestruct(addr)
-	_, recorded := ibs.writes.GetAddress(addr)
+	_, created := ibs.writes.mGetCreateContract(addr)
+	_, destructed := ibs.writes.mGetSelfDestruct(addr)
+	_, recorded := ibs.writes.mGetAddress(addr)
 	return created || destructed || recorded
 }
 
@@ -263,9 +263,9 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 	// A committed read wants the pre-tx value, which is what the tx's first read of the cell
 	// recorded: a read after the tx's own write is served from the write set and not recorded.
 	// A tx that created or destroyed the account answers otherwise.
-	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) ||
+	if !commited && !s.writes.mHas(WriteHeader{Address: addr, Path: path, Key: key}) ||
 		commited && path == StoragePath && !s.wroteAccountLifecycle(addr) {
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok &&
+		if prHeader, ok := s.reads.mGetHeader(addr, path, key); ok &&
 			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
 			r.outcome = outcomeReadSetHit
 			r.source = prHeader.Source
@@ -391,7 +391,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 	if !commited {
 		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
 			if res.Status() == MVReadResultDone {
-				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
+				if prHeader, prOK := s.reads.mGetHeader(addr, path, key); prOK {
 					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
 						s.recordDep(hdr.Version.TxIndex)
 						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
@@ -420,7 +420,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 	switch res.Status() {
 	case MVReadResultDone, MVReadResultValidated:
 		hdr.Source = MapRead
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok {
+		if prHeader, ok := s.reads.mGetHeader(addr, path, key); ok {
 			// Base-state read-once PIN: a slot already read this execution returns the
 			// SAME pinned dependency even if the floor has since moved. Re-resolving would
 			// rewrite the recorded dep to the surviving version and hide a consumed-but-
@@ -510,7 +510,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 
 	case MVReadResultNone:
 		if !commited {
-			if prHeader, ok := s.reads.getHeader(addr, path, key); ok {
+			if prHeader, ok := s.reads.mGetHeader(addr, path, key); ok {
 				if prHeader.Version == hdr.Version {
 					if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 						fmt.Printf("%d (%d.%d) RD (%s) %x %s\n",
@@ -698,7 +698,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 // of *accounts.Account, for sibling-account reads that take no typed callback.
 func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetAddress(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetAddress(addr); ok && warmSource(tr.Source) {
 			if tr.Val != nil {
 				return tr.Val.Account(), tr.Source, tr.Version, nil
 			}
@@ -714,7 +714,7 @@ func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.A
 	case outcomeWriteSetHit:
 		return r.vwAddress.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetAddress(addr)
+		tr, _ := s.reads.mGetAddress(addr)
 		if tr.Val != nil {
 			return tr.Val.Account(), r.source, r.version, nil
 		}
@@ -760,7 +760,7 @@ func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.A
 		// same-tx create+destruct cross-check (same hazard the outcomeMapDone gate above
 		// avoids). The absence is recorded at the destruct, so later loads in this tx
 		// keep it and a re-creation flushed since invalidates it.
-		if _, ok := s.reads.GetAddress(addr); !ok && s.versionMap.IsNetAbsent(addr, s.txIndex) {
+		if _, ok := s.reads.mGetAddress(addr); !ok && s.versionMap.IsNetAbsent(addr, s.txIndex) {
 			s.reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: r.version}})
 		}
 		return nil, r.source, r.version, nil
@@ -856,7 +856,7 @@ func warmSource(src ReadSource) bool { return src == MapRead || src == StorageRe
 // of it is a stable snapshot the read-once fast path can serve (own writes take
 // precedence and must go through the full path). Same gate as writeHit.
 func (ibs *IntraBlockState) warmReadable(addr accounts.Address) bool {
-	_, dirty := ibs.journal.dirties[addr]
+	dirty := ibs.journal.isDirty(addr)
 	return !dirty
 }
 
@@ -879,7 +879,7 @@ func warmField[T any](s *IntraBlockState, addr accounts.Address, writes map[acco
 // read pipeline.  Inlines the storage-read fallback.
 func readBalance(s *IntraBlockState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -893,7 +893,7 @@ func readBalance(s *IntraBlockState, addr accounts.Address) (uint256.Int, ReadSo
 	case outcomeWriteSetHit:
 		return r.vwBalance.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetBalance(addr)
+		tr, _ := s.reads.mGetBalance(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapBalanceVal
@@ -922,7 +922,7 @@ func readBalance(s *IntraBlockState, addr accounts.Address) (uint256.Int, ReadSo
 // recordVR, records the read with currentBalance as the typed default.
 func refreshBalance(s *IntraBlockState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -935,7 +935,7 @@ func refreshBalance(s *IntraBlockState, addr accounts.Address, currentBalance ui
 	case outcomeWriteSetHit:
 		return r.vwBalance.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetBalance(addr)
+		tr, _ := s.reads.mGetBalance(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		// Record so a repeat (e.g. the next Empty()) hits the read-once fast path.
@@ -960,7 +960,7 @@ func refreshBalance(s *IntraBlockState, addr accounts.Address, currentBalance ui
 // readNonce returns the nonce using the version-aware read pipeline.
 func readNonce(s *IntraBlockState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
 	if committed || s.warmReadable(addr) {
-		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -974,7 +974,7 @@ func readNonce(s *IntraBlockState, addr accounts.Address, committed bool) (uint6
 	case outcomeWriteSetHit:
 		return r.vwNonce.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetNonce(addr)
+		tr, _ := s.reads.mGetNonce(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapNonceVal
@@ -1000,7 +1000,7 @@ func readNonce(s *IntraBlockState, addr accounts.Address, committed bool) (uint6
 
 func refreshNonce(s *IntraBlockState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -1013,7 +1013,7 @@ func refreshNonce(s *IntraBlockState, addr accounts.Address, currentNonce uint64
 	case outcomeWriteSetHit:
 		return r.vwNonce.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetNonce(addr)
+		tr, _ := s.reads.mGetNonce(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		if r.recordVR {
@@ -1035,7 +1035,7 @@ func refreshNonce(s *IntraBlockState, addr accounts.Address, currentNonce uint64
 // readIncarnation returns the incarnation counter.
 func readIncarnation(s *IntraBlockState, addr accounts.Address) (uint64, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetIncarnation(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetIncarnation(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -1048,7 +1048,7 @@ func readIncarnation(s *IntraBlockState, addr accounts.Address) (uint64, ReadSou
 	case outcomeWriteSetHit:
 		return r.vwIncarnation.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetIncarnation(addr)
+		tr, _ := s.reads.mGetIncarnation(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapIncarnationVal
@@ -1082,7 +1082,7 @@ func refreshIncarnation(s *IntraBlockState, addr accounts.Address, currentIncarn
 	case outcomeWriteSetHit:
 		return r.vwIncarnation.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetIncarnation(addr)
+		tr, _ := s.reads.mGetIncarnation(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		return r.mapIncarnationVal, r.source, r.version, nil
@@ -1162,7 +1162,7 @@ type codeSegment struct {
 // the whole code once and keeps it in the record, so later copies do not decode it again.
 func readCodeSegment(s *IntraBlockState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetCode(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetCode(addr); ok && warmSource(tr.Source) {
 			code, err := s.recordedCode(addr, tr)
 			return code, tr.Source, tr.Version, err
 		}
@@ -1190,7 +1190,7 @@ func readCodeSegment(s *IntraBlockState, addr accounts.Address, seg *codeSegment
 	case outcomeWriteSetHit:
 		return r.vwCode.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetCode(addr)
+		tr, _ := s.reads.mGetCode(addr)
 		code, err := s.recordedCode(addr, tr)
 		return code, r.source, r.version, err
 	case outcomeMapDone:
@@ -1304,7 +1304,7 @@ func readCodeSize(s *IntraBlockState, addr accounts.Address) (int, ReadSource, V
 	case outcomeWriteSetHit:
 		return r.vwCodeSize.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetCodeSize(addr)
+		tr, _ := s.reads.mGetCodeSize(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapCodeSizeVal
@@ -1328,7 +1328,7 @@ func readCodeSize(s *IntraBlockState, addr accounts.Address) (int, ReadSource, V
 // readCodeHash returns the contract code hash.
 func readCodeHash(s *IntraBlockState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
 	if !commited && s.warmReadable(addr) {
-		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetCodeHash(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -1342,7 +1342,7 @@ func readCodeHash(s *IntraBlockState, addr accounts.Address, commited bool) (acc
 	case outcomeWriteSetHit:
 		return r.vwCodeHash.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetCodeHash(addr)
+		tr, _ := s.reads.mGetCodeHash(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapCodeHashVal
@@ -1375,7 +1375,7 @@ func readCodeHash(s *IntraBlockState, addr accounts.Address, commited bool) (acc
 // refreshCodeHash is the in-memory-only variant for CodeHashPath.
 func refreshCodeHash(s *IntraBlockState, addr accounts.Address, currentHash accounts.CodeHash) (accounts.CodeHash, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetCodeHash(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -1388,7 +1388,7 @@ func refreshCodeHash(s *IntraBlockState, addr accounts.Address, currentHash acco
 	case outcomeWriteSetHit:
 		return r.vwCodeHash.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetCodeHash(addr)
+		tr, _ := s.reads.mGetCodeHash(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		if r.recordVR {
@@ -1422,11 +1422,11 @@ func readState(s *IntraBlockState, addr accounts.Address, key accounts.StorageKe
 // versioned write on revert.
 func readStateForSet(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
 	if !s.warmReadable(addr) {
-		if vw, ok := s.writes.GetStorage(addr, key); ok {
+		if vw, ok := s.writes.mGetStorage(addr, key); ok {
 			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
 		}
 	}
-	if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
+	if tr, ok := s.reads.mGetStorage(addr, key); ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true, nil
 	}
 	var r readPathResult
@@ -1438,7 +1438,7 @@ func readStateForSet(s *IntraBlockState, addr accounts.Address, key accounts.Sto
 	case outcomeWriteSetHit:
 		return r.vwStorage.Val, r.source, r.version, false, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetStorage(addr, key)
+		tr, _ := s.reads.mGetStorage(addr, key)
 		return tr.Val, r.source, r.version, true, nil
 	case outcomeMapDone:
 		v := r.mapStorageVal
@@ -1473,7 +1473,7 @@ func readCommittedState(s *IntraBlockState, addr accounts.Address, key accounts.
 	case outcomeWriteSetHit:
 		return r.vwStorage.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetStorage(addr, key)
+		tr, _ := s.reads.mGetStorage(addr, key)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapStorageVal
@@ -1500,13 +1500,13 @@ func readSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadSour
 	// A contract this tx recreated (own CreateContract cell) shadows a prior tx's
 	// SELFDESTRUCT in the version map, like the origin* readers above — unless this
 	// tx has since re-destroyed it, whose own SelfDestruct cell the path below returns.
-	if _, ownSD := s.writes.GetSelfDestruct(addr); !ownSD {
+	if _, ownSD := s.writes.mGetSelfDestruct(addr); !ownSD {
 		if cc, ok := s.ownCreateContract(addr); ok && cc {
 			return false, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, nil
 		}
 	}
 	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetSelfDestruct(addr); ok && warmSource(tr.Source) {
+		if tr, ok := s.reads.mGetSelfDestruct(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
@@ -1519,7 +1519,7 @@ func readSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadSour
 	case outcomeWriteSetHit:
 		return r.vwSelfDestruct.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetSelfDestruct(addr)
+		tr, _ := s.reads.mGetSelfDestruct(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		v := r.mapSelfDestructVal
@@ -1550,7 +1550,7 @@ func refreshSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadS
 	case outcomeWriteSetHit:
 		return r.vwSelfDestruct.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetSelfDestruct(addr)
+		tr, _ := s.reads.mGetSelfDestruct(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
 		return r.mapSelfDestructVal, r.source, r.version, nil
