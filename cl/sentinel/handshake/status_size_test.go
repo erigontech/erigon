@@ -67,6 +67,17 @@ func TestValidatePeerAcceptsOnlyStatusOfItsVersionSize(t *testing.T) {
 	require.False(t, validatePeerWithStatusResponse(t, communication2.StatusProtocolV1, encodedStatus(t, v1, 1)))
 	require.False(t, validatePeerWithStatusResponse(t, communication2.StatusProtocolV2, encodedStatus(t, v2, 1)))
 	require.False(t, validatePeerWithStatusResponse(t, communication2.StatusProtocolV2, encodedStatus(t, v1, 0)))
+
+	// A Status and one more byte in the same snappy frame, with the length prefix of the Status alone.
+	for _, status := range []*cltypes.Status{v1, v2} {
+		body := encodedStatus(t, status, 1)
+		body[0]--
+		topic := communication2.StatusProtocolV1
+		if status.EarliestAvailableSlot != nil {
+			topic = communication2.StatusProtocolV2
+		}
+		require.False(t, validatePeerWithStatusResponse(t, topic, body), topic)
+	}
 }
 
 func TestValidatePeerRejectsOversizedStatusBeforeDecompressing(t *testing.T) {

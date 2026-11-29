@@ -94,8 +94,19 @@ func EncodeAndWrite(w io.Writer, val ssz.Marshaler, prefix ...byte) error {
 	return wr.Flush()
 }
 
+// trailingCheck selects how a decoder treats data after the declared payload.
+type trailingCheck int
+
+const (
+	allowTrailing trailingCheck = iota
+	// rejectTrailingInFrames rejects surplus output of the snappy frames already read, without reading the stream again.
+	rejectTrailingInFrames
+	// rejectTrailingToEOF also reads the stream to its end.
+	rejectTrailingToEOF
+)
+
 func DecodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion) error {
-	return decodeAndReadNoForkDigest(r, val, version, nil, clparams.MaxPayloadSize, false)
+	return decodeAndReadNoForkDigest(r, val, version, nil, clparams.MaxPayloadSize, allowTrailing)
 }
 
 // DecodeAndReadFixedSizeNoForkDigest refuses a payload larger than val's fixed size before decoding it.
@@ -107,21 +118,22 @@ func DecodeAndReadFixedSizeNoForkDigest(r io.Reader, val ssz.EncodableSSZ, versi
 // The length prefix is checked before any decompression, and ErrPayloadExceedsLimit is returned when it is too big.
 // The payload must end at the declared length, otherwise ErrTrailingData is returned.
 func DecodeAndReadNoForkDigestMax(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, maxSize uint64) error {
-	return decodeAndReadNoForkDigest(r, val, version, nil, min(maxSize, clparams.MaxPayloadSize), true)
+	return decodeAndReadNoForkDigest(r, val, version, nil, min(maxSize, clparams.MaxPayloadSize), rejectTrailingToEOF)
 }
 
 // DecodeAndReadNoForkDigestExact decodes a payload with an exact uncompressed size and no trailing data.
 func DecodeAndReadNoForkDigestExact(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, expectedSize uint64) error {
-	return decodeAndReadNoForkDigest(r, val, version, &expectedSize, clparams.MaxPayloadSize, true)
+	return decodeAndReadNoForkDigest(r, val, version, &expectedSize, clparams.MaxPayloadSize, rejectTrailingToEOF)
 }
 
-// DecodeAndReadNoForkDigestExactPayload decodes a payload with an exact uncompressed size. It reads only the payload and
-// does not wait for the end of the stream, which a responder may keep open after its last chunk.
+// DecodeAndReadNoForkDigestExactPayload decodes a payload with an exact uncompressed size. It rejects surplus output of
+// the payload's snappy frames, but reads no further and does not wait for the end of the stream, which a responder may
+// keep open after its last chunk.
 func DecodeAndReadNoForkDigestExactPayload(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, expectedSize uint64) error {
-	return decodeAndReadNoForkDigest(r, val, version, &expectedSize, clparams.MaxPayloadSize, false)
+	return decodeAndReadNoForkDigest(r, val, version, &expectedSize, clparams.MaxPayloadSize, rejectTrailingInFrames)
 }
 
-func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, expectedSize *uint64, maxSize uint64, rejectTrailing bool) error {
+func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clparams.StateVersion, expectedSize *uint64, maxSize uint64, trailing trailingCheck) error {
 	// Read varint for length of message.
 	encodedLn, err := ReadUvarint(r)
 	if err != nil {
@@ -145,7 +157,15 @@ func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clpara
 	if err != nil {
 		return fmt.Errorf("unable to readPacket: %w", err)
 	}
-	if rejectTrailing {
+	if trailing == rejectTrailingInFrames {
+		// With no compressed bytes left, the snappy reader can only return output it has already decoded.
+		compressedReader.remaining = 0
+		var extra [1]byte
+		if _, err := io.ReadFull(sr, extra[:]); err == nil {
+			return ErrTrailingData
+		}
+	}
+	if trailing == rejectTrailingToEOF {
 		compressedBytes := compressedReader.read
 		var extra [1]byte
 		_, err := io.ReadFull(sr, extra[:])

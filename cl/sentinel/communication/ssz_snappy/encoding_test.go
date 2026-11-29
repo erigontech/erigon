@@ -339,3 +339,19 @@ func TestDecodeAndReadNoForkDigestExactPayloadDoesNotWaitForTheEndOfTheStream(t 
 		t.Fatal("the decoder waits for the stream to close")
 	}
 }
+
+func TestDecodeAndReadNoForkDigestExactPayloadRejectsSurplusOutputOfTheLastFrame(t *testing.T) {
+	var encoded bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&encoded, rawBytes(make([]byte, 9))))
+	frame := encoded.Bytes()
+	require.Equal(t, byte(9), frame[0])
+	frame[0] = 8 // the frame still decodes to 9 bytes
+
+	err := DecodeAndReadNoForkDigestExactPayload(bytes.NewReader(frame), &cltypes.Ping{}, clparams.Phase0Version, 8)
+	require.ErrorIs(t, err, ErrTrailingData)
+}
+
+type rawBytes []byte
+
+func (r rawBytes) EncodeSSZ(dst []byte) ([]byte, error) { return append(dst, r...), nil }
+func (r rawBytes) EncodingSizeSSZ() int                 { return len(r) }
