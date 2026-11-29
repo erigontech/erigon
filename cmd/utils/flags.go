@@ -398,7 +398,7 @@ var (
 
 	SnapshotTrustRoots = cli.StringFlag{
 		Name:  "snapshot.trust-roots",
-		Usage: "Override the compiled-in trust roots the consumer UCAN gate verifies peer V2 manifests against: a comma-separated list of enr:/did:key:/33-byte-hex-pubkey roots. Empty uses the binary's per-chain default; \"any\" disables the gate (trust every peer).",
+		Usage: "Trust roots the consumer UCAN gate verifies peer V2 manifests against: a comma-separated list of enr:/did:key:/33-byte-hex-pubkey roots. Empty uses the binary's per-chain default, and a node with neither refuses to start; \"any\" disables credential checks, leaving the quorum open to sybils.",
 		Value: "",
 	}
 

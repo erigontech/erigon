@@ -698,3 +698,40 @@ func TestUCANGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
 	require.Equal(t, compressedPub(&peerKey.PublicKey), issuers[0],
 		"the root delegated straight to this peer, so it is the authority")
 }
+
+// --snapshot.trust-roots=any turns credential checking off. The ledger still
+// needs an identity to count votes under, and the only one left is the peer's
+// own key — Sybil-open, which is what the operator asked for. Counting
+// nothing instead would leave the canonical view stuck at genesis with no
+// error anywhere.
+func TestUnauthenticatedVoting_CountsThePeerAsItsOwnAuthority(t *testing.T) {
+	e := newEnv(t)
+	e.p.SetUnauthenticatedVoting(true)
+
+	var (
+		mu      sync.Mutex
+		issuers [][]byte
+	)
+	e.p.SetCanonicalValidator(func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
+		mu.Lock()
+		issuers = append(issuers, issuer)
+		mu.Unlock()
+		return adv
+	})
+
+	peerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	v2Path := writeV2WithAuthorityUCANHash(t, dir, "v2-unauth.toml", "")
+	v2Hash := fakeHash("v2-unauth")
+	e.fetcher.register(v2Hash, v2Path)
+
+	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash})
+	e.sentry.PublishPeerConnected(peer)
+	waitFor(t, func() bool { return e.receivedCount() == 1 }, 2*time.Second, "manifest published without a trust gate")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, issuers, 1)
+	require.Equal(t, compressedPub(&peerKey.PublicKey), issuers[0])
+}

@@ -558,12 +558,14 @@ func GetEmbeddedWebseeds(chain string) ([]string, bool) {
 // verifies peer Authority UCANs against, shipped in the binary like
 // chain config. The value is a --snapshot.trust-roots spec string (see
 // snapshotauth.ParseTrustRoots): a comma-separated list of
-// enr:/did:key:/hex-pubkey roots. A blank value means trust-everyone
-// (the UCAN gate stays inert).
+// enr:/did:key:/hex-pubkey roots.
 //
-// Every chain currently ships blank. A did:web:erigon.network root is
-// expected to be pinned here once the network DID is published; the
-// --snapshot.trust-roots flag overrides this default per deployment.
+// Every chain currently ships blank, so every deployment must pass
+// --snapshot.trust-roots; a did:web:erigon.network root is expected here once
+// the network DID is published (docs/plans/20260504-publisher-did-ucan.md).
+// Blank is not trust-everyone: ResolveTrustRoots refuses it, because a node
+// that verifies no credential counts no vote and silently never promotes
+// anything.
 var EmbeddedTrustRoots = map[string]string{
 	networkname.Mainnet:  "",
 	networkname.Sepolia:  "",
@@ -573,10 +575,36 @@ var EmbeddedTrustRoots = map[string]string{
 	networkname.Bloatnet: "",
 }
 
-// GetEmbeddedTrustRoots returns the compiled-in trust-root spec for a
-// chain. Missing chains and blank values both mean trust-everyone.
+// GetEmbeddedTrustRoots returns the compiled-in trust-root spec for a chain.
+// Missing chains and blank values both mean the binary pins nothing, which
+// ResolveTrustRoots turns into a configuration error rather than a default.
 func GetEmbeddedTrustRoots(chain string) string {
 	return EmbeddedTrustRoots[chain]
+}
+
+// ResolveTrustRoots returns the trust-root spec a node verifies publisher
+// credentials against: the operator's override when given, otherwise the
+// chain's embedded root. "any" is an explicit opt-out and reports
+// unauthenticated.
+//
+// Having neither is an error, not a default. A node with no root verifies no
+// credential, so no advertisement ever counts as a vote and the canonical
+// view never grows past its pinned genesis — a silent stall that looks like
+// a network problem.
+func ResolveTrustRoots(chain, override string) (spec string, unauthenticated bool, err error) {
+	spec = strings.TrimSpace(override)
+	if spec == "" {
+		spec = strings.TrimSpace(GetEmbeddedTrustRoots(chain))
+	}
+	if strings.EqualFold(spec, "any") {
+		return "", true, nil
+	}
+	if spec == "" {
+		return "", false, fmt.Errorf("no snapshot trust root for chain %q: this binary pins none, "+
+			"so pass --snapshot.trust-roots=<enr:/did:key:/hex-pubkey> for the publisher you trust, "+
+			"or --snapshot.trust-roots=any to run without credential checks", chain)
+	}
+	return spec, false, nil
 }
 
 // QuorumConfig parameterises the consumer-computed canonical quorum

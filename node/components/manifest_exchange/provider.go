@@ -109,6 +109,10 @@ type Provider struct {
 	// subset before publishing. Nil disables the check (default).
 	canonicalValidator CanonicalValidatorFn
 
+	// unauthenticatedVoting counts a peer's advertisement under its own key
+	// when no trust gate is configured. See SetUnauthenticatedVoting.
+	unauthenticatedVoting bool
+
 	// cacheDir, if set, is the directory where Provider writes each
 	// validated peer manifest as chain.<peer_id>.toml on disk. Lets
 	// peers persist for re-seeding and lets the node survive restarts
@@ -154,6 +158,20 @@ func (p *Provider) SetCanonicalValidator(fn CanonicalValidatorFn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.canonicalValidator = fn
+}
+
+// SetUnauthenticatedVoting makes each peer its own authority when no trust
+// gate is configured (--snapshot.trust-roots=any). Credentials are not
+// checked, so the only identity available is the peer's own key and the
+// quorum is Sybil-open. Off by default: a node with no trust root refuses to
+// start rather than reaching this.
+func (p *Provider) SetUnauthenticatedVoting(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.unauthenticatedVoting = enabled
 }
 
 // ForkIDFilterFn validates whether a received peer manifest is on a
@@ -591,6 +609,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	state := p.trustState
 	now := p.nowFn
 	validator := p.canonicalValidator
+	unauthenticatedVoting := p.unauthenticatedVoting
 	cacheDir := p.cacheDir
 	p.mu.Unlock()
 	if fetcher == nil || bus == nil {
@@ -640,12 +659,15 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// can contribute to. On success the gate yields the authority the
 	// Layer 1 quorum view counts this advertisement under.
 	var issuer []byte
-	if cfg != nil {
+	switch {
+	case cfg != nil:
 		var ok bool
 		issuer, ok = p.gateOnUCAN(ctx, peerID, data, manifest, contentUCANHash, peerIP, peerPort, peerPub, cfg, state, now, logger)
 		if !ok {
 			return
 		}
+	case unauthenticatedVoting && peerPub != nil:
+		issuer = compressedFromECDSA(peerPub)
 	}
 
 	// Consumer-side canonical validation per the three-layer model

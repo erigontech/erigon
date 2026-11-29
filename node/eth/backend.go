@@ -31,7 +31,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -448,12 +447,13 @@ func New(
 		if config.Genesis != nil && config.Genesis.Config != nil {
 			mxChainName = config.Genesis.Config.ChainName
 		}
-		trustSpec := snapcfg.GetEmbeddedTrustRoots(mxChainName)
-		if override := strings.TrimSpace(config.Snapshot.TrustRoots); override != "" {
-			trustSpec = override
-		}
+		// Whether a root can be resolved at all is the snapshot-distribution
+		// startup check's business; this gate only records which universe the
+		// datadir was created under, so an unresolvable or opted-out spec
+		// fingerprints the empty set exactly as before.
+		trustSpec, unauthenticated, resolveErr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
 		var trustRoots []snapshotauth.TrustRoot
-		if trustSpec != "" && !strings.EqualFold(trustSpec, "any") {
+		if resolveErr == nil && !unauthenticated {
 			trustRoots, err = snapshotauth.ParseTrustRoots(trustSpec)
 			if err != nil {
 				return fmt.Errorf("parsing snapshot trust roots: %w", err)
@@ -1180,25 +1180,34 @@ func New(
 			// behaviour; every chain currently ships blank. A non-blank
 			// spec roots gateOnUCAN's verify chain at the configured
 			// authorities.
-			trustSpec := snapcfg.GetEmbeddedTrustRoots(mxChainName)
-			if override := strings.TrimSpace(config.Snapshot.TrustRoots); override != "" {
-				trustSpec = override
+			// A node with no trust root verifies no publisher credential, so
+			// no advertisement counts as a vote and the canonical view never
+			// grows past its pinned genesis. That is a stall with no error in
+			// it, so the missing root is refused here instead.
+			trustSpec, unauthenticated, terr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
+			if terr != nil {
+				return nil, terr
 			}
-			if trustSpec != "" && !strings.EqualFold(trustSpec, "any") {
-				roots, terr := snapshotauth.ParseTrustRoots(trustSpec)
-				if terr != nil {
-					return nil, fmt.Errorf("parsing snapshot trust roots: %w", terr)
+			if unauthenticated {
+				logger.Warn("manifest_exchange: credential checks disabled by --snapshot.trust-roots=any — " +
+					"every peer votes as its own authority and the quorum is open to sybils")
+				mx.SetUnauthenticatedVoting(true)
+			} else {
+				roots, rerr := snapshotauth.ParseTrustRoots(trustSpec)
+				if rerr != nil {
+					return nil, fmt.Errorf("parsing snapshot trust roots: %w", rerr)
 				}
-				if len(roots) > 0 {
-					if terr := mx.SetTrust(&manifestexchange.TrustConfig{
-						Verifier:             snapshotauth.NewVerifier(roots),
-						Fetcher:              backend.components.Downloader,
-						RequiredCapabilities: []string{string(snapshotauth.CapAdvertise), string(snapshotauth.CapServe)},
-					}); terr != nil {
-						return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", terr)
-					}
-					logger.Info("manifest_exchange: UCAN trust gate enabled", "trust_roots", len(roots))
+				if len(roots) == 0 {
+					return nil, fmt.Errorf("snapshot trust roots %q name no root", trustSpec)
 				}
+				if serr := mx.SetTrust(&manifestexchange.TrustConfig{
+					Verifier:             snapshotauth.NewVerifier(roots),
+					Fetcher:              backend.components.Downloader,
+					RequiredCapabilities: []string{string(snapshotauth.CapAdvertise), string(snapshotauth.CapServe)},
+				}); serr != nil {
+					return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
+				}
+				logger.Info("manifest_exchange: UCAN trust gate enabled", "trust_roots", len(roots))
 			}
 
 			if err := mx.BindBus(ctx, bus, backend.components.Downloader, logger); err != nil {
