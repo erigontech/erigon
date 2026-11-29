@@ -408,15 +408,15 @@ func (api *ErigonImpl) GetBlockReceiptsByBlockHash(ctx context.Context, cannonic
 	}
 	defer tx.Rollback()
 
-	blockNum, found, err := rpchelper.CanonicalBlockNumberByHash(ctx, tx, api._blockReader, cannonicalBlockHash)
-	if errors.As(err, &rpchelper.NonCanonicalHashError{}) {
-		return nil, fmt.Errorf("the hash %s is not cannonical", cannonicalBlockHash)
-	}
+	blockNum, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, cannonicalBlockHash, tx, api._blockReader)
 	if err != nil {
 		return nil, err
 	}
-	if !found {
+	if !known {
 		return nil, fmt.Errorf("block not found %x", cannonicalBlockHash)
+	}
+	if !canonical {
+		return nil, fmt.Errorf("the hash %s is not cannonical", cannonicalBlockHash)
 	}
 
 	err = api.BaseAPI.checkBlockReceiptsAvailable(ctx, tx, blockNum)

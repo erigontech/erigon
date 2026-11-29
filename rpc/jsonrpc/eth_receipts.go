@@ -130,14 +130,11 @@ var errBlockHashNotFound = errors.New("block not found")
 // told; elsewhere a missing body is what it says it is, and answering with an empty log
 // array would hide it.
 func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash common.Hash) (uint64, error) {
-	number, found, err := rpchelper.CanonicalBlockNumberByHash(ctx, tx, api._blockReader, hash)
-	if errors.As(err, &rpchelper.NonCanonicalHashError{}) {
-		found, err = false, nil
-	}
+	number, _, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, hash, tx, api._blockReader)
 	if err != nil {
 		return 0, err
 	}
-	if !found {
+	if !canonical {
 		return 0, fmt.Errorf("%w: %x", errBlockHashNotFound, hash)
 	}
 	body, err := api._blockReader.CanonicalBodyForStorage(ctx, tx, number)

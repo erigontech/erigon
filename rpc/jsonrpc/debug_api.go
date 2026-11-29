@@ -617,15 +617,15 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 
 func (api *DebugAPIImpl) accountAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
 	// The requested hash and the indexed state must belong to the same canonical view.
-	blockNumber, found, err := rpchelper.CanonicalBlockNumberByHash(ctx, tx, canonicalViewReader{api._blockReader}, blockHash)
-	if errors.As(err, &rpchelper.NonCanonicalHashError{}) {
-		return nil, errors.New("block hash is not canonical")
-	}
+	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, canonicalViewReader{api._blockReader})
 	if err != nil {
 		return nil, err
 	}
-	if !found {
+	if !known {
 		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
+	}
+	if !canonical {
+		return nil, errors.New("block hash is not canonical")
 	}
 	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return nil, err

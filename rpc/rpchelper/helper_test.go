@@ -188,32 +188,29 @@ func TestCanonicalBlockNumberByHash(t *testing.T) {
 	aboveHeadHash := common.Hash{0x03, 9}
 	require.NoError(t, rawdb.WriteHeaderNumber(tx, aboveHeadHash, 9))
 
-	t.Run("canonical", func(t *testing.T) {
-		number, found, err := CanonicalBlockNumberByHash(t.Context(), tx, rawdbBlockReader{}, hashOf(4))
-		require.NoError(t, err)
-		require.True(t, found)
-		require.Equal(t, uint64(4), number)
-	})
-
-	t.Run("unknown", func(t *testing.T) {
-		_, found, err := CanonicalBlockNumberByHash(t.Context(), tx, rawdbBlockReader{}, common.Hash{0x04})
-		require.NoError(t, err)
-		require.False(t, found)
-	})
-
-	for name, hash := range map[string]common.Hash{
-		"another canonical block at its height": sideHash,
-		"no canonical block at its height":      aboveHeadHash,
+	for _, tc := range []struct {
+		name             string
+		hash             common.Hash
+		number           uint64
+		known, canonical bool
+	}{
+		{"canonical", hashOf(4), 4, true, true},
+		{"unknown", common.Hash{0x04}, 0, false, false},
+		{"another canonical block at its height", sideHash, 2, true, false},
+		{"no canonical block at its height", aboveHeadHash, 9, true, false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			_, _, err := CanonicalBlockNumberByHash(t.Context(), tx, rawdbBlockReader{}, hash)
-			require.ErrorAs(t, err, &NonCanonicalHashError{})
+		t.Run(tc.name, func(t *testing.T) {
+			number, known, canonical, err := CanonicalBlockNumberByHash(t.Context(), tc.hash, tx, rawdbBlockReader{})
+			require.NoError(t, err)
+			require.Equal(t, tc.number, number)
+			require.Equal(t, tc.known, known)
+			require.Equal(t, tc.canonical, canonical)
 		})
 	}
 
 	t.Run("reader error", func(t *testing.T) {
 		readerErr := errors.New("canonical hash read failed")
-		_, _, err := CanonicalBlockNumberByHash(t.Context(), tx, failingBlockReader{err: readerErr}, hashOf(4))
+		_, _, _, err := CanonicalBlockNumberByHash(t.Context(), hashOf(4), tx, failingBlockReader{err: readerErr})
 		require.ErrorIs(t, err, readerErr)
 	})
 }
