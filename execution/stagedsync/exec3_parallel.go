@@ -319,8 +319,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// calculator. Both are fed by the fan-out in the execLoop's blockExecutor.
 	// Room for a whole 150M-gas block of transfers, so the exec loop does not stall
 	// on a consumer that folds each tx as it is published.
-	applyResults := make(chan applyResult, 16_384)
-	commitResults := make(chan applyResult, 16_384)
+	applyResults := make(chan applyResult, 256)
+	commitResults := make(chan applyResult, 256)
 	// Exec-only (DISCARD_COMMITMENT): nil the commit stream so no commitment work
 	// runs — fan-out and batch-commit trigger no-op on a nil channel, and the
 	// calculator exits immediately and closes rootResults.
