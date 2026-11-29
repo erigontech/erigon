@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -53,6 +55,46 @@ func TestSubscribeLogsRemoteUpdateFailureReturnsError(t *testing.T) {
 	_, ok := f.logsSubs.logsFilters.Get(id)
 	require.False(t, ok)
 	require.False(t, f.hasTrackedSub(SubscriptionID(id)))
+}
+
+// A subscribe whose remote update fails is removed before the request lock is released: an update that waits for the
+// lock meanwhile, like the one a new stream sends, must not send the failed filter. The wrong order shows only in
+// some interleavings, so the test repeats.
+func TestFailedSubscribeIsNotSentByTheNextUpdate(t *testing.T) {
+	f := newTestFilters(t)
+	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	for range 20_000 {
+		var logsSent, receiptsSent atomic.Bool
+		next := make(chan struct{})
+		f.logsRequestor.Store(func(r *remoteproto.LogsFilterRequest) error {
+			if r.Ack {
+				go func() { f.updateRemoteLogsFilter(); close(next) }()
+				runtime.Gosched()
+				return io.EOF
+			}
+			logsSent.Store(len(r.GetAddresses()) > 0)
+			return nil
+		})
+		_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{addr}}, ProtocolWS)
+		require.Error(t, err)
+		<-next
+		require.False(t, logsSent.Load(), "the next logs update sent the failed filter")
+
+		next = make(chan struct{})
+		f.receiptsRequestor.Store(func(r *remoteproto.ReceiptsFilterRequest) error {
+			if r.Ack {
+				go func() { _ = f.sendReceiptsFilterUpdate(false, nil); close(next) }()
+				runtime.Gosched()
+				return io.EOF
+			}
+			receiptsSent.Store(r.GetAllTransactions())
+			return nil
+		})
+		_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{})
+		require.Error(t, err)
+		<-next
+		require.False(t, receiptsSent.Load(), "the next receipts update sent the failed filter")
+	}
 }
 
 func TestSubscribeLogsRejectsTooManyAddresses(t *testing.T) {
@@ -411,8 +453,9 @@ func TestSubscribeReceiptsConcurrentSubscribersDoNotSendStaleRequest(t *testing.
 	require.True(t, finalHashes[hash2], "last delivered request lost hash2: %v", finalHashes)
 }
 
-// connectingBackend opens logs and receipts streams the way the remote backend does: a stream connects when the
-// test allows it, hands its sender to onReady and runs until the test ends it.
+// connectingBackend opens logs and receipts streams the way the remote backend does: a stream dials, connects when the
+// test allows it, hands its sender to onReady and runs until the test ends it. Like a gRPC stream, its sender fails
+// once the stream ended.
 type connectingBackend struct {
 	ApiBackend
 	logs     chan *testStream[remoteproto.LogsFilterRequest]
@@ -421,9 +464,10 @@ type connectingBackend struct {
 
 // testStream records the filter requests sent on one stream. ready is closed once onReady returned.
 type testStream[R any] struct {
-	reqs  chan *R
-	ready chan struct{}
-	end   chan struct{}
+	reqs    chan *R
+	connect chan struct{}
+	ready   chan struct{}
+	end     chan struct{}
 }
 
 func newConnectingBackend() connectingBackend {
@@ -433,15 +477,26 @@ func newConnectingBackend() connectingBackend {
 	}
 }
 
-// runTestStream connects once the test receives the stream, then serves it until the test ends it.
+// runTestStream dials until the test receives the stream, connects once the test closes connect, then serves it
+// until the test ends it.
 func runTestStream[R any](ctx context.Context, streams chan *testStream[R], onReady func(func(*R) error)) error {
-	s := &testStream[R]{reqs: make(chan *R, 16), ready: make(chan struct{}), end: make(chan struct{})}
+	s := &testStream[R]{reqs: make(chan *R, 16), connect: make(chan struct{}), ready: make(chan struct{}), end: make(chan struct{})}
 	select {
 	case streams <- s:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	select {
+	case <-s.connect:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	onReady(func(r *R) error {
+		select {
+		case <-s.end:
+			return io.EOF
+		default:
+		}
 		s.reqs <- r
 		return nil
 	})
@@ -485,7 +540,8 @@ func requireStreamGets[R any](t *testing.T, name string, s *testStream[R], has f
 
 // TestFilterStreamsSendTheFilterOnEveryConnect checks that each logs and receipts stream gets the current filter
 // when it connects: the server starts every stream with an empty filter, both on the first connect and when the
-// stream connects again after erigon restarts under a standalone rpcdaemon.
+// stream connects again after erigon restarts under a standalone rpcdaemon. A subscribe while no stream is connected
+// is accepted and sent by the next stream.
 func TestFilterStreamsSendTheFilterOnEveryConnect(t *testing.T) {
 	addr := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	hasAddr := func(r *remoteproto.LogsFilterRequest) bool {
@@ -503,22 +559,35 @@ func TestFilterStreamsSendTheFilterOnEveryConnect(t *testing.T) {
 		_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{})
 		require.NoError(t, err)
 	}
-	for _, beforeConnect := range []bool{true, false} {
-		t.Run(fmt.Sprintf("subscribed before the first connect=%t", beforeConnect), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		at        int  // the connect the subscribe comes with
+		connected bool // whether it comes after that stream connected
+	}{
+		{"subscribed before the first connect", 0, false},
+		{"subscribed after the first connect", 0, true},
+		{"subscribed while the stream is down", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			backend := newConnectingBackend()
 			f := New(t.Context(), DefaultFiltersConfig, backend, nil, nil, func() {}, log.New(), nil)
-			if beforeConnect {
-				subscribe(t, f)
-			}
 			for connect := range 3 {
+				// Both streams dial: the previous ones ended and returned.
 				logs, receipts := <-backend.logs, <-backend.receipts
-				if connect == 0 && !beforeConnect {
+				if connect == tc.at && !tc.connected {
+					subscribe(t, f)
+				}
+				close(logs.connect)
+				close(receipts.connect)
+				if connect == tc.at && tc.connected {
 					<-logs.ready
 					<-receipts.ready
 					subscribe(t, f)
 				}
-				requireStreamGets(t, fmt.Sprintf("logs (connect %d)", connect), logs, hasAddr)
-				requireStreamGets(t, fmt.Sprintf("receipts (connect %d)", connect), receipts, allReceipts)
+				if connect >= tc.at {
+					requireStreamGets(t, fmt.Sprintf("logs (connect %d)", connect), logs, hasAddr)
+					requireStreamGets(t, fmt.Sprintf("receipts (connect %d)", connect), receipts, allReceipts)
+				}
 				close(logs.end)
 				close(receipts.end)
 			}
