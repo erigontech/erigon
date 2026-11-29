@@ -462,16 +462,10 @@ func TestCacheCodeByHashIsNilWithoutStateCache(t *testing.T) {
 func TestBeginPayloadStopsMempoolWarmupBetweenRounds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rounds int
-		module := &ExecModule{
-			backgroundCtx: t.Context(),
-			config:        chain.TestChainBerlinConfig,
-			readAheader:   exec.NewBlockReadAheader(),
-			logger:        log.New(),
-			mempoolWarmup: &mempoolWarmup{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
-				rounds++
-				return nil, nil
-			}},
-		}
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
 		defer module.stopMempoolWarmup()
 		module.prepareMempoolWarmup()(&types.Header{})
 		done := module.mempoolWarmup.done
@@ -498,16 +492,10 @@ func TestBeginPayloadStopsMempoolWarmupBetweenRounds(t *testing.T) {
 func TestMempoolWarmupSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rounds int
-		module := &ExecModule{
-			backgroundCtx: t.Context(),
-			config:        chain.TestChainBerlinConfig,
-			readAheader:   exec.NewBlockReadAheader(),
-			logger:        log.New(),
-			mempoolWarmup: &mempoolWarmup{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
-				rounds++
-				return nil, nil
-			}},
-		}
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
 		defer module.stopMempoolWarmup()
 		start := module.prepareMempoolWarmup()
 		module.BeginPayload()()
@@ -521,16 +509,10 @@ func TestMempoolWarmupSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
 func TestMempoolWarmupStartsCommittedHeadAfterOverlappingPayload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rounds int
-		module := &ExecModule{
-			backgroundCtx: t.Context(),
-			config:        chain.TestChainBerlinConfig,
-			readAheader:   exec.NewBlockReadAheader(),
-			logger:        log.New(),
-			mempoolWarmup: &mempoolWarmup{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
-				rounds++
-				return nil, nil
-			}},
-		}
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
 		defer module.stopMempoolWarmup()
 		end := module.BeginPayload()
 		module.prepareMempoolWarmup()(&types.Header{})
@@ -553,16 +535,10 @@ func TestMempoolWarmupStartsCommittedHeadAfterOverlappingPayload(t *testing.T) {
 func TestMempoolWarmupNewerForkchoiceDropsPendingHead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var heads []common.Hash
-		module := &ExecModule{
-			backgroundCtx: t.Context(),
-			config:        chain.TestChainBerlinConfig,
-			readAheader:   exec.NewBlockReadAheader(),
-			logger:        log.New(),
-			mempoolWarmup: &mempoolWarmup{provide: func(_ context.Context, head common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
-				heads = append(heads, head)
-				return nil, nil
-			}},
-		}
+		module := newMempoolWarmupTestModule(t.Context(), func(_ context.Context, head common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+			heads = append(heads, head)
+			return nil, nil
+		})
 		defer module.stopMempoolWarmup()
 		older := &types.Header{Number: *uint256.NewInt(1)}
 		newer := &types.Header{Number: *uint256.NewInt(2), ParentHash: older.Hash()}
@@ -573,7 +549,7 @@ func TestMempoolWarmupNewerForkchoiceDropsPendingHead(t *testing.T) {
 		require.Empty(t, heads)
 
 		startNewer := module.prepareMempoolWarmup()
-		module.stopMempoolWarmup()
+		module.resetMempoolWarmup()
 		endBuild()
 		startNewer(newer)
 		synctest.Wait()
@@ -585,17 +561,11 @@ func TestMempoolWarmupNewerForkchoiceDropsPendingHead(t *testing.T) {
 func TestMempoolWarmupConcurrentLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	var running atomic.Int32
-	module := &ExecModule{
-		backgroundCtx: ctx,
-		config:        chain.TestChainBerlinConfig,
-		readAheader:   exec.NewBlockReadAheader(),
-		logger:        log.New(),
-		mempoolWarmup: &mempoolWarmup{provide: func(ctx context.Context, _ common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
-			running.Add(1)
-			defer running.Add(-1)
-			return nil, ctx.Err()
-		}},
-	}
+	module := newMempoolWarmupTestModule(ctx, func(ctx context.Context, _ common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+		running.Add(1)
+		defer running.Add(-1)
+		return nil, ctx.Err()
+	})
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
@@ -639,4 +609,50 @@ func TestMempoolWarmupBuilderHoldsPayloadGuard(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, activeWhileBuilding, "a block build must hold the payload guard")
 	require.Zero(t, module.mempoolWarmup.active)
+}
+
+func TestMempoolWarmupDrainDropsPendingHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		endBuild := module.BeginPayload()
+		module.prepareMempoolWarmup()(&types.Header{})
+		module.Drain()
+		endBuild()
+		synctest.Wait()
+		require.Zero(t, rounds, "a payload that returns after Drain must not start a pass")
+		require.Nil(t, module.mempoolWarmup.cancel)
+	})
+}
+
+func TestMempoolWarmupKeepsPendingHeadAcrossUncommittedForkchoice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		endBuild := module.BeginPayload()
+		module.prepareMempoolWarmup()(&types.Header{})
+		module.prepareMempoolWarmup()
+		endBuild()
+		synctest.Wait()
+		require.Equal(t, 1, rounds, "a forkchoice that does not change the head must keep the pending head")
+	})
+}
+
+func newMempoolWarmupTestModule(ctx context.Context, provide exec.MempoolTransactions) *ExecModule {
+	return &ExecModule{
+		backgroundCtx: ctx,
+		config:        chain.TestChainBerlinConfig,
+		readAheader:   exec.NewBlockReadAheader(),
+		logger:        log.New(),
+		semaphore:     semaphore.NewWeighted(1),
+		mempoolWarmup: &mempoolWarmup{provide: provide},
+	}
 }

@@ -189,8 +189,11 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return err
 				}
 				txn := txns[i]
+				if !seen.Add(txn.Hash()) {
+					continue
+				}
 				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
-				if err != nil || !seen.Add(txn.Hash()) {
+				if err != nil {
 					continue
 				}
 				msg.SetCheckNonce(false)

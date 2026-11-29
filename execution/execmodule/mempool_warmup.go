@@ -38,7 +38,7 @@ type mempoolWarmup struct {
 }
 
 func (e *ExecModule) SetMempoolWarmup(provide exec.MempoolTransactions) {
-	if !dbg.MempoolWarmup || e.readAheader == nil || provide == nil {
+	if !dbg.MempoolWarmup || e.readAheader == nil {
 		return
 	}
 	e.mempoolWarmup = &mempoolWarmup{provide: provide}
@@ -81,9 +81,19 @@ func (e *ExecModule) BeginPayload() func() {
 	}
 }
 
+// stopMempoolWarmup keeps the pending head: block insertion and validation run inside a payload guard.
 func (e *ExecModule) stopMempoolWarmup() {
 	if p := e.mempoolWarmup; p != nil {
 		p.mu.Lock()
+		p.stopLocked()
+		p.mu.Unlock()
+	}
+}
+
+func (e *ExecModule) resetMempoolWarmup() {
+	if p := e.mempoolWarmup; p != nil {
+		p.mu.Lock()
+		p.pending = nil
 		p.stopLocked()
 		p.mu.Unlock()
 	}
@@ -96,7 +106,6 @@ func (e *ExecModule) prepareMempoolWarmup() func(*types.Header) {
 	}
 	p.mu.Lock()
 	generation := p.generation
-	p.pending = nil
 	p.mu.Unlock()
 	return func(head *types.Header) {
 		p.mu.Lock()
