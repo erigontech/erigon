@@ -325,6 +325,7 @@ func (ibs *IntraBlockState) hasWrite(addr accounts.Address, path AccountPath, ke
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
 func (ibs *IntraBlockState) Reset() {
+	defer mcOp("Reset")()
 	ibs.lastCode = accounts.Code{}
 	ibs.logs.reset()
 	ibs.clearJournalAndRefund()
@@ -405,6 +406,7 @@ func ReleasePooled(ibs *IntraBlockState) {
 	if ibs.journal == nil { // closed
 		return
 	}
+	ibs.mcFinish()
 	if ibs.resetForPool() {
 		ibsPool.Put(ibs)
 		return
@@ -585,6 +587,7 @@ func (ibs *IntraBlockState) SubRefund(gas uint64) error {
 // Exist reports whether the given account address exists in the state.
 // Notably this also returns true for self destructed accounts.
 func (ibs *IntraBlockState) Exist(addr accounts.Address) (exists bool, err error) {
+	defer mcOp("Exist")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		defer func() {
 			fmt.Printf("%d (%d.%d) Exists %x: %v\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, exists)
@@ -603,6 +606,7 @@ func (ibs *IntraBlockState) Exist(addr accounts.Address) (exists bool, err error
 // Empty returns whether the state object is either non-existent
 // or empty according to the EIP161 specification (balance = nonce = code = 0)
 func (ibs *IntraBlockState) Empty(addr accounts.Address) (empty bool, err error) {
+	defer mcOp("Empty")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		defer func() {
 			fmt.Printf("%d (%d.%d) Empty %x: %v\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, empty)
@@ -717,6 +721,7 @@ func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *acco
 // GetBalance retrieves the balance from the given address or 0 if object not found
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetBalance(addr accounts.Address) (uint256.Int, error) {
+	defer mcOp("GetBalance")()
 	balance, _, err := ibs.getBalance(addr)
 	return balance, err
 }
@@ -732,6 +737,7 @@ func (ibs *IntraBlockState) getBalance(addr accounts.Address) (uint256.Int, bool
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetNonce(addr accounts.Address) (uint64, error) {
+	defer mcOp("GetNonce")()
 	nonce, _, _, err := readNonce(ibs, addr, false)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -748,6 +754,7 @@ func (ibs *IntraBlockState) TxnIndex() int {
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetCode(addr accounts.Address) ([]byte, error) {
+	defer mcOp("GetCode")()
 	code, err := ibs.getCode(addr)
 	return code.Bytes, err
 }
@@ -757,6 +764,7 @@ func (ibs *IntraBlockState) GetCode(addr accounts.Address) ([]byte, error) {
 // other reader reads the whole code, which fills the cache. With a code-access hook it always
 // reads the whole code.
 func (ibs *IntraBlockState) ReadCodeSegmentTo(addr accounts.Address, from uint64, dst []byte) error {
+	defer mcOp("ReadCodeSegmentTo")()
 	if ibs.codeAccess != nil {
 		code, err := ibs.GetCode(addr)
 		common.CopySegment(dst, code, from)
@@ -792,6 +800,7 @@ func (ibs *IntraBlockState) getCode(addr accounts.Address) (accounts.Code, error
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetCodeSize(addr accounts.Address) (int, error) {
+	defer mcOp("GetCodeSize")()
 	if ibs.codeAccess != nil {
 		code, err := ibs.getCode(addr)
 		return code.Len(), err
@@ -823,6 +832,7 @@ func (ibs *IntraBlockState) callCodeAccessHook(addr accounts.Address, code []byt
 }
 
 func (ibs *IntraBlockState) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
+	defer mcOp("GetCodeHash")()
 	hash, _, _, err := readCodeHash(ibs, addr, false)
 	if err != nil {
 		return accounts.NilCodeHash, err
@@ -859,6 +869,7 @@ func (ibs *IntraBlockState) GetCodeHash(addr accounts.Address) (accounts.CodeHas
 // the code-hash analogue of GetCommittedState; SetCode's net-zero baseline uses
 // it. Absent/code-less accounts normalise to EmptyCodeHash.
 func (ibs *IntraBlockState) GetCommittedCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
+	defer mcOp("GetCommittedCodeHash")()
 	hash, _, _, err := readCodeHash(ibs, addr, true)
 	if err != nil {
 		return accounts.EmptyCodeHash, err
@@ -873,6 +884,7 @@ func (ibs *IntraBlockState) GetCommittedCodeHash(addr accounts.Address) (account
 // EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
 // from the same read as the code.
 func (ibs *IntraBlockState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
+	defer mcOp("ResolveCode")()
 	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
 	// visible rather than stale delegation code from the version map.
 	code, err := ibs.getCode(addr)
@@ -888,6 +900,7 @@ func (ibs *IntraBlockState) ResolveCode(addr accounts.Address, followDelegation 
 }
 
 func (ibs *IntraBlockState) GetDelegatedDesignation(addr accounts.Address) (accounts.Address, bool, error) {
+	defer mcOp("GetDelegatedDesignation")()
 	// eip-7702 - for account read recording we don't count this as
 	// it may not result in an actual gas recorded access - if it
 	// is it will be marked via a direct call
@@ -905,6 +918,7 @@ func (ibs *IntraBlockState) GetDelegatedDesignation(addr accounts.Address) (acco
 // GetState retrieves a value from the given account's storage trie.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
+	defer mcOp("GetState")()
 	value, source, _, err := readState(ibs, addr, key)
 
 	if dbg.TraceTransactionIO && (ibs.trace || (dbg.TraceAccount(addr.Value()) && traceKey(key))) {
@@ -917,6 +931,7 @@ func (ibs *IntraBlockState) GetState(addr accounts.Address, key accounts.Storage
 // GetCommittedState retrieves a value from the given account's committed storage trie.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetCommittedState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
+	defer mcOp("GetCommittedState")()
 	value, source, _, err := readCommittedState(ibs, addr, key)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -927,6 +942,7 @@ func (ibs *IntraBlockState) GetCommittedState(addr accounts.Address, key account
 }
 
 func (ibs *IntraBlockState) HasSelfdestructed(addr accounts.Address) (bool, error) {
+	defer mcOp("HasSelfdestructed")()
 	destructed, source, _, err := readSelfDestruct(ibs, addr)
 	// A destruct read from the version map is an earlier transaction's, not this one's.
 	return destructed && source != MapRead, err
@@ -968,6 +984,7 @@ func (ibs *IntraBlockState) writeBalance(addr accounts.Address, prev *uint256.In
 // AddBalance adds amount to the account associated with addr.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+	defer mcOp("AddBalance")()
 	// EIP161: We must check emptiness for the objects such that the account
 	// clearing (0,0,0 objects) can take effect.
 	if amount.IsZero() {
@@ -1000,6 +1017,7 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 // TouchAccount materializes an empty account and records the zero-balance touch
 // needed for state clearing and trie consistency.
 func (ibs *IntraBlockState) TouchAccount(addr accounts.Address) error {
+	defer mcOp("TouchAccount")()
 	// An own balance write settles the touch: zero already is the touch, non-zero is a non-empty account.
 	if addr != ripemd {
 		if _, ok := ibs.writes.mGetBalance(addr); ok {
@@ -1043,6 +1061,7 @@ func (ibs *IntraBlockState) TouchAccount(addr accounts.Address) error {
 // sdProbeMemo returns the SelfDestruct probe memoized for the current execution
 // attempt, or a zero entry, without probing the version map.
 func (ibs *IntraBlockState) sdProbeMemo(addr accounts.Address) (sdProbeEntry, bool) {
+	mcHit(mcSD)
 	if e, hit := ibs.sdProbe[addr]; hit && e.epoch == ibs.sdProbeEpoch {
 		return e, true
 	}
@@ -1065,6 +1084,7 @@ func (ibs *IntraBlockState) readSelfDestructMemo(addr accounts.Address) (bool, R
 	if ibs.sdProbe == nil {
 		ibs.sdProbe = make(map[accounts.Address]sdProbeEntry, 8)
 	}
+	mcHit(mcSD)
 	ibs.sdProbe[addr] = sdProbeEntry{epoch: ibs.sdProbeEpoch, res: res, destructed: destructed, ok: ok}
 	return destructed, res, ok
 }
@@ -1279,6 +1299,7 @@ func (ibs *IntraBlockState) committedAccount(addr accounts.Address) (*accounts.A
 	if ibs.committedBase == nil {
 		ibs.committedBase = make(map[accounts.Address]*accounts.Account)
 	}
+	mcHit(mcCB)
 	ibs.committedBase[addr] = acc
 	return acc, nil
 }
@@ -1286,6 +1307,7 @@ func (ibs *IntraBlockState) committedAccount(addr accounts.Address) (*accounts.A
 // SubBalance subtracts amount from the account associated with addr.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SubBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+	defer mcOp("SubBalance")()
 	if amount.IsZero() {
 		if addr == params.SystemAddress {
 			// Gnosis/AuRa keeps an empty system account even after Spurious Dragon.
@@ -1315,6 +1337,7 @@ func (ibs *IntraBlockState) SubBalance(addr accounts.Address, amount uint256.Int
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+	defer mcOp("SetBalance")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		amount := amount
 		fmt.Printf("%d (%d.%d) SetBalance %x, %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, amount.String())
@@ -1324,6 +1347,7 @@ func (ibs *IntraBlockState) SetBalance(addr accounts.Address, amount uint256.Int
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
+	defer mcOp("SetNonce")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetNonce %x, %d\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, nonce)
 	}
@@ -1385,6 +1409,7 @@ func printCode(c []byte) (int, string) {
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
+	defer mcOp("SetCode")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		lenc, cs := printCode(code)
 		fmt.Printf("%d (%d.%d) SetCode %x, %d: %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, lenc, cs)
@@ -1566,6 +1591,7 @@ func (ibs *IntraBlockState) Incarnation() int {
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) SetState(addr accounts.Address, key accounts.StorageKey, value uint256.Int) error {
+	defer mcOp("SetState")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetState %x, %x=%s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, key, value.Hex())
 	}
@@ -1638,6 +1664,7 @@ func (ibs *IntraBlockState) SetIncarnation(addr accounts.Address, incarnation ui
 }
 
 func (ibs *IntraBlockState) GetIncarnation(addr accounts.Address) (uint64, error) {
+	defer mcOp("GetIncarnation")()
 	incarnation, _, _, err := readIncarnation(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -1652,6 +1679,7 @@ func (ibs *IntraBlockState) GetIncarnation(addr accounts.Address) (uint64, error
 // the balance is left untouched (EIP-8246) and only cleared at finalization if
 // the account ends up empty.
 func (ibs *IntraBlockState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
+	defer mcOp("Selfdestruct")()
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ibs.blockNum, ibs.txIndex, ibs.version, addr)
 	}
@@ -1729,6 +1757,7 @@ func (ibs *IntraBlockState) ContractCreatedInTx(addr accounts.Address) bool {
 
 // Used for EIP-6780
 func (ibs *IntraBlockState) IsNewContract(addr accounts.Address) (bool, error) {
+	defer mcOp("IsNewContract")()
 	if !ibs.createdThisTx(addr) {
 		return false, nil
 	}
@@ -1756,11 +1785,13 @@ func (ibs *IntraBlockState) createdThisTx(addr accounts.Address) bool {
 // adds the change to the journal so that it can be rolled back
 // to its previous value if there is a revert.
 func (ibs *IntraBlockState) SetTransientState(addr accounts.Address, key *TransientKey, value *uint256.Int) {
+	defer mcOp("SetTransientState")()
 	ibs.transientStorage.Set(ibs.journal, addr, key, value)
 }
 
 // GetTransientState gets transient storage for a given account.
 func (ibs *IntraBlockState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
+	defer mcOp("GetTransientState")()
 	return ibs.transientStorage.Get(addr, key)
 }
 
@@ -1976,11 +2007,13 @@ func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreatio
 //
 // Carrying over the balance ensures that Ether doesn't disappear.
 func (ibs *IntraBlockState) CreateAccount(addr accounts.Address, contractCreation bool) (err error) {
+	defer mcOp("CreateAccount")()
 	return ibs.createAccount(addr, contractCreation)
 }
 
 // Snapshot returns an identifier for the current revision of the state.
 func (ibs *IntraBlockState) PushSnapshot() int {
+	defer mcOp("PushSnapshot")()
 	return ibs.revisions.snapshot(ibs.journal, len(ibs.logs.entries))
 }
 
@@ -1990,6 +2023,7 @@ func (ibs *IntraBlockState) PopSnapshot(snapshot int) {
 
 // RevertToSnapshot reverts all state changes made since the given revision.
 func (ibs *IntraBlockState) RevertToSnapshot(revid int, err error) {
+	defer mcOp("RevertToSnapshot")()
 	var traced bool
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TracingAccounts()) {
 		for addr := range ibs.journal.dirties {
@@ -2041,6 +2075,7 @@ func (ibs *IntraBlockState) BurnSelfDestructs() {
 // returns a detached committable snapshot. The EIP-161 filtering reads pre-tx state,
 // so it returns the IBS state read error, which ResetIO would clear.
 func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
+	defer mcOp("FinalizedWrites")()
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
@@ -2405,6 +2440,7 @@ func (ibs *IntraBlockState) Prepare(rules *chain.Rules, sender, coinbase account
 
 // AddAddressToAccessList adds the given address to the access list
 func (ibs *IntraBlockState) AddAddressToAccessList(addr accounts.Address) (addrMod bool) {
+	defer mcOp("AddAddressToAccessList")()
 	addrMod = ibs.accessList.AddAddress(addr)
 	if addrMod {
 		ibs.journal.accessListAddAccountChange(addr)
@@ -2414,6 +2450,7 @@ func (ibs *IntraBlockState) AddAddressToAccessList(addr accounts.Address) (addrM
 
 // AddSlotToAccessList adds the given (address, slot)-tuple to the access list
 func (ibs *IntraBlockState) AddSlotToAccessList(addr accounts.Address, slot accounts.StorageKey) (addrMod, slotMod bool) {
+	defer mcOp("AddSlotToAccessList")()
 	addrMod, slotMod = ibs.accessList.AddSlot(addr, slot)
 	if addrMod {
 		// In practice, this should not happen, since there is no way to enter the
@@ -2430,10 +2467,12 @@ func (ibs *IntraBlockState) AddSlotToAccessList(addr accounts.Address, slot acco
 
 // AddressInAccessList returns true if the given address is in the access list.
 func (ibs *IntraBlockState) AddressInAccessList(addr accounts.Address) bool {
+	defer mcOp("AddressInAccessList")()
 	return ibs.accessList.ContainsAddress(addr)
 }
 
 func (ibs *IntraBlockState) SlotInAccessList(addr accounts.Address, slot accounts.StorageKey) (addressPresent bool, slotPresent bool) {
+	defer mcOp("SlotInAccessList")()
 	return ibs.accessList.Contains(addr, slot)
 }
 
@@ -2441,10 +2480,12 @@ func (ibs *IntraBlockState) SlotInAccessList(addr accounts.Address, slot account
 // is warm; false means unknown — callers must fall back to AddSlotToAccessList.
 // It stays cheap enough to inline at every SLOAD/SSTORE gas-charge site.
 func (ibs *IntraBlockState) SlotKnownWarm(addr accounts.Address, slot accounts.StorageKey) bool {
+	defer mcOp("SlotKnownWarm")()
 	return ibs.accessList.lastSlots != nil && ibs.accessList.lastAddr == addr && slot == ibs.accessList.lastWarmSlot
 }
 
 func (ibs *IntraBlockState) MarkAddressAccess(addr accounts.Address, revertable bool) {
+	defer mcOp("MarkAddressAccess")()
 	if !ibs.recordAccess {
 		return
 	}

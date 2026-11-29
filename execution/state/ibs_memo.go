@@ -43,6 +43,7 @@ func wsMemoGet[T any](ws *WriteSet, src map[accounts.Address]*VersionedWrite[T],
 	if m.known&bit != 0 {
 		return (*VersionedWrite[T])(m.ptr[p]), m.has&bit != 0
 	}
+	mcHit(mcWS)
 	vw, ok := src[addr]
 	m.known |= bit
 	if ok {
@@ -83,11 +84,13 @@ func (ws *WriteSet) mGetCodeSize(addr accounts.Address) (*VersionedWrite[int], b
 func (ws *WriteSet) mGetStorage(addr accounts.Address, key accounts.StorageKey) (*VersionedWrite[uint256.Int], bool) {
 	m := ws.memoFor(addr)
 	if !m.innerKnown {
+		mcHit(mcWSst)
 		m.inner, m.innerKnown = ws.storage[addr], true
 	}
 	if m.inner == nil {
 		return nil, false
 	}
+	mcHit(mcWSst)
 	vw, ok := m.inner[key]
 	return vw, ok
 }
@@ -156,6 +159,7 @@ func rsMemoGet[T any](s *ReadSet, src map[accounts.Address]VersionedRead[T], add
 	if m.known&bit != 0 && m.has&bit == 0 {
 		return VersionedRead[T]{}, false
 	}
+	mcHit(mcRS)
 	tr, ok := src[addr]
 	m.known |= bit
 	if ok {
@@ -196,11 +200,13 @@ func (s *ReadSet) mGetCodeSize(addr accounts.Address) (VersionedRead[int], bool)
 func (s *ReadSet) mGetStorage(addr accounts.Address, key accounts.StorageKey) (VersionedRead[uint256.Int], bool) {
 	m := s.memoFor(addr)
 	if !m.innerKnown {
+		mcHit(mcRSst)
 		m.inner, m.innerKnown = s.storage[addr], true
 	}
 	if m.inner == nil {
 		return VersionedRead[uint256.Int]{}, false
 	}
+	mcHit(mcRSst)
 	tr, ok := m.inner[key]
 	return tr, ok
 }
@@ -231,6 +237,7 @@ func (j *journal) isDirty(addr accounts.Address) bool {
 	if j.memoValid && j.memoAddr == addr {
 		return j.memoDirty
 	}
+	mcHit(mcJ)
 	_, d := j.dirties[addr]
 	j.memoAddr, j.memoDirty, j.memoValid = addr, d, true
 	return d
@@ -240,6 +247,7 @@ func (ibs *IntraBlockState) committedBaseGet(addr accounts.Address) (*accounts.A
 	if ibs.cbMemoValid && ibs.cbMemoAddr == addr {
 		return ibs.cbMemoAcc, true
 	}
+	mcHit(mcCB)
 	acc, ok := ibs.committedBase[addr]
 	if ok {
 		ibs.cbMemoAddr, ibs.cbMemoAcc, ibs.cbMemoValid = addr, acc, true

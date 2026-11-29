@@ -163,6 +163,7 @@ func (s *ReadSet) clearForReuse() {
 		held := 0
 		for addr, inner := range s.storage {
 			if len(inner) == 0 {
+				mcHit(mcRS)
 				delete(s.storage, addr)
 				delete(s.slotMapPeak, addr)
 				continue
@@ -193,6 +194,7 @@ func readSetPut[T any](m *map[accounts.Address]VersionedRead[T], addr accounts.A
 	if *m == nil {
 		*m = make(map[accounts.Address]VersionedRead[T])
 	}
+	mcHit(mcRS)
 	(*m)[addr] = tr
 }
 
@@ -246,64 +248,78 @@ func (s *ReadSet) SetStorage(addr accounts.Address, key accounts.StorageKey, tr 
 	if s.storage == nil {
 		s.storage = make(map[accounts.Address]map[accounts.StorageKey]VersionedRead[uint256.Int])
 	}
+	mcHit(mcRSst)
 	inner := s.storage[addr]
 	if inner == nil {
 		inner = make(map[accounts.StorageKey]VersionedRead[uint256.Int])
+		mcHit(mcRSst)
 		s.storage[addr] = inner
 	}
+	mcHit(mcRSst)
 	inner[key] = tr
 }
 
 func (s *ReadSet) GetAddress(addr accounts.Address) (VersionedRead[AccountView], bool) {
+	mcHit(mcRS)
 	tr, ok := s.address[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetBalance(addr accounts.Address) (VersionedRead[uint256.Int], bool) {
+	mcHit(mcRS)
 	tr, ok := s.balance[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetNonce(addr accounts.Address) (VersionedRead[uint64], bool) {
+	mcHit(mcRS)
 	tr, ok := s.nonce[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetIncarnation(addr accounts.Address) (VersionedRead[uint64], bool) {
+	mcHit(mcRS)
 	tr, ok := s.incarnation[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetSelfDestruct(addr accounts.Address) (VersionedRead[bool], bool) {
+	mcHit(mcRS)
 	tr, ok := s.selfDestruct[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetCreateContract(addr accounts.Address) (VersionedRead[bool], bool) {
+	mcHit(mcRS)
 	tr, ok := s.createContract[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetCode(addr accounts.Address) (VersionedRead[accounts.Code], bool) {
+	mcHit(mcRS)
 	tr, ok := s.code[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetCodeHash(addr accounts.Address) (VersionedRead[accounts.CodeHash], bool) {
+	mcHit(mcRS)
 	tr, ok := s.codeHash[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetCodeSize(addr accounts.Address) (VersionedRead[int], bool) {
+	mcHit(mcRS)
 	tr, ok := s.codeSize[addr]
 	return tr, ok
 }
 
 func (s *ReadSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (VersionedRead[uint256.Int], bool) {
+	mcHit(mcRSst)
 	inner := s.storage[addr]
 	if inner == nil {
 		return VersionedRead[uint256.Int]{}, false
 	}
+	mcHit(mcRSst)
 	tr, ok := inner[key]
 	return tr, ok
 }
@@ -315,37 +331,48 @@ func (s *ReadSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (Ve
 func (s *ReadSet) getHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey) (ReadHeader, bool) {
 	switch path {
 	case AddressPath:
+		mcHit(mcRS)
 		tr, ok := s.address[addr]
 		return tr.ReadHeader, ok
 	case BalancePath:
+		mcHit(mcRS)
 		tr, ok := s.balance[addr]
 		return tr.ReadHeader, ok
 	case NoncePath:
+		mcHit(mcRS)
 		tr, ok := s.nonce[addr]
 		return tr.ReadHeader, ok
 	case IncarnationPath:
+		mcHit(mcRS)
 		tr, ok := s.incarnation[addr]
 		return tr.ReadHeader, ok
 	case SelfDestructPath:
+		mcHit(mcRS)
 		tr, ok := s.selfDestruct[addr]
 		return tr.ReadHeader, ok
 	case CreateContractPath:
+		mcHit(mcRS)
 		tr, ok := s.createContract[addr]
 		return tr.ReadHeader, ok
 	case CodePath:
+		mcHit(mcRS)
 		tr, ok := s.code[addr]
 		return tr.ReadHeader, ok
 	case CodeHashPath:
+		mcHit(mcRS)
 		tr, ok := s.codeHash[addr]
 		return tr.ReadHeader, ok
 	case CodeSizePath:
+		mcHit(mcRS)
 		tr, ok := s.codeSize[addr]
 		return tr.ReadHeader, ok
 	case StoragePath:
+		mcHit(mcRSst)
 		inner := s.storage[addr]
 		if inner == nil {
 			return ReadHeader{}, false
 		}
+		mcHit(mcRSst)
 		tr, ok := inner[key]
 		return tr.ReadHeader, ok
 	}
@@ -356,33 +383,43 @@ func (s *ReadSet) getHeader(addr accounts.Address, path AccountPath, key account
 // A whole-account lifecycle write depends on such a reader regardless of which field
 // it read (see HasReadDep / AffectsAccountLifecycle).
 func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
+	mcHit(mcRS)
 	if _, ok := s.address[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.balance[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.nonce[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.incarnation[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.selfDestruct[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.createContract[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.code[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.codeHash[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
+	mcHit(mcRSst)
 	if _, ok := s.storage[addr]; ok {
 		return true
 	}
@@ -444,9 +481,11 @@ func (s *ReadSet) ScanAddr(addr accounts.Address, fn func(path AccountPath, key 
 		scanAddrPath(s.code, addr, CodePath, fn) +
 		scanAddrPath(s.codeHash, addr, CodeHashPath, fn) +
 		scanAddrPath(s.codeSize, addr, CodeSizePath, fn)
+	mcHit(mcRSst)
 	if inner, ok := s.storage[addr]; ok {
 		for k, tr := range inner {
 			fn(StoragePath, k, &tr.ReadHeader)
+			mcHit(mcRSst)
 			inner[k] = tr
 			n++
 		}
@@ -456,33 +495,43 @@ func (s *ReadSet) ScanAddr(addr accounts.Address, fn func(path AccountPath, key 
 
 // hasAddr reports whether any path has an entry for addr.
 func (s *ReadSet) hasAddr(addr accounts.Address) bool {
+	mcHit(mcRS)
 	if _, ok := s.address[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.balance[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.nonce[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.incarnation[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.selfDestruct[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.createContract[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.code[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.codeHash[addr]; ok {
 		return true
 	}
+	mcHit(mcRS)
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
+	mcHit(mcRSst)
 	_, ok := s.storage[addr]
 	return ok
 }
@@ -490,15 +539,25 @@ func (s *ReadSet) hasAddr(addr accounts.Address) bool {
 // Delete removes every path entry for addr.
 func (s *ReadSet) Delete(addr accounts.Address) {
 	s.bump()
+	mcHit(mcRS)
 	delete(s.address, addr)
+	mcHit(mcRS)
 	delete(s.balance, addr)
+	mcHit(mcRS)
 	delete(s.nonce, addr)
+	mcHit(mcRS)
 	delete(s.incarnation, addr)
+	mcHit(mcRS)
 	delete(s.selfDestruct, addr)
+	mcHit(mcRS)
 	delete(s.createContract, addr)
+	mcHit(mcRS)
 	delete(s.code, addr)
+	mcHit(mcRS)
 	delete(s.codeHash, addr)
+	mcHit(mcRS)
 	delete(s.codeSize, addr)
+	mcHit(mcRS)
 	delete(s.storage, addr)
 }
 
@@ -1162,6 +1221,7 @@ func writeSetPut[T any](m *map[accounts.Address]*VersionedWrite[T], addr account
 	if *m == nil {
 		*m = pool.get()
 	}
+	mcHit(mcWS)
 	(*m)[addr] = vw
 }
 
@@ -1215,11 +1275,14 @@ func (ws *WriteSet) SetStorage(addr accounts.Address, key accounts.StorageKey, v
 	if ws.storage == nil {
 		ws.storage = wsGetStorageOuter()
 	}
+	mcHit(mcWSst)
 	inner := ws.storage[addr]
 	if inner == nil {
 		inner = wsGetStorageInner()
+		mcHit(mcWSst)
 		ws.storage[addr] = inner
 	}
+	mcHit(mcWSst)
 	inner[key] = vw
 }
 
@@ -1320,9 +1383,11 @@ func (ws *WriteSet) zeroSameTxCreateDestructStorage() {
 		if !cc.Val {
 			continue
 		}
+		mcHit(mcWS)
 		if sd, ok := ws.selfDestruct[addr]; !ok || !sd.Val {
 			continue
 		}
+		mcHit(mcWSst)
 		if inner, ok := ws.storage[addr]; ok {
 			for _, vw := range inner {
 				vw.Val = uint256.Int{}
@@ -1346,16 +1411,20 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 
 	for addr := range addrs {
 		sd := false
+		mcHit(mcWS)
 		if vw, ok := ws.selfDestruct[addr]; ok {
 			out.SetSelfDestruct(addr, cloneVW(vw))
 			sd = vw.Val
 		}
+		mcHit(mcWS)
 		if vw, ok := ws.balance[addr]; ok {
 			out.SetBalance(addr, cloneVW(vw))
 		}
+		mcHit(mcWS)
 		if vw, ok := ws.incarnation[addr]; ok {
 			out.SetIncarnation(addr, cloneVW(vw))
 		}
+		mcHit(mcWSst)
 		if inner, ok := ws.storage[addr]; ok {
 			for k, vw := range inner {
 				out.SetStorage(addr, k, cloneVW(vw))
@@ -1364,10 +1433,12 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 		// CreateContract survives self-destruct: fee finalization and the BAL need
 		// the creation marker. ApplyWrites skips applying it under
 		// self-destruct, so keeping it here does not resurrect the account.
+		mcHit(mcWS)
 		if vw, ok := ws.createContract[addr]; ok {
 			out.SetCreateContract(addr, cloneVW(vw))
 		}
 		if !sd {
+			mcHit(mcWS)
 			if vw, ok := ws.address[addr]; ok {
 				c := cloneVW(vw)
 				if ws.cells != nil && c.Val != nil {
@@ -1375,15 +1446,19 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 				}
 				out.SetAddress(addr, c)
 			}
+			mcHit(mcWS)
 			if vw, ok := ws.nonce[addr]; ok {
 				out.SetNonce(addr, cloneVW(vw))
 			}
+			mcHit(mcWS)
 			if vw, ok := ws.code[addr]; ok {
 				out.SetCode(addr, cloneVW(vw))
 			}
+			mcHit(mcWS)
 			if vw, ok := ws.codeHash[addr]; ok {
 				out.SetCodeHash(addr, cloneVW(vw))
 			}
+			mcHit(mcWS)
 			if vw, ok := ws.codeSize[addr]; ok {
 				out.SetCodeSize(addr, cloneVW(vw))
 			}
@@ -1420,15 +1495,25 @@ func (ws *WriteSet) SetContractRemoval(addr accounts.Address, version Version) {
 
 func (ws *WriteSet) deleteAddr(addr accounts.Address) {
 	ws.bump()
+	mcHit(mcWS)
 	delete(ws.address, addr)
+	mcHit(mcWS)
 	delete(ws.balance, addr)
+	mcHit(mcWS)
 	delete(ws.nonce, addr)
+	mcHit(mcWS)
 	delete(ws.incarnation, addr)
+	mcHit(mcWS)
 	delete(ws.selfDestruct, addr)
+	mcHit(mcWS)
 	delete(ws.createContract, addr)
+	mcHit(mcWS)
 	delete(ws.code, addr)
+	mcHit(mcWS)
 	delete(ws.codeHash, addr)
+	mcHit(mcWS)
 	delete(ws.codeSize, addr)
+	mcHit(mcWS)
 	delete(ws.storage, addr)
 }
 
@@ -1452,24 +1537,31 @@ type createWriteSnapshot struct {
 func (ws *WriteSet) snapshotCreateFields(addr accounts.Address) *createWriteSnapshot {
 	ws.bump()
 	snap := &createWriteSnapshot{}
+	mcHit(mcWS)
 	if vw, ok := ws.address[addr]; ok {
 		snap.address = cloneVW(vw)
 	}
+	mcHit(mcWS)
 	if vw, ok := ws.balance[addr]; ok {
 		snap.balance = cloneVW(vw)
 	}
+	mcHit(mcWS)
 	if vw, ok := ws.nonce[addr]; ok {
 		snap.nonce = cloneVW(vw)
 	}
+	mcHit(mcWS)
 	if vw, ok := ws.incarnation[addr]; ok {
 		snap.incarnation = cloneVW(vw)
 	}
+	mcHit(mcWS)
 	if vw, ok := ws.selfDestruct[addr]; ok {
 		snap.selfDestruct = cloneVW(vw)
 	}
+	mcHit(mcWS)
 	if vw, ok := ws.createContract[addr]; ok {
 		snap.createContract = cloneVW(vw)
 	}
+	mcHit(mcWS)
 	if vw, ok := ws.codeHash[addr]; ok {
 		snap.codeHash = cloneVW(vw)
 	}
@@ -1481,12 +1573,19 @@ func (ws *WriteSet) snapshotCreateFields(addr accounts.Address) *createWriteSnap
 // fields creation writes are touched.
 func (ws *WriteSet) restoreCreateFields(addr accounts.Address, snap *createWriteSnapshot) {
 	ws.bump()
+	mcHit(mcWS)
 	delete(ws.address, addr)
+	mcHit(mcWS)
 	delete(ws.balance, addr)
+	mcHit(mcWS)
 	delete(ws.nonce, addr)
+	mcHit(mcWS)
 	delete(ws.incarnation, addr)
+	mcHit(mcWS)
 	delete(ws.selfDestruct, addr)
+	mcHit(mcWS)
 	delete(ws.createContract, addr)
+	mcHit(mcWS)
 	delete(ws.codeHash, addr)
 	if snap == nil {
 		return
@@ -1531,6 +1630,7 @@ func (ws *WriteSet) GetAddress(addr accounts.Address) (*VersionedWrite[*accounts
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.address[addr]
 	return vw, ok
 }
@@ -1539,6 +1639,7 @@ func (ws *WriteSet) GetBalance(addr accounts.Address) (*VersionedWrite[uint256.I
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.balance[addr]
 	return vw, ok
 }
@@ -1547,6 +1648,7 @@ func (ws *WriteSet) GetNonce(addr accounts.Address) (*VersionedWrite[uint64], bo
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.nonce[addr]
 	return vw, ok
 }
@@ -1555,6 +1657,7 @@ func (ws *WriteSet) GetIncarnation(addr accounts.Address) (*VersionedWrite[uint6
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.incarnation[addr]
 	return vw, ok
 }
@@ -1563,6 +1666,7 @@ func (ws *WriteSet) GetSelfDestruct(addr accounts.Address) (*VersionedWrite[bool
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.selfDestruct[addr]
 	return vw, ok
 }
@@ -1571,6 +1675,7 @@ func (ws *WriteSet) GetCreateContract(addr accounts.Address) (*VersionedWrite[bo
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.createContract[addr]
 	return vw, ok
 }
@@ -1579,6 +1684,7 @@ func (ws *WriteSet) GetCode(addr accounts.Address) (*VersionedWrite[accounts.Cod
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.code[addr]
 	return vw, ok
 }
@@ -1587,6 +1693,7 @@ func (ws *WriteSet) GetCodeHash(addr accounts.Address) (*VersionedWrite[accounts
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.codeHash[addr]
 	return vw, ok
 }
@@ -1595,6 +1702,7 @@ func (ws *WriteSet) GetCodeSize(addr accounts.Address) (*VersionedWrite[int], bo
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWS)
 	vw, ok := ws.codeSize[addr]
 	return vw, ok
 }
@@ -1603,10 +1711,12 @@ func (ws *WriteSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (
 	if ws == nil {
 		return nil, false
 	}
+	mcHit(mcWSst)
 	inner := ws.storage[addr]
 	if inner == nil {
 		return nil, false
 	}
+	mcHit(mcWSst)
 	vw, ok := inner[key]
 	return vw, ok
 }
@@ -1931,12 +2041,14 @@ func (ws *WriteSet) DelCodeSize(addr accounts.Address) {
 
 func (ws *WriteSet) DelStorage(addr accounts.Address, key accounts.StorageKey) {
 	ws.bump()
+	mcHit(mcWSst)
 	inner := ws.storage[addr]
 	if inner == nil {
 		return
 	}
 	delCell(ws, inner, key, releaseVWStorage)
 	if len(inner) == 0 {
+		mcHit(mcWS)
 		delete(ws.storage, addr)
 	}
 }
@@ -1945,6 +2057,7 @@ func (ws *WriteSet) DelStorage(addr accounts.Address, key accounts.StorageKey) {
 // existing per-path entry.  No-op when no entry exists for addr.
 func (ws *WriteSet) updateBalance(addr accounts.Address, val uint256.Int, deleted bool) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.balance[addr]; ok {
 		vw.Val = val
 		vw.valStatus = ValueChanged
@@ -1961,7 +2074,9 @@ func (ws *WriteSet) balanceDeleted(addr accounts.Address) bool {
 
 func (ws *WriteSet) updateStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
 	ws.bump()
+	mcHit(mcWSst)
 	if inner := ws.storage[addr]; inner != nil {
+		mcHit(mcWSst)
 		if vw, ok := inner[key]; ok {
 			vw.Val = val
 			// A journal revert restores an earlier value; re-stamp against the
@@ -1974,6 +2089,7 @@ func (ws *WriteSet) updateStorage(addr accounts.Address, key accounts.StorageKey
 
 func (ws *WriteSet) updateNonce(addr accounts.Address, val uint64) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.nonce[addr]; ok {
 		vw.Val = val
 	}
@@ -1981,6 +2097,7 @@ func (ws *WriteSet) updateNonce(addr accounts.Address, val uint64) {
 
 func (ws *WriteSet) updateIncarnation(addr accounts.Address, val uint64) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.incarnation[addr]; ok {
 		vw.Val = val
 	}
@@ -1988,6 +2105,7 @@ func (ws *WriteSet) updateIncarnation(addr accounts.Address, val uint64) {
 
 func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.selfDestruct[addr]; ok {
 		vw.Val = val
 	}
@@ -1995,6 +2113,7 @@ func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
 
 func (ws *WriteSet) updateCode(addr accounts.Address, val accounts.Code) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.code[addr]; ok {
 		vw.Val = val
 	}
@@ -2002,6 +2121,7 @@ func (ws *WriteSet) updateCode(addr accounts.Address, val accounts.Code) {
 
 func (ws *WriteSet) updateCodeHash(addr accounts.Address, val accounts.CodeHash) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.codeHash[addr]; ok {
 		vw.Val = val
 	}
@@ -2009,6 +2129,7 @@ func (ws *WriteSet) updateCodeHash(addr accounts.Address, val accounts.CodeHash)
 
 func (ws *WriteSet) updateCodeSize(addr accounts.Address, val int) {
 	ws.bump()
+	mcHit(mcWS)
 	if vw, ok := ws.codeSize[addr]; ok {
 		vw.Val = val
 	}
@@ -2410,34 +2531,45 @@ func (ws *WriteSet) hasHeader(h WriteHeader) bool {
 	}
 	switch h.Path {
 	case AddressPath:
+		mcHit(mcWS)
 		_, ok := ws.address[h.Address]
 		return ok
 	case BalancePath:
+		mcHit(mcWS)
 		_, ok := ws.balance[h.Address]
 		return ok
 	case NoncePath:
+		mcHit(mcWS)
 		_, ok := ws.nonce[h.Address]
 		return ok
 	case IncarnationPath:
+		mcHit(mcWS)
 		_, ok := ws.incarnation[h.Address]
 		return ok
 	case SelfDestructPath:
+		mcHit(mcWS)
 		_, ok := ws.selfDestruct[h.Address]
 		return ok
 	case CreateContractPath:
+		mcHit(mcWS)
 		_, ok := ws.createContract[h.Address]
 		return ok
 	case CodePath:
+		mcHit(mcWS)
 		_, ok := ws.code[h.Address]
 		return ok
 	case CodeHashPath:
+		mcHit(mcWS)
 		_, ok := ws.codeHash[h.Address]
 		return ok
 	case CodeSizePath:
+		mcHit(mcWS)
 		_, ok := ws.codeSize[h.Address]
 		return ok
 	case StoragePath:
+		mcHit(mcWSst)
 		if inner, ok := ws.storage[h.Address]; ok {
+			mcHit(mcWSst)
 			_, ok := inner[h.Key]
 			return ok
 		}
@@ -2532,11 +2664,13 @@ func (ws *WriteSet) StripBalanceWrite(addr accounts.Address, readSet ReadSet) (s
 	if ws == nil || addr.IsNil() {
 		return
 	}
+	mcHit(mcWS)
 	bw, hasWrite := ws.balance[addr]
 	if !readSet.hasAddr(addr) {
 		// TX didn't read this address — no delta to compute. Still strip the
 		// write to prevent stale cache pollution.
 		if hasWrite {
+			mcHit(mcWS)
 			delete(ws.balance, addr)
 		}
 		return
@@ -2547,6 +2681,7 @@ func (ws *WriteSet) StripBalanceWrite(addr accounts.Address, readSet ReadSet) (s
 	}
 	staleRead := balRead.Val
 	staleWrite := bw.Val
+	mcHit(mcWS)
 	delete(ws.balance, addr)
 	if staleWrite.Gt(&staleRead) {
 		delta.Sub(&staleWrite, &staleRead)
@@ -3382,6 +3517,7 @@ func (s ReadSet) DependsOnAt(ws *WriteSet, addr accounts.Address) bool {
 	if ws == nil {
 		return false
 	}
+	mcHit(mcRSst)
 	if anyCommonKey(ws.storage[addr], s.storage[addr]) {
 		return true
 	}
@@ -3504,27 +3640,37 @@ func GetDep(deps *VersionedIO) map[int]map[int]bool {
 }
 
 func (ws *WriteSet) createdEmpty(addr accounts.Address) bool {
+	mcHit(mcWS)
 	created, ok := ws.address[addr]
 	if !ok || created.Val == nil {
 		return false
 	}
 	account := *created.Val
+	mcHit(mcWS)
 	if written, ok := ws.balance[addr]; ok {
 		account.Balance = written.Val
 	}
+	mcHit(mcWS)
 	if written, ok := ws.nonce[addr]; ok {
 		account.Nonce = written.Val
 	}
+	mcHit(mcWS)
 	if written, ok := ws.codeHash[addr]; ok {
 		account.CodeHash = written.Val
 	}
 	if !account.Empty() {
 		return false
 	}
+	mcHit(mcWS)
 	_, hasCode := ws.code[addr]
+	mcHit(mcWS)
 	_, hasIncarnation := ws.incarnation[addr]
+	mcHit(mcWS)
 	_, destroyed := ws.selfDestruct[addr]
+	mcHit(mcWS)
 	_, createdContract := ws.createContract[addr]
+	mcHit(mcWS)
 	_, hasCodeSize := ws.codeSize[addr]
+	mcHit(mcWSst)
 	return !hasCode && !hasIncarnation && !destroyed && !createdContract && !hasCodeSize && len(ws.storage[addr]) == 0
 }
