@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/changeset"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/chain"
@@ -1377,6 +1378,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 }
 
 func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
+	execctx.SetSlotOracleBlock(be.blockNum)
 	if be.execStarted.IsZero() && be.versionMap.HasBAL {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
 		if first := be.tasks[0]; first.IsHistoric() {

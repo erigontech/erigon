@@ -1491,9 +1491,19 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		getOpts = getOpts.WithBuf(opts.buf)
 	}
 
-	v, step, err = tx.GetLatest(domain, k, getOpts)
-	if err != nil {
-		return nil, 0, fmt.Errorf("storage %x read error: %w", k, err)
+	slotStub := domain == kv.StorageDomain && maxStep == kv.NoStepBound
+	served := false
+	if slotStub && slotOracle != nil {
+		v, step, served = slotOracleGet(k)
+	}
+	if !served {
+		v, step, err = tx.GetLatest(domain, k, getOpts)
+		if err != nil {
+			return nil, 0, fmt.Errorf("storage %x read error: %w", k, err)
+		}
+		if slotStub && slotRec != nil {
+			slotRec.add(k, v, step)
+		}
 	}
 	if domain == kv.CommitmentDomain && sd.commitmentV3 {
 		v = bytes.Clone(v)
