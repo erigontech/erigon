@@ -858,6 +858,7 @@ func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uin
 // generation, else the read is torn across entities.
 func (d *Domain) initFilesRo(dt *DomainRoTx, ht *HistoryRoTx, iit *InvertedIndexRoTx, dv *domainVisible, hf visibleFiles, hiv *iiVisible) {
 	d.History.initFilesRo(ht, iit, hf, hiv)
+	ht.domainFilesEnd = dv.files.EndTxNum()
 	dt.name = d.Name
 	dt.stepSize = d.stepSize
 	dt.d = d
@@ -1785,6 +1786,9 @@ func (dt *DomainRoTx) GetAsOf(key []byte, txNum uint64, roTx kv.Tx) ([]byte, boo
 		// we need to dereference commitment keys to get actual value. DomainRoTx itself does not have
 		// pointers to storage and account domains to do the reference. Aggregator tx must be called instead
 		return nil, false, nil
+	}
+	if gap, err := dt.ht.inFilesDBGap(txNum, roTx); err != nil || gap {
+		return nil, false, err
 	}
 	var ok bool
 	v, _, ok, err = dt.GetLatest(key, roTx)

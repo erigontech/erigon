@@ -1017,6 +1017,10 @@ type HistoryRoTx struct {
 	valsCDup kv.CursorDupSort
 
 	_bufTs []byte
+
+	domainFilesEnd uint64
+	dbStart        uint64
+	dbStartRead    bool
 }
 
 func (h *History) beginForTests() *HistoryRoTx {
@@ -1320,8 +1324,31 @@ func (ht *HistoryRoTx) HistorySeek(key []byte, txNum uint64, roTx kv.Tx) ([]byte
 	if ok {
 		return v, true, nil
 	}
-
+	if gap, err := ht.inFilesDBGap(txNum, roTx); err != nil || gap {
+		return nil, false, err
+	}
 	return ht.historySeekInDB(key, txNum, roTx)
+}
+
+// inFilesDBGap reports that a read at txNum, past what the files answer, would reach txNums that neither the files nor the DB hold.
+func (ht *HistoryRoTx) inFilesDBGap(txNum uint64, tx kv.Tx) (bool, error) {
+	filesEnd := ht.iit.files.EndTxNum()
+	if ht.h.HistoryDisabled || ht.h.SnapshotsDisabled || filesEnd >= ht.domainFilesEnd {
+		return false, nil
+	}
+	if !ht.dbStartRead {
+		// The DB holds every change after the values files, and below them only what pruning left, from the first row on.
+		ht.dbStart = ht.domainFilesEnd
+		first, err := kv.FirstKey(tx, ht.iit.ii.KeysTable)
+		if err != nil {
+			return false, err
+		}
+		if len(first) > 0 {
+			ht.dbStart = min(ht.dbStart, binary.BigEndian.Uint64(first))
+		}
+		ht.dbStartRead = true
+	}
+	return max(txNum, filesEnd) < ht.dbStart, nil
 }
 
 func (ht *HistoryRoTx) valsCursor(tx kv.Tx) (c kv.Cursor, err error) {

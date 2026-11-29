@@ -2787,6 +2787,9 @@ func (at *AggregatorRoTx) GetAsOf(name kv.Domain, k []byte, ts uint64, tx kv.Tx)
 	if err != nil || ok {
 		return v, ok, err
 	}
+	if gap, err := at.d[name].ht.inFilesDBGap(ts, tx); err != nil || gap {
+		return nil, false, err
+	}
 	v, _, ok, err = at.GetLatest(name, k, tx, kv.GetLatestOptions{})
 	return v, ok, err
 }
