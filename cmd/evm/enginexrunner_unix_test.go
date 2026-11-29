@@ -45,6 +45,7 @@ func TestLoadEngineXGroupsReadsAPipeOnce(t *testing.T) {
 	groups, total, err := loadEngineXGroups(fifo, regexp.MustCompile(""))
 	require.NoError(t, err)
 	require.Equal(t, 1, total)
+	require.NotEmpty(t, groups)
 	require.NoError(t, dir.RemoveFile(fifo))
 	for _, tests := range groups {
 		def, err := tests[0].definition()
