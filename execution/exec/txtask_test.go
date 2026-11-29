@@ -183,7 +183,7 @@ type logEmittingFinalizeEngine struct {
 	failAt   int
 }
 
-func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -372,26 +372,26 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 			armed := false
 			reader := failingAccountReader{state.NewNoopReader(), sender, slotOwner, &armed, want}
 			versionMap := state.NewVersionMap(nil)
-			ibs := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, reader), versionMap)
-			defer ibs.Close()
-			ibs.WithTxContext(1, txIndex)
+			ts := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, reader), versionMap)
+			defer ts.Close()
+			ts.WithTxContext(1, txIndex)
 
 			// A storage-only write carries no balance, nonce or code hash, so only
 			// FinalizedWrites reads the account, to decide EIP-161 removal; that base read fails.
-			require.NoError(t, ibs.SetState(slotOwner, accounts.InternKey(common.HexToHash("0x07")), *uint256.NewInt(9)))
-			require.NoError(t, ibs.StateReadError())
+			require.NoError(t, ts.SetState(slotOwner, accounts.InternKey(common.HexToHash("0x07")), *uint256.NewInt(9)))
+			require.NoError(t, ts.StateReadError())
 			armed = true
 
 			engine := ethash.NewFaker()
 			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, Coinbase: common.HexToAddress("0xcc")}
 			getHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
 			blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.InternAddress(header.Coinbase), config)
-			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
 
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 			txn.SetSender(sender)
 			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}, TxNum: 1, TxIndex: txIndex}
-			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{})
+			result := task.Execute(evm, engine, nil, ts, config, nil, datadir.Dirs{})
 
 			require.ErrorIs(t, result.Err, want)
 			require.True(t, result.Operational)

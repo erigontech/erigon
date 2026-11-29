@@ -115,45 +115,45 @@ func TestCrossBlockTimingRace(t *testing.T) {
 	// The base reader points at domains, which still have zero balance.
 	baseReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	bufferedRdr := state.NewBufferedReader(rs, baseReader)
-	ibsN1 := state.New(bufferedRdr)
-	defer ibsN1.Close()
+	tsN1 := state.New(bufferedRdr)
+	defer tsN1.Close()
 
 	// Must read block N's value from rs.accounts, not stale domains.
-	gotBal, err := ibsN1.GetBalance(addr)
+	gotBal, err := tsN1.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), gotBal.Uint64(),
 		"block N+1 worker must read block N's balance from rs.accounts before domain apply")
 
-	gotNonce, err := ibsN1.GetNonce(addr)
+	gotNonce, err := tsN1.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), gotNonce,
 		"block N+1 worker must read block N's nonce from rs.accounts before domain apply")
 
 	// Sanity check: a plain domain reader (no buffering) still sees zero —
 	// the timing hole is real without rs.accounts.
-	ibsRaw := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsRaw.Close()
-	rawBal, err := ibsRaw.GetBalance(addr)
+	tsRaw := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	defer tsRaw.Close()
+	rawBal, err := tsRaw.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), rawBal.Uint64(),
 		"plain domain reader must NOT see block N's balance yet (the timing hole)")
 
 	// Simulate ApplyStateWrites completing (domain apply catches up).
-	ibsApply := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibsApply.WithTxContext(1, 0)
-	err = ibsApply.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified)
+	tsApply := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	tsApply.WithTxContext(1, 0)
+	err = tsApply.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibsApply.SetNonce(addr, 7, tracing.NonceChangeUnspecified)
+	err = tsApply.SetNonce(addr, 7, tracing.NonceChangeUnspecified)
 	require.NoError(t, err)
-	writes, err := ibsApply.FinalizedWrites(&chain.Rules{})
+	writes, err := tsApply.FinalizedWrites(&chain.Rules{})
 	require.NoError(t, err)
 	require.NoError(t, state.ApplyWrites(writes, domains, tx, 0, 1, false))
-	ibsApply.Close()
+	tsApply.Close()
 
 	// After domain apply, plain reader must see the correct value.
-	ibsRawAfter := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsRawAfter.Close()
-	rawBalAfter, err := ibsRawAfter.GetBalance(addr)
+	tsRawAfter := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	defer tsRawAfter.Close()
+	rawBalAfter, err := tsRawAfter.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), rawBalAfter.Uint64(),
 		"after domain apply, plain reader must see block N's balance")
@@ -165,7 +165,7 @@ func TestCrossBlockTimingRace(t *testing.T) {
 //
 // This is a regression guard: the accumulator must receive state-diff
 // notifications for the txpool regardless of which finalize path produced
-// the writes (legacy IBS path or direct finalizeTx path).
+// the writes (legacy TransactionState path or direct finalizeTx path).
 func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires mdbx")

@@ -46,9 +46,9 @@ func TestFrameGasUsageRevert(t *testing.T) {
 			{name: "exceptional halt", ending: []byte{byte(INVALID)}, execution: 200_000},
 		} {
 			t.Run(typ.String()+"/"+tc.name, func(t *testing.T) {
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
-				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 				initial := mdgas.MdGas{Execution: 200_000, State: params.StateGasPerStorageSet / 2}
 				code := append([]byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}, tc.ending...)
 				var remaining mdgas.MdGas
@@ -58,7 +58,7 @@ func TestFrameGasUsageRevert(t *testing.T) {
 					_, _, remaining, used, err = evm.Create(accounts.ZeroAddress, code, initial, uint256.Int{}, nil, false)
 				} else {
 					address := accounts.InternAddress(common.HexToAddress("0x1000"))
-					require.NoError(t, ibs.SetCode(address, code, tracing.CodeChangeUnspecified))
+					require.NoError(t, ts.SetCode(address, code, tracing.CodeChangeUnspecified))
 					_, remaining, used, err = evm.CallCode(accounts.ZeroAddress, address, nil, initial, uint256.Int{})
 				}
 				require.Error(t, err)
@@ -178,13 +178,13 @@ func TestEVMFitsItsSizeClass(t *testing.T) {
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	t.Parallel()
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
 	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
 	call := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP)}
-	require.NoError(t, ibs.SetCode(caller, append(call, call...), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(callee, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(caller, append(call, call...), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(callee, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
 
 	var nested []*CallContext
 	var parked []*CallContext
@@ -199,7 +199,7 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 			nested = append(nested, scope.(*CallContext))
 		}
 	}}
-	evm = NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
+	evm = NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
 	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.Len(t, nested, 2)
@@ -213,15 +213,15 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 func TestCreateCollisionCheckOfAnAbsentAccountReadsOnlyExistence(t *testing.T) {
 	t.Parallel()
 
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-	defer ibs.Close()
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+	defer ts.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 
 	collision, err := evm.hasCreateCollision(addr)
 	require.NoError(t, err)
 	require.False(t, collision)
-	reads := ibs.Reads()
+	reads := ts.Reads()
 	_, nonceRead := reads.GetNonce(addr)
 	_, codeHashRead := reads.GetCodeHash(addr)
 	require.False(t, nonceRead || codeHashRead, "an absent account needs no nonce or code hash read")
@@ -271,14 +271,14 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	vm.WriteCode(callee, v0, accounts.NewCode(code), true)
 	vm.WriteCodeSize(callee, v0, len(code), true)
 
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), vm)
-	defer ibs.Close()
-	ibs.WithTxContext(1, 1)
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	ts := state.NewWithVersionMap(state.NewNoopReader(), vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	_, _, _, err := evm.Call(accounts.ZeroAddress, callee, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)
 
-	reads := ibs.Reads()
+	reads := ts.Reads()
 	_, balanceRead := reads.GetBalance(callee)
 	require.False(t, balanceRead, "a zero-value call to an account with code depends on no balance")
 }

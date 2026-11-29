@@ -66,11 +66,11 @@ func TestRevivalConsistency_SameTxMetamorphic_ReaderAndValidatorAgree(t *testing
 
 	// Reader: tx4 sees the re-created account (ValuesPath >= destructTx arm).
 	reader := newAccountStateReader(addr)
-	ibs := New(NewVersionedStateReader(4, ReadSet{}, vm, reader))
-	ibs.WithTxContext(0, 4)
-	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
-	account, _, _, err := ibs.accountBase(addr, true)
+	ts := New(NewVersionedStateReader(4, ReadSet{}, vm, reader))
+	ts.WithTxContext(0, 4)
+	ts.SetVersion(0)
+	ts.setVersionMap(vm)
+	account, _, _, err := ts.accountBase(addr, true)
 	require.NoError(t, err)
 	require.NotNil(t, account, "reader must surface the re-created account")
 	require.Equal(t, uint64(2), account.Incarnation)
@@ -106,11 +106,11 @@ func TestRevivalConsistency_AddressPathOnly_ReaderAndValidatorDiverge(t *testing
 	vm.WriteAccountValues(addr, Version{TxIndex: 2}, recreatedAccount(2), true)
 
 	reader := newAccountStateReader(addr)
-	ibs := New(NewVersionedStateReader(5, ReadSet{}, vm, reader))
-	ibs.WithTxContext(0, 5)
-	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
-	account, _, _, err := ibs.accountBase(addr, true)
+	ts := New(NewVersionedStateReader(5, ReadSet{}, vm, reader))
+	ts.WithTxContext(0, 5)
+	ts.SetVersion(0)
+	ts.setVersionMap(vm)
+	account, _, _, err := ts.accountBase(addr, true)
 	require.NoError(t, err)
 	require.NotNil(t, account, "reader's ValuesPath >= arm reports the account revived")
 

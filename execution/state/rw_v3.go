@@ -550,7 +550,7 @@ func (c *versionedWriteCollector) UpdateAccountCode(address accounts.Address, in
 }
 
 func (c *versionedWriteCollector) DeleteAccount(address accounts.Address, original *accounts.Account) error {
-	// IBS records any accompanying incarnation change separately.
+	// TransactionState records any accompanying incarnation change separately.
 	c.writes.accountValuesVW(address, Version{}).Val.selfDestruct = true
 
 	c.rs.accountsMutex.Lock()

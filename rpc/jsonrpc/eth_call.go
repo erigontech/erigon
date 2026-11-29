@@ -1082,14 +1082,14 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 
 	// Convergence re-runs the whole message, so the state is reset per iteration
 	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
-	ibs := state.NewPooled(reader)
-	defer state.ReleasePooled(ibs)
+	ts := state.NewPooled(reader)
+	defer state.ReleasePooled(ts)
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
-		ibs.Reset()
-		transactions.VersionedCallState(ibs)
+		ts.Reset()
+		transactions.VersionedCallState(ts)
 
 		// The message needs the list; the next tracer is seeded from the maps.
 		accessList := prevTracer.AccessList()
@@ -1110,11 +1110,11 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 
 		// Apply the transaction with the access list tracer
-		tracer := prevTracer.SeedNew(ibs)
+		tracer := prevTracer.SeedNew(ts)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
 		txCtx := protocol.NewEVMTxContext(msg)
 
-		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ibs, chainConfig, config)
+		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ts, chainConfig, config)
 		evm.SetPrecompiles(activePrecompiles)
 		storeEVM(evm)
 		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())

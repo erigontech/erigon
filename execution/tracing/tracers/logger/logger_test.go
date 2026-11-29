@@ -41,13 +41,13 @@ import (
 
 func TestStoreCapture(t *testing.T) {
 	//c := vm.NewJumpDestCache(128)
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	ibs.AddRefund(1337)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	ts.AddRefund(1337)
 
 	var (
 		logger   = NewStructLogger(nil)
-		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
+		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
 		contract = *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	)
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0, byte(vm.SSTORE)}
@@ -83,12 +83,12 @@ func TestStoreCapture(t *testing.T) {
 }
 
 func TestStructLoggerHaltedStorageStepIsNotRecorded(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 
 	var (
 		logger   = NewStructLogger(nil)
-		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
+		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
 		contract = *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	)
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0, byte(vm.SSTORE)}
@@ -118,7 +118,7 @@ func TestStructLoggerTxEndError(t *testing.T) {
 func TestJSONLoggerOnSystemCallStartSetsEnv(t *testing.T) {
 	var buf bytes.Buffer
 	logger := NewJSONLogger(nil, &buf)
-	logger.OnSystemCallStartV2(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}, TransactionState: &mockIBS{}})
+	logger.OnSystemCallStartV2(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}, TransactionState: &mockTS{}})
 
 	scope := &mockOpContext{}
 	logger.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100, State: 200}, mdgas.MdGasCost{Execution: 10, State: -30}, scope, nil, 0, nil)

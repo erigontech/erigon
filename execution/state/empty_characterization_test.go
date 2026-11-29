@@ -31,12 +31,12 @@ import (
 // rationalizing the whole-account refresh it drives. Empty keys off ValuesPath
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
-func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
-	ibs := New(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader))
-	ibs.WithTxContext(0, txIndex)
-	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
-	return ibs
+func emptyCharTS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
+	ts := New(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader))
+	ts.WithTxContext(0, txIndex)
+	ts.SetVersion(0)
+	ts.setVersionMap(vm)
+	return ts
 }
 
 func TestEmpty_Characterization(t *testing.T) {
@@ -46,7 +46,7 @@ func TestEmpty_Characterization(t *testing.T) {
 		t.Parallel()
 		addr := getAddress(1)
 		reader := newAccountStateReader(addr) // balance 100
-		empty, err := emptyCharIBS(reader, NewVersionMap(nil), 3).Empty(addr)
+		empty, err := emptyCharTS(reader, NewVersionMap(nil), 3).Empty(addr)
 		require.NoError(t, err)
 		require.False(t, empty)
 	})
@@ -57,7 +57,7 @@ func TestEmpty_Characterization(t *testing.T) {
 		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 		zero := accounts.NewAccount() // balance 0, nonce 0, empty code hash
 		reader.accounts[addr] = &zero
-		empty, err := emptyCharIBS(reader, NewVersionMap(nil), 3).Empty(addr)
+		empty, err := emptyCharTS(reader, NewVersionMap(nil), 3).Empty(addr)
 		require.NoError(t, err)
 		require.True(t, empty)
 	})
@@ -66,11 +66,11 @@ func TestEmpty_Characterization(t *testing.T) {
 		t.Parallel()
 		addr := getAddress(3)
 		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
-		ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
-		empty, err := ibs.Empty(addr)
+		ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+		empty, err := ts.Empty(addr)
 		require.NoError(t, err)
 		require.True(t, empty)
-		tr, ok := ibs.reads.GetAccountValues(addr)
+		tr, ok := ts.reads.GetAccountValues(addr)
 		require.True(t, ok, "absent Empty must record a ValuesPath read for OCC create/absent detection")
 		require.Nil(t, tr.Val, "the recorded ValuesPath read must carry a nil account")
 	})
@@ -81,7 +81,7 @@ func TestEmpty_Characterization(t *testing.T) {
 		reader := newAccountStateReader(addr) // balance 100 in DB
 		vm := NewVersionMap(nil)
 		writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 1}, true, true)
-		empty, err := emptyCharIBS(reader, vm, 3).Empty(addr)
+		empty, err := emptyCharTS(reader, vm, 3).Empty(addr)
 		require.NoError(t, err)
 		require.True(t, empty, "a prior-tx self-destruct with no revival reads as empty")
 	})
@@ -94,7 +94,7 @@ func TestEmpty_Characterization(t *testing.T) {
 		// A prior tx wrote only BalancePath=0 (no ValuesPath). Empty overlays
 		// the field on the base record: balance 0, nonce 0, empty code -> empty.
 		writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, uint256.Int{}, true)
-		empty, err := emptyCharIBS(reader, vm, 3).Empty(addr)
+		empty, err := emptyCharTS(reader, vm, 3).Empty(addr)
 		require.NoError(t, err)
 		require.True(t, empty)
 	})
@@ -105,17 +105,17 @@ func TestEmptyOnAbsentAccountOnlyRecordsTheRead(t *testing.T) {
 
 	addr := getAddress(90)
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
-	ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 
 	for range 3 {
-		empty, err := ibs.Empty(addr)
+		empty, err := ts.Empty(addr)
 		require.NoError(t, err)
 		require.True(t, empty)
 	}
 
-	require.Empty(t, ibs.journal.entries, "a read must not grow the journal")
-	require.True(t, ibs.warmReadable(addr), "a read must not disable the read-once path")
-	read, ok := ibs.reads.GetAccountValues(addr)
+	require.Empty(t, ts.journal.entries, "a read must not grow the journal")
+	require.True(t, ts.warmReadable(addr), "a read must not disable the read-once path")
+	read, ok := ts.reads.GetAccountValues(addr)
 	require.True(t, ok, "the absence must stay in the read set for validation")
 	require.Nil(t, read.Val)
 }
@@ -141,16 +141,16 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 			account := accounts.NewAccount()
 			c.set(&account)
 			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-			ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+			ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 
-			_, ok := ibs.emptyFromWarmReads(addr)
+			_, ok := ts.emptyFromWarmReads(addr)
 			require.False(t, ok, "a first read has nothing recorded to answer from")
 
-			first, err := ibs.Empty(addr)
+			first, err := ts.Empty(addr)
 			require.NoError(t, err)
 			require.Equal(t, c.empty, first)
 
-			warm, ok := ibs.emptyFromWarmReads(addr)
+			warm, ok := ts.emptyFromWarmReads(addr)
 			require.True(t, ok)
 			require.Equal(t, c.empty, warm)
 		})
@@ -179,18 +179,18 @@ func TestEmpty_WarmReadsKeepConflictTracking(t *testing.T) {
 			c.set(&account)
 			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 			vm := NewVersionMap(nil)
-			ibs := emptyCharIBS(reader, vm, 3)
+			ts := emptyCharTS(reader, vm, 3)
 
 			for range 2 {
-				empty, err := ibs.Empty(addr)
+				empty, err := ts.Empty(addr)
 				require.NoError(t, err)
 				require.False(t, empty)
 			}
-			ibs.PublishOrigins()
-			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ibs.reads, validateEqualVersion, false, ""))
+			ts.PublishOrigins()
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ts.reads, validateEqualVersion, false, ""))
 
 			writeFor(vm, addr, c.path, accounts.NilKey, Version{TxIndex: 1}, c.value, true)
-			require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, ibs.reads, validateEqualVersion, false, ""))
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, ts.reads, validateEqualVersion, false, ""))
 		})
 	}
 }
@@ -199,14 +199,14 @@ func TestEmpty_OwnWriteIsNotAnsweredFromWarmReads(t *testing.T) {
 	t.Parallel()
 
 	addr := getAddress(42)
-	ibs := emptyCharIBS(newAccountStateReader(addr), NewVersionMap(nil), 3) // balance 100
-	empty, err := ibs.Empty(addr)
+	ts := emptyCharTS(newAccountStateReader(addr), NewVersionMap(nil), 3) // balance 100
+	empty, err := ts.Empty(addr)
 	require.NoError(t, err)
 	require.False(t, empty)
 
-	require.NoError(t, ibs.SubBalance(addr, *uint256.NewInt(100), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SubBalance(addr, *uint256.NewInt(100), tracing.BalanceChangeUnspecified))
 
-	empty, err = ibs.Empty(addr)
+	empty, err = ts.Empty(addr)
 	require.NoError(t, err)
 	require.True(t, empty, "the own write spent the balance the first Empty read")
 }
@@ -218,20 +218,20 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 	vm := NewVersionMap(nil)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), true)
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.WithTxContext(0, 3)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(0, 3)
 
-	balance, err := ibs.GetBalance(addr)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(5), balance)
 
-	empty, err := ibs.Empty(addr)
+	empty, err := ts.Empty(addr)
 	require.NoError(t, err)
 	require.True(t, empty)
 
-	_, ok := ibs.emptyFromWarmReads(addr)
+	_, ok := ts.emptyFromWarmReads(addr)
 	require.False(t, ok)
-	empty, err = ibs.Empty(addr)
+	empty, err = ts.Empty(addr)
 	require.NoError(t, err)
 	require.True(t, empty)
 }

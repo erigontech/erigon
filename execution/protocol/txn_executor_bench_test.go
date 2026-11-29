@@ -52,31 +52,31 @@ func BenchmarkSysCallContract(b *testing.B) {
 	chainConfig := chainspec.Mainnet.Config
 	engine := ethash.NewFaker()
 
-	newIBS := func(b *testing.B) *state.TransactionState {
+	newTS := func(b *testing.B) *state.TransactionState {
 		b.Helper()
-		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-		ibs.SetNoConflictDetection()
-		require.NoError(b, ibs.CreateAccount(contract, false))
-		require.NoError(b, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
-		return ibs
+		ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+		ts.SetNoConflictDetection()
+		require.NoError(b, ts.CreateAccount(contract, false))
+		require.NoError(b, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+		return ts
 	}
 
 	b.Run("evm_per_call", func(b *testing.B) {
-		ibs := newIBS(b)
+		ts := newTS(b)
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := SysCallContract(contract, root[:], chainConfig, ibs, header, engine, false, vm.Config{}); err != nil {
+			if _, err := SysCallContract(contract, root[:], chainConfig, ts, header, engine, false, vm.Config{}); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 
 	b.Run("evm_reused", func(b *testing.B) {
-		ibs := newIBS(b)
+		ts := newTS(b)
 		evm := NewSysCallEVM(chainConfig, vm.Config{})
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := SysCallContractWithEVM(evm, contract, root[:], chainConfig, ibs, header, engine, false, vm.Config{}); err != nil {
+			if _, err := SysCallContractWithEVM(evm, contract, root[:], chainConfig, ts, header, engine, false, vm.Config{}); err != nil {
 				b.Fatal(err)
 			}
 		}

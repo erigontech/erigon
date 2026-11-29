@@ -266,28 +266,28 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 				codes: map[common.Address][]byte{reader.Value(): code},
 			}
 			recorded := NewRecordingState(inner)
-			ibs := state.New(recorded)
-			defer ibs.Close()
-			transactions.VersionedBlockState(ibs)
-			ibs.WithTxContext(1, 0)
+			ts := state.New(recorded)
+			defer ts.Close()
+			transactions.VersionedBlockState(ts)
+			ts.WithTxContext(1, 0)
 			read := func() error {
 				switch operation {
 				case "size":
-					_, err := ibs.GetCodeSize(reader)
+					_, err := ts.GetCodeSize(reader)
 					return err
 				case "delegation":
-					_, _, err := ibs.GetDelegatedDesignation(reader)
+					_, _, err := ts.GetDelegatedDesignation(reader)
 					return err
 				default:
-					_, err := ibs.GetCode(reader)
+					_, err := ts.GetCode(reader)
 					return err
 				}
 			}
-			snapshot := ibs.PushSnapshot()
-			require.NoError(t, ibs.SetCode(writer, code, tracing.CodeChangeContractCreation))
+			snapshot := ts.PushSnapshot()
+			require.NoError(t, ts.SetCode(writer, code, tracing.CodeChangeContractCreation))
 			require.NoError(t, read())
 			require.Empty(t, collectAccessedState(recorded, witnessModeCanonical).SortedCodes)
-			ibs.RevertToSnapshot(snapshot, nil)
+			ts.RevertToSnapshot(snapshot, nil)
 			require.NoError(t, read())
 			require.Equal(t, []hexutil.Bytes{code}, collectAccessedState(recorded, witnessModeCanonical).SortedCodes)
 		})

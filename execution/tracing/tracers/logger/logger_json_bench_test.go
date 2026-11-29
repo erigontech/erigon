@@ -34,7 +34,7 @@ func benchJSONLoggerStep(b *testing.B, stackDepth int, memSize int) {
 	}
 	scope := &mockOpContext{memory: make([]byte, memSize), stack: stack}
 	l := NewJSONLogger(&LogConfig{EnableMemory: true, EnableReturnData: true}, io.Discard)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 	rData := []byte{0x01, 0x02, 0x03, 0x04}
 
 	b.ReportAllocs()

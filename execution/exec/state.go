@@ -109,7 +109,7 @@ type WorkerContext struct {
 	rs          *state.StateV3Buffered
 	stateReader state.StateReader
 	historyMode bool // if true - stateReader is HistoryReaderV3, otherwise it's state reader
-	// prevBlockReg, when non-nil, keeps the IBS reading its committed base through a
+	// prevBlockReg, when non-nil, keeps the TransactionState reading its committed base through a
 	// per-task PrevBlockReader; SetReader re-wraps so switching reader (e.g. into
 	// history mode and back) does not drop the prior-blocks overlay.
 	prevBlockReg *state.PrevBlockList
@@ -122,9 +122,9 @@ type WorkerContext struct {
 	chain      rules.ChainReader
 
 	evm *vm.EVM
-	// ibsRead holds the last run's per-tx read metrics, captured before the pooled
+	// tsRead holds the last run's per-tx read metrics, captured before the pooled
 	// per-run state is released so RunTxTask's deferred metrics can still read them.
-	ibsRead ibsReadCounters
+	tsRead tsReadCounters
 
 	dirs datadir.Dirs
 
@@ -139,37 +139,37 @@ type WorkerContext struct {
 	// execute runs a task's state transition. It defaults to runTransition (the real
 	// transition); the executor's Block-STM scheduler-simulation tests replace it with
 	// a synthetic one (controlled reads/writes and timing) via SetExecuteOverride.
-	execute func(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult
+	execute func(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult
 }
 
 // runTransition is the default executer: it runs the task's real state transition.
-func (rw *WorkerContext) runTransition(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult {
-	return txTask.Execute(evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs)
+func (rw *WorkerContext) runTransition(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult {
+	return txTask.Execute(evm, rw.engine, rw.genesis, ts, rw.chainConfig, rw.chain, rw.dirs)
 }
 
 // SetExecuteOverride replaces the worker's executer with a synthetic transition, for
 // the executor's scheduler-simulation tests.
-func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult) {
+func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult) {
 	rw.execute = fn
 }
 
-// ibsReadCounters snapshots a per-run state's read metrics at the end of a run, before
+// tsReadCounters snapshots a per-run state's read metrics at the end of a run, before
 // the pooled state is released.
-type ibsReadCounters struct {
+type tsReadCounters struct {
 	readDuration, accountDuration, storageDuration, codeDuration time.Duration
 	readCount, accountCount, storageCount, codeCount             int64
 }
 
-func readCountersOf(ibs *state.TransactionState) ibsReadCounters {
-	return ibsReadCounters{
-		readDuration:    ibs.ReadDuration(),
-		accountDuration: ibs.AccountReadDuration(),
-		storageDuration: ibs.StorageReadDuration(),
-		codeDuration:    ibs.CodeReadDuration(),
-		readCount:       ibs.ReadCount(),
-		accountCount:    ibs.AccountReadCount(),
-		storageCount:    ibs.StorageReadCount(),
-		codeCount:       ibs.CodeReadCount(),
+func readCountersOf(ts *state.TransactionState) tsReadCounters {
+	return tsReadCounters{
+		readDuration:    ts.ReadDuration(),
+		accountDuration: ts.AccountReadDuration(),
+		storageDuration: ts.StorageReadDuration(),
+		codeDuration:    ts.CodeReadDuration(),
+		readCount:       ts.ReadCount(),
+		accountCount:    ts.AccountReadCount(),
+		storageCount:    ts.StorageReadCount(),
+		codeCount:       ts.CodeReadCount(),
 	}
 }
 
@@ -312,15 +312,15 @@ func (rw *WorkerContext) RunTxTask(txTask *TxTask) (result *TxResult) {
 		start := time.Now()
 		defer func() {
 			rw.metrics.Duration.Add(time.Since(start))
-			if rw.ibsRead.readDuration > 0 {
-				rw.metrics.ReadDuration.Add(rw.ibsRead.readDuration)
-				rw.metrics.ReadCount.Add(rw.ibsRead.readCount)
-				rw.metrics.AccountReadDuration.Add(rw.ibsRead.accountDuration)
-				rw.metrics.AccountReadCount.Add(rw.ibsRead.accountCount)
-				rw.metrics.StorageReadDuration.Add(rw.ibsRead.storageDuration)
-				rw.metrics.StorageReadCount.Add(rw.ibsRead.storageCount)
-				rw.metrics.CodeReadDuration.Add(rw.ibsRead.codeDuration)
-				rw.metrics.CodeReadCount.Add(rw.ibsRead.codeCount)
+			if rw.tsRead.readDuration > 0 {
+				rw.metrics.ReadDuration.Add(rw.tsRead.readDuration)
+				rw.metrics.ReadCount.Add(rw.tsRead.readCount)
+				rw.metrics.AccountReadDuration.Add(rw.tsRead.accountDuration)
+				rw.metrics.AccountReadCount.Add(rw.tsRead.accountCount)
+				rw.metrics.StorageReadDuration.Add(rw.tsRead.storageDuration)
+				rw.metrics.StorageReadCount.Add(rw.tsRead.storageCount)
+				rw.metrics.CodeReadDuration.Add(rw.tsRead.codeDuration)
+				rw.metrics.CodeReadCount.Add(rw.tsRead.codeCount)
 			}
 			if result != nil {
 				// EIP-8037: per-tx max(regular, state) overestimates vs the true block gas
@@ -380,11 +380,11 @@ func (rw *WorkerContext) SetReader(reader state.StateReader) {
 	}
 }
 
-// EnablePrevBlockReads makes the worker's IBS read its committed base through a
+// EnablePrevBlockReads makes the worker's TransactionState read its committed base through a
 // per-task reader over the finished-but-not-yet-committed prior blocks. The raw
 // reader stays as rw.stateReader (the getter plumbing keeps targeting it) and the
 // per-task reader wraps it by reference. Call once after ResetState; per task the
-// block is set via ibs.StateReader().(*PrevBlockReader).SetBlock.
+// block is set via ts.StateReader().(*PrevBlockReader).SetBlock.
 func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
@@ -434,13 +434,13 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
 	// read set, so the release hands those maps over (Reset rebinds fresh) rather than
 	// reusing them; the read metrics are captured before the release clears them.
-	ibs := rw.newRunState(txTask)
+	ts := rw.newRunState(txTask)
 	defer func() {
-		rw.ibsRead = readCountersOf(ibs)
-		state.ReleaseExec(ibs)
+		rw.tsRead = readCountersOf(ts)
+		state.ReleaseExec(ts)
 	}()
 
-	if err := txTask.Reset(rw.evm, ibs, callTracer); err != nil {
+	if err := txTask.Reset(rw.evm, ts, callTracer); err != nil {
 		return &TxResult{
 			TxTask: txTask,
 			Err:    err,
@@ -456,7 +456,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	}
 
 	execStart := time.Now()
-	result := rw.execute(txTask, rw.evm, ibs)
+	result := rw.execute(txTask, rw.evm, ts)
 	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {

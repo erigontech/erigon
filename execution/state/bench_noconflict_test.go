@@ -17,8 +17,8 @@ import (
 // read-set work the flag gates.
 func benchmarkCreateAccount(b *testing.B, noConflict bool) {
 	const batch = 256
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	defer ibs.Close()
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	defer ts.Close()
 
 	addrs := make([]accounts.Address, batch)
 	for i := range addrs {
@@ -29,12 +29,12 @@ func benchmarkCreateAccount(b *testing.B, noConflict bool) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if i%batch == 0 {
-			startNoMaterializeTx(ibs, vm, 0)
+			startNoMaterializeTx(ts, vm, 0)
 			if noConflict {
-				ibs.SetNoConflictDetection()
+				ts.SetNoConflictDetection()
 			}
 		}
-		if err := ibs.CreateAccount(addrs[i%batch], true); err != nil {
+		if err := ts.CreateAccount(addrs[i%batch], true); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -59,14 +59,14 @@ func BenchmarkExecCycleIO(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ibs := AcquireExec(reader, bs, 1, i)
-		_, _ = ibs.GetBalance(sender)
-		_, _ = ibs.GetNonce(sender)
-		_, _ = ibs.GetBalance(recipient)
-		_ = ibs.SubBalance(sender, *one, tracing.BalanceChangeUnspecified)
-		_ = ibs.AddBalance(recipient, *one, tracing.BalanceChangeUnspecified)
-		_ = ibs.SetNonce(sender, uint64(i+1), tracing.NonceChangeUnspecified)
-		_ = ibs.Reads()
-		ReleaseExec(ibs)
+		ts := AcquireExec(reader, bs, 1, i)
+		_, _ = ts.GetBalance(sender)
+		_, _ = ts.GetNonce(sender)
+		_, _ = ts.GetBalance(recipient)
+		_ = ts.SubBalance(sender, *one, tracing.BalanceChangeUnspecified)
+		_ = ts.AddBalance(recipient, *one, tracing.BalanceChangeUnspecified)
+		_ = ts.SetNonce(sender, uint64(i+1), tracing.NonceChangeUnspecified)
+		_ = ts.Reads()
+		ReleaseExec(ts)
 	}
 }

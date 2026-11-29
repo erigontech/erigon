@@ -57,7 +57,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			stateCreate = 0
 		}
 
-		ibs := evm.TransactionState()
+		ts := evm.TransactionState()
 		cached := -1
 		if callContext.slots.on {
 			cached = callContext.lookupSlot(evm)
@@ -69,9 +69,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			slot = callContext.slots.key[cached]
 		} else {
 			slot = callContext.peekStorageKey(evm)
-			slotPresent = ibs.SlotKnownWarm(callContext.Address(), slot)
+			slotPresent = ts.SlotKnownWarm(callContext.Address(), slot)
 			if !slotPresent {
-				_, slotPresent = ibs.SlotInAccessList(callContext.Address(), slot)
+				_, slotPresent = ts.SlotInAccessList(callContext.Address(), slot)
 			}
 		}
 		if !slotPresent {
@@ -81,7 +81,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			return mdgas.MdGasCost{}, ErrOutOfGas
 		}
 		if !slotPresent {
-			ibs.AddSlotToAccessList(callContext.Address(), slot)
+			ts.AddSlotToAccessList(callContext.Address(), slot)
 		}
 		var value uint256.Int
 		value.Set(callContext.Stack.back(1))
@@ -90,9 +90,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			current = callContext.slots.val[cached]
 		} else {
 			word := *callContext.Stack.peek()
-			current, _ = ibs.GetState(callContext.Address(), slot)
+			current, _ = ts.GetState(callContext.Address(), slot)
 			if callContext.slots.on {
-				stamp, _ := ibs.ReadStamp()
+				stamp, _ := ts.ReadStamp()
 				callContext.slots.put(stamp, word, slot, current)
 			}
 		}

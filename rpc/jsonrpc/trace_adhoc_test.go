@@ -249,7 +249,7 @@ func TestCallManyMixedTraceTypesKeepSequentialState(t *testing.T) {
 	require.Equal(t, control[1].StateDiff, mixed[1].StateDiff)
 }
 
-// Pins the trace-only path: without stateDiff, ibs is never reset, so each call
+// Pins the trace-only path: without stateDiff, ts is never reset, so each call
 // still executes on top of the previous calls' state (whole-block replay
 // semantics). Call 1 deploys a contract, call 2 invokes it and must see its
 // runtime code.
@@ -280,7 +280,7 @@ func TestCallManyTraceOnlyKeepsSequentialState(t *testing.T) {
 	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000002a", invoked.Output.String())
 }
 
-// The bundle mixes trace types because a stateDiff call resets ibs, so the
+// The bundle mixes trace types because a stateDiff call resets ts, so the
 // overrides must survive outside it.
 func TestCallManyStateOverridesApplyToEveryCall(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
@@ -2751,21 +2751,21 @@ func TestOeTracerStateGasUsagePresence(t *testing.T) {
 }
 
 func TestOeTracerStateGasAfterCall(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	parent := accounts.InternAddress(common.HexToAddress("0x2000"))
 	child := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ibs.SetCode(parent, []byte{
+	require.NoError(t, ts.SetCode(parent, []byte{
 		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
 		byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
 	}, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(child, []byte{
+	require.NoError(t, ts.SetCode(child, []byte{
 		byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
 	}, tracing.CodeChangeUnspecified))
 	result := &TraceCallResult{VmTrace: &VmTrace{}}
 	tracer := &OeTracer{r: result}
 	hooks := tracer.Tracer().Hooks
-	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs,
+	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts,
 		chain.AllProtocolChanges, vm.Config{Tracer: hooks})
 	hooks.OnTxStart(env.GetVMContext(), nil, accounts.ZeroAddress)
 	_, remaining, _, err := env.Call(accounts.ZeroAddress, parent, nil,
@@ -2789,11 +2789,11 @@ func TestOeTracerStateGasRemaining(t *testing.T) {
 		{name: "failed state charge", executionGas: 13_000, wantErr: vm.ErrOutOfGas},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			t.Cleanup(ibs.Close)
+			ts := state.New(state.NewNoopReader())
+			t.Cleanup(ts.Close)
 			result := &TraceCallResult{VmTrace: &VmTrace{}}
 			tracer := &OeTracer{r: result}
-			env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges,
+			env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges,
 				vm.Config{Tracer: tracer.Tracer().Hooks})
 			contract := *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			contract.Code = []byte{byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE)}

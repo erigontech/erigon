@@ -19,20 +19,20 @@ import (
 func TestNoMaterialize_CreateRevertDropsCells(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x11})
-	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.WithTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	_, created := ibs.Writes().GetAccountValues(addr)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, created := ts.Writes().GetAccountValues(addr)
 	require.True(t, created, "create records a ValuesPath write")
 
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	_, ok := ibs.Writes().GetAccountValues(addr)
+	_, ok := ts.Writes().GetAccountValues(addr)
 	require.False(t, ok, "reverting the creation must drop the ValuesPath write")
-	exist, err := ibs.Exist(addr)
+	exist, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exist, "the account must not exist after the creation is reverted")
 }
@@ -51,19 +51,19 @@ func TestNoMaterialize_RecreateRevertRestoresPrior(t *testing.T) {
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	reader := &fieldReader{addr: addr, account: &committed, code: code}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.WithTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true)) // stamps CodeHashPath -> empty
-	ch, err := ibs.GetCodeHash(addr)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true)) // stamps CodeHashPath -> empty
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, ch, "recreation clears the code hash")
 
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	ch, err = ibs.GetCodeHash(addr)
+	ch, err = ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, committed.CodeHash, ch, "reverting the recreation restores the prior code hash")
 }
@@ -73,15 +73,15 @@ func TestNoMaterialize_RecreateRevertRestoresPrior(t *testing.T) {
 func TestNoMaterialize_TouchFundCreateRevertReadsZeroBalance(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x33})
-	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
+	ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.TouchAccount(addr))
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(91), tracing.BalanceChangeTransfer))
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	ibs.RevertToSnapshot(snap, nil)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(91), tracing.BalanceChangeTransfer))
+	require.NoError(t, ts.CreateAccount(addr, true))
+	ts.RevertToSnapshot(snap, nil)
 
-	balance, err := ibs.GetBalance(addr)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero(), "balance after revert: %s", balance.String())
 }
@@ -92,26 +92,26 @@ func TestNoMaterialize_RevivedCreateRevertReadsCellBalance(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x44})
 	vm := NewVersionMap(nil)
-	ibs := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	_, err := ibs.Selfdestruct(addr, false)
+	ts := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	vm.FlushWrites(ibs.Writes(), true)
-	ibs = newNoMaterializeTx(vm, 1)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-	vm.FlushWrites(ibs.Writes(), true)
+	vm.FlushWrites(ts.Writes(), true)
+	ts = newNoMaterializeTx(vm, 1)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	vm.FlushWrites(ts.Writes(), true)
 
-	ibs = newNoMaterializeTx(vm, 2)
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	ibs.RevertToSnapshot(snap, nil)
+	ts = newNoMaterializeTx(vm, 2)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	ts.RevertToSnapshot(snap, nil)
 
-	balance, err := ibs.GetBalance(addr)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(5), balance.Uint64())
 }
 
-// On a versioned IBS that caches state objects, a credit creates the account
+// On a versioned TransactionState that caches state objects, a credit creates the account
 // with a zero balance in its record. A later tx credits it again and reverts a
 // creation at it: the next tx must still read both credits. The EIP-161 rules
 // matter: FinalizeTx deletes the stale empty object, which is what makes it
@@ -121,31 +121,31 @@ func TestMaterialized_CreditedCreateRevertKeepsBalance(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xc0, 0x55})
 	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(&emptyReader{}, vm)
+	ts := NewWithVersionMap(&emptyReader{}, vm)
 	finalizeTx := func() {
-		ibs.EndTransaction()
-		vm.FlushWrites(finalizedWrites(t, ibs, rules), true)
-		ibs.ResetIO()
+		ts.EndTransaction()
+		vm.FlushWrites(finalizedWrites(t, ts, rules), true)
+		ts.ResetIO()
 	}
 
-	ibs.WithTxContext(1, 0)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	ts.WithTxContext(1, 0)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	finalizeTx()
 
-	ibs.WithTxContext(1, 1)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	ibs.RevertToSnapshot(snap, nil)
+	ts.WithTxContext(1, 1)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	ts.RevertToSnapshot(snap, nil)
 	finalizeTx()
 
-	ibs.WithTxContext(1, 2)
-	balance, err := ibs.GetBalance(addr)
+	ts.WithTxContext(1, 2)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), balance.Uint64())
 }
 
-// An IBS that has not cached the account journals no object for a creation
+// An TransactionState that has not cached the account journals no object for a creation
 // at it, and the revert must leave the cache without an entry.
 func TestMaterialized_UncachedCreateRevertKeepsBalance(t *testing.T) {
 	t.Parallel()
@@ -157,18 +157,18 @@ func TestMaterialized_UncachedCreateRevertKeepsBalance(t *testing.T) {
 	require.NoError(t, funder.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	vm.FlushWrites(finalizedWrites(t, funder, rules), true)
 
-	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.WithTxContext(1, 1)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	ibs.RevertToSnapshot(snap, nil)
-	ibs.EndTransaction()
-	vm.FlushWrites(finalizedWrites(t, ibs, rules), true)
-	ibs.ResetIO()
+	ts := NewWithVersionMap(&emptyReader{}, vm)
+	ts.WithTxContext(1, 1)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	ts.RevertToSnapshot(snap, nil)
+	ts.EndTransaction()
+	vm.FlushWrites(finalizedWrites(t, ts, rules), true)
+	ts.ResetIO()
 
-	ibs.WithTxContext(1, 2)
-	balance, err := ibs.GetBalance(addr)
+	ts.WithTxContext(1, 2)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), balance.Uint64())
 }
@@ -179,19 +179,19 @@ func TestNoMaterialize_BurnedCreditCreateRevertReadsZeroBalance(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x55})
 	vm := NewVersionMap(nil)
-	ibs := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	_, err := ibs.Selfdestruct(addr, false)
+	ts := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
-	vm.FlushWrites(ibs.Writes(), true)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
+	vm.FlushWrites(ts.Writes(), true)
 
-	ibs = newNoMaterializeTx(vm, 1)
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, false))
-	ibs.RevertToSnapshot(snap, nil)
+	ts = newNoMaterializeTx(vm, 1)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, false))
+	ts.RevertToSnapshot(snap, nil)
 
-	balance, err := ibs.GetBalance(addr)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero(), "balance after revert: %s", balance.String())
 }
@@ -202,19 +202,19 @@ func TestNoMaterialize_CreateAfterBurnedCreditAndDestructValidates(t *testing.T)
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x66})
 	vm := NewVersionMap(nil)
-	ibs := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	_, err := ibs.Selfdestruct(addr, false)
+	ts := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
-	vm.FlushWrites(ibs.Writes(), true)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
+	vm.FlushWrites(ts.Writes(), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 
-	ibs = newNoMaterializeTx(vm, 2)
-	require.NoError(t, ibs.CreateAccount(addr, false))
+	ts = newNoMaterializeTx(vm, 2)
+	require.NoError(t, ts.CreateAccount(addr, false))
 
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ibs.Reads())
+	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
 	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 }
 
@@ -224,18 +224,18 @@ func TestNoMaterialize_CreateAfterBurnedCreditDependsOnDestruct(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x77})
 	vm := NewVersionMap(nil)
-	ibs := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	_, err := ibs.Selfdestruct(addr, false)
+	ts := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
-	vm.FlushWrites(ibs.Writes(), true)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
+	vm.FlushWrites(ts.Writes(), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 
-	ibs = newNoMaterializeTx(vm, 2)
-	require.NoError(t, ibs.CreateAccount(addr, false))
+	ts = newNoMaterializeTx(vm, 2)
+	require.NoError(t, ts.CreateAccount(addr, false))
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ibs.Reads())
+	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
 	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 
 	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, true)
@@ -257,24 +257,24 @@ func TestNoMaterialize_RecreateWithOriginalCodeKeepsCodeWrite(t *testing.T) {
 	committed.Nonce = 1
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = codeHash
-	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.WithTxContext(1, 0)
+	ts := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
+	ts.WithTxContext(1, 0)
 
 	// Create the account and set code X, then self-destruct it, then (post-snapshot)
 	// clear the code and revert. The revert must restore code X. The net-zero skip
 	// must not fire for this tx-created account against its pre-block original hash.
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeContractCreation))
-	_, err := ibs.Selfdestruct(addr, false)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeContractCreation))
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.SetCode(addr, nil, tracing.CodeChangeUnspecified))
-	ibs.RevertToSnapshot(snap, nil)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(addr, nil, tracing.CodeChangeUnspecified))
+	ts.RevertToSnapshot(snap, nil)
 
-	got, err := ibs.GetCode(addr)
+	got, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, code, got, "reverting the code clear must restore code X, not net-zero it away")
-	ch, err := ibs.GetCodeHash(addr)
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, codeHash, ch)
 }
@@ -288,10 +288,10 @@ func TestNoMaterialize_SetCodeUsesEarlierTxCodeAsSeed(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xc0, 0xdd})
 	codeX := []byte("earlier-tx-code-x")
 	vm := NewVersionMap(nil)
-	ibs0 := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs0.CreateAccount(addr, true))
-	require.NoError(t, ibs0.SetCode(addr, codeX, tracing.CodeChangeContractCreation))
-	vm.FlushWrites(ibs0.Writes(), true)
+	ts0 := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts0.CreateAccount(addr, true))
+	require.NoError(t, ts0.SetCode(addr, codeX, tracing.CodeChangeContractCreation))
+	vm.FlushWrites(ts0.Writes(), true)
 
 	type change struct{ prev, next []byte }
 	codeHook := func(rec *[]change) *tracing.Hooks {
@@ -302,17 +302,17 @@ func TestNoMaterialize_SetCodeUsesEarlierTxCodeAsSeed(t *testing.T) {
 
 	// Re-setting the identical code installed by the earlier tx is a no-op.
 	var ch1 []change
-	ibs1 := newNoMaterializeTx(vm, 1)
-	ibs1.SetHooks(codeHook(&ch1))
-	require.NoError(t, ibs1.SetCode(addr, codeX, tracing.CodeChangeUnspecified))
+	ts1 := newNoMaterializeTx(vm, 1)
+	ts1.SetHooks(codeHook(&ch1))
+	require.NoError(t, ts1.SetCode(addr, codeX, tracing.CodeChangeUnspecified))
 	require.Empty(t, ch1, "re-setting the earlier tx's code must emit no code change")
 
 	// Replacing it reports the earlier tx's code bytes as the previous value.
 	codeY := []byte("later-code-y")
 	var ch2 []change
-	ibs2 := newNoMaterializeTx(vm, 2)
-	ibs2.SetHooks(codeHook(&ch2))
-	require.NoError(t, ibs2.SetCode(addr, codeY, tracing.CodeChangeUnspecified))
+	ts2 := newNoMaterializeTx(vm, 2)
+	ts2.SetHooks(codeHook(&ch2))
+	require.NoError(t, ts2.SetCode(addr, codeY, tracing.CodeChangeUnspecified))
 	require.Len(t, ch2, 1, "replacing the code emits exactly one change")
 	require.Equal(t, codeX, ch2[0].prev, "the previous code must be the earlier tx's bytes, not empty")
 	require.Equal(t, codeY, ch2[0].next)
@@ -330,26 +330,26 @@ func TestNoMaterialize_SetCodeTracksEarlierTxCodeRead(t *testing.T) {
 	codeB := []byte("earlier-tx-code-b")
 	vm := NewVersionMap(nil)
 
-	ibs0 := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs0.CreateAccount(addr, true))
-	require.NoError(t, ibs0.SetCode(addr, codeB, tracing.CodeChangeContractCreation))
-	vm.FlushWrites(ibs0.Writes(), true)
+	ts0 := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts0.CreateAccount(addr, true))
+	require.NoError(t, ts0.SetCode(addr, codeB, tracing.CodeChangeContractCreation))
+	vm.FlushWrites(ts0.Writes(), true)
 
 	// tx1 re-sets the identical code B (a no-op). Resolving the previous code through
 	// the versioned reader records the read so a later withdrawal of B invalidates tx1.
-	ibs1 := newNoMaterializeTx(vm, 1)
-	require.NoError(t, ibs1.SetCode(addr, codeB, tracing.CodeChangeUnspecified))
+	ts1 := newNoMaterializeTx(vm, 1)
+	require.NoError(t, ts1.SetCode(addr, codeB, tracing.CodeChangeUnspecified))
 
-	rs := ibs1.Reads()
+	rs := ts1.Reads()
 	tr, ok := rs.GetCode(addr)
 	require.True(t, ok, "SetCode against an earlier tx's code must record a versioned code read")
 	require.Equal(t, accounts.NewCode(codeB).Hash, tr.Val.Hash, "the recorded read must carry the earlier tx's code")
 }
 
 func newNoMaterializeTx(vm *VersionMap, txIndex int) *TransactionState {
-	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.WithTxContext(1, txIndex)
-	return ibs
+	ts := NewWithVersionMap(&emptyReader{}, vm)
+	ts.WithTxContext(1, txIndex)
+	return ts
 }
 
 // SetCode of an account the tx created skips the transient stateObject on the
@@ -358,20 +358,20 @@ func TestNoMaterialize_CreatedAccountSetCode(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x44})
 	code := []byte("created-contract-code")
-	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.WithTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeContractCreation))
 
-	got, err := ibs.GetCode(addr)
+	got, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, code, got)
-	hash, err := ibs.GetCodeHash(addr)
+	hash, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.InternCodeHash(crypto.Keccak256Hash(code)), hash)
-	cw, ok := ibs.Writes().GetCode(addr)
+	cw, ok := ts.Writes().GetCode(addr)
 	require.True(t, ok, "the code is this tx's write")
 	require.Equal(t, code, cw.Val.Bytes)
 }
@@ -387,16 +387,16 @@ func TestNoMaterialize_RevertedCreditAfterBurnKeepsBalanceDeleted(t *testing.T) 
 	committed.Nonce = 1
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.WithTxContext(1, 0)
+	ts := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
+	ts.WithTxContext(1, 0)
 
-	_, err := ibs.Selfdestruct(addr, false)
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-	ibs.RevertToSnapshot(snap, nil)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, &chain.Rules{IsHomestead: true})
+	writes := finalizedWrites(t, ts, &chain.Rules{IsHomestead: true})
 	bal, ok := writes.GetBalance(addr)
 	require.True(t, ok)
 	require.True(t, bal.Deletes(), "the burned account must stay deleted after the revert")
@@ -412,18 +412,18 @@ func TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted(t *tes
 	committed.Nonce = 1
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.WithTxContext(1, 0)
+	ts := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
+	ts.WithTxContext(1, 0)
 
-	_, err := ibs.Selfdestruct(addr, false)
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-	snap := ibs.PushSnapshot()
-	_, err = ibs.Selfdestruct(addr, false)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	snap := ts.PushSnapshot()
+	_, err = ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, &chain.Rules{IsHomestead: true})
+	writes := finalizedWrites(t, ts, &chain.Rules{IsHomestead: true})
 	bal, ok := writes.GetBalance(addr)
 	require.True(t, ok)
 	require.True(t, bal.Deletes(), "the burned account must stay deleted after the revert")
@@ -438,16 +438,16 @@ func TestNoMaterialize_RevertedDestructRestoresLiveBalance(t *testing.T) {
 	committed.Nonce = 1
 	committed.Balance = *uint256.NewInt(1000)
 	committed.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ibs := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
-	ibs.WithTxContext(1, 0)
+	ts := NewWithVersionMap(&fieldReader{addr: addr, account: &committed, code: code}, NewVersionMap(nil))
+	ts.WithTxContext(1, 0)
 
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-	snap := ibs.PushSnapshot()
-	_, err := ibs.Selfdestruct(addr, false)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	snap := ts.PushSnapshot()
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, &chain.Rules{IsHomestead: true})
+	writes := finalizedWrites(t, ts, &chain.Rules{IsHomestead: true})
 	bal, ok := writes.GetBalance(addr)
 	require.True(t, ok)
 	require.False(t, bal.Deletes(), "a reverted destruct must not leave the deletion stamp")
@@ -460,17 +460,17 @@ func TestNoMaterialize_RevivedAccountDropsDestroyedNonce(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0xbb})
 	vm := NewVersionMap(nil)
-	ibs := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetNonce(addr, 8, tracing.NonceChangeUnspecified))
-	vm.FlushWrites(ibs.Writes(), true)
-	ibs = newNoMaterializeTx(vm, 1)
-	_, err := ibs.Selfdestruct(addr, false)
+	ts := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetNonce(addr, 8, tracing.NonceChangeUnspecified))
+	vm.FlushWrites(ts.Writes(), true)
+	ts = newNoMaterializeTx(vm, 1)
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	vm.FlushWrites(ibs.Writes(), true)
-	ibs = newNoMaterializeTx(vm, 2)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-	vm.FlushWrites(ibs.Writes(), true)
+	vm.FlushWrites(ts.Writes(), true)
+	ts = newNoMaterializeTx(vm, 2)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	vm.FlushWrites(ts.Writes(), true)
 
 	acc, ok, _ := vm.View(3, &emptyReader{}).GetAccount(addr)
 	require.True(t, ok)
@@ -484,13 +484,13 @@ func TestRevertedCreateOfAbsentAddressSkipsQuietBaseReads(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x44})
 	reads := func() ReadSet {
-		ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-		ibs.WithTxContext(0, 3)
-		ibs.SetVersion(0)
-		snap := ibs.PushSnapshot()
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		ibs.RevertToSnapshot(snap, nil)
-		return ibs.Reads()
+		ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
+		ts.WithTxContext(0, 3)
+		ts.SetVersion(0)
+		snap := ts.PushSnapshot()
+		require.NoError(t, ts.CreateAccount(addr, true))
+		ts.RevertToSnapshot(snap, nil)
+		return ts.Reads()
 	}
 
 	checks := 0

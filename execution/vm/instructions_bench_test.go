@@ -377,9 +377,9 @@ func benchPush(bench *testing.B, op OpCode, code []byte) {
 func BenchmarkLog3(b *testing.B) {
 	for _, size := range []int{32, 1024, 1024 * 1024} {
 		b.Run(fmt.Sprintf("bytes=%d", size), func(b *testing.B) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 			scope := &CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})}
 			scope.Memory.Resize(uint64(size + 6))
 			op := makeLog(3)
@@ -387,7 +387,7 @@ func BenchmarkLog3(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				ibs.WithTxContext(1, 0)
+				ts.WithTxContext(1, 0)
 				for range 3 {
 					scope.Stack.push(uint256.Int{})
 				}
@@ -396,7 +396,7 @@ func BenchmarkLog3(b *testing.B) {
 				if _, _, err := op(0, evm, scope); err != nil {
 					b.Fatal(err)
 				}
-				ibs.Reset()
+				ts.Reset()
 				offset = (offset + 1) % 7
 			}
 		})
@@ -406,9 +406,9 @@ func BenchmarkLog3(b *testing.B) {
 func BenchmarkLog3Interpreter(b *testing.B) {
 	for _, size := range []int{32, 1024, 1024 * 1024} {
 		b.Run(fmt.Sprintf("bytes=%d", size), func(b *testing.B) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, Config{})
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
 			contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			contract.Code = []byte{
 				byte(PUSH3), byte(size >> 16), byte(size >> 8), byte(size), byte(PUSH0),
@@ -418,11 +418,11 @@ func BenchmarkLog3Interpreter(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				ibs.WithTxContext(1, 0)
+				ts.WithTxContext(1, 0)
 				if _, _, _, err := evm.Run(*contract, mdgas.MdGas{Execution: 16_777_216}, nil, false); err != nil {
 					b.Fatal(err)
 				}
-				ibs.Reset()
+				ts.Reset()
 			}
 		})
 	}
@@ -454,9 +454,9 @@ func BenchmarkExpTower(b *testing.B) {
 func BenchmarkExpInterpreter(b *testing.B) {
 	for _, base := range []uint64{3, 13, 136279841} {
 		b.Run(fmt.Sprint(base), func(b *testing.B) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, Config{})
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
 			contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			for range 256 {
 				contract.Code = append(contract.Code, byte(PUSH1), 13, byte(PUSH4), byte(base>>24), byte(base>>16), byte(base>>8), byte(base), byte(EXP), byte(POP))
@@ -515,9 +515,9 @@ func BenchmarkOpTransientStorage(b *testing.B) {
 	}
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 			addr := accounts.InternAddress(common.Address{1})
 			scope := &CallContext{Contract: *NewContract(addr, addr, uint256.Int{})}
 			tstore := func(key, val uint256.Int) {
@@ -530,7 +530,7 @@ func BenchmarkOpTransientStorage(b *testing.B) {
 			for i := uint64(0); b.Loop(); i++ {
 				if i%txOps == 0 {
 					b.StopTimer()
-					ibs.Reset()
+					ts.Reset()
 					tstore(uint256.Int{^uint64(0)}, one)
 					b.StartTimer()
 				}
@@ -591,9 +591,9 @@ func BenchmarkCopyLoop(b *testing.B) {
 		{"ADD", []byte{byte(PUSH1), 1, byte(PUSH1), 1, byte(ADD), byte(POP)}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, Config{})
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
 			contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			n := 64 * 1024 / len(tc.iter)
 			contract.Code = append([]byte{byte(PUSH1), 0xff, byte(PUSH1), 0x20, byte(MSTORE8), byte(JUMPDEST)}, bytes.Repeat(tc.iter, n)...)

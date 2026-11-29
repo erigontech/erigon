@@ -49,14 +49,14 @@ func TestSysCallContractSeesBlockCoinbase(t *testing.T) {
 		BaseFee:    uint256.NewInt(7),
 		Coinbase:   coinbase,
 	}
-	ibs := state.New(state.NewNoopReader())
-	require.NoError(t, ibs.CreateAccount(contract, false))
-	require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	require.NoError(t, ts.CreateAccount(contract, false))
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 
-	_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ibs, header, ethash.NewFaker(), false, vm.Config{})
+	_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ts, header, ethash.NewFaker(), false, vm.Config{})
 	require.NoError(t, err)
 
-	got, err := ibs.GetState(contract, accounts.ZeroKey)
+	got, err := ts.GetState(contract, accounts.ZeroKey)
 	require.NoError(t, err)
 	var want uint256.Int
 	want.SetBytes(coinbase[:])

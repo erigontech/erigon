@@ -24,21 +24,21 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 )
 
-// A serial IBS (no versionMap) reports a usable stamp, so the vm
+// A serial TransactionState (no versionMap) reports a usable stamp, so the vm
 // frame slot cache is on; read tracing disables it, since tracing must observe
 // every read.
 // Not parallel: it toggles the global dbg.TraceTransactionIO, which other tests
 // read (e.g. CreateAccount), so a parallel run would data-race on it.
 func TestReadStamp_Gating(t *testing.T) {
-	ibs := New(&emptyReader{})
-	defer ibs.Close()
+	ts := New(&emptyReader{})
+	defer ts.Close()
 
-	_, ok := ibs.ReadStamp()
-	require.True(t, ok, "serial IBS must report a usable stamp")
+	_, ok := ts.ReadStamp()
+	require.True(t, ok, "serial TransactionState must report a usable stamp")
 
 	prev := dbg.TraceTransactionIO
 	dbg.TraceTransactionIO = true
 	t.Cleanup(func() { dbg.TraceTransactionIO = prev })
-	_, ok = ibs.ReadStamp()
+	_, ok = ts.ReadStamp()
 	require.False(t, ok, "read tracing must disable the slot cache")
 }

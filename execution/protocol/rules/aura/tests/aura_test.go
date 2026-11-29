@@ -56,9 +56,9 @@ import (
 func TestEmptyBlock(t *testing.T) {
 	require := require.New(t)
 	genesis := chainspec.GnosisGenesisBlock()
-	genesisBlock, ibs, err := genesiswrite.GenesisToBlock(genesis)
+	genesisBlock, ts, err := genesiswrite.GenesisToBlock(genesis)
 	require.NoError(err)
-	defer ibs.Close()
+	defer ts.Close()
 
 	genesis.Config.TerminalTotalDifficultyPassed = false
 
@@ -156,11 +156,11 @@ func TestEmptySystemAccountCreation(t *testing.T) {
 	db := temporaltest.NewTestDB(t, dirs)
 	tx, domains := temporaltest.NewTestTxSD(t, db)
 
-	// Apply genesis the way exec3 does: the write set of the genesis IBS goes into the shared domains.
-	genesisBlock, genesisIbs, err := genesiswrite.GenesisToBlock(genesis)
+	// Apply genesis the way exec3 does: the write set of the genesis TransactionState goes into the shared domains.
+	genesisBlock, genesisTs, err := genesiswrite.GenesisToBlock(genesis)
 	require.NoError(err)
-	defer genesisIbs.Close()
-	genesisWrites, err := genesisIbs.FinalizedWrites(&chain.Rules{})
+	defer genesisTs.Close()
+	genesisWrites, err := genesisTs.FinalizedWrites(&chain.Rules{})
 	require.NoError(err)
 	err = state.ApplyWrites(genesisWrites, domains, tx, 0, 1, false)
 	require.NoError(err)
@@ -190,15 +190,15 @@ func TestEmptySystemAccountCreation(t *testing.T) {
 	// engine.Initialize via InitializeBlockExecution.
 	rs := state.NewStateV3Buffered(state.NewStateV3(domains, false, logger))
 	reader := state.NewBufferedReader(rs, state.NewReaderV3(rs.Domains().AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibs := state.New(reader)
-	defer ibs.Close()
-	err = protocol.InitializeBlockExecution(engine, chainRdr, header, config, ibs, logger, nil)
+	ts := state.New(reader)
+	defer ts.Close()
+	err = protocol.InitializeBlockExecution(engine, chainRdr, header, config, ts, logger, nil)
 	require.NoError(err)
 
 	// Finalize the init writes into the version map and publish them into the
 	// shared domains the way exec3 does for TxIndex == -1.
 	blockContext := protocol.NewEVMBlockContext(header, protocol.GetHashFn(header, nil), engine, accounts.NilAddress, config)
-	writes, err := ibs.FinalizedWrites(blockContext.Rules(config))
+	writes, err := ts.FinalizedWrites(blockContext.Rules(config))
 	require.NoError(err)
 	err = state.ApplyWrites(writes, domains, tx, header.Number.Uint64(), 2, false)
 	require.NoError(err)

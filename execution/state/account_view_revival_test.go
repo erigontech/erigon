@@ -40,7 +40,7 @@ func TestVersionedAccountView_RevivalDropsPreDestructNonce(t *testing.T) {
 }
 
 // x has nonce 5, committed or written by tx 0. Tx 1 destroys x and tx 2 credits it, which creates
-// a fresh account. Tx 2 itself and tx 3 read nonce 0, through the IBS, the interpreter, the
+// a fresh account. Tx 2 itself and tx 3 read nonce 0, through the TransactionState, the interpreter, the
 // account view and the versioned state reader.
 func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 	t.Parallel()
@@ -79,13 +79,13 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 			require.Equal(t, VersionValid, vm.ValidateReadSet(2, credit.Reads(), validateEqualVersion, false, ""))
 			vm.FlushWrites(credit.Writes(), true)
 
-			ibs := NewWithVersionMap(reader, vm)
-			defer ibs.Close()
-			ibs.WithTxContext(1, 3)
-			nonce, err := ibs.GetNonce(x)
+			ts := NewWithVersionMap(reader, vm)
+			defer ts.Close()
+			ts.WithTxContext(1, 3)
+			nonce, err := ts.GetNonce(x)
 			require.NoError(t, err)
 			require.Zero(t, nonce)
-			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ibs.Reads(), validateEqualVersion, false, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ts.Reads(), validateEqualVersion, false, ""))
 			acc, ok, _ := vm.ViewAtTxIndex(3, reader).GetAccount(x)
 			require.True(t, ok)
 			require.Zero(t, acc.Nonce)
@@ -110,11 +110,11 @@ func TestCreationWritesDoNotDependOnANonceCellBelow(t *testing.T) {
 		name     string
 		recreate func(*TransactionState, accounts.Address) error
 	}{
-		{"credit", func(ibs *TransactionState, x accounts.Address) error {
-			return ibs.AddBalance(x, *uint256.NewInt(1), tracing.BalanceChangeTransfer)
+		{"credit", func(ts *TransactionState, x accounts.Address) error {
+			return ts.AddBalance(x, *uint256.NewInt(1), tracing.BalanceChangeTransfer)
 		}},
-		{"set code", func(ibs *TransactionState, x accounts.Address) error {
-			return ibs.SetCode(x, []byte{0x00}, tracing.CodeChangeUnspecified)
+		{"set code", func(ts *TransactionState, x accounts.Address) error {
+			return ts.SetCode(x, []byte{0x00}, tracing.CodeChangeUnspecified)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,13 +132,13 @@ func TestCreationWritesDoNotDependOnANonceCellBelow(t *testing.T) {
 				removal.SetContractRemoval(x, Version{TxIndex: 1})
 				vm.FlushWrites(removal, true)
 
-				ibs := NewWithVersionMap(reader, vm)
-				defer ibs.Close()
-				ibs.WithTxContext(1, 2)
-				require.NoError(t, tc.recreate(ibs, x))
-				ibs.EndTransaction()
+				ts := NewWithVersionMap(reader, vm)
+				defer ts.Close()
+				ts.WithTxContext(1, 2)
+				require.NoError(t, tc.recreate(ts, x))
+				ts.EndTransaction()
 				var paths []AccountPath
-				for h := range ibs.Writes().AllHeaders() {
+				for h := range ts.Writes().AllHeaders() {
 					if h.Address == x {
 						paths = append(paths, h.Path)
 					}

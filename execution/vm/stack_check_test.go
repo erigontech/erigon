@@ -256,8 +256,8 @@ func TestRunMatchesRunTraced(t *testing.T) {
 	t.Parallel()
 	runOnce := func(code, input []byte, gas uint64, traced bool) (string, []byte, uint64) {
 		// A fresh state per run: a shared one leaves the first run's cold accesses warm.
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
 		// Distinct context values, so an inlined context op that reads the wrong field shows.
 		block := gasTraceBlockContext()
 		block.Coinbase = accounts.InternAddress(common.HexToAddress("0x0b"))
@@ -268,7 +268,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			GasPrice:   *uint256.NewInt(27),
 			BlobHashes: []common.Hash{common.HexToHash("0x28"), common.HexToHash("0x29")},
 		}
-		evm := NewEVM(block, txCtx, ibs, chain.AllProtocolChanges, Config{})
+		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, Config{})
 		c := NewContract(accounts.InternAddress(common.HexToAddress("0x0d")), accounts.InternAddress(common.HexToAddress("0x0e")), *uint256.NewInt(7))
 		c.Code = code
 		f := evm.run
@@ -474,9 +474,9 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 	for _, op := range []OpCode{MCOPY, CODECOPY, CALLDATACOPY, RETURNDATACOPY} {
 		for _, traced := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/traced=%v", op, traced), func(t *testing.T) {
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
-				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 				jt := *evm.jt
 				jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
 				evm.jt = &jt
@@ -503,9 +503,9 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 
 func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	t.Parallel()
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	evm.jt = &shanghaiInstructionSet
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(MCOPY)}
@@ -521,13 +521,13 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 			if !undefined(&jt[op]) {
 				continue
 			}
-			ibs := state.New(state.NewNoopReader())
-			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+			ts := state.New(state.NewNoopReader())
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 			evm.jt = jt
 			c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			c.Code = append(bytes.Repeat([]byte{byte(PUSH1), 1}, 16), byte(op))
 			_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
-			ibs.Close()
+			ts.Close()
 			var invalid *ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalid, "%s", op)
 		}

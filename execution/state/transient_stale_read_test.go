@@ -82,27 +82,27 @@ func TestTransientStale_FieldGettersPreferCells(t *testing.T) {
 	vm.WriteCode(addr, v1, accounts.NewCode(delegationCode), true)
 	vm.WriteCodeSize(addr, v1, len(delegationCode), true)
 
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.WithTxContext(100, 2)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(100, 2)
+	ts.SetVersion(0)
 
-	nonce, err := ibs.GetNonce(addr)
+	nonce, err := ts.GetNonce(addr)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(7), nonce, "nonce must come from the NoncePath cell, not the stale record")
 
-	bal, err := ibs.GetBalance(addr)
+	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(777), bal.Uint64(), "balance must come from the BalancePath cell")
 
-	ch, err := ibs.GetCodeHash(addr)
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	assert.Equal(t, delegHash, ch, "codehash must come from the CodeHashPath cell")
 
-	code, err := ibs.GetCode(addr)
+	code, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	assert.Equal(t, delegationCode, code, "code must come from the CodePath cell")
 
-	sz, err := ibs.GetCodeSize(addr)
+	sz, err := ts.GetCodeSize(addr)
 	require.NoError(t, err)
 	assert.Equal(t, len(delegationCode), sz, "code size must come from the CodeSizePath cell")
 }
@@ -136,11 +136,11 @@ func TestTransientStale_GetDelegatedDesignation(t *testing.T) {
 	vm.WriteCode(authority, v1, accounts.NewCode(delegationCode), true)
 	vm.WriteCodeSize(authority, v1, len(delegationCode), true)
 
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.WithTxContext(100, 2)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(100, 2)
+	ts.SetVersion(0)
 
-	got, ok, err := ibs.GetDelegatedDesignation(authority)
+	got, ok, err := ts.GetDelegatedDesignation(authority)
 	require.NoError(t, err)
 	require.True(t, ok, "delegation must be visible via the CodePath cell, not the stale ValuesPath codehash")
 	assert.Equal(t, target, got)
@@ -163,20 +163,20 @@ func TestCrossTxSelfDestruct_CodeReadsEmpty(t *testing.T) {
 	// tx1 self-destructs the account; no later revival.
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1, Incarnation: 0}, true, true)
 
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.WithTxContext(100, 2)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(100, 2)
+	ts.SetVersion(0)
 
-	gotCode, err := ibs.GetCode(addr)
+	gotCode, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	assert.Empty(t, gotCode, "code of a prior-tx self-destructed account must read empty")
 
-	ch, err := ibs.GetCodeHash(addr)
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	assert.True(t, ch == accounts.EmptyCodeHash || ch.IsZero(),
 		"code hash must read empty, consistent with the empty code")
 
-	sz, err := ibs.GetCodeSize(addr)
+	sz, err := ts.GetCodeSize(addr)
 	require.NoError(t, err)
 	assert.Zero(t, sz, "code size must be 0")
 }

@@ -520,14 +520,14 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 			return nil, err
 		}
-		ibs := state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, txNum)).WithTxContext(blockNum, txIndex)
-		defer ibs.Close()
+		ts := state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, txNum)).WithTxContext(blockNum, txIndex)
+		defer ts.Close()
 
 		evmTxCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, evmTxCtx, ibs, chainConfig, vmConfig)
+		evm := vm.NewEVM(blockCtx, evmTxCtx, ts, chainConfig, vmConfig)
 
 		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		ibs.SetHooks(ot.Tracer().Hooks)
+		ts.SetHooks(ot.Tracer().Hooks)
 
 		if ot.Tracer() != nil && ot.Tracer().Hooks.OnTxStart != nil {
 			ot.Tracer().OnTxStart(evm.GetVMContext(), txn, msg.From())
@@ -559,7 +559,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 			ot.Tracer().EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
-		if err := ethapi.FinalizeCallTx(ibs, evm.ChainRules()); err != nil {
+		if err := ethapi.FinalizeCallTx(ts, evm.ChainRules()); err != nil {
 			return nil, err
 		}
 		return traceResult, nil
@@ -799,7 +799,7 @@ func (api *TraceAPIImpl) callBlock(
 	// so workers never share mutable state and need no conflict detection.
 	// vmTrace is excluded because the parallel path does not initialise
 	// traceResult.VmTrace.
-	// When the parallel path is taken, ibs only has InitializeBlockExecution effects
+	// When the parallel path is taken, ts only has InitializeBlockExecution effects
 	// (no user-tx state); CalculateRewards is safe because rewards are header-derived.
 	hasStateDiff := false
 	hasVmTrace := false
@@ -924,8 +924,8 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 
 		return func(txIndex int) error {
 			msg := msgs[txIndex]
-			workerIbs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(txIndex))).WithTxContext(blockCtx.BlockNumber, txIndex)
-			defer workerIbs.Close()
+			workerTs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(txIndex))).WithTxContext(blockCtx.BlockNumber, txIndex)
+			defer workerTs.Close()
 
 			traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: callParams[txIndex].txHash}
 
@@ -939,10 +939,10 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			tracer := ot.Tracer()
 			vmConfig := vm.Config{Tracer: tracer.Hooks}
 
-			workerIbs.SetHooks(tracer.Hooks)
+			workerTs.SetHooks(tracer.Hooks)
 
 			txCtx := protocol.NewEVMTxContext(msg)
-			evm := vm.NewEVM(blockCtx, txCtx, workerIbs, chainConfig, vmConfig)
+			evm := vm.NewEVM(blockCtx, txCtx, workerTs, chainConfig, vmConfig)
 			gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 
 			if tracer.Hooks.OnTxStart != nil {
@@ -959,7 +959,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 				tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 			}
 
-			if err := ethapi.FinalizeCallTx(workerIbs, chainRules); err != nil {
+			if err := ethapi.FinalizeCallTx(workerTs, chainRules); err != nil {
 				return err
 			}
 
@@ -1020,16 +1020,16 @@ func (api *TraceAPIImpl) callTransaction(
 	cachedReader := state.NewCachedReader(stateReader, stateCache)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.NewVersionedCall(cachedReader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(cachedReader)
+	defer ts.Close()
 
 	logger := log.New("component", "trace_filtering")
 	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ibs, logger, nil)
+	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ts, logger, nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter); err != nil {
+	if err := ethapi.FinalizeCallTxTo(ts, rules, cachedWriter); err != nil {
 		return nil, err
 	}
 
@@ -1039,7 +1039,7 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txn, callParam,
+	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ts, txn, callParam,
 		header, true /* requireCanonical */, txIndex, traceConfig)
 }
 

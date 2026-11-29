@@ -91,18 +91,18 @@ func ExecuteBlockEphemerally(
 	_, noopWriter := stateWriter.(*state.NoopWriter)
 	writesState := stateWriter != nil && !noopWriter
 	// endPhase writes the finished phase to stateWriter and publishes it to the version map for the next one.
-	endPhase := func(ibs *state.TransactionState) error {
-		writes, err := ibs.FinalizedWrites(blockRules)
+	endPhase := func(ts *state.TransactionState) error {
+		writes, err := ts.FinalizedWrites(blockRules)
 		if err != nil {
 			return err
 		}
-		ibs.FlushWritesToVersionMap(writes)
+		ts.FlushWritesToVersionMap(writes)
 		if writesState {
-			if err := ibs.WriteFlushedTo(writes, stateWriter); err != nil {
+			if err := ts.WriteFlushedTo(writes, stateWriter); err != nil {
 				return err
 			}
 		}
-		ibs.ResetIO()
+		ts.ResetIO()
 		return nil
 	}
 
@@ -242,12 +242,12 @@ func ExecuteBlockEphemerally(
 	return execRs, nil
 }
 
-func SysCallContract(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config) (result []byte, err error) {
-	return SysCallContractWithEVM(nil, contract, data, chainConfig, ibs, header, engine, constCall, vmCfg)
+func SysCallContract(contract accounts.Address, data []byte, chainConfig *chain.Config, ts *state.TransactionState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config) (result []byte, err error) {
+	return SysCallContractWithEVM(nil, contract, data, chainConfig, ts, header, engine, constCall, vmCfg)
 }
 
-func SysCallContractWithBlockContext(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
-	return sysCallContract(nil, contract, data, chainConfig, ibs, blockContext, constCall, vmCfg)
+func SysCallContractWithBlockContext(contract accounts.Address, data []byte, chainConfig *chain.Config, ts *state.TransactionState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
+	return sysCallContract(nil, contract, data, chainConfig, ts, blockContext, constCall, vmCfg)
 }
 
 // NewSysCallEVM builds an EVM for SysCallContractWithEVM to reuse.
@@ -259,12 +259,12 @@ func NewSysCallEVM(chainConfig *chain.Config, vmCfg vm.Config) *vm.EVM {
 // Reuse preserves cancellation but replaces the block and transaction contexts,
 // intra-block state and VM configuration. The EVM must not execute other calls concurrently.
 // A nil EVM or one with a different chainConfig is replaced for this call.
-func SysCallContractWithEVM(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config) (result []byte, err error) {
+func SysCallContractWithEVM(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ts *state.TransactionState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config) (result []byte, err error) {
 	blockContext := NewEVMBlockContext(header, GetHashFn(header, nil), engine, accounts.NilAddress, chainConfig)
-	return sysCallContract(evm, contract, data, chainConfig, ibs, blockContext, constCall, vmCfg)
+	return sysCallContract(evm, contract, data, chainConfig, ts, blockContext, constCall, vmCfg)
 }
 
-func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
+func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ts *state.TransactionState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
 	msg := types.NewMessage(
 		params.SystemAddress,
 		contract,
@@ -285,9 +285,9 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 	// Create a new context to be used in the EVM environment
 	txContext := NewEVMTxContext(msg)
 	if evm == nil || evm.ChainConfig() != chainConfig {
-		evm = vm.NewEVM(blockContext, txContext, ibs, chainConfig, vmConfig)
+		evm = vm.NewEVM(blockContext, txContext, ts, chainConfig, vmConfig)
 	} else {
-		evm.ResetForSystemCall(blockContext, txContext, ibs, vmConfig, blockContext.Rules(chainConfig))
+		evm.ResetForSystemCall(blockContext, txContext, ts, vmConfig, blockContext.Rules(chainConfig))
 	}
 	mdGas := mdgas.MdGas{
 		Execution: msg.Gas(),
@@ -310,7 +310,7 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 }
 
 // SysCreate is a special (system) contract creation methods for genesis constructors.
-func SysCreate(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, header *types.Header) (result []byte, err error) {
+func SysCreate(contract accounts.Address, data []byte, chainConfig *chain.Config, ts *state.TransactionState, header *types.Header) (result []byte, err error) {
 	msg := types.NewMessage(
 		contract,
 		accounts.NilAddress, // to
@@ -329,7 +329,7 @@ func SysCreate(contract accounts.Address, data []byte, chainConfig *chain.Config
 	author := contract
 	txContext := NewEVMTxContext(msg)
 	blockContext := NewEVMBlockContext(header, GetHashFn(header, nil), nil, author, chainConfig)
-	evm := vm.NewEVM(blockContext, txContext, ibs, chainConfig, vm.Config{})
+	evm := vm.NewEVM(blockContext, txContext, ts, chainConfig, vm.Config{})
 	mdGas := mdgas.MdGas{
 		Execution: msg.Gas(),
 		State:     0, // state gas reservoir will consume from execution gas for sys calls
@@ -348,22 +348,22 @@ func FinalizeBlockExecution(
 	engine rules.Engine,
 	header *types.Header, txs types.Transactions, uncles []*types.Header,
 	cc *chain.Config,
-	ibs *state.TransactionState, receipts types.Receipts,
+	ts *state.TransactionState, receipts types.Receipts,
 	withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	isMining bool,
 	logger log.Logger,
 ) (newBlock *types.Block, retRequests types.FlatRequests, err error) {
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		ret, err := SysCallContract(contract, data, cc, ibs, header, engine, false /* constCall */, vm.Config{})
+		ret, err := SysCallContract(contract, data, cc, ts, header, engine, false /* constCall */, vm.Config{})
 		return ret, err
 	}
 
-	ibs.StartAccessRecording()
+	ts.StartAccessRecording()
 
 	if isMining {
-		newBlock, retRequests, err = engine.FinalizeAndAssemble(cc, header, ibs, txs, uncles, receipts, withdrawals, chainReader, syscall, nil, logger)
+		newBlock, retRequests, err = engine.FinalizeAndAssemble(cc, header, ts, txs, uncles, receipts, withdrawals, chainReader, syscall, nil, logger)
 	} else {
-		retRequests, err = engine.Finalize(cc, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, false, logger)
+		retRequests, err = engine.Finalize(cc, header, ts, uncles, receipts, withdrawals, chainReader, syscall, false, logger)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -372,15 +372,15 @@ func FinalizeBlockExecution(
 }
 
 func InitializeBlockExecution(engine rules.Engine, chain rules.ChainHeaderReader, header *types.Header,
-	cc *chain.Config, ibs *state.TransactionState, logger log.Logger, tracer *tracing.Hooks,
+	cc *chain.Config, ts *state.TransactionState, logger log.Logger, tracer *tracing.Hooks,
 ) error {
-	err := engine.Initialize(cc, chain, header, ibs, func(contract accounts.Address, data []byte, ibState *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-		ret, err := SysCallContract(contract, data, cc, ibState, header, engine, constCall, vm.Config{})
+	err := engine.Initialize(cc, chain, header, ts, func(contract accounts.Address, data []byte, callTs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+		ret, err := SysCallContract(contract, data, cc, callTs, header, engine, constCall, vm.Config{})
 		return ret, err
 	}, logger, tracer)
 	if err != nil {
 		return err
 	}
-	ibs.EndTransaction()
+	ts.EndTransaction()
 	return nil
 }

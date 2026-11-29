@@ -1528,19 +1528,19 @@ func (r *failingAccountReader) ReadAccountData(addr accounts.Address) (*accounts
 func TestFinalizedBlockWritesReturnsStateReadError(t *testing.T) {
 	reader := &failingAccountReader{mapStateReader: newMapStateReader()}
 	vm := state.NewVersionMap(nil)
-	ibs := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, vm, reader), vm)
-	defer ibs.Close()
-	ibs.WithTxContext(1, 0)
+	ts := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, vm, reader), vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
 
 	// A storage-only write carries no balance, nonce or code hash, so emptiness comes from the base read.
 	addr := accounts.InternAddress(common.HexToAddress("0x01"))
 	key := accounts.InternKey(common.HexToHash("0x07"))
-	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(9)))
-	require.NoError(t, ibs.StateReadError())
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(9)))
+	require.NoError(t, ts.StateReadError())
 
 	readErr := errors.New("domain read failed")
 	reader.err = readErr
-	_, err := finalizedBlockWrites(ibs, &chain.Rules{IsSpuriousDragon: true}, 1)
+	_, err := finalizedBlockWrites(ts, &chain.Rules{IsSpuriousDragon: true}, 1)
 	require.ErrorIs(t, err, readErr)
 }
 

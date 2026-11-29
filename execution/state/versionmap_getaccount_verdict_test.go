@@ -48,14 +48,14 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader.accounts[addr].CodeHash = accounts.InternCodeHash(common.HexToHash("0xc0de"))
 
 		vm := NewVersionMap(nil)
-		ibs := newAmsterdamIBS(reader, vm, 0)
-		t.Cleanup(ibs.Close)
+		ts := newAmsterdamTS(reader, vm, 0)
+		t.Cleanup(ts.Close)
 
-		destroyed, err := ibs.Selfdestruct(addr, false)
+		destroyed, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, destroyed)
-		ibs.EndTransaction()
-		writes := finalizedWrites(t, ibs, sd)
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, sd)
 		vm.FlushWrites(writes, true)
 
 		_, ok, _ := vm.View(1, reader).GetAccount(addr)
@@ -67,16 +67,16 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 
 		vm := NewVersionMap(nil)
-		ibs := newAmsterdamIBS(reader, vm, 0)
-		t.Cleanup(ibs.Close)
+		ts := newAmsterdamTS(reader, vm, 0)
+		t.Cleanup(ts.Close)
 
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		require.NoError(t, ibs.SetNonce(addr, 1, tracing.NonceChangeNewContract))
-		destroyed, err := ibs.Selfdestruct(addr, false)
+		require.NoError(t, ts.CreateAccount(addr, true))
+		require.NoError(t, ts.SetNonce(addr, 1, tracing.NonceChangeNewContract))
+		destroyed, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, destroyed)
-		ibs.EndTransaction()
-		writes := finalizedWrites(t, ibs, sd)
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, sd)
 		vm.FlushWrites(writes, true)
 
 		_, ok, _ := vm.View(1, reader).GetAccount(addr)
@@ -91,7 +91,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 
 		vm := NewVersionMap(nil)
 
-		destroyer := newAmsterdamIBS(reader, vm, 0)
+		destroyer := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(destroyer.Close)
 		destroyed, err := destroyer.Selfdestruct(addr, false)
 		require.NoError(t, err)
@@ -99,7 +99,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		destroyer.EndTransaction()
 		vm.FlushWrites(finalizedWrites(t, destroyer, sd), true)
 
-		recreator := newAmsterdamIBS(reader, vm, 1)
+		recreator := newAmsterdamTS(reader, vm, 1)
 		t.Cleanup(recreator.Close)
 		require.NoError(t, recreator.CreateAccount(addr, true))
 		require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeNewContract))
@@ -121,13 +121,13 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 
 		vm := NewVersionMap(nil)
 
-		recreator := newAmsterdamIBS(reader, vm, 1)
+		recreator := newAmsterdamTS(reader, vm, 1)
 		t.Cleanup(recreator.Close)
 		require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeAuthorization))
 		recreator.EndTransaction()
 		vm.FlushWrites(finalizedWrites(t, recreator, sd), true)
 
-		toucher := newAmsterdamIBS(reader, vm, 0)
+		toucher := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(toucher.Close)
 		require.NoError(t, toucher.AddBalance(addr, uint256.Int{}, tracing.BalanceChangeUnspecified))
 		toucher.EndTransaction()
@@ -143,12 +143,12 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader := newAccountStateReader(addr) // balance 100
 
 		vm := NewVersionMap(nil)
-		ibs := newAmsterdamIBS(reader, vm, 0)
-		t.Cleanup(ibs.Close)
+		ts := newAmsterdamTS(reader, vm, 0)
+		t.Cleanup(ts.Close)
 
-		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified))
-		ibs.EndTransaction()
-		writes := finalizedWrites(t, ibs, sd)
+		require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified))
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, sd)
 		vm.FlushWrites(writes, true)
 
 		acc, ok, _ := vm.View(1, reader).GetAccount(addr)

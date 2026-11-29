@@ -39,7 +39,7 @@ type GetHeaderFunc = func(hash common.Hash, number uint64) (*types.Header, error
 // transaction, and finalize — and returns the versioned I/O its Block Access
 // List is built from.
 //
-// The caller provides an ibs whose state reader is positioned before the
+// The caller provides an ts whose state reader is positioned before the
 // block's init system call (history reader at txIndex -1) and which has a
 // VersionMap set so reads are recorded, mirroring the block builder. A failure
 // of the block wraps rules.ErrInvalidBlock; any other error is the node's.
@@ -53,7 +53,7 @@ func RederiveBlockAccessList(
 	txns types.Transactions,
 	uncles []*types.Header,
 	withdrawals types.Withdrawals,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	logger log.Logger,
 ) (*state.VersionedIO, error) {
 	blockNum := header.Number.Uint64()
@@ -97,7 +97,7 @@ func RederiveBlockAccessList(
 	// Each phase runs in a fresh per-transaction state over the one shared block store,
 	// not a single reused state re-pointed across the block; record() publishes each
 	// phase's writes to that store so the next phase reads them.
-	bs, reader := ibs.BlockState(), ibs.StateReader()
+	bs, reader := ts.BlockState(), ts.StateReader()
 	runPhase := func(txIndex int, run func(cur *state.TransactionState) error) error {
 		cur := state.AcquireExec(reader, bs, blockNum, txIndex)
 		defer state.ReleaseExec(cur)

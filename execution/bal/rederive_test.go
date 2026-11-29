@@ -84,13 +84,13 @@ func rederiveCall(t *testing.T, code []byte, storageErr error, getHeader GetHead
 	contractAcc.Nonce = 1
 	contractAcc.Incarnation = state.FirstContractIncarnation
 	contractAcc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ibs := state.New(&rederiveTestReader{
+	ts := state.New(&rederiveTestReader{
 		NoopReader: state.NewNoopReader(),
 		accounts:   map[accounts.Address]accounts.Account{sender: senderAcc, contract: contractAcc},
 		code:       map[accounts.Address][]byte{contract: code},
 		storageErr: storageErr,
 	})
-	defer ibs.Close()
+	defer ts.Close()
 
 	config := chain.TestChainBerlinConfig
 	header := &types.Header{Number: *uint256.NewInt(5), GasLimit: 10_000_000, Difficulty: *uint256.NewInt(1)}
@@ -100,7 +100,7 @@ func rederiveCall(t *testing.T, code []byte, storageErr error, getHeader GetHead
 	}, *types.MakeSigner(config, 5, 0), key)
 	require.NoError(t, err)
 
-	_, err = RederiveBlockAccessList(context.Background(), config, ethash.NewFaker(), nil, getHeader, header, types.Transactions{txn}, nil, nil, ibs, log.New())
+	_, err = RederiveBlockAccessList(context.Background(), config, ethash.NewFaker(), nil, getHeader, header, types.Transactions{txn}, nil, nil, ts, log.New())
 	return err
 }
 

@@ -75,7 +75,7 @@ type logEmittingSyscallEngine struct {
 	calls    int
 }
 
-func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {

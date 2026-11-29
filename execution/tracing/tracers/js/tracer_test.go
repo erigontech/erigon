@@ -347,20 +347,20 @@ func TestLegacyCallGasUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tracer, err := newJsTracer("callTracerLegacy", nil, nil)
 			require.NoError(t, err)
-			ibs := state.New(state.NewNoopReader())
-			t.Cleanup(ibs.Close)
+			ts := state.New(state.NewNoopReader())
+			t.Cleanup(ts.Close)
 			parent := accounts.InternAddress(common.HexToAddress("0x2000"))
 			child := accounts.InternAddress(common.HexToAddress("0x1000"))
-			require.NoError(t, ibs.SetCode(parent, []byte{
+			require.NoError(t, ts.SetCode(parent, []byte{
 				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
 				byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			value := byte(1)
 			if tc.clear {
-				require.NoError(t, ibs.SetState(child, accounts.InternKey(common.Hash{}), *uint256.NewInt(1)))
+				require.NoError(t, ts.SetState(child, accounts.InternKey(common.Hash{}), *uint256.NewInt(1)))
 				value = 0
 			}
-			require.NoError(t, ibs.SetCode(child, []byte{
+			require.NoError(t, ts.SetCode(child, []byte{
 				byte(vm.PUSH1), value, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			var childUsage mdgas.MdGasUsage
@@ -372,7 +372,7 @@ func TestLegacyCallGasUsage(t *testing.T) {
 				onExit(depth, output, gasUsed, err, reverted)
 			}
 			blockCtx := evmtypes.BlockContext{Transfer: misc.Transfer}
-			env := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+			env := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 			tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, parent.Value(), nil, 500_000, nil, nil), accounts.ZeroAddress)
 			_, _, _, err = env.Call(accounts.ZeroAddress, parent, nil,
 				mdgas.MdGas{Execution: 500_000, State: params.StateGasPerStorageSet / 2}, uint256.Int{}, false)
@@ -448,12 +448,12 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 	require.NoError(t, err)
 	code := []byte{byte(vm.PUSH1), 0x1, byte(vm.POP), byte(vm.STOP)}
 	want := bytes.Clone(code)
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
 
-	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
 	_, _, _, err = env.Call(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)
@@ -462,7 +462,7 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `true`, string(result))
 
-	got, err := ibs.GetCode(addr)
+	got, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 }

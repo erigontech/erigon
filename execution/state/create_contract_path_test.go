@@ -34,18 +34,18 @@ func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
-	ibs.WithTxContext(0, 1)
+	ts := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
+	ts.WithTxContext(0, 1)
 
 	contract := getAddress(1)
-	require.NoError(t, ibs.CreateAccount(contract, true))
-	if _, ok := ibs.writes.GetCreateContract(contract); !ok {
+	require.NoError(t, ts.CreateAccount(contract, true))
+	if _, ok := ts.writes.GetCreateContract(contract); !ok {
 		t.Fatal("contract creation must record CreateContractPath (drives apply-side storage clear)")
 	}
 
 	plain := getAddress(2)
-	require.NoError(t, ibs.CreateAccount(plain, false))
-	if _, ok := ibs.writes.GetCreateContract(plain); ok {
+	require.NoError(t, ts.CreateAccount(plain, false))
+	if _, ok := ts.writes.GetCreateContract(plain); ok {
 		t.Fatal("non-contract account creation must not set CreateContractPath")
 	}
 }
@@ -54,13 +54,13 @@ func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 // A fresh account creates at incarnation 1 (prevInc 0 + 1).
 func TestCreateStampsIncarnationOnRecord(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	defer ibs.Close()
-	startNoMaterializeTx(ibs, vm, 0)
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	defer ts.Close()
+	startNoMaterializeTx(ts, vm, 0)
 
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	require.NoError(t, ts.CreateAccount(addr, true))
 
-	vw, ok := ibs.writes.GetAccountValues(addr)
+	vw, ok := ts.writes.GetAccountValues(addr)
 	require.True(t, ok, "contract create writes the Address record")
 	require.Equal(t, uint64(1), vw.Val.account.Incarnation, "record carries the authoritative incarnation, not NewAccount's 0")
 }
@@ -69,20 +69,20 @@ func TestCreateStampsIncarnationOnRecord(t *testing.T) {
 // turns detection back on.
 func TestNoConflictDetectionCreateAccountRecordsNoConflictReads(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	defer ibs.Close()
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	defer ts.Close()
 	balanceRead := func() bool {
-		reads := ibs.Reads()
+		reads := ts.Reads()
 		_, balance := reads.GetBalance(addr)
 		return balance
 	}
 
-	startNoMaterializeTx(ibs, vm, 0)
-	ibs.SetNoConflictDetection()
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	startNoMaterializeTx(ts, vm, 0)
+	ts.SetNoConflictDetection()
+	require.NoError(t, ts.CreateAccount(addr, true))
 	require.False(t, balanceRead(), "no conflict detection records no balance read")
 
-	startNoMaterializeTx(ibs, vm, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	startNoMaterializeTx(ts, vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
 	require.True(t, balanceRead(), "after Reset the balance read is recorded again")
 }

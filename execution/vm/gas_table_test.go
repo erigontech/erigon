@@ -96,7 +96,7 @@ var eip2200Tests = []struct {
 }
 
 // seedState stages the pre-state for a gas test directly in a shared version map:
-// seedFn runs as tx 0, its writes are flushed to the map, and the returned IBS reads
+// seedFn runs as tx 0, its writes are flushed to the map, and the returned TransactionState reads
 // them back as committed at tx 1. No SharedDomains / temporal DB is involved.
 func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.TransactionState)) *state.TransactionState {
 	t.Helper()

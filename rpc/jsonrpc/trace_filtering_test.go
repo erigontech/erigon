@@ -115,21 +115,21 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	cachedReader := state.NewCachedReader(stateReader, sc)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, sc)
-	ibs := state.New(cachedReader)
-	defer ibs.Close()
-	transactions.VersionedBlockState(ibs)
-	ibs.WithTxContext(block.NumberU64(), -1)
+	ts := state.New(cachedReader)
+	defer ts.Close()
+	transactions.VersionedBlockState(ts)
+	ts.WithTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering_test")
 	consensusHeaderReader := consensuschain.NewReader(cfg, tx, api._blockReader, logger)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader,
-		block.HeaderNoCopy(), cfg, ibs, logger, nil)
+		block.HeaderNoCopy(), cfg, ts, logger, nil)
 	require.NoError(t, err)
-	err = ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter)
+	err = ethapi.FinalizeCallTxTo(ts, rules, cachedWriter)
 	require.NoError(t, err)
 
 	// Parallel path — creates its own MDBX read transactions per worker; does
-	// not modify stateReader/ibs, so it is safe to call first.
+	// not modify stateReader/ts, so it is safe to call first.
 	parallelResults, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, nil)
 	require.NoError(t, err)
 	require.Len(t, parallelResults, len(txs))

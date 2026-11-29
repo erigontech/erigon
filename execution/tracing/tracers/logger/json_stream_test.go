@@ -53,22 +53,22 @@ func (m *mockOpContext) CallInput() []byte           { return nil }
 func (m *mockOpContext) Code() []byte                { return nil }
 func (m *mockOpContext) CodeHash() accounts.CodeHash { return accounts.CodeHash{} }
 
-// mockIBS implements tracing.TransactionState for tests.
-type mockIBS struct{}
+// mockTS implements tracing.TransactionState for tests.
+type mockTS struct{}
 
-func (m *mockIBS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
-func (m *mockIBS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
-func (m *mockIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
-func (m *mockIBS) GetCodeHash(accounts.Address) (accounts.CodeHash, error) {
+func (m *mockTS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
+func (m *mockTS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
+func (m *mockTS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
+func (m *mockTS) GetCodeHash(accounts.Address) (accounts.CodeHash, error) {
 	return accounts.NilCodeHash, nil
 }
 
-func (m *mockIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
+func (m *mockTS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
 	return uint256.Int{}, nil
 }
-func (m *mockIBS) Exist(accounts.Address) (bool, error)             { return false, nil }
-func (m *mockIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
-func (m *mockIBS) GetRefund() uint64                                { return 0 }
+func (m *mockTS) Exist(accounts.Address) (bool, error)             { return false, nil }
+func (m *mockTS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
+func (m *mockTS) GetRefund() uint64                                { return 0 }
 
 // captureOnOpcode runs a single OnOpcodeV2 call and returns the parsed structLog entry.
 // It closes the stream the same way ExecuteTraceTx does after execution.
@@ -82,7 +82,7 @@ func captureOnOpcodeWithReturnData(t *testing.T, cfg *LogConfig, memory []byte, 
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(cfg, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	scope := &mockOpContext{memory: memory}
 
@@ -124,7 +124,7 @@ func captureOnOpcodes(t *testing.T, cfg *LogConfig, n int) []map[string]json.Raw
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(cfg, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	scope := &mockOpContext{}
 	for i := range n {
@@ -193,7 +193,7 @@ func TestJsonStreamLogger_LimitDoesNotCorruptJSON(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{Limit: 1}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	scope := &mockOpContext{}
 	for i := range 4 {
@@ -223,7 +223,7 @@ func TestJsonStreamLoggerStateGasCost(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{DisableStack: true, DisableStorage: true}, t.Context(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 	scope := &mockOpContext{}
 	l.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 10, State: 30}, scope, nil, 1, nil)
 	l.OnOpcodeV2(1, byte(vm.SSTORE), mdgas.MdGas{Execution: 60}, mdgas.MdGasCost{Execution: 10, State: -30}, scope, nil, 1, nil)
@@ -265,7 +265,7 @@ func TestJsonStreamLogger_PrologueWrittenOnce(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
 			l := NewJsonStreamLogger(tt.cfg, tt.ctx, stream)
-			l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+			l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 			scope := &mockOpContext{}
 			for i := range tt.opcodes {
@@ -289,7 +289,7 @@ func TestJsonStreamLogger_SeparatorFollowsStepsNotPrologue(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{DisableStack: true, DisableStorage: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	l.OnOpcodeV2(0, byte(vm.MLOAD), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 3}, &mockOpContext{}, nil, 1, nil)
@@ -463,7 +463,7 @@ func TestJsonStreamLogger_StorageEncodingManyKeys(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	scope := &mockOpContext{}
 	want := map[string]string{}
@@ -508,7 +508,7 @@ func TestJsonStreamLogger_StorageWithMemory(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{EnableMemory: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 	l.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 3}, scope, nil, 1, nil)
 	stream.WriteArrayEnd()
 	stream.WriteObjectEnd()
@@ -537,7 +537,7 @@ func TestJsonStreamLogger_ClosePendingAfterMemory(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{EnableMemory: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	scope := &mockOpContext{memory: bytes.Repeat([]byte{0xab}, 32*4)}
 	for i := range 3 {
@@ -570,7 +570,7 @@ func largeTrace(tb testing.TB, steps int, cfg *LogConfig) (produced int64, peakB
 	var out countingWriter
 	stream := jsonstream.New(&out)
 	l := NewJsonStreamLogger(cfg, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	key := common.BigToHash(common.Big1)
 	val := common.BigToHash(common.Big2)
@@ -636,7 +636,7 @@ func TestJsonStreamLogger_StackFollowsValueChanges(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{DisableStorage: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	steps := [][]uint64{{0, 1}, {0, 1}, {0, 2}, {5, 0}, {5, 0, 7}, {5}, {}, {3}}
 	for i, step := range steps {
@@ -669,7 +669,7 @@ func TestJsonStreamLogger_HaltedStorageStepIsNotRecorded(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(nil, t.Context(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
 
 	haltedSstore := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(7), *uint256.NewInt(1)}}
 	haltedSload := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(3)}}

@@ -59,9 +59,9 @@ func deployVersioned(vmap *state.VersionMap, addr accounts.Address, code account
 // the transaction with index 1 between the reads of the callee's code and of its code hash.
 func callWhilePublishing(t *testing.T, cfg *chain.Config, vmap *state.VersionMap, addr accounts.Address, publish func()) {
 	t.Helper()
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), vmap)
-	defer ibs.Close()
-	ibs.WithTxContext(1, 2)
+	ts := state.NewWithVersionMap(state.NewNoopReader(), vmap)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
 	onEnter := func(depth int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
 		if depth == 0 {
 			publish()
@@ -70,7 +70,7 @@ func callWhilePublishing(t *testing.T, cfg *chain.Config, vmap *state.VersionMap
 	_, _, err := Call(addr, nil, &Config{
 		ChainConfig: cfg,
 		GasLimit:    100_000,
-		State:       ibs,
+		State:       ts,
 		EVMConfig:   vm.Config{Tracer: &tracing.Hooks{OnEnter: onEnter}},
 	})
 	require.NoError(t, err)
@@ -79,10 +79,10 @@ func callWhilePublishing(t *testing.T, cfg *chain.Config, vmap *state.VersionMap
 // callCode executes code at addr in a fresh state.
 func callCode(t *testing.T, cfg *chain.Config, addr accounts.Address, code []byte) error {
 	t.Helper()
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
-	_, _, err := Call(addr, nil, &Config{ChainConfig: cfg, GasLimit: 100_000, State: ibs})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	_, _, err := Call(addr, nil, &Config{ChainConfig: cfg, GasLimit: 100_000, State: ts})
 	return err
 }
 

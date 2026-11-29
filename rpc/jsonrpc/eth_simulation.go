@@ -784,8 +784,8 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, s.chainConfig, ibs, header, engine, constCall, vmConfig)
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+		return protocol.SysCallContract(contract, data, s.chainConfig, ts, header, engine, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
 		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),

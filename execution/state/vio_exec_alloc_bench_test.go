@@ -76,7 +76,7 @@ func BenchmarkVersionMapRead_Typed(b *testing.B) {
 	})
 }
 
-// BenchmarkVersionedExecReads drives the real IBS typed read path
+// BenchmarkVersionedExecReads drives the real TransactionState typed read path
 // (GetBalance/GetNonce/GetCodeHash/GetState) over a versionMap pre-populated by
 // prior "transactions", resetting per iteration to model the per-tx read
 // boundary the parallel executor enforces. allocs/op here is the per-tx
@@ -100,23 +100,23 @@ func BenchmarkVersionedExecReads(b *testing.B) {
 	}
 
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-	ibs := NewWithVersionMap(reader, mvhm)
-	defer ibs.Close()
+	ts := NewWithVersionMap(reader, mvhm)
+	defer ts.Close()
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ibs.Reset()
-		ibs.setVersionMap(mvhm)
-		ibs.WithTxContext(1, 100)
+		ts.Reset()
+		ts.setVersionMap(mvhm)
+		ts.WithTxContext(1, 100)
 		a := addrs[i%nAddrs]
-		bal, _ := ibs.GetBalance(a)
+		bal, _ := ts.GetBalance(a)
 		sinkU256 = bal
-		n, _ := ibs.GetNonce(a)
+		n, _ := ts.GetNonce(a)
 		sinkU64 = n
-		h, _ := ibs.GetCodeHash(a)
+		h, _ := ts.GetCodeHash(a)
 		sinkHash = h
-		s, _ := ibs.GetState(a, key)
+		s, _ := ts.GetState(a, key)
 		sinkU256 = s
 	}
 }
@@ -145,19 +145,19 @@ func BenchmarkWarmExtCodeHash(b *testing.B) {
 	}
 
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-	ibs := NewWithVersionMap(reader, mvhm)
+	ts := NewWithVersionMap(reader, mvhm)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ibs.Reset()
-		ibs.setVersionMap(mvhm)
-		ibs.WithTxContext(1, 100)
+		ts.Reset()
+		ts.setVersionMap(mvhm)
+		ts.WithTxContext(1, 100)
 		a := addrs[i%nAddrs]
-		empty, _ := ibs.Empty(a)
+		empty, _ := ts.Empty(a)
 		sinkBool = empty
 		if !empty {
-			h, _ := ibs.GetCodeHash(a)
+			h, _ := ts.GetCodeHash(a)
 			sinkHash = h
 		}
 	}

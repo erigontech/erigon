@@ -23,25 +23,25 @@ func TestSelfdestruct_RevertPreservesPriorBalanceWrite(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x5DBA1"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ibs := New(reader)
-	ibs.WithTxContext(0, 0)
-	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
+	ts := New(reader)
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
+	ts.setVersionMap(vm)
 
 	// Balance written BEFORE the snapshot; no prior SelfDestructPath write, so the
 	// revert takes the wasCommited branch that previously deleted the balance cell.
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(1000), tracing.BalanceChangeUnspecified))
-	pre, ok := ibs.writes.GetBalance(addr)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(1000), tracing.BalanceChangeUnspecified))
+	pre, ok := ts.writes.GetBalance(addr)
 	require.True(t, ok, "precondition: a versioned balance write exists")
 	require.Equal(t, uint64(1000), pre.Val.Uint64())
 
-	snap := ibs.PushSnapshot()
-	_, err := ibs.Selfdestruct(addr, false /* burn balance */)
+	snap := ts.PushSnapshot()
+	_, err := ts.Selfdestruct(addr, false /* burn balance */)
 	require.NoError(t, err)
 
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	got, ok := ibs.writes.GetBalance(addr)
+	got, ok := ts.writes.GetBalance(addr)
 	require.True(t, ok, "reverting the self-destruct must not delete the pre-snapshot balance write")
 	require.Equal(t, uint64(1000), got.Val.Uint64(), "the pre-snapshot balance value must be restored")
 }
@@ -58,31 +58,31 @@ func TestEIP8246_Selfdestruct_PreservesBumpedNonce(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x8246F"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ibs := New(reader)
-	ibs.WithTxContext(0, 0)
-	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
+	ts := New(reader)
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
+	ts.setVersionMap(vm)
 
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetCode(addr, []byte("twenty-two-byte-code!!"), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetNonce(addr, 2, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetCode(addr, []byte("twenty-two-byte-code!!"), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetNonce(addr, 2, tracing.NonceChangeUnspecified))
 
-	snap := ibs.PushSnapshot()
-	_, err := ibs.Selfdestruct(addr, true /* preserveBalance */)
+	snap := ts.PushSnapshot()
+	_, err := ts.Selfdestruct(addr, true /* preserveBalance */)
 	require.NoError(t, err)
-	n, err := ibs.GetNonce(addr)
+	n, err := ts.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), n, "preserve-balance self-destruct must not clobber the bumped nonce")
 
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	n, err = ibs.GetNonce(addr)
+	n, err = ts.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), n, "reverting the self-destruct leaves the bumped nonce intact")
 }
 
 // An account bumps its nonce and SELFDESTRUCTs; a later frame bumps the nonce
-// again (e.g. a CREATE) and reverts. On a versioned IBS the revert must restore
+// again (e.g. a CREATE) and reverts. On a versioned TransactionState the revert must restore
 // the nonce from before the frame.
 func TestSelfdestruct_RevertedNonceBumpAfterDestruct(t *testing.T) {
 	t.Parallel()
@@ -94,25 +94,25 @@ func TestSelfdestruct_RevertedNonceBumpAfterDestruct(t *testing.T) {
 				if created {
 					reader = newAccountStateReader()
 				}
-				ibs := New(reader)
+				ts := New(reader)
 				if versioned {
-					ibs = NewWithVersionMap(reader, NewVersionMap(nil))
+					ts = NewWithVersionMap(reader, NewVersionMap(nil))
 				}
-				defer ibs.Close()
-				ibs.WithTxContext(0, 0)
+				defer ts.Close()
+				ts.WithTxContext(0, 0)
 
 				if created {
-					require.NoError(t, ibs.CreateAccount(addr, true))
+					require.NoError(t, ts.CreateAccount(addr, true))
 				}
-				require.NoError(t, ibs.SetNonce(addr, 2, tracing.NonceChangeUnspecified))
-				_, err := ibs.Selfdestruct(addr, false)
+				require.NoError(t, ts.SetNonce(addr, 2, tracing.NonceChangeUnspecified))
+				_, err := ts.Selfdestruct(addr, false)
 				require.NoError(t, err)
 
-				snap := ibs.PushSnapshot()
-				require.NoError(t, ibs.SetNonce(addr, 3, tracing.NonceChangeUnspecified))
-				ibs.RevertToSnapshot(snap, nil)
+				snap := ts.PushSnapshot()
+				require.NoError(t, ts.SetNonce(addr, 3, tracing.NonceChangeUnspecified))
+				ts.RevertToSnapshot(snap, nil)
 
-				n, err := ibs.GetNonce(addr)
+				n, err := ts.GetNonce(addr)
 				require.NoError(t, err)
 				require.Equal(t, uint64(2), n)
 			})

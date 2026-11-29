@@ -11,7 +11,7 @@ import (
 )
 
 // BenchmarkVersionedReadGetters measures per-call allocs for GetNonce/GetBalance/GetState
-// when the IBS is backed by a VersionMap (parallel execution path).
+// when the TransactionState is backed by a VersionMap (parallel execution path).
 func BenchmarkVersionedReadGetters(b *testing.B) {
 	_, tx, domains := NewTestRwTx(b)
 	_ = tx

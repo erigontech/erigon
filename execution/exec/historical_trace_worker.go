@@ -147,9 +147,9 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 
 	runState := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
 	defer state.ReleasePooled(runState)
-	ibs, cc := runState, rw.execArgs.ChainConfig
+	ts, cc := runState, rw.execArgs.ChainConfig
 
-	ibs.SetTrace(txTask.Trace)
+	ts.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")
 
 	rules := txTask.Rules()
@@ -158,7 +158,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	var hooks *tracing.Hooks
 	if tracer := txTask.Tracer; tracer != nil {
 		hooks = tracer.Tracer().Hooks
-		ibs.SetHooks(hooks)
+		ts.SetHooks(hooks)
 	}
 
 	var err error
@@ -167,15 +167,15 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	case txTask.TxIndex == -1:
 		if txTask.BlockNumber() == 0 {
 			// Genesis block
-			var genesisIbs *state.TransactionState
-			_, genesisIbs, err = genesiswrite.GenesisToBlock(rw.execArgs.Genesis)
+			var genesisTs *state.TransactionState
+			_, genesisTs, err = genesiswrite.GenesisToBlock(rw.execArgs.Genesis)
 			if err != nil {
 				panic(fmt.Errorf("GenesisToBlock: %w", err))
 			}
 			// The genesis task runs on its own state, which owns its close; the
 			// per-run pooled state acquired above is released unused.
-			defer genesisIbs.Close()
-			ibs = genesisIbs
+			defer genesisTs.Close()
+			ts = genesisTs
 			// For Genesis, rules should be empty, so that empty accounts can be included
 			rules = &chain.Rules{} //nolint
 			break
@@ -183,13 +183,13 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", txTask.TxNum, txTask.BlockNum)
-		syscall := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-			ret, err := protocol.SysCallContract(contract, data, cc, ibs, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg)
+		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg)
 			return ret, err
 		}
-		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ibs, syscall, rw.logger, hooks)
+		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, hooks)
 		if result.Err == nil {
-			ibs.EndTransaction()
+			ts.EndTransaction()
 		}
 	case txTask.IsBlockEnd():
 		if txTask.BlockNumber() == 0 {
@@ -212,7 +212,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				return err
 			}
 			txContext := protocol.NewEVMTxContext(msg)
-			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ibs, *rw.vmCfg, rules)
+			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, *rw.vmCfg, rules)
 			if hooks != nil && hooks.OnTxStart != nil {
 				hooks.OnTxStart(rw.evm.GetVMContext(), txn, msg.From())
 			}
@@ -224,9 +224,9 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			} else {
 				result.ExecutionResult = *applyRes
 				// End the tx, clearing the journal for the next one.
-				ibs.EndTransaction()
+				ts.EndTransaction()
 
-				result.Logs = ibs.GetRawLogs(txTask.TxIndex)
+				result.Logs = ts.GetRawLogs(txTask.TxIndex)
 				result.TraceFroms = tracer.Froms()
 				result.TraceTos = tracer.Tos()
 			}
@@ -391,20 +391,20 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 					chainReader := consensuschain.NewReader(cfg.ChainConfig, tx, cfg.BlockReader, logger)
 					// End of block transaction in a block
 					reader := state.NewHistoryReaderV3(tx, outputTxNum)
-					ibs := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
-					defer ibs.Close()
-					ibs.SetNoConflictDetection()
+					ts := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
+					defer ts.Close()
+					ts.SetNoConflictDetection()
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ibs, txTask.Header, txTask.Engine, false /* constCall */, vm.Config{})
+						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, txTask.Engine, false /* constCall */, vm.Config{})
 					}
 
-					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ibs, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)
+					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ts, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)
 					if err != nil {
 						result.Err = err
 						return
 					}
 
-					result.Logs = append(result.Logs, ibs.GetRawLogs(txTask.TxIndex)...)
+					result.Logs = append(result.Logs, ts.GetRawLogs(txTask.TxIndex)...)
 				}()
 			}
 
