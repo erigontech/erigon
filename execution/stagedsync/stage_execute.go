@@ -183,8 +183,8 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
-// topDiffsetHash returns the hash of the block executed at the top of an unwind,
-// or a zero hash when no block at blockNum has a diffset.
+// topDiffsetHash returns the canonical hash at blockNum, or else the only hash with a
+// diffset there (a zero hash if none).
 func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
 	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
 	if err != nil {
