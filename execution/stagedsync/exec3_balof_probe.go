@@ -268,10 +268,10 @@ func (be *blockExecutor) balofBlockEnd() {
 			early = 1
 		}
 		wait += e.waitNs
-		fmt.Fprintf(balofOut, "E %d %s %d %d %s %d %s %d %d %d\n", be.blockNum, e.site, e.tx, e.inc, balofMaskString(e.mask),
+		fmt.Fprintf(balofOut, "balof E %d %s %d %d %s %d %s %d %d %d\n", be.blockNum, e.site, e.tx, e.inc, balofMaskString(e.mask),
 			e.writer, p.writerState(e.writer, e.t0), early, e.runNs/1000, e.waitNs/1000)
 	}
-	fmt.Fprintf(balofOut, "B %d tasks=%d runs=%d events=%d valFail=%d runUs=%d wastedUs=%d waitUs=%d wallUs=%d\n", be.blockNum, len(be.tasks), runs,
+	fmt.Fprintf(balofOut, "balof B %d tasks=%d runs=%d events=%d valFail=%d runUs=%d wastedUs=%d waitUs=%d wallUs=%d\n", be.blockNum, len(be.tasks), runs,
 		len(evs), be.cntValidationFail, total/1000, wasted/1000, wait/1000, time.Since(be.execStarted).Microseconds())
 	_ = balofOut.Flush()
 }
