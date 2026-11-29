@@ -8,6 +8,11 @@ on:
         type: boolean
         required: false
         default: false
+      state_cache_flat:
+        description: 'Run Erigon with the pointer-free state cache (debug)'
+        type: boolean
+        required: false
+        default: false
       rpc_test:
         description: 'RPC load pattern to run'
         type: choice
@@ -257,7 +262,7 @@ jobs:
           set +e # Disable exit on error
           echo "Starting Erigon..."
 
-          taskset -c "$CLIENT_CPUS" ./erigon --prune.mode=minimal --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > erigon.log 2>&1 &
+          GODEBUG=gctrace=1 STATE_CACHE_STATS_LOG=true STATE_CACHE_FLAT=${{ inputs.state_cache_flat || false }} taskset -c "$CLIENT_CPUS" ./erigon --prune.mode=minimal --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > erigon.log 2>&1 &
 
           ERIGON_PID=$!
           echo "ERIGON_PID=$ERIGON_PID" >> $GITHUB_ENV
