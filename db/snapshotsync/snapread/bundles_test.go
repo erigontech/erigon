@@ -17,29 +17,23 @@
 package snapread
 
 import (
-	"encoding/json"
-	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/era"
 	"github.com/erigontech/erigon/db/era/eratest"
-	"github.com/erigontech/erigon/db/snapcfg"
-	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
-	dbstate "github.com/erigontech/erigon/db/state"
-	"github.com/erigontech/erigon/execution/chain"
-	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/db/snapshotsync/snapread/snapreadtest"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestBundles(t *testing.T) {
 	ctx := t.Context()
-	r, err := Open(ctx, Options{Dirs: eraImport(t, true), DBReadConcurrency: 4}, log.New())
+	r, err := Open(ctx, Options{Dirs: snapreadtest.EraImport(t, true), DBReadConcurrency: 4}, log.New())
 	require.NoError(t, err)
 	defer r.Close()
 	head := BlockNum(r.Served.Head.Number.Uint64())
@@ -87,9 +81,55 @@ func TestBundles(t *testing.T) {
 	})
 }
 
+func TestTxNums(t *testing.T) {
+	ctx := t.Context()
+	r, err := Open(ctx, Options{Dirs: snapreadtest.EraImport(t, false), DBReadConcurrency: 4}, log.New())
+	require.NoError(t, err)
+	defer r.Close()
+
+	for _, c := range []struct {
+		from, to BlockNum
+		want     TxNumRange
+	}{
+		{0, 1, TxNumRange{0, 2}},
+		{1, 3, TxNumRange{2, 10}},
+	} {
+		got, txErr := r.TxNums(ctx, c.from, c.to)
+		require.NoError(t, txErr)
+		require.Equal(t, c.want, got, "blocks [%d, %d)", c.from, c.to)
+	}
+	_, err = r.TxNums(ctx, 1, BlockNum(r.Served.Head.Number.Uint64())+2)
+	require.ErrorContains(t, err, "past the served head")
+}
+
+func TestOpenWithoutBlockZeroWhenTheChainIsNamed(t *testing.T) {
+	ctx := t.Context()
+	dirs := snapreadtest.EraImport(t, true)
+	segs, err := filepath.Glob(filepath.Join(dirs.Snap, "*-000000-000008-*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, segs)
+	for _, f := range segs {
+		require.NoError(t, dir.RemoveFile(f))
+	}
+
+	_, err = Open(ctx, Options{Dirs: dirs, DBReadConcurrency: 4}, log.New())
+	require.ErrorContains(t, err, "block 0", "an unnamed chain is identified by block 0")
+
+	named := Options{Dirs: dirs, Snap: ethconfig.BlocksFreezing{ChainName: snapreadtest.ChainName}, DBReadConcurrency: 4}
+	r, err := Open(ctx, named, log.New())
+	require.NoError(t, err)
+	defer r.Close()
+	require.Equal(t, snapreadtest.ChainName, r.Spec.Name)
+	head := BlockNum(r.Served.Head.Number.Uint64())
+	for b, err := range r.Bundles(ctx, head-1, head+1) {
+		require.NoError(t, err)
+		require.Len(t, b.Receipts, 2)
+	}
+}
+
 func TestBundlesRefuseBlocksWithoutReceipts(t *testing.T) {
 	ctx := t.Context()
-	r, err := Open(ctx, Options{Dirs: eraImport(t, false), DBReadConcurrency: 4}, log.New())
+	r, err := Open(ctx, Options{Dirs: snapreadtest.EraImport(t, false), DBReadConcurrency: 4}, log.New())
 	require.NoError(t, err)
 	defer r.Close()
 	require.False(t, r.Served.Receipts)
@@ -97,44 +137,4 @@ func TestBundlesRefuseBlocksWithoutReceipts(t *testing.T) {
 	for _, err := range r.Bundles(ctx, 1, 2) {
 		require.ErrorContains(t, err, "receipts of block 1", "a block is never yielded with its receipts missing")
 	}
-}
-
-// eraImport leaves in a bare datadir what era-import does: epoch block segments built from two
-// archive files of two transactions per block and, withReceipts, the receipts and log indexes
-// imported from them.
-func eraImport(t *testing.T, withReceipts bool) datadir.Dirs {
-	t.Helper()
-	ctx := t.Context()
-	logger := log.New()
-	eraDir := t.TempDir()
-	archive := eratest.NewChain(t, 0)
-	for range 2 {
-		archive.WriteFile(t, eraDir, era.MaxBlocksPerFile, 2)
-	}
-	cfg := registerableConfig(t, chainspec.Mainnet.Config, "snapreadera")
-	chainspec.RegisterChainSpec(cfg.ChainName, chainspec.Spec{Name: cfg.ChainName, GenesisHash: archive.Genesis(), Genesis: &types.Genesis{Config: cfg}, Config: cfg})
-
-	dirs := datadir.New(t.TempDir())
-	receiptDirs := dirs.EraReceipts()
-	require.NoError(t, os.MkdirAll(receiptDirs.Snap, 0o755))
-	settings := []byte("step_size = 5000\nsteps_in_frozen_file = 4\n")
-	require.NoError(t, os.WriteFile(filepath.Join(receiptDirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE), settings, 0o644))
-	snCfg, _ := snapcfg.KnownCfg("mainnet")
-	require.NoError(t, freezeblocks.ImportEra(ctx, eraDir, dirs, chainspec.Mainnet.Config, snCfg, archive.Genesis(), 1, logger))
-	if withReceipts {
-		require.NoError(t, freezeblocks.ImportEraReceipts(ctx, eraDir, dirs, chainspec.Mainnet.Config, logger))
-	}
-	return dirs
-}
-
-// registerableConfig copies base under a chain name of its own, so that the test chain can be
-// registered and found by its genesis.
-func registerableConfig(t *testing.T, base *chain.Config, name string) *chain.Config {
-	t.Helper()
-	raw, err := json.Marshal(base)
-	require.NoError(t, err)
-	cfg := &chain.Config{}
-	require.NoError(t, json.Unmarshal(raw, cfg))
-	cfg.ChainName, cfg.ChainID = name, uint256.NewInt(1_337_002)
-	return cfg
 }

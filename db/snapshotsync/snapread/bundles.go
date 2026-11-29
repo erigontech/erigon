@@ -73,3 +73,22 @@ func (r *Reader) bundle(ctx context.Context, tx kv.TemporalTx, n, head BlockNum)
 	}
 	return Bundle{Block: block, Receipts: receipts}, nil
 }
+
+type TxNumRange struct{ From, To uint64 }
+
+// TxNums returns the txNums of the blocks [from, to), system transactions included.
+func (r *Reader) TxNums(ctx context.Context, from, to BlockNum) (txNums TxNumRange, err error) {
+	if head := BlockNum(r.Served.Head.Number.Uint64()); to > head+1 {
+		return TxNumRange{}, fmt.Errorf("block %d is past the served head %d", to-1, head)
+	}
+	err = r.DB.View(ctx, func(tx kv.Tx) (viewErr error) {
+		txNums.From, viewErr = r.Blocks.TxnumReader().Min(ctx, tx, uint64(from))
+		if viewErr != nil {
+			return viewErr
+		}
+		txNums.To, viewErr = r.Blocks.TxnumReader().Max(ctx, tx, uint64(to-1))
+		txNums.To++
+		return viewErr
+	})
+	return txNums, err
+}

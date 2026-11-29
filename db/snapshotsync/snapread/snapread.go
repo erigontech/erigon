@@ -135,10 +135,16 @@ func Open(ctx context.Context, opts Options, logger log.Logger) (_ *Reader, err 
 	if err != nil {
 		return nil, err
 	}
-	if genesis == nil {
-		return nil, errors.New("block segments do not hold block 0")
+	switch {
+	case genesis != nil:
+		r.Spec, err = chainSpec(opts.Snap.ChainName, genesis.Hash())
+	case opts.Snap.ChainName != "":
+		// Segments of a block range: the chain is taken on trust and block 0 is never served.
+		r.Spec, err = chainspec.ChainSpecByName(opts.Snap.ChainName)
+	default:
+		err = errors.New("block segments do not hold block 0, which identifies the chain: name it")
 	}
-	if r.Spec, err = chainSpec(opts.Snap.ChainName, genesis.Hash()); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
@@ -147,9 +153,11 @@ func Open(ctx context.Context, opts Options, logger log.Logger) (_ *Reader, err 
 		return nil, err
 	}
 	r.closers = append(r.closers, rawDB.Close)
-	err = rawDB.Update(ctx, func(tx kv.RwTx) error { return writeGenesis(tx, r.Spec, genesis) })
-	if err != nil {
-		return nil, err
+	if genesis != nil {
+		err = rawDB.Update(ctx, func(tx kv.RwTx) error { return writeGenesis(tx, r.Spec, genesis) })
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	statecfg.EnableHistoricalRCache()
@@ -286,7 +294,11 @@ func servedRange(ctx context.Context, db *temporal.DB, br *freezeblocks.BlockRea
 	if err != nil {
 		return served, err
 	}
-	frontier, receipts, err := receiptsFrontier(lastBlock, lastBlockEnd, rcacheEnd, func(txNum uint64) (uint64, error) {
+	firstBlock, err := br.MinimumBlockAvailable(ctx, tx)
+	if err != nil {
+		return served, err
+	}
+	frontier, receipts, err := receiptsFrontier(firstBlock, lastBlock, lastBlockEnd, rcacheEnd, func(txNum uint64) (uint64, error) {
 		block, ok, findErr := txNums.FindBlockNum(ctx, tx, txNum)
 		if findErr == nil && !ok {
 			findErr = fmt.Errorf("no block holds txNum %d", txNum)
@@ -371,10 +383,10 @@ func rcacheHistoryEnd(tx kv.TemporalTx) (uint64, error) {
 }
 
 // receiptsFrontier returns the last block whose receipts all lie below rcacheEnd, capped at
-// lastBlock. A block's last txNum is its block-end system tx, which has no receipt, so the last
+// lastBlock, of the segments [firstBlock, lastBlock]. A block's last txNum is its block-end system tx, which has no receipt, so the last
 // covered block is the one before the block holding rcacheEnd+1. receipts is false when no block
 // is covered; the frontier then stays at lastBlock and receipt reads fail.
-func receiptsFrontier(lastBlock, lastBlockEnd, rcacheEnd uint64, blockOf func(txNum uint64) (uint64, error)) (frontier uint64, receipts bool, err error) {
+func receiptsFrontier(firstBlock, lastBlock, lastBlockEnd, rcacheEnd uint64, blockOf func(txNum uint64) (uint64, error)) (frontier uint64, receipts bool, err error) {
 	if rcacheEnd >= lastBlockEnd {
 		return lastBlock, true, nil
 	}
@@ -382,7 +394,7 @@ func receiptsFrontier(lastBlock, lastBlockEnd, rcacheEnd uint64, blockOf func(tx
 	if err != nil {
 		return 0, false, err
 	}
-	if firstUncovered == 0 {
+	if firstUncovered <= firstBlock {
 		return lastBlock, false, nil
 	}
 	return firstUncovered - 1, true, nil

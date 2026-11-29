@@ -43,6 +43,32 @@ import (
 	"github.com/erigontech/erigon/execution/execfinality"
 )
 
+func TestReceiptsFrontierOfSegmentsFromABlockRange(t *testing.T) {
+	t.Parallel()
+	// The segments start at block 5; block b owns txNums [10b, 10b+9].
+	const firstBlock, lastBlock = 5, 20
+	blockOf := func(txNum uint64) (uint64, error) { return max(txNum/10, firstBlock), nil }
+
+	tests := []struct {
+		name         string
+		rcacheEnd    uint64
+		wantFrontier uint64
+		wantReceipts bool
+	}{
+		{"no rcache files", 0, lastBlock, false},
+		{"rcache ends inside the first block", 55, lastBlock, false},
+		{"rcache ends with the second block-end write", 69, 6, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			frontier, receipts, err := receiptsFrontier(firstBlock, lastBlock, lastBlock*10+9, tt.rcacheEnd, blockOf)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantFrontier, frontier)
+			require.Equal(t, tt.wantReceipts, receipts)
+		})
+	}
+}
+
 func TestReceiptsFrontier(t *testing.T) {
 	t.Parallel()
 	// Block b owns txNums [10b, 10b+9]; txNum 10b+9 is its block-end system tx, which has no receipt.
@@ -70,7 +96,7 @@ func TestReceiptsFrontier(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			frontier, receipts, err := receiptsFrontier(lastBlock, lastBlock*10+9, tt.rcacheEnd, blockOf)
+			frontier, receipts, err := receiptsFrontier(0, lastBlock, lastBlock*10+9, tt.rcacheEnd, blockOf)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantFrontier, frontier)
 			require.Equal(t, tt.wantReceipts, receipts)
