@@ -236,10 +236,20 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 		return m.memCursor.NextDup()
 	}
 
+	// When the moving side has no value left for the key, stay put if the other side has none either;
+	// otherwise move that side on to its next key. Dropping its entry would lose its later keys.
 	if m.isPrevFromDb {
 		k, v, err := m.getNextOnDb(Dup)
 		if err != nil {
 			return nil, nil, err
+		}
+		if k == nil {
+			if m.currentMemEntry.value == nil || !bytes.Equal(m.currentMemEntry.key, m.currentPair.key) {
+				return nil, nil, nil
+			}
+			if k, v, err = m.getNextOnDb(Normal); err != nil {
+				return nil, nil, err
+			}
 		}
 		return m.resolveCursorPriority(m.currentMemEntry.key, m.currentMemEntry.value, k, v, Dup)
 	}
@@ -247,6 +257,14 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 	memK, memV, err := m.memCursor.NextDup()
 	if err != nil {
 		return nil, nil, err
+	}
+	if memK == nil {
+		if m.currentDbEntry.value == nil || !bytes.Equal(m.currentDbEntry.key, m.currentPair.key) {
+			return nil, nil, nil
+		}
+		if memK, memV, err = m.memCursor.Next(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return m.resolveCursorPriority(memK, memV, m.currentDbEntry.key, m.currentDbEntry.value, Dup)
