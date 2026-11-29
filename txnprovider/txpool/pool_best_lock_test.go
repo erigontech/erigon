@@ -283,7 +283,7 @@ func TestProvideTxnsReportsCancellationWhenTheParentBlockWaitIsAlsoStopped(t *te
 	}
 }
 
-func TestPrewarmTxnsSelectsPrivateCopiesWithinGasBudget(t *testing.T) {
+func TestWarmupTxnsSelectsPrivateCopiesWithinGasBudget(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	var slots TxnSlots
 	for nonce := range uint64(2) {
@@ -293,7 +293,7 @@ func TestPrewarmTxnsSelectsPrivateCopiesWithinGasBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-	txns, err := pool.PrewarmTxns(ctx, common.Hash{}, 0, 150_000, 10, nil)
+	txns, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 150_000, 10, nil)
 	require.NoError(t, err)
 	require.Len(t, txns, 1, "the budget fits only one transaction's declared gas limit")
 	require.Equal(t, slots.Txns[0].Txn.Hash(), txns[0].Hash())
@@ -304,12 +304,12 @@ func TestPrewarmTxnsSelectsPrivateCopiesWithinGasBudget(t *testing.T) {
 
 	pool.lock.Lock()
 	defer pool.lock.Unlock()
-	txns, err = pool.PrewarmTxns(ctx, common.Hash{}, 0, 150_000, 10, nil)
+	txns, err = pool.WarmupTxns(ctx, common.Hash{}, 0, 150_000, 10, nil)
 	require.NoError(t, err)
 	require.Empty(t, txns, "a pass should give up if the pool lock is busy")
 }
 
-func TestPrewarmTxnsExcludesWarmHashesBeforeGasBudget(t *testing.T) {
+func TestWarmupTxnsExcludesWarmHashesBeforeGasBudget(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	first := newTestSenderTxnSlot(t, sender, 0)
 	var slots TxnSlots
@@ -318,7 +318,7 @@ func TestPrewarmTxnsExcludesWarmHashesBeforeGasBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 
-	txns, err := pool.PrewarmTxns(ctx, common.Hash{}, 0, 100_000, 1, nil)
+	txns, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 100_000, 1, nil)
 	require.NoError(t, err)
 	require.Len(t, txns, 1)
 	seen := mapset.NewSet[[32]byte](txns[0].Hash())
@@ -329,7 +329,7 @@ func TestPrewarmTxnsExcludesWarmHashesBeforeGasBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 
-	txns, err = pool.PrewarmTxns(ctx, common.Hash{}, 0, 100_000, 1, seen)
+	txns, err = pool.WarmupTxns(ctx, common.Hash{}, 0, 100_000, 1, seen)
 	require.NoError(t, err)
 	require.Len(t, txns, 1)
 	require.Equal(t, late.Txn.Hash(), txns[0].Hash(), "a warm hash must not use the round's gas budget")

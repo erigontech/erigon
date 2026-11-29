@@ -458,7 +458,7 @@ func TestCacheCodeByHashIsNilWithoutStateCache(t *testing.T) {
 	require.True(t, (&Cache{execModule: &ExecModule{}}).CodeByHash() == nil, "a nil *StateCache must not become a non-nil CodeByHash")
 }
 
-func TestBeginPayloadStopsMempoolPrewarmBetweenRounds(t *testing.T) {
+func TestBeginPayloadStopsMempoolWarmupBetweenRounds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rounds int
 		module := &ExecModule{
@@ -466,14 +466,14 @@ func TestBeginPayloadStopsMempoolPrewarmBetweenRounds(t *testing.T) {
 			config:        chain.TestChainBerlinConfig,
 			readAheader:   exec.NewBlockReadAheader(),
 			logger:        log.New(),
-			mempoolPrewarm: &mempoolPrewarm{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			mempoolWarmup: &mempoolWarmup{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 				rounds++
 				return nil, nil
 			}},
 		}
-		defer module.stopMempoolPrewarm()
-		module.prepareMempoolPrewarm()(&types.Header{})
-		done := module.mempoolPrewarm.done
+		defer module.stopMempoolWarmup()
+		module.prepareMempoolWarmup()(&types.Header{})
+		done := module.mempoolWarmup.done
 		synctest.Wait()
 		require.Equal(t, 1, rounds)
 		select {
@@ -494,7 +494,7 @@ func TestBeginPayloadStopsMempoolPrewarmBetweenRounds(t *testing.T) {
 	})
 }
 
-func TestMempoolPrewarmSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
+func TestMempoolWarmupSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rounds int
 		module := &ExecModule{
@@ -502,17 +502,17 @@ func TestMempoolPrewarmSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
 			config:        chain.TestChainBerlinConfig,
 			readAheader:   exec.NewBlockReadAheader(),
 			logger:        log.New(),
-			mempoolPrewarm: &mempoolPrewarm{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			mempoolWarmup: &mempoolWarmup{provide: func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 				rounds++
 				return nil, nil
 			}},
 		}
-		defer module.stopMempoolPrewarm()
-		start := module.prepareMempoolPrewarm()
+		defer module.stopMempoolWarmup()
+		start := module.prepareMempoolWarmup()
 		module.BeginPayload()()
 		start(&types.Header{})
 		synctest.Wait()
 		require.Zero(t, rounds, "a callback prepared before a newer payload must not start a pass")
-		require.Nil(t, module.mempoolPrewarm.done)
+		require.Nil(t, module.mempoolWarmup.done)
 	})
 }

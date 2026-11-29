@@ -459,7 +459,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 
 	defer UpdateForkChoiceDuration(time.Now())
-	prewarm := e.prepareMempoolPrewarm()
+	warmup := e.prepareMempoolWarmup()
 	var restoreStateChanges func()
 	// Roll back only uncommitted changes; earlier catch-up commits still need delivery.
 	checkpointStateChanges := func() {
@@ -646,14 +646,14 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}
 			restoreStateChanges = nil
 		}
-		if prewarm != nil && !belowFinality && result.Status == ExecutionStatusSuccess {
-			prewarm(fcuHeader)
+		if warmup != nil && !belowFinality && result.Status == ExecutionStatusSuccess {
+			warmup(fcuHeader)
 		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
 		return nil
 	}
 
-	e.stopMempoolPrewarm()
+	e.stopMempoolWarmup()
 	UpdateForkChoiceArrivalDelay(fcuHeader.Time)
 	metrics.UpdateBlockConsumerPreExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
 	defer metrics.UpdateBlockConsumerPostExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
@@ -952,8 +952,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				if err := e.runPostForkchoice(initialCycle); err != nil {
 					return err
 				}
-				if prewarm != nil {
-					prewarm(fcuHeader)
+				if warmup != nil {
+					warmup(fcuHeader)
 				}
 				return nil
 			})
@@ -963,8 +963,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
 			commitTimings = append(commitTimings, pruneTimings...)
-			if prewarm != nil {
-				prewarm(fcuHeader)
+			if warmup != nil {
+				warmup(fcuHeader)
 			}
 		}
 

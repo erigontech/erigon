@@ -1005,7 +1005,7 @@ func (p *TxPool) best(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64,
 // A snapshot opened before locking can miss rows written by a concurrent flush.
 // Waiting for a reader slot under the lock can deadlock with readers waiting for that same lock.
 func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
-	availableGas mdgas.FullMdGas, yielded mapset.Set[[32]byte], availableRlpSpace int, prewarmCtx context.Context,
+	availableGas mdgas.FullMdGas, yielded mapset.Set[[32]byte], availableRlpSpace int, warmupCtx context.Context,
 ) int {
 	best := p.pending.best
 
@@ -1014,7 +1014,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 	isAmsterdam := p.isAmsterdam()
 	minTxGas := mdgas.MinTxGas(isAmsterdam)
 
-	if prewarmCtx == nil {
+	if warmupCtx == nil {
 		txns.Resize(uint(min(n, len(best.ms))))
 	}
 	var toDiscard, toDemote []*metaTxn
@@ -1023,7 +1023,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 	i := 0
 
 	for ; count < n && i < len(best.ms); i++ {
-		if prewarmCtx != nil && prewarmCtx.Err() != nil {
+		if warmupCtx != nil && warmupCtx.Err() != nil {
 			break
 		}
 		// if we wouldn't have enough gas for a standard transaction then quit out early
@@ -1055,7 +1055,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		// A pending blob transaction can become underpriced before it reaches the
 		// bottom of the pool, where promotion would normally demote it.
 		if !coversPendingFees(mt, limits.Total(), pendingBaseFee, pendingBlobFee) {
-			if prewarmCtx == nil {
+			if warmupCtx == nil {
 				toDemote = append(toDemote, mt)
 			}
 			continue
@@ -1088,7 +1088,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 			if len(slot.Rlp) == 0 {
 				continue
 			}
-			if prewarmCtx == nil {
+			if warmupCtx == nil {
 				parsed = nil
 			}
 		}
@@ -1099,7 +1099,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 			if p.isOsaka() {
 				proofs := slot.Proofs()
 				if len(proofs) != int(blobCount)*int(params.CellsPerExtBlob) { // cell_proofs contains exactly CELLS_PER_EXT_BLOB * len(blobs) cell proofs
-					if prewarmCtx == nil {
+					if warmupCtx == nil {
 						toDiscard = append(toDiscard, mt)
 					}
 					continue
@@ -1114,7 +1114,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		// The gas limits determine whether a transaction fits. Until it executes,
 		// estimate the execution gas left for later candidates by deducting its
 		// intrinsic cost. From Prague onward, use the gas floor if it is higher.
-		// Prewarm deducts at least the declared gas limit.
+		// Warmup deducts at least the declared gas limit.
 		if !isFrame {
 			to := slot.Txn.GetTo()
 			isSelfTransfer := to != nil && *to == sender
@@ -1125,7 +1125,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 			intrinsicGas = intrinsicGasResult.RequiredGas()
 		}
 		chargedGas := intrinsicGas
-		if prewarmCtx != nil {
+		if warmupCtx != nil {
 			if isFrame {
 				chargedGas = max(chargedGas, limits.Total())
 			} else {
@@ -1139,14 +1139,14 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		availableGas.Execution -= chargedGas
 		availableGas.Blob -= blobCount * params.GasPerBlob
 		availableRlpSpace -= wireSize
-		if prewarmCtx != nil {
+		if warmupCtx != nil {
 			txns.Resize(uint(count + 1))
 		}
 		txns.Txns[count] = slot.Rlp
 		txns.ParsedTxn[count] = parsed
 		copy(txns.Senders.At(count), sender[:])
 		txns.IsLocal[count] = mt.subPool&IsLocal != 0
-		if yielded != nil && prewarmCtx == nil {
+		if yielded != nil && warmupCtx == nil {
 			yielded.Add(slot.IDHash)
 		}
 		count++
@@ -1165,7 +1165,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		p.pending.EnforceBestInvariants() // Remove swaps the last txn into the removed one's place
 	}
 
-	if prewarmCtx == nil {
+	if warmupCtx == nil {
 		p.logger.Debug("[txpool] Processing best request", "last", onTopOf, "txRequested", n, "txAvailable", len(best.ms), "txProcessed", i, "txReturned", count)
 	}
 	return count
@@ -1233,7 +1233,7 @@ func (p *TxPool) PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uin
 	return true, nil
 }
 
-func (p *TxPool) PrewarmTxns(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
+func (p *TxPool) WarmupTxns(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
 	n := min(limit, int(min(gasBudget/mdgas.MinTxGas(true), math.MaxInt)))
 	if n <= 0 || !p.Started() {
 		return nil, ctx.Err()

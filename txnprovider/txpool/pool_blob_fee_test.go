@@ -69,10 +69,10 @@ func TestBestDemotesABlobTxnBelowTheBlobFee(t *testing.T) {
 	require.Equal(t, 1, pool.pending.Len())
 
 	pool.pendingBlobFee.Store(slot.GetBlobFeeCap().Uint64() + 1)
-	prewarmed, err := pool.PrewarmTxns(ctx, common.Hash{}, 0, 30_000_000, 10, nil)
+	warmed, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 30_000_000, 10, nil)
 	require.NoError(t, err)
-	require.Empty(t, prewarmed)
-	require.Equal(t, 1, pool.pending.Len(), "a prewarm scan must not demote")
+	require.Empty(t, warmed)
+	require.Equal(t, 1, pool.pending.Len(), "a warmup scan must not demote")
 	require.Zero(t, pool.baseFee.Len())
 	require.Zero(t, bestOf(t, pool))
 	require.Zero(t, pool.pending.Len())

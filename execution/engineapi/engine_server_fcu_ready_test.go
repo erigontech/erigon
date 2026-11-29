@@ -349,26 +349,26 @@ func TestWaitForResponseDoesNotCallBackAfterCancellation(t *testing.T) {
 	}
 }
 
-func TestMempoolPrewarmFlagOff(t *testing.T) {
-	previous := dbg.MempoolPrewarm
-	dbg.MempoolPrewarm = false
-	t.Cleanup(func() { dbg.MempoolPrewarm = previous })
+func TestMempoolWarmupFlagOff(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = false
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
 	module := execmoduletester.New(t)
 	called := make(chan struct{}, 1)
-	module.ExecModule.SetMempoolPrewarm(func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+	module.ExecModule.SetMempoolWarmup(func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 		called <- struct{}{}
 		return nil, nil
 	})
-	require.Nil(t, module.ExecModule.BeginPayload(), "the flag off must not install the prewarm guard")
-	applyMempoolPrewarmHead(t, module)
+	require.Nil(t, module.ExecModule.BeginPayload(), "the flag off must not install the warmup guard")
+	applyMempoolWarmupHead(t, module)
 	module.ExecModule.Drain()
 	require.Empty(t, called)
 }
 
-func TestNewPayloadCancelsMempoolPrewarm(t *testing.T) {
-	previous := dbg.MempoolPrewarm
-	dbg.MempoolPrewarm = true
-	t.Cleanup(func() { dbg.MempoolPrewarm = previous })
+func TestNewPayloadCancelsMempoolWarmup(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = true
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
 
 	for _, tc := range []struct {
 		name    string
@@ -381,19 +381,19 @@ func TestNewPayloadCancelsMempoolPrewarm(t *testing.T) {
 			m := execmoduletester.New(t, tc.options...)
 			started := make(chan common.Hash, 1)
 			stopped := make(chan struct{})
-			m.ExecModule.SetMempoolPrewarm(func(ctx context.Context, hash common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+			m.ExecModule.SetMempoolWarmup(func(ctx context.Context, hash common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
 				started <- hash
 				<-ctx.Done()
 				close(stopped)
 				return nil, ctx.Err()
 			})
 			t.Cleanup(m.ExecModule.Drain)
-			head := applyMempoolPrewarmHead(t, m)
+			head := applyMempoolWarmupHead(t, m)
 			select {
 			case hash := <-started:
 				require.Equal(t, head.Hash(), hash)
 			case <-time.After(time.Second):
-				t.Fatal("committed forkchoice did not start mempool prewarm")
+				t.Fatal("committed forkchoice did not start mempool warmup")
 			}
 
 			repeat, err := m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
@@ -421,7 +421,7 @@ func TestNewPayloadCancelsMempoolPrewarm(t *testing.T) {
 	}
 }
 
-func applyMempoolPrewarmHead(t *testing.T, m *execmoduletester.ExecModuleTester) *types.Block {
+func applyMempoolWarmupHead(t *testing.T, m *execmoduletester.ExecModuleTester) *types.Block {
 	t.Helper()
 	pack, err := m.GenerateChainFrom(m.Genesis, 1, nil)
 	require.NoError(t, err)

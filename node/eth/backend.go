@@ -891,7 +891,7 @@ func New(
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
 	if backend.txPool != nil {
-		backend.execModule.SetMempoolPrewarm(backend.txPool.PrewarmTxns)
+		backend.execModule.SetMempoolWarmup(backend.txPool.WarmupTxns)
 	}
 
 	var executionEngine executionclient.ExecutionEngine

@@ -46,7 +46,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func TestMempoolPrewarmReadsContractAndDropsWrites(t *testing.T) {
+func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	previousCache := dbg.UseStateCache
 	dbg.SetUseStateCache(true)
@@ -58,7 +58,7 @@ func TestMempoolPrewarmReadsContractAndDropsWrites(t *testing.T) {
 	t.Cleanup(stateCache.Close)
 	config := chain.TestChainOsakaConfig
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000, Coinbase: common.Address{19: 1}, BaseFee: uint256.NewInt(1000)}
-	child := mempoolPrewarmChild(header)
+	child := mempoolWarmupChild(header)
 	child.BaseFee = uint256.NewInt(875)
 	child.ExcessBlobGas = new(uint64)
 	to := common.Address{19: 2, 18: 1}
@@ -90,7 +90,7 @@ func TestMempoolPrewarmReadsContractAndDropsWrites(t *testing.T) {
 	bra := NewBlockReadAheader()
 	bra.SetStateCache(stateCache)
 	offered := false
-	bra.PrewarmMempool(ctx, db, nil, config, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+	bra.WarmMempool(ctx, db, nil, config, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 		if offered {
 			cancel()
 			return nil, nil
@@ -120,10 +120,10 @@ func TestMempoolPrewarmReadsContractAndDropsWrites(t *testing.T) {
 	}
 }
 
-func TestMempoolPrewarmRunsLateTransactions(t *testing.T) {
+func TestMempoolWarmupRunsLateTransactions(t *testing.T) {
 	first := common.Address{18: 1}
 	late := common.Address{18: 2}
-	output, stateCache := runMempoolPrewarmTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
+	output, stateCache := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
 		switch round {
 		case 1:
 			return types.Transactions{txn(0, first)}
@@ -138,9 +138,9 @@ func TestMempoolPrewarmRunsLateTransactions(t *testing.T) {
 	require.Contains(t, output, "txs=2")
 }
 
-func TestMempoolPrewarmRunsHashOncePerHead(t *testing.T) {
+func TestMempoolWarmupRunsHashOncePerHead(t *testing.T) {
 	to := common.Address{18: 1}
-	output, _ := runMempoolPrewarmTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
+	output, _ := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
 		if round <= 2 {
 			return types.Transactions{txn(0, to)}
 		}
@@ -151,10 +151,10 @@ func TestMempoolPrewarmRunsHashOncePerHead(t *testing.T) {
 	require.Contains(t, output, "accounts=3 ", "a repeated hash should not repeat account reads")
 }
 
-func TestMempoolPrewarmStopsAtHeadCap(t *testing.T) {
+func TestMempoolWarmupStopsAtHeadCap(t *testing.T) {
 	const expectedCap = 20_000
 	to := common.Address{18: 1}
-	output, _ := runMempoolPrewarmTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
+	output, _ := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
 		if round > 2 {
 			return nil
 		}
@@ -169,17 +169,17 @@ func TestMempoolPrewarmStopsAtHeadCap(t *testing.T) {
 	require.Contains(t, output, "cancelled=false")
 }
 
-func runMempoolPrewarmTest(t *testing.T, candidates func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions) (string, *cache.StateCache) {
+func runMempoolWarmupTest(t *testing.T, candidates func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions) (string, *cache.StateCache) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	db, bra, head, from, stateCache := newMempoolPrewarmTestState(t)
+	db, bra, head, from, stateCache := newMempoolWarmupTestState(t)
 
 	var output bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
 	var round int
-	bra.PrewarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, nil, mempoolPrewarmChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 		round++
 		txns := candidates(round, func(nonce uint64, to common.Address) types.Transaction {
 			txn := types.NewTransaction(nonce, to, new(uint256.Int), 21_000, uint256.NewInt(1), nil)
@@ -191,11 +191,11 @@ func runMempoolPrewarmTest(t *testing.T, candidates func(round int, txn func(uin
 		}
 		return txns, nil
 	}, logger)
-	require.Equal(t, 1, bytes.Count(output.Bytes(), []byte("[mempool prewarm]")), "log one summary per head")
+	require.Equal(t, 1, bytes.Count(output.Bytes(), []byte("[mempool warmup]")), "log one summary per head")
 	return output.String(), stateCache
 }
 
-func newMempoolPrewarmTestState(t *testing.T) (kv.TemporalRoDB, *BlockReadAheader, *types.Header, common.Address, *cache.StateCache) {
+func newMempoolWarmupTestState(t *testing.T) (kv.TemporalRoDB, *BlockReadAheader, *types.Header, common.Address, *cache.StateCache) {
 	t.Helper()
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
@@ -245,7 +245,7 @@ func (tx *mempoolV3BranchReadTx) GetLatest(domain kv.Domain, key []byte, opts kv
 	return tx.TemporalTx.GetLatest(domain, key, opts)
 }
 
-func TestMempoolPrewarmWalksV3AccountAndSlot(t *testing.T) {
+func TestMempoolWarmupWalksV3AccountAndSlot(t *testing.T) {
 	db, head, txn, accountNode, storageNode := newMempoolV3Contract(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -259,7 +259,7 @@ func TestMempoolPrewarmWalksV3AccountAndSlot(t *testing.T) {
 		branchCacheUsed = branchCacheUsed || opts.BranchCache()
 	}}
 	offered := false
-	NewBlockReadAheader().PrewarmMempool(ctx, counted, nil, chain.TestChainBerlinConfig, nil, mempoolPrewarmChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+	NewBlockReadAheader().WarmMempool(ctx, counted, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 		if offered {
 			cancel()
 			return nil, nil
@@ -273,7 +273,7 @@ func TestMempoolPrewarmWalksV3AccountAndSlot(t *testing.T) {
 	require.False(t, branchCacheUsed)
 }
 
-func TestMempoolPrewarmWaitsForV3WalkOnCancel(t *testing.T) {
+func TestMempoolWarmupWaitsForV3WalkOnCancel(t *testing.T) {
 	db, head, txn, _, _ := newMempoolV3Contract(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	started, release, passDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -292,7 +292,7 @@ func TestMempoolPrewarmWaitsForV3WalkOnCancel(t *testing.T) {
 	}}
 	go func() {
 		defer close(passDone)
-		NewBlockReadAheader().PrewarmMempool(ctx, blocking, nil, chain.TestChainBerlinConfig, nil, mempoolPrewarmChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		NewBlockReadAheader().WarmMempool(ctx, blocking, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 			return types.Transactions{txn}, nil
 		}, log.New())
 	}()
@@ -379,7 +379,7 @@ func newMempoolV3Contract(t *testing.T) (kv.TemporalRoDB, *types.Header, types.T
 	return db, head, txn, accountNode, storageNode
 }
 
-func mempoolPrewarmChild(parent *types.Header) *types.Header {
+func mempoolWarmupChild(parent *types.Header) *types.Header {
 	child := &types.Header{ParentHash: parent.Hash(), GasLimit: parent.GasLimit, Coinbase: parent.Coinbase, Time: parent.Time + 12}
 	child.Number.AddUint64(&parent.Number, 1)
 	return child

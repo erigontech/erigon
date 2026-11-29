@@ -27,7 +27,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-type mempoolPrewarm struct {
+type mempoolWarmup struct {
 	provide    exec.MempoolTransactions
 	mu         sync.Mutex
 	active     int
@@ -36,11 +36,11 @@ type mempoolPrewarm struct {
 	done       chan struct{}
 }
 
-func (e *ExecModule) SetMempoolPrewarm(provide exec.MempoolTransactions) {
-	if !dbg.MempoolPrewarm || e.readAheader == nil || provide == nil {
+func (e *ExecModule) SetMempoolWarmup(provide exec.MempoolTransactions) {
+	if !dbg.MempoolWarmup || e.readAheader == nil || provide == nil {
 		return
 	}
-	e.mempoolPrewarm = &mempoolPrewarm{provide: provide}
+	e.mempoolWarmup = &mempoolWarmup{provide: provide}
 	if build := e.builderFunc; build != nil {
 		e.builderFunc = func(ctx context.Context, params *builder.Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
 			end := e.BeginPayload()
@@ -50,7 +50,7 @@ func (e *ExecModule) SetMempoolPrewarm(provide exec.MempoolTransactions) {
 	}
 }
 
-func (p *mempoolPrewarm) stopLocked() {
+func (p *mempoolWarmup) stopLocked() {
 	if p.cancel != nil {
 		p.cancel()
 		<-p.done
@@ -59,7 +59,7 @@ func (p *mempoolPrewarm) stopLocked() {
 }
 
 func (e *ExecModule) BeginPayload() func() {
-	p := e.mempoolPrewarm
+	p := e.mempoolWarmup
 	if p == nil {
 		return nil
 	}
@@ -75,16 +75,16 @@ func (e *ExecModule) BeginPayload() func() {
 	}
 }
 
-func (e *ExecModule) stopMempoolPrewarm() {
-	if p := e.mempoolPrewarm; p != nil {
+func (e *ExecModule) stopMempoolWarmup() {
+	if p := e.mempoolWarmup; p != nil {
 		p.mu.Lock()
 		p.stopLocked()
 		p.mu.Unlock()
 	}
 }
 
-func (e *ExecModule) prepareMempoolPrewarm() func(*types.Header) {
-	p := e.mempoolPrewarm
+func (e *ExecModule) prepareMempoolWarmup() func(*types.Header) {
+	p := e.mempoolWarmup
 	if p == nil {
 		return nil
 	}
@@ -104,7 +104,7 @@ func (e *ExecModule) prepareMempoolPrewarm() func(*types.Header) {
 		go func() {
 			defer close(done)
 			defer cancel()
-			e.readAheader.PrewarmMempool(ctx, e.db, e.blockReader, e.config, e.engine, child, p.provide, e.logger)
+			e.readAheader.WarmMempool(ctx, e.db, e.blockReader, e.config, e.engine, child, p.provide, e.logger)
 		}()
 	}
 }

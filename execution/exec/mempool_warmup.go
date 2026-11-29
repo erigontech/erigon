@@ -49,29 +49,29 @@ import (
 )
 
 const (
-	mempoolPrewarmWorkers  = 4
-	mempoolPrewarmInterval = 250 * time.Millisecond
-	mempoolPrewarmMaxTxs   = 20_000
+	mempoolWarmupWorkers  = 4
+	mempoolWarmupInterval = 250 * time.Millisecond
+	mempoolWarmupMaxTxs   = 20_000
 )
 
-var errMempoolPrewarmHeadChanged = errors.New("mempool prewarm head changed")
+var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
-type mempoolPrewarmStats struct {
+type mempoolWarmupStats struct {
 	accounts, slots               int
 	branchKeys                    map[string]struct{}
 	branchKeysWalked, branchReads uint64
 }
 
-type mempoolPrewarmGetter struct {
+type mempoolWarmupGetter struct {
 	execctxapi.StateGetter
 	ctx          context.Context
-	stats        *mempoolPrewarmStats
+	stats        *mempoolWarmupStats
 	seenBranches mapset.Set[string]
 }
 
-func (g *mempoolPrewarmGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	if err := g.ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -93,30 +93,30 @@ func (g *mempoolPrewarmGetter) GetLatest(domain kv.Domain, key []byte, opts kv.G
 	return value, step, err
 }
 
-func (bra *BlockReadAheader) PrewarmMempool(
+func (bra *BlockReadAheader) WarmMempool(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
 	config *chain.Config, engine rules.EngineReader, child *types.Header, provide MempoolTransactions, logger log.Logger,
 ) {
 	start := time.Now()
 	headHash, height := child.ParentHash, child.Number.Uint64()-1
 	gasBudget := 2 * min(child.GasLimit, math.MaxUint64/2)
-	ticker := time.NewTicker(mempoolPrewarmInterval)
+	ticker := time.NewTicker(mempoolWarmupInterval)
 	defer ticker.Stop()
 	seen := mapset.NewSet[[32]byte]()
 	var seenBranches mapset.Set[string]
 	if execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
 		seenBranches = mapset.NewSet[string]()
 	}
-	var stats mempoolPrewarmStats
+	var stats mempoolWarmupStats
 	var rounds int
 	var lastErr error
 	for ctx.Err() == nil {
-		remaining := mempoolPrewarmMaxTxs - seen.Cardinality()
+		remaining := mempoolWarmupMaxTxs - seen.Cardinality()
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil && ctx.Err() == nil && len(txns) != 0 {
-			var roundStats mempoolPrewarmStats
-			roundStats, err = bra.prewarmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches)
+			var roundStats mempoolWarmupStats
+			roundStats, err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches)
 			stats.accounts += roundStats.accounts
 			stats.slots += roundStats.slots
 			stats.branchKeysWalked += roundStats.branchKeysWalked
@@ -125,7 +125,7 @@ func (bra *BlockReadAheader) PrewarmMempool(
 		if err != nil {
 			lastErr = err
 		}
-		if errors.Is(err, errMempoolPrewarmHeadChanged) || seen.Cardinality() == mempoolPrewarmMaxTxs {
+		if errors.Is(err, errMempoolWarmupHeadChanged) || seen.Cardinality() == mempoolWarmupMaxTxs {
 			break
 		}
 		select {
@@ -133,34 +133,34 @@ func (bra *BlockReadAheader) PrewarmMempool(
 		case <-ticker.C:
 		}
 	}
-	logger.Debug("[mempool prewarm] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
+	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
 		"accounts", stats.accounts, "slots", stats.slots, "branchKeysWalked", stats.branchKeysWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
 
-func checkMempoolPrewarmHead(tx kv.TemporalTx, hash common.Hash, height uint64) error {
+func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) error {
 	if rawdb.ReadHeadBlockHash(tx) != hash {
-		return errMempoolPrewarmHeadChanged
+		return errMempoolWarmupHeadChanged
 	}
 	progress, err := stages.GetStageProgress(tx, stages.Execution)
 	if err != nil {
 		return err
 	}
 	if progress != height {
-		return errMempoolPrewarmHeadChanged
+		return errMempoolWarmupHeadChanged
 	}
 	return nil
 }
 
-func (bra *BlockReadAheader) prewarmMempoolTxns(
+func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
 	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], seenBranches mapset.Set[string],
-) (mempoolPrewarmStats, error) {
+) (mempoolWarmupStats, error) {
 	var next atomic.Int64
-	var stats [mempoolPrewarmWorkers]mempoolPrewarmStats
+	var stats [mempoolWarmupWorkers]mempoolWarmupStats
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
-	for worker := range min(mempoolPrewarmWorkers, len(txns)) {
+	for worker := range min(mempoolWarmupWorkers, len(txns)) {
 		group.Go(func() error {
 			tx, err := db.BeginTemporalRo(workerCtx)
 			if err != nil {
@@ -170,10 +170,10 @@ func (bra *BlockReadAheader) prewarmMempoolTxns(
 				return err
 			}
 			defer tx.Rollback()
-			if err := checkMempoolPrewarmHead(tx, headHash, child.Number.Uint64()-1); err != nil {
+			if err := checkMempoolWarmupHead(tx, headHash, child.Number.Uint64()-1); err != nil {
 				return err
 			}
-			getter := &mempoolPrewarmGetter{
+			getter := &mempoolWarmupGetter{
 				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], seenBranches: seenBranches,
 			}
 			stats[worker].branchKeys = make(map[string]struct{})
@@ -226,7 +226,7 @@ func (bra *BlockReadAheader) prewarmMempoolTxns(
 		})
 	}
 	err := group.Wait()
-	var total mempoolPrewarmStats
+	var total mempoolWarmupStats
 	for _, worker := range stats {
 		total.accounts += worker.accounts
 		total.slots += worker.slots
@@ -236,7 +236,7 @@ func (bra *BlockReadAheader) prewarmMempoolTxns(
 	return total, err
 }
 
-func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolPrewarmStats, walked mapset.Set[string]) error {
+func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolWarmupStats, walked mapset.Set[string]) error {
 	var readErr error
 	read := func(key []byte) []byte {
 		if ctx.Err() != nil {
