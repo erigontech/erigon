@@ -19,6 +19,7 @@ package exec
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -214,9 +216,10 @@ func newMempoolWarmupTestState(t *testing.T) (kv.TemporalRoDB, *BlockReadAheader
 
 type mempoolWarmupReadDB struct {
 	kv.TemporalRoDB
-	domain kv.Domain
-	onRead func([]byte, kv.GetLatestOptions)
-	open   atomic.Int64
+	domain  kv.Domain
+	onRead  func([]byte, kv.GetLatestOptions)
+	readErr error
+	open    atomic.Int64
 }
 
 func (db *mempoolWarmupReadDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
@@ -245,6 +248,9 @@ func (tx *mempoolWarmupReadTx) Rollback() {
 func (tx *mempoolWarmupReadTx) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	if domain == tx.db.domain {
 		tx.db.onRead(key, opts)
+		if tx.db.readErr != nil {
+			return nil, 0, tx.db.readErr
+		}
 	}
 	return tx.TemporalTx.GetLatest(domain, key, opts)
 }
@@ -461,7 +467,7 @@ func TestMempoolWarmupEndsWhenHeadMoved(t *testing.T) {
 	require.Equal(t, 1, rounds)
 }
 
-func TestMempoolWarmupMarksUnrunnableTransactionSeen(t *testing.T) {
+func TestMempoolWarmupMarksUnsupportedTransactionSeen(t *testing.T) {
 	db, bra, head, from, _ := newMempoolWarmupTestState(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -526,4 +532,62 @@ func TestMempoolWarmupBoundsPrecompileCall(t *testing.T) {
 	start := time.Now()
 	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, nil, child, offerOnce(cancel, txn), log.New())
 	require.Less(t, time.Since(start), 2*time.Second, "cancellation cannot stop a precompile, so the warmup must not give it a long run")
+}
+
+func TestMempoolWarmupCapsFrameGas(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	head := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}
+	child := mempoolWarmupChild(head)
+	from := common.Address{17: 1}
+	marker := common.Address{18: 2}
+	// Read the marker balance only if the frame starts with more than 500,000 gas.
+	code := []byte{0x62, 0x07, 0xa1, 0x20, 0x5a, 0x11, 0x60, 0x0a, 0x57, 0x00, 0x5b, 0x61, 0x02, 0x00, 0x31, 0x00}
+	account := accounts.SerialiseV3(&accounts.Account{
+		Balance:  *uint256.NewInt(1_000_000),
+		CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(code)),
+	})
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	domains.SetTxNum(10)
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, from[:], account, 10, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, from[:], code, 10, nil))
+	rawdb.WriteHeadBlockHash(rwTx, head.Hash())
+	require.NoError(t, stages.SaveStageProgress(rwTx, stages.Execution, head.Number.Uint64()))
+	require.NoError(t, domains.Commit(t.Context(), rwTx))
+
+	txn := &types.FrameTransaction{
+		ChainID: *config.ChainID, SenderAddress: from,
+		Frames: []types.Frame{{Mode: types.FrameVerify, Limits: mdgas.MdGas{Execution: 600_000}}},
+	}
+	require.NoError(t, txn.Validate())
+	var reads atomic.Int64
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.AccountsDomain, onRead: func(key []byte, _ kv.GetLatestOptions) {
+		if bytes.Equal(key, marker[:]) {
+			reads.Add(1)
+		}
+	}}
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats))
+	require.NoError(t, err)
+	require.Zero(t, reads.Load(), "the frame must not reach a read that requires more than the warmup gas cap")
+}
+
+func TestMempoolWarmupRetriesAfterStateReadError(t *testing.T) {
+	db, _, head, from, _ := newMempoolWarmupTestState(t)
+	child := mempoolWarmupChild(head)
+	txn := types.NewContractCreation(0, new(uint256.Int), 100_000, new(uint256.Int), []byte{0x00})
+	txn.SetSender(accounts.InternAddress(from))
+	readErr := errors.New("temporary state read error")
+	tracked := &mempoolWarmupReadDB{
+		TemporalRoDB: db,
+		domain:       kv.AccountsDomain,
+		onRead:       func([]byte, kv.GetLatestOptions) {},
+		readErr:      readErr,
+	}
+	seen := mapset.NewSet[[32]byte]()
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, nil, new(mempoolWarmupStats))
+	require.ErrorIs(t, err, readErr)
+	require.Zero(t, tracked.open.Load())
+	require.False(t, seen.Contains(txn.Hash()), "a read error must leave the transaction eligible for the next round")
 }

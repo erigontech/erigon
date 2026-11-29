@@ -58,6 +58,9 @@ const (
 // mempoolWarmupTxGas bounds each transaction: evm.Cancel cannot stop a running precompile, and its gas bounds its time.
 var mempoolWarmupTxGas uint64 = 500_000
 
+// mempoolWarmupMaxBranchKeys bounds the v3 branch keys a pass keeps, since pending transactions choose them.
+const mempoolWarmupMaxBranchKeys = 50_000
+
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
@@ -88,7 +91,7 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		return g.StateGetter.GetLatest(domain, key, opts)
 	}
 	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
-	if err == nil && g.seenBranches != nil {
+	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+len(g.stats.branchKeys) < mempoolWarmupMaxBranchKeys {
 		plainKey := string(key)
 		if !g.seenBranches.Contains(plainKey) {
 			g.stats.branchKeys[plainKey] = struct{}{}
@@ -175,7 +178,9 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			getter := &mempoolWarmupGetter{
 				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], seenBranches: seenBranches,
 			}
-			stats[worker].branchKeys = make(map[string]struct{})
+			if seenBranches != nil {
+				stats[worker].branchKeys = make(map[string]struct{})
+			}
 			ibs := state.New(state.NewReaderV3(getter))
 			defer ibs.Close()
 			ibs.SetTxContext(child.Number.Uint64(), 0)
@@ -200,6 +205,10 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					continue
 				}
 				msg.SetCheckNonce(false)
+				// A frame runs on its own frame limits, which ChangeGas does not cap.
+				if msg.FrameTransaction() != nil && txn.GetGasLimit() > mempoolWarmupTxGas {
+					continue
+				}
 				if msg.Gas() > mempoolWarmupTxGas {
 					msg.ChangeGas(0, mempoolWarmupTxGas)
 				}
@@ -207,6 +216,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				ibs.SetNoConflictDetection()
 				if txn.IsContractDeploy() {
 					if err := ibs.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
+						seen.Remove(txn.Hash())
 						return err
 					}
 				}
@@ -222,6 +232,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return applyErr
 				}
 				if err := ibs.StateReadError(); err != nil {
+					seen.Remove(txn.Hash())
 					return err
 				}
 			}
