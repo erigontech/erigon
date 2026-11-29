@@ -70,7 +70,7 @@ func TestCollectFilesKeepsAPipe(t *testing.T) {
 }
 
 // Opening a FIFO waits for a writer, and a writer serves one open only.
-func TestCollectArgFilesDoesNotOpenAFIFO(t *testing.T) {
+func TestCollectArgFilesDoesNotOpenFIFO(t *testing.T) {
 	fifo := filepath.Join(t.TempDir(), "fixtures.json")
 	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
 	done := make(chan []string, 1)
