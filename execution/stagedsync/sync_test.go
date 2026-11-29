@@ -211,6 +211,11 @@ func TestRunStartsAtFirstStageAfterPruneError(t *testing.T) {
 // reuses the same Sync, even after recovering a stage panic, so the next run must
 // start at the first forward stage without replaying the failed unwind.
 func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
+	const (
+		startHeight   uint64 = 3
+		firstTarget   uint64 = 2
+		failingTarget uint64 = 1
+	)
 	run := func(s *Sync, tx kv.TemporalRwTx) error {
 		_, err := s.Run(nil, tx, false, false)
 		return err
@@ -228,6 +233,7 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 		{"RunUnwind", runUnwind, runNoInterrupt, false},
 		{"Run", run, run, false},
 		{"RunNoInterrupt", runNoInterrupt, run, false},
+		{"Run/from_forward", run, run, true},
 		{"RunNoInterrupt/from_forward", runNoInterrupt, runNoInterrupt, true},
 	} {
 		for _, failure := range []string{"error", "panic"} {
@@ -235,18 +241,19 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 				panics := failure == "panic"
 				unwindErr := errors.New("unwind failed")
 				reason := BadBlock(common.Hash{1}, errors.New("invalid block"))
-				requestFromForward := tc.fromForward
 				var flow []stages.SyncStage
 				forward := func(_ bool, s *StageState, u Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
 					flow = append(flow, s.ID)
-					if s.ID == stages.Bodies && requestFromForward {
-						requestFromForward = false
-						return u.UnwindTo(1, reason, tx)
+					if s.ID == stages.Bodies && s.BlockNumber == firstTarget {
+						return u.UnwindTo(failingTarget, reason, tx)
 					}
 					return nil
 				}
-				fail := func(*UnwindState, *StageState, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
+				unwind := func(u *UnwindState, _ *StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
 					flow = append(flow, unwindOf(stages.Bodies))
+					if u.UnwindPoint == firstTarget {
+						return u.Done(tx)
+					}
 					if panics {
 						panic(unwindErr)
 					}
@@ -254,14 +261,17 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 				}
 				state := New(ethconfig.Defaults.Sync, []*Stage{
 					{ID: stages.Headers, Forward: forward},
-					{ID: stages.Bodies, Forward: forward, Unwind: fail},
+					{ID: stages.Bodies, Forward: forward, Unwind: unwind},
 				}, UnwindOrder{stages.Bodies}, nil, log.New(), stages.ModeApplyingBlocks)
 				db, setup := temporaltest.NewTestTx(t)
-				require.NoError(t, stages.SaveStageProgress(setup, stages.Bodies, 2))
+				require.NoError(t, stages.SaveStageProgress(setup, stages.Bodies, startHeight))
 				require.NoError(t, setup.Commit())
 
-				if !tc.fromForward {
-					require.NoError(t, state.UnwindTo(1, reason, nil))
+				if tc.fromForward {
+					// A regular unwind lets forward stages request another unwind in the same transaction.
+					require.NoError(t, state.UnwindTo(firstTarget, StagedUnwind, nil))
+				} else {
+					require.NoError(t, state.UnwindTo(failingTarget, reason, nil))
 				}
 				attempt := func(tx kv.TemporalRwTx) error { return tc.run(state, tx) }
 				if panics {
@@ -271,17 +281,22 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 				}
 				require.False(t, state.HasUnwindPoint())
 				require.Empty(t, state.UnwindReason())
-				require.Nil(t, state.PrevUnwindPoint(), "a failed unwind must not be reported as completed")
+				require.Nil(t, state.PrevUnwindPoint(), "no unwind from the rolled-back transaction should be reported")
 				require.Zero(t, state.currentStage)
 
-				require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
-					return tc.resume(state, tx)
-				}))
-				want := []stages.SyncStage{unwindOf(stages.Bodies), stages.Headers, stages.Bodies}
+				want := []stages.SyncStage{unwindOf(stages.Bodies)}
 				if tc.fromForward {
-					want = append([]stages.SyncStage{stages.Headers, stages.Bodies}, want...)
+					want = append(want, stages.Headers, stages.Bodies, unwindOf(stages.Bodies))
 				}
 				require.Equal(t, want, flow)
+				flow = nil
+				require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+					progress, err := stages.GetStageProgress(tx, stages.Bodies)
+					require.NoError(t, err)
+					require.Equal(t, startHeight, progress)
+					return tc.resume(state, tx)
+				}))
+				require.Equal(t, []stages.SyncStage{stages.Headers, stages.Bodies}, flow)
 			})
 		}
 	}
@@ -503,7 +518,8 @@ func TestUnwind(t *testing.T) {
 	require.NoError(t, state.UnwindTo(unwindPoint, UnwindReason{}, tx))
 	_, err = state.Run(nil, tx, true /* initialCycle */, false)
 	require.NoError(t, err)
-	require.Equal(t, &unwindPoint, state.PrevUnwindPoint())
+	require.NoError(t, state.RunUnwind(nil, tx))
+	require.Equal(t, &unwindPoint, state.PrevUnwindPoint(), "a call with no pending unwind preserves the completed point")
 
 	expectedFlow = []stages.SyncStage{
 		unwindOf(stages.Senders), unwindOf(stages.Bodies), unwindOf(stages.Headers),

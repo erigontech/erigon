@@ -253,8 +253,9 @@ func (s *Sync) RunUnwind(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
 	if s.unwindPoint == nil {
 		return nil
 	}
-	// The request is consumed even on failure: the caller's tx is rolled back,
-	// and a reused Sync must not replay this unwind or resume at the failed stage.
+	// On failure the caller rolls back the whole transaction, including any earlier
+	// unwind. A reused Sync must start at the first stage without replaying this request.
+	s.prevUnwindPoint = nil
 	defer func() {
 		s.unwindPoint = nil
 		s.unwindReason = UnwindReason{}
