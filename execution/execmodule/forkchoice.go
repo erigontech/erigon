@@ -733,6 +733,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	// validation slot — executing the payload for a follower, adopting the pre-executed generation for a
 	// block this node produced (see ValidatePayload's bridge) — so the FCU need not know which it was.
 	mergeExtendingFork := e.forkValidator.ReadoptValidated(blockHash, fcuHeader.Number.Uint64())
+	e.logger.Info("[engine] forkChoice", "num", fcuHeader.Number.Uint64(), "hash", blockHash, "mergesCandidate", mergeExtendingFork)
 	stateFlushingInParallel := mergeExtendingFork && e.syncCfg.ParallelStateFlushing
 	if mergeExtendingFork {
 		e.logger.Debug("[updateForkchoice] Fork choice update: flushing in-memory state (built by previous newPayload)")

@@ -456,6 +456,13 @@ func (fv *ForkValidator) adoptPreExecutedLocked(hash common.Hash, number uint64)
 	return true
 }
 
+// Candidate returns the block the validation slot holds for the next fork choice.
+func (fv *ForkValidator) Candidate() (common.Hash, uint64) {
+	fv.lock.Lock()
+	defer fv.lock.Unlock()
+	return fv.extendingForkHeadHash, fv.extendingForkNumber
+}
+
 // ReleaseOrphanedPreExec empties the validation slot if it holds a pre-executed generation at or above number,
 // which the frontier is about to drop as an orphan. It is not closed here: the frontier owns it and closes it.
 func (fv *ForkValidator) ReleaseOrphanedPreExec(number uint64) {

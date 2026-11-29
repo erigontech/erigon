@@ -618,6 +618,16 @@ const nextForkBanner = `
 `
 
 func (e *ExecModule) ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error) {
+	start := time.Now()
+	res, err := e.validateChainForEngine(ctx, block)
+	candidate, candidateNum := e.forkValidator.Candidate()
+	e.logger.Info("[engine] newPayload", "num", block.NumberU64(), "hash", block.Hash(), "parent", block.ParentHash(),
+		"status", res.ValidationStatus, "verr", res.ValidationError, "err", err, "ms", time.Since(start).Milliseconds(),
+		"candidate", candidate, "candidateNum", candidateNum)
+	return res, err
+}
+
+func (e *ExecModule) validateChainForEngine(ctx context.Context, block *types.Block) (ValidationResult, error) {
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	defer validateChainDuration.ObserveDuration(time.Now())
 	// ACCEPT a block this node already SEALED via the marker-driven close (recorded by
