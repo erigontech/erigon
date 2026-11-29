@@ -60,7 +60,6 @@ type syncContributionService struct {
 	ethClock                       eth_clock.EthereumClock
 	batchSignatureVerifier         *BatchSignatureVerifier
 	validatorParams                *validator_params.ValidatorParams
-	proposerIndicesCache           *lru.Cache[uint64, []uint64]
 	test                           bool
 }
 
@@ -86,10 +85,6 @@ func NewSyncContributionService(
 	validatorParams *validator_params.ValidatorParams,
 	test bool,
 ) SyncContributionService {
-	proposerIndicesCache, err := lru.New[uint64, []uint64]("proposerIndices", 3)
-	if err != nil {
-		panic(err)
-	}
 	seenSyncCommitteeContributions, err := lru.New[seenSyncCommitteeContribution, common.Hash]("seenSyncCommitteeContributions", int(beaconCfg.SyncCommitteeSize)*seenContributionSlots)
 	if err != nil {
 		panic(err)
@@ -103,7 +98,6 @@ func NewSyncContributionService(
 		emitters:                       emitters,
 		batchSignatureVerifier:         batchSignatureVerifier,
 		validatorParams:                validatorParams,
-		proposerIndicesCache:           proposerIndicesCache,
 		test:                           test,
 	}
 }
@@ -116,35 +110,15 @@ func (s *syncContributionService) IsMyGossipMessage(name string) bool {
 	return name == gossip.TopicNameSyncCommitteeContributionAndProof
 }
 
-// isLocalValidatorProposer checks if any local validator is a proposer in the current or next epoch.
-// For current epoch: uses cached GetBeaconProposerIndices.
-// For next epoch: uses GetProposerLookahead() (Fulu+) or always returns true (pre-Fulu).
-func (s *syncContributionService) isLocalValidatorProposer(headState *state.CachingBeaconState, currentEpoch uint64, localValidators []uint64) bool {
+// isLocalValidatorProposer checks if any local validator is a proposer in the current or next epoch. Before Fulu it
+// always returns true; from Fulu the proposer lookahead holds the proposers of both epochs.
+func (s *syncContributionService) isLocalValidatorProposer(headState *state.CachingBeaconState, localValidators []uint64) bool {
 	if headState.Version() < clparams.FuluVersion {
 		return true
 	}
-	// Check current epoch using cached proposer indices
-	currentProposers, ok := s.proposerIndicesCache.Get(currentEpoch)
-	if !ok {
-		var err error
-		currentProposers, err = headState.GetBeaconProposerIndices(currentEpoch)
-		if err == nil {
-			s.proposerIndicesCache.Add(currentEpoch, currentProposers)
-		}
-	}
-	for _, validatorIndex := range localValidators {
-		if slices.Contains(currentProposers, validatorIndex) {
-			return true
-		}
-	}
-
-	// For Fulu+, use the efficient proposer lookahead for next epoch
 	lookahead := headState.GetProposerLookahead()
-	// The lookahead contains proposers for current and next epoch, skip current epoch slots
-	slotsPerEpoch := int(s.beaconCfg.SlotsPerEpoch)
-	for i := slotsPerEpoch; i < lookahead.Length(); i++ {
-		proposerIndex := lookahead.Get(i)
-		if slices.Contains(localValidators, proposerIndex) {
+	for i := range lookahead.Length() {
+		if slices.Contains(localValidators, lookahead.Get(i)) {
 			return true
 		}
 	}
@@ -248,8 +222,7 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 		var localValidatorIsProposer bool
 		localValidators := s.validatorParams.GetValidators()
 		if len(localValidators) > 0 {
-			currentEpoch := state.Epoch(headState)
-			localValidatorIsProposer = s.isLocalValidatorProposer(headState, currentEpoch, localValidators)
+			localValidatorIsProposer = s.isLocalValidatorProposer(headState, localValidators)
 		}
 
 		if !localValidatorIsProposer && !signedContribution.ImmediateVerification {

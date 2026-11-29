@@ -394,3 +394,22 @@ func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *test
 	forged.Signature[0] = 0xff
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, &SignedContributionAndProofForGossip{SignedContributionAndProof: &forged, ImmediateVerification: true}), ErrIgnore)
 }
+
+// From Fulu the proposer lookahead holds the proposers of the current and the next epoch, so nothing is computed.
+func TestSyncContributionLocalProposerIsReadFromTheLookahead(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	headState := state.New(&cfg)
+	require.NoError(t, headState.SetSlot(3*cfg.SlotsPerEpoch))
+	headState.SetVersion(clparams.FuluVersion)
+	lookahead := solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch))
+	for i := range lookahead.Length() {
+		lookahead.Set(i, uint64(1000+i))
+	}
+	headState.SetProposerLookahead(lookahead)
+
+	s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, nil, true).(*syncContributionService)
+	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1003}), "a proposer of the current epoch")
+	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1040}), "a proposer of the next epoch")
+	require.False(t, s.isLocalValidatorProposer(headState, []uint64{7}))
+}
