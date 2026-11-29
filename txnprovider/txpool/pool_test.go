@@ -3940,17 +3940,29 @@ func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 }
 
 func TestRemoteSetCodeKeepsSpammerAfterEviction(t *testing.T) {
-	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	pool.cfg.AccountSlots = 2
-	reasons := submitRemoteTxns(t, pool, sender,
-		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	for _, stage := range []string{"initial precheck", "admission recheck"} {
+		t.Run(stage, func(t *testing.T) {
+			_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 2
+			highest := newTestSenderTxnSlot(t, sender, 2)
+			reasons := submitRemoteTxns(t, pool, sender,
+				newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-	setCode := remoteSetCodeTxn(t, 3, 1)
-	reasons = submitRemoteTxns(t, pool, sender, setCode)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
-	require.Len(t, pool.byHash, 2, "the penalty frees one slot")
-	require.NotContains(t, pool.byHash, string(setCode.IDHash[:]))
+			setCode := remoteSetCodeTxn(t, 3, 1)
+			if stage == "admission recheck" {
+				// The gas limit rejects this input before the precheck reaches the sender limit.
+				gas := setCode.GetGas()
+				pool.blockGasLimit.Store(gas - 1)
+				onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+			}
+			reasons = submitRemoteTxns(t, pool, sender, setCode)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
+			require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the penalty must evict the highest pooled nonce")
+			require.Len(t, pool.byHash, 2, "the penalty frees one slot")
+			require.NotContains(t, pool.byHash, string(setCode.IDHash[:]))
+		})
+	}
 }
 
 func TestDeferredSetCodeRechecksSenderPenaltyInBatchOrder(t *testing.T) {
@@ -3990,6 +4002,24 @@ func TestDeferredSetCodeRechecksSenderPenaltyInBatchOrder(t *testing.T) {
 			require.Contains(t, pool.byHash, string(lower.IDHash[:]), "a preparation retry must not charge the penalty twice")
 		})
 	}
+}
+
+func TestDeferredSetCodeInputsSharePreparationRetry(t *testing.T) {
+	_, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	first, second := remoteSetCodeTxn(t, 0, 1), remoteSetCodeTxn(t, 1, 1)
+	gas := first.GetGas()
+	pool.blockGasLimit.Store(gas - 1)
+
+	// Both inputs become eligible in the same view. Allow one more read for
+	// admission to validate them after authorization recovery.
+	retries := &failSecondTemporalReadDB{TemporalRoDB: coreDB, err: errors.New("opened a second state view for preparation retries")}
+	onAdmissionView(pool, func() {
+		pool.blockGasLimit.Store(gas)
+		pool._chainDB = retries
+	})
+	reasons := submitRemoteTxns(t, pool, sender, first, second)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, 1, retries.reads, "both inputs should share one preparation retry")
 }
 
 func TestPreparationRetryRechecksEarlierGasLimitRejection(t *testing.T) {
