@@ -95,5 +95,5 @@ func TestCommitmentVisualizeReturnsOutputWriteError(t *testing.T) {
 	prevOutput := visualizeOutputDir
 	t.Cleanup(func() { visualizeOutputDir = prevOutput })
 	visualizeOutputDir = filepath.Join(notADir, "out")
-	require.Error(t, visualizeCommitmentFiles(files[:1]))
+	require.ErrorContains(t, visualizeCommitmentFiles(files[:1]), "create output dir")
 }
