@@ -606,7 +606,7 @@ To install the latest Go version, visit the official documentation at [https://g
 This turns the C++ part of Erigon's code into a program your computer can run. You can use either **Clang** or **GCC**:
 
 - For **Clang** follow the instructions at [https://clang.llvm.org/get_started.html](https://clang.llvm.org/get_started.html);
-- For **GCC** (version 11 or newer): [https://gcc.gnu.org/install/index.html](https://gcc.gnu.org/install/index.html).
+- For **GCC** (version 12 or newer): [https://gcc.gnu.org/install/index.html](https://gcc.gnu.org/install/index.html).
 
 **2. Building Erigon from Source**
 
