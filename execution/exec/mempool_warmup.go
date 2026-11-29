@@ -210,10 +210,11 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return err
 				}
 				txn := txns[i]
-				if !seen.Add(txn.Hash()) {
+				hash := txn.Hash()
+				if !seen.Add(hash) {
 					continue
 				}
-				claimed = append(claimed, txn.Hash())
+				claimed = append(claimed, hash)
 				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
 				if err != nil {
 					continue

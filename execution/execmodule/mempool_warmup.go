@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/exec"
@@ -127,6 +128,9 @@ func (e *ExecModule) startMempoolWarmupLocked(head *types.Header) {
 		return
 	}
 	child := builder.MakeEmptyHeader(head, e.config, head.Time+e.config.SecondsPerSlot(), nil)
+	if head.SlotNumber != nil {
+		child.SlotNumber = common.NewUint64(*head.SlotNumber + 1)
+	}
 	ctx, cancel := context.WithCancel(e.backgroundCtx)
 	done := make(chan struct{})
 	p.cancel, p.done = cancel, done
