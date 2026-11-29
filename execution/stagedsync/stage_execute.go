@@ -186,6 +186,13 @@ var ErrTooDeepUnwind = errors.New("too deep unwind")
 // topDiffsetHash returns the hash of the block executed at the top of an unwind,
 // or a zero hash when no block at blockNum has a diffset.
 func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
+	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if ok { // the live unwind paths run before they write the new canonical markers, so this is the executed block
+		return canonical, nil
+	}
 	hashes, err := doms.DiffsetHashes(rwTx, blockNum)
 	if err != nil {
 		return common.Hash{}, err
@@ -196,14 +203,7 @@ func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.Ful
 	case 1:
 		return hashes[0], nil
 	}
-	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	if !ok {
-		return common.Hash{}, fmt.Errorf("diffsets ambiguous for: %d, %d blocks have a diffset and none is canonical", blockNum, len(hashes))
-	}
-	return canonical, nil
+	return common.Hash{}, fmt.Errorf("diffsets ambiguous for: %d, %d blocks have a diffset and none is canonical", blockNum, len(hashes))
 }
 
 func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwTx kv.TemporalRwTx, ctx context.Context, cfg ExecuteBlockCfg, accumulator *shards.Accumulator, logger log.Logger) (err error) {

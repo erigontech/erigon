@@ -279,9 +279,10 @@ func TestUnwindExec3FollowsParentChain(t *testing.T) {
 			base := writeBlock(t, tx, common.Hash{}, 9, 0x09, nil)
 			otherHash := writeBlock(t, tx, base, 10, 0x0b, &other)
 			executedHash := writeBlock(t, tx, base, 10, 0x0a, &executed)
-			writeBlock(t, tx, executedHash, 11, 0x0c, &top)
+			topHash := writeBlock(t, tx, executedHash, 11, 0x0c, &top)
 			if test.otherIsCanonical {
 				require.NoError(t, rawdb.WriteCanonicalHash(tx, otherHash, 10))
+				require.NoError(t, rawdb.WriteCanonicalHash(tx, topHash, 11))
 			}
 
 			acc, err := unwindTo(t, tx, doms, br, 9, 11)
@@ -314,6 +315,20 @@ func TestUnwindExec3TopHeightManyDiffsets(t *testing.T) {
 		_, err := unwindTo(t, tx, doms, br, 10, 11)
 		require.ErrorContains(t, err, "diffsets ambiguous for: 11")
 	})
+}
+
+// The canonical block at the top has no diffset; a sibling diffset at that height must not be unwound instead.
+func TestUnwindExec3TopCanonicalWithoutDiffsetErrors(t *testing.T) {
+	tx, doms, br := newUnwindTx(t, 3)
+	parent, sibling := common.Address{0x0a}, common.Address{0x0f}
+	parentHash := writeBlock(t, tx, common.Hash{}, 2, 0x02, &parent)
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, parentHash, 2))
+	executedHash := writeBlock(t, tx, parentHash, 3, 0x03, nil)
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, executedHash, 3))
+	writeBlock(t, tx, parentHash, 3, 0x13, &sibling)
+
+	_, err := unwindTo(t, tx, doms, br, 1, 3)
+	require.ErrorContains(t, err, "missing diffset for executed block 3")
 }
 
 func TestUnwindExec3TopDiffsetOnlyInParentMemory(t *testing.T) {
