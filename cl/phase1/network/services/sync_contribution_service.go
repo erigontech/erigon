@@ -72,7 +72,8 @@ type SignedContributionAndProofForGossip struct {
 
 // NewSyncContributionService creates a new sync contribution service
 // seenContributionSlots sizes the seen set in slots of SyncCommitteeSize keys each: a key stays
-// admitted while the clock admits its slot and the two adjacent ones, plus one slot of margin.
+// admitted while the clock admits its slot and the two adjacent ones, plus one slot of margin for keys
+// recorded after their slot ended.
 const seenContributionSlots = 4
 
 func NewSyncContributionService(
@@ -248,17 +249,11 @@ func (s *syncContributionService) storeVerifiedContribution(signedContribution *
 		return err
 	}
 	contributionAndProof := signedContribution.SignedContributionAndProof.Message
-	verified, seen, err := s.recordContribution(contributionAndProof, root)
-	if err != nil {
-		return err
-	}
-	if seen {
+	if verified, seen := s.recordContribution(contributionAndProof, root); seen {
 		return duplicateContribution(signedContribution, verified)
 	}
 	s.emitters.Operation().SendContributionProof(signedContribution.SignedContributionAndProof)
-	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		return s.syncContributionPool.AddSyncContribution(headState, contributionAndProof.Contribution)
-	}); err != nil && !errors.Is(err, sync_contribution_pool.ErrIsSuperset) {
+	if err := s.syncContributionPool.AddSyncContribution(contributionAndProof.Contribution); err != nil && !errors.Is(err, sync_contribution_pool.ErrIsSuperset) {
 		log.Debug("failed to add sync contribution to pool", "err", err)
 	}
 	return nil
@@ -327,14 +322,11 @@ func contributionKey(contribution *cltypes.ContributionAndProof) seenSyncCommitt
 }
 
 // recordContribution records the root of a verified contribution unless its key has one, and returns the recorded root
-// and whether it was there before. A contribution whose slot the clock no longer admits is ignored and not recorded,
-// so it cannot evict a key that is still live.
-func (s *syncContributionService) recordContribution(contribution *cltypes.ContributionAndProof, root common.Hash) (common.Hash, bool, error) {
-	if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(contribution.Contribution.Slot) {
-		return common.Hash{}, false, ErrIgnore
-	}
+// and whether it was there before. The slot is checked once, on arrival: a contribution whose slot ends during
+// verification is still recorded and accepted.
+func (s *syncContributionService) recordContribution(contribution *cltypes.ContributionAndProof, root common.Hash) (common.Hash, bool) {
 	verified, seen, _ := s.seenSyncCommitteeContributions.PeekOrAdd(contributionKey(contribution), root)
-	return verified, seen, nil
+	return verified, seen
 }
 
 // verifySyncContributionProof verifies the sync contribution proof.

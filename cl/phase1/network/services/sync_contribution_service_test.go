@@ -19,7 +19,6 @@ package services
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,15 +38,21 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func setupSyncContributionServiceTest(ctrl *gomock.Controller) (SyncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock) {
+// newSyncContributionServiceTest returns a service on the mainnet config with a mocked clock and pool.
+func newSyncContributionServiceTest(ctrl *gomock.Controller, params *validator_params.ValidatorParams) (*syncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock, *syncpoolmock.MockSyncContributionPool) {
 	cfg := &clparams.MainnetBeaconConfig
 	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
 	ethClock := eth_clock.NewMockEthereumClock(ctrl)
 	syncContributionPool := syncpoolmock.NewMockSyncContributionPool(ctrl)
 	batchSignatureVerifier := NewBatchSignatureVerifier(context.TODO(), nil)
 	go batchSignatureVerifier.Start()
-	s := NewSyncContributionService(syncedDataManager, cfg, syncContributionPool, ethClock, beaconevents.NewEventEmitter(), batchSignatureVerifier, validator_params.NewValidatorParams(), true)
-	syncContributionPool.EXPECT().AddSyncContribution(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	s := NewSyncContributionService(syncedDataManager, cfg, syncContributionPool, ethClock, beaconevents.NewEventEmitter(), batchSignatureVerifier, params, true)
+	return s.(*syncContributionService), syncedDataManager, ethClock, syncContributionPool
+}
+
+func setupSyncContributionServiceTest(ctrl *gomock.Controller) (SyncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock) {
+	s, syncedDataManager, ethClock, syncContributionPool := newSyncContributionServiceTest(ctrl, validator_params.NewValidatorParams())
+	syncContributionPool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).AnyTimes()
 	return s, syncedDataManager, ethClock
 }
 
@@ -231,7 +236,7 @@ func TestSyncContributionServiceSeenSetIsBounded(t *testing.T) {
 
 	slots := 100 * service.beaconCfg.SyncCommitteeSize
 	for slot := range slots {
-		_, _, _ = service.recordContribution(contribution(slot), common.Hash{})
+		_, _ = service.recordContribution(contribution(slot), common.Hash{})
 	}
 	require.False(t, service.seenSyncCommitteeContributions.Contains(contributionKey(contribution(0))))
 	require.True(t, service.seenSyncCommitteeContributions.Contains(contributionKey(contribution(slots-1))))
@@ -250,48 +255,27 @@ func TestSyncContributionServiceSeenSetHoldsThreeSlots(t *testing.T) {
 
 	for slot := range uint64(3) {
 		for aggregator := range service.beaconCfg.SyncCommitteeSize {
-			_, _, _ = service.recordContribution(contribution(slot, aggregator), common.Hash{})
+			_, _ = service.recordContribution(contribution(slot, aggregator), common.Hash{})
 		}
 	}
 	require.True(t, service.seenSyncCommitteeContributions.Contains(contributionKey(contribution(0, 0))))
 }
 
-func TestSyncContributionServiceLateMarkDoesNotEvict(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	s, _, clock := setupSyncContributionServiceTest(ctrl)
-	const currentSlot = 10
-	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(slot uint64) bool {
-		return slot >= currentSlot
-	}).AnyTimes()
-	service := s.(*syncContributionService)
-	contribution := func(slot, aggregator uint64) *cltypes.ContributionAndProof {
-		return &cltypes.ContributionAndProof{AggregatorIndex: aggregator, Contribution: &cltypes.Contribution{Slot: slot}}
-	}
-
-	size := service.beaconCfg.SyncCommitteeSize * seenContributionSlots
-	for aggregator := range size {
-		_, _, _ = service.recordContribution(contribution(currentSlot, aggregator), common.Hash{})
-	}
-	_, _, err := service.recordContribution(contribution(currentSlot-3, 0), common.Hash{})
-	require.ErrorIs(t, err, ErrIgnore)
-	require.True(t, service.seenSyncCommitteeContributions.Contains(contributionKey(contribution(currentSlot, 0))))
-	require.False(t, service.seenSyncCommitteeContributions.Contains(contributionKey(contribution(currentSlot-3, 0))))
-}
-
 // gossipContributionTest is a service whose local validators include every validator of the state, so a gossip
 // contribution reaches the signature check.
 type gossipContributionTest struct {
-	s     SyncContributionService
-	msg   *SignedContributionAndProofForGossip
-	valid atomic.Bool // the verdict of the signature check
+	s      *syncContributionService
+	msg    *SignedContributionAndProofForGossip
+	pool   *syncpoolmock.MockSyncContributionPool
+	events chan *beaconevents.EventStream
+	valid  atomic.Bool // the verdict of the signature check
 	// slotEndsDuringVerification makes the clock stop admitting the slot once the signature check ran.
 	slotEndsDuringVerification atomic.Bool
 	slotEnded                  atomic.Bool
 }
 
-func setupGossipContributionTest(t *testing.T) *gossipContributionTest {
+// setupGossipContributionTest expects the given number of contributions to be added to the pool.
+func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTest {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	tc := &gossipContributionTest{}
@@ -306,58 +290,66 @@ func setupGossipContributionTest(t *testing.T) *gossipContributionTest {
 		return tc.valid.Load(), nil
 	}).AnyTimes()
 
-	cfg := &clparams.MainnetBeaconConfig
-	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
-	ethClock := eth_clock.NewMockEthereumClock(ctrl)
-	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(uint64) bool { return !tc.slotEnded.Load() }).AnyTimes()
-	syncContributionPool := syncpoolmock.NewMockSyncContributionPool(ctrl)
-	syncContributionPool.EXPECT().AddSyncContribution(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	verifier := NewBatchSignatureVerifier(t.Context(), nil)
-	go verifier.Start()
 	state, msg := getObjectsForSyncContributionServiceTest()
-	require.NoError(t, syncedDataManager.OnHeadState(state))
 	params := validator_params.NewValidatorParams()
 	for i := range state.ValidatorLength() {
 		params.AddAttachedValidator(uint64(i))
 	}
+	s, syncedDataManager, ethClock, pool := newSyncContributionServiceTest(ctrl, params)
+	require.NoError(t, syncedDataManager.OnHeadState(state))
+	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(uint64) bool { return !tc.slotEnded.Load() }).AnyTimes()
+	pool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).Times(stored)
+	// Feed.Send blocks, so the channel holds more events than any test sends.
+	tc.events = make(chan *beaconevents.EventStream, 64)
+	t.Cleanup(s.emitters.Operation().Subscribe(tc.events).Unsubscribe)
 	msg.ImmediateVerification = false
-	tc.msg = msg
-	tc.s = NewSyncContributionService(syncedDataManager, cfg, syncContributionPool, ethClock, beaconevents.NewEventEmitter(), verifier, params, true)
+	tc.s, tc.msg, tc.pool = s, msg, pool
 	return tc
+}
+
+// requireEvents checks that n contribution events were emitted.
+func (tc *gossipContributionTest) requireEvents(t *testing.T, n int) {
+	t.Helper()
+	require.Len(t, tc.events, n)
+	for range n {
+		require.Equal(t, beaconevents.OpContributionProof, (<-tc.events).Event)
+	}
 }
 
 // withBits returns a contribution of the same aggregator, slot and subcommittee with other aggregation bits.
 func withBits(msg *SignedContributionAndProofForGossip, bits byte) *SignedContributionAndProofForGossip {
-	other := *msg.SignedContributionAndProof.Message.Contribution
-	other.AggregationBits = slices.Clone(other.AggregationBits)
+	other := msg.SignedContributionAndProof.Message.Contribution.Copy()
 	other.AggregationBits[0] = bits
 	return &SignedContributionAndProofForGossip{SignedContributionAndProof: &cltypes.SignedContributionAndProof{
-		Message: &cltypes.ContributionAndProof{AggregatorIndex: msg.SignedContributionAndProof.Message.AggregatorIndex, Contribution: &other},
+		Message: &cltypes.ContributionAndProof{AggregatorIndex: msg.SignedContributionAndProof.Message.AggregatorIndex, Contribution: other},
 	}}
 }
 
 func TestSyncContributionGossipRejectsInvalidSignatureBeforeAccepting(t *testing.T) {
-	tc := setupGossipContributionTest(t)
+	tc := setupGossipContributionTest(t, 0)
 	tc.valid.Store(false)
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg), ErrInvalidBlsSignature)
+	tc.requireEvents(t, 0)
 }
 
 func TestSyncContributionGossipAcceptsAValidContributionAfterAnInvalidOne(t *testing.T) {
-	tc := setupGossipContributionTest(t)
+	tc := setupGossipContributionTest(t, 1)
 	tc.valid.Store(false)
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, withBits(tc.msg, 3)), ErrInvalidBlsSignature)
 	tc.valid.Store(true)
 	require.NoError(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg))
+	tc.requireEvents(t, 1)
 }
 
 func TestSyncContributionGossipIgnoresAnotherContributionOfTheAggregator(t *testing.T) {
-	tc := setupGossipContributionTest(t)
+	tc := setupGossipContributionTest(t, 1)
 	require.NoError(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg))
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, withBits(tc.msg, 3)), ErrIgnore)
+	tc.requireEvents(t, 1)
 }
 
 func TestSyncContributionGossipAcceptsOneOfConcurrentContributionsOfTheAggregator(t *testing.T) {
-	tc := setupGossipContributionTest(t)
+	tc := setupGossipContributionTest(t, 1)
 	var accepted, ignored atomic.Int64
 	var wg sync.WaitGroup
 	for i := range 32 {
@@ -374,16 +366,21 @@ func TestSyncContributionGossipAcceptsOneOfConcurrentContributionsOfTheAggregato
 	wg.Wait()
 	require.EqualValues(t, 1, accepted.Load())
 	require.EqualValues(t, 31, ignored.Load())
+	tc.requireEvents(t, 1)
 }
 
-func TestSyncContributionGossipIgnoresAContributionWhoseSlotEndsDuringVerification(t *testing.T) {
-	tc := setupGossipContributionTest(t)
+// The spec checks the slot once, before the signatures, so a contribution whose slot ends during verification is
+// accepted, and recorded so that no other contribution of its aggregator is accepted.
+func TestSyncContributionGossipAcceptsAndRecordsAContributionWhoseSlotEndsDuringVerification(t *testing.T) {
+	tc := setupGossipContributionTest(t, 1)
 	tc.slotEndsDuringVerification.Store(true)
-	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg), ErrIgnore)
+	require.NoError(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg))
+	require.True(t, tc.s.seenSyncCommitteeContributions.Contains(contributionKey(tc.msg.SignedContributionAndProof.Message)))
+	tc.requireEvents(t, 1)
 }
 
 func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *testing.T) {
-	tc := setupGossipContributionTest(t)
+	tc := setupGossipContributionTest(t, 1)
 	require.NoError(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg))
 
 	same := *tc.msg
@@ -393,6 +390,7 @@ func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *test
 	forged := *tc.msg.SignedContributionAndProof
 	forged.Signature[0] = 0xff
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, &SignedContributionAndProofForGossip{SignedContributionAndProof: &forged, ImmediateVerification: true}), ErrIgnore)
+	tc.requireEvents(t, 1)
 }
 
 // From Fulu the proposer lookahead holds the proposers of the current and the next epoch, so nothing is computed.
