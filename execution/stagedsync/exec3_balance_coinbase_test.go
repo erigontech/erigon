@@ -1,7 +1,6 @@
 package stagedsync
 
 import (
-	"bytes"
 	"context"
 	"testing"
 
@@ -9,9 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestParallelBalanceDeltaCoinbaseCredit(t *testing.T) {
@@ -34,26 +30,11 @@ func testParallelBalanceDeltaCoinbaseCredit(t *testing.T, eoa bool) {
 	}
 	block, err := fx.Block()
 	require.NoError(t, err)
-	h := types.CopyHeader(block.HeaderNoCopy())
-	h.Coinbase = counterAddr
-	h.GasUsed = txs * 27819
-	receipts := make([]*types.Receipt, txs)
-	for i := range receipts {
-		receipts[i] = &types.Receipt{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: uint64(i+1) * 27819}
-	}
-	updated := types.NewBlock(h, block.Transactions(), nil, receipts, block.Withdrawals(), nil)
-	var buf bytes.Buffer
-	require.NoError(t, updated.EncodeRLP(&buf))
-	fx.BlockRLP = buf.Bytes()
+	h := rewriteFixtureBlock(t, fx, block, block.Transactions(), &counterAddr, func(i int) uint64 { return uint64(i+1) * 27819 })
 	want := new(uint256.Int).Mul(h.BaseFee, uint256.NewInt(txs*27819))
 	want.Add(want, uint256.NewInt(100+txs))
 	c := countPool(t)
-	err = runPoolReplay(t, context.Background(), fx, "16", func(r *state.ReaderV3) {
-		account, err := r.ReadAccountData(accounts.InternAddress(counterAddr))
-		require.NoError(t, err)
-		require.NotNil(t, account)
-		require.Equal(t, *want, account.Balance)
-	})
+	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *want))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }
@@ -68,26 +49,11 @@ func TestParallelBalanceDeltaCoinbaseAfterFee(t *testing.T) {
 	account.CodeHash = crypto.Keccak256Hash([]byte{0x00})
 	fx.Accounts[firstRouter] = account
 	fx.Code[firstRouter] = []byte{0x00}
-	h := types.CopyHeader(block.HeaderNoCopy())
-	h.Coinbase = counterAddr
-	h.GasUsed = 21000 + (txs-1)*27819
-	receipts := make([]*types.Receipt, txs)
-	for i := range receipts {
-		receipts[i] = &types.Receipt{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: uint64(21000 + i*27819)}
-	}
-	updated := types.NewBlock(h, block.Transactions(), nil, receipts, block.Withdrawals(), nil)
-	var buf bytes.Buffer
-	require.NoError(t, updated.EncodeRLP(&buf))
-	fx.BlockRLP = buf.Bytes()
+	h := rewriteFixtureBlock(t, fx, block, block.Transactions(), &counterAddr, func(i int) uint64 { return uint64(21000 + i*27819) })
 	want := new(uint256.Int).Mul(h.BaseFee, uint256.NewInt(h.GasUsed))
 	want.Add(want, uint256.NewInt(100+txs-1))
 	c := countPool(t)
-	err = runPoolReplay(t, context.Background(), fx, "16", func(r *state.ReaderV3) {
-		account, err := r.ReadAccountData(accounts.InternAddress(counterAddr))
-		require.NoError(t, err)
-		require.NotNil(t, account)
-		require.Equal(t, *want, account.Balance)
-	})
+	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *want))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }

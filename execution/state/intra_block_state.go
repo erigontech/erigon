@@ -1022,16 +1022,8 @@ func (ibs *IntraBlockState) tryDeferCredit(addr accounts.Address, amount uint256
 	if _, read := ibs.reads.GetBalance(addr); read {
 		return false, nil
 	}
-	if _, written := ibs.writes.GetBalance(addr); written {
-		return false, nil
-	}
-	if _, accountWritten := ibs.writes.GetAddress(addr); accountWritten {
-		return false, nil
-	}
-	if _, codeWritten := ibs.writes.GetCodeHash(addr); codeWritten {
-		return false, nil
-	}
-	if _, destructed := ibs.writes.GetSelfDestruct(addr); destructed {
+	if ibs.hasWrite(addr, BalancePath, accounts.NilKey) || ibs.hasWrite(addr, AddressPath, accounts.NilKey) ||
+		ibs.hasWrite(addr, CodeHashPath, accounts.NilKey) || ibs.hasWrite(addr, SelfDestructPath, accounts.NilKey) {
 		return false, nil
 	}
 	base, _, _, err := ibs.accountBase(addr, true)
