@@ -29,6 +29,7 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/dbservices"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -1016,6 +1018,51 @@ func TestDUComputeEstimates_ExcludesCaplin(t *testing.T) {
 	require.Equal(t, int64(9500), duCaplinBytes(files))
 }
 
+func TestDUUnknownCaplinArchiveBytes(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	const name = "v1.1-000000-000050-rcache-extra.seg"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, name), make([]byte, 64), 0o644))
+	files, err := duWalkSnapshots(dirs)
+	require.NoError(t, err)
+	require.Equal(t, int64(64), duCaplinBytes(files))
+	estimates, err := duTestEstimates(t, files, dirs.Snap, 0)
+	require.NoError(t, err)
+	require.Equal(t, "archive", estimates[0].Mode)
+	if got := estimates[0].TotalBytes; got != 0 {
+		t.Fatalf("archive estimate = %d bytes, want 0", got)
+	}
+}
+
+func TestDUUnknownCaplinSubcategory(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	const name = "v1.1-000000-000100-beaconblocks-extra.seg"
+	const caplinName = "v1.1-000000-000050-BlockProposers.seg"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), make([]byte, 64), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, caplinName), make([]byte, 64), 0o644))
+
+	files, err := duWalkSnapshots(dirs)
+	require.NoError(t, err)
+	caplinSubcategories := duAggregateSubcategories(files)
+	require.Equal(t, int64(64), caplinSubcategories[duCatCaplin]["BlockProposers"].Bytes)
+	require.Equal(t, 1, caplinSubcategories[duCatCaplin]["BlockProposers"].Files)
+	var foundRoot, foundCaplin bool
+	for _, file := range files {
+		if file.Name == name {
+			foundRoot = true
+			require.Equal(t, duCatBlocks, file.Category)
+			require.Empty(t, file.Subcategory)
+		}
+		if file.Name == caplinName {
+			foundCaplin = true
+			require.Equal(t, duCatCaplin, file.Category)
+			require.Equal(t, "BlockProposers", file.Subcategory)
+			require.Equal(t, int64(64), file.Size)
+		}
+	}
+	require.True(t, foundRoot)
+	require.True(t, foundCaplin)
+}
+
 func TestDUComputeEstimates_CountsUnparseableStateFilesInEveryMode(t *testing.T) {
 	snapDir := t.TempDir()
 	files := []duFileInfo{
@@ -1659,6 +1706,143 @@ func Test_DeleteBlockSnaps_NoBlockFilesSweepsTmp(t *testing.T) {
 	confirmDoesntExist(t, tmp)
 }
 
+func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+	ctx := t.Context()
+	dirs := datadir.New(t.TempDir())
+	logger := log.New()
+
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE),
+		[]byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	writeChainMetadata(t, ctx, chainDB, networkname.Mainnet, 1)
+	chainDB.Close()
+
+	statePath := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kv")
+	compressor, err := seg.NewCompressor(ctx, t.Name(), statePath, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	compressor.DisableFsync()
+	writer := seg.NewWriter(compressor, statecfg.Schema.AccountsDomain.Compression)
+	entries := []struct{ key, value []byte }{
+		{[]byte("account-key-01"), []byte("account-value-01")},
+		{[]byte("account-key-02"), []byte("account-value-02")},
+		{[]byte("account-key-03"), []byte("account-value-03")},
+	}
+	for _, entry := range entries {
+		_, err = writer.Write(entry.key)
+		require.NoError(t, err)
+		_, err = writer.Write(entry.value)
+		require.NoError(t, err)
+	}
+	require.NoError(t, compressor.Compress())
+	compressor.Close()
+
+	oldSalt := []byte{0x12, 0x34, 0x56, 0x78}
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), oldSalt, 0o644))
+	}
+
+	oldData, err := seg.NewDecompressor(statePath)
+	require.NoError(t, err)
+	oldBtree := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt")
+	oldExistence := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei")
+	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
+		oldBtree, oldExistence,
+		seg.NewReader(oldData.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
+		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
+		statecfg.Schema.AccountsDomain.Accessors,
+	))
+	oldData.Close()
+	require.FileExists(t, oldBtree)
+	require.FileExists(t, oldExistence)
+
+	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	args := []string{"erigon", "seg", "accessor", "--log.dir.disable", "--datadir", dirs.DataDir, "--rebuild", "--new-salt"}
+
+	err = app.Run(ctx, args)
+	require.ErrorContains(t, err, "requires a completed initial snapshot download")
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		salt, readErr := os.ReadFile(filepath.Join(dirs.Snap, name))
+		require.NoError(t, readErr)
+		require.Equal(t, oldSalt, salt, "rejected salt rotation must leave %s untouched", name)
+	}
+	require.FileExists(t, oldBtree)
+	require.FileExists(t, oldExistence)
+	require.NoFileExists(t, dirs.PreverifiedPath())
+
+	// Presence of preverified.toml marks the completed, pinned snapshot set.
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("# initial snapshot download complete\n"), 0o444))
+	require.NoError(t, app.Run(ctx, args))
+
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		salt, err := os.ReadFile(filepath.Join(dirs.Snap, name))
+		require.NoError(t, err)
+		require.Len(t, salt, 4)
+		require.NotEqual(t, oldSalt, salt)
+	}
+
+	btrees, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-accounts.0-64.bt"))
+	require.NoError(t, err)
+	require.Len(t, btrees, 1, "the full command must recreate a state B-tree")
+	existenceFilters, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-accounts.0-64.kvei"))
+	require.NoError(t, err)
+	require.Len(t, existenceFilters, 1, "the full command must recreate the state existence filter")
+
+	chainDB = mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	defer chainDB.Close()
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger)
+	require.NoError(t, err)
+	defer agg.Close()
+	// The fixture has only AccountsDomain, so other domains must not hide its file.
+	agg.DisableInterDomainDependencies()
+	require.NoError(t, chainDB.View(ctx, func(tx kv.Tx) error {
+		files := agg.BeginFilesRo()
+		defer files.Close()
+		for _, entry := range entries {
+			got, _, found, err := files.GetLatest(kv.AccountsDomain, entry.key, tx, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.True(t, found, "normal state reader must find %q through the rebuilt filter", entry.key)
+			require.Equal(t, entry.value, got)
+		}
+		got, _, found, err := files.GetLatest(kv.AccountsDomain, []byte("account-key-04"), tx, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		require.False(t, found, "normal state reader must reject a missing key")
+		require.Nil(t, got)
+		return nil
+	}))
+}
+
+func Test_renewSnapshotSaltFilesForRebuild(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stateSalt string
+	}{
+		{name: "current", stateSalt: "salt-state.txt"},
+		{name: "legacy", stateSalt: "salt.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			oldSalt := []byte{0x12, 0x34, 0x56, 0x78}
+			for _, name := range []string{tc.stateSalt, "salt-blocks.txt"} {
+				path := filepath.Join(dirs.Snap, name)
+				require.NoError(t, os.WriteFile(path, oldSalt, 0o644))
+				require.NoError(t, os.WriteFile(path+".torrent", []byte("old torrent"), 0o644))
+			}
+			require.NoError(t, renewSnapshotSaltFilesForRebuild(dirs, log.New()))
+			for _, name := range []string{"salt-state.txt", "salt-blocks.txt"} {
+				path := filepath.Join(dirs.Snap, name)
+				salt, err := os.ReadFile(path)
+				require.NoError(t, err, "salt must be generated before snapshot index rebuild")
+				require.Len(t, salt, 4)
+				require.NotEqual(t, oldSalt, salt, "the old salt must not be reused")
+				require.NoFileExists(t, path+".torrent")
+			}
+			for _, name := range []string{"salt.txt", "salt.txt.torrent"} {
+				require.NoFileExists(t, filepath.Join(dirs.Snap, name))
+			}
+		})
+	}
+}
+
 func Test_removeAccessorsForRebuild(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 
@@ -1683,6 +1867,8 @@ func Test_removeAccessorsForRebuild(t *testing.T) {
 		filepath.Join(dirs.SnapIdx, "v1.0-accounts.0-64.ef"),
 		filepath.Join(dirs.SnapHistory, "v1.0-accounts.0-64.v"),
 		filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kv"),
+		filepath.Join(dirs.Snap, "salt-state.txt"),
+		filepath.Join(dirs.Snap, "salt-blocks.txt"),
 	}
 	for _, f := range accessors {
 		touch(f)
@@ -1774,4 +1960,58 @@ func TestCheckCommitmentFileHasRootWithoutStateKey(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, hasState)
 	require.False(t, broken)
+}
+
+func TestIntegrityCacheReadErrorStopsRun(t *testing.T) {
+	cache := t.TempDir()
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	err := command.Run(t.Context(), []string{"integrity", "--datadir", t.TempDir(), "--file-integrity-cache", cache, "--failFast=false", "--sample", "2"})
+	var readErr *os.PathError
+	require.ErrorAs(t, err, &readErr)
+	require.Equal(t, cache, readErr.Path)
+	if strings.Contains(err.Error(), "--sample") {
+		t.Fatalf("continued to sample validation after cache read error: %v", err)
+	}
+}
+
+func TestIntegrityCacheReportsTorrentAndSampleErrors(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
+	dataPath := filepath.Join(dirs.Snap, "failed.seg")
+	require.NoError(t, os.WriteFile(dataPath, bytes.Repeat([]byte{0xaa}, 1024), 0o644))
+	_, err := downloader.BuildTorrentIfNeed(t.Context(), "failed.seg", dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dataPath, bytes.Repeat([]byte{0xbb}, 1024), 0o644))
+
+	cachePath := filepath.Join(t.TempDir(), "integrity.cache")
+	require.NoError(t, os.WriteFile(cachePath, nil, 0o644))
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	err = command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--file-integrity-cache", cachePath, "--failFast=false", "--sample", "2"})
+	require.ErrorContains(t, err, "hash mismatch at piece 0")
+	require.ErrorContains(t, err, "--sample must be in (0, 1], got 2")
+}
+
+func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
+	cachePath := t.TempDir()
+	dirs := datadir.New(t.TempDir())
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	genesis := common.HexToHash("0x01")
+	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, genesis, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, genesis, &chain.Config{ChainID: uint256.NewInt(1337)})
+	}))
+	chainDB.Close()
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-state.txt"), []byte{0, 0, 0, 1}, 0o644))
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	err := command.Run(t.Context(), []string{
+		"integrity",
+		"--datadir", dirs.DataDir,
+		"--file-integrity-cache", cachePath,
+		"--check", "CommitmentKvi",
+		"--skip-check", "TorrentPieces",
+	})
+	require.NoError(t, err)
 }

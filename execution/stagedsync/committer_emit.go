@@ -21,7 +21,6 @@ import (
 
 	keccak "github.com/erigontech/fastkeccak"
 
-	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
@@ -163,16 +162,7 @@ func (cc *commitmentCalculator) emitTouched(view *state.VersionMapView, updates 
 		address := addr.Value()
 		for slot, hashed := range slots {
 			slotVal := slot.Value()
-			var u commitment.Update
-			val, ok := view.GetStorage(addr, slot)
-			if ok && !val.IsZero() {
-				vBytes := val.Bytes()
-				u.Flags = commitment.StorageUpdate
-				u.StorageLen = int8(len(vBytes))
-				copy(u.Storage[:], vBytes)
-			} else {
-				u.Flags = commitment.DeleteUpdate
-			}
+			u := view.StorageUpdate(addr, slot)
 			updates.TouchPlainKeyDirectHashed(string(address[:])+string(slotVal[:]), hashed, &u)
 		}
 	}
@@ -180,19 +170,7 @@ func (cc *commitmentCalculator) emitTouched(view *state.VersionMapView, updates 
 }
 
 func (cc *commitmentCalculator) accountUpdate(view *state.VersionMapView, addr accounts.Address) commitment.Update {
-	u := commitment.Update{Flags: commitment.DeleteUpdate, CodeHash: empty.CodeHash, DeleteStorageSubtree: true}
-	acc, ok, wasDeleted := view.GetAccount(addr)
-	if ok {
-		u = commitment.Update{
-			Flags:    commitment.BalanceUpdate | commitment.NonceUpdate | commitment.CodeUpdate,
-			Balance:  acc.Balance,
-			Nonce:    acc.Nonce,
-			CodeHash: acc.CodeHash.Value(),
-		}
-		if acc.CodeHash.IsEmpty() {
-			u.CodeHash = empty.CodeHash
-		}
-	}
+	u, wasDeleted := view.AccountUpdate(addr)
 	if _, ok := cc.storageReset[addr]; ok {
 		u.DeleteStorageSubtree = true
 	}
@@ -221,14 +199,26 @@ func (cc *commitmentCalculator) foldView(vm *state.VersionMap, lastTxNum uint64,
 	return vm.View(lastTxNum, base)
 }
 
+// cachedAccountReader serves accounts from a map before its base reader. With fill set it also stores
+// what it reads; only a map that no other reader shares may be filled.
 type cachedAccountReader struct {
 	state.StateReader
 	accounts map[accounts.Address]*accounts.Account
+	fill     bool
+}
+
+// newMemoAccountReader caches every successful read from base, including an absent account.
+func newMemoAccountReader(base state.StateReader) *cachedAccountReader {
+	return &cachedAccountReader{StateReader: base, accounts: map[accounts.Address]*accounts.Account{}, fill: true}
 }
 
 func (r *cachedAccountReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
 	if acc, ok := r.accounts[addr]; ok {
 		return acc, nil
 	}
-	return r.StateReader.ReadAccountData(addr)
+	acc, err := r.StateReader.ReadAccountData(addr)
+	if err == nil && r.fill {
+		r.accounts[addr] = acc
+	}
+	return acc, err
 }

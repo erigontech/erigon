@@ -132,6 +132,25 @@ func TestDirectForkChoiceUpdateKeepsBuildingAfterBusyWithAttributes(t *testing.T
 	require.Equal(t, 1, module.assembleCalls)
 }
 
+func TestDirectForkChoiceUpdateRejectsTooDeepReorg(t *testing.T) {
+	for _, attr := range []*engine_types.PayloadAttributes{nil, {}} {
+		module := &payloadBuildModuleStub{
+			forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusReorgTooDeep},
+			assembled:        execmodule.AssembleBlockResult{PayloadID: 42},
+		}
+		client, err := NewExecutionClientDirect(
+			chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+		)
+		require.NoError(t, err)
+
+		id, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, attr, clparams.ElectraVersion)
+
+		require.EqualError(t, err, "forkchoice reorg is too deep")
+		require.Nil(t, id)
+		require.Zero(t, module.assembleCalls)
+	}
+}
+
 func TestStartPayloadBuildRequiresMatchingExecutionHead(t *testing.T) {
 	module := &payloadBuildModuleStub{
 		forkChoice: execmodule.ForkChoiceState{HeadHash: common.Hash{0x41}},
@@ -246,4 +265,36 @@ func TestDirectNewPayloadReportsAnEndedContextAsNoVerdict(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.EqualValues(t, PayloadStatusNone, status)
 	require.True(t, ValidationInterrupted(ctx, status, err))
+}
+
+// The direct client reports the head valid only when the EL made it its head.
+func TestDirectForkChoiceUpdateHeadReportsValidOnlyForSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    execmodule.ForkChoiceResult
+		wantValid bool
+		wantErr   bool
+	}{
+		{name: "success", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}, wantValid: true},
+		{name: "busy, update in progress", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}},
+		{name: "busy, not started", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}, wantErr: true},
+		{name: "missing segment", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment}},
+		{name: "too far away", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusTooFarAway}},
+		{name: "invalid forkchoice", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusInvalidForkchoice}, wantErr: true},
+		{name: "bad block", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBadBlock}, wantErr: true},
+		{name: "reorg too deep", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusReorgTooDeep}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			module := &payloadBuildModuleStub{forkChoiceResult: tc.result}
+			client, err := NewExecutionClientDirect(
+				chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+			)
+			require.NoError(t, err)
+
+			valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, clparams.ElectraVersion)
+
+			require.Equal(t, tc.wantValid, valid)
+			require.Equal(t, tc.wantErr, err != nil, err)
+		})
+	}
 }
