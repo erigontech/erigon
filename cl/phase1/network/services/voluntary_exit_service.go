@@ -106,12 +106,6 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	}
 	// ref: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/p2p-interface.md#voluntary_exit
 	voluntaryExit := msg.SignedVoluntaryExit.VoluntaryExit
-	checkPendingWithdrawals := func(state *state.CachingBeaconState) error {
-		if state.Version() >= clparams.ElectraVersion && eth2.GetPendingBalanceToWithdraw(state, voluntaryExit.ValidatorIndex) != 0 {
-			return errors.New("validator has pending withdrawals in the queue")
-		}
-		return nil
-	}
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
 	if !msg.ImmediateVerification {
@@ -175,9 +169,9 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 			return errors.New("verify the validator has been active long enough")
 		}
 
-		if err := checkPendingWithdrawals(state); err != nil {
+		if state.Version() >= clparams.ElectraVersion && eth2.GetPendingBalanceToWithdraw(state, voluntaryExit.ValidatorIndex) != 0 {
 			if msg.ImmediateVerification {
-				return err
+				return errors.New("validator has pending withdrawals in the queue")
 			}
 			return ErrIgnore
 		}
@@ -231,10 +225,14 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 }
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {
-	if seen, _ := s.seen.ContainsOrAdd(exit.VoluntaryExit.ValidatorIndex, struct{}{}); seen {
+	index := exit.VoluntaryExit.ValidatorIndex
+	if s.operationsPool.VoluntaryExitsPool.Has(index) {
 		return false
 	}
-	s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit)
+	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
+		return false
+	}
+	s.operationsPool.VoluntaryExitsPool.Insert(index, exit)
 	s.emitters.Operation().SendVoluntaryExit(exit)
 	return true
 }
