@@ -356,7 +356,7 @@ func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	hash := accounts.InternCodeHash([32]byte{0x12, 0x34})
 	r := &codeReader{addr: addr, account: &accounts.Account{CodeHash: hash, Incarnation: 1}, code: code}
 	ibs := NewWithVersionMap(r, NewVersionMap(nil))
-	got, err := ibs.ResolveCode(addr, true)
+	got, err := ibs.ResolveCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, code, got.Bytes)
 	require.Equal(t, hash, got.Hash)

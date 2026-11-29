@@ -252,7 +252,10 @@ func TestCodeResolve(t *testing.T) {
 	code, err := state1.GetCode(stateobjaddr0)
 	require.NoError(t, err)
 	require.Equal(t, del, code)
-	resolved, err := state1.ResolveCode(stateobjaddr0, true)
+	resolved, err := state1.ResolveCode(stateobjaddr0)
+	require.NoError(t, err)
+	require.Equal(t, del, resolved.Bytes)
+	resolved, err = state1.ResolveCode(stateobjaddr1)
 	require.NoError(t, err)
 	require.Equal(t, target, resolved.Bytes)
 }

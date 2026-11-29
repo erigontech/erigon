@@ -44,11 +44,11 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 }
 
 // resolveCode returns the code a call to the non-precompile addr executes. From Prague it follows
-// an EIP-7702 delegation, and a delegation to an active precompile runs empty code, even when the
-// state holds code at the precompile address (as a state override in an earlier simulated block
-// can leave it).
+// an EIP-7702 delegation, and a delegation to a precompile active at its fork address runs empty
+// code, even when the state holds code there (as a state override in an earlier simulated block
+// can leave it). A delegation to a movePrecompileToAddress destination runs the account code.
 func (evm *EVM) resolveCode(addr accounts.Address) (accounts.Code, error) {
-	code, err := evm.intraBlockState.ResolveCode(addr, false)
+	code, err := evm.intraBlockState.ResolveCode(addr)
 	if err != nil || !evm.chainRules.IsPrague {
 		return code, err
 	}
@@ -57,11 +57,11 @@ func (evm *EVM) resolveCode(addr accounts.Address) (accounts.Code, error) {
 		return code, nil
 	}
 	// The target's code is read even for a precompile, so the access is recorded as before.
-	code, err = evm.intraBlockState.ResolveCode(target, false)
-	if err != nil {
-		return accounts.Code{}, err
+	if code, err = evm.intraBlockState.ResolveCode(target); err != nil {
+		return code, err
 	}
-	if _, isPrecompile := evm.precompile(target); isPrecompile {
+	_, forkAddr := Precompiles(evm.chainRules)[target]
+	if _, ok := evm.precompile(target); ok && forkAddr {
 		return accounts.EmptyCode, nil
 	}
 	return code, nil
