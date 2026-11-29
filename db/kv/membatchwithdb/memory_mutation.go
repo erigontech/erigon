@@ -291,11 +291,7 @@ func (m *MemoryMutation) Range(table string, fromPrefix, toPrefix []byte, asc or
 	if m.readTx != nil && !m.memTx.isCleared(table) {
 		// Hidden rows don't count against limit, so the db side must be free to
 		// look past them; the merge below still stops at limit.
-		fromKey, toKey := fromPrefix, toPrefix
-		if !asc { // the db and the overlay read descending bounds differently
-			fromKey, toKey = nil, nil
-		}
-		hasTombstone := m.memTx.hasTombstone(table, fromKey, toKey)
+		hasTombstone := m.memTx.hasTombstones(table)
 		dbLimit := kv.Unlim
 		if !hasTombstone {
 			dbLimit = limit
@@ -409,8 +405,7 @@ func (m *MemoryMutation) RangeDupSort(table string, key []byte, fromPrefix, toPr
 	s := &rangeDupSortIter{key: key, orderAscend: bool(asc), limit: int64(limit)}
 	var err error
 	if m.readTx != nil && !m.memTx.isHidden(table, key, nil) {
-		nextKey, _ := kv.NextSubtree(key)
-		hasTombstone := m.memTx.hasTombstone(table, key, nextKey)
+		hasTombstone := m.memTx.hasTombstones(table)
 		dbLimit := kv.Unlim
 		if !hasTombstone {
 			dbLimit = limit

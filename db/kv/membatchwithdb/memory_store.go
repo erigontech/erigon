@@ -54,6 +54,8 @@ type memTable struct {
 	tree    *btree2.BTreeG[memEntry]
 	dupSort bool
 	cleared bool
+	// hasTombstones stays set once a tombstone is written: lower-layer reads may skip the tombstone filter only while it is false.
+	hasTombstones bool
 }
 
 func newMemTable(dupSort bool) *memTable {
@@ -166,7 +168,7 @@ func (s *memStore) snapshot() *memStore {
 		sequences: maps.Clone(s.sequences),
 	}
 	for name, t := range s.tables {
-		snap.tables[name] = &memTable{tree: t.tree.Copy(), dupSort: t.dupSort, cleared: t.cleared}
+		snap.tables[name] = &memTable{tree: t.tree.Copy(), dupSort: t.dupSort, cleared: t.cleared, hasTombstones: t.hasTombstones}
 	}
 	return snap
 }
@@ -225,27 +227,12 @@ func (s *memStore) tombstones(table string) (cleared bool, rows []entry) {
 	return t.cleared, rows
 }
 
-// hasTombstone reports whether table holds a tombstone with fromKey <= k < toKey;
-// nil bounds are open.
-func (s *memStore) hasTombstone(table string, fromKey, toKey []byte) bool {
+// hasTombstones reports whether table ever held a tombstone.
+func (s *memStore) hasTombstones(table string) bool {
 	s.rlock()
 	defer s.runlock()
 	t, ok := s.tables[table]
-	if !ok {
-		return false
-	}
-	iter := t.tree.Iter()
-	defer iter.Release()
-	for valid := iter.Seek(memEntry{k: fromKey, deleted: true}); valid; valid = iter.Next() {
-		item := iter.Item()
-		if toKey != nil && bytes.Compare(item.k, toKey) >= 0 {
-			return false
-		}
-		if item.deleted {
-			return true
-		}
-	}
-	return false
+	return ok && t.hasTombstones
 }
 
 // deleteExact replaces the (k, v) pair of a DupSort table, or the key of a
@@ -256,6 +243,7 @@ func (t *memTable) deleteExact(k, v []byte) {
 		e.v = append([]byte{}, v...)
 	}
 	t.tree.Set(e)
+	t.hasTombstones = true
 }
 
 // skipDeleted moves a positioned iterator past tombstones.
@@ -389,6 +377,7 @@ func (s *memStore) Delete(table string, k []byte) error {
 	s.lock()
 	defer s.unlock()
 	t := s.getOrCreateTable(table)
+	t.hasTombstones = true
 	if !t.dupSort {
 		t.tree.Set(memEntry{k: bytes.Clone(k), deleted: true})
 		return nil

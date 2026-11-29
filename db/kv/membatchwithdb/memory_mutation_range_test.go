@@ -413,11 +413,10 @@ func newChildOverSpy(tb testing.TB, parent *membatchwithdb.MemoryMutation) (*mem
 	return child, spy
 }
 
-// The db side may stop at limit only while no tombstone in range can hide its rows.
+// The db side may stop at limit only while no tombstone in the table can hide its rows.
 func TestNestedRangePushesLimitDown(t *testing.T) {
 	child, spy := newChildOverSpy(t, newBatchOverDbNonDupSort(t))
 	require.NoError(t, child.Put(kv.HeaderNumber, []byte("ZZZZ"), []byte("child")))
-	require.NoError(t, child.Delete(kv.HeaderNumber, []byte("AAAA")))
 
 	it, err := child.Range(kv.HeaderNumber, []byte("C"), nil, order.Asc, 1)
 	require.NoError(t, err)
@@ -425,6 +424,7 @@ func TestNestedRangePushesLimitDown(t *testing.T) {
 	require.Equal(t, []string{"CAAA"}, keys)
 	require.Equal(t, []int{1}, spy.limits)
 
+	require.NoError(t, child.Delete(kv.HeaderNumber, []byte("AAAA")))
 	spy.limits = nil
 	it, err = child.Range(kv.HeaderNumber, nil, nil, order.Asc, 1)
 	require.NoError(t, err)
@@ -436,10 +436,6 @@ func TestNestedRangePushesLimitDown(t *testing.T) {
 func TestNestedRangeDupSortPushesLimitDown(t *testing.T) {
 	child, spy := newChildOverSpy(t, newBatchOverDbDupSort(t))
 	require.NoError(t, child.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.2")))
-	c, err := child.RwCursorDupSort(kv.TblAccountVals)
-	require.NoError(t, err)
-	defer c.Close()
-	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.1")))
 
 	it, err := child.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, 1)
 	require.NoError(t, err)
@@ -447,6 +443,10 @@ func TestNestedRangeDupSortPushesLimitDown(t *testing.T) {
 	require.Equal(t, []string{"value1.1"}, values)
 	require.Equal(t, []int{1}, spy.limits)
 
+	c, err := child.RwCursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.1")))
 	spy.limits = nil
 	it, err = child.RangeDupSort(kv.TblAccountVals, []byte("key3"), nil, nil, order.Asc, 1)
 	require.NoError(t, err)
@@ -455,7 +455,7 @@ func TestNestedRangeDupSortPushesLimitDown(t *testing.T) {
 	require.Equal(t, []int{kv.Unlim}, spy.limits)
 }
 
-func TestRangeFiltersDbOnlyUnderTombstone(t *testing.T) {
+func TestRangeFiltersDbOnlyAfterTombstone(t *testing.T) {
 	batch := newBatchOverDbNonDupSort(t)
 	rangeKeys := func(from, to []byte, asc order.By) (bool, []string) {
 		it, err := batch.Range(kv.HeaderNumber, from, to, asc, kv.Unlim)
@@ -473,9 +473,6 @@ func TestRangeFiltersDbOnlyUnderTombstone(t *testing.T) {
 	require.Equal(t, []string{"CCAA", "CBAA", "CAAA", "AAAA"}, keys)
 
 	require.NoError(t, batch.Delete(kv.HeaderNumber, []byte("AAAA")))
-	filtered, keys = rangeKeys([]byte("C"), nil, order.Asc)
-	require.False(t, filtered)
-	require.Equal(t, []string{"CAAA", "CBAA", "CCAA"}, keys)
 	filtered, keys = rangeKeys(nil, nil, order.Asc)
 	require.True(t, filtered)
 	require.Equal(t, []string{"CAAA", "CBAA", "CCAA"}, keys)
@@ -484,7 +481,7 @@ func TestRangeFiltersDbOnlyUnderTombstone(t *testing.T) {
 	require.Equal(t, []string{"CCAA", "CBAA", "CAAA"}, keys)
 }
 
-func TestRangeDupSortFiltersDbOnlyUnderTombstone(t *testing.T) {
+func TestRangeDupSortFiltersDbOnlyAfterTombstone(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
 	values := func(key []byte) (bool, []string) {
 		it, err := batch.RangeDupSort(kv.TblAccountVals, key, nil, nil, order.Asc, kv.Unlim)
@@ -502,9 +499,6 @@ func TestRangeDupSortFiltersDbOnlyUnderTombstone(t *testing.T) {
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.1")))
-	filtered, vals = values([]byte("key1"))
-	require.False(t, filtered)
-	require.Equal(t, []string{"value1.1", "value1.3"}, vals)
 	filtered, vals = values([]byte("key3"))
 	require.True(t, filtered)
 	require.Equal(t, []string{"value3.3"}, vals)
