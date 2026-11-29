@@ -4397,7 +4397,9 @@ func TestDomainCloseFilesAfterStep(t *testing.T) {
 // because it can observe an unsynchronized/torn view of dirtyFiles across
 // entities. Production code goes through Aggregator.BeginFilesRo.
 func (d *Domain) beginForTests() *DomainRoTx {
-	dv, hv, iv := d.calcVisibleFiles(d.dirtyFilesEndTxNumMinimax())
+	toTxNum := d.dirtyFilesEndTxNumMinimax()
+	dv := newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, d.dependentsPresent(), false, toTxNum))
+	hv, iv := d.History.calcVisibleFiles(toTxNum)
 	dt := &DomainRoTx{}
 	d.initFilesRo(dt, &HistoryRoTx{}, &InvertedIndexRoTx{}, dv, hv, iv)
 	return dt
