@@ -671,7 +671,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					}
 					if applyResult.txIO != nil {
 						if balCheck == nil && balBuilder == nil {
-							if applyResult.balSidecar != nil {
+							if applyResult.balSidecar != nil && !balCheckOff {
 								balCheck = state.NewBlockAccessListCheck(applyResult.balSidecar.BlockAccessList())
 							} else {
 								balBuilder = state.NewBlockAccessListBuilder()
@@ -1735,6 +1735,8 @@ type blockResult struct {
 	execStartedAt time.Time
 	execEndedAt   time.Time
 }
+
+var balCheckOff = dbg.EnvBool("BAL_CHECK_OFF", true)
 
 type txResult struct {
 	blockNum              uint64

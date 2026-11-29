@@ -71,7 +71,7 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	if h == nil {
 		return nil, nil
 	}
-	if isEIP7928 && matchesSidecar(blockBal, h, check, vio) {
+	if isEIP7928 && matchesSidecar(blockBal, h, built, check, vio) {
 		return blockBal.BlockAccessList(), nil
 	}
 	blockNum := h.Number.Uint64()
@@ -115,7 +115,7 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	return computedBlockBal, nil
 }
 
-func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, check *state.BlockAccessListCheck, vio *state.VersionedIO) bool {
+func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, check *state.BlockAccessListCheck, vio *state.VersionedIO) bool {
 	if blockBal == nil || h.BlockAccessListHash == nil || dbg.TraceBlockAccessLists {
 		return false
 	}
@@ -124,6 +124,10 @@ func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, che
 	}
 	if blockBal.ValidateForHeader(h.GasLimit) != nil {
 		return false
+	}
+	if check == nil && built != nil {
+		built.AddRemaining(vio)
+		return built.Matches(blockBal.BlockAccessList())
 	}
 	if check == nil {
 		check = state.NewBlockAccessListCheck(blockBal.BlockAccessList())
