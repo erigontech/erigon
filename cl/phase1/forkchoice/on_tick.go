@@ -19,7 +19,6 @@ package forkchoice
 import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -30,20 +29,16 @@ func (f *ForkChoiceStore) OnTick(timeMs uint64) {
 	}
 	startSlot := f.Slot()
 	justified, _ := f.justifiedCheckpoint.Load().(solid.Checkpoint)
-	tickSlot := f.slotAtTimeMs(timeMs)
-	for currentSlot := f.Slot(); currentSlot < tickSlot; currentSlot = f.Slot() {
-		nextSlotTimeMs := utils.SecondsToMilliseconds(f.genesisTime + (currentSlot+1)*f.beaconCfg.SecondsPerSlot)
-		f.onTickPerSlot(nextSlotTimeMs)
-	}
-	f.onTickPerSlot(timeMs)
+	f.advanceTime(timeMs)
 	next, _ := f.unrealizedJustifiedCheckpoint.Load().(solid.Checkpoint)
 	if slot := f.Slot(); slot > startSlot && next.Epoch > justified.Epoch && f.nearChainTip(slot) {
 		go func() { _, _ = f.getCheckpointState(next) }()
 	}
 }
 
-// onTickPerSlot implements the spec's on_tick_per_slot (consensus-specs/fork_choice).
-func (f *ForkChoiceStore) onTickPerSlot(timeMs uint64) {
+// advanceTime implements the spec's on_tick_per_slot for each slot start up to timeMs. It sets the final time before
+// the slot-start work, which waits for f.mu, so a block called meanwhile sees the time of the tick.
+func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 	previousTimeMs := f.timeMs.Load()
 	for {
 		if timeMs <= previousTimeMs {
@@ -54,11 +49,9 @@ func (f *ForkChoiceStore) onTickPerSlot(timeMs uint64) {
 		}
 		previousTimeMs = f.timeMs.Load()
 	}
-	currentSlot := f.slotAtTimeMs(timeMs)
-	if currentSlot <= f.slotAtTimeMs(previousTimeMs) {
-		return
+	for slot := f.slotAtTimeMs(previousTimeMs) + 1; slot <= f.slotAtTimeMs(timeMs); slot++ {
+		f.runSlotStart(slot)
 	}
-	f.runSlotStart(currentSlot)
 }
 
 // runSlotStart runs the work of on_tick_per_slot for the start of currentSlot. The tick advances the
@@ -96,7 +89,7 @@ func (f *ForkChoiceStore) promoteUnrealizedCheckpoints(epoch uint64) {
 
 // resetProposerBoost runs the proposer boost reset of a slot start once. A tick advances the time
 // before it takes f.mu, so its reset can come after the reset of a later slot, or after a block
-// of its slot was applied, which runs the reset first.
+// import admitted at the new time, which resets the boost for the store slot first.
 func (f *ForkChoiceStore) resetProposerBoost(slot uint64) {
 	if slot <= f.proposerBoostResetSlot {
 		return

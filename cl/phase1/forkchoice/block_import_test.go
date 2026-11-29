@@ -86,10 +86,8 @@ func TestBlockImportedAcrossEpochTickPromotesItsCheckpoints(t *testing.T) {
 	close(releaseEL)
 	require.NoError(t, awaitOnBlock(t, onBlockDone))
 
-	want := serial.JustifiedCheckpoint()
-	require.Greater(t, want.Epoch, justifiedBefore.Epoch, "the fixture block must advance justification")
-	require.Equal(t, want, f.JustifiedCheckpoint())
-	require.Equal(t, serial.FinalizedCheckpoint(), f.FinalizedCheckpoint())
+	require.Greater(t, serial.JustifiedCheckpoint().Epoch, justifiedBefore.Epoch, "the fixture block must advance justification")
+	requireSameCheckpoints(t, serial, f)
 }
 
 // update_proposer_boost_root compares the block with the head right before the block is added. The
@@ -338,7 +336,7 @@ func TestBlockAppliedBeforeEpochStartWorkKeepsItsCheckpointsUnrealized(t *testin
 	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
 	// The epoch tick's slot-start work takes f.mu only now.
 	f.timeMs.Store(tickMs - 200)
-	f.onTickPerSlot(tickMs)
+	f.advanceTime(tickMs)
 
 	requireSameCheckpoints(t, serial, f)
 }
@@ -434,7 +432,7 @@ func TestEpochTickBetweenTimeCaptureAndApplyPromotesTheBlock(t *testing.T) {
 		require.NoError(t, err)
 	}()
 	f.timeMs.Store(nextEpochMs - 200)
-	f.onTickPerSlot(nextEpochMs)
+	f.advanceTime(nextEpochMs)
 
 	requireSameCheckpoints(t, serial, f)
 }
@@ -535,7 +533,7 @@ func TestEpochTickDuringAdmissionRunsThePromotionFirst(t *testing.T) {
 	}
 	require.NoError(t, f.OnBlockWithEquivocationCheck(t.Context(), block, false, true, false))
 	f.timeMs.Store(tickMs(f) - 200)
-	f.onTickPerSlot(tickMs(f))
+	f.advanceTime(tickMs(f))
 
 	requireSameCheckpoints(t, serial, f)
 }

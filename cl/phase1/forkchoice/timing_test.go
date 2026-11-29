@@ -375,6 +375,31 @@ func TestBlockWaitingForLockUsesCallTime(t *testing.T) {
 	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
 }
 
+// A tick that crosses a slot start sets its time before it waits for f.mu, so a block called while the tick waits
+// is late when the tick is past the attestation deadline.
+func TestBlockCalledWhileATickWaitsForTheLockUsesTheTickTime(t *testing.T) {
+	f, block := importParent(t, nil)
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.mu.Lock()
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		f.OnTick(slotStartMs + 4500)
+	}()
+	require.Eventually(t, func() bool { return f.timeMs.Load() >= slotStartMs }, lockScopeTimeout, time.Millisecond)
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, false, true, false) }()
+	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
+	f.mu.Unlock()
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+	awaitSignal(t, tickDone, "the tick to finish")
+
+	timeliness, ok := f.getBlockTimeliness(mustRoot(t, block))
+	require.True(t, ok)
+	assert.False(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
 // A Gloas block called in its slot whose import takes f.mu after the next slot's tick advanced the
 // time must end without the boost, as on_block followed by that tick does.
 func TestGloasBlockLockedAfterNextSlotTickEndsWithoutBoost(t *testing.T) {

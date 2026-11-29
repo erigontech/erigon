@@ -113,7 +113,7 @@ func computeShufflingDependentSlot(epoch, minSeedLookahead, slotsPerEpoch uint64
 }
 
 // updateProposerBoostRoot implements update_proposer_boost_root from the spec.
-func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoot common.Hash, currentSlot uint64) {
+func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoot common.Hash, blockSlot uint64) {
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	if !ok {
 		return
@@ -125,12 +125,12 @@ func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoo
 		return
 	}
 
-	if headRoot == (common.Hash{}) || f.getDependentRoot(blockRoot, currentSlot) != f.getDependentRoot(headRoot, currentSlot) {
+	if headRoot == (common.Hash{}) || f.getDependentRoot(blockRoot, blockSlot) != f.getDependentRoot(headRoot, blockSlot) {
 		return
 	}
 	// A tick advances the time before it takes f.mu to reset the boost, so the time can pass the slot while
 	// the import holds f.mu. A block of an earlier slot gets no boost.
-	if f.Slot() != currentSlot {
+	if f.Slot() != blockSlot {
 		return
 	}
 	f.proposerBoostRoot.Store(blockRoot)
