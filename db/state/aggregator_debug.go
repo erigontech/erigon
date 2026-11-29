@@ -139,7 +139,7 @@ func (ac *aggDirtyFilesRoTx) dropCovered(mf *MissedAccessorAggFiles) {
 	}
 	for _, d := range ac.domain {
 		df := mf.domain[d.d.Name]
-		drop(df.files, d.files, d.d.Accessors, d.d.dependentsPresent())
+		drop(df.files, d.files, d.d.Accessors, ac.agg.dependentsPresent(d.d.Name))
 		// a .v file's accessor is addressed by the key ordinals of the .ef file of the same range
 		efs := d.history.ii.ii
 		drop(df.history.files, d.history.files, d.history.h.Accessors, func(startTxNum, endTxNum uint64) bool {

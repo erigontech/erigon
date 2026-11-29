@@ -147,6 +147,23 @@ func TestBuildMissedAccessorsKeepsAFileCoveredByHiddenFiles(t *testing.T) {
 	require.Len(t, built, 1)
 }
 
+// A smaller file covers a merged file's accessor only if the layout rule can show it.
+func TestBuildMissedAccessorsKeepsAFileCoveredByFilesTheLayoutHides(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	merged := []testFileRange{{0, 1}, {1, 2}, {0, 2}}
+	generateAccountsFile(t, agg.Dirs(), merged)
+	generateCodeFile(t, agg.Dirs(), merged)
+	generateStorageFile(t, agg.Dirs(), []testFileRange{{0, 2}})
+	generateCommitmentFile(t, agg.Dirs(), merged)
+	generateStandaloneIIFiles(t, agg.Dirs(), merged)
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapDomain, "v1.0-accounts.0-2.bt")))
+	require.NoError(t, agg.OpenFolder(db))
+
+	require.NoError(t, agg.BuildMissedAccessors(t.Context(), db, 1, kv.SkipCoveredAccessors))
+	requireStateLayout(t, agg, "0-2")
+}
+
 // Every list kind with one file missing, on a datadir whose DB was pruned to the end of its files.
 // Values files are never retired, so any missing values file cuts every list and startup refuses.
 // History and index files are retired from the start, so a missing first (or first merged) file
@@ -794,14 +811,18 @@ func TestVisibleStateFilesShareOneLayout(t *testing.T) {
 			}
 			require.NoError(t, agg.OpenFolder(db))
 			require.NoError(t, agg.BuildMissedAccessors(t.Context(), db, 1, kv.SkipCoveredAccessors))
-
-			at := agg.BeginFilesRo()
-			defer at.Close()
-			want, got := map[string]string{}, map[string]string{}
-			for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CommitmentDomain} {
-				want[d.String()], got[d.String()] = tc.visible, at.d[d].files.String(alignStepSize)
-			}
-			require.Equal(t, want, got)
+			requireStateLayout(t, agg, tc.visible)
 		})
 	}
+}
+
+func requireStateLayout(t *testing.T, agg *Aggregator, visible string) {
+	t.Helper()
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	want, got := map[string]string{}, map[string]string{}
+	for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CommitmentDomain} {
+		want[d.String()], got[d.String()] = visible, at.d[d].files.String(alignStepSize)
+	}
+	require.Equal(t, want, got)
 }

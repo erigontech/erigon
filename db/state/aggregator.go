@@ -1826,6 +1826,24 @@ type aggregatorVisible struct {
 	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
 }
 
+// dependentsPresent is Domain.dependentsPresent, but a referenced commitment file reads the accounts and storage files of its own range, so the three share one layout.
+func (a *Aggregator) dependentsPresent(id kv.Domain) func(startTxNum, endTxNum uint64) bool {
+	layout := []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CommitmentDomain}
+	allEnabled := !slices.ContainsFunc(layout, func(l kv.Domain) bool { return a.d[l] == nil || !a.d[l].Enabled })
+	if c := a.checker; !slices.Contains(layout, id) || !allEnabled || c == nil || c.disable || c.disableInterDomain {
+		return a.d[id].dependentsPresent()
+	}
+	return func(startTxNum, endTxNum uint64) bool {
+		for _, l := range layout {
+			f, ok := a.d[l].dirtyFiles.Get(&FilesItem{startTxNum: startTxNum, endTxNum: endTxNum})
+			if !ok || !checkForVisibility(f, a.d[l].Accessors, false) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
 // recalcVisibleFiles must be called with dirtyFilesLock held (writers are
 // serialized by it; readers take no lock and instead load a.visible). It builds
 // a fresh immutable aggregatorVisible bundle via the per-entity calcVisibleFiles
@@ -1833,21 +1851,6 @@ type aggregatorVisible struct {
 // Per-entity visibility is not mutated; readers atomically observe one
 // cross-entity-consistent generation.
 func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
-	// a referenced commitment file reads the accounts and storage files of its own range, so the three share one layout
-	sameLayoutDomains := []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CommitmentDomain}
-	var sameLayout func(startTxNum, endTxNum uint64) bool
-	allEnabled := !slices.ContainsFunc(sameLayoutDomains, func(id kv.Domain) bool { return a.d[id] == nil || !a.d[id].Enabled })
-	if c := a.checker; allEnabled && c != nil && !c.disable && !c.disableInterDomain {
-		sameLayout = func(startTxNum, endTxNum uint64) bool {
-			for _, id := range sameLayoutDomains {
-				f, ok := a.d[id].dirtyFiles.Get(&FilesItem{startTxNum: startTxNum, endTxNum: endTxNum})
-				if !ok || !checkForVisibility(f, a.d[id].Accessors, false) {
-					return false
-				}
-			}
-			return true
-		}
-	}
 	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
@@ -1875,10 +1878,8 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			if d == nil {
 				continue
 			}
-			next.d[id], next.dh[id], next.dhii[id] = d.calcVisibleFiles(toTxNum)
-			if sameLayout != nil && slices.Contains(sameLayoutDomains, kv.Domain(id)) {
-				next.d[id] = newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, sameLayout, false, toTxNum))
-			}
+			next.d[id] = newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, a.dependentsPresent(d.Name), false, toTxNum))
+			next.dh[id], next.dhii[id] = d.History.calcVisibleFiles(toTxNum)
 			if !d.Enabled || a.unalignedDomain[id] {
 				continue
 			}
