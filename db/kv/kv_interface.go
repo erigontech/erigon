@@ -798,8 +798,6 @@ const (
 type DBGauges struct { // these gauges are shared by all MDBX instances, but need to be filtered by label
 	DbSize        *metrics.GaugeVec
 	TxLimit       *metrics.GaugeVec
-	TxSpill       *metrics.GaugeVec
-	TxUnspill     *metrics.GaugeVec
 	TxDirty       *metrics.GaugeVec
 	TxRetired     *metrics.GaugeVec
 	UnsyncedBytes *metrics.GaugeVec
@@ -831,8 +829,6 @@ func InitMDBXMGauges() *DBGauges {
 	return &DBGauges{
 		DbSize:         metrics.GetOrCreateGaugeVec(`db_size`, []string{dbLabelName}),
 		TxLimit:        metrics.GetOrCreateGaugeVec(`tx_limit`, []string{dbLabelName}),
-		TxSpill:        metrics.GetOrCreateGaugeVec(`tx_spill`, []string{dbLabelName}),
-		TxUnspill:      metrics.GetOrCreateGaugeVec(`tx_unspill`, []string{dbLabelName}),
 		TxDirty:        metrics.GetOrCreateGaugeVec(`tx_dirty`, []string{dbLabelName}),
 		UnsyncedBytes:  metrics.GetOrCreateGaugeVec(`unsynced_bytes`, []string{dbLabelName}),
 		TxRetired:      metrics.GetOrCreateGaugeVec(`tx_retired`, []string{dbLabelName}),

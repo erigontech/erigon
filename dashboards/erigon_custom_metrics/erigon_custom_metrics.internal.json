@@ -10725,36 +10725,6 @@
               },
               "disableTextWrap": false,
               "editorMode": "code",
-              "expr": "tx_spill{instance=~\"$instance\",db=\"chaindata\"} > 0",
-              "fullMetaSearch": false,
-              "includeNullMetadata": true,
-              "legendFormat": "tx_spill: {{instance}}",
-              "range": true,
-              "refId": "C",
-              "useBackend": false
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "grafanacloud-prom"
-              },
-              "disableTextWrap": false,
-              "editorMode": "code",
-              "expr": "tx_unspill{instance=~\"$instance\",db=\"chaindata\"} > 0",
-              "fullMetaSearch": false,
-              "includeNullMetadata": true,
-              "legendFormat": "tx_unspill: {{instance}}",
-              "range": true,
-              "refId": "D",
-              "useBackend": false
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "grafanacloud-prom"
-              },
-              "disableTextWrap": false,
-              "editorMode": "code",
               "expr": "tx_retired{instance=~\"$instance\",db=\"chaindata\"} > 0",
               "fullMetaSearch": false,
               "includeNullMetadata": true,
