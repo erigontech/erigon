@@ -632,6 +632,7 @@ func TestExecutionPayloadEnvelopesByRootHandler(t *testing.T) {
 
 	_, err = stream.Write(reqBuf.Bytes())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	// Read response chunks
 	sr := snappypool.Reader(stream)
@@ -1568,10 +1569,11 @@ func TestExecutionPayloadEnvelopesByRootHandlerRejectsOverLimit(t *testing.T) {
 
 	_, err = stream.Write(reqBuf.Bytes())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
-	_, err = stream.Read(make([]byte, 1))
-	require.Error(t, err)
-	require.NotErrorIs(t, err, io.EOF, "an over-limit request must be rejected by decoding, not answered and closed")
+	resp, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, []byte{InvalidRequestPrefix}, resp[:1], "an over-limit request is answered with InvalidRequest")
 }
 
 func TestExecutionPayloadEnvelopesByRangeHandler_PreGloas(t *testing.T) {

@@ -61,6 +61,7 @@
 
 ### Security
 
+- caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed, and `Status` and `MetaData` with trailing bytes are rejected (#27014) — by @lystopad
 - caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
 
 ---

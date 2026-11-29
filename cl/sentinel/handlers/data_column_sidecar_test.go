@@ -173,6 +173,7 @@ func TestDataColumnSidecarsByRootFoundSidecarReturnsSuccessWithoutTrailingResour
 
 	_, err = stream.Write(reqBuf.Bytes())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = io.ReadFull(stream, firstByte)
@@ -660,6 +661,7 @@ func expectDataColumnSidecarResponsePrefix(t *testing.T, stream network.Stream, 
 
 	_, err := stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = io.ReadFull(stream, firstByte)
@@ -674,6 +676,7 @@ func expectDataColumnSidecarEmptyResponse(t *testing.T, stream network.Stream, r
 
 	_, err := stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	buf := make([]byte, 1)
 	n, err := stream.Read(buf)
