@@ -140,7 +140,7 @@ func TestCanonicalView_MergeFormsCoexist(t *testing.T) {
 
 // TestCanonicalView_GCDropsStaleEntry: an entry no issuer has
 // advertised within the window is dropped along with its promotion.
-func TestCanonicalView_GCDropsStaleEntry(t *testing.T) {
+func TestCanonicalView_GCKeepsPromotionWhenAdvertisersAge(t *testing.T) {
 	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
 	v.SetGCWindow(time.Hour)
 
@@ -148,17 +148,41 @@ func TestCanonicalView_GCDropsStaleEntry(t *testing.T) {
 	v.Observe(issuer(2), items("s.seg", "hs"), viewT0)
 	require.True(t, canonicalHas(v, "s.seg", "hs"))
 
-	require.Equal(t, 0, v.GC(viewT0.Add(30*time.Minute)), "within window — nothing dropped")
-	require.True(t, canonicalHas(v, "s.seg", "hs"))
+	require.Equal(t, 0, v.GC(viewT0.Add(30*time.Minute)), "within window — nothing expired")
+	require.Equal(t, 1, v.GC(viewT0.Add(2*time.Hour)), "past window — observations expired")
+	require.True(t, canonicalHas(v, "s.seg", "hs"),
+		"aging is a population change; only a consensus change may demote")
 
-	require.Equal(t, 1, v.GC(viewT0.Add(2*time.Hour)), "past window — dropped")
-	require.False(t, canonicalHas(v, "s.seg", "hs"))
-
-	// A fresher observation of one issuer keeps the entry alive.
+	// Re-observation after the expiry is a no-op for canonicity: the binding
+	// never stopped being canonical.
 	v.Observe(issuer(1), items("s.seg", "hs"), viewT0.Add(3*time.Hour))
-	v.Observe(issuer(2), items("s.seg", "hs"), viewT0.Add(3*time.Hour))
-	require.Equal(t, 0, v.GC(viewT0.Add(3*time.Hour+30*time.Minute)))
 	require.True(t, canonicalHas(v, "s.seg", "hs"))
+}
+
+// A member promoted long ago, whose observations have since aged out, still
+// counts towards its set being complete. Otherwise the first member the GC
+// forgets blocks every later promotion in the same set.
+func TestCanonicalView_AgedPromotionStillCompletesItsSet(t *testing.T) {
+	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
+	v.SetGCWindow(time.Hour)
+
+	members := []string{"a.seg"}
+	v.SetMembership(func(string) ([]string, bool) { return members, true })
+
+	v.Observe(issuer(1), items("a.seg", "h1"), viewT0)
+	v.Observe(issuer(2), items("a.seg", "h1"), viewT0)
+	require.True(t, canonicalHas(v, "a.seg", "h1"))
+
+	require.Equal(t, 1, v.GC(viewT0.Add(2*time.Hour)))
+
+	// The set definition grows once the accessor is known.
+	members = []string{"a.seg", "a.idx"}
+	at := viewT0.Add(3 * time.Hour)
+	v.Observe(issuer(1), items("a.idx", "h2"), at)
+	v.Observe(issuer(2), items("a.idx", "h2"), at)
+
+	require.True(t, canonicalHas(v, "a.idx", "h2"),
+		"a.seg is promoted, so the set is complete even though its observations aged out")
 }
 
 // TestCanonicalView_VersionAdvancesPerBatch: the version counter

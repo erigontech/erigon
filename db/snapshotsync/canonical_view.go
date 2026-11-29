@@ -59,13 +59,12 @@ type canonicalEntry struct {
 // hash) pairs that accumulate quorum independently and both stay
 // canonical, so a merge transition needs no special handling.
 //
-// The view grows by promotion and shrinks two ways: GC drops an entry no
-// verified publisher has advertised for the GC window (a superseded merge
-// form leaving the swarm), and Demote drops entries on a consensus-driven
-// chain rewind (docs/plans/20260522-canonical-layer-revision.md §5).
-// Genesis entries are never GC'd or demoted. The view is therefore NOT
-// monotonic — Digest, not an ordered counter, is the notion of canonical
-// identity.
+// Promotion is permanent under population change: a (name, hash) binding is
+// fixed at birth, so a shrinking holder population is scarcity rather than
+// evidence against it. Only Demote, on a consensus-driven chain rewind
+// (docs/plans/20260522-canonical-layer-revision.md §5), removes an entry.
+// Genesis entries are never demoted. Digest, not an ordered counter, is the
+// notion of canonical identity.
 //
 // All methods are safe for concurrent use.
 type CanonicalView struct {
@@ -144,7 +143,12 @@ func (v *CanonicalView) Observe(issuer []byte, items snapcfg.PreverifiedItems, n
 	}
 
 	q := v.quorum()
-	atQuorum := make(map[string]struct{}, len(v.observed))
+	atQuorum := make(map[string]struct{}, len(v.observed)+len(v.promoted))
+	// A promoted member is permanently at quorum; its observations may since
+	// have been expired by GC.
+	for k := range v.promoted {
+		atQuorum[k.name] = struct{}{}
+	}
 	for k, set := range v.observed {
 		if len(set) >= q {
 			atQuorum[k.name] = struct{}{}
@@ -188,9 +192,10 @@ func (v *CanonicalView) setCompleteLocked(name string, atQuorum map[string]struc
 	return true
 }
 
-// GC drops every non-genesis entry whose newest observation is older
-// than the GC window, returning the number dropped. A dropped entry
-// loses its promotion too — the only way the view ever shrinks.
+// GC expires every non-genesis entry whose newest observation is older than
+// the GC window, returning the number expired. It forgets observations, never
+// promotions: a thinning holder population is scarcity, not disagreement, so
+// an aged binding stays canonical and leaves only the fetch plan.
 func (v *CanonicalView) GC(now time.Time) int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -206,7 +211,6 @@ func (v *CanonicalView) GC(now time.Time) int {
 		}
 		if newest.Before(cutoff) {
 			delete(v.observed, k)
-			delete(v.promoted, k)
 			dropped++
 		}
 	}
