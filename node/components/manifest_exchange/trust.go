@@ -86,10 +86,12 @@ func (c *TrustConfig) blacklistDuration() time.Duration {
 // trustState is the in-memory cache of per-peer trust verdicts. Two
 // kinds of entries:
 //
-//   - verifiedUntil[peerID] = wall-clock time the peer's UCAN expires.
-//     A peer with a valid entry is trusted without re-verification on
-//     subsequent reconnects (unless ReverifyOnReconnect is set, which
-//     evicts on disconnect — see Provider.onPeerDisconnected).
+//   - verified[peerID] = when the peer's UCAN expires, plus the identity
+//     its vote counts under. A peer with a valid entry is trusted without
+//     re-verification on subsequent reconnects (unless ReverifyOnReconnect
+//     is set, which evicts on disconnect — see
+//     Provider.onPeerDisconnected). The identity is cached with it so a
+//     reconnect that skips re-verification still votes.
 //
 //   - blacklistedUntil[peerID] = wall-clock time after which a failed
 //     verification is forgotten and the peer can re-attempt.
@@ -101,41 +103,47 @@ func (c *TrustConfig) blacklistDuration() time.Duration {
 // next access — bounded in practice by sentry's churn shape.
 type trustState struct {
 	mu               sync.Mutex
-	verifiedUntil    map[string]time.Time
+	verified         map[string]verifiedPeer
 	blacklistedUntil map[string]time.Time
+}
+
+// verifiedPeer is a peer's cached trust verdict: when it lapses, and the
+// authority its advertisements vote under.
+type verifiedPeer struct {
+	until    time.Time
+	identity []byte
 }
 
 func newTrustState() *trustState {
 	return &trustState{
-		verifiedUntil:    map[string]time.Time{},
+		verified:         map[string]verifiedPeer{},
 		blacklistedUntil: map[string]time.Time{},
 	}
 }
 
-// trusted reports whether peerID has a cached verified-until entry
-// that has not yet expired. Returns false if there is no entry, or
-// the entry expired.
-func (s *trustState) trusted(peerID string, now time.Time) bool {
+// trusted reports whether peerID has a cached verdict that has not yet
+// expired, and the identity its vote counts under.
+func (s *trustState) trusted(peerID string, now time.Time) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	until, ok := s.verifiedUntil[peerID]
+	v, ok := s.verified[peerID]
 	if !ok {
-		return false
+		return nil, false
 	}
-	if !until.IsZero() && now.After(until) {
-		delete(s.verifiedUntil, peerID)
-		return false
+	if !v.until.IsZero() && now.After(v.until) {
+		delete(s.verified, peerID)
+		return nil, false
 	}
-	return true
+	return v.identity, true
 }
 
-// markVerified caches the peerID as trusted until expiresAt. A zero
-// expiresAt is treated as "indefinite" — never expires (matches the
-// snapshotauth indefinite-expiry sentinel).
-func (s *trustState) markVerified(peerID string, expiresAt time.Time) {
+// markVerified caches peerID as trusted until expiresAt, voting under
+// identity. A zero expiresAt is treated as "indefinite" — never expires
+// (matches the snapshotauth indefinite-expiry sentinel).
+func (s *trustState) markVerified(peerID string, expiresAt time.Time, identity []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.verifiedUntil[peerID] = expiresAt
+	s.verified[peerID] = verifiedPeer{until: expiresAt, identity: identity}
 	delete(s.blacklistedUntil, peerID) // a fresh accept clears any prior blacklist
 }
 
@@ -160,7 +168,7 @@ func (s *trustState) markBlacklisted(peerID string, until time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blacklistedUntil[peerID] = until
-	delete(s.verifiedUntil, peerID) // can't be both
+	delete(s.verified, peerID) // can't be both
 }
 
 // forgetVerified evicts peerID's verified-until entry. Used by
@@ -168,7 +176,7 @@ func (s *trustState) markBlacklisted(peerID string, until time.Time) {
 func (s *trustState) forgetVerified(peerID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.verifiedUntil, peerID)
+	delete(s.verified, peerID)
 }
 
 // Trusted satisfies the flow.TrustFilter interface so the orchestrator
@@ -193,5 +201,6 @@ func (p *Provider) Trusted(peerID string) bool {
 	if state.blacklisted(peerID, t) {
 		return false
 	}
-	return state.trusted(peerID, t)
+	_, ok := state.trusted(peerID, t)
+	return ok
 }

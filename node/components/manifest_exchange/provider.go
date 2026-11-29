@@ -635,16 +635,17 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 		}
 	}
 
-	// Trust gate. Skipped entirely when trust is unconfigured. On
-	// success the verified UCAN issuer is the compressed peer pubkey
-	// (gateOnUCAN step 3 enforces cu.Issuer == compressed(peerPub)); it
-	// is the Sybil identity the Layer 1 quorum view counts by.
+	// Trust gate. Skipped entirely when trust is unconfigured, and then
+	// nothing votes — canonicity is not something an unauthenticated peer
+	// can contribute to. On success the gate yields the authority the
+	// Layer 1 quorum view counts this advertisement under.
 	var issuer []byte
 	if cfg != nil {
-		if !p.gateOnUCAN(ctx, peerID, data, manifest, contentUCANHash, peerIP, peerPort, peerPub, cfg, state, now, logger) {
+		var ok bool
+		issuer, ok = p.gateOnUCAN(ctx, peerID, data, manifest, contentUCANHash, peerIP, peerPort, peerPub, cfg, state, now, logger)
+		if !ok {
 			return
 		}
-		issuer = compressedFromECDSA(peerPub)
 	}
 
 	// Consumer-side canonical validation per the three-layer model
@@ -741,18 +742,18 @@ func (p *Provider) gateOnUCAN(
 	state *trustState,
 	nowFn func() time.Time,
 	logger log.Logger,
-) bool {
-	if state.trusted(peerID, nowFn()) {
+) ([]byte, bool) {
+	if identity, ok := state.trusted(peerID, nowFn()); ok {
 		// Cache hit — chain previously verified, still in its validity
 		// window. Skip the re-fetch + re-verify.
-		return true
+		return identity, true
 	}
 
 	now := nowFn()
-	reject := func(msg string, args ...any) bool {
+	reject := func(msg string, args ...any) ([]byte, bool) {
 		logger.Warn("[manifest_exchange] UCAN gate: "+msg, args...)
 		state.markBlacklisted(peerID, now.Add(cfg.blacklistDuration()))
-		return false
+		return nil, false
 	}
 
 	if peerPub == nil {
@@ -820,10 +821,23 @@ func (p *Provider) gateOnUCAN(
 	}
 
 	// Trusted. Cache until the earlier of the two UCANs' expiries.
-	state.markVerified(peerID, earliestExpiry(cu.Expires, res.Leaf.Expires))
+	identity := voterIdentity(res)
+	state.markVerified(peerID, earliestExpiry(cu.Expires, res.Leaf.Expires), identity)
 	logger.Debug("[manifest_exchange] UCAN gate: peer trusted (two-UCAN chain)",
 		"peer", peerID, "root", res.MatchedRoot.Kind.String())
-	return true
+	return identity, true
+}
+
+// voterIdentity is the principal a vote counts under: the one the trust root
+// delegated to. Every node below it in the chain shares it, so an operator
+// running several nodes is one voter and cannot satisfy the quorum floor
+// alone. A root that delegates straight to a node makes that node the
+// authority, which is the root's choice to make.
+func voterIdentity(res *snapshotauth.VerifyResult) []byte {
+	if res == nil || len(res.Chain) == 0 {
+		return nil
+	}
+	return res.Chain[0].Audience
 }
 
 // containsCapability reports whether caps includes want.

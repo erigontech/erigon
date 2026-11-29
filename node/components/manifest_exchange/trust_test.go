@@ -627,3 +627,74 @@ func TestUCANGate_ReverifyOnReconnectEvictsCache(t *testing.T) {
 	require.Greater(t, te.ucanFetcher.callCount(), firstCalls,
 		"ReverifyOnReconnect=true must re-fetch the UCAN after disconnect")
 }
+
+// The quorum floor counts authorities, so the identity a vote is counted
+// under is the principal the trust root delegated to — not each node key
+// below it. An operator running several nodes is one voter; otherwise the
+// floor buys nothing.
+func TestVoterIdentity_IsTheRootDelegatedPrincipal(t *testing.T) {
+	operator := []byte{0x02, 0x0f, 0x0e}
+	nodeA := []byte{0x03, 0x0a, 0x0a}
+	nodeB := []byte{0x03, 0x0b, 0x0b}
+	root := []byte{0x02, 0x01, 0x01}
+
+	// root → operator → nodeA, and the same operator → nodeB.
+	chainA := &snapshotauth.VerifyResult{Chain: []*snapshotauth.Delegation{
+		{Issuer: root, Audience: operator},
+		{Issuer: operator, Audience: nodeA},
+	}}
+	chainB := &snapshotauth.VerifyResult{Chain: []*snapshotauth.Delegation{
+		{Issuer: root, Audience: operator},
+		{Issuer: operator, Audience: nodeB},
+	}}
+	require.Equal(t, operator, voterIdentity(chainA))
+	require.Equal(t, voterIdentity(chainA), voterIdentity(chainB),
+		"two nodes under one operator are one voter")
+
+	// A root that delegates straight to a node makes that node the authority.
+	direct := &snapshotauth.VerifyResult{Chain: []*snapshotauth.Delegation{
+		{Issuer: root, Audience: nodeA},
+	}}
+	require.Equal(t, nodeA, voterIdentity(direct))
+
+	require.Nil(t, voterIdentity(nil))
+	require.Nil(t, voterIdentity(&snapshotauth.VerifyResult{}))
+}
+
+// The vote is counted under the verified credential, so a reconnect that
+// short-circuits re-verification must still carry the identity. Losing it
+// on a cache hit silently drops the peer's vote.
+func TestUCANGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		issuers [][]byte
+	)
+	te := newTrustEnv(t, nil)
+	te.p.SetCanonicalValidator(func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
+		mu.Lock()
+		issuers = append(issuers, issuer)
+		mu.Unlock()
+		return adv
+	})
+
+	peerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	v2Hash, cuHash := te.seedPair(t, peerKey, gateCaps)
+	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+
+	te.sentry.PublishPeerConnected(peer)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "first publish")
+
+	te.sentry.PublishPeerDisconnected(peer.ID().String())
+	te.bus.WaitAsync()
+	te.sentry.PublishPeerConnected(peer)
+	waitFor(t, func() bool { return te.receivedCount() == 2 }, 2*time.Second, "reconnect publishes again")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, issuers, 2)
+	require.NotEmpty(t, issuers[0], "first pass carries the verified identity")
+	require.Equal(t, issuers[0], issuers[1], "the cached pass votes under the same identity")
+	require.Equal(t, compressedPub(&peerKey.PublicKey), issuers[0],
+		"the root delegated straight to this peer, so it is the authority")
+}
