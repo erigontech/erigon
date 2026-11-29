@@ -19,8 +19,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -37,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/otto/extract"
 	"github.com/erigontech/erigon/otto/fetch"
 	"github.com/erigontech/erigon/otto/mapreduce"
+	"github.com/erigontech/erigon/otto/sink/parquet"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
 )
@@ -52,6 +55,7 @@ func main() {
 		verb    = flag.String("verbosity", "info", "log level")
 		mapBin  = flag.String("map", "", "map binary to run over the range")
 		outDir  = flag.String("out", "", "directory for the map's partial")
+		pqFile  = flag.String("parquet", "", "write the range's blocks, transactions and logs to this Parquet file")
 	)
 	flag.Parse()
 	lvl, err := log.LvlFromString(*verb)
@@ -60,13 +64,13 @@ func main() {
 		os.Exit(1)
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(lvl, log.StreamHandler(os.Stderr, log.TerminalFormat())))
-	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout, *mapBin, *outDir); err != nil {
+	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout, *mapBin, *outDir, *pqFile); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration, mapBin, outDir string) error {
+func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration, mapBin, outDir, pqFile string) error {
 	if dataDir == "" || peer == "" || blocks.To <= blocks.From {
 		return fmt.Errorf("need --datadir, --peer and --from < --to")
 	}
@@ -120,6 +124,12 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 		}
 		fmt.Printf("block %d %x txs=%d receipts=%d logs=%d\n", b.Block.NumberU64(), b.Block.Hash(), len(b.Block.Transactions()), len(b.Receipts), logs)
 	}
+	if pqFile != "" {
+		if err = writeParquet(ctx, r, blocks, pqFile); err != nil {
+			return err
+		}
+		fmt.Println("parquet", pqFile)
+	}
 	if mapBin == "" {
 		return nil
 	}
@@ -129,6 +139,20 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 	}
 	fmt.Println("partial", partial)
 	return summarise(partial)
+}
+
+func writeParquet(ctx context.Context, r *snapread.Reader, blocks fetch.BlockRange, path string) (err error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	pr, pw := io.Pipe()
+	go func() {
+		pw.CloseWithError(extract.Stream(ctx, r, snapread.BlockNum(blocks.From), snapread.BlockNum(blocks.To), pw))
+	}()
+	err = parquet.Write(pr, f)
+	return errors.Join(err, pr.Close())
 }
 
 // summarise prints the rows and summed gas_used of a partial per value of its bucket column.
