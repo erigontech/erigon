@@ -758,3 +758,50 @@ func TestVisibleFilesAligned_HistoryGapLowersEveryListWithoutDependencies(t *tes
 
 	requireVisibleEnd(t, agg, alignStepSize)
 }
+
+// A referenced commitment file reads the accounts and storage files of its own range, so the three show one layout.
+func TestVisibleStateFilesShareOneLayout(t *testing.T) {
+	merged := []testFileRange{{0, 1}, {1, 2}, {0, 2}}
+	three := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	for _, tc := range []struct {
+		name    string
+		ranges  []testFileRange
+		gone    string // a glob in the domain dir
+		visible string
+	}{
+		{"merged files", merged, "", "0-2"},
+		{"merged accounts file without its accessor", merged, "*-accounts.0-2.bt", "0-1,1-2"},
+		{"merged storage file without its accessor", merged, "*-storage.0-2.bt", "0-1,1-2"},
+		{"merged commitment file without its accessor", merged, "*-commitment.0-2.kvi", "0-1,1-2"},
+		{"missing first accounts file", three, "*-accounts.0-1.*", ""},
+		{"missing middle accounts file", three, "*-accounts.1-2.*", "0-1"},
+		{"missing last accounts file", three, "*-accounts.2-3.*", "0-1,1-2"},
+		{"missing middle commitment file", three, "*-commitment.1-2.*", "0-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(false))
+			db, agg := testDbAndAggregatorv3(t, alignStepSize)
+			generateStateFiles(t, agg.Dirs(), tc.ranges)
+			generateStandaloneIIFiles(t, agg.Dirs(), tc.ranges)
+			generateCommitmentFile(t, agg.Dirs(), tc.ranges)
+			if tc.gone != "" {
+				gone, err := filepath.Glob(filepath.Join(agg.Dirs().SnapDomain, tc.gone))
+				require.NoError(t, err)
+				require.NotEmpty(t, gone)
+				for _, f := range gone {
+					require.NoError(t, dir.RemoveFile(f))
+				}
+			}
+			require.NoError(t, agg.OpenFolder(db))
+			require.NoError(t, agg.BuildMissedAccessors(t.Context(), db, 1, kv.SkipCoveredAccessors))
+
+			at := agg.BeginFilesRo()
+			defer at.Close()
+			want, got := map[string]string{}, map[string]string{}
+			for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CommitmentDomain} {
+				want[d.String()], got[d.String()] = tc.visible, at.d[d].files.String(alignStepSize)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}

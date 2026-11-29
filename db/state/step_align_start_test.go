@@ -133,7 +133,7 @@ func TestAlignFilesToStepSizeRefusesCommitmentRangeMismatch(t *testing.T) {
 	require.ErrorContains(t, err, "accounts and commitment files differ below txNum 120")
 }
 
-func TestStepAlignedEndRefusesInterruptedCommitmentMerge(t *testing.T) {
+func TestStepAlignedEndSkipsInterruptedCommitmentMerge(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
 	dirs := agg.Dirs()
@@ -142,8 +142,9 @@ func TestStepAlignedEndRefusesInterruptedCommitmentMerge(t *testing.T) {
 	generateStorageFile(t, dirs, split)
 	generatePlainCommitmentFile(t, dirs, append(split, testFileRange{4, 8}))
 	require.NoError(t, agg.OpenFolder(db))
-	_, err := agg.StepAlignedEnd(20)
-	require.ErrorContains(t, err, "accounts and commitment files differ below txNum 80")
+	end, err := agg.StepAlignedEnd(20)
+	require.NoError(t, err)
+	require.Equal(t, uint64(80), end)
 }
 
 func TestStepAlignedMergesPlanEveryGroupOfEveryList(t *testing.T) {
