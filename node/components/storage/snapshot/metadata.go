@@ -70,6 +70,11 @@ func ValidateMetadata(entry *FileEntry) error {
 				entry.Name, expected, entry.Kind)
 		}
 	}
+	// A role that produces nothing has no bytes to claim. Unclaimed stays
+	// legal: a scan reports files it did not make.
+	if id := entry.ProducedBy; id.issued() && !id.produces() {
+		return fmt.Errorf("%s produced no bytes and cannot be %q's producer", id, entry.Name)
+	}
 	return nil
 }
 
