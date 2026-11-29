@@ -222,14 +222,13 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 	runUnwind := func(s *Sync, tx kv.TemporalRwTx) error { return s.RunUnwind(nil, tx) }
 	for _, tc := range []struct {
 		name        string
-		mode        stages.Mode
 		run, resume func(*Sync, kv.TemporalRwTx) error
 		fromForward bool
 	}{
-		{"RunUnwind", stages.ModeForkValidation, runUnwind, runNoInterrupt, false},
-		{"Run", stages.ModeApplyingBlocks, run, run, false},
-		{"RunNoInterrupt", stages.ModeApplyingBlocks, runNoInterrupt, run, false},
-		{"RunNoInterrupt/from_forward", stages.ModeForkValidation, runNoInterrupt, runNoInterrupt, true},
+		{"RunUnwind", runUnwind, runNoInterrupt, false},
+		{"Run", run, run, false},
+		{"RunNoInterrupt", runNoInterrupt, run, false},
+		{"RunNoInterrupt/from_forward", runNoInterrupt, runNoInterrupt, true},
 	} {
 		for _, failure := range []string{"error", "panic"} {
 			t.Run(tc.name+"/"+failure, func(t *testing.T) {
@@ -256,7 +255,7 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 				state := New(ethconfig.Defaults.Sync, []*Stage{
 					{ID: stages.Headers, Forward: forward},
 					{ID: stages.Bodies, Forward: forward, Unwind: fail},
-				}, UnwindOrder{stages.Bodies}, nil, log.New(), tc.mode)
+				}, UnwindOrder{stages.Bodies}, nil, log.New(), stages.ModeApplyingBlocks)
 				db, setup := temporaltest.NewTestTx(t)
 				require.NoError(t, stages.SaveStageProgress(setup, stages.Bodies, 2))
 				require.NoError(t, setup.Commit())
@@ -298,12 +297,11 @@ func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
 	throughUnwind := []stages.SyncStage{stages.Headers, stages.Bodies, unwindOf(stages.Bodies), unwindOf(stages.Headers)}
 	for _, tc := range []struct {
 		name string
-		mode stages.Mode
 		run  func(*Sync, kv.TemporalRwTx) (bool, error)
 		want []stages.SyncStage
 	}{
-		{"Run", stages.ModeApplyingBlocks, run, throughUnwind},
-		{"RunNoInterrupt", stages.ModeForkValidation, runNoInterrupt, append(throughUnwind, stages.Headers, stages.Bodies)},
+		{"Run", run, throughUnwind},
+		{"RunNoInterrupt", runNoInterrupt, append(throughUnwind, stages.Headers, stages.Bodies)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const unwindPoint = 100
@@ -324,7 +322,7 @@ func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
 				{ID: stages.Headers, Forward: forward, Unwind: unwind},
 				{ID: stages.Bodies, Forward: forward, Unwind: unwind},
 			}
-			state := New(ethconfig.Defaults.Sync, pipeline, UnwindOrder{stages.Bodies, stages.Headers}, nil, log.New(), tc.mode)
+			state := New(ethconfig.Defaults.Sync, pipeline, UnwindOrder{stages.Bodies, stages.Headers}, nil, log.New(), stages.ModeApplyingBlocks)
 			_, tx := temporaltest.NewTestTx(t)
 			for _, stage := range pipeline {
 				require.NoError(t, stages.SaveStageProgress(tx, stage.ID, unwindPoint+1))
