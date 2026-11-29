@@ -127,6 +127,24 @@ func TestValidPreGloasBlockVerifiesOptimisticParentPayload(t *testing.T) {
 	require.False(t, optimistic)
 }
 
+func TestValidForkchoiceUpdateClearsOptimisticExecutionHashes(t *testing.T) {
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)
+	store, block := buildExAnteStorePendingLast(t, engine)
+	selfConsistentPayload(t, block)
+	payload := block.Block.Body.ExecutionPayload
+	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: payload.ParentHash}, false)
+	require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+
+	store.OnHeadPayloadValidated(root, payload.BlockHash)
+	for _, hash := range []common.Hash{payload.BlockHash, payload.ParentHash} {
+		_, optimistic := store.optimisticPayloads.Load(hash)
+		require.False(t, optimistic, "execution hash %x", hash)
+	}
+}
+
 // A GetHead that runs while f.mu is released caches a head computed without the
 // incoming block, so OnBlock has to drop that cache again after it resumes.
 func TestOnBlockResetsCachedHeadAfterNewPayload(t *testing.T) {
