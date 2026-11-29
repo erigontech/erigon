@@ -111,7 +111,14 @@ func (v *CanonicalView) SetGCWindow(d time.Duration) {
 
 // quorum computes Q = max(QFloor, ceil(F*N)) under the held lock.
 func (v *CanonicalView) quorum() int {
-	q := int(math.Ceil(v.q.F * float64(len(v.issuers))))
+	n := len(v.issuers)
+	// A strict majority of issuers, so two disjoint vote sets can never both
+	// qualify and one name can never hold two canonical hashes. F raises the
+	// bar further; it cannot lower it below a majority.
+	q := n/2 + 1
+	if f := int(math.Ceil(v.q.F * float64(n))); f > q {
+		q = f
+	}
 	if q < v.q.QFloor {
 		return v.q.QFloor
 	}

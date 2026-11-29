@@ -122,24 +122,27 @@ func TestCanonicalView_GenesisAlwaysCanonical(t *testing.T) {
 	require.True(t, canonicalHas(v, "g.seg", "gh"), "genesis is never GC'd")
 }
 
-// TestCanonicalView_MergeFormsCoexist: pre-merge and merged hashes for
-// the same name accumulate quorum independently; both stay canonical.
+// A merge widens the range, so a constituent and the file that absorbs it are
+// different names. Both accumulate quorum independently and both stay
+// canonical, which is why a merge transition needs no special handling. Two
+// hashes for the SAME name is a different matter — see
+// TestCanonicalView_EvenSplitPromotesNeither.
 func TestCanonicalView_MergeFormsCoexist(t *testing.T) {
 	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
 
+	const (
+		constituent = "v1.1-003900-004000-transactions.seg"
+		merged      = "v1.1-003900-004400-transactions.seg"
+	)
 	for i := 1; i <= 2; i++ {
-		v.Observe(issuer(i), items("r.seg", "premerge"), viewT0)
+		v.Observe(issuer(i), items(constituent, "hsmall", merged, "hmerged"), viewT0)
 	}
-	for i := 3; i <= 4; i++ {
-		v.Observe(issuer(i), items("r.seg", "merged"), viewT0)
-	}
-	require.True(t, canonicalHas(v, "r.seg", "premerge"))
-	require.True(t, canonicalHas(v, "r.seg", "merged"))
-	require.Equal(t, 2, countName(v, "r.seg"))
+
+	require.True(t, canonicalHas(v, constituent, "hsmall"))
+	require.True(t, canonicalHas(v, merged, "hmerged"))
 }
 
-// TestCanonicalView_GCDropsStaleEntry: an entry no issuer has
-// advertised within the window is dropped along with its promotion.
+// GC forgets observations, not promotions.
 func TestCanonicalView_GCKeepsPromotionWhenAdvertisersAge(t *testing.T) {
 	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
 	v.SetGCWindow(time.Hour)
@@ -222,9 +225,12 @@ func TestCanonicalView_StateRoundTrip(t *testing.T) {
 	require.True(t, canonicalHas(restored, "a.seg", "ha"))
 	require.False(t, canonicalHas(restored, "b.seg", "hb"))
 
-	// b.seg's single restored sighting still counts — a second distinct
-	// issuer promotes it.
-	require.True(t, restored.Observe(issuer(4), items("b.seg", "hb"), viewT0))
+	// b.seg's single restored sighting still counts towards its quorum: with
+	// issuer 4 joining, two of four is short of a majority, and issuer 1
+	// backing it as well carries it.
+	require.False(t, restored.Observe(issuer(4), items("b.seg", "hb"), viewT0))
+	require.False(t, canonicalHas(restored, "b.seg", "hb"))
+	require.True(t, restored.Observe(issuer(1), items("b.seg", "hb"), viewT0))
 	require.True(t, canonicalHas(restored, "b.seg", "hb"))
 	require.Equal(t, 2, restored.Version())
 
@@ -342,4 +348,30 @@ func TestCanonicalView_IssuerVotesOncePerName(t *testing.T) {
 	require.False(t, canonicalHas(v, "x.seg", "ha"),
 		"issuer 1 moved its vote to hb; ha has only two backers")
 	require.Equal(t, 0, countName(v, "x.seg"), "split vote promotes nothing")
+}
+
+// Two competing hashes for one name can never both be canonical. With four
+// issuers, ceil(0.5*4) is two, so an even split cleared the old threshold on
+// both sides and promoted both bindings. A split promotes nothing until the
+// swarm settles on one hash.
+func TestCanonicalView_EvenSplitPromotesNeither(t *testing.T) {
+	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
+
+	// All four issuers are known before any of them votes on y.seg, so the
+	// split is judged against the full population rather than a growing one.
+	for i := 1; i <= 4; i++ {
+		v.Observe(issuer(i), items("z.seg", "hz"), viewT0)
+	}
+
+	v.Observe(issuer(1), items("y.seg", "ha"), viewT0.Add(time.Minute))
+	v.Observe(issuer(2), items("y.seg", "ha"), viewT0.Add(time.Minute))
+	v.Observe(issuer(3), items("y.seg", "hb"), viewT0.Add(time.Minute))
+	v.Observe(issuer(4), items("y.seg", "hb"), viewT0.Add(time.Minute))
+
+	require.Equal(t, 0, countName(v, "y.seg"), "2 of 4 is not a majority either way")
+
+	// A fifth issuer breaks the tie: ha now holds three of five.
+	v.Observe(issuer(5), items("y.seg", "ha"), viewT0.Add(2*time.Minute))
+	require.True(t, canonicalHas(v, "y.seg", "ha"))
+	require.Equal(t, 1, countName(v, "y.seg"))
 }
