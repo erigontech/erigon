@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	rtdebug "runtime/debug"
 
 	"github.com/urfave/cli/v3"
 
@@ -37,6 +38,11 @@ import (
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
 )
+
+func init() {
+	rtdebug.SetGCPercent(-1)
+	rtdebug.SetMemoryLimit(24 << 30)
+}
 
 func main() {
 	var err error
