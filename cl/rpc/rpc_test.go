@@ -594,7 +594,13 @@ func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T)
 	require.Len(t, envelopes, 1)
 	require.Equal(t, "malicious-peer", pid)
 	require.Equal(t, pid, sentinel.softBannedPeer)
-	require.Equal(t, pid, sentinel.bannedPeer)
+	require.Empty(t, sentinel.bannedPeer, "a span above the limit can hold more envelopes, so an honest peer may send them")
+
+	sentinel = &blockResponseSentinel{response: response.Bytes()}
+	client.sentinel = sentinel
+	_, _, err = client.SendExecutionPayloadEnvelopesByRangeReq(t.Context(), 1, 1)
+	require.ErrorContains(t, err, "more chunks than requested")
+	require.Equal(t, "malicious-peer", sentinel.bannedPeer, "a peer that sends more envelopes than the span holds is not honest")
 }
 
 func TestExecutionPayloadEnvelopesByRangeRejectsOnlyOverflowingRanges(t *testing.T) {

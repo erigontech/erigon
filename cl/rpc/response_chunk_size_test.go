@@ -88,9 +88,20 @@ func TestColumnSidecarsRequestRejectsChunkLargerThanASidecar(t *testing.T) {
 }
 
 func TestColumnSidecarRawBytesIsAtMostMaxPayloadSize(t *testing.T) {
-	client, _ := testClient(t, clparams.FuluVersion)
-	client.beaconConfig.BlobSchedule = append(slices.Clone(client.beaconConfig.BlobSchedule), clparams.BlobParameters{MaxBlobsPerBlock: 6000})
-	require.Equal(t, int(clparams.MaxPayloadSize), client.columnSidecarRawBytes())
+	for _, maxBlobs := range []uint64{6000, 1 << 58} {
+		client, _ := testClient(t, clparams.FuluVersion)
+		client.beaconConfig.BlobSchedule = append(slices.Clone(client.beaconConfig.BlobSchedule), clparams.BlobParameters{MaxBlobsPerBlock: maxBlobs})
+		require.Equal(t, int(clparams.MaxPayloadSize), client.columnSidecarRawBytes(), maxBlobs)
+	}
+}
+
+// MAX_PAYLOAD_SIZE bounds every chunk, whatever item size the caller passes.
+func TestParseResponseDataBoundsEveryChunkByMaxPayloadSize(t *testing.T) {
+	client, digest := testClient(t, clparams.FuluVersion)
+	header := append(append([]byte{}, digest[:]...), binary.AppendUvarint(nil, clparams.MaxPayloadSize+1)...)
+	client.sentinel = &blockResponseSentinel{}
+	_, _, err := client.parseResponseData(t.Context(), &sentinelproto.ResponseData{Data: header, Peer: &sentinelproto.Peer{Pid: "peer"}}, -1, math.MaxUint64)
+	require.ErrorIs(t, err, errChunkTooLarge)
 }
 
 func TestBlobSidecarsRequestRejectsChunkLargerThanASidecar(t *testing.T) {

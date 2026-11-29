@@ -63,11 +63,15 @@ var (
 // blobSidecarRawBytes is the fixed SSZ size of a BlobSidecar (the blob dominates; fork-independent).
 func blobSidecarRawBytes() int { return (&cltypes.BlobSidecar{}).EncodingSizeSSZ() }
 
-// columnSidecarRawBytes upper-bounds one DataColumnSidecar: at most MaxBlobsPerBlockUpperBound
-// cells plus their commitments/proofs, with slack for the header and inclusion proof.
+// columnSidecarRawBytes is the chunk limit of a DataColumnSidecar: MaxBlobsPerBlockUpperBound cells with their
+// commitments and proofs, plus slack for the header and inclusion proof, capped at MAX_PAYLOAD_SIZE like every chunk.
 func (b *BeaconRpcP2P) columnSidecarRawBytes() int {
+	const perBlob, slack = cltypes.BytesPerCell + 96, 512
 	maxBlobs := b.beaconConfig.MaxBlobsPerBlockUpperBound()
-	return min(int(maxBlobs)*(cltypes.BytesPerCell+96)+512, maxChunkBytes)
+	if maxBlobs > uint64(maxChunkBytes-slack)/perBlob {
+		return maxChunkBytes
+	}
+	return int(maxBlobs)*perBlob + slack
 }
 
 // BeaconRpcP2P represents a beacon chain RPC client.
@@ -241,6 +245,10 @@ func (b *BeaconRpcP2P) SendExecutionPayloadEnvelopesByRangeReq(ctx context.Conte
 
 	responseLimit := min(count, maxRequestPayloads)
 	responsePacket, pid, responseErr := b.sendRequest(ctx, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, buf.Bytes(), maxChunkBytes, responseLimit)
+	// A span above the limit can hold more envelopes than the limit, so an honest peer may send them.
+	if count <= responseLimit || !errors.Is(responseErr, errTooManyChunks) {
+		b.banOversizedResponse(ctx, pid, responseErr)
+	}
 	envelopes, err := b.decodeExecutionPayloadEnvelopes(ctx, "by range", pid, responsePacket, responseErr)
 	return envelopes, pid, err
 }
@@ -265,12 +273,12 @@ func (b *BeaconRpcP2P) SendExecutionPayloadEnvelopesByRootReq(ctx context.Contex
 	}
 
 	responsePacket, pid, responseErr := b.sendRequest(ctx, communication.ExecutionPayloadEnvelopesByRootProtocolV1, buf.Bytes(), maxChunkBytes, uint64(len(roots)))
+	b.banOversizedResponse(ctx, pid, responseErr)
 	envelopes, err := b.decodeExecutionPayloadEnvelopes(ctx, "by root", pid, responsePacket, responseErr)
 	return envelopes, pid, err
 }
 
 func (b *BeaconRpcP2P) decodeExecutionPayloadEnvelopes(ctx context.Context, requestKind, pid string, responsePacket []responseData, responseErr error) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
-	b.banOversizedResponse(ctx, pid, responseErr)
 	if responseErr != nil && len(responsePacket) == 0 {
 		return nil, responseErr
 	}
@@ -484,7 +492,7 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 		if err != nil {
 			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: unable to read varint from message prefix: %w", ErrInvalidResponse, err)
 		}
-		if encodedLn > uint64(itemBytes) {
+		if encodedLn > min(uint64(itemBytes), clparams.MaxPayloadSize) {
 			b.banPeer(ctx, message.Peer.Pid)
 			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: %w: %d bytes, limit %d", ErrInvalidResponse, errChunkTooLarge, encodedLn, itemBytes)
 		}
