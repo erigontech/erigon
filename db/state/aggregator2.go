@@ -34,6 +34,7 @@ type AggOpts struct { //nolint:gocritic
 	skipFilesDBGapCheck            bool
 	buildsMissedAccessorsAfterOpen bool
 	btIndexInMem                   bool // see BtIndexInMem
+	keepsAllHistory                bool
 }
 
 func New(dirs datadir.Dirs) AggOpts { //nolint:gocritic
@@ -79,6 +80,7 @@ func (opts AggOpts) Open(ctx context.Context) (*Aggregator, error) { //nolint:go
 	a.disableFsync = opts.disableFsync
 	a.skipFilesDBGapCheck = opts.skipFilesDBGapCheck
 	a.buildsMissedAccessorsAfterOpen = opts.buildsMissedAccessorsAfterOpen
+	a.keepsAllHistory = opts.keepsAllHistory
 
 	a.savedSalt = salt
 
@@ -137,6 +139,9 @@ func (opts AggOpts) BuildsMissedAccessorsAfterOpen() AggOpts { //nolint:gocritic
 	opts.buildsMissedAccessorsAfterOpen = true
 	return opts
 }
+
+// KeepsAllHistory tells the aggregator that the node never retires history and index files.
+func (opts AggOpts) KeepsAllHistory() AggOpts { opts.keepsAllHistory = true; return opts } //nolint:gocritic
 
 func (opts AggOpts) DisableBranchCache() AggOpts { //nolint:gocritic
 	opts.disableBranchCache = true

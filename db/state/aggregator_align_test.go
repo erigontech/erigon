@@ -218,11 +218,6 @@ func TestVisibleFilesWithAMissingFile(t *testing.T) {
 func TestVisibleFilesAfterRecoveryFlows(t *testing.T) {
 	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
 	const filesEnd = 4 * alignStepSize
-	stateFiles := func(t *testing.T, dirs datadir.Dirs, ranges []testFileRange) {
-		generateStateFiles(t, dirs, ranges)
-		generateStandaloneIIFiles(t, dirs, ranges)
-		generateCommitmentFile(t, dirs, ranges)
-	}
 	for _, tc := range []struct {
 		name      string
 		prepare   func(t *testing.T, dirs datadir.Dirs)
@@ -232,32 +227,32 @@ func TestVisibleFilesAfterRecoveryFlows(t *testing.T) {
 		wantEnd   uint64
 		rebuildTo uint64 // visible end after BuildMissedAccessors, 0: not checked
 	}{
-		{name: "chaindata removed", prepare: func(t *testing.T, dirs datadir.Dirs) { stateFiles(t, dirs, all) }, wantEnd: filesEnd},
+		{name: "chaindata removed", prepare: func(t *testing.T, dirs datadir.Dirs) { generateAllFiles(t, dirs, all) }, wantEnd: filesEnd},
 		{name: "killed mid-merge", prepare: func(t *testing.T, dirs datadir.Dirs) {
-			stateFiles(t, dirs, []testFileRange{{0, 1}, {1, 2}, {0, 2}, {2, 3}, {3, 4}})
+			generateAllFiles(t, dirs, []testFileRange{{0, 1}, {1, 2}, {0, 2}, {2, 3}, {3, 4}})
 			for _, d := range []string{dirs.SnapDomain, dirs.SnapHistory, dirs.SnapIdx} {
 				require.NoError(t, os.WriteFile(filepath.Join(d, "v1.0-accounts.0-4.kv.tmp"), []byte("partial"), 0o644))
 			}
 		}, prunedTo: filesEnd, wantEnd: filesEnd},
 		{name: "killed mid-build", prepare: func(t *testing.T, dirs datadir.Dirs) {
-			stateFiles(t, dirs, all)
+			generateAllFiles(t, dirs, all)
 			accessor, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-accounts.3-4.bt"))
 			require.NoError(t, err)
 			require.Len(t, accessor, 1)
 			require.NoError(t, dir.RemoveFile(accessor[0]))
 		}, prunedTo: 3 * alignStepSize, wantEnd: 3 * alignStepSize, rebuildTo: filesEnd},
 		{name: "optional domain enabled on a synced node", prepare: func(t *testing.T, dirs datadir.Dirs) {
-			stateFiles(t, dirs, all)
+			generateAllFiles(t, dirs, all)
 			generateDomainFiles(t, "receipt", dirs, []testFileRange{{2, 3}, {3, 4}})
 		}, prunedTo: filesEnd, extra: []kv.Domain{kv.ReceiptDomain}, wantEnd: filesEnd},
 		{name: "custom trace reset", prepare: func(t *testing.T, dirs datadir.Dirs) {
-			stateFiles(t, dirs, all)
+			generateAllFiles(t, dirs, all)
 			for _, r := range all {
 				removeFiles(t, dirs, dirs.SnapIdx, "logaddrs", r)
 			}
 		}, prunedTo: filesEnd, cleared: []kv.InvertedIdx{kv.LogAddrIdx}, wantEnd: filesEnd},
 		{name: "rm-state of the first accounts step, then stage_exec --reset", prepare: func(t *testing.T, dirs datadir.Dirs) {
-			stateFiles(t, dirs, all)
+			generateAllFiles(t, dirs, all)
 			removeFiles(t, dirs, dirs.SnapDomain, "accounts", testFileRange{0, 1})
 		}, wantEnd: 0},
 	} {
@@ -757,4 +752,103 @@ func TestVisibleFilesAligned_HistoryGapLowersEveryListWithoutDependencies(t *tes
 	require.NoError(t, agg.OpenFolder(db))
 
 	requireVisibleEnd(t, agg, alignStepSize)
+}
+
+func generateAllFiles(t *testing.T, dirs datadir.Dirs, ranges []testFileRange) {
+	t.Helper()
+	generateStateFiles(t, dirs, ranges)
+	generateStandaloneIIFiles(t, dirs, ranges)
+	generateCommitmentFile(t, dirs, ranges)
+}
+
+// removeHistoryAndIndexFiles removes what Retire or the download of a pruned node leaves out below r.
+func removeHistoryAndIndexFiles(t *testing.T, dirs datadir.Dirs, r testFileRange) {
+	t.Helper()
+	for _, d := range []string{"accounts", "storage", "code"} {
+		removeFiles(t, dirs, dirs.SnapHistory, d, r)
+		removeFiles(t, dirs, dirs.SnapIdx, d, r)
+	}
+	for _, ii := range []string{"logaddrs", "logtopics", "tracesfrom", "tracesto"} {
+		removeFiles(t, dirs, dirs.SnapIdx, ii, r)
+	}
+}
+
+// A node that keeps all history has every index file from step 0: a log index without its first file is a gap.
+func TestVisibleFilesArchiveStandaloneIndexWithoutFirstFile(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	agg.keepsAllHistory = true
+	generateAllFiles(t, agg.Dirs(), []testFileRange{{0, 2}, {2, 3}, {3, 4}})
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapIdx, "logaddrs", testFileRange{0, 2})
+	require.NoError(t, agg.OpenFolder(db))
+
+	requireVisibleEnd(t, agg, 0)
+	require.ErrorContains(t, pruneEverythingTo(t, db, agg, 4*alignStepSize, nil, nil), "gap between snapshot files and DB")
+}
+
+// A node that keeps all history has every index file from step 0: a domain history index without its first file is a gap.
+func TestVisibleFilesArchiveHistoryIndexWithoutFirstFile(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	agg.keepsAllHistory = true
+	generateAllFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}, {2, 3}})
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapIdx, "accounts", testFileRange{0, 1})
+	require.NoError(t, agg.OpenFolder(db))
+
+	requireVisibleEnd(t, agg, 0)
+	require.ErrorContains(t, pruneEverythingTo(t, db, agg, 3*alignStepSize, nil, nil), "gap between snapshot files and DB")
+}
+
+// A pruned node has no history and index files below its prune bound; a file missing above it is still a gap.
+func TestVisibleFilesPrunedNodeIndexStart(t *testing.T) {
+	const filesEnd = 5 * alignStepSize
+	for _, tc := range []struct {
+		name    string
+		missing []testFileRange
+		wantEnd uint64
+	}{
+		{"normal start", nil, filesEnd},
+		{"file missing above the bound", []testFileRange{{3, 4}}, 3 * alignStepSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(false))
+			db, agg := testDbAndAggregatorv3(t, alignStepSize)
+			generateAllFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}})
+			for _, r := range append([]testFileRange{{0, 1}, {1, 2}}, tc.missing...) {
+				removeHistoryAndIndexFiles(t, agg.Dirs(), r)
+			}
+			require.NoError(t, agg.OpenFolder(db))
+
+			requireVisibleEnd(t, agg, tc.wantEnd)
+			err := pruneEverythingTo(t, db, agg, filesEnd, nil, nil)
+			if tc.wantEnd == filesEnd {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "gap between snapshot files and DB")
+			}
+		})
+	}
+}
+
+// Files that Retire removed are not a gap when the node opens the datadir again.
+func TestVisibleFilesReopenAfterRetire(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	const filesEnd = 4 * alignStepSize
+	generateAllFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}})
+	require.NoError(t, agg.OpenFolder(db))
+	at := agg.BeginFilesRo()
+	retired, err := at.Retire(kv.RetireCutoffs{Default: 2 * alignStepSize})
+	at.Close()
+	require.NoError(t, err)
+	require.Positive(t, retired)
+
+	require.NoError(t, agg.ReloadFiles())
+	requireVisibleEnd(t, agg, filesEnd)
+	at = agg.BeginFilesRo()
+	for _, ii := range at.standaloneIIs() {
+		require.EqualValues(t, 2*alignStepSize, ii.files.StartTxNum(), "index %s", ii.name)
+	}
+	at.Close()
+	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
 }

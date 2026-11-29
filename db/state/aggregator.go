@@ -99,6 +99,7 @@ type Aggregator struct {
 	branchCacheDisabled            bool
 	skipFilesDBGapCheck            bool
 	buildsMissedAccessorsAfterOpen bool
+	keepsAllHistory                bool
 	workers                        workersCfg
 
 	// To keep DB small - need move data to small files ASAP.
@@ -1842,6 +1843,12 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lowestEnd = min(lowestEnd, contiguousEnd(visible))
 			}
 		}
+		// a node that keeps all history never retires, so its index lists start at 0
+		startAtZero := func(visible visibleFiles) {
+			if a.keepsAllHistory && len(visible) > 0 && visible[0].startTxNum > 0 {
+				lowestEnd = 0
+			}
+		}
 		// values files are never retired, so an optional values list (receipt, rcache) must not start
 		// past its first file on disk; it can start past 0 when it is enabled on a synced node
 		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
@@ -1877,6 +1884,10 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
 				lower(d.History.dirtyFiles, next.dh[id])
 				lower(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
+				// commitment history may be published without its first files
+				if slices.Contains([]kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}, kv.Domain(id)) {
+					startAtZero(next.dhii[id].files)
+				}
 			}
 		}
 		for id, ii := range a.standaloneIIs() {
@@ -1886,6 +1897,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
 				lower(ii.dirtyFiles, next.iis[id].files)
+				startAtZero(next.iis[id].files)
 			}
 		}
 		return next, lowestEnd
