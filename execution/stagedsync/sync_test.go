@@ -288,32 +288,54 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 	}
 }
 
-// RunNoInterrupt reports the bad block of an unwind a forward stage asked for, after the unwind succeeded.
-func TestNoInterruptReturnsTheBadBlockOfASucceededUnwind(t *testing.T) {
-	badBlock := errors.New("bad block")
-	requestUnwind := true
-	stage := func(id stages.SyncStage) *Stage {
-		return &Stage{
-			ID: id,
-			Forward: func(_ bool, s *StageState, u Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
-				if id == stages.Bodies && requestUnwind {
-					requestUnwind = false
-					return u.UnwindTo(100, BadBlock(common.Hash{1}, badBlock), tx)
+// A forward stage can request an unwind for a bad block. Completing the unwind clears
+// the request, so both loops must preserve the original error. Run returns it before
+// Headers can wait for more work from the consensus client. RunNoInterrupt resumes
+// the forward stages and returns the same error when the cycle ends.
+func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
+	run := func(s *Sync, tx kv.TemporalRwTx) (bool, error) { return s.Run(nil, tx, false, false) }
+	runNoInterrupt := func(s *Sync, tx kv.TemporalRwTx) (bool, error) { return s.RunNoInterrupt(nil, tx) }
+	throughUnwind := []stages.SyncStage{stages.Headers, stages.Bodies, unwindOf(stages.Bodies), unwindOf(stages.Headers)}
+	for _, tc := range []struct {
+		name string
+		mode stages.Mode
+		run  func(*Sync, kv.TemporalRwTx) (bool, error)
+		want []stages.SyncStage
+	}{
+		{"Run", stages.ModeApplyingBlocks, run, throughUnwind},
+		{"RunNoInterrupt", stages.ModeForkValidation, runNoInterrupt, append(throughUnwind, stages.Headers, stages.Bodies)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const unwindPoint = 100
+			badBlock := errors.New("bad block")
+			var flow []stages.SyncStage
+			forward := func(_ bool, s *StageState, u Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+				flow = append(flow, s.ID)
+				if s.ID == stages.Bodies && s.BlockNumber > unwindPoint {
+					return u.UnwindTo(unwindPoint, BadBlock(common.Hash{1}, badBlock), tx)
 				}
 				return nil
-			},
-			Unwind: func(*UnwindState, *StageState, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error { return nil },
-		}
+			}
+			unwind := func(u *UnwindState, _ *StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+				flow = append(flow, unwindOf(u.ID))
+				return u.Done(tx)
+			}
+			pipeline := []*Stage{
+				{ID: stages.Headers, Forward: forward, Unwind: unwind},
+				{ID: stages.Bodies, Forward: forward, Unwind: unwind},
+			}
+			state := New(ethconfig.Defaults.Sync, pipeline, UnwindOrder{stages.Bodies, stages.Headers}, nil, log.New(), tc.mode)
+			_, tx := temporaltest.NewTestTx(t)
+			for _, stage := range pipeline {
+				require.NoError(t, stages.SaveStageProgress(tx, stage.ID, unwindPoint+1))
+			}
+
+			_, err := tc.run(state, tx)
+			require.ErrorIs(t, err, badBlock)
+			require.Equal(t, tc.want, flow)
+			require.False(t, state.HasUnwindPoint())
+		})
 	}
-	state := New(ethconfig.Defaults.Sync, []*Stage{stage(stages.Headers), stage(stages.Bodies)},
-		UnwindOrder{stages.Bodies, stages.Headers}, nil, log.New(), stages.ModeForkValidation)
-	_, tx := temporaltest.NewTestTx(t)
-	for _, id := range []stages.SyncStage{stages.Headers, stages.Bodies} {
-		require.NoError(t, stages.SaveStageProgress(tx, id, 2000))
-	}
-	_, err := state.RunNoInterrupt(nil, tx)
-	require.ErrorIs(t, err, badBlock)
-	require.False(t, state.HasUnwindPoint())
 }
 
 func TestUnwindSomeStagesBehindUnwindPoint(t *testing.T) {
@@ -479,9 +501,11 @@ func TestUnwind(t *testing.T) {
 	// check that at unwind disabled stage not appear
 	flow = flow[:0]
 	state.unwindOrder = []*Stage{s[2], s[1], s[0]}
-	_ = state.UnwindTo(100, UnwindReason{}, tx)
+	unwindPoint := uint64(100)
+	require.NoError(t, state.UnwindTo(unwindPoint, UnwindReason{}, tx))
 	_, err = state.Run(nil, tx, true /* initialCycle */, false)
 	require.NoError(t, err)
+	require.Equal(t, &unwindPoint, state.PrevUnwindPoint())
 
 	expectedFlow = []stages.SyncStage{
 		unwindOf(stages.Senders), unwindOf(stages.Bodies), unwindOf(stages.Headers),
