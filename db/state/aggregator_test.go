@@ -497,6 +497,29 @@ func generateCommitmentFile(t *testing.T, dirs datadir.Dirs, ranges []testFileRa
 	populateFiles2(t, dirs, schema, stepSize, ranges)
 }
 
+func generateRCacheFiles(t *testing.T, dirs datadir.Dirs, ranges []testFileRange) {
+	t.Helper()
+	ver := version.V1_0_standart
+	stepSize := uint64(10)
+	values := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, stepSize).
+		Data(dirs.SnapDomain, "rcache", DataExtensionKv, ver).
+		Accessor(dirs.SnapDomain, ver).
+		Build()
+	populateFiles2(t, dirs, values, stepSize, ranges)
+
+	history := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, stepSize).
+		Data(dirs.SnapHistory, "rcache", DataExtensionV, ver).
+		Accessor(dirs.SnapAccessors, version.Versions{Current: version.V2_0, MinSupported: version.V2_0}).
+		Build()
+	populateFiles2(t, dirs, history, stepSize, ranges)
+
+	ii := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, stepSize).
+		Data(dirs.SnapIdx, "rcache", DataExtensionEf, ver).
+		Accessor(dirs.SnapAccessors, ver).
+		Build()
+	populateFiles2(t, dirs, ii, stepSize, ranges)
+}
+
 // generateCommitmentHistoryAndIndexFiles creates only the history (.v) and inverted-index (.ef)
 // files for the commitment domain, without touching the KV domain files. Use this when you want
 // commitment values to appear already-merged while history still needs merging.

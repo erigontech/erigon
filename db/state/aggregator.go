@@ -1769,7 +1769,8 @@ func (a *Aggregator) FirstTxNumOfStep(step kv.Step) uint64 { // could have some 
 
 // dirtyFilesEndTxNumMinimax is the ceiling shared by all visible files: no entity is visible
 // past a range another one misses. Left out: entities with no files at all (a fresh node, or
-// optional indexes never downloaded, would otherwise see nothing) and unaligned ones.
+// optional indexes never downloaded, would otherwise see nothing), unaligned ones, and the
+// optional lists (receipts, receipt cache, commitment history), which are cut on their own.
 func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
 	// end == 0 means "entity has no files", it does not lower the ceiling
 	_min := func(ceiling, end uint64) uint64 {
@@ -1781,7 +1782,11 @@ func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
 
 	ceiling := uint64(math.MaxUint64)
 	for id, d := range a.d {
-		if d == nil || !d.Enabled || a.unalignedDomain[id] {
+		if d == nil || !d.Enabled || a.unalignedDomain[id] || !slices.Contains(kv.StateDomains, kv.Domain(id)) {
+			continue
+		}
+		if kv.Domain(id) == kv.CommitmentDomain {
+			ceiling = _min(ceiling, d.dirtyFiles.EndTxNumMax())
 			continue
 		}
 		ceiling = _min(ceiling, d.dirtyFilesEndTxNumMinimax())
@@ -1818,7 +1823,7 @@ type aggregatorVisible struct {
 	dhii         [kv.DomainLen]*iiVisible        // per-domain History.InvertedIndex visible
 	iis          [kv.StandaloneIdxLen]*iiVisible // top-level inverted indexes (aligned with a.iis)
 	minimaxTxNum uint64                          // min of domain file EndTxNum across kv.StateDomains
-	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
+	visibleEnd   uint64                          // every list but the optional ones is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
 	refcnt  atomic.Int32       // live readers
@@ -1833,50 +1838,48 @@ type aggregatorVisible struct {
 // Per-entity visibility is not mutated; readers atomically observe one
 // cross-entity-consistent generation.
 func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
-	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
+	// listEnd lowers end to where a list stops: history and index lists may start past 0, because Retire removes their oldest files.
+	listEnd := func(end uint64, dirty *DirtyFiles, visible visibleFiles) uint64 {
+		if dirty.Len() == 0 {
+			return end
+		}
+		return min(end, contiguousEnd(visible))
+	}
+	// values files are never retired, so an optional values list (receipt, rcache) must not start
+	// past its first file on disk; it can start past 0 when it is enabled on a synced node
+	firstFileEnd := func(end uint64, dirty *DirtyFiles, visible visibleFiles) uint64 {
+		firstStart := uint64(math.MaxUint64)
+		dirty.Scan(func(f *FilesItem) bool {
+			if !f.canDelete.Load() {
+				firstStart = min(firstStart, f.startTxNum)
+			}
+			return true
+		})
+		if len(visible) > 0 && visible[0].startTxNum > firstStart {
+			return min(end, firstStart)
+		}
+		return end
+	}
+	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned, not optional lists that have files.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
-		// lower checks only where a list stops: history and index lists may start past 0, because Retire removes their oldest files.
-		lower := func(dirty *DirtyFiles, visible visibleFiles) {
-			if dirty.Len() > 0 {
-				lowestEnd = min(lowestEnd, contiguousEnd(visible))
-			}
-		}
-		// values files are never retired, so an optional values list (receipt, rcache) must not start
-		// past its first file on disk; it can start past 0 when it is enabled on a synced node
-		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
-			firstStart := uint64(math.MaxUint64)
-			dirty.Scan(func(f *FilesItem) bool {
-				if !f.canDelete.Load() {
-					firstStart = min(firstStart, f.startTxNum)
-				}
-				return true
-			})
-			if len(visible) > 0 && visible[0].startTxNum > firstStart {
-				lowestEnd = min(lowestEnd, firstStart)
-			}
-		}
 		for id, d := range a.d {
 			if d == nil {
 				continue
 			}
 			next.d[id], next.dh[id], next.dhii[id] = d.calcVisibleFiles(toTxNum)
-			if !d.Enabled || a.unalignedDomain[id] {
+			if !d.Enabled || a.unalignedDomain[id] || !slices.Contains(kv.StateDomains, kv.Domain(id)) {
 				continue
 			}
-			lower(d.dirtyFiles, next.d[id].files)
-			if slices.Contains(kv.StateDomains, kv.Domain(id)) {
-				// state values always start at 0, and a state domain with history has values files:
-				// a missing first or only values file is not on disk for lowerToFirstFile to see
-				if files := next.d[id].files; (len(files) > 0 && files[0].startTxNum > 0) || (d.dirtyFiles.Len() == 0 && d.History.dirtyFiles.Len() > 0) {
-					lowestEnd = 0
-				}
-			} else {
-				lowerToFirstFile(d.dirtyFiles, next.d[id].files)
+			lowestEnd = listEnd(lowestEnd, d.dirtyFiles, next.d[id].files)
+			// state values always start at 0, and a state domain with history has values files:
+			// a missing first or only values file is not on disk for listEnd to see
+			if files := next.d[id].files; (len(files) > 0 && files[0].startTxNum > 0) || (d.dirtyFiles.Len() == 0 && d.History.dirtyFiles.Len() > 0) {
+				lowestEnd = 0
 			}
-			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
-				lower(d.History.dirtyFiles, next.dh[id])
-				lower(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
+			if kv.Domain(id) != kv.CommitmentDomain && !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
+				lowestEnd = listEnd(lowestEnd, d.History.dirtyFiles, next.dh[id])
+				lowestEnd = listEnd(lowestEnd, d.InvertedIndex.dirtyFiles, next.dhii[id].files)
 			}
 		}
 		for id, ii := range a.standaloneIIs() {
@@ -1885,7 +1888,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
-				lower(ii.dirtyFiles, next.iis[id].files)
+				lowestEnd = listEnd(lowestEnd, ii.dirtyFiles, next.iis[id].files)
 			}
 		}
 		return next, lowestEnd
@@ -1898,6 +1901,33 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	for end < toTxNum {
 		toTxNum = end
 		next, end = buildVisible(toTxNum)
+	}
+	// An optional list (receipts, receipt cache, commitment history) is cut to its own end, never above the state's end.
+	for id, d := range a.d {
+		if d == nil || !d.Enabled || a.unalignedDomain[id] {
+			continue
+		}
+		values := !slices.Contains(kv.StateDomains, kv.Domain(id))
+		history := !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled
+		if !values && (kv.Domain(id) != kv.CommitmentDomain || !history) {
+			continue
+		}
+		for cut := toTxNum; ; {
+			dv, hv, iv := d.calcVisibleFiles(cut)
+			end := cut
+			if values {
+				next.d[id] = dv
+				end = firstFileEnd(listEnd(end, d.dirtyFiles, dv.files), d.dirtyFiles, dv.files)
+			}
+			if history {
+				end = listEnd(listEnd(end, d.History.dirtyFiles, hv), d.InvertedIndex.dirtyFiles, iv.files)
+			}
+			next.dh[id], next.dhii[id] = hv, iv
+			if end >= cut {
+				break
+			}
+			cut = end
+		}
 	}
 	if toTxNum < dirtyEnd {
 		a.logger.Warn("[agg] a gap in files: every list stops at the first one that stops", "visibleEnd", toTxNum, "filesEnd", dirtyEnd)

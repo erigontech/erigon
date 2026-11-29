@@ -433,7 +433,7 @@ func TestUnalign_KeepsStateVisibleWhileReceiptsLag(t *testing.T) {
 	generateDomainFiles(t, "receipt", agg.Dirs(), []testFileRange{{0, 1}})
 	require.NoError(t, agg.OpenFolder(db))
 
-	requireVisibleEnd(t, agg, alignStepSize)
+	requireVisibleEnd(t, agg, 2*alignStepSize)
 
 	realign := agg.Unalign(kv.ReceiptDomain)
 	at := agg.BeginFilesRo()
@@ -443,7 +443,7 @@ func TestUnalign_KeepsStateVisibleWhileReceiptsLag(t *testing.T) {
 	at.Close()
 
 	realign()
-	requireVisibleEnd(t, agg, alignStepSize)
+	requireVisibleEnd(t, agg, 2*alignStepSize)
 }
 
 // commitment rebuild reads accounts and storage while commitment covers only what it
@@ -485,7 +485,7 @@ func TestUnalign_RejectsStateDomain(t *testing.T) {
 // Fill admission relies on view frontiers never decreasing. Raising
 // visibility (unaligning a lagging entity) is allowed even on a forbidden
 // aggregator; the transition that lowers a cached state domain's visible end
-// (here: realigning while receipt still lags, which drops the shared ceiling)
+// (here: realigning while an index still lags, which drops the shared ceiling)
 // must panic, whichever entry point caused it.
 func TestVisibilityLowering_ForbiddenAggregatorPanicsOnLoweringOnly(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
@@ -493,13 +493,15 @@ func TestVisibilityLowering_ForbiddenAggregatorPanicsOnLoweringOnly(t *testing.T
 
 	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
 	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
-	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
-	generateDomainFiles(t, "receipt", agg.Dirs(), []testFileRange{{0, 1}})
+	for _, name := range []kv.InvertedIdx{kv.LogTopicIdx, kv.TracesFromIdx, kv.TracesToIdx} {
+		generateStandaloneIIFile(t, name, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	}
+	generateStandaloneIIFile(t, kv.LogAddrIdx, agg.Dirs(), []testFileRange{{0, 1}})
 	require.NoError(t, agg.OpenFolder(db))
 
 	agg.ForbidVisibilityLowering()
-	realign := agg.Unalign(kv.ReceiptDomain) // raises the ceiling: allowed
-	require.Panics(t, func() { realign() }, "realigning a still-lagging receipt lowers the state domains' ends")
+	realign := agg.UnalignIdx(kv.LogAddrIdx) // raises the ceiling: allowed
+	require.Panics(t, func() { realign() }, "realigning a still-lagging index lowers the state domains' ends")
 }
 
 // craftedClampedVisible replaces the current visible bundle with one where
@@ -757,4 +759,77 @@ func TestVisibleFilesAligned_HistoryGapLowersEveryListWithoutDependencies(t *tes
 	require.NoError(t, agg.OpenFolder(db))
 
 	requireVisibleEnd(t, agg, alignStepSize)
+}
+
+// an optional list that ends inside the last state files is cut on its own, the state stays visible to its end
+func TestVisibleFilesAligned_LaggingReceiptCacheKeepsStateVisible(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	schema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = schema })
+	statecfg.EnableHistoricalRCache()
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 2}, {2, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateRCacheFiles(t, agg.Dirs(), []testFileRange{{2, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	requireVisibleEnd(t, agg, 4*alignStepSize)
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	rcache := at.d[kv.RCacheDomain]
+	require.EqualValues(t, 3*alignStepSize, rcache.files.EndTxNum())
+	require.EqualValues(t, 3*alignStepSize, rcache.ht.files.EndTxNum())
+	require.EqualValues(t, 3*alignStepSize, rcache.ht.iit.files.EndTxNum())
+	require.NoError(t, at.AssertFilesGap())
+}
+
+func TestVisibleFilesAligned_LaggingCommitmentHistoryKeepsStateVisible(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	schema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = schema })
+	statecfg.EnableHistoricalCommitment()
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 2}, {2, 4}, {4, 5}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentHistoryAndIndexFiles(t, agg.Dirs(), []testFileRange{{2, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	// opening the commitment domain closes its values files that start past its history
+	requireVisibleEnd(t, agg, 4*alignStepSize)
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	commitment := at.d[kv.CommitmentDomain]
+	require.EqualValues(t, 3*alignStepSize, commitment.ht.files.EndTxNum())
+	require.EqualValues(t, 3*alignStepSize, commitment.ht.iit.files.EndTxNum())
+	require.NoError(t, at.AssertFilesGap())
+}
+
+// a gap in an optional list cuts only that list
+func TestVisibleFilesAligned_ReceiptCacheGapCutsOnlyReceiptCache(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	schema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = schema })
+	statecfg.EnableHistoricalRCache()
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 2}, {2, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateRCacheFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {2, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	requireVisibleEnd(t, agg, 4*alignStepSize)
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	rcache := at.d[kv.RCacheDomain]
+	require.EqualValues(t, alignStepSize, rcache.files.EndTxNum())
+	require.EqualValues(t, alignStepSize, rcache.ht.files.EndTxNum())
+	require.EqualValues(t, alignStepSize, rcache.ht.iit.files.EndTxNum())
 }
