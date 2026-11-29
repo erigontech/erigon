@@ -270,7 +270,7 @@ func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *tes
 	require.NoError(t, err)
 	require.True(t, store.IsRootOptimistic(blockRoot), "an unvalidated payload stays optimistic")
 
-	store.optimisticStore.PruneFinalized(common.HexToHash("0xfeed"), block.Block.Slot)
+	store.optimisticStore.PruneFinalized(common.HexToHash("0xfeed"), block.Block.Slot, store.blockParent)
 	require.False(t, store.IsRootOptimistic(blockRoot), "finality prunes the entry")
 }
 

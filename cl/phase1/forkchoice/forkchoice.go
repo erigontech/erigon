@@ -1351,10 +1351,19 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	if status, _ := f.payloadStatusAuthority(headRoot); status == execution_client.PayloadStatusInvalidated {
 		return
 	}
-	f.optimisticStore.ValidateChain(headRoot)
+	f.optimisticStore.ValidateChain(headRoot, f.blockParent)
 	if f.validateAncestorsLocked(headRoot) {
 		f.validatedHead = headRoot
 	}
+}
+
+// blockParent returns the parent root and the slot of a block in the fork graph.
+func (f *ForkChoiceStore) blockParent(blockRoot common.Hash) (common.Hash, uint64, bool) {
+	header, ok := f.forkGraph.GetHeader(blockRoot)
+	if !ok || header == nil {
+		return common.Hash{}, 0, false
+	}
+	return header.ParentRoot, header.Slot, true
 }
 
 // validateAncestorsLocked marks the NotValidated blocks of root and its ancestors Validated. A VALID NewPayload

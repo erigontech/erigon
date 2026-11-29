@@ -199,7 +199,7 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 		return true
 	})
 	if f.optimisticStore != nil {
-		f.optimisticStore.PruneFinalized(newFinalized.Root, finalizedSlot)
+		f.optimisticStore.PruneFinalized(newFinalized.Root, finalizedSlot, f.blockParent)
 	}
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)

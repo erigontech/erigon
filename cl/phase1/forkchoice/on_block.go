@@ -449,9 +449,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			case execution_client.PayloadStatusValidated:
 				log.Trace("OnBlock: block is validated", "block", common.Hash(blockRoot))
 				// remove from optimistic candidate
-				if err := f.optimisticStore.ValidateBlock(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to validate block in optimistic store: %w", err)
-				}
+				f.optimisticStore.ValidateBlock(blockRoot, block.Block, f.blockParent)
 			}
 			if err != nil {
 				return fmt.Errorf("newPayload failed: %w", err)
