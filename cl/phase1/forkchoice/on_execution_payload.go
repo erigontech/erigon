@@ -306,13 +306,16 @@ func (f *ForkChoiceStore) verifyEnvelopeBuilderSignature(
 		return fmt.Errorf("failed to get domain: %w", err)
 	}
 
-	// Compute signing root
-	signingRoot, err := fork.ComputeSigningRoot(envelope, domain)
+	return VerifyEnvelopeSignature(signedEnvelope, domain, pk)
+}
+
+// VerifyEnvelopeSignature verifies the signature of the envelope message under the given domain.
+func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, domain []byte, pk [48]byte) error {
+	signingRoot, err := fork.ComputeSigningRoot(signedEnvelope.Message, domain)
 	if err != nil {
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
 
-	// Verify BLS signature
 	valid, err := blsVerify(signedEnvelope.Signature[:], signingRoot[:], pk[:])
 	if err != nil {
 		return fmt.Errorf("signature verification error: %w", err)
