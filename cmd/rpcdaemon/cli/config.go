@@ -55,6 +55,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/remotedb"
 	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal"
@@ -423,11 +424,15 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
 		aggOpts := dbstate.New(cfg.Dirs).Logger(logger).WithErigonDBSettings(erigonDBSettings)
+		var keepsAll bool
 		if err := rawDB.View(ctx, func(tx kv.Tx) (err error) {
-			aggOpts, err = aggOpts.KeepsAllHistoryFrom(tx)
+			keepsAll, err = keepsAllHistory(tx)
 			return err
 		}); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
+		}
+		if keepsAll {
+			aggOpts = aggOpts.KeepsAllHistory()
 		}
 		agg, err := aggOpts.Open(ctx)
 		if err != nil {
@@ -1194,4 +1199,17 @@ func readChainConfigFromDB(ctx context.Context, db kv.RoDB) (*chain.Config, erro
 		return nil, errors.New("chain config not found in db")
 	}
 	return cc, nil
+}
+
+// keepsAllHistory reports whether the prune mode stored in the chaindata keeps all history.
+// prune.Get returns the archive default when no mode is stored yet, and the node may still store a pruned one.
+func keepsAllHistory(tx kv.Getter) (bool, error) {
+	if stored, err := tx.GetOne(kv.DatabaseInfo, kv.PruneHistory); err != nil || stored == nil {
+		return false, err
+	}
+	pm, err := prune.Get(tx)
+	if err != nil {
+		return false, err
+	}
+	return !pm.History.Enabled(), nil
 }

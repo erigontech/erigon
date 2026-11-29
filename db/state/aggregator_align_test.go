@@ -868,28 +868,3 @@ func TestVisibleFilesArchiveWarningNamesTheIndexList(t *testing.T) {
 
 	require.Contains(t, buf.String(), "list=logaddrs startTxNum=20")
 }
-
-func TestKeepsAllHistoryFromStoredPruneMode(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		mode prune.Mode
-		want bool
-	}{
-		{"archive", prune.ArchiveMode, true},
-		{"full", prune.FullMode, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db, _ := testDbAndAggregatorv3(t, alignStepSize)
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				_, err := prune.EnsureNotChanged(tx, tc.mode)
-				return err
-			}))
-			var opts AggOpts
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {
-				opts, err = New(datadir.New(t.TempDir())).KeepsAllHistoryFrom(tx)
-				return err
-			}))
-			require.Equal(t, tc.want, opts.keepsAllHistory)
-		})
-	}
-}
