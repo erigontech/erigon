@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/tests/testutil"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/vm"
 )
@@ -98,10 +99,15 @@ func stateTestCmd(_ context.Context, ctx *cli.Command) error {
 	cfg := vm.Config{}
 	traceOut := newTraceSink(workers)
 	defer traceOut.flush()
+	// A logger keeps the state of a test between its hooks, so each parallel worker gets its own.
+	var newTracer func() *tracing.Hooks
 	if machineFriendlyOutput {
-		cfg.Tracer = logger.NewJSONLogger(config, traceOut).Tracer().Hooks
+		newTracer = func() *tracing.Hooks { return logger.NewJSONLogger(config, traceOut).Tracer().Hooks }
 	} else if ctx.Bool(DebugFlag.Name) {
-		cfg.Tracer = logger.NewStructLogger(config).Tracer().Hooks
+		newTracer = func() *tracing.Hooks { return logger.NewStructLogger(config).Tracer().Hooks }
+	}
+	if newTracer != nil {
+		cfg.Tracer = newTracer()
 	}
 
 	filter, err := compileTestFilter(ctx.String(RunFlag.Name), ctx.StringSlice(ExcludeFlag.Name))
@@ -116,7 +122,7 @@ func stateTestCmd(_ context.Context, ctx *cli.Command) error {
 			return err
 		}
 		collected := filter.filterFiles(files)
-		results, err := runStateTestsParallel(ctx, cfg, traceOut, collected, workers, filter)
+		results, err := runStateTestsParallel(ctx, cfg, newTracer, traceOut, collected, workers, filter)
 		if err != nil {
 			return err
 		}
@@ -195,7 +201,7 @@ func (e *stateTestEnv) Close() {
 	}
 }
 
-func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, traceOut *traceSink, files []string, workers uint64, filter testFilter) ([]testResult, error) {
+func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, newTracer func() *tracing.Hooks, traceOut *traceSink, files []string, workers uint64, filter testFilter) ([]testResult, error) {
 	if workers == 1 {
 		env, err := newStateTestEnv()
 		if err != nil {
@@ -239,8 +245,12 @@ func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, traceOut *traceSink,
 				return
 			}
 			defer env.Close()
+			workerCfg := cfg
+			if newTracer != nil {
+				workerCfg.Tracer = newTracer()
+			}
 			for item := range fileCh {
-				r, err := runStateTest(ctx, cfg, traceOut, env, item.fname, filter)
+				r, err := runStateTest(ctx, workerCfg, traceOut, env, item.fname, filter)
 				resultCh <- fileResult{index: item.index, results: r, err: err}
 			}
 		})
