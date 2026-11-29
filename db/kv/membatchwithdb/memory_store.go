@@ -92,6 +92,7 @@ func newMemStore() *memStore {
 }
 
 // copyFrom makes an empty s a copy of src that shares btree nodes copy-on-write.
+// It locks src, then s: two stores must not copy from each other at the same time.
 func (s *memStore) copyFrom(src *memStore) bool {
 	src.mu.Lock() // IsoCopy also writes to the source tree
 	defer src.mu.Unlock()
