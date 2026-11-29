@@ -37,7 +37,8 @@ func (f *ForkChoiceStore) OnTick(timeMs uint64) {
 }
 
 // advanceTime implements the spec's on_tick_per_slot for each slot start up to timeMs. It sets the final time before
-// the slot-start work, which waits for f.mu, so a block called meanwhile sees the time of the tick.
+// the slot-start work, and runs that work in its own goroutine when f.mu is held. The ticker must not wait for f.mu:
+// the store time would stay at the slot start while an import holds it, and a late block would count as timely.
 func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 	previousTimeMs := f.timeMs.Load()
 	for {
@@ -50,7 +51,11 @@ func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 		previousTimeMs = f.timeMs.Load()
 	}
 	for slot := f.slotAtTimeMs(previousTimeMs) + 1; slot <= f.slotAtTimeMs(timeMs); slot++ {
-		f.runSlotStart(slot)
+		if f.mu.TryLock() {
+			f.runSlotStartLocked(slot)
+		} else {
+			go f.runSlotStart(slot)
+		}
 	}
 }
 
@@ -58,6 +63,11 @@ func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 // time before it takes f.mu for this work.
 func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 	f.mu.Lock()
+	f.runSlotStartLocked(currentSlot)
+}
+
+// runSlotStartLocked runs the slot-start work with f.mu held, and releases it.
+func (f *ForkChoiceStore) runSlotStartLocked(currentSlot uint64) {
 	defer f.drainQueuedWork()
 	defer f.mu.Unlock()
 	f.headHash = common.Hash{}

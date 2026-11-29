@@ -234,6 +234,33 @@ func TestBlockWarmsTheJustifiedStateOnlyWhenItCanGetTheBoost(t *testing.T) {
 	require.False(t, warm, "a block applied in a later slot gets no boost")
 }
 
+// The import decides from the time of the call whether it builds the justified state while f.mu is released. A
+// block called before the attestation deadline that takes f.mu after it still builds the state during the EL call.
+func TestBlockCalledBeforeTheDeadlineWarmsTheJustifiedStateOutsideTheLock(t *testing.T) {
+	f, block := importUntilHeadCountsVotes(t)
+	justified := f.JustifiedCheckpoint()
+	f.checkpointStates.Delete(justified)
+	slot := block.Block.Slot
+	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	f.engine = engine
+
+	f.mu.Lock()
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
+	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
+	f.timeMs.Store(slotStartTimeMs(f, slot) + f.getAttestationDueMs(f.computeEpochAtSlot(slot)))
+	f.mu.Unlock()
+	awaitSignal(t, elEntered, "NewPayload to start")
+
+	// A read lock keeps the import from taking f.mu back after the EL call, so only the build that runs while f.mu is
+	// released can fill the cache.
+	f.mu.RLock()
+	close(releaseEL)
+	require.Eventually(t, func() bool { _, ok := f.checkpointStates.Load(justified); return ok }, lockScopeTimeout, time.Millisecond)
+	f.mu.RUnlock()
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+}
+
 // onHeaderForkGraph runs onHeader once, when the store looks up the header of root.
 type onHeaderForkGraph struct {
 	productionTestForkGraph

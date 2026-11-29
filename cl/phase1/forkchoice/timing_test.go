@@ -234,12 +234,12 @@ func importParent(t *testing.T, engine execution_client.ExecutionEngine) (*ForkC
 }
 
 // importBlockWhileTimePasses imports a block of the slot after its parent, entering OnBlock
-// enterMs into the slot, and runs duringEL with the block's slot while the EL validates the payload.
-func importBlockWhileTimePasses(t *testing.T, enterMs uint64, duringEL func(f *ForkChoiceStore, slot uint64)) (*ForkChoiceStore, common.Hash) {
+// 3 s into the slot, and runs duringEL with the block's slot while the EL validates the payload.
+func importBlockWhileTimePasses(t *testing.T, duringEL func(f *ForkChoiceStore, slot uint64)) (*ForkChoiceStore, common.Hash) {
 	t.Helper()
 	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
 	f, block := importParent(t, engine)
-	f.OnTick(slotStartTimeMs(f, block.Block.Slot) + enterMs)
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 3000)
 	onBlockDone := make(chan error, 1)
 	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
 	awaitSignal(t, elEntered, "NewPayload to start")
@@ -253,7 +253,7 @@ func importBlockWhileTimePasses(t *testing.T, enterMs uint64, duringEL func(f *F
 // A block that enters the import before the attestation deadline stays timely and gets the boost,
 // although the EL returns after the deadline.
 func TestBlockTimelinessUsesTimeWhenImportStarts(t *testing.T) {
-	f, root := importBlockWhileTimePasses(t, 3000, func(f *ForkChoiceStore, slot uint64) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
 		f.OnTick(slotStartTimeMs(f, slot) + 4500)
 	})
 
@@ -266,7 +266,7 @@ func TestBlockTimelinessUsesTimeWhenImportStarts(t *testing.T) {
 // The slot tick resets the proposer boost, so a block whose slot ends while it is imported must
 // not set the boost after that reset.
 func TestBlockImportedAcrossSlotTickGetsNoBoost(t *testing.T) {
-	f, root := importBlockWhileTimePasses(t, 3000, func(f *ForkChoiceStore, slot uint64) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
 		f.OnTick(slotStartTimeMs(f, slot+1) + 100)
 	})
 
@@ -280,7 +280,7 @@ func TestBlockImportedAcrossSlotTickGetsNoBoost(t *testing.T) {
 // work in the reverse order. The earlier reset finishing last must not let a block of the earlier
 // slot set the boost in the later slot.
 func TestReversedSlotStartResetsKeepBoostExpired(t *testing.T) {
-	f, _ := importBlockWhileTimePasses(t, 3000, func(f *ForkChoiceStore, slot uint64) {
+	f, _ := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
 		f.OnTick(slotStartTimeMs(f, slot+1) + 100)
 		f.runSlotStart(slot)
 	})
@@ -338,7 +338,7 @@ func TestPendingSlotStartResetRunsBeforeTheBlockImport(t *testing.T) {
 // A block that commits after the time reached the next slot must not set the boost while that
 // slot's tick still waits for f.mu: a head computed in between would count it.
 func TestBlockCommittedAfterNextSlotTimeGetsNoBoost(t *testing.T) {
-	f, root := importBlockWhileTimePasses(t, 3000, func(f *ForkChoiceStore, slot uint64) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
 		f.timeMs.Store(slotStartTimeMs(f, slot+1) + 100)
 	})
 
@@ -375,29 +375,51 @@ func TestBlockWaitingForLockUsesCallTime(t *testing.T) {
 	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
 }
 
-// A tick that crosses a slot start sets its time before it waits for f.mu, so a block called while the tick waits
-// is late when the tick is past the attestation deadline.
-func TestBlockCalledWhileATickWaitsForTheLockUsesTheTickTime(t *testing.T) {
+// The ticker crosses a slot start about 2 ms after it, while an import holds f.mu. Its later ticks must still move
+// the store time, so a block called 4.5 s into the slot is late and gets no boost.
+func TestBlockCalledWhileAnImportHoldsTheLockAcrossASlotStartUsesTheTickerTime(t *testing.T) {
 	f, block := importParent(t, nil)
 	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
 	f.mu.Lock()
-	tickDone := make(chan struct{})
-	go func() {
-		defer close(tickDone)
+	ticksDone := make(chan struct{})
+	go func() { // one goroutine, as the production ticker
+		defer close(ticksDone)
+		f.OnTick(slotStartMs + 2)
 		f.OnTick(slotStartMs + 4500)
 	}()
-	require.Eventually(t, func() bool { return f.timeMs.Load() >= slotStartMs }, lockScopeTimeout, time.Millisecond)
+	require.Eventually(t, func() bool { return f.timeMs.Load() == slotStartMs+4500 }, lockScopeTimeout, time.Millisecond,
+		"the ticker must not wait for f.mu")
 	onBlockDone := make(chan error, 1)
 	go func() { onBlockDone <- f.OnBlock(context.Background(), block, false, true, false) }()
 	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
 	f.mu.Unlock()
 	require.NoError(t, awaitOnBlock(t, onBlockDone))
-	awaitSignal(t, tickDone, "the tick to finish")
+	awaitSignal(t, ticksDone, "the ticks to finish")
 
 	timeliness, ok := f.getBlockTimeliness(mustRoot(t, block))
 	require.True(t, ok)
 	assert.False(t, timeliness[clparams.AttestationTimelinessIndex])
 	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// A tick that crosses a slot start while f.mu is held returns at once, and the slot-start work runs once f.mu is free.
+func TestSlotStartWorkWaitsForTheLockWithoutTheTicker(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	f.mu.Lock()
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		f.OnTick(slotStartTimeMs(f, slot) + 2)
+	}()
+	awaitSignal(t, tickDone, "the tick to return while f.mu is held")
+	require.Less(t, f.proposerBoostResetSlot, slot)
+	f.mu.Unlock()
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.proposerBoostResetSlot == slot && f.ProposerBoostRoot() == (common.Hash{})
+	}, lockScopeTimeout, time.Millisecond)
 }
 
 // A Gloas block called in its slot whose import takes f.mu after the next slot's tick advanced the
