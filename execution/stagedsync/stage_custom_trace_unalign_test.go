@@ -39,7 +39,7 @@ import (
 )
 
 // A custom trace that stops early leaves receipt cache rows that no file holds yet: the next prune must keep them.
-func TestProduceUnalignedKeepsUnbuiltReceiptCacheRowsOnError(t *testing.T) {
+func TestProduceUnalignedKeepsReceiptCacheRowsOnError(t *testing.T) {
 	const stepSize, filesEnd, stateEnd = 10, 10, 40
 	schema := statecfg.Schema
 	t.Cleanup(func() { statecfg.Schema = schema })

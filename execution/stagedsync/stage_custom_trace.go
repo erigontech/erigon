@@ -155,7 +155,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	})
 }
 
-// produceUnaligned runs produce with the lists it re-derives unaligned, and realigns them only when it succeeds:
+// produceUnaligned runs produce with the lists it re-derives unaligned, and aligns them again only when it succeeds:
 // after an error their rows may not all be in files yet, and an aligned receipt cache is pruned past them.
 func produceUnaligned(agg *dbstate.Aggregator, lists Produce, produce func() error) error {
 	realign := unalignProduced(agg, lists)
