@@ -1142,7 +1142,7 @@ func (e *EngineServer) HandleNewPayload(
 	headerNumber := header.Number.Uint64()
 	headerHash := block.Hash()
 
-	e.logger.Info(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
+	defer e.logger.Info(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
 
 	if headerNumber == 0 {
 		return nil, errors.New("new payload cannot be used for genesis")
