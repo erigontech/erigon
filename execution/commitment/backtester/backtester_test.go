@@ -65,12 +65,21 @@ func TestBacktestBlockStopsProfilersOnFailedFold(t *testing.T) {
 	idx, err := integrity.NewChangedKeysPerBlockIdx(t.Context(), tx, m.BlockReader, 1, 2, m.Log)
 	require.NoError(t, err)
 
+	// under go test -cpuprofile the runner owns the profiler, and backtestBlock must leave it running
+	cpuProfilerFree := func() bool {
+		if pprof.StartCPUProfile(io.Discard) != nil {
+			return false
+		}
+		pprof.StopCPUProfile()
+		return true
+	}
+	freeBefore := cpuProfilerFree()
+
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	bt := New(m.Log, m.DB, m.BlockReader, t.TempDir())
 	err = bt.backtestBlock(ctx, tx, 1, m.BlockReader.TxnumReader(), t.TempDir(), idx)
 	require.ErrorIs(t, err, context.Canceled)
 
-	require.NoError(t, pprof.StartCPUProfile(io.Discard))
-	pprof.StopCPUProfile()
+	require.Equal(t, freeBefore, cpuProfilerFree())
 }
