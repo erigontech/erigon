@@ -19,6 +19,7 @@ package logging
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -226,7 +227,7 @@ func initSeparatedLogging(
 	if consoleJson {
 		consoleHandler = log.LvlFilterHandler(consoleLevel, log.StreamHandler(os.Stderr, log.JsonFormat()))
 	} else {
-		consoleHandler = log.LvlFilterHandler(consoleLevel, log.StderrHandler)
+		consoleHandler = log.LvlFilterHandler(consoleLevel, log.StreamHandler(io.Discard, log.TerminalFormatNoColor()))
 	}
 	logger.SetHandler(consoleHandler)
 
