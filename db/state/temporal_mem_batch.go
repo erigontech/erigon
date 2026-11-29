@@ -41,6 +41,15 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
+// stubFlushSkip drops history ("hist", "commhist") or inverted-index ("ii") writes at flush; measurement only (probe).
+var stubFlushSkip = func() map[string]bool {
+	m := map[string]bool{}
+	for _, v := range dbg.EnvStrings("STUB_FLUSH_SKIP", ",", nil) {
+		m[v] = true
+	}
+	return m
+}()
+
 type dataWithTxNum struct {
 	data  []byte
 	txNum uint64
@@ -1092,6 +1101,10 @@ func flushWriterLists(ctx context.Context, tx kv.RwTx, ds *[kv.DomainLen][]*Doma
 		if w == nil {
 			continue
 		}
+		if stubFlushSkip["ii"] {
+			w.close()
+			continue
+		}
 		if err := w.Flush(ctx, tx); err != nil {
 			return err
 		}
@@ -1107,7 +1120,7 @@ func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWri
 	keep := newKeepRetainedHistory(keepHistoryBelowTxNum)
 	t := time.Now()
 	for _, w := range slices.Backward(ws) {
-		if w.discard {
+		if w.discard || stubFlushSkip["hist"] || (name == "commitment" && stubFlushSkip["commhist"]) {
 			continue
 		}
 		if err := w.h.flush(ctx, tx, keep); err != nil {

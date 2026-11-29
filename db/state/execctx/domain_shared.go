@@ -1140,7 +1140,9 @@ func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 		}
 	}
 	fsT2 := time.Now()
-	defer func() { dbg.FcuSplitAdd("sdPending", fsT1.Sub(fsT0), "sdOverlay", fsT2.Sub(fsT1), "sdMem", time.Since(fsT2)) }()
+	defer func() {
+		dbg.FcuSplitAdd("sdPending", fsT1.Sub(fsT0), "sdOverlay", fsT2.Sub(fsT1), "sdMem", time.Since(fsT2))
+	}()
 	return sd.mem.Flush(ctx, tx, opts...)
 }
 
