@@ -48,10 +48,11 @@ func (f *ForkChoiceStore) OnAttesterSlashing(ctx context.Context, attesterSlashi
 		return err
 	}
 	validateKnown := serviceinterface.IsAPISubmission(ctx)
-	if pooled, known := f.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(attesterSlashing)); known &&
-		(!validateKnown || sameAttesterSlashing(pooled, attesterSlashing)) {
+	pooled, known := f.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(attesterSlashing))
+	if known && !validateKnown {
 		return ErrIgnore
 	}
+	skipSignatures := test || (known && sameAttesterSlashing(pooled, attesterSlashing))
 	f.mu.Lock()
 	defer f.drainQueuedWork()
 	defer f.mu.Unlock()
@@ -61,15 +62,15 @@ func (f *ForkChoiceStore) OnAttesterSlashing(ctx context.Context, attesterSlashi
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test, validateKnown)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, skipSignatures, validateKnown)
 	}
 
 	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test, validateKnown)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, skipSignatures, validateKnown)
 	})
 }
 
-func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test, validateKnown bool) error {
+func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, skipSignatures, validateKnown bool) error {
 	// Check if this attestation is even slashable.
 	attestation1 := attesterSlashing.Attestation_1
 	attestation2 := attesterSlashing.Attestation_2
@@ -111,7 +112,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 		return fmt.Errorf("unable to get the domain: %w", err)
 	}
 
-	if !test {
+	if !skipSignatures {
 		// Verify validity of slashings (1)
 		signingRoot, err := fork.ComputeSigningRoot(attestation1.Data, domain1)
 		if err != nil {
@@ -166,8 +167,9 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 	return nil
 }
 
-// sameAttesterSlashing reports whether submitted equals a pooled slashing. Only fully validated
-// slashings enter the pool, so an equal copy needs no second validation.
+// sameAttesterSlashing reports whether submitted equals a pooled slashing. Only slashings with
+// verified signatures enter the pool, and signature validity does not depend on the head state, so
+// an equal copy needs no second signature check; the state checks still apply.
 func sameAttesterSlashing(pooled, submitted *cltypes.AttesterSlashing) bool {
 	pooledRoot, err := pooled.HashSSZ()
 	if err != nil {

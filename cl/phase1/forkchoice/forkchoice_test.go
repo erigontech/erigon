@@ -1580,25 +1580,49 @@ func TestOnAttesterSlashingIgnoresMissingJustifiedStateWhileSyncing(t *testing.T
 	}
 }
 
-func TestOnAttesterSlashingIgnoresIdenticalPooledAPISubmission(t *testing.T) {
+func TestOnAttesterSlashingChecksPooledAPISubmissionAgainstState(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{
-		forkGraph:         &getFinalizedExecutionHashForkGraph{},
-		operationsPool:    pool.NewOperationsPool(&cfg),
-		syncedDataManager: synced_data.NewSyncedDataManager(&cfg, true),
-	}
-	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{1}})
-	_, _, pooled := attesterSlashingFixture(t, false)
-	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(pooled), pooled)
+	root := common.Hash{1}
 	apiCtx := serviceinterface.WithAPISubmission(t.Context())
+	for _, tc := range []struct {
+		name       string
+		allSlashed bool
+		noState    bool
+		tamper     bool
+		wantErr    error
+		wantMsg    string
+	}{
+		{name: "identical copy skips signature checks", wantErr: ErrIgnore},
+		{name: "identical copy after its validators are slashed", allSlashed: true, wantMsg: "no slashable validators in intersection"},
+		{name: "changed data with pooled signatures", tamper: true, wantMsg: "error while validating signature"},
+		{name: "identical copy without a state", noState: true, wantErr: synced_data.ErrNotSynced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, pooled := attesterSlashingFixture(t, tc.allSlashed)
+			graph := &getFinalizedExecutionHashForkGraph{states: map[common.Hash]*state.CachingBeaconState{root: s}}
+			if tc.noState {
+				graph.states = nil
+			}
+			store.forkGraph = graph
+			store.syncedDataManager = synced_data.NewSyncedDataManager(&cfg, true)
+			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
+			store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(pooled), pooled)
+			store.setUnequivocating(0)
+			store.setUnequivocating(1)
 
-	_, _, identical := attesterSlashingFixture(t, false)
-	require.ErrorIs(t, store.OnAttesterSlashing(apiCtx, identical, false), ErrIgnore)
-
-	_, _, tampered := attesterSlashingFixture(t, false)
-	tampered.Attestation_2.Data.Slot = 1
-	require.Equal(t, pool.ComputeKeyForAttesterSlashing(pooled), pool.ComputeKeyForAttesterSlashing(tampered))
-	require.ErrorIs(t, store.OnAttesterSlashing(apiCtx, tampered, false), synced_data.ErrNotSynced)
+			_, _, submitted := attesterSlashingFixture(t, tc.allSlashed)
+			if tc.tamper {
+				submitted.Attestation_2.Data.Slot = 1
+				require.Equal(t, pool.ComputeKeyForAttesterSlashing(pooled), pool.ComputeKeyForAttesterSlashing(submitted))
+			}
+			err := store.OnAttesterSlashing(apiCtx, submitted, false)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantMsg)
+		})
+	}
 }
 
 func TestOnAttesterSlashingRejectsInvalidSlashingWhileSyncing(t *testing.T) {
