@@ -26,11 +26,13 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 	"unsafe"
 
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -979,12 +981,28 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 // ahead of MDBX. Holds every domain read lock: writers must not change the batch
 // before the callbacks run, while readers of a published batch keep going.
 func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
+	fsT0 := time.Now()
 	sd.rlockAllDomains()
 	defer sd.runlockAllDomains()
+	if dbg.FcuSplitArmed() {
+		n := [kv.DomainLen]int{}
+		for d := range sd.latest {
+			for i := range sd.latest[d] {
+				n[d] += len(sd.latest[d][i].m)
+			}
+		}
+		for i := range sd.storage {
+			n[kv.StorageDomain] += sd.storage[i].Len()
+		}
+		dbg.FcuSplitAdd("memLock", time.Since(fsT0), "nAcc", n[kv.AccountsDomain], "nSto", n[kv.StorageDomain], "nCode", n[kv.CodeDomain], "nComm", n[kv.CommitmentDomain],
+			"pastW", len(sd.pastDomainWriters[kv.AccountsDomain]), "preUnwW", len(sd.preUnwindDomainWriters[kv.AccountsDomain]))
+	}
+	fsT0 = time.Now()
 
 	if err := flushWriterLists(ctx, tx, &sd.preUnwindDomainWriters, sd.preUnwindIIWriters, 0); err != nil {
 		return err
 	}
+	fsT1 := time.Now()
 	if sd.unwindChangesetRaw != nil {
 		for domain := range sd.unwindChangesetRaw {
 			slices.SortFunc(sd.unwindChangesetRaw[domain], func(a, b kv.DomainEntryDiff) int {
@@ -995,17 +1013,22 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 			return err
 		}
 	}
+	fsT2 := time.Now()
 	if err := sd.flushDiffSet(ctx, tx); err != nil {
 		return err
 	}
+	fsT3 := time.Now()
 	if err := sd.flushWriters(ctx, tx); err != nil {
 		return err
 	}
+	fsT4 := time.Now()
 	// PlainStateVersion advances here with the domain writes; metadata overlays
 	// must not advance it independently.
 	if _, err := rawdb.IncrementStateVersion(tx); err != nil {
 		return fmt.Errorf("can't write plain state version: %w", err)
 	}
+	defer func(t time.Time) { dbg.FcuSplitAdd("memCallbacks", time.Since(t)) }(time.Now())
+	dbg.FcuSplitAdd("memPreUnw", fsT1.Sub(fsT0), "memUnwind", fsT2.Sub(fsT1), "memDiffset", fsT3.Sub(fsT2), "memWriters", fsT4.Sub(fsT3), "memStateVer", time.Since(fsT4))
 
 	if len(opts) > 0 {
 		var cfg kv.FlushConfig
@@ -1055,13 +1078,16 @@ func (sd *TemporalMemBatch) flushDiffSet(_ context.Context, tx kv.RwTx) error {
 func flushWriterLists(ctx context.Context, tx kv.RwTx, ds *[kv.DomainLen][]*DomainBufferedWriter, iis []*InvertedIndexBufferedWriter, keepHistoryBelowTxNum uint64) error {
 	aggTx := AggTx(tx)
 	for di, ws := range ds {
-		if err := flushDomainWriters(ctx, tx, ws, keepHistoryBelowTxNum); err != nil {
+		t := time.Now()
+		if err := flushDomainWriters(ctx, tx, ws, keepHistoryBelowTxNum, kv.Domain(di).String()); err != nil {
 			return err
 		}
 		if len(ws) > 0 {
 			aggTx.d[di].closeValsCursor() // TODO: why?
+			dbg.FcuSplitAdd("w_"+kv.Domain(di).String(), time.Since(t))
 		}
 	}
+	t := time.Now()
 	for _, w := range iis {
 		if w == nil {
 			continue
@@ -1071,11 +1097,15 @@ func flushWriterLists(ctx context.Context, tx kv.RwTx, ds *[kv.DomainLen][]*Doma
 		}
 		w.close()
 	}
+	if len(iis) > 0 {
+		dbg.FcuSplitAdd("w_ii", time.Since(t), "nII", len(iis))
+	}
 	return nil
 }
 
-func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWriter, keepHistoryBelowTxNum uint64) error {
+func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWriter, keepHistoryBelowTxNum uint64, name string) error {
 	keep := newKeepRetainedHistory(keepHistoryBelowTxNum)
+	t := time.Now()
 	for _, w := range slices.Backward(ws) {
 		if w.discard {
 			continue
@@ -1083,6 +1113,9 @@ func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWri
 		if err := w.h.flush(ctx, tx, keep); err != nil {
 			return err
 		}
+	}
+	if len(ws) > 0 {
+		dbg.FcuSplitAdd("h_"+name, time.Since(t))
 	}
 	for _, w := range ws {
 		if !w.discard {

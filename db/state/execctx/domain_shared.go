@@ -1125,6 +1125,7 @@ func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 
 func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
 	defer sd.visibleEnds.reset()
+	fsT0 := time.Now()
 	if sd.sdCtx.HasPendingUpdate() {
 		if ttx, ok := tx.(kv.TemporalTx); ok {
 			if err := sd.FlushPendingUpdates(ttx); err != nil {
@@ -1132,11 +1133,14 @@ func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 			}
 		}
 	}
+	fsT1 := time.Now()
 	if overlay := sd.blockOverlay.Load(); overlay != nil {
 		if err := overlay.Flush(ctx, tx); err != nil {
 			return err
 		}
 	}
+	fsT2 := time.Now()
+	defer func() { dbg.FcuSplitAdd("sdPending", fsT1.Sub(fsT0), "sdOverlay", fsT2.Sub(fsT1), "sdMem", time.Since(fsT2)) }()
 	return sd.mem.Flush(ctx, tx, opts...)
 }
 
@@ -1263,12 +1267,15 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 	if sd.stateCache != nil {
 		opts = append(opts, stash(kv.AccountsDomain), stash(kv.StorageDomain), stash(kv.CodeDomain))
 	}
+	fsT0 := time.Now()
 	if err := sd.flushMem(ctx, tx, opts...); err != nil {
 		return err
 	}
+	fsT1 := time.Now()
 	if err := runValidate(); err != nil {
 		return err
 	}
+	fsT2 := time.Now()
 	// Adaptive pin promotions/demotions run on the in-flight (pre-Commit) tx so
 	// the preload sees the just-flushed bytes.
 	if sd.adaptivePinController != nil {
@@ -1315,9 +1322,15 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		return err
 	}
 	viewID := tx.ViewID()
+	fsT3 := time.Now()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	fsT4 := time.Now()
+	defer func() {
+		dbg.FcuSplitAdd("sdFlush", fsT1.Sub(fsT0), "sdValidate", fsT2.Sub(fsT1), "sdPin", fsT3.Sub(fsT2), "sdTxCommit", fsT4.Sub(fsT3), "sdCacheApply", time.Since(fsT4),
+			"nBranchUpd", len(pendingBranches), "nStateUpd", len(pendingState))
+	}()
 	// Reads opened before the commit still see the replaced or unwound branches and may fill them.
 	if sd.branchCache != nil {
 		if sd.cacheUnwind.pending {

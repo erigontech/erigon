@@ -1458,11 +1458,25 @@ func (tx *MdbxTx) Commit() error {
 	}()
 	tx.closeCursors()
 
+	fsT0 := time.Now()
 	tx.CollectMetrics()
+	fsArmed := !tx.readOnly && tx.db.opts.label == dbcfg.ChainDB && dbg.FcuSplitArmed()
+	var fsDirty uint64
+	if fsArmed {
+		if info, err := tx.tx.Info(false); err == nil {
+			fsDirty = info.SpaceDirty
+		}
+	}
+	fsT1 := time.Now()
 
 	latency, err := tx.tx.Commit()
 	if err != nil {
 		return fmt.Errorf("label: %s, %w", tx.db.opts.label, err)
+	}
+	if fsArmed {
+		dbg.FcuSplitAdd("mdbxMetrics", fsT1.Sub(fsT0), "mdbxCall", time.Since(fsT1), "mdbxPrep", latency.Preparation, "mdbxGC", latency.GCWallClock,
+			"mdbxGCcpu", latency.GCCpuTime, "mdbxAudit", latency.Audit, "mdbxWrite", latency.Write, "mdbxSync", latency.Sync, "mdbxEnding", latency.Ending,
+			"mdbxWhole", latency.Whole, "dirtyMB", fsDirty>>20, "gcMajflt", latency.GCDetails.WorkMajflt+latency.GCDetails.SelfMajflt, "gcRsteps", latency.GCDetails.WorkRsteps)
 	}
 
 	if tx.db.opts.metrics {

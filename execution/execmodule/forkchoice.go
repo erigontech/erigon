@@ -459,6 +459,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 
 	defer UpdateForkChoiceDuration(time.Now())
+	fsT0 := time.Now()
+	var fsSetup, fsReply, fsMerge, fsLoop, fsDisp, fsFC, fsHook time.Time
+	fsStopProf := func() {}
+	defer func() { fsStopProf() }()
 	var restoreStateChanges func()
 	// Roll back only uncommitted changes; earlier catch-up commits still need delivery.
 	checkpointStateChanges := func() {
@@ -565,6 +569,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}
 
 	blockHash := originalBlockHash
+	fsSetup = time.Now()
 
 	// Step one, find reconnection point, and mark all of those headers as canonical.
 	fcuHeader, err := e.blockReader.HeaderByHash(ctx, tx, originalBlockHash)
@@ -729,11 +734,14 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				ValidationError: validationError,
 			}, false)
 			e.logHeadUpdated(blockHash, fcuHeader, 0, "head validated", false)
+			fsReply = time.Now()
+			fsStopProf = fcuProfile(fcuHeader.Number.Uint64())
 		}
 		if err := e.forkValidator.MergeExtendingFork(ctx, tx, currentContext, e.accum); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 		rawdb.WriteHeadBlockHash(tx, blockHash)
+		fsMerge = time.Now()
 	}
 	// Run the forkchoice.
 	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
@@ -805,6 +813,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return newTx, freshSD, nil
 		},
 	})
+	fsLoop = time.Now()
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
@@ -919,7 +928,13 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		// Flush + commit: pass the outer roTx so it gets released between
 		// Flush and Commit, so the commit sees openTxs=1 in MDBX.
 		persistStart := time.Now()
+		fsDisp = persistStart
+		dbg.FcuSplitArm()
 		commitTimings, err := e.runForkchoiceFlushCommit(currentContext, roTx)
+		fsKV := dbg.FcuSplitTake()
+		fsFC = time.Now()
+		fsStopProf()
+		fsStopProf = func() {}
 		if err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
@@ -934,6 +949,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}
 		}
 		persist := time.Since(persistStart)
+		fsHook = time.Now()
+		e.logger.Info("[fcu-split]", append([]any{"blk", headNum, "gas", fcuHeader.GasUsed, "t0Us", fsT0.UnixMicro(), "setup", fsDur(fsT0, fsSetup), "toReply", fsDur(fsSetup, fsReply),
+			"merge", fsDur(fsReply, fsMerge), "runloop", fsDur(fsMerge, fsLoop), "dispatch", fsDur(fsLoop, fsDisp), "flushcommit", fsDur(fsDisp, fsFC), "hook", fsDur(fsFC, fsHook),
+			"fromReply", fsDur(fsReply, fsHook), "total", fsHook.Sub(fsT0)}, fsKV...)...)
 		e.observeStateTransition(ctx, StateTransitionCommitComplete)
 
 		// Prune: background by default (fcuBackgroundPrune=true). RunPrune
@@ -1053,16 +1072,20 @@ func (e *ExecModule) dispatchNotificationsFromOverlay(ctx context.Context, sd *e
 func (e *ExecModule) runForkchoiceFlushCommit(sd *execctx.SharedDomains, roTxToCloseBeforeCommit kv.TemporalTx) ([]any, error) {
 	timings := make([]any, 0, 2)
 
+	fsT0 := time.Now()
 	rwTx, err := e.db.BeginTemporalRw(e.backgroundCtx)
 	if err != nil {
 		return nil, fmt.Errorf("fcu flush+commit: begin rw: %w", err)
 	}
 	defer rwTx.Rollback()
+	fsT1 := time.Now()
 	// Release the read snapshot before committing — Commit doesn't read it.
 	if roTxToCloseBeforeCommit != nil {
 		roTxToCloseBeforeCommit.Rollback()
 	}
 	flushStart := time.Now()
+	dbg.FcuSplitAdd("beginRw", fsT1.Sub(fsT0), "roClose", flushStart.Sub(fsT1))
+	defer func() { dbg.FcuSplitAdd("sdCommitAll", time.Since(flushStart)) }()
 	if err := sd.Commit(e.backgroundCtx, rwTx, func(kv.RwTx) error {
 		e.observeStateTransition(e.backgroundCtx, StateTransitionCommitReady)
 		return nil
