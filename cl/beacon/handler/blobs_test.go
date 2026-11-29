@@ -117,8 +117,8 @@ func TestGetBlobsReturnsCommitmentOrder(t *testing.T) {
 }
 
 func TestGetBlobsRepeatedCommitmentReturnsFirstMatchingBlob(t *testing.T) {
-	// beacon-APIs#676: one blob per requested versioned hash, in the order of
-	// the first occurrence of its commitment, also when the block repeats it.
+	// One blob per requested versioned hash, in the order of the first
+	// occurrence of its commitment, also when the block repeats it.
 	f := setupBlobsTestWithCommitments(t, []cltypes.KZGCommitment{{69}, {1}, {69}})
 	require.Equal(t, f.versionedHashes[0], f.versionedHashes[2])
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
