@@ -270,6 +270,7 @@ func (b *BeaconRpcP2P) SendExecutionPayloadEnvelopesByRootReq(ctx context.Contex
 }
 
 func (b *BeaconRpcP2P) decodeExecutionPayloadEnvelopes(ctx context.Context, requestKind, pid string, responsePacket []responseData, responseErr error) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+	b.banOversizedResponse(ctx, pid, responseErr)
 	if responseErr != nil && len(responsePacket) == 0 {
 		return nil, responseErr
 	}
@@ -414,7 +415,8 @@ func (b *BeaconRpcP2P) banPeer(ctx context.Context, pid string) {
 	}
 }
 
-// banOversizedResponse is for requests whose callers do not ban on an invalid response themselves.
+// banOversizedResponse bans a peer that answered with more chunks than requested or a chunk larger than the item. The
+// parser's own ban is skipped when few peers are connected.
 func (b *BeaconRpcP2P) banOversizedResponse(ctx context.Context, pid string, err error) {
 	if errors.Is(err, errTooManyChunks) || errors.Is(err, errChunkTooLarge) {
 		b.BanPeerForInvalidData(ctx, pid)

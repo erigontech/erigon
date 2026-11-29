@@ -594,6 +594,7 @@ func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T)
 	require.Len(t, envelopes, 1)
 	require.Equal(t, "malicious-peer", pid)
 	require.Equal(t, pid, sentinel.softBannedPeer)
+	require.Equal(t, pid, sentinel.bannedPeer)
 }
 
 func TestExecutionPayloadEnvelopesByRangeRejectsOnlyOverflowingRanges(t *testing.T) {
@@ -710,9 +711,10 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 			return client.SendExecutionPayloadEnvelopesByRootReq(context.Background(), [][32]byte{{1}})
 		},
 	} {
+		sentinel := &blockResponseSentinel{response: response.Bytes()}
 		client := &BeaconRpcP2P{
 			ctx:          context.Background(),
-			sentinel:     &blockResponseSentinel{response: response.Bytes()},
+			sentinel:     sentinel,
 			beaconConfig: &cfg,
 			ethClock:     clock,
 		}
@@ -721,6 +723,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 		require.ErrorIs(t, err, ErrInvalidResponse)
 		require.Empty(t, envelopes)
 		require.Equal(t, "malicious-peer", pid)
+		require.Equal(t, pid, sentinel.bannedPeer, "the ban must not depend on the grace threshold or the caller")
 	}
 }
 
@@ -835,6 +838,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectExcessResponseChunks(t *testing.T
 		require.NotNil(t, envelopes[0].Message)
 		require.Equal(t, "malicious-peer", pid)
 		require.Equal(t, pid, sentinel.softBannedPeer)
+		require.Equal(t, pid, sentinel.bannedPeer)
 		require.Empty(t, sentinel.rewardedPeers, "a decoded prefix of an invalid answer earns no reward")
 	}
 }
