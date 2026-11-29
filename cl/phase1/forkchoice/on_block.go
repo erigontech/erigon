@@ -303,6 +303,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	startEngine := time.Now()
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
 	var overlap *blockImportOverlap
+	payloadValidated := false
 	overlapResult := ""
 	overlapSettled := false
 	if blockVersion < clparams.GloasVersion {
@@ -448,8 +449,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				return invalidBlockError(errors.New("execution payload is invalid"))
 			case execution_client.PayloadStatusValidated:
 				log.Trace("OnBlock: block is validated", "block", common.Hash(blockRoot))
-				// remove from optimistic candidate
-				f.optimisticStore.ValidateBlock(blockRoot, block.Block, f.blockParent)
+				// The optimistic store is updated only once the block is imported: until the state
+				// transition checks the payload's parent hash, the payload may build on another
+				// execution block than the payload of ParentRoot.
+				payloadValidated = true
 			}
 			if err != nil {
 				return fmt.Errorf("newPayload failed: %w", err)
@@ -544,6 +547,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	}
+	if payloadValidated && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		// PreValidated means a block with this root already passed the state transition.
+		f.optimisticStore.ValidateBlock(blockRoot, block.Block, f.blockParent)
 	}
 	switch status {
 	case fork_graph.PreValidated:

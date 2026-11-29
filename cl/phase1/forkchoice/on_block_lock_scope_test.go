@@ -976,3 +976,42 @@ func TestOnBlockUpdatesValidatorsCustodyWithoutForkChoiceLock(t *testing.T) {
 
 	require.NoError(t, store.OnBlock(context.Background(), block, false, true, false))
 }
+
+// A VALID newPayload says nothing about the beacon block: its payload may build on another
+// execution block than the payload of ParentRoot, which only the state transition checks. The
+// optimistic ancestors are validated only once the block passed the state transition.
+func TestOnBlockValidatesOptimisticAncestorsOnlyAfterImport(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		corrupt    bool
+		optimistic bool
+	}{
+		{name: "imported", optimistic: false},
+		{name: "fails the state transition", corrupt: true, optimistic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, _, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+			close(releaseEL)
+			store, block := buildExAnteStorePendingLast(t, engine)
+			parentRoot := block.Block.ParentRoot
+			parent, ok := store.forkGraph.GetBlock(parentRoot)
+			require.True(t, ok)
+			require.NoError(t, store.optimisticStore.AddOptimisticCandidate(parentRoot, parent.Block))
+			require.True(t, store.IsRootOptimistic(parentRoot))
+			if tc.corrupt {
+				// The fixture states are pre-merge, so the transition skips the parent hash check.
+				// A broken proposer signature fails the transition after the VALID verdict instead.
+				block.Block.StateRoot = common.HexToHash("0xfeed")
+			}
+
+			err := store.OnBlock(context.Background(), block, true, true, false)
+			if tc.corrupt {
+				require.ErrorContains(t, err, "invalid block signature")
+				requireBlockNotAdded(t, store, block)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.optimistic, store.IsRootOptimistic(parentRoot))
+		})
+	}
+}
