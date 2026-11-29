@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -232,4 +233,34 @@ func createTestDiffSet(tb testing.TB, numAccounts, numStorage, numCode, numCommi
 	}
 
 	return diffSet
+}
+
+func TestReadDiffSetHashes(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.Root()), dirs.Chaindata).PageSize(ethconfig.DefaultChainDBPageSize).MustOpen()
+	t.Cleanup(db.Close)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	write := func(number uint64, hash common.Hash, keys int) {
+		cs := &changeset.StateChangeSet{}
+		for i := range keys {
+			cs.Diffs[kv.AccountsDomain].DomainUpdate(binary.BigEndian.AppendUint64(make([]byte, 12), uint64(i)), kv.Step(0), nil)
+		}
+		require.NoError(t, changeset.WriteDiffSet(tx, number, hash, cs))
+	}
+	multiChunk, oneChunk := common.Hash{0x01}, common.Hash{0xff}
+	write(4, common.Hash{0x04}, 1)
+	write(5, multiChunk, 500)
+	write(5, oneChunk, 1)
+	write(6, common.Hash{0x06}, 1)
+
+	hashes, err := changeset.ReadDiffSetHashes(tx, 5)
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{multiChunk, oneChunk}, hashes)
+
+	hashes, err = changeset.ReadDiffSetHashes(tx, 7)
+	require.NoError(t, err)
+	require.Empty(t, hashes)
 }

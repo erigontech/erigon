@@ -353,3 +353,86 @@ func TestUnwindExec3TopDiffsetOnlyInParentMemory(t *testing.T) {
 	require.True(t, acc.HasAccountChange(top))
 	require.True(t, acc.HasAccountChange(executed))
 }
+
+func TestUnwindExec3TopNoCanonicalNoDiffsetErrors(t *testing.T) {
+	tx, doms, br := newUnwindTx(t, 11)
+	parent := writeBlock(t, tx, common.Hash{}, 10, 0x0a, &common.Address{0x0a})
+	writeBlock(t, tx, parent, 11, 0x0b, nil)
+
+	_, err := unwindTo(t, tx, doms, br, 9, 11)
+	require.ErrorContains(t, err, "missing diffset for executed block 11")
+}
+
+func saveInMemory(t *testing.T, doms *execctx.SharedDomains, parent common.Hash, number uint64, root byte, touched common.Address) common.Hash {
+	t.Helper()
+	header := makeHeader(number, common.Hash{root})
+	header.ParentHash = parent
+	cs := &changeset.StateChangeSet{}
+	cs.Diffs[kv.AccountsDomain].DomainUpdate(touched[:], kv.Step(0), nil)
+	doms.SavePastChangesetAccumulator(header.Hash(), number, cs)
+	return header.Hash()
+}
+
+// Block 11 has its diffset only in the unflushed SharedDomains, block 10 only in the database.
+func TestUnwindExec3AcrossFlushBoundary(t *testing.T) {
+	flushed, unflushed := common.Address{0x0a}, common.Address{0x0b}
+	for _, canonical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canonical=%t", canonical), func(t *testing.T) {
+			tx, doms, br := newUnwindTx(t, 11)
+			base := writeBlock(t, tx, common.Hash{}, 9, 0x09, nil)
+			flushedHash := writeBlock(t, tx, base, 10, 0x0a, &flushed)
+			header := makeHeader(11, common.Hash{0x0b})
+			header.ParentHash = flushedHash
+			require.NoError(t, rawdb.WriteHeader(tx, header))
+			saveInMemory(t, doms, flushedHash, 11, 0x0b, unflushed)
+			if canonical {
+				require.NoError(t, rawdb.WriteCanonicalHash(tx, flushedHash, 10))
+				require.NoError(t, rawdb.WriteCanonicalHash(tx, header.Hash(), 11))
+			}
+
+			acc, err := unwindTo(t, tx, doms, br, 9, 11)
+			require.NoError(t, err)
+			require.True(t, acc.HasAccountChange(unflushed))
+			require.True(t, acc.HasAccountChange(flushed))
+		})
+	}
+}
+
+func TestUnwindExec3TopNoCanonicalSameDiffsetInMemoryAndDB(t *testing.T) {
+	tx, doms, br := newUnwindTx(t, 11)
+	top := common.Address{0x0b}
+	topHash := writeBlock(t, tx, common.Hash{}, 11, 0x0b, &top)
+	require.Equal(t, topHash, saveInMemory(t, doms, common.Hash{}, 11, 0x0b, top))
+
+	acc, err := unwindTo(t, tx, doms, br, 10, 11)
+	require.NoError(t, err)
+	require.True(t, acc.HasAccountChange(top))
+}
+
+func TestUnwindExec3TopNoCanonicalMemoryAndDBDiffer(t *testing.T) {
+	tx, doms, br := newUnwindTx(t, 11)
+	writeBlock(t, tx, common.Hash{}, 11, 0x0a, &common.Address{0x0a})
+	saveInMemory(t, doms, common.Hash{}, 11, 0x0b, common.Address{0x0b})
+
+	_, err := unwindTo(t, tx, doms, br, 10, 11)
+	require.ErrorContains(t, err, "diffsets ambiguous for: 11")
+}
+
+// Block 11 has a diffset but no header, so the parent of block 11 is unknown.
+func TestUnwindExec3MissingHeaderMidChain(t *testing.T) {
+	tx, doms, br := newUnwindTx(t, 12)
+	touched := common.Address{0x0a}
+	base := writeBlock(t, tx, common.Hash{}, 9, 0x09, nil)
+	h10 := writeBlock(t, tx, base, 10, 0x0a, &touched)
+	header11 := makeHeader(11, common.Hash{0x0b})
+	header11.ParentHash = h10
+	cs := &changeset.StateChangeSet{}
+	cs.Diffs[kv.AccountsDomain].DomainUpdate(touched[:], kv.Step(0), nil)
+	require.NoError(t, changeset.WriteDiffSet(tx, 11, header11.Hash(), cs))
+	h12 := writeBlock(t, tx, header11.Hash(), 12, 0x0c, &touched)
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, h12, 12))
+
+	_, err := unwindTo(t, tx, doms, br, 9, 12)
+	require.ErrorContains(t, err, "missing header of executed block 11")
+	require.Equal(t, uint64(12*3+2), doms.TxNum(), "a failed unwind must not move the state boundary")
+}
