@@ -508,18 +508,15 @@ func (s *blockResponseSentinel) BanPeerForInvalidData(_ context.Context, peer *s
 
 func excessChunksClient(t *testing.T) (*BeaconRpcP2P, *blockResponseSentinel) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
-	cfg.InitializeForkSchedule()
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
-	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
-	require.NoError(t, err)
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
+	client, digest := testClient(t, clparams.GloasVersion)
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(client.beaconConfig)}
 	var response bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
 	require.NoError(t, response.WriteByte(0))
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
 	sentinel := &blockResponseSentinel{response: response.Bytes()}
-	return &BeaconRpcP2P{ctx: t.Context(), sentinel: sentinel, beaconConfig: &cfg, ethClock: clock}, sentinel
+	client.sentinel = sentinel
+	return client, sentinel
 }
 
 func TestBlocksByRangeRejectsMoreChunksThanRequested(t *testing.T) {
@@ -720,7 +717,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 			ethClock:     clock,
 		}
 		envelopes, pid, err := request(client)
-		require.ErrorContains(t, err, "exceeds the item size")
+		require.ErrorIs(t, err, errChunkTooLarge)
 		require.ErrorIs(t, err, ErrInvalidResponse)
 		require.Empty(t, envelopes)
 		require.Equal(t, "malicious-peer", pid)

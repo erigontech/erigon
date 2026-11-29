@@ -50,9 +50,13 @@ const reqRespFallbackTimeout = 30 * time.Second
 // Prefer v2 but accept v1 for peers that haven't upgraded yet.
 var blocksByRangeTopic = communication.BeaconBlocksByRangeProtocolV2 + "," + communication.BeaconBlocksByRangeProtocolV1
 
+// maxChunkBytes is MAX_PAYLOAD_SIZE, the bound of every response chunk.
+const maxChunkBytes = int(clparams.MaxPayloadSize)
+
 var (
 	ErrInvalidResponse             = errors.New("invalid peer response")
 	errTooManyChunks               = errors.New("response contains more chunks than requested")
+	errChunkTooLarge               = errors.New("response chunk is larger than the requested item")
 	errBlockForkSchemaSlotMismatch = errors.New("block schema fork disagrees with the fork implied by its slot")
 )
 
@@ -63,7 +67,7 @@ func blobSidecarRawBytes() int { return (&cltypes.BlobSidecar{}).EncodingSizeSSZ
 // cells plus their commitments/proofs, with slack for the header and inclusion proof.
 func (b *BeaconRpcP2P) columnSidecarRawBytes() int {
 	maxBlobs := b.beaconConfig.MaxBlobsPerBlockUpperBound()
-	return int(maxBlobs)*(cltypes.BytesPerCell+96) + 512
+	return min(int(maxBlobs)*(cltypes.BytesPerCell+96)+512, maxChunkBytes)
 }
 
 // BeaconRpcP2P represents a beacon chain RPC client.
@@ -104,8 +108,8 @@ func (b *BeaconRpcP2P) MaxRequestPayloads() uint64 {
 }
 
 func (b *BeaconRpcP2P) sendBlocksRequest(ctx context.Context, topic string, reqData []byte, maxChunks uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-	responses, pid, err := b.sendRequest(ctx, topic, reqData, int(clparams.MaxPayloadSize), maxChunks)
-	b.banExcessChunks(ctx, pid, err)
+	responses, pid, err := b.sendRequest(ctx, topic, reqData, maxChunkBytes, maxChunks)
+	b.banOversizedResponse(ctx, pid, err)
 	if err != nil {
 		return nil, pid, err
 	}
@@ -132,7 +136,7 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 
 func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqData []byte, maxChunks uint64) ([]*cltypes.BlobSidecar, string, error) {
 	responses, pid, err := b.sendRequest(ctx, topic, reqData, blobSidecarRawBytes(), maxChunks)
-	b.banExcessChunks(ctx, pid, err)
+	b.banOversizedResponse(ctx, pid, err)
 	if err != nil {
 		return nil, pid, err
 	}
@@ -178,7 +182,7 @@ func (b *BeaconRpcP2P) SendColumnSidecarsByRootIdentifierReqWithSnapshot(
 
 	data := buffer.Bytes()
 	responsePacket, pid, err := b.sendRequestWithPeer(ctx, communication.DataColumnSidecarsByRootProtocolV1, data, pid, b.columnSidecarRawBytes(), requestedColumnCount)
-	b.banExcessChunks(ctx, pid, err)
+	b.banOversizedResponse(ctx, pid, err)
 	if err != nil {
 		return nil, pid, filteredReq, err
 	}
@@ -236,7 +240,7 @@ func (b *BeaconRpcP2P) SendExecutionPayloadEnvelopesByRangeReq(ctx context.Conte
 	}
 
 	responseLimit := min(count, maxRequestPayloads)
-	responsePacket, pid, responseErr := b.sendRequest(ctx, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, buf.Bytes(), int(clparams.MaxPayloadSize), responseLimit)
+	responsePacket, pid, responseErr := b.sendRequest(ctx, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, buf.Bytes(), maxChunkBytes, responseLimit)
 	envelopes, err := b.decodeExecutionPayloadEnvelopes(ctx, "by range", pid, responsePacket, responseErr)
 	return envelopes, pid, err
 }
@@ -260,7 +264,7 @@ func (b *BeaconRpcP2P) SendExecutionPayloadEnvelopesByRootReq(ctx context.Contex
 		return nil, "", err
 	}
 
-	responsePacket, pid, responseErr := b.sendRequest(ctx, communication.ExecutionPayloadEnvelopesByRootProtocolV1, buf.Bytes(), int(clparams.MaxPayloadSize), uint64(len(roots)))
+	responsePacket, pid, responseErr := b.sendRequest(ctx, communication.ExecutionPayloadEnvelopesByRootProtocolV1, buf.Bytes(), maxChunkBytes, uint64(len(roots)))
 	envelopes, err := b.decodeExecutionPayloadEnvelopes(ctx, "by root", pid, responsePacket, responseErr)
 	return envelopes, pid, err
 }
@@ -339,8 +343,8 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReqToPeer(ctx context.Context, pid
 	if err != nil {
 		return nil, err
 	}
-	responses, _, err := b.sendRequestWithPeer(ctx, blocksByRangeTopic, data, pid, int(clparams.MaxPayloadSize), count)
-	b.banExcessChunks(ctx, pid, err)
+	responses, _, err := b.sendRequestWithPeer(ctx, blocksByRangeTopic, data, pid, maxChunkBytes, count)
+	b.banOversizedResponse(ctx, pid, err)
 	if err != nil {
 		return nil, err
 	}
@@ -410,9 +414,9 @@ func (b *BeaconRpcP2P) banPeer(ctx context.Context, pid string) {
 	}
 }
 
-// banExcessChunks is for requests whose callers do not ban on an invalid response themselves.
-func (b *BeaconRpcP2P) banExcessChunks(ctx context.Context, pid string, err error) {
-	if errors.Is(err, errTooManyChunks) {
+// banOversizedResponse is for requests whose callers do not ban on an invalid response themselves.
+func (b *BeaconRpcP2P) banOversizedResponse(ctx context.Context, pid string, err error) {
+	if errors.Is(err, errTooManyChunks) || errors.Is(err, errChunkTooLarge) {
 		b.BanPeerForInvalidData(ctx, pid)
 	}
 }
@@ -479,8 +483,8 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: unable to read varint from message prefix: %w", ErrInvalidResponse, err)
 		}
 		if encodedLn > uint64(itemBytes) {
-			b.BanPeerForInvalidData(ctx, message.Peer.Pid)
-			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: chunk of %d bytes exceeds the item size %d", ErrInvalidResponse, encodedLn, itemBytes)
+			b.banPeer(ctx, message.Peer.Pid)
+			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: %w: %d bytes, limit %d", ErrInvalidResponse, errChunkTooLarge, encodedLn, itemBytes)
 		}
 
 		// Read bytes using snappy into a new raw buffer of side encodedLn.
