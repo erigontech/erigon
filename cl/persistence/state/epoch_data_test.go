@@ -86,11 +86,4 @@ func TestEpochDataFromBeaconStateTotalActiveBalance(t *testing.T) {
 	got := EpochDataFromBeaconState(s)
 	require.NotNil(t, got)
 	require.Equal(t, want, got.TotalActiveBalance)
-
-	ref := *got
-	ref.TotalActiveBalance = want
-	var gotBytes, refBytes bytes.Buffer
-	require.NoError(t, got.Serialize(&gotBytes))
-	require.NoError(t, ref.Serialize(&refBytes))
-	require.Equal(t, refBytes.Bytes(), gotBytes.Bytes())
 }

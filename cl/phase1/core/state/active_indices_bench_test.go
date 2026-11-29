@@ -39,8 +39,6 @@ const (
 var (
 	benchStateOnce sync.Once
 	benchState     *state.CachingBeaconState
-	benchSink      any
-	benchIntSink   int
 )
 
 func mainnetSizeState(tb testing.TB) *state.CachingBeaconState {
@@ -69,17 +67,14 @@ func mainnetSizeState(tb testing.TB) *state.CachingBeaconState {
 func BenchmarkActiveIndicesScan(b *testing.B) {
 	s := mainnetSizeState(b)
 	epoch := uint64(benchEpoch)
-	var list any
 	var retained int
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		epoch++
 		active := s.GetActiveValidatorsIndices(epoch)
-		list = active
 		retained = cap(active) * int(unsafe.Sizeof(active[0]))
 	}
-	benchSink = list
 	b.ReportMetric(float64(retained), "retainedB/list")
 }
 
@@ -93,7 +88,6 @@ func BenchmarkShuffleActiveSet(b *testing.B) {
 	for b.Loop() {
 		out = shuffling.ComputeShuffledIndicies(cfg, common.Hash{}, out, active, benchEpoch*cfg.SlotsPerEpoch)
 	}
-	benchIntSink = len(out)
 	b.ReportMetric(float64(len(out))*float64(unsafe.Sizeof(out[0])), "retainedB/list")
 }
 
@@ -118,13 +112,11 @@ func BenchmarkBeaconCommitteesWarm(b *testing.B) {
 		return sum
 	}
 	sumEpoch()
-	var total uint64
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		total += sumEpoch()
+		_ = sumEpoch()
 	}
-	benchIntSink = int(total)
 }
 
 func BenchmarkBeaconProposerIndices(b *testing.B) {
@@ -144,11 +136,9 @@ func BenchmarkBeaconProposerIndices(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				indices, err := s.GetBeaconProposerIndices(benchEpoch)
-				if err != nil {
+				if _, err := s.GetBeaconProposerIndices(benchEpoch); err != nil {
 					b.Fatal(err)
 				}
-				benchSink = indices
 			}
 		})
 	}
@@ -163,10 +153,8 @@ func BenchmarkNextSyncCommitteeIndices(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		indices, err := state.GetNextSyncCommitteeIndices(s)
-		if err != nil {
+		if _, err := state.GetNextSyncCommitteeIndices(s); err != nil {
 			b.Fatal(err)
 		}
-		benchSink = indices
 	}
 }

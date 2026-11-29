@@ -19,7 +19,6 @@ package forkchoice_test
 import (
 	"context"
 	"encoding/binary"
-	"slices"
 	"testing"
 	"time"
 
@@ -151,7 +150,7 @@ func (s *reorgScenario) slotThreeAggregate(t *testing.T) *services.SignedAggrega
 	}
 	signed.SetVersion(clparams.Phase0Version)
 
-	_, attestationRoot, _, err := services.AggregateMessageSignature(s.headState, signed, slices.Clone(members))
+	_, attestationRoot, _, err := services.AggregateMessageSignature(s.headState, signed, members)
 	require.NoError(t, err)
 	memberSignatures := make([][]byte, 0, len(committee))
 	for _, member := range members {
