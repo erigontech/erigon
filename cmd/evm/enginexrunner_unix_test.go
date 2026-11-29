@@ -85,7 +85,7 @@ func TestCollectArgFilesDoesNotOpenFIFO(t *testing.T) {
 	case files := <-done:
 		require.Equal(t, []string{fifo}, files)
 	case <-time.After(5 * time.Second):
-		if w, err := os.OpenFile(fifo, os.O_WRONLY, 0); err == nil {
+		if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			w.Close()
 		}
 		t.Fatal("collectArgFiles opened the FIFO")
