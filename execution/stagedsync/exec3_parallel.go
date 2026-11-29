@@ -1736,7 +1736,7 @@ type blockResult struct {
 	execEndedAt   time.Time
 }
 
-var balCheckOff = dbg.EnvBool("BAL_CHECK_OFF", true)
+var balCheckOff = dbg.EnvBool("BAL_CHECK_OFF", false)
 
 type txResult struct {
 	blockNum              uint64
