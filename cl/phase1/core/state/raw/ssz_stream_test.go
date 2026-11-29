@@ -209,6 +209,24 @@ func TestUnmarshalSSZFromLeavesNoTrailingInput(t *testing.T) {
 	require.Equal(t, 1, r.Len())
 }
 
+type maxReadRecorder struct {
+	r       io.Reader
+	maxRead int
+}
+
+func (m *maxReadRecorder) Read(p []byte) (int, error) {
+	m.maxRead = max(m.maxRead, len(p))
+	return m.r.Read(p)
+}
+
+func TestUnmarshalSSZFromStreamsValidators(t *testing.T) {
+	validators := newTestValidators(300)
+	buf := encodeFake(t, newFakeField(1), validators)
+	r := &maxReadRecorder{r: bytes.NewReader(buf)}
+	require.NoError(t, unmarshalSSZFrom(r, len(buf), 0, newFakeField(), solid.NewValidatorSet(testValidatorLimit)))
+	require.Less(t, r.maxRead, validators.EncodingSizeSSZ())
+}
+
 func TestBeaconStateStreamMatchesSSZ(t *testing.T) {
 	for version := clparams.Phase0Version; version <= clparams.GloasVersion; version++ {
 		t.Run(version.String(), func(t *testing.T) {
