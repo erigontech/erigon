@@ -208,6 +208,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	target := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Target
 	slot := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Slot
 	committeeIndex := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex
+	currentSlot := a.ethClock.GetCurrentSlot()
+	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot, currentSlot) {
+		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+	}
 
 	epoch := slot / a.beaconCfg.SlotsPerEpoch
 	clversion := a.beaconCfg.GetCurrentStateVersion(epoch)
@@ -246,11 +250,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			}
 		}
 		committeeIndex = uint64(indices[0])
-	}
-
-	currentSlot := a.ethClock.GetCurrentSlot()
-	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot, currentSlot) {
-		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	}
 
 	var (

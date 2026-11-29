@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2026 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -24,18 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/common"
 )
 
 // TestInGossipSlotWindow covers the slot window that the attestation and aggregate services share.
 func TestInGossipSlotWindow(t *testing.T) {
-	const genesisTime = 1_000_000
 	const (
 		atDisparity   = 500 * time.Millisecond
 		pastDisparity = 501 * time.Millisecond
 	)
-	netCfg := &clparams.NetworkConfig{AttestationPropagationSlotRange: 32, MaximumGossipClockDisparity: clparams.ConfigDurationMSec(atDisparity)}
 	farFuture := clparams.MainnetBeaconConfig.FarFutureEpoch
 	for _, tc := range []struct {
 		name          string
@@ -89,10 +85,15 @@ func TestInGossipSlotWindow(t *testing.T) {
 			}
 			cfg.FuluForkEpoch = farFuture
 			cfg.GloasForkEpoch = farFuture
-			now := time.Unix(int64(genesisTime+cfg.SecondsPerSlot*tc.nowSlot), 0).Add(tc.nowOffset)
-			clock := eth_clock.NewEthereumClockWithNow(genesisTime, common.Hash{}, &cfg, func() time.Time { return now })
+			clock := clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
 
-			require.Equal(t, tc.inWindow, inGossipSlotWindow(&cfg, netCfg, clock, tc.slot, clock.GetCurrentSlot()))
+			require.Equal(t, tc.inWindow, inGossipSlotWindow(&cfg, aggregateTestNetworkConfig, clock, tc.slot, clock.GetCurrentSlot()))
 		})
 	}
+
+	t.Run("a stale current slot does not widen the window", func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+		require.False(t, inGossipSlotWindow(&cfg, aggregateTestNetworkConfig, clockAtSlot(&cfg, 64, 600*time.Millisecond), 0, 63))
+	})
 }

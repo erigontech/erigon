@@ -50,7 +50,7 @@ func TestAggregateAndProofServiceRejectsMalformedNestedInput(t *testing.T) {
 	cfg.ElectraForkEpoch = 0
 	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 0
-	service := &aggregateAndProofServiceImpl{beaconCfg: &cfg}
+	service := &aggregateAndProofServiceImpl{beaconCfg: &cfg, netCfg: aggregateTestNetworkConfig, ethClock: clockAtSlot(&cfg, 0, 0)}
 
 	tests := []struct {
 		name  string
@@ -291,9 +291,6 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-
 			agg, s := getAggregateAndProofAndState()
 			slot := s.Slot() + test.epochDelta*clparams.MainnetBeaconConfig.SlotsPerEpoch
 			epoch := slot / clparams.MainnetBeaconConfig.SlotsPerEpoch
@@ -313,9 +310,7 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 			require.NotEmpty(t, committee)
 			agg.SignedAggregateAndProof.Message.AggregatorIndex = committee[0]
 
-			clock := eth_clock.NewMockEthereumClock(ctrl)
-			clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
-			aggService.(*aggregateAndProofServiceImpl).ethClock = clock
+			aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, slot, 0)
 
 			require.NoError(t, aggService.ProcessMessage(context.Background(), nil, agg))
 		})
@@ -1715,74 +1710,14 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 			committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
 			require.NoError(t, err)
 			agg.SignedAggregateAndProof.Message.AggregatorIndex = committee[0]
+			if tc.ignored {
+				// The window runs before the fork digest check, so a wrong digest must not change the outcome.
+				agg.SetTopicForkDigest(common.Bytes4{0xde, 0xad, 0xbe, 0xef})
+			}
 
 			err = aggService.ProcessMessage(context.Background(), nil, agg)
 			if !tc.ignored {
 				require.NoError(t, err)
-				return
-			}
-			require.ErrorIs(t, err, ErrIgnore)
-			require.ErrorContains(t, err, "not in propagation range")
-		})
-	}
-}
-
-// TestAggregateAndProofGossipSlotWindow checks that ProcessMessage applies inGossipSlotWindow before and after Electra.
-// TestInGossipSlotWindow covers the window itself.
-func TestAggregateAndProofGossipSlotWindow(t *testing.T) {
-	farFuture := clparams.MainnetBeaconConfig.FarFutureEpoch
-	for _, tc := range []struct {
-		name       string
-		denebEpoch uint64
-		electra    bool
-		slot       uint64
-		nowSlot    uint64
-		nowOffset  time.Duration
-		inWindow   bool
-	}{
-		{name: "capella within range", denebEpoch: farFuture, slot: 288, nowSlot: 320, inWindow: true},
-		{name: "capella previous epoch beyond range", denebEpoch: farFuture, slot: 288, nowSlot: 351},
-		{name: "deneb previous epoch beyond range", slot: 288, nowSlot: 351, inWindow: true},
-		{name: "deneb before genesis", slot: 0, nowOffset: -time.Hour},
-		{name: "electra previous epoch beyond range", electra: true, slot: 288, nowSlot: 351, inWindow: true},
-		{name: "electra two epochs old past disparity", electra: true, slot: 319, nowSlot: 352, nowOffset: 501 * time.Millisecond},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
-			cfg.AltairForkEpoch = 0
-			cfg.BellatrixForkEpoch = 0
-			cfg.CapellaForkEpoch = 0
-			cfg.DenebForkEpoch = tc.denebEpoch
-			cfg.ElectraForkEpoch = farFuture
-			if tc.electra {
-				cfg.ElectraForkEpoch = 0
-			}
-			cfg.FuluForkEpoch = farFuture
-			cfg.GloasForkEpoch = farFuture
-			service, _, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
-			service.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
-
-			aggregate := &solid.Attestation{
-				AggregationBits: solid.BitlistFromBytes([]byte{1, 1}, 2048),
-				Data: &solid.AttestationData{
-					Slot:   tc.slot,
-					Target: solid.Checkpoint{Epoch: tc.slot / cfg.SlotsPerEpoch},
-				},
-			}
-			if tc.electra {
-				aggregate.CommitteeBits = solid.NewBitVector(64)
-				require.NoError(t, aggregate.CommitteeBits.SetBitAt(0, true))
-			}
-			msg := &SignedAggregateAndProofForGossip{
-				SignedAggregateAndProof: &cltypes.SignedAggregateAndProof{Message: &cltypes.AggregateAndProof{Aggregate: aggregate}},
-				ImmediateProcess:        true,
-			}
-
-			err := service.ProcessMessage(context.Background(), nil, msg)
-
-			require.Error(t, err)
-			if tc.inWindow {
-				require.NotContains(t, err.Error(), "not in propagation range")
 				return
 			}
 			require.ErrorIs(t, err, ErrIgnore)

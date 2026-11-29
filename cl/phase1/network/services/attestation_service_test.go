@@ -71,6 +71,13 @@ var (
 	}
 )
 
+// expectClockInGossipWindow lets a mock clock pass inGossipSlotWindow, for tests of the checks after it.
+func expectClockInGossipWindow(clock *eth_clock.MockEthereumClock) {
+	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
+	clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
+	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Unix(0, 0)).AnyTimes()
+}
+
 type attestationTestSuite struct {
 	suite.Suite
 	gomockCtrl      *gomock.Controller
@@ -93,6 +100,7 @@ func (t *attestationTestSuite) SetupTest() {
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.aggregationPool = mockAggregation.NewMockAggregationPool(t.gomockCtrl)
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
+	expectClockInGossipWindow(t.ethClock)
 	t.beaconConfig = &clparams.BeaconChainConfig{
 		SlotsPerEpoch:    mockSlotsPerEpoch,
 		ElectraForkEpoch: 100000,
@@ -119,11 +127,12 @@ func (t *attestationTestSuite) TestAttestationProcessMessage() {
 		msg    *solid.Attestation
 	}
 	tests := []struct {
-		name    string
-		wantErr bool
-		reject  bool
-		mock    func()
-		args    args
+		name        string
+		wantErr     bool
+		reject      bool
+		errContains string
+		mock        func()
+		args        args
 	}{
 		{
 			name: "Test attestation with committee index out of range",
@@ -181,7 +190,8 @@ func (t *attestationTestSuite) TestAttestationProcessMessage() {
 				subnet: common.NewUint64(1),
 				msg:    att,
 			},
-			wantErr: true,
+			wantErr:     true,
+			errContains: "not in propagation range",
 		},
 		{
 			name: "Attestation is aggregated",
@@ -385,6 +395,10 @@ func (t *attestationTestSuite) TestAttestationProcessMessage() {
 			if tt.reject {
 				t.Require().NotErrorIs(err, ErrIgnore)
 			}
+			if tt.errContains != "" {
+				t.Require().ErrorIs(err, ErrIgnore)
+				t.Require().ErrorContains(err, tt.errContains)
+			}
 		} else {
 			t.Require().NoError(err)
 		}
@@ -424,6 +438,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.
 		Ancestors:                make(map[uint64]forkchoice.ForkChoiceNode),
 	}
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
+	expectClockInGossipWindow(t.ethClock)
 	slot := headState.Slot()
 	epoch := slot / cfg.SlotsPerEpoch
 	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch).Times(1)
@@ -1569,6 +1584,7 @@ func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
+	expectClockInGossipWindow(clock)
 	clock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(mockSlot).AnyTimes()
 	processed := make(chan struct{})
@@ -1634,6 +1650,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
+	expectClockInGossipWindow(clock)
 	clock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(mockSlot).AnyTimes()
 	received := make(chan *bls.Signature, 1)
@@ -1681,46 +1698,36 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 // TestAttestationGossipSlotWindow checks that ProcessMessage applies inGossipSlotWindow on both the Attestation and
 // the SingleAttestation path. TestInGossipSlotWindow covers the window itself.
 func (t *attestationTestSuite) TestAttestationGossipSlotWindow() {
-	const (
-		genesisTime = 1_000_000
-		disparity   = 500 * time.Millisecond
-	)
 	farFuture := clparams.MainnetBeaconConfig.FarFutureEpoch
 	for _, tc := range []struct {
-		name       string
-		denebEpoch uint64
-		electra    bool
-		slot       uint64
-		nowSlot    uint64
-		nowOffset  time.Duration
-		inWindow   bool
+		name      string
+		electra   bool
+		slot      uint64
+		nowSlot   uint64
+		nowOffset time.Duration
+		inWindow  bool
 	}{
-		{name: "capella within range", denebEpoch: farFuture, slot: 288, nowSlot: 320, inWindow: true},
-		{name: "capella previous epoch beyond range", denebEpoch: farFuture, slot: 288, nowSlot: 351},
 		{name: "deneb previous epoch beyond range", slot: 288, nowSlot: 351, inWindow: true},
-		{name: "deneb before genesis", slot: 0, nowOffset: -time.Hour},
 		{name: "electra previous epoch beyond range", electra: true, slot: 288, nowSlot: 351, inWindow: true},
-		{name: "electra two epochs old past disparity", electra: true, slot: 319, nowSlot: 352, nowOffset: disparity + time.Millisecond},
+		{name: "electra two epochs old past disparity", electra: true, slot: 319, nowSlot: 352, nowOffset: 501 * time.Millisecond},
 	} {
 		t.Run(tc.name, func() {
 			cfg := clparams.MainnetBeaconConfig
 			cfg.AltairForkEpoch = 0
 			cfg.BellatrixForkEpoch = 0
 			cfg.CapellaForkEpoch = 0
-			cfg.DenebForkEpoch = tc.denebEpoch
+			cfg.DenebForkEpoch = 0
 			cfg.ElectraForkEpoch = farFuture
 			if tc.electra {
 				cfg.ElectraForkEpoch = 0
 			}
 			cfg.FuluForkEpoch = farFuture
 			cfg.GloasForkEpoch = farFuture
-			now := time.Unix(int64(genesisTime+cfg.SecondsPerSlot*tc.nowSlot), 0).Add(tc.nowOffset)
-			clock := eth_clock.NewEthereumClockWithNow(genesisTime, common.Hash{}, &cfg, func() time.Time { return now })
-			netCfg := &clparams.NetworkConfig{AttestationPropagationSlotRange: 32, MaximumGossipClockDisparity: clparams.ConfigDurationMSec(disparity)}
+			clock := clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			verifier := NewBatchSignatureVerifier(ctx, nil)
-			service := NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, clock, t.syncedData, &cfg, netCfg, t.emitters, verifier)
+			service := NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, clock, t.syncedData, &cfg, aggregateTestNetworkConfig, t.emitters, verifier)
 
 			data := *attData
 			data.Slot = tc.slot
@@ -1736,12 +1743,12 @@ func (t *attestationTestSuite) TestAttestationGossipSlotWindow() {
 
 			err := service.ProcessMessage(ctx, common.NewUint64(1), msg)
 
-			t.Require().Error(err)
+			// In the window the next check is the head-state epoch range: the head state is far behind these slots.
+			t.Require().ErrorIs(err, ErrIgnore)
 			if tc.inWindow {
-				t.Require().NotContains(err.Error(), "not in propagation range")
+				t.Require().ErrorContains(err, "too far from attestation epoch")
 				return
 			}
-			t.Require().ErrorIs(err, ErrIgnore)
 			t.Require().ErrorContains(err, "not in propagation range")
 		})
 	}

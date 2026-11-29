@@ -75,21 +75,16 @@ func inGossipSlotWindow(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.
 	if slot > currentSlot+1 {
 		return false
 	}
+	// Before genesis the current slot reads 0, so slot 0 needs the clock too.
+	if slot >= currentSlot && !clock.IsSlotCurrentSlotWithMaximumClockDisparity(slot) {
+		return false
+	}
 	endSlot := slot + netCfg.AttestationPropagationSlotRange + 1
 	if beaconCfg.GetCurrentStateVersion(currentSlot / beaconCfg.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
 		endSlot = (slot/beaconCfg.SlotsPerEpoch + 2) * beaconCfg.SlotsPerEpoch
 	}
-	// Before genesis the current slot reads 0, so in slot 0 only the time comparison below is exact.
-	if currentSlot > 0 && slot <= currentSlot && currentSlot < endSlot {
-		return true
-	}
-	if currentSlot > endSlot {
-		return false
-	}
-	disparity := time.Duration(netCfg.MaximumGossipClockDisparity)
-	now := clock.Now()
-	return !now.Add(disparity).Before(clock.GetSlotTime(slot)) &&
-		!now.Add(-disparity).After(clock.GetSlotTime(endSlot))
+	// The clock widens the future side by its own MAXIMUM_GOSSIP_CLOCK_DISPARITY, the same 500 ms on every network.
+	return !clock.Now().Add(-time.Duration(netCfg.MaximumGossipClockDisparity)).After(clock.GetSlotTime(endSlot))
 }
 
 func beaconCommittee(
