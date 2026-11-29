@@ -188,6 +188,12 @@ func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *ui
 			return ErrIgnore
 		}
 
+		// The aggregation bits are a Bitvector[SYNC_COMMITTEE_SIZE // SYNC_COMMITTEE_SUBNET_COUNT]. Gossip decodes them at that
+		// size, but a Beacon API submission can carry any length.
+		if len(aggregationBits) != int(s.beaconCfg.SyncCommitteeSize/s.beaconCfg.SyncCommitteeSubnetCount/8) {
+			return errors.New("contribution aggregation bits have the wrong length")
+		}
+
 		// [REJECT] The contribution has participants -- that is, any(contribution.aggregation_bits).
 		if bytes.Equal(aggregationBits, make([]byte, len(aggregationBits))) { // check if the aggregation bits are all zeros
 			return errors.New("contribution has no participants")
