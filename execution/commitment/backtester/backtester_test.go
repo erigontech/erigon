@@ -17,13 +17,17 @@
 package backtester
 
 import (
+	"context"
 	"io"
+	"math"
+	"runtime/pprof"
 	"testing"
 
 	"github.com/felixge/fgprof"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -39,4 +43,34 @@ func TestBacktesterMatchesHeaderRootsOnCommitmentV3(t *testing.T) {
 func TestStopFgprofProfileWithoutSamples(t *testing.T) {
 	stop := fgprof.Start(io.Discard, fgprof.FormatPprof)
 	require.NoError(t, stopFgprofProfile(stop))
+}
+
+func TestBacktesterRejectsFromBlockAfterTip(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	statecfg.EnableHistoricalCommitment()
+	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
+
+	bt := New(m.Log, m.DB, m.BlockReader, t.TempDir())
+	err := bt.Run(t.Context(), uint64(chain.Length())+1, math.MaxUint64)
+	require.ErrorContains(t, err, "invalid block range")
+}
+
+func TestBacktestBlockStopsProfilersOnFailedFold(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	statecfg.EnableHistoricalCommitment()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	idx, err := integrity.NewChangedKeysPerBlockIdx(t.Context(), tx, m.BlockReader, 1, 2, m.Log)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	bt := New(m.Log, m.DB, m.BlockReader, t.TempDir())
+	err = bt.backtestBlock(ctx, tx, 1, m.BlockReader.TxnumReader(), t.TempDir(), idx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.NoError(t, pprof.StartCPUProfile(io.Discard))
+	pprof.StopCPUProfile()
 }
