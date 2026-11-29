@@ -391,8 +391,6 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
 						return err
 					}
-					// We only download historical blocks once
-					cfg.hasDownloaded = true
 					stateRoot, err := cfg.state.HashSSZ()
 					if err != nil {
 						return err
@@ -401,22 +399,30 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if err != nil {
 						return err
 					}
+					// We only download historical blocks once
+					cfg.hasDownloaded = true
 					if cfg.state.Slot() == 0 {
 						// Initialize syncedData so Syncing() returns false at genesis.
 						// Without this, the VC gets 503 "beacon node is syncing" forever.
 						if err := cfg.syncedData.OnHeadStateWithBlockRoot(cfg.state, startingRoot); err != nil {
+							cfg.hasDownloaded = false
 							return fmt.Errorf("failed to set genesis head state: %w", err)
 						}
 						// Mark forkchoice as synced so OnAttestation processes attestations.
 						cfg.forkChoice.SetSynced(true)
 						// Write genesis beacon block to DB so block production can find the parent block.
 						if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
+							cfg.hasDownloaded = false
 							return fmt.Errorf("failed to write genesis beacon block: %w", err)
 						}
-						// A genesis start has no block or blob history to download, so both backfills are
-						// already complete. The history download stage is the only other place that marks them.
+						// A genesis start has no block history to download. The history download stage is
+						// the only other place that marks the backfills.
 						cfg.antiquary.NotifyBackfilled()
-						cfg.antiquary.NotifyBlobBackfilled(true)
+						// Blobs are only complete if peers still serve them back to the Deneb fork. A node
+						// that forward-syncs an older chain from slot 0 can't fetch blobs outside the window.
+						if blobHistoryInServeWindow(cfg.beaconCfg, cfg.ethClock.GetCurrentEpoch()) {
+							cfg.antiquary.NotifyBlobBackfilled(true)
+						}
 						cfg.state = nil // Release the state
 						return nil
 					}
@@ -574,6 +580,15 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 			},
 		},
 	}
+}
+
+// blobHistoryInServeWindow reports whether peers still serve blob sidecars for every slot since
+// the Deneb fork, so a node starting from genesis can still fetch all of them.
+func blobHistoryInServeWindow(beaconCfg *clparams.BeaconChainConfig, currentEpoch uint64) bool {
+	if currentEpoch < beaconCfg.DenebForkEpoch {
+		return true
+	}
+	return currentEpoch-beaconCfg.DenebForkEpoch <= beaconCfg.MinEpochsForBlobSidecarsRequests
 }
 
 // writeGenesisBeaconBlock writes a synthetic genesis beacon block to the DB.
