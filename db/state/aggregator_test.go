@@ -700,6 +700,29 @@ func TestAggregator_NotifyOnFilesChange_CarriesBuiltFileNames(t *testing.T) {
 		got)
 }
 
+// A step every domain and index already holds in files builds nothing, and
+// announcing that nothing would trip the authoritative-notification guard.
+// Rebuilding such a step must be a no-op, since a background build can land
+// the step between a caller choosing it and building it.
+func TestAggregator_BuildFiles_AlreadyBuiltStepIsNoop(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+
+	var batches int
+	agg.OnFilesChange(func([]string) { batches++ }, nil)
+
+	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 1, []byte("k0"))
+	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 11, []byte("k1"))
+	require.NoError(t, agg.BuildFiles(asTemporalRoDB(db), 2*stepSize, unboundedFinalityCtx))
+	built := batches
+
+	require.NotPanics(t, func() {
+		require.NoError(t, agg.buildFiles(t.Context(), asTemporalRoDB(db), 0, unboundedFinalityCtx))
+	})
+	require.Equal(t, built, batches, "a build that produced no file must not notify")
+}
+
 // TestAggregator_OpenFolder_NotifiesForFilesLandedByDownloader pins
 // the disk-rescan-notifies-Inventory contract: without a
 // NotifyOnFilesChange fire from OpenFolder, downloader-landed files
