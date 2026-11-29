@@ -60,6 +60,7 @@ type balofProbe struct {
 	firstRun  []atomic.Int64
 	sumRun    []atomic.Int64
 	lastRun   []atomic.Int64
+	firstEnd  []atomic.Int64
 	flush1    []atomic.Int64
 	flushN    []atomic.Int64
 	validated []atomic.Int64
@@ -74,7 +75,7 @@ func (be *blockExecutor) balofInit() {
 	}
 	n := len(be.tasks)
 	p := &balofProbe{pendingEv: make([]atomic.Int32, n), runStart: make([]atomic.Int64, n), firstRun: make([]atomic.Int64, n),
-		sumRun: make([]atomic.Int64, n), lastRun: make([]atomic.Int64, n), flush1: make([]atomic.Int64, n), flushN: make([]atomic.Int64, n),
+		sumRun: make([]atomic.Int64, n), firstEnd: make([]atomic.Int64, n), lastRun: make([]atomic.Int64, n), flush1: make([]atomic.Int64, n), flushN: make([]atomic.Int64, n),
 		validated: make([]atomic.Int64, n), committed: make([]atomic.Int64, n)}
 	for i := range p.pendingEv {
 		p.pendingEv[i].Store(-1)
@@ -100,7 +101,9 @@ func (be *blockExecutor) balofRunStart(tx int) int64 {
 
 func (be *blockExecutor) balofRunEnd(tx int, start int64) {
 	if p := be.balof; p != nil {
-		d := balofNow() - start
+		now := balofNow()
+		d := now - start
+		p.firstEnd[tx].CompareAndSwap(0, now)
 		p.sumRun[tx].Add(d)
 		p.lastRun[tx].Store(d)
 	}
@@ -262,6 +265,27 @@ func (be *blockExecutor) balofBlockEnd() {
 		total += p.sumRun[i].Load()
 		wasted += p.sumRun[i].Load() - p.lastRun[i].Load()
 	}
+	taskMask := make([]uint32, len(be.runInc))
+	taskSite := make([]string, len(be.runInc))
+	for _, e := range evs {
+		taskMask[e.tx] |= e.mask
+		if taskSite[e.tx] == "" {
+			taskSite[e.tx] = e.site
+		}
+	}
+	var stall int64
+	for t := 1; t < len(be.runInc); t++ {
+		if be.runInc[t].Load() <= 0 {
+			continue
+		}
+		c, prev, end := p.committed[t].Load(), p.committed[t-1].Load(), p.firstEnd[t].Load()
+		s := c - max(prev, end)
+		if c == 0 || prev == 0 || s < 0 {
+			s = 0
+		}
+		stall += s
+		fmt.Fprintf(balofOut, "balof T %d %d %d %s %s %d\n", be.blockNum, t, be.runInc[t].Load()+1, taskSite[t], balofMaskString(taskMask[t]), s/1000)
+	}
 	for _, e := range evs {
 		early := 0
 		if e.writer >= 0 && e.writer < len(p.flushN) && e.t0 < p.flushN[e.writer].Load() {
@@ -271,8 +295,8 @@ func (be *blockExecutor) balofBlockEnd() {
 		fmt.Fprintf(balofOut, "balof E %d %s %d %d %s %d %s %d %d %d\n", be.blockNum, e.site, e.tx, e.inc, balofMaskString(e.mask),
 			e.writer, p.writerState(e.writer, e.t0), early, e.runNs/1000, e.waitNs/1000)
 	}
-	fmt.Fprintf(balofOut, "balof B %d tasks=%d runs=%d events=%d valFail=%d runUs=%d wastedUs=%d waitUs=%d wallUs=%d\n", be.blockNum, len(be.tasks), runs,
-		len(evs), be.cntValidationFail, total/1000, wasted/1000, wait/1000, time.Since(be.execStarted).Microseconds())
+	fmt.Fprintf(balofOut, "balof B %d tasks=%d runs=%d events=%d valFail=%d runUs=%d wastedUs=%d waitUs=%d stallUs=%d wallUs=%d\n", be.blockNum, len(be.tasks), runs,
+		len(evs), be.cntValidationFail, total/1000, wasted/1000, wait/1000, stall/1000, time.Since(be.execStarted).Microseconds())
 	_ = balofOut.Flush()
 }
 
