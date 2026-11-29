@@ -291,3 +291,69 @@ func TestFindExecutedDiffsetAtHeight_FallsBackAfterCanonicalReorg(t *testing.T) 
 	require.NoError(t, err)
 	require.False(t, found, "must report not-found when no diffset is stored at this height")
 }
+
+func newFindDiffsetTx(t *testing.T) (kv.TemporalRwTx, *freezeblocks.BlockReader, *execctx.SharedDomains) {
+	t.Helper()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	br := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+
+	doms, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(doms.Close)
+	return tx, br, doms
+}
+
+func writeHeaderAtHeight(t *testing.T, tx kv.TemporalRwTx, height uint64, root common.Hash, withDiffset bool) common.Hash {
+	t.Helper()
+	h := makeHeader(height, root)
+	require.NoError(t, rawdb.WriteHeader(tx, h))
+	if withDiffset {
+		addr := common.Address{0xde, 0xad}
+		cs := &changeset.StateChangeSet{}
+		cs.Diffs[kv.AccountsDomain].DomainUpdate(addr[:], kv.Step(0), nil)
+		require.NoError(t, changeset.WriteDiffSet(tx, height, h.Hash(), cs))
+	}
+	return h.Hash()
+}
+
+func TestFindExecutedDiffsetAtHeight_MultiHeaderOneDiffset(t *testing.T) {
+	t.Parallel()
+	tx, br, doms := newFindDiffsetTx(t)
+
+	const height = uint64(20)
+	writeHeaderAtHeight(t, tx, height, common.Hash{0x01}, false)
+	want := writeHeaderAtHeight(t, tx, height, common.Hash{0x02}, true)
+	writeHeaderAtHeight(t, tx, height, common.Hash{0x03}, false)
+
+	diffs, executed, found, err := findExecutedDiffsetAtHeight(t.Context(), tx, br, doms, height)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, want, executed)
+	require.NotEmpty(t, diffs[kv.AccountsDomain])
+}
+
+func TestFindExecutedDiffsetAtHeight_MultiHeaderManyDiffsets(t *testing.T) {
+	t.Parallel()
+	tx, br, doms := newFindDiffsetTx(t)
+
+	const height = uint64(20)
+	writeHeaderAtHeight(t, tx, height, common.Hash{0x01}, true)
+	writeHeaderAtHeight(t, tx, height, common.Hash{0x02}, false)
+	writeHeaderAtHeight(t, tx, height, common.Hash{0x03}, true)
+
+	_, _, _, err := findExecutedDiffsetAtHeight(t.Context(), tx, br, doms, height)
+	require.ErrorContains(t, err, "diffsets ambiguous")
+}
+
+func TestFindExecutedDiffsetAtHeight_NoHeader(t *testing.T) {
+	t.Parallel()
+	tx, br, doms := newFindDiffsetTx(t)
+
+	_, _, found, err := findExecutedDiffsetAtHeight(t.Context(), tx, br, doms, 20)
+	require.ErrorContains(t, err, "can't find diffsets")
+	require.False(t, found)
+}

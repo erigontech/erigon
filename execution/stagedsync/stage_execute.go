@@ -185,7 +185,7 @@ var ErrTooDeepUnwind = errors.New("too deep unwind")
 
 // findExecutedDiffsetAtHeight returns the diffset of the block executed at currentBlock.
 // When no canonical hash is recorded at that height (e.g. the block is no longer canonical
-// after a reorg) it falls back to the stored header.
+// after a reorg) it falls back to the stored header that has a diffset.
 func findExecutedDiffsetAtHeight(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, currentBlock uint64) (diffSet [kv.DomainLen][]kv.DomainEntryDiff, executedHash common.Hash, found bool, err error) {
 	executedHash, ok, err := br.CanonicalHash(ctx, rwTx, currentBlock)
 	if err != nil {
@@ -197,14 +197,27 @@ func findExecutedDiffsetAtHeight(ctx context.Context, rwTx kv.TemporalRwTx, br d
 		if err != nil {
 			return diffSet, common.Hash{}, false, err
 		}
-		switch {
-		case len(nonCanonicalHeaders) == 0:
+		if len(nonCanonicalHeaders) == 0 {
 			return diffSet, common.Hash{}, false, fmt.Errorf("can't find diffsets for: %d", currentBlock)
-		case len(nonCanonicalHeaders) == 1:
-			executedHash = nonCanonicalHeaders[0].Hash()
-		default:
-			return diffSet, common.Hash{}, false, fmt.Errorf("diffsets ambiguous for: %d, have %d headers", currentBlock, len(nonCanonicalHeaders))
 		}
+		// Fork siblings share the height, but only the executed block has a diffset.
+		for _, h := range nonCanonicalHeaders {
+			d, has, err := doms.GetDiffset(rwTx, h.Hash(), currentBlock)
+			if err != nil {
+				return diffSet, common.Hash{}, false, err
+			}
+			if !has {
+				continue
+			}
+			if found {
+				return diffSet, common.Hash{}, false, fmt.Errorf("diffsets ambiguous for: %d, more than one of %d headers has a diffset", currentBlock, len(nonCanonicalHeaders))
+			}
+			diffSet, executedHash, found = d, h.Hash(), true
+		}
+		if !found {
+			executedHash = nonCanonicalHeaders[0].Hash()
+		}
+		return diffSet, executedHash, found, nil
 	}
 	diffSet, found, err = doms.GetDiffset(rwTx, executedHash, currentBlock)
 	if err != nil {
