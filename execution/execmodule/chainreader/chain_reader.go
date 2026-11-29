@@ -59,7 +59,7 @@ func (c ChainReaderWriterEth1) BeginPayload() func() {
 	if module, ok := c.executionModule.(*execmodule.ExecModule); ok {
 		return module.BeginPayload()
 	}
-	return nil
+	return func() {}
 }
 
 func (c ChainReaderWriterEth1) Config() *chain.Config {

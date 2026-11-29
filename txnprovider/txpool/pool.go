@@ -1235,17 +1235,14 @@ func (p *TxPool) PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uin
 
 func (p *TxPool) WarmupTxns(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
 	n := min(limit, int(min(gasBudget/mdgas.MinTxGas(true), math.MaxInt)))
-	if n <= 0 || !p.Started() {
-		return nil, ctx.Err()
-	}
-	if ctx.Err() != nil || !p.lock.TryLock() {
+	if n <= 0 || !p.Started() || ctx.Err() != nil || !p.lock.TryLock() {
 		return nil, ctx.Err()
 	}
 	if p.stateViewStale || p.lastSeenBlock.Load() != height || p.stateBlockHash != head {
 		p.lock.Unlock()
 		return nil, nil
 	}
-	selected := TxnsRlp{ParsedTxn: types.Transactions{}}
+	var selected TxnsRlp
 	p.selectBestLocked(n, &selected, height, mdgas.NewFullMdGas(gasBudget, gasBudget, math.MaxUint64), seen, math.MaxInt, ctx)
 	p.lock.Unlock()
 

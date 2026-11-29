@@ -646,7 +646,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}
 			restoreStateChanges = nil
 		}
-		if warmup != nil && !belowFinality && result.Status == ExecutionStatusSuccess {
+		if !belowFinality && result.Status == ExecutionStatusSuccess {
 			warmup(fcuHeader)
 		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
@@ -952,9 +952,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				if err := e.runPostForkchoice(initialCycle); err != nil {
 					return err
 				}
-				if warmup != nil {
-					warmup(fcuHeader)
-				}
+				warmup(fcuHeader)
 				return nil
 			})
 		} else {
@@ -963,9 +961,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
 			commitTimings = append(commitTimings, pruneTimings...)
-			if warmup != nil {
-				warmup(fcuHeader)
-			}
+			warmup(fcuHeader)
 		}
 
 		e.logTimings("Timings: Forkchoice", commitTimings)

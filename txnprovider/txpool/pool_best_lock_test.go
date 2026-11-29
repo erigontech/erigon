@@ -335,3 +335,21 @@ func TestWarmupTxnsExcludesWarmHashesBeforeGasBudget(t *testing.T) {
 	require.Equal(t, late.Txn.Hash(), txns[0].Hash(), "a warm hash must not use the round's gas budget")
 	require.Equal(t, 1, seen.Cardinality(), "selection must leave execution tracking to the caller")
 }
+
+func TestWarmupTxnsReturnsBlobTxnWithoutSidecar(t *testing.T) {
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Osaka")
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	warmed, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 30_000_000, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, warmed, 1)
+	require.Equal(t, common.Hash(slot.IDHash), warmed[0].Hash(), "the caller tracks a warm transaction by the pool id")
+	require.NotSame(t, slot.Txn, warmed[0])
+	require.NotEmpty(t, slot.Rlp, "the warmup must not release the wrapper")
+
+	warmed, err = pool.WarmupTxns(ctx, common.Hash{}, 0, 30_000_000, 10, mapset.NewSet[[32]byte](slot.IDHash))
+	require.NoError(t, err)
+	require.Empty(t, warmed)
+}

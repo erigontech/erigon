@@ -44,8 +44,7 @@ func (e *ExecModule) SetMempoolWarmup(provide exec.MempoolTransactions) {
 	e.mempoolWarmup = &mempoolWarmup{provide: provide}
 	if build := e.builderFunc; build != nil {
 		e.builderFunc = func(ctx context.Context, params *builder.Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-			end := e.BeginPayload()
-			defer end()
+			defer e.BeginPayload()()
 			return build(ctx, params, interrupt)
 		}
 	}
@@ -62,7 +61,7 @@ func (p *mempoolWarmup) stopLocked() {
 func (e *ExecModule) BeginPayload() func() {
 	p := e.mempoolWarmup
 	if p == nil {
-		return nil
+		return func() {}
 	}
 	p.mu.Lock()
 	p.active++
@@ -93,10 +92,11 @@ func (e *ExecModule) stopMempoolWarmup() {
 func (e *ExecModule) prepareMempoolWarmup() func(*types.Header) {
 	p := e.mempoolWarmup
 	if p == nil {
-		return nil
+		return func(*types.Header) {}
 	}
 	p.mu.Lock()
 	generation := p.generation
+	p.pending = nil
 	p.mu.Unlock()
 	return func(head *types.Header) {
 		p.mu.Lock()

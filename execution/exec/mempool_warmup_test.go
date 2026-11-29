@@ -477,3 +477,19 @@ func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
 	require.Contains(t, output.String(), "txs=1 ", "the transaction must start before the cancellation")
 	require.Zero(t, tracked.open.Load(), "every worker must release its read transaction")
 }
+
+func TestMempoolWarmupEndsWhenHeadMoved(t *testing.T) {
+	db, bra, head, from, _ := newMempoolWarmupTestState(t)
+	stale := mempoolWarmupChild(&types.Header{Number: head.Number, GasLimit: head.GasLimit, Extra: []byte("fork")})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var rounds int
+	txn := types.NewTransaction(0, common.Address{18: 1}, new(uint256.Int), 21_000, uint256.NewInt(1), nil)
+	txn.SetSender(accounts.InternAddress(from))
+	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, nil, stale, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		rounds++
+		return types.Transactions{txn}, nil
+	}, log.New())
+	require.NoError(t, ctx.Err(), "a pass on a replaced head must end by itself")
+	require.Equal(t, 1, rounds)
+}

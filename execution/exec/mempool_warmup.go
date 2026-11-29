@@ -116,12 +116,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil && ctx.Err() == nil && len(txns) != 0 {
-			var roundStats mempoolWarmupStats
-			roundStats, err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches)
-			stats.accounts += roundStats.accounts
-			stats.slots += roundStats.slots
-			stats.branchKeysWalked += roundStats.branchKeysWalked
-			stats.branchReads += roundStats.branchReads
+			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches, &stats)
 		}
 		if err != nil {
 			lastErr = err
@@ -155,8 +150,8 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
-	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], seenBranches mapset.Set[string],
-) (mempoolWarmupStats, error) {
+	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], seenBranches mapset.Set[string], total *mempoolWarmupStats,
+) error {
 	var next atomic.Int64
 	var stats [mempoolWarmupWorkers]mempoolWarmupStats
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
@@ -227,14 +222,13 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 		})
 	}
 	err := group.Wait()
-	var total mempoolWarmupStats
 	for _, worker := range stats {
 		total.accounts += worker.accounts
 		total.slots += worker.slots
 		total.branchKeysWalked += worker.branchKeysWalked
 		total.branchReads += worker.branchReads
 	}
-	return total, err
+	return err
 }
 
 func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolWarmupStats, walked mapset.Set[string]) error {

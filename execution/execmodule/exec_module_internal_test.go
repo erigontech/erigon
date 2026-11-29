@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/blockmetrics"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -547,4 +548,95 @@ func TestMempoolWarmupStartsCommittedHeadAfterOverlappingPayload(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, 1, rounds, "a payload that began after the forkchoice must supersede its head")
 	})
+}
+
+func TestMempoolWarmupNewerForkchoiceDropsPendingHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var heads []common.Hash
+		module := &ExecModule{
+			backgroundCtx: t.Context(),
+			config:        chain.TestChainBerlinConfig,
+			readAheader:   exec.NewBlockReadAheader(),
+			logger:        log.New(),
+			mempoolWarmup: &mempoolWarmup{provide: func(_ context.Context, head common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+				heads = append(heads, head)
+				return nil, nil
+			}},
+		}
+		defer module.stopMempoolWarmup()
+		older := &types.Header{Number: *uint256.NewInt(1)}
+		newer := &types.Header{Number: *uint256.NewInt(2), ParentHash: older.Hash()}
+
+		endBuild := module.BeginPayload()
+		module.prepareMempoolWarmup()(older)
+		synctest.Wait()
+		require.Empty(t, heads)
+
+		startNewer := module.prepareMempoolWarmup()
+		module.stopMempoolWarmup()
+		endBuild()
+		startNewer(newer)
+		synctest.Wait()
+		require.Equal(t, []common.Hash{newer.Hash()}, heads,
+			"after a forkchoice stops the warmup, only its own committed head may start a pass")
+	})
+}
+
+func TestMempoolWarmupConcurrentLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var running atomic.Int32
+	module := &ExecModule{
+		backgroundCtx: ctx,
+		config:        chain.TestChainBerlinConfig,
+		readAheader:   exec.NewBlockReadAheader(),
+		logger:        log.New(),
+		mempoolWarmup: &mempoolWarmup{provide: func(ctx context.Context, _ common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+			running.Add(1)
+			defer running.Add(-1)
+			return nil, ctx.Err()
+		}},
+	}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 300 {
+				switch (g + i) % 3 {
+				case 0:
+					end := module.BeginPayload()
+					end()
+				case 1:
+					module.prepareMempoolWarmup()(&types.Header{Number: *uint256.NewInt(uint64(i))})
+				default:
+					module.stopMempoolWarmup()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	cancel()
+	module.stopMempoolWarmup()
+	module.prepareMempoolWarmup()(&types.Header{})
+	module.BeginPayload()()
+	require.Nil(t, module.mempoolWarmup.cancel, "no pass may start after the background context ends")
+	require.Zero(t, running.Load())
+	require.Zero(t, module.mempoolWarmup.active)
+}
+
+func TestMempoolWarmupBuilderHoldsPayloadGuard(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = true
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
+	var activeWhileBuilding int
+	module := &ExecModule{readAheader: exec.NewBlockReadAheader()}
+	module.builderFunc = func(context.Context, *builder.Parameters, *atomic.Bool) (*types.BlockWithReceipts, error) {
+		activeWhileBuilding = module.mempoolWarmup.active
+		return nil, nil
+	}
+	module.SetMempoolWarmup(func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		return nil, nil
+	})
+	_, err := module.builderFunc(t.Context(), nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, activeWhileBuilding, "a block build must hold the payload guard")
+	require.Zero(t, module.mempoolWarmup.active)
 }
