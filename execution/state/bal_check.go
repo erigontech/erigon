@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"slices"
 
 	g "github.com/anacrolix/generics"
@@ -35,7 +36,8 @@ import (
 // the BlockAccessListBuilder rules, so its verdict is the builder's Matches.
 type BlockAccessListCheck struct {
 	bal      types.BlockAccessList
-	prefixes []uint64 // first 8 address bytes of each bal entry
+	buckets  []int32 // bal entries whose address starts with the top bits b are bal[buckets[b]:buckets[b+1]]
+	shift    uint
 	accounts []accountCheck
 	touched  int
 	next     int
@@ -51,6 +53,7 @@ type accountCheck struct {
 	initialBalanceValue g.Option[uint256.Int]
 	code                []codeWrite
 	slots               []slotCheck // the entry's StorageReads, then its StorageChanges
+	slotIndex           map[accounts.StorageKey]int32
 }
 
 type codeWrite struct {
@@ -64,7 +67,8 @@ type slotCheck struct {
 }
 
 func NewBlockAccessListCheck(bal types.BlockAccessList) *BlockAccessListCheck {
-	c := &BlockAccessListCheck{bal: bal, prefixes: make([]uint64, len(bal)), accounts: make([]accountCheck, len(bal)), next: -1, ok: true}
+	bits := uint(max(1, bits.Len(uint(len(bal)))))
+	c := &BlockAccessListCheck{bal: bal, buckets: make([]int32, 1<<bits+1), shift: 64 - bits, accounts: make([]accountCheck, len(bal)), next: -1, ok: true}
 	slots := 0
 	for i := range bal {
 		ac := &bal[i]
@@ -72,8 +76,11 @@ func NewBlockAccessListCheck(bal types.BlockAccessList) *BlockAccessListCheck {
 			c.ok = false
 			return c
 		}
-		c.prefixes[i] = binary.BigEndian.Uint64(ac.Address[:8])
+		c.buckets[c.bucket(ac.Address)+1]++
 		slots += len(ac.StorageReads) + len(ac.StorageChanges)
+	}
+	for b := 1; b < len(c.buckets); b++ {
+		c.buckets[b] += c.buckets[b-1]
 	}
 	slab := make([]slotCheck, slots)
 	for i := range bal {
@@ -161,7 +168,7 @@ func (c *BlockAccessListCheck) add(rs ReadSet, writes *WriteSet) bool {
 					return false
 				}
 			}
-			s := c.slot(i, key)
+			s := c.slot(i, a, key)
 			if s < 0 {
 				return false
 			}
@@ -305,37 +312,65 @@ func (c *BlockAccessListCheck) touchOK(addr accounts.Address) bool {
 	return a != nil
 }
 
+func (c *BlockAccessListCheck) bucket(a common.Address) uint64 {
+	return binary.BigEndian.Uint64(a[:8]) >> c.shift
+}
+
 // touch returns the entry of addr, or nil when the list has none.
 func (c *BlockAccessListCheck) touch(addr accounts.Address) (int, *accountCheck) {
 	a := addr.Value()
-	prefix := binary.BigEndian.Uint64(a[:8])
-	i, _ := slices.BinarySearch(c.prefixes, prefix)
-	for ; i < len(c.prefixes) && c.prefixes[i] == prefix; i++ {
-		if c.bal[i].Address == a {
-			account := &c.accounts[i]
-			if !account.touched {
-				account.touched = true
-				c.touched++
-			}
-			return i, account
+	b := c.bucket(a)
+	lo, hi := int(c.buckets[b]), int(c.buckets[b+1])
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if bytes.Compare(c.bal[m].Address[:], a[:]) < 0 {
+			lo = m + 1
+		} else {
+			hi = m
 		}
 	}
-	return -1, nil
+	if lo == int(c.buckets[b+1]) || c.bal[lo].Address != a {
+		return -1, nil
+	}
+	account := &c.accounts[lo]
+	if !account.touched {
+		account.touched = true
+		c.touched++
+	}
+	return lo, account
 }
 
 // slot returns the position of key in the slots of entry i, or -1 when the entry lists no such slot.
-func (c *BlockAccessListCheck) slot(i int, key accounts.StorageKey) int {
+func (c *BlockAccessListCheck) slot(i int, a *accountCheck, key accounts.StorageKey) int {
 	ac := &c.bal[i]
-	if len(ac.StorageReads) > 0 {
-		if s, found := slices.BinarySearchFunc(ac.StorageReads, key.Value(), common.Hash.Cmp); found {
+	reads := len(ac.StorageReads)
+	if len(a.slots) >= slotIndexMin {
+		if a.slotIndex == nil {
+			a.slotIndex = make(map[accounts.StorageKey]int32, len(a.slots))
+			for s, h := range ac.StorageReads {
+				a.slotIndex[accounts.InternKey(h)] = int32(s)
+			}
+			for s := range ac.StorageChanges {
+				a.slotIndex[ac.StorageChanges[s].Slot] = int32(reads + s)
+			}
+		}
+		if s, ok := a.slotIndex[key]; ok {
+			return int(s)
+		}
+		return -1
+	}
+	h := key.Value()
+	for s := range ac.StorageReads {
+		if ac.StorageReads[s] == h {
 			return s
 		}
 	}
-	s, found := slices.BinarySearchFunc(ac.StorageChanges, key, func(sc types.SlotChanges, k accounts.StorageKey) int { return sc.Slot.Cmp(k) })
-	if !found || ac.StorageChanges[s].Slot != key {
-		return -1
+	for s := range ac.StorageChanges {
+		if ac.StorageChanges[s].Slot == key {
+			return reads + s
+		}
 	}
-	return len(ac.StorageReads) + s
+	return -1
 }
 
 // writeBalance follows accountState.applyWriteBalance; a recorded write must be the entry's next balance change.
@@ -364,7 +399,7 @@ func (c *BlockAccessListCheck) writeBalance(i int, a *accountCheck, val uint256.
 
 // writeStorage follows accountState.applyWriteStorage; a recorded write must be the slot's next change.
 func (c *BlockAccessListCheck) writeStorage(i int, a *accountCheck, key accounts.StorageKey, val uint256.Int, idx uint32) bool {
-	p := c.slot(i, key)
+	p := c.slot(i, a, key)
 	if p < 0 {
 		return false
 	}
