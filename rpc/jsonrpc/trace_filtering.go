@@ -799,8 +799,8 @@ func (api *TraceAPIImpl) callBlock(
 	// so workers never share mutable state and need no conflict detection.
 	// vmTrace is excluded because the parallel path does not initialise
 	// traceResult.VmTrace.
-	// When the parallel path is taken, ibs only has InitializeBlockExecution effects
-	// (no user-tx state); CalculateRewards is safe because rewards are header-derived.
+	// Parallel leaves ibs at InitializeBlockExecution only; block-end system
+	// calls (AuRa rewards) rebuild post-tx state from history below.
 	hasStateDiff := false
 	hasVmTrace := false
 	for _, t := range traceTypes {
@@ -822,8 +822,10 @@ func (api *TraceAPIImpl) callBlock(
 
 	var traces []*TraceCallResult
 	cmErr := errNoReplayReadTx
+	usedParallel := false
 	if isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks {
 		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
+		usedParallel = cmErr == nil
 	}
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
@@ -866,8 +868,17 @@ func (api *TraceAPIImpl) callBlock(
 	getHash := protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
 		return api._blockReader.Header(ctx, dbtx, hash, number)
 	})
+	syscallIbs := ibs
+	if usedParallel {
+		// History at baseTxNum+len(txs) is the block-end txNum: after all user
+		// txs, before the reward call's own writes (issue #26963).
+		rewardIbs := state.New(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
+		defer rewardIbs.Close()
+		rewardIbs.SetTxContext(block.NumberU64(), len(txs))
+		syscallIbs = rewardIbs
+	}
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		ret, err := protocol.SysCallContract(contract, data, cfg, ibs, header, engine, false /* constCall */, vm.Config{}, getHash)
+		ret, err := protocol.SysCallContract(contract, data, cfg, syscallIbs, header, engine, false /* constCall */, vm.Config{}, getHash)
 		return ret, err
 	}
 
@@ -875,7 +886,7 @@ func (api *TraceAPIImpl) callBlock(
 		if err := withSyscall(syscall); err != nil {
 			return nil, nil, err
 		}
-		if err := ibs.StateReadError(); err != nil {
+		if err := syscallIbs.StateReadError(); err != nil {
 			return nil, nil, err
 		}
 	}
