@@ -29,7 +29,7 @@ const lifeSpan = 30 * time.Minute
 type OperationPool[K comparable, T any] struct {
 	pool         *lru.Cache[K, T] // Map the Signature to the underlying object
 	recentlySeen sync.Map         // map from K to time.Time
-	lastPruned   atomic.Int64     // unix nanoseconds
+	lastPruned   atomic.Pointer[time.Time]
 }
 
 func NewOperationPool[K comparable, T any](capacity int, matricName string) *OperationPool[K, T] {
@@ -51,13 +51,16 @@ func (o *OperationPool[K, T]) Insert(k K, operation T) bool {
 		return false
 	}
 	o.pool.Add(k, operation)
-	if last := o.lastPruned.Load(); now.Sub(time.Unix(0, last)) > lifeSpan && o.lastPruned.CompareAndSwap(last, now.UnixNano()) {
-		o.recentlySeen.Range(func(k, v any) bool {
-			if now.Sub(v.(time.Time)) > lifeSpan {
-				o.recentlySeen.Delete(k)
-			}
-			return true
-		})
+	if last := o.lastPruned.Load(); last == nil || now.Sub(*last) > lifeSpan {
+		pruned := now // a copy, so only a due prune allocates: &now would move now to the heap on every insert
+		if o.lastPruned.CompareAndSwap(last, &pruned) {
+			o.recentlySeen.Range(func(k, v any) bool {
+				if now.Sub(v.(time.Time)) > lifeSpan {
+					o.recentlySeen.Delete(k)
+				}
+				return true
+			})
+		}
 	}
 	return true
 }

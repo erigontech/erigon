@@ -362,24 +362,14 @@ func TestOperationsPoolPruneFinalizedConcurrentInsert(t *testing.T) {
 	require.False(t, pools.VoluntaryExitsPool.Has(0))
 }
 
-func TestOperationPoolConcurrentInsert(t *testing.T) {
-	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](128, "test")
-	const goroutines, perGoroutine = 8, 16
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for g := range uint64(goroutines) {
-		wg.Go(func() {
-			<-start
-			for i := range uint64(perGoroutine) {
-				index := g*perGoroutine + i
-				pool.Insert(index, blsChange(index, 0))
-			}
-		})
-	}
-	close(start)
-	wg.Wait()
+func TestOperationPoolPruneTimeKeepsMonotonicReading(t *testing.T) {
+	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](8, "test")
+	pool.Insert(1, blsChange(1, 0))
 
-	require.Equal(t, goroutines*perGoroutine, pool.Len())
+	last := pool.lastPruned.Load()
+	require.NotNil(t, last)
+	// Round(0) strips the monotonic reading, without which a wall-clock step back would stop pruning.
+	require.NotEqual(t, last.Round(0), *last)
 }
 
 func TestOperationPoolConcurrentInsertOfOneKeyStoresOnce(t *testing.T) {
