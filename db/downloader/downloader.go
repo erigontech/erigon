@@ -185,6 +185,13 @@ type Downloader struct {
 	// alongside the manifest and registers it as seedable.
 	contentMinter ContentUCANMinterFn
 
+	// replacementHandler is asked to replace a file whose local bytes back
+	// no metainfo. The downloader must not do it itself: the torrent client
+	// completes a file in place, truncating an inode the aggregator may have
+	// mapped. The handler stages the canonical bytes, verifies them, and
+	// swaps them in by rename. Nil leaves the stale file in place.
+	replacementHandler ReplacementHandler
+
 	// delegationSource is the producer-side Authority UCAN source.
 	// Same cycle-avoidance rationale as manifestSigner. Production
 	// wires a closure returning snapshotauth.LoadOrGenerateDelegation's
@@ -763,6 +770,20 @@ func (d *Downloader) SetOnManifestDiscoveryComplete(fn func()) {
 // operator's delegation attestation. Wired at node startup from
 // snapshotauth.LoadOrGenerateDelegation. Pass nil to disable (default;
 // V2-only publication, manifests carry no AuthorityUCANHash).
+// ReplacementHandler is asked to replace the named file with the bytes the
+// given info-hash names, by staging and verifying them and swapping them in
+// by rename. It is called off the downloader's lock and must not block.
+type ReplacementHandler func(name string, want metainfo.Hash)
+
+// SetReplacementHandler installs the callback that replaces a file whose
+// local bytes back no metainfo. It runs off the downloader's lock and must
+// not block.
+func (d *Downloader) SetReplacementHandler(fn ReplacementHandler) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.replacementHandler = fn
+}
+
 func (d *Downloader) SetDelegationSource(src DelegationSource) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
@@ -2108,12 +2129,17 @@ func (d *Downloader) prepareLocalDataForDownload(
 			return localMetainfo, true, nil
 		}
 		if localMetainfoUnbacked {
-			// The data backs neither manifest. Downloading hands it to the client, which
-			// completes the file by length, so a wrong length is re-fetched while
-			// same-length-different-bytes is not.
-			d.log(log.LvlWarn, "local snapshot does not match its own metainfo, downloading",
+			// The data backs neither manifest, so it has to be replaced — but
+			// not here. Handing it to the client completes the file in place,
+			// truncating an inode the aggregator may have mapped. The handler
+			// fetches the wanted bytes elsewhere, verifies them, and swaps
+			// them in by rename, which is how a local merge replaces a file.
+			d.log(log.LvlWarn, "local snapshot does not match its own metainfo, replacing",
 				"name", name)
-			return localMetainfo, true, nil
+			if d.replacementHandler != nil {
+				go d.replacementHandler(name, preverifiedInfoHash)
+			}
+			return localMetainfo, false, nil
 		}
 		d.log(log.LvlWarn, "keeping local snapshot, skipping preverified download", "name", name)
 		return localMetainfo, false, nil

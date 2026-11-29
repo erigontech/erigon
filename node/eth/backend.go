@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -785,6 +786,22 @@ func New(
 				logger.Info("staged adoption", "outcome", res.Outcome, "reason", res.Reason)
 			}()
 		}
+
+		// A local file that backs no metainfo is replaced the same way a
+		// minority file is: stage the wanted bytes, validate them, swap them
+		// in by rename. The downloader cannot do it itself — the torrent
+		// client completes a file in place and would truncate an inode the
+		// aggregator may have mapped.
+		backend.components.Downloader.Downloader.SetReplacementHandler(func(name string, want metainfo.Hash) {
+			logger.Warn("[snapshot-flow] replacing a local file that backs no metainfo",
+				"name", name, "want", want.HexString())
+			triggerAdoption(&snapshotsync.MinorityVerdict{
+				Adopt: []snapshotsync.AdvertisementMismatch{{
+					Name:          name,
+					CanonicalHash: want.HexString(),
+				}},
+			})
+		})
 
 		// Adoption grace window. A minority verdict must persist for
 		// config.Snapshot.AdoptionGrace before staging is triggered, so a

@@ -840,24 +840,6 @@ func TestKeepsLocalSnapshotAfterInitialDownload(t *testing.T) {
 	}
 }
 
-// Data that no longer matches its own metainfo backs neither manifest. Keeping it unverified
-// leaves a hole in the snapshot tier, so it goes to the client, which completes it by length.
-func TestDownloadsLocalSnapshotNotMatchingItsMetainfo(t *testing.T) {
-	require := require.New(t)
-	d, logs, name, path := newLocalSnapshotTest(t)
-	_, err := BuildTorrentIfNeed(t.Context(), name, d.snapDir(), d.torrentFS)
-	require.NoError(err)
-	require.NoError(os.WriteFile(path, []byte("truncated"), 0o644))
-	markInitialDownloadComplete(t, d)
-
-	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
-	require.True(download, "a file that backs no metainfo must be re-fetched, not kept")
-
-	require.FileExists(path, "the client completes in place, so the data must stay where it is")
-	require.NoFileExists(path+".part", "invalidation stays forbidden after the initial download")
-	requireLoggedForName(t, logs, "local snapshot does not match its own metainfo", name)
-}
-
 // Nothing local to protect: the preverified file is still downloaded.
 func TestDownloadsMissingSnapshotAfterInitialDownload(t *testing.T) {
 	require := require.New(t)
@@ -1685,4 +1667,56 @@ func TestAddNewSeedableFile_ReplacesARegistrationWhoseContentChanged(t *testing.
 	d.lock.Unlock()
 	require.NotEqual(before, after,
 		"the registration must follow the file's new content, not keep serving the old layout")
+}
+
+// Data that backs no metainfo must not be handed to the torrent client. The
+// client completes a file in place, truncating an inode the aggregator may
+// still have mapped, so the replacement is requested instead and lands by
+// rename once it has been fetched and verified elsewhere.
+func TestLocalSnapshotNotMatchingItsMetainfoIsReplacedNotRewritten(t *testing.T) {
+	require := require.New(t)
+	d, logs, name, path := newLocalSnapshotTest(t)
+	_, err := BuildTorrentIfNeed(t.Context(), name, d.snapDir(), d.torrentFS)
+	require.NoError(err)
+	require.NoError(os.WriteFile(path, []byte("truncated"), 0o644))
+	markInitialDownloadComplete(t, d)
+
+	type request struct {
+		name string
+		want metainfo.Hash
+	}
+	asked := make(chan request, 1)
+	d.SetReplacementHandler(func(n string, want metainfo.Hash) {
+		asked <- request{n, want}
+	})
+
+	want := snaptype.Hex2InfoHash("aa")
+	_, download := prepareLocalDataForDownload(t, d, want, name)
+	require.False(download, "the live file must not be opened for writing")
+	require.FileExists(path, "the old bytes stay until a verified replacement lands")
+	require.NoFileExists(path + ".part")
+
+	select {
+	case got := <-asked:
+		require.Equal(name, got.name)
+		require.Equal(want, got.want)
+	case <-time.After(2 * time.Second):
+		require.Fail("no replacement was requested")
+	}
+	requireLoggedForName(t, logs, "local snapshot does not match its own metainfo", name)
+}
+
+// With nothing wired to carry out the replacement the file is still never
+// rewritten in place — it is kept and the need is logged.
+func TestLocalSnapshotNotMatchingItsMetainfoKeptWithoutAHandler(t *testing.T) {
+	require := require.New(t)
+	d, _, name, path := newLocalSnapshotTest(t)
+	_, err := BuildTorrentIfNeed(t.Context(), name, d.snapDir(), d.torrentFS)
+	require.NoError(err)
+	require.NoError(os.WriteFile(path, []byte("truncated"), 0o644))
+	markInitialDownloadComplete(t, d)
+
+	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
+	require.False(download)
+	require.FileExists(path)
 }
