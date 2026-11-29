@@ -38,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/membatchwithdb"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
@@ -1329,6 +1331,10 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 		if len(v) == 0 {
 			return txNum, nil, nil
 		}
+		// TraceKey reads only the DB, not the block overlay.
+		if ok, err := receiptCacheHolds(tx, txNum, false); err != nil || !ok {
+			return txNum, nil, err
+		}
 
 		//fmt.Println("stream", "txnum", txNum, "v", len(v))
 
@@ -1342,6 +1348,34 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 	}), nil
 }
 
+// receiptCacheHolds reports whether the receipt cache holds the entry of txNum: a history seek returns the value before
+// the first change at or after its txNum, so it serves another tx's receipt unless the index has entries at txNum and txNum+1.
+func receiptCacheHolds(tx kv.TemporalTx, txNum uint64, overlay bool) (bool, error) {
+	changes, err := tx.IndexRange(kv.RCacheHistoryIdx, rawtemporaldb.ReceiptCacheKey, int(txNum), -1, order.Asc, 2)
+	if err != nil {
+		return false, err
+	}
+	defer changes.Close()
+	if !changes.HasNext() {
+		return overlay, nil
+	}
+	first, err := changes.Next()
+	if err != nil || first != txNum {
+		return false, err
+	}
+	if !changes.HasNext() {
+		return overlay, nil
+	}
+	next, err := changes.Next()
+	return next == txNum+1, err
+}
+
+// readsOverlay reports whether tx serves history seeks from a block overlay, whose writes its IndexRange does not see.
+func readsOverlay(tx kv.TemporalTx) bool {
+	overlay, _ := membatchwithdb.ViewOverlay(tx)
+	return overlay != nil
+}
+
 func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*types.Receipt, bool, error) {
 	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, query.TxNum+1 /*history storing value BEFORE-change*/)
 	if err != nil {
@@ -1352,6 +1386,9 @@ func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*ty
 	}
 	if len(v) == 0 {
 		return nil, false, nil
+	}
+	if ok, err := receiptCacheHolds(tx, query.TxNum, readsOverlay(tx)); err != nil || !ok {
+		return nil, false, err
 	}
 
 	// Convert the receipts from their storage form to their internal representation
@@ -1437,6 +1474,7 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 	if err != nil {
 		return nil, err
 	}
+	overlay := readsOverlay(tx)
 	for txNum := minTxNum; txNum < maxTxNum+1; txNum++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1446,6 +1484,12 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 			return nil, err
 		}
 		if !ok || len(v) == 0 {
+			continue
+		}
+		if ok, err = receiptCacheHolds(tx, txNum, overlay); err != nil {
+			return nil, err
+		}
+		if !ok {
 			continue
 		}
 		receipt := &types.ReceiptForStorage{}
