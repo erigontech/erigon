@@ -724,6 +724,54 @@ func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code)
 }
 
+func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	notSynced := fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced)
+
+	t.Run("attester slashing", func(t *testing.T) {
+		handler := &ApiHandler{forkchoiceStore: &attesterSlashingStore{
+			onAttesterSlashing: func(*cltypes.AttesterSlashing, bool) error { return notSynced },
+		}}
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", nil)
+
+		handler.submitAttesterSlashing(recorder, request, cltypes.NewAttesterSlashing(clparams.Phase0Version))
+
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	})
+
+	t.Run("proposer slashing", func(t *testing.T) {
+		handler := &ApiHandler{proposerSlashingService: services.NewProposerSlashingService(
+			pool.OperationsPool{}, synced_data.NewSyncedDataManager(&cfg, true), &cfg, nil, nil,
+		)}
+		body, err := json.Marshal(&cltypes.ProposerSlashing{
+			Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1, Root: common.Hash{1}}},
+			Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1, Root: common.Hash{2}}},
+		})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(body))
+
+		handler.PostEthV1BeaconPoolProposerSlashings(recorder, request)
+
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	})
+
+	t.Run("voluntary exit", func(t *testing.T) {
+		service := services_mock.NewMockVoluntaryExitService(gomock.NewController(t))
+		service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(notSynced).Times(1)
+		handler := &ApiHandler{voluntaryExitService: service}
+		body, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body))
+
+		handler.PostEthV1BeaconPoolVoluntaryExits(recorder, request)
+
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	})
+}
+
 func TestPoolVoluntaryExitDoesNotPublishIgnored(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockVoluntaryExitService(ctrl)
