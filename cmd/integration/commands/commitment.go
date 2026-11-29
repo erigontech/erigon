@@ -1425,7 +1425,7 @@ func printBenchResults(name string, stats BenchStats, totalSize int64, keyCount 
 	fmt.Println()
 }
 
-func visualizeCommitmentFiles(files []string) error {
+func visualizeCommitmentFiles(files []string) (retErr error) {
 	sema := make(chan struct{}, visualizeConcurrency)
 	for i := 0; i < cap(sema); i++ {
 		sema <- struct{}{}
@@ -1479,9 +1479,8 @@ func visualizeCommitmentFiles(files []string) error {
 		dir = visualizeOutputDir
 	}
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		err := os.MkdirAll(dir, os.ModePerm)
-		if err != nil {
-			panic(err)
+		if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+			return fmt.Errorf("create output dir: %w", err)
 		}
 	}
 	outPath := path.Join(dir, "analysis.html")
@@ -1489,17 +1488,17 @@ func visualizeCommitmentFiles(files []string) error {
 
 	f, err := os.Create(outPath)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("create output file: %w", err)
 	}
 	defer f.Close()
 	defer func() {
 		if err := f.Sync(); err != nil {
-			panic(err)
+			retErr = errors.Join(retErr, fmt.Errorf("sync output file: %w", err))
 		}
 	}()
 
 	if err := page.Render(io.MultiWriter(f)); err != nil {
-		panic(err)
+		return fmt.Errorf("render output file: %w", err)
 	}
 	return errors.Join(failed...)
 }

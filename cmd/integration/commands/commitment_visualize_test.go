@@ -83,3 +83,17 @@ func TestCommitmentVisualizeCommandFailsOnAV3File(t *testing.T) {
 	require.ErrorContains(t, debug.Handler.StopCPUProfile(), "not in progress")
 	require.NoFileExists(t, filepath.Join(out, "analysis.html"))
 }
+
+func TestCommitmentVisualizeReturnsOutputWriteError(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	_, dirs, _ := dbWithState(t, true)
+	files, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment.*.kv"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	notADir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
+	prevOutput := visualizeOutputDir
+	t.Cleanup(func() { visualizeOutputDir = prevOutput })
+	visualizeOutputDir = filepath.Join(notADir, "out")
+	require.Error(t, visualizeCommitmentFiles(files[:1]))
+}
