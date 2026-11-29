@@ -1045,6 +1045,62 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 	}
 }
 
+func TestRejectedCatchupCycleDropsUncommittedReceipts(t *testing.T) {
+	m, canonical, side := newReorgChains(t, 2, 27, WithStepSize(16), WithLoopBlockLimit(8))
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), side.Blocks[:1]))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(side.Blocks[0].Hash())
+	logs, unsubscribe := m.Notifications.Events.AddLogsSubscription()
+	t.Cleanup(unsubscribe)
+	m.Notifications.Events.EmptyLogSubscription(false)
+
+	header := types.CopyHeader(side.TopBlock.HeaderNoCopy())
+	header.Root[0] ^= 1
+	badTip := types.NewBlockFromNetwork(header, side.TopBlock.Body(), side.TopBlock.BlockAccessListSidecar())
+	blocks := append([]*types.Block(nil), side.Blocks[1:]...)
+	blocks[len(blocks)-1] = badTip
+	status, err := m.InsertBlocks(t.Context(), blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	fcu, err := m.UpdateForkChoice(t.Context(), badTip.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
+
+	var committed uint64
+	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		committed, err = stages.GetStageProgress(tx, stages.Finish)
+		return err
+	}))
+	require.Greater(t, committed, uint64(2), "catch-up must commit before the rejected cycle")
+	require.Less(t, committed, badTip.NumberU64()-1, "the failed cycle must also contain a valid, uncommitted block")
+	var uncommitted []uint64
+	for bn := committed + 1; bn < badTip.NumberU64(); bn++ {
+		uncommitted = append(uncommitted, bn)
+	}
+	require.Equal(t, uncommitted, m.Notifications.RecentReceipts.Missing(committed+1, badTip.NumberU64()), "receipts of the failed cycle must not stay cached")
+
+	a2 := canonical.Blocks[1]
+	status, err = m.InsertBlocks(t.Context(), []*types.Block{a2})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	fcu, err = m.UpdateForkChoice(t.Context(), a2.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(a2.Hash())
+
+	got := collectReorgSubscriptions(nil, logs, nil)
+	for _, block := range side.Blocks[1:committed] {
+		require.Equal(t, 1, got.logCount(block.Hash(), true), "committed block %d", block.NumberU64())
+	}
+	for _, block := range side.Blocks[committed:] {
+		require.Zero(t, got.logCount(block.Hash(), true), "never committed block %d", block.NumberU64())
+	}
+}
+
 func newStoreTester(t *testing.T, config *chain.Config, stepSize uint64, slots byte) (m *ExecModuleTester, sstore func(nonce uint64, k, v byte) types.Transaction, transfer func(nonce uint64) types.Transaction) {
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
