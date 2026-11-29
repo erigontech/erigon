@@ -108,6 +108,9 @@ func blockTestCmd(_ context.Context, ctx *cli.Command) error {
 			failed = failed || anyFailed(results)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return exitIncomplete(fmt.Errorf("read test filenames: %w", err))
+	}
 	return incomplete.status(failed)
 }
 
