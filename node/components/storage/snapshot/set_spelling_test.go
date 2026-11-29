@@ -39,16 +39,16 @@ func TestSetMembershipIgnoresSpelling(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inv := NewInventory()
-			key, err := inv.Establish(Builder, primary)
+			key, err := inv.Establish(actor(inv, Builder), primary)
 			require.NoError(t, err)
 
 			members, ok := Members(primary)
 			require.True(t, ok)
 			for _, m := range members {
-				require.NoError(t, inv.AddMember(Builder, tc.spell(m.Name)), m.Name)
+				require.NoError(t, inv.AddMember(actor(inv, Builder), tc.spell(m.Name)), m.Name)
 			}
 
-			require.NoError(t, inv.PublishSet(Builder, key))
+			require.NoError(t, inv.PublishSet(actor(inv, Builder), key))
 			require.Equal(t, SetComplete, inv.StateOf(key))
 		})
 	}

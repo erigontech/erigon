@@ -106,7 +106,7 @@ func TestSetKeyOf_DeclinesWhatIsNotAMember(t *testing.T) {
 
 const acctKV = "domain/v4.0-accounts.146093750-146403419.kv"
 
-func mustEstablish(t *testing.T, inv *Inventory, a Actor, primary string) SetKey {
+func mustEstablish(t *testing.T, inv *Inventory, a ActorID, primary string) SetKey {
 	t.Helper()
 	key, err := inv.Establish(a, primary)
 	if err != nil {
@@ -132,12 +132,12 @@ func refusedUnder(t *testing.T, err error, req string) {
 // A set must become readable in one step, with every declared member present.
 func TestSet_PublishRefusesAPartialSet(t *testing.T) {
 	inv := NewInventory()
-	key := mustEstablish(t, inv, Builder, acctKV)
+	key := mustEstablish(t, inv, actor(inv, Builder), acctKV)
 
-	if err := inv.AddMember(Builder, acctKV); err != nil {
+	if err := inv.AddMember(actor(inv, Builder), acctKV); err != nil {
 		t.Fatal(err)
 	}
-	refusedUnder(t, inv.PublishSet(Builder, key), ReqAtomicEstablish)
+	refusedUnder(t, inv.PublishSet(actor(inv, Builder), key), ReqAtomicEstablish)
 	if got := inv.StateOf(key); got != SetEstablishing {
 		t.Fatalf("state %s after a refused publish, want Establishing", got)
 	}
@@ -147,15 +147,15 @@ func TestSet_PublishRefusesAPartialSet(t *testing.T) {
 // rule above cannot be satisfied by refusing everything.
 func TestSet_PublishAcceptsACompleteSet(t *testing.T) {
 	inv := NewInventory()
-	key := mustEstablish(t, inv, Builder, acctKV)
+	key := mustEstablish(t, inv, actor(inv, Builder), acctKV)
 
 	members, _ := Members(acctKV)
 	for _, m := range members {
-		if err := inv.AddMember(Builder, m.Name); err != nil {
+		if err := inv.AddMember(actor(inv, Builder), m.Name); err != nil {
 			t.Fatalf("AddMember(%q): %v", m.Name, err)
 		}
 	}
-	if err := inv.PublishSet(Builder, key); err != nil {
+	if err := inv.PublishSet(actor(inv, Builder), key); err != nil {
 		t.Fatalf("PublishSet: %v", err)
 	}
 	if got := inv.StateOf(key); got != SetComplete {
@@ -167,7 +167,7 @@ func TestSet_PublishAcceptsACompleteSet(t *testing.T) {
 // of every accessor builder that takes two path strings.
 func TestSet_AddRefusesAMemberOfNoSet(t *testing.T) {
 	inv := NewInventory()
-	refusedUnder(t, inv.AddMember(Builder, "domain/v4.0-accounts.146093750-146403419.bt"),
+	refusedUnder(t, inv.AddMember(actor(inv, Builder), "domain/v4.0-accounts.146093750-146403419.bt"),
 		ReqNoBirthDuringDeath)
 }
 
@@ -175,8 +175,8 @@ func TestSet_AddRefusesAMemberOfNoSet(t *testing.T) {
 // member afterwards.
 func TestSet_AddRefusesWhatTheSetDoesNotDeclare(t *testing.T) {
 	inv := NewInventory()
-	mustEstablish(t, inv, Builder, acctKV)
-	refusedUnder(t, inv.AddMember(Builder, "domain/v4.0-accounts.146093750-146403419.kvi"),
+	mustEstablish(t, inv, actor(inv, Builder), acctKV)
+	refusedUnder(t, inv.AddMember(actor(inv, Builder), "domain/v4.0-accounts.146093750-146403419.kvi"),
 		ReqMembershipDeclared)
 }
 
@@ -184,8 +184,8 @@ func TestSet_AddRefusesWhatTheSetDoesNotDeclare(t *testing.T) {
 // old one first — not a second Establish over it.
 func TestSet_EstablishRefusesOverALiveGeneration(t *testing.T) {
 	inv := NewInventory()
-	mustEstablish(t, inv, Builder, acctKV)
-	_, err := inv.Establish(Downloader, acctKV)
+	mustEstablish(t, inv, actor(inv, Builder), acctKV)
+	_, err := inv.Establish(actor(inv, Downloader), acctKV)
 	refusedUnder(t, err, ReqGenerationBinding)
 }
 
@@ -193,7 +193,7 @@ func TestSet_EstablishRefusesOverALiveGeneration(t *testing.T) {
 // disk, not to decide a set exists.
 func TestSet_EstablishRefusesANonProducer(t *testing.T) {
 	inv := NewInventory()
-	_, err := inv.Establish(Sweep, acctKV)
+	_, err := inv.Establish(actor(inv, Sweep), acctKV)
 	refusedUnder(t, err, ReqActorOwnsVerb)
 }
 
@@ -201,7 +201,7 @@ func errorAs(err error, target any) bool { return errors.As(err, target) }
 
 // establishedSet brings a set all the way to Complete, which is the starting
 // point of every destruction test.
-func establishedSet(t *testing.T, inv *Inventory, a Actor, primary string) SetKey {
+func establishedSet(t *testing.T, inv *Inventory, a ActorID, primary string) SetKey {
 	t.Helper()
 	key := mustEstablish(t, inv, a, primary)
 	members, _ := Members(primary)
@@ -237,58 +237,58 @@ func memberNames(t *testing.T, primary string, roles ...SetRole) []string {
 // primary and left its accessors is the 2026-11-12 Phase 5 failure.
 func TestSet_FinishRefusesWhileAnAccessorSurvives(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 
-	if err := inv.Retire(Merger, key); err != nil {
+	if err := inv.Retire(actor(inv, Merger), key); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{acctKV, acctKV + ".torrent"} {
-		if err := inv.RemoveMember(Merger, name); err != nil {
+		if err := inv.RemoveMember(actor(inv, Merger), name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	refusedUnder(t, inv.FinishSet(Merger, key), ReqAtomicDestroy)
+	refusedUnder(t, inv.FinishSet(actor(inv, Merger), key), ReqAtomicDestroy)
 }
 
 // The metainfo is a member: a sidecar left behind condemns the replacement of
 // the file it described, and nothing heals it.
 func TestSet_FinishRefusesWhileASidecarSurvives(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Downloader, acctKV)
+	key := establishedSet(t, inv, actor(inv, Downloader), acctKV)
 
-	if err := inv.Invalidate(Validator, key); err != nil {
+	if err := inv.Invalidate(actor(inv, Validator), key); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range memberNames(t, acctKV, RolePrimary, RoleAccessor) {
-		if err := inv.RemoveMember(Validator, name); err != nil {
+		if err := inv.RemoveMember(actor(inv, Validator), name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	refusedUnder(t, inv.FinishSet(Validator, key), ReqAtomicDestroy)
+	refusedUnder(t, inv.FinishSet(actor(inv, Validator), key), ReqAtomicDestroy)
 }
 
 // The converse: a destruction that leaves nothing behind completes, and the
 // coordinate may then be established again as a new generation.
 func TestSet_AWholeDestructionReturnsTheSetToAbsent(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 
-	if err := inv.Retire(Merger, key); err != nil {
+	if err := inv.Retire(actor(inv, Merger), key); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
-		if err := inv.RemoveMember(Merger, name); err != nil {
+		if err := inv.RemoveMember(actor(inv, Merger), name); err != nil {
 			t.Fatalf("RemoveMember(%q): %v", name, err)
 		}
 	}
-	if err := inv.FinishSet(Merger, key); err != nil {
+	if err := inv.FinishSet(actor(inv, Merger), key); err != nil {
 		t.Fatalf("FinishSet: %v", err)
 	}
 	if got := inv.StateOf(key); got != SetAbsent {
 		t.Fatalf("state %s after a whole destruction, want Absent", got)
 	}
 
-	mustEstablish(t, inv, Builder, acctKV)
+	mustEstablish(t, inv, actor(inv, Builder), acctKV)
 	if got := inv.GenerationOf(key); got != 2 {
 		t.Fatalf("generation %d after re-establish, want 2", got)
 	}
@@ -298,40 +298,40 @@ func TestSet_AWholeDestructionReturnsTheSetToAbsent(t *testing.T) {
 // accessor build works from a snapshot of what was live when it started.
 func TestSet_AddRefusesAMemberOfADyingSet(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 
-	if err := inv.Retire(Merger, key); err != nil {
+	if err := inv.Retire(actor(inv, Merger), key); err != nil {
 		t.Fatal(err)
 	}
 	bt := "domain/v4.0-accounts.146093750-146403419.bt"
-	if err := inv.RemoveMember(Merger, bt); err != nil {
+	if err := inv.RemoveMember(actor(inv, Merger), bt); err != nil {
 		t.Fatal(err)
 	}
-	refusedUnder(t, inv.AddMember(Builder, bt), ReqNoBirthDuringDeath)
+	refusedUnder(t, inv.AddMember(actor(inv, Builder), bt), ReqNoBirthDuringDeath)
 }
 
 // A member is unlinked during a destruction and at no other time.
 func TestSet_RemoveRefusesOutsideADestruction(t *testing.T) {
 	inv := NewInventory()
-	establishedSet(t, inv, Builder, acctKV)
-	refusedUnder(t, inv.RemoveMember(Merger, acctKV), ReqAtomicDestroy)
+	establishedSet(t, inv, actor(inv, Builder), acctKV)
+	refusedUnder(t, inv.RemoveMember(actor(inv, Merger), acctKV), ReqAtomicDestroy)
 }
 
 // Each destruction belongs to its own actor: a merge supersedes, a validator
 // rejects, and neither speaks for the other.
 func TestSet_DestructionBelongsToItsActor(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
-	refusedUnder(t, inv.Retire(Validator, key), ReqActorOwnsVerb)
-	refusedUnder(t, inv.Invalidate(Merger, key), ReqActorOwnsVerb)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
+	refusedUnder(t, inv.Retire(actor(inv, Validator), key), ReqActorOwnsVerb)
+	refusedUnder(t, inv.Invalidate(actor(inv, Merger), key), ReqActorOwnsVerb)
 }
 
 // A set is readable in Complete and in no other state, so no reader and no
 // peer can observe one that is still being assembled.
 func TestSet_OpenRefusesASetStillBeingEstablished(t *testing.T) {
 	inv := NewInventory()
-	key := mustEstablish(t, inv, Downloader, acctKV)
-	if err := inv.AddMember(Downloader, acctKV); err != nil {
+	key := mustEstablish(t, inv, actor(inv, Downloader), acctKV)
+	if err := inv.AddMember(actor(inv, Downloader), acctKV); err != nil {
 		t.Fatal(err)
 	}
 	_, err := inv.OpenSet(key)
@@ -342,7 +342,7 @@ func TestSet_OpenRefusesASetStillBeingEstablished(t *testing.T) {
 // closes.
 func TestSet_AReaderSeesTheWholeSetItOpened(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 
 	h, err := inv.OpenSet(key)
 	if err != nil {
@@ -364,18 +364,18 @@ func TestSet_AReaderSeesTheWholeSetItOpened(t *testing.T) {
 // serving the file counts as holding it open.
 func TestSet_RewriteRefusedUnderAHeldReader(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Downloader, acctKV)
+	key := establishedSet(t, inv, actor(inv, Downloader), acctKV)
 
 	h, err := inv.OpenSet(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	refusedUnder(t, inv.RewriteMember(Downloader, acctKV), ReqNoRewriteUnderRead)
+	refusedUnder(t, inv.RewriteMember(actor(inv, Downloader), acctKV), ReqNoRewriteUnderRead)
 
 	if err := inv.CloseSet(h); err != nil {
 		t.Fatal(err)
 	}
-	if err := inv.RewriteMember(Downloader, acctKV); err != nil {
+	if err := inv.RewriteMember(actor(inv, Downloader), acctKV); err != nil {
 		t.Fatalf("rewrite refused with no reader holding the set: %v", err)
 	}
 }
@@ -385,26 +385,26 @@ func TestSet_RewriteRefusedUnderAHeldReader(t *testing.T) {
 // unlikely.
 func TestSet_DestructionRefusedWhileAReaderHoldsTheSet(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 
 	h, err := inv.OpenSet(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := inv.Retire(Merger, key); err != nil {
+	if err := inv.Retire(actor(inv, Merger), key); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
-		if err := inv.RemoveMember(Merger, name); err != nil {
+		if err := inv.RemoveMember(actor(inv, Merger), name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	refusedUnder(t, inv.FinishSet(Merger, key), ReqGenerationBinding)
+	refusedUnder(t, inv.FinishSet(actor(inv, Merger), key), ReqGenerationBinding)
 
 	if err := inv.CloseSet(h); err != nil {
 		t.Fatal(err)
 	}
-	if err := inv.FinishSet(Merger, key); err != nil {
+	if err := inv.FinishSet(actor(inv, Merger), key); err != nil {
 		t.Fatalf("FinishSet refused after the reader closed: %v", err)
 	}
 }
@@ -510,7 +510,7 @@ func TestInventory_RemovingAPrimaryLeavesTheOtherSetsAtItsCoordinate(t *testing.
 // that leaves members behind, and the production path must refuse it too.
 func TestSet_ClearRetiredLeavesADestructionOpenWhileMembersRemain(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 
 	inv.RetireFile(acctKV)
 	if got := inv.StateOf(key); got != SetRetiring {
@@ -532,7 +532,7 @@ func TestSet_ClearRetiredLeavesADestructionOpenWhileMembersRemain(t *testing.T) 
 // destruction is over and the names are free for whatever takes them next.
 func TestSet_ClearRetiredEndsTheDestructionOnceNothingRemains(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 	inv.RetireFile(acctKV)
 
 	for _, m := range memberNames(t, acctKV, RolePrimary, RoleAccessor, RoleMetainfo) {
@@ -549,7 +549,7 @@ func TestSet_ClearRetiredEndsTheDestructionOnceNothingRemains(t *testing.T) {
 // production path reaches the same end state and must refuse on it too.
 func TestSet_ClearRetiredLeavesADestructionOpenWhileAReaderHoldsIt(t *testing.T) {
 	inv := NewInventory()
-	key := establishedSet(t, inv, Builder, acctKV)
+	key := establishedSet(t, inv, actor(inv, Builder), acctKV)
 	hold, err := inv.OpenSet(key)
 	if err != nil {
 		t.Fatalf("OpenSet: %v", err)

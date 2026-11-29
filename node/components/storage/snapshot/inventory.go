@@ -258,6 +258,7 @@ type Inventory struct {
 	// set rather than by a file name. See set.go.
 	sets     map[SetKey]*setRecord
 	nextHold uint64
+	actorSeq uint64
 
 	// nowFn lets tests inject deterministic timestamps. Production
 	// leaves this nil and time.Now() is used. Set via WithClock.

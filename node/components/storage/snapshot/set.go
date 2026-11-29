@@ -140,6 +140,40 @@ func (a Actor) String() string {
 
 func (a Actor) produces() bool { return a == Builder || a == Downloader }
 
+// ActorID is the identity a subsystem acts under. Only the inventory issues
+// one, so a call site cannot act in a role it was never given — a role passed
+// on its own is a label the caller chooses, and the old enum's zero value made
+// a site that chose nothing the builder. The zero value here is nobody and
+// every verb refuses it.
+type ActorID struct {
+	role      Actor
+	seq       uint64
+	subsystem string
+}
+
+// Role is what this identity may do.
+func (id ActorID) Role() Actor { return id.role }
+
+func (id ActorID) String() string {
+	if !id.issued() {
+		return "nobody"
+	}
+	return fmt.Sprintf("%s#%d(%s)", id.role, id.seq, id.subsystem)
+}
+
+func (id ActorID) issued() bool   { return id.seq != 0 }
+func (id ActorID) produces() bool { return id.issued() && id.role.produces() }
+
+// IssueActor issues the identity a subsystem acts under. A subsystem takes one
+// and holds it: the id is what the verbs check and what provenance records, so
+// one issued per call says no more than the role alone did.
+func (inv *Inventory) IssueActor(role Actor, subsystem string) ActorID {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	inv.actorSeq++
+	return ActorID{role: role, seq: inv.actorSeq, subsystem: subsystem}
+}
+
 // SetState is a set's position in its existence lifecycle.
 //
 //	SetAbsent -> SetEstablishing -> SetComplete -> SetRetiring     -> SetAbsent
@@ -318,7 +352,7 @@ func (inv *Inventory) GenerationOf(key SetKey) uint64 {
 // membership the schema declares for it. A caller that cannot name the primary
 // cannot start a set, which is the point: membership is declared once, here,
 // and never re-derived at the site that happens to write a member.
-func (inv *Inventory) Establish(a Actor, primary string) (SetKey, error) {
+func (inv *Inventory) Establish(a ActorID, primary string) (SetKey, error) {
 	key, ok := SetKeyOf(primary)
 	if !ok {
 		return SetKey{}, violate(ReqMembershipDeclared, "%s names no set", primary)
@@ -344,7 +378,7 @@ func (inv *Inventory) Establish(a Actor, primary string) (SetKey, error) {
 }
 
 // AddMember records that a member's bytes have reached the disk.
-func (inv *Inventory) AddMember(a Actor, name string) error {
+func (inv *Inventory) AddMember(a ActorID, name string) error {
 	key, ok := SetKeyOf(name)
 	if !ok {
 		return violate(ReqMembershipDeclared, "%s belongs to no set", name)
@@ -370,7 +404,7 @@ func (inv *Inventory) AddMember(a Actor, name string) error {
 
 // PublishSet makes a set readable. It is the only way into SetComplete, and it
 // is refused unless every declared member is present.
-func (inv *Inventory) PublishSet(a Actor, key SetKey) error {
+func (inv *Inventory) PublishSet(a ActorID, key SetKey) error {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	s := inv.setLocked(key)
@@ -388,21 +422,21 @@ func (inv *Inventory) PublishSet(a Actor, key SetKey) error {
 }
 
 // Retire begins destroying a set a merge has superseded.
-func (inv *Inventory) Retire(a Actor, key SetKey) error {
+func (inv *Inventory) Retire(a ActorID, key SetKey) error {
 	return inv.beginDestroy(a, Merger, SetRetiring, key)
 }
 
 // Invalidate begins discarding a set whose bytes were rejected.
-func (inv *Inventory) Invalidate(a Actor, key SetKey) error {
+func (inv *Inventory) Invalidate(a ActorID, key SetKey) error {
 	return inv.beginDestroy(a, Validator, SetInvalidating, key)
 }
 
-func (inv *Inventory) beginDestroy(a, owner Actor, to SetState, key SetKey) error {
+func (inv *Inventory) beginDestroy(a ActorID, owner Actor, to SetState, key SetKey) error {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	s := inv.setLocked(key)
 	switch {
-	case a != owner:
+	case !a.issued() || a.role != owner:
 		return violate(ReqActorOwnsVerb, "%s may not %s %s", a, to, key)
 	case s.state == SetAbsent:
 		return violate(ReqAtomicDestroy, "%s does not exist", key)
@@ -412,7 +446,7 @@ func (inv *Inventory) beginDestroy(a, owner Actor, to SetState, key SetKey) erro
 }
 
 // RemoveMember unlinks one member during a destruction.
-func (inv *Inventory) RemoveMember(a Actor, name string) error {
+func (inv *Inventory) RemoveMember(a ActorID, name string) error {
 	key, ok := SetKeyOf(name)
 	if !ok {
 		return violate(ReqMembershipDeclared, "%s belongs to no set", name)
@@ -429,7 +463,7 @@ func (inv *Inventory) RemoveMember(a Actor, name string) error {
 
 // FinishSet ends a destruction. It is refused while any member survives and
 // while any reader still holds the generation.
-func (inv *Inventory) FinishSet(a Actor, key SetKey) error {
+func (inv *Inventory) FinishSet(a ActorID, key SetKey) error {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	s := inv.setLocked(key)
@@ -506,7 +540,7 @@ func (inv *Inventory) ReadSet(h SetHold) ([]string, error) {
 }
 
 // RewriteMember replaces a member's bytes in place.
-func (inv *Inventory) RewriteMember(a Actor, name string) error {
+func (inv *Inventory) RewriteMember(a ActorID, name string) error {
 	key, ok := SetKeyOf(name)
 	if !ok {
 		return violate(ReqMembershipDeclared, "%s belongs to no set", name)

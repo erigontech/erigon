@@ -37,20 +37,22 @@ var errNotRepresentable = errors.New("not representable through the component's 
 
 // invDriver replays a scenario against a real Inventory.
 type invDriver struct {
-	inv   *Inventory
-	keys  map[setmodel.Coordinate]SetKey
-	holds map[setmodel.Coordinate][]SetHold
+	inv    *Inventory
+	keys   map[setmodel.Coordinate]SetKey
+	holds  map[setmodel.Coordinate][]SetHold
+	actors map[Actor]ActorID
 }
 
 func newInvDriver() *invDriver {
 	return &invDriver{
-		inv:   NewInventory(),
-		keys:  map[setmodel.Coordinate]SetKey{},
-		holds: map[setmodel.Coordinate][]SetHold{},
+		inv:    NewInventory(),
+		keys:   map[setmodel.Coordinate]SetKey{},
+		holds:  map[setmodel.Coordinate][]SetHold{},
+		actors: map[Actor]ActorID{},
 	}
 }
 
-func actorOf(a setmodel.Actor) Actor {
+func roleOf(a setmodel.Actor) Actor {
 	switch a {
 	case setmodel.Downloader:
 		return Downloader
@@ -62,6 +64,18 @@ func actorOf(a setmodel.Actor) Actor {
 		return Sweep
 	}
 	return Builder
+}
+
+// The model's actor is a role; the inventory wants the identity of whoever
+// holds it. One issued subsystem per role stands in for it.
+func (d *invDriver) actorOf(a setmodel.Actor) ActorID {
+	role := roleOf(a)
+	if id, ok := d.actors[role]; ok {
+		return id
+	}
+	id := d.inv.IssueActor(role, "conformance")
+	d.actors[role] = id
+	return id
 }
 
 func (d *invDriver) keyAt(c setmodel.Coordinate) (SetKey, error) {
@@ -99,21 +113,21 @@ func (d *invDriver) Establish(a setmodel.Actor, c setmodel.Coordinate, declared 
 	if !slices.Equal(want, got) {
 		return errNotRepresentable
 	}
-	key, err := d.inv.Establish(actorOf(a), primary)
+	key, err := d.inv.Establish(d.actorOf(a), primary)
 	d.keys[c] = key
 	return err
 }
 
 func (d *invDriver) Add(a setmodel.Actor, _ setmodel.Coordinate, name string) error {
-	return d.inv.AddMember(actorOf(a), name)
+	return d.inv.AddMember(d.actorOf(a), name)
 }
 
 func (d *invDriver) Rewrite(a setmodel.Actor, _ setmodel.Coordinate, name string) error {
-	return d.inv.RewriteMember(actorOf(a), name)
+	return d.inv.RewriteMember(d.actorOf(a), name)
 }
 
 func (d *invDriver) Remove(a setmodel.Actor, _ setmodel.Coordinate, name string) error {
-	return d.inv.RemoveMember(actorOf(a), name)
+	return d.inv.RemoveMember(d.actorOf(a), name)
 }
 
 func (d *invDriver) Publish(a setmodel.Actor, c setmodel.Coordinate) error {
@@ -121,7 +135,7 @@ func (d *invDriver) Publish(a setmodel.Actor, c setmodel.Coordinate) error {
 	if err != nil {
 		return err
 	}
-	return d.inv.PublishSet(actorOf(a), key)
+	return d.inv.PublishSet(d.actorOf(a), key)
 }
 
 func (d *invDriver) Retire(a setmodel.Actor, c setmodel.Coordinate) error {
@@ -129,7 +143,7 @@ func (d *invDriver) Retire(a setmodel.Actor, c setmodel.Coordinate) error {
 	if err != nil {
 		return err
 	}
-	return d.inv.Retire(actorOf(a), key)
+	return d.inv.Retire(d.actorOf(a), key)
 }
 
 func (d *invDriver) Invalidate(a setmodel.Actor, c setmodel.Coordinate) error {
@@ -137,7 +151,7 @@ func (d *invDriver) Invalidate(a setmodel.Actor, c setmodel.Coordinate) error {
 	if err != nil {
 		return err
 	}
-	return d.inv.Invalidate(actorOf(a), key)
+	return d.inv.Invalidate(d.actorOf(a), key)
 }
 
 func (d *invDriver) Finish(a setmodel.Actor, c setmodel.Coordinate) error {
@@ -145,7 +159,7 @@ func (d *invDriver) Finish(a setmodel.Actor, c setmodel.Coordinate) error {
 	if err != nil {
 		return err
 	}
-	return d.inv.FinishSet(actorOf(a), key)
+	return d.inv.FinishSet(d.actorOf(a), key)
 }
 
 func (d *invDriver) Open(c setmodel.Coordinate) error {
@@ -224,18 +238,18 @@ func TestSetConformance_OnlyMembershipIsUnrepresentable(t *testing.T) {
 func TestSetConformance_TheLawfulLifecycleIsAllowed(t *testing.T) {
 	inv := NewInventory()
 	const seg = "v1.1-003800-003900-transactions.seg"
-	key := mustEstablish(t, inv, Downloader, seg)
+	key := mustEstablish(t, inv, actor(inv, Downloader), seg)
 
 	if _, err := inv.OpenSet(key); err == nil {
 		t.Fatal("an establishing set must not be readable")
 	}
 	members, _ := Members(seg)
 	for _, m := range members {
-		if err := inv.AddMember(Downloader, m.Name); err != nil {
+		if err := inv.AddMember(actor(inv, Downloader), m.Name); err != nil {
 			t.Fatalf("AddMember(%q): %v", m.Name, err)
 		}
 	}
-	if err := inv.PublishSet(Downloader, key); err != nil {
+	if err := inv.PublishSet(actor(inv, Downloader), key); err != nil {
 		t.Fatalf("PublishSet: %v", err)
 	}
 
@@ -254,15 +268,15 @@ func TestSetConformance_TheLawfulLifecycleIsAllowed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := inv.Retire(Merger, key); err != nil {
+	if err := inv.Retire(actor(inv, Merger), key); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range members {
-		if err := inv.RemoveMember(Merger, m.Name); err != nil {
+		if err := inv.RemoveMember(actor(inv, Merger), m.Name); err != nil {
 			t.Fatalf("RemoveMember(%q): %v", m.Name, err)
 		}
 	}
-	if err := inv.FinishSet(Merger, key); err != nil {
+	if err := inv.FinishSet(actor(inv, Merger), key); err != nil {
 		t.Fatalf("FinishSet: %v", err)
 	}
 	if got := inv.StateOf(key); got != SetAbsent {
