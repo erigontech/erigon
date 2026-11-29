@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
@@ -141,7 +140,11 @@ func (bra *BlockReadAheader) WarmMempool(
 }
 
 func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) error {
-	if rawdb.ReadHeadBlockHash(tx) != hash {
+	head, err := tx.GetOne(kv.HeadBlockKey, []byte(kv.HeadBlockKey))
+	if err != nil {
+		return err
+	}
+	if common.BytesToHash(head) != hash {
 		return errMempoolWarmupHeadChanged
 	}
 	progress, err := stages.GetStageProgress(tx, stages.Execution)

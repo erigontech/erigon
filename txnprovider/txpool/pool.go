@@ -1021,8 +1021,13 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 	pendingBaseFee, pendingBlobFee := p.pendingBaseFee.Load(), p.pendingBlobFee.Load()
 	count := 0
 	i := 0
+	scanLimit := len(best.ms)
+	if warmupCtx != nil && yielded != nil {
+		// Warmup skips its warm hashes, so bound the scan to the prefix they and n new candidates can fill.
+		scanLimit = min(scanLimit, n+yielded.Cardinality())
+	}
 
-	for ; count < n && i < len(best.ms); i++ {
+	for ; count < n && i < scanLimit; i++ {
 		if warmupCtx != nil && warmupCtx.Err() != nil {
 			break
 		}

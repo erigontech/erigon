@@ -56,7 +56,7 @@ func NewChainReaderEth1(cfg *chain.Config, executionModule execmodule.ExecutionM
 }
 
 func (c ChainReaderWriterEth1) BeginPayload() func() {
-	if module, ok := c.executionModule.(*execmodule.ExecModule); ok {
+	if module, ok := c.executionModule.(interface{ BeginPayload() func() }); ok {
 		return module.BeginPayload()
 	}
 	return func() {}

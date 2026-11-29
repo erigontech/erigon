@@ -219,6 +219,7 @@ type mempoolWarmupReadDB struct {
 	domain  kv.Domain
 	onRead  func([]byte, kv.GetLatestOptions)
 	readErr error
+	headErr error
 	open    atomic.Int64
 }
 
@@ -243,6 +244,13 @@ type mempoolWarmupReadTx struct {
 func (tx *mempoolWarmupReadTx) Rollback() {
 	tx.closed.Do(func() { tx.db.open.Add(-1) })
 	tx.TemporalTx.Rollback()
+}
+
+func (tx *mempoolWarmupReadTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == kv.HeadBlockKey && tx.db.headErr != nil {
+		return nil, tx.db.headErr
+	}
+	return tx.TemporalTx.GetOne(table, key)
 }
 
 func (tx *mempoolWarmupReadTx) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -590,4 +598,21 @@ func TestMempoolWarmupRetriesAfterStateReadError(t *testing.T) {
 	require.ErrorIs(t, err, readErr)
 	require.Zero(t, tracked.open.Load())
 	require.False(t, seen.Contains(txn.Hash()), "a read error must leave the transaction eligible for the next round")
+}
+
+func TestMempoolWarmupRetriesAfterHeadReadError(t *testing.T) {
+	db, bra, head, from, _ := newMempoolWarmupTestState(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, onRead: func([]byte, kv.GetLatestOptions) {}, headErr: errors.New("temporary head read error")}
+	txn := types.NewTransaction(0, common.Address{18: 1}, new(uint256.Int), 21_000, uint256.NewInt(1), nil)
+	txn.SetSender(accounts.InternAddress(from))
+	var rounds int
+	bra.WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		if rounds++; rounds == 2 {
+			cancel()
+		}
+		return types.Transactions{txn}, nil
+	}, log.New())
+	require.Equal(t, 2, rounds, "a failed head read must not end the pass as a head change")
 }

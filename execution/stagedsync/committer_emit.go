@@ -19,8 +19,10 @@ package stagedsync
 import (
 	"slices"
 
+	keccak "github.com/erigontech/fastkeccak"
+
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -100,7 +102,10 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 
 func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
 	if cc.branchPrefetch != nil {
-		hash := v3.HashPrefetchKey(plainKey)
+		if len(plainKey) > length.Addr {
+			plainKey = plainKey[length.Addr:]
+		}
+		hash := keccak.Sum256(plainKey)
 		return hash[:]
 	}
 	if cc.hashAtFold {
