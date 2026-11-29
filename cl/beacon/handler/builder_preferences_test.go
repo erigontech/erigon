@@ -246,15 +246,7 @@ func TestPostValidatorBuilderPreferencesBoundsSlowEntriesAndContinues(t *testing
 }
 
 func TestPostBuilderRegisterValidatorRejectsNullElement(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mock_services.NewMockBuilderClient(ctrl)
-	var relayCalls atomic.Int32
-	client.EXPECT().RegisterValidator(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, []*cltypes.ValidatorRegistration) error {
-			relayCalls.Add(1)
-			return nil
-		}).AnyTimes()
-	handler := &ApiHandler{builderClient: client, logger: log.Root()}
+	handler := &ApiHandler{builderClient: mock_services.NewMockBuilderClient(gomock.NewController(t)), logger: log.Root()}
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/register_validator", strings.NewReader("[null]"))
 
 	var err error
@@ -264,5 +256,18 @@ func TestPostBuilderRegisterValidatorRejectsNullElement(t *testing.T) {
 	require.ErrorAs(t, err, &endpointErr)
 	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
 	require.ErrorContains(t, err, "element at index 0 is null")
-	require.Zero(t, relayCalls.Load())
+}
+
+func TestPostValidatorBuilderPreferencesRejectsNullEntry(t *testing.T) {
+	handler := &ApiHandler{builderClient: mock_services.NewMockBuilderClient(gomock.NewController(t))}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/builder_preferences", strings.NewReader("[null]"))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Eth-Consensus-Version", "gloas")
+	recorder := httptest.NewRecorder()
+
+	handler.PostEthV1ValidatorBuilderPreferences(recorder, request)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "element at index 0 is null")
+	require.NotContains(t, recorder.Body.String(), `"failures"`)
 }

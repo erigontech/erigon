@@ -39,7 +39,11 @@ func decodeJSONList[T any](body io.Reader) ([]*T, error) {
 // pointer without calling the element's UnmarshalJSON, so per-type field checks never run.
 func checkNoNullElements[T any](list []*T) error {
 	if i := slices.Index(list, nil); i >= 0 {
-		return fmt.Errorf("element at index %d is null", i)
+		return nullElementError(i)
 	}
 	return nil
+}
+
+func nullElementError(index int) error {
+	return fmt.Errorf("element at index %d is null", index)
 }

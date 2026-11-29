@@ -17,9 +17,8 @@
 package handler
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -32,17 +31,21 @@ type ValidatorPreparationPayload struct {
 }
 
 func (p *ValidatorPreparationPayload) UnmarshalJSON(data []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	var value struct {
+		ValidatorIndex *uint64         `json:"validator_index,string"`
+		FeeRecipient   *common.Address `json:"fee_recipient"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
 		return err
 	}
-	for _, name := range []string{"validator_index", "fee_recipient"} {
-		if raw, ok := fields[name]; !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return fmt.Errorf("missing %s", name)
-		}
+	switch {
+	case value.ValidatorIndex == nil:
+		return errors.New("missing validator_index")
+	case value.FeeRecipient == nil:
+		return errors.New("missing fee_recipient")
 	}
-	type payload ValidatorPreparationPayload
-	return json.Unmarshal(data, (*payload)(p))
+	*p = ValidatorPreparationPayload{ValidatorIndex: *value.ValidatorIndex, FeeRecipient: *value.FeeRecipient}
+	return nil
 }
 
 func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWriter, r *http.Request) {
