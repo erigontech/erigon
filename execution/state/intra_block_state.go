@@ -988,46 +988,8 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 	if amount.IsZero() {
 		return ibs.TouchAccount(addr)
 	}
-	if ibs.deferCredits && reason == tracing.BalanceChangeTransfer && addr != ibs.deferredSender && ibs.tracingHooks == nil && !ibs.trace && !dbg.TraceTransactionIO && !dbg.TraceAccount(addr.Value()) {
-		_, read := ibs.reads.GetBalance(addr)
-		_, written := ibs.writes.GetBalance(addr)
-		_, accountWritten := ibs.writes.GetAddress(addr)
-		_, codeWritten := ibs.writes.GetCodeHash(addr)
-		_, destructed := ibs.writes.GetSelfDestruct(addr)
-		_, nonceWritten := ibs.writes.GetNonce(addr)
-		if !read && !written && !accountWritten && !codeWritten && !destructed {
-			base, _, _, err := ibs.accountBase(addr, true)
-			if err != nil {
-				return err
-			}
-			if base != nil {
-				hash, _, _, err := refreshCodeHash(ibs, addr, base.CodeHash)
-				if err != nil {
-					return err
-				}
-				eligible := !hash.IsEmpty()
-				if !eligible && addr == ibs.deferredCoinbase && !nonceWritten {
-					nonce, _, _, err := refreshNonce(ibs, addr, base.Nonce)
-					if err != nil {
-						return err
-					}
-					eligible = nonce != 0
-				}
-				if eligible {
-					prev := ibs.deferredCredits[addr]
-					next, overflow := u256.AddOverflow(prev, amount)
-					if !overflow {
-						ibs.journal.deferredCredit(addr, prev)
-						if ibs.deferredCredits == nil {
-							ibs.deferredCredits = make(map[accounts.Address]uint256.Int)
-						}
-						ibs.deferredCredits[addr] = next
-						ibs.MarkAddressAccess(addr, true)
-						return nil
-					}
-				}
-			}
-		}
+	if deferred, err := ibs.tryDeferCredit(addr, amount, reason); err != nil || deferred {
+		return err
 	}
 
 	prev, wasCommited, err := ibs.getBalance(addr)
@@ -1051,6 +1013,59 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 	update := u256.Add(prev, amount)
 
 	return ibs.writeBalance(addr, &prev, update, wasCommited, reason)
+}
+
+func (ibs *IntraBlockState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
+	if !ibs.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ibs.deferredSender || ibs.tracingHooks != nil || ibs.trace || dbg.TraceTransactionIO || dbg.TraceAccount(addr.Value()) {
+		return false, nil
+	}
+	if _, read := ibs.reads.GetBalance(addr); read {
+		return false, nil
+	}
+	if _, written := ibs.writes.GetBalance(addr); written {
+		return false, nil
+	}
+	if _, accountWritten := ibs.writes.GetAddress(addr); accountWritten {
+		return false, nil
+	}
+	if _, codeWritten := ibs.writes.GetCodeHash(addr); codeWritten {
+		return false, nil
+	}
+	if _, destructed := ibs.writes.GetSelfDestruct(addr); destructed {
+		return false, nil
+	}
+	base, _, _, err := ibs.accountBase(addr, true)
+	if err != nil || base == nil {
+		return false, err
+	}
+	hash, _, _, err := refreshCodeHash(ibs, addr, base.CodeHash)
+	if err != nil {
+		return false, err
+	}
+	if hash.IsEmpty() {
+		if addr != ibs.deferredCoinbase {
+			return false, nil
+		}
+		if _, nonceWritten := ibs.writes.GetNonce(addr); nonceWritten {
+			return false, nil
+		}
+		nonce, _, _, err := refreshNonce(ibs, addr, base.Nonce)
+		if err != nil || nonce == 0 {
+			return false, err
+		}
+	}
+	prev := ibs.deferredCredits[addr]
+	next, overflow := u256.AddOverflow(prev, amount)
+	if overflow {
+		return false, nil
+	}
+	ibs.journal.deferredCredit(addr, prev)
+	if ibs.deferredCredits == nil {
+		ibs.deferredCredits = make(map[accounts.Address]uint256.Int)
+	}
+	ibs.deferredCredits[addr] = next
+	ibs.MarkAddressAccess(addr, true)
+	return true, nil
 }
 
 func (ibs *IntraBlockState) EnableDeferredCredits(sender, coinbase accounts.Address) {
