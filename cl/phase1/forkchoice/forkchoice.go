@@ -118,6 +118,7 @@ type ForkChoiceStore struct {
 
 	proposerBoostRoot              atomic.Value
 	proposerBoostResetSlot         uint64 // latest slot whose start reset proposerBoostRoot, guarded by mu
+	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
 	headSlot                       uint64
 	headPayloadStatus              cltypes.PayloadStatus

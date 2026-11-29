@@ -17,6 +17,8 @@
 package forkchoice
 
 import (
+	"sync"
+
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
@@ -37,8 +39,8 @@ func (f *ForkChoiceStore) OnTick(timeMs uint64) {
 }
 
 // advanceTime implements the spec's on_tick_per_slot for each slot start up to timeMs. It sets the final time before
-// the slot-start work, and runs that work in its own goroutine when f.mu is held. The ticker must not wait for f.mu:
-// the store time would stay at the slot start while an import holds it, and a late block would count as timely.
+// the slot-start work, and defers that work to one worker when f.mu is held. The ticker must not wait for f.mu: the
+// store time would stay at the slot start while an import holds it, and a late block would count as timely.
 func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 	previousTimeMs := f.timeMs.Load()
 	for {
@@ -50,12 +52,65 @@ func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 		}
 		previousTimeMs = f.timeMs.Load()
 	}
-	for slot := f.slotAtTimeMs(previousTimeMs) + 1; slot <= f.slotAtTimeMs(timeMs); slot++ {
-		if f.mu.TryLock() {
-			f.runSlotStartLocked(slot)
-		} else {
-			go f.runSlotStart(slot)
+	last := f.slotAtTimeMs(timeMs)
+	for slot := f.slotAtTimeMs(previousTimeMs) + 1; slot <= last; slot++ {
+		// Deferred slots run first, so the slot-start work keeps its order.
+		if f.deferredSlotStarts.active() || !f.mu.TryLock() {
+			f.deferSlotStarts(slot, last)
+			return
 		}
+		f.runSlotStartLocked(slot)
+	}
+}
+
+// deferredSlotStarts holds the slot starts whose work waits for f.mu, and whether a worker runs them.
+type deferredSlotStarts struct {
+	mu            sync.Mutex
+	pending       bool
+	from, through uint64
+	running       bool
+}
+
+func (d *deferredSlotStarts) active() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.running
+}
+
+// deferSlotStarts adds the slots from..through to the deferred work and starts the worker if none runs.
+func (f *ForkChoiceStore) deferSlotStarts(from, through uint64) {
+	d := &f.deferredSlotStarts
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending {
+		from, through = min(from, d.from), max(through, d.through)
+	}
+	d.pending, d.from, d.through = true, from, through
+	if !d.running {
+		d.running = true
+		go f.runDeferredSlotStarts()
+	}
+}
+
+// runDeferredSlotStarts runs the deferred slot starts in slot order until none is left.
+func (f *ForkChoiceStore) runDeferredSlotStarts() {
+	d := &f.deferredSlotStarts
+	for {
+		d.mu.Lock()
+		if !d.pending {
+			d.running = false
+			d.mu.Unlock()
+			return
+		}
+		from, through := d.from, d.through
+		d.pending = false
+		d.mu.Unlock()
+
+		f.mu.Lock()
+		for slot := from; slot < through; slot++ {
+			f.slotStartWorkLocked(slot)
+		}
+		f.runSlotStartLocked(through)
 	}
 }
 
@@ -70,6 +125,10 @@ func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 func (f *ForkChoiceStore) runSlotStartLocked(currentSlot uint64) {
 	defer f.drainQueuedWork()
 	defer f.mu.Unlock()
+	f.slotStartWorkLocked(currentSlot)
+}
+
+func (f *ForkChoiceStore) slotStartWorkLocked(currentSlot uint64) {
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.resetProposerBoost(currentSlot)

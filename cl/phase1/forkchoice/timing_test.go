@@ -3,6 +3,7 @@ package forkchoice
 import (
 	"context"
 	"math"
+	"runtime"
 	"testing"
 	"time"
 
@@ -420,6 +421,26 @@ func TestSlotStartWorkWaitsForTheLockWithoutTheTicker(t *testing.T) {
 		defer f.mu.Unlock()
 		return f.proposerBoostResetSlot == slot && f.ProposerBoostRoot() == (common.Hash{})
 	}, lockScopeTimeout, time.Millisecond)
+}
+
+// A tick that crosses many slot starts while f.mu is held, as at startup, defers their work to one worker, which
+// runs all of it once f.mu is free.
+func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
+	f, block := importParent(t, nil)
+	const slots = 1000
+	last := block.Block.Slot + slots
+	f.mu.Lock()
+	before := runtime.NumGoroutine()
+	f.OnTick(slotStartTimeMs(f, last) + 2)
+	f.OnTick(slotStartTimeMs(f, last) + 4000)
+	require.LessOrEqual(t, runtime.NumGoroutine()-before, 2, "the deferred slot starts share one worker")
+	f.mu.Unlock()
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.proposerBoostResetSlot == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
+	}, lockScopeTimeout, time.Millisecond)
+	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
 }
 
 // A Gloas block called in its slot whose import takes f.mu after the next slot's tick advanced the
