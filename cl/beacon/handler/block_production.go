@@ -2998,7 +2998,11 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	body := io.LimitReader(r.Body, limit+1)
 	var chunks [][]byte
 	var n int64
-	c := make([]byte, 0, 1<<20)
+	first := int64(1 << 20)
+	if r.ContentLength >= 0 && r.ContentLength < first {
+		first = r.ContentLength + 1 // +1 so io.EOF arrives without a second chunk
+	}
+	c := make([]byte, 0, first)
 	for {
 		k, err := body.Read(c[len(c):cap(c)])
 		c = c[:len(c)+k]

@@ -287,3 +287,19 @@ func TestReadBoundedBodyReturnsTruncationError(t *testing.T) {
 	_, err := readBoundedBody(req, 1<<20)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
+
+func TestReadBoundedBodySmallBodyAllocatesLittle(t *testing.T) {
+	body := []byte("{}")
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", nil)
+	req.ContentLength = int64(len(body))
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			if _, err := readBoundedBody(req, 1<<20); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	require.Less(t, res.AllocedBytesPerOp(), int64(1<<10))
+}
