@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/shards"
@@ -449,6 +450,9 @@ func (f *preExecFrontier) SealActive(oldHash, newHash common.Hash, number uint64
 	if g.sd == nil {
 		return nil
 	}
+	if err := keepBlockChangeset(g.sd, number, newHash, nil); err != nil {
+		return err
+	}
 	ov := g.sd.BlockOverlay()
 	if ov == nil {
 		return nil
@@ -523,4 +527,23 @@ func (f *preExecFrontier) SealedAbove(above uint64) []rpchelper.PreconfirmedBloc
 		out = append(out, rpchelper.PreconfirmedBlock{Number: g.number, Hash: g.hash, Txs: txs, Receipts: g.receipts})
 	}
 	return out
+}
+
+// keepBlockChangeset files a pre-executed block's changeset under hash, with each key's change from the block's
+// earliest run, so an unwind of the block finds it under the hash the block now carries.
+func keepBlockChangeset(sd *execctx.SharedDomains, number uint64, hash common.Hash, earlier *changeset.StateChangeSet) error {
+	later, err := sd.TakePastChangeset(number)
+	if err != nil {
+		return err
+	}
+	switch {
+	case later == nil:
+		later = earlier
+	case earlier != nil:
+		later.Precede(earlier)
+	}
+	if later != nil {
+		sd.SavePastChangesetAccumulator(hash, number, later)
+	}
+	return nil
 }

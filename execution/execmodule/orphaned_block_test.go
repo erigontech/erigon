@@ -3,6 +3,7 @@ package execmodule_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"math/big"
 	"testing"
 	"time"
@@ -29,15 +30,20 @@ func (noopAssembler) AssembleBlock(context.Context, *builder.Parameters) error  
 func (noopAssembler) GetAssembledBlock(context.Context, *builder.Parameters) error { return nil }
 
 type orphanHarness struct {
-	t    *testing.T
-	ctx  context.Context
-	m    *execmoduletester.ExecModuleTester
-	sign func(nonce uint64) []byte
+	t      *testing.T
+	ctx    context.Context
+	m      *execmoduletester.ExecModuleTester
+	sender common.Address
+	signTo func(nonce uint64, to common.Address) []byte
 }
 
 func newOrphanHarness(t *testing.T) *orphanHarness {
 	privKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
+	return newOrphanHarnessFor(t, privKey)
+}
+
+func newOrphanHarnessFor(t *testing.T, privKey *ecdsa.PrivateKey, opts ...execmoduletester.Option) *orphanHarness {
 	sender := crypto.PubkeyToAddress(privKey.PublicKey)
 	cfg := *chain.AllProtocolChanges
 	cfg.AmsterdamTime = nil
@@ -45,12 +51,12 @@ func newOrphanHarness(t *testing.T) *orphanHarness {
 		Config: &cfg,
 		Alloc:  types.GenesisAlloc{sender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)}},
 	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(privKey))
+	m := execmoduletester.New(t, append([]execmoduletester.Option{execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(privKey)}, opts...)...)
 	m.ExecModule.SetBlockAssembler(noopAssembler{})
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
-	return &orphanHarness{t: t, ctx: t.Context(), m: m, sign: func(nonce uint64) []byte {
+	return &orphanHarness{t: t, ctx: t.Context(), m: m, sender: sender, signTo: func(nonce uint64, to common.Address) []byte {
 		tx, serr := types.SignTx(
-			types.NewTransaction(nonce, sender, uint256.NewInt(1), 50_000, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil),
+			types.NewTransaction(nonce, to, uint256.NewInt(1), 50_000, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil),
 			*signer, privKey)
 		require.NoError(t, serr)
 		var buf bytes.Buffer
@@ -80,9 +86,14 @@ func (h *orphanHarness) attrs(parent *types.Header, timestamp uint64) (*builder.
 
 func (h *orphanHarness) preExec(in execmodule.FlashblockInputs, nonces ...uint64) {
 	h.t.Helper()
+	h.preExecTo(in, h.sender, nonces...)
+}
+
+func (h *orphanHarness) preExecTo(in execmodule.FlashblockInputs, to common.Address, nonces ...uint64) {
+	h.t.Helper()
 	rlps := make([][]byte, 0, len(nonces))
 	for _, n := range nonces {
-		rlps = append(rlps, h.sign(n))
+		rlps = append(rlps, h.signTo(n, to))
 	}
 	_, _, vr, err := h.m.ExecModule.PreExecuteFlashblock(h.ctx, in, rlps)
 	require.NoError(h.t, err, "pre-exec block %d", in.Number)
@@ -91,16 +102,27 @@ func (h *orphanHarness) preExec(in execmodule.FlashblockInputs, nonces ...uint64
 
 func (h *orphanHarness) seal(params *builder.Parameters, wantTxs int) *types.Header {
 	h.t.Helper()
+	return h.sealBlock(params, wantTxs).Header()
+}
+
+func (h *orphanHarness) sealBlock(params *builder.Parameters, wantTxs int) *types.Block {
+	h.t.Helper()
 	br, err := h.m.ExecModule.SealBlock(h.ctx, params, false)
 	require.NoError(h.t, err)
 	require.NotNil(h.t, br)
 	require.Len(h.t, br.Block.Transactions(), wantTxs)
-	return br.Block.Header()
+	return br.Block
 }
 
 func (h *orphanHarness) adopt(hdr *types.Header) {
 	h.t.Helper()
-	vr, err := validateChain(h.ctx, h.m.ExecModule, types.NewBlockWithHeader(hdr, nil))
+	h.adoptBlock(types.NewBlockWithHeader(hdr, nil))
+}
+
+func (h *orphanHarness) adoptBlock(block *types.Block) {
+	h.t.Helper()
+	hdr := block.Header()
+	vr, err := validateChain(h.ctx, h.m.ExecModule, block)
 	require.NoError(h.t, err)
 	require.Equal(h.t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, "newPayload block %d: %s", hdr.Number.Uint64(), vr.ValidationError)
 	ur, err := forkChoiceTo(h.ctx, h.m.ExecModule, hdr)
@@ -206,4 +228,60 @@ func TestSealLandingAfterTheNextAssembleIsNotServed(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, again.Timestamp, got.Time)
 	h.adopt(got)
+}
+
+// Another builder's block replaces one this node sealed at the same height, and the chain goes on from it: the
+// sealed block's state and transaction numbering must not survive into the replacement or the blocks after it.
+func TestAnotherBuildersBlockReplacesTheOneThisNodeSealed(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		opts       []execmoduletester.Option
+		ownWasHead bool
+	}{
+		{"txn ids allocated", nil, false},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, false},
+		{"own block was head, txn ids allocated", nil, true},
+		{"own block was head, txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			genesis, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+			sharedParams, sharedIn := a.attrs(genesis, genesis.Time+2)
+			a.preExec(sharedIn, 0)
+			shared := a.sealBlock(sharedParams, 1)
+			a.adopt(shared.Header())
+			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{shared}))
+			head := shared.Header()
+
+			own, ownIn := a.attrs(head, head.Time+2)
+			a.preExec(ownIn, 1, 2)
+			a.preExecTo(ownIn, common.Address{0xfe}, 3)
+			orphan := a.seal(own, 3)
+			if tc.ownWasHead {
+				a.adopt(orphan)
+			}
+			_, nextIn := a.attrs(orphan, orphan.Time+2)
+			a.preExec(nextIn, 4)
+
+			empty, _ := b.attrs(head, head.Time+4)
+			replacement := b.sealBlock(empty, 0)
+			b.adopt(replacement.Header())
+			after, afterIn := b.attrs(replacement.Header(), replacement.Time()+2)
+			b.preExec(afterIn, 1)
+			next := b.sealBlock(after, 1)
+			b.adopt(next.Header())
+
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{replacement, next})
+			require.NoError(t, err)
+			a.adoptBlock(replacement)
+			a.adoptBlock(next)
+			got, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+			require.Equal(t, next.Hash(), got.Hash())
+		})
+	}
 }

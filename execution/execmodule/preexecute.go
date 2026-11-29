@@ -165,7 +165,14 @@ func (e *ExecModule) closePreExecutedLocked(ctx context.Context, blockHash commo
 
 	e.traceCanonicalStatus(ctx, tx, header, blockNumber, "close")
 
+	earlier, err := doms.TakePastChangeset(blockNumber)
+	if err != nil {
+		return ValidationResult{}, err
+	}
 	status, _, validationError, criticalError := e.forkValidator.ExecuteInto(ctx, doms, tx, header, body)
+	if err := keepBlockChangeset(doms, blockNumber, header.Hash(), earlier); err != nil {
+		return ValidationResult{}, err
+	}
 	if criticalError != nil {
 		return ValidationResult{}, criticalError
 	}
@@ -549,7 +556,15 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 			return ValidationResult{}, ExecutionStopped{Reason: StopLostCommit, Num: blockNumber}
 		}
 		if stagingBase != nil {
-			if merr := stagingBase.Merge(ctx, stagingBase.TxNum(), doms, doms.TxNum(), true); merr != nil {
+			earlier, terr := stagingBase.TakePastChangeset(blockNumber)
+			if terr != nil {
+				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, terr)
+			}
+			merr := stagingBase.Merge(ctx, stagingBase.TxNum(), doms, doms.TxNum(), true)
+			if kerr := keepBlockChangeset(stagingBase, blockNumber, lvh, earlier); merr == nil {
+				merr = kerr
+			}
+			if merr != nil {
 				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, merr)
 			}
 			// The merge carries the round's commitment into the block: its branch writes and saved trie state are
@@ -563,6 +578,9 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 			e.preExec.SetActiveHead(lvh, blockNumber)
 			e.preExec.SetActiveNotifications(notifications)
 		} else {
+			if kerr := keepBlockChangeset(doms, blockNumber, lvh, nil); kerr != nil {
+				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, kerr)
+			}
 			e.preExec.Open(doms, lvh, blockNumber)
 			e.preExec.SetActiveNotifications(notifications)
 			registered = true

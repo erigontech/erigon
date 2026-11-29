@@ -278,6 +278,18 @@ func (d *DomainDiff) DomainUpdate(k []byte, step Step, prevValue []byte) {
 	}
 }
 
+// Precede records an earlier diff of the same block in d: its previous values replace d's.
+func (d *DomainDiff) Precede(earlier *DomainDiff) {
+	for k, v := range earlier.prevValues {
+		if d.prevValues == nil {
+			d.prevValues = make(map[string][]byte, len(earlier.prevValues))
+			d.currentStepBuf = make([]byte, 8)
+		}
+		d.prevValues[k] = v
+		d.prevValsSlice = nil
+	}
+}
+
 func (d *DomainDiff) GetDiffSet() (keysToValue []DomainEntryDiff) {
 	if len(d.prevValsSlice) != 0 {
 		return d.prevValsSlice

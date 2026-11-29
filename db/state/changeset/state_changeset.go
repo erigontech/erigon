@@ -37,6 +37,13 @@ type StateChangeSet struct {
 	Diffs [kv.DomainLen]kv.DomainDiff
 }
 
+// Precede records an earlier run of the same block in s, so s unwinds to the state before both.
+func (s *StateChangeSet) Precede(earlier *StateChangeSet) {
+	for i := range s.Diffs {
+		s.Diffs[i].Precede(&earlier.Diffs[i])
+	}
+}
+
 func SerializeDiffSet(diffSet []kv.DomainEntryDiff, out []byte) []byte {
 	out = slices.Grow(out, serializeDiffSetBufLen(diffSet))
 

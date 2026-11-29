@@ -933,6 +933,20 @@ func (sd *SharedDomains) SavePastChangesetAccumulator(blockHash common.Hash, blo
 	sd.mem.(accHolder).SavePastChangesetAccumulator(blockHash, blockNumber, acc)
 }
 
+// TakePastChangeset removes and returns the changeset this SharedDomains holds for blockNumber.
+func (sd *SharedDomains) TakePastChangeset(blockNumber uint64) (*changeset.StateChangeSet, error) {
+	if sd.mem == nil {
+		return nil, nil
+	}
+	h, ok := sd.mem.(interface {
+		TakePastChangeset(uint64) (*changeset.StateChangeSet, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("take changeset of block %d: %T holds no changesets", blockNumber, sd.mem)
+	}
+	return h.TakePastChangeset(blockNumber)
+}
+
 func (sd *SharedDomains) GetDiffset(tx kv.RwTx, blockHash common.Hash, blockNumber uint64) ([kv.DomainLen][]kv.DomainEntryDiff, bool, error) {
 	d, ok, err := sd.mem.GetDiffset(tx, blockHash, blockNumber)
 	if ok || err != nil {
