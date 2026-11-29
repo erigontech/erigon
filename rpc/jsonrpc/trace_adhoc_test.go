@@ -2715,6 +2715,41 @@ func TestReplayRejectsCustomTracerWithoutTraceType(t *testing.T) {
 	})
 }
 
+func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
+	preCancun := chain.TestChainOsakaConfig.Copy()
+	preCancun.CancunTime = nil
+	preCancun.PragueTime = nil
+	preCancun.OsakaTime = nil
+	m, _, bankAddr := fundedBankGenesis(t, preCancun)
+	api := newTraceApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	recipient := common.HexToAddress("0x3333333333333333333333333333333333333333")
+
+	requireInvalidParams := func(t *testing.T, err error) {
+		t.Helper()
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+		require.Contains(t, err.Error(), types.ErrBlobTxnEmptyBlobs.Error())
+	}
+
+	t.Run("trace_call before Cancun", func(t *testing.T) {
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, BlobVersionedHashes: []common.Hash{}}, []string{TraceTypeTrace}, &latest, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_callMany before Cancun", func(t *testing.T) {
+		calls := fmt.Sprintf(`[[{"from":%q,"to":%q,"blobVersionedHashes":[]},["trace"]]]`, bankAddr, recipient)
+		_, err := api.CallMany(m.Ctx, json.RawMessage(calls), &latest, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_call without to from Cancun on", func(t *testing.T) {
+		m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+		api := newTraceApiForTest(m)
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, BlobVersionedHashes: []common.Hash{}}, []string{TraceTypeTrace}, &latest, nil)
+		requireInvalidParams(t, err)
+	})
+}
+
 func TestReplayTransactionInvalidType(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newTraceApiForTest(m)
