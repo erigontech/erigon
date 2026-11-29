@@ -17,6 +17,7 @@
 package exec
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -254,6 +255,9 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !walked.Add(plainKey) {
+			continue
+		}
 		key := []byte(plainKey)
 		account := commitmentv3.HashPrefetchKey(key[:length.Addr])
 		var slotHash []byte
@@ -262,13 +266,10 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 			slotHash = slot[:]
 		}
 		commitmentv3.PrefetchPath(read, account[:], slotHash)
-		if readErr != nil {
-			return readErr
-		}
-		if err := ctx.Err(); err != nil {
+		if err := cmp.Or(readErr, ctx.Err()); err != nil {
+			walked.Remove(plainKey)
 			return err
 		}
-		walked.Add(plainKey)
 		stats.branchKeysWalked++
 	}
 	return nil

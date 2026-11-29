@@ -384,3 +384,96 @@ func mempoolWarmupChild(parent *types.Header) *types.Header {
 	child.Number.AddUint64(&parent.Number, 1)
 	return child
 }
+
+func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
+	db, _, _, _, _ := newMempoolV3Contract(t)
+	from := common.Address{19: 1}
+	walked := mapset.NewSet[string]()
+	walk := func(ctx context.Context, onRead func([]byte, kv.GetLatestOptions)) (mempoolWarmupStats, error) {
+		tx, err := (&mempoolV3BranchReadDB{TemporalRoDB: db, onRead: onRead}).BeginTemporalRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		stats := mempoolWarmupStats{branchKeys: map[string]struct{}{string(from[:]): {}}}
+		return stats, walkMempoolV3Branches(ctx, tx, &stats, walked)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err := walk(ctx, func([]byte, kv.GetLatestOptions) { cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, walked.Contains(string(from[:])), "an interrupted walk must release its claim")
+
+	stats, err := walk(t.Context(), func([]byte, kv.GetLatestOptions) {})
+	require.NoError(t, err)
+	require.Positive(t, stats.branchReads)
+	stats, err = walk(t.Context(), func([]byte, kv.GetLatestOptions) {})
+	require.NoError(t, err)
+	require.Zero(t, stats.branchReads, "a key another worker walked must not be read again")
+}
+
+type mempoolWarmupTrackedDB struct {
+	kv.TemporalRoDB
+	open      atomic.Int64
+	onAccount func(key []byte)
+}
+
+func (db *mempoolWarmupTrackedDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	db.open.Add(1)
+	return &mempoolWarmupTrackedTx{TemporalTx: tx, db: db}, nil
+}
+
+type mempoolWarmupTrackedTx struct {
+	kv.TemporalTx
+	db     *mempoolWarmupTrackedDB
+	closed sync.Once
+}
+
+func (tx *mempoolWarmupTrackedTx) Rollback() {
+	tx.closed.Do(func() { tx.db.open.Add(-1) })
+	tx.TemporalTx.Rollback()
+}
+
+func (tx *mempoolWarmupTrackedTx) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if domain == kv.AccountsDomain {
+		tx.db.onAccount(key)
+	}
+	return tx.TemporalTx.GetLatest(domain, key, opts)
+}
+
+func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
+	db, _, head, from, _ := newMempoolWarmupTestState(t)
+	child := mempoolWarmupChild(head)
+	child.GasLimit = 1 << 40
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	created := types.CreateAddress(from, 0)
+	tracked := &mempoolWarmupTrackedDB{TemporalRoDB: db, onAccount: func(key []byte) {
+		if bytes.Equal(key, created[:]) {
+			cancel()
+		}
+	}}
+	loop := []byte{0x5b, 0x60, 0, 0x56}
+	txn := types.NewContractCreation(0, new(uint256.Int), child.GasLimit, new(uint256.Int), loop)
+	txn.SetSender(accounts.InternAddress(from))
+
+	var output bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
+	passDone := make(chan struct{})
+	go func() {
+		defer close(passDone)
+		NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			return types.Transactions{txn}, nil
+		}, logger)
+	}()
+	select {
+	case <-passDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation did not stop a transaction that runs until its gas is gone")
+	}
+	require.Contains(t, output.String(), "txs=1 ", "the transaction must start before the cancellation")
+	require.Zero(t, tracked.open.Load(), "every worker must release its read transaction")
+}
