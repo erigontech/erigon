@@ -791,7 +791,9 @@ func (b *GasPriceOracleBackend) Fork(ctx context.Context) (gasprice.OracleBacken
 		}
 	}
 	// Reuse the parent's overlay snapshot: a new one could hold later overlay writes.
-	pinned, ok := b.tx.(interface{ Rebind(kv.TemporalTx) kv.TemporalTx })
+	pinned, ok := b.tx.(interface {
+		Rebind(kv.TemporalTx) kv.TemporalTx
+	})
 	if !ok {
 		panic(fmt.Sprintf("GasPriceOracleBackend.Fork: pinned tx %T has no Rebind", b.tx))
 	}
