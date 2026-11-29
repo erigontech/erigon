@@ -132,6 +132,16 @@ func (v *CanonicalView) quorum() int {
 	return q
 }
 
+// Quorum reports how many distinct issuers the view has seen and how many
+// of them must back an entry before it is promoted. A swarm whose issuer
+// count never reaches the required number promotes nothing, so these two
+// numbers explain a node that refuses everything its peers advertise.
+func (v *CanonicalView) Quorum() (issuers, required int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.issuers), v.quorum()
+}
+
 // Observe records that the trust-verified publisher identified by
 // issuer (its UCAN issuer pubkey) advertised items at time now. It
 // returns true if the observation promoted at least one new entry —

@@ -1061,6 +1061,12 @@ func New(
 					advItems,
 					[]snapcfg.PreverifiedItems{canon},
 				)
+				if dropped := len(advItems) - len(validItems); dropped > 0 {
+					seen, required := canonicalView.Quorum()
+					logger.Info("[canonical-view] peer advertisement filtered",
+						"kept", len(validItems), "dropped", dropped,
+						"issuers", seen, "quorum", required)
+				}
 				if len(validItems) == 0 {
 					return nil // every entry filtered → reject wholesale
 				}
