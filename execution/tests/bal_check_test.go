@@ -17,6 +17,7 @@
 package executiontests
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"io/fs"
@@ -192,7 +193,7 @@ func brokenLists(list types.BlockAccessList) []brokenList {
 	freshAddr := func(l types.BlockAccessList, i int) common.Address {
 		a := l[i].Address
 		for {
-			a[19]++
+			binary.BigEndian.PutUint64(a[12:], binary.BigEndian.Uint64(a[12:])+1)
 			if _, found := slices.BinarySearchFunc(l, a, func(ac types.AccountChanges, a common.Address) int { return ac.Address.Cmp(a) }); !found {
 				return a
 			}
@@ -205,7 +206,7 @@ func brokenLists(list types.BlockAccessList) []brokenList {
 	freshSlot := func(ac *types.AccountChanges) common.Hash {
 		s := common.Hash{31: 1}
 		for slices.Contains(ac.StorageReads, s) || slices.ContainsFunc(ac.StorageChanges, func(sc types.SlotChanges) bool { return sc.Slot.Value() == s }) {
-			s[30]++
+			binary.BigEndian.PutUint64(s[24:], binary.BigEndian.Uint64(s[24:])+1)
 		}
 		return s
 	}
