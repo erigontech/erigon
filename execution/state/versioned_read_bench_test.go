@@ -67,7 +67,7 @@ func BenchmarkWarmExtCodeHashSeq(b *testing.B) {
 	code := []byte{0x60, 0x01, 0x60, 0x02, 0x01}
 	ch := accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	v0 := Version{TxIndex: 0, Incarnation: 1}
-	mvhm.WriteAddress(addr, v0, func() *accounts.Account { a := accounts.NewAccount(); a.Nonce = 1; a.CodeHash = ch; return &a }(), true)
+	mvhm.WriteAccountValues(addr, v0, func() *accounts.Account { a := accounts.NewAccount(); a.Nonce = 1; a.CodeHash = ch; return &a }(), true)
 	mvhm.WriteNonce(addr, v0, uint64(1), true)
 	mvhm.WriteBalance(addr, v0, uint256.Int{}, true)
 	mvhm.WriteCodeHash(addr, v0, ch, true)

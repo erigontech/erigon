@@ -13,7 +13,7 @@ import (
 )
 
 // createObjectChange.revert must drop the account-record cells that createObject
-// emitted (AddressPath/CodeHashPath) so a reverted creation leaves no versioned
+// emitted (ValuesPath/CodeHashPath) so a reverted creation leaves no versioned
 // write behind on the noMaterialize path — the journal keeps the write-set in
 // step on its own, without dirties re-processing.
 func TestNoMaterialize_CreateRevertDropsCells(t *testing.T) {
@@ -25,13 +25,13 @@ func TestNoMaterialize_CreateRevertDropsCells(t *testing.T) {
 
 	snap := ibs.PushSnapshot()
 	require.NoError(t, ibs.CreateAccount(addr, true))
-	_, created := ibs.Writes().GetAddress(addr)
-	require.True(t, created, "create records an AddressPath write")
+	_, created := ibs.Writes().GetAccountValues(addr)
+	require.True(t, created, "create records a ValuesPath write")
 
 	ibs.RevertToSnapshot(snap, nil)
 
-	_, ok := ibs.Writes().GetAddress(addr)
-	require.False(t, ok, "reverting the creation must drop the AddressPath write")
+	_, ok := ibs.Writes().GetAccountValues(addr)
+	require.False(t, ok, "reverting the creation must drop the ValuesPath write")
 	exist, err := ibs.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exist, "the account must not exist after the creation is reverted")
@@ -238,14 +238,14 @@ func TestNoMaterialize_CreateAfterBurnedCreditDependsOnDestruct(t *testing.T) {
 	io.RecordReads(Version{TxIndex: 2}, ibs.Reads())
 	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 
-	vm.Delete(addr, SelfDestructPath, accounts.NilKey, 1, true)
+	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, true)
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 }
 
 // A tx that re-creates an account and sets its code back to the pre-block original
 // must still record the code write. The net-zero "matches original" skip applies
 // only to accounts the tx did NOT create; keying it off base==nil wrongly treated a
-// re-created account (whose own AddressPath write makes base non-nil) as not-created,
+// re-created account (whose own ValuesPath write makes base non-nil) as not-created,
 // dropping the Code/CodeHash writes and leaving it code-less after the recreation
 // cleared the code hash.
 func TestNoMaterialize_RecreateWithOriginalCodeKeepsCodeWrite(t *testing.T) {
@@ -316,30 +316,6 @@ func TestNoMaterialize_SetCodeUsesEarlierTxCodeAsSeed(t *testing.T) {
 	require.Len(t, ch2, 1, "replacing the code emits exactly one change")
 	require.Equal(t, codeX, ch2[0].prev, "the previous code must be the earlier tx's bytes, not empty")
 	require.Equal(t, codeY, ch2[0].next)
-}
-
-// SetStorage (a debug-only full-storage replace) records the account's current
-// incarnation as read through the version map, not a transient object's field.
-// Pins the stateObject-free behaviour: for a freshly created contract the recorded
-// incarnation equals GetIncarnation (the materialized path recorded the object's 0).
-func TestNoMaterialize_SetStorageRecordsCurrentIncarnation(t *testing.T) {
-	t.Parallel()
-	addr := accounts.InternAddress([20]byte{0xc0, 0xee})
-	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.WithTxContext(1, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-
-	require.NoError(t, ibs.SetStorage(addr, Storage{accounts.InternKey([32]byte{0x01}): *uint256.NewInt(7)}))
-
-	incBefore, err := ibs.GetIncarnation(addr)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), incBefore, "a freshly created contract has incarnation 1")
-
-	require.NoError(t, ibs.SetStorage(addr, Storage{accounts.InternKey([32]byte{0x02}): *uint256.NewInt(9)}))
-
-	wInc, ok := ibs.Writes().GetIncarnation(addr)
-	require.True(t, ok, "SetStorage records an incarnation write")
-	require.Equal(t, incBefore, wInc.Val, "SetStorage records the current incarnation (1), not the materialized path's 0")
 }
 
 // SetCode's net-zero decision compares the new code against the previous code. When an

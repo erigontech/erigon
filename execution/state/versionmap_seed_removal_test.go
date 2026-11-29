@@ -112,9 +112,9 @@ func TestSeedEmptyRemovalsReadsBaseWhenLastChangeClears(t *testing.T) {
 
 // TestSeedAddresses pins the DB-free existence seed. The BAL carries no address record, so
 // a block-created account (absent in the committed base) has only field cells; the address
-// existence read consults the AddressPath (not the field cells), so unseeded it reads absent
+// existence read consults the ValuesPath (not the field cells), so unseeded it reads absent
 // and the EIP-161 withhold path stamps a spurious removal. SeedAddresses marks existence
-// straight from the BAL — no base reader — marking the AddressPath AccountFromBAL so the
+// straight from the BAL — no base reader — marking the ValuesPath AccountFromBAL so the
 // authoritative value still defers to the committed base.
 func TestSeedAddresses(t *testing.T) {
 	t.Parallel()
@@ -143,16 +143,16 @@ func TestSeedAddresses(t *testing.T) {
 
 	// Before seeding the BAL leaves only field cells, so the created account's address
 	// read is absent even though it exists — the bug SeedAddresses fixes.
-	if _, _, ok := vm.ReadAddress(created, 5); ok {
+	if _, _, ok := vm.ReadAccountValues(created, 5); ok {
 		t.Fatal("precondition: a BAL-created account's address read should be absent before SeedAddresses")
 	}
 
 	vm.SeedAddresses() // no base reader: existence comes from the BAL alone
 
-	if _, _, ok := vm.ReadAddress(created, 5); !ok {
+	if _, _, ok := vm.ReadAccountValues(created, 5); !ok {
 		t.Fatal("SeedAddresses marks a BAL-created account present with no base lookup")
 	}
-	if _, _, ok := vm.ReadAddress(existing, 5); !ok {
+	if _, _, ok := vm.ReadAccountValues(existing, 5); !ok {
 		t.Fatal("a touched base-present account also reads present")
 	}
 
@@ -213,7 +213,7 @@ func TestAuthoritativeAddressWriteDropsBALSource(t *testing.T) {
 	flushOverMarker := func(vm *VersionMap, complete bool) *VersionMap {
 		vm.WriteAddressExists(a, Version{TxIndex: 0}, &marker)
 		ws := &WriteSet{}
-		ws.SetAddress(a, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: a, Path: AddressPath, Version: Version{TxIndex: 0}}, Val: &written})
+		ws.SetAccountValues(a, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: a, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: accountValues{account: &written}})
 		vm.FlushWrites(ws, complete)
 		return vm
 	}
@@ -222,15 +222,15 @@ func TestAuthoritativeAddressWriteDropsBALSource(t *testing.T) {
 		"pooled marker cell": func() *VersionMap {
 			prev := NewVersionMap(nil)
 			prev.WriteAddressExists(a, Version{TxIndex: 0}, &marker)
-			prev.Delete(a, AddressPath, accounts.NilKey, 0, false)
+			prev.Delete(a, ValuesPath, accounts.NilKey, 0, false)
 			vm := NewVersionMap(nil)
-			vm.WriteAddress(a, Version{TxIndex: 0}, &written, true)
+			vm.WriteAccountValues(a, Version{TxIndex: 0}, &written, true)
 			return vm
 		},
 		"marker at the same txIdx": func() *VersionMap {
 			vm := NewVersionMap(nil)
 			vm.WriteAddressExists(a, Version{TxIndex: 0}, &marker)
-			vm.WriteAddress(a, Version{TxIndex: 0}, &written, true)
+			vm.WriteAccountValues(a, Version{TxIndex: 0}, &written, true)
 			return vm
 		},
 		"equal-value flush over a marker": func() *VersionMap {
@@ -268,15 +268,15 @@ func TestEstimateFlushReplacesBALAddressMarker(t *testing.T) {
 	vm := NewVersionMap(types.BlockAccessList{{Address: other.Value(), NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}}}})
 	vm.WriteAddressExists(a, Version{TxIndex: 0}, &marker)
 	ws := &WriteSet{}
-	ws.SetAddress(a, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: a, Path: AddressPath, Version: Version{TxIndex: 0}}, Val: &inFlight})
+	ws.SetAccountValues(a, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: a, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: accountValues{account: &inFlight}})
 
 	vm.FlushWrites(ws, false)
-	_, res, ok := vm.ReadAddress(a, 1)
+	_, res, ok := vm.ReadAccountValues(a, 1)
 	require.True(t, ok)
 	require.Equal(t, MVReadResultDependency, res.Status())
 
 	vm.FlushWrites(ws, true)
-	got, res, ok := vm.ReadAddress(a, 1)
+	got, res, ok := vm.ReadAccountValues(a, 1)
 	require.True(t, ok)
 	require.Equal(t, MVReadResultDone, res.Status())
 	require.Equal(t, inFlight.Balance, got.Balance)
@@ -834,9 +834,9 @@ func existenceRead(t *testing.T, reader StateReader, vm *VersionMap, x accounts.
 	exists, err := ibs.Exist(x)
 	require.NoError(t, err)
 	reads := ibs.Reads()
-	read, ok := reads.GetAddress(x)
+	read, ok := reads.GetAccountValues(x)
 	require.True(t, ok)
-	return exists, ReadSet{address: map[accounts.Address]VersionedRead[AccountView]{x: read}}
+	return exists, ReadSet{accountValues: map[accounts.Address]VersionedRead[AccountView]{x: read}}
 }
 
 // createAndDestroyInTx0 is a later run of tx 0 that deploys a contract at x and self-destructs it.
@@ -900,7 +900,7 @@ func TestRepeatedDestructObservedBeforeItsInFlightFlushKeepsTheAccountAbsent(t *
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, reader))
 	funded := accounts.NewAccount()
 	funded.Balance = *uint256.NewInt(1)
-	vm.WriteAddress(x, Version{TxIndex: 1}, &funded, true)
+	vm.WriteAccountValues(x, Version{TxIndex: 1}, &funded, true)
 
 	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
@@ -1266,7 +1266,7 @@ func TestCommittedAccountReadAfterADroppedCreateValidates(t *testing.T) {
 	v0 := Version{TxIndex: 3}
 	created := accounts.NewAccount()
 	create := &WriteSet{}
-	create.SetAddress(x, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: x, Path: AddressPath, Version: v0}, Val: &created})
+	create.SetAccountValues(x, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: x, Path: ValuesPath, Version: v0}, Val: accountValues{account: &created}})
 	create.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: v0}})
 	create.SetSelfDestruct(x, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: x, Path: SelfDestructPath, Version: v0}})
 	create.SetNonce(x, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: x, Path: NoncePath, Version: v0}, Val: 1})

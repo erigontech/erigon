@@ -78,9 +78,9 @@ func BenchmarkSetAddress(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s.SetAddress(addr, &VersionedWrite[*accounts.Account]{
-			WriteHeader: WriteHeader{Address: addr, Path: AddressPath},
-			Val:         a,
+		s.SetAccountValues(addr, &VersionedWrite[accountValues]{
+			WriteHeader: WriteHeader{Address: addr, Path: ValuesPath},
+			Val:         accountValues{account: a},
 		})
 	}
 }

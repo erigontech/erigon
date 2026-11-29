@@ -29,15 +29,15 @@ import (
 // Revival is decided at three sites with two different definitions:
 //
 //   - the two readers — getAccount and versionedStateReader.ReadAccountData —
-//     agree exactly: revived = AddressPath >= destructTx OR {Balance,Nonce,CodeHash} > destructTx
-//   - the validator — validateReadImpl — omits the AddressPath >= arm:
+//     agree exactly: revived = ValuesPath >= destructTx OR {Balance,Nonce,CodeHash} > destructTx
+//   - the validator — validateReadImpl — omits the ValuesPath >= arm:
 //     revived = {Balance,Nonce,CodeHash} > destructTx
 //
 // These tests pin whether that omission is observably divergent. The invariant
 // they lock: production revival (createObject) always co-writes CodeHash at the
 // revival tx, so the two definitions never disagree on a production-shaped
 // history — but the validator's verdict *does* diverge from the readers in the
-// synthetic AddressPath-only revival, which is why the co-write is load-bearing.
+// synthetic ValuesPath-only revival, which is why the co-write is load-bearing.
 
 func recreatedAccount(inc uint64) *accounts.Account {
 	return &accounts.Account{
@@ -61,11 +61,10 @@ func TestRevivalConsistency_SameTxMetamorphic_ReaderAndValidatorAgree(t *testing
 	// Tx3: SD + CREATE2, all writes at (3,0) — what createObject/newObject emit.
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 3}, true, true)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 3}, uint256.Int{}, true)
-	writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: 3}, uint64(2), true)
 	writeFor(vm, addr, CodeHashPath, accounts.NilKey, Version{TxIndex: 3}, recreatedAccount(2).CodeHash, true)
-	vm.WriteAddress(addr, Version{TxIndex: 3}, recreatedAccount(2), true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 3}, recreatedAccount(2), true)
 
-	// Reader: tx4 sees the re-created account (AddressPath >= destructTx arm).
+	// Reader: tx4 sees the re-created account (ValuesPath >= destructTx arm).
 	reader := newAccountStateReader(addr)
 	ibs := New(NewVersionedStateReader(4, ReadSet{}, vm, reader))
 	ibs.WithTxContext(0, 4)
@@ -90,8 +89,8 @@ func TestRevivalConsistency_SameTxMetamorphic_ReaderAndValidatorAgree(t *testing
 		"pre-destruct field read is stale after same-tx re-create — reader and validator agree the old value is gone")
 }
 
-// Synthetic AddressPath-only revival: no field is re-written at the revival tx.
-// Here the reader reports revived (AddressPath >= arm) while the validator does
+// Synthetic ValuesPath-only revival: no field is re-written at the revival tx.
+// Here the reader reports revived (ValuesPath >= arm) while the validator does
 // not (it lacks that arm) — the divergence. Production never produces this
 // history because createObject always co-writes CodeHash; this test documents
 // that the co-write is what keeps the two revival definitions consistent.
@@ -102,9 +101,9 @@ func TestRevivalConsistency_AddressPathOnly_ReaderAndValidatorDiverge(t *testing
 	vm := NewVersionMap(nil)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 0}, *uint256.NewInt(1_000), true)
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true)
-	// Revival writes ONLY AddressPath at the same tx as the destruct — no
+	// Revival writes ONLY ValuesPath at the same tx as the destruct — no
 	// Balance/Nonce/CodeHash re-write. createObject never does this.
-	vm.WriteAddress(addr, Version{TxIndex: 2}, recreatedAccount(2), true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, recreatedAccount(2), true)
 
 	reader := newAccountStateReader(addr)
 	ibs := New(NewVersionedStateReader(5, ReadSet{}, vm, reader))
@@ -113,12 +112,12 @@ func TestRevivalConsistency_AddressPathOnly_ReaderAndValidatorDiverge(t *testing
 	ibs.setVersionMap(vm)
 	account, _, _, err := ibs.accountBase(addr, true)
 	require.NoError(t, err)
-	require.NotNil(t, account, "reader's AddressPath >= arm reports the account revived")
+	require.NotNil(t, account, "reader's ValuesPath >= arm reports the account revived")
 
 	// The pre-destruct balance read still matches the latest balance write
 	// ({0,0}=1000, since revival wrote no balance), so checkVersion passes and
 	// the SD-staleness revival arm is actually reached — and the validator,
-	// lacking the AddressPath arm, invalidates where the reader revived.
+	// lacking the ValuesPath arm, invalidates where the reader revived.
 	io := NewVersionedIO(6)
 	rs := ReadSet{}
 	rs.SetBalance(addr, VersionedRead[uint256.Int]{
@@ -127,5 +126,5 @@ func TestRevivalConsistency_AddressPathOnly_ReaderAndValidatorDiverge(t *testing
 	})
 	io.RecordReads(Version{TxIndex: 5}, rs)
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""),
-		"validator lacks the AddressPath >= revival arm, so it diverges from the reader on an AddressPath-only revival")
+		"validator lacks the ValuesPath >= revival arm, so it diverges from the reader on a ValuesPath-only revival")
 }

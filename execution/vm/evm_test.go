@@ -264,7 +264,7 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	account.Nonce = 1
 	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	v0 := state.Version{TxIndex: 0}
-	vm.WriteAddress(callee, v0, &account, true)
+	vm.WriteAccountValues(callee, v0, &account, true)
 	vm.WriteNonce(callee, v0, 1, true)
 	vm.WriteBalance(callee, v0, uint256.Int{}, true)
 	vm.WriteCodeHash(callee, v0, account.CodeHash, true)

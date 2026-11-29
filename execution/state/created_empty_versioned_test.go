@@ -39,7 +39,7 @@ func TestSetEmptyRemoval(t *testing.T) {
 		addr := accounts.InternAddress([20]byte{0xe0})
 		ws := &WriteSet{}
 		ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: ver}, Val: 1})
-		ws.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: ver}})
+		ws.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: ver}})
 
 		ws.SetEmptyRemoval(addr, ver)
 
@@ -47,8 +47,8 @@ func TestSetEmptyRemoval(t *testing.T) {
 		require.True(t, ok && bal.Deletes(), "removal stamps the balance-deleted verdict")
 		sd, ok := ws.GetSelfDestruct(addr)
 		require.True(t, ok && sd.Val, "the removal carries the self-destruct wipe marker")
-		_, ok = ws.GetAddress(addr)
-		require.False(t, ok, "the whole-account AddressPath cell is cleared (no metamorphic false-revival)")
+		av, ok := ws.GetAccountValues(addr)
+		require.True(t, !ok || av.Val.account == nil, "no account record remains on the ValuesPath cell (no metamorphic false-revival)")
 		_, ok = ws.GetNonce(addr)
 		require.False(t, ok, "the footprint is cleared")
 		_, ok = ws.GetCodeHash(addr)
@@ -104,8 +104,9 @@ func TestFinalizedWritesWithholdCreatedEmptyAccount(t *testing.T) {
 	require.NoError(t, ibs.TouchAccount(addr))
 
 	writes := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
-	_, hasAddress := writes.GetAddress(addr)
-	require.False(t, hasAddress)
+	if av, ok := writes.GetAccountValues(addr); ok {
+		require.Nil(t, av.Val.account, "no account record survives the removal (the ValuesPath cell is a bare marker)")
+	}
 	bal, hasBalance := writes.GetBalance(addr)
 	require.True(t, hasBalance && bal.Deletes(),
 		"a withheld created-empty account emits the balance-deleted removal verdict, overriding its lingering during-tx cells")
@@ -155,11 +156,11 @@ func TestCreatedEmptyAccountTouchedByInFlightTxIsNoDependency(t *testing.T) {
 
 // TestFinalizedWritesEmptyRemovalClearsWholeAccountCell pins item 1's write-side
 // invariant: when an EIP-161 account that existed at base is (re)created empty and
-// removed, the removal must drop the whole-account AddressPath write too — not only the
-// account fields. Otherwise the tx flushes both a SelfDestruct(true) and an AddressPath
+// removed, the removal must drop the whole-account ValuesPath write too — not only the
+// account fields. Otherwise the tx flushes both a SelfDestruct(true) and a ValuesPath
 // cell at the SAME tx index, which is the exact cell layout of a same-tx SD+CREATE2
 // metamorphic recreate. AccountLifecycleAt then reads the removed account as Revived
-// (its AddressPath-at-destroyedAt branch), undoing the removal and diverging the root.
+// (its ValuesPath-at-destroyedAt branch), undoing the removal and diverging the root.
 // The fix must be write-side: the two cases are indistinguishable from cells, so
 // tightening AccountLifecycleAt's >= would instead regress genuine metamorphic recreate.
 func TestFinalizedWritesEmptyRemovalClearsWholeAccountCell(t *testing.T) {
@@ -179,10 +180,11 @@ func TestFinalizedWritesEmptyRemovalClearsWholeAccountCell(t *testing.T) {
 
 	bal, hasBalance := writes.GetBalance(addr)
 	require.True(t, hasBalance && bal.Deletes(), "empty removal must emit the balance-deleted removal verdict")
-	_, hasAddress := writes.GetAddress(addr)
-	require.False(t, hasAddress,
-		"empty removal must not leave a whole-account AddressPath cell alongside the removal "+
-			"(same layout as a metamorphic recreate -> AccountLifecycleAt would read it as Revived)")
+	if av, ok := writes.GetAccountValues(addr); ok {
+		require.Nil(t, av.Val.account,
+			"empty removal must not leave an account RECORD on the ValuesPath cell (only a bare destruct "+
+				"marker, which highestBelowRecord skips so AccountLifecycleAt does not read it as Revived)")
+	}
 }
 
 func TestEmptyAccountTouchInvalidatedByFunding(t *testing.T) {
@@ -207,7 +209,7 @@ func TestEmptyAccountTouchInvalidatedByFunding(t *testing.T) {
 
 	account := accounts.NewAccount()
 	account.Balance = *uint256.NewInt(32649)
-	vm.WriteAddress(addr, Version{TxIndex: 1}, &account, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 1}, &account, true)
 	vm.WriteBalance(addr, Version{TxIndex: 1}, account.Balance, true)
 
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, false, ""))
@@ -219,7 +221,7 @@ func TestDestroyedAccountReadRemainsValid(t *testing.T) {
 	vm := NewVersionMap(nil)
 	account := accounts.NewAccount()
 	account.Balance = *uint256.NewInt(1)
-	vm.WriteAddress(addr, Version{TxIndex: 0}, &account, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, &account, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 	ibs := NewWithVersionMap(&minimalStateReader{}, vm)
 	t.Cleanup(ibs.Close)
@@ -365,10 +367,11 @@ func TestFinalizedWritesLeavesVersionMapForApplyLoop(t *testing.T) {
 	vm.FlushWrites(ibs.Writes(), false)
 
 	writes := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
-	_, hasAddress := writes.GetAddress(addr)
-	require.False(t, hasAddress)
+	if av, ok := writes.GetAccountValues(addr); ok {
+		require.Nil(t, av.Val.account, "no account record survives the withhold (the ValuesPath cell is a bare marker)")
+	}
 
-	_, result, ok := vm.ReadAddress(addr, 1)
+	_, result, ok := vm.ReadAccountValues(addr, 1)
 	require.True(t, ok)
 	require.Equal(t, MVReadResultDependency, result.Status())
 	require.Equal(t, 0, result.DepIdx())
@@ -379,7 +382,7 @@ func TestCreatedEmptyRequiresNoOtherWrites(t *testing.T) {
 	newWrites := func() *WriteSet {
 		account := accounts.NewAccount()
 		writes := &WriteSet{}
-		writes.SetAddress(addr, &VersionedWrite[*accounts.Account]{Val: &account})
+		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{Val: accountValues{account: &account}})
 		return writes
 	}
 	tests := []struct {
@@ -425,19 +428,13 @@ func TestCreatedEmptyRequiresNoOtherWrites(t *testing.T) {
 		{
 			name: "self-destruct",
 			add: func(writes *WriteSet) {
-				writes.SetSelfDestruct(addr, &VersionedWrite[bool]{})
+				writes.SetSelfDestruct(addr, &VersionedWrite[bool]{Val: true})
 			},
 		},
 		{
 			name: "contract creation",
 			add: func(writes *WriteSet) {
-				writes.SetCreateContract(addr, &VersionedWrite[bool]{})
-			},
-		},
-		{
-			name: "incarnation",
-			add: func(writes *WriteSet) {
-				writes.SetIncarnation(addr, &VersionedWrite[uint64]{})
+				writes.SetCreateContract(addr, &VersionedWrite[bool]{Val: true})
 			},
 		},
 	}
@@ -460,7 +457,7 @@ func TestFinalizedWritesKeepCreatedEmptyBeforeEIP161(t *testing.T) {
 	require.NoError(t, ibs.TouchAccount(addr))
 
 	writes := finalizedWrites(t, ibs, &chain.Rules{})
-	_, ok := writes.GetAddress(addr)
+	_, ok := writes.GetAccountValues(addr)
 	require.True(t, ok)
 }
 
@@ -473,7 +470,7 @@ func TestFinalizedWritesKeepCreatedEmptyAtGenesis(t *testing.T) {
 	require.NoError(t, ibs.TouchAccount(addr))
 
 	writes := finalizedWrites(t, ibs, &chain.Rules{})
-	_, ok := writes.GetAddress(addr)
+	_, ok := writes.GetAccountValues(addr)
 	require.True(t, ok)
 }
 
@@ -488,7 +485,7 @@ func TestFinalizedWritesKeepCreatedEmptyAuraSystemAccount(t *testing.T) {
 		IsSpuriousDragon: true,
 		IsAura:           true,
 	})
-	_, ok := writes.GetAddress(params.SystemAddress)
+	_, ok := writes.GetAccountValues(params.SystemAddress)
 	require.True(t, ok)
 }
 

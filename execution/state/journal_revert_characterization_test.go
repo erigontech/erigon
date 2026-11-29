@@ -310,7 +310,7 @@ func TestJournalRevert_BalanceCreateOnAbsent(t *testing.T) {
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists, "AddBalance created the absent account")
-	require.True(t, ibs.hasWrite(addr, AddressPath, accounts.NilKey), "create records the AddressPath write OCC needs")
+	require.True(t, ibs.hasWrite(addr, ValuesPath, accounts.NilKey), "create records the ValuesPath write OCC needs")
 	require.True(t, ibs.hasWrite(addr, BalancePath, accounts.NilKey), "the balance write is recorded")
 
 	ibs.RevertToSnapshot(snap, nil)
@@ -320,7 +320,7 @@ func TestJournalRevert_BalanceCreateOnAbsent(t *testing.T) {
 	bal, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, bal.IsZero(), "revert restores the absent balance")
-	require.False(t, ibs.hasWrite(addr, AddressPath, accounts.NilKey), "revert drops the created AddressPath write")
+	require.False(t, ibs.hasWrite(addr, ValuesPath, accounts.NilKey), "revert drops the created ValuesPath write")
 	require.False(t, ibs.hasWrite(addr, BalancePath, accounts.NilKey), "revert drops the balance write")
 }
 
@@ -334,7 +334,7 @@ func TestJournalRevert_NonceCreateOnAbsent(t *testing.T) {
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists, "SetNonce created the absent account")
-	require.True(t, ibs.hasWrite(addr, AddressPath, accounts.NilKey), "create records the AddressPath write OCC needs")
+	require.True(t, ibs.hasWrite(addr, ValuesPath, accounts.NilKey), "create records the ValuesPath write OCC needs")
 	require.True(t, ibs.hasWrite(addr, NoncePath, accounts.NilKey), "the nonce write is recorded")
 
 	ibs.RevertToSnapshot(snap, nil)
@@ -344,7 +344,7 @@ func TestJournalRevert_NonceCreateOnAbsent(t *testing.T) {
 	nonce, err := ibs.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), nonce, "revert restores the absent nonce")
-	require.False(t, ibs.hasWrite(addr, AddressPath, accounts.NilKey), "revert drops the created AddressPath write")
+	require.False(t, ibs.hasWrite(addr, ValuesPath, accounts.NilKey), "revert drops the created ValuesPath write")
 	require.False(t, ibs.hasWrite(addr, NoncePath, accounts.NilKey), "revert drops the nonce write")
 }
 

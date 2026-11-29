@@ -35,11 +35,11 @@ func parentStateFromReads(io *state.VersionedIO) *readSetParentState {
 				return true
 			}
 			switch path {
-			case state.AddressPath:
+			case state.ValuesPath:
 				if _, ok := p.accounts[addr]; ok {
 					return true
 				}
-				r, _ := reads.GetAddress(addr)
+				r, _ := reads.GetAccountValues(addr)
 				var acc *accounts.Account
 				if r.Val != nil && !r.Val.IsNil() {
 					c := *r.Val.Account()

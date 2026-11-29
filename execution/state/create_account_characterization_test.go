@@ -111,13 +111,11 @@ func TestCreateAccount_OverExistingContractResetsAndCarriesBalance(t *testing.T)
 	ch, err := ibs.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, acc.CodeHash, ch, "revert restores the prior contract's code hash")
-	// Incarnation is not restored to the prior 2: CreateAccount stamps a synthetic
-	// incarnation read that the revert does not drop. The EVM's CREATE collision check
-	// keeps this fixture from reaching CreateAccount, so only direct IBS callers observe
-	// it; pinned here so the characterization records the current value rather than hiding it.
+	// Incarnation rides the account record, so revert restores it to the prior
+	// contract's value alongside the code hash.
 	inc, err := ibs.GetIncarnation(addr)
 	require.NoError(t, err)
-	require.Equal(t, uint64(0), inc, "incarnation is not restored on revert")
+	require.Equal(t, uint64(2), inc, "incarnation is restored on revert with the record")
 }
 
 func TestCreateAccount_CarriesSameTxCreditToAbsentAddress(t *testing.T) {

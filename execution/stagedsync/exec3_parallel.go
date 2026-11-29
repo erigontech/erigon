@@ -1827,7 +1827,7 @@ func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult
 			// ESTIMATE (MVReadResultDependency), which ValidateReadSet resolves without
 			// calling checkVersion. Find the estimate's writer so the caller waits for
 			// it — re-executing now would re-read the estimate and busy-loop. Validation
-			// also cross-checks the account's AddressPath and SelfDestructPath.
+			// also cross-checks the account's ValuesPath and SelfDestructPath.
 			noteEstimate := func(a accounts.Address, p state.AccountPath, k accounts.StorageKey) {
 				rr := be.blockState.ReadStatus(a, p, k, tv.TxIndex)
 				if rr.Status() == state.MVReadResultDependency {
@@ -1838,7 +1838,7 @@ func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult
 			}
 			result.TxIn.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, k accounts.StorageKey, _ state.ReadHeader) bool {
 				noteEstimate(a, p, k)
-				noteEstimate(a, state.AddressPath, accounts.NilKey)
+				noteEstimate(a, state.ValuesPath, accounts.NilKey)
 				noteEstimate(a, state.SelfDestructPath, accounts.NilKey)
 				return true
 			})
@@ -2084,7 +2084,7 @@ func (result *execResult) calcFees(
 
 	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
 	// (the gas debit). calcFees must then re-materialize the coinbase (Balance + its
-	// AddressPath sibling) even when the net change is zero, else the worker's raw
+	// ValuesPath sibling) even when the net change is zero, else the worker's raw
 	// gas-debit value is left behind and a later whole-account read gets a stale balance.
 	// The worker destroyed the coinbase (its balance write is stamped ValueDeleted) and
 	// the destruct leaves it gone: either the fee left it empty, or it was a tip-burning
@@ -2134,9 +2134,7 @@ func (result *execResult) calcFees(
 			// A fee credit revives an EOA coinbase a worker removed (EIP-161); retract the
 			// removal. A genuine contract self-destruct keeps its wipe.
 			if coinbaseSelfdestructed && !coinbaseWasContract {
-				addWrites.SetSelfDestruct(result.Coinbase, &state.VersionedWrite[bool]{
-					WriteHeader: state.WriteHeader{Address: result.Coinbase, Path: state.SelfDestructPath, Version: taskVersion},
-				})
+				addWrites.ClearSelfDestruct(result.Coinbase, taskVersion)
 			}
 			addWrites.SetBalance(result.Coinbase, &state.VersionedWrite[uint256.Int]{
 				WriteHeader: state.WriteHeader{
@@ -2146,7 +2144,7 @@ func (result *execResult) calcFees(
 				},
 				Val: newCoinbaseBalance,
 			})
-			// Emit an AddressPath sibling so downstream txs reading this address see
+			// Emit a ValuesPath sibling so downstream txs reading this address see
 			// an account record. Serial's AddBalance implicitly creates the account on
 			// first credit; without mirroring that, getAccount returns nil for
 			// a freshly-credited coinbase and Empty() returns true — charging a stale
@@ -2168,17 +2166,10 @@ func (result *execResult) calcFees(
 				}
 			}
 			if !skipAddress {
-				addWrites.SetAddress(result.Coinbase, &state.VersionedWrite[*accounts.Account]{
-					WriteHeader: state.WriteHeader{
-						Address: result.Coinbase,
-						Path:    state.AddressPath,
-						Version: taskVersion,
-					},
-					Val: addrAcc,
-				})
+				addWrites.SetAccountValues(result.Coinbase, state.NewAccountValuesWrite(result.Coinbase, taskVersion, addrAcc))
 			}
 			// When the fee credit revives a coinbase absent from the committed domain,
-			// a CodeHashPath read resolves from its own cell, not the AddressPath
+			// a CodeHashPath read resolves from its own cell, not the ValuesPath
 			// account — so without this sibling it reads back NilCodeHash instead of
 			// the revived account's EmptyCodeHash, and a later EXTCODEHASH is wrong. The
 			// per-path revival check needs a CodeHashPath write strictly above the
@@ -2217,9 +2208,7 @@ func (result *execResult) calcFees(
 		// Retract a worker's EIP-161 removal of the burnt recipient that this fee credit
 		// revives (see the coinbase case above).
 		if burntSelfdestructed && !burntWasContract {
-			addWrites.SetSelfDestruct(burntAddr, &state.VersionedWrite[bool]{
-				WriteHeader: state.WriteHeader{Address: burntAddr, Path: state.SelfDestructPath, Version: taskVersion},
-			})
+			addWrites.ClearSelfDestruct(burntAddr, taskVersion)
 		}
 		addWrites.SetBalance(burntAddr, &state.VersionedWrite[uint256.Int]{
 			WriteHeader: state.WriteHeader{
@@ -2229,7 +2218,7 @@ func (result *execResult) calcFees(
 			},
 			Val: newBurntBalance,
 		})
-		// Mirror the AddressPath emission above for the burnt address.
+		// Mirror the ValuesPath emission above for the burnt address.
 		burntAddrAcc := &accounts.Account{Balance: newBurntBalance}
 		if burntAcc != nil && !burntNetDestructed {
 			burntAddrAcc.Nonce = burntAcc.Nonce
@@ -2241,14 +2230,7 @@ func (result *execResult) calcFees(
 				burntAddrAcc.Nonce = burntNonce
 			}
 		}
-		addWrites.SetAddress(burntAddr, &state.VersionedWrite[*accounts.Account]{
-			WriteHeader: state.WriteHeader{
-				Address: burntAddr,
-				Path:    state.AddressPath,
-				Version: taskVersion,
-			},
-			Val: burntAddrAcc,
-		})
+		addWrites.SetAccountValues(burntAddr, state.NewAccountValuesWrite(burntAddr, taskVersion, burntAddrAcc))
 		if !chainRules.IsAmsterdam {
 			if fn, fres, fok := vm.ReadNonce(burntAddr, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != burntAddrAcc.Nonce {
 				addWrites.SetNonce(burntAddr, &state.VersionedWrite[uint64]{

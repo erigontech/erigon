@@ -50,7 +50,7 @@ func jumpdestCodes() (oldCode, newCode accounts.Code) {
 func deployVersioned(vmap *state.VersionMap, addr accounts.Address, code accounts.Code, v state.Version) {
 	acc := accounts.NewAccount()
 	acc.CodeHash = code.Hash
-	vmap.WriteAddress(addr, v, &acc, true)
+	vmap.WriteAccountValues(addr, v, &acc, true)
 	vmap.WriteCode(addr, v, code, true)
 	vmap.WriteCodeHash(addr, v, code.Hash, true)
 }

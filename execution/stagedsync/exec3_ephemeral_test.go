@@ -317,11 +317,11 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000deadbeef"))
 	origin := state.Version{TxIndex: -2}
 	vm := state.NewVersionMap(nil)
-	vm.WriteAddress(addr, origin, &accounts.Account{}, true)
+	vm.WriteAccountValues(addr, origin, &accounts.Account{}, true)
 	vm.WriteSelfDestruct(addr, state.Version{TxIndex: 0, Incarnation: -1}, true, false)
 
 	var rs state.ReadSet
-	rs.SetAddress(addr, state.VersionedRead[state.AccountView]{
+	rs.SetAccountValues(addr, state.VersionedRead[state.AccountView]{
 		ReadHeader: state.ReadHeader{Source: state.MapRead, Version: origin},
 		Val:        state.NewAccountView(&accounts.Account{}),
 	})

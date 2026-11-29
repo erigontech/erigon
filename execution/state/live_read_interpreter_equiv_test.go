@@ -46,13 +46,11 @@ func TestLiveReadMatchesInterpreter(t *testing.T) {
 			sd := Version{TxIndex: 0}
 			vm.WriteSelfDestruct(addr, sd, true, true)
 			vm.WriteBalance(addr, sd, *uint256.NewInt(5), true)
-			vm.WriteIncarnation(addr, sd, 1, true)
 		}},
 		{"preserve then later balance credit", func() *accountStateReader { return newAccountStateReader() }, func(vm *VersionMap, addr accounts.Address) {
 			sd := Version{TxIndex: 0}
 			vm.WriteSelfDestruct(addr, sd, true, true)
 			vm.WriteBalance(addr, sd, *uint256.NewInt(5), true)
-			vm.WriteIncarnation(addr, sd, 1, true)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(9), true)
 		}},
 		{"burn (balance ValueDeleted)", func() *accountStateReader { return newAccountStateReader() }, func(vm *VersionMap, addr accounts.Address) {
@@ -62,14 +60,13 @@ func TestLiveReadMatchesInterpreter(t *testing.T) {
 		}},
 		{"destruct then recreate", func() *accountStateReader { return newAccountStateReader() }, func(vm *VersionMap, addr accounts.Address) {
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
-			// A real recreation writes the AddressPath record and the field cells the
+			// A real recreation writes the ValuesPath record and the field cells the
 			// per-field live readers consume.
 			fresh := accounts.NewAccount()
 			fresh.Nonce, fresh.Balance, fresh.Incarnation = 1, *uint256.NewInt(7), 2
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &fresh, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &fresh, true)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(7), true)
 			vm.WriteNonce(addr, Version{TxIndex: 1}, 1, true)
-			vm.WriteIncarnation(addr, Version{TxIndex: 1}, 2, true)
 			writeFor(vm, addr, CodeHashPath, accounts.NilKey, Version{TxIndex: 1}, code, true)
 		}},
 		{"live account, cells over base", func() *accountStateReader {

@@ -651,10 +651,10 @@ func (ibs *TransactionState) Empty(addr accounts.Address) (empty bool, err error
 		if source == ReadSetRead {
 			return true, nil
 		}
-		// accountBase already recorded the AddressPath read with Val=nil.
+		// accountBase already recorded the ValuesPath read with Val=nil.
 		// Overwriting it with a non-nil empty account would make downstream reads
 		// treat the account as existing, skipping create and its
-		// AddressPath write that OCC needs.
+		// ValuesPath write that OCC needs.
 		// The empty verdict depends on the balance being zero; record that balance
 		// read anchored on the destruct so a later funding write invalidates this
 		// reader. The destruct records a balance-clear write at this version (real
@@ -695,7 +695,7 @@ func (ibs *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, o
 	if !ibs.warmReadable(addr) {
 		return false, false
 	}
-	account, ok := ibs.reads.GetAddress(addr)
+	account, ok := ibs.reads.GetAccountValues(addr)
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
@@ -962,7 +962,7 @@ func (ibs *TransactionState) ReadVersion(addr accounts.Address, path AccountPath
 }
 
 // writeBalance records a balance change on the versionMap write-set and the journal.
-// An absent account (base == nil) is created via create, which records the AddressPath
+// An absent account (base == nil) is created via create, which records the ValuesPath
 // write OCC needs; the create path never reads balance, so its journal prev is the fresh
 // account's zero. A live account — including one with an in-block lifecycle event such as
 // a SELFDESTRUCT — keeps its record and journals its own balance, read from the caller
@@ -1047,7 +1047,7 @@ func (ibs *TransactionState) TouchAccount(addr accounts.Address) error {
 		}
 	} else {
 		// Absent or destroyed-no-revival: (re)create as empty and touch, recording
-		// the AddressPath write for OCC create detection. A fresh account is empty.
+		// the ValuesPath write for OCC create detection. A fresh account is empty.
 		ibs.create(addr, false)
 	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -1129,20 +1129,20 @@ func (ibs *TransactionState) eip8246PreservedAccount(addr accounts.Address) (*ac
 // version map (a destruct with no revival). That verdict is final for the tx: the
 // committed record must not revive it, and validation catches a later re-creation.
 func (ibs *TransactionState) readAbsentFromMap(addr accounts.Address) bool {
-	tr, ok := ibs.reads.GetAddress(addr)
+	tr, ok := ibs.reads.GetAccountValues(addr)
 	return ok && tr.Source == MapRead && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
 // readAbsentFromCommitted reports whether this tx already read addr as absent from the committed state.
 func (ibs *TransactionState) readAbsentFromCommitted(addr accounts.Address) bool {
-	tr, ok := ibs.reads.GetAddress(addr)
+	tr, ok := ibs.reads.GetAccountValues(addr)
 	return ok && tr.Source == StorageRead && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
 // readAbsent is like readAbsentFromMap, but also counts an absence read from the committed state:
 // the base reader can serve a lower tx's creation later in the attempt.
 func (ibs *TransactionState) readAbsent(addr accounts.Address) bool {
-	tr, ok := ibs.reads.GetAddress(addr)
+	tr, ok := ibs.reads.GetAccountValues(addr)
 	return ok && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
@@ -1153,14 +1153,14 @@ func (ibs *TransactionState) absenceIsFinal(addr accounts.Address) bool {
 	if !ibs.readAbsentFromMap(addr) {
 		return false
 	}
-	tr, _ := ibs.reads.GetAddress(addr)
+	tr, _ := ibs.reads.GetAccountValues(addr)
 	return !ibs.blockState.destructKeptBalance(addr, tr.Version.TxIndex)
 }
 
-// accountBase resolves account existence via the AddressPath read (and
+// accountBase resolves account existence via the ValuesPath read (and
 // storage fallback), applying the self-destruct/revival gate, but does NOT
 // overlay the per-field versionMap cells. It returns nil when the account is
-// absent or was destroyed with no revival. The AddressPath read it performs
+// absent or was destroyed with no revival. The ValuesPath read it performs
 // records the nil-read that OCC uses to detect create/absent conflicts.
 func (ibs *TransactionState) accountBase(addr accounts.Address, readStorage bool) (*accounts.Account, ReadSource, Version, error) {
 	readAccount, source, version, err := readAccount(ibs, addr)
@@ -1169,7 +1169,7 @@ func (ibs *TransactionState) accountBase(addr accounts.Address, readStorage bool
 	}
 
 	// A prior tx's balance-preserving SELFDESTRUCT (EIP-8246) keeps the account
-	// alive (balance kept, code/nonce cleared); AddressPath reads zero under SD, so
+	// alive (balance kept, code/nonce cleared); ValuesPath reads zero under SD, so
 	// reconstruct the surviving account from the version map here, covering both
 	// committed and in-block-created accounts — unless a later tx re-created it.
 	// Branch-agnostic: a burn stamps the balance ValueDeleted, so the
@@ -1192,11 +1192,11 @@ func (ibs *TransactionState) accountBase(addr accounts.Address, readStorage bool
 		}
 		if ok && sdRes.resolved() && destructed {
 			destructTxIndex := sdRes.DepIdx()
-			// Only a genuine re-creation (a later CreateAccount writing AddressPath)
+			// Only a genuine re-creation (a later CreateAccount writing ValuesPath)
 			// skips reconstruction. Later Balance/Nonce/CodeHash writes are updates
 			// to the still-preserved account, not a revival.
 			revived := false
-			if hi, ok := ibs.blockState.LatestTxIndex(addr, AddressPath, accounts.NilKey, ibs.txIndex-1); ok && hi > destructTxIndex {
+			if hi, ok := ibs.blockState.LatestTxIndex(addr, ValuesPath, accounts.NilKey, ibs.txIndex-1); ok && hi > destructTxIndex {
 				// The re-creation may have been flushed after the read above. If the
 				// re-read finds no account either and this tx has no final absence of it,
 				// the re-creation was withdrawn, or this tx read the account before the
@@ -1219,11 +1219,11 @@ func (ibs *TransactionState) accountBase(addr accounts.Address, readStorage bool
 				// estimate again, so the committed record must not revive the account, here or
 				// in a later load of it. Only a re-creation by the destroying tx itself is left to
 				// the committed reader.
-				_, res, _ := ibs.blockState.ReadAddress(addr, destructTxIndex+1)
+				_, res, _ := ibs.blockState.ReadAccountValues(addr, destructTxIndex+1)
 				if res.DepIdx() != destructTxIndex || res.accSource() == AccountFromBAL {
 					destructVersion := sdRes.Version()
-					if _, ok := ibs.reads.GetAddress(addr); !ok {
-						ibs.reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: destructVersion}})
+					if _, ok := ibs.reads.GetAccountValues(addr); !ok {
+						ibs.reads.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: destructVersion}})
 					}
 					return nil, MapRead, destructVersion, nil
 				}
@@ -1266,9 +1266,9 @@ func (ibs *TransactionState) accountBase(addr accounts.Address, readStorage bool
 			if recreation.Status() == MVReadResultDependency {
 				ibs.dep = max(ibs.dep, recreation.DepIdx())
 			}
-			if _, ok := ibs.reads.GetAddress(addr); !ok {
+			if _, ok := ibs.reads.GetAccountValues(addr); !ok {
 				acc := *readAccount
-				ibs.reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: recreation.Version()}, Val: NewAccountView(&acc)})
+				ibs.reads.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: recreation.Version()}, Val: NewAccountView(&acc)})
 			}
 		}
 	}
@@ -1421,8 +1421,8 @@ func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason 
 		canonical = accounts.NewCode(code)
 		ibs.lastCode = canonical
 	}
-	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
-	if !ibs.warmReadable(addr) && ibs.hasWrite(addr, AddressPath, accounts.NilKey) && !ibs.accountLifecycle(addr) {
+	// A live account this tx created: no own self-destruct, and createObject wrote its ValuesPath.
+	if !ibs.warmReadable(addr) && ibs.hasWrite(addr, ValuesPath, accounts.NilKey) && !ibs.accountLifecycle(addr) {
 		return ibs.setCreatedCode(addr, canonical, reason)
 	}
 	return ibs.writeCode(addr, canonical, reason)
@@ -1490,7 +1490,7 @@ func (ibs *TransactionState) setCreatedCode(addr accounts.Address, code accounts
 }
 
 // getOrCreate ensures addr has a record — creating one when the version map has
-// none — and reports whether this tx created it (its own AddressPath write, from the
+// none — and reports whether this tx created it (its own ValuesPath write, from the
 // create here or an earlier op in this tx).
 func (ibs *TransactionState) getOrCreate(addr accounts.Address) (created bool, err error) {
 	base, _, _, err := ibs.accountBase(addr, false)
@@ -1500,7 +1500,7 @@ func (ibs *TransactionState) getOrCreate(addr accounts.Address) (created bool, e
 	if base == nil {
 		ibs.create(addr, false)
 	}
-	_, created = ibs.writes.GetAddress(addr)
+	_, created = ibs.writes.GetAccountValues(addr)
 	return created, nil
 }
 
@@ -1508,9 +1508,9 @@ func (ibs *TransactionState) getOrCreate(addr accounts.Address) (created bool, e
 // warm or lifecycle account). An absent account is created first, which makes the
 // pre-write code empty and disables the net-zero check.
 func (ibs *TransactionState) writeCode(addr accounts.Address, code accounts.Code, reason tracing.CodeChangeReason) error {
-	// createdThisTx is the own AddressPath write (from the create here or an earlier
+	// createdThisTx is the own ValuesPath write (from the create here or an earlier
 	// op in this tx, e.g. create→SELFDESTRUCT), not base == nil: the create's own
-	// AddressPath write already makes base non-nil.
+	// ValuesPath write already makes base non-nil.
 	createdThisTx, err := ibs.getOrCreate(addr)
 	if err != nil {
 		return err
@@ -1623,12 +1623,6 @@ func (ibs *TransactionState) SetStorage(addr accounts.Address, storage Storage) 
 	if _, err := ibs.getOrCreate(addr); err != nil {
 		return err
 	}
-	incarnation, err := ibs.GetIncarnation(addr)
-	if err != nil {
-		return err
-	}
-	// An incarnation cell wipes storage and code for later transactions: a slot
-	// or code without a newer cell reads as empty, so the code is written again.
 	code, err := ibs.getCode(addr)
 	if err != nil {
 		return err
@@ -1636,8 +1630,6 @@ func (ibs *TransactionState) SetStorage(addr accounts.Address, storage Storage) 
 	if code.Len() > 0 {
 		ibs.writeCodeCells(addr, code, false)
 	}
-	ibs.recordWriteIncarnation(addr, incarnation)
-	// The incarnation cell does not hide a slot cell of an earlier transaction.
 	for _, key := range ibs.blockState.StorageKeys(addr) {
 		prev, _, _ := ibs.blockState.ReadStorage(addr, key, ibs.txIndex)
 		ibs.recordWriteStorage(addr, key, uint256.Int{}, prev)
@@ -1646,19 +1638,6 @@ func (ibs *TransactionState) SetStorage(addr accounts.Address, storage Storage) 
 		prev, _, _ := ibs.blockState.ReadStorage(addr, key, ibs.txIndex)
 		ibs.recordWriteStorage(addr, key, value, prev)
 	}
-	return nil
-}
-
-// SetIncarnation sets incarnation for account if account exists
-func (ibs *TransactionState) SetIncarnation(addr accounts.Address, incarnation uint64) error {
-	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
-		fmt.Printf("%d (%d.%d) SetIncarnation %x, %d\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, incarnation)
-	}
-
-	if _, err := ibs.getOrCreate(addr); err != nil {
-		return err
-	}
-	ibs.recordWriteIncarnation(addr, incarnation)
 	return nil
 }
 
@@ -1687,9 +1666,8 @@ func (ibs *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance
 func (ibs *TransactionState) selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	sdW, hadSD := ibs.writes.GetSelfDestruct(addr)
 	balW, hadBalance := ibs.writes.GetBalance(addr)
-	incW, hadIncarnation := ibs.writes.GetIncarnation(addr)
 	// Destructed earlier in this tx and sent nothing since: every cell below already holds its value.
-	if !preserveBalance && hadSD && sdW.Val && hadBalance && balW.Val.IsZero() && hadIncarnation {
+	if !preserveBalance && hadSD && sdW.Val && hadBalance && balW.Val.IsZero() {
 		return true, nil
 	}
 	base, _, _, err := ibs.accountBase(addr, true)
@@ -1704,27 +1682,20 @@ func (ibs *TransactionState) selfdestruct(addr accounts.Address, preserveBalance
 
 	prev := hadSD && sdW.Val
 	prevBalance := base.Balance
-	// Capture the pre-destruct versioned incarnation/balance writes, which the
-	// self-destruct clears below, so a revert restores them rather than the
-	// cleared value.
-	var prevIncarnation uint64
-	if hadIncarnation {
-		prevIncarnation = incW.Val
-	}
+	// Capture the pre-destruct versioned balance write, which the self-destruct
+	// clears below, so a revert restores it rather than the cleared value.
 	if hadBalance {
 		prevBalance = balW.Val
 	}
 	ibs.journal.selfdestructChange(addr, prev, prevBalance,
 		!ibs.hasWrite(addr, SelfDestructPath, accounts.NilKey),
-		hadIncarnation, prevIncarnation, hadBalance, hadBalance && balW.Deletes())
+		hadBalance, hadBalance && balW.Deletes())
 
 	if !preserveBalance && ibs.tracingHooks != nil && ibs.tracingHooks.OnBalanceChange != nil && !prevBalance.IsZero() {
 		ibs.tracingHooks.OnBalanceChange(addr, prevBalance, zeroBalance, tracing.BalanceDecreaseSelfdestruct)
 	}
 
 	ibs.recordWriteSelfDestruct(addr, true)
-	// A later revival or re-creation starts from incarnation 0, as in serial.
-	ibs.recordWriteIncarnation(addr, 0)
 	// Stamp the balance with the branch-agnostic delete/preserve instruction. A
 	// balance-preserving destruct (EIP-8246) keeps the account alive — even at zero
 	// balance, so a later same-tx credit still lands on an existing account and
@@ -1766,14 +1737,14 @@ func (ibs *TransactionState) IsNewContract(addr accounts.Address) (bool, error) 
 }
 
 // createdThisTx reports whether this transaction created the account: create
-// is the only writer of an AddressPath cell, and reverting a creation drops or
+// is the only writer of a ValuesPath cell, and reverting a creation drops or
 // restores that write, so an own address write under a journal-dirty address is
 // exactly the newly-created signal.
 func (ibs *TransactionState) createdThisTx(addr accounts.Address) bool {
 	if _, isDirty := ibs.journal.dirties[addr]; !isDirty {
 		return false
 	}
-	_, ok := ibs.writes.GetAddress(addr)
+	_, ok := ibs.writes.GetAccountValues(addr)
 	return ok
 }
 
@@ -1802,7 +1773,7 @@ func (ibs *TransactionState) create(addr accounts.Address, hadPrevious bool) {
 	}
 	prevWrites := ibs.writes.snapshotCreateFields(addr)
 	ibs.journal.resetObjectChange(addr, prevWrites)
-	ibs.recordWriteAddress(addr, &account)
+	ibs.recordWriteAccountValues(addr, &account)
 	ibs.recordWriteCodeHash(addr, account.CodeHash)
 	ibs.recordWriteNonce(addr, account.Nonce)
 }
@@ -1816,7 +1787,7 @@ func (ibs *TransactionState) create(addr accounts.Address, hadPrevious bool) {
 // nonce 0, so the write is not needed, and a write that depended on such a cell would
 // rest on a read the tx does not record.
 func (ibs *TransactionState) recordCreateCells(addr accounts.Address, account *accounts.Account) {
-	ibs.recordWriteAddress(addr, account)
+	ibs.recordWriteAccountValues(addr, account)
 	ibs.recordWriteCodeHash(addr, account.CodeHash)
 	ibs.recordWriteBalance(addr, account.Balance)
 }
@@ -1891,16 +1862,11 @@ func (ibs *TransactionState) createAccount(addr accounts.Address, contractCreati
 		prevInc = prevIncarnation
 	}
 	prevInc = max(prevInc, prevPrevIncarnation)
-	// Capture each path's own (source, version) for the synthetic reads stamped
-	// below; inheriting the account-record version would trip the validator on
-	// the recursive AddressPath check.
-	incSource, incVersion := StorageRead, UnknownVersion
-	if inc, res, ok := ibs.blockState.ReadIncarnation(addr, ibs.txIndex); ok && res.resolved() {
-		incSource = MapRead
-		incVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
-		if inc > prevInc {
-			prevInc = inc
-		}
+	// Incarnation rides the account record: a prior tx's create flushed it on the
+	// ValuesPath cell, and accountBase's ValuesPath read above already records the
+	// create's conflict dependency on it.
+	if acc, res, ok := ibs.blockState.ReadAccountValues(addr, ibs.txIndex); ok && res.resolved() && acc != nil {
+		prevInc = max(prevInc, acc.Incarnation)
 	}
 	balSource, balVersion := StorageRead, UnknownVersion
 	var preTxBalance uint256.Int
@@ -1968,6 +1934,12 @@ func (ibs *TransactionState) createAccount(addr accounts.Address, contractCreati
 		}
 	}
 
+	// The account record carries incarnation; create() wrote it with 0, so stamp
+	// the real value.
+	if vw, ok := ibs.writes.GetAccountValues(addr); ok {
+		vw.Val.account.Incarnation = incarnation
+	}
+
 	// Synthetic reads let creation clashes between transactions be detected. The
 	// balance read carries the pre-tx balance (zero without a cell: the account was
 	// absent), since later reads, also after a revert, are served from it. An earlier
@@ -1980,10 +1952,8 @@ func (ibs *TransactionState) createAccount(addr accounts.Address, contractCreati
 			vr.internal = false
 			ibs.reads.SetBalance(addr, vr)
 		}
-		ibs.reads.SetIncarnation(addr, VersionedRead[uint64]{ReadHeader{Source: incSource, Version: incVersion}, prevInc})
 	}
 	ibs.recordWriteBalance(addr, writeBalance)
-	ibs.recordWriteIncarnation(addr, incarnation)
 	if !hadPrevious || prevSelfdestructed {
 		ibs.recordWriteSelfDestruct(addr, false)
 	}
@@ -2102,11 +2072,13 @@ func (ibs *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet
 // removes it. It returns the replaced addresses.
 func (ibs *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) map[accounts.Address]struct{} {
 	var replaced map[accounts.Address]struct{}
-	for addr, sd := range writes.selfDestruct {
-		cc, ok := writes.createContract[addr]
-		if !sd.Val || !ok || !cc.Val {
-			continue
+	var createDestructed []accounts.Address
+	for addr, vw := range writes.accountValues {
+		if vw.Val.selfDestruct && vw.Val.createContract {
+			createDestructed = append(createDestructed, addr)
 		}
+	}
+	for _, addr := range createDestructed {
 		balance, ok := writes.balance[addr]
 		if !ok || balance.Deletes() {
 			continue // a burning destruct leaves no balance-only account
@@ -2119,12 +2091,12 @@ func (ibs *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) m
 		version := ibs.Version()
 		writes.deleteAddr(addr)
 		created := accounts.NewAccount()
-		writes.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: version}, Val: &created})
+		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: version}, Val: accountValues{account: &created}})
 		writes.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath, Version: version}, Val: accounts.EmptyCodeHash})
 		writes.SetBalance(addr, balance)
 		if existed {
-			writes.SetCreateContract(addr, cc)
-			writes.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: version}})
+			cc := writes.accountValuesVW(addr, version)
+			cc.Val.createContract = true
 			if slots != nil {
 				writes.storage[addr] = slots
 			}
@@ -2192,7 +2164,7 @@ func (ibs *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules
 		if !bal.IsZero() || nonce != 0 || !codeHash.IsEmpty() {
 			continue
 		}
-		// Clear the whole account footprint, not just the fields: a surviving AddressPath
+		// Clear the whole account footprint, not just the fields: a surviving ValuesPath
 		// write alongside the SelfDestruct reads as a same-tx SD+CREATE2 recreate, so
 		// AccountLifecycleAt would see the removed account as Revived. A real SELFDESTRUCT
 		// was a contract: keep the CodeHash ValueDeleted "code removed" signal so the fee
@@ -2215,11 +2187,11 @@ func (ibs *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rule
 	if chainRules == nil {
 		return
 	}
-	for addr := range writes.address {
+	for addr := range writes.accountValues {
 		if !EIP161EmptyRemoval(chainRules.IsEIP161Enabled(), chainRules.IsAura, addr) {
 			continue
 		}
-		read, _ := ibs.reads.GetAddress(addr)
+		read, _ := ibs.reads.GetAccountValues(addr)
 		if (read.Val != nil && !read.Val.IsNil()) || !writes.createdEmpty(addr) {
 			continue
 		}
@@ -2577,48 +2549,19 @@ func (ibs *TransactionState) recordWriteNonce(addr accounts.Address, val uint64)
 	traceWrite(ibs, vw)
 }
 
-func (ibs *TransactionState) recordWriteIncarnation(addr accounts.Address, val uint64) {
-	ibs.MarkAddressAccess(addr, true)
-	if vw, ok := ibs.writes.GetIncarnation(addr); ok {
-		vw.Version = ibs.Version()
-		vw.Val = val
-		traceWrite(ibs, vw)
-		return
-	}
-	vw := ibs.writes.newVWIncarnation()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: IncarnationPath, Version: ibs.Version()}
-	vw.Val = val
-	ibs.writes.SetIncarnation(addr, vw)
-	traceWrite(ibs, vw)
-}
-
 func (ibs *TransactionState) recordWriteSelfDestruct(addr accounts.Address, val bool) {
 	ibs.MarkAddressAccess(addr, true)
-	if vw, ok := ibs.writes.GetSelfDestruct(addr); ok {
-		vw.Version = ibs.Version()
-		vw.Val = val
-		traceWrite(ibs, vw)
-		return
-	}
-	vw := ibs.writes.newVWSelfDestruct()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: SelfDestructPath, Version: ibs.Version()}
-	vw.Val = val
-	ibs.writes.SetSelfDestruct(addr, vw)
+	vw := ibs.writes.accountValuesVW(addr, ibs.Version())
+	vw.Version = ibs.Version()
+	vw.Val.selfDestruct = val
 	traceWrite(ibs, vw)
 }
 
 func (ibs *TransactionState) recordWriteCreateContract(addr accounts.Address, val bool) {
 	ibs.MarkAddressAccess(addr, true)
-	if vw, ok := ibs.writes.GetCreateContract(addr); ok {
-		vw.Version = ibs.Version()
-		vw.Val = val
-		traceWrite(ibs, vw)
-		return
-	}
-	vw := ibs.writes.newVWCreateContract()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: CreateContractPath, Version: ibs.Version()}
-	vw.Val = val
-	ibs.writes.SetCreateContract(addr, vw)
+	vw := ibs.writes.accountValuesVW(addr, ibs.Version())
+	vw.Version = ibs.Version()
+	vw.Val.createContract = val
 	traceWrite(ibs, vw)
 }
 
@@ -2667,20 +2610,20 @@ func (ibs *TransactionState) recordWriteCodeSize(addr accounts.Address, val int)
 	traceWrite(ibs, vw)
 }
 
-func (ibs *TransactionState) recordWriteAddress(addr accounts.Address, account *accounts.Account) {
+func (ibs *TransactionState) recordWriteAccountValues(addr accounts.Address, account *accounts.Account) {
 	ibs.MarkAddressAccess(addr, true)
 	// A copy, made only here: the caller's account keeps changing.
 	val := ibs.writes.copyAccount(account)
-	if vw, ok := ibs.writes.GetAddress(addr); ok {
+	if vw, ok := ibs.writes.GetAccountValues(addr); ok {
 		vw.Version = ibs.Version()
-		vw.Val = val
+		vw.Val.account = val
 		traceWrite(ibs, vw)
 		return
 	}
-	vw := ibs.writes.newVWAddress()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: ibs.Version()}
-	vw.Val = val
-	ibs.writes.SetAddress(addr, vw)
+	vw := ibs.writes.newVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ibs.Version()}
+	vw.Val = accountValues{account: val}
+	ibs.writes.SetAccountValues(addr, vw)
 	traceWrite(ibs, vw)
 }
 
@@ -2745,14 +2688,14 @@ func (ibs *TransactionState) accountLifecycle(addr accounts.Address) (destroyed 
 }
 
 func (ibs *TransactionState) ownSelfDestruct(addr accounts.Address) (bool, bool) {
-	vw, ok := ibs.writes.GetSelfDestruct(addr)
+	vw, ok := ibs.writes.GetAccountValues(addr)
 	if !ok {
 		return false, false
 	}
 	if _, isDirty := ibs.journal.dirties[addr]; !isDirty {
 		return false, false
 	}
-	return vw.Val, true
+	return vw.Val.selfDestruct, true
 }
 
 // ownCreateContract reports whether this tx's own writes created a
@@ -2762,11 +2705,11 @@ func (ibs *TransactionState) ownCreateContract(addr accounts.Address) (bool, boo
 	if _, isDirty := ibs.journal.dirties[addr]; !isDirty {
 		return false, false
 	}
-	vw, ok := ibs.writes.GetCreateContract(addr)
+	vw, ok := ibs.writes.GetAccountValues(addr)
 	if !ok {
 		return false, false
 	}
-	return vw.Val, true
+	return vw.Val.createContract, true
 }
 
 // writeHit probes the dirty per-tx write set for a write at
@@ -2779,9 +2722,13 @@ func (ibs *TransactionState) writeHit(addr accounts.Address, path AccountPath, k
 		return false
 	}
 	switch path {
-	case AddressPath:
-		if vw, ok := ibs.writes.GetAddress(addr); ok {
-			r.vwAddress = vw
+	case ValuesPath:
+		// A bare lifecycle marker (account == nil, carrying only selfDestruct/createContract)
+		// is not a ValuesPath record write: an account-field read must fall through to the
+		// committed base (EIP-6780 keeps a same-tx-destructed contract readable), while the
+		// self-destruct fact is observed via ownSelfDestruct / the version map.
+		if vw, ok := ibs.writes.GetAccountValues(addr); ok && vw.Val.account != nil {
+			r.vwAccountValues = vw
 			return true
 		}
 	case BalancePath:
@@ -2792,11 +2739,6 @@ func (ibs *TransactionState) writeHit(addr accounts.Address, path AccountPath, k
 	case NoncePath:
 		if vw, ok := ibs.writes.GetNonce(addr); ok {
 			r.vwNonce = vw
-			return true
-		}
-	case IncarnationPath:
-		if vw, ok := ibs.writes.GetIncarnation(addr); ok {
-			r.vwIncarnation = vw
 			return true
 		}
 	case SelfDestructPath:
@@ -2901,10 +2843,10 @@ func (ibs *TransactionState) recordStorageOrigin(addr accounts.Address, key acco
 }
 
 func (ibs *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
-	vw := getVWAddress()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = acc
-	ibs.origins.SetAddress(addr, vw)
+	vw := getVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: originIndex}}
+	vw.Val = accountValues{account: acc}
+	ibs.origins.SetAccountValues(addr, vw)
 }
 
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's
@@ -2912,8 +2854,8 @@ func (ibs *TransactionState) recordAddressOrigin(addr accounts.Address, acc *acc
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
 func (ibs *TransactionState) PublishOrigins() {
 	ws := &ibs.origins
-	for addr, vw := range ws.address {
-		ibs.blockState.StoreOriginAccount(addr, vw.Val)
+	for addr, vw := range ws.accountValues {
+		ibs.blockState.StoreOriginAccount(addr, vw.Val.account)
 	}
 	for addr, inner := range ws.storage {
 		for key, vw := range inner {

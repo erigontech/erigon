@@ -101,7 +101,7 @@ func BenchmarkWriteTimeSameLocationDifferentTxIdx(b *testing.B) {
 
 	for i := 0; b.Loop(); i++ {
 		idx := randInts[i%n]
-		writeFor(mvh2, ap2, AddressPath, accounts.NilKey, Version{0, 0, idx, 1}, valueFor(AddressPath, idx, 1), true)
+		writeFor(mvh2, ap2, ValuesPath, accounts.NilKey, Version{0, 0, idx, 1}, valueFor(ValuesPath, idx, 1), true)
 	}
 }
 
@@ -113,13 +113,13 @@ func BenchmarkReadTimeSameLocationDifferentTxIdx(b *testing.B) {
 	for b.Loop() {
 		txIdx := rand.Intn(1000000000000000)
 		txIdxSlice = append(txIdxSlice, txIdx)
-		writeFor(mvh2, ap2, AddressPath, accounts.NilKey, Version{0, 0, txIdx, 1}, valueFor(AddressPath, txIdx, 1), true)
+		writeFor(mvh2, ap2, ValuesPath, accounts.NilKey, Version{0, 0, txIdx, 1}, valueFor(ValuesPath, txIdx, 1), true)
 	}
 
 	b.ResetTimer()
 
 	for _, value := range txIdxSlice {
-		readFor(mvh2, ap2, AddressPath, accounts.NilKey, value)
+		readFor(mvh2, ap2, ValuesPath, accounts.NilKey, value)
 	}
 }
 
@@ -211,8 +211,8 @@ func BenchmarkValidateAccountReads(b *testing.B) {
 				_, err := ibs.Exist(addr)
 				require.NoError(b, err)
 			}
-			rs := ReadSet{address: ibs.Reads().address}
-			require.Len(b, rs.address, n)
+			rs := ReadSet{accountValues: ibs.Reads().accountValues}
+			require.Len(b, rs.accountValues, n)
 			b.ReportAllocs()
 			for b.Loop() {
 				if vm.ValidateReadSet(2, rs, validateEqualVersion, false, "") != VersionValid {

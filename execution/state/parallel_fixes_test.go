@@ -176,14 +176,13 @@ func TestTouchUpdates_Account(t *testing.T) {
 	writes := newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1000)},
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: uint64(5)},
-		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath}, Val: uint64(1)},
 		&VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath}, Val: accounts.InternCodeHash([32]byte{0xaa, 0xbb})},
 	)
 
 	updates := commitment.NewUpdates(commitment.ModeUpdate, t.TempDir(), func(k []byte) []byte { return k })
 	writes.TouchUpdates(updates)
 
-	// All 4 fields merge into 1 key (same address)
+	// All fields merge into 1 key (same address)
 	assert.Equal(t, uint64(1), updates.Size(), "Should have 1 merged key for same address")
 }
 
@@ -251,7 +250,6 @@ func TestTouchUpdates_MixedBatch(t *testing.T) {
 		// Account 1: balance + nonce + code
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr1, Path: BalancePath}, Val: *uint256.NewInt(100)},
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr1, Path: NoncePath}, Val: uint64(1)},
-		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr1, Path: IncarnationPath}, Val: uint64(0)},
 		&VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr1, Path: CodeHashPath}, Val: accounts.InternCodeHash([32]byte{})},
 		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr1, Path: CodePath}, Val: accounts.Code{Hash: accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x60, 0x00})), Bytes: []byte{0x60, 0x00}}},
 		// Account 2: storage write
@@ -372,38 +370,36 @@ func TestValueTiebreaker_DifferentWriterMustNotBypassLaterSD(t *testing.T) {
 
 	io := NewVersionedIO(6)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}},
 		Val:        NewAccountView(alive),
 	})
 	io.RecordReads(Version{TxIndex: 5}, rs)
 
 	vm := NewVersionMap(nil)
-	vm.WriteAddress(addr, Version{TxIndex: 3}, alive, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 3}, alive, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 4}, 1, true)
 
 	assert.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
 }
 
 // Same-writer variant: the tiebreaker legitimately forgives the incarnation bump,
-// so the AddressPath destruct check is the only thing left to catch the stale read.
+// so the ValuesPath destruct check is the only thing left to catch the stale read.
 func TestValueTiebreaker_SameWriterMustNotBypassLaterSD(t *testing.T) {
 	addr := getAddress(162)
 	alive := &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}
 
 	io := NewVersionedIO(6)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 3}},
 		Val:        NewAccountView(alive),
 	})
 	io.RecordReads(Version{TxIndex: 5}, rs)
 
 	vm := NewVersionMap(nil)
-	vm.WriteAddress(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 4}, 1, true)
 
 	assert.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
 }
@@ -418,16 +414,15 @@ func TestValueTiebreaker_UnresolvedRevivalDoesNotHideDestruct(t *testing.T) {
 
 	io := NewVersionedIO(7)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 3}},
 		Val:        NewAccountView(alive),
 	})
 	io.RecordReads(Version{TxIndex: 6}, rs)
 
 	vm := NewVersionMap(nil)
-	vm.WriteAddress(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 4}, 1, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 5}, false, false)
 
 	assert.Equal(t, VersionInvalid, vm.ValidateVersion(6, io, validateEqualVersion, false, ""))
@@ -435,7 +430,7 @@ func TestValueTiebreaker_UnresolvedRevivalDoesNotHideDestruct(t *testing.T) {
 
 // A tentative balance credit above a completed destruct is not a revival: until
 // it validates it may be withdrawn, and the account is still absent. Counting it
-// would let the value tiebreaker keep an AddressPath read that predates the
+// would let the value tiebreaker keep a ValuesPath read that predates the
 // destruct.
 func TestValueTiebreaker_UnresolvedBalanceRevivalDoesNotHideDestruct(t *testing.T) {
 	addr := getAddress(165)
@@ -443,16 +438,15 @@ func TestValueTiebreaker_UnresolvedBalanceRevivalDoesNotHideDestruct(t *testing.
 
 	io := NewVersionedIO(7)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 3}},
 		Val:        NewAccountView(alive),
 	})
 	io.RecordReads(Version{TxIndex: 6}, rs)
 
 	vm := NewVersionMap(nil)
-	vm.WriteAddress(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 4}, 1, true)
 	vm.WriteBalance(addr, Version{TxIndex: 5}, *uint256.NewInt(1), false)
 
 	assert.Equal(t, VersionInvalid, vm.ValidateVersion(6, io, validateEqualVersion, false, ""))
@@ -460,7 +454,7 @@ func TestValueTiebreaker_UnresolvedBalanceRevivalDoesNotHideDestruct(t *testing.
 
 // A validated-but-unsealed revival is still revertible, so it does not end a
 // destruct either. Only a Done revival proves the account came back; counting a
-// Validated one would let the tiebreaker keep an AddressPath read that predates
+// Validated one would let the tiebreaker keep a ValuesPath read that predates
 // the destruct, and withdrawing the credit re-validates its balance readers, not
 // this address reader.
 func TestValueTiebreaker_ValidatedBalanceRevivalDoesNotHideDestruct(t *testing.T) {
@@ -469,16 +463,15 @@ func TestValueTiebreaker_ValidatedBalanceRevivalDoesNotHideDestruct(t *testing.T
 
 	io := NewVersionedIO(7)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 3}},
 		Val:        NewAccountView(alive),
 	})
 	io.RecordReads(Version{TxIndex: 6}, rs)
 
 	vm := NewVersionMap(nil)
-	vm.WriteAddress(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 3, Incarnation: 1}, alive, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 4}, 1, true)
 
 	credit := newWriteSet(&VersionedWrite[uint256.Int]{
 		WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Key: accounts.NilKey, Version: Version{TxIndex: 5}},

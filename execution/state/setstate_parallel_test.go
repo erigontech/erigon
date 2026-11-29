@@ -116,7 +116,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 	assert.Equal(t, predVal, &current, "GetState must resolve the Validated predecessor write")
 }
 
-// TestBaseStateReadConsistency_NoReResolve pins the base-state read invariant:
+// TestAccountValuesReadConsistency_NoReResolve pins the base-state read invariant:
 // within one execution, every read of a slot's BASE state (before the tx writes
 // it locally) must resolve to the same dependency version+value, even if the
 // version-map floor moves under the tx. GetState (current) and GetCommittedState
@@ -124,7 +124,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 // and, worse, rewriting the recorded read to the moved floor hides a
 // consumed-but-abandoned value from seal validation. The pinned dep lets
 // validation catch the version change and re-execute.
-func TestBaseStateReadConsistency_NoReResolve(t *testing.T) {
+func TestAccountValuesReadConsistency_NoReResolve(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xC0, 0xDE})
 	key := accounts.InternKey([32]byte{0x11})
 	base := uint256.NewInt(1000)

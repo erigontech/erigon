@@ -304,7 +304,7 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 	revived := accounts.NewAccount()
 	revived.Balance.SetUint64(1)
-	vm.WriteAddress(addr, Version{TxIndex: 2}, &revived, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &revived, true)
 	vm.WriteBalance(addr, Version{TxIndex: 2}, revived.Balance, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
@@ -473,10 +473,6 @@ func TestVersionedRead_C7_RefreshReturnsZeroPastSelfDestruct(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, nonce, "refreshNonce past SD must return zero, not the stale 7")
 
-	inc, _, _, err := refreshIncarnation(ibs, addr, 3)
-	require.NoError(t, err)
-	assert.Zero(t, inc, "refreshIncarnation past SD must return zero, not the stale 3")
-
 	ch, _, _, err := refreshCodeHash(ibs, addr, accounts.InternCodeHash([32]byte{0xab}))
 	require.NoError(t, err)
 	assert.Equal(t, accounts.NilCodeHash, ch, "refreshCodeHash past SD must return the zero codeHash, not the phantom 0xab")
@@ -592,34 +588,8 @@ func TestVersionedRead_G1_ReadSetReadOnSecondCall(t *testing.T) {
 	assert.True(t, ok, "StoragePath read must be recorded")
 }
 
-// StoragePath read on an unwritten slot with IncarnationPath written
-// by a prior tx → returns zero (account was created/destroyed this block,
-// all unwritten slots must be zero) and records the IncarnationPath dep.
-func TestVersionedRead_G6_StorageZeroOnIncarnationWritten(t *testing.T) {
-	t.Parallel()
-	_, tx, domains := NewTestRwTx(t)
-	mvhm := NewVersionMap(nil)
-	reader := NewReaderV3(domains.AsGetter(tx))
-	ibs := NewWithVersionMap(reader, mvhm)
-	defer ibs.Close()
-	ibs.WithTxContext(1, 5)
-
-	addr := accounts.InternAddress([20]byte{0x96})
-	key := accounts.InternKey([32]byte{0xab})
-	// Prior tx wrote IncarnationPath (CreateAccount / Selfdestruct event)
-	mvhm.WriteIncarnation(addr, Version{TxIndex: 2, Incarnation: 0}, 1, true)
-
-	got, err := ibs.GetState(addr, key)
-	require.NoError(t, err)
-	assert.True(t, got.IsZero(), "unwritten slot reads zero after Incarnation rewrite")
-
-	// IncarnationPath dep must be recorded.
-	_, ok := ibs.reads.getHeader(addr, IncarnationPath, accounts.NilKey)
-	assert.True(t, ok, "IncarnationPath dependency must be recorded")
-}
-
 // BalancePath read with no map/writeSet/readSet entry but a prior tx
-// wrote an AddressPath account → use that account's balance.
+// wrote a ValuesPath account → use that account's balance.
 func TestVersionedRead_G7_BalanceViaResolvedAddressPath(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)
@@ -631,11 +601,11 @@ func TestVersionedRead_G7_BalanceViaResolvedAddressPath(t *testing.T) {
 
 	addr := accounts.InternAddress([20]byte{0x97})
 	priorAcc := &accounts.Account{Balance: *uint256.NewInt(555), Nonce: 3}
-	mvhm.WriteAddress(addr, Version{TxIndex: 2, Incarnation: 0}, priorAcc, true)
+	mvhm.WriteAccountValues(addr, Version{TxIndex: 2, Incarnation: 0}, priorAcc, true)
 
 	bal, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
-	assert.Equal(t, *uint256.NewInt(555), bal, "balance resolved via AddressPath account")
+	assert.Equal(t, *uint256.NewInt(555), bal, "balance resolved via ValuesPath account")
 }
 
 // A lower tx creates the account and is flushed after the field probe missed
@@ -693,19 +663,6 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			want: codeHash,
 		},
 		{
-			name: "incarnation",
-			write: func(ws *WriteSet, addr accounts.Address, hdr WriteHeader) {
-				hdr.Path = IncarnationPath
-				ws.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: hdr, Val: 1})
-			},
-			read: func(ibs *TransactionState, addr accounts.Address) (any, error) { return ibs.GetIncarnation(addr) },
-			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
-				vr, _ := rs.GetIncarnation(addr)
-				return vr.ReadHeader, vr.Val
-			},
-			want: uint64(1),
-		},
-		{
 			name: "balance kept by a self-destruct to itself",
 			write: func(ws *WriteSet, addr accounts.Address, hdr WriteHeader) {
 				hdr.Path = SelfDestructPath
@@ -730,9 +687,9 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			defer ibs.Close()
 			ibs.WithTxContext(1, 1)
 
-			hdr := WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 0}}
+			hdr := WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}
 			ws := &WriteSet{}
-			ws.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: hdr, Val: &accounts.Account{CodeHash: accounts.EmptyCodeHash}})
+			ws.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: hdr, Val: accountValues{account: &accounts.Account{CodeHash: accounts.EmptyCodeHash}}})
 			tt.write(ws, addr, hdr)
 			vm.fieldMissHook = func() {
 				vm.fieldMissHook = nil
@@ -757,10 +714,10 @@ func creditedDestructAndRevival(addr accounts.Address, revived *accounts.Account
 	vm := NewVersionMap(nil)
 	credited := &accounts.Account{Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
-	vm.WriteAddress(addr, Version{TxIndex: 0}, credited, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, credited, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, credited.Balance, true)
 	revival := &WriteSet{}
-	revival.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 1}}, Val: revived})
+	revival.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: accountValues{account: revived}})
 	revival.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: revived.Balance})
 	return vm, revival
 }
@@ -784,7 +741,7 @@ func TestVersionedRead_RevivalFlushedAfterAbsentAccountRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, vm.absentAccountHook, "the flush must land after the account read")
 	require.Equal(t, revived, account)
-	recorded, ok := ibs.reads.GetAddress(addr)
+	recorded, ok := ibs.reads.GetAccountValues(addr)
 	require.True(t, ok)
 	require.Equal(t, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, Val: NewAccountView(revived)}, recorded)
 }
@@ -806,13 +763,12 @@ func TestVersionedRead_DestructFlushedAfterMemoIsRecorded(t *testing.T) {
 	destruct := &WriteSet{}
 	destruct.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}}, Val: true})
 	destruct.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}, valStatus: ValueDeleted}})
-	destruct.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: Version{TxIndex: 1}}})
 	vm.FlushWrites(destruct, false)
 	vm.MarkWritesValidated(destruct, nil)
 
 	_, err = ibs.Exist(addr)
 	require.NoError(t, err)
-	for _, path := range []AccountPath{SelfDestructPath, BalancePath, IncarnationPath} {
+	for _, path := range []AccountPath{SelfDestructPath, BalancePath} {
 		vm.Delete(addr, path, accounts.NilKey, 1, false)
 	}
 	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 3))
@@ -836,13 +792,13 @@ func TestVersionedRead_KeptBalanceSurvivesWithdrawnRecreation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 
-	vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{CodeHash: accounts.EmptyCodeHash}, false)
+	vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{CodeHash: accounts.EmptyCodeHash}, false)
 	account, _, _, err := ibs.accountBase(addr, true)
 	require.NoError(t, err)
 	require.NotNil(t, account)
 	require.Equal(t, *uint256.NewInt(5), account.Balance)
 	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 2))
-	vm.Delete(addr, AddressPath, accounts.NilKey, 1, false)
+	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, false)
 	require.Equal(t, VersionValid, validateReads(vm, ibs, 2))
 }
 
@@ -860,7 +816,7 @@ func TestVersionedRead_DeletedBalanceKeepsRecordedAbsence(t *testing.T) {
 	vm.FlushWrites(removal, true)
 	recreated := &accounts.Account{Balance: *uint256.NewInt(12), CodeHash: accounts.EmptyCodeHash}
 	recreation := &WriteSet{}
-	recreation.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 1}}, Val: recreated})
+	recreation.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: accountValues{account: recreated}})
 	recreation.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: recreated.Balance})
 	vm.absentAccountHook = func() {
 		vm.absentAccountHook = nil
@@ -892,7 +848,7 @@ func TestVersionedRead_RepeatedCommittedAbsenceKeepsRecordedRead(t *testing.T) {
 
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(5), true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 0}, 1, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, &accounts.Account{Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}, true)
 
 	exists, err = ibs.Exist(addr)
 	require.NoError(t, err)
@@ -965,7 +921,7 @@ func TestVersionedRead_G8_StorageFallbackEmptyReader(t *testing.T) {
 }
 
 // refresh path: the legacy readStorage==nil branch for
-// BalancePath/NoncePath/CodeHashPath/IncarnationPath records the
+// BalancePath/NoncePath/CodeHashPath records the
 // caller-supplied defaultV (the "current" account field) into the
 // reads ReadSet, with vr.Source = StorageRead.  ValidateVersion
 // and tiebreaker logic depend on the RECORDED value matching what
@@ -1017,8 +973,6 @@ func TestVersionedRead_G4_RefreshRecordsTypedDefaultInReadSet(t *testing.T) {
 
 	_, ok = ibs.reads.GetNonce(addr)
 	require.False(t, ok, "NoncePath must NOT be recorded by a balance-only read")
-	_, ok = ibs.reads.GetIncarnation(addr)
-	require.False(t, ok, "IncarnationPath must NOT be recorded by a balance-only read")
 	_, ok = ibs.reads.GetCodeHash(addr)
 	require.False(t, ok, "CodeHashPath must NOT be recorded by a balance-only read")
 }
@@ -1417,7 +1371,7 @@ func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *t
 			revived := accounts.NewAccount()
 			revived.Balance = *uint256.NewInt(1000)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, revived.Balance, true)
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &revived, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &revived, true)
 
 			require.NoError(t, ibs.CreateAccount(addr, true))
 			bal, err := ibs.GetBalance(addr)

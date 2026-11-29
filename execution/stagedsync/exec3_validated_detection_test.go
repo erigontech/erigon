@@ -484,7 +484,7 @@ func TestMarkReadersDirty(t *testing.T) {
 		state.StoragePath:  newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build(),
 	}
 	for written, ws := range writes {
-		for read := state.AddressPath; read <= state.CreateContractPath; read++ {
+		for read := state.ValuesPath; read <= state.CreateContractPath; read++ {
 			t.Run(fmt.Sprintf("write %d read %d", written, read), func(t *testing.T) {
 				be := newDetExecutor(t, 4)
 				rs := state.ReadSet{}

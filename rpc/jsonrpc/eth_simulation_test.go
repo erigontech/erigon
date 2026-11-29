@@ -1599,7 +1599,7 @@ func TestSimulateV1HistoricalBaseDeleteOfAccountGoneAtHead(t *testing.T) {
 
 // A state override on a historical base replaces the account's whole storage, including the
 // base block's slots of an account the canonical chain deleted after the base.
-func TestSimulateV1HistoricalBaseStateOverrideClearsBaseStorage(t *testing.T) {
+func TestSimulateV1HistoricalAccountValuesOverrideClearsBaseStorage(t *testing.T) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	bank := crypto.PubkeyToAddress(bankKey.PublicKey)

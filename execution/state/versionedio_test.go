@@ -51,8 +51,8 @@ func newWriteSet(writes ...any) *WriteSet {
 
 func addWriteToSet(ws *WriteSet, w any) {
 	switch vw := w.(type) {
-	case *VersionedWrite[*accounts.Account]:
-		ws.SetAddress(vw.Address, vw)
+	case *VersionedWrite[accountValues]:
+		ws.SetAccountValues(vw.Address, vw)
 	case *VersionedWrite[uint256.Int]:
 		if vw.Path == StoragePath {
 			ws.SetStorage(vw.Address, vw.Key, vw)
@@ -60,11 +60,7 @@ func addWriteToSet(ws *WriteSet, w any) {
 			ws.SetBalance(vw.Address, vw)
 		}
 	case *VersionedWrite[uint64]:
-		if vw.Path == IncarnationPath {
-			ws.SetIncarnation(vw.Address, vw)
-		} else {
-			ws.SetNonce(vw.Address, vw)
-		}
+		ws.SetNonce(vw.Address, vw)
 	case *VersionedWrite[bool]:
 		if vw.Path == CreateContractPath {
 			ws.SetCreateContract(vw.Address, vw)
@@ -87,8 +83,8 @@ func addWriteToSet(ws *WriteSet, w any) {
 // Val[T] extractor.
 func writeSetVal(s *WriteSet, h WriteHeader) any {
 	switch h.Path {
-	case AddressPath:
-		vw, _ := s.GetAddress(h.Address)
+	case ValuesPath:
+		vw, _ := s.GetAccountValues(h.Address)
 		return vw.Val
 	case BalancePath:
 		vw, _ := s.GetBalance(h.Address)
@@ -98,9 +94,6 @@ func writeSetVal(s *WriteSet, h WriteHeader) any {
 		return vw.Val
 	case NoncePath:
 		vw, _ := s.GetNonce(h.Address)
-		return vw.Val
-	case IncarnationPath:
-		vw, _ := s.GetIncarnation(h.Address)
 		return vw.Val
 	case CodeHashPath:
 		vw, _ := s.GetCodeHash(h.Address)
@@ -548,9 +541,9 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 }
 
 // TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths verifies
-// that TransactionState.VersionedWrites retains SelfDestructPath, BalancePath
-// (including non-zero residual balances — EIP-7708 case 2), and IncarnationPath
-// after selfdestruct, and drops NoncePath/CodePath which selfdestruct resets.
+// that TransactionState.VersionedWrites retains SelfDestructPath and BalancePath
+// (including non-zero residual balances — EIP-7708 case 2) after selfdestruct,
+// and drops NoncePath/CodePath which selfdestruct resets.
 func TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
 	t.Parallel()
 
@@ -566,7 +559,7 @@ func TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
 	require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetBalance(addr, *uint256.NewInt(0), tracing.BalanceChangeUnspecified))
 
-	// Selfdestruct: records SelfDestructPath=true, IncarnationPath, BalancePath=0.
+	// Selfdestruct: records SelfDestructPath=true, BalancePath=0.
 	destructed, err := ibs.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	require.True(t, destructed)
@@ -585,11 +578,21 @@ func TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
 		}
 	}
 
-	// Retained paths.
-	require.True(t, pathSet[SelfDestructPath], "SelfDestructPath must be retained")
-	require.True(t, pathSet[IncarnationPath], "IncarnationPath must be retained")
+	// Retained facts — selfDestruct and createContract ride the single ValuesPath cell.
+	var sd, cc bool
+	for a, w := range writes.SelfDestructs() {
+		if a == addr {
+			sd = w.Val
+		}
+	}
+	for a, w := range writes.CreateContracts() {
+		if a == addr {
+			cc = w.Val
+		}
+	}
+	require.True(t, sd, "SelfDestructPath must be retained")
 	require.True(t, pathSet[BalancePath], "BalancePath (non-zero residual) must be retained")
-	require.True(t, pathSet[CreateContractPath], "CreateContractPath must be retained")
+	require.True(t, cc, "CreateContractPath must be retained")
 
 	// Dropped paths — selfdestruct resets nonce and code, so they must not appear.
 	require.False(t, pathSet[NoncePath], "NoncePath must be dropped after selfdestruct")
@@ -748,7 +751,7 @@ func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T)
 
 	require.Equal(t, VersionValid, valid,
 		"CreateAccount on an address with only a BalancePath cell must not "+
-			"stamp the synthetic IncarnationPath read with the promoted "+
+			"stamp a synthetic account-field read with the promoted "+
 			"BalancePath version")
 }
 
@@ -773,8 +776,6 @@ func TestAccountBase_PriorTxSelfDestruct_ReturnsNil(t *testing.T) {
 		Version{TxIndex: 3, Incarnation: 0}, true, true)
 	vm.WriteBalance(addr,
 		Version{TxIndex: 3, Incarnation: 0}, uint256.Int{}, true)
-	vm.WriteIncarnation(addr,
-		Version{TxIndex: 3, Incarnation: 0}, uint64(1), true)
 
 	// Tx 4's worker IBS. The base reader returns the pre-SD account directly —
 	// no versionMap-aware wrapper short-circuits the SD case. Only
@@ -793,9 +794,9 @@ func TestAccountBase_PriorTxSelfDestruct_ReturnsNil(t *testing.T) {
 }
 
 // Metamorphic SD+CREATE2 in one tx: SelfDestructPath=true and a fresh
-// AddressPath land at the SAME TxIdx. A strict hi > destructTxIndex
+// ValuesPath land at the SAME TxIdx. A strict hi > destructTxIndex
 // revival check would miss this; getAccount must recognise
-// AddressPath at TxIdx >= destructTxIndex as revival.
+// ValuesPath at TxIdx >= destructTxIndex as revival.
 func TestAccountBase_SameTxMetamorphicRecreate_ReturnsAccount(t *testing.T) {
 	t.Parallel()
 
@@ -810,19 +811,17 @@ func TestAccountBase_SameTxMetamorphicRecreate_ReturnsAccount(t *testing.T) {
 		Version{TxIndex: 3, Incarnation: 0}, true, true)
 	vm.WriteBalance(addr,
 		Version{TxIndex: 3, Incarnation: 0}, uint256.Int{}, true)
-	vm.WriteIncarnation(addr,
-		Version{TxIndex: 3, Incarnation: 0}, uint64(2), true)
-	// Fresh AddressPath at the same TxIdx as the SD.
+	// Fresh ValuesPath at the same TxIdx as the SD.
 	recreatedAcc := &accounts.Account{
 		Nonce:       1,
 		Incarnation: 2,
 		CodeHash:    accounts.InternCodeHash(common.HexToHash("0xdeadbeefcafebabe1111111111111111111111111111111111111111111111ff")),
 	}
-	vm.WriteAddress(addr,
+	vm.WriteAccountValues(addr,
 		Version{TxIndex: 3, Incarnation: 0}, recreatedAcc, true)
 
 	// Tx 4 reads addr. Strict-greater on subfields wouldn't see the
-	// same-TxIdx Balance/Nonce/CodeHash; the AddressPath >= destructTxIndex
+	// same-TxIdx Balance/Nonce/CodeHash; the ValuesPath >= destructTxIndex
 	// branch is what surfaces the re-created account.
 	ibs := New(NewVersionedStateReader(4, ReadSet{}, vm, reader))
 	ibs.WithTxContext(0, 4)
@@ -1022,9 +1021,12 @@ func TestVersionedUpdates_EstimateCellConsumed(t *testing.T) {
 	newStorage := *uint256.NewInt(0x5707)
 
 	// complete=false → Estimate cells (Dependency status when read from tx 5).
+	// Incarnation rides the account record, not a standalone cell.
+	rec := accounts.NewAccount()
+	rec.Incarnation = newIncarnation
 	vm.WriteBalance(addr, ver, newBalance, false)
 	vm.WriteNonce(addr, ver, newNonce, false)
-	vm.WriteIncarnation(addr, ver, newIncarnation, false)
+	vm.WriteAccountValues(addr, ver, &rec, false)
 	vm.WriteCodeHash(addr, ver, newCodeHash, false)
 	vm.WriteStorage(addr, key, ver, newStorage, false)
 
@@ -1062,7 +1064,6 @@ func writeSetFixture() (*WriteSet, []string) {
 	var s WriteSet
 	s.SetBalance(a1, &VersionedWrite[uint256.Int]{WriteHeader: hdr(a1, BalancePath, accounts.NilKey), Val: *uint256.NewInt(5)})
 	s.SetNonce(a1, &VersionedWrite[uint64]{WriteHeader: hdr(a1, NoncePath, accounts.NilKey), Val: 7})
-	s.SetIncarnation(a1, &VersionedWrite[uint64]{WriteHeader: hdr(a1, IncarnationPath, accounts.NilKey), Val: 3})
 	s.SetCodeHash(a1, &VersionedWrite[accounts.CodeHash]{WriteHeader: hdr(a1, CodeHashPath, accounts.NilKey), Val: ch})
 	s.SetCode(a1, &VersionedWrite[accounts.Code]{WriteHeader: hdr(a1, CodePath, accounts.NilKey), Val: accounts.NewCode([]byte{0x60, 0x00})})
 	s.SetCodeSize(a1, &VersionedWrite[int]{WriteHeader: hdr(a1, CodeSizePath, accounts.NilKey), Val: 2})
@@ -1076,12 +1077,11 @@ func writeSetFixture() (*WriteSet, []string) {
 	want := []string{
 		writeKeyStr(hdr(a1, BalancePath, accounts.NilKey), (*uint256.NewInt(5)).String()),
 		writeKeyStr(hdr(a1, NoncePath, accounts.NilKey), "7"),
-		writeKeyStr(hdr(a1, IncarnationPath, accounts.NilKey), "3"),
 		writeKeyStr(hdr(a1, CodeHashPath, accounts.NilKey), ch.Value().Hex()),
 		writeKeyStr(hdr(a1, CodePath, accounts.NilKey), accounts.NewCode([]byte{0x60, 0x00}).Hash.Value().Hex()),
 		writeKeyStr(hdr(a1, CodeSizePath, accounts.NilKey), "2"),
-		writeKeyStr(hdr(a1, SelfDestructPath, accounts.NilKey), "true"),
-		writeKeyStr(hdr(a1, CreateContractPath, accounts.NilKey), "true"),
+		// SelfDestruct + CreateContract fold onto the single ValuesPath cell (account==nil marker).
+		writeKeyStr(hdr(a1, ValuesPath, accounts.NilKey), "record=false|sd=true|cc=true"),
 		writeKeyStr(hdr(a1, StoragePath, k1), (*uint256.NewInt(11)).String()),
 		writeKeyStr(hdr(a1, StoragePath, k2), (*uint256.NewInt(22)).String()),
 		writeKeyStr(hdr(a2, BalancePath, accounts.NilKey), (*uint256.NewInt(9)).String()),
@@ -1128,12 +1128,6 @@ func TestHasReadDep_LifecycleWriteInvalidatesCrossPathRead(t *testing.T) {
 			Val:         true,
 		})
 	}
-	inc := func(addr accounts.Address) *WriteSet {
-		return newWriteSet(&VersionedWrite[uint64]{
-			WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Key: accounts.NilKey, Version: Version{TxIndex: 2}},
-			Val:         1,
-		})
-	}
 	balWrite := func(addr accounts.Address) *WriteSet {
 		return newWriteSet(&VersionedWrite[uint256.Int]{
 			WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Key: accounts.NilKey, Version: Version{TxIndex: 2}},
@@ -1153,8 +1147,6 @@ func TestHasReadDep_LifecycleWriteInvalidatesCrossPathRead(t *testing.T) {
 		"self-destruct at A must depend a balance read of A (cross-path)")
 	require.True(t, HasReadDep(create(a), balRead(a)),
 		"create at A must depend a balance read of A (cross-path)")
-	require.True(t, HasReadDep(inc(a), balRead(a)),
-		"incarnation bump at A must depend a balance read of A (cross-path)")
 	require.False(t, HasReadDep(sd(a), balRead(b)),
 		"a lifecycle write at A must not depend a read of a different address B")
 	require.False(t, HasReadDep(balWrite(a), nonceRead(a)),
@@ -1165,14 +1157,14 @@ func TestHasReadDep_LifecycleWriteInvalidatesCrossPathRead(t *testing.T) {
 // iteration: AllHeaders + typed getters, no cast) and formats it.
 func headerValStr(s *WriteSet, h WriteHeader) string {
 	switch h.Path {
+	case ValuesPath:
+		vw, _ := s.GetAccountValues(h.Address)
+		return writeKeyStr(h, fmt.Sprintf("record=%t|sd=%t|cc=%t", vw.Val.account != nil, vw.Val.selfDestruct, vw.Val.createContract))
 	case BalancePath:
 		vw, _ := s.GetBalance(h.Address)
 		return writeKeyStr(h, vw.Val.String())
 	case NoncePath:
 		vw, _ := s.GetNonce(h.Address)
-		return writeKeyStr(h, fmt.Sprintf("%d", vw.Val))
-	case IncarnationPath:
-		vw, _ := s.GetIncarnation(h.Address)
 		return writeKeyStr(h, fmt.Sprintf("%d", vw.Val))
 	case CodeHashPath:
 		vw, _ := s.GetCodeHash(h.Address)
@@ -1386,7 +1378,7 @@ func TestVersionedIO_AbsentAccountEmptyCodeChangeOmitted(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0f6dca"))
 	io := NewVersionedIO(1)
 	reads := ReadSet{}
-	reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead}})
+	reads.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead}})
 	io.RecordReads(Version{TxIndex: 0}, reads)
 	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(2)},
@@ -1404,7 +1396,7 @@ func TestVersionedIO_PresentAccountClearedDelegationKept(t *testing.T) {
 	delegation := accounts.NewCode([]byte{0xef, 0x01, 0x00, 0x11, 0x22})
 	io := NewVersionedIO(1)
 	reads := ReadSet{}
-	reads.SetAddress(addr, VersionedRead[AccountView]{Val: NewAccountView(&accounts.Account{Nonce: 4, CodeHash: delegation.Hash})})
+	reads.SetAccountValues(addr, VersionedRead[AccountView]{Val: NewAccountView(&accounts.Account{Nonce: 4, CodeHash: delegation.Hash})})
 	reads.SetSelfDestruct(addr, VersionedRead[bool]{Val: false})
 	io.RecordReads(Version{TxIndex: 0}, reads)
 	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
@@ -1932,31 +1924,31 @@ func TestReusedReadSetBoundsTheSlotsItsMapsHeld(t *testing.T) {
 	}
 }
 
-// An arena-backed set copies AddressPath values onto its own slab, and a
+// An arena-backed set copies ValuesPath values onto its own slab, and a
 // published snapshot keeps its own copy once the set moves on to the next tx.
 func TestArenaAddressWritesOutliveTheSlab(t *testing.T) {
 	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
 	defer ibs.Close()
 	ibs.writes.UseArena()
 	addr := accounts.InternAddress(common.HexToAddress("0xacc7"))
-	ibs.recordWriteAddress(addr, &accounts.Account{Nonce: 7, Balance: *uint256.NewInt(9)})
+	ibs.recordWriteAccountValues(addr, &accounts.Account{Nonce: 7, Balance: *uint256.NewInt(9)})
 
 	published := ibs.Writes()
 	ibs.writes.ReleaseAndReset()
-	ibs.recordWriteAddress(addr, &accounts.Account{Nonce: 1})
+	ibs.recordWriteAccountValues(addr, &accounts.Account{Nonce: 1})
 
-	vw, ok := published.GetAddress(addr)
+	vw, ok := published.GetAccountValues(addr)
 	require.True(t, ok)
-	require.Equal(t, uint64(7), vw.Val.Nonce)
-	require.Equal(t, *uint256.NewInt(9), vw.Val.Balance)
+	require.Equal(t, uint64(7), vw.Val.account.Nonce)
+	require.Equal(t, *uint256.NewInt(9), vw.Val.account.Balance)
 
 	// Prime the slab past the measured count, so the measurement sees steady-state writes, not chunk growth.
 	for i := range 128 {
-		ibs.recordWriteAddress(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), &accounts.Account{Nonce: uint64(i)})
+		ibs.recordWriteAccountValues(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), &accounts.Account{Nonce: uint64(i)})
 	}
 	ibs.writes.ReleaseAndReset()
 	acc := &accounts.Account{Nonce: 3}
-	require.Zero(t, testing.AllocsPerRun(100, func() { ibs.recordWriteAddress(addr, acc) }), "no allocation per AddressPath write")
+	require.Zero(t, testing.AllocsPerRun(100, func() { ibs.recordWriteAccountValues(addr, acc) }), "no allocation per ValuesPath write")
 }
 
 // TestAsBlockAccessList_SystemAddressIsOrdinary pins that SystemAddress follows
@@ -2009,7 +2001,7 @@ func (r *countingStateReader) ReadAccountData(addr accounts.Address) (*accounts.
 	return r.acc, nil
 }
 
-// TestVersionedStateReader_UnrecordedAddressReadsDomain: with no recorded AddressPath
+// TestVersionedStateReader_UnrecordedAddressReadsDomain: with no recorded ValuesPath
 // entry, the reader falls through to the domain exactly once and returns its value.
 func TestVersionedStateReader_UnrecordedAddressReadsDomain(t *testing.T) {
 	t.Parallel()

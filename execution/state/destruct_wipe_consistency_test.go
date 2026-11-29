@@ -48,9 +48,8 @@ func TestDestructWipe_ReaderRangeScansHiddenDestruct(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.WriteStorage(addr, key, Version{TxIndex: 0}, *uint256.NewInt(5), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 1}, 1, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 2}, false, true) // revival hides the destruct from latest-only
-	vm.WriteAddress(addr, Version{TxIndex: 2}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 	vr := NewVersionedStateReader(3, ReadSet{}, vm, &emptyReader{})
 	val, _, err := vr.ReadAccountStorage(addr, key)
 	require.NoError(t, err)
@@ -65,7 +64,6 @@ func TestDestructWipe_ReaderKeepsPostDestructWrite(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.WriteStorage(addr, key, Version{TxIndex: 0}, *uint256.NewInt(5), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 1}, 1, true)
 	vm.WriteStorage(addr, key, Version{TxIndex: 2}, *uint256.NewInt(9), true) // revival-era write
 	vr := NewVersionedStateReader(3, ReadSet{}, vm, &emptyReader{})
 	val, _, err := vr.ReadAccountStorage(addr, key)

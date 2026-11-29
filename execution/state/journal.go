@@ -61,11 +61,10 @@ const (
 )
 
 const (
-	flagCommitted                  uint8 = 1 << 0 // the reverted value was already committed to state
-	flagSelfdestructPrev           uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
-	flagSelfdestructHadIncarnation uint8 = 1 << 2 // kindSelfdestruct: a versioned incarnation write predated the destruct
-	flagSelfdestructHadBalance     uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
-	flagBalanceDeleted             uint8 = 1 << 4
+	flagCommitted              uint8 = 1 << 0 // the reverted value was already committed to state
+	flagSelfdestructPrev       uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
+	flagSelfdestructHadBalance uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
+	flagBalanceDeleted         uint8 = 1 << 4
 )
 
 // journalExtra holds the fields needed only by the infrequent entry kinds,
@@ -194,17 +193,14 @@ func (j *journal) resetObjectChange(account accounts.Address, prevWrites *create
 	j.dirties[account]++
 }
 
-// selfdestructChange records a self-destruct, capturing the balance/incarnation
-// writes it overwrites so a revert can restore them (see the kindSelfdestruct revert).
-func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBalance uint256.Int, wasCommitted, hadIncarnation bool, prevIncarnation uint64, hadBalance, prevBalanceDeleted bool) {
+// selfdestructChange records a self-destruct, capturing the balance write it
+// overwrites so a revert can restore it (see the kindSelfdestruct revert).
+func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBalance uint256.Int, wasCommitted, hadBalance, prevBalanceDeleted bool) {
 	flags := commitFlag(wasCommitted)
 	if prev {
 		flags |= flagSelfdestructPrev
 	}
-	if hadIncarnation {
-		flags |= flagSelfdestructHadIncarnation
-	}
-	e := journalEntry{kind: kindSelfdestruct, account: account, value: prevBalance, aux: prevIncarnation, flags: flags}
+	e := journalEntry{kind: kindSelfdestruct, account: account, value: prevBalance, flags: flags}
 	if hadBalance {
 		e.flags |= flagSelfdestructHadBalance
 		if prevBalanceDeleted {
@@ -335,14 +331,6 @@ func (je *journalEntry) revert(s *TransactionState) error {
 			s.writes.updateBalance(je.account, je.value, je.flags&flagBalanceDeleted != 0)
 		} else {
 			s.writes.DelBalance(je.account)
-		}
-		// selfdestruct resets the incarnation cell to 0 on both paths. Restore
-		// it to its pre-destruct versioned value, or drop the write if the
-		// self-destruct created it.
-		if je.flags&flagSelfdestructHadIncarnation != 0 {
-			s.writes.updateIncarnation(je.account, je.aux)
-		} else {
-			s.writes.DelIncarnation(je.account)
 		}
 		return nil
 

@@ -1190,7 +1190,7 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	vm.FlushWrites(ibs.Writes(), true) // an address with no cell is not memoized
 	ibs.readSelfDestructMemo(addr)
 	require.NotEmpty(t, ibs.sdProbe)
-	require.NotNil(t, ibs.reads.address)
+	require.NotNil(t, ibs.reads.accountValues)
 	ibs.WithTxContext(5, 2)
 	ibs.SetVersion(3)
 
@@ -1199,8 +1199,8 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	require.Zero(t, ibs.blockNum)
 	require.Zero(t, ibs.version)
 	require.Empty(t, ibs.sdProbe)
-	require.NotNil(t, ibs.reads.address, "the read set keeps its maps")
-	require.Empty(t, ibs.reads.address)
+	require.NotNil(t, ibs.reads.accountValues, "the read set keeps its maps")
+	require.Empty(t, ibs.reads.accountValues)
 
 	ibs.stateReader = NewNoopReader()
 	balance, err := ibs.GetBalance(addr)

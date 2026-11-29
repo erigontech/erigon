@@ -117,8 +117,10 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		for a, vw := range writes.Nonces() {
 			ensure(a).nonce = g.Some(vw.Val)
 		}
-		for a, vw := range writes.Incarnations() {
-			ensure(a).incarnation = g.Some(vw.Val)
+		for a, vw := range writes.AccountValues() {
+			if vw.Val.account != nil {
+				ensure(a).incarnation = g.Some(vw.Val.account.Incarnation)
+			}
 		}
 		// CodeHashes before Codes: an explicit CodeHashPath write wins; a code
 		// write only supplies the hash when no explicit one was recorded.
@@ -513,13 +515,9 @@ func (c *versionedWriteCollector) UpdateAccountData(address accounts.Address, or
 		}
 		c.rs.accountsMutex.RUnlock()
 	}
-	if needsCleanup {
-		c.writes.SetSelfDestruct(address, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: address, Path: SelfDestructPath}, Val: true})
-	}
-
 	c.writes.SetBalance(address, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: address, Path: BalancePath}, Val: accountCopy.Balance})
 	c.writes.SetNonce(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: NoncePath}, Val: accountCopy.Nonce})
-	c.writes.SetIncarnation(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: IncarnationPath}, Val: accountCopy.Incarnation})
+	c.writes.SetAccountValues(address, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: address, Path: ValuesPath}, Val: accountValues{account: &accountCopy, selfDestruct: needsCleanup}})
 	c.writes.SetCodeHash(address, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: address, Path: CodeHashPath}, Val: accountCopy.CodeHash})
 
 	c.rs.accountsMutex.Lock()
@@ -553,7 +551,7 @@ func (c *versionedWriteCollector) UpdateAccountCode(address accounts.Address, in
 
 func (c *versionedWriteCollector) DeleteAccount(address accounts.Address, original *accounts.Account) error {
 	// IBS records any accompanying incarnation change separately.
-	c.writes.SetSelfDestruct(address, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: address, Path: SelfDestructPath}, Val: true})
+	c.writes.accountValuesVW(address, Version{}).Val.selfDestruct = true
 
 	c.rs.accountsMutex.Lock()
 	obj, ok := c.rs.accounts[address]

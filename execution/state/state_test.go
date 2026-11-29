@@ -298,7 +298,6 @@ func TestDump(t *testing.T) {
 
 	require.NoError(t, seed.CreateAccount(addr2, true))
 	require.NoError(t, seed.SetCode(addr2, []byte{3, 3, 3, 3, 3, 3, 3}, tracing.CodeChangeUnspecified))
-	require.NoError(t, seed.SetIncarnation(addr2, 1))
 
 	require.NoError(t, seed.CreateAccount(addr3, true))
 	require.NoError(t, seed.SetBalance(addr3, *uint256.NewInt(44), tracing.BalanceChangeUnspecified))

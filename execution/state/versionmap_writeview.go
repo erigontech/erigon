@@ -60,15 +60,15 @@ func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWri
 	}
 }
 
-func (v *versionMapWriteView) Incarnations() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
-		var vw VersionedWrite[uint64]
-		for addr, kw := range v.keys.Incarnations() {
-			val, ok := versionedUpdateIncarnation(v.vm, addr, v.txIdx+1)
-			if !ok {
-				val = kw.Val
+func (v *versionMapWriteView) AccountValues() iter.Seq2[accounts.Address, *VersionedWrite[accountValues]] {
+	return func(yield func(accounts.Address, *VersionedWrite[accountValues]) bool) {
+		var vw VersionedWrite[accountValues]
+		for addr, kw := range v.keys.AccountValues() {
+			val := kw.Val
+			if acc, res, ok := v.vm.ReadAccountValues(addr, v.txIdx+1); ok && res.resolved() {
+				val.account = acc
 			}
-			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath}, Val: val}
+			vw = VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath}, Val: val}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -247,7 +247,7 @@ func vanishedInTx(ws *WriteSet, vm *VersionMap, addr accounts.Address, txIdx int
 	if vm.accountLiveAt(addr, txIdx) {
 		return false, nil
 	}
-	if acc, res, ok := vm.ReadAddress(addr, txIdx); ok && (!res.resolved() || acc != nil) {
+	if acc, res, ok := vm.ReadAccountValues(addr, txIdx); ok && (!res.resolved() || acc != nil) {
 		return false, nil
 	}
 	acc, err := preBlock.ReadAccountData(addr)

@@ -68,7 +68,7 @@ func TestEIP8246_PreservedSD_WithEarlierAccountRecord(t *testing.T) {
 	account := accounts.NewAccount()
 	account.Balance = *uint256.NewInt(7)
 	vm := NewVersionMap(nil)
-	vm.WriteAddress(addr, Version{TxIndex: 0}, &account, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, &account, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, account.Balance, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 	vm.WriteBalance(addr, Version{TxIndex: 1}, account.Balance, true)
@@ -146,7 +146,7 @@ func TestEIP8246_FinalizeTx_PreservesSameTxCredit(t *testing.T) {
 // as a revival. An in-block-created account that self-destructs (preserving
 // balance) and is then funded by a later tx must still be reconstructed — with
 // the later funding overlaid — so a concurrent reader sees it exist, matching
-// serial. Only a genuine re-creation (a later AddressPath) skips reconstruction.
+// serial. Only a genuine re-creation (a later ValuesPath) skips reconstruction.
 func TestEIP8246_VersionedAccount_LaterBalanceWriteDoesNotSkipReconstruction(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x8246D"))
@@ -156,7 +156,6 @@ func TestEIP8246_VersionedAccount_LaterBalanceWriteDoesNotSkipReconstruction(t *
 	sdVer := Version{TxIndex: 0}
 	vm.WriteSelfDestruct(addr, sdVer, true, true)
 	vm.WriteBalance(addr, sdVer, *uint256.NewInt(1), true)
-	vm.WriteIncarnation(addr, sdVer, 1, true)
 	// A later tx funds the preserved account — a balance write only, no re-creation.
 	vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(2), true)
 
@@ -189,7 +188,6 @@ func TestEIP8246_VersionedStateReader_PreserveNotBurned(t *testing.T) {
 	sdVer := Version{TxIndex: 5}
 	vm.WriteSelfDestruct(addr, sdVer, true, true)
 	vm.WriteBalance(addr, sdVer, preserved, true)
-	vm.WriteIncarnation(addr, sdVer, 0, true)
 
 	// The versionedStateReader (the calcFees path) must surface the preserve as a
 	// balance-only EOA. Branch-agnostic: it keys on the balance's non-deleted stamp
@@ -228,10 +226,10 @@ func TestEIP8246_VersionedStateReader_BurnReadsAbsent(t *testing.T) {
 
 // The persisted balance-only record has incarnation 0, so a later CREATE2 over
 // a preserved account must compute incarnation 1 in every execution mode.
-// Selfdestruct publishes the pre-destruct IncarnationPath and extraction keeps
-// it even for self-destructed accounts; without a superseding write the
-// parallel worker's version map serves the stale value and the recreated
-// contract's domain record diverges from serial and from the next block.
+// Incarnation rides the account record, so a self-destructed account's record
+// keeps it; without a superseding write the parallel worker's version map serves
+// the stale value and the recreated contract's domain record diverges from
+// serial and from the next block.
 func TestEIP8246_CreateAfterPreservedSD_IncarnationAndBalanceAcrossModes(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x8246E1"))
@@ -311,7 +309,6 @@ func TestEIP8246_PreservedAccount_OverlaysLaterFieldWrites(t *testing.T) {
 	sdVer := Version{TxIndex: 0}
 	vm.WriteSelfDestruct(addr, sdVer, true, true)
 	vm.WriteBalance(addr, sdVer, *uint256.NewInt(1), true)
-	vm.WriteIncarnation(addr, sdVer, 0, true)
 	laterVer := Version{TxIndex: 1}
 	vm.WriteNonce(addr, laterVer, 7, true)
 	vm.WriteCodeHash(addr, laterVer, laterCodeHash, true)
@@ -388,8 +385,8 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 					if b, ok := ws.GetBalance(addr); ok && h.Path == BalancePath {
 						w += " " + b.Val.String()
 					}
-					if a, ok := ws.GetAddress(addr); ok && h.Path == AddressPath && a.Val != nil {
-						w += fmt.Sprintf(" %+v", *a.Val)
+					if a, ok := ws.GetAccountValues(addr); ok && h.Path == ValuesPath && a.Val.account != nil {
+						w += fmt.Sprintf(" %+v", *a.Val.account)
 					}
 					out = append(out, w)
 				}

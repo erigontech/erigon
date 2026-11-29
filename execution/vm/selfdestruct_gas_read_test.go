@@ -77,7 +77,7 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 		require.NoError(t, err)
 
 		reads := ibs.Reads()
-		_, read := reads.GetAddress(target)
+		_, read := reads.GetAccountValues(target)
 		require.Equal(t, transfersValue, read, "transfersValue=%v", transfersValue)
 
 		var io state.VersionedIO

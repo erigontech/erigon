@@ -30,10 +30,7 @@ func TestBlockAccessListBuilderRegistersValuelessWrites(t *testing.T) {
 	header := func(path AccountPath) WriteHeader { return WriteHeader{Address: addr, Path: path} }
 	for name, write := range map[string]func(ws *WriteSet){
 		"account": func(ws *WriteSet) {
-			ws.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: header(AddressPath), Val: &accounts.Account{}})
-		},
-		"incarnation": func(ws *WriteSet) {
-			ws.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: header(IncarnationPath), Val: 1})
+			ws.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: header(ValuesPath), Val: accountValues{account: &accounts.Account{}}})
 		},
 		"self-destruct not taken": func(ws *WriteSet) {
 			ws.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: header(SelfDestructPath)})

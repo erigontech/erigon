@@ -95,7 +95,7 @@ func TestVersionedRead_RecordOnce_LoadKeepsRecordedAbsence(t *testing.T) {
 
 	// Tx 0 creates the account, and the base reader serves it, as it does once tx 0 is published.
 	created := &accounts.Account{Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}
-	vm.WriteAddress(addr, Version{TxIndex: 0}, created, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, created, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, created.Balance, true)
 	reader.accounts[addr] = created
 

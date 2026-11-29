@@ -37,13 +37,13 @@ func TestParentStateServesOnlyPreBlockReads(t *testing.T) {
 
 	io := state.NewVersionedIO(2)
 	var first state.ReadSet
-	first.SetAddress(stored, state.VersionedRead[state.AccountView]{ReadHeader: fromStorage, Val: state.NewAccountView(&pre)})
-	first.SetAddress(absent, state.VersionedRead[state.AccountView]{ReadHeader: fromStorage, Val: state.NewAccountView(nil)})
+	first.SetAccountValues(stored, state.VersionedRead[state.AccountView]{ReadHeader: fromStorage, Val: state.NewAccountView(&pre)})
+	first.SetAccountValues(absent, state.VersionedRead[state.AccountView]{ReadHeader: fromStorage, Val: state.NewAccountView(nil)})
 	first.SetStorage(stored, slotA, state.VersionedRead[uint256.Int]{ReadHeader: fromStorage, Val: *uint256.NewInt(7)})
 	io.RecordReads(state.Version{TxIndex: 0}, first)
 	var second state.ReadSet
-	second.SetAddress(stored, state.VersionedRead[state.AccountView]{ReadHeader: fromMap, Val: state.NewAccountView(&mid)})
-	second.SetAddress(written, state.VersionedRead[state.AccountView]{ReadHeader: fromMap, Val: state.NewAccountView(&mid)})
+	second.SetAccountValues(stored, state.VersionedRead[state.AccountView]{ReadHeader: fromMap, Val: state.NewAccountView(&mid)})
+	second.SetAccountValues(written, state.VersionedRead[state.AccountView]{ReadHeader: fromMap, Val: state.NewAccountView(&mid)})
 	second.SetStorage(stored, slotB, state.VersionedRead[uint256.Int]{ReadHeader: fromMap, Val: *uint256.NewInt(9)})
 	io.RecordReads(state.Version{TxIndex: 1}, second)
 
@@ -73,11 +73,11 @@ func TestParentStateDoesNotServeOriginVersionReads(t *testing.T) {
 
 	io := state.NewVersionedIO(2)
 	var first state.ReadSet
-	first.SetAddress(seeded, state.VersionedRead[state.AccountView]{ReadHeader: fromOrigin, Val: state.NewAccountView(&pre)})
+	first.SetAccountValues(seeded, state.VersionedRead[state.AccountView]{ReadHeader: fromOrigin, Val: state.NewAccountView(&pre)})
 	first.SetStorage(seeded, slot, state.VersionedRead[uint256.Int]{ReadHeader: fromOrigin, Val: *uint256.NewInt(5)})
 	io.RecordReads(state.Version{TxIndex: 0}, first)
 	var second state.ReadSet
-	second.SetAddress(written, state.VersionedRead[state.AccountView]{ReadHeader: fromTx, Val: state.NewAccountView(&mid)})
+	second.SetAccountValues(written, state.VersionedRead[state.AccountView]{ReadHeader: fromTx, Val: state.NewAccountView(&mid)})
 	second.SetStorage(seeded, inBlock, state.VersionedRead[uint256.Int]{ReadHeader: fromTx, Val: *uint256.NewInt(6)})
 	io.RecordReads(state.Version{TxIndex: 1}, second)
 

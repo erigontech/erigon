@@ -267,7 +267,7 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevokeBALCreatedAccount(t *te
 		NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}},
 	}}
 	vm := NewVersionMap(bal)
-	vm.WriteAddress(addr, Version{TxIndex: 0}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	ibs.WithTxContext(100, 1)
 

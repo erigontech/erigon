@@ -27,16 +27,16 @@ import (
 var randomness = rand.Intn(10) + 10
 
 // valueFor returns a typed test value matching the AccountPath's value-type
-// contract enforced by the typed AddressEntry. Tests pass the path so the
+// contract enforced by the typed AccountEntry. Tests pass the path so the
 // VersionMap stores type-correct values without runtime conversion errors.
-// Most tests pass AddressPath since the original byte-based helper was used
-// almost exclusively for AddressPath; per-path-specific tests pass their path.
+// Most tests pass ValuesPath since the original byte-based helper was used
+// almost exclusively for ValuesPath; per-path-specific tests pass their path.
 func valueFor(path AccountPath, txIdx, inc int) any {
 	seed := uint64(txIdx*100 + inc)
 	switch path {
 	case BalancePath, StoragePath:
 		return *uint256.NewInt(seed)
-	case NoncePath, IncarnationPath:
+	case NoncePath:
 		return seed
 	case CodeSizePath:
 		return int(seed)
@@ -49,7 +49,7 @@ func valueFor(path AccountPath, txIdx, inc int) any {
 		h[0] = byte(txIdx)
 		h[1] = byte(inc)
 		return accounts.InternCodeHash(h)
-	case AddressPath:
+	case ValuesPath:
 		a := &accounts.Account{}
 		a.Balance.SetUint64(seed)
 		return a
@@ -67,16 +67,14 @@ func getAddress(i int) accounts.Address {
 // Write(data any) primitive was removed.
 func writeFor(vm *VersionMap, addr accounts.Address, path AccountPath, key accounts.StorageKey, v Version, value any, complete bool) {
 	switch path {
-	case AddressPath:
-		vm.WriteAddress(addr, v, value.(*accounts.Account), complete)
+	case ValuesPath:
+		vm.WriteAccountValues(addr, v, value.(*accounts.Account), complete)
 	case SelfDestructPath:
 		vm.WriteSelfDestruct(addr, v, value.(bool), complete)
 	case BalancePath:
 		vm.WriteBalance(addr, v, value.(uint256.Int), complete)
 	case NoncePath:
 		vm.WriteNonce(addr, v, value.(uint64), complete)
-	case IncarnationPath:
-		vm.WriteIncarnation(addr, v, value.(uint64), complete)
 	case CodePath:
 		vm.WriteCode(addr, v, value.(accounts.Code), complete)
 	case CodeHashPath:
@@ -96,16 +94,14 @@ func writeFor(vm *VersionMap, addr accounts.Address, path AccountPath, key accou
 // alongside the ReadResult metadata.
 func readFor(vm *VersionMap, addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int) (any, ReadResult, bool) {
 	switch path {
-	case AddressPath:
-		return vm.ReadAddress(addr, txIdx)
+	case ValuesPath:
+		return vm.ReadAccountValues(addr, txIdx)
 	case SelfDestructPath:
 		return vm.ReadSelfDestruct(addr, txIdx)
 	case BalancePath:
 		return vm.ReadBalance(addr, txIdx)
 	case NoncePath:
 		return vm.ReadNonce(addr, txIdx)
-	case IncarnationPath:
-		return vm.ReadIncarnation(addr, txIdx)
 	case CodePath:
 		return vm.ReadCode(addr, txIdx)
 	case CodeHashPath:
@@ -129,26 +125,26 @@ func TestHelperFunctions(t *testing.T) {
 
 	mvh := NewVersionMap(nil)
 
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 0, 1}, valueFor(AddressPath, 0, 1), true)
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 0, 2}, valueFor(AddressPath, 0, 2), true)
-	_, res, _ := readFor(mvh, ap1, AddressPath, accounts.NilKey, 0)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 0, 1}, valueFor(ValuesPath, 0, 1), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 0, 2}, valueFor(ValuesPath, 0, 2), true)
+	_, res, _ := readFor(mvh, ap1, ValuesPath, accounts.NilKey, 0)
 	require.Equal(t, UnknownDep, res.DepIdx())
 	require.Equal(t, -1, int(res.Incarnation()))
 	require.Equal(t, 2, res.Status())
 
-	writeFor(mvh, ap2, AddressPath, accounts.NilKey, Version{0, 0, 1, 1}, valueFor(AddressPath, 1, 1), true)
-	writeFor(mvh, ap2, AddressPath, accounts.NilKey, Version{0, 0, 1, 2}, valueFor(AddressPath, 1, 2), true)
-	_, res, _ = readFor(mvh, ap2, AddressPath, accounts.NilKey, 1)
+	writeFor(mvh, ap2, ValuesPath, accounts.NilKey, Version{0, 0, 1, 1}, valueFor(ValuesPath, 1, 1), true)
+	writeFor(mvh, ap2, ValuesPath, accounts.NilKey, Version{0, 0, 1, 2}, valueFor(ValuesPath, 1, 2), true)
+	_, res, _ = readFor(mvh, ap2, ValuesPath, accounts.NilKey, 1)
 	require.Equal(t, UnknownDep, res.DepIdx())
 	require.Equal(t, -1, int(res.Incarnation()))
 	require.Equal(t, 2, res.Status())
 
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 2, 1}, valueFor(AddressPath, 2, 1), true)
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 2, 2}, valueFor(AddressPath, 2, 2), true)
-	resVal, res, _ := readFor(mvh, ap1, AddressPath, accounts.NilKey, 2)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 2, 1}, valueFor(ValuesPath, 2, 1), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 2, 2}, valueFor(ValuesPath, 2, 2), true)
+	resVal, res, _ := readFor(mvh, ap1, ValuesPath, accounts.NilKey, 2)
 	require.Equal(t, 0, res.DepIdx())
 	require.Equal(t, 2, int(res.Incarnation()))
-	require.Equal(t, valueFor(AddressPath, 0, 2), resVal)
+	require.Equal(t, valueFor(ValuesPath, 0, 2), resVal)
 	require.Equal(t, 0, res.Status())
 }
 
@@ -163,14 +159,14 @@ func TestFlushMVWrite(t *testing.T) {
 	var res ReadResult
 	var resVal any
 
-	// A WriteSet holds at most one AddressPath cell per address, so each
+	// A WriteSet holds at most one ValuesPath cell per address, so each
 	// versioned write is flushed in its own WriteSet to reproduce the
 	// accumulation TestMVWriteRead drives through sequential Write calls.
 	flushAddress := func(addr accounts.Address, ver Version) {
 		ws := &WriteSet{}
-		ws.SetAddress(addr, &VersionedWrite[*accounts.Account]{
-			WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: ver},
-			Val:         valueFor(AddressPath, ver.TxIndex, int(ver.Incarnation)).(*accounts.Account),
+		ws.SetAccountValues(addr, &VersionedWrite[accountValues]{
+			WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: ver},
+			Val:         accountValues{account: valueFor(ValuesPath, ver.TxIndex, int(ver.Incarnation)).(*accounts.Account)},
 		})
 		mvh.FlushWrites(ws, true)
 	}
@@ -182,20 +178,20 @@ func TestFlushMVWrite(t *testing.T) {
 	flushAddress(ap1, Version{0, 0, 2, 1})
 	flushAddress(ap1, Version{0, 0, 2, 2})
 
-	_, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 0)
+	_, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 0)
 	require.Equal(t, UnknownDep, res.DepIdx())
 	require.Equal(t, -1, int(res.Incarnation()))
 	require.Equal(t, 2, res.Status())
 
-	_, res, _ = readFor(mvh, ap2, AddressPath, accounts.NilKey, 1)
+	_, res, _ = readFor(mvh, ap2, ValuesPath, accounts.NilKey, 1)
 	require.Equal(t, UnknownDep, res.DepIdx())
 	require.Equal(t, -1, int(res.Incarnation()))
 	require.Equal(t, 2, res.Status())
 
-	resVal, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 2)
+	resVal, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 2)
 	require.Equal(t, 0, res.DepIdx())
 	require.Equal(t, 2, int(res.Incarnation()))
-	require.Equal(t, valueFor(AddressPath, 0, 2), resVal)
+	require.Equal(t, valueFor(ValuesPath, 0, 2), resVal)
 	require.Equal(t, 0, res.Status())
 }
 
@@ -208,11 +204,11 @@ func TestLowerIncarnation(t *testing.T) {
 
 	mvh := NewVersionMap(nil)
 
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 0, 2}, valueFor(AddressPath, 0, 2), true)
-	readFor(mvh, ap1, AddressPath, accounts.NilKey, 0)
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 1, 2}, valueFor(AddressPath, 1, 2), true)
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 0, 5}, valueFor(AddressPath, 0, 5), true)
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 1, 5}, valueFor(AddressPath, 1, 5), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 0, 2}, valueFor(ValuesPath, 0, 2), true)
+	readFor(mvh, ap1, ValuesPath, accounts.NilKey, 0)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 1, 2}, valueFor(ValuesPath, 1, 2), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 0, 5}, valueFor(ValuesPath, 0, 5), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 1, 5}, valueFor(ValuesPath, 1, 5), true)
 }
 
 func TestIncompleteWriteReadsAsEstimate(t *testing.T) {
@@ -224,17 +220,17 @@ func TestIncompleteWriteReadsAsEstimate(t *testing.T) {
 
 	// A speculative (incomplete) write is born ESTIMATE: a later read observes it
 	// as a dependency at incarnation -1 until the writer completes.
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 7, 2}, valueFor(AddressPath, 7, 2), false)
-	_, res, _ := readFor(mvh, ap1, AddressPath, accounts.NilKey, 9)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 7, 2}, valueFor(ValuesPath, 7, 2), false)
+	_, res, _ := readFor(mvh, ap1, ValuesPath, accounts.NilKey, 9)
 	require.Equal(t, 7, res.depIdx)
 	require.Equal(t, -1, int(res.incarnation), "an incomplete write is an estimate dependency")
 
 	// Completing the write at a higher incarnation promotes it to a concrete value.
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 7, 4}, valueFor(AddressPath, 7, 4), true)
-	resVal, res, _ := readFor(mvh, ap1, AddressPath, accounts.NilKey, 9)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 7, 4}, valueFor(ValuesPath, 7, 4), true)
+	resVal, res, _ := readFor(mvh, ap1, ValuesPath, accounts.NilKey, 9)
 	require.Equal(t, 7, res.depIdx)
 	require.Equal(t, 4, int(res.incarnation), "a completed write is a concrete dependency")
-	require.Equal(t, valueFor(AddressPath, 7, 4), resVal)
+	require.Equal(t, valueFor(ValuesPath, 7, 4), resVal)
 }
 
 func TestMVHashMapBasics(t *testing.T) {
@@ -247,91 +243,91 @@ func TestMVHashMapBasics(t *testing.T) {
 
 	mvh := NewVersionMap(nil)
 
-	_, res, _ := readFor(mvh, ap1, AddressPath, accounts.NilKey, 5)
+	_, res, _ := readFor(mvh, ap1, ValuesPath, accounts.NilKey, 5)
 	require.Equal(t, UnknownDep, res.depIdx)
 
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 10, 1}, valueFor(AddressPath, 10, 1), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 10, 1}, valueFor(ValuesPath, 10, 1), true)
 
-	_, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 9)
+	_, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 9)
 	require.Equal(t, UnknownDep, res.depIdx, "reads that should go the the DB return dependency -2")
-	_, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 10)
+	_, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 10)
 	require.Equal(t, UnknownDep, res.depIdx, "Read returns entries from smaller txns, not txn 10")
 
 	// Reads for a higher txn return the entry written by txn 10.
-	resVal, res, _ := readFor(mvh, ap1, AddressPath, accounts.NilKey, 15)
+	resVal, res, _ := readFor(mvh, ap1, ValuesPath, accounts.NilKey, 15)
 	require.Equal(t, 10, res.depIdx, "reads for a higher txn return the entry written by txn 10.")
 	require.Equal(t, 1, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 10, 1), resVal)
+	require.Equal(t, valueFor(ValuesPath, 10, 1), resVal)
 
 	// More writes.
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 12, 0}, valueFor(AddressPath, 12, 0), true)
-	writeFor(mvh, ap1, AddressPath, accounts.NilKey, Version{0, 0, 8, 3}, valueFor(AddressPath, 8, 3), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 12, 0}, valueFor(ValuesPath, 12, 0), true)
+	writeFor(mvh, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 8, 3}, valueFor(ValuesPath, 8, 3), true)
 
 	// Verify reads.
-	resVal, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 15)
+	resVal, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 15)
 	require.Equal(t, 12, res.depIdx)
 	require.Equal(t, 0, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 12, 0), resVal)
+	require.Equal(t, valueFor(ValuesPath, 12, 0), resVal)
 
-	resVal, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 11)
+	resVal, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 11)
 	require.Equal(t, 10, res.depIdx)
 	require.Equal(t, 1, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 10, 1), resVal)
+	require.Equal(t, valueFor(ValuesPath, 10, 1), resVal)
 
-	resVal, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 10)
+	resVal, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 10)
 	require.Equal(t, 8, res.depIdx)
 	require.Equal(t, 3, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 8, 3), resVal)
+	require.Equal(t, valueFor(ValuesPath, 8, 3), resVal)
 
 	// Delete the entry written by 10, write to a different ap.
-	mvh.Delete(ap1, AddressPath, accounts.NilKey, 10, true)
-	writeFor(mvh, ap2, AddressPath, accounts.NilKey, Version{0, 0, 10, 2}, valueFor(AddressPath, 10, 2), true)
+	mvh.Delete(ap1, ValuesPath, accounts.NilKey, 10, true)
+	writeFor(mvh, ap2, ValuesPath, accounts.NilKey, Version{0, 0, 10, 2}, valueFor(ValuesPath, 10, 2), true)
 
 	// Read by txn 11 no longer observes entry from txn 10.
-	resVal, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 11)
+	resVal, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 11)
 	require.Equal(t, 8, res.depIdx)
 	require.Equal(t, 3, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 8, 3), resVal)
+	require.Equal(t, valueFor(ValuesPath, 8, 3), resVal)
 
 	// Reads, writes for ap2 and ap3.
-	writeFor(mvh, ap2, AddressPath, accounts.NilKey, Version{0, 0, 5, 0}, valueFor(AddressPath, 5, 0), true)
-	writeFor(mvh, ap3, AddressPath, accounts.NilKey, Version{0, 0, 20, 4}, valueFor(AddressPath, 20, 4), true)
+	writeFor(mvh, ap2, ValuesPath, accounts.NilKey, Version{0, 0, 5, 0}, valueFor(ValuesPath, 5, 0), true)
+	writeFor(mvh, ap3, ValuesPath, accounts.NilKey, Version{0, 0, 20, 4}, valueFor(ValuesPath, 20, 4), true)
 
-	resVal, res, _ = readFor(mvh, ap2, AddressPath, accounts.NilKey, 10)
+	resVal, res, _ = readFor(mvh, ap2, ValuesPath, accounts.NilKey, 10)
 	require.Equal(t, 5, res.depIdx)
 	require.Equal(t, 0, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 5, 0), resVal)
+	require.Equal(t, valueFor(ValuesPath, 5, 0), resVal)
 
-	resVal, res, _ = readFor(mvh, ap3, AddressPath, accounts.NilKey, 21)
+	resVal, res, _ = readFor(mvh, ap3, ValuesPath, accounts.NilKey, 21)
 	require.Equal(t, 20, res.depIdx)
 	require.Equal(t, 4, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 20, 4), resVal)
+	require.Equal(t, valueFor(ValuesPath, 20, 4), resVal)
 
 	// Clear ap1 and ap3.
-	mvh.Delete(ap1, AddressPath, accounts.NilKey, 12, true)
-	mvh.Delete(ap1, AddressPath, accounts.NilKey, 8, true)
-	mvh.Delete(ap3, AddressPath, accounts.NilKey, 20, true)
+	mvh.Delete(ap1, ValuesPath, accounts.NilKey, 12, true)
+	mvh.Delete(ap1, ValuesPath, accounts.NilKey, 8, true)
+	mvh.Delete(ap3, ValuesPath, accounts.NilKey, 20, true)
 
 	// Reads from ap1 and ap3 go to db.
-	_, res, _ = readFor(mvh, ap1, AddressPath, accounts.NilKey, 30)
+	_, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 30)
 	require.Equal(t, UnknownDep, res.depIdx)
 
-	_, res, _ = readFor(mvh, ap3, AddressPath, accounts.NilKey, 30)
+	_, res, _ = readFor(mvh, ap3, ValuesPath, accounts.NilKey, 30)
 	require.Equal(t, UnknownDep, res.depIdx)
 
 	// No-op delete at ap2 - doesn't panic because ap2 does exist
-	mvh.Delete(ap2, AddressPath, accounts.NilKey, 11, true)
+	mvh.Delete(ap2, ValuesPath, accounts.NilKey, 11, true)
 
 	// Read entry by txn 10 at ap2.
-	resVal, res, _ = readFor(mvh, ap2, AddressPath, accounts.NilKey, 15)
+	resVal, res, _ = readFor(mvh, ap2, ValuesPath, accounts.NilKey, 15)
 	require.Equal(t, 10, res.depIdx)
 	require.Equal(t, 2, int(res.incarnation))
-	require.Equal(t, valueFor(AddressPath, 10, 2), resVal)
+	require.Equal(t, valueFor(ValuesPath, 10, 2), resVal)
 }
 
 // TestValidateRead_HasBAL_NoBypassForAddressPath verifies that when HasBAL is
-// true, AddressPath is NOT bypassed — a new MVReadResultDone entry on
-// AddressPath means a real state change (e.g. account creation) from a
+// true, ValuesPath is NOT bypassed — a new MVReadResultDone entry on
+// ValuesPath means a real state change (e.g. account creation) from a
 // concurrent worker, and the read must be invalidated.
 func TestValidateRead_HasBAL_NoBypassForAddressPath(t *testing.T) {
 	t.Parallel()
@@ -347,20 +343,20 @@ func TestValidateRead_HasBAL_NoBypassForAddressPath(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.HasBAL = true
 
-	// A concurrent worker wrote to AddressPath at txIndex 0.
-	writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(AddressPath, 0, 1), true)
+	// A concurrent worker wrote to ValuesPath at txIndex 0.
+	writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(ValuesPath, 0, 1), true)
 
 	// Tx 2 originally read from storage (no map entry at execution time).
 	io := NewVersionedIO(2)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: 2, Incarnation: 1}},
 	})
 	io.RecordReads(Version{TxIndex: 2, Incarnation: 1}, rs)
 
 	valid := vm.ValidateVersion(2, io, checkVersionEqual, false, "")
 	require.Equal(t, VersionInvalid, valid,
-		"HasBAL should NOT bypass invalidation for AddressPath — new entry means real state change")
+		"HasBAL should NOT bypass invalidation for ValuesPath — new entry means real state change")
 }
 
 // TestValidateRead_NoHasBAL_InvalidatesAllPaths verifies the baseline behavior
@@ -377,7 +373,7 @@ func TestValidateRead_NoHasBAL_InvalidatesAllPaths(t *testing.T) {
 		return VersionInvalid
 	}
 
-	for _, path := range []AccountPath{BalancePath, NoncePath, AddressPath} {
+	for _, path := range []AccountPath{BalancePath, NoncePath, ValuesPath} {
 		t.Run(path.String(), func(t *testing.T) {
 			vm := NewVersionMap(nil) // HasBAL = false
 			require.False(t, vm.HasBAL)
@@ -409,8 +405,8 @@ func TestTimeComplexity(t *testing.T) {
 
 	for i := range 1000000 {
 		ap1 := getAddress(i)
-		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
-		readFor(mvh1, ap1, AddressPath, accounts.NilKey, i)
+		writeFor(mvh1, ap1, ValuesPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(ValuesPath, i, 1), true)
+		readFor(mvh1, ap1, ValuesPath, accounts.NilKey, i)
 	}
 
 	// for 1000000 read and write with dependency at same memory location
@@ -418,8 +414,8 @@ func TestTimeComplexity(t *testing.T) {
 	ap2 := getAddress(2)
 
 	for i := range 1000000 {
-		writeFor(mvh2, ap2, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
-		readFor(mvh2, ap2, AddressPath, accounts.NilKey, i)
+		writeFor(mvh2, ap2, ValuesPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(ValuesPath, i, 1), true)
+		readFor(mvh2, ap2, ValuesPath, accounts.NilKey, i)
 	}
 }
 
@@ -433,7 +429,7 @@ func TestWriteTimeSameLocationDifferentTxnIdx(t *testing.T) {
 	ap1 := getAddress(1)
 
 	for i := range 1000000 {
-		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
+		writeFor(mvh1, ap1, ValuesPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(ValuesPath, i, 1), true)
 	}
 }
 
@@ -447,7 +443,7 @@ func TestWriteTimeSameLocationSameTxnIdx(t *testing.T) {
 	// scheduler gives up well before), so this hot-cell throughput loop stays inside
 	// the type's range rather than exercising an impossible incarnation count.
 	for i := range 30000 {
-		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, 1, Incarnation(i)}, valueFor(AddressPath, i, 1), true)
+		writeFor(mvh1, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 1, Incarnation(i)}, valueFor(ValuesPath, i, 1), true)
 	}
 }
 
@@ -461,7 +457,7 @@ func TestWriteTimeDifferentLocation(t *testing.T) {
 
 	for i := range 1000000 {
 		ap1 := getAddress(i)
-		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
+		writeFor(mvh1, ap1, ValuesPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(ValuesPath, i, 1), true)
 	}
 }
 
@@ -471,10 +467,10 @@ func TestReadTimeSameLocation(t *testing.T) {
 	mvh1 := NewVersionMap(nil)
 	ap1 := getAddress(1)
 
-	writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, 1, 1}, valueFor(AddressPath, 1, 1), true)
+	writeFor(mvh1, ap1, ValuesPath, accounts.NilKey, Version{0, 0, 1, 1}, valueFor(ValuesPath, 1, 1), true)
 
 	for range 1000000 {
-		readFor(mvh1, ap1, AddressPath, accounts.NilKey, 2)
+		readFor(mvh1, ap1, ValuesPath, accounts.NilKey, 2)
 	}
 }
 
@@ -582,7 +578,6 @@ func TestNoBump_ValuePathKeepsVersionUnlessSelfDestructed(t *testing.T) {
 		ws := &WriteSet{}
 		ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: v}, Val: *uint256.NewInt(100)})
 		ws.SetCreateContract(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: CreateContractPath, Version: v}, Val: true})
-		ws.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: v}, Val: 1})
 		if withSD {
 			ws.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: v}, Val: true})
 		}
@@ -630,8 +625,8 @@ func TestNoBump_CreateAccountMarker(t *testing.T) {
 		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(100), tracing.BalanceChangeUnspecified))
 		writes, err := ibs.FinalizedWrites(&chain.Rules{})
 		require.NoError(t, err)
-		sd, ok := writes.selfDestruct[addr]
-		require.True(t, ok && !sd.Val, "CreateAccount writes a SelfDestruct=false marker")
+		av, ok := writes.accountValues[addr]
+		require.True(t, ok && !av.Val.selfDestruct, "CreateAccount writes a SelfDestruct=false marker")
 		return writes
 	}
 	balCellInc := func(vm *VersionMap, addr accounts.Address) Incarnation {
@@ -960,36 +955,6 @@ func (r *fixedAccountReader) ReadAccountData(accounts.Address) (*accounts.Accoun
 	return r.acc, nil
 }
 
-// TestValidateRead_PriorAccountCreation_DetectedViaIncarnationPath covers the
-// validateReadImpl AddressPath→IncarnationPath cross-check (versionmap.go): a
-// prior tx created the account (writing IncarnationPath, which the BAL does not
-// pre-populate), so a speculative storage-fallback AddressPath read is stale and
-// must invalidate. Restored after the typed-vio rework removed the original.
-func TestValidateRead_PriorAccountCreation_DetectedViaIncarnationPath(t *testing.T) {
-	t.Parallel()
-	addr := getAddress(99)
-
-	vm := NewVersionMap(nil)
-	vm.HasBAL = true
-	// Post-flush state after tx 0 creates the account: BAL pre-populated
-	// Balance/Nonce/CodeHash; the worker additionally flushed Incarnation
-	// (CreateAccount writes it, BAL does not). AddressPath was BAL-filtered out.
-	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, *uint256.NewInt(1_000), true)
-	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, uint64(0), true)
-	writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, uint64(1), true)
-
-	// Tx 1 speculatively read AddressPath from storage (no map entry at exec).
-	io := NewVersionedIO(2)
-	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
-		ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion},
-	})
-	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, rs)
-
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(1, io, validateEqualVersion, false, ""),
-		"a prior IncarnationPath write (account created) must invalidate the stale AddressPath storage read")
-}
-
 // TestValidateRead_SDStaleness_InvalidatesPreDestructRead covers the
 // validateReadImpl SD-staleness branch: a later tx self-destructed the account
 // with no revival, so a version-consistent pre-destruct BalancePath read is
@@ -1139,11 +1104,10 @@ func TestValidateRead_CodeBeforeDestructStaleAfterRevival(t *testing.T) {
 				writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 1}, true, true)
 				writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, uint256.Int{}, true)
 				revived := &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}
-				writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 2}, revived, true)
+				writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 2}, revived, true)
 				writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 2}, *uint256.NewInt(1), true)
 				writeFor(vm, addr, CodeHashPath, accounts.NilKey, Version{TxIndex: 2}, accounts.EmptyCodeHash, true)
 				if revival.transfer {
-					writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: 2}, uint64(0), true)
 					writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
 				}
 
@@ -1232,14 +1196,14 @@ func TestBALPrePop_SameSenderTxs_NoConflicts(t *testing.T) {
 	io := NewVersionedIO(numTxs)
 	for txIdx := range numTxs {
 		rs := ReadSet{}
-		rs.SetAddress(sender, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
+		rs.SetAccountValues(sender, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
 		balVal, balRes, _ := readFor(vm, sender, BalancePath, accounts.NilKey, txIdx)
 		bv, _ := balVal.(uint256.Int)
 		rs.SetBalance(sender, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{Source: sourceFor(balRes), Version: balRes.Version()}, Val: bv})
 		nonceVal, nonceRes, _ := readFor(vm, sender, NoncePath, accounts.NilKey, txIdx)
 		nv, _ := nonceVal.(uint64)
 		rs.SetNonce(sender, VersionedRead[uint64]{ReadHeader: ReadHeader{Source: sourceFor(nonceRes), Version: nonceRes.Version()}, Val: nv})
-		rs.SetAddress(coinbase, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
+		rs.SetAccountValues(coinbase, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
 		cbBalVal, cbBalRes, _ := readFor(vm, coinbase, BalancePath, accounts.NilKey, txIdx)
 		cbv, _ := cbBalVal.(uint256.Int)
 		rs.SetBalance(coinbase, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{Source: sourceFor(cbBalRes), Version: cbBalRes.Version()}, Val: cbv})
@@ -1280,7 +1244,7 @@ func TestNoBAL_SameSenderTxs_DetectsConflicts(t *testing.T) {
 		rs := ReadSet{}
 		rs.SetBalance(sender, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}, Val: origBalance})
 		rs.SetNonce(sender, VersionedRead[uint64]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}, Val: origNonce})
-		rs.SetAddress(sender, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
+		rs.SetAccountValues(sender, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
 		io.RecordReads(Version{TxIndex: txIdx, Incarnation: 0}, rs)
 	}
 
@@ -1313,7 +1277,6 @@ func TestGetCodeAfterDestructThenRevivalIsEmpty(t *testing.T) {
 	writeFor(vm, addr, CodePath, accounts.NilKey, Version{TxIndex: 0}, accounts.NewCode([]byte{0x60, 0x00}), true)
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 1}, true, true)
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
-	writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: 2}, uint64(2), true)
 
 	reader := newAccountStateReader(addr)
 	ibs := NewWithVersionMap(NewVersionedStateReader(3, ReadSet{}, vm, reader), vm)
@@ -1345,7 +1308,6 @@ func TestValidateRead_CodeReadMustSeeLaterSD(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.WriteCode(addr, Version{TxIndex: 3}, accounts.NewCode(code), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 4}, 1, true)
 	t.Run("version-churn value-equal read sees the later SD", func(t *testing.T) {
 		require.Equal(t, VersionInvalid, vm.ValidateVersion(5, newIO(Version{TxIndex: 0}), validateEqualVersion, true, ""))
 	})
@@ -1355,10 +1317,9 @@ func TestValidateRead_CodeReadMustSeeLaterSD(t *testing.T) {
 }
 
 // Destroyed-and-unrevived is not non-existent under EIP-8246: a self-destruct
-// that preserves a non-zero balance leaves the account alive, so a nil record
-// read racing the destroyer's flush must invalidate and re-execute. Only a
-// cell-evidenced dead account (no live sub-field floors) relaxes the
-// created-account incarnation check.
+// that preserves a non-zero balance leaves the account alive (its record
+// survives), so a nil record read racing the destroyer's flush must invalidate
+// and re-execute.
 func TestValidateRead_NilReadOfPreservedBalanceDestructInvalid(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0x82, 0x46})
 	checkVersionEqual := func(readVersion, writeVersion Version) VersionValidity {
@@ -1370,7 +1331,7 @@ func TestValidateRead_NilReadOfPreservedBalanceDestructInvalid(t *testing.T) {
 	newIO := func() *VersionedIO {
 		io := NewVersionedIO(2)
 		rs := ReadSet{}
-		rs.SetAddress(addr, VersionedRead[AccountView]{
+		rs.SetAccountValues(addr, VersionedRead[AccountView]{
 			ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion},
 		})
 		io.RecordReads(Version{TxIndex: 1}, rs)
@@ -1380,14 +1341,13 @@ func TestValidateRead_NilReadOfPreservedBalanceDestructInvalid(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 		vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(3), true)
-		vm.WriteIncarnation(addr, Version{TxIndex: 0}, 1, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 0}, &accounts.Account{Balance: *uint256.NewInt(3), CodeHash: accounts.EmptyCodeHash}, true)
 		require.Equal(t, VersionInvalid, vm.ValidateVersion(1, newIO(), checkVersionEqual, true, ""))
 	})
 	t.Run("zero-balance destroyed account stays relaxed", func(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 		vm.WriteBalance(addr, Version{TxIndex: 0}, uint256.Int{}, true)
-		vm.WriteIncarnation(addr, Version{TxIndex: 0}, 1, true)
 		require.Equal(t, VersionValid, vm.ValidateVersion(1, newIO(), checkVersionEqual, true, ""))
 	})
 }
@@ -1412,9 +1372,8 @@ func TestValidateRead_StorageReadMustSeeShadowedSD(t *testing.T) {
 		vm.WriteStorage(addr, key, Version{TxIndex: 0}, val, true)
 		vm.WriteStorage(addr, key, Version{TxIndex: 1}, val, true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 2}, true, true)
-		vm.WriteIncarnation(addr, Version{TxIndex: 2}, 1, true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 3}, false, true)
-		vm.WriteAddress(addr, Version{TxIndex: 3}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 3}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 		vm.WriteBalance(addr, Version{TxIndex: 3}, *uint256.NewInt(1), true)
 		vm.WriteNonce(addr, Version{TxIndex: 3}, 1, true)
 		return vm
@@ -1490,9 +1449,9 @@ func TestAbsentConclusionThenCreatorFlushAborts(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, exists)
 	ws := &WriteSet{}
-	ws.SetAddress(addr, &VersionedWrite[*accounts.Account]{
-		WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 0}},
-		Val:         &accounts.Account{CodeHash: accounts.EmptyCodeHash},
+	ws.SetAccountValues(addr, &VersionedWrite[accountValues]{
+		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}},
+		Val:         accountValues{account: &accounts.Account{CodeHash: accounts.EmptyCodeHash}},
 	})
 	ws.SetNonce(addr, &VersionedWrite[uint64]{
 		WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}},
@@ -1548,7 +1507,7 @@ func TestColdFieldReadAfterReconciledLoadValidates(t *testing.T) {
 	require.Equal(t, VersionValid, vm.ValidateVersion(60, io, checkVersionEqual, true, ""))
 }
 
-// A DB-present account resolved after an AddressPath map-miss must reconcile
+// A DB-present account resolved after a ValuesPath map-miss must reconcile
 // the recorded nil map-read marker with the loaded record: leaving the nil in
 // place spuriously invalidates the reader once a later record cell (e.g. the
 // calcFees coinbase record) is flushed at validation time.
@@ -1566,7 +1525,7 @@ func TestAccountBase_ReconcilesDBLoadedRecordRead(t *testing.T) {
 	bal, err := ibs.GetBalance(addr)
 	require.NoError(t, err)
 	assert.Equal(t, *uint256.NewInt(700), bal)
-	rd, ok := ibs.reads.GetAddress(addr)
+	rd, ok := ibs.reads.GetAccountValues(addr)
 	require.True(t, ok)
 	require.NotNil(t, rd.Val)
 	require.NotNil(t, rd.Val.Account())
@@ -1619,16 +1578,16 @@ func TestAccountBase_NoSynthesisAfterSelfDestruct(t *testing.T) {
 	assert.Nil(t, acc)
 }
 
-// A nil AddressPath storage read of a created-then-destroyed account stays
-// valid: the Incarnation cell belongs to a dead account. A later revival makes
-// the same nil read stale again.
+// A nil ValuesPath storage read of a created-then-destroyed account stays
+// valid while it has no revival above the destruct. A later revival (which
+// re-creates the account record) makes the same nil read stale again.
 func TestValidateRead_NilReadOfDestroyedAccountStaysValid(t *testing.T) {
 	t.Parallel()
 	addr := getAddress(77)
 	newIO := func() *VersionedIO {
 		io := NewVersionedIO(4)
 		rs := ReadSet{}
-		rs.SetAddress(addr, VersionedRead[AccountView]{
+		rs.SetAccountValues(addr, VersionedRead[AccountView]{
 			ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion},
 		})
 		io.RecordReads(Version{TxIndex: 3, Incarnation: 0}, rs)
@@ -1636,10 +1595,11 @@ func TestValidateRead_NilReadOfDestroyedAccountStaysValid(t *testing.T) {
 	}
 	vm := NewVersionMap(nil)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 1}, 1, true)
 	valid := vm.ValidateVersion(3, newIO(), validateEqualVersion, true, "")
 	require.Equal(t, VersionValid, valid)
+	// A revival re-creates the account record above the destruct, making the stale nil read invalid.
 	vm.WriteBalance(addr, Version{TxIndex: 2}, *uint256.NewInt(100), true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}, true)
 	valid = vm.ValidateVersion(3, newIO(), validateEqualVersion, true, "")
 	require.Equal(t, VersionInvalid, valid)
 }
@@ -1656,16 +1616,14 @@ func TestValidateRead_WipedSlotReadInvalidatedWhenLaterDestructGoes(t *testing.T
 		vm := NewVersionMap(nil)
 		vm.WriteStorage(addr, keyB, Version{TxIndex: 5}, val, true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 10}, true, true)
-		vm.WriteIncarnation(addr, Version{TxIndex: 10}, 1, true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 11}, false, true)
-		vm.WriteAddress(addr, Version{TxIndex: 11}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 11}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 		vm.WriteNonce(addr, Version{TxIndex: 11}, 1, true)
 		vm.WriteStorage(addr, keyA, Version{TxIndex: 15}, val, true)
 		if withSecondDestruct {
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 20}, true, true)
-			vm.WriteIncarnation(addr, Version{TxIndex: 20}, 2, true)
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 21}, false, true)
-			vm.WriteAddress(addr, Version{TxIndex: 21}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 21}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 			vm.WriteNonce(addr, Version{TxIndex: 21}, 1, true)
 		}
 		return vm
@@ -1717,14 +1675,14 @@ func TestValidateRead_FoldedNonceChangedOrEstimateInvalidates(t *testing.T) {
 	}
 	t.Run("changed nonce in a later record invalidates", func(t *testing.T) {
 		vm := NewVersionMap(nil)
-		vm.WriteAddress(addr, Version{TxIndex: 4}, &accounts.Account{Nonce: 69, CodeHash: accounts.EmptyCodeHash}, true)
-		vm.WriteAddress(addr, Version{TxIndex: 98}, &accounts.Account{Nonce: 70, Balance: *uint256.NewInt(123), CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 4}, &accounts.Account{Nonce: 69, CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 98}, &accounts.Account{Nonce: 70, Balance: *uint256.NewInt(123), CodeHash: accounts.EmptyCodeHash}, true)
 		require.Equal(t, VersionInvalid, vm.ValidateVersion(99, newIO(), validateEqualVersion, false, ""))
 	})
 	t.Run("estimate record cannot prove equality", func(t *testing.T) {
 		vm := NewVersionMap(nil)
-		vm.WriteAddress(addr, Version{TxIndex: 4}, &accounts.Account{Nonce: 69, CodeHash: accounts.EmptyCodeHash}, true)
-		vm.WriteAddress(addr, Version{TxIndex: 98}, nil, false)
+		vm.WriteAccountValues(addr, Version{TxIndex: 4}, &accounts.Account{Nonce: 69, CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 98}, nil, false)
 		require.Equal(t, VersionInvalid, vm.ValidateVersion(99, newIO(), validateEqualVersion, false, ""))
 	})
 }
@@ -1774,8 +1732,7 @@ func TestCommittedReadsBeforeDestructWithBalanceOnlyRevival(t *testing.T) {
 			require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
-			vm.WriteIncarnation(addr, Version{TxIndex: 0}, 1, true)
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(1), true)
 			require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 		})
@@ -1798,7 +1755,7 @@ func TestCodeHashReadAfterSelfDestruct(t *testing.T) {
 			vm := NewVersionMap(nil)
 			account := accounts.NewAccount()
 			account.Balance.SetUint64(5)
-			vm.WriteAddress(addr, Version{TxIndex: 0}, &account, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 0}, &account, true)
 			vm.WriteBalance(addr, Version{TxIndex: 0}, account.Balance, true)
 			vm.WriteCodeHash(addr, Version{TxIndex: 0}, accounts.EmptyCodeHash, true)
 
@@ -1827,7 +1784,7 @@ func TestVersionMapLatchesWhenTheEntryAlreadyExists(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 
 	// The entry is published, as a creator does, but the latch is not yet set.
-	lazyMap(&m.s).LoadOrStore(addr, &AddressEntry{})
+	lazyMap(&m.s).LoadOrStore(addr, &AccountEntry{})
 	require.Nil(t, m.load(addr), "the latch is what load keys on")
 
 	m.WriteNonce(addr, Version{TxIndex: 0}, 7, true)
@@ -1845,7 +1802,7 @@ func TestValidateRead_ChangedValueInvalidatesStorageRead(t *testing.T) {
 		return VersionInvalid
 	}
 
-	for _, path := range []AccountPath{BalancePath, NoncePath, AddressPath} {
+	for _, path := range []AccountPath{BalancePath, NoncePath, ValuesPath} {
 		t.Run(path.String(), func(t *testing.T) {
 			vm := NewVersionMap(nil)
 
@@ -1877,13 +1834,13 @@ func TestValidateRead_NewAddressEntryInvalidatesStorageRead(t *testing.T) {
 
 	vm := NewVersionMap(nil)
 
-	// A concurrent worker wrote to AddressPath at txIndex 0.
-	writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(AddressPath, 0, 1), true)
+	// A concurrent worker wrote to ValuesPath at txIndex 0.
+	writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(ValuesPath, 0, 1), true)
 
 	// Tx 2 originally read from storage (no map entry at execution time).
 	io := NewVersionedIO(2)
 	rs := ReadSet{}
-	rs.SetAddress(addr, VersionedRead[AccountView]{
+	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: 2, Incarnation: 1}},
 	})
 	io.RecordReads(Version{TxIndex: 2, Incarnation: 1}, rs)
@@ -1899,9 +1856,8 @@ func TestValidateRead_CodeReadRevivedWithoutCode(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteCode(addr, Version{TxIndex: 1}, accounts.NewCode(code), true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 2}, true, true)
-		vm.WriteIncarnation(addr, Version{TxIndex: 2}, 1, true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 3}, false, true)
-		vm.WriteAddress(addr, Version{TxIndex: 3}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 3}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
 		vm.WriteBalance(addr, Version{TxIndex: 3}, *uint256.NewInt(1), true)
 		return vm
 	}
@@ -1934,7 +1890,6 @@ func TestValidateRead_StaleCodeReadOfDestroyedAccountMustInvalidate(t *testing.T
 	io.RecordReads(Version{TxIndex: 3, Incarnation: 0}, rs)
 	vm := NewVersionMap(nil)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 1}, 1, true)
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, false, ""))
 }
 
@@ -1973,9 +1928,8 @@ func TestMetamorphicShadowedDestruct_ReaderValidatorRoundTrip(t *testing.T) {
 		vm.WriteNonce(addr, Version{TxIndex: 1}, 1, true)
 		vm.WriteStorage(addr, accounts.InternKey(common.BigToHash(big.NewInt(1))), Version{TxIndex: 1}, *uint256.NewInt(5), true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 2}, true, true)
-		vm.WriteIncarnation(addr, Version{TxIndex: 2}, 1, true)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 3}, false, true)
-		vm.WriteAddress(addr, Version{TxIndex: 3}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 3}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
 		vm.WriteBalance(addr, Version{TxIndex: 3}, *uint256.NewInt(1), true)
 		return vm
 	}
@@ -2343,15 +2297,15 @@ func TestOneValuePerVersion_AddressCellIgnoresRoot(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ver := Version{TxIndex: 5, Incarnation: 1}
 
-	published := newWriteSet(&VersionedWrite[*accounts.Account]{
-		WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Key: accounts.NilKey, Version: ver},
-		Val:         &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash},
+	published := newWriteSet(&VersionedWrite[accountValues]{
+		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Key: accounts.NilKey, Version: ver},
+		Val:         accountValues{account: &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}},
 	})
 	vm.FlushWrites(published, false)
 
-	zeroRoot := newWriteSet(&VersionedWrite[*accounts.Account]{
-		WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Key: accounts.NilKey, Version: ver},
-		Val:         &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash},
+	zeroRoot := newWriteSet(&VersionedWrite[accountValues]{
+		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Key: accounts.NilKey, Version: ver},
+		Val:         accountValues{account: &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}},
 	})
 	require.NotPanics(t, func() { vm.MarkWritesComplete(zeroRoot) })
 }
@@ -2571,8 +2525,7 @@ func TestValidateReadSet_BaseReadOfQuietAccountSkipsValidation(t *testing.T) {
 		{"balance write", BalancePath, *uint256.NewInt(5), base, VersionValid, true},
 		{"storage write", StoragePath, *uint256.NewInt(8), base, VersionInvalid, false},
 		{"self-destruct", SelfDestructPath, true, base, VersionInvalid, false},
-		{"address write", AddressPath, &accounts.Account{Incarnation: 1}, base, VersionValid, false},
-		{"incarnation write", IncarnationPath, uint64(1), base, VersionInvalid, false},
+		{"address write", ValuesPath, &accounts.Account{Incarnation: 1}, base, VersionValid, false},
 		{"create contract", CreateContractPath, true, base, VersionInvalid, false},
 		{"read of a removed write", 0, nil, ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, VersionInvalid, false},
 		{"read of an aborted write", StoragePath, *uint256.NewInt(8), ReadHeader{Source: MapRead, Version: Version{TxIndex: 1, Incarnation: 1}}, VersionInvalid, false},
@@ -2616,9 +2569,6 @@ func TestValidateReadSet_BaseReadOfQuietAccountPathSkipsValidation(t *testing.T)
 	nonce := func(rs *ReadSet, addr accounts.Address, hdr ReadHeader) {
 		rs.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
 	}
-	incarnation := func(rs *ReadSet, addr accounts.Address, hdr ReadHeader) {
-		rs.SetIncarnation(addr, VersionedRead[uint64]{ReadHeader: hdr})
-	}
 	codeHash := func(rs *ReadSet, addr accounts.Address, hdr ReadHeader) {
 		rs.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{ReadHeader: hdr})
 	}
@@ -2629,7 +2579,7 @@ func TestValidateReadSet_BaseReadOfQuietAccountPathSkipsValidation(t *testing.T)
 		rs.SetCode(addr, VersionedRead[accounts.Code]{ReadHeader: hdr, Val: accounts.NewCode([]byte{0x01})})
 	}
 	exists := func(rs *ReadSet, addr accounts.Address, hdr ReadHeader) {
-		rs.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: hdr})
+		rs.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: hdr})
 	}
 	hash := accounts.InternCodeHash(common.Hash{0x01})
 	for _, tc := range []struct {
@@ -2643,12 +2593,9 @@ func TestValidateReadSet_BaseReadOfQuietAccountPathSkipsValidation(t *testing.T)
 		{"balance read, no cells", balance, 0, nil, field, VersionValid},
 		{"balance read, code hash written", balance, CodeHashPath, hash, field, VersionValid},
 		{"balance read, balance written", balance, BalancePath, *uint256.NewInt(1), field, VersionInvalid},
-		{"balance read, address written", balance, AddressPath, &accounts.Account{Incarnation: 1}, field, VersionInvalid},
+		{"balance read, address written", balance, ValuesPath, &accounts.Account{Incarnation: 1}, field, VersionInvalid},
 		{"nonce read, nonce written", nonce, NoncePath, uint64(1), field, VersionInvalid},
-		{"nonce read, created", nonce, IncarnationPath, uint64(1), field, VersionInvalid},
-		{"incarnation read, nonce written", incarnation, NoncePath, uint64(1), field, VersionValid},
 		{"existence read, balance written", exists, BalancePath, *uint256.NewInt(1), field, VersionValid},
-		{"existence read, created", exists, IncarnationPath, uint64(1), field, VersionInvalid},
 		{"absent account read, balance written", exists, BalancePath, *uint256.NewInt(1), stored, VersionValid},
 		{"code hash read, code hash written", codeHash, CodeHashPath, hash, field, VersionInvalid},
 		{"code size read, code size written", codeSize, CodeSizePath, 3, stored, VersionInvalid},

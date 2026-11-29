@@ -28,7 +28,7 @@ import (
 
 // Characterization of Empty() over the parallel (versionMap) path, pinning the
 // EIP-161 emptiness verdict across the cases that make Empty subtle — before
-// rationalizing the whole-account refresh it drives. Empty keys off AddressPath
+// rationalizing the whole-account refresh it drives. Empty keys off ValuesPath
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
 func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
@@ -62,7 +62,7 @@ func TestEmpty_Characterization(t *testing.T) {
 		require.True(t, empty)
 	})
 
-	t.Run("absent account is empty and records a nil AddressPath read", func(t *testing.T) {
+	t.Run("absent account is empty and records a nil ValuesPath read", func(t *testing.T) {
 		t.Parallel()
 		addr := getAddress(3)
 		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
@@ -70,9 +70,9 @@ func TestEmpty_Characterization(t *testing.T) {
 		empty, err := ibs.Empty(addr)
 		require.NoError(t, err)
 		require.True(t, empty)
-		tr, ok := ibs.reads.GetAddress(addr)
-		require.True(t, ok, "absent Empty must record an AddressPath read for OCC create/absent detection")
-		require.Nil(t, tr.Val, "the recorded AddressPath read must carry a nil account")
+		tr, ok := ibs.reads.GetAccountValues(addr)
+		require.True(t, ok, "absent Empty must record a ValuesPath read for OCC create/absent detection")
+		require.Nil(t, tr.Val, "the recorded ValuesPath read must carry a nil account")
 	})
 
 	t.Run("cross-tx self-destruct (no revival) is empty", func(t *testing.T) {
@@ -86,12 +86,12 @@ func TestEmpty_Characterization(t *testing.T) {
 		require.True(t, empty, "a prior-tx self-destruct with no revival reads as empty")
 	})
 
-	t.Run("field write without AddressPath zeroes balance -> empty", func(t *testing.T) {
+	t.Run("field write without ValuesPath zeroes balance -> empty", func(t *testing.T) {
 		t.Parallel()
 		addr := getAddress(5)
 		reader := newAccountStateReader(addr) // balance 100 in DB
 		vm := NewVersionMap(nil)
-		// A prior tx wrote only BalancePath=0 (no AddressPath). Empty overlays
+		// A prior tx wrote only BalancePath=0 (no ValuesPath). Empty overlays
 		// the field on the base record: balance 0, nonce 0, empty code -> empty.
 		writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, uint256.Int{}, true)
 		empty, err := emptyCharIBS(reader, vm, 3).Empty(addr)
@@ -115,7 +115,7 @@ func TestEmptyOnAbsentAccountOnlyRecordsTheRead(t *testing.T) {
 
 	require.Empty(t, ibs.journal.entries, "a read must not grow the journal")
 	require.True(t, ibs.warmReadable(addr), "a read must not disable the read-once path")
-	read, ok := ibs.reads.GetAddress(addr)
+	read, ok := ibs.reads.GetAccountValues(addr)
 	require.True(t, ok, "the absence must stay in the read set for validation")
 	require.Nil(t, read.Val)
 }
