@@ -2244,10 +2244,9 @@ type FrameValidationReply struct {
 	// Only meaningful when valid is false; unspecified reasons are generic rejections.
 	RejectionReason    FrameValidationReply_RejectionReason `protobuf:"varint,9,opt,name=rejection_reason,json=rejectionReason,proto3,enum=remote.FrameValidationReply_RejectionReason" json:"rejection_reason,omitempty"`
 	CanonicalPaymaster bool                                 `protobuf:"varint,10,opt,name=canonical_paymaster,json=canonicalPaymaster,proto3" json:"canonical_paymaster,omitempty"`
-	// Amount of the canonical paymaster's pending delayed withdrawal.
-	PendingWithdrawal *typesproto.H256 `protobuf:"bytes,11,opt,name=pending_withdrawal,json=pendingWithdrawal,proto3" json:"pending_withdrawal,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	PendingWithdrawal  *typesproto.H256                     `protobuf:"bytes,11,opt,name=pending_withdrawal,json=pendingWithdrawal,proto3" json:"pending_withdrawal,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *FrameValidationReply) Reset() {

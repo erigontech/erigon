@@ -46,7 +46,6 @@ type frameReservation struct {
 	paymasters uint64
 }
 
-// limitedPaymaster reports whether the payer may back only one pooled transaction.
 func limitedPaymaster(v *protocol.FrameValidation) bool {
 	return v.Paymaster && !v.CanonicalPaymaster
 }
