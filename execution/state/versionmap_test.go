@@ -2158,6 +2158,23 @@ func TestNewVersionMapAllocations(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestValidateReadSetKeepsAnEstimateInvalid(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(1)
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), false)
+	reads := ReadSet{}
+	reads.SetHeader(addr, BalancePath, accounts.NilKey, ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}})
+
+	accept := func(Version, Version) VersionValidity { return VersionValid }
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, accept, false, ""), "an unresolved Estimate must stay invalid")
+
+	var writer Version
+	collect := func(_, wv Version) VersionValidity { writer = wv; return VersionStale }
+	require.Equal(t, VersionStale, vm.ValidateReadSet(2, reads, collect, false, ""))
+	require.Equal(t, 1, writer.TxIndex, "a callback that collects stale writers must see the Estimate writer")
+}
+
 // A net-zero re-run that resets a cell to the access list's value must not leave the version under
 // which an earlier run published another value there: a reader of that value would stay valid.
 func TestFlushNetZeroRerunInvalidatesReaderOfEarlierRun(t *testing.T) {
