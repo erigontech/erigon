@@ -678,17 +678,7 @@ func (c *memStoreCursor) LastDup() ([]byte, error) {
 	defer c.store.mu.RUnlock()
 	currentKey := bytes.Clone(c.current.k)
 	iter := c.table.tree.Iter()
-	nextKey, ok := kv.NextSubtree(currentKey)
-	if ok {
-		found := iter.Seek(memEntry{k: nextKey})
-		if found {
-			c.valid = iter.Prev()
-		} else {
-			c.valid = iter.Last()
-		}
-	} else {
-		c.valid = iter.Last()
-	}
+	c.valid = seekLastDup(&iter, currentKey)
 	if !c.valid || !bytes.Equal(iter.Item().k, currentKey) {
 		iter.Release()
 		return nil, nil
@@ -753,6 +743,15 @@ func (c *memStoreCursor) seekToNext(iter *btree2.IterG[memEntry]) bool {
 		return true
 	}
 	return iter.Next()
+}
+
+// seekLastDup moves iter to the last value of key, or to the entry before it when key is absent.
+// key+0x00 is the smallest key above key, so it never skips a longer key that starts with key.
+func seekLastDup(iter *btree2.IterG[memEntry], key []byte) bool {
+	if iter.Seek(memEntry{k: append(bytes.Clone(key), 0)}) {
+		return iter.Prev()
+	}
+	return iter.Last()
 }
 
 // --- Range helpers: collect into slices for thread safety ---
@@ -841,17 +840,7 @@ func (s *memStore) collectRangeDupSort(t *memTable, key []byte, fromPrefix, toPr
 				valid = iter.Last()
 			}
 		} else {
-			nextKey, ok := kv.NextSubtree(key)
-			if ok {
-				found := iter.Seek(memEntry{k: nextKey})
-				if found {
-					valid = iter.Prev()
-				} else {
-					valid = iter.Last()
-				}
-			} else {
-				valid = iter.Last()
-			}
+			valid = seekLastDup(&iter, key)
 		}
 		for valid && (limit < 0 || int64(len(entries)) < limit) {
 			item := iter.Item()
