@@ -48,7 +48,8 @@ func (f *ForkChoiceStore) OnAttesterSlashing(ctx context.Context, attesterSlashi
 		return err
 	}
 	validateKnown := serviceinterface.IsAPISubmission(ctx)
-	if !validateKnown && f.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(attesterSlashing)) {
+	if pooled, known := f.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(attesterSlashing)); known &&
+		(!validateKnown || sameAttesterSlashing(pooled, attesterSlashing)) {
 		return ErrIgnore
 	}
 	f.mu.Lock()
@@ -163,6 +164,17 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	f.queueEmit(func() { f.emitters.Operation().SendAttesterSlashing(attesterSlashing) })
 	return nil
+}
+
+// sameAttesterSlashing reports whether submitted equals a pooled slashing. Only fully validated
+// slashings enter the pool, so an equal copy needs no second validation.
+func sameAttesterSlashing(pooled, submitted *cltypes.AttesterSlashing) bool {
+	pooledRoot, err := pooled.HashSSZ()
+	if err != nil {
+		return false
+	}
+	submittedRoot, err := submitted.HashSSZ()
+	return err == nil && pooledRoot == submittedRoot
 }
 
 func attesterSlashingIntersection(attesterSlashing *cltypes.AttesterSlashing) ([]uint64, error) {

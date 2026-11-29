@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -1577,6 +1578,27 @@ func TestOnAttesterSlashingIgnoresMissingJustifiedStateWhileSyncing(t *testing.T
 			}
 		})
 	}
+}
+
+func TestOnAttesterSlashingIgnoresIdenticalPooledAPISubmission(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	store := &ForkChoiceStore{
+		forkGraph:         &getFinalizedExecutionHashForkGraph{},
+		operationsPool:    pool.NewOperationsPool(&cfg),
+		syncedDataManager: synced_data.NewSyncedDataManager(&cfg, true),
+	}
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{1}})
+	_, _, pooled := attesterSlashingFixture(t, false)
+	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(pooled), pooled)
+	apiCtx := serviceinterface.WithAPISubmission(t.Context())
+
+	_, _, identical := attesterSlashingFixture(t, false)
+	require.ErrorIs(t, store.OnAttesterSlashing(apiCtx, identical, false), ErrIgnore)
+
+	_, _, tampered := attesterSlashingFixture(t, false)
+	tampered.Attestation_2.Data.Slot = 1
+	require.Equal(t, pool.ComputeKeyForAttesterSlashing(pooled), pool.ComputeKeyForAttesterSlashing(tampered))
+	require.ErrorIs(t, store.OnAttesterSlashing(apiCtx, tampered, false), synced_data.ErrNotSynced)
 }
 
 func TestOnAttesterSlashingRejectsInvalidSlashingWhileSyncing(t *testing.T) {
