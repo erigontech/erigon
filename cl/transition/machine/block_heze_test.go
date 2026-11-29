@@ -13,11 +13,13 @@ import (
 
 type eth1DataCounter struct {
 	parentSlotProcessor
-	calls int
+	calls    int
+	eth1Data *cltypes.Eth1Data
 }
 
-func (c *eth1DataCounter) ProcessEth1Data(abstract.BeaconState, *cltypes.Eth1Data) error {
+func (c *eth1DataCounter) ProcessEth1Data(_ abstract.BeaconState, eth1Data *cltypes.Eth1Data) error {
 	c.calls++
+	c.eth1Data = eth1Data
 	return nil
 }
 
@@ -35,6 +37,9 @@ func TestProcessBlockProcessesEth1DataOnlyBeforeHeze(t *testing.T) {
 
 			require.NoError(t, ProcessBlock(p, s, block))
 			require.Equal(t, test.calls, p.calls)
+			if test.calls > 0 {
+				require.Same(t, block.Body.Eth1Data, p.eth1Data)
+			}
 		})
 	}
 }

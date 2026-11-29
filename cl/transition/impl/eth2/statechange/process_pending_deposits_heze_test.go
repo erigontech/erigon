@@ -103,8 +103,10 @@ func TestProcessPendingDepositsSkippedBlsDepositsConsumeChurnInHeze(t *testing.T
 	churn := state.GetActivationChurnLimit(s)
 	amount := churn * 2 / 5
 	deposits := solid.NewPendingDepositList(cfg)
+	var last *solid.PendingDeposit
 	for range 3 {
-		deposits.Append(signedPendingDeposit(t, cfg, nil, byte(cfg.BLSWithdrawalPrefixByte), amount))
+		last = signedPendingDeposit(t, cfg, nil, byte(cfg.BLSWithdrawalPrefixByte), amount)
+		deposits.Append(last)
 	}
 	s.SetPendingDeposits(deposits)
 	s.SetDepositRequestsStartIndex(s.Eth1DepositIndex())
@@ -114,6 +116,7 @@ func TestProcessPendingDepositsSkippedBlsDepositsConsumeChurnInHeze(t *testing.T
 	require.NoError(t, ProcessPendingDeposits(s))
 	require.Equal(t, before, s.ValidatorLength())
 	require.Equal(t, 1, s.GetPendingDeposits().Len())
+	require.Equal(t, last.PubKey, s.GetPendingDeposits().Get(0).PubKey)
 	require.Equal(t, churn-2*amount, s.GetDepositBalanceToConsume())
 }
 
