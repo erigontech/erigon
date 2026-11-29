@@ -61,7 +61,7 @@
 
 ### Security
 
-- caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed, and `Status` and `MetaData` with trailing bytes are rejected (#27014) — by @lystopad
+- caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed. `MetaData` with trailing bytes, and `Status` with surplus bytes in the snappy frame that ends it, are rejected (#27014) — by @lystopad
 
 ---
 

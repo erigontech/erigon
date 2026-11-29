@@ -20,14 +20,19 @@ import (
 	"bytes"
 	"context"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -82,4 +87,44 @@ func TestPeerMetadataRequestRejectsOversizedResponseBeforeDecompressing(t *testi
 	runtime.ReadMemStats(&after)
 	require.Error(t, err)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(clparams.MaxPayloadSize)/4, "the response must not be decompressed")
+}
+
+type connectedPeerSentinel struct {
+	metadataResponseSentinel
+	enodeID string
+	topics  chan string
+}
+
+func (s *connectedPeerSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
+	return &sentinelproto.PeersInfoResponse{Peers: []*sentinelproto.Peer{{Pid: "peer", EnodeId: s.enodeID}}}, nil
+}
+
+func (s *connectedPeerSentinel) SendPeerRequest(ctx context.Context, req *sentinelproto.RequestDataWithPeer, opts ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+	s.topics <- req.Topic
+	return s.metadataResponseSentinel.SendPeerRequest(ctx, req, opts...)
+}
+
+// The peer selector learns a peer's custody columns from its MetaData v3 answer.
+func TestPeerSelectorAddsAPeerFromItsMetadataV3(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	if clparams.GetBeaconConfig() == nil {
+		clparams.InitGlobalStaticConfig(&cfg)
+	}
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.FuluVersion).AnyTimes()
+	sentinel := &connectedPeerSentinel{
+		metadataResponseSentinel: metadataResponseSentinel{response: encodedMetadata(t, 25)},
+		enodeID:                  strings.Repeat("01", 32),
+		topics:                   make(chan string, 1),
+	}
+
+	peers := newColumnPeers(t.Context(), sentinel, &cfg, clock)
+	require.Equal(t, communication.MetadataProtocolV3, <-sentinel.topics)
+	require.Eventually(t, func() bool {
+		peers.peersMutex.RLock()
+		defer peers.peersMutex.RUnlock()
+		// encodedMetadata has a custody group count of 4, one column per group on mainnet.
+		return len(peers.peersQueue) == 1 && peers.peersQueue[0].pid == "peer" && len(peers.peersQueue[0].mask) == 4
+	}, 5*time.Second, 10*time.Millisecond)
 }
