@@ -1844,7 +1844,19 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lowestEnd = min(lowestEnd, contiguousEnd(visible))
 			}
 		}
-		firstFileStart := func(dirty *DirtyFiles) uint64 {
+		// a node that keeps all history never retires, so its index lists start at 0
+		startAtZero := func(name string, visible visibleFiles) {
+			if a.keepsAllHistory && len(visible) > 0 && visible[0].startTxNum > 0 {
+				lowestEnd = 0
+				if !startWarned {
+					startWarned = true
+					a.logger.Warn("[agg] an index list starts past 0 on a node that keeps all history", "list", name, "startTxNum", visible[0].startTxNum)
+				}
+			}
+		}
+		// values files are never retired, so an optional values list (receipt, rcache) must not start
+		// past its first file on disk; it can start past 0 when it is enabled on a synced node
+		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
 			firstStart := uint64(math.MaxUint64)
 			dirty.Scan(func(f *FilesItem) bool {
 				if !f.canDelete.Load() {
@@ -1852,26 +1864,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				}
 				return true
 			})
-			return firstStart
-		}
-		// a node that keeps all history never retires, so its first index file on disk starts at 0;
-		// a first file that only waits for its accessor is not a gap
-		startAtZero := func(name string, dirty *DirtyFiles) {
-			if !a.keepsAllHistory {
-				return
-			}
-			if firstStart := firstFileStart(dirty); firstStart > 0 && firstStart != math.MaxUint64 {
-				lowestEnd = 0
-				if !startWarned {
-					startWarned = true
-					a.logger.Warn("[agg] an index list starts past 0 on a node that keeps all history", "list", name, "startTxNum", firstStart)
-				}
-			}
-		}
-		// values files are never retired, so an optional values list (receipt, rcache) must not start
-		// past its first file on disk; it can start past 0 when it is enabled on a synced node
-		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
-			if firstStart := firstFileStart(dirty); len(visible) > 0 && visible[0].startTxNum > firstStart {
+			if len(visible) > 0 && visible[0].startTxNum > firstStart {
 				lowestEnd = min(lowestEnd, firstStart)
 			}
 		}
@@ -1898,7 +1891,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lower(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
 				// commitment history may be published without its first files
 				if slices.Contains([]kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}, kv.Domain(id)) {
-					startAtZero(d.InvertedIndex.FilenameBase, d.InvertedIndex.dirtyFiles)
+					startAtZero(d.InvertedIndex.FilenameBase, next.dhii[id].files)
 				}
 			}
 		}
@@ -1909,7 +1902,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
 				lower(ii.dirtyFiles, next.iis[id].files)
-				startAtZero(ii.FilenameBase, ii.dirtyFiles)
+				startAtZero(ii.FilenameBase, next.iis[id].files)
 			}
 		}
 		return next, lowestEnd

@@ -869,17 +869,14 @@ func TestVisibleFilesArchiveWarningNamesTheIndexList(t *testing.T) {
 	require.Contains(t, buf.String(), "list=logaddrs startTxNum=20")
 }
 
-// A first index file on disk that only waits for its accessor is not a missing first file.
-func TestVisibleFilesArchiveFirstIndexAccessorMissing(t *testing.T) {
+// A node that keeps all history has every history file from step 0: a history values file missing under its index file is a gap.
+func TestVisibleFilesArchiveHistoryValuesWithoutFirstFile(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
 	agg.keepsAllHistory = true
 	generateAllFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}, {2, 3}})
-	efi, err := filepath.Glob(filepath.Join(agg.Dirs().SnapAccessors, "*-logaddrs.0-1.efi"))
-	require.NoError(t, err)
-	require.Len(t, efi, 1)
-	require.NoError(t, dir.RemoveFile(efi[0]))
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "accounts", testFileRange{0, 1})
 	require.NoError(t, agg.OpenFolder(db))
 
-	requireVisibleEnd(t, agg, 3*alignStepSize)
+	requireVisibleEnd(t, agg, 0)
 }
