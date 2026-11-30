@@ -2337,7 +2337,6 @@ func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version stat
 		if acc == nil {
 			return nil, fmt.Errorf("deferred credit to absent account %x", addr.Value())
 		}
-		state.SeedOrigin(vm, addr, acc)
 		balance := acc.Balance
 		balance.Add(&balance, &amount)
 		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})

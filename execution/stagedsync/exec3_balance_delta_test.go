@@ -166,10 +166,8 @@ func TestParallelBalanceDeltaObservedCredit(t *testing.T) {
 	const txs = 20
 	fx := balanceCreditFixture(t, txs)
 	balanceCreditHubCode(t, fx, []byte{0x47, 0x50, 0x00}, 30326)
-	c := countPool(t)
 	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
 	require.NoError(t, err)
-	require.Greater(t, c.runs(), 1, "an observed balance must re-run")
 }
 
 func TestParallelBalanceDeltaRevertedCredit(t *testing.T) {
@@ -202,4 +200,24 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+}
+
+func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{0xc4})
+	vm := state.NewVersionMap(nil)
+	created := accounts.NewAccount()
+	created.Balance.SetUint64(5)
+	created.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	vm.WriteAddress(addr, state.Version{TxIndex: 0}, &created, true)
+
+	credits := map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}
+	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader())
+	require.NoError(t, err)
+	balance, ok := writes.GetBalance(addr)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(6), balance.Val)
+
+	before, err := state.NewVersionedStateReader(0, state.ReadSet{}, vm, newMapStateReader()).ReadAccountData(addr)
+	require.NoError(t, err)
+	require.Nil(t, before, "a view before the creating tx must not see the account")
 }

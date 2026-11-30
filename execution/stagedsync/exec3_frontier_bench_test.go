@@ -24,11 +24,11 @@ func BenchmarkFrontierCounterChain(b *testing.B) {
 		err := r.exec(tx, doms)
 		b.StopTimer()
 		value, _, readErr := state.NewReaderV3(doms.AsGetter(tx)).ReadAccountStorage(accounts.InternAddress(counterAddr), accounts.InternKey(common.Hash{}))
-		require.NoError(b, readErr)
-		require.Equal(b, uint64(txs+1), value.Uint64())
 		doms.Close()
 		tx.Rollback()
 		require.NoError(b, err)
+		require.NoError(b, readErr)
+		require.Equal(b, uint64(txs+1), value.Uint64())
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*txs), "ns/tx")
 }
