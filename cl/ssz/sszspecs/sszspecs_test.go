@@ -1,0 +1,107 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package sszspecs
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type sszCase struct {
+	Valid           bool            `json:"valid"`
+	TypeDescriptor  typeDescriptor  `json:"typeDescriptor"`
+	Serialized      string          `json:"serialized"`
+	Value           json.RawMessage `json:"value"`
+	Root            string          `json:"root"`
+	RejectionReason string          `json:"rejectionReason"`
+}
+
+func fixturesDir(t *testing.T) string {
+	dir := filepath.Join("..", "..", "..", "test-fixtures-cache", "ssz_specs", "fixtures")
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("ssz-specs fixtures not found, run `make test-fixtures-ssz`: %v", err)
+	}
+	return dir
+}
+
+func decodeHex(t *testing.T, s string) []byte {
+	b, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
+	require.NoError(t, err)
+	return b
+}
+
+func TestSSZFormat(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join(fixturesDir(t), "ssz", "*", "*", "*.json"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	for _, file := range files {
+		rel, _ := filepath.Rel(filepath.Join(fixturesDir(t), "ssz"), file)
+		t.Run(strings.TrimSuffix(rel, ".json"), func(t *testing.T) {
+			raw, err := os.ReadFile(file)
+			require.NoError(t, err)
+			var c sszCase
+			require.NoError(t, json.Unmarshal(raw, &c))
+			runSSZCase(t, &c)
+		})
+	}
+}
+
+func runSSZCase(t *testing.T, c *sszCase) {
+	serialized := decodeHex(t, c.Serialized)
+	n, err := newNode(&c.TypeDescriptor)
+	require.NoError(t, err)
+
+	err = decodeRecovering(n, serialized)
+	if !c.Valid {
+		require.Errorf(t, err, "decoder accepted input that must be refused with %s", c.RejectionReason)
+		return
+	}
+	require.NoError(t, err)
+
+	var want any
+	require.NoError(t, json.Unmarshal(c.Value, &want))
+	if got := n.jsonValue(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("value mismatch\n got: %v\nwant: %v", got, want)
+	}
+
+	encoded, err := n.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(serialized, encoded), "re-encoding mismatch\n got: %x\nwant: %x", encoded, serialized)
+	require.Equal(t, len(serialized), n.EncodingSizeSSZ())
+
+	root, err := n.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, c.Root, hexValue(root[:]))
+}
+
+func decodeRecovering(n node, buf []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic while decoding: %v", r)
+		}
+	}()
+	return n.DecodeSSZStrict(buf, 0)
+}

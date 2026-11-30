@@ -234,7 +234,7 @@ else
 endif
 
 test-filtered: export ERIGON_SKIP_CL_SPECTEST = true
-test-filtered:
+test-filtered: test-fixtures-ssz
 	@_rd=""; \
 	_cleanup() { [ -n "$$_rd" ] && hdiutil detach -force "$$_rd" >/dev/null 2>&1 || true; }; \
 	trap _cleanup EXIT; \
@@ -270,6 +270,11 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/whisk
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
+
+## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
+.PHONY: test-fixtures-ssz
+test-fixtures-ssz:
+	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs
 
 ## test-fixtures-eest:                 download & extract only the EEST tarballs (eest_stable, eest_devnet, eest_benchmark)
 .PHONY: test-fixtures-eest
