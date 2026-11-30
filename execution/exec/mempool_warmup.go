@@ -122,7 +122,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		remaining := mempoolWarmupMaxTxs - seen.Cardinality()
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
-		if err == nil && ctx.Err() == nil && len(txns) != 0 {
+		if err == nil {
 			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches, &stats)
 		}
 		if err != nil {
