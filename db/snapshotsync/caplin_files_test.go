@@ -189,7 +189,8 @@ func isRegisteredCaplinManifestFile(name string, info snaptype.FileInfo) bool {
 }
 
 func isBlobManifestFile(name string, info snaptype.FileInfo) bool {
-	return info.Type != nil && info.Type.Enum() == snaptype.BlobSidecars.Enum() || IsBlobSidecarFile(name) && info.TypeString == snaptype.CaplinIndexes.BlobSidecarSlot.Name
+	file, ok := CaplinFileInfo(name, info)
+	return ok && file.Family == CaplinSidecars
 }
 
 func isStateManifestFile(info snaptype.FileInfo) bool {

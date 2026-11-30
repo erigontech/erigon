@@ -100,6 +100,12 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	dryRun := cliCtx.Bool(dryRunFlag.Name)
 	caplinEnabled := cliCtx.Bool(caplinResetFlag.Name)
 	caplinForce := cliCtx.Bool(forceResetFlag.Name)
+	if caplinForce && !caplinEnabled {
+		return errors.New("--force requires --caplin")
+	}
+	if caplinEnabled && cliCtx.String(PreverifiedFlag.Name) == "local" {
+		return errors.New("--preverified local cannot be used with --caplin")
+	}
 	dataDirPath := cliCtx.String(utils.DataDirFlag.Name)
 	logger.Info("resetting datadir", "path", dataDirPath)
 
@@ -174,6 +180,9 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		caplinPlan = &plan
 		if dryRun {
 			plan.Format(os.Stdout)
+			if len(plan.Files) != 0 {
+				fmt.Fprintln(os.Stdout, "a write clears preverified.toml so the next start can fetch Caplin files for the configured retention")
+			}
 		}
 	}
 	removeFunc := func(osName reset.OsFilePath) error {
@@ -186,6 +195,9 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 	var applyCaplin func() error
 	if caplinEnabled && !dryRun {
+		if err := caplinPlan.Validate(caplinForce); err != nil {
+			return err
+		}
 		applyCaplin = func() error {
 			return caplinPlan.Apply(ctx, caplinDB, func(path string) error {
 				return removeFunc(reset.OsFilePath(path))
@@ -214,19 +226,11 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 }
 
 func resetPreverifiedItems(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs, chainName string, caplinEnabled bool) (preverified.SortedItems, error) {
-	if caplinEnabled {
-		localPath := dirs.PreverifiedPath()
-		if localData, localErr := os.ReadFile(localPath); localErr == nil {
-			override := os.Getenv(snapcfg.RemotePreverifiedEnvKey)
-			if override == "" {
-				return snapcfg.ParseToml(localData)
-			}
-			if _, overrideErr := os.Stat(override); errors.Is(overrideErr, os.ErrNotExist) {
-				return snapcfg.ParseToml(localData)
-			}
-		}
+	source := cliCtx.String(PreverifiedFlag.Name)
+	if caplinEnabled && source == "remote" {
+		return reset.CaplinResetManifest(ctx, dirs, chainName)
 	}
-	if err := snapcfg.LoadPreverified(ctx, cliCtx.String(PreverifiedFlag.Name), &dirs, chainName, ""); err != nil {
+	if err := snapcfg.LoadPreverified(ctx, source, &dirs, chainName, ""); err != nil {
 		return nil, err
 	}
 	cfg, known := snapcfg.KnownCfg(chainName)

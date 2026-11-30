@@ -31,16 +31,8 @@ import (
 type StateRetireResult struct {
 	From            uint64
 	To              uint64
-	Files           int
 	IncompleteTable string
 	IncompleteSlot  uint64
-	DatabaseChanged bool
-}
-
-type StateRetireHooks struct {
-	Seed           func([]string) error
-	RemoveOverlaps func([]string) error
-	Prune          func(context.Context, uint64) error
 }
 
 func CaplinStateRetireRange(stateSnapshots *snapshotsync.CaplinStateSnapshots, progress uint64) (uint64, uint64) {
@@ -59,58 +51,62 @@ func CaplinStateRetireRange(stateSnapshots *snapshotsync.CaplinStateSnapshots, p
 	return from, to
 }
 
-func RetireCaplinState(ctx context.Context, db kv.RwDB, stateSnapshots *snapshotsync.CaplinStateSnapshots, progress uint64, salt uint32, dirs datadir.Dirs, workers int, logger log.Logger, hooks StateRetireHooks) (StateRetireResult, error) {
+func RetireCaplinState(ctx context.Context, stateSnapshots *snapshotsync.CaplinStateSnapshots, progress uint64, salt uint32, dirs datadir.Dirs, workers int, logger log.Logger) (StateRetireResult, error) {
 	from, to := CaplinStateRetireRange(stateSnapshots, progress)
+	if from == to {
+		return StateRetireResult{}, nil
+	}
 	result := StateRetireResult{From: from, To: to}
-	coverageBefore := make(map[string]uint64)
-	if from != to {
-		for _, table := range stateSnapshots.TypeNames() {
-			coverageBefore[table] = stateSnapshots.ContiguousCoverageEnd(table)
+	tables := stateSnapshots.TypeNames()
+	coverageBefore := make(map[string]uint64, len(tables))
+	for _, table := range tables {
+		coverageBefore[table] = stateSnapshots.ContiguousCoverageEnd(table)
+	}
+	if err := stateSnapshots.DumpCaplinState(ctx, to, uint64(snaptype.CaplinMergeLimit*5), salt, dirs, workers, log.LvlInfo, logger); err != nil {
+		return StateRetireResult{}, err
+	}
+	if err := stateSnapshots.OpenFolder(); err != nil {
+		return StateRetireResult{}, err
+	}
+	for _, table := range tables {
+		coverage := stateSnapshots.ContiguousCoverageEnd(table)
+		if coverage < to && coverage <= coverageBefore[table] {
+			result.IncompleteTable = table
+			result.IncompleteSlot = coverage
+			break
 		}
 	}
-	if from != to {
-		if err := stateSnapshots.DumpCaplinState(ctx, to, uint64(snaptype.CaplinMergeLimit*5), salt, dirs, workers, log.LvlInfo, logger); err != nil {
-			return StateRetireResult{}, err
-		}
-		if err := stateSnapshots.OpenFolder(); err != nil {
-			return StateRetireResult{}, err
-		}
-	}
-	if hooks.Prune != nil && from != to {
-		if err := hooks.Prune(ctx, progress); err != nil {
-			return StateRetireResult{}, err
-		}
-	} else if hooks.Prune == nil {
-		changed, err := pruneCaplinStateTablesChanged(ctx, db, stateSnapshots, progress, logger)
-		if err != nil {
-			return StateRetireResult{}, err
-		}
-		result.DatabaseChanged = changed
-	}
-	if from != to {
-		for _, table := range stateSnapshots.TypeNames() {
-			coverage := stateSnapshots.ContiguousCoverageEnd(table)
-			if coverage < to && coverage <= coverageBefore[table] {
-				result.IncompleteTable = table
-				result.IncompleteSlot = coverage
-				break
-			}
-		}
-	}
-	if to != 0 || hooks.Prune == nil {
-		retireStateOverlapsAndSeed(ctx, stateSnapshots, to, hooks.Seed, hooks.RemoveOverlaps, logger)
-	}
-	result.Files = len(stateSnapshots.SegFileNames(from, to)) * 2
 	return result, nil
 }
 
-func pruneCaplinStateTablesChanged(ctx context.Context, db kv.RwDB, stateSnapshots *snapshotsync.CaplinStateSnapshots, progress uint64, logger log.Logger) (bool, error) {
+func PruneCaplinStateTables(ctx context.Context, db kv.RwDB, stateSnapshots *snapshotsync.CaplinStateSnapshots, progress uint64, logger log.Logger) (bool, error) {
 	tables := stateSnapshots.TypeNames()
 	boundaryFn := func(table string) uint64 {
 		return min(stateSnapshots.ContiguousCoverageEnd(table), progress)
 	}
-	_, changed, err := pruneStateTablesWithProgress(ctx, db, tables, boundaryFn, 0, statePruneBatchLimit, logger)
-	return changed, err
+	countRows := func() (uint64, error) {
+		var rows uint64
+		err := db.View(ctx, func(tx kv.Tx) error {
+			for _, table := range tables {
+				count, err := tx.Count(table)
+				if err != nil {
+					return err
+				}
+				rows += count
+			}
+			return nil
+		})
+		return rows, err
+	}
+	before, err := countRows()
+	if err != nil {
+		return false, err
+	}
+	if _, err := pruneStateTables(ctx, db, tables, boundaryFn, 0, statePruneBatchLimit, logger); err != nil {
+		return false, err
+	}
+	after, err := countRows()
+	return after < before, err
 }
 
 func retireStateOverlapsAndSeed(ctx context.Context, stateSnapshots *snapshotsync.CaplinStateSnapshots, dumpedTo uint64, seed func([]string) error, remove func([]string) error, logger log.Logger) {

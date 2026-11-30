@@ -19,6 +19,7 @@ package antiquary
 import (
 	"bytes"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,8 +34,10 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/datadir/reset"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -142,7 +145,218 @@ func TestCollectCaplinDuEmpty(t *testing.T) {
 	require.Zero(t, result.HeadSlot)
 	for _, row := range result.Rows {
 		require.Zero(t, row.Bytes, row.Family, row.Tier)
+		require.False(t, row.HasData, row.Family, row.Tier)
 	}
+}
+
+func TestDuCanonicalSlotZero(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{1})
+	}))
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
+	require.NoError(t, err)
+	require.False(t, result.Rows[1].HasData)
+	require.Zero(t, result.HeadSlot)
+}
+
+func TestDuCanonicalRootDoesNotExtendHotRow(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, 100, common.Hash{1}); err != nil {
+			return err
+		}
+		return nil
+	}))
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
+	require.NoError(t, err)
+	require.False(t, result.Rows[1].HasData)
+	require.Equal(t, uint64(100), result.HeadSlot)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(40, common.Hash{2}), []byte{1}); err != nil {
+			return err
+		}
+		return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(60, common.Hash{3}), []byte{1})
+	}))
+	result, err = CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
+	require.NoError(t, err)
+	require.Equal(t, uint64(40), result.Rows[1].FromSlot)
+	require.Equal(t, uint64(60), result.Rows[1].ToSlot)
+	require.Equal(t, uint64(100), result.HeadSlot)
+}
+
+func TestDuIndexAloneCannotSetHead(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeCaplinDuFile(t, dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 10_000), 11)
+	writeCaplinDuFile(t, dirs.Snap, snaptype.BeaconBlocks.IdxFileNames(0, 20_000)[0], 13)
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs})
+	require.NoError(t, err)
+	require.Equal(t, uint64(10_000), result.HeadSlot)
+	require.Equal(t, uint64(24), result.TotalBytes)
+}
+
+func TestDuLinkedAndBrokenSegments(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	target := filepath.Join(t.TempDir(), "target.seg")
+	require.NoError(t, os.WriteFile(target, bytes.Repeat([]byte{'x'}, 4096), 0o644))
+	linked := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	broken := snaptype.BeaconBlocks.FileName(version.V1_1, 100, 200)
+	require.NoError(t, os.Symlink(target, filepath.Join(dirs.Snap, linked)))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(dirs.Snap, broken)))
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{
+		Chain: "mainnet", Dirs: dirs, BeaconConfig: &clparams.MainnetBeaconConfig,
+		Manifest: snapcfg.PreverifiedItems{{Name: linked}, {Name: broken}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(4096), result.Rows[0].Bytes)
+	require.Equal(t, 1, result.Rows[0].Files)
+	archive := estimateByName(t, result, "archive")
+	require.Equal(t, uint64(4096), archive.Bytes)
+	require.Equal(t, 1, archive.NotLocal)
+}
+
+func TestDuEmptyDBFilesDoNotImplyData(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	indexDB := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer indexDB.Close()
+	blobIndexDir := filepath.Join(dirs.CaplinBlobs, "chaindata")
+	blobIndexDB := openCaplinDuDB(t, blobIndexDir)
+	defer blobIndexDB.Close()
+	blobIndexFile, err := os.Stat(filepath.Join(blobIndexDir, "mdbx.dat"))
+	require.NoError(t, err)
+	require.Positive(t, blobIndexFile.Size())
+
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: indexDB})
+	require.NoError(t, err)
+	require.Positive(t, result.MDBX.Bytes)
+	require.Equal(t, result.MDBX.Bytes+uint64(blobIndexFile.Size()), result.TotalBytes)
+	require.False(t, result.HasData())
+}
+
+func TestDuTotalCountsLocalStores(t *testing.T) {
+	for _, name := range []string{"blob index", "latest", "history", "genesis"} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			switch name {
+			case "blob index":
+				writeCaplinDuFile(t, filepath.Join(dirs.CaplinBlobs, "chaindata"), "mdbx.dat", 11)
+				writeCaplinDuFile(t, filepath.Join(dirs.CaplinBlobs, "chaindata"), "mdbx.lck", 5)
+			case "latest":
+				writeCaplinDuFile(t, dirs.CaplinLatest, clparams.LatestFinalizedStateFileName, 11)
+			case "history":
+				writeCaplinDuFile(t, filepath.Join(dirs.CaplinHistory, "nested"), "blocks", 11)
+			case "genesis":
+				writeCaplinDuFile(t, dirs.CaplinGenesis, "genesis_state.ssz_snappy", 11)
+			}
+			result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs})
+			require.NoError(t, err)
+			require.Equal(t, uint64(11), result.TotalBytes)
+			require.Equal(t, name != "blob index", result.HasData())
+		})
+	}
+}
+
+type caplinDuTestEntry struct {
+	fs.DirEntry
+	path string
+}
+
+func (entry caplinDuTestEntry) Info() (fs.FileInfo, error) {
+	return os.Lstat(entry.path)
+}
+
+func TestDuSegmentRemovedDuringScan(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	removed := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	kept := snaptype.BeaconBlocks.FileName(version.V1_1, 100, 200)
+	writeCaplinDuFile(t, dirs.Snap, removed, 11)
+	writeCaplinDuFile(t, dirs.Snap, kept, 17)
+	files, err := collectCaplinDuFiles(dirs, func(snapDir string) ([]fs.DirEntry, error) {
+		entries, err := os.ReadDir(snapDir)
+		for i, entry := range entries {
+			if entry.Name() == removed {
+				path := filepath.Join(snapDir, removed)
+				require.NoError(t, dir.RemoveFile(path))
+				entries[i] = caplinDuTestEntry{entry, path}
+			}
+		}
+		return entries, err
+	})
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, kept, files[0].item.Name)
+}
+
+func TestDuBucketPrunedDuringScan(t *testing.T) {
+	t.Run("bucket removed", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "1")
+		bytes, files, err := caplinDuDirectoryStats(root, filepath.WalkDir, true)
+		require.NoError(t, err)
+		require.Zero(t, bytes)
+		require.Zero(t, files)
+	})
+	t.Run("entries removed", func(t *testing.T) {
+		root := t.TempDir()
+		writeCaplinDuFile(t, root, "a-removed", 11)
+		writeCaplinDuFile(t, filepath.Join(root, "b-removed"), "sidecar", 17)
+		writeCaplinDuFile(t, root, "c-kept", 23)
+		bytes, files, err := caplinDuDirectoryStats(root, func(root string, visit fs.WalkDirFunc) error {
+			return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+				if err == nil && strings.HasSuffix(entry.Name(), "-removed") {
+					require.NoError(t, dir.RemoveAll(path))
+					entry = caplinDuTestEntry{entry, path}
+				}
+				return visit(path, entry, err)
+			})
+		}, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, files)
+		require.Equal(t, uint64(23), bytes)
+	})
+}
+
+func TestDuUnavailableManifest(t *testing.T) {
+	for _, name := range []string{"mainnet", "custom"} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			writeCaplinDuFile(t, dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100), 11)
+			result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{
+				Chain: name, Dirs: dirs, BeaconConfig: &clparams.MainnetBeaconConfig,
+			})
+			require.NoError(t, err)
+			require.True(t, result.EstimatesUnavailable)
+			require.Empty(t, result.Estimates)
+			require.Equal(t, uint64(11), result.TotalBytes)
+		})
+	}
+}
+
+func TestDuNonSchemaTableSize(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	const table = "ExtraIndex"
+	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{table: {}} }).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(table, []byte{1}, make([]byte, 64<<10))
+	}))
+	var size uint64
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		size, err = tx.BucketSize(table)
+		return err
+	}))
+	db.Close()
+	indexDB, err := reset.OpenCaplinDB(t.Context(), dirs.CaplinIndexing, log.New(), true)
+	require.NoError(t, err)
+	defer indexDB.Close()
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: indexDB})
+	require.NoError(t, err)
+	require.Equal(t, []CaplinDuTable{{Name: table, Bytes: size}}, result.MDBX.Tables)
 }
 
 func TestFormatCaplinDu(t *testing.T) {
@@ -168,7 +382,7 @@ func TestFormatCaplinDu(t *testing.T) {
 		"beacon blocks   hot         150       250     -        0B\n\n"+
 		"caplin mdbx     -             -         -     -     4.0KB (BeaconBlock 2.0KB)\n"+
 		"total                                                  4.0KB\n\n"+
-		"estimated size per regime\n"+
+		"local published snapshot bytes by regime\n"+
 		"archive           24B\n"+
 		"spec              24B\n", human.String())
 
@@ -353,7 +567,7 @@ func TestDuLargeColumns(t *testing.T) {
 		value := fields[i+3]
 		end := strings.Index(header, name) + len(name)
 		if got := strings.Index(row, value) + len(value); got != end {
-			t.Errorf("%s ends at column %d; heading ends at %d", name, got, end)
+			t.Errorf("%s ends at column %d; header ends at %d", name, got, end)
 		}
 	}
 }

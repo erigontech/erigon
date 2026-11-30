@@ -39,43 +39,36 @@ type BlockRetireResult struct {
 	UncappedTo    uint64
 }
 
-type blockRetireRange struct {
-	from          uint64
-	to            uint64
-	canonicalHead uint64
-	uncappedTo    uint64
+func (r BlockRetireResult) hasRange() bool {
+	return r.From < r.To && r.To-r.From >= snaptype.CaplinMergeLimit
 }
 
-func caplinBlockRetireRange(tx kv.Tx, snapshots *freezeblocks.CaplinSnapshots) (blockRetireRange, error) {
+func caplinBlockRetireRange(tx kv.Tx, snapshots *freezeblocks.CaplinSnapshots) (BlockRetireResult, error) {
 	from := snapshots.BlocksAvailable() + 1
 	highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
 	if err != nil {
-		return blockRetireRange{}, err
+		return BlockRetireResult{}, err
 	}
 	canonicalHead, _, err := beacon_indicies.ReadCanonicalHead(tx)
 	if err != nil {
-		return blockRetireRange{}, err
+		return BlockRetireResult{}, err
 	}
 	to := highestFinalized
 	from = (from / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
 	to -= min(to, safetyMargin)
 	uncappedTo := to
-	if canonicalHead+1 < to {
-		to = canonicalHead + 1
-	}
+	to = min(to, canonicalHead+1)
 	to = (to / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
 	snapshots.WalkDirtySegments(snaptype.CaplinEnums.BeaconBlocks, func(segment *snapshotsync.DirtySegment) bool {
 		if segmentFrom, _ := segment.GetRange(); segmentFrom >= from && segment.IsIndexed() {
-			if segmentFrom < to {
-				to = segmentFrom
-			}
+			to = min(to, segmentFrom)
 			uncappedTo = min(uncappedTo, segmentFrom)
 			return false
 		}
 		return true
 	})
 	uncappedTo = (uncappedTo / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
-	return blockRetireRange{from: from, to: to, canonicalHead: canonicalHead, uncappedTo: uncappedTo}, nil
+	return BlockRetireResult{From: from, To: to, CanonicalHead: canonicalHead, UncappedTo: uncappedTo}, nil
 }
 
 func CaplinBlockRetireRange(tx kv.Tx, snapshots *freezeblocks.CaplinSnapshots) (uint64, uint64, error) {
@@ -83,28 +76,22 @@ func CaplinBlockRetireRange(tx kv.Tx, snapshots *freezeblocks.CaplinSnapshots) (
 	if err != nil {
 		return 0, 0, err
 	}
-	if rangeInfo.from >= rangeInfo.to || rangeInfo.to-rangeInfo.from < snaptype.CaplinMergeLimit {
+	if !rangeInfo.hasRange() {
 		return 0, 0, nil
 	}
-	return rangeInfo.from, rangeInfo.to, nil
+	return rangeInfo.From, rangeInfo.To, nil
 }
 
 func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks.CaplinSnapshots, dirs datadir.Dirs, logger log.Logger, seed func([]string) error, remove func([]string) error) (BlockRetireResult, error) {
-	var rangeInfo blockRetireRange
+	var result BlockRetireResult
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		var err error
-		rangeInfo, err = caplinBlockRetireRange(tx, snapshots)
+		result, err = caplinBlockRetireRange(tx, snapshots)
 		return err
 	}); err != nil {
 		return BlockRetireResult{}, err
 	}
-	result := BlockRetireResult{
-		From:          rangeInfo.from,
-		To:            rangeInfo.to,
-		CanonicalHead: rangeInfo.canonicalHead,
-		UncappedTo:    rangeInfo.uncappedTo,
-	}
-	if rangeInfo.from >= rangeInfo.to || rangeInfo.to-rangeInfo.from < snaptype.CaplinMergeLimit {
+	if !result.hasRange() {
 		view := snapshots.View()
 		hasBlocks := len(view.BeaconBlocks()) > 0
 		coveredTo := snapshots.BlocksAvailable()
@@ -112,14 +99,19 @@ func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks
 		if !hasBlocks {
 			return result, nil
 		}
-		pending, err := hasBeaconBlocksBelow(ctx, db, coveredTo+1)
-		if err != nil {
+		var firstSlot uint64
+		var found bool
+		if err := db.View(ctx, func(tx kv.Tx) error {
+			var err error
+			firstSlot, found, err = CaplinBeaconBlocksFirstSlot(tx)
+			return err
+		}); err != nil {
 			return BlockRetireResult{}, err
 		}
-		if !pending {
+		if !found || firstSlot > coveredTo {
 			return result, nil
 		}
-		pruned, err := pruneBeaconBlocksAndWriteProgress(ctx, db, coveredTo+1, coveredTo, snaptype.CaplinMergeLimit)
+		pruned, err := pruneFrozenBeaconBlocks(ctx, db, snapshots, coveredTo+1, coveredTo)
 		if err != nil {
 			return BlockRetireResult{}, err
 		}
@@ -127,14 +119,14 @@ func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks
 		return result, nil
 	}
 
-	logger.Info("[Antiquary] Antiquating", "from", rangeInfo.from, "to", rangeInfo.to)
-	if err := freezeblocks.DumpBeaconBlocks(ctx, db, rangeInfo.from, rangeInfo.to, snapshots.Salt, dirs, 1, log.LvlDebug, logger); err != nil {
+	logger.Info("[Antiquary] Antiquating", "from", result.From, "to", result.To)
+	if err := freezeblocks.DumpBeaconBlocks(ctx, db, result.From, result.To, snapshots.Salt, dirs, 1, log.LvlDebug, logger); err != nil {
 		return BlockRetireResult{}, err
 	}
 	if err := snapshots.OpenFolder(); err != nil {
 		return BlockRetireResult{}, err
 	}
-	pruned, err := pruneBeaconBlocksAndWriteProgress(ctx, db, rangeInfo.to, rangeInfo.to-1, snaptype.CaplinMergeLimit)
+	pruned, err := pruneFrozenBeaconBlocks(ctx, db, snapshots, result.To, result.To-1)
 	if err != nil {
 		return BlockRetireResult{}, err
 	}
@@ -144,63 +136,53 @@ func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks
 	if err := snapshots.RemoveOverlaps(remove); err != nil {
 		logger.Warn("[Antiquary] Failed to remove block overlaps", "err", err)
 	}
-	paths := snapshots.SegFileNames(rangeInfo.from, rangeInfo.to)
+	paths := snapshots.SegFileNames(result.From, result.To)
 	if seed != nil {
 		if err := seed(paths); err != nil {
 			logger.Warn("[Antiquary] Failed to add items to bittorent", "err", err)
 		}
 	}
-	result.From = rangeInfo.from
-	result.To = rangeInfo.to
 	result.Files = len(paths) * 2
 	result.RowsPruned = pruned
 	return result, nil
 }
 
-func hasBeaconBlocksBelow(ctx context.Context, db kv.RwDB, to uint64) (bool, error) {
-	var pending bool
-	err := db.View(ctx, func(tx kv.Tx) error {
-		var err error
-		pending, err = CaplinBeaconBlocksBelow(tx, to)
-		return err
-	})
-	return pending, err
+func pruneFrozenBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks.CaplinSnapshots, upTo, progress uint64) (int, error) {
+	view := snapshots.View()
+	var ranges [][2]uint64
+	for _, segment := range view.BeaconBlocks() {
+		if from, to := segment.From(), min(segment.To(), upTo); from < to {
+			ranges = append(ranges, [2]uint64{from, to})
+		}
+	}
+	view.Close()
+	total := 0
+	for _, r := range ranges {
+		pruned, err := pruneBeaconBlocksAndWriteProgress(ctx, db, r[0], r[1], progress, snaptype.CaplinMergeLimit)
+		if err != nil {
+			return 0, err
+		}
+		total += pruned
+	}
+	return total, nil
 }
 
-func CaplinBeaconBlocksBelow(tx kv.Tx, to uint64) (bool, error) {
+func CaplinBeaconBlocksFirstSlot(tx kv.Tx) (uint64, bool, error) {
 	cursor, err := tx.Cursor(kv.BeaconBlocks)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	defer cursor.Close()
 	for key, _, err := cursor.First(); ; key, _, err = cursor.Next() {
-		if err != nil {
-			return false, err
-		}
-		if key == nil {
-			return false, nil
+		if err != nil || key == nil {
+			return 0, false, err
 		}
 		if len(key) != 40 {
 			continue
 		}
-		slot, err := dbutils.DecodeBlockNumber(key[:8])
-		if err != nil {
-			return false, err
-		}
-		return slot < to, nil
+		slot, err := dbutils.DecodeBlockNumber(key[:dbutils.NumberLength])
+		return slot, err == nil, err
 	}
-}
-
-func CaplinBeaconBlocksFirstSlot(tx kv.Tx) (uint64, bool, error) {
-	key, err := kv.FirstKey(tx, kv.BeaconBlocks)
-	if err != nil {
-		return 0, false, err
-	}
-	if len(key) < dbutils.NumberLength {
-		return 0, false, nil
-	}
-	slot, err := dbutils.DecodeBlockNumber(key[:dbutils.NumberLength])
-	return slot, true, err
 }
 
 func MergeBeaconBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, tmpDir string, logger log.Logger, seed func([]string) error, remove func([]string) error, warnOverlap func(error)) (BlockRetireResult, error) {

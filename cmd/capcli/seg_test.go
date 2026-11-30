@@ -23,8 +23,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -48,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -62,6 +67,14 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+func TestSegHelpDescribesDu(t *testing.T) {
+	var output bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &output, ErrWriter: &output}
+	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "--help"}))
+	require.Contains(t, output.String(), "Read and manage Caplin snapshot files and retention metadata.")
+	require.Contains(t, output.String(), "capcli seg - inspect and manage snapshot segments")
+}
 
 func TestSegDuCommand(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
@@ -204,15 +217,7 @@ func TestDuOlderCaplinSchema(t *testing.T) {
 
 func TestDuDatadirChain(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	el := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	require.NoError(t, el.Update(t.Context(), func(tx kv.RwTx) error {
-		hash := common.Hash{1}
-		if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
-			return err
-		}
-		return rawdb.WriteChainConfig(tx, hash, &chain.Config{ChainName: "gnosis", ChainID: uint256.NewInt(100)})
-	}))
-	el.Close()
+	writeSegDuChain(t, dirs, "gnosis", 100, false)
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -361,6 +366,9 @@ func TestRetireRefusesUnindexedBlockSegments(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteHighestFinalized(tx, 50_000); err != nil {
+			return err
+		}
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(500)); err != nil {
 			return err
 		}
 		return beacon_indicies.WriteLastBeaconSnapshot(tx, 0)
@@ -725,10 +733,12 @@ func TestSegRetireState(t *testing.T) {
 		require.NoError(t, err)
 		before[file.Path] = info
 	}
+	writeCaplinStateSnapshotFixture(t, dirs, kv.PendingDepositsDump, 20_000, 30_000)
 	output.Reset()
 	require.NoError(t, app.Run(t.Context(), args))
 	files, err = snaptype.Segments(dirs.SnapCaplin)
 	require.NoError(t, err)
+	require.Len(t, files, len(before))
 	for _, file := range files {
 		beforeInfo, ok := before[file.Path]
 		require.True(t, ok, file.Path)
@@ -893,6 +903,86 @@ func TestRetireBeforeFirstBlockSegment(t *testing.T) {
 	require.NoError(t, runRetireFixture(t, dirs, "mainnet"), "no block segment is due")
 }
 
+func TestRetireRefusesToPruneWithoutGenesis(t *testing.T) {
+	dirs, roots := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(0, roots[0])); err != nil {
+			return err
+		}
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(0)); err != nil {
+			return err
+		}
+		return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(1, common.Hash{1}), []byte{1})
+	}))
+	db.Close()
+
+	retireErr := runRetireFixture(t, dirs, "mainnet", "--no-compact")
+	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(500, roots[500]))
+		require.NoError(t, err)
+		require.NotEmpty(t, body, "retire pruned the hot block without genesis")
+		return nil
+	}))
+	require.NoError(t, retireErr)
+	files, err := snaptype.Segments(dirs.Snap)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestRetireChecksParentAfterExtendingFrozenCoverage(t *testing.T) {
+	dirs, roots := prepareCaplinRetireDatadir(t, 60_000, 50_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	for _, from := range []uint64{0, 20_000} {
+		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, from, from+10_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		parent := roots[28_000]
+		for slot := uint64(30_000); slot <= 50_000; slot += 500 {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+			block.Block.Slot = slot
+			block.Block.ParentRoot = parent
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+			var err error
+			if parent, err = block.Block.HashSSZ(); err != nil {
+				return err
+			}
+		}
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, 9_999)
+	}))
+	db.Close()
+	retireErr := runRetireFixture(t, dirs, "mainnet", "--no-compact")
+	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, 10_000, 20_000).Path)
+	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, 30_000, 40_000).Path)
+	require.NoError(t, retireErr)
+}
+
+func TestRetireRefusesOpenCaplinIndex(t *testing.T) {
+	const testDatadir = "CAPCLI_RETIRE_TEST_DATADIR"
+	if path := os.Getenv(testDatadir); path != "" {
+		require.ErrorContains(t, runRetireFixture(t, datadir.Open(path), "mainnet", "--no-compact"), "exclusively")
+		return
+	}
+	dirs, _ := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRetireRefusesOpenCaplinIndex$")
+	child.Env = append(os.Environ(), testDatadir+"="+dirs.DataDir)
+	output, err := child.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	files, err := snaptype.Segments(dirs.Snap)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
 func TestRetireChecksFrozenBlockLink(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -1001,6 +1091,133 @@ func TestRetireKeepsCompactDatabaseOnRerun(t *testing.T) {
 	require.Equal(t, before.ModTime(), after.ModTime(), "second retire modified mdbx.dat")
 }
 
+func TestCheckSnapshotsWarnsWhenGenesisIsMissing(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	defer sn.Close()
+	require.NoError(t, sn.OpenFolder())
+	var output bytes.Buffer
+	logger := log.Root()
+	previous := logger.GetHandler()
+	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
+	t.Cleanup(func() { logger.SetHandler(previous) })
+
+	require.ErrorContains(t, checkSnapshots(t.Context(), db, sn), "genesis header is nil")
+	require.Contains(t, output.String(), `lvl=warn msg="beaconIndices up to" block=30000 caplinSnapIndexMax=0`)
+}
+
+func TestRetireRecoveredProgressDoesNotForceCompaction(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, 10_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 10_000, 0)
+		return err
+	}))
+	db.Close()
+	previous := caplinNeedsCompaction
+	caplinNeedsCompaction = func(string) (bool, error) { return false, nil }
+	t.Cleanup(func() { caplinNeedsCompaction = previous })
+	path := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet"))
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "progress recovery replaced the index database")
+	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(9_999), progress)
+		return nil
+	}))
+}
+
+func TestRetireNoOpDoesNotReadFrozenData(t *testing.T) {
+	for _, snapType := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		t.Run(snapType.Name(), func(t *testing.T) {
+			dirs, _ := prepareCaplinRetireDatadir(t, 19_999, 9_999)
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			if snapType.Enum() == snaptype.CaplinEnums.BlobSidecars {
+				require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, 10_000, 0, dirs, 1, log.LvlDebug, log.New()))
+			} else {
+				writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, 10_000, func(slot uint64) []byte {
+					if slot == 9_999 {
+						return []byte{1}
+					}
+					return nil
+				})
+			}
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if _, _, err := beacon_indicies.PruneBlocksLimit(tx, 10_000, 0); err != nil {
+					return err
+				}
+				return beacon_indicies.WriteLastBeaconSnapshot(tx, 9_999)
+			}))
+			db.Close()
+			writeCapcliSnapshotSegment(t, dirs, snaptype.BlobSidecars, 0, 10_000, func(slot uint64) []byte {
+				if snapType.Enum() == snaptype.CaplinEnums.BlobSidecars && slot == 500 {
+					return []byte{1}
+				}
+				return nil
+			})
+			require.NoError(t, runRetireFixture(t, dirs, "hoodi", "--no-compact"))
+		})
+	}
+}
+
+func TestRetireBlobPruneDoesNotForceIndexCompaction(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
+			dirs, roots := prepareCaplinBlobRetireDatadir(t)
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				_, _, err := beacon_indicies.PruneBlocksLimit(tx, 30_000, 0)
+				return err
+			}))
+			if published {
+				_, cfg, _, err := clparams.GetConfigsByNetworkName("hoodi")
+				require.NoError(t, err)
+				store, closeStore, err := openCaplinBlobStore(t.Context(), dirs, false)
+				require.NoError(t, err)
+				sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "hoodi"}, cfg, dirs, log.New())
+				require.NoError(t, sn.OpenFolder())
+				reader := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
+				require.NoError(t, freezeblocks.DumpBlobsSidecar(t.Context(), store, db, 0, 10_000, sn.Salt, dirs, 1,
+					freezeblocks.BlobCountFromBlocks(t.Context(), sn, reader), log.LvlDebug, log.New()))
+				sn.Close()
+				closeStore()
+			}
+			db.Close()
+			previous := caplinNeedsCompaction
+			caplinNeedsCompaction = func(string) (bool, error) { return false, nil }
+			t.Cleanup(func() { caplinNeedsCompaction = previous })
+			path := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+			before, err := os.Stat(path)
+			require.NoError(t, err)
+			require.NoError(t, runRetireFixture(t, dirs, "hoodi"))
+			after, err := os.Stat(path)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(before, after), "blob prune replaced the index database")
+			store, closeStore, err := openCaplinBlobStore(t.Context(), dirs, false)
+			require.NoError(t, err)
+			defer closeStore()
+			count, err := store.KzgCommitmentsCount(t.Context(), roots[500])
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+}
+
 func TestRetireCompactsIdleDatabase(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
@@ -1066,9 +1283,6 @@ func TestRetireRetriesPublishedBlockPrune(t *testing.T) {
 	header, _, _, err := sn.ReadHeader(500, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), header.Header.Slot)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteLastBeaconSnapshot(tx, sn.BlocksAvailable())
-	}))
 	sn.Close()
 	db.Close()
 
@@ -1169,13 +1383,13 @@ func TestRetireBlockOverlapBeforeBlobFailure(t *testing.T) {
 	for _, idx := range small.Type.IdxFileNames(small.From, small.To) {
 		require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, idx)))
 	}
-	obstacle := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, 10_000).Path
-	require.NoError(t, os.Mkdir(obstacle, 0o700))
+	segmentPath := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, 10_000).Path
+	require.NoError(t, os.Mkdir(segmentPath, 0o700))
 	err := runRetireFixture(t, dirs, "hoodi", "--no-compact")
-	require.ErrorContains(t, err, filepath.Base(obstacle))
+	require.ErrorContains(t, err, filepath.Base(segmentPath))
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, 10_000).Path)
 	_, statErr := os.Stat(small.Path)
-	require.NoError(t, dir.RemoveAll(obstacle))
+	require.NoError(t, dir.RemoveAll(segmentPath))
 	require.NoError(t, runRetireFixture(t, dirs, "hoodi", "--no-compact"))
 	require.NoFileExists(t, small.Path)
 	require.ErrorIs(t, statErr, os.ErrNotExist, "block cleanup was deferred past a failing blob step")
@@ -1213,6 +1427,7 @@ func TestRetireReportsBlobPruneError(t *testing.T) {
 }
 
 func TestSegResetIndexAccessMode(t *testing.T) {
+	preserveResetManifest(t)
 	dirs := datadir.New(t.TempDir())
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
@@ -1224,13 +1439,17 @@ func TestSegResetIndexAccessMode(t *testing.T) {
 	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, local), []byte(local), 0o600))
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
-	app := &cli.Command{Name: "capcli", Commands: commands()}
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, dirs.PreverifiedPath())
 	args := []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir}
 	t.Run("dry run", func(t *testing.T) {
+		var report bytes.Buffer
+		app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
 		path := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
 		marker := time.Unix(1500000000, 0)
 		require.NoError(t, os.Chtimes(path, marker, marker))
 		require.NoError(t, app.Run(t.Context(), append(args, "--dry-run")))
+		require.Contains(t, report.String(), "erigon snapshots reset --caplin")
+		require.FileExists(t, dirs.PreverifiedPath())
 		stat, err := os.Stat(path)
 		require.NoError(t, err)
 		if !stat.ModTime().Equal(marker) {
@@ -1244,6 +1463,8 @@ func TestSegResetIndexAccessMode(t *testing.T) {
 			_, fileErr := os.Stat(filepath.Join(dirs.Snap, local))
 			t.Fatalf("segment still present = %t, reset error = %v", fileErr == nil, err)
 		}
+		require.NoFileExists(t, filepath.Join(dirs.Snap, local))
+		require.FileExists(t, dirs.PreverifiedPath())
 		db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 		require.NoError(t, err)
 		defer db.Close()
@@ -1291,17 +1512,103 @@ func TestSegResetUsesSupportedReplacements(t *testing.T) {
 	data := []byte("'" + future + "' = '0000000000000000000000000000000000000001'\n")
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, local), []byte(local), 0o600))
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), data, 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, dirs.PreverifiedPath())
 	require.NoError(t, snapcfg.SetToml("mainnet", data, true))
 	cfg, _ := snapcfg.KnownCfg("mainnet")
 	_, available := cfg.Preverified.Items.Get(future)
 	require.False(t, available)
-	app := &cli.Command{Name: "capcli", Commands: commands()}
+	var report bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
 	err := app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir})
 	if err == nil {
 		_, statErr := os.Stat(filepath.Join(dirs.SnapCaplin, local))
 		t.Fatalf("reset accepted unreadable replacement: local StateEvents still present = %t", statErr == nil)
 	}
 	require.ErrorContains(t, err, "only copy")
+	require.FileExists(t, dirs.PreverifiedPath())
+	require.NotContains(t, report.String(), "Run erigon snapshots reset --caplin")
+}
+
+func TestSegResetPrintsRecoveryStepWhenDeletionFails(t *testing.T) {
+	preserveResetManifest(t)
+	dirs := datadir.New(t.TempDir())
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	source := filepath.Join(t.TempDir(), "remote.toml")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+local+"' = 'local'\n"), 0o600))
+	require.NoError(t, os.WriteFile(source, []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+	remove := caplinResetRemove
+	caplinResetRemove = func(string) error { return os.ErrPermission }
+	t.Cleanup(func() { caplinResetRemove = remove })
+
+	var report bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
+	require.Error(t, app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir}))
+	require.Contains(t, report.String(), "Run erigon snapshots reset --caplin")
+}
+
+func TestSegResetUsesManifestOverrideWithLock(t *testing.T) {
+	preserveResetManifest(t)
+	dirs := datadir.New(t.TempDir())
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	source := filepath.Join(t.TempDir(), "remote.toml")
+	elPath := filepath.Join(dirs.Snap, "erigondb.toml")
+	lock := "'" + local + "' = 'local'\n'erigondb.toml' = 'el-local'\n"
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(elPath, []byte("step_size = 32\n"), 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte(lock), 0o600))
+	require.NoError(t, os.WriteFile(source, []byte("'"+replacement+"' = 'replacement'\n'erigondb.toml' = 'el-remote'\n"), 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+
+	var report bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
+	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir}))
+	require.NoFileExists(t, path)
+	require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, "mainnet", ""))
+	cfg, ok := snapcfg.KnownCfg("mainnet")
+	require.True(t, ok)
+	require.True(t, cfg.Local)
+	require.FileExists(t, elPath)
+	data, err := os.ReadFile(dirs.PreverifiedPath())
+	require.NoError(t, err)
+	require.Equal(t, lock, string(data))
+	require.Contains(t, report.String(), "erigon snapshots reset --caplin")
+	_, found := cfg.Preverified.Items.Get(replacement)
+	require.False(t, found)
+}
+
+type segResetManifestTransport struct{}
+
+func (segResetManifestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("'erigondb.toml' = 'remote'\n")),
+		Request:    req,
+	}, nil
+}
+
+func TestSegResetRefusesReplacementMissingFromRemote(t *testing.T) {
+	preserveResetManifest(t)
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	client := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: segResetManifestTransport{}}
+	t.Cleanup(func() { http.DefaultClient = client })
+	dirs := datadir.New(t.TempDir())
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	app := &cli.Command{Name: "capcli", Commands: commands()}
+	err := app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir})
+	require.ErrorContains(t, err, "only copy")
+	require.FileExists(t, path)
+	require.FileExists(t, dirs.PreverifiedPath())
 }
 
 func TestSegResetLoadsManifestWithoutLock(t *testing.T) {
@@ -1413,4 +1720,144 @@ func TestRegimeShowBlobFiles(t *testing.T) {
 		out, err := runRegime(t, dirs, "show")
 		check(t, out, err)
 	})
+}
+
+func writeSegDuChain(t *testing.T, dirs datadir.Dirs, name string, id uint64, olderSchema bool) {
+	t.Helper()
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata)
+	if olderSchema {
+		opts = opts.WithTableCfg(func(tables kv.TableCfg) kv.TableCfg {
+			return kv.TableCfg{kv.HeaderCanonical: tables[kv.HeaderCanonical], kv.ConfigTable: tables[kv.ConfigTable]}
+		})
+	}
+	db := opts.MustOpen()
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		hash := common.Hash{1}
+		if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, hash, &chain.Config{ChainName: name, ChainID: uint256.NewInt(id)})
+	}))
+}
+
+func TestDuOlderExecutionSchema(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeSegDuChain(t, dirs, "gnosis", 100, true)
+	output, err := runSegDu(t, dirs.DataDir)
+	require.NoError(t, err)
+	require.Contains(t, string(output), "chain gnosis")
+}
+
+func TestDuHotFilesWithEmptyIndex(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	db.Close()
+	bucket := filepath.Join(dirs.CaplinBlobs, "1")
+	require.NoError(t, os.Mkdir(bucket, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bucket, "blob"), []byte("blob"), 0o600))
+	_, err = runSegDu(t, dirs.DataDir)
+	require.ErrorContains(t, err, "caplin data found but chain is unknown; pass --chain")
+}
+
+func TestDuEmptyNonSchemaTable(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{"ExtraIndex": {}} }).MustOpen()
+	db.Close()
+	output, err := runSegDu(t, dirs.DataDir)
+	require.NoError(t, err)
+	require.Contains(t, string(output), "chain unknown")
+}
+
+func TestDuUnknownManifestChain(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	configDir := filepath.Join(dirs.DataDir, "dev-beacon")
+	require.NoError(t, os.Mkdir(configDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte("CONFIG_NAME: local\n"), 0o600))
+	output, err := runSegDu(t, dirs.DataDir, "--chain", "dev")
+	require.NoError(t, err)
+	require.Contains(t, string(output), "local published snapshot bytes by regime unavailable")
+}
+
+func TestDuUnresolvedBeaconConfig(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeSegDuChain(t, dirs, "custom", 424242, false)
+	name := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("block"), 0o600))
+	output, err := runSegDu(t, dirs.DataDir, "--json")
+	require.NoError(t, err)
+	var result antiquary.CaplinDuResult
+	require.NoError(t, json.Unmarshal(output, &result))
+	require.Equal(t, "custom", result.Chain)
+	require.Equal(t, uint64(5), result.TotalBytes)
+	require.Nil(t, result.Floors)
+	require.True(t, result.EstimatesUnavailable)
+}
+
+func TestDuChainStatError(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	path := filepath.Join(dirs.Chaindata, "mdbx.dat")
+	require.NoError(t, os.MkdirAll(dirs.Chaindata, 0o755))
+	require.NoError(t, os.Symlink("mdbx.dat", path))
+	_, err := runSegDu(t, dirs.DataDir)
+	var statErr *fs.PathError
+	require.ErrorAs(t, err, &statErr)
+	require.Equal(t, path, statErr.Path)
+}
+
+func hotBlockBody(t *testing.T, dirs datadir.Dirs, slot uint64, root common.Hash) []byte {
+	t.Helper()
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	var body []byte
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		body, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root))
+		return err
+	}))
+	return body
+}
+
+func TestRetireKeepsBodiesOutsidePublishedCoverage(t *testing.T) {
+	dirs, roots := prepareCaplinRetireDatadir(t, 60_000, 50_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 10_000, 20_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, 19_999)
+	}))
+	db.Close()
+
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet", "--no-compact"))
+	require.NotEmpty(t, hotBlockBody(t, dirs, 500, roots[500]), "hot body below the first published segment was pruned")
+	require.Empty(t, hotBlockBody(t, dirs, 10_500, roots[10_500]), "hot body inside the published segment was kept")
+}
+
+func TestRetireRejectsWrongChain(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 50_000, 40_000)
+	writeSegDuChain(t, dirs, "mainnet", 1, false)
+	require.Error(t, runRetireFixture(t, dirs, "hoodi"))
+	files, err := snaptype.Segments(dirs.Snap)
+	require.NoError(t, err)
+	require.Empty(t, files, "retire wrote segments for the wrong chain")
+}
+
+func TestRetireRemovesOverlapsWhenIndexIsIdle(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 50_000, 40_000)
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet", "--no-compact"))
+	covered := snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, 10_000)
+	wider := snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, 20_000)
+	require.FileExists(t, covered.Path)
+	for _, pair := range [][2]string{{covered.Path, wider.Path}, {covered.Path + ".idx", wider.Path + ".idx"}} {
+		data, err := os.ReadFile(pair[0])
+		if err != nil {
+			continue
+		}
+		require.NoError(t, os.WriteFile(pair[1], data, 0o644))
+	}
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet", "--no-compact"))
+	require.NoFileExists(t, covered.Path, "overlap cleanup was skipped on an idle index")
 }

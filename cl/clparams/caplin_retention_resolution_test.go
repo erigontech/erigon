@@ -17,10 +17,13 @@
 package clparams
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/db/snaptype"
 )
 
 func TestResolveRetention(t *testing.T) {
@@ -55,10 +58,10 @@ func TestResolveRetention(t *testing.T) {
 		{name: "inherit legacy inexact", stored: archive, found: true, requested: spec, source: CaplinRetentionSourceLegacyInexact, want: specRetention(t, archive, &beaconCfg), wantAction: CaplinRetentionActionKeep},
 		{name: "equal floors", stored: spec, found: true, requested: spec, source: CaplinRetentionSourceNewFlags, want: specRetention(t, spec, &beaconCfg), wantAction: CaplinRetentionActionKeep},
 		{name: "toward tip archive to spec", stored: archive, found: true, requested: spec, source: CaplinRetentionSourceNewFlags, want: specRetention(t, spec, &beaconCfg), wantAction: CaplinRetentionActionStore},
-		{name: "toward tip pruned blocks to spec", stored: prunedAllBlocks, found: true, requested: spec, source: CaplinRetentionSourceLegacyExact, want: specRetention(t, spec, &beaconCfg), wantAction: CaplinRetentionActionStore},
-		{name: "toward tip later fixed slot", stored: fixed, found: true, requested: laterFixed, source: CaplinRetentionSourceLegacyExact, want: laterFixed, wantAction: CaplinRetentionActionStore},
+		{name: "legacy exact cannot replace stored archive blocks", stored: prunedAllBlocks, found: true, requested: spec, source: CaplinRetentionSourceLegacyExact, want: specRetention(t, prunedAllBlocks, &beaconCfg), wantAction: CaplinRetentionActionKeep},
+		{name: "toward tip later fixed slot", stored: fixed, found: true, requested: laterFixed, source: CaplinRetentionSourceNewFlags, want: laterFixed, wantAction: CaplinRetentionActionStore},
 		{name: "away from tip spec to archive", stored: spec, found: true, requested: archive, source: CaplinRetentionSourceNewFlags, wantError: "capcli seg regime set"},
-		{name: "away from tip fixed slot to all", stored: fixed, found: true, requested: archive, source: CaplinRetentionSourceLegacyExact, wantError: "capcli seg regime set"},
+		{name: "away from tip fixed slot to all", stored: fixed, found: true, requested: archive, source: CaplinRetentionSourceNewFlags, wantError: "capcli seg regime set"},
 		{name: "invalid stored", stored: CaplinRetention{Mode: CaplinPruneMode(99)}, found: true, requested: spec, source: CaplinRetentionSourceDefault, wantError: "invalid caplin prune mode"},
 	}
 
@@ -103,24 +106,14 @@ func TestHintPreservesFixedSidecar(t *testing.T) {
 	cfg := &MainnetBeaconConfig
 	target, exact, err := LegacyRetention(CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, BlobsArchiveFromSlot: 14_000_000}, cfg)
 	require.NoError(t, err)
-	require.True(t, exact)
-	_, _, err = ResolveRetention(CaplinRetention{Mode: CaplinPruneModeSpec}, true, target, CaplinRetentionSourceLegacyExact, OldestStoredResult{}, 15_660_000, cfg, "erigon", "<dir>")
+	require.False(t, exact)
+	_, _, err = ResolveRetention(CaplinRetention{Mode: CaplinPruneModeSpec}, true, target, CaplinRetentionSourceNewFlags, OldestStoredResult{}, 15_660_000, cfg, "erigon", "<dir>")
 	require.ErrorContains(t, err, "capcli seg regime set")
 	_, start, ok := strings.Cut(err.Error(), "; erigon ")
 	require.True(t, ok)
-	knobs := map[string]string{}
-	for flag := range strings.FieldsSeq(start) {
-		name, value, _ := strings.Cut(flag, "=")
-		knobs[strings.TrimPrefix(name, "--caplin.prune.")] = value
-	}
-	if _, explicit := knobs["mode"]; !explicit {
-		return
-	}
-	got, err := ParseCaplinRetention(knobs["mode"], knobs["distance"], knobs["sidecars"], knobs["states"])
-	require.NoError(t, err)
-	if got.Sidecars != target.Sidecars {
-		t.Fatalf("restart asks for %s, want %s", got.Sidecars, target.Sidecars)
-	}
+	require.Equal(t, "--datadir=<dir>", start)
+	set, _, _ := strings.Cut(err.Error(), "; ")
+	require.Contains(t, set, fmt.Sprintf("--sidecars=slot:%d", target.Sidecars.Value))
 }
 
 func TestHintResetsMissingPrefix(t *testing.T) {
@@ -130,4 +123,91 @@ func TestHintResetsMissingPrefix(t *testing.T) {
 	if !strings.Contains(err.Error(), "capcli seg reset") {
 		t.Fatalf("missing reset: %s", err)
 	}
+}
+
+func TestResolveStoredInexactKeepsStoredRegime(t *testing.T) {
+	oldest := OldestStoredResult{Blocks: StoredSlot{Slot: 14_000_000, Holds: true}}
+	stored := CaplinRetention{Mode: CaplinPruneModeSpec}
+	target := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor()}
+	got, action, err := ResolveRetention(stored, true, target, CaplinRetentionSourceLegacyInexact, oldest, 15_660_000, &MainnetBeaconConfig, "erigon", "<dir>")
+	require.NoError(t, err)
+	require.Equal(t, CaplinRetentionActionKeep, action)
+	require.Equal(t, specRetention(t, stored, &MainnetBeaconConfig), got)
+}
+
+func TestResolveNewArchiveRefusesWithCompleteHistory(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	cfg.GenesisSlot = cfg.SlotsPerEpoch
+	genesis := StoredSlot{Slot: cfg.GenesisSlot, Holds: true}
+	oldest := OldestStoredResult{
+		Blocks:   genesis,
+		Sidecars: StoredSlot{Slot: cfg.DenebForkEpoch * cfg.SlotsPerEpoch, Holds: true},
+		States:   genesis,
+	}
+	target := CaplinRetention{Mode: CaplinPruneModeArchive}
+	_, action, err := ResolveRetention(CaplinRetention{Mode: CaplinPruneModeSpec}, true, target, CaplinRetentionSourceNewFlags, oldest, 15_660_000, &cfg, "erigon", "<dir>")
+	require.ErrorContains(t, err, "caplin retention request moves away")
+	require.ErrorContains(t, err, "capcli seg regime set archive")
+	require.Equal(t, CaplinRetentionActionRefuse, action)
+}
+
+func TestResolveRetentionComparesExactFloors(t *testing.T) {
+	stored := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinSlotFloor(110_100), Sidecars: CaplinSlotFloor(120_000)}
+	requested := stored
+	requested.Blocks = CaplinSlotFloor(110_099)
+	oldest := OldestStoredResult{Blocks: StoredSlot{Slot: stored.Blocks.Value, Holds: true}}
+	_, action, err := ResolveRetention(stored, true, requested, CaplinRetentionSourceNewFlags, oldest, 15_660_000, &MainnetBeaconConfig, "erigon", "<dir>")
+	require.ErrorContains(t, err, "capcli seg regime set")
+	require.Equal(t, CaplinRetentionActionRefuse, action)
+}
+
+func TestApplyRetentionKeepsDataColumns(t *testing.T) {
+	cfg := &MainnetBeaconConfig
+	head := (cfg.FuluForkEpoch + 2*cfg.MinEpochsForDataColumnSidecarsRequests) * cfg.SlotsPerEpoch
+	serveFloor := cfg.DataColumnSidecarServeRangeStartSlot(head)
+	require.Positive(t, serveFloor)
+	for _, tc := range []struct {
+		name      string
+		retention CaplinRetention
+		want      uint64
+	}{
+		{name: "archive", retention: CaplinRetention{Mode: CaplinPruneModeArchive}},
+		{name: "all sidecars", retention: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor()}},
+		{name: "fixed sidecars", retention: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinSlotFloor(serveFloor - 1)}, want: serveFloor - 1},
+		{name: "fixed sidecars within serve window", retention: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinSlotFloor(serveFloor + 1)}, want: serveFloor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var runtime CaplinConfig
+			require.NoError(t, ApplyRetention(tc.retention, cfg, &runtime))
+			require.Equal(t, tc.want, runtime.ColumnRetentionFloor(cfg, head))
+		})
+	}
+}
+
+func TestFixedSidecarRetentionClampsToBlobServeWindow(t *testing.T) {
+	cfg := &MainnetBeaconConfig
+	head := (cfg.DenebForkEpoch + 2*cfg.MinEpochsForBlobSidecarsRequests) * cfg.SlotsPerEpoch
+	target := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinSlotFloor(head)}
+	floors, err := target.Floors(cfg, head)
+	require.NoError(t, err)
+	want := cfg.BlobSidecarServeRangeStartSlot(head)
+	require.Equal(t, want-want%snaptype.CaplinMergeLimit, floors.Sidecars)
+}
+
+func TestInferRetentionWithoutStoredSidecars(t *testing.T) {
+	cfg := &MainnetBeaconConfig
+	oldest := OldestStoredResult{Blocks: StoredSlot{Slot: 15_620_000, Holds: true}}
+	got, action, err := ResolveRetention(CaplinRetention{}, false, CaplinRetention{}, CaplinRetentionSourceLegacyInexact, oldest, 15_660_000, cfg, "erigon", "<dir>")
+	require.NoError(t, err)
+	require.Equal(t, CaplinRetentionActionStore, action)
+	require.Equal(t, CaplinSlotFloor(oldest.Blocks.Slot), got.Blocks)
+	_, err = got.Floors(cfg, 15_660_000)
+	require.NoError(t, err)
+}
+
+func TestEmptyRetentionHintNeedsNoReset(t *testing.T) {
+	target := CaplinRetention{Mode: CaplinPruneModeArchive}
+	hint := CaplinRetentionHint(target, OldestStoredResult{}, 15_660_000, &MainnetBeaconConfig, "erigon", "<dir>")
+	require.Contains(t, hint, "capcli seg regime set archive")
+	require.NotContains(t, hint, "capcli seg reset")
 }

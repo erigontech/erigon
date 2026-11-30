@@ -152,7 +152,7 @@ func CaplinFileInfo(name string, info snaptype.FileInfo) (CaplinFile, bool) {
 			return CaplinFile{Family: CaplinStates, From: info.From, To: info.To, StateEvents: info.Type.Enum() == snaptype.StateEvents.Enum()}, true
 		}
 	}
-	if IsBlobSidecarFile(name) && info.TypeString == snaptype.CaplinIndexes.BlobSidecarSlot.Name {
+	if isBlobSidecarFile(name) && info.TypeString == snaptype.CaplinIndexes.BlobSidecarSlot.Name {
 		return CaplinFile{Family: CaplinSidecars, From: info.From, To: info.To}, true
 	}
 	return CaplinFile{}, false

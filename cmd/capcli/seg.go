@@ -64,6 +64,8 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
+var errCaplinDuUnknownChain = errors.New("caplin data found but chain is unknown; pass --chain")
+
 func segCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "seg",
@@ -126,7 +128,7 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 	if err := folder.fromCmd(cmd); err != nil {
 		return err
 	}
-	dirs, unlock, err := lockCaplinDirs(folder.Datadir, false)
+	dirs, unlock, err := lockCaplinDirs(folder.Datadir)
 	if err != nil {
 		return err
 	}
@@ -136,7 +138,7 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	items, err := caplinResetManifest(ctx, dirs, chainName)
+	items, err := datadirreset.CaplinResetManifest(ctx, dirs, chainName)
 	if err != nil {
 		return err
 	}
@@ -152,23 +154,30 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	writer := cmd.Writer
+	validErr := plan.Validate(cmd.Bool("force"))
+	if !cmd.Bool("dry-run") && validErr != nil {
+		return validErr
+	}
+	if validErr == nil && len(plan.Files) != 0 && fileExists(dirs.PreverifiedPath()) {
+		fmt.Fprintln(writer, "Run erigon snapshots reset --caplin before the next Erigon start, or Erigon will not download the Caplin files this reset removes.")
+	}
 	if cmd.Bool("dry-run") {
 		plan.Format(writer)
-		return nil
+	} else {
+		if err := plan.Apply(ctx, db, caplinResetRemove, cmd.Bool("force")); err != nil {
+			return err
+		}
+		for _, file := range plan.Files {
+			fmt.Fprintf(writer, "deleted %s %s\n", file.Family, file.ReportName())
+		}
+		for _, rows := range plan.DBRows {
+			fmt.Fprintf(writer, "deleted db rows %s %d..%d %d\n", rows.Table, rows.From, rows.To, rows.Rows)
+		}
+		if plan.Progress != plan.ProgressAfter {
+			fmt.Fprintf(writer, "progress %d -> %d\n", plan.Progress, plan.ProgressAfter)
+		}
+		fmt.Fprintln(writer, "stored regime kept")
 	}
-	if err := plan.Apply(ctx, db, dir.RemoveFile, cmd.Bool("force")); err != nil {
-		return err
-	}
-	for _, file := range plan.Files {
-		fmt.Fprintf(writer, "deleted %s %s\n", file.Family, file.ReportName())
-	}
-	for _, rows := range plan.DBRows {
-		fmt.Fprintf(writer, "deleted db rows %s %d..%d %d\n", rows.Table, rows.From, rows.To, rows.Rows)
-	}
-	if plan.Progress != plan.ProgressAfter {
-		fmt.Fprintf(writer, "progress %d -> %d\n", plan.Progress, plan.ProgressAfter)
-	}
-	fmt.Fprintln(writer, "stored regime kept")
 	return nil
 }
 
@@ -194,7 +203,7 @@ func caplinOldestStored(ctx context.Context, dirs datadir.Dirs, chainName string
 	var blobStorage blob_storage.BlobStorage
 	blobPath := filepath.Join(dirs.CaplinBlobs, "chaindata")
 	if fileExists(filepath.Join(blobPath, "mdbx.dat")) {
-		blobDB, err := antiquary.OpenCaplinDuIndexDB(ctx, blobPath, log.Root())
+		blobDB, err := datadirreset.OpenCaplinDB(ctx, blobPath, log.Root(), true)
 		if err != nil {
 			return clparams.OldestStoredResult{}, err
 		}
@@ -208,13 +217,6 @@ func caplinOldestStored(ctx context.Context, dirs datadir.Dirs, chainName string
 	oldest, err := antiquary.OldestStored(ctx, db, snapshots, stateSnapshots, blobStorage, columnStorage)
 	if err != nil {
 		return clparams.OldestStoredResult{}, err
-	}
-	hotSidecars, err := antiquary.CaplinDuOldestHotSlot(dirs.CaplinBlobs)
-	if err != nil {
-		return clparams.OldestStoredResult{}, err
-	}
-	if hotSidecars.Holds && (!oldest.Sidecars.Holds || hotSidecars.Slot < oldest.Sidecars.Slot) {
-		oldest.Sidecars = hotSidecars
 	}
 	return oldest, nil
 }
@@ -297,7 +299,7 @@ func runCaplinRegimeShow(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	indexDB, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
+	indexDB, err := datadirreset.OpenCaplinDB(ctx, dirs.CaplinIndexing, log.Root(), true)
 	if err != nil {
 		return err
 	}
@@ -379,7 +381,7 @@ func runCaplinRegimeSet(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Args().Len() != 1 {
 		return errors.New("caplin seg regime set requires one mode")
 	}
-	dirs, unlock, err := lockCaplinDirs(folder.Datadir, false)
+	dirs, unlock, err := lockCaplinDirs(folder.Datadir)
 	if err != nil {
 		return err
 	}
@@ -396,9 +398,11 @@ func runCaplinRegimeSet(ctx context.Context, cmd *cli.Command) error {
 		cmd.String("distance"),
 		cmd.String("sidecars"),
 		cmd.String("states"),
-		cmd.IsSet("distance"),
-		cmd.IsSet("sidecars"),
-		cmd.IsSet("states"),
+		clparams.CaplinRetentionFlagSet{
+			Distance: cmd.IsSet("distance"),
+			Sidecars: cmd.IsSet("sidecars"),
+			States:   cmd.IsSet("states"),
+		},
 	)
 	if err != nil {
 		return err
@@ -477,7 +481,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	if err := folder.fromCmd(cmd); err != nil {
 		return err
 	}
-	dirs, unlock, err := lockCaplinDirs(folder.Datadir, true)
+	dirs, unlock, err := lockCaplinDirs(folder.Datadir)
 	if err != nil {
 		return err
 	}
@@ -487,38 +491,40 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if cmd.IsSet(cliutils.ChainFlag.Name) {
+		storedChain, err := caplinDuChainName(ctx, dirs)
+		if err != nil && !errors.Is(err, errCaplinDuUnknownChain) {
+			return err
+		}
+		if storedChain != "" && storedChain != chainName {
+			return fmt.Errorf("datadir holds chain %s, not %s", storedChain, chainName)
+		}
+	}
 	if beaconConfig == nil {
 		return nil
 	}
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = chainName
+	if _, err := os.Stat(filepath.Join(dirs.CaplinIndexing, "mdbx.dat")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	dir.MustExist(dirs.Snap, dirs.Tmp)
+	index := mdbx.New(dbcfg.CaplinDB, log.Root()).Path(dirs.CaplinIndexing).Exclusive(true)
+	probe, err := index.Accede(true).Readonly(true).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.BeaconBlocks: {}, kv.CanonicalBlockRoots: {}, kv.HighestFinalized: {}, kv.LastBeaconSnapshot: {}, kv.StatesProcessingProgress: {}}
+	}).Open(ctx)
+	if err != nil {
+		return fmt.Errorf("open Caplin index exclusively: %w", err)
+	}
+	defer probe.Close()
 	snapshots := freezeblocks.NewCaplinSnapshots(freezingCfg, beaconConfig, dirs, log.Root())
+	defer snapshots.Close()
 	if err := snapshots.OpenFolder(); err != nil {
 		return err
 	}
-	defer snapshots.Close()
-	probe, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
-	if err != nil {
-		return err
-	}
-	if probe == nil {
-		return nil
-	}
-	var indexProgress uint64
-	if err := probe.View(ctx, func(tx kv.Tx) error {
-		var err error
-		indexProgress, err = beacon_indicies.ReadLastBeaconSnapshot(tx)
-		return err
-	}); err != nil {
-		probe.Close()
-		return err
-	}
-	if indexProgress < snapshots.BlocksAvailable() {
-		probe.Close()
-		return fmt.Errorf("snapshot index progress %d is below snapshot coverage %d; start the node until its index pass completes", indexProgress, snapshots.BlocksAvailable())
-	}
 	needsWrite, err := caplinRetireNeedsWrite(ctx, probe, snapshots)
-	probe.Close()
 	if err != nil {
 		return err
 	}
@@ -528,28 +534,39 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 	}
+	probe.Close()
 	writer := cmd.Writer
 	if !needsWrite {
+		if err := mergeCaplinBlocks(ctx, snapshots, dirs, writer); err != nil {
+			return err
+		}
 		return compactCaplinDatabase(ctx, dirs, writer, cmd.Bool("no-compact"), false)
 	}
-	db, err := caplin1.OpenCaplinIndexDb(ctx, dirs.CaplinIndexing)
+	db, err := index.Open(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("open Caplin index exclusively: %w", err)
 	}
 	defer db.Close()
-	blobStorage, closeBlobStorage, err := openCaplinBlobStore(ctx, dirs, false)
+	if err := snapshots.OpenFolder(); err != nil {
+		return err
+	}
+	if err := recoverCaplinSnapshotProgress(ctx, db, snapshots); err != nil {
+		return err
+	}
+	retirementStore, closeBlobStorage, err := openCaplinRetirementBlobStore(ctx, dirs)
 	if err != nil {
 		return err
 	}
 	defer closeBlobStorage()
+	var blobStorage blob_storage.BlobStorage = emptyBlobStore{}
+	if retirementStore != nil {
+		blobStorage = retirementStore
+	}
 
 	databaseChanged := false
-	view := snapshots.View()
-	hasBlockSegments := len(view.BeaconBlocks()) != 0
-	hasFrozenBlockSegments := hasBlockSegments
-	coveredTo := snapshots.BlocksAvailable()
-	view.Close()
-	if !hasBlockSegments {
+	blockFrom := snapshots.VisibleSegmentsMaxTo(snaptype.CaplinEnums.BeaconBlocks)
+	canRetireBlocks := blockFrom != 0
+	if !canRetireBlocks {
 		var firstSlot uint64
 		var found bool
 		err = db.View(ctx, func(tx kv.Tx) error {
@@ -560,27 +577,25 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 		if err != nil {
 			return err
 		}
-		if !found || firstSlot > coveredTo+1 {
+		if !found || firstSlot != 0 {
 			if found {
-				fmt.Fprintf(writer, "skip blocks: hot beacon blocks start at %d, frozen range starts at %d\n", firstSlot, coveredTo+1)
+				fmt.Fprintf(writer, "skip blocks: hot beacon blocks start at %d, frozen range starts at 0\n", firstSlot)
 			} else {
-				fmt.Fprintf(writer, "skip blocks: no hot beacon blocks at frozen range start %d\n", coveredTo+1)
+				fmt.Fprintln(writer, "skip blocks: no hot beacon blocks at frozen range start 0")
 			}
 		} else {
-			hasBlockSegments = true
+			canRetireBlocks = true
 		}
 	}
-	if hasBlockSegments {
-		linked, gap, err := caplinFrozenBlockLink(ctx, db, snapshots, hasFrozenBlockSegments)
+	for canRetireBlocks {
+		linked, gap, err := caplinFrozenBlockLink(ctx, db, snapshots)
 		if err != nil {
 			return err
 		}
 		if !linked {
-			fmt.Fprintf(writer, "skip blocks: backfill gap at %d after frozen range ending %d\n", gap, coveredTo)
-			hasBlockSegments = false
+			fmt.Fprintf(writer, "skip blocks: backfill gap at %d after frozen range ending %d\n", gap, snapshots.BlocksAvailable())
+			break
 		}
-	}
-	for hasBlockSegments {
 		result, err := antiquary.RetireBeaconBlocks(ctx, db, snapshots, dirs, log.Root(), nil, nil)
 		if err != nil {
 			return err
@@ -590,25 +605,18 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			break
 		}
 		fmt.Fprintf(writer, "freeze blocks %d..%d %d files\n", result.From, result.To, result.Files)
-	}
-	for {
-		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
-		if err != nil {
+		if err := recoverCaplinSnapshotProgress(ctx, db, snapshots); err != nil {
 			return err
 		}
-		if result.From == result.To {
-			break
+	}
+	if err := mergeCaplinBlocks(ctx, snapshots, dirs, writer); err != nil {
+		return err
+	}
+	if retirementStore != nil {
+		if err := antiquary.PrunePublishedBlobSidecars(ctx, db, retirementStore, snapshots); err != nil {
+			return err
 		}
-		fmt.Fprintf(writer, "merge blocks %d..%d %d files\n", result.From, result.To, result.Files)
 	}
-	if err := snapshots.RemoveOverlaps(nil); err != nil {
-		return err
-	}
-	removed, err := antiquary.PrunePublishedBlobSidecars(ctx, db, blobStorage, snapshots, nil)
-	if err != nil {
-		return err
-	}
-	databaseChanged = databaseChanged || removed != 0
 	reader := freezeblocks.NewBeaconSnapshotReader(snapshots, nil, beaconConfig)
 	var checkedTo uint64
 	for {
@@ -616,7 +624,6 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 		if err != nil {
 			return err
 		}
-		databaseChanged = databaseChanged || result.SidecarsRemoved != 0
 		if result.Blocked {
 			fmt.Fprintf(writer, "blob gap slot %d\n", result.Gap)
 			break
@@ -624,18 +631,15 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 		if result.From == result.To {
 			break
 		}
-		fmt.Fprintf(writer, "retire blob sidecars %d..%d %d files\n", result.From, result.To, result.Files)
-	}
-	view = snapshots.View()
-	hasBlockSegments = len(view.BeaconBlocks()) != 0
-	view.Close()
-	if hasBlockSegments {
-		if err := checkSnapshots(ctx, db, snapshots); err != nil {
+		if err := checkBlobSnapshotRange(ctx, db, blobStorage, snapshots, result.From, result.To); err != nil {
 			return err
 		}
+		fmt.Fprintf(writer, "retire blob sidecars %d..%d %d files\n", result.From, result.To, result.Files)
 	}
-	if err := checkBlobsSnapshots(ctx, db, blobStorage, snapshots, beaconConfig); err != nil {
-		return err
+	if blockTo := snapshots.VisibleSegmentsMaxTo(snaptype.CaplinEnums.BeaconBlocks); blockFrom < blockTo {
+		if err := checkSnapshotHeaders(ctx, snapshots, blockFrom, blockTo, nil); err != nil {
+			return err
+		}
 	}
 	var stateProgress uint64
 	if err := db.View(ctx, func(tx kv.Tx) error {
@@ -653,11 +657,18 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 		}
 		defer stateSnapshots.Close()
 		for {
-			result, err := antiquary.RetireCaplinState(ctx, db, stateSnapshots, stateProgress, snapshots.Salt, dirs, runtime.NumCPU(), log.Root(), antiquary.StateRetireHooks{})
+			result, err := antiquary.RetireCaplinState(ctx, stateSnapshots, stateProgress, snapshots.Salt, dirs, runtime.NumCPU(), log.Root())
 			if err != nil {
 				return err
 			}
-			databaseChanged = databaseChanged || result.DatabaseChanged
+			deleted, err := antiquary.PruneCaplinStateTables(ctx, db, stateSnapshots, stateProgress, log.Root())
+			if err != nil {
+				return err
+			}
+			databaseChanged = databaseChanged || deleted
+			if err := stateSnapshots.RemoveOverlaps(nil); err != nil {
+				log.Warn("[Antiquary] Failed to remove overlaps", "err", err)
+			}
 			if result.IncompleteTable != "" {
 				fmt.Fprintf(writer, "incomplete state table %s at slot %d\n", result.IncompleteTable, result.IncompleteSlot)
 				break
@@ -665,7 +676,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			if result.From == result.To {
 				break
 			}
-			fmt.Fprintf(writer, "retire state %d..%d %d files\n", result.From, result.To, result.Files)
+			fmt.Fprintf(writer, "retire state %d..%d %d files\n", result.From, result.To, len(stateSnapshots.SegFileNames(result.From, result.To))*2)
 		}
 	}
 	db.Close()
@@ -704,37 +715,32 @@ func compactCaplinDatabase(ctx context.Context, dirs datadir.Dirs, writer io.Wri
 
 var caplinNeedsCompaction = backup.NeedsCompaction
 
-func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, hasFrozenSegments bool) (bool, uint64, error) {
+var caplinResetRemove = dir.RemoveFile
+
+func recoverCaplinSnapshotProgress(ctx context.Context, db kv.RwDB, snapshots *freezeblocks.CaplinSnapshots) error {
 	coveredTo := snapshots.BlocksAvailable()
-	var frozenRoot common.Hash
-	var foundFrozen bool
-	if hasFrozenSegments {
-		view := snapshots.View()
-		segments := view.BeaconBlocks()
-		lastSlot := segments[len(segments)-1].To()
-		view.Close()
-		for lastSlot > 0 {
-			lastSlot--
-			lastFrozen, _, _, err := snapshots.ReadHeader(lastSlot, nil)
-			if err != nil {
-				return false, coveredTo + 1, err
-			}
-			if lastFrozen == nil {
-				continue
-			}
-			frozenRoot, err = lastFrozen.Header.HashSSZ()
-			if err != nil {
-				return false, coveredTo + 1, err
-			}
-			foundFrozen = true
-			break
+	var progress uint64
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		var err error
+		progress, err = beacon_indicies.ReadLastBeaconSnapshot(tx)
+		if err != nil || progress >= coveredTo {
+			return err
 		}
-		if !foundFrozen {
-			return false, coveredTo + 1, nil
+		if err := checkSnapshotHeaders(ctx, snapshots, progress, coveredTo+1, tx); err != nil {
+			return fmt.Errorf("snapshot index progress %d is below snapshot coverage %d; start the node until its index pass completes: %w", progress, coveredTo, err)
 		}
+		return nil
+	}); err != nil || progress >= coveredTo {
+		return err
 	}
+	return db.Update(ctx, func(tx kv.RwTx) error {
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, coveredTo)
+	})
+}
+
+func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots) (bool, uint64, error) {
 	var linked bool
-	gap := coveredTo + 1
+	var gap uint64
 	err := db.View(ctx, func(tx kv.Tx) error {
 		from, to, err := antiquary.CaplinBlockRetireRange(tx, snapshots)
 		if err != nil {
@@ -744,20 +750,27 @@ func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblo
 			linked = true
 			return nil
 		}
+		gap = from
+		previous, err := frozenBlockRootBefore(ctx, snapshots, from)
+		if err != nil {
+			return err
+		}
+		if from != 0 && previous == (common.Hash{}) {
+			return nil
+		}
+		hasPrevious := from != 0
 		cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
 		if err != nil {
 			return err
 		}
 		defer cursor.Close()
 		key, value, err := cursor.Seek(base_encoding.Encode64ToBytes4(from))
-		if err != nil {
-			return err
-		}
-		previous := frozenRoot
-		hasPrevious := hasFrozenSegments
-		for ; key != nil; key, value, err = cursor.Next() {
+		for ; ; key, value, err = cursor.Next() {
 			if err != nil {
 				return err
+			}
+			if key == nil {
+				break
 			}
 			if len(key) != 4 {
 				continue
@@ -765,11 +778,12 @@ func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblo
 			slot := base_encoding.Decode64FromBytes4(key)
 			root := common.BytesToHash(value)
 			if !hasPrevious {
+				if slot != 0 {
+					gap = slot
+					return nil
+				}
 				previous = root
 				hasPrevious = true
-				if slot >= to {
-					break
-				}
 				continue
 			}
 			parent, err := beacon_indicies.ReadParentBlockRoot(tx, root)
@@ -794,6 +808,14 @@ func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblo
 func caplinRetireNeedsWrite(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots) (bool, error) {
 	needsWrite := false
 	err := db.View(ctx, func(tx kv.Tx) error {
+		indexProgress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		if err != nil {
+			return err
+		}
+		if indexProgress < snapshots.BlocksAvailable() {
+			needsWrite = true
+			return nil
+		}
 		from, to, err := antiquary.CaplinBlockRetireRange(tx, snapshots)
 		if err != nil {
 			return err
@@ -803,7 +825,8 @@ func caplinRetireNeedsWrite(ctx context.Context, db kv.RoDB, snapshots *freezebl
 			return nil
 		}
 		coveredTo := snapshots.BlocksAvailable()
-		needsWrite, err = antiquary.CaplinBeaconBlocksBelow(tx, coveredTo+1)
+		firstSlot, found, err := antiquary.CaplinBeaconBlocksFirstSlot(tx)
+		needsWrite = found && firstSlot <= coveredTo
 		if err != nil || needsWrite {
 			return err
 		}
@@ -820,13 +843,27 @@ func caplinRetireNeedsWrite(ctx context.Context, db kv.RoDB, snapshots *freezebl
 	return needsWrite, nil
 }
 
+func mergeCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, dirs datadir.Dirs, writer io.Writer) error {
+	for {
+		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		if result.From == result.To {
+			break
+		}
+		fmt.Fprintf(writer, "merge blocks %d..%d %d files\n", result.From, result.To, result.Files)
+	}
+	return snapshots.RemoveOverlaps(nil)
+}
+
 func caplinBlobDataPresent(ctx context.Context, dirs datadir.Dirs) (bool, error) {
 	path := filepath.Join(dirs.CaplinBlobs, "chaindata")
 	if !fileExists(filepath.Join(path, "mdbx.dat")) {
 		return false, nil
 	}
-	db, err := antiquary.OpenCaplinDuIndexDB(ctx, path, log.Root())
-	if err != nil {
+	db, err := datadirreset.OpenCaplinDB(ctx, path, log.Root(), true)
+	if err != nil || db == nil {
 		return false, err
 	}
 	defer db.Close()
@@ -837,11 +874,11 @@ func caplinBlobDataPresent(ctx context.Context, dirs datadir.Dirs) (bool, error)
 			return err
 		}
 		if slices.Contains(names, kv.BlockRootToKzgCommitments) {
-			hasRows, err := caplinDuTableHasRows(tx, kv.BlockRootToKzgCommitments)
+			key, err := kv.FirstKey(tx, kv.BlockRootToKzgCommitments)
 			if err != nil {
 				return err
 			}
-			present = hasRows
+			present = key != nil
 		}
 		return nil
 	})
@@ -853,7 +890,7 @@ func caplinDuCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "du",
 		Usage:       "show Caplin disk usage; reads files and the index without the datadir lock",
-		Description: "Reads local Caplin files, hot stores, the Caplin index, and a manifest when supplied. It does not write the datadir or take its lock.",
+		Description: "Reads local Caplin files, hot stores, the Caplin index, and a manifest when supplied. It opens the Caplin index read-only without taking the Erigon datadir lock.",
 		Flags: []cli.Flag{
 			&chainFlag,
 			&cliutils.DataDirFlag,
@@ -875,7 +912,7 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	indexDB, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
+	indexDB, err := datadirreset.OpenCaplinDB(ctx, dirs.CaplinIndexing, log.Root(), true)
 	if err != nil {
 		return err
 	}
@@ -906,6 +943,12 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if chainName == "" {
+		if result.HasData() {
+			return errCaplinDuUnknownChain
+		}
+		result.Chain = "unknown"
+	}
 	writer := cmd.Writer
 	if cmd.Bool("json") {
 		return antiquary.FormatCaplinDuJSON(writer, result)
@@ -916,35 +959,42 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 
 func caplinDuChainConfig(ctx context.Context, cmd *cli.Command, dirs datadir.Dirs) (string, *clparams.BeaconChainConfig, error) {
 	chainName := cmd.String(cliutils.ChainFlag.Name)
-	if !cmd.IsSet(cliutils.ChainFlag.Name) {
-		switch {
-		case fileExists(filepath.Join(dirs.Chaindata, "mdbx.dat")):
-			var err error
-			chainName, err = caplinDuChainName(ctx, dirs)
-			if err != nil {
-				return "", nil, err
-			}
-		case caplinDuDataPresent(ctx, dirs):
-			return "", nil, errors.New("caplin data found but chain is unknown; pass --chain")
-		default:
-			return "unknown", nil, nil
+	explicit := cmd.IsSet(cliutils.ChainFlag.Name)
+	if !explicit {
+		var err error
+		chainName, err = caplinDuChainName(ctx, dirs)
+		if err != nil || chainName == "" {
+			return chainName, nil, err
 		}
 	}
+	var beaconConfig *clparams.BeaconChainConfig
+	var err error
 	if chainName == networkname.Dev {
 		path := filepath.Join(dirs.DataDir, "dev-beacon", "config.yaml")
-		beaconConfig, _, err := clparams.CustomConfig(path)
-		return chainName, &beaconConfig, err
+		var config clparams.BeaconChainConfig
+		config, _, err = clparams.CustomConfig(path)
+		if err == nil {
+			beaconConfig = &config
+		}
+	} else {
+		_, beaconConfig, _, err = clparams.GetConfigsByNetworkName(chainName)
 	}
-	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(chainName)
-	return chainName, beaconConfig, err
+	if explicit && err != nil {
+		return chainName, nil, err
+	}
+	return chainName, beaconConfig, nil
 }
 
 func caplinDuChainName(ctx context.Context, dirs datadir.Dirs) (string, error) {
-	if !fileExists(filepath.Join(dirs.Chaindata, "mdbx.dat")) {
-		return "", errors.New("caplin data found but chain is unknown; pass --chain")
+	if _, err := os.Stat(filepath.Join(dirs.Chaindata, "mdbx.dat")); errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
 	}
 	db, err := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).Accede(true).Readonly(true).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).Open(ctx)
+		WithTableCfg(func(tables kv.TableCfg) kv.TableCfg {
+			return kv.TableCfg{kv.HeaderCanonical: tables[kv.HeaderCanonical], kv.ConfigTable: tables[kv.ConfigTable]}
+		}).Open(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -960,7 +1010,7 @@ func caplinDuChainName(ctx context.Context, dirs datadir.Dirs) (string, error) {
 			return err
 		}
 		if cfg == nil || cfg.ChainName == "" {
-			return errors.New("caplin data found but chain is unknown; pass --chain")
+			return errCaplinDuUnknownChain
 		}
 		name = cfg.ChainName
 		return nil
@@ -968,159 +1018,13 @@ func caplinDuChainName(ctx context.Context, dirs datadir.Dirs) (string, error) {
 	return name, err
 }
 
-func caplinDuDataPresent(ctx context.Context, dirs datadir.Dirs) bool {
-	for _, prefix := range []string{"", "caplin"} {
-		dir := filepath.Join(dirs.Snap, prefix)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			name = filepath.ToSlash(filepath.Join(prefix, name))
-			info, _, ok := snaptype.ParseFileName("", name)
-			if ok && (info.Ext == ".seg" || info.Ext == ".idx") {
-				if _, ok := snapshotsync.CaplinFileInfo(name, info); ok {
-					return true
-				}
-			}
-		}
-	}
-	if fileExists(filepath.Join(dirs.CaplinIndexing, "mdbx.dat")) {
-		db, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
-		if err != nil {
-			return true
-		}
-		if db == nil {
-			return false
-		}
-		defer db.Close()
-		var present bool
-		if err := db.View(ctx, func(tx kv.Tx) error {
-			names, err := tx.ListTables()
-			if err != nil {
-				return err
-			}
-			for _, name := range names {
-				hasRows, err := caplinDuTableHasRows(tx, name)
-				if err != nil {
-					return err
-				}
-				if hasRows {
-					present = true
-					break
-				}
-			}
-			return nil
-		}); err != nil {
-			return true
-		}
-		return present
-	}
-	for _, root := range []string{dirs.CaplinBlobs, dirs.CaplinColumnData} {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			bucket, err := strconv.ParseUint(entry.Name(), 10, 64)
-			if err != nil || strconv.FormatUint(bucket, 10) != entry.Name() {
-				continue
-			}
-			if caplinDuCompletedFiles(filepath.Join(root, entry.Name())) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func caplinDuTableHasRows(tx kv.Tx, name string) (bool, error) {
-	key, err := kv.FirstKey(tx, name)
-	return key != nil, err
-}
-
-func caplinDuCompletedFiles(root string) bool {
-	found := false
-	err := fs.WalkDir(os.DirFS(root), ".", func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasPrefix(filepath.Ext(entry.Name()), ".torrent") {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
-			found = true
-			return fs.SkipAll
-		}
-		return nil
-	})
-	return err == nil && found
+func lockCaplinDirs(path string) (datadir.Dirs, func(), error) {
+	dirs := datadir.Open(path)
+	unlock, err := dirs.TryFlock()
+	return dirs, unlock, err
 }
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
-}
-
-func lockCaplinDirs(path string, create bool) (datadir.Dirs, func(), error) {
-	dirs := datadir.Open(path)
-	unlock, err := dirs.TryFlock()
-	if err != nil {
-		return dirs, func() {}, err
-	}
-	if create {
-		dirs = datadir.New(path)
-	}
-	return dirs, unlock, nil
-}
-
-func caplinResetManifest(ctx context.Context, dirs datadir.Dirs, chainName string) (snapcfg.PreverifiedItems, error) {
-	items, err := snapcfg.PreverifiedItemsForDatadir(&dirs, chainName)
-	if err != nil {
-		return nil, err
-	}
-	if len(items) != 0 {
-		return items, nil
-	}
-	if _, err := os.Stat(dirs.PreverifiedPath()); err == nil {
-		return items, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if !caplinResetHasFiles(dirs) {
-		return items, nil
-	}
-	if err := snapcfg.LoadRemotePreverified(ctx, chainName, ""); err != nil {
-		return nil, err
-	}
-	return snapcfg.PreverifiedItemsForDatadir(&dirs, chainName)
-}
-
-func caplinResetHasFiles(dirs datadir.Dirs) bool {
-	for _, root := range []string{dirs.Snap, dirs.SnapCaplin} {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				return true
-			}
-		}
-	}
-	return false
 }

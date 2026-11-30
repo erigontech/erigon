@@ -18,6 +18,8 @@ package antiquary
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -128,9 +130,17 @@ func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	block.Block.Body.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
 	reader := tests.NewMockBlockReader()
 	reader.U[slot] = block
+	emptyBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
+	emptyBlock.Block.Slot = slot + 1
+	reader.U[slot+1] = emptyBlock
 
 	fs := afero.NewMemMapFs()
 	storage := blob_storage.NewBlobStore(db, fs)
+	emptyRoot := common.Hash{byte(slot + 1)}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, slot+1, emptyRoot)
+	}))
+	require.NoError(t, storage.WriteBlobSidecars(t.Context(), emptyRoot, nil))
 	sidecar := &cltypes.BlobSidecar{
 		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
 		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
@@ -152,6 +162,12 @@ func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	count, err := storage.KzgCommitmentsCount(t.Context(), root)
 	require.NoError(t, err)
 	require.Zero(t, count, "the retired sidecars are pruned from the store")
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, emptyRoot[:])
+		require.NoError(t, err)
+		require.Nil(t, row, "the zero-count row is pruned from the store")
+		return nil
+	}))
 }
 
 func TestNodeBlobRetirementChecksDBWhenCaughtUp(t *testing.T) {
@@ -207,8 +223,11 @@ func TestNodeBlobRetirementPrunesOnlyDumpedRange(t *testing.T) {
 	storage := &countingBlobStorage{BlobStorage: baseStorage}
 	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, tests.NewMockBlockReader(), nil, logger, false, false, true, true, nil)
 	require.NoError(t, a.antiquateBlobs())
-	require.Equal(t, 3*int(limit), storage.kzgCalls)
-	require.Zero(t, storage.removedCalls)
+	require.Equal(t, 2*int(limit), storage.kzgCalls)
+	require.Equal(t, int(limit), storage.removedCalls)
+	count, err := baseStorage.KzgCommitmentsCount(t.Context(), root)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), count)
 }
 
 type countingBlobStorage struct {
@@ -227,33 +246,46 @@ func (s *countingBlobStorage) RemoveBlobSidecars(ctx context.Context, slot uint6
 	return s.BlobStorage.RemoveBlobSidecars(ctx, slot, root)
 }
 
-func TestBlobRetirementPruneSweepStartsAtHotSidecars(t *testing.T) {
+func TestBlobRetirementPruneSweepIncludesMetadataBeforeHotSidecars(t *testing.T) {
 	const limit = uint64(snaptype.CaplinMergeLimit)
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
-	for from := uint64(0); from < 3*limit; from += limit {
-		writeBlobSweepSegment(t, dirs, from, from+limit, logger)
-	}
+	writeBlobSweepSegment(t, dirs, 0, limit, logger)
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, logger)
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
-	view := sn.View()
-	require.Len(t, view.BlobSidecars(), 3)
-	view.Close()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	storage := blob_storage_mock_services.NewMockBlobStorage(gomock.NewController(t))
-	storage.EXPECT().EarliestStoredSlot().Return(2*limit, true, nil)
-	var visited uint64
-	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, common.Hash) (uint32, error) {
-		visited++
-		return 0, nil
-	}).Times(int(limit))
-	removed, err := PrunePublishedBlobSidecars(t.Context(), db, storage, sn, nil)
+	storage := NewBlobRetirementStore(db, afero.NewMemMapFs(), nil)
+	metadataRoot, laterRoot := common.Hash{1}, common.Hash{2}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHeaderSlot(tx, metadataRoot, 1); err != nil {
+			return err
+		}
+		return beacon_indicies.MarkRootCanonical(tx, 1, metadataRoot)
+	}))
+	sidecar := &cltypes.BlobSidecar{
+		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: limit}},
+		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+	}
+	for _, name := range []string{"metadata only", "later hot sidecar"} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.BlockRootToKzgCommitments, metadataRoot[:], []byte{1, 0, 0, 0})
+			}))
+			if name == "later hot sidecar" {
+				require.NoError(t, storage.WriteBlobSidecars(t.Context(), laterRoot, []*cltypes.BlobSidecar{sidecar}))
+			}
+			require.NoError(t, PrunePublishedBlobSidecars(t.Context(), db, storage, sn))
+			count, err := storage.KzgCommitmentsCount(t.Context(), metadataRoot)
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+	count, err := storage.KzgCommitmentsCount(t.Context(), laterRoot)
 	require.NoError(t, err)
-	require.Zero(t, removed)
-	require.Equal(t, limit, visited)
+	require.Equal(t, uint32(1), count)
 }
 
 func TestBlobRetirementDoesNotPruneHotSidecarsBelowVisibleSegments(t *testing.T) {
@@ -272,23 +304,91 @@ func TestBlobRetirementDoesNotPruneHotSidecarsBelowVisibleSegments(t *testing.T)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	root := common.Hash{1}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHeaderSlot(tx, root, 0); err != nil {
+			return err
+		}
 		return beacon_indicies.MarkRootCanonical(tx, 0, root)
 	}))
-	storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	storage := NewBlobRetirementStore(db, afero.NewMemMapFs(), nil)
 	sidecar := &cltypes.BlobSidecar{
 		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 0}},
 		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
 	}
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
 
-	_, err := PrunePublishedBlobSidecars(t.Context(), db, storage, sn, nil)
-	require.NoError(t, err)
+	require.NoError(t, PrunePublishedBlobSidecars(t.Context(), db, storage, sn))
 	count, err := storage.KzgCommitmentsCount(t.Context(), root)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), count)
 }
 
-func writeBlobSweepSegment(t *testing.T, dirs datadir.Dirs, from, to uint64, logger log.Logger) {
+type blobPruneCountingDB struct {
+	kv.RwDB
+	writes int
+}
+
+func (db *blobPruneCountingDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
+	db.writes++
+	return db.RwDB.BeginRw(ctx)
+}
+
+func (db *blobPruneCountingDB) Update(ctx context.Context, update func(kv.RwTx) error) error {
+	db.writes++
+	return db.RwDB.Update(ctx, update)
+}
+
+func TestPublishedBlobPruneRerunUsesNoWriteTransaction(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	slots := []uint64{1, 2, limit}
+	sidecars := make([]*cltypes.BlobSidecar, len(slots))
+	for i, slot := range slots {
+		sidecars[i] = &cltypes.BlobSidecar{
+			SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
+			CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+		}
+	}
+	writeBlobSweepSegment(t, dirs, 0, limit, log.New(), sidecars...)
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+	defer sn.Close()
+	require.NoError(t, sn.OpenFolder())
+	index := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blobDB := &blobPruneCountingDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+	storage := NewBlobRetirementStore(blobDB, afero.NewMemMapFs(), nil)
+	roots := make([]common.Hash, len(slots))
+	for i, slot := range slots {
+		root, err := sidecars[i].SignedBlockHeader.Header.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+		require.NoError(t, index.Update(t.Context(), func(tx kv.RwTx) error {
+			if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		}))
+		require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecars[i]}))
+	}
+	blobDB.writes = 0
+	require.NoError(t, PrunePublishedBlobSidecars(t.Context(), index, storage, sn))
+	for i, want := range []uint32{0, 0, 1} {
+		count, err := storage.KzgCommitmentsCount(t.Context(), roots[i])
+		require.NoError(t, err)
+		require.Equal(t, want, count, "slot %d", slots[i])
+	}
+	earliest, found, err := storage.EarliestStoredSlot()
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(limit), earliest)
+	firstWrites := blobDB.writes
+	blobDB.writes = 0
+	require.NoError(t, PrunePublishedBlobSidecars(t.Context(), index, storage, sn))
+	require.Zero(t, blobDB.writes, "a rerun opened write transactions on the blob DB")
+	require.Equal(t, 1, firstWrites, "the prune must batch writes")
+}
+
+func writeBlobSweepSegment(t *testing.T, dirs datadir.Dirs, from, to uint64, logger log.Logger, sidecars ...*cltypes.BlobSidecar) {
 	t.Helper()
 	name := snaptype.BlobSidecars.FileName(version.ZeroVersion, from, to)
 	file, _, ok := snaptype.ParseFileName(dirs.Snap, name)
@@ -296,9 +396,98 @@ func writeBlobSweepSegment(t *testing.T, dirs datadir.Dirs, from, to uint64, log
 	compressor, err := seg.NewCompressor(t.Context(), "blob sweep", file.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	for slot := from; slot < to; slot++ {
-		require.NoError(t, compressor.AddWord(nil))
+		var word []byte
+		for _, sidecar := range sidecars {
+			if sidecar.SignedBlockHeader.Header.Slot == slot {
+				encoded, err := sidecar.EncodeSSZ(nil)
+				require.NoError(t, err)
+				word = append(word, encoded...)
+			}
+		}
+		require.NoError(t, compressor.AddWord(word))
 	}
 	require.NoError(t, compressor.Compress())
 	compressor.Close()
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), file, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, logger))
+}
+
+type failRemoveFs struct {
+	afero.Fs
+	fail string
+}
+
+func (f failRemoveFs) Remove(name string) error {
+	if f.fail != "" && strings.Contains(name, f.fail) {
+		return errors.New("unlink failed")
+	}
+	return f.Fs.Remove(name)
+}
+
+func publishedBlobFixture(t *testing.T, fs afero.Fs, frozen map[uint64]bool, slots ...uint64) (*freezeblocks.CaplinSnapshots, kv.RwDB, *BlobRetirementStore, map[uint64]common.Hash) {
+	t.Helper()
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	sidecars := make(map[uint64]*cltypes.BlobSidecar, len(slots))
+	var inSegment []*cltypes.BlobSidecar
+	for _, slot := range slots {
+		sidecars[slot] = &cltypes.BlobSidecar{
+			SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
+			CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+		}
+		if frozen[slot] {
+			inSegment = append(inSegment, sidecars[slot])
+		}
+	}
+	writeBlobSweepSegment(t, dirs, 0, limit, log.New(), inSegment...)
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	index := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	storage := NewBlobRetirementStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), fs, nil)
+	roots := make(map[uint64]common.Hash, len(slots))
+	for _, slot := range slots {
+		root, err := sidecars[slot].SignedBlockHeader.Header.HashSSZ()
+		require.NoError(t, err)
+		roots[slot] = root
+		require.NoError(t, index.Update(t.Context(), func(tx kv.RwTx) error {
+			if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		}))
+		require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecars[slot]}))
+	}
+	return sn, index, storage, roots
+}
+
+func TestPublishedBlobPruneKeepsSidecarMissingFromSegment(t *testing.T) {
+	sn, index, storage, roots := publishedBlobFixture(t, afero.NewMemMapFs(), map[uint64]bool{2: true}, 1, 2)
+	require.Error(t, PrunePublishedBlobSidecars(t.Context(), index, storage, sn))
+	present, err := storage.BlobSidecarExists(t.Context(), 1, roots[1], 0)
+	require.NoError(t, err)
+	require.True(t, present, "the only copy of the sidecar was removed")
+	count, err := storage.KzgCommitmentsCount(t.Context(), roots[1])
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), count)
+}
+
+func TestPublishedBlobPruneKeepsRowsOnUnlinkError(t *testing.T) {
+	fs := &failRemoveFs{Fs: afero.NewMemMapFs()}
+	sn, index, storage, roots := publishedBlobFixture(t, fs, map[uint64]bool{1: true, 2: true}, 1, 2)
+	fs.fail = roots[2].String()
+	require.Error(t, PrunePublishedBlobSidecars(t.Context(), index, storage, sn))
+	for _, slot := range []uint64{1, 2} {
+		count, err := storage.KzgCommitmentsCount(t.Context(), roots[slot])
+		require.NoError(t, err)
+		require.Equal(t, uint32(1), count, "slot %d lost its count row", slot)
+	}
+	fs.fail = ""
+	require.NoError(t, PrunePublishedBlobSidecars(t.Context(), index, storage, sn))
+	for _, slot := range []uint64{1, 2} {
+		count, err := storage.KzgCommitmentsCount(t.Context(), roots[slot])
+		require.NoError(t, err)
+		require.Zero(t, count)
+	}
 }

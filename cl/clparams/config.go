@@ -49,8 +49,11 @@ type CaplinConfig struct {
 	ArchiveBlocks             bool
 	ArchiveBlobs              bool
 	ArchiveStates             bool
+	blocksRetainedFromSlot    uint64
+	retainedStateHistory      bool
 	RequestedRetention        CaplinRetention
 	RetentionSource           CaplinRetentionSource
+	LegacyRetentionFlags      []string
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
 	// BlobsArchiveFromSlot bounds ArchiveBlobs: blob sidecars are kept from the lower of this
@@ -68,6 +71,7 @@ type CaplinConfig struct {
 	// Increase for DA oracle nodes or rollups that need longer history; decrease only if disk is constrained
 	// and spec compliance for column serving is not required.
 	ColumnKeepSlots uint64
+	archiveColumns  bool
 	// Network related config
 	NetworkId NetworkType
 	// DisableCheckpointSync is optional and is used to disable checkpoint sync used by default in the node
@@ -153,6 +157,17 @@ func (c CaplinConfig) RelayUrlExist() bool {
 	return c.MevRelayUrl != ""
 }
 
+func (c CaplinConfig) BlockRetentionFloor(pruneTo uint64) uint64 {
+	if c.blocksRetainedFromSlot > 0 {
+		return min(c.blocksRetainedFromSlot, pruneTo)
+	}
+	return pruneTo
+}
+
+func (c CaplinConfig) HasStateHistory() bool {
+	return c.ArchiveStates || c.retainedStateHistory
+}
+
 func MinBlobRetentionFloor(fromSlot, serveFloor uint64) uint64 {
 	return min(fromSlot, serveFloor)
 }
@@ -177,7 +192,11 @@ func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, current
 		}
 		return currentSlot - c.ColumnKeepSlots
 	}
-	return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	serveFloor := beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	if c.archiveColumns {
+		return min(c.BlobsArchiveFromSlot, serveFloor)
+	}
+	return serveFloor
 }
 
 type NetworkType int
@@ -1473,6 +1492,8 @@ func hoodiConfig() BeaconChainConfig {
 	cfg.ElectraForkVersion = 0x60000910
 	cfg.FuluForkEpoch = 50688
 	cfg.FuluForkVersion = 0x70000910
+	cfg.GloasForkEpoch = 143616
+	cfg.GloasForkVersion = 0x80000910
 	cfg.TerminalTotalDifficulty = "0"
 	cfg.TerminalBlockHash = [32]byte{}
 	cfg.TerminalBlockHashActivationEpoch = math.MaxUint64
@@ -1492,6 +1513,9 @@ func hoodiConfig() BeaconChainConfig {
 	cfg.BlobSchedule = []BlobParameters{
 		{52480, 15},
 		{54016, 21},
+	}
+	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
+		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
 	}
 
 	cfg.InitializeForkSchedule()
