@@ -184,6 +184,17 @@ func (m *memoryMutationCursor) resolveCursorPriority(memKey, memValue, dbKey, db
 	if err != nil {
 		return nil, nil, err
 	}
+	if t == Dup {
+		// A side with no value left for the key can still have rows at later keys.
+		if dbValue == nil {
+			dbKey, dbValue, err = m.seekOnDb(append(bytes.Clone(memKey), 0))
+		} else if memValue == nil {
+			memKey, memValue, err = m.memCursor.Seek(append(bytes.Clone(dbKey), 0))
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 
 	m.currentDbEntry = cursorEntry{dbKey, dbValue}
 	m.currentMemEntry = cursorEntry{memKey, memValue}
@@ -236,20 +247,14 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 		return m.memCursor.NextDup()
 	}
 
-	// When the moving side has no value left for the key, stay put if the other side has none either;
-	// otherwise move that side on to its next key. Dropping its entry would lose its later keys.
+	// When no side has a value left for the key, stay put as the database cursor does.
 	if m.isPrevFromDb {
 		k, v, err := m.getNextOnDb(Dup)
 		if err != nil {
 			return nil, nil, err
 		}
-		if k == nil {
-			if m.currentMemEntry.value == nil || !bytes.Equal(m.currentMemEntry.key, m.currentPair.key) {
-				return nil, nil, nil
-			}
-			if k, v, err = m.getNextOnDb(Normal); err != nil {
-				return nil, nil, err
-			}
+		if k == nil && (m.currentMemEntry.value == nil || !bytes.Equal(m.currentMemEntry.key, m.currentPair.key)) {
+			return nil, nil, nil
 		}
 		return m.resolveCursorPriority(m.currentMemEntry.key, m.currentMemEntry.value, k, v, Dup)
 	}
@@ -258,13 +263,8 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if memK == nil {
-		if m.currentDbEntry.value == nil || !bytes.Equal(m.currentDbEntry.key, m.currentPair.key) {
-			return nil, nil, nil
-		}
-		if memK, memV, err = m.memCursor.Next(); err != nil {
-			return nil, nil, err
-		}
+	if memK == nil && (m.currentDbEntry.value == nil || !bytes.Equal(m.currentDbEntry.key, m.currentPair.key)) {
+		return nil, nil, nil
 	}
 
 	return m.resolveCursorPriority(memK, memV, m.currentDbEntry.key, m.currentDbEntry.value, Dup)
@@ -276,17 +276,9 @@ func (m *memoryMutationCursor) Seek(seek []byte) ([]byte, []byte, error) {
 		return m.memCursor.Seek(seek)
 	}
 
-	dbKey, dbValue, err := m.cursor.Seek(seek)
+	dbKey, dbValue, err := m.seekOnDb(seek)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	// If the entry is marked as deleted find one that is not
-	if dbKey != nil && m.isEntryDeleted(dbKey, dbValue) {
-		dbKey, dbValue, err = m.getNextOnDb(Normal)
-		if err != nil {
-			return nil, nil, err
-		}
 	}
 
 	memKey, memValue, err := m.memCursor.Seek(seek)
@@ -295,6 +287,14 @@ func (m *memoryMutationCursor) Seek(seek []byte) ([]byte, []byte, error) {
 	}
 
 	return m.resolveCursorPriority(memKey, memValue, dbKey, dbValue, Normal)
+}
+
+func (m *memoryMutationCursor) seekOnDb(seek []byte) ([]byte, []byte, error) {
+	k, v, err := m.cursor.Seek(seek)
+	if err != nil || k == nil || !m.isEntryDeleted(k, v) {
+		return k, v, err
+	}
+	return m.getNextOnDb(Normal)
 }
 
 // Seek move pointer to a key at a certain position.

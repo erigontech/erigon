@@ -915,6 +915,18 @@ func TestNextDupKeepsMemKeyAfterMemRunsOut(t *testing.T) {
 	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "b"}}, []dupPair{{"k", "a"}, {"z", "z"}}), "k=b", "z=z")
 }
 
+func TestNextDupKeepsDbKeyAfterSkippingSamePair(t *testing.T) {
+	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "a"}, {"k", "b"}, {"z", "z"}}, []dupPair{{"k", "b"}}), "k=b", "z=z")
+}
+
+func TestSeekBothRangeKeepsMemKey(t *testing.T) {
+	c := dupCursor(t, newDupBatch(t, []dupPair{{"k", "b"}}, []dupPair{{"z", "z"}}))
+	v, err := c.SeekBothRange([]byte("k"), []byte("a"))
+	require.NoError(t, err)
+	require.Equal(t, "b", string(v))
+	require.Equal(t, "z=z", pairString(c.Next()))
+}
+
 func TestNextDupAfterSeekBothRangeKeepsDbKey(t *testing.T) {
 	c := dupCursor(t, newDupBatch(t, []dupPair{{"k", "b"}, {"z", "z"}}, []dupPair{{"k", "c"}, {"y", "y"}}))
 	v, err := c.SeekBothRange([]byte("k"), []byte("a"))
