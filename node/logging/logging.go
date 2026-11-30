@@ -276,7 +276,8 @@ func initSeparatedLogging(
 		MaxAge:     28, // days
 		Compress:   true,
 	}
-	userLog := log.StreamHandler(lumberjack, dirFormat)
+	userLog, stop := newFileHandler(lumberjack, dirFormat)
+	addFileLogStop(stop)
 
 	mux := log.MultiHandler(consoleHandler, log.LvlFilterHandler(dirLevel, userLog))
 	logger.SetHandler(mux)

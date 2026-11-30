@@ -381,6 +381,7 @@ func StartPProf(address string, metricsMux *http.ServeMux) *http.ServeMux {
 // Exit stops all running profiles, flushing their output to the
 // respective file.
 func Exit() {
+	defer logging.CloseFileLogs()
 	_ = Handler.StopPyroscopeProfiler()
 	_ = Handler.StopCPUProfile()
 	_ = Handler.StopGoTrace()
