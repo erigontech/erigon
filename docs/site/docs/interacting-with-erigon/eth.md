@@ -48,6 +48,8 @@ Methods that execute a call object — among them `eth_call`, `eth_estimateGas`,
 | an empty `blobVersionedHashes` list | from Cancun on | `blob txn must contain at least one blob versioned hash` |
 | a blob versioned hash with the wrong version byte | from Cancun on | `blob txn versioned hash has invalid version byte` |
 
+The `trace_call` family rejects an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, at every fork with `-32602`, before the checks above.
+
 `eth_createAccessList` therefore rejects every request on a block before Berlin, including a plain transfer.
 
 A call object whose `chainId` is not the node's is rejected with `-32602` (`chainId does not match node's`) by `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_callMany`, `debug_traceCall`, `debug_traceCallMany`, `trace_call` and `trace_callMany`. `eth_simulateV1` and `eth_fillTransaction` reject it with `-32000`.
