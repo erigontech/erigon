@@ -805,3 +805,122 @@ func TestTheLastOfSeveralBlocksThisNodeMadeHeadIsReplaced(t *testing.T) {
 		})
 	}
 }
+
+// This node's open block is still at a height the chain has filled with another builder's block, and the chain asks
+// it for the next block with nothing new to add: the seal is the next block on the chain's block, empty.
+func TestASealOnTheChainsBlockAboveAStaleOpenBlockIsTheNextBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			_, staleIn := a.attrs(head, head.Time+2)
+			a.preExec(staleIn, 0, 1)
+
+			theirs, theirsIn := b.attrs(head, head.Time+2)
+			b.preExec(theirsIn, 0, 1)
+			chosen := b.sealBlock(theirs, 2)
+			b.adopt(chosen.Header())
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+			require.NoError(t, err)
+			a.adoptBlock(chosen)
+
+			next, _ := a.attrs(chosen.Header(), chosen.Time()+2)
+			sealed := a.sealBlock(next, 0)
+			require.Equal(t, uint64(2), sealed.NumberU64())
+			require.Equal(t, chosen.Hash(), sealed.ParentHash())
+			require.Zero(t, sealed.GasUsed())
+
+			_, err = insertBlocks(b.ctx, b.m.ExecModule, []*types.Block{sealed})
+			require.NoError(t, err)
+			vr, err := validateChain(b.ctx, b.m.ExecModule, sealed)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+		})
+	}
+}
+
+// The same with nothing open when the chain asks: the block opens on the chain's block, not on this node's lost one.
+func TestASealOnTheChainsBlockWithNothingOpenBuildsOnTheChainsBlock(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+
+	ownParams, ownIn := a.attrs(head, head.Time+2)
+	a.preExec(ownIn, 0, 1)
+	a.seal(ownParams, 2)
+
+	theirs, theirsIn := b.attrs(head, head.Time+4)
+	b.preExec(theirsIn, 0)
+	chosen := b.sealBlock(theirs, 1)
+	b.adopt(chosen.Header())
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+	require.NoError(t, err)
+	a.adoptBlock(chosen)
+
+	next, _ := a.attrs(chosen.Header(), chosen.Time()+2)
+	sealed := a.sealBlock(next, 0)
+	require.Equal(t, uint64(2), sealed.NumberU64())
+	require.Equal(t, chosen.Hash(), sealed.ParentHash())
+
+	_, err = insertBlocks(b.ctx, b.m.ExecModule, []*types.Block{sealed})
+	require.NoError(t, err)
+	vr, err := validateChain(b.ctx, b.m.ExecModule, sealed)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+}
+
+// This node opens the next block on the chain's block while that block's fork choice may still be committing: the block
+// opened carries only its own gas and receipts, not the parent's it executed to reach it.
+func TestABlockOpenedOnAValidatedParentCarriesOnlyItsOwnGas(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+
+	firstParams, firstIn := a.attrs(head, head.Time+2)
+	a.preExec(firstIn, 0)
+	first := a.sealBlock(firstParams, 1)
+	a.adopt(first.Header())
+	require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first}))
+
+	secondParams, secondIn := b.attrs(first.Header(), first.Time()+2)
+	b.preExec(secondIn, 1, 2, 3)
+	second := b.sealBlock(secondParams, 3)
+	b.adopt(second.Header())
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{second})
+	require.NoError(t, err)
+	vr, err := validateChain(a.ctx, a.m.ExecModule, second)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+	ur, err := a.m.ExecModule.UpdateForkChoice(a.ctx, second.Hash(), common.Hash{}, common.Hash{})
+	require.NoError(t, err)
+	t.Logf("fork choice to block 2: status=%v inProgress=%v", ur.Status, ur.UpdateInProgress)
+
+	thirdParams, thirdIn := a.attrs(second.Header(), second.Time()+2)
+	a.preExec(thirdIn)
+	third := a.sealBlock(thirdParams, 0)
+	require.Equal(t, second.Hash(), third.ParentHash())
+	require.Zero(t, third.GasUsed(), "an empty block uses no gas")
+
+	_, err = insertBlocks(b.ctx, b.m.ExecModule, []*types.Block{third})
+	require.NoError(t, err)
+	vr, err = validateChain(b.ctx, b.m.ExecModule, third)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+}

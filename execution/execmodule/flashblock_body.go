@@ -331,13 +331,7 @@ func (e *ExecModule) accumulateFlashblockLocked(ctx context.Context, inputs Flas
 	}
 	// A round at the open block's height on another parent means the chain took a different block below it.
 	if open != 0 && open == inputs.Number && openParent != inputs.Parent {
-		if parent := e.headerByHashLocked(ctx, inputs.Parent); parent != nil {
-			from := parent.Number.Uint64() + 1
-			if sibling := e.sealedAtLocked(ctx, parent.Number.Uint64()); sibling != nil && sibling.Hash() != parent.Hash() {
-				from = parent.Number.Uint64()
-			}
-			e.orphanAboveLocked(parent, from)
-		}
+		e.orphanOntoParentLocked(ctx, inputs.Parent)
 	}
 	e.flash.mu.Lock()
 	if e.flash.num != inputs.Number {

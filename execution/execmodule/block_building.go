@@ -688,6 +688,12 @@ func (e *ExecModule) reconcileForAssembleLocked(ctx context.Context, params *bui
 
 	switch {
 	case !recorded:
+		if frontier := e.frontierHeader.Load(); frontier != nil && frontier.Hash() != params.ParentHash {
+			e.orphanOntoParentLocked(ctx, params.ParentHash)
+		}
+		return openUnderParams(nil)
+	case built.Parent != params.ParentHash:
+		e.orphanOntoParentLocked(ctx, params.ParentHash)
 		return openUnderParams(nil)
 	case executionAttrsMatchParams(built, params):
 		// Only the WITHDRAWALS differ. Alone among the payload attributes they do not affect transaction
@@ -906,6 +912,20 @@ func (e *ExecModule) reanchorFrontierForBlockLocked(ctx context.Context, params 
 // is building that height on parent instead, so they will never be part of the chain. What goes with them is
 // their state, their maintained body and any sealed copy waiting for GetPayload — left behind, the height
 // re-opens into the orphan's state and can never be produced again. Caller holds e.semaphore.
+// orphanOntoParentLocked continues the frontier from parent, dropping what was built above it and this node's own sealed
+// block at parent's height when that is not parent.
+func (e *ExecModule) orphanOntoParentLocked(ctx context.Context, parentHash common.Hash) {
+	parent := e.headerByHashLocked(ctx, parentHash)
+	if parent == nil {
+		return
+	}
+	from := parent.Number.Uint64() + 1
+	if sibling := e.sealedAtLocked(ctx, parent.Number.Uint64()); sibling != nil && sibling.Hash() != parentHash {
+		from = parent.Number.Uint64()
+	}
+	e.orphanAboveLocked(parent, from)
+}
+
 func (e *ExecModule) orphanFromLocked(parent *types.Header) {
 	e.orphanAboveLocked(parent, parent.Number.Uint64()+1)
 }
