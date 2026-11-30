@@ -202,8 +202,8 @@ func (t *Trie) get(origNode Node, key []byte, pos int) (value []byte, gotValue b
 	switch n := origNode.(type) {
 	case nil:
 		return nil, true
-	case ValueNode:
-		return n, true
+	case leafValue:
+		return n.valueBytes(), true
 	case *AccountNode:
 		return t.get(n.Storage, key, pos)
 	case *ShortNode:
@@ -318,16 +318,14 @@ func (t *Trie) insert(origNode Node, key []byte, value Node) (updated bool, newN
 
 func (t *Trie) insertRecursive(origNode Node, key []byte, pos int, value Node) (updated bool, newNode Node) {
 	if len(key) == pos {
-		origN, origNok := origNode.(ValueNode)
-		vn, vnok := value.(ValueNode)
+		origN, origNok := origNode.(leafValue)
+		vn, vnok := value.(leafValue)
 		if origNok && vnok {
-			updated = !bytes.Equal(origN, vn)
-			if updated {
-				newNode = value
-			} else {
-				newNode = origN
+			if bytes.Equal(origN.valueBytes(), vn.valueBytes()) &&
+				origN.isRLPEncoded(t.valueNodesRLPEncoded) == vn.isRLPEncoded(t.valueNodesRLPEncoded) {
+				return false, origNode
 			}
-			return
+			return true, value
 		}
 		origAccN, origNok := origNode.(*AccountNode)
 		vAccN, vnok := value.(*AccountNode)
@@ -635,7 +633,7 @@ func (t *Trie) deleteRecursive(origNode Node, key []byte, keyStart int, preserve
 		}
 		return
 
-	case ValueNode:
+	case leafValue:
 		updated = true
 		newNode = nil
 		return
@@ -818,7 +816,7 @@ func (t *Trie) RLPEncode() ([][]byte, error) {
 			}
 			return nil
 
-		case ValueNode:
+		case leafValue:
 			// Leaf value, nothing to collect
 			return nil
 

@@ -168,7 +168,7 @@ func (h *hasher) hashChildren(original Node, bufOffset int) ([]byte, error) {
 		pos += written
 
 		// Encode value
-		if vn, ok := n.Val.(ValueNode); ok {
+		if vn, ok := n.Val.(leafValue); ok {
 			written, err := h.valueNodeToBuffer(vn, buffer, pos)
 			if err != nil {
 				return nil, err
@@ -240,7 +240,7 @@ func (h *hasher) hashChildren(original Node, bufOffset int) ([]byte, error) {
 			}
 			pos += written
 
-		case ValueNode:
+		case leafValue:
 			written, err := h.valueNodeToBuffer(n, buffer, pos)
 			if err != nil {
 				return nil, err
@@ -256,7 +256,7 @@ func (h *hasher) hashChildren(original Node, bufOffset int) ([]byte, error) {
 
 		return writeRlpPrefix(buffer, pos), nil
 
-	case ValueNode:
+	case leafValue:
 		written, err := h.valueNodeToBuffer(n, buffer, pos)
 		if err != nil {
 			return nil, err
@@ -277,15 +277,14 @@ func (h *hasher) hashChildren(original Node, bufOffset int) ([]byte, error) {
 	return nil, nil
 }
 
-func (h *hasher) valueNodeToBuffer(vn ValueNode, buffer []byte, pos int) (int, error) {
+func (h *hasher) valueNodeToBuffer(vn leafValue, buffer []byte, pos int) (int, error) {
 	h.bw.Setup(buffer, pos)
 
 	var val rlp.RlpSerializable
-
-	if h.valueNodesRlpEncoded {
-		val = rlp.RlpEncodedBytes(vn)
+	if vn.isRLPEncoded(h.valueNodesRlpEncoded) {
+		val = rlp.RlpEncodedBytes(vn.valueBytes())
 	} else {
-		val = rlp.RlpSerializableBytes(vn)
+		val = rlp.RlpSerializableBytes(vn.valueBytes())
 	}
 
 	if err := val.ToDoubleRLP(h.bw, h.prefixBuf[:]); err != nil {

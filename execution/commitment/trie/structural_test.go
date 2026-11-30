@@ -29,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -233,7 +234,7 @@ func TestRetainedEmbeddedLeafValues(t *testing.T) {
 	}{
 		{[]byte{0x10, 0x00}, rlp.RlpSerializableBytes{0x99}},
 		{[]byte{0x10, 0x10}, rlp.RlpEncodedBytes{0x81, 0x99}},
-		{[]byte{0x20}, rlp.RlpEncodedBytes{0x82, 0x12, 0x34}},
+		{[]byte{0x20}, &rlp.RlpEncodedBytes{0x82, 0x12, 0x34}},
 		{[]byte{0x21}, rlp.RlpSerializableBytes{0x12, 0x34}},
 	}
 	hexKeys := make([][]byte, len(leaves))
@@ -249,6 +250,62 @@ func TestRetainedEmbeddedLeafValues(t *testing.T) {
 		got, found := retained.Get(leaf.key)
 		require.True(t, found, "key %x", leaf.key)
 		require.Equal(t, leaf.value.RawBytes(), got, "%T at key %x", leaf.value, leaf.key)
+	}
+
+	wantLeaf, err := rlp.EncodeToBytes([][]byte{{0x30}, {0x81, 0x99}})
+	require.NoError(t, err)
+	for _, leaf := range leaves[:2] {
+		proof, err := retained.Prove(leaf.key, 0, false)
+		require.NoError(t, err)
+		require.NotEmpty(t, proof)
+		require.Equal(t, wantLeaf, proof[len(proof)-1])
+	}
+	retained.Reset()
+	require.Equal(t, hb.rootHash(), retained.Hash())
+}
+
+func TestRetainedMixedLeafEncoding(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x99}, 40)
+	encoded, err := rlp.EncodeToBytes(raw)
+	require.NoError(t, err)
+	keys := [][]byte{{0x10}, {0x20}}
+	hexKeys := common.SliceMap(keys, nibbles.KeybytesToHex)
+	values := []rlp.RlpSerializable{rlp.RlpSerializableBytes(raw), rlp.RlpEncodedBytes(encoded)}
+	// go-ethereum's StackTrie stores the same encoded value at both keys.
+	wantRoot := common.HexToHash("c813394cafd121f39e179070b9f11e8656ac44596f9512e9ce5db7184adeadcc")
+	for _, tc := range []struct {
+		name    string
+		newTrie func(Node) *Trie
+	}{
+		{"raw default", NewInMemoryTrie},
+		{"encoded default", NewInMemoryTrieRLPEncoded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hb := NewHashBuilder(false)
+			genStructStepsOver(t, hb, retainAll, nil, hexKeys, func(i int) GenStructStepData {
+				return &GenStructStepLeafData{Value: values[i]}
+			}, nil)
+			require.Equal(t, wantRoot, hb.rootHash())
+			retained := tc.newTrie(hb.root())
+			for _, key := range keys {
+				proof, err := retained.Prove(key, 0, false)
+				require.NoError(t, err)
+				nodes, used, err := proofMap(common.SliceMap(proof, func(b []byte) hexutil.Bytes { return b }))
+				require.NoError(t, err)
+				got, err := verifyProof(wantRoot, key, nodes, used)
+				require.NoError(t, err)
+				require.Equal(t, encoded, got)
+			}
+			retained.Reset()
+			require.Equal(t, wantRoot, retained.Hash())
+
+			updated := tc.newTrie(nil)
+			for i, key := range keys {
+				updated.Update(key, values[i].RawBytes())
+				retained.Update(key, values[i].RawBytes())
+			}
+			require.Equal(t, updated.Hash(), retained.Hash())
+		})
 	}
 }
 
