@@ -52,15 +52,16 @@ func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 		}
 		previousTimeMs = f.timeMs.Load()
 	}
-	last := f.slotAtTimeMs(timeMs)
-	for slot := f.slotAtTimeMs(previousTimeMs) + 1; slot <= last; slot++ {
-		// Deferred slots run first, so the slot-start work keeps its order.
-		if f.deferredSlotStarts.active() || !f.mu.TryLock() {
-			f.deferSlotStarts(slot, last)
-			return
-		}
-		f.runSlotStartLocked(slot)
+	first, last := f.slotAtTimeMs(previousTimeMs)+1, f.slotAtTimeMs(timeMs)
+	if first > last {
+		return
 	}
+	// Deferred slots run first, so the slot-start work keeps its order.
+	if f.deferredSlotStarts.active() || !f.mu.TryLock() {
+		f.deferSlotStarts(first, last)
+		return
+	}
+	f.runSlotStartsLocked(first, last)
 }
 
 // deferredSlotStarts holds the slot starts whose work waits for f.mu, and whether a worker runs them.
@@ -136,10 +137,13 @@ func (f *ForkChoiceStore) runDeferredSlotStartsLocked(stopWorker bool) bool {
 	return ok
 }
 
-// runSlotStartLocked runs the slot-start work with f.mu held, and releases it. It takes the queued work before it
+// runSlotStartsLocked runs the slot-start work of the slots from..through with f.mu held, and releases it. It sends
+// the queued work once, after all slots: a send can wait on a stalled subscriber. It takes that work before it
 // releases f.mu, so the ticker does not wait for f.mu again to send it.
-func (f *ForkChoiceStore) runSlotStartLocked(currentSlot uint64) {
-	f.slotStartWorkLocked(currentSlot)
+func (f *ForkChoiceStore) runSlotStartsLocked(from, through uint64) {
+	for slot := from; slot <= through; slot++ {
+		f.slotStartWorkLocked(slot)
+	}
 	work := f.takeQueuedWorkLocked()
 	f.mu.Unlock()
 	f.runQueuedWork(work)

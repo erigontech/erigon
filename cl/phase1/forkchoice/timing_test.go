@@ -512,6 +512,32 @@ func TestGetHeadRunsTheDeferredSlotStartFirst(t *testing.T) {
 	require.False(t, d.hasPending())
 }
 
+// A tick that crosses several slots runs all their slot-start work before it sends the queued events, so a stalled
+// event subscriber does not hold back the later slot starts.
+func TestTickAcrossSlotsRunsEverySlotStartBeforeItSendsEvents(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	f.OnTick(slotStartTimeMs(f, epochStart-2))
+	release := make(chan struct{})
+	defer close(release)
+	sending := make(chan struct{})
+	f.mu.Lock()
+	f.queueEmit(func() {
+		close(sending)
+		<-release
+	})
+	f.mu.Unlock()
+
+	go f.OnTick(slotStartTimeMs(f, epochStart) + 1)
+	awaitSignal(t, sending, "the tick to send the stuck event")
+	f.OnTick(slotStartTimeMs(f, epochStart) + 500)
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.checkpointPromotionEpoch == f.computeEpochAtSlot(epochStart)
+	}, time.Second, time.Millisecond, "the epoch start must run while the event of an earlier slot is stuck")
+}
+
 // TryGetHeadNode leaves a deferred slot start to the worker: an epoch-start promotion can wait for checkpointStatesMu.
 func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
 	f, _ := importParent(t, nil)
@@ -1023,5 +1049,5 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 // runSlotStart runs the slot-start work of currentSlot without advancing the time.
 func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 	f.mu.Lock()
-	f.runSlotStartLocked(currentSlot)
+	f.runSlotStartsLocked(currentSlot, currentSlot)
 }
