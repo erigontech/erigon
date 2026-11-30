@@ -32,6 +32,10 @@ import (
 // hold, and refuses everything else rather than approximating it — a digest
 // taken over a near-miss is silently wrong, which is the one failure this
 // package cannot tolerate.
+//
+// Numbers are refused in both directions. Quantities are 0x-prefixed hex
+// strings here, as in the chains' own genesis files, so nothing can be
+// produced that ParseGenesis would then have to reject.
 func Canonical(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := writeCanonical(&buf, v); err != nil {
@@ -48,12 +52,6 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		buf.WriteString(strconv.FormatBool(t))
 	case string:
 		return writeCanonicalString(buf, t)
-	case int:
-		buf.WriteString(strconv.FormatInt(int64(t), 10))
-	case int64:
-		buf.WriteString(strconv.FormatInt(t, 10))
-	case uint64:
-		buf.WriteString(strconv.FormatUint(t, 10))
 	case []any:
 		buf.WriteByte('[')
 		for i, el := range t {

@@ -145,3 +145,25 @@ func TestChainGenesis_SurvivesARoundTripThroughBytes(t *testing.T) {
 	require.NoError(t, VerifyChainGenesis(parsed.Doc))
 	require.Equal(t, uint64(4118658), parsed.ChainRef().ForkedFrom.AtBlock)
 }
+
+// Quantities follow the convention the chain's own genesis files use: a
+// 0x-prefixed hex string, never a bare JSON number.
+func TestChainGenesis_QuantitiesAreHexStrings(t *testing.T) {
+	p := hoodiParams()
+	p.Chain.ForkedFrom = &ForkRef{SCID: "parent", AtBlock: 4118658}
+	g, err := NewChainGenesis(p)
+	require.NoError(t, err)
+
+	raw, err := Canonical(g.Doc)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"atBlock":"0x3ed882"`)
+}
+
+// A bare JSON number cannot be re-serialised to the bytes it arrived as - 1e3
+// and 1000 are the same value and different documents - so a digest over our
+// rendering of it would be a digest over something nobody else produced.
+func TestChainGenesis_RefusesADocumentCarryingBareNumbers(t *testing.T) {
+	_, err := ParseGenesis([]byte(`{"parameters":{"scid":"x"},"state":{"n":1000}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "hex")
+}

@@ -155,6 +155,24 @@ identity — so the signing key can be online without putting the identity at
 risk. Reserve the binding set for hosts that genuinely are **one** publisher
 and need to be indistinguishable; use delegation whenever they are several.
 
+### 2.4 Quantities are hex strings, as in the chains' own genesis files
+
+Documents are JSON so they stay human-readable, and quantities follow the
+convention the chains already use for exactly this: a `0x`-prefixed hex string,
+as `nonce`, `timestamp`, `gasLimit`, `difficulty` and `balance` are written in
+every genesis file. Plain JSON numbers appear only for small fork-activation
+blocks in chain config, and nothing here is that.
+
+The reason is sharper than consistency. A document is hashed, so it has to
+re-serialise to the bytes it arrived as, and **a bare JSON number cannot**:
+`1e3` and `1000` are the same value and different documents, and anything above
+2^53 does not survive a parse at all. Hex strings remove the hazard rather than
+handle it — there is no number for a parser to reinterpret.
+
+It is refused in **both** directions: a canonicaliser that accepts an integer
+could produce a document the parser would then have to reject, and a format
+whose two ends disagree is worse than one that is merely strict.
+
 ## 3. The log
 
 An append-only sequence of entries. Entry *n* is authorised by entry *n−1*;

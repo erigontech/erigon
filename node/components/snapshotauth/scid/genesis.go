@@ -28,6 +28,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 )
 
 const (
@@ -91,16 +92,22 @@ func NewChainGenesis(p GenesisParams) (*Genesis, error) {
 
 // ParseGenesis reads a genesis document from the bytes it arrived as.
 //
-// JSON numbers decode as float64 by default, which Canonical refuses, so a
-// received document would be unverifiable. Integers are recovered here instead.
+// Quantities in these documents are 0x-prefixed hex strings, the convention
+// the chains' own genesis files use. A bare JSON number is refused: 1e3 and
+// 1000 are the same value and different documents, so nothing can re-serialise
+// one to the bytes it arrived as, and a digest over our rendering of it would
+// be a digest over something nobody else produced.
 func ParseGenesis(raw []byte) (*Genesis, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var any0 any
-	if err := dec.Decode(&any0); err != nil {
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
 		return nil, fmt.Errorf("chain genesis: %w", err)
 	}
-	doc, ok := numbersToIntegers(any0).(map[string]any)
+	if err := refuseBareNumbers(parsed, "document"); err != nil {
+		return nil, err
+	}
+	doc, ok := parsed.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("chain genesis: document is not an object")
 	}
@@ -111,27 +118,24 @@ func ParseGenesis(raw []byte) (*Genesis, error) {
 	return &Genesis{SCID: id, DID: didPrefix + id, Doc: doc}, nil
 }
 
-func numbersToIntegers(v any) any {
+func refuseBareNumbers(v any, path string) error {
 	switch t := v.(type) {
 	case json.Number:
-		n, err := t.Int64()
-		if err != nil {
-			return t.String()
-		}
-		return uint64(n)
+		return fmt.Errorf("chain genesis: %s carries the bare number %s; quantities are 0x-prefixed hex strings", path, t.String())
 	case []any:
 		for i, el := range t {
-			t[i] = numbersToIntegers(el)
+			if err := refuseBareNumbers(el, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
 		}
-		return t
 	case map[string]any:
 		for k, el := range t {
-			t[k] = numbersToIntegers(el)
+			if err := refuseBareNumbers(el, path+"."+k); err != nil {
+				return err
+			}
 		}
-		return t
-	default:
-		return v
 	}
+	return nil
 }
 
 // VerifyChainGenesis checks that a document's identifier is the hash of the
@@ -165,7 +169,8 @@ func (g *Genesis) ChainRef() ChainRef {
 	ref := ChainRef{Name: name, GenesisHash: common.HexToHash(gh)}
 	if from, ok := chain["forkedFrom"].(map[string]any); ok {
 		parentSCID, _ := from["scid"].(string)
-		at, _ := from["atBlock"].(uint64)
+		atHex, _ := from["atBlock"].(string)
+		at, _ := hexutil.DecodeUint64(atHex)
 		ph, _ := from["parentHash"].(string)
 		ref.ForkedFrom = &ForkRef{SCID: parentSCID, AtBlock: at, ParentHash: common.HexToHash(ph)}
 	}
@@ -180,7 +185,7 @@ func genesisDoc(p GenesisParams, id string) map[string]any {
 	if f := p.Chain.ForkedFrom; f != nil {
 		chain["forkedFrom"] = map[string]any{
 			"scid":       f.SCID,
-			"atBlock":    f.AtBlock,
+			"atBlock":    hexutil.EncodeUint64(f.AtBlock),
 			"parentHash": f.ParentHash.Hex(),
 		}
 	}

@@ -53,6 +53,7 @@ func TestCanonical_EscapesWhatJSONRequires(t *testing.T) {
 func TestCanonical_RefusesWhatItCannotCanonicalise(t *testing.T) {
 	for name, v := range map[string]any{
 		"float":         map[string]any{"k": 1.5},
+		"integer":       map[string]any{"k": 1000},
 		"non-ascii key": map[string]any{"é": "1"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -62,8 +63,8 @@ func TestCanonical_RefusesWhatItCannotCanonicalise(t *testing.T) {
 	}
 }
 
-func TestCanonical_AcceptsIntegersAndBools(t *testing.T) {
-	got, err := Canonical(map[string]any{"n": 42, "t": true, "z": nil})
+func TestCanonical_AcceptsBoolsAndNull(t *testing.T) {
+	got, err := Canonical(map[string]any{"t": true, "z": nil})
 	require.NoError(t, err)
-	require.Equal(t, `{"n":42,"t":true,"z":null}`, string(got))
+	require.Equal(t, `{"t":true,"z":null}`, string(got))
 }
