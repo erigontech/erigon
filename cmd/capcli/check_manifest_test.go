@@ -133,7 +133,7 @@ func TestManifestNestedCoverage(t *testing.T) {
 		{Family: "beacon_blocks", From: 20, To: 30},
 		{Family: "beacon_blocks", From: 50, To: 100},
 	}
-	if err != nil || len(report.Gaps) != 0 || !slices.Equal(report.Overlaps, want) {
+	if err == nil || len(report.Gaps) != 0 || !slices.Equal(report.Overlaps, want) {
 		t.Fatalf("continuous blocks: gaps=%v overlaps=%v err=%v", report.Gaps, report.Overlaps, err)
 	}
 }
@@ -298,4 +298,13 @@ func TestManifestIgnoresNonCaplinFiles(t *testing.T) {
 	)...)
 	require.NoError(t, err)
 	require.Equal(t, []string{"caplin/v1.1-000000-000100-BlockProposers.seg"}, report.Unregistered)
+}
+
+func TestManifestPartialOverlapInvalid(t *testing.T) {
+	report, err := runManifestReview(t, slices.Concat(
+		manifestPair(snaptype.BeaconBlocks, 0, 100), manifestPair(snaptype.BeaconBlocks, 50, 150),
+		manifestPair(snaptype.StateEvents, 0, 150),
+	)...)
+	require.Len(t, report.Overlaps, 1)
+	require.Error(t, err)
 }

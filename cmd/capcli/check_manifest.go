@@ -80,6 +80,7 @@ type caplinManifestReport struct {
 	Unregistered          []string                        `json:"unregistered"`
 	Unpaired              []string                        `json:"unpaired"`
 	MissingRequired       []string                        `json:"missing_required"`
+	partialOverlap        bool
 }
 
 func caplinCheckManifestCommand() *cli.Command {
@@ -135,15 +136,14 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 	groups := make(map[caplinManifestGroupKey]*caplinManifestGroup)
 	pairs := make(map[caplinManifestPairKey][]string)
 	for _, item := range items {
-		name := item.Name
-		info, _, _ := snaptype.ParseFileName("", name)
+		info, _, _ := snaptype.ParseFileName("", item.Name)
 		if info.Ext != ".seg" && info.Ext != ".idx" {
 			continue
 		}
-		file, ok := snapshotsync.CaplinFileInfo(name, info)
+		file, ok := snapshotsync.CaplinFileInfo(item.Name, info)
 		isIndex := info.Ext == ".idx"
 		if !ok || info.Type == nil && !isIndex {
-			if info.Type == nil && strings.HasPrefix(name, "caplin/") {
+			if info.Type == nil && strings.HasPrefix(item.Name, "caplin/") {
 				report.Unregistered = append(report.Unregistered, item.Name)
 			}
 			continue
@@ -162,7 +162,7 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 		if !isIndex {
 			pair.indexName = info.Type.Indexes()[0].Name
 		}
-		pairs[pair] = append(pairs[pair], name)
+		pairs[pair] = append(pairs[pair], item.Name)
 		key := caplinManifestGroupKey{family: file.Family, table: table}
 		group := groups[key]
 		if group == nil {
@@ -213,6 +213,13 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 		}
 		for _, overlap := range scan.Overlaps {
 			report.Overlaps = append(report.Overlaps, caplinManifestRange{Family: group.Family, Table: group.Table, From: overlap.From, To: overlap.To})
+		}
+		sorted := slices.Clone(group.ranges)
+		slices.SortFunc(sorted, func(a, b snapshotsync.CaplinRange) int {
+			return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
+		})
+		if len(snapshotsync.ScanCaplinRanges(slices.Compact(sorted)).Overlaps) != 0 {
+			report.partialOverlap = true
 		}
 		if group.Family == "beacon_state" {
 			stateGroups = append(stateGroups, group)
@@ -270,7 +277,6 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 	var commonBoundary string
 	commonParts := []string{}
 	commonCount := 0
-	commonSet := false
 	for _, group := range groups {
 		if groupEnds[group.Table] != commonEnd {
 			continue
@@ -278,8 +284,8 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 		value := strings.Join(groupBoundaries[group.Table], ",")
 		signatures[value]++
 		count := signatures[value]
-		if !commonSet || count > commonCount || count == commonCount && value < commonBoundary {
-			commonBoundary, commonCount, commonParts, commonSet = value, count, groupBoundaries[group.Table], true
+		if commonCount == 0 || count > commonCount || count == commonCount && value < commonBoundary {
+			commonBoundary, commonCount, commonParts = value, count, groupBoundaries[group.Table]
 		}
 	}
 	for _, group := range groups {
@@ -300,7 +306,7 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 }
 
 func (r caplinManifestReport) invalid() bool {
-	if len(r.Gaps) != 0 || len(r.Malformed) != 0 || len(r.Unpaired) != 0 || len(r.MissingRequired) != 0 {
+	if len(r.Gaps) != 0 || r.partialOverlap || len(r.Malformed) != 0 || len(r.Unpaired) != 0 || len(r.MissingRequired) != 0 {
 		return true
 	}
 	for _, difference := range r.StateTableDifferences {
