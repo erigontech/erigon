@@ -66,7 +66,7 @@ we need **two** of them kept apart:
 | Relationship | Key | Claim |
 |---|---|---|
 | authority / `updateKeys` | the identity's authority set | may **extend the log** |
-| network binding | the node's devp2p key | **this ENR is me** |
+| network binding | the devp2p keys serving this identity (§2.2) | **this ENR is me** |
 
 They are different claims and must not be the same slot. A key that can extend
 the log can rewrite the identity; a key that merely says "this peer is that
@@ -91,6 +91,69 @@ delegation issued to the identity carried over. And it runs the other way too
 node, so whoever holds it is the node, permanently. Once the document names
 the binding, the identity can name a different key and the thief is left
 holding an ENR that resolves to nothing.
+
+### 2.2 The binding is a set — a node joins without losing the audit trail
+
+The network binding names a **set** of node keys, not one. Several hosts can
+then serve one publisher identity, each holding its **own** devp2p key. A new
+node joining is an entry adding its key to that set: *"I am in the ENR set for
+this SCID."*
+
+This is the multi-region case the 2026-05-04 design reached for and got wrong.
+Its Tier 3 ran several publisher instances "using the same KMS-backed key" —
+one private key copied across hosts, so a single compromise is every host and
+no host can be revoked alone. A binding set gets the same availability with
+per-host keys and per-host revocation.
+
+**The audit trail is the point, and it comes from the log being append-only.**
+Every membership change carries a signer and a position, so "which node keys
+were this identity at time T" is always answerable. That is what makes the
+HEAD/issuance split (§7) pay a second time:
+
+- *May this peer advertise now?* → **HEAD**. A removed node stops immediately.
+- *Was it part of the identity when it published that manifest?* → **at
+  issuance**. Removing a node does not retroactively void what it published
+  while it was in, and adding one does not retroactively legitimise what it
+  published before.
+
+Two consequences worth stating:
+
+- **A fleet is one voter.** Every host under one SCID counts once, which is
+  the honest answer and removes any gain from running more of them.
+- **Scaling the fleet stops being a trust event.** Adding a publisher host
+  today means a new key, a new delegation, and consumers learning about it.
+  Added to the binding set, nothing downstream changes — the SCID is already
+  trusted.
+
+⚠️ **Removal is from-now; repudiation needs a date.** If a node key turns out
+to have been stolen before anyone noticed, dropping it at HEAD leaves its
+past advertisements valid under at-issuance resolution. Saying "this binding
+was invalid from T" is a different statement and the log needs a way to carry
+it (§10).
+
+### 2.3 Updating the document needs a private key, and that decides where it lives
+
+Appending an entry is key-gated: it takes a current authority key to sign, and
+with pre-rotation on (§4.1) the pre-committed successor has to be in hand too.
+A node **cannot admit itself** — some holder of an authority key signs it in.
+
+That makes update frequency an architectural question, not an ops detail:
+
+| | Authority key | Cost |
+|---|---|---|
+| **Ceremony** — cold key, offline or HSM | safe | every fleet change is a scheduled act |
+| **Online operations key** | fast | that key can also evict everyone and rewrite the identity |
+
+Any-of-n gives no middle ground: every member of the authority set is
+full-power, so there is no "may only touch the network binding" authority to
+delegate (§4.3 — a set member is a holder, never a narrowed one).
+
+**So prefer the third option, which the model already has.** Give each node its
+own SCID and have the org's identity *delegate* to it by UCAN (§5). Issuing a
+UCAN is also key-gated, but a UCAN is a leaf credential — it cannot rewrite an
+identity — so the signing key can be online without putting the identity at
+risk. Reserve the binding set for hosts that genuinely are **one** publisher
+and need to be indistinguishable; use delegation whenever they are several.
 
 ## 3. The log
 
@@ -491,10 +554,13 @@ it.
 4. ~~Does the dedup rule apply to the floor only, or also to `N_authorised`?~~
    **Resolved**: both. Membership is a set of SCIDs (§5.4), deduped by §5.5 —
    the two numbers are one population seen from two ends.
-5. **How an ENR key rotation is recorded** — an entry updating the network
+5. **How a binding is repudiated from a past date** (§2.2), as distinct from
+   removed at HEAD — needed when a node key turns out to have been stolen
+   before it was noticed.
+6. **How an ENR key rotation is recorded** — an entry updating the network
    binding, and what a consumer does with in-flight connections to the old
    key while it catches up to the new entry.
-6. **ENR headroom.** `ChainToml` is already eight fields against a 300-byte
+7. **ENR headroom.** `ChainToml` is already eight fields against a 300-byte
    record budget. Measure what is left before spending 32 bytes of it on the
    SCID (§8.1); if it does not fit, the SCID moves to its own ENR entry
    rather than displacing manifest fields.
