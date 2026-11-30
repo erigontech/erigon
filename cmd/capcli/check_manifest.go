@@ -42,6 +42,7 @@ type caplinManifestGroup struct {
 	LargestFile string `json:"largest_file"`
 	LargestSpan uint64 `json:"largest_span"`
 	ranges      []snapshotsync.CaplinRange
+	unique      []snapshotsync.CaplinRange
 }
 
 type caplinManifestGroupKey struct {
@@ -214,11 +215,12 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 		for _, overlap := range scan.Overlaps {
 			report.Overlaps = append(report.Overlaps, caplinManifestRange{Family: group.Family, Table: group.Table, From: overlap.From, To: overlap.To})
 		}
-		sorted := slices.Clone(group.ranges)
-		slices.SortFunc(sorted, func(a, b snapshotsync.CaplinRange) int {
+		group.unique = slices.Clone(group.ranges)
+		slices.SortFunc(group.unique, func(a, b snapshotsync.CaplinRange) int {
 			return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
 		})
-		if len(snapshotsync.ScanCaplinRanges(slices.Compact(sorted)).Overlaps) != 0 {
+		group.unique = slices.Compact(group.unique)
+		if len(snapshotsync.ScanCaplinRanges(group.unique).Overlaps) != 0 {
 			report.partialOverlap = true
 		}
 		if group.Family == "beacon_state" {
@@ -249,15 +251,9 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 	groupEnds := make(map[string]uint64, len(groups))
 	groupBoundaries := make(map[string][]string, len(groups))
 	for _, group := range groups {
-		slices.SortFunc(group.ranges, func(a, b snapshotsync.CaplinRange) int {
-			return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
-		})
-		parts := make([]string, 0, len(group.ranges))
+		parts := make([]string, 0, len(group.unique))
 		end := uint64(0)
-		for i, item := range group.ranges {
-			if i > 0 && item == group.ranges[i-1] {
-				continue
-			}
+		for _, item := range group.unique {
 			parts = append(parts, fmt.Sprintf("%d..%d", item.From, item.To))
 			end = max(end, item.To)
 		}
