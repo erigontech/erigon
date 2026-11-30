@@ -44,8 +44,8 @@ var errCaplinDuUnknownChain = errors.New("caplin data found but chain is unknown
 func segCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "seg",
-		Usage:       "inspect and manage snapshot segments",
-		Description: "Read and manage Caplin snapshot files and retention metadata. Read-only commands do not take the datadir lock; commands that write segments, the index, or the stored regime take it.",
+		Usage:       "show Caplin disk usage",
+		Description: "Use du to show the size of local Caplin snapshots, hot stores, and the Caplin index.",
 		Commands:    []*cli.Command{caplinDuCommand()},
 	}
 }

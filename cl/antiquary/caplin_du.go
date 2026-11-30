@@ -65,10 +65,11 @@ type CaplinDuResult struct {
 	TotalBytes           uint64                          `json:"total_bytes"`
 	Estimates            []CaplinDuEstimate              `json:"estimates"`
 	EstimatesUnavailable bool                            `json:"estimates_unavailable,omitempty"`
+	hasLocalStoreData    bool
 }
 
 func (result CaplinDuResult) HasData() bool {
-	return result.RegimeStored || result.TotalBytes > result.MDBX.Bytes ||
+	return result.RegimeStored || result.hasLocalStoreData ||
 		slices.ContainsFunc(result.Rows, func(row CaplinDuRow) bool { return row.HasData }) ||
 		slices.ContainsFunc(result.MDBX.Tables, func(table CaplinDuTable) bool { return table.Bytes > 0 })
 }
@@ -118,7 +119,7 @@ type caplinDuSpan struct {
 }
 
 func OpenCaplinDuIndexDB(ctx context.Context, dir string, logger log.Logger) (kv.RwDB, error) {
-	return datadirreset.OpenCaplinDB(ctx, dir, logger, true)
+	return datadirreset.OpenCaplinDB(ctx, dir, logger)
 }
 
 func CollectCaplinDu(ctx context.Context, req CaplinDuRequest) (CaplinDuResult, error) {
@@ -157,6 +158,7 @@ func CollectCaplinDu(ctx context.Context, req CaplinDuRequest) (CaplinDuResult, 
 	err = errors.Join(err, blobIndexErr)
 	for _, root := range []string{req.Dirs.CaplinLatest, req.Dirs.CaplinHistory, req.Dirs.CaplinGenesis} {
 		bytes, _, sizeErr := caplinDuDirectoryStats(root, filepath.WalkDir, false)
+		result.hasLocalStoreData = result.hasLocalStoreData || bytes > 0
 		result.TotalBytes += bytes
 		err = errors.Join(err, sizeErr)
 	}
@@ -307,14 +309,6 @@ func caplinDuHotSpan(root string) (caplinDuSpan, error) {
 		}
 	}
 	return result, nil
-}
-
-func CaplinDuOldestHotSlot(root string) (clparams.StoredSlot, error) {
-	span, err := caplinDuHotSpan(root)
-	if err != nil {
-		return clparams.StoredSlot{}, err
-	}
-	return clparams.StoredSlot{Slot: span.from, Holds: span.has}, nil
 }
 
 func caplinDuDirectoryStats(root string, walkDir func(string, fs.WalkDirFunc) error, skipIncomplete bool) (uint64, int, error) {

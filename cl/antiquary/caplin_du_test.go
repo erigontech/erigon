@@ -161,6 +161,24 @@ func TestDuCanonicalSlotZero(t *testing.T) {
 	require.Zero(t, result.Rows[1].ToSlot)
 }
 
+func TestDuEmptyDBFilesDoNotImplyData(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	indexDB := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer indexDB.Close()
+	blobIndexDir := filepath.Join(dirs.CaplinBlobs, "chaindata")
+	blobIndexDB := openCaplinDuDB(t, blobIndexDir)
+	defer blobIndexDB.Close()
+	blobIndexFile, err := os.Stat(filepath.Join(blobIndexDir, "mdbx.dat"))
+	require.NoError(t, err)
+	require.Positive(t, blobIndexFile.Size())
+
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: indexDB})
+	require.NoError(t, err)
+	require.Positive(t, result.MDBX.Bytes)
+	require.Equal(t, result.MDBX.Bytes+uint64(blobIndexFile.Size()), result.TotalBytes)
+	require.False(t, result.HasData())
+}
+
 func TestDuTotalCountsLocalStores(t *testing.T) {
 	for _, name := range []string{"blob index", "latest", "history", "genesis"} {
 		t.Run(name, func(t *testing.T) {
@@ -179,6 +197,7 @@ func TestDuTotalCountsLocalStores(t *testing.T) {
 			result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs})
 			require.NoError(t, err)
 			require.Equal(t, uint64(11), result.TotalBytes)
+			require.Equal(t, name != "blob index", result.HasData())
 		})
 	}
 }

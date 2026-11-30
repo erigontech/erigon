@@ -47,6 +47,14 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 )
 
+func TestSegHelpDescribesDu(t *testing.T) {
+	var output bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &output, ErrWriter: &output}
+	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "--help"}))
+	require.Contains(t, output.String(), "Use du to show the size of local Caplin snapshots, hot stores, and the Caplin index.")
+	require.Contains(t, output.String(), "capcli seg - show Caplin disk usage")
+}
+
 func TestSegDuCommand(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)

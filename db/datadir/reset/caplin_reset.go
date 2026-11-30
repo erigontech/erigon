@@ -28,7 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 )
 
-func OpenCaplinDB(ctx context.Context, path string, logger log.Logger, readonly bool) (kv.RwDB, error) {
+func OpenCaplinDB(ctx context.Context, path string, logger log.Logger) (kv.RwDB, error) {
 	if _, err := os.Stat(filepath.Join(path, "mdbx.dat")); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
@@ -48,9 +48,7 @@ func OpenCaplinDB(ctx context.Context, path string, logger log.Logger, readonly 
 		}
 		tables = make(kv.TableCfg, len(names))
 		for _, name := range names {
-			if cfg, ok := kv.ChaindataTablesCfg[name]; ok || readonly {
-				tables[name] = cfg
-			}
+			tables[name] = kv.ChaindataTablesCfg[name]
 		}
 		return nil
 	})
@@ -58,6 +56,6 @@ func OpenCaplinDB(ctx context.Context, path string, logger log.Logger, readonly 
 	if err != nil {
 		return nil, err
 	}
-	return mdbx.New(dbcfg.CaplinDB, logger).Path(path).Accede(true).Readonly(readonly).
+	return mdbx.New(dbcfg.CaplinDB, logger).Path(path).Accede(true).Readonly(true).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return tables }).Open(ctx)
 }
