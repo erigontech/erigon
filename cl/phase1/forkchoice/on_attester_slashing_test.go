@@ -1,0 +1,139 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package forkchoice
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/common"
+)
+
+type slashingStateGraph struct {
+	fork_graph.ForkGraph
+	current func() *state.CachingBeaconState
+}
+
+func (g slashingStateGraph) CurrentStateLocked(common.Hash) *state.CachingBeaconState {
+	return g.current()
+}
+
+func attesterSlashingTestStore(s *state.CachingBeaconState) *ForkChoiceStore {
+	store := &ForkChoiceStore{
+		operationsPool:    pool.NewOperationsPool(s.BeaconConfig()),
+		emitters:          beaconevents.NewEventEmitter(),
+		syncedDataManager: synced_data.NewSyncedDataManager(s.BeaconConfig(), true),
+		forkGraph:         slashingStateGraph{current: func() *state.CachingBeaconState { return s }},
+	}
+	store.justifiedCheckpoint.Store(solid.Checkpoint{})
+	return store
+}
+
+func signedAttesterSlashingFixture(t testing.TB) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
+	t.Helper()
+	store, s, slashing := attesterSlashingFixture(t, false)
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	v, err := s.ValidatorForValidatorIndex(1)
+	require.NoError(t, err)
+	v.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
+	s.SetValidatorAtIndex(1, v)
+	for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+		att.AttestingIndices = solid.NewRawUint64List(2048, []uint64{1})
+		domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
+		require.NoError(t, err)
+		root, err := fork.ComputeSigningRoot(att.Data, domain)
+		require.NoError(t, err)
+		copy(att.Signature[:], key.Sign(root[:]).Bytes())
+	}
+	return store, s, slashing
+}
+
+func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, *state.CachingBeaconState)
+		want   string
+	}{
+		{"fork domain", func(_ *testing.T, s *state.CachingBeaconState) {
+			s.SetFork(&cltypes.Fork{CurrentVersion: common.Bytes4{1}})
+		}, "invalid aggregate signature"},
+		{"validator key", func(t *testing.T, s *state.CachingBeaconState) {
+			key, err := bls.GenerateKey()
+			require.NoError(t, err)
+			validator, err := s.ValidatorForValidatorIndex(1)
+			require.NoError(t, err)
+			validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
+			s.SetValidatorAtIndex(1, validator)
+		}, "invalid aggregate signature"},
+		{"slashability", func(t *testing.T, s *state.CachingBeaconState) {
+			require.NoError(t, s.SetValidatorSlashed(1, true))
+		}, "no slashable validators in intersection"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			head, err := s.Copy()
+			require.NoError(t, err)
+			tc.change(t, head)
+			store.forkGraph = slashingStateGraph{current: func() *state.CachingBeaconState {
+				// Sync completes during the first justified-state lookup.
+				require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(head, common.Hash{1}))
+				return s
+			}}
+			err = store.OnAttesterSlashing(slashing, false)
+			require.EqualError(t, err, tc.want)
+			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+		})
+	}
+}
+
+func TestAttesterSlashingConcurrentSubmissionsStoreOnce(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
+	const submissions = 8
+	start := make(chan struct{})
+	results := make(chan error, submissions)
+	for range submissions {
+		go func() {
+			<-start
+			results <- store.OnAttesterSlashing(slashing, false)
+		}()
+	}
+	close(start)
+	var stored int
+	for range submissions {
+		err := <-results
+		if errors.Is(err, ErrIgnore) {
+			continue
+		}
+		require.NoError(t, err)
+		stored++
+	}
+	require.Equal(t, 1, stored)
+	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+}
