@@ -182,6 +182,44 @@ signed by it into an entry that consumer must reject, which is a flag day. This
 is the practical argument for settling the curve question once (§10) rather than
 per-authority.
 
+### 4.4 Persistent ids are what make a chain registry possible later
+
+A registry of **keys** was never viable: keys churn, so every rotation would
+need a write, and the registry would be stale between them. A registry of
+**SCIDs** is a different proposition — the identifier never changes, so
+registration is a one-time act and key rotation never touches it. That is the
+sense in which the persistence is the enabling property, not a side effect.
+
+Registering the authorised SCIDs in a contract would buy four things the log
+and the trust root cannot:
+
+- **A public membership surface.** `--snapshot.trust-roots` is operator-pinned
+  config today, so who may publish is each operator's private knowledge,
+  learned out of band. A registry makes it readable and auditable by anyone.
+- **A countable denominator.** `N_authorised` is currently derived from what a
+  node happens to have heard on the wire. On-chain it is a read.
+- **Revocation with a publication guarantee.** A log entry revokes a key, but
+  only reaches a reader who fetches that log. A registry is one place that
+  definitively reflects it.
+- **A cost to sybil.** Registration can be gated or staked, which is the only
+  real answer to the gap §5.5 leaves open — an operator who simply declines to
+  adopt and presents N disjoint identities.
+
+Three limits on it, each of which is load-bearing:
+
+1. **The chain is the medium, not the authority.** Chain-accepted is not valid;
+   readers still verify the document and the chain themselves. The registry
+   says who is *listed*, the log says which *keys*, the UCAN says what they
+   *may do*. Three questions, three answers, and merging any two of them is
+   how this stops working.
+2. **It stays optional.** A reader with no chain access must verify exactly as
+   it does without one, with a smaller denominator. The moment the registry is
+   required, §7 collapses and Otto cannot work at all.
+3. **It is not this change.** It is named here so the shape stays compatible
+   with it — and so nobody builds the identity layer in a way that forecloses
+   it. Cocoon's `IdentityAnchor` and `SubjectRegistry` are the prior art when
+   it comes up.
+
 ## 5. Ownership — minted by the node, transferable to an org
 
 This is the part the 2026-05-04 design has no concept for, and the reason to do
@@ -228,12 +266,41 @@ the key changes the identity, which invalidates the delegation. Separate them
 and the org can rotate a node's key without reissuing its UCAN, and revoke its
 UCAN without touching its identity.
 
-### 5.4 The transfer is what makes the quorum floor honest
+### 5.4 Quorum membership is a set of SCIDs
+
+The voter is the **identity**, not the key that signed for it. The Authority
+UCAN's audience becomes a DID; verification resolves the SCID at HEAD and
+checks that the signature came from a key in the authority set it names.
+
+Today the vote counts under `res.Chain[0].Audience` — 33 raw bytes. Three
+things follow from moving it to the SCID:
+
+- **Membership persists across rotation.** A node that rolls a key currently
+  retires a voter and introduces a stranger. At the floor that makes routine
+  maintenance a quorum event. Keyed by SCID, the membership does not move when
+  a key does.
+- **A rotation cannot manufacture a second vote.** One vote per issuer per
+  `(name, hash)` is already known to be needed; keyed by SCID rather than by
+  key, an operator cannot rotate mid-vote and be counted twice.
+- **The floor and `N_authorised` count the same population** — distinct SCIDs,
+  deduped by §5.5. They are the same set seen from two ends, which is what
+  resolves them being two numbers today.
+
+⚠️ **This stabilises the voter, not the vote.** A quorum is voters × subject,
+and the subject half still churns: a file's canonical identity is its torrent
+infohash, so repackaging re-earns quorum over content nobody disputes. SCIDs do
+nothing for that, and nothing here should be read as having fixed it.
+
+⚠️ **A re-minted identity is a new voter with no standing.** Wipe the datadir,
+mint a fresh SCID, and the node has no vote until the root delegates to it
+again — which makes §10's question of where the log lives a quorum question,
+not only an operational one.
+
+### 5.5 Adoption is what makes the count honest
 
 `Q_floor = 3` means three distinct **authorities**, not three nodes — otherwise
-one operator running a pair satisfies it alone and the floor buys nothing. The
-vote currently counts under `res.Chain[0].Audience`, a bare key, so three nodes
-run by one operator look like three authorities and the floor is decorative.
+one operator running a pair satisfies it alone and the floor buys nothing.
+Counting distinct SCIDs alone does not get there: one operator can mint three.
 
 Resolving identities through logs gives dedup something real to work with:
 
@@ -246,9 +313,8 @@ is not an administrative nicety; it is the mechanism that makes the floor mean
 what it says.
 
 This does leave an operator free to *not* adopt, keeping three apparently
-independent nodes. That is a sybil the floor cannot see, and no scheme short of
-an external registry can. It is bounded by the trust root: the root only
-delegates to identities it chose to delegate to.
+independent nodes. That is a sybil the logs cannot see, and §4.4 is the only
+thing that closes it.
 
 ## 6. What a trust root becomes
 
@@ -411,7 +477,9 @@ it.
    everywhere already — ENR, devp2p, UCAN signatures. Recommend secp256k1
    throughout; a second curve buys nothing without a chain and costs a
    verifier.
-2. **Where a node's log lives, and what a datadir wipe does to it.** If the log
+2. **Where a node's log lives, and what a datadir wipe does to it.** Now a
+   quorum question as well as an operational one — a re-minted SCID is a voter
+   with no standing until the root delegates to it again (§5.4). If the log
    sits under the datadir, every rebuild mints a new SCID and the org must
    re-delegate. The fork-parent launcher already auto-provisions its trust-root
    key per datadir with exactly this property. For a node that is churn; for a
@@ -420,8 +488,9 @@ it.
 3. **Does adoption drop the node's key, or keep it?** Dropping it means the org
    can lock a node out of its own identity; keeping it means a compromised node
    can evict the org. Any-of-n makes this a real choice, not a detail.
-4. **Does the dedup rule in §5.4 apply to the quorum floor only, or also to
-   `N_authorised`?** They are the same count today.
+4. ~~Does the dedup rule apply to the floor only, or also to `N_authorised`?~~
+   **Resolved**: both. Membership is a set of SCIDs (§5.4), deduped by §5.5 —
+   the two numbers are one population seen from two ends.
 5. **How an ENR key rotation is recorded** — an entry updating the network
    binding, and what a consumer does with in-flight connections to the old
    key while it catches up to the new entry.
