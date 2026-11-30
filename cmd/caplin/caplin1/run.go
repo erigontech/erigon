@@ -88,27 +88,27 @@ func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
 	blobDir string,
 	wipeout bool,
-) (kv.RwDB, blob_storage.BlobStorage, error) {
+) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
 	dataDirIndexer := path.Join(dbPath, "beacon_indicies")
 	blobDbPath := path.Join(blobDir, "chaindata")
 
 	if wipeout {
 		if err := dir.RemoveAll(dataDirIndexer); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := dir.RemoveAll(blobDbPath); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
 	if err := os.MkdirAll(dbPath, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := os.MkdirAll(dataDirIndexer, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := os.MkdirAll(blobDbPath, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dbPath).
@@ -122,21 +122,18 @@ func OpenCaplinDatabase(ctx context.Context,
 
 	tx, err := db.BeginRw(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer tx.Rollback()
 
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	{ // start ticking forkChoice
-		go func() {
-			<-ctx.Done()
-			db.Close()
-			blobDB.Close() // close blob database here
-		}()
+	closeDBs := func() {
+		db.Close()
+		blobDB.Close()
 	}
-	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), nil
+	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), closeDBs, nil
 }
 
 func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
@@ -301,10 +298,14 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	ethClock := eth_clock.NewEthereumClock(state.GenesisTime(), state.GenesisValidatorsRoot(), beaconConfig)
 
-	indexDB, blobStorage, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	indexDB, blobStorage, closeDBs, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
 	}
+	go func() {
+		<-ctx.Done()
+		closeDBs()
+	}()
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers

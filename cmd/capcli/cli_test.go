@@ -266,12 +266,12 @@ func TestHandleCheckersDetectOpenResources(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, func(uint64) []byte { return []byte{1} })
 
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	_, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	require.NoError(t, err)
 	closedDB := false
 	defer func() {
 		if !closedDB {
-			db.Close()
+			closeDBs()
 		}
 	}()
 
@@ -300,11 +300,12 @@ func TestHandleCheckersDetectOpenResources(t *testing.T) {
 
 	csn.Close()
 	closedSnap = true
-	db.Close()
+	closeDBs()
 	closedDB = true
 
 	// Assert BEFORE cancel() so we prove Close() released handles rather than ctx cancellation.
 	assertMDBXClosed(t, dbcfg.CaplinDB, dirs.CaplinIndexing)
+	assertMDBXClosed(t, dbcfg.CaplinDB, filepath.Join(dirs.CaplinBlobs, "chaindata"))
 	assertDirHandlesClosed(t, dirs.Snap)
 }
 
@@ -509,6 +510,7 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 
 			// Verify handles are closed BEFORE ctx is cancelled.
 			assertMDBXClosed(t, dbcfg.CaplinDB, dirs.CaplinIndexing)
+			assertMDBXClosed(t, dbcfg.CaplinDB, filepath.Join(dirs.CaplinBlobs, "chaindata"))
 			if tc.needEL {
 				assertMDBXClosed(t, dbcfg.ChainDB, dirs.Chaindata)
 			}
