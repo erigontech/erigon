@@ -454,7 +454,7 @@ func TestAcceptedBloatnetSpecHasFloors(t *testing.T) {
 func TestCaplinRetentionFloorsSkipStateNestingWithoutStateHistory(t *testing.T) {
 	beaconCfg := MainnetBeaconConfig
 	retention := CaplinRetention{
-		Mode:   CaplinPruneModePruned,
+		Mode:     CaplinPruneModePruned,
 		Blocks:   CaplinSlotFloor(15_660_000),
 		Sidecars: CaplinRetentionFloor{Kind: CaplinFloorNone},
 		States:   CaplinDistanceFloor(0),
