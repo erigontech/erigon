@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -473,12 +475,10 @@ func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		f.mu.RLock()
-		defer f.mu.RUnlock()
-		time.Sleep(2 * time.Second)
+		holdReadLockAfterTheTick(f)
 	}()
 	defer func() { <-readerDone }()
-	time.Sleep(50 * time.Millisecond)
+	requireGoroutineBlockedIn(t, "holdReadLockAfterTheTick", "sync.runtime_SemacquireRWMutexR")
 	f.checkpointStatesMu.Unlock()
 
 	select {
@@ -488,6 +488,57 @@ func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
 	}
 }
 
+// GetHead runs a slot start that a tick deferred, so it does not return the cached head or keep the boost of the
+// previous slot while the worker waits for f.mu.
+func TestGetHeadRunsTheDeferredSlotStartFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	_, _, err := f.GetHeadNode()
+	require.NoError(t, err)
+	require.NotZero(t, f.ProposerBoostRoot())
+
+	stale := common.Hash{0xde}
+	f.mu.Lock()
+	f.headHash = stale
+	f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot) + 2)
+	// The worker of this slot start has not taken f.mu yet.
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, block.Block.Slot, block.Block.Slot, true
+	f.mu.Unlock()
+
+	head, _, err := f.GetHeadNode()
+	require.NoError(t, err)
+	require.NotEqual(t, stale, head.Root)
+	require.Zero(t, f.ProposerBoostRoot())
+	require.False(t, d.hasPending())
+}
+
+func holdReadLockAfterTheTick(f *ForkChoiceStore) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	time.Sleep(2 * time.Second)
+}
+
+// requireGoroutineBlockedIn waits until the stack of a goroutine contains all the given frames.
+func requireGoroutineBlockedIn(t *testing.T, frames ...string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		for n := runtime.Stack(buf, true); ; n = runtime.Stack(buf, true) {
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+		for stack := range strings.SplitSeq(string(buf), "\n\n") {
+			if !slices.ContainsFunc(frames, func(frame string) bool { return !strings.Contains(stack, frame) }) {
+				return true
+			}
+		}
+		return false
+	}, lockScopeTimeout, time.Millisecond)
+}
+
 // The deferred slot-start worker sends the queued events after it stops, so an event stuck on a stalled subscriber
 // does not keep later ticks from running their slot-start work.
 func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
@@ -495,8 +546,12 @@ func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
 	slot := block.Block.Slot
 	release := make(chan struct{})
 	defer close(release)
+	sending := make(chan struct{})
 	f.mu.Lock()
-	f.queueEmit(func() { <-release })
+	f.queueEmit(func() {
+		close(sending)
+		<-release
+	})
 	f.OnTick(slotStartTimeMs(f, slot) + 2)
 	f.mu.Unlock()
 	resetSlot := func() uint64 {
@@ -504,7 +559,7 @@ func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
 		defer f.mu.Unlock()
 		return f.proposerBoostResetSlot
 	}
-	require.Eventually(t, func() bool { return resetSlot() == slot }, lockScopeTimeout, time.Millisecond)
+	awaitSignal(t, sending, "the worker to send the stuck event")
 
 	f.OnTick(slotStartTimeMs(f, slot+1) + 2)
 	require.Eventually(t, func() bool { return resetSlot() == slot+1 }, lockScopeTimeout, time.Millisecond,

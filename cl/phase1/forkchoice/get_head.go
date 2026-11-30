@@ -151,6 +151,18 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 	if !f.rlockStore(try) {
 		return ForkChoiceNode{}, 0, errHeadWouldWait
 	}
+	// The cached head and the proposer boost belong to the last slot whose start has run.
+	if f.deferredSlotStarts.hasPending() {
+		f.mu.RUnlock()
+		if !f.lockStore(try) {
+			return ForkChoiceNode{}, 0, errHeadWouldWait
+		}
+		f.runDeferredSlotStartsLocked(false)
+		f.mu.Unlock()
+		if !f.rlockStore(try) {
+			return ForkChoiceNode{}, 0, errHeadWouldWait
+		}
+	}
 	if f.headHash != (common.Hash{}) {
 		head := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
 		headSlot := f.headSlot

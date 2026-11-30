@@ -77,6 +77,26 @@ func (d *deferredSlotStarts) active() bool {
 	return d.running
 }
 
+func (d *deferredSlotStarts) hasPending() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pending
+}
+
+// take returns the deferred slot starts and marks them taken. With stopWorker and nothing pending, the worker stops.
+func (d *deferredSlotStarts) take(stopWorker bool) (from, through uint64, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.pending {
+		if stopWorker {
+			d.running = false
+		}
+		return 0, 0, false
+	}
+	d.pending = false
+	return d.from, d.through, true
+}
+
 // deferSlotStarts adds the slots from..through to the deferred work and starts the worker if none runs.
 func (f *ForkChoiceStore) deferSlotStarts(from, through uint64) {
 	d := &f.deferredSlotStarts
@@ -95,25 +115,25 @@ func (f *ForkChoiceStore) deferSlotStarts(from, through uint64) {
 // runDeferredSlotStarts runs the deferred slot starts in slot order until none is left. It sends the queued events
 // only after it has stopped: an event can wait on a stalled subscriber, and later ticks must then run their own work.
 func (f *ForkChoiceStore) runDeferredSlotStarts() {
-	d := &f.deferredSlotStarts
 	for {
-		d.mu.Lock()
-		if !d.pending {
-			d.running = false
-			d.mu.Unlock()
+		f.mu.Lock()
+		ran := f.runDeferredSlotStartsLocked(true)
+		f.mu.Unlock()
+		if !ran {
 			break
 		}
-		from, through := d.from, d.through
-		d.pending = false
-		d.mu.Unlock()
-
-		f.mu.Lock()
-		for slot := from; slot <= through; slot++ {
-			f.slotStartWorkLocked(slot)
-		}
-		f.mu.Unlock()
 	}
 	f.drainQueuedWork()
+}
+
+// runDeferredSlotStartsLocked runs the deferred slot starts with f.mu held. They are taken only under f.mu, so a
+// holder of f.mu sees each of them either pending or done. The worker sends the queued events.
+func (f *ForkChoiceStore) runDeferredSlotStartsLocked(stopWorker bool) bool {
+	from, through, ok := f.deferredSlotStarts.take(stopWorker)
+	for slot := from; ok && slot <= through; slot++ {
+		f.slotStartWorkLocked(slot)
+	}
+	return ok
 }
 
 // runSlotStartLocked runs the slot-start work with f.mu held, and releases it. It takes the queued work before it
