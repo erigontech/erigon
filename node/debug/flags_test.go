@@ -17,6 +17,7 @@ import (
 
 func TestExitWritesLinesLoggedBeforeIt(t *testing.T) {
 	dir := t.TempDir()
+	t.Cleanup(logging.CloseFileLogs) // runs before TempDir removal; Windows cannot remove an open file
 	var logger log.Logger
 	cmd := &cli.Command{
 		Flags: logging.Flags,

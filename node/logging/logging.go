@@ -277,7 +277,10 @@ func initSeparatedLogging(
 		Compress:   true,
 	}
 	userLog, stop := newFileHandler(lumberjack, dirFormat)
-	addFileLogStop(stop)
+	addFileLogStop(func() {
+		stop()
+		_ = lumberjack.Close() // a later write reopens the file
+	})
 
 	mux := log.MultiHandler(consoleHandler, log.LvlFilterHandler(dirLevel, userLog))
 	logger.SetHandler(mux)
