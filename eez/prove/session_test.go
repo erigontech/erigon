@@ -623,24 +623,63 @@ func TestProveClosedMidRequest(t *testing.T) {
 	require.False(t, Charged(err), "%v", err)
 }
 
+// refusing is a stream a status naming an effect ends.
+type refusing struct {
+	grpc.BidiStreamingClient[provepb.ClientFrame, provepb.ServerFrame]
+	details []byte
+}
+
+func (refusing) Recv() (*provepb.ServerFrame, error) {
+	return nil, status.Error(codes.FailedPrecondition, "refused")
+}
+
+func (refusing) CloseSend() error { return nil }
+
+func (s refusing) Trailer() metadata.MD { return metadata.Pairs(detailsTrailer, string(s.details)) }
+
 // TestProveNamesNoEffectOutsideFinalize: details naming an effect refuse it
-// only in the rejection of the window's Finalize.
+// only in the answer to the window's Finalize: not in a block's rejection,
+// a status ending the stream at a block, or one after the proof.
 func TestProveNamesNoEffectOutsideFinalize(t *testing.T) {
 	f := anchor402(t)
 	details, err := proto.Marshal(&provepb.ProveFailure{ActionableFailure: &provepb.ProveFailure_Inbound{
 		Inbound: &provepb.InboundFailure{EntryIndex: 2, EntryHash: bytes.Repeat([]byte{0xf0}, 32)},
 	}})
 	require.NoError(t, err)
-	p := &prover{answer: f.proves, reply: func(i int, _ *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
-		if i == 2 {
+	for _, c := range []struct {
+		name  string
+		trail []byte
+		reply func(r *provepb.ServerFrame) (*provepb.ServerFrame, error)
+	}{
+		{name: "rejected", reply: func(r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
 			r.Kind = &provepb.ServerFrame_Rejected{Rejected: &provepb.Rejected{Code: int32(codes.FailedPrecondition), Details: details}}
-		}
-		return r, nil
-	}}
-	_, err = dial(t, serve(t, p), f).Prove(t.Context(), f.window())
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	_, ok := Refusal(err)
-	require.False(t, ok, "a block's rejection")
+			return r, nil
+		}},
+		{name: "ended", trail: details, reply: func(*provepb.ServerFrame) (*provepb.ServerFrame, error) {
+			return nil, status.Error(codes.FailedPrecondition, "block refused")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &prover{answer: f.proves, details: c.trail, reply: func(i int, _ *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
+				if i == 2 {
+					return c.reply(r)
+				}
+				return r, nil
+			}}
+			_, err := dial(t, serve(t, p), f).Prove(t.Context(), f.window())
+			require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+			_, ok := Refusal(err)
+			require.False(t, ok, "a block's refusal")
+		})
+	}
+	t.Run("after the proof", func(t *testing.T) {
+		c := &Client{life: t.Context(), sess: &retained{sent: map[uint64]common.Hash{}}}
+		a := &attachment{stream: refusing{details: details}, cancel: func() {}, endedAt: &c.endedAt}
+		_, err := c.closeAfterProof(t.Context(), a, &Window{From: 1}, outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: &provepb.Proof{}}}})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+		_, ok := Refusal(err)
+		require.False(t, ok, "a refusal after the proof")
+	})
 }
 
 // TestProveKeepsAProofPastTheRequestsEnd: a prover holding the stream open

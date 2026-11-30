@@ -287,7 +287,7 @@ func (c *Client) recv(a *attachment, p *pending, id []byte, epoch uint64) (*prov
 		return nil, status.Errorf(codes.Unavailable, "stream ended before the reply to %s", p.name())
 	default:
 		// A status received while the request still ran is the prover's.
-		return nil, sentByProver(received(err, a.stream.Trailer()))
+		return nil, sentByProver(received(err, a.stream.Trailer(), p.finalize))
 	}
 	// A rejection the prover cannot bind to the session carries none.
 	unbound := r.GetRejected() != nil && len(r.SessionId) == 0 && r.Epoch == 0
@@ -643,7 +643,7 @@ func (c *Client) closeAfterProof(ctx context.Context, a *attachment, w *Window, 
 		// The request ended, or the client closed, as the proof came, ending
 		// the stream: the proof was read whole.
 	default:
-		return nil, sentByProver(received(err, a.stream.Trailer()))
+		return nil, sentByProver(received(err, a.stream.Trailer(), false))
 	}
 	// The prover keeps the window's anchor and what follows it.
 	maps.DeleteFunc(s.sent, func(k uint64, _ common.Hash) bool { return k+1 < w.From })

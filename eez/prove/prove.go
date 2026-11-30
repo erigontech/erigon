@@ -529,9 +529,10 @@ func Refusal(err error) (Refused, bool) {
 }
 
 // received returns err, the failure of a request, with the code the prover
-// sent: a RefusedError when it is FAILED_PRECONDITION and trailer's details
-// name one effect.
-func received(err error, trailer metadata.MD) error {
+// sent: a RefusedError when the request is a Finalize, the code
+// FAILED_PRECONDITION and trailer's details name one effect, as a
+// rejection's details name one only for a Finalize.
+func received(err error, trailer metadata.MD, finalize bool) error {
 	s, ok := status.FromError(err)
 	if !ok {
 		return err
@@ -540,7 +541,7 @@ func received(err error, trailer metadata.MD) error {
 		s = status.New(code, s.Message())
 		err = s.Err()
 	}
-	if s.Code() != codes.FailedPrecondition {
+	if !finalize || s.Code() != codes.FailedPrecondition {
 		return err
 	}
 	r, ok := named(trailer.Get(detailsTrailer))
