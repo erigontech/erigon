@@ -93,6 +93,16 @@ func TestDecodeDynamicListStrictPropagatesToElements(t *testing.T) {
 	require.ErrorIs(t, err, errStrictListTest)
 }
 
+func TestDecodeDynamicListRejectsTruncatedOffsetTableWithoutAllocating(t *testing.T) {
+	encoded := []byte{8, 0, 0, 0}
+	var err error
+	allocs := testing.AllocsPerRun(10, func() {
+		_, err = DecodeDynamicList[*strictListTestElement](encoded, 0, uint32(len(encoded)), 2, 0)
+	})
+	require.ErrorIs(t, err, ErrLowBufferSize)
+	require.Zero(t, allocs)
+}
+
 func TestDynamicListSingleEmptyElementRoundTrip(t *testing.T) {
 	encoded, err := EncodeDynamicList(nil, []*strictListTestElement{{}})
 	require.NoError(t, err)
@@ -162,19 +172,17 @@ func TestDecodeDynamicListWithDecoderValidatesBeforeCallback(t *testing.T) {
 
 var errRefuseNonEmpty = errors.New("test element refuses non-empty body")
 
-type reviewListElement struct{}
+type emptyBodyListTestElement struct{}
 
-func (reviewListElement) Clone() clonable.Clonable { return reviewListElement{} }
-func (reviewListElement) DecodeSSZ(buf []byte, _ int) error {
+func (emptyBodyListTestElement) Clone() clonable.Clonable { return emptyBodyListTestElement{} }
+func (emptyBodyListTestElement) DecodeSSZ(buf []byte, _ int) error {
 	if len(buf) != 0 {
 		return errRefuseNonEmpty
 	}
 	return nil
 }
 
-// Alex's first test: offset table [12, 32, 28] with an element that refuses non-empty.
-// Expects ErrOffsetOrder (offsets 32 > 28), but gets errRefuseNonEmpty from the first element.
-func TestReviewDynamicListChecksOffsetTableBeforeBodies(t *testing.T) {
+func TestDecodeDynamicListChecksOffsetTableBeforeBodies(t *testing.T) {
 	// 12 bytes offset table: 3 elements * 4 bytes
 	// First element: bytes 12..32 (20 bytes, non-empty → will fail decode)
 	// Second element: bytes 32..28 (order violation)
@@ -185,13 +193,11 @@ func TestReviewDynamicListChecksOffsetTableBeforeBodies(t *testing.T) {
 		// 20 bytes of data for first element
 		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 	}
-	_, err := DecodeDynamicListStrict[reviewListElement](input, 0, uint32(len(input)), 10, 0)
+	_, err := DecodeDynamicListStrict[emptyBodyListTestElement](input, 0, uint32(len(input)), 10, 0)
 	require.ErrorIs(t, err, ErrOffsetOrder, "should catch offset order before decoding first element")
 }
 
-// Copilot: the out-of-bounds offset must not be read eagerly by the old code.
-// Use 3 elements with a valid first range and an out-of-bounds third offset.
-func TestReviewDynamicListChecksPastEndBeforeBodies(t *testing.T) {
+func TestDecodeDynamicListChecksPastEndBeforeBodies(t *testing.T) {
 	// 3 elements: offsets [12, 14, 100] in a 20-byte buffer
 	// First element: bytes 12..14 (2 bytes, non-empty → would fail decode)
 	// Third offset is past end
@@ -202,6 +208,6 @@ func TestReviewDynamicListChecksPastEndBeforeBodies(t *testing.T) {
 		// 8 bytes of data for first two elements
 		1, 2, 3, 4, 5, 6, 7, 8,
 	}
-	_, err := DecodeDynamicListStrict[reviewListElement](input, 0, uint32(len(input)), 10, 0)
+	_, err := DecodeDynamicListStrict[emptyBodyListTestElement](input, 0, uint32(len(input)), 10, 0)
 	require.ErrorIs(t, err, ErrOffsetPastEnd, "should catch offset past end before decoding first element")
 }

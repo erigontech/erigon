@@ -112,43 +112,37 @@ func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32
 		return nil, ErrBadOffset
 	}
 	buf := bytes[start:end]
-	var elementsNum, currentOffset uint32
+	var elementsNum uint32
 	// In a canonical variable-element list, the first offset is the byte length
 	// of the offset table; dividing it by four yields the element count.
 	if strict && len(buf) != 0 {
 		if len(buf) < 4 {
 			return nil, ErrLowBufferSize
 		}
-		currentOffset = DecodeOffset(buf)
+		firstOffset := DecodeOffset(buf)
 		switch {
-		case currentOffset < 4:
+		case firstOffset < 4:
 			return nil, ErrOffsetBelowTable
-		case currentOffset%4 != 0:
+		case firstOffset%4 != 0:
 			return nil, ErrOffsetUnaligned
-		case currentOffset > uint32(len(buf)):
+		case firstOffset > uint32(len(buf)):
 			return nil, ErrOffsetPastEnd
 		}
-		elementsNum = currentOffset / 4
+		elementsNum = firstOffset / 4
 	} else if len(buf) >= 4 {
-		currentOffset = DecodeOffset(buf)
-		elementsNum = currentOffset / 4
+		elementsNum = DecodeOffset(buf) / 4
 	}
-	inPos := 4
 	if uint64(elementsNum) > _max {
 		return nil, errors.Join(ErrTooBigList, fmt.Errorf("DecodeDynamicList: expected %d elements, got %d", _max, elementsNum))
+	}
+	if int(elementsNum) > len(buf)/4 {
+		return nil, ErrLowBufferSize
 	}
 	objs := make([]T, elementsNum)
 	// Read and validate the whole offset table before decoding any element.
 	offsets := make([]uint32, elementsNum)
-	if elementsNum > 0 {
-		offsets[0] = currentOffset
-	}
-	for i := 1; i < int(elementsNum); i++ {
-		if len(buf[inPos:]) < 4 {
-			return nil, ErrLowBufferSize
-		}
-		offsets[i] = DecodeOffset(buf[inPos:])
-		inPos += 4
+	for i := range offsets {
+		offsets[i] = DecodeOffset(buf[4*i:])
 	}
 	// Equal consecutive offsets are valid because variable-size elements may
 	// have empty encodings.
