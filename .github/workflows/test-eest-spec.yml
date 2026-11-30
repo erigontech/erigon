@@ -178,7 +178,6 @@ jobs:
         env:
           EEST_SPEC_MAX_FAILURES: ${{ matrix.max-allowed-failures }}
           EEST_SPEC_WORKERS: ${{ matrix.workers }}
-          ERIGON_COMMITMENT_PARALLEL: ${{ matrix.commitment-parallel }}
           SHARD: ${{ matrix.shard }}
           # Mirrors the Makefile's eest-spec-* targets: race shards run the
           # race-instrumented binary. Direct script call (not make) because the

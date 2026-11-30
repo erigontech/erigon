@@ -580,6 +580,96 @@ func TestReplayTransaction(t *testing.T) {
 	require.Equal(t, uint64(1_000_000_000_000_000), v)
 }
 
+// The code in a replayed transaction's vmTrace and stateDiff stays the code after later writes to the db.
+func TestReplayTransactionKeepsCodeAfterLaterWrites(t *testing.T) {
+	replay := func(t *testing.T, m *execmoduletester.ExecModuleTester, txnHash common.Hash, traceType string) *TraceCallResult {
+		t.Helper()
+		api := NewTraceAPI(newBaseApiReadingCodeFromTx(m), m.DB, &rpccfg.TraceApiConfig{})
+		res, err := api.ReplayTransaction(m.Ctx, txnHash, []string{traceType}, nil)
+		require.NoError(t, err)
+		return res
+	}
+	bankKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	bank := crypto.PubkeyToAddress(bankKey.PublicKey)
+	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)
+	// singleTxChain inserts one block with the transaction newTx signs, and returns its hash.
+	singleTxChain := func(t *testing.T, cfg *chain.Config, alloc types.GenesisAlloc, newTx func(cfg *chain.Config) types.Transaction) (*execmoduletester.ExecModuleTester, common.Hash) {
+		t.Helper()
+		alloc[bank] = types.GenesisAccount{Balance: funds}
+		m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, Alloc: alloc}), execmoduletester.WithKey(bankKey))
+		txn, err := types.SignTx(newTx(cfg), *types.LatestSignerForChainID(cfg.ChainID), bankKey)
+		require.NoError(t, err)
+		pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.AddTx(txn) })
+		require.NoError(t, err)
+		require.NoError(t, m.InsertChain(pack))
+		return m, txn.Hash()
+	}
+
+	t.Run("vmTrace of a call", func(t *testing.T) {
+		m, _, contractAddr, _ := chainWithDeployedContract(t)
+		var want []byte
+		var txnHash common.Hash
+		require.NoError(t, m.DB.ViewTemporal(m.Ctx, func(tx kv.TemporalTx) error {
+			code, _, err := tx.GetLatest(kv.CodeDomain, contractAddr[:], kv.GetLatestOptions{})
+			want = bytes.Clone(code)
+			b, err2 := m.BlockReader.BlockByNumber(m.Ctx, tx, 2)
+			txnHash = b.Transactions()[0].Hash()
+			return errors.Join(err, err2)
+		}))
+		res := replay(t, m, txnHash, TraceTypeVmTrace)
+		overwriteFreedCodePages(t, m)
+		require.Equal(t, want, []byte(res.VmTrace.Code))
+	})
+
+	t.Run("stateDiff of a delegation change", func(t *testing.T) {
+		markerA, markerB := common.HexToAddress("0x1002"), common.HexToAddress("0x1003")
+		authorityKey, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
+		fromCode := types.AddressToDelegation(accounts.InternAddress(markerA))
+		m, txnHash := singleTxChain(t, chain.TestChainOsakaConfig.Copy(), types.GenesisAlloc{
+			markerA:   {Code: []byte{0x00}},
+			markerB:   {Code: []byte{0x00}},
+			authority: {Balance: big.NewInt(1), Code: fromCode},
+		}, func(cfg *chain.Config) types.Transaction {
+			auth, err := types.SignAuthorization(authorityKey, *cfg.ChainID, markerB, 0)
+			require.NoError(t, err)
+			return &types.SetCodeTransaction{
+				DynamicFeeTransaction: types.DynamicFeeTransaction{
+					CommonTx: types.CommonTx{To: &bank, GasLimit: 100_000},
+					ChainID:  *cfg.ChainID,
+					FeeCap:   *uint256.NewInt(100e9),
+				},
+				Authorizations: []types.Authorization{auth},
+			}
+		})
+		res := replay(t, m, txnHash, TraceTypeStateDiff)
+		overwriteFreedCodePages(t, m)
+		codes, ok := res.StateDiff[accounts.InternAddress(authority)].Code.(map[string]*StateDiffCode)
+		require.True(t, ok, "the delegation changes the code")
+		code := codes["*"]
+		require.NotNil(t, code)
+		require.Equal(t, fromCode, []byte(code.From))
+		require.Equal(t, types.AddressToDelegation(accounts.InternAddress(markerB)), []byte(code.To))
+	})
+
+	t.Run("stateDiff of a self-destructed contract", func(t *testing.T) {
+		victim := common.HexToAddress("0x1002")
+		victimCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.SELFDESTRUCT)}
+		m, txnHash := singleTxChain(t, chain.TestChainBerlinConfig.Copy(), types.GenesisAlloc{
+			victim: {Balance: big.NewInt(1), Code: victimCode},
+		}, func(*chain.Config) types.Transaction {
+			return types.NewTransaction(0, victim, new(uint256.Int), 100_000, uint256.NewInt(1_000_000_000), nil)
+		})
+		res := replay(t, m, txnHash, TraceTypeStateDiff)
+		overwriteFreedCodePages(t, m)
+		codes, ok := res.StateDiff[accounts.InternAddress(victim)].Code.(map[string]hexutil.Bytes)
+		require.True(t, ok, "the self-destruct removes the code")
+		require.Equal(t, hexutil.Bytes(victimCode), codes["-"])
+	})
+}
+
 func TestReplayBlockTransactions(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newTraceApiForTest(m)
@@ -2587,6 +2677,82 @@ func TestTraceCallRejectsCustomTracerWithoutTraceType(t *testing.T) {
 	require.Contains(t, err.Error(), "does not support custom tracers")
 }
 
+func TestTraceCallManyRejectsCustomTracerWithoutTraceType(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	latest := rpc.LatestBlockNumber
+
+	tracer := "callTracer"
+	_, err := api.CallMany(context.Background(), json.RawMessage(`
+[
+	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e","value":"0x1"},["stateDiff"]]
+]
+`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{Tracer: &tracer})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "does not support custom tracers")
+}
+
+func TestReplayRejectsCustomTracerWithoutTraceType(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	var block *types.Block
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) (err error) {
+		block, err = m.BlockReader.BlockByNumber(m.Ctx, tx, 6)
+		return err
+	}))
+	tracer := "callTracer"
+	traceConfig := &config.TraceConfig{Tracer: &tracer}
+
+	t.Run("trace_replayTransaction", func(t *testing.T) {
+		_, err := api.ReplayTransaction(m.Ctx, block.Transactions()[5].Hash(), []string{TraceTypeStateDiff}, traceConfig)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not support custom tracers")
+	})
+	t.Run("trace_replayBlockTransactions", func(t *testing.T) {
+		_, err := api.ReplayBlockTransactions(m.Ctx, rpc.BlockNumberOrHashWithNumber(6), []string{TraceTypeStateDiff}, traceConfig)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not support custom tracers")
+	})
+}
+
+func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
+	preCancun := chain.TestChainOsakaConfig.Copy()
+	preCancun.CancunTime = nil
+	preCancun.PragueTime = nil
+	preCancun.OsakaTime = nil
+	m, _, bankAddr := fundedBankGenesis(t, preCancun)
+	api := newTraceApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	recipient := common.HexToAddress("0x3333333333333333333333333333333333333333")
+
+	requireInvalidParams := func(t *testing.T, err error) {
+		t.Helper()
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+		require.ErrorContains(t, err, types.ErrBlobTxnEmptyBlobs.Error())
+	}
+
+	t.Run("trace_call before Cancun", func(t *testing.T) {
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, BlobVersionedHashes: []common.Hash{}}, []string{TraceTypeTrace}, &latest, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_callMany before Cancun", func(t *testing.T) {
+		calls := fmt.Sprintf(`[[{"from":%q,"to":%q,"blobVersionedHashes":[]},["trace"]]]`, bankAddr, recipient)
+		_, err := api.CallMany(m.Ctx, json.RawMessage(calls), &latest, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_call with maxFeePerBlobGas and no blob hashes", func(t *testing.T) {
+		blobFeeCap := hexutil.U256(*uint256.NewInt(1))
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, MaxFeePerBlobGas: &blobFeeCap}, []string{TraceTypeTrace}, &latest, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_call without to from Cancun on", func(t *testing.T) {
+		m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+		api := newTraceApiForTest(m)
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, BlobVersionedHashes: []common.Hash{}}, []string{TraceTypeTrace}, &latest, nil)
+		requireInvalidParams(t, err)
+	})
+}
+
 func TestReplayTransactionInvalidType(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newTraceApiForTest(m)
@@ -3017,10 +3183,10 @@ func TestTraceCallFields(t *testing.T) {
 		var args TraceCallParam
 		require.NoError(t, json.Unmarshal([]byte(callObject(blobHashReader, `,"maxFeePerBlobGas":"0x77359400"`)), &args))
 		_, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil)
-		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 
 		_, err = api.CallMany(context.Background(), json.RawMessage(`[[`+callObject(blobHashReader, `,"maxFeePerBlobGas":"0x0"`)+`,["trace"]]]`), nil, nil)
-		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 	})
 
 	// As in eth_call, the nonce is not checked against the state, and the chain's own chainId

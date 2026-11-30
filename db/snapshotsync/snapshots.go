@@ -769,17 +769,16 @@ func truncateAtGap(segments VisibleSegments) VisibleSegments {
 	return segments
 }
 
-func (s *BaseRoSnapshots) hasIndexedDirtyFile(t snaptype.Enum, path string) (found bool) {
+// indexedDirtyFilePaths returns the files of the indexed dirty segment named like path, relative to snapDir, or nil.
+func (s *BaseRoSnapshots) indexedDirtyFilePaths(t snaptype.Enum, path, snapDir string) []string {
 	name := filepath.Base(path)
 	s.dirtyLock.RLock()
 	defer s.dirtyLock.RUnlock()
-	s.dirty[t].Walk(func(segments []*DirtySegment) bool {
-		found = slices.ContainsFunc(segments, func(sn *DirtySegment) bool {
-			return sn.Decompressor != nil && sn.IsIndexed() && sn.FileName() == name
-		})
-		return !found
-	})
-	return found
+	sn, ok := findOpenSegment(s.dirty[t], func(sn *DirtySegment) bool { return sn.IsIndexed() && sn.FileName() == name })
+	if !ok {
+		return nil
+	}
+	return sn.FilePaths(snapDir)
 }
 
 // mergedFilesNotInEveryType returns the indexed segments that other types lack and that have smaller segments of
@@ -1201,18 +1200,17 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	// A repeated name resolves to the same DirtySegment twice and would schedule two
 	// concurrent OpenIdxIfNeed on it, which race on its index slice.
-	seen := make(map[string]struct{}, len(fileNames))
+	listed := make(map[string]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
-
+	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
-		if _, dup := seen[fName]; dup {
-			continue
-		}
-		seen[fName] = struct{}{}
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
-
+		if _, dup := listed[fName]; dup {
+			continue
+		}
+		listed[fName] = struct{}{}
 		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue
@@ -1223,7 +1221,29 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
+		files = append(files, f)
+		if !snaptype.IsCaplinType(f.Type.Enum()) || f.Type.Versions().Supports(f.Version) {
+			continue
+		}
+		var candidates []string
+		if f.Ext == ".seg" {
+			candidates = append(candidates, filepath.Base(fName))
+		}
+		if !f.Version.IsZero() && f.To >= f.From {
+			candidates = append(candidates, f.Type.FileName(f.Version, f.From, f.To))
+		}
+		for _, segmentName := range candidates {
+			if exists, err := dir.FileExist(filepath.Join(s.dir, segmentName)); err == nil && exists {
+				f.Type.Versions().MustSupport(f.Version, segmentName)
+			}
+		}
+	}
 
+	var openErr error
+
+	for i := range files {
+		f := &files[i]
+		fName := f.Name()
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
@@ -1232,14 +1252,15 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 		sn, exists := FindOpenSegment(segtype, fName)
 		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
+			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
 		}
 
 		if open {
 			if err := sn.Open(s.dir); err != nil {
 				stop, failErr := ClassifyOpenErr(err, optimistic)
 				if failErr != nil {
-					return failErr
+					openErr = failErr
+					break
 				}
 				if stop {
 					break
@@ -1265,11 +1286,10 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	}
 
-	if err := wg.Wait(); err != nil {
-		return err
+	if err := wg.Wait(); openErr == nil {
+		openErr = err
 	}
-
-	return nil
+	return openErr
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {
@@ -1319,7 +1339,7 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 
 // OpenList opens exactly the named files, retiring whatever else the collection
 // still holds. Same shape as OpenFolder, but the caller supplies the list instead
-// of a directory scan. optimistic=true keeps going past a broken file.
+// of a directory scan. Existing unsupported Caplin segments panic in either mode.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
