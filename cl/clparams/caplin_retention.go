@@ -484,7 +484,7 @@ func (r CaplinRetention) Floors(beaconCfg *BeaconChainConfig, headSlot uint64) (
 	floors.Blocks = roundDown(floors.Blocks, snaptype.CaplinMergeLimit)
 	floors.Sidecars = roundDown(floors.Sidecars, snaptype.CaplinMergeLimit)
 	floors.States = roundDown(floors.States, SlotsPerDump)
-	if normalized.Sidecars.Kind != CaplinFloorNone && floors.Sidecars < floors.Blocks && !normalized.keepsAllSidecarsWithSpecBlocks(beaconCfg) {
+	if normalized.Sidecars.Kind != CaplinFloorNone && floors.Sidecars < floors.Blocks && !normalized.sidecarsMayOutliveSpecBlocks(beaconCfg) {
 		return CaplinRetentionFloors{}, fmt.Errorf("sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 	}
 	if normalized.States != CaplinDistanceFloor(0) && floors.States < floors.Blocks {
@@ -493,9 +493,12 @@ func (r CaplinRetention) Floors(beaconCfg *BeaconChainConfig, headSlot uint64) (
 	return floors, nil
 }
 
+func (r CaplinRetention) sidecarsMayOutliveSpecBlocks(beaconCfg *BeaconChainConfig) bool {
+	return r.Blocks == CaplinDistanceFloor(caplinBlockRetentionMin(beaconCfg)) && r.States == CaplinDistanceFloor(0)
+}
+
 func (r CaplinRetention) keepsAllSidecarsWithSpecBlocks(beaconCfg *BeaconChainConfig) bool {
-	return r.Blocks == CaplinDistanceFloor(caplinBlockRetentionMin(beaconCfg)) &&
-		r.Sidecars == CaplinAllFloor() && r.States == CaplinDistanceFloor(0)
+	return r.Sidecars == CaplinAllFloor() && r.sidecarsMayOutliveSpecBlocks(beaconCfg)
 }
 
 func (r CaplinRetention) exactFloors(beaconCfg *BeaconChainConfig, headSlot uint64) (CaplinRetentionFloors, error) {
@@ -707,7 +710,7 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 	default:
 		return fmt.Errorf("invalid caplin prune sidecars floor")
 	}
-	if !keepAllSidecars && r.Blocks.Kind != CaplinFloorSlot {
+	if !r.sidecarsMayOutliveSpecBlocks(beaconCfg) && r.Blocks.Kind != CaplinFloorSlot {
 		if err := validateCaplinNesting(blockDistance, blocksAll, r.Sidecars, sidecarDistance, r.States); err != nil {
 			return err
 		}

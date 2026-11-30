@@ -282,3 +282,15 @@ func TestResolveLegacyArchiveFlagsMixedBackfillProgressStarts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, CaplinPruneModeArchive, resolved.Mode)
 }
+
+func TestResolveLegacyLongColumnWindowStarts(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	legacy := CaplinConfig{ColumnKeepSlots: 2_000_000}
+	requested, _, err := LegacyRetention(legacy, &beaconCfg)
+	require.NoError(t, err)
+	resolved, _, err := ResolveRetention(CaplinRetention{}, false, requested, CaplinRetentionSourceLegacyInexact, OldestStoredResult{}, resolveLegacyHead, &beaconCfg, "erigon", "/d")
+	require.NoError(t, err)
+	cfg := legacy
+	require.NoError(t, ApplyRetention(resolved, &beaconCfg, &cfg))
+	require.EqualValues(t, 2_000_000, cfg.ColumnKeepSlots)
+}
