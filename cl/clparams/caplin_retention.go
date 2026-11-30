@@ -242,7 +242,7 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		if err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
-		if source == CaplinRetentionSourceDefault || normalizedRequested == normalizedStored {
+		if source != CaplinRetentionSourceNewFlags || normalizedRequested == normalizedStored {
 			return normalizedStored, CaplinRetentionActionKeep, nil
 		}
 		requestedFloors, err := normalizedRequested.exactFloors(beaconCfg, currentSlot)
@@ -253,16 +253,8 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		if err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
-		sidecarEpoch := min(beaconCfg.DenebForkEpoch, beaconCfg.FuluForkEpoch)
-		sidecarsMissing := sidecarEpoch <= currentSlot/beaconCfg.SlotsPerEpoch &&
-			retentionIncreaseNeedsHistory(requestedFloors.Sidecars, storedFloors.Sidecars, sidecarEpoch*beaconCfg.SlotsPerEpoch, oldest.Sidecars)
-		if retentionIncreaseNeedsHistory(requestedFloors.Blocks, storedFloors.Blocks, beaconCfg.GenesisSlot, oldest.Blocks) ||
-			sidecarsMissing ||
-			retentionIncreaseNeedsHistory(requestedFloors.States, storedFloors.States, beaconCfg.GenesisSlot, oldest.States) {
+		if CaplinRetentionMovesAwayFromTip(requestedFloors, storedFloors) {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("caplin retention request moves away from the stored regime: %s", CaplinRetentionHint(normalizedRequested, oldest, currentSlot, beaconCfg, nodeBinary, datadir))
-		}
-		if source == CaplinRetentionSourceLegacyInexact {
-			return normalizedStored, CaplinRetentionActionKeep, nil
 		}
 		if _, err := normalizedRequested.Floors(beaconCfg, currentSlot); err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
@@ -299,11 +291,6 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 
 func CaplinRetentionMovesAwayFromTip(requested, stored CaplinRetentionFloors) bool {
 	return requested.Blocks < stored.Blocks || requested.Sidecars < stored.Sidecars || requested.States < stored.States
-}
-
-func retentionIncreaseNeedsHistory(requested, stored, firstPossible uint64, oldest StoredSlot) bool {
-	requested = max(requested, firstPossible)
-	return requested < stored && (!oldest.Holds || requested < oldest.Slot)
 }
 
 func caplinStoredFloor(stored StoredSlot) CaplinRetentionFloor {

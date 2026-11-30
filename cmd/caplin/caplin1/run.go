@@ -89,26 +89,38 @@ func OpenCaplinDatabase(ctx context.Context,
 	blobDir string,
 	wipeout bool,
 ) (kv.RwDB, blob_storage.BlobStorage, error) {
+	db, blobs, closeDBs, err := openCaplinDatabase(ctx, dbPath, blobDir, wipeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	go func() {
+		<-ctx.Done()
+		closeDBs()
+	}()
+	return db, blobs, nil
+}
+
+func openCaplinDatabase(ctx context.Context, dbPath, blobDir string, wipeout bool) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
 	dataDirIndexer := path.Join(dbPath, "beacon_indicies")
 	blobDbPath := path.Join(blobDir, "chaindata")
 
 	if wipeout {
 		if err := dir.RemoveAll(dataDirIndexer); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := dir.RemoveAll(blobDbPath); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
 	if err := os.MkdirAll(dbPath, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := os.MkdirAll(dataDirIndexer, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := os.MkdirAll(blobDbPath, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dbPath).
@@ -120,23 +132,22 @@ func OpenCaplinDatabase(ctx context.Context,
 			return kv.ChaindataTablesCfg
 		}).MustOpen()
 
+	closeDBs := func() {
+		db.Close()
+		blobDB.Close()
+	}
 	tx, err := db.BeginRw(ctx)
 	if err != nil {
-		return nil, nil, err
+		closeDBs()
+		return nil, nil, nil, err
 	}
-	defer tx.Rollback()
-
-	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+	err = tx.Commit()
+	tx.Rollback()
+	if err != nil {
+		closeDBs()
+		return nil, nil, nil, err
 	}
-	{ // start ticking forkChoice
-		go func() {
-			<-ctx.Done()
-			db.Close()
-			blobDB.Close() // close blob database here
-		}()
-	}
-	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), nil
+	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), closeDBs, nil
 }
 
 func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
@@ -195,10 +206,35 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
 ) error {
+	service, err := PrepareCaplinService(ctx, config, dirs)
+	if err != nil {
+		return err
+	}
+	return service.Run(engine, eth1Getter, snDownloader, creds, snBuildSema)
+}
+
+type CaplinService struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
+	closeDBs       func()
+	config         clparams.CaplinConfig
+	dirs           datadir.Dirs
+	beaconConfig   *clparams.BeaconChainConfig
+	networkConfig  *clparams.NetworkConfig
+	genesisDB      genesisdb.GenesisDB
+	genesisState   *state.CachingBeaconState
+	indexDB        kv.RwDB
+	blobStorage    blob_storage.BlobStorage
+	columnStorage  blob_storage.DataColumnStorage
+	csn            *freezeblocks.CaplinSnapshots
+	stateSnapshots *snapshotsync.CaplinStateSnapshots
+	emitters       *beaconevents.EventEmitter
+	logger         log.Logger
+}
+
+func PrepareCaplinService(ctx context.Context, config clparams.CaplinConfig, dirs datadir.Dirs) (_ *CaplinService, err error) {
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
-
-	var err error
 
 	var genesisState *state.CachingBeaconState
 	var genesisDb genesisdb.GenesisDB
@@ -206,18 +242,18 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if config.IsDevnet() {
 		config.NetworkId = clparams.CustomNetwork // Force custom network
 		if config.HaveInvalidDevnetParams() {
-			return errors.New("devnet config and genesis state paths must be set together")
+			return nil, errors.New("devnet config and genesis state paths must be set together")
 		}
 		customBeaconCfg, customNetworkCfg, err := clparams.CustomConfig(config.CustomConfigPath)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		beaconConfig = &customBeaconCfg
 		networkConfig = &customNetworkCfg
 		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
-			return fmt.Errorf("could not read provided genesis state file: %w", err)
+			return nil, fmt.Errorf("could not read provided genesis state file: %w", err)
 		}
 		genesisState = state.New(beaconConfig)
 
@@ -237,14 +273,14 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 
 		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
-			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
+			return nil, fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
 		}
 
 		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
 		if actualVersion < targetVersion {
 			log.Info("[Caplin] Upgrading genesis state to target fork", "from", actualVersion, "to", targetVersion)
 			if err := upgradeGenesisState(genesisState, actualVersion, targetVersion); err != nil {
-				return fmt.Errorf("could not upgrade genesis state from %s to %s: %w", actualVersion, targetVersion, err)
+				return nil, fmt.Errorf("could not upgrade genesis state from %s to %s: %w", actualVersion, targetVersion, err)
 			}
 		}
 	} else {
@@ -253,17 +289,100 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 		isGenesisDBInitialized, err := genesisDb.IsInitialized()
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		// If genesis state is provided and is hardcoded, use it
 		if initial_state.IsGenesisStateSupported(config.NetworkId) && !isGenesisDBInitialized {
 			genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
+
+	if genesisState != nil {
+		if err := genesisDb.Initialize(genesisState); err != nil {
+			return nil, err
+		}
+	} else {
+		genesisState, err = genesisDb.ReadGenesisState()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	clock := eth_clock.NewEthereumClock(genesisState.GenesisTime(), genesisState.GenesisValidatorsRoot(), beaconConfig)
+	ctx, cancel := context.WithCancel(ctx)
+	service := &CaplinService{
+		ctx: ctx, cancel: cancel, dirs: dirs,
+		beaconConfig: beaconConfig, networkConfig: networkConfig, genesisDB: genesisDb, genesisState: genesisState,
+		emitters: beaconevents.NewEventEmitter(),
+	}
+	defer func() {
+		if err != nil {
+			service.Close()
+		}
+	}()
+	indexDB, blobStorage, closeDBs, err := openCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return nil, err
+	}
+	service.indexDB, service.blobStorage, service.closeDBs = indexDB, blobStorage, closeDBs
+
+	logger := log.New("app", "caplin")
+
+	freezeCfg := ethconfig.Defaults.Snapshot
+	freezeCfg.ChainName = beaconConfig.ConfigName
+	service.csn = freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
+	if err := service.csn.RemoveOwnTmpFiles(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
+	}
+	if err := service.csn.OpenFolder(); err != nil {
+		return nil, err
+	}
+	service.columnStorage = blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, service.emitters)
+	service.stateSnapshots = snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
+	if err := service.stateSnapshots.OpenFolder(); err != nil {
+		return nil, err
+	}
+	oldestStored, err := antiquary.OldestStored(ctx, indexDB, service.csn, service.stateSnapshots, blobStorage, service.columnStorage, beaconConfig)
+	if err != nil {
+		return nil, err
+	}
+	if err := resolveAndStoreRetention(ctx, indexDB, oldestStored, &config, beaconConfig, clock.GetCurrentSlot(), dirs, logger); err != nil {
+		return nil, err
+	}
+	service.config = config
+	service.logger = logger
+	return service, nil
+}
+
+func (s *CaplinService) Config() clparams.CaplinConfig {
+	return s.config
+}
+
+func (s *CaplinService) Close() {
+	s.cancel()
+	if s.closeDBs != nil {
+		s.closeDBs()
+	}
+	if s.csn != nil {
+		s.csn.Close()
+	}
+	if s.stateSnapshots != nil {
+		s.stateSnapshots.Close()
+	}
+}
+
+func (s *CaplinService) Run(engine execution_client.ExecutionEngine, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
+	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
+) error {
+	defer s.Close()
+	ctx, config, dirs := s.ctx, s.config, s.dirs
+	beaconConfig, networkConfig, genesisDb, genesisState := s.beaconConfig, s.networkConfig, s.genesisDB, s.genesisState
+	indexDB, blobStorage, columnStorage := s.indexDB, s.blobStorage, s.columnStorage
+	csn, stateSnapshots, emitters, logger := s.csn, s.stateSnapshots, s.emitters, s.logger
 
 	// init the current beacon config for global access
 	clparams.InitGlobalStaticConfig(beaconConfig)
@@ -284,30 +403,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if len(directBootnodes) > 0 {
 		networkConfig.StaticPeers = slices.Concat(networkConfig.StaticPeers, directBootnodes)
 	}
-	if genesisState != nil {
-		if err := genesisDb.Initialize(genesisState); err != nil {
-			return err
-		}
-	} else {
-		genesisState, err = genesisDb.ReadGenesisState()
-		if err != nil {
-			return err
-		}
-	}
-
 	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)
 	if err != nil {
 		return err
 	}
 	ethClock := eth_clock.NewEthereumClock(state.GenesisTime(), state.GenesisValidatorsRoot(), beaconConfig)
-
-	ctx, cn := context.WithCancel(ctx)
-	defer cn()
-
-	indexDB, blobStorage, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
-	if err != nil {
-		return err
-	}
 
 	caplinOptions := []CaplinOption{}
 	if builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig); builderOption != nil {
@@ -332,18 +432,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		opt(option)
 	}
 
-	logger := log.New("app", "caplin")
-
 	config.NetworkId = clparams.CustomNetwork // Force custom network
-	freezeCfg := ethconfig.Defaults.Snapshot
-	freezeCfg.ChainName = beaconConfig.ConfigName
-	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
-	if err := csn.RemoveOwnTmpFiles(); err != nil {
-		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
-	}
-	if err := csn.OpenFolder(); err != nil {
-		return err
-	}
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()
@@ -362,22 +451,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	syncedDataManager := synced_data.NewSyncedDataManager(beaconConfig, true)
 
 	syncContributionPool := sync_contribution_pool.NewSyncContributionPool(beaconConfig)
-	emitters := beaconevents.NewEventEmitter()
 	aggregationPool := aggregation.NewAggregationPool(ctx, beaconConfig, networkConfig, ethClock)
 	doLMDSampling := len(state.GetActiveValidatorsIndices(state.Slot()/beaconConfig.SlotsPerEpoch)) >= 20_000
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
-	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
-	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
-	if err := stateSnapshots.OpenFolder(); err != nil {
-		return err
-	}
-	oldestStored, err := antiquary.OldestStored(ctx, indexDB, csn, stateSnapshots, blobStorage, columnStorage, beaconConfig)
-	if err != nil {
-		return err
-	}
-	if err := resolveAndStoreRetention(ctx, indexDB, oldestStored, &config, beaconConfig, ethClock.GetCurrentSlot(), dirs, logger); err != nil {
-		return err
-	}
 	if state != nil && state.Slot() == 0 {
 		if err := writeDevGenesisBeaconBlock(ctx, state, beaconConfig, indexDB); err != nil {
 			return fmt.Errorf("write genesis beacon block: %w", err)
@@ -743,9 +819,16 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		return err
 	}
 
-	inherited := storedFound && (config.RetentionSource == clparams.CaplinRetentionSourceDefault ||
-		config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact)
-	if config.RetentionSource == clparams.CaplinRetentionSourceNewFlags || inherited {
+	ignoreLegacy := storedFound && config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact
+	if storedFound && config.RetentionSource == clparams.CaplinRetentionSourceLegacyExact {
+		requested, err := config.RequestedRetention.Normalize(beaconConfig)
+		if err != nil {
+			return err
+		}
+		ignoreLegacy = requested != resolved
+	}
+	inherited := storedFound && config.RetentionSource == clparams.CaplinRetentionSourceDefault
+	if config.RetentionSource == clparams.CaplinRetentionSourceNewFlags || inherited || ignoreLegacy {
 		candidate := *config
 		if err := clparams.ApplyRetention(resolved, beaconConfig, &candidate); err != nil {
 			return err
@@ -771,7 +854,10 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		"source", config.RetentionSource.String(),
 		"action", action.String(),
 	}
-	if config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact {
+	if ignoreLegacy {
+		logger.Warn("Legacy Caplin retention flags are deprecated and ignored. Use --caplin.prune.mode or capcli seg regime set")
+	}
+	if config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact && !ignoreLegacy {
 		archive, err := clparams.CaplinRetention{Mode: clparams.CaplinPruneModeArchive}.Normalize(beaconConfig)
 		if err != nil {
 			return err
