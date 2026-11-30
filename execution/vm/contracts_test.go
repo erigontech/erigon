@@ -86,6 +86,7 @@ var allPrecompiles = map[common.Address]PrecompiledContract{
 	common.BytesToAddress([]byte{0x11}):       &bls12381MapFp2ToG2{},
 	common.BytesToAddress([]byte{0x01, 0x00}): &p256Verify{},
 	common.BytesToAddress([]byte{0xa1, 0x00}): &p256Verify{eip7951: true},
+	common.BytesToAddress([]byte{0x14}):       &leanSphincsVerify{},
 }
 
 // EIP-152 test vectors
@@ -344,6 +345,12 @@ func TestPrecompiledP256Verify(t *testing.T) {
 	testJson("p256Verify-EIP-7951", "a100", t)
 }
 
+func TestPrecompiledLeanSphincsVerify(t *testing.T) {
+	t.Parallel()
+	testJson("leanSphincsVerify", "14", t)
+	testJsonFail("leanSphincsVerify", "14", t)
+}
+
 // precompileSuccessVectors names, per precompile address, a fixture holding at
 // least one input that precompile accepts. 0x02, 0x03 and 0x04 accept anything
 // and have no fixture.
@@ -352,7 +359,7 @@ var precompileSuccessVectors = map[string]string{
 	"06": "bn254Add", "07": "bn254ScalarMul", "08": "bn254Pairing", "09": "blake2F",
 	"0a": "pointEvaluation", "0b": "blsG1Add", "0c": "blsG1MultiExp", "0d": "blsG2Add",
 	"0e": "blsG2MultiExp", "0f": "blsPairing", "10": "blsMapG1", "11": "blsMapG2",
-	"100": "p256Verify", "a100": "p256Verify-EIP-7951",
+	"100": "p256Verify", "a100": "p256Verify-EIP-7951", "14": "leanSphincsVerify",
 }
 
 // precompiledContractSets is every fork's live precompile set.

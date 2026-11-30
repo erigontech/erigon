@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto/blake2b"
 	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
+	"github.com/erigontech/erigon/common/crypto/leansphincs"
 	"github.com/erigontech/erigon/common/crypto/secp256r1"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -238,6 +239,7 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 var PrecompiledContractsBogota = func() PrecompiledContracts {
 	contracts := maps.Clone(PrecompiledContractsOsaka)
 	contracts[accounts.InternAddress(common.BytesToAddress([]byte{0x01}))] = &ecrecoverAccountCode{}
+	contracts[accounts.InternAddress(common.BytesToAddress([]byte{0x14}))] = &leanSphincsVerify{}
 	return contracts
 }()
 
@@ -1525,4 +1527,37 @@ func (c *p256Verify) Run(input []byte) ([]byte, error) {
 
 func (c *p256Verify) Name() string {
 	return "P256VERIFY"
+}
+
+var (
+	errLeanSphincsInvalidInputLength = errors.New("invalid input length")
+	errLeanSphincsInvalidSignature   = errors.New("invalid signature")
+)
+
+// leanSphincsVerifyInputLength is the only input length leanSphincsVerify accepts:
+// key || msg || proof.
+const leanSphincsVerifyInputLength = leansphincs.PublicKeySize + leansphincs.MessageSize + leansphincs.SignatureSize
+
+// leanSphincsVerify is the LEANSPHINCS_VERIFIER precompile of EIP-8141. Unlike
+// P256VERIFY it fails, consuming all gas, when the proof is not a valid
+// signature, so a proof frame that targets it holds only for a valid one.
+type leanSphincsVerify struct{}
+
+func (c *leanSphincsVerify) RequiredGas(input []byte) uint64 {
+	return params.LeanSphincsVerifyGas
+}
+
+func (c *leanSphincsVerify) Run(input []byte) ([]byte, error) {
+	if len(input) != leanSphincsVerifyInputLength {
+		return nil, errLeanSphincsInvalidInputLength
+	}
+	key, msg, proof := input[:32], input[32:64], input[64:]
+	if !leansphincs.Verify(key, msg, proof) {
+		return nil, errLeanSphincsInvalidSignature
+	}
+	return true32Byte, nil
+}
+
+func (c *leanSphincsVerify) Name() string {
+	return "LEANSPHINCS_VERIFIER"
 }
