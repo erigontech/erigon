@@ -467,6 +467,20 @@ func (t *TxTask) IsBlockEnd() bool {
 	return t.TxIndex == len(t.Txs)
 }
 
+// SystemTxFlag reports whether the body tx at txIndex is a consensus system
+// transaction (Parlia). Non-body indices and engines without in-block system
+// transactions return false.
+func SystemTxFlag(engine rules.Engine, txs types.Transactions, txIndex int, header *types.Header) (bool, error) {
+	if txIndex < 0 || txIndex >= len(txs) {
+		return false, nil
+	}
+	ste, ok := engine.(rules.SystemTxEngine)
+	if !ok {
+		return false, nil
+	}
+	return ste.IsSystemTransaction(txs[txIndex], header)
+}
+
 func (t *TxTask) IsSystemTx() bool { return t.isSystemTx }
 
 func (t *TxTask) SetSystemTx(v bool) { t.isSystemTx = v }
