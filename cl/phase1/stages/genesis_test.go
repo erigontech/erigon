@@ -17,7 +17,6 @@
 package stages
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
@@ -32,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
@@ -71,14 +69,6 @@ func TestWriteGenesisBeaconBlockGloas(t *testing.T) {
 	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, config.GenesisSlot)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(genesisRoot), canonicalRoot)
-}
-
-type failingUpdateDB struct {
-	kv.RwDB
-}
-
-func (failingUpdateDB) Update(context.Context, func(kv.RwTx) error) error {
-	return errors.New("update failed")
 }
 
 // newGenesisStartCfg returns a Cfg whose slot 0 state header matches the default genesis
@@ -126,7 +116,7 @@ func TestDownloadHistoricalBlocksMarksAntiquaryBackfilledAtGenesis(t *testing.T)
 // otherwise the backfills are never marked until a restart.
 func TestDownloadHistoricalBlocksRetriesAfterGenesisWriteFails(t *testing.T) {
 	cfg := newGenesisStartCfg(t)
-	cfg.indiciesDB = failingUpdateDB{RwDB: cfg.indiciesDB}
+	cfg.indiciesDB = &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("update failed"), failures: 1}
 
 	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
 	start := time.Now()

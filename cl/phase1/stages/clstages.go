@@ -403,14 +403,14 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						// Initialize syncedData so Syncing() returns false at genesis.
 						// Without this, the VC gets 503 "beacon node is syncing" forever.
 						if err := cfg.syncedData.OnHeadStateWithBlockRoot(cfg.state, startingRoot); err != nil {
-							waitBeforeGenesisRetry(ctx)
+							_ = common.Sleep(ctx, genesisRetryDelay)
 							return fmt.Errorf("failed to set genesis head state: %w", err)
 						}
 						// Mark forkchoice as synced so OnAttestation processes attestations.
 						cfg.forkChoice.SetSynced(true)
 						// Write genesis beacon block to DB so block production can find the parent block.
 						if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
-							waitBeforeGenesisRetry(ctx)
+							_ = common.Sleep(ctx, genesisRetryDelay)
 							return fmt.Errorf("failed to write genesis beacon block: %w", err)
 						}
 						// A genesis start has no block history to download.
@@ -577,17 +577,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 	}
 }
 
-// genesisRetryDelay is how long a failed genesis start waits before the stage runs again.
-var genesisRetryDelay = time.Second
-
-// waitBeforeGenesisRetry keeps a persistent error in the genesis start from retrying in a
-// tight loop, since the stage graph runs the stage again as soon as it returns.
-func waitBeforeGenesisRetry(ctx context.Context) {
-	select {
-	case <-ctx.Done():
-	case <-time.After(genesisRetryDelay):
-	}
-}
+const genesisRetryDelay = time.Second
 
 // writeGenesisBeaconBlock writes a synthetic genesis beacon block to the DB.
 func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
