@@ -60,6 +60,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -242,6 +243,9 @@ func caplinGenesisState(ctx context.Context, dirs datadir.Dirs, chainName string
 	_, _, networkID, err := clparams.GetConfigsByNetworkName(chainName)
 	if err != nil {
 		return nil, err
+	}
+	if chainName == networkname.Bloatnet {
+		networkID = chainspec.BloatnetNetworkID
 	}
 	return initial_state.GetGenesisState(ctx, networkID)
 }

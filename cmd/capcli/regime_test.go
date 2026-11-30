@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/snaptype"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
@@ -382,4 +383,27 @@ func TestRegimeSetRepairsStaleNesting(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, clparams.CaplinPruneModeArchive, value.Mode)
+}
+
+func TestRegimeBloatnetClock(t *testing.T) {
+	_, cfg, _, err := clparams.GetConfigsByNetworkName("bloatnet")
+	require.NoError(t, err)
+	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.BloatnetNetworkID)
+	require.NoError(t, err)
+	clock := eth_clock.NewEthereumClock(genesis.GenesisTime(), genesis.GenesisValidatorsRoot(), cfg)
+	before := clock.GetCurrentSlot()
+	dirs := writeRegimeFixture(t, clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec})
+	var buf bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &buf}
+	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "regime", "show", "--datadir", dirs.DataDir, "--chain", "bloatnet"}))
+	output := buf.String()
+	after := clock.GetCurrentSlot()
+	_, line, found := strings.Cut(output, "current slot ")
+	require.True(t, found)
+	var got uint64
+	_, err = fmt.Sscan(line, &got)
+	require.NoError(t, err)
+	if got < before || got > after {
+		t.Errorf("show slot = %d, bloatnet clock = [%d, %d]", got, before, after)
+	}
 }
