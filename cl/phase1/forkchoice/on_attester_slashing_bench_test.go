@@ -23,43 +23,40 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/common"
 )
 
 func BenchmarkAttesterSlashingLock(b *testing.B) {
 	store, s, slashing := signedAttesterSlashingFixture(b)
-	var readerWait time.Duration
-	begin := make(chan struct{})
-	ready := make(chan struct{})
-	wait := make(chan time.Duration, 1)
-	defer close(begin)
+	require.NoError(b, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
+	stop := make(chan struct{})
+	readerWait := make(chan time.Duration, 1)
 	go func() {
-		for range begin {
-			start := time.Now()
-			ready <- struct{}{}
-			store.mu.RLock()
-			elapsed := time.Since(start)
-			store.mu.RUnlock()
-			wait <- elapsed
+		ticker := time.NewTicker(50 * time.Microsecond)
+		defer ticker.Stop()
+		var longestWait time.Duration
+		for {
+			select {
+			case <-stop:
+				readerWait <- longestWait
+				return
+			case <-ticker.C:
+				start := time.Now()
+				store.mu.RLock()
+				longestWait = max(longestWait, time.Since(start))
+				store.mu.RUnlock()
+			}
 		}
 	}()
-	var firstView bool
-	store.forkGraph = slashingStateGraph{current: func() *state.CachingBeaconState {
-		if firstView {
-			firstView = false
-			begin <- struct{}{}
-			<-ready
-		}
-		return s
-	}}
+	defer func() {
+		close(stop)
+		b.ReportMetric(float64((<-readerWait).Nanoseconds()), "max-ns/reader-wait")
+	}()
+
 	for b.Loop() {
 		store.equivocatingIndicies = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
-		firstView = true
 		require.NoError(b, store.OnAttesterSlashing(slashing, false))
-		readerWait += <-wait
 	}
-	b.ReportMetric(float64(readerWait.Nanoseconds())/float64(b.N), "ns/reader-wait")
 }

@@ -36,11 +36,16 @@ import (
 
 type slashingStateGraph struct {
 	fork_graph.ForkGraph
-	current func() *state.CachingBeaconState
+	current *state.CachingBeaconState
+	replay  func() *state.CachingBeaconState
 }
 
 func (g slashingStateGraph) CurrentStateLocked(common.Hash) *state.CachingBeaconState {
-	return g.current()
+	return g.current
+}
+
+func (g slashingStateGraph) ReplayState(common.Hash) (*state.CachingBeaconState, error) {
+	return g.replay(), nil
 }
 
 func attesterSlashingTestStore(s *state.CachingBeaconState) *ForkChoiceStore {
@@ -48,7 +53,7 @@ func attesterSlashingTestStore(s *state.CachingBeaconState) *ForkChoiceStore {
 		operationsPool:    pool.NewOperationsPool(s.BeaconConfig()),
 		emitters:          beaconevents.NewEventEmitter(),
 		syncedDataManager: synced_data.NewSyncedDataManager(s.BeaconConfig(), true),
-		forkGraph:         slashingStateGraph{current: func() *state.CachingBeaconState { return s }},
+		forkGraph:         slashingStateGraph{current: s},
 	}
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	return store
@@ -74,6 +79,36 @@ func signedAttesterSlashingFixture(t testing.TB) (*ForkChoiceStore, *state.Cachi
 	return store, s, slashing
 }
 
+func TestColdJustifiedStateReplayedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		valid bool
+	}{
+		{"valid signature", true},
+		{"invalid signature", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			if !tc.valid {
+				slashing.Attestation_2.Data.BeaconBlockRoot = common.Hash{3}
+			}
+			replays := 0
+			store.forkGraph = slashingStateGraph{replay: func() *state.CachingBeaconState {
+				replays++
+				return s
+			}}
+			err := store.OnAttesterSlashing(slashing, false)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, "invalid aggregate signature")
+			}
+			require.Equal(t, 1, replays)
+			require.Equal(t, tc.valid, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+		})
+	}
+}
+
 func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -82,7 +117,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 	}{
 		{"fork domain", func(_ *testing.T, s *state.CachingBeaconState) {
 			s.SetFork(&cltypes.Fork{CurrentVersion: common.Bytes4{1}})
-		}, "invalid aggregate signature"},
+		}, ErrIgnore.Error()},
 		{"validator key", func(t *testing.T, s *state.CachingBeaconState) {
 			key, err := bls.GenerateKey()
 			require.NoError(t, err)
@@ -90,23 +125,24 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.NoError(t, err)
 			validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 			s.SetValidatorAtIndex(1, validator)
-		}, "invalid aggregate signature"},
-		{"slashability", func(t *testing.T, s *state.CachingBeaconState) {
+		}, ErrIgnore.Error()},
+		{"not slashable", func(t *testing.T, s *state.CachingBeaconState) {
 			require.NoError(t, s.SetValidatorSlashed(1, true))
 		}, "no slashable validators in intersection"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, s, slashing := signedAttesterSlashingFixture(t)
-			head, err := s.Copy()
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
-			tc.change(t, head)
-			store.forkGraph = slashingStateGraph{current: func() *state.CachingBeaconState {
-				// Sync completes during the first justified-state lookup.
-				require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(head, common.Hash{1}))
-				return s
-			}}
-			err = store.OnAttesterSlashing(slashing, false)
-			require.EqualError(t, err, tc.want)
+			inputs, err := store.prepareAttesterSlashing(slashing, intersection, false)
+			require.NoError(t, err)
+			require.NotNil(t, inputs)
+			require.NoError(t, inputs.verify(slashing))
+
+			tc.change(t, s)
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
+			require.EqualError(t, store.finishAttesterSlashing(slashing, intersection, inputs), tc.want)
 			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 		})
 	}

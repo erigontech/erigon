@@ -50,47 +50,67 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		return ErrIgnore
 	}
 	defer f.drainQueuedWork()
-	var verified *slashingSigningInputs
-	for {
-		var pending *slashingSigningInputs
-		err := f.withAttesterSlashingState(func(s *state.CachingBeaconState) error {
-			if f.allAttesterSlashingIndicesSeen(intersection) {
-				return ErrIgnore
-			}
-			inputs, err := attesterSlashingSignatureInputs(s, attesterSlashing)
-			if err != nil {
-				return err
-			}
-			// A head change can replace the signing domains or validator keys while we verify.
-			if !test && !inputs.equal(verified) {
-				pending = inputs
-				return nil
-			}
-			return f.onProcessAttesterSlashing(s, attesterSlashing, intersection)
-		})
-		if err != nil || pending == nil {
-			return err
-		}
-		if err := pending.verify(attesterSlashing); err != nil {
-			return err
-		}
-		verified = pending
+	inputs, err := f.prepareAttesterSlashing(attesterSlashing, intersection, test)
+	if err != nil || inputs == nil {
+		return err
 	}
+	if err := inputs.verify(attesterSlashing); err != nil {
+		return err
+	}
+	return f.finishAttesterSlashing(attesterSlashing, intersection, inputs)
 }
 
-func (f *ForkChoiceStore) withAttesterSlashingState(view synced_data.ViewHeadStateFn) error {
+func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test bool) (*slashingSigningInputs, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	var pending *slashingSigningInputs
+	prepare := func(s *state.CachingBeaconState, syncing bool) error {
+		inputs, err := f.attesterSlashingInputs(s, slashing, intersection)
+		if err != nil {
+			return err
+		}
+		if !test {
+			if !syncing {
+				pending = inputs
+				return nil
+			}
+			if err := inputs.verify(slashing); err != nil {
+				return err
+			}
+		}
+		return f.onProcessAttesterSlashing(s, slashing, intersection)
+	}
+
 	if f.syncedDataManager.Syncing() {
+		// A second lookup may replay the justified state while holding the write lock.
 		s, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		return view(s)
+		return nil, prepare(s, true)
 	}
 
-	return f.syncedDataManager.ViewHeadState(view)
+	err := f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
+		return prepare(s, false)
+	})
+	return pending, err
+}
+
+func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, verified *slashingSigningInputs) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
+		inputs, err := f.attesterSlashingInputs(s, slashing, intersection)
+		if err != nil {
+			return err
+		}
+		if !inputs.equal(verified) {
+			return ErrIgnore
+		}
+		return f.onProcessAttesterSlashing(s, slashing, intersection)
+	})
 }
 
 type slashingSigningInputs [2]struct {
@@ -99,9 +119,6 @@ type slashingSigningInputs [2]struct {
 }
 
 func (v *slashingSigningInputs) equal(other *slashingSigningInputs) bool {
-	if other == nil {
-		return false
-	}
 	for i, att := range v {
 		prev := &other[i]
 		if att.domain != prev.domain || !slices.Equal(att.keys, prev.keys) {
@@ -132,7 +149,10 @@ func (v *slashingSigningInputs) verify(slashing *cltypes.AttesterSlashing) error
 	return nil
 }
 
-func attesterSlashingSignatureInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) (*slashingSigningInputs, error) {
+func (f *ForkChoiceStore) attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64) (*slashingSigningInputs, error) {
+	if f.allAttesterSlashingIndicesSeen(intersection) {
+		return nil, ErrIgnore
+	}
 	attestation1, attestation2 := slashing.Attestation_1, slashing.Attestation_2
 	if attestation1.Data == nil || attestation2.Data == nil {
 		return nil, errors.New("invalid attester slashing data")
