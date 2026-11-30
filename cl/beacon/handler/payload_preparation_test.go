@@ -271,7 +271,7 @@ func TestBlockBuilderWindowTakesPreparedPayloadEarly(t *testing.T) {
 		unpreparedAt        time.Duration
 		unpreparedPollUntil time.Duration
 	}{
-		{clparams.ElectraVersion, 2 * time.Second, 899_750 * time.Microsecond, 2_999_250 * time.Microsecond, 2_899_250 * time.Microsecond, 2_999_250 * time.Microsecond},
+		{clparams.ElectraVersion, 2 * time.Second, 899_750 * time.Microsecond, 2_999_250 * time.Microsecond, 1233 * time.Millisecond, 1333 * time.Millisecond},
 		{clparams.GloasVersion, 1500 * time.Millisecond, 650 * time.Millisecond, 2250 * time.Millisecond, 900 * time.Millisecond, time.Second},
 	} {
 		t.Run(test.version.String(), func(t *testing.T) {
@@ -303,11 +303,11 @@ func TestBlockBuilderWindowUsesPartialWarmup(t *testing.T) {
 	}
 	slotStart := time.Unix(100, 0)
 
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, time.Second)
+	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, 1800*time.Millisecond)
 
-	// One second of work before production advances collection by one second. It does not have to
-	// cross a minimum-age threshold before it becomes useful.
-	require.Equal(t, slotStart.Add(1_999_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
+	// 1.8s of work before production advances collection by 1.8s. It does not have to cross a
+	// minimum-age threshold before it becomes useful.
+	require.Equal(t, slotStart.Add(1_199_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
 	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
 }
 
@@ -3739,7 +3739,7 @@ func TestGloasPreparationRechecksParentDuringExecutionRetry(t *testing.T) {
 	}
 }
 
-func TestBlockBuilderWindowGloasLateStartKeepsMinimumBuildTime(t *testing.T) {
+func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
 		SecondsPerSlot:         12,
 		IntervalsPerSlot:       3,
@@ -3750,15 +3750,18 @@ func TestBlockBuilderWindowGloasLateStartKeepsMinimumBuildTime(t *testing.T) {
 
 	for _, test := range []struct {
 		name      string
+		version   clparams.StateVersion
 		startedAt time.Duration
 		firstPoll time.Duration
 		pollUntil time.Duration
 	}{
-		{"after the unprepared collection point", 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
-		{"capped at the prepared collection point", 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
+		{"pre-gloas after the unprepared collection point", clparams.ElectraVersion, time.Second, 1400 * time.Millisecond, 1500 * time.Millisecond},
+		{"pre-gloas capped at the prepared collection point", clparams.ElectraVersion, 2700 * time.Millisecond, 2_899_250 * time.Microsecond, 2_999_250 * time.Microsecond},
+		{"gloas after the unprepared collection point", clparams.GloasVersion, 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
+		{"gloas capped at the prepared collection point", clparams.GloasVersion, 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, clparams.GloasVersion, 0)
+			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, test.version, 0)
 			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
 			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
 		})

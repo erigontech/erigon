@@ -115,7 +115,7 @@ const (
 // produced block still reaches attesters in time to earn the proposer boost.
 const payloadPublicationDivisor = 4
 
-const gloasPayloadCollectionDivisor = 3
+const unpreparedPayloadCollectionDivisor = 3
 
 const minimumPayloadBuildTime = 500 * time.Millisecond
 
@@ -374,13 +374,10 @@ func preparedGrabOffset(due time.Duration) time.Duration {
 	return due - payloadPublicationMargin(due)
 }
 
-// The unprepared Gloas collection target leaves two thirds of the attestation window for
-// block processing, signing, and gossip.
-func unpreparedGrabOffset(due time.Duration, stateVersion clparams.StateVersion) time.Duration {
-	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-		return due / gloasPayloadCollectionDivisor
-	}
-	return preparedGrabOffset(due)
+// The unprepared collection target leaves two thirds of the attestation window for block
+// processing, signing, and gossip.
+func unpreparedGrabOffset(due time.Duration) time.Duration {
+	return due / unpreparedPayloadCollectionDivisor
 }
 
 func payloadPublicationMargin(due time.Duration) time.Duration {
@@ -403,7 +400,7 @@ func computeBlockBuilderWindow(now, slotStart time.Time, cfg *clparams.BeaconCha
 	preparedBy := slotStart.Add(preparedGrabOffset(due))
 	// A builder started after the unprepared collection point still gets a minimum build time, but
 	// is never collected later than the prepared collection point.
-	grabBy := slotStart.Add(unpreparedGrabOffset(due, stateVersion))
+	grabBy := slotStart.Add(unpreparedGrabOffset(due))
 	if lateGrab := now.Add(minimumPayloadBuildTime); lateGrab.After(grabBy) {
 		grabBy = lateGrab
 		if grabBy.After(preparedBy) {

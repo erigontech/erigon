@@ -121,7 +121,7 @@ A block production request (`GET /eth/v3/validator/blocks/{slot}` before the Glo
 | Payload | Before Gloas (attestation deadline at 4 s) | Gloas (attestation deadline at 3 s) |
 | --- | --- | --- |
 | Prepared ahead of the slot ([3.1](#31-payload-preparation-ahead-of-the-proposer-slot)) | first poll at 0.9 s at the earliest, polling stops at 3 s | first poll at 0.65 s at the earliest, polling stops at 2.25 s |
-| Not prepared | polled at about 3 s | polled at about 1 s |
+| Not prepared | polled at about 1.3 s | polled at about 1 s |
 
 A prepared payload is usually ready at the first poll, so the response comes soon after it. A production that starts late gets up to 500 ms of build time, but polling still stops at the prepared limit, so a very late start gets less. A request that arrives after polling has stopped is polled once, right away. These are targets, not hard limits: polling does not interrupt a call already sent to the execution layer, so a slow execution layer can delay the response past them. The deadlines are shares of the slot (one third before Gloas, one quarter from Gloas), so on networks with shorter slots, such as Gnosis Chain and Chiado, all these times are shorter.
 
