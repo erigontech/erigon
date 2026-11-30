@@ -708,6 +708,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	var suspendReadAheadOnce sync.Once
 	ensureReadAheadSuspended := func() error {
 		suspendReadAheadOnce.Do(func() {
+			e.waitMempoolWarmup()
 			resumeReadAhead, suspendReadAheadErr = e.suspendReadAhead(ctx)
 		})
 		return suspendReadAheadErr

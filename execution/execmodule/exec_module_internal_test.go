@@ -479,13 +479,42 @@ func TestBeginPayloadStopsMempoolWarmupBetweenRounds(t *testing.T) {
 		start := time.Now()
 		end := module.BeginPayload()
 		defer end()
+		synctest.Wait()
 		select {
 		case <-done:
 		default:
-			t.Fatal("BeginPayload returned before the pass stopped")
+			t.Fatal("BeginPayload must stop the pass between rounds")
 		}
 		require.Equal(t, start, time.Now(), "BeginPayload should wake the pass before the next timer tick")
 		require.Equal(t, 1, rounds)
+	})
+}
+
+func TestBeginPayloadDoesNotWaitForMempoolWarmup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			<-release
+			return nil, nil
+		})
+		module.prepareMempoolWarmup()(&types.Header{})
+		synctest.Wait()
+		var returned atomic.Bool
+		go func() {
+			end := module.BeginPayload()
+			returned.Store(true)
+			end()
+		}()
+		synctest.Wait()
+		require.True(t, returned.Load(), "a payload must not wait for a running warmup pass")
+		close(release)
+		done := module.mempoolWarmup.done
+		module.resetMempoolWarmup()
+		select {
+		case <-done:
+		default:
+			t.Fatal("a head change must wait for the cancelled pass")
+		}
 	})
 }
 
