@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/mr-tron/base58"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -91,4 +92,25 @@ func TestEnsureNodeIdentity_NoNodeKeyMeansNoIdentity(t *testing.T) {
 	id, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", nil, log.Root())
 	require.NoError(t, err)
 	require.Nil(t, id, "nothing to bind, so there is no node identity to mint")
+}
+
+func TestENRLocator_RendersTheIdentity(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	id, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", key, log.Root())
+	require.NoError(t, err)
+
+	got, ok := ENRLocator(id)
+	require.True(t, ok)
+
+	raw, err := base58.Decode(id.SCID)
+	require.NoError(t, err)
+	require.Equal(t, raw, got[:], "the record carries the digest, not its spelling")
+}
+
+// A node with no identity advertises no locator rather than an all-zero one,
+// which would read as a real identity nobody can resolve.
+func TestENRLocator_NoIdentityAdvertisesNothing(t *testing.T) {
+	_, ok := ENRLocator(nil)
+	require.False(t, ok)
 }

@@ -188,6 +188,10 @@ type Ethereum struct {
 	// ExecutionP2P*} rather than via cached fields on Ethereum.
 	sentryProvider *sentrycomp.Provider
 
+	// snapshotIdentity is this node's own SCID log. Nil when the node has
+	// no key to bind.
+	snapshotIdentity *snapshotauth.NodeIdentity
+
 	stagedSync         *stagedsync.Sync
 	pipelineStagedSync *stagedsync.Sync
 	syncStages         []*stagedsync.Stage
@@ -866,10 +870,12 @@ func New(
 		// The node's own identity. Nothing verifies against it yet: trust
 		// roots still name keys, and moving them to SCIDs needs a resolver
 		// that can fetch a log.
-		if _, ierr := snapshotauth.EnsureNodeIdentity(ctx, dirs.DataDir,
-			config.Snapshot.IdentityBackupDir, stack.Config().P2P.PrivateKey, logger); ierr != nil {
+		nodeIdentity, ierr := snapshotauth.EnsureNodeIdentity(ctx, dirs.DataDir,
+			config.Snapshot.IdentityBackupDir, stack.Config().P2P.PrivateKey, logger)
+		if ierr != nil {
 			return nil, fmt.Errorf("snapshot node identity: %w", ierr)
 		}
+		backend.snapshotIdentity = nodeIdentity
 		if len(delegationBytes) > 0 {
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
 				return delegationBytes, nil
@@ -1291,6 +1297,13 @@ func New(
 					p2p.LocalNode().Set(ct)
 					if validPort {
 						p2p.LocalNode().Set(enr.BT(torrentPort))
+					}
+					// The locator: which identity this peer claims. A
+					// consumer pinning that identity can say no without
+					// fetching anything, and the entry never changes, so
+					// the log may grow without touching the record.
+					if digest, ok := snapshotauth.ENRLocator(backend.snapshotIdentity); ok {
+						p2p.LocalNode().Set(digest)
 					}
 					// Keep the downloader's notion of our own external
 					// IP fresh so the peer-sidecar fetch can recognise

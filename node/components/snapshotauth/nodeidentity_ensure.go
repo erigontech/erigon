@@ -22,9 +22,12 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/mr-tron/base58"
+
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+	"github.com/erigontech/erigon/p2p/enr"
 )
 
 // EnsureNodeIdentity returns this node's own identity, minting it on first
@@ -61,4 +64,17 @@ func EnsureNodeIdentity(ctx context.Context, datadir, backupDir string, nodeKey 
 	}
 	logger.Info("[snapshotauth] node identity", "did", id.DID, "entries", len(id.Log), "backup", backupDir != "")
 	return id, nil
+}
+
+// ENRLocator renders an identity for the "scid" ENR entry, and reports
+// whether there is one to advertise.
+func ENRLocator(id *NodeIdentity) (enr.SCID, bool) {
+	if id == nil {
+		return enr.SCID{}, false
+	}
+	raw, err := base58.Decode(id.SCID)
+	if err != nil || len(raw) != len(enr.SCID{}) {
+		return enr.SCID{}, false
+	}
+	return enr.SCID(raw), true
 }
