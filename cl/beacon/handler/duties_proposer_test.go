@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -273,23 +274,44 @@ func TestGetAttesterDutiesMissingRandaoMixReturns500(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 }
 
-func TestGetHistoricalProposerDependentRootEpochZeroReturnsGenesisRoot(t *testing.T) {
+func TestGetHistoricalDependentRoot(t *testing.T) {
 	db, _, _, preState, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 
+	spe := handler.beaconChainCfg.SlotsPerEpoch
+	farEpoch := uint64(1000)
+	require.Less(t, handler.beaconChainCfg.GetCurrentStateVersion(farEpoch), clparams.FuluVersion)
 	genesisRoot, err := preState.GetBlockRootAtSlot(0)
 	require.NoError(t, err)
+	lastEpochZeroRoot, farProposerRoot, farAttesterRoot := common.Hash{0x63}, common.Hash{0x61}, common.Hash{0x62}
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
 	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 0, genesisRoot))
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, spe-1, lastEpochZeroRoot))
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, farEpoch*spe-1, farProposerRoot))
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, (farEpoch-1)*spe-1, farAttesterRoot))
 	require.NoError(t, tx.Commit())
 
 	roTx, err := db.BeginRo(context.Background())
 	require.NoError(t, err)
 	defer roTx.Rollback()
-	dependentRoot, err := handler.getHistoricalProposerDependentRoot(roTx, state_accessors.GetValFnTxAndSnapshot(roTx, nil), 0, false)
-	require.NoError(t, err)
-	require.Equal(t, genesisRoot, dependentRoot)
+	stateGetter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
+	for _, tc := range []struct {
+		epoch    uint64
+		attester bool
+		expected common.Hash
+	}{
+		{0, false, genesisRoot},
+		{0, true, genesisRoot},
+		{1, false, lastEpochZeroRoot},
+		{1, true, genesisRoot},
+		{farEpoch, false, farProposerRoot},
+		{farEpoch, true, farAttesterRoot},
+	} {
+		dependentRoot, err := handler.getHistoricalDependentRoot(roTx, stateGetter, tc.epoch, tc.attester)
+		require.NoError(t, err)
+		require.Equal(t, tc.expected, dependentRoot, "epoch %d attester=%t", tc.epoch, tc.attester)
+	}
 }
 
 func TestGetDutiesProposerEpochZeroReturnsGenesisRootAndDuties(t *testing.T) {
@@ -1214,6 +1236,84 @@ func TestGetDutiesProposerV2UsesFuluDependentRoot(t *testing.T) {
 	require.NotEqual(t, v1.DependentRoot, v2.DependentRoot)
 	require.Equal(t, expectedV2Root.String(), v2.DependentRoot)
 	require.Equal(t, v1.Data, v2.Data)
+}
+
+func TestGetDutiesProposerV2UsesPreviousEpochDependentRootBeforeFulu(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	spe := handler.beaconChainCfg.SlotsPerEpoch
+	headEpoch := postState.Slot() / spe
+	require.Greater(t, headEpoch, uint64(1))
+	require.Less(t, handler.beaconChainCfg.GetCurrentStateVersion(headEpoch), clparams.FuluVersion)
+
+	head, err := postState.Copy()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = head.Slot()
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, headRoot))
+
+	v1 := getProposerDutiesForPath(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(headEpoch, 10))
+	v2 := getProposerDutiesForPath(t, handler, "/eth/v2/validator/duties/proposer/"+strconv.FormatUint(headEpoch, 10))
+	expectedV1Root, err := head.GetBlockRootAtSlot(headEpoch*spe - 1)
+	require.NoError(t, err)
+	expectedV2Root, err := head.GetBlockRootAtSlot((headEpoch-1)*spe - 1)
+	require.NoError(t, err)
+	require.NotEqual(t, expectedV1Root, expectedV2Root)
+
+	require.Equal(t, expectedV1Root.String(), v1.DependentRoot)
+	require.Equal(t, expectedV2Root.String(), v2.DependentRoot)
+	require.Equal(t, v1.Data, v2.Data)
+}
+
+func TestHistoricalDutiesDependentRootRule(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = postState.Slot()
+	epoch := uint64(4)
+	lowestAvailableSlot := epoch*handler.beaconChainCfg.SlotsPerEpoch + 1
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: epoch, Root: headRoot}
+	fcu.FinalizedSlotVal = (epoch+1)*handler.beaconChainCfg.SlotsPerEpoch - 1
+	fcu.LowestAvailableSlotVal = &lowestAvailableSlot
+
+	var proposerRoot, attesterRoot common.Hash
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var view *snapshotsync.CaplinStateView
+		if handler.caplinStateSnapshots != nil {
+			view = handler.caplinStateSnapshots.View()
+			defer view.Close()
+		}
+		stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
+		if proposerRoot, err = handler.getHistoricalDependentRoot(tx, stateGetter, epoch, false); err != nil {
+			return err
+		}
+		attesterRoot, err = handler.getHistoricalDependentRoot(tx, stateGetter, epoch, true)
+		return err
+	}))
+	require.NotEqual(t, proposerRoot, attesterRoot)
+
+	v1 := getProposerDutiesForPath(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(epoch, 10))
+	v2 := getProposerDutiesForPath(t, handler, "/eth/v2/validator/duties/proposer/"+strconv.FormatUint(epoch, 10))
+	require.True(t, v1.Finalized)
+	require.Equal(t, proposerRoot.String(), v1.DependentRoot)
+	require.Equal(t, attesterRoot.String(), v2.DependentRoot)
+	require.Equal(t, v1.Data, v2.Data)
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/attester/"+strconv.FormatUint(epoch, 10), strings.NewReader(`["0"]`))
+	recorder := httptest.NewRecorder()
+	handler.mux.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var attester struct {
+		DependentRoot common.Hash `json:"dependent_root"`
+	}
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&attester))
+	require.Equal(t, attesterRoot, attester.DependentRoot)
 }
 
 func TestComputeDependentRootSlotNoUnderflow(t *testing.T) {
