@@ -240,10 +240,6 @@ func TestIsDefaultChaindata(t *testing.T) {
 }
 
 func TestRequestDomainsAbsentAccount(t *testing.T) {
-	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
-	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
-	unsetCommitmentV3Env(t)
-	statecfg.SetCommitmentV3(true)
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	addr := common.HexToAddress("0xdead")
 	require.NoError(t, requestDomains(db, t.Context(), kv.AccountsDomain.String(), [][]byte{addr[:]}, log.New()))
