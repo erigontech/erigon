@@ -322,3 +322,18 @@ func TestOpenListPanicsOnMajorOnlyNameAfterBrokenSegment(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenListDoesNotPanicOnDirectoryNamedLikeUnsupportedSegment(t *testing.T) {
+	for _, optimistic := range []bool{false, true} {
+		t.Run(fmt.Sprint(optimistic), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			name := snaptype.BeaconBlocks.FileName(version.V2_0, 0, 2)
+			require.NoError(t, os.Mkdir(filepath.Join(dirs.Snap, name), 0o755))
+			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(s.Close)
+
+			panicValue := recoverPanic(func() { _ = s.OpenList([]string{name}, optimistic) })
+			require.Nil(t, panicValue)
+		})
+	}
+}
