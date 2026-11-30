@@ -2035,10 +2035,14 @@ func CheckCommitmentV3Env() error {
 	return err
 }
 
+func CommitmentV3Env() (v3, set bool, err error) {
+	return commitmentV3Env()
+}
+
 func commitmentV3Env() (v3, set bool, err error) {
 	name := "COMMITMENT_V3"
 	value, set := os.LookupEnv(name)
-	if !set {
+	if !set || value == "" {
 		name = dbg.ErigonEnvPrefix + name
 		value, set = os.LookupEnv(name)
 	}
@@ -2064,6 +2068,24 @@ func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger l
 		return v3, false, nil
 	}
 	v3, found, err = dbstate.CommitmentV3OfDatadir(ctx, dirs, logger, openedDB...)
+	if err != nil {
+		return false, false, err
+	}
+	if found {
+		statecfg.SetCommitmentV3(v3)
+	}
+	return v3, found, nil
+}
+
+func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found bool, err error) {
+	if v3, set, err := commitmentV3Env(); err != nil || set {
+		if err != nil {
+			return false, false, err
+		}
+		statecfg.SetCommitmentV3(v3)
+		return v3, false, nil
+	}
+	v3, found, err = dbstate.CommitmentV3OfFiles(dirs)
 	if err != nil {
 		return false, false, err
 	}

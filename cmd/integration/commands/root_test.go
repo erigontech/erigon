@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -35,6 +36,27 @@ import (
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
 )
+
+func TestIntegrationRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	t.Setenv("ERIGON_COMMITMENT_V3", "bogus")
+	root := integrationRoot()
+	ran := false
+	command := &cobra.Command{
+		Use: "invalid-commitment-v3-env-test",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ran = true
+			return nil
+		},
+	}
+	root.AddCommand(command)
+	t.Cleanup(func() { root.RemoveCommand(command) })
+	root.SetArgs([]string{command.Name()})
+
+	err := root.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "ERIGON_COMMITMENT_V3")
+	require.False(t, ran)
+}
 
 const uncleanShutdownPathEnv = "ERIGON_TEST_UNCLEAN_SHUTDOWN_PATH"
 

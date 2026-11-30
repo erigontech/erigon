@@ -747,6 +747,12 @@ func TestCheckCommitmentV3EnvNamesTheVariableRead(t *testing.T) {
 	require.NotContains(t, CheckCommitmentV3Env().Error(), "ERIGON_COMMITMENT_V3")
 }
 
+func TestCheckCommitmentV3EnvFallsBackFromEmptyUnprefixedValue(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	t.Setenv("ERIGON_COMMITMENT_V3", "bogus")
+	require.ErrorContains(t, CheckCommitmentV3Env(), `ERIGON_COMMITMENT_V3="bogus" is invalid`)
+}
+
 func TestDisableBoolFlags_ExplicitFalse(t *testing.T) {
 	run := func(args ...string) (ethconfig.Config, buildercfg.BuilderConfig) {
 		txpoolDisable, proposingDisable, fakePoW := TxPoolDisableFlag, ProposingDisableFlag, FakePoWFlag

@@ -256,7 +256,7 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 }
 
 func CommitmentV3OfDatadir(ctx context.Context, d datadir.Dirs, logger log.Logger, openedDB ...kv.RoDB) (v3, found bool, err error) {
-	if v3, found, err = commitmentV3OfFiles(d); err != nil || found {
+	if v3, found, err = CommitmentV3OfFiles(d); err != nil || found {
 		return v3, found, err
 	}
 	if len(openedDB) > 0 && openedDB[0] != nil {
@@ -294,7 +294,7 @@ func commitmentV3OfDB(ctx context.Context, db kv.RoDB) (v3, found bool, err erro
 	return v3, found, err
 }
 
-func commitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {
+func CommitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {
 	for _, dirPath := range []string{d.SnapDomain, d.SnapHistory} {
 		legacyName, v3Name, err := commitmentFileNames(dirPath)
 		if err != nil {

@@ -289,10 +289,13 @@ var cmdCommitmentVerify = &cobra.Command{
 }
 
 func commitmentVerify(ctx context.Context, logger log.Logger) error {
+	dirs := datadir.Open(datadirCli)
+	if _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
 	if !statecfg.ExperimentalCommitmentV3 {
 		return errors.New("verify reads v3 commitment records; run with ERIGON_COMMITMENT_V3=true")
 	}
-	dirs := datadir.Open(datadirCli)
 	if salt, err := dbstate.GetStateIndicesSalt(dirs, false, logger); err != nil {
 		return err
 	} else if salt == nil {
@@ -345,7 +348,6 @@ var cmdCommitmentRebuild = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
 		defer debug.Exit()
-		skipFilesDBGapCheck = statecfg.ExperimentalCommitmentV3
 		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
 		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
@@ -353,6 +355,7 @@ var cmdCommitmentRebuild = &cobra.Command{
 			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
+		skipFilesDBGapCheck = statecfg.ExperimentalCommitmentV3
 		return commitmentRebuild(db, cmd.Context(), logger)
 	},
 }
@@ -611,10 +614,10 @@ Phase 1 restarts from scratch. --continue is mutually exclusive with
 For --v3, history is converted when snapshots/history holds commitment .v files; --no-domain skips domain files and --no-history skips history files; a split run converts history (--no-domain) first. --no-domain with no commitment .v files, or --no-history with no commitment .kv files, is an error.
 
 Examples:
-  ERIGON_COMMITMENT_V3=false integration commitment convert --datadir /path/to/datadir --chain mainnet
-  ERIGON_COMMITMENT_V3=false integration commitment convert --datadir /path/to/datadir --chain mainnet --squeeze=true
-  ERIGON_COMMITMENT_V3=false integration commitment convert --datadir /path/to/datadir --chain mainnet --squeeze=true --nibbles.v2=true
-  ERIGON_COMMITMENT_V3=false integration commitment convert --continue --datadir /path/to/datadir --chain mainnet --squeeze=true --nibbles.v2=true
+  integration commitment convert --datadir /path/to/datadir --chain mainnet
+  integration commitment convert --datadir /path/to/datadir --chain mainnet --squeeze=true
+  integration commitment convert --datadir /path/to/datadir --chain mainnet --squeeze=true --nibbles.v2=true
+  integration commitment convert --continue --datadir /path/to/datadir --chain mainnet --squeeze=true --nibbles.v2=true
   integration commitment convert --restore --datadir /path/to/datadir --chain mainnet
   integration commitment convert --v3 --datadir /path/to/datadir --chain mainnet`,
 	SilenceUsage: true,
@@ -635,11 +638,25 @@ Examples:
 		if convertRestore && convertContinue {
 			return errors.New("--continue is mutually exclusive with --restore")
 		}
-		if statecfg.ExperimentalCommitmentV3 && !convertV3 && !convertRestore { // --v3 opens the files at their on-disk version; --restore opens none
-			return errors.New("commitment convert opens legacy commitment files; set ERIGON_COMMITMENT_V3=false")
-		}
 		if convertRestore {
 			return commitmentRestore(ctx, logger)
+		}
+		dirs := datadir.Open(datadirCli)
+		_, filesFound, err := utils.SetCommitmentV3FromFiles(dirs)
+		if err != nil {
+			return err
+		}
+		if statecfg.ExperimentalCommitmentV3 && !convertV3 {
+			_, envSet, err := utils.CommitmentV3Env()
+			if err != nil {
+				return err
+			}
+			if envSet {
+				return errors.New("commitment convert opens legacy commitment files; ERIGON_COMMITMENT_V3=true is set")
+			}
+			if filesFound {
+				return errors.New("commitment convert opens legacy commitment files; the datadir already holds v3 commitment files")
+			}
 		}
 		opts := dbstate.ConvertOpts{
 			TargetSqueeze:   convertSqueeze,

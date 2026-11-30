@@ -265,6 +265,8 @@ func TestCommitmentConvertRestoreWithoutChaindata(t *testing.T) {
 }
 
 func TestCommitmentConvertWithoutChaindataOpensV3FilesAtTheirVersions(t *testing.T) {
+	unsetCommitmentV3Env(t)
+	t.Setenv("ERIGON_COMMITMENT_V3", "false")
 	dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
 	require.NoError(t, runCommitmentConvert(t, dirs, "--v3"))
 	statecfg.SetCommitmentV3(false)
