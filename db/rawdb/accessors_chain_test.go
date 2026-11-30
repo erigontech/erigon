@@ -1686,7 +1686,7 @@ func TestReadBlockWithSendersAndTxnHashes(t *testing.T) {
 	block := types.NewBlock(&types.Header{Number: *common.Num1, Extra: []byte("txn hashes")}, txs, nil, nil, nil, nil)
 	require.NoError(t, rawdb.WriteBlock(tx, block))
 
-	read, _, err := rawdb.ReadBlockWithSendersAndTxnHashes(tx, block.Hash(), block.NumberU64())
+	read, _, err := rawdb.ReadBlockWithSenders(tx, block.Hash(), block.NumberU64(), true)
 	require.NoError(t, err)
 	require.NotNil(t, read)
 	require.Len(t, read.Transactions(), len(txs))

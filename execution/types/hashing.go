@@ -226,10 +226,10 @@ func (e *TxnEncodings) CacheHashes(txs []Transaction) {
 	hashes := slices.Grow(e.hashes[:0], len(msgs))[:len(msgs)]
 	e.msgs, e.hashes = msgs, hashes
 	keccak.SumMany256(msgs, hashes)
+	slab := make([]common.Hash, len(hashes))
 	for i, txn := range txs[:len(hashes)] {
-		if c, ok := txn.(interface{ setCachedHash(common.Hash) }); ok {
-			c.setCachedHash(hashes[i])
-		}
+		slab[i] = hashes[i]
+		txn.setCachedHash(&slab[i])
 	}
 }
 

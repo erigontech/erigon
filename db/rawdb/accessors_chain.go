@@ -920,17 +920,9 @@ func HasBlock(db kv.Getter, hash common.Hash, number uint64) bool {
 	return len(body) > 0
 }
 
-func ReadBlockWithSenders(db kv.Getter, hash common.Hash, number uint64) (*types.Block, []common.Address, error) {
-	return readBlockWithSenders(db, hash, number, false)
-}
-
-// ReadBlockWithSendersAndTxnHashes is ReadBlockWithSenders for callers that read every txn hash:
-// the hashes come from the stored encodings, in one batch.
-func ReadBlockWithSendersAndTxnHashes(db kv.Getter, hash common.Hash, number uint64) (*types.Block, []common.Address, error) {
-	return readBlockWithSenders(db, hash, number, true)
-}
-
-func readBlockWithSenders(db kv.Getter, hash common.Hash, number uint64, txnHashes bool) (*types.Block, []common.Address, error) {
+// ReadBlockWithSenders reads a block and its senders. With txnHashes set, every txn gets the hash
+// of its stored encoding, all hashed in one batch: for callers that read every txn hash.
+func ReadBlockWithSenders(db kv.Getter, hash common.Hash, number uint64, txnHashes bool) (*types.Block, []common.Address, error) {
 	block := readBlock(db, hash, number, txnHashes)
 	if block == nil {
 		return nil, nil, nil

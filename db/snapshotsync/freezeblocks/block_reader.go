@@ -326,6 +326,12 @@ func (r *RemoteBlockReader) HasSenders(ctx context.Context, _ kv.Getter, hash co
 	panic("HasSenders is low-level method, don't use it in RPCDaemon")
 }
 
+// BlockWithSendersAndTxnHashes is BlockWithSenders: the block comes from the backend as RLP, so
+// its txns are hashed on demand.
+func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Address, error) {
+	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
+}
+
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
 	if err != nil {
@@ -997,13 +1003,13 @@ func (r *BlockReader) HasSenders(ctx context.Context, tx kv.Getter, hash common.
 }
 
 func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
-	return r.blockWithSenders(ctx, tx, hash, blockHeight, false, false)
+	return r.blockWithSenders(ctx, tx, hash, blockHeight, false)
 }
 
 // BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash: the
 // hashes come from the stored encodings, in one batch, instead of a re-encode per Hash() call.
 func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
-	return r.blockWithSenders(ctx, tx, hash, blockHeight, false, true)
+	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
 }
 
 func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.BodyForStorage, error) {
@@ -1024,7 +1030,7 @@ func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter,
 	return b, err
 }
 
-func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64, forceCanonical, txnHashes bool) (block *types.Block, senders []common.Address, err error) {
+func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64, txnHashes bool) (block *types.Block, senders []common.Address, err error) {
 	var dbgPrefix string
 	dbgLogs := dbg.Enabled(ctx)
 	if dbgLogs {
@@ -1033,20 +1039,7 @@ func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash c
 
 	maxBlockNumInFiles := r.FrozenBlocksInView(tx)
 	if blockHeight == 0 || maxBlockNumInFiles == 0 || blockHeight > maxBlockNumInFiles {
-		if forceCanonical {
-			canonicalHash, ok, err := r.CanonicalHash(ctx, tx, blockHeight)
-			if err != nil {
-				return nil, nil, fmt.Errorf("requested non-canonical hash %x. canonical=%x", hash, canonicalHash)
-			}
-			if !ok || canonicalHash != hash {
-				if dbgLogs {
-					log.Info(dbgPrefix + fmt.Sprintf("this hash is not canonical now. current one is %x", canonicalHash))
-				}
-				return nil, nil, nil
-			}
-		}
-
-		block, senders, err = readBlockWithSendersFromDB(tx, hash, blockHeight, txnHashes)
+		block, senders, err = rawdb.ReadBlockWithSenders(tx, hash, blockHeight, txnHashes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1088,7 +1081,7 @@ func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash c
 		if dbgLogs {
 			log.Info(dbgPrefix + fmt.Sprintf("requested hash does not match header %x held at this height", h.Hash()))
 		}
-		return readBlockWithSendersFromDB(tx, hash, blockHeight, txnHashes)
+		return rawdb.ReadBlockWithSenders(tx, hash, blockHeight, txnHashes)
 	}
 
 	var b *types.Body
@@ -1296,13 +1289,6 @@ func BodyForStorageFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegm
 	}
 
 	return b, buf, nil
-}
-
-func readBlockWithSendersFromDB(tx kv.Getter, hash common.Hash, blockHeight uint64, txnHashes bool) (*types.Block, []common.Address, error) {
-	if txnHashes {
-		return rawdb.ReadBlockWithSendersAndTxnHashes(tx, hash, blockHeight)
-	}
-	return rawdb.ReadBlockWithSenders(tx, hash, blockHeight)
 }
 
 func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, txnHashes bool) (txs []types.Transaction, senders []common.Address, err error) {
@@ -1683,7 +1669,14 @@ func (r *BlockReader) CurrentBlock(tx kv.Tx) (*types.Block, error) {
 	if headNumber == nil {
 		return nil, nil
 	}
-	block, _, err := r.blockWithSenders(context.Background(), tx, headHash, *headNumber, true, false)
+	canonicalHash, ok, err := r.CanonicalHash(context.Background(), tx, *headNumber)
+	if err != nil {
+		return nil, fmt.Errorf("failed CanonicalHash: %w", err)
+	}
+	if !ok || canonicalHash != headHash {
+		return nil, nil
+	}
+	block, _, err := r.BlockWithSenders(context.Background(), tx, headHash, *headNumber)
 	return block, err
 }
 

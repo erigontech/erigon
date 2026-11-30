@@ -29,7 +29,7 @@ import (
 )
 
 // A block read with hashes reuses the collection buffers of earlier blocks: what is left per
-// block is the cached hash of each txn.
+// block is one slice that holds the cached hashes of all its txns.
 func TestTxnEncodingsReuseBuffers(t *testing.T) {
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	const n = 64
@@ -61,6 +61,6 @@ func TestTxnEncodingsReuseBuffers(t *testing.T) {
 	readBlock()
 	allocs := testing.AllocsPerRun(20, readBlock)
 	if !race.Enabled { // the race detector drops sync.Pool puts
-		require.LessOrEqual(t, allocs, float64(n), "one cached hash per txn")
+		require.LessOrEqual(t, allocs, float64(1), "one hash slice per block")
 	}
 }
