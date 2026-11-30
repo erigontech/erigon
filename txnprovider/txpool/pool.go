@@ -1688,8 +1688,9 @@ func (p *TxPool) recoverAuthorizations(tx *TxnSlot) {
 }
 
 var (
-	errStateViewStale = errors.New("pool state recovery pending")
-	errPoolNotReady   = errors.New("transaction pool is not ready; retry later")
+	errStateViewStale      = errors.New("pool state recovery pending")
+	errPoolNotReady        = errors.New("transaction pool is not ready; retry later")
+	errPreparationRequired = errors.New("transaction became eligible for preparation")
 )
 
 func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.TemporalTx, kvcache.CacheView) error) error {
@@ -1733,20 +1734,21 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 // indices through preparation, insertion and promotion. Keeping the installed
 // entry ties an eviction to the input that added it, even when inputs share a hash.
 type txnAdmission struct {
-	txn       *TxnSlot
-	sender    common.Address
-	source    remoteSource
-	frame     frameValidationResult
-	installed *metaTxn
-	reason    txpoolcfg.DiscardReason
-	local     bool
+	txn              *TxnSlot
+	sender           common.Address
+	source           remoteSource
+	frame            frameValidationResult
+	installed        *metaTxn
+	reason           txpoolcfg.DiscardReason
+	fixedReason      txpoolcfg.DiscardReason // preparation failure or sender penalty that survives admission retries
+	local            bool
+	needsPreparation bool // authorization recovery or sidecar verification still pending
 }
 
 type admissionBatch struct {
-	txns             []txnAdmission
-	hasFrames        bool
-	needsPreparation bool // at least one SetCode or blob input needs a precheck
-	preparedCells    blobCells
+	txns          []txnAdmission
+	hasFrames     bool
+	preparedCells blobCells
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1763,12 +1765,21 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 		}
 		switch txn.TxType() {
 		case SetCodeTxnType, BlobTxnType:
-			batch.needsPreparation = true
+			a.needsPreparation = true
 		case FrameTxnType:
 			batch.hasFrames = true
 		}
 	}
 	return batch
+}
+
+func (batch *admissionBatch) hasUnprepared() bool {
+	for i := range batch.txns {
+		if batch.txns[i].needsPreparation {
+			return true
+		}
+	}
+	return false
 }
 
 // Read the results under the pool lock, after all replacements and evictions.
@@ -1792,7 +1803,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return admissionBatch{}, err
 	}
 	batch := newAdmissionBatch(txns, sources)
-	if !batch.needsPreparation {
+	if !batch.hasUnprepared() {
 		return batch, nil
 	}
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, view kvcache.CacheView) error {
@@ -1802,23 +1813,16 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		defer func() { p.forgetUnusedSenders(senderIDs) }()
 		for i := range batch.txns {
 			a := &batch.txns[i]
-			if typ := a.txn.TxType(); typ != SetCodeTxnType && typ != BlobTxnType {
+			if !a.needsPreparation {
 				continue
 			}
 			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
 			senderIDs = append(senderIDs, a.txn.SenderID)
-			if err := p.validateCandidate(a, view, nil, false); err != nil {
+			if err := p.precheckCandidate(a, &batch, view); err != nil {
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
-				p.punishSpammer(a.txn.SenderID)
-			}
-			if a.reason == txpoolcfg.NotSet && a.txn.TxType() == BlobTxnType && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
-				reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
-				if err != nil {
-					return err
-				}
-				a.reason = reason
+				p.punishSpammer(a)
 			}
 		}
 		return nil
@@ -1826,29 +1830,23 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if err != nil {
 		return admissionBatch{}, err
 	}
-	var offenders kzgOffenders
-	for i := range batch.txns {
-		a := &batch.txns[i]
-		if a.reason != txpoolcfg.NotSet {
-			continue
-		}
-		switch a.txn.TxType() {
-		case SetCodeTxnType:
-			p.recoverAuthorizations(a.txn)
-		case BlobTxnType:
-			if !a.local && offenders.skip(a.source) {
-				a.reason = txpoolcfg.SkippedAfterKZGFailure
-				continue
-			}
-			if reason := p.validateBlobSidecar(a.txn, batch.preparedCells); reason != txpoolcfg.Success {
-				a.reason = reason
-				if reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
-					offenders.add(a.source)
-				}
-			}
-		}
-	}
+	p.prepareCandidates(&batch)
 	return batch, nil
+}
+
+// Check whether the nonce, balance and pool limits allow expensive preparation.
+// The caller holds the pool lock and decides when to charge a sender penalty.
+func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view kvcache.CacheView) error {
+	a.reason = txpoolcfg.NotSet
+	if err := p.validateCandidate(a, view, nil, false); err != nil {
+		return err
+	}
+	if a.reason == txpoolcfg.NotSet && a.txn.TxType() == BlobTxnType && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
+		reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
+		a.reason = reason
+		return err
+	}
+	return nil
 }
 
 func (p *TxPool) precheckBlobNonceGap(txn *TxnSlot, view kvcache.CacheView, batchLen int) (txpoolcfg.DiscardReason, error) {
@@ -1867,6 +1865,35 @@ func (p *TxPool) precheckBlobNonceGap(txn *TxnSlot, view kvcache.CacheView, batc
 		return txpoolcfg.NonceTooDistant, nil
 	}
 	return txpoolcfg.NotSet, nil
+}
+
+// Each candidate's static preparation runs at most once, outside the pool lock.
+func (p *TxPool) prepareCandidates(batch *admissionBatch) {
+	var offenders kzgOffenders
+	for i := range batch.txns {
+		a := &batch.txns[i]
+		if !a.needsPreparation {
+			// Admission opens a fresh state view after preparation. Only a fixed
+			// rejection can carry over from the previous validation pass.
+			a.reason = a.fixedReason
+		} else if a.reason == txpoolcfg.NotSet {
+			a.needsPreparation = false
+			switch {
+			case a.txn.TxType() == SetCodeTxnType:
+				p.recoverAuthorizations(a.txn)
+			case !a.local && offenders.skip(a.source):
+				a.reason = txpoolcfg.SkippedAfterKZGFailure
+			default:
+				if reason := p.validateBlobSidecar(a.txn, batch.preparedCells); reason != txpoolcfg.Success {
+					a.reason = reason
+				}
+			}
+			a.fixedReason = a.reason
+		}
+		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
+			offenders.add(a.source)
+		}
+	}
 }
 
 // After a remote proof failure, skip later inputs from the same peer that still need validation.
@@ -1889,23 +1916,41 @@ func (o *kzgOffenders) add(source remoteSource) {
 
 func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) error {
 	var offenders kzgOffenders
+	var needPreparation bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
+		if a.needsPreparation {
+			if err := p.precheckCandidate(a, batch, view); err != nil {
+				return err
+			}
+		}
+		if needPreparation {
+			// Collect the other eligible inputs for the same preparation pass.
+			// A pending blob proof can cause later inputs from its peer to be skipped.
+			continue
+		}
+		pendingPenalty := a.needsPreparation && a.reason == txpoolcfg.Spammer
+		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && !a.local && offenders.skip(a.source) {
+			a.reason = txpoolcfg.SkippedAfterKZGFailure
+			continue
+		}
 		if a.reason == txpoolcfg.NotSet {
-			if !a.local && offenders.skip(a.source) {
-				a.reason = txpoolcfg.SkippedAfterKZGFailure
+			if a.needsPreparation {
+				needPreparation = true
 				continue
 			}
 			if err := p.validateCandidate(a, view, batch.preparedCells, false); err != nil {
 				return err
 			}
-			if a.reason == txpoolcfg.Spammer {
-				p.punishSpammer(a.txn.SenderID)
-			}
 		}
-		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
+		if a.reason == txpoolcfg.Spammer && a.fixedReason != txpoolcfg.Spammer {
+			p.punishSpammer(a)
+		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
+	}
+	if needPreparation {
+		return errPreparationRequired
 	}
 	return nil
 }
@@ -1936,7 +1981,11 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.
-func (p *TxPool) punishSpammer(spammer uint64) {
+// Keep this input's rejection across retries. Its own evictions can make it look eligible.
+func (p *TxPool) punishSpammer(a *txnAdmission) {
+	a.fixedReason = txpoolcfg.Spammer
+	a.needsPreparation = false
+	spammer := a.txn.SenderID
 	count := p.all.count(spammer) / 2
 	if count > 0 {
 		txnsToDelete := make([]*metaTxn, 0, count)
@@ -2004,8 +2053,9 @@ func (p *TxPool) waitForCondition(ctx context.Context, stop <-chan struct{}, rea
 	}
 }
 
-// Head-change retries share one simulation deadline. Admission returns
-// errStateViewStale so recovery can wait outside that budget and restart admission.
+// Preparing a deferred input preserves earlier frame simulations. Admission rechecks
+// their generation before using them. Any new simulation shares the original deadline.
+// Returning errStateViewStale lets the caller wait for recovery outside that budget.
 func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []remoteSource) ([]txpoolcfg.DiscardReason, error) {
 	batch, err := p.prepareTxns(ctx, newTxns, sources)
 	if err != nil {
@@ -2017,9 +2067,10 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		simulationCtx, cancel = context.WithTimeout(ctx, frameValidationTimeout)
 		defer cancel()
 	}
+	var frameGeneration uint64
+	needFrameSimulation := batch.hasFrames
 	for {
-		var frameGeneration uint64
-		if batch.hasFrames {
+		if needFrameSimulation {
 			p.lock.Lock()
 			stale := p.stateViewStale
 			p.lock.Unlock()
@@ -2027,6 +2078,7 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 				return nil, errStateViewStale
 			}
 			frameGeneration = p.prepareFrames(simulationCtx, batch.txns)
+			needFrameSimulation = false
 		}
 		var reasons []txpoolcfg.DiscardReason
 		err = p.withLockedState(ctx, &newTxns, func(_ kv.TemporalTx, cacheView kvcache.CacheView) error {
@@ -2049,11 +2101,16 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			p.notifyPendingTxns(announcements)
 			return nil
 		})
-		if !errors.Is(err, errFrameStateChanged) {
+		switch {
+		case errors.Is(err, errPreparationRequired):
+			p.prepareCandidates(&batch)
+		case errors.Is(err, errFrameStateChanged):
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			needFrameSimulation = true
+		default:
 			return reasons, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
 		}
 	}
 }
