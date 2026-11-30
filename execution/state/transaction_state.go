@@ -342,10 +342,12 @@ func (ts *TransactionState) Reset() {
 	ts.noConflictDetection = false
 	ts.codeByHash = nil
 	clear(ts.committedBase)
-	// Read side: resetForPool owns the read-set component's fate (recycle it when the
-	// TS still holds it, keep it for reuse on the call path, or leave nil once Reads()
-	// transferred it to the result). Just relinquish the reference here.
-	ts.reads = nil
+	// Read side: rebind to a fresh read-set and relinquish the old reference. The old set
+	// is either owned by the task slot (executor path, recycled once the block is applied)
+	// or unshared (standalone/pool reuse, dropped); either way clearing it in place would
+	// be wrong, so Reset never clears — it rebinds. resetForPool may override to reuse the
+	// old set when it knows it wasn't handed out (the call path).
+	ts.reads = AcquireReadSet()
 	// Write side: Writes() returns Cloned snapshots, so the
 	// originals in ts.writes are no longer referenced after the
 	// boundary call, so recycle can take every VW back.
@@ -453,11 +455,12 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	if !poolable {
 		return false
 	}
-	// A call path never hands its read set out, so keep the component and its capacity
-	// for this pooled TS's next run. An executor run's read-set escapes into the result
-	// (result.TxIn / the slot); the executor recycles it once the block is applied, so
-	// here we only relinquish the reference (Reset set ts.reads to nil).
+	// A call path never hands its read set out, so keep the OLD component and its capacity
+	// for this pooled TS's next run (dropping the fresh one Reset just bound). An executor
+	// run's read-set escaped into the result/slot and is recycled once the block is applied,
+	// so there we keep Reset's fresh set.
 	if reuseReads && reads != nil {
+		RecycleReadSet(ts.reads)
 		reads.clearForReuse()
 		ts.reads = reads
 	}
