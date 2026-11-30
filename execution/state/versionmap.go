@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1592,7 +1593,11 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			vm.mutBegin(wtx)
 		}
 		e := vm.entryOrCreate(addr)
-		e.mu.Lock()
+		// Lock() would stop new readers while it waits; workers read hot entries
+		// (sender, coinbase) all the time, so yield instead of queueing ahead of them.
+		for !e.mu.TryLock() {
+			runtime.Gosched()
+		}
 		defer e.mu.Unlock()
 		// CreateAccount also writes SelfDestruct=false for a fresh address, which is no removal.
 		// On a BAL block the access list seeds a removal as a Done destruct. A flush of the same
