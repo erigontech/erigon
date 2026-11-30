@@ -1323,8 +1323,7 @@ const txnMaxSize = 128 * 1024
 
 // ValidateSerializedTxn checks that the serialized transaction does not exceed the size limit for its type.
 func ValidateSerializedTxn(serializedTxn []byte) error {
-	// Blob transactions and wrapped frame transactions get extra room for sidecars.
-	// A wrapped frame's inner transaction must still fit within txnMaxSize.
+	// Should be enough for a transaction with 6 blobs
 	const blobTxnMaxSize = 1024 * 1024
 	if len(serializedTxn) <= txnMaxSize {
 		return nil
