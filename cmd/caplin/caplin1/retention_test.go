@@ -268,7 +268,7 @@ func TestRefusedInferenceLeavesDBUnchanged(t *testing.T) {
 	cfg.RequestedRetention, cfg.RetentionSource = requested, clparams.CaplinRetentionSourceLegacyInexact
 	oldest := clparams.OldestStoredResult{
 		Blocks:   clparams.StoredSlot{Slot: 15_100_000, Holds: true},
-		Sidecars: clparams.StoredSlot{Slot: 15_500_000, Holds: true},
+		Sidecars: clparams.StoredSlot{Slot: 15_540_000, Holds: true},
 	}
 	err = resolveAndStoreRetention(t.Context(), db, oldest, &cfg, chain, 15_660_000, datadir.New(t.TempDir()), log.New())
 	require.ErrorContains(t, err, "capcli seg reset")

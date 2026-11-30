@@ -261,10 +261,24 @@ func TestResolveLegacyArchiveFlagsOnPrunedDatadirRefused(t *testing.T) {
 	require.NoError(t, err)
 	oldest := OldestStoredResult{
 		Blocks:   StoredSlot{Slot: 15_100_000, Holds: true},
-		Sidecars: StoredSlot{Slot: 15_500_000, Holds: true},
+		Sidecars: StoredSlot{Slot: 15_540_000, Holds: true},
 	}
 	_, action, err := ResolveRetention(CaplinRetention{}, false, requested, CaplinRetentionSourceLegacyInexact, oldest, resolveLegacyHead, &beaconCfg, "erigon", "/d")
 	require.Error(t, err)
 	require.Equal(t, CaplinRetentionActionRefuse, action)
 	require.Contains(t, err.Error(), "capcli seg reset")
+}
+
+func TestResolveLegacyArchiveFlagsMixedBackfillProgressStarts(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	legacy := CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, ArchiveStates: true}
+	requested, _, err := LegacyRetention(legacy, &beaconCfg)
+	require.NoError(t, err)
+	oldest := OldestStoredResult{
+		Blocks:   StoredSlot{Slot: 8_000_000, Holds: true},
+		Sidecars: StoredSlot{Slot: 15_540_000, Holds: true},
+	}
+	resolved, _, err := ResolveRetention(CaplinRetention{}, false, requested, CaplinRetentionSourceLegacyInexact, oldest, resolveLegacyHead, &beaconCfg, "erigon", "/d")
+	require.NoError(t, err)
+	require.Equal(t, CaplinPruneModeArchive, resolved.Mode)
 }

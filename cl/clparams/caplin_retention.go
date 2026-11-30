@@ -286,8 +286,15 @@ func claimsMoreThanPrunedData(requested CaplinRetentionFloors, oldest OldestStor
 		return false
 	}
 	firstSidecar := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
-	return oldest.Blocks.Holds && oldest.Blocks.Slot >= spec.Blocks && requested.Blocks < spec.Blocks ||
-		oldest.Sidecars.Holds && oldest.Sidecars.Slot >= spec.Sidecars && max(requested.Sidecars, firstSidecar) < spec.Sidecars
+	blocksPruned := oldest.Blocks.Holds && oldest.Blocks.Slot >= spec.Blocks
+	sidecarsPruned := oldest.Sidecars.Holds && oldest.Sidecars.Slot >= spec.Sidecars
+	blocksBelowSpec := oldest.Blocks.Holds && oldest.Blocks.Slot < spec.Blocks
+	sidecarsBelowSpec := oldest.Sidecars.Holds && oldest.Sidecars.Slot < spec.Sidecars
+	if blocksBelowSpec || sidecarsBelowSpec {
+		return false
+	}
+	return blocksPruned && requested.Blocks < spec.Blocks ||
+		sidecarsPruned && max(requested.Sidecars, firstSidecar) < spec.Sidecars
 }
 
 func CaplinRetentionMovesAwayFromTip(requested, stored CaplinRetentionFloors) bool {
