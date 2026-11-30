@@ -1974,9 +1974,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 }
 
 func applyCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) error {
-	cfg.CaplinConfig.RequestedRetention = clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec}
-	cfg.CaplinConfig.RetentionSource = clparams.CaplinRetentionSourceDefault
-	cfg.CaplinConfig.LegacyRetentionFlags = nil
 	newFlag := firstSetFlag(ctx, caplinNewRetentionFlags)
 	legacyFlag := firstSetFlag(ctx, caplinLegacyRetentionFlags)
 	newFlagsSet := newFlag != ""

@@ -358,11 +358,6 @@ func caplinRetentionNeedsReset(retention CaplinRetention, oldest OldestStoredRes
 	if err != nil {
 		return false
 	}
-	if beaconCfg == nil || beaconCfg.SlotsPerEpoch == 0 {
-		return retentionFloorNeedsData(normalized.Blocks) && !oldest.Blocks.Holds ||
-			retentionFloorNeedsData(normalized.Sidecars) && !oldest.Sidecars.Holds ||
-			retentionFloorNeedsData(normalized.States) && !oldest.States.Holds
-	}
 	floors, err := normalized.Floors(beaconCfg, currentSlot)
 	if err != nil {
 		return false
@@ -380,9 +375,6 @@ func retentionFamilyNeedsReset(floor uint64, knob CaplinRetentionFloor, oldest S
 }
 
 func caplinRetentionNodeFlagsExact(retention CaplinRetention, beaconCfg *BeaconChainConfig) bool {
-	if beaconCfg == nil {
-		return retention.Mode != CaplinPruneModePruned || retention.Blocks.Kind != CaplinFloorSlot && retention.Sidecars.Kind != CaplinFloorSlot && retention.States.Kind != CaplinFloorSlot
-	}
 	for _, floor := range []CaplinRetentionFloor{retention.Blocks, retention.Sidecars, retention.States} {
 		if floor.Kind == CaplinFloorSlot || floor.Kind == CaplinFloorNone {
 			return false
@@ -503,7 +495,7 @@ func (r CaplinRetention) Floors(beaconCfg *BeaconChainConfig, headSlot uint64) (
 	if normalized.Sidecars.Kind != CaplinFloorNone && floors.Sidecars < floors.Blocks && !normalized.keepsAllSidecarsWithSpecBlocks(beaconCfg) {
 		return CaplinRetentionFloors{}, fmt.Errorf("sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 	}
-	if floors.States < floors.Blocks {
+	if normalized.States != CaplinDistanceFloor(0) && floors.States < floors.Blocks {
 		return CaplinRetentionFloors{}, fmt.Errorf("states reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.states")
 	}
 	return floors, nil

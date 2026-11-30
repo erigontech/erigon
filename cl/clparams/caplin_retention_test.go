@@ -54,7 +54,7 @@ func TestCaplinRetentionFloorsRejectNestingAfterRounding(t *testing.T) {
 	require.EqualError(t, err, "sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 }
 
-func TestCaplinRetentionFloorsValidateMinimums(t *testing.T) {
+func TestCaplinRetentionFloorsValidateMin(t *testing.T) {
 	beaconCfg := MainnetBeaconConfig
 	for _, test := range []struct {
 		name  string
@@ -233,7 +233,7 @@ func TestLegacyRetentionReaders(t *testing.T) {
 	}
 }
 
-func TestLegacyRetentionMapsUnnestedNoPruningInexactly(t *testing.T) {
+func TestLegacyRetentionMapsNoPruningWithoutNestingAsInexact(t *testing.T) {
 	beaconCfg := MainnetBeaconConfig
 	got, exact, err := LegacyRetention(CaplinConfig{BlobPruningDisabled: true}, &beaconCfg)
 	require.NoError(t, err)
@@ -449,4 +449,17 @@ func TestAcceptedBloatnetSpecHasFloors(t *testing.T) {
 	require.NoError(t, ApplyRetention(r, c, &CaplinConfig{}))
 	_, err := r.Floors(c, 200_000)
 	require.NoError(t, err)
+}
+
+func TestCaplinRetentionFloorsSkipStateNestingWithoutStateHistory(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	retention := CaplinRetention{
+		Mode:   CaplinPruneModePruned,
+		Blocks:   CaplinSlotFloor(15_660_000),
+		Sidecars: CaplinRetentionFloor{Kind: CaplinFloorNone},
+		States:   CaplinDistanceFloor(0),
+	}
+	floors, err := retention.Floors(&beaconCfg, 15_660_001)
+	require.NoError(t, err)
+	require.EqualValues(t, 15_660_000, floors.Blocks)
 }

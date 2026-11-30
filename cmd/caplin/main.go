@@ -142,8 +142,6 @@ func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) (clparams
 	}
 	config.NetworkId = networkID
 	retentionFlagsSet := utils.CaplinRetentionFlagsSet(cliCtx)
-	config.RequestedRetention = clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec}
-	config.RetentionSource = clparams.CaplinRetentionSourceDefault
 	if retentionFlagsSet {
 		beaconCfg, err := clparams.ResolveBeaconConfig(uint64(config.NetworkId), config.CustomConfigPath, config.IsDevnet())
 		if err != nil {
