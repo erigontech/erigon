@@ -77,3 +77,34 @@ func TestBlockWitnessAccount(t *testing.T) {
 		t.Errorf("received account is not equal to the initial one")
 	}
 }
+
+func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
+	const accountKey = 0xab
+	state := newEmpty()
+	account := accounts.NewAccount()
+	state.UpdateAccount([]byte{accountKey}, &account)
+	state.Update([]byte{accountKey, 0x10}, []byte{1})
+	state.Update([]byte{accountKey, 0x20}, []byte{2})
+	wantStateRoot := state.Hash()
+	wantAccount, _ := state.GetAccount([]byte{accountKey})
+
+	witness, err := state.ExtractWitness(false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := BuildTrieFromWitness(witness, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotAccount, ok := rebuilt.GetAccount([]byte{accountKey})
+	if !ok || gotAccount == nil {
+		t.Fatal("missing account in rebuilt trie")
+	}
+	if gotAccount.Root != wantAccount.Root {
+		t.Errorf("storage root = %x, want %x", gotAccount.Root, wantAccount.Root)
+	}
+	if got := rebuilt.Hash(); got != wantStateRoot {
+		t.Errorf("state root = %x, want %x", got, wantStateRoot)
+	}
+}
