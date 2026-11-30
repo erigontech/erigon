@@ -680,7 +680,6 @@ func clearCaplinRetention(cfg *CaplinConfig) {
 	cfg.ColumnKeepSlots = 0
 	cfg.archiveColumns = false
 	cfg.blocksRetainedFromSlot = 0
-	cfg.retainedStateHistory = false
 }
 
 func ApplyCaplinRetentionRestrictions(cfg *CaplinConfig) error {
@@ -695,7 +694,6 @@ func ApplyCaplinRetentionRestrictions(cfg *CaplinConfig) error {
 		cfg.BlobsArchiveFromSlot = 0
 		cfg.archiveColumns = false
 		cfg.blocksRetainedFromSlot = 0
-		cfg.retainedStateHistory = false
 		return nil
 	}
 	if cfg.SnapshotGenerationEnabled && cfg.BlobsArchiveFromSlot > 0 {
@@ -733,7 +731,7 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 			return err
 		}
 	}
-	if r.States.Kind == CaplinFloorDistance && r.States.Value != 0 {
+	if r.States.Kind == CaplinFloorSlot || r.States.Kind == CaplinFloorDistance && r.States.Value != 0 {
 		return fmt.Errorf("caplin prune states are available in a later version")
 	}
 
@@ -756,7 +754,6 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 		cfg.ColumnKeepSlots = sidecarDistance * beaconCfg.SlotsPerEpoch
 	}
 	cfg.ArchiveStates = r.States.Kind == CaplinFloorAll
-	cfg.retainedStateHistory = r.States.Kind == CaplinFloorSlot
 	return nil
 }
 

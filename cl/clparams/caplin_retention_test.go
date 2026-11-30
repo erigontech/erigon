@@ -463,3 +463,10 @@ func TestCaplinRetentionFloorsSkipStateNestingWithoutStateHistory(t *testing.T) 
 	require.NoError(t, err)
 	require.EqualValues(t, 15_660_000, floors.Blocks)
 }
+
+func TestApplyRetentionRefusesStateSlotFloor(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	retention := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor(), States: CaplinSlotFloor(10_000)}
+	err := ApplyRetention(retention, &beaconCfg, &CaplinConfig{})
+	require.ErrorContains(t, err, "caplin prune states are available in a later version")
+}
