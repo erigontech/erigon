@@ -819,21 +819,6 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 	}
 }
 
-// storageReadRewardEngine captures what an AuRa-style reward system call reads
-// from contract storage after the block's user transactions.
-type storageReadRewardEngine struct {
-	protocolrules.Engine
-	contract accounts.Address
-	result   []byte
-	called   bool
-}
-
-func (e *storageReadRewardEngine) CalculateRewards(_ *chain.Config, _ *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
-	e.called = true
-	e.result, _ = syscall(e.contract, nil)
-	return nil, nil
-}
-
 // TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when
 // trace_block takes the parallel path, the reward system call must still see
 // storage written by user transactions in the block, not the pre-block value.
@@ -842,13 +827,14 @@ func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 	require.NoError(t, err)
 	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
 	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de0")
-	// Non-empty calldata → SSTORE(0, 0x2a). Empty calldata → return SLOAD(0).
+	// Non-empty calldata → SSTORE(0, CALLDATALOAD(0)). Empty calldata → return SLOAD(0).
 	code := []byte{
 		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
-		byte(vm.PUSH1), 11, byte(vm.JUMPI),
-		byte(vm.PUSH1), 0x2a, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 12, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0, byte(vm.CALLDATALOAD),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
 		byte(vm.STOP),
-		byte(vm.JUMPDEST), // pc 11
+		byte(vm.JUMPDEST), // pc 12
 		byte(vm.PUSH1), 0, byte(vm.SLOAD),
 		byte(vm.PUSH1), 0, byte(vm.MSTORE),
 		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
@@ -872,7 +858,9 @@ func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 					GasLimit: 100000,
 					To:       &contract,
 					Value:    *uint256.NewInt(0),
-					Data:     []byte{1},
+					// Distinct values so a wrong block-end txNum (e.g. last-tx
+					// instead of after all txs) fails the assertion below.
+					Data: common.LeftPadBytes([]byte{byte(i + 1)}, 32),
 				},
 				GasPrice: *uint256.NewInt(1),
 			}, *signer, bankKey)
@@ -886,18 +874,14 @@ func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 	block := generated.Blocks[0]
 	require.Greater(t, len(block.Transactions()), 1)
 
-	tx, err := m.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-
 	api := newTraceApiForTest(m)
-	engine := &storageReadRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
 	api._engine = engine
 
 	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), nil)
 	require.NoError(t, err)
 	require.True(t, engine.called)
 	require.Len(t, engine.result, 32)
-	require.Equal(t, common.BytesToHash([]byte{0x2a}), common.BytesToHash(engine.result),
-		"reward syscall must read the value written by user txs")
+	require.Equal(t, common.BytesToHash([]byte{0x02}), common.BytesToHash(engine.result),
+		"reward syscall must read the last value written by user txs")
 }

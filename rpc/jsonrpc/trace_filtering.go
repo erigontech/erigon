@@ -869,13 +869,15 @@ func (api *TraceAPIImpl) callBlock(
 		return api._blockReader.Header(ctx, dbtx, hash, number)
 	})
 	syscallIbs := ibs
-	if usedParallel {
+	// Only allocate the block-end history IBS when a reward/finalize syscall
+	// will run. trace_replayBlockTransactions passes nil and must not pay for
+	// an unused journal / version map (issue #26963).
+	if usedParallel && withSyscall != nil {
 		// History at baseTxNum+len(txs) is the block-end txNum: after all user
-		// txs, before the reward call's own writes (issue #26963).
-		rewardIbs := state.New(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
-		defer rewardIbs.Close()
-		rewardIbs.SetTxContext(block.NumberU64(), len(txs))
-		syscallIbs = rewardIbs
+		// txs, before the reward call's own writes.
+		syscallIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
+		defer syscallIbs.Close()
+		syscallIbs.SetTxContext(block.NumberU64(), len(txs))
 	}
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		ret, err := protocol.SysCallContract(contract, data, cfg, syscallIbs, header, engine, false /* constCall */, vm.Config{}, getHash)

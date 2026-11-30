@@ -289,22 +289,6 @@ func TestHistoricalBlockEndLogs(t *testing.T) {
 	}
 }
 
-// changeDetectingFinalizeEngine SSTOREs slot 0 to 1 and LOGs only when the
-// slot was previously empty. Replaying Finalize against post-reward history
-// (the bug in #26963) sees the contract's own prior write and emits nothing.
-type changeDetectingFinalizeEngine struct {
-	rules.Engine
-	contract accounts.Address
-}
-
-func (e *changeDetectingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
-	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
-	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
-) (types.FlatRequests, error) {
-	_, err := syscall(e.contract, nil)
-	return nil, err
-}
-
 // TestHistoricalBlockEndRewardSeesPreRewardState pins issue #26963: block-end
 // Finalize must open history at the block-end txNum so an AuRa-style reward
 // contract reads post-tx state, not the writes it made when the block was first
@@ -354,9 +338,10 @@ func TestHistoricalBlockEndRewardSeesPreRewardState(t *testing.T) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	engine := &changeDetectingFinalizeEngine{
+	engine := &logEmittingFinalizeEngine{
 		Engine:   ethash.NewFaker(),
 		contract: accounts.InternAddress(contract),
+		calls:    1,
 	}
 	txTask := &TxTask{
 		TxNum:   blockEndTxNum,
