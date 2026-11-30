@@ -2,6 +2,7 @@ package logging
 
 import (
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -32,6 +33,12 @@ func CloseFileLogs() {
 		stop()
 	}
 	fileLogStops = nil
+}
+
+// Exit writes the buffered lines of every log file and exits the process.
+func Exit(code int) {
+	CloseFileLogs()
+	os.Exit(code)
 }
 
 // newFileHandler returns the handler of the log file and a func that flushes and stops it.
@@ -68,6 +75,7 @@ type asyncWriter struct {
 	appended uint64
 	written  uint64
 	closed   bool
+	blocked  int // writers waiting for buffer space
 
 	wake      chan struct{}
 	stop      chan struct{}
@@ -85,6 +93,10 @@ func newAsyncWriter(w io.Writer, limit int, interval time.Duration) *asyncWriter
 func (a *asyncWriter) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !a.closed && len(a.buf) > 0 && len(a.buf)+len(p) > a.limit {
+		a.blocked++
+		defer func() { a.blocked--; a.changed.Broadcast() }()
+	}
 	for !a.closed && len(a.buf) > 0 && len(a.buf)+len(p) > a.limit {
 		a.signal()
 		a.changed.Wait()
@@ -139,7 +151,8 @@ func (a *asyncWriter) loop(interval time.Duration) {
 	}
 }
 
-// closeOut holds the lock over the last write, so no line lands in the buffer after it.
+// closeOut holds the lock over the last write, so no line lands in the buffer after it,
+// and waits for the writers blocked on a full buffer to write to w directly.
 func (a *asyncWriter) closeOut() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -150,6 +163,9 @@ func (a *asyncWriter) closeOut() {
 	}
 	a.closed = true
 	a.changed.Broadcast()
+	for a.blocked > 0 {
+		a.changed.Wait()
+	}
 }
 
 func (a *asyncWriter) writeOut() {

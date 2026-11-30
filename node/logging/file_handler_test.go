@@ -92,7 +92,8 @@ func TestFileHandlerStopWritesEveryLine(t *testing.T) {
 func TestAsyncWriterWaitsWhenBufferIsFull(t *testing.T) {
 	w := &blockingWriter{release: make(chan struct{})}
 	a := newAsyncWriter(w, 8, time.Hour)
-	t.Cleanup(a.Close)
+	release := sync.OnceFunc(func() { close(w.release) })
+	t.Cleanup(func() { release(); a.Close() })
 
 	_, err := a.Write([]byte("12345678"))
 	require.NoError(t, err)
@@ -109,7 +110,7 @@ func TestAsyncWriterWaitsWhenBufferIsFull(t *testing.T) {
 		t.Fatal("a write past the buffer limit did not wait")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(w.release)
+	release()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -119,35 +120,56 @@ func TestAsyncWriterWaitsWhenBufferIsFull(t *testing.T) {
 
 type gatedWriter struct {
 	release chan struct{}
+	delay   time.Duration
 	recordingWriter
 }
 
 func (w *gatedWriter) Write(p []byte) (int, error) {
 	<-w.release
+	time.Sleep(w.delay)
 	return w.recordingWriter.Write(p)
+}
+
+// newGatedAsyncWriter returns a writer whose loop holds the first chunk in the gated sink.
+func newGatedAsyncWriter(t *testing.T, w *gatedWriter, limit int) (*asyncWriter, func()) {
+	a := newAsyncWriter(w, limit, time.Hour)
+	release := sync.OnceFunc(func() { close(w.release) })
+	t.Cleanup(func() { release(); a.Close() })
+	_, err := a.Write([]byte("first\n"))
+	require.NoError(t, err)
+	a.signal()
+	require.Eventually(t, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.buf) == 0
+	}, 5*time.Second, time.Millisecond)
+	return a, release
+}
+
+func bufferHas(a *asyncWriter, s string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return bytes.Contains(a.buf, []byte(s))
 }
 
 func TestFileHandlerWritesErrorUnderFullBuffer(t *testing.T) {
 	w := &gatedWriter{release: make(chan struct{})}
-	a := newAsyncWriter(w, 64, time.Hour)
-	t.Cleanup(a.Close)
+	a, release := newGatedAsyncWriter(t, w, 64)
 	h := flushOnErrorHandler{Handler: log.StreamHandler(a, log.TerminalFormatNoColor()), w: a}
+	require.NoError(t, h.Log(record(log.LvlDebug, strings.Repeat("x", 64))))
 
-	const n = 50
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := range n {
-			_ = h.Log(record(log.LvlDebug, fmt.Sprintf("line%d", i)))
-		}
 		_ = h.Log(record(log.LvlError, "failure"))
 	}()
 	select {
 	case <-done:
-		t.Fatal("writes past a full buffer did not wait for the file")
+		t.Fatal("the Error record did not wait for buffer space")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(w.release)
+	require.False(t, bufferHas(a, "failure"), "the Error record did not wait on buffer capacity")
+	release()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -155,8 +177,51 @@ func TestFileHandlerWritesErrorUnderFullBuffer(t *testing.T) {
 	}
 
 	out := w.String()
-	require.Contains(t, out, "failure")
-	require.Equal(t, n+1, strings.Count(out, "\n"))
+	require.Equal(t, 3, strings.Count(out, "\n"))
+	require.True(t, strings.HasSuffix(strings.TrimSpace(out), "failure"), out)
+}
+
+func TestAsyncWriterCloseWaitsForBlockedWrite(t *testing.T) {
+	w := &gatedWriter{release: make(chan struct{}), delay: 50 * time.Millisecond}
+	a, release := newGatedAsyncWriter(t, w, 8)
+	_, err := a.Write([]byte("queued\n"))
+	require.NoError(t, err)
+
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		_, _ = a.Write([]byte("blocked\n"))
+	}()
+	require.Never(t, func() bool {
+		select {
+		case <-written:
+			return true
+		default:
+			return false
+		}
+	}, 100*time.Millisecond, time.Millisecond, "the write did not wait for buffer space")
+	select {
+	case <-a.wake:
+	default:
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		a.Close()
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the gated sink took the buffer")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	require.Equal(t, "first\nqueued\nblocked\n", w.String())
 }
 
 // slowChunkWriter is slow only on buffered chunks, so direct writes after Close stay fast.
@@ -234,11 +299,16 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 			}
 		})
 	}
+	aw := h.(flushOnErrorHandler).w
 	for range rotations {
 		// lumberjack names backups by millisecond, so faster rotations overwrite each other.
 		time.Sleep(3 * time.Millisecond)
+		flushed := make(chan struct{})
+		go func() { aw.Flush(); close(flushed) }()
 		require.NoError(t, lj.Rotate())
+		<-flushed
 	}
+	time.Sleep(3 * time.Millisecond)
 	close(rotated)
 	wg.Wait()
 	stop()
@@ -248,6 +318,7 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 	require.GreaterOrEqual(t, len(files), rotations)
 	lineRe := regexp.MustCompile(`^\[DBUG\] \[[^\]]+\] line +g=(\d+) i=(\d+)$`)
 	seen := make(map[string]int)
+	var activeLines, backupLines int
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		require.NoError(t, err)
@@ -258,8 +329,15 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 			m := lineRe.FindStringSubmatch(l)
 			require.NotNil(t, m, "interleaved line %q", l)
 			seen[m[1]+"/"+m[2]]++
+			if f == lj.Filename {
+				activeLines++
+			} else {
+				backupLines++
+			}
 		}
 	}
+	require.Positive(t, activeLines)
+	require.Positive(t, backupLines)
 	total := 0
 	for g, n := range counts {
 		total += n
