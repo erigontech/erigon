@@ -2727,10 +2727,8 @@ func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
 
 	requireInvalidParams := func(t *testing.T, err error) {
 		t.Helper()
-		var rpcErr rpc.Error
-		require.ErrorAs(t, err, &rpcErr)
-		require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
-		require.Contains(t, err.Error(), types.ErrBlobTxnEmptyBlobs.Error())
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+		require.ErrorContains(t, err, types.ErrBlobTxnEmptyBlobs.Error())
 	}
 
 	t.Run("trace_call before Cancun", func(t *testing.T) {
@@ -2740,6 +2738,11 @@ func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
 	t.Run("trace_callMany before Cancun", func(t *testing.T) {
 		calls := fmt.Sprintf(`[[{"from":%q,"to":%q,"blobVersionedHashes":[]},["trace"]]]`, bankAddr, recipient)
 		_, err := api.CallMany(m.Ctx, json.RawMessage(calls), &latest, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_call with maxFeePerBlobGas and no blob hashes", func(t *testing.T) {
+		blobFeeCap := hexutil.U256(*uint256.NewInt(1))
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, MaxFeePerBlobGas: &blobFeeCap}, []string{TraceTypeTrace}, &latest, nil)
 		requireInvalidParams(t, err)
 	})
 	t.Run("trace_call without to from Cancun on", func(t *testing.T) {
@@ -3180,10 +3183,10 @@ func TestTraceCallFields(t *testing.T) {
 		var args TraceCallParam
 		require.NoError(t, json.Unmarshal([]byte(callObject(blobHashReader, `,"maxFeePerBlobGas":"0x77359400"`)), &args))
 		_, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil)
-		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 
 		_, err = api.CallMany(context.Background(), json.RawMessage(`[[`+callObject(blobHashReader, `,"maxFeePerBlobGas":"0x0"`)+`,["trace"]]]`), nil, nil)
-		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 	})
 
 	// As in eth_call, the nonce is not checked against the state, and the chain's own chainId
