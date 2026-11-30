@@ -583,6 +583,10 @@ func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger
 				logger.Warn("failed to emit head event", "err", err)
 			}
 		}
+		if err := announceProposalLookahead(ctx, cfg, headSlot, headState); err != nil {
+			logger.Warn("proposal lookahead not delivered, will retry", "headSlot", headSlot, "err", err)
+		}
+
 		if cfg.lastAttrsHeadRoot != headRoot {
 			switch err := emitNextPaylodAttributesEvent(ctx, cfg, headSlot, headRoot, headState); {
 			case err == nil:
@@ -592,10 +596,6 @@ func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger
 			default:
 				logger.Warn("payload attributes not emitted for this head, will retry", "headSlot", headSlot, "err", err)
 			}
-		}
-
-		if err := announceProposalLookahead(ctx, cfg, headSlot, headState); err != nil {
-			logger.Warn("proposal lookahead not delivered, will retry", "headSlot", headSlot, "err", err)
 		}
 
 		if _, err = cfg.attestationDataProducer.ProduceAndCacheAttestationData(headState, headRoot, headState.Slot()); err != nil {
