@@ -97,7 +97,7 @@ func TestVersionGateSkipsELTypes(t *testing.T) {
 	require.Contains(t, s.Files(), name)
 }
 
-func TestReviewUnsupportedAfterBrokenSegmentStillPanics(t *testing.T) {
+func TestOpenFolderPanicsOnUnsupportedAfterBrokenSegment(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
 	broken := typ.FileName(version.V1_1, 0, 2)
@@ -140,53 +140,33 @@ func TestOpenListReportsUnsupportedVersionBeforeIndexError(t *testing.T) {
 	}
 }
 
-func TestOpenListMissingUnsupportedSegmentKeepsBaseResult(t *testing.T) {
+func TestOpenListIgnoresUnsupportedNamesWithoutSegment(t *testing.T) {
+	unsupported := snaptype.BeaconBlocks.FileName(version.V2_0, 0, 2)
 	for _, tc := range []struct {
-		name       string
-		optimistic bool
+		name         string
+		listed       string
+		writeSegment bool
 	}{
-		{name: "strict"},
-		{name: "optimistic", optimistic: true},
+		{name: "missing-segment", listed: unsupported},
+		{name: "partial-torrent", listed: unsupported + ".torrent4014494284", writeSegment: true},
+		{name: "torrent-of-missing-segment", listed: unsupported + ".torrent"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			typ := snaptype.BeaconBlocks
-			name := typ.FileName(version.V2_0, 0, 2)
-			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
-			t.Cleanup(s.Close)
+		for _, optimistic := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.name, "/", optimistic), func(t *testing.T) {
+				dirs := datadir.New(t.TempDir())
+				if tc.writeSegment {
+					writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+				}
+				s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+				t.Cleanup(s.Close)
 
-			var err error
-			panicValue := recoverPanic(func() { err = s.OpenList([]string{name}, tc.optimistic) })
-			require.Nil(t, panicValue)
-			require.NoError(t, err)
-			require.Empty(t, s.Files())
-		})
-	}
-}
-
-func TestOpenListSkipsPartialUnsupportedSegmentInBothModes(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		optimistic bool
-	}{
-		{name: "strict"},
-		{name: "optimistic", optimistic: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			typ := snaptype.BeaconBlocks
-			name := typ.FileName(version.V2_0, 0, 2)
-			writeCaplinSegment(t, dirs, typ, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
-			partial := name + ".torrent4014494284"
-			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
-			t.Cleanup(s.Close)
-
-			var err error
-			panicValue := recoverPanic(func() { err = s.OpenList([]string{partial}, tc.optimistic) })
-			require.Nil(t, panicValue)
-			require.NoError(t, err)
-			require.Empty(t, s.Files())
-		})
+				var err error
+				panicValue := recoverPanic(func() { err = s.OpenList([]string{tc.listed}, optimistic) })
+				require.Nil(t, panicValue)
+				require.NoError(t, err)
+				require.Empty(t, s.Files())
+			})
+		}
 	}
 }
 
@@ -300,30 +280,6 @@ func TestCaplinSnapshotOpenRejectsZeroVersionSegmentFile(t *testing.T) {
 	}
 }
 
-func TestOpenListIgnoresTorrentOfMissingUnsupportedSegment(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		optimistic bool
-	}{
-		{name: "strict"},
-		{name: "optimistic", optimistic: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			torrent := snaptype.BeaconBlocks.FileName(version.V2_0, 0, 2) + ".torrent"
-			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, torrent), []byte("torrent"), 0o644))
-			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
-			t.Cleanup(s.Close)
-
-			var err error
-			panicValue := recoverPanic(func() { err = s.OpenList([]string{torrent}, tc.optimistic) })
-			require.Nil(t, panicValue)
-			require.NoError(t, err)
-			require.Empty(t, s.Files())
-		})
-	}
-}
-
 func TestOpenListStopsAtMissingSegmentBeforeReversedRangeName(t *testing.T) {
 	for _, reversed := range []string{
 		"v2.0-000000004-000000002-beaconblocks.idx",
@@ -342,6 +298,27 @@ func TestOpenListStopsAtMissingSegmentBeforeReversedRangeName(t *testing.T) {
 			require.Nil(t, panicValue)
 			require.NoError(t, err)
 			require.Empty(t, s.Files())
+		})
+	}
+}
+
+func TestOpenListPanicsOnMajorOnlyNameAfterBrokenSegment(t *testing.T) {
+	for _, optimistic := range []bool{false, true} {
+		t.Run(fmt.Sprint(optimistic), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			typ := snaptype.BeaconBlocks
+			broken := typ.FileName(version.V1_1, 0, 2)
+			writeCaplinSegment(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, broken), []byte("corrupt"), 0o644))
+			writeCaplinSegment(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(s.Close)
+
+			var err error
+			panicValue := recoverPanic(func() {
+				err = s.OpenList([]string{broken, "v2-000000002-000000004-beaconblocks.seg"}, optimistic)
+			})
+			require.Contains(t, fmt.Sprint(panicValue), typ.FileName(version.V2_0, 2, 4), "err=%v", err)
 		})
 	}
 }

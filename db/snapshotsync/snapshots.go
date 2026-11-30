@@ -1102,26 +1102,27 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if !s.HasType(f.Type) {
 			continue
 		}
-		files = append(files, f)
 		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
-		listedSegment := f.Ext == ".seg"
-		if !listedSegment && (f.Version.IsZero() || f.To < f.From) {
+		files = append(files, f)
+		if !snaptype.IsCaplinType(f.Type.Enum()) || f.Type.Versions().Supports(f.Version) {
 			continue
 		}
-		if snaptype.IsCaplinType(f.Type.Enum()) && !f.Type.Versions().Supports(f.Version) {
-			segmentName := filepath.Base(fName)
-			if !listedSegment {
-				segmentName = f.Type.FileName(f.Version, f.From, f.To)
-			}
+		var candidates []string
+		if f.Ext == ".seg" {
+			candidates = append(candidates, filepath.Base(fName))
+		}
+		if !f.Version.IsZero() && f.To >= f.From {
+			candidates = append(candidates, f.Type.FileName(f.Version, f.From, f.To))
+		}
+		for _, segmentName := range candidates {
 			if _, err := os.Stat(filepath.Join(s.dir, segmentName)); err == nil {
 				f.Type.Versions().MustSupport(f.Version, segmentName)
 			}
 		}
 	}
 
-	var unsupported *DirtySegment
 	var openErr error
 
 	for i := range files {
@@ -1131,10 +1132,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			continue
 		}
 		seen[fName] = struct{}{}
-		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
-			continue
-		}
-
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
@@ -1160,12 +1157,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			}
 		}
 
-		if snaptype.IsCaplinType(sn.Type().Enum()) && !sn.Version().IsZero() && !sn.Type().Versions().Supports(sn.Version()) {
-			sn.closeSeg()
-			unsupported = sn
-			break
-		}
-
 		if !exists {
 			// it's possible to iterate over .seg file even if you don't have index
 			// then make segment available even if index open may fail
@@ -1183,14 +1174,10 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	}
 
-	waitErr := wg.Wait()
-	if unsupported != nil {
-		unsupported.Type().Versions().MustSupport(unsupported.Version(), unsupported.FileName())
+	if err := wg.Wait(); openErr == nil {
+		openErr = err
 	}
-	if openErr != nil {
-		return openErr
-	}
-	return waitErr
+	return openErr
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {
