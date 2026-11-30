@@ -331,15 +331,12 @@ func (reset *Reset) Run() (err error) {
 		err = fmt.Errorf("removing chaindata dir: %w", err)
 		return
 	}
-	return reset.removePreverified()
-}
-
-func (reset *Reset) removePreverified() error {
-	err := reset.remove(OsFilePath(reset.Dirs.PreverifiedPath()))
+	err = reset.remove(OsFilePath(reset.Dirs.PreverifiedPath()))
 	if err == nil {
-		reset.Logger.Info("Removed snapshots lock file", "path", datadir.PreverifiedFileName)
+		logger.Info("Removed snapshots lock file", "path", datadir.PreverifiedFileName)
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("removing snapshot lock file: %w", err)
+		err = fmt.Errorf("removing snapshot lock file: %w", err)
+		return
 	}
 	return nil
 }

@@ -1265,6 +1265,26 @@ func TestSegResetUsesSupportedReplacements(t *testing.T) {
 	require.FileExists(t, dirs.PreverifiedPath())
 }
 
+func TestSegResetPrintsRecoveryStepWhenDeletionFails(t *testing.T) {
+	preserveResetManifest(t)
+	dirs := datadir.New(t.TempDir())
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	source := filepath.Join(t.TempDir(), "remote.toml")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+local+"' = 'local'\n"), 0o600))
+	require.NoError(t, os.WriteFile(source, []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+	require.NoError(t, os.Chmod(dirs.Snap, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dirs.Snap, 0o700) })
+
+	var report bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
+	require.Error(t, app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir}))
+	require.Contains(t, report.String(), "Run erigon snapshots reset --caplin")
+}
+
 func TestSegResetUsesManifestOverrideWithLock(t *testing.T) {
 	preserveResetManifest(t)
 	dirs := datadir.New(t.TempDir())

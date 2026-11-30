@@ -112,6 +112,9 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	writer := cmd.Writer
+	if len(plan.Files) != 0 && fileExists(dirs.PreverifiedPath()) {
+		fmt.Fprintln(writer, "Run erigon snapshots reset --caplin before the next Erigon start to download published Caplin replacements.")
+	}
 	if cmd.Bool("dry-run") {
 		plan.Format(writer)
 	} else {
@@ -128,9 +131,6 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 			fmt.Fprintf(writer, "progress %d -> %d\n", plan.Progress, plan.ProgressAfter)
 		}
 		fmt.Fprintln(writer, "stored regime kept")
-	}
-	if len(plan.Files) != 0 && fileExists(dirs.PreverifiedPath()) {
-		fmt.Fprintln(writer, "Run erigon snapshots reset --caplin before the next Erigon start to download published Caplin replacements.")
 	}
 	return nil
 }
