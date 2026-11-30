@@ -129,7 +129,7 @@ Two consequences worth stating:
 to have been stolen before anyone noticed, dropping it at HEAD leaves its
 past advertisements valid under at-issuance resolution. Saying "this binding
 was invalid from T" is a different statement and the log needs a way to carry
-it (§10).
+it (§11).
 
 ### 2.3 Updating the document needs a private key, and that decides where it lives
 
@@ -242,7 +242,7 @@ either way, and so does a reader.
 One real bound on extension: **a new authority kind is only usable once readers
 can verify it.** A key type an older consumer cannot check turns every entry
 signed by it into an entry that consumer must reject, which is a flag day. This
-is the practical argument for settling the curve question once (§10) rather than
+is the practical argument for settling the curve question once (§11) rather than
 per-authority.
 
 ### 4.4 Persistent ids are what make a chain registry possible later
@@ -282,6 +282,9 @@ Three limits on it, each of which is load-bearing:
    with it — and so nobody builds the identity layer in a way that forecloses
    it. Cocoon's `IdentityAnchor` and `SubjectRegistry` are the prior art when
    it comes up.
+
+It is, however, what §9 needs: a reader outside the network can only check a
+quorum if the denominator is published somewhere it can read.
 
 ## 5. Ownership — minted by the node, transferable to an org
 
@@ -356,7 +359,7 @@ nothing for that, and nothing here should be read as having fixed it.
 
 ⚠️ **A re-minted identity is a new voter with no standing.** Wipe the datadir,
 mint a fresh SCID, and the node has no vote until the root delegates to it
-again — which makes §10's question of where the log lives a quorum question,
+again — which makes §11's question of where the log lives a quorum question,
 not only an operational one.
 
 ### 5.5 Adoption is what makes the count honest
@@ -429,7 +432,8 @@ requirements, and the SCID model is what satisfies them:
    bundle must carry the log itself and not a pointer to one.
 
 Keep catalogue verification behind one interface so Otto and erigon share it
-rather than growing two verifiers that drift.
+rather than growing two verifiers that drift. §9 is the same bundle over a
+different transport, so it shares that interface too.
 
 ## 8. Where the SCID travels
 
@@ -475,7 +479,7 @@ is Tier 0 and asserts nothing. Only advertising and voting need the binding.
 
 ⚠️ The log never goes in the ENR. The ENR has a 300-byte budget, `ChainToml` is
 already eight fields, and the log grows. Measure the headroom before adding the
-field (§10).
+field (§11).
 
 ### 8.2 Torrent — the documents
 
@@ -517,7 +521,72 @@ never a private key. And it is **observational, not a verification input**: a
 consumer must not accept an identity because a peer's RPC served it, or the
 torrent path stops being the only way trust arrives.
 
-## 9. Delta against 2026-05-04
+## 9. Where this ends — a resolver that validates a chain.toml
+
+The reader this whole design is for is the one who holds a `chain.toml` and
+nothing else: Otto, an indexer, a block explorer, a mirror, a researcher.
+They need two answers and today can get neither without joining the swarm.
+
+| Question | Blocked by |
+|---|---|
+| Who attested this catalogue, and were they authorised? | the Authority UCAN is fetched by infohash over BitTorrent |
+| Was it agreed? | the denominator is each node's private tally of what it heard |
+
+The end state is a **service that resolves a chain.toml to the SCIDs behind
+it** — the identities that attested it, their genesis documents, the log
+entries that resolve their keys at that catalogue's issuance time, and the
+delegation chain up to a trust root. In other words it serves the same bundle
+Otto consumes (§7, §8.2) over an ordinary request/response channel, for people
+who will never run a torrent client. That closes the provenance loop: files →
+manifest → attestation → identity → trust root, reachable by someone outside
+the network entirely.
+
+### 9.1 It must be a resolver, never an attester
+
+Everything it returns is self-certifying — an SCID is the hash of its genesis,
+log entries chain to their predecessors, UCANs are signed, and the bundle is
+content-addressed. So the caller verifies all of it locally and the service's
+say-so is never an input.
+
+> **A resolver can censor. It must not be able to lie.**
+
+That is the whole trust property, and it is what keeps the service from
+becoming the centralised authority §4.4 refuses to let the chain be. If a
+caller ever has to believe an answer it cannot check, the design has regressed
+to the thing §1 rejected.
+
+### 9.2 Validating the consensus needs the registry first
+
+Authenticity the service can supply from documents alone. **Agreement it
+cannot**, because checking a quorum means knowing the denominator — the
+authorised set at that time — and a service that simply asserts that number is
+an oracle, not a resolver.
+
+So the dependency runs one way and sequences the work:
+
+```
+registry (§4.4)  →  service (§9)  →  an external reader validates a chain.toml
+```
+
+With the registry, the service returns the authorised SCID set and the votes,
+and the caller recomputes `Q = max(QFloor, ceil(F × N))` itself. Without it,
+the service has to be trusted for N, which breaks §9.1. **The registry is not
+garnish for this; it is the prerequisite.**
+
+### 9.3 Limits, which are the same three as before
+
+- **Freshness.** At-issuance questions are exact. HEAD questions ("may they
+  publish *now*") inherit the service's view, so a caller depending on one is
+  as current as the service is.
+- **Availability.** For a caller who depends on it, this reintroduces exactly
+  the HTTPS dependency §1 rejected. Acceptable only because it stays optional:
+  the torrent path remains primary and Otto must still work from a file alone.
+- **It is not this change,** and not the next one. It is written down so the
+  bundle format and the verification interface stay usable by it, and so that
+  nobody solves the external-reader problem by inventing a second, trusted
+  path.
+
+## 10. Delta against 2026-05-04
 
 | 2026-05-04 | Revised |
 |---|---|
@@ -533,7 +602,7 @@ Tier 0 is worth keeping exactly as written. It is the clearest statement in the
 old doc that distribution and trust are orthogonal, and nothing here disturbs
 it.
 
-## 10. Decisions needed before building
+## 11. Decisions needed before building
 
 1. **One curve or two.** Cocoon pairs Ed25519 update keys with secp256k1
    authority addresses because the chain needs addresses. We are secp256k1
@@ -565,7 +634,7 @@ it.
    SCID (§8.1); if it does not fit, the SCID moves to its own ENR entry
    rather than displacing manifest fields.
 
-## 11. Build order
+## 12. Build order
 
 1. Mint and verify: genesis document, SCID, log entry format, `verify` over a
    log with pre-rotation on. Offline, no network, no chain.
