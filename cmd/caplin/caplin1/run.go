@@ -141,6 +141,7 @@ func openCaplinDatabase(ctx context.Context, dbPath, blobDir string, wipeout boo
 		closeDBs()
 		return nil, nil, nil, err
 	}
+	defer tx.Rollback()
 	err = tx.Commit()
 	tx.Rollback()
 	if err != nil {
