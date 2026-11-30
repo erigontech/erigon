@@ -273,7 +273,7 @@ func newValidPayloadServer(t *testing.T) (*EngineServer, *stubExecutionModule, *
 	return srv, stub, payload
 }
 
-func TestEngineRetriesIncompleteExecution(t *testing.T) {
+func TestEngineAllowsRetryAfterIncompleteExecution(t *testing.T) {
 	ctx := t.Context()
 	incomplete := fmt.Errorf("[Execution] %w: missing block result", stagedsync.ErrIncompleteExecution)
 
