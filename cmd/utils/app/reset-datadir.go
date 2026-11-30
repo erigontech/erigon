@@ -100,6 +100,9 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	dryRun := cliCtx.Bool(dryRunFlag.Name)
 	caplinEnabled := cliCtx.Bool(caplinResetFlag.Name)
 	caplinForce := cliCtx.Bool(forceResetFlag.Name)
+	if caplinForce && !caplinEnabled {
+		return errors.New("--force requires --caplin")
+	}
 	dataDirPath := cliCtx.String(utils.DataDirFlag.Name)
 	logger.Info("resetting datadir", "path", dataDirPath)
 
@@ -174,6 +177,9 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		caplinPlan = &plan
 		if dryRun {
 			plan.Format(os.Stdout)
+			if len(plan.Files) != 0 {
+				fmt.Fprintln(os.Stdout, "a write clears preverified.toml so the next start can fetch Caplin files for the configured retention")
+			}
 		}
 	}
 	removeFunc := func(osName reset.OsFilePath) error {
@@ -219,7 +225,7 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 func resetPreverifiedItems(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs, chainName string, caplinEnabled bool) (preverified.SortedItems, error) {
 	source := cliCtx.String(PreverifiedFlag.Name)
 	if caplinEnabled {
-		if !isSetLineage(cliCtx, PreverifiedFlag.Name) {
+		if source == "remote" {
 			return reset.CaplinResetManifest(ctx, dirs, chainName)
 		}
 		if source == "local" {

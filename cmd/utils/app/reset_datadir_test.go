@@ -236,7 +236,7 @@ func TestResetCaplinDryRun(t *testing.T) {
 		os.Stdout = stdout
 	}()
 
-	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--dry-run"))
+	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--dry-run", "--preverified", "local"))
 	data, err := os.ReadFile(report.Name())
 	require.NoError(t, err)
 	require.Contains(t, string(data), "caplin reset plan")
@@ -399,6 +399,34 @@ func TestResetCaplinUsesExplicitRemoteManifest(t *testing.T) {
 	require.FileExists(t, path)
 }
 
+func TestResetCaplinRefusesReplacementMissingFromRemote(t *testing.T) {
+	preserveResetManifest(t)
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	client := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: resetManifestTransport{}}
+	t.Cleanup(func() { http.DefaultClient = client })
+	dirs := resetReviewDatadir(t)
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	err := runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin")
+	require.ErrorContains(t, err, "only copy")
+	require.FileExists(t, path)
+	require.FileExists(t, dirs.PreverifiedPath())
+}
+
+func TestResetRejectsForceWithoutCaplin(t *testing.T) {
+	preserveResetManifest(t)
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := resetReviewDatadir(t)
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o600))
+	err := runSnapshotsReset(t, "--datadir", dirs.DataDir, "--preverified", "local", "--force")
+	require.ErrorContains(t, err, "--force requires --caplin")
+	require.FileExists(t, dirs.PreverifiedPath())
+}
+
 func TestResetCaplinRejectsInvalidManifestFlag(t *testing.T) {
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
 	dirs := resetReviewDatadir(t)
@@ -431,7 +459,7 @@ func TestResetCaplinWritesIndex(t *testing.T) {
 	path := filepath.Join(dirs.Snap, local)
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
-	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin"))
+	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--preverified", "local"))
 	require.NoFileExists(t, path)
 	require.NoFileExists(t, dirs.PreverifiedPath())
 
@@ -460,7 +488,7 @@ func TestResetCaplinOnlyCopyKeepsDatadir(t *testing.T) {
 	for _, path := range []string{beaconPath, elPath, dirs.PreverifiedPath()} {
 		require.NoError(t, os.WriteFile(path, nil, 0o600))
 	}
-	err := runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin")
+	err := runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--preverified", "local")
 	require.ErrorContains(t, err, "only copy")
 	require.FileExists(t, beaconPath)
 	require.FileExists(t, elPath)
@@ -477,7 +505,7 @@ func TestResetSkipsUnplannedCaplinStateFile(t *testing.T) {
 	plan, err := reset.BuildCaplinResetPlan(t.Context(), dirs, nil, nil, true, log.New())
 	require.NoError(t, err)
 	require.Empty(t, plan.Files)
-	require.NoError(t, runSnapshotsReset(t, "--caplin", "--datadir", dirs.DataDir))
+	require.NoError(t, runSnapshotsReset(t, "--caplin", "--datadir", dirs.DataDir, "--preverified", "local"))
 	_, err = os.Stat(path)
 	if os.IsNotExist(err) {
 		t.Fatal("Caplin plan listed 0 files, EL pass deleted caplin/" + name)

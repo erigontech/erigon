@@ -177,6 +177,49 @@ func TestCaplinResetDeletesDerivedRowsAndLowersProgress(t *testing.T) {
 	}, plan.DBRows)
 }
 
+func TestCaplinResetPlansUnsupportedSegments(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	local := snaptype.StateEvents.FileName(version.Version{Major: 9}, 0, 100)
+	name := "caplin/" + local
+	path := filepath.Join(dirs.SnapCaplin, local)
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	plan, err := BuildCaplinResetPlan(t.Context(), dirs, nil, nil, true, log.New())
+	require.NoError(t, err)
+	require.Equal(t, []string{name}, caplinResetNames(plan.Files))
+	require.ErrorContains(t, plan.Apply(t.Context(), nil, dir.RemoveFile, false), "only copy")
+	require.FileExists(t, path)
+
+	replacement := snaptype.StateEvents.FileName(version.V1_1, 0, 200)
+	plan, err = BuildCaplinResetPlan(t.Context(), dirs, preverified.SortedItems{{Name: "caplin/" + replacement}}, nil, true, log.New())
+	require.NoError(t, err)
+	require.NoError(t, plan.Apply(t.Context(), nil, dir.RemoveFile, false))
+	require.NoFileExists(t, path)
+}
+
+func TestCaplinResetReportsCorruptRetention(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := reviewResetDB(t, dirs, 100)
+	key, corrupt := []byte("CaplinRetention"), []byte{0}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.DatabaseInfo, key, corrupt)
+	}))
+	path := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100))
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	plan, err := BuildCaplinResetPlan(t.Context(), dirs, nil, db, true, log.New())
+	require.NoError(t, err)
+	var report bytes.Buffer
+	plan.Format(&report)
+	require.Contains(t, report.String(), "stored regime unreadable (kept)")
+	require.NoError(t, plan.Apply(t.Context(), db, dir.RemoveFile, true))
+	require.NoFileExists(t, path)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		value, readErr := tx.GetOne(kv.DatabaseInfo, key)
+		require.NoError(t, readErr)
+		require.Equal(t, corrupt, value)
+		return nil
+	}))
+}
+
 func caplinResetNames(files []CaplinResetFile) []string {
 	names := make([]string, 0, len(files))
 	for _, file := range files {
@@ -351,7 +394,7 @@ type resetBatchErrorDB struct {
 
 func (db *resetBatchErrorDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
 	db.updates++
-	if db.updates == 2 {
+	if db.updates == 3 {
 		return io.ErrUnexpectedEOF
 	}
 	return db.RwDB.Update(ctx, f)
@@ -378,7 +421,10 @@ func TestCaplinResetRetriesBatchedDeletes(t *testing.T) {
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		progress, readErr := beacon_indicies.ReadLastBeaconSnapshot(tx)
 		require.NoError(t, readErr)
-		require.Equal(t, uint64(2*mergeLimit), progress)
+		require.Zero(t, progress)
+		count, countErr := tx.Count(kv.CanonicalBlockRoots)
+		require.NoError(t, countErr)
+		require.EqualValues(t, 1, count)
 		return nil
 	}))
 	plan, err = BuildCaplinResetPlan(t.Context(), dirs, nil, db, true, log.New())

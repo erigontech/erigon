@@ -23,9 +23,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1162,7 +1165,7 @@ func TestRetireReportsBlobPruneError(t *testing.T) {
 }
 
 func TestSegResetIndexAccessMode(t *testing.T) {
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	preserveResetManifest(t)
 	dirs := datadir.New(t.TempDir())
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
@@ -1174,6 +1177,7 @@ func TestSegResetIndexAccessMode(t *testing.T) {
 	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, local), []byte(local), 0o600))
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, dirs.PreverifiedPath())
 	args := []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir}
 	t.Run("dry run", func(t *testing.T) {
 		var report bytes.Buffer
@@ -1182,7 +1186,7 @@ func TestSegResetIndexAccessMode(t *testing.T) {
 		marker := time.Unix(1500000000, 0)
 		require.NoError(t, os.Chtimes(path, marker, marker))
 		require.NoError(t, app.Run(t.Context(), append(args, "--dry-run")))
-		require.Contains(t, report.String(), "a write clears preverified.toml")
+		require.Contains(t, report.String(), "erigon snapshots reset --caplin")
 		require.FileExists(t, dirs.PreverifiedPath())
 		stat, err := os.Stat(path)
 		require.NoError(t, err)
@@ -1198,7 +1202,7 @@ func TestSegResetIndexAccessMode(t *testing.T) {
 			t.Fatalf("segment still present = %t, reset error = %v", fileErr == nil, err)
 		}
 		require.NoFileExists(t, filepath.Join(dirs.Snap, local))
-		require.NoFileExists(t, dirs.PreverifiedPath())
+		require.FileExists(t, dirs.PreverifiedPath())
 		db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 		require.NoError(t, err)
 		defer db.Close()
@@ -1240,13 +1244,13 @@ func TestSegResetDryRunKeepsDatadir(t *testing.T) {
 
 func TestSegResetUsesSupportedReplacements(t *testing.T) {
 	preserveResetManifest(t)
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
 	dirs := datadir.New(t.TempDir())
 	local := snaptype.StateEvents.FileName(version.V1_1, 0, 100)
 	future := "caplin/" + snaptype.StateEvents.FileName(version.Version{Major: 9}, 0, 200)
 	data := []byte("'" + future + "' = '0000000000000000000000000000000000000001'\n")
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, local), []byte(local), 0o600))
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), data, 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, dirs.PreverifiedPath())
 	require.NoError(t, snapcfg.SetToml("mainnet", data, true))
 	cfg, _ := snapcfg.KnownCfg("mainnet")
 	_, available := cfg.Preverified.Items.Get(future)
@@ -1268,20 +1272,58 @@ func TestSegResetUsesManifestOverrideWithLock(t *testing.T) {
 	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
 	path := filepath.Join(dirs.Snap, local)
 	source := filepath.Join(t.TempDir(), "remote.toml")
+	elPath := filepath.Join(dirs.Snap, "erigondb.toml")
+	lock := "'" + local + "' = 'local'\n'erigondb.toml' = 'el-local'\n"
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+local+"' = 'local'\n"), 0o600))
-	require.NoError(t, os.WriteFile(source, []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	require.NoError(t, os.WriteFile(elPath, []byte("step_size = 32\n"), 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte(lock), 0o600))
+	require.NoError(t, os.WriteFile(source, []byte("'"+replacement+"' = 'replacement'\n'erigondb.toml' = 'el-remote'\n"), 0o600))
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
 
-	app := &cli.Command{Name: "capcli", Commands: commands()}
+	var report bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
 	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir}))
 	require.NoFileExists(t, path)
 	require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, "mainnet", ""))
 	cfg, ok := snapcfg.KnownCfg("mainnet")
 	require.True(t, ok)
-	require.False(t, cfg.Local)
+	require.True(t, cfg.Local)
+	require.FileExists(t, elPath)
+	data, err := os.ReadFile(dirs.PreverifiedPath())
+	require.NoError(t, err)
+	require.Equal(t, lock, string(data))
+	require.Contains(t, report.String(), "erigon snapshots reset --caplin")
 	_, found := cfg.Preverified.Items.Get(replacement)
-	require.True(t, found)
+	require.False(t, found)
+}
+
+type segResetManifestTransport struct{}
+
+func (segResetManifestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("'erigondb.toml' = 'remote'\n")),
+		Request:    req,
+	}, nil
+}
+
+func TestSegResetRefusesReplacementMissingFromRemote(t *testing.T) {
+	preserveResetManifest(t)
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	client := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: segResetManifestTransport{}}
+	t.Cleanup(func() { http.DefaultClient = client })
+	dirs := datadir.New(t.TempDir())
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	app := &cli.Command{Name: "capcli", Commands: commands()}
+	err := app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir})
+	require.ErrorContains(t, err, "only copy")
+	require.FileExists(t, path)
+	require.FileExists(t, dirs.PreverifiedPath())
 }
 
 func TestSegResetLoadsManifestWithoutLock(t *testing.T) {

@@ -114,30 +114,24 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 	writer := cmd.Writer
 	if cmd.Bool("dry-run") {
 		plan.Format(writer)
-		return nil
-	}
-	force := cmd.Bool("force")
-	if err := plan.Validate(force); err != nil {
-		return err
-	}
-	if len(plan.Files) != 0 {
-		if err := dir.RemoveFile(dirs.PreverifiedPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removing snapshot lock file: %w", err)
+	} else {
+		if err := plan.Apply(ctx, db, dir.RemoveFile, cmd.Bool("force")); err != nil {
+			return err
 		}
+		for _, file := range plan.Files {
+			fmt.Fprintf(writer, "deleted %s %s\n", file.Family, file.ReportName())
+		}
+		for _, rows := range plan.DBRows {
+			fmt.Fprintf(writer, "deleted db rows %s %d..%d %d\n", rows.Table, rows.From, rows.To, rows.Rows)
+		}
+		if plan.Progress != plan.ProgressAfter {
+			fmt.Fprintf(writer, "progress %d -> %d\n", plan.Progress, plan.ProgressAfter)
+		}
+		fmt.Fprintln(writer, "stored regime kept")
 	}
-	if err := plan.Apply(ctx, db, dir.RemoveFile, force); err != nil {
-		return err
+	if len(plan.Files) != 0 && fileExists(dirs.PreverifiedPath()) {
+		fmt.Fprintln(writer, "Run erigon snapshots reset --caplin before the next Erigon start to download published Caplin replacements.")
 	}
-	for _, file := range plan.Files {
-		fmt.Fprintf(writer, "deleted %s %s\n", file.Family, file.ReportName())
-	}
-	for _, rows := range plan.DBRows {
-		fmt.Fprintf(writer, "deleted db rows %s %d..%d %d\n", rows.Table, rows.From, rows.To, rows.Rows)
-	}
-	if plan.Progress != plan.ProgressAfter {
-		fmt.Fprintf(writer, "progress %d -> %d\n", plan.Progress, plan.ProgressAfter)
-	}
-	fmt.Fprintln(writer, "stored regime kept")
 	return nil
 }
 

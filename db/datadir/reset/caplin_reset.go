@@ -61,35 +61,28 @@ type CaplinResetDBRows struct {
 	Rows  int
 }
 
-type CaplinResetRange = snapshotsync.CaplinRange
-
 type CaplinResetPlan struct {
 	Files              []CaplinResetFile
 	OnlyCopies         []CaplinResetFile
 	DBRows             []CaplinResetDBRows
-	BlockRanges        []CaplinResetRange
+	BlockRanges        []snapshotsync.CaplinRange
 	Progress           uint64
 	ProgressAfter      uint64
 	StoredRetention    clparams.CaplinRetention
 	StoredRetentionSet bool
 
-	tables map[string]struct{}
-	scanTo uint64
+	tables             map[string]struct{}
+	scanTo             uint64
+	resetPending       bool
+	storedRetentionErr error
 }
+
+var caplinResetScanThroughKey = []byte("CaplinResetScanThrough")
 
 func CaplinResetManifest(ctx context.Context, dirs datadir.Dirs, chainName string) (preverified.SortedItems, error) {
 	if os.Getenv(snapcfg.RemotePreverifiedEnvKey) == "" {
-		items, err := snapcfg.PreverifiedItemsForDatadir(&dirs, chainName)
-		if err != nil || len(items) != 0 {
-			return items, err
-		}
-		if _, statErr := os.Stat(dirs.PreverifiedPath()); statErr == nil {
-			return items, nil
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, statErr
-		}
 		hasFiles := false
-		err = filepath.WalkDir(dirs.Snap, func(_ string, entry os.DirEntry, err error) error {
+		err := filepath.WalkDir(dirs.Snap, func(_ string, entry os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -106,7 +99,7 @@ func CaplinResetManifest(ctx context.Context, dirs datadir.Dirs, chainName strin
 			return nil, nil
 		}
 	}
-	if err := snapcfg.LoadRemotePreverified(ctx, chainName, ""); err != nil {
+	if err := snapcfg.LoadPreverified(ctx, "remote", &dirs, chainName, ""); err != nil {
 		return nil, err
 	}
 	cfg, _ := snapcfg.KnownCfg(chainName)
@@ -176,7 +169,7 @@ func BuildCaplinResetPlan(ctx context.Context, dirs datadir.Dirs, items preverif
 			if !ok {
 				continue
 			}
-			if info.Type == nil || !info.Type.Versions().Supports(info.Version) {
+			if info.Type == nil {
 				continue
 			}
 			item, found := items.Get(itemName)
@@ -200,11 +193,12 @@ func BuildCaplinResetPlan(ctx context.Context, dirs datadir.Dirs, items preverif
 				Torrent: isTorrent,
 			}
 			plan.Files = append(plan.Files, file)
-			if !isPartial && !isTorrent && info.Ext == ".seg" && !caplinResetHasCoverage(coverage, caplinResetFamily(info, classified), classified.From, classified.To) {
+			isCompleteSegment := !isPartial && !isTorrent && info.Ext == ".seg"
+			if isCompleteSegment && !caplinResetHasCoverage(coverage, family, classified.From, classified.To) {
 				plan.OnlyCopies = append(plan.OnlyCopies, file)
 			}
-			if !isPartial && !isTorrent && info.Ext == ".seg" && classified.Family == snapshotsync.CaplinBlocks {
-				plan.BlockRanges = append(plan.BlockRanges, CaplinResetRange{From: classified.From, To: classified.To})
+			if isCompleteSegment && classified.Family == snapshotsync.CaplinBlocks && info.Type.Versions().Supports(info.Version) {
+				plan.BlockRanges = append(plan.BlockRanges, snapshotsync.CaplinRange{From: classified.From, To: classified.To})
 			}
 		}
 	}
@@ -213,11 +207,14 @@ func BuildCaplinResetPlan(ctx context.Context, dirs datadir.Dirs, items preverif
 	if err := plan.readDB(ctx, db); err != nil {
 		return CaplinResetPlan{}, err
 	}
+	if plan.storedRetentionErr != nil {
+		logger.Warn("Stored Caplin regime is unreadable", "err", plan.storedRetentionErr)
+	}
 	return plan, nil
 }
 
-func caplinResetCoverage(items preverified.SortedItems) map[string][]CaplinResetRange {
-	coverage := make(map[string][]CaplinResetRange)
+func caplinResetCoverage(items preverified.SortedItems) map[string][]snapshotsync.CaplinRange {
+	coverage := make(map[string][]snapshotsync.CaplinRange)
 	for _, item := range items {
 		info, _, ok := snaptype.ParseFileName("", item.Name)
 		if !ok || info.Ext != ".seg" {
@@ -231,7 +228,7 @@ func caplinResetCoverage(items preverified.SortedItems) map[string][]CaplinReset
 			continue
 		}
 		key := caplinResetFamily(info, classified)
-		coverage[key] = append(coverage[key], CaplinResetRange{From: classified.From, To: classified.To})
+		coverage[key] = append(coverage[key], snapshotsync.CaplinRange{From: classified.From, To: classified.To})
 	}
 	for key, ranges := range coverage {
 		coverage[key] = snapshotsync.ScanCaplinRanges(ranges).Covered
@@ -259,7 +256,7 @@ func isCaplinResetName(name string) bool {
 	return ok
 }
 
-func caplinResetHasCoverage(coverage map[string][]CaplinResetRange, key string, from, to uint64) bool {
+func caplinResetHasCoverage(coverage map[string][]snapshotsync.CaplinRange, key string, from, to uint64) bool {
 	for _, replacement := range coverage[key] {
 		if replacement.From > from {
 			break
@@ -271,9 +268,9 @@ func caplinResetHasCoverage(coverage map[string][]CaplinResetRange, key string, 
 	return false
 }
 
-func caplinResetRanges(ranges []CaplinResetRange) []CaplinResetRange {
-	ranges = slices.DeleteFunc(ranges, func(item CaplinResetRange) bool { return item.From >= item.To })
-	slices.SortFunc(ranges, func(a, b CaplinResetRange) int {
+func caplinResetRanges(ranges []snapshotsync.CaplinRange) []snapshotsync.CaplinRange {
+	ranges = slices.DeleteFunc(ranges, func(item snapshotsync.CaplinRange) bool { return item.From >= item.To })
+	slices.SortFunc(ranges, func(a, b snapshotsync.CaplinRange) int {
 		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
 	})
 	return slices.Compact(ranges)
@@ -302,10 +299,7 @@ func (plan *CaplinResetPlan) readDB(ctx context.Context, db kv.RoDB) error {
 			plan.tables[name] = struct{}{}
 		}
 		if _, ok := plan.tables[kv.DatabaseInfo]; ok {
-			plan.StoredRetention, plan.StoredRetentionSet, err = beacon_indicies.ReadCaplinRetention(tx)
-			if err != nil {
-				return err
-			}
+			plan.StoredRetention, plan.StoredRetentionSet, plan.storedRetentionErr = beacon_indicies.ReadCaplinRetention(tx)
 		}
 		if _, ok := plan.tables[kv.LastBeaconSnapshot]; ok {
 			plan.Progress, err = beacon_indicies.ReadLastBeaconSnapshot(tx)
@@ -327,6 +321,17 @@ func (plan *CaplinResetPlan) readDB(ctx context.Context, db kv.RoDB) error {
 			}
 			if hasProgress {
 				plan.scanTo = plan.Progress + 1
+			}
+			scanThrough, scanErr := tx.GetOne(kv.LastBeaconSnapshot, caplinResetScanThroughKey)
+			if scanErr != nil {
+				return scanErr
+			}
+			if len(scanThrough) != 0 {
+				if len(scanThrough) != 4 {
+					return fmt.Errorf("invalid Caplin reset scan bound length: %d", len(scanThrough))
+				}
+				plan.scanTo = max(plan.scanTo, base_encoding.Decode64FromBytes4(scanThrough)+1)
+				plan.resetPending = true
 			}
 		}
 		plan.ProgressAfter = min(plan.Progress, plan.BlockRanges[0].From)
@@ -439,6 +444,17 @@ func (plan *CaplinResetPlan) countDBRows(tx kv.Tx) error {
 }
 
 func (plan CaplinResetPlan) deleteDBRows(ctx context.Context, db kv.RwDB) error {
+	if plan.Progress != plan.ProgressAfter {
+		if err := db.Update(ctx, func(tx kv.RwTx) error {
+			if err := tx.Put(kv.LastBeaconSnapshot, caplinResetScanThroughKey, base_encoding.Encode64ToBytes4(plan.scanTo-1)); err != nil {
+				return err
+			}
+			return beacon_indicies.WriteLastBeaconSnapshot(tx, plan.ProgressAfter)
+		}); err != nil {
+			return err
+		}
+		plan.resetPending = true
+	}
 	var scannedTo uint64
 	for _, resetRange := range plan.BlockRanges {
 		from, to := max(scannedTo, resetRange.From), min(resetRange.To, plan.scanTo)
@@ -463,9 +479,9 @@ func (plan CaplinResetPlan) deleteDBRows(ctx context.Context, db kv.RwDB) error 
 		}
 		scannedTo = max(scannedTo, to)
 	}
-	if plan.Progress != plan.ProgressAfter {
+	if plan.resetPending {
 		return db.Update(ctx, func(tx kv.RwTx) error {
-			return beacon_indicies.WriteLastBeaconSnapshot(tx, plan.ProgressAfter)
+			return tx.Delete(kv.LastBeaconSnapshot, caplinResetScanThroughKey)
 		})
 	}
 	return nil
@@ -522,13 +538,13 @@ func (plan CaplinResetPlan) Format(w io.Writer) {
 		fmt.Fprintf(w, "db rows %s %s %d\n", rows.Table, formatCaplinResetRange(rows.From, rows.To), rows.Rows)
 	}
 	fmt.Fprintf(w, "progress %d -> %d\n", plan.Progress, plan.ProgressAfter)
-	if plan.StoredRetentionSet {
+	switch {
+	case plan.storedRetentionErr != nil:
+		fmt.Fprintln(w, "stored regime unreadable (kept)")
+	case plan.StoredRetentionSet:
 		fmt.Fprintf(w, "stored regime %s (kept)\n", plan.StoredRetention.Mode.String())
-	} else {
+	default:
 		fmt.Fprintln(w, "stored regime none (kept)")
-	}
-	if len(plan.Files) != 0 {
-		fmt.Fprintln(w, "a write clears preverified.toml so the next start can fetch Caplin files for the configured retention")
 	}
 }
 
