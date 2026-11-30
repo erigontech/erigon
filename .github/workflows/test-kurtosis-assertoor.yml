@@ -151,7 +151,7 @@ jobs:
         with:
           context: .
           load: true
-          tags: test/erigon:current-base
+          tags: test/erigon:current
           build-args: |
             BINARIES=erigon caplin
           cache-from: type=gha,scope=kurtosis-erigon-build
@@ -165,14 +165,14 @@ jobs:
         with:
           context: .
           load: true
-          tags: test/erigon:current-base
+          tags: test/erigon:current
           build-args: |
             BINARIES=erigon caplin
           cache-from: type=gha,scope=kurtosis-erigon-build
           cache-to: ${{ env.CACHE_TO }}
 
       - name: Export erigon image as a run-scoped artifact
-        run: docker save test/erigon:current-base -o "${RUNNER_TEMP}/erigon-base-image.tar"
+        run: docker save test/erigon:current -o "${RUNNER_TEMP}/erigon-base-image.tar"
 
       - name: Upload erigon image artifact
         uses: actions/upload-artifact@v7
@@ -627,10 +627,6 @@ jobs:
 
       - name: Load erigon base image into daemon
         run: docker load -i "${RUNNER_TEMP}/erigon-base-image.tar"
-
-      - name: Tag the erigon image for Kurtosis
-        # Kurtosis launches `test/erigon:current` as the EL participant.
-        run: docker tag test/erigon:current-base test/erigon:current
 
       - name: Run ${{ matrix.suite }} Kurtosis + assertoor tests
         # On branch push, tests already passed in the merge queue. This run exists

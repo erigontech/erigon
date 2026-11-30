@@ -54,8 +54,8 @@
 #   zkevm-witness-race                         full witness corpus via evm.race.
 #   zkevm-witness-race-{a-h,rest}              CI partitions of the witness race corpus.
 #   zkevm-witness-v3                           zkevm-witness on commitment v3.
-#   The manifest pins commitment v3 through commitment-v3. Commitment and
-#   execution are parallel in every shard.
+#   The manifest pins commitment v3 through commitment-v3. Shards that run
+#   blocks use parallel commitment and parallel execution.
 #
 # Each shard maps to one cmd/evm subcommand running with --jsonout. Pass/fail
 # is decided here from the JSON (exit 1 only means a test failed): the shard
