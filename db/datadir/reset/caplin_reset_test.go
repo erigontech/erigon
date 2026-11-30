@@ -348,7 +348,7 @@ func TestResetKeepsRowsAboveDeletedRange(t *testing.T) {
 	}))
 }
 
-func TestCaplinResetWaitsForELReset(t *testing.T) {
+func TestCaplinResetKeepsLockWhenELResetFails(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	beaconPath := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100))
 	elPath := filepath.Join(dirs.Snap, "unpublished.txt")
@@ -369,7 +369,7 @@ func TestCaplinResetWaitsForELReset(t *testing.T) {
 		},
 	}
 	require.ErrorIs(t, reset.Run(), fs.ErrPermission)
-	require.FileExists(t, beaconPath)
+	require.NoFileExists(t, beaconPath)
 	require.FileExists(t, dirs.PreverifiedPath())
 }
 
@@ -381,10 +381,14 @@ func TestCaplinResetKeepsLockOnFailure(t *testing.T) {
 			chainPath := filepath.Join(dirs.Chaindata, "mdbx.dat")
 			require.NoError(t, os.MkdirAll(dirs.Chaindata, 0o700))
 			require.NoError(t, os.WriteFile(chainPath, nil, 0o600))
+			elPath := filepath.Join(dirs.Snap, "v1.0-000000-000500-headers.seg")
+			require.NoError(t, os.MkdirAll(dirs.Snap, 0o700))
+			require.NoError(t, os.WriteFile(elPath, nil, 0o600))
 			reset := Reset{
 				Dirs:          &dirs,
 				Logger:        log.New(),
 				CaplinEnabled: true,
+				RemoveUnknown: true,
 				ApplyCaplin: func() error {
 					if step == "caplin" {
 						return fs.ErrPermission
@@ -401,6 +405,9 @@ func TestCaplinResetKeepsLockOnFailure(t *testing.T) {
 			require.ErrorIs(t, reset.Run(), fs.ErrPermission)
 			require.FileExists(t, dirs.PreverifiedPath())
 			require.FileExists(t, chainPath)
+			if step == "caplin" {
+				require.FileExists(t, elPath)
+			}
 		})
 	}
 }

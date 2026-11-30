@@ -292,6 +292,11 @@ func (reset *Reset) Run() (err error) {
 			return mixed
 		}
 	}
+	if reset.CaplinEnabled && reset.ApplyCaplin != nil {
+		if applyErr := reset.ApplyCaplin(); applyErr != nil {
+			return applyErr
+		}
+	}
 	logger.Info("Resetting snapshots directory", "path", reset.pathForLog(datadir.SnapDir))
 	err = reset.doSnapshots()
 	if err != nil {
@@ -304,11 +309,6 @@ func (reset *Reset) Run() (err error) {
 	logger.Info("Files removed from snapshots directory",
 		"torrents", reset.stats.removed.TorrentFiles,
 		"data", reset.stats.removed.DataFiles)
-	if reset.CaplinEnabled && reset.ApplyCaplin != nil {
-		if applyErr := reset.ApplyCaplin(); applyErr != nil {
-			return applyErr
-		}
-	}
 	// Remove chaindata last, so that the config is available if there's an error.
 	// Left over from Polygon support; harmless on chains that never had them.
 	for _, extraDir := range []slashName{
