@@ -97,3 +97,17 @@ func TestCommitmentVisualizeReturnsOutputWriteError(t *testing.T) {
 	visualizeOutputDir = filepath.Join(notADir, "out")
 	require.ErrorContains(t, visualizeCommitmentFiles(files[:1]), "create output dir")
 }
+
+func TestCommitmentVisualizeReturnsOutputFileWriteError(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	_, dirs, _ := dbWithState(t, true)
+	files, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment.*.kv"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	out := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(out, "analysis.html"), 0o700))
+	prevOutput := visualizeOutputDir
+	t.Cleanup(func() { visualizeOutputDir = prevOutput })
+	visualizeOutputDir = out
+	require.ErrorContains(t, visualizeCommitmentFiles(files[:1]), "write output file")
+}
