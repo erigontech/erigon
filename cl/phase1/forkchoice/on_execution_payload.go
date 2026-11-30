@@ -802,6 +802,17 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	payload := entry.(*optimisticPayload)
 	for root, separatePayload := range payload.roots {
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, separatePayload)
+		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
+		// applies after the block or its cached status is pruned.
+		if separatePayload {
+			continue
+		}
+		switch status {
+		case execution_client.PayloadStatusValidated:
+			f.optimisticStore.ValidateChain(root)
+		case execution_client.PayloadStatusInvalidated:
+			f.optimisticStore.InvalidateSubtree(root)
+		}
 	}
 	if status == execution_client.PayloadStatusInvalidated {
 		payload.roots = nil

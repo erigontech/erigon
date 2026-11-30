@@ -127,6 +127,47 @@ func TestValidPreGloasBlockVerifiesOptimisticParentPayload(t *testing.T) {
 	require.False(t, optimistic)
 }
 
+func TestGloasVerdictClearsPreGloasRootOptimism(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status execution_client.PayloadStatus
+	}{
+		{"VALID", execution_client.PayloadStatusValidated},
+		{"INVALID", execution_client.PayloadStatusInvalidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)
+			store, block := buildExAnteStorePendingLast(t, engine)
+			selfConsistentPayload(t, block)
+			require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			require.True(t, store.IsRootOptimistic(root))
+
+			graph := newOptimisticTestGraph(store)
+			graph.blocks[root] = block
+			graph.MarkPayloadAccepted(root, false)
+			childRoot := common.Hash{77}
+			parent := block.Block.Body.ExecutionPayload
+			child := &cltypes.Eth1Block{BlockHash: common.Hash{111}, ParentHash: parent.BlockHash, SlotNumber: block.Block.Slot + 1}
+			graph.addBlock(childRoot, child).Block.ParentRoot = root
+			var verdictErr error
+			if tc.status == execution_client.PayloadStatusInvalidated {
+				verdictErr = &execution_client.InvalidPayloadError{LatestValidHash: parent.ParentHash}
+			}
+			store.RecordGloasPayloadResult(childRoot, child, tc.status, verdictErr)
+			store.payloadStatusByRoot.Remove(root)
+			status, known := store.GetRecentExecutionPayloadStatusByRoot(root)
+			require.True(t, known)
+			require.Equal(t, tc.status, status)
+			require.False(t, store.IsRootOptimistic(root), "cache eviction must not restore the old optimism")
+			delete(graph.blocks, root)
+			require.False(t, store.IsRootOptimistic(root), "the verdict still applies after pruning")
+		})
+	}
+}
+
 func TestValidForkchoiceUpdateClearsOptimisticExecutionHashes(t *testing.T) {
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)

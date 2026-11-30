@@ -560,6 +560,9 @@ func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anc
 	}
 	status, recorded := cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, status, err)
 	if !recorded {
+		if cfg.forkChoice.IsEnvelopeRejected(anchorRoot) {
+			return fmt.Errorf("anchor envelope rejected: %w", errors.Join(forkchoice.ErrInvalidExecutionPayloadEnvelope, err))
+		}
 		return nil
 	}
 	if status == execution_client.PayloadStatusInvalidated {

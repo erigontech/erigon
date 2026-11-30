@@ -2561,10 +2561,10 @@ func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
 			if tc.invalidate {
 				f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}, execution_client.PayloadStatusInvalidated, nil)
 			}
+			require.Equal(t, tc.childViable, f.IsHeadOptimistic())
 			head, _, err := f.GetHeadNode()
 			require.NoError(t, err)
 			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
-			require.Equal(t, tc.childViable, f.IsHeadOptimistic())
 
 			healthyChild := common.Hash{3}
 			v.add(healthyChild, root, 66, false, true)
@@ -2713,6 +2713,59 @@ func TestHasImportedDescendantAfterCountsBothVariantsAfterAPayloadDecisionChange
 	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
 
 	require.True(t, store.HasImportedDescendantAfter(anchorRoot, 0), "the FULL head is ruled out, so its EMPTY child counts")
+}
+
+func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status execution_client.PayloadStatus
+	}{
+		{"VALID", execution_client.PayloadStatusValidated},
+		{"INVALID", execution_client.PayloadStatusInvalidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, parentRoot, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			graph := store.forkGraph.(*embeddedPtcVoteForkGraph)
+			parent := &cltypes.Eth1Block{BlockHash: common.Hash{10}}
+			payload := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: parent.BlockHash}
+			graph.blocks[parentRoot].Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parent.BlockHash
+			bid := child.Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, parent.BlockHash
+			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusNotValidated, nil)
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			root, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			graph.envelopes[root] = true
+			store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(graph.postState, root))
+
+			head, _, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}, head)
+			require.True(t, store.IsHeadOptimistic())
+
+			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusValidated, nil)
+			require.False(t, store.IsRootOptimistic(root))
+			// Duty requests must be able to read the published head while import holds the store lock.
+			headOptimisticDuringImport := func() bool {
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				optimistic := make(chan bool, 1)
+				go func() { optimistic <- store.IsHeadOptimistic() }()
+				select {
+				case result := <-optimistic:
+					return result
+				case <-time.After(lockScopeTimeout):
+					t.Fatal("reading head optimism waited for block import")
+					return false
+				}
+			}
+			require.True(t, headOptimisticDuringImport(), "the FULL head's own payload still has no VALID verdict")
+			store.RecordGloasPayloadResult(root, payload, tc.status, nil)
+			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, headOptimisticDuringImport(), "an invalidated FULL head cannot be reported as verified")
+			require.False(t, store.IsHeadOptimistic(), "fork choice now selects a node with a validated execution head")
+		})
+	}
 }
 
 func TestGetHeadPublishesTheSelectedNode(t *testing.T) {

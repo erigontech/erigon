@@ -1624,6 +1624,35 @@ func TestValidateAnchorPayloadWithExecutionClientIgnoresAnInterruptedCall(t *tes
 	require.False(t, found, "an interrupted call is not a verdict")
 }
 
+func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
+	cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+	cfg.InitializeForkSchedule()
+	st.SetLatestExecutionPayloadBid(bid)
+	st.SetLatestBlockHash(bid.ParentBlockHash)
+	root, err := st.BlockRoot()
+	require.NoError(t, err)
+	env.Message.BeaconBlockRoot = root
+	key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+	require.NoError(t, err)
+	signAnchorEnvelope(t, st, key, env, bid.Slot)
+	engine := &testExecutionEngine{newPayloadFn: func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+		return execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope
+	}}
+	store := newAnchorForkChoiceStore(t, cfg, st, engine)
+	require.NoError(t, store.StoreAnchorEnvelope(root, env))
+	stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: engine, gloasPayloadValidator: store}
+
+	err = ensureAnchorEnvelopeOnce(t.Context(), stageCfg)
+	require.True(t, store.IsEnvelopeRejected(root))
+	require.False(t, store.IsBlockInvalid(root))
+	require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+	require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	require.Equal(t, 1, engine.newPayloadCalls)
+}
+
 func TestValidateAnchorPayloadWithAnyExecutionClient(t *testing.T) {
 	cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
 	anchorRoot, err := st.BlockRoot()

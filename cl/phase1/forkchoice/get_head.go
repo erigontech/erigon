@@ -647,6 +647,7 @@ func (f *ForkChoiceStore) publishSelectedHead(root common.Hash, slot uint64) {
 	if head == nil {
 		head = &publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: f.headPayloadStatus}}
 	}
+	f.lastPublishedHead.Store(head)
 	f.selectedHead.Store(head)
 	if f.syncedDataManager != nil {
 		f.syncedDataManager.OnSelectedHead(root, slot)

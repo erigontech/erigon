@@ -121,7 +121,8 @@ type ForkChoiceStore struct {
 	headSlot                       uint64
 	headPayloadStatus              cltypes.PayloadStatus
 	fallbackHead                   *publishedHead
-	selectedHead                   atomic.Pointer[publishedHead] // the head last published, for lock-free readers; nil after a payload decision changes
+	selectedHead                   atomic.Pointer[publishedHead] // cleared when a payload decision can change the selection
+	lastPublishedHead              atomic.Pointer[publishedHead] // retains the selected variant and fallback reason during block import
 	genesisTime                    uint64
 	genesisValidatorsRoot          common.Hash
 	anchorExecutionPayloadBid      *cltypes.ExecutionPayloadBid
@@ -1652,14 +1653,31 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {
-	if f.ethClock.GetCurrentEpoch() < f.beaconCfg.BellatrixForkEpoch {
+	epoch := f.ethClock.GetCurrentEpoch()
+	if epoch < f.beaconCfg.BellatrixForkEpoch {
 		return false
 	}
 
-	if head := f.selectedHead.Load(); head != nil {
-		return head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
+	head := f.selectedHead.Load()
+	if head == nil {
+		if epoch < f.beaconCfg.GloasForkEpoch {
+			return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
+		}
+		// A Gloas root alone cannot tell us which payload the head uses. If block
+		// import holds the lock, use the last published variant while it is viable.
+		f.TryGetHeadNode()
+		head = f.selectedHead.Load()
+		if head == nil {
+			head = f.lastPublishedHead.Load()
+			if head == nil || f.cutOffByInvalidation(head.Root) {
+				return true
+			}
+			if head.PayloadStatus == cltypes.PayloadStatusFull && !f.isPayloadAvailable(head.Root) {
+				return true
+			}
+		}
 	}
-	return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
+	return head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
 }
 
 func (f *ForkChoiceStore) DumpBeaconStateOnDisk(bs *state.CachingBeaconState) error {
