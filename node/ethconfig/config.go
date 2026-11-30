@@ -222,6 +222,12 @@ type BlocksFreezing struct {
 	// delegation on first run.
 	DelegationPath string
 
+	// IdentityBackupDir is where the node keeps a second copy of its own
+	// SCID log and the secret its authority chain derives from
+	// (--snapshot.identity-backup). Empty → the identity is exactly as
+	// disposable as the datadir.
+	IdentityBackupDir string
+
 	// TrustRoots is the operator override for the consumer-side UCAN
 	// trust gate (--snapshot.trust-roots): a comma-separated list of
 	// enr:/did:key:/hex-pubkey roots. Empty → use the compiled-in

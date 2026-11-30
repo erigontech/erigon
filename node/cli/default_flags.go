@@ -88,6 +88,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.AuthRpcPort,
 	&utils.JWTSecretPath,
 	&utils.SnapshotDelegationPath,
+	&utils.SnapshotIdentityBackup,
 	&utils.SnapshotTrustRoots,
 	&utils.SnapshotQuorumFlag,
 	&utils.SnapshotAdoptionPolicyFlag,

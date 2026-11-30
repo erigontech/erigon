@@ -89,3 +89,11 @@ func nodeDoc(p NodeParams, id string) map[string]any {
 		},
 	}
 }
+
+// BindingOf reads the devp2p keys an identity binds at HEAD.
+func BindingOf(s *State) [][]byte {
+	if s == nil {
+		return nil
+	}
+	return s.BindingAt(time.Now())
+}

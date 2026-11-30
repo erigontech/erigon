@@ -862,6 +862,14 @@ func New(
 		if derr != nil {
 			return nil, fmt.Errorf("loading snapshot delegation: %w", derr)
 		}
+
+		// The node's own identity. Nothing verifies against it yet: trust
+		// roots still name keys, and moving them to SCIDs needs a resolver
+		// that can fetch a log.
+		if _, ierr := snapshotauth.EnsureNodeIdentity(ctx, dirs.DataDir,
+			config.Snapshot.IdentityBackupDir, stack.Config().P2P.PrivateKey, logger); ierr != nil {
+			return nil, fmt.Errorf("snapshot node identity: %w", ierr)
+		}
 		if len(delegationBytes) > 0 {
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
 				return delegationBytes, nil

@@ -396,6 +396,12 @@ var (
 		Value: "",
 	}
 
+	SnapshotIdentityBackup = cli.StringFlag{
+		Name:  "snapshot.identity-backup",
+		Usage: "Directory holding a second copy of this node's snapshot identity log and authority seed, so the datadir can be removed without losing the identity. Empty keeps only the datadir copy.",
+		Value: "",
+	}
+
 	SnapshotTrustRoots = cli.StringFlag{
 		Name:  "snapshot.trust-roots",
 		Usage: "Trust roots the consumer UCAN gate verifies peer V2 manifests against: a comma-separated list of enr:/did:key:/33-byte-hex-pubkey roots. Empty uses the binary's per-chain default, and a node with neither refuses to start; \"any\" disables credential checks, leaving the quorum open to sybils.",
@@ -2102,6 +2108,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.BootstrapFromPreverified = ctx.Bool(SnapBootstrapFromPreverifiedFlag.Name)
 	cfg.Snapshot.BlockAlignedBoundaries = ctx.Bool(SnapBlockAlignedBoundariesFlag.Name)
 	cfg.Snapshot.DelegationPath = ctx.String(SnapshotDelegationPath.Name)
+	cfg.Snapshot.IdentityBackupDir = ctx.String(SnapshotIdentityBackup.Name)
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
 	cfg.Snapshot.QuorumFloor = ctx.Int(SnapshotQuorumFlag.Name)
 	cfg.Snapshot.AdoptionPolicy = ctx.String(SnapshotAdoptionPolicyFlag.Name)
