@@ -339,6 +339,10 @@ func retentionFloorArgument(floor CaplinRetentionFloor) string {
 	}
 }
 
+func CaplinRetentionNeedsReset(retention CaplinRetention, oldest OldestStoredResult, currentSlot uint64, beaconCfg *BeaconChainConfig) bool {
+	return caplinRetentionNeedsReset(retention, oldest, currentSlot, beaconCfg)
+}
+
 func caplinRetentionNeedsReset(retention CaplinRetention, oldest OldestStoredResult, currentSlot uint64, beaconCfg *BeaconChainConfig) bool {
 	normalized, err := retention.Normalize(beaconCfg)
 	if err != nil {

@@ -407,3 +407,17 @@ func TestRegimeBloatnetClock(t *testing.T) {
 		t.Errorf("show slot = %d, bloatnet clock = [%d, %d]", got, before, after)
 	}
 }
+
+func TestRegimeSetResetHintForMissingFamily(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	err = db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(0, common.Hash{1}), []byte{1})
+	})
+	db.Close()
+	require.NoError(t, err)
+	output, err := runRegime(t, dirs, "set", "archive")
+	require.NoError(t, err)
+	require.Contains(t, output, "capcli seg reset --datadir="+dirs.DataDir)
+}

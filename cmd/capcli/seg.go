@@ -430,9 +430,8 @@ func runCaplinRegimeSet(ctx context.Context, cmd *cli.Command) error {
 			away = storedErr != nil || clparams.CaplinRetentionMovesAwayFromTip(requestedFloors, storedFloors)
 		}
 	} else {
-		away = oldest.Blocks.Holds && requestedFloors.Blocks < oldest.Blocks.Slot ||
-			oldest.Sidecars.Holds && requestedFloors.Sidecars < oldest.Sidecars.Slot ||
-			requestedFloors.States < oldest.States.Slot && (oldest.States.Holds || requested.States.Kind == clparams.CaplinFloorAll)
+		away = (oldest.Blocks.Holds || oldest.Sidecars.Holds || oldest.States.Holds || oldest.States.Slot > 0) &&
+			clparams.CaplinRetentionNeedsReset(requested, oldest, currentSlot, beaconConfig)
 	}
 	if err := db.Update(ctx, func(tx kv.RwTx) error { return beacon_indicies.WriteCaplinRetention(tx, requested) }); err != nil {
 		return err
