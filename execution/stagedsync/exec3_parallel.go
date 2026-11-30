@@ -913,9 +913,9 @@ func (pe *parallelExecutor) LogExecution() {
 }
 
 func (pe *parallelExecutor) logDomainMetrics(msg string) {
-	if pe.logger.Enabled(context.Background(), log.LvlInfo) {
+	if lvl := execLogLvl(pe.isForkValidation); pe.logger.Enabled(context.Background(), lvl) {
 		if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
-			pe.logger.Info(fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
+			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
 		}
 	}
 	if pe.logger.Enabled(context.Background(), log.LvlDebug) {

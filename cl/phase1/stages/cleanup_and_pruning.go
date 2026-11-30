@@ -9,7 +9,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-// blockPruneSlot keeps the block-serving window and every block after the finalized
+// blockPruneSlot keeps the retained block window and every block after the finalized
 // checkpoint, which peers need to sync through a long period of non-finality.
 func blockPruneSlot(tx kv.Tx, beaconCfg *clparams.BeaconChainConfig, headSlot uint64) (uint64, error) {
 	highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
@@ -17,7 +17,7 @@ func blockPruneSlot(tx kv.Tx, beaconCfg *clparams.BeaconChainConfig, headSlot ui
 		return 0, err
 	}
 	finalizedEpochStart := highestFinalized / beaconCfg.SlotsPerEpoch * beaconCfg.SlotsPerEpoch
-	return min(beaconCfg.BlockServeRangeStartSlot(headSlot), finalizedEpochStart), nil
+	return min(beaconCfg.RetainedBlockRangeStartSlot(headSlot), finalizedEpochStart), nil
 }
 
 // cleanupAndPruning cleans up the database and prunes old data.

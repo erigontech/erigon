@@ -50,7 +50,6 @@ type CaplinConfig struct {
 	ArchiveBlobs              bool
 	ArchiveStates             bool
 	blocksRetainedFromSlot    uint64
-	retainedStateHistory      bool
 	RequestedRetention        CaplinRetention
 	RetentionSource           CaplinRetentionSource
 	LegacyRetentionFlags      []string
@@ -165,7 +164,7 @@ func (c CaplinConfig) BlockRetentionFloor(pruneTo uint64) uint64 {
 }
 
 func (c CaplinConfig) HasStateHistory() bool {
-	return c.ArchiveStates || c.retainedStateHistory
+	return c.ArchiveStates
 }
 
 func MinBlobRetentionFloor(fromSlot, serveFloor uint64) uint64 {
@@ -506,6 +505,12 @@ func (b *BeaconChainConfig) MinSlotsForBlobsSidecarsRequest() uint64 {
 // BlockServeRangeStartSlot returns the first slot in the mandatory block-serving range.
 func (b *BeaconChainConfig) BlockServeRangeStartSlot(currentSlot uint64) uint64 {
 	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, b.MinEpochsForBlockRequests(), 0)
+}
+
+// RetainedBlockRangeStartSlot returns the first slot whose block the retention regime keeps, which
+// is the block-serving range widened to the sidecar window.
+func (b *BeaconChainConfig) RetainedBlockRangeStartSlot(currentSlot uint64) uint64 {
+	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, caplinBlockRetentionMin(b), 0)
 }
 
 // BlobSidecarServeRangeStartSlot returns the first slot in the mandatory blob-serving range.
