@@ -226,6 +226,33 @@ func TestRetainedEmbeddedNodes(t *testing.T) {
 	}
 }
 
+func TestRetainedEmbeddedLeafValues(t *testing.T) {
+	leaves := []struct {
+		key   []byte
+		value rlp.RlpSerializable
+	}{
+		{[]byte{0x10, 0x00}, rlp.RlpSerializableBytes{0x99}},
+		{[]byte{0x10, 0x10}, rlp.RlpEncodedBytes{0x81, 0x99}},
+		{[]byte{0x20}, rlp.RlpEncodedBytes{0x82, 0x12, 0x34}},
+		{[]byte{0x21}, rlp.RlpSerializableBytes{0x12, 0x34}},
+	}
+	hexKeys := make([][]byte, len(leaves))
+	for i, leaf := range leaves {
+		hexKeys[i] = nibblizeKey(leaf.key, true)
+	}
+	hb := NewHashBuilder(false)
+	retainRoot := func(prefix []byte) bool { return len(prefix) == 0 }
+	genStructStepsOver(t, hb, retainRoot, nil, hexKeys, func(i int) GenStructStepData {
+		return &GenStructStepLeafData{Value: leaves[i].value}
+	}, nil)
+	retained := NewInMemoryTrie(hb.root())
+	for _, leaf := range leaves {
+		got, found := retained.Get(leaf.key)
+		require.True(t, found, "key %x", leaf.key)
+		require.Equal(t, leaf.value.RawBytes(), got, "%T at key %x", leaf.value, leaf.key)
+	}
+}
+
 // In this test, we try to combine both accounts and their storage items in the single
 // hash builder by tricking the GenStructStep slightly.
 // For storage items, we will be using the keys which are concatenation of the contract address hash,

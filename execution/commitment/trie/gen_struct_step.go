@@ -31,12 +31,9 @@ import (
 // Each function corresponds to an opcode
 // DESCRIBED: docs/programmers_guide/guide.md#separation-of-keys-and-the-structure
 type structInfoReceiver interface {
-	leaf(length int, keyHex []byte, val rlp.RlpSerializable) error
-	leafHash(length int, keyHex []byte, val rlp.RlpSerializable) error
-	extension(key []byte) error
-	extensionHash(key []byte) error
-	branch(set uint16) error
-	branchHash(set uint16) error
+	leaf(key []byte, val rlp.RlpSerializable, retain bool) error
+	extension(key []byte, retain bool) error
+	branch(set uint16, retain bool) error
 	hash(hash []byte) error
 	topHash() []byte
 	rootHash() common.Hash
@@ -151,14 +148,8 @@ func GenStructStep(
 				buildExtensions = true
 			case *GenStructStepLeafData:
 				/* building leafs */
-				if retain(curr[:maxLen]) {
-					if err := e.leaf(remainderLen, curr, v.Value); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.leafHash(remainderLen, curr, v.Value); err != nil {
-						return nil, nil, nil, err
-					}
+				if err := e.leaf(curr[remainderStart:], v.Value, retain(curr[:maxLen])); err != nil {
+					return nil, nil, nil, err
 				}
 			default:
 				panic(fmt.Errorf("unknown data type: %T", data))
@@ -194,14 +185,8 @@ func GenStructStep(
 					fmt.Printf("Extension: %x, %b, %b, %b\n", curr[remainderStart:remainderStart+remainderLen], hasHash, hasTree, groups)
 				}
 				/* building extensions */
-				if retain(curr[:maxLen]) {
-					if err := e.extension(curr[remainderStart : remainderStart+remainderLen]); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.extensionHash(curr[remainderStart : remainderStart+remainderLen]); err != nil {
-						return nil, nil, nil, err
-					}
+				if err := e.extension(curr[remainderStart:], retain(curr[:maxLen])); err != nil {
+					return nil, nil, nil, err
 				}
 			}
 		}
@@ -233,14 +218,8 @@ func GenStructStep(
 			if trace {
 				e.printTopHashes(curr[:maxLen], 0, groups[maxLen])
 			}
-			if retain(curr[:maxLen]) {
-				if err := e.branch(groups[maxLen]); err != nil {
-					return nil, nil, nil, err
-				}
-			} else {
-				if err := e.branchHash(groups[maxLen]); err != nil {
-					return nil, nil, nil, err
-				}
+			if err := e.branch(groups[maxLen], retain(curr[:maxLen])); err != nil {
+				return nil, nil, nil, err
 			}
 			if maxLen > 0 {
 				if trace {

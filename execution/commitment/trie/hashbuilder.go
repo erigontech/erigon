@@ -77,28 +77,10 @@ func (hb *HashBuilder) Reset() {
 	hb.topHashesCopy = hb.topHashesCopy[:0]
 }
 
-func (hb *HashBuilder) leaf(length int, keyHex []byte, val rlp.RlpSerializable) error {
+func (hb *HashBuilder) leaf(key []byte, val rlp.RlpSerializable, retain bool) error {
 	if hb.trace {
-		fmt.Printf("LEAF %d\n", length)
+		fmt.Printf("LEAF %d retain=%t\n", len(key), retain)
 	}
-	if length < 0 {
-		return fmt.Errorf("length %d", length)
-	}
-	key := keyHex[len(keyHex)-length:]
-	s := &ShortNode{Key: bytes.Clone(key), Val: ValueNode(bytes.Clone(val.RawBytes()))}
-	hb.nodeStack = append(hb.nodeStack, s)
-	if err := hb.leafHashWithKeyVal(key, val); err != nil {
-		return err
-	}
-	hb.setTopReference(&s.ref)
-	if hb.trace {
-		fmt.Printf("Stack depth: %d\n", len(hb.nodeStack))
-	}
-	return nil
-}
-
-// To be called internally
-func (hb *HashBuilder) leafHashWithKeyVal(key []byte, val rlp.RlpSerializable) error {
 	// Compute the total length of binary representation
 	var kp, kl int
 	// Write key
@@ -137,9 +119,15 @@ func (hb *HashBuilder) leafHashWithKeyVal(key []byte, val rlp.RlpSerializable) e
 	}
 
 	hb.hashStack = append(hb.hashStack, hb.hashBuf[:]...)
-	if len(hb.hashStack) > hashStackStride*len(hb.nodeStack) {
-		hb.nodeStack = append(hb.nodeStack, nil)
+	var node Node
+	// Embedded RLP cannot distinguish a raw value from its already-encoded form.
+	_, encoded := val.(rlp.RlpEncodedBytes)
+	if retain || (!encoded && len(hb.topHash()) < length2.Hash) {
+		s := &ShortNode{Key: bytes.Clone(key), Val: ValueNode(bytes.Clone(val.RawBytes()))}
+		hb.setTopReference(&s.ref)
+		node = s
 	}
+	hb.nodeStack = append(hb.nodeStack, node)
 	return nil
 }
 
@@ -201,23 +189,16 @@ func (hb *HashBuilder) setTopReference(dst *nodeRef) {
 	dst.len = byte(copy(dst.data[:], ref))
 }
 
-func nodeFromStackReference(ref []byte) (Node, error) {
-	if ref[0] == 0x80+length2.Hash {
-		return &HashNode{hash: bytes.Clone(ref[1:hashStackStride])}, nil
+func (hb *HashBuilder) stackNode(i int) (Node, error) {
+	if node := hb.nodeStack[i]; node != nil {
+		return node, nil
+	}
+	ref := stackReference(hb.hashStack[i*hashStackStride:])
+	if len(ref) == hashStackStride {
+		return &HashNode{hash: bytes.Clone(ref[1:])}, nil
 	}
 	// Decoded leaf values keep slices of the input after this stack slot is reused.
-	return decodeNode(bytes.Clone(ref[:1+int(ref[0]-rlp.EmptyListCode)]))
-}
-
-func (hb *HashBuilder) leafHash(length int, keyHex []byte, val rlp.RlpSerializable) error {
-	if hb.trace {
-		fmt.Printf("LEAFHASH %d\n", length)
-	}
-	if length < 0 {
-		return fmt.Errorf("length %d", length)
-	}
-	key := keyHex[len(keyHex)-length:]
-	return hb.leafHashWithKeyVal(key, val)
+	return decodeNode(bytes.Clone(ref))
 }
 
 func (hb *HashBuilder) accountLeaf(length int, keyHex []byte, balance *uint256.Int, nonce uint64, incarnation uint64, fieldSet uint32, accountCodeSize int) (err error) {
@@ -341,38 +322,9 @@ func (hb *HashBuilder) accountLeafHashWithKey(key []byte, popped int) error {
 	return nil
 }
 
-func (hb *HashBuilder) extension(key []byte) error {
+func (hb *HashBuilder) extension(key []byte, retain bool) error {
 	if hb.trace {
-		fmt.Printf("EXTENSION %x\n", key)
-	}
-	nd := hb.nodeStack[len(hb.nodeStack)-1]
-	var s *ShortNode
-	switch n := nd.(type) {
-	case nil:
-		child, err := nodeFromStackReference(hb.topHash())
-		if err != nil {
-			return err
-		}
-		s = &ShortNode{Key: bytes.Clone(key), Val: child}
-	case *FullNode:
-		s = &ShortNode{Key: bytes.Clone(key), Val: n}
-	default:
-		return fmt.Errorf("wrong Val type for an extension: %T", nd)
-	}
-	hb.nodeStack[len(hb.nodeStack)-1] = s
-	if err := hb.extensionHash(key); err != nil {
-		return err
-	}
-	hb.setTopReference(&s.ref)
-	if hb.trace {
-		fmt.Printf("Stack depth: %d\n", len(hb.nodeStack))
-	}
-	return nil
-}
-
-func (hb *HashBuilder) extensionHash(key []byte) error {
-	if hb.trace {
-		fmt.Printf("EXTENSIONHASH %x\n", key)
+		fmt.Printf("EXTENSION %x retain=%t\n", key, retain)
 	}
 	branchHash := hb.topHash()
 	// Compute the total length of binary representation
@@ -406,6 +358,20 @@ func (hb *HashBuilder) extensionHash(key []byte) error {
 	}
 	totalLen := kp + kl + len(branchHash)
 	pt := rlp.EncodeListPrefixToBuf(totalLen, hb.lenPrefix[:])
+	top := len(hb.nodeStack) - 1
+	var extension *ShortNode
+	if retain || (totalLen+pt < length2.Hash && hb.nodeStack[top] != nil) {
+		child, err := hb.stackNode(top)
+		if err != nil {
+			return err
+		}
+		switch child.(type) {
+		case *FullNode, *HashNode:
+		default:
+			return fmt.Errorf("wrong Val type for an extension: %T", child)
+		}
+		extension = &ShortNode{Key: bytes.Clone(key), Val: child}
+	}
 	writer := hb.nodeWriter(totalLen + pt)
 	if _, err := writer.Write(hb.lenPrefix[:pt]); err != nil {
 		return err
@@ -437,104 +403,64 @@ func (hb *HashBuilder) extensionHash(key []byte) error {
 	if hb.trace {
 		fmt.Printf("extensionHash [%x]=>[%x]\nHash [%x]\n", key, capture, hb.hashStack[len(hb.hashStack)-hashStackStride:len(hb.hashStack)])
 	}
-	if _, ok := hb.nodeStack[len(hb.nodeStack)-1].(*FullNode); ok {
-		return errors.New("extensionHash cannot be emitted when a node is on top of the stack")
+	hb.nodeStack[top] = nil
+	if extension != nil {
+		hb.setTopReference(&extension.ref)
+		hb.nodeStack[top] = extension
 	}
 	return nil
 }
 
-func (hb *HashBuilder) branch(set uint16) error {
+func (hb *HashBuilder) branch(set uint16, retain bool) error {
 	if hb.trace {
-		fmt.Printf("BRANCH (%b)\n", set)
-		fmt.Printf("Stack depth: %d\n", len(hb.nodeStack))
+		fmt.Printf("BRANCH (%b) retain=%t\n", set, retain)
 	}
-	f := &FullNode{}
 	digits := bits.OnesCount16(set)
 	if len(hb.nodeStack) < digits {
-		return fmt.Errorf("len(hb.nodeStask) %d < digits %d", len(hb.nodeStack), digits)
+		return fmt.Errorf("len(hb.nodeStack) %d < digits %d", len(hb.nodeStack), digits)
 	}
-	nodes := hb.nodeStack[len(hb.nodeStack)-digits:]
-	hashes := hb.hashStack[len(hb.hashStack)-hashStackStride*digits:]
-	var i int
-	for digit := range uint(16) {
-		if ((1 << digit) & set) != 0 {
-			if nodes[i] == nil {
-				child, err := nodeFromStackReference(hashes[hashStackStride*i : hashStackStride*(i+1)])
-				if err != nil {
-					return err
-				}
-				f.Children[digit] = child
-			} else {
-				f.Children[digit] = nodes[i]
-			}
-			i++
-		}
-	}
-	hb.nodeStack = hb.nodeStack[:len(hb.nodeStack)-digits+1]
-	hb.nodeStack[len(hb.nodeStack)-1] = f
-	if err := hb.branchHash(set); err != nil {
-		return err
-	}
-	hb.setTopReference(&f.ref)
-	if hb.trace {
-		fmt.Printf("Stack depth: %d\n", len(hb.nodeStack))
-	}
-
-	return nil
-}
-
-func (hb *HashBuilder) branchHash(set uint16) error {
-	if hb.trace {
-		fmt.Printf("BRANCHHASH (%b)\n", set)
-	}
-	digits := bits.OnesCount16(set)
 	if len(hb.hashStack) < hashStackStride*digits {
 		return fmt.Errorf("len(hb.hashStack) %d < hashStackStride*digits %d", len(hb.hashStack), hashStackStride*digits)
 	}
 	hashes := hb.hashStack[len(hb.hashStack)-hashStackStride*digits:]
+	first := len(hb.nodeStack) - digits
 	// Calculate the size of the resulting RLP
 	totalSize := 17 // These are 17 length prefixes
-	var i int
-	for digit := range uint(16) {
-		if ((1 << digit) & set) != 0 {
-			if hashes[hashStackStride*i] == 0x80+length2.Hash {
-				totalSize += length2.Hash
-			} else {
-				// Embedded node
-				totalSize += int(hashes[hashStackStride*i] - rlp.EmptyListCode)
-			}
-			i++
-		}
+	var hasNodes bool
+	for i := range digits {
+		hasNodes = hasNodes || hb.nodeStack[first+i] != nil
+		totalSize += len(stackReference(hashes[hashStackStride*i:])) - 1
 	}
 	pt := rlp.EncodeListPrefixToBuf(totalSize, hb.lenPrefix[:])
+	var branch *FullNode
+	if retain || (totalSize+pt < length2.Hash && hasNodes) {
+		branch = &FullNode{}
+	}
 	writer := hb.nodeWriter(totalSize + pt)
 	if _, err := writer.Write(hb.lenPrefix[:pt]); err != nil {
 		return err
 	}
 	// Output hasState hashes or embedded RLPs
-	i = 0
+	var i int
 	if hb.trace {
 		fmt.Printf("branchHash {\n")
 	}
 	hb.b[0] = rlp.EmptyStringCode
 	for digit := range uint(17) {
 		if ((1 << digit) & set) != 0 {
-			if hashes[hashStackStride*i] == byte(0x80+length2.Hash) {
-				if _, err := writer.Write(hashes[hashStackStride*i : hashStackStride*i+hashStackStride]); err != nil {
+			if branch != nil {
+				child, err := hb.stackNode(first + i)
+				if err != nil {
 					return err
 				}
-				if hb.trace {
-					fmt.Printf("%x: [%x]\n", digit, hashes[hashStackStride*i:hashStackStride*i+hashStackStride])
-				}
-			} else {
-				// Embedded node
-				size := int(hashes[hashStackStride*i]) - rlp.EmptyListCode
-				if _, err := writer.Write(hashes[hashStackStride*i : hashStackStride*i+size+1]); err != nil {
-					return err
-				}
-				if hb.trace {
-					fmt.Printf("%x: embedded [%x]\n", digit, hashes[hashStackStride*i:hashStackStride*i+size+1])
-				}
+				branch.Children[digit] = child
+			}
+			ref := stackReference(hashes[hashStackStride*i:])
+			if _, err := writer.Write(ref); err != nil {
+				return err
+			}
+			if hb.trace {
+				fmt.Printf("%x: [%x]\n", digit, ref)
 			}
 			i++
 		} else {
@@ -555,12 +481,11 @@ func (hb *HashBuilder) branchHash(set uint16) error {
 		fmt.Printf("} [%x]\n", hb.hashStack[len(hb.hashStack)-hashStackStride:])
 	}
 
-	if hashStackStride*len(hb.nodeStack) > len(hb.hashStack) {
-		hb.nodeStack = hb.nodeStack[:len(hb.nodeStack)-digits+1]
-		hb.nodeStack[len(hb.nodeStack)-1] = nil
-		if hb.trace {
-			fmt.Printf("Setting hb.nodeStack[%d] to nil\n", len(hb.nodeStack)-1)
-		}
+	hb.nodeStack = hb.nodeStack[:first+1]
+	hb.nodeStack[first] = nil
+	if branch != nil {
+		hb.setTopReference(&branch.ref)
+		hb.nodeStack[first] = branch
 	}
 	if hb.trace {
 		fmt.Printf("Stack depth: %d\n", len(hb.nodeStack))
@@ -638,13 +563,14 @@ func (hb *HashBuilder) rootHash() common.Hash {
 }
 
 func (hb *HashBuilder) topHash() []byte {
-	pos := len(hb.hashStack) - hashStackStride
-	length := hb.hashStack[pos] - 0x80
-	if length > 32 {
-		// node itself (RLP list), not its hash
-		length = hb.hashStack[pos] - 0xc0
+	return stackReference(hb.hashStack[len(hb.hashStack)-hashStackStride:])
+}
+
+func stackReference(slot []byte) []byte {
+	if slot[0] == rlp.EmptyStringCode+length2.Hash {
+		return slot[:hashStackStride]
 	}
-	return hb.hashStack[pos : pos+1+int(length)]
+	return slot[:1+int(slot[0]-rlp.EmptyListCode)]
 }
 
 func (hb *HashBuilder) printTopHashes(prefix []byte, _, children uint16) {
