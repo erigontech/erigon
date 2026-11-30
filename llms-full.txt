@@ -6644,8 +6644,8 @@ Besides the parameters described for each method, Erigon accepts optional traili
 
 | Method | Optional trailing parameters |
 | --- | --- |
-| `trace_call` | 4. trace settings |
-| `trace_callMany` | 3. trace settings |
+| `trace_call` | 4. trace settings, 5. block overrides |
+| `trace_callMany` | 3. trace settings, 4. block overrides |
 | `trace_rawTransaction` | none (a third parameter returns `-32602`) |
 | `trace_replayTransaction`, `trace_replayBlockTransactions` | 3. trace settings |
 | `trace_block`, `trace_transaction` | 2. trace settings |

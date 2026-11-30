@@ -125,8 +125,6 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 }
 
-// withBlockOverrides returns the configuration with the positional block overrides, which must not
-// duplicate block overrides given inside the configuration wrapper.
 func (c *TraceCallConfig) withBlockOverrides(blockOverrides *ethapi.BlockOverrides) (*config.TraceConfig, error) {
 	if blockOverrides == nil {
 		return (*config.TraceConfig)(c), nil

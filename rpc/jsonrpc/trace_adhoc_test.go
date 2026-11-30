@@ -3628,7 +3628,7 @@ func TestTraceCallOverrideForms(t *testing.T) {
 	call := map[string]any{"from": bankAddr.Hex(), "to": target, "gas": "0x10000"}
 
 	const numberTarget = "0x00000000000000000000000000000000cafe0002"
-	returningNumber := []byte{byte(vm.NUMBER), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
+	returningNumber := runtimeReturningOpcode(byte(vm.NUMBER))
 	numberStateMap := map[string]any{numberTarget: map[string]any{"code": hexutil.Bytes(returningNumber)}}
 	blockOverrides := map[string]any{"number": "0x3e7"}
 	const wantNumber = "0x00000000000000000000000000000000000000000000000000000000000003e7"
@@ -3670,13 +3670,19 @@ func TestTraceCallOverrideForms(t *testing.T) {
 		name           string
 		overrides      any
 		blockOverrides any
+		wantErr        string
 	}{
-		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}},
-		{name: "block overrides in both the wrapper and the positional parameter", overrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: blockOverrides},
+		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}, wantErr: "mixes account addresses"},
+		{name: "block overrides in both the wrapper and the positional parameter", overrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: blockOverrides, wantErr: "block overrides given both"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", tc.overrides, tc.blockOverrides), -32602)
-			requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", tc.overrides, tc.blockOverrides), -32602)
+			for _, err := range []error{
+				client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", tc.overrides, tc.blockOverrides),
+				client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", tc.overrides, tc.blockOverrides),
+			} {
+				requireErrorCode(t, err, -32602)
+				require.ErrorContains(t, err, tc.wantErr)
+			}
 		})
 	}
 }
