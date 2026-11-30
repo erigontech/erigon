@@ -338,19 +338,18 @@ func PrepareCaplinService(ctx context.Context, config clparams.CaplinConfig, dir
 	if err := service.csn.RemoveOwnTmpFiles(); err != nil {
 		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
 	}
-	if err := service.csn.OpenFolder(); err != nil {
-		return nil, err
-	}
 	service.columnStorage = blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, service.emitters)
 	service.stateSnapshots = snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
-	if err := service.stateSnapshots.OpenFolder(); err != nil {
-		return nil, err
+	loadOldest := func() (clparams.OldestStoredResult, error) {
+		if err := service.csn.OpenFolder(); err != nil {
+			return clparams.OldestStoredResult{}, err
+		}
+		if err := service.stateSnapshots.OpenFolder(); err != nil {
+			return clparams.OldestStoredResult{}, err
+		}
+		return antiquary.OldestStored(ctx, indexDB, service.csn, service.stateSnapshots, blobStorage, service.columnStorage, beaconConfig)
 	}
-	oldestStored, err := antiquary.OldestStored(ctx, indexDB, service.csn, service.stateSnapshots, blobStorage, service.columnStorage, beaconConfig)
-	if err != nil {
-		return nil, err
-	}
-	if err := resolveAndStoreRetention(ctx, indexDB, oldestStored, &config, beaconConfig, clock.GetCurrentSlot(), dirs, logger); err != nil {
+	if err := resolveAndStoreRetention(ctx, indexDB, loadOldest, &config, beaconConfig, clock.GetCurrentSlot(), dirs, logger); err != nil {
 		return nil, err
 	}
 	service.config = config
@@ -799,7 +798,7 @@ func (s *CaplinService) Run(engine execution_client.ExecutionEngine, eth1Getter 
 	return err
 }
 
-func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clparams.OldestStoredResult, config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, currentSlot uint64, dirs datadir.Dirs, logger log.Logger) error {
+func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, loadOldest func() (clparams.OldestStoredResult, error), config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, currentSlot uint64, dirs datadir.Dirs, logger log.Logger) error {
 	var stored clparams.CaplinRetention
 	var storedFound bool
 	var storedLegacyFlags []string
@@ -815,8 +814,11 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		return err
 	}
 
-	resolved, action, err := clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, config.RetentionSource, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
+	resolved, action, err := clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, config.RetentionSource, clparams.OldestStoredResult{}, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
 	if err != nil {
+		if oldest, loadErr := loadOldest(); loadErr == nil {
+			_, _, err = clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, config.RetentionSource, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
+		}
 		return err
 	}
 	floors, err := resolved.Floors(beaconConfig, currentSlot)
@@ -871,13 +873,16 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		if err != nil {
 			return err
 		}
+		oldest, _ := loadOldest()
 		logArgs = append(logArgs, "archive_hint", clparams.CaplinRetentionHint(archive, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir))
 	}
-	if resolved.Mode == clparams.CaplinPruneModeArchive && oldest.HoldsData() {
-		if info, err := os.Stat(path.Join(dirs.CaplinIndexing, "mdbx.dat")); err == nil {
-			logArgs = append(logArgs, "mdbx_size", info.Size())
+	if resolved.Mode == clparams.CaplinPruneModeArchive {
+		if oldest, err := loadOldest(); err == nil && oldest.HoldsData() {
+			if info, err := os.Stat(path.Join(dirs.CaplinIndexing, "mdbx.dat")); err == nil {
+				logArgs = append(logArgs, "mdbx_size", info.Size())
+			}
+			logArgs = append(logArgs, "hint", "capcli seg retire --datadir="+dirs.DataDir)
 		}
-		logArgs = append(logArgs, "hint", "capcli seg retire --datadir="+dirs.DataDir)
 	}
 	logger.Info("Caplin retention", logArgs...)
 	return nil
