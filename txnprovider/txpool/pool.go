@@ -1782,7 +1782,9 @@ func (batch *admissionBatch) hasUnprepared() bool {
 	return false
 }
 
-// Read the results under the pool lock, after all replacements and evictions.
+// Before insertion, reasons reads only the batch's own records. Once entries
+// are installed, read the final results after promotion while still holding the
+// pool lock so they include any replacements and evictions from this batch.
 func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 	reasons := make([]txpoolcfg.DiscardReason, len(batch.txns))
 	for i := range batch.txns {
@@ -1818,12 +1820,28 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 			}
 			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
 			senderIDs = append(senderIDs, a.txn.SenderID)
-			if err := p.precheckCandidate(a, &batch, view); err != nil {
+			if err := p.validateCandidate(a, view, nil, false); err != nil {
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
 				p.punishSpammer(a)
 			}
+		}
+		if batch.hasFrames || p.cfg.MaxNonceGap == 0 {
+			return nil
+		}
+		// The nonce-gap check counts possible predecessors still in the pool.
+		// A penalty from a later input can evict some of them.
+		for i := range batch.txns {
+			a := &batch.txns[i]
+			if a.reason != txpoolcfg.NotSet || a.txn.TxType() != BlobTxnType {
+				continue
+			}
+			reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
+			if err != nil {
+				return err
+			}
+			a.reason = reason
 		}
 		return nil
 	})
@@ -2090,10 +2108,10 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if err := p.validateTxns(&batch, cacheView); err != nil {
 				return err
 			}
-			announcements, err := p.addTxns(cacheView, batch.txns, batch.preparedCells, false)
 			if len(sources) != 0 {
 				p.kickKZGOffenders(ctx, batch.txns)
 			}
+			announcements, err := p.addTxns(cacheView, batch.txns, batch.preparedCells, false)
 			if err != nil {
 				return err
 			}
@@ -2185,6 +2203,9 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	return announcements, err
 }
 
+// addTxnsOnNewBlock uses the announced height for restored transactions and sender
+// activity. The pool publishes that height to lastSeenBlock only after the update succeeds.
+//
 // TODO: Looks like a copy of the above
 func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView, stateChanges *remoteproto.StateChangeBatch,
 	newTxns TxnSlots, cells blobCells,

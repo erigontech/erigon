@@ -205,9 +205,7 @@ func BenchmarkNonceRetryPrepare(b *testing.B) {
 			}
 			for i := range tc.ordinarySenders {
 				ordinarySender := common.Address{i + 1}
-				ordinary := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
-				ordinary.IDHash[0] = i + 1
-				txns.Append(ordinary, ordinarySender[:], false)
+				txns.Append(newTestTxnSlot(0, 0, 300_000, 300_000, 100_000), ordinarySender[:], false)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
