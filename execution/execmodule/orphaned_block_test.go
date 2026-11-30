@@ -387,3 +387,52 @@ func TestABlockValidatedBeforeItWasOrphanedStillBecomesTheHead(t *testing.T) {
 		})
 	}
 }
+
+// Another builder's block arrives while this node is still building the same height on the same parent: the
+// newPayload waits for the local build only up to its bound, then executes the block it was given.
+func TestAnotherBuildersBlockIsImportedWithoutWaitingForThisNodesBuild(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			const bound = 200 * time.Millisecond
+			a := newOrphanHarnessFor(t, key, append(tc.opts, execmoduletester.WithPreExecSealWait(bound))...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			_, ownIn := a.attrs(head, head.Time+2)
+			a.preExec(ownIn, 0, 1)
+
+			theirs, theirsIn := b.attrs(head, head.Time+2)
+			b.preExec(theirsIn, 0)
+			block := b.sealBlock(theirs, 1)
+			b.adopt(block.Header())
+
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{block})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(a.ctx, 20*bound)
+			defer cancel()
+			start := time.Now()
+			vr, err := a.m.ExecModule.ValidateChain(ctx, block)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, "newPayload after %s: %s", time.Since(start), vr.ValidationError)
+			ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, block.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status)
+
+			after, afterIn := a.attrs(block.Header(), block.Time()+2)
+			a.preExec(afterIn, 1)
+			a.adopt(a.seal(after, 1))
+			got, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), got.Number.Uint64())
+		})
+	}
+}

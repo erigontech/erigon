@@ -780,12 +780,14 @@ func (e *ExecModule) acceptSealed(ctx context.Context, sealed *types.Header) (bu
 	return false, nil
 }
 
-// awaitPreExecSeal returns this node's sealed block for hash, first waiting out a pre-exec still building that height:
-// the payload's hash only exists once the local seal at that height has run.
+// awaitPreExecSeal returns this node's sealed block for hash, first waiting, up to a bound, for a pre-exec still building
+// that height: the payload's hash only exists once the local seal at that height has run.
 func (e *ExecModule) awaitPreExecSeal(ctx context.Context, hash common.Hash, number uint64, parent common.Hash) (*types.Header, error) {
 	if number == 0 {
 		return nil, nil
 	}
+	bound := time.NewTimer(e.preExecSealWait())
+	defer bound.Stop()
 	for {
 		e.flash.mu.Lock()
 		changed := e.flash.changedLocked()
@@ -811,9 +813,18 @@ func (e *ExecModule) awaitPreExecSeal(ctx context.Context, hash common.Hash, num
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-bound.C:
+			return nil, nil
 		case <-changed:
 		}
 	}
+}
+
+func (e *ExecModule) preExecSealWait() time.Duration {
+	if e.syncCfg.PreExecSealWait > 0 {
+		return e.syncCfg.PreExecSealWait
+	}
+	return time.Duration(e.config.SecondsPerSlot()) * time.Second / 3
 }
 
 func (e *ExecModule) ValidateChainAndView(ctx context.Context, block *types.Block, wait time.Duration, fn BlockStateView) (ValidationResult, func() error, error) {
