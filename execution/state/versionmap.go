@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1556,6 +1557,9 @@ func flushAllNoOp(e *AddressEntry, writes *WriteSet, addr accounts.Address, flag
 	return true
 }
 
+// StpxX2 names the part a bound probe changes: val, fee, hnd (stagedsync), spn (FlushWrites takes the entry lock without parking). Probe only.
+var StpxX2 = dbg.EnvString("STPX_X2", "non")
+
 // FlushWrites routes a tx's typed write collections into the version map. Each
 // cell is positioned by the write's (txIndex, incarnation), so the loop order is irrelevant.
 func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
@@ -1592,7 +1596,13 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			vm.mutBegin(wtx)
 		}
 		e := vm.entryOrCreate(addr)
-		e.mu.Lock()
+		if StpxX2 == "spn" {
+			for !e.mu.TryLock() {
+				runtime.Gosched()
+			}
+		} else {
+			e.mu.Lock()
+		}
 		defer e.mu.Unlock()
 		// CreateAccount also writes SelfDestruct=false for a fresh address, which is no removal.
 		// On a BAL block the access list seeds a removal as a Done destruct. A flush of the same

@@ -26,7 +26,7 @@ type poolTask struct {
 	result     *exec.TxResult
 	reruns     int
 
-	noop    bool
+	noop bool
 
 	mu      sync.Mutex
 	parked  bool
@@ -68,8 +68,7 @@ type taskPool struct {
 	closed bool
 }
 
-// stpxX2 names the part a bound probe runs twice: val (spine validateNow), fee (calcFees), hnd (pool handoff). Probe only.
-var stpxX2 = dbg.EnvString("STPX_X2", "hnd")
+var stpxX2 = state.StpxX2
 
 var stpxNoopResult = &exec.TxResult{}
 
