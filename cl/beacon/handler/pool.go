@@ -512,9 +512,16 @@ func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWri
 			ImmediateVerification:      true,
 		})
 		if errors.Is(err, services.ErrIgnore) {
-			continue
-		}
-		if err != nil {
+			// Gossip only a change the pool holds; a verified change that was not stored stays unpublished.
+			pooled, ok := a.operationsPool.BLSToExecutionChangesPool.Get(v.Signature)
+			if !ok {
+				continue
+			}
+			if encodedSSZ, err = pooled.EncodeSSZ(nil); err != nil {
+				beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+				return
+			}
+		} else if err != nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}

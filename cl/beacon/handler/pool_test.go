@@ -738,14 +738,16 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		submission *cltypes.SignedBLSToExecutionChange
-		wantStatus int
+		name          string
+		submission    *cltypes.SignedBLSToExecutionChange
+		wantStatus    int
+		wantPublished [][]byte
 	}{
 		{
-			name:       "valid duplicate",
-			submission: pooled,
-			wantStatus: http.StatusOK,
+			name:          "valid duplicate",
+			submission:    pooled,
+			wantStatus:    http.StatusOK,
+			wantPublished: [][]byte{pooledSSZ},
 		},
 		{
 			name:       "second valid change for a pooled validator",
@@ -770,7 +772,6 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 			syncedData := synced_data.NewSyncedDataManager(&cfg, true)
 			require.NoError(t, syncedData.OnHeadState(st))
 			verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
-			go verifier.Start()
 			opPool := pool.NewOperationsPool(&cfg)
 			var published [][]byte
 			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
@@ -788,7 +789,7 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 			published = nil
 
 			require.Equal(t, tc.wantStatus, post(t, handler, tc.submission))
-			require.Empty(t, published)
+			require.Equal(t, tc.wantPublished, published)
 			require.Equal(t, []*cltypes.SignedBLSToExecutionChange{pooled}, opPool.BLSToExecutionChangesPool.Raw())
 		})
 	}
