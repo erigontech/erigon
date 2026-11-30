@@ -543,15 +543,15 @@ func (e *rawElement) DecodeSSZ(buf []byte, _ int) error {
 }
 
 func (n *listNode) HashSSZ() ([32]byte, error) {
+	if !n.progressive && !n.elem.isBasic() {
+		return merkle_tree.ListObjectSSZRoot(n.items, n.limit)
+	}
 	chunks, err := n.chunks()
 	if err != nil {
 		return [32]byte{}, err
 	}
 	if n.progressive {
 		return merkle_tree.ProgressiveListRoot(chunks, uint64(len(n.items)))
-	}
-	if !n.elem.isBasic() {
-		return merkle_tree.ListObjectSSZRoot(n.items, n.limit)
 	}
 	root, err := merkle_tree.MerkleizeVector(chunks, n.chunkLimit(n.limit))
 	if err != nil {
