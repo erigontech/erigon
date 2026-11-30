@@ -156,8 +156,9 @@ type jsTracer struct {
 // The methods `result` and `fault` are required to be present.
 // The methods `step`, `enter`, `exit`, and `accountRead` are optional, but note that
 // `enter` and `exit` always go together.
-// accountRead(addr, db) receives a byte-buffer address before a precompile reads
-// that account, after the account access gas is paid.
+// accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
+// reads that account, after the account access gas is paid. ctx contains the
+// transaction context available so far; completion fields such as gasUsed are not set yet.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -400,7 +401,7 @@ func (t *jsTracer) OnAccountRead(addr accounts.Address) {
 		t.onError("accountRead", err)
 		return
 	}
-	if _, err := t.accountRead(t.obj, value, t.dbValue); err != nil {
+	if _, err := t.accountRead(t.obj, value, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
 		t.onError("accountRead", err)
 	}
 }

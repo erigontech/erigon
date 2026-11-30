@@ -109,6 +109,55 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 	}
 }
 
+func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
+	fixtures, err := loadJson("ecRecover")
+	require.NoError(t, err)
+	index := slices.IndexFunc(fixtures, func(f precompiledTest) bool { return f.Name == "ValidKey" })
+	require.NotEqual(t, -1, index)
+	input := common.FromHex(fixtures[index].Input)
+	signer := accounts.InternAddress(common.BytesToAddress(common.FromHex(fixtures[index].Expected)))
+	precompile := accounts.InternAddress(common.HexToAddress("0x01"))
+	for _, implementation := range []struct {
+		name string
+		p    PrecompiledContract
+	}{
+		{name: "uncached", p: &ecrecoverAccountCode{}},
+		{name: "fork table", p: Precompiles(&chain.Rules{IsBogota: true})[precompile]},
+	} {
+		t.Run(implementation.name, func(t *testing.T) {
+			_, err := implementation.p.Run(input)
+			require.NoError(t, err)
+			if cached, ok := implementation.p.(*cachedStatefulPrecompile); ok {
+				require.True(t, cachedPrecompileHit(cached.cachedPrecompile, input))
+			}
+			for _, tc := range []struct {
+				name      string
+				gas       uint64
+				remaining uint64
+				warm      bool
+			}{
+				{name: "base out of gas", gas: 2999, remaining: 2999},
+				{name: "empty after base", gas: 3000},
+				{name: "cold check out of gas", gas: 6099, remaining: 3099},
+				{name: "warm check out of gas", gas: 3199, remaining: 199, warm: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ibs := state.New(state.NewNoopReader())
+					defer ibs.Close()
+					if tc.warm {
+						ibs.AddAddressToAccessList(signer)
+					}
+					initial := mdgas.MdGas{Execution: tc.gas, State: 50_000}
+					output, remaining, err := RunPrecompiledContract(implementation.p, input, initial, ibs, nil)
+					require.ErrorIs(t, err, ErrOutOfGas)
+					require.Empty(t, output)
+					require.Equal(t, mdgas.MdGas{Execution: tc.remaining, State: initial.State}, remaining)
+				})
+			}
+		})
+	}
+}
+
 func TestEcrecoverAccountAccess(t *testing.T) {
 	fixtures, err := loadJson("ecRecover")
 	require.NoError(t, err)

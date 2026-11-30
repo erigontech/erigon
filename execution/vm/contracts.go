@@ -283,7 +283,8 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 
 // RunPrecompiledContract charges the input-dependent gas, runs the precompile,
 // then performs its optional state-dependent step. That step requires a non-nil ibs.
-// It returns the output, remaining gas, and any error.
+// It returns the output, remaining gas, and any error. Paid charges are deducted
+// even on error; the caller burns any remaining execution gas on exceptional halt.
 func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.IntraBlockState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {

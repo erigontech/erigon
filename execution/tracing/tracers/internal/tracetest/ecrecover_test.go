@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/state"
@@ -164,6 +165,73 @@ func TestEcrecoverLegacyPrestateReplay(t *testing.T) {
 	replayOutput, err := callEcrecover(replay, nil, input, 6100)
 	require.NoError(t, err)
 	require.Equal(t, output, replayOutput)
+}
+
+func TestEcrecoverPrestateSenderBalance(t *testing.T) {
+	input, signer := ecrecoverInput(t)
+	precompile := accounts.InternAddress(common.HexToAddress("0x01"))
+	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
+	code := []byte{
+		byte(vm.PUSH1), 128, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.CALLDATACOPY),
+		byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.PUSH1), 128, byte(vm.PUSH0), byte(vm.PUSH1), 1, byte(vm.GAS), byte(vm.STATICCALL), byte(vm.POP),
+		byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+	}
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	blockCtx := evmtypes.BlockContext{
+		CanTransfer: protocol.CanTransfer,
+		Transfer:    misc.Transfer,
+		Coinbase:    accounts.InternAddress(common.HexToAddress("0x3000")),
+		GasLimit:    30_000_000,
+		BaseFee:     *uint256.NewInt(1_000_000_000),
+	}
+	const gasLimit = uint64(200_000)
+	initialBalance := uint256.NewInt(1_000_000_000_000_000_000)
+	for _, tc := range []struct {
+		name string
+		to   accounts.Address
+		from accounts.Address
+	}{
+		{name: "direct/sender", to: precompile, from: signer},
+		{name: "contract/sender", to: contract, from: signer},
+		{name: "direct/third party", to: precompile, from: accounts.InternAddress(common.HexToAddress("0x1000"))},
+		{name: "contract/third party", to: contract, from: accounts.InternAddress(common.HexToAddress("0x1000"))},
+	} {
+		for _, tracerName := range []string{"prestateTracer", "prestateTracerLegacy"} {
+			t.Run(tc.name+"/"+tracerName, func(t *testing.T) {
+				ibs := state.New(state.NewNoopReader())
+				defer ibs.Close()
+				require.NoError(t, ibs.SetBalance(precompile, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+				require.NoError(t, ibs.SetBalance(signer, *initialBalance, tracing.BalanceChangeUnspecified))
+				require.NoError(t, ibs.SetBalance(tc.from, *initialBalance, tracing.BalanceChangeUnspecified))
+				require.NoError(t, ibs.SetNonce(tc.from, 7, tracing.NonceChangeUnspecified))
+				require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+				tx := types.NewTransaction(7, tc.to.Value(), uint256.NewInt(123), gasLimit, uint256.NewInt(2_000_000_000), input)
+				tx.SetSender(tc.from)
+				msg, err := tx.AsMessage(*types.MakeSigner(config, blockCtx.BlockNumber, blockCtx.Time), &blockCtx.BaseFee, blockCtx.Rules(config))
+				require.NoError(t, err)
+				tracer, err := tracers.New(tracerName, nil, nil)
+				require.NoError(t, err)
+				ibs.SetHooks(tracer.Hooks)
+				evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, config, vm.Config{Tracer: tracer.Hooks})
+				tracer.OnTxStart(evm.GetVMContext(), tx, tc.from)
+				result, err := protocol.NewTxnExecutor(evm, msg, protocol.NewGasPool(gasLimit, 0)).Execute(true, false)
+				require.NoError(t, err)
+				require.NoError(t, result.Err)
+				require.Equal(t, signer.Value(), common.BytesToAddress(result.ReturnData))
+				require.Less(t, result.ReceiptGasUsed, gasLimit, "the sender must receive a refund for unused gas")
+				tracer.EmitTxEnd(&types.Receipt{GasUsed: result.ReceiptGasUsed}, result.TxnGasUsage, nil)
+				trace, err := tracer.GetResult()
+				require.NoError(t, err)
+				var pre prestateTrace
+				require.NoError(t, json.Unmarshal(trace, &pre))
+				require.Contains(t, pre, signer)
+				require.Contains(t, pre, tc.from)
+				require.Equal(t, initialBalance.Hex(), pre[tc.from].Balance)
+				require.Equal(t, uint64(7), pre[tc.from].Nonce)
+			})
+		}
+	}
 }
 
 func TestEcrecoverAccessList(t *testing.T) {

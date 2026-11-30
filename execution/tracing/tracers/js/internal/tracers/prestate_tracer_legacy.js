@@ -76,7 +76,11 @@
 		return this.prestate;
 	},
 
-	accountRead: function(addr, db) {
+	accountRead: function(addr, db, ctx) {
+		// result reads the sender after the gas refund and undoes its payments.
+		if (toHex(addr) === toHex(ctx.from)) {
+			return;
+		}
 		if (this.prestate === null) {
 			this.prestate = {};
 		}
