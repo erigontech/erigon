@@ -395,7 +395,9 @@ func (c *Client) attach(ctx context.Context, rollupID uint64, anchor *types.Head
 			c.log().Debug("[eez] prover session begun", "event", "eez.prover_client.session.begun", "anchor", at.number)
 			return a, true, nil
 		}
-		a.end(nil)
+		// A refused stream binds no session: the prover holds nothing of it,
+		// so its end does not count as one the client ended.
+		a.cancel()
 		switch {
 		case s != nil && (code == codes.NotFound || code == codes.Unimplemented):
 			c.sess = nil

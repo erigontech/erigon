@@ -68,6 +68,9 @@ type sessions struct {
 	lose func(f *provepb.ClientFrame) bool
 	// stall, when set, holds the reply to a request until the stream ends.
 	stall func(f *provepb.ClientFrame) bool
+	// busy, when set, refuses a stream's first request as a prover at its
+	// capacity.
+	busy func(f *provepb.ClientFrame) bool
 
 	mu      sync.Mutex
 	held    map[string]*held
@@ -134,6 +137,10 @@ func (p *sessions) ProveStream(s provepb.Prover_ProveStreamServer) error {
 		}
 		p.mu.Lock()
 		p.streams[index] = append(p.streams[index], f)
+		if bound == nil && p.busy != nil && p.busy(f) {
+			p.mu.Unlock()
+			return s.Send(reject(&provepb.ServerFrame{RequestId: f.RequestId}, codes.ResourceExhausted, nil))
+		}
 		r, done := p.serve(f, &bound)
 		lose := p.lose != nil && p.lose(f)
 		stall := p.stall != nil && p.stall(f)
@@ -475,6 +482,35 @@ func TestProveCancelsAnAbandonedSession(t *testing.T) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	require.Empty(t, p.held)
+}
+
+// TestProveRetriesABusyProverOnlyAfterEndingAStream: a prover refusing a
+// session at its capacity may still hold a stream the client ended, and is
+// asked again within an exchange's wait; with none ended, the refusal
+// stands.
+func TestProveRetriesABusyProverOnlyAfterEndingAStream(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	cl := dial(t, serve(t, p), f)
+	p.mu.Lock()
+	p.busy = func(*provepb.ClientFrame) bool { return true }
+	p.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err := cl.Prove(ctx, f.window())
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), err)
+	require.Equal(t, 1, p.count(), "refused once, not asked again")
+	p.mu.Lock()
+	p.busy = nil
+	p.mu.Unlock()
+	proveOK(t, cl, f, f.window())
+	refusals := 0
+	p.mu.Lock()
+	p.busy = func(*provepb.ClientFrame) bool { refusals++; return refusals <= 2 }
+	p.mu.Unlock()
+	proveOK(t, cl, f, f.window())
+	require.Equal(t, 5, p.count())
+	require.Equal(t, "resume", kinds(p.stream(4))[0])
 }
 
 // late is a stream whose replies come as their timer fires.
