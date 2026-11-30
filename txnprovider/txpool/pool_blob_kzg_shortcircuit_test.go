@@ -358,7 +358,8 @@ func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 		defer pool.lock.Unlock()
 		require.NoError(t, pool.senders.registerNewSenders(&slots, pool.logger))
 		batch := newAdmissionBatch(slots, nil)
-		require.NoError(t, pool.validateTxns(batch.txns, cacheView, nil))
+		// The invalid proof makes verification in the locked pass observable.
+		require.NoError(t, pool.validateTxns(&batch, cacheView))
 		assert.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
 	})
 

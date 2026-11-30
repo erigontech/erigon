@@ -96,6 +96,28 @@ func TestAddLocalTxnsDoesNotLeakSenderIDsForRejectedTxns(t *testing.T) {
 	require.Equal(t, addrsBefore, len(pool.senders.senderID2Addr))
 }
 
+func TestAddLocalTxnsReleasesPrecheckedSenderOnCancellation(t *testing.T) {
+	ctx, pool, frameSender := keyedFramePoolEnv(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Frame simulation runs after the SetCode precheck allocates a sender ID
+	// and before admission gets a chance to clean up unused IDs.
+	pool.ethBackend.(*frameValidationBackend).onValidate = cancel
+
+	setCodeSender := common.Address{2}
+	setCode := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	var txns TxnSlots
+	txns.Append(setCode, setCodeSender[:], true)
+	txns.Append(framePoolSlot(t, frameSender, 1, 2), frameSender[:], true)
+	_, err := pool.AddLocalTxns(ctx, txns)
+	require.ErrorIs(t, err, context.Canceled)
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	require.NotContains(t, pool.senders.senderIDs, setCodeSender)
+	require.NotContains(t, pool.senders.senderID2Addr, setCode.SenderID)
+}
+
 func newBlockChangeForAccounts(blockHash common.Hash, nonce uint64, addrs ...common.Address) *remoteproto.StateChangeBatch {
 	account := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
 	changes := make([]*remoteproto.AccountChange, 0, len(addrs))

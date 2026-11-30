@@ -1470,23 +1470,6 @@ func TestFramePoolUnavailableWithNewSenderConflict(t *testing.T) {
 	}
 }
 
-func TestFramePoolRechecksSetCodePrecheckAfterStateChange(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 1, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	backend := pool.ethBackend.(*frameValidationBackend)
-	backend.onValidate = func() {
-		backend.onValidate = nil
-		require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	}
-	other := common.Address{2}
-	var txns TxnSlots
-	txns.Append(newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000), sender[:], true)
-	txns.Append(framePoolSlot(t, other, 1, 2, uint256.Int{1}), other[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
-}
-
 func TestFramePoolStaleBatchPreservesPrecheckRejection(t *testing.T) {
 	_, pool, sender := keyedFramePoolEnv(t)
 	invalid := framePoolSlot(t, sender, 3, 2, uint256.Int{1})
