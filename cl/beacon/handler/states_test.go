@@ -930,6 +930,7 @@ func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	}))
 	rec := request(side.Header.Root.Hex())
 	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "state not found")
 }
 
 func TestGetCommitteesMalformedRandaoMixReturns500(t *testing.T) {
