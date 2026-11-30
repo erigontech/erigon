@@ -2047,10 +2047,10 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if err := p.validateTxns(&batch, cacheView); err != nil {
 				return err
 			}
-			announcements, err := p.addTxns(cacheView, batch.txns, batch.preparedCells, false)
 			if len(sources) != 0 {
 				p.kickKZGOffenders(ctx, batch.txns)
 			}
+			announcements, err := p.addTxns(cacheView, batch.txns, batch.preparedCells, false)
 			if err != nil {
 				return err
 			}
