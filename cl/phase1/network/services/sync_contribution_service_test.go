@@ -40,19 +40,19 @@ import (
 )
 
 // newSyncContributionServiceTest returns a service on the mainnet config with a mocked clock and pool.
-func newSyncContributionServiceTest(ctrl *gomock.Controller, params *validator_params.ValidatorParams) (*syncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock, *syncpoolmock.MockSyncContributionPool) {
+func newSyncContributionServiceTest(t *testing.T, ctrl *gomock.Controller, params *validator_params.ValidatorParams) (*syncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock, *syncpoolmock.MockSyncContributionPool) {
 	cfg := &clparams.MainnetBeaconConfig
 	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
 	ethClock := eth_clock.NewMockEthereumClock(ctrl)
 	syncContributionPool := syncpoolmock.NewMockSyncContributionPool(ctrl)
-	batchSignatureVerifier := NewBatchSignatureVerifier(context.TODO(), nil)
+	batchSignatureVerifier := NewBatchSignatureVerifier(t.Context(), nil)
 	go batchSignatureVerifier.Start()
 	s := NewSyncContributionService(syncedDataManager, cfg, syncContributionPool, ethClock, beaconevents.NewEventEmitter(), batchSignatureVerifier, params, true)
 	return s.(*syncContributionService), syncedDataManager, ethClock, syncContributionPool
 }
 
-func setupSyncContributionServiceTest(ctrl *gomock.Controller) (SyncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock) {
-	s, syncedDataManager, ethClock, syncContributionPool := newSyncContributionServiceTest(ctrl, validator_params.NewValidatorParams())
+func setupSyncContributionServiceTest(t *testing.T, ctrl *gomock.Controller) (SyncContributionService, *synced_data.SyncedDataManager, *eth_clock.MockEthereumClock) {
+	s, syncedDataManager, ethClock, syncContributionPool := newSyncContributionServiceTest(t, ctrl, validator_params.NewValidatorParams())
 	syncContributionPool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).AnyTimes()
 	return s, syncedDataManager, ethClock
 }
@@ -84,7 +84,7 @@ func TestSyncContributionServiceUnsynced(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, _, _ := setupSyncContributionServiceTest(ctrl)
+	s, _, _ := setupSyncContributionServiceTest(t, ctrl)
 	_, msg := getObjectsForSyncContributionServiceTest()
 	err := s.ProcessMessage(context.TODO(), nil, msg)
 	require.Error(t, err)
@@ -94,7 +94,7 @@ func TestSyncContributionServiceBadTiming(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, sd, clock := setupSyncContributionServiceTest(ctrl)
+	s, sd, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(false).AnyTimes()
 	state, msg := getObjectsForSyncContributionServiceTest()
 	require.NoError(t, sd.OnHeadState(state))
@@ -106,7 +106,7 @@ func TestSyncContributionServiceBadSubcommitteeIndex(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, sd, clock := setupSyncContributionServiceTest(ctrl)
+	s, sd, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	state, msg := getObjectsForSyncContributionServiceTest()
 	require.NoError(t, sd.OnHeadState(state))
@@ -119,7 +119,7 @@ func TestSyncContributionServiceBadAggregationBits(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, sd, clock := setupSyncContributionServiceTest(ctrl)
+	s, sd, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	state, msg := getObjectsForSyncContributionServiceTest()
 	require.NoError(t, sd.OnHeadState(state))
@@ -132,7 +132,7 @@ func TestSyncContributionServiceRejectsAggregationBitsOfTheWrongLength(t *testin
 	for _, length := range []int{1, cltypes.DefaultSyncCommitteeAggregationBitsSize + 1} {
 		t.Run(fmt.Sprint(length), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			s, sd, clock := setupSyncContributionServiceTest(ctrl)
+			s, sd, clock := setupSyncContributionServiceTest(t, ctrl)
 			clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 			state, msg := getObjectsForSyncContributionServiceTest()
 			require.NoError(t, sd.OnHeadState(state))
@@ -148,7 +148,7 @@ func TestSyncContributionServiceBadAggregator(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, sd, clock := setupSyncContributionServiceTest(ctrl)
+	s, sd, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	state, msg := getObjectsForSyncContributionServiceTest()
 	require.NoError(t, state.SetCurrentSyncCommittee(&solid.SyncCommittee{}))
@@ -165,7 +165,7 @@ func TestSyncContributionServiceSuccess(t *testing.T) {
 	mockFuncs := &mockFuncs{ctrl: ctrl}
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(mockFuncs.BlsVerifyMultipleSignatures)
-	s, sd, clock := setupSyncContributionServiceTest(ctrl)
+	s, sd, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	ctrl.RecordCall(mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
 	state, msg := getObjectsForSyncContributionServiceTest()
@@ -244,7 +244,7 @@ func TestSyncContributionServiceSeenSetIsBounded(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, _, clock := setupSyncContributionServiceTest(ctrl)
+	s, _, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	service := s.(*syncContributionService)
 	contribution := func(slot uint64) *cltypes.ContributionAndProof {
@@ -263,7 +263,7 @@ func TestSyncContributionServiceSeenSetHoldsThreeSlots(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	s, _, clock := setupSyncContributionServiceTest(ctrl)
+	s, _, clock := setupSyncContributionServiceTest(t, ctrl)
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	service := s.(*syncContributionService)
 	contribution := func(slot, aggregator uint64) *cltypes.ContributionAndProof {
@@ -311,7 +311,7 @@ func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTe
 	for i := range state.ValidatorLength() {
 		params.AddAttachedValidator(uint64(i))
 	}
-	s, syncedDataManager, ethClock, pool := newSyncContributionServiceTest(ctrl, params)
+	s, syncedDataManager, ethClock, pool := newSyncContributionServiceTest(t, ctrl, params)
 	require.NoError(t, syncedDataManager.OnHeadState(state))
 	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(uint64) bool { return !tc.slotEnded.Load() }).AnyTimes()
 	pool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).Times(stored)
