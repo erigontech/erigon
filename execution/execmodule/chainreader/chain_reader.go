@@ -342,6 +342,11 @@ func (c ChainReaderWriterEth1) NewPayloadAttrs(ctx context.Context, baseHash com
 	return c.executionModule.NewPayloadAttrs(ctx, params)
 }
 
+// ProposalLookaheadUpdated forwards the consensus layer's announced proposals to the execution module.
+func (c ChainReaderWriterEth1) ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error {
+	return c.executionModule.ProposalLookaheadUpdated(ctx, proposals)
+}
+
 // ErrExecutionBusy reports that the execution module was already occupied, which settles on its
 // own, as opposed to a rejection that returns the same answer however many times it is asked.
 var ErrExecutionBusy = errors.New("execution module is busy")

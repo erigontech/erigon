@@ -173,3 +173,8 @@ func (c *EngineAPIRPCClient) GetBlobsV4(ctx context.Context, blobHashes []common
 func (c *EngineAPIRPCClient) GetInclusionListV1(ctx context.Context) ([]hexutil.Bytes, error) {
 	return callValue[[]hexutil.Bytes](ctx, c.client, rpc_helper.EngineGetInclusionListV1)
 }
+
+func (c *EngineAPIRPCClient) ProposalLookaheadUpdatedV1(ctx context.Context, proposals *[]engine_types.ProposalV1) error {
+	var result any
+	return c.client.CallContext(ctx, &result, rpc_helper.EngineProposalLookaheadUpdatedV1, proposals)
+}

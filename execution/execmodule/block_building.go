@@ -63,6 +63,12 @@ type BlockAssembler interface {
 	GetAssembledBlock(ctx context.Context, params *builder.Parameters) error
 }
 
+// ProposalLookaheadObserver is a BlockAssembler told which upcoming slots this node's consensus layer proposes; each
+// call replaces the previous set.
+type ProposalLookaheadObserver interface {
+	ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error
+}
+
 // CommitOrderAssembler is a BlockAssembler whose ordering layer fixes the order of every round's transactions;
 // when it reports true, a round is judged in the order offered and a gapped nonce is decided against.
 type CommitOrderAssembler interface {
@@ -88,6 +94,17 @@ func (e *ExecModule) NewPayloadAttrs(ctx context.Context, params *builder.Parame
 		return nil
 	}
 	return e.blockAssembler.NewPayloadAttrs(ctx, params)
+}
+
+// ProposalLookaheadUpdated validates an EIP-8449 lookahead and hands it to an assembler that observes it.
+func (e *ExecModule) ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error {
+	if err := builder.ValidateLookahead(proposals); err != nil {
+		return err
+	}
+	if obs, ok := e.blockAssembler.(ProposalLookaheadObserver); ok {
+		return obs.ProposalLookaheadUpdated(ctx, proposals)
+	}
+	return nil
 }
 
 func (e *ExecModule) InclusionList(ctx context.Context) (types.Transactions, error) {
