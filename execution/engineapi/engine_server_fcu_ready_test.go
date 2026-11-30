@@ -420,6 +420,71 @@ func TestNewPayloadCancelsMempoolWarmup(t *testing.T) {
 	}
 }
 
+func TestHeadChangeWaitsForMempoolWarmup(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = true
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
+
+	for _, tc := range []struct {
+		name   string
+		change func(*execmoduletester.ExecModuleTester, *types.Block) error
+	}{
+		{name: "forkchoice", change: func(m *execmoduletester.ExecModuleTester, head *types.Block) error {
+			pack, err := m.GenerateChainFrom(head, 1, nil)
+			if err != nil {
+				return err
+			}
+			if _, err := m.InsertBlocks(t.Context(), pack.Blocks); err != nil {
+				return err
+			}
+			_, err = m.ExecModule.UpdateForkChoice(t.Context(), pack.TopBlock.Hash(), common.Hash{}, common.Hash{})
+			return err
+		}},
+		{name: "set head", change: func(m *execmoduletester.ExecModuleTester, _ *types.Block) error {
+			return m.ExecModule.SetHead(t.Context(), 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t)
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			m.ExecModule.SetMempoolWarmup(func(ctx context.Context, _ common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				<-release
+				return nil, ctx.Err()
+			})
+			t.Cleanup(m.ExecModule.Drain)
+			releasePass := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releasePass)
+			head := applyMempoolWarmupHead(t, m)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("committed forkchoice did not start mempool warmup")
+			}
+
+			changed := make(chan error, 1)
+			go func() { changed <- tc.change(m, head) }()
+			select {
+			case err := <-changed:
+				t.Fatalf("the head change did not wait for the mempool pass: %v", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			releasePass()
+			select {
+			case err := <-changed:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the head change did not finish after the pass returned")
+			}
+		})
+	}
+}
+
 func applyMempoolWarmupHead(t *testing.T, m *execmoduletester.ExecModuleTester) *types.Block {
 	t.Helper()
 	pack, err := m.GenerateChainFrom(m.Genesis, 1, nil)

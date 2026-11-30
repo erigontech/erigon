@@ -33,8 +33,8 @@ type mempoolWarmup struct {
 	mu         sync.Mutex
 	active     int
 	generation uint64
-	pending    *types.Header // committed head that waits for the active payloads to return
-	cancel     context.CancelFunc
+	pending    *types.Header      // committed head that waits for the active payloads to return
+	cancel     context.CancelFunc // set from a pass start until the next cancel, so a head gets at most one pass
 	done       chan struct{}
 }
 
@@ -83,7 +83,7 @@ func (e *ExecModule) BeginPayload() func() {
 	}
 }
 
-// stopMempoolWarmup keeps the pending head: block insertion and validation run inside a payload guard.
+// stopMempoolWarmup keeps the pending head: a pass that starts during a block validation is safe, since the state cache rejects stale fills.
 func (e *ExecModule) stopMempoolWarmup() {
 	if p := e.mempoolWarmup; p != nil {
 		p.mu.Lock()
