@@ -38,17 +38,22 @@ func listenSignalsInner(handle func(), logger log.Logger, shutdown []os.Signal, 
 	if prof.Ok {
 		signal.Notify(usr1, prof.Value)
 	}
+	waitSignals(sigc, usr1, handle, logger)
+}
+
+// waitSignals logs from separate goroutines: a stalled log sink must not delay shutdown or LoudPanic.
+func waitSignals(sigc, usr1 <-chan os.Signal, handle func(), logger log.Logger) {
 	for {
 		select {
 		case <-sigc:
-			logger.Info("Got interrupt, shutting down...")
+			go logger.Info("Got interrupt, shutting down...")
 			if handle != nil {
 				go handle()
 			}
 			for i := 10; i > 0; i-- {
 				<-sigc
 				if i > 1 {
-					logger.Warn("Already shutting down, interrupt more to panic.", "times", i-1)
+					go logger.Warn("Already shutting down, interrupt more to panic.", "times", i-1)
 				}
 			}
 			exitWithin(2 * time.Second) // ensure trace and CPU profile data is flushed.

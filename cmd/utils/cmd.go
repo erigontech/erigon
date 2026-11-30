@@ -49,7 +49,7 @@ func Fatalf(format string, args ...any) {
 		}
 	}
 	fmt.Fprintf(w, "Fatal: "+format+"\n", args...)
-	os.Exit(1)
+	logging.Exit(1)
 }
 
 // HandleTerminationSignals blocks until SIGTERM or SIGINT is received.

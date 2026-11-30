@@ -78,7 +78,7 @@ func main() {
 		err = rootCmd.ExecuteContext(ctx)
 	})
 	if err != nil {
-		os.Exit(1)
+		logging.Exit(1)
 	}
 }
 
@@ -408,7 +408,6 @@ var printTorrentHashes = &cobra.Command{
 	Use:     "torrent_hashes",
 	Example: "go run ./cmd/downloader torrent_hashes --datadir <your_datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := debug.SetupCobra(cmd, "downloader")
 		return doPrintTorrentHashes(cmd.Context(), logger)
 	},
 }
@@ -417,7 +416,6 @@ var manifestCmd = &cobra.Command{
 	Use:     "manifest",
 	Example: "go run ./cmd/downloader manifest --datadir <your_datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		debug.SetupCobra(cmd, "downloader")
 		if err := manifest(); err != nil {
 			log.Error(err.Error())
 		}
@@ -430,12 +428,7 @@ var manifestVerifyCmd = &cobra.Command{
 	Aliases: []string{"manifest-verify"},
 	Example: "go run ./cmd/downloader manifest_verify --chain <chain> [--webseed 'a','b','c']",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := debug.SetupCobra(cmd, "downloader")
-		if err := manifestVerify(cmd.Context(), logger); err != nil {
-			log.Error(err.Error())
-			os.Exit(1) // to mark CI as failed
-		}
-		return nil
+		return manifestVerify(cmd.Context(), logger)
 	},
 }
 

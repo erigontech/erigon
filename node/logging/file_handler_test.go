@@ -118,32 +118,65 @@ func TestAsyncWriterWaitsWhenBufferIsFull(t *testing.T) {
 	}
 }
 
+// gatedWriter holds each write that contains a key of gates until that gate is released.
 type gatedWriter struct {
-	release chan struct{}
-	delay   time.Duration
+	gates   map[string]chan struct{}
+	entered chan string
 	recordingWriter
 }
 
 func (w *gatedWriter) Write(p []byte) (int, error) {
-	<-w.release
-	time.Sleep(w.delay)
+	for k, g := range w.gates {
+		if bytes.Contains(p, []byte(k)) {
+			w.entered <- k
+			<-g
+		}
+	}
 	return w.recordingWriter.Write(p)
 }
 
-// newGatedAsyncWriter returns a writer whose loop holds the first chunk in the gated sink.
-func newGatedAsyncWriter(t *testing.T, w *gatedWriter, limit int) (*asyncWriter, func()) {
+func (w *gatedWriter) waitEntered(t *testing.T, key string) {
+	t.Helper()
+	select {
+	case k := <-w.entered:
+		require.Equal(t, key, k)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the write of %q did not reach the sink", key)
+	}
+}
+
+// newGatedAsyncWriter returns a writer whose sink holds the writes of "first" and of keys until release;
+// the loop is left holding the "first" chunk.
+func newGatedAsyncWriter(t *testing.T, limit int, keys ...string) (*asyncWriter, *gatedWriter, func(key string)) {
+	keys = append(keys, "first")
+	w := &gatedWriter{gates: make(map[string]chan struct{}), entered: make(chan string, len(keys))}
+	releases := make(map[string]func())
+	for _, k := range keys {
+		g := make(chan struct{})
+		w.gates[k] = g
+		releases[k] = sync.OnceFunc(func() { close(g) })
+	}
 	a := newAsyncWriter(w, limit, time.Hour)
-	release := sync.OnceFunc(func() { close(w.release) })
-	t.Cleanup(func() { release(); a.Close() })
+	t.Cleanup(func() {
+		for _, release := range releases {
+			release()
+		}
+		a.Close()
+	})
 	_, err := a.Write([]byte("first\n"))
 	require.NoError(t, err)
 	a.signal()
+	w.waitEntered(t, "first")
+	return a, w, func(key string) { releases[key]() }
+}
+
+func waitBlocked(t *testing.T, a *asyncWriter) {
+	t.Helper()
 	require.Eventually(t, func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		return len(a.buf) == 0
-	}, 5*time.Second, time.Millisecond)
-	return a, release
+		return a.blocked == 1
+	}, 5*time.Second, time.Millisecond, "the write did not wait for buffer space")
 }
 
 func bufferHas(a *asyncWriter, s string) bool {
@@ -153,8 +186,7 @@ func bufferHas(a *asyncWriter, s string) bool {
 }
 
 func TestFileHandlerWritesErrorUnderFullBuffer(t *testing.T) {
-	w := &gatedWriter{release: make(chan struct{})}
-	a, release := newGatedAsyncWriter(t, w, 64)
+	a, w, release := newGatedAsyncWriter(t, 64)
 	h := flushOnErrorHandler{Handler: log.StreamHandler(a, log.TerminalFormatNoColor()), w: a}
 	require.NoError(t, h.Log(record(log.LvlDebug, strings.Repeat("x", 64))))
 
@@ -163,13 +195,9 @@ func TestFileHandlerWritesErrorUnderFullBuffer(t *testing.T) {
 		defer close(done)
 		_ = h.Log(record(log.LvlError, "failure"))
 	}()
-	select {
-	case <-done:
-		t.Fatal("the Error record did not wait for buffer space")
-	case <-time.After(100 * time.Millisecond):
-	}
+	waitBlocked(t, a)
 	require.False(t, bufferHas(a, "failure"), "the Error record did not wait on buffer capacity")
-	release()
+	release("first")
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -182,8 +210,7 @@ func TestFileHandlerWritesErrorUnderFullBuffer(t *testing.T) {
 }
 
 func TestAsyncWriterCloseWaitsForBlockedWrite(t *testing.T) {
-	w := &gatedWriter{release: make(chan struct{}), delay: 50 * time.Millisecond}
-	a, release := newGatedAsyncWriter(t, w, 8)
+	a, w, release := newGatedAsyncWriter(t, 8, "blocked")
 	_, err := a.Write([]byte("queued\n"))
 	require.NoError(t, err)
 
@@ -192,34 +219,35 @@ func TestAsyncWriterCloseWaitsForBlockedWrite(t *testing.T) {
 		defer close(written)
 		_, _ = a.Write([]byte("blocked\n"))
 	}()
-	require.Never(t, func() bool {
-		select {
-		case <-written:
-			return true
-		default:
-			return false
-		}
-	}, 100*time.Millisecond, time.Millisecond, "the write did not wait for buffer space")
-	select {
-	case <-a.wake:
-	default:
-	}
+	waitBlocked(t, a)
 
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
 		a.Close()
 	}()
+	require.Eventually(t, func() bool {
+		select {
+		case <-a.stop:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, time.Millisecond, "Close did not start")
+	release("first")
+	w.waitEntered(t, "blocked")
 	select {
 	case <-closed:
-		t.Fatal("Close returned before the gated sink took the buffer")
+		t.Fatal("Close returned before the blocked write reached the sink")
 	case <-time.After(100 * time.Millisecond):
 	}
-	release()
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not return")
+	release("blocked")
+	for _, c := range []chan struct{}{closed, written} {
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close or the blocked write did not return")
+		}
 	}
 	require.Equal(t, "first\nqueued\nblocked\n", w.String())
 }
@@ -306,11 +334,16 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 		flushed := make(chan struct{})
 		go func() { aw.Flush(); close(flushed) }()
 		require.NoError(t, lj.Rotate())
-		<-flushed
+		select {
+		case <-flushed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Flush did not return")
+		}
 	}
-	time.Sleep(3 * time.Millisecond)
 	close(rotated)
 	wg.Wait()
+	require.NoError(t, h.Log(&log.Record{Time: time.Now(), Lvl: log.LvlDebug, Msg: "line", Ctx: []any{"g", 0, "i", counts[0]}}))
+	counts[0]++
 	stop()
 
 	files, err := filepath.Glob(filepath.Join(dir, "*.log"))

@@ -18,7 +18,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 
@@ -114,7 +113,7 @@ var rootCmd = &cobra.Command{
 func main() {
 	if err := run(); err != nil {
 		fmt.Println(err)
-		os.Exit(1)
+		logging.Exit(1)
 	}
 }
 

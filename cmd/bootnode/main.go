@@ -25,7 +25,6 @@ import (
 	"flag"
 	"fmt"
 	"net"
-	"os"
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
@@ -87,7 +86,7 @@ func main() {
 
 	if *writeAddr {
 		fmt.Printf("%x\n", crypto.MarshalPubkey(&nodeKey.PublicKey))
-		os.Exit(0)
+		logging.Exit(0)
 	}
 
 	var restrictList *netutil.Netlist

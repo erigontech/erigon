@@ -137,7 +137,7 @@ func main() {
 	go debug.ListenSignals(cancel, log.Root())
 
 	if err := app.Run(ctx, os.Args); err != nil {
-		os.Exit(1) // fallback: NewApp's ExitErrHandler normally prints and exits first
+		logging.Exit(1) // fallback: NewApp's ExitErrHandler normally prints and exits first
 	}
 }
 

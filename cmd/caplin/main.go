@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/node/debug"
+	"github.com/erigontech/erigon/node/logging"
 )
 
 func main() {
@@ -49,7 +50,7 @@ func main() {
 		if printErr != nil {
 			log.Warn("Fprintln error", "err", printErr)
 		}
-		os.Exit(1)
+		logging.Exit(1)
 	}
 }
 

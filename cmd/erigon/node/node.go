@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/node/eth"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gdbme"
+	"github.com/erigontech/erigon/node/logging"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -115,6 +116,7 @@ func NewNodConfigUrfave(ctx *cli.Command, debugMux *http.ServeMux, logger log.Lo
 	erigoncli.ApplyFlagsForNodeConfig(ctx, nodeConfig, logger)
 
 	if ctx.Bool(utils.GDBMeFlag.Name) {
+		logging.CloseFileLogs()
 		gdbme.RestartUnderGDB()
 	}
 

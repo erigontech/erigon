@@ -18,7 +18,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -528,6 +527,6 @@ func main() {
 	rootCtx, _ := common.RootContext()
 	if err := rootCmd.ExecuteContext(rootCtx); err != nil {
 		fmt.Println(err)
-		os.Exit(1)
+		logging.Exit(1)
 	}
 }

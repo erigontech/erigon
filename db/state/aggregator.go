@@ -57,6 +57,7 @@ import (
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/node/logging"
 )
 
 type Aggregator struct {
@@ -619,7 +620,7 @@ func (a *Aggregator) checkFilesDBGap(db kv.RoDB) error {
 			// The datadir is corrupt and can't be executed on; exit hard rather than
 			// let the error be swallowed/retried up the stack.
 			a.logger.Error("[snapshots] " + err.Error())
-			os.Exit(1)
+			logging.Exit(1)
 		}
 		return nil
 	})

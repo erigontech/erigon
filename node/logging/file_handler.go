@@ -144,8 +144,13 @@ func (a *asyncWriter) loop(interval time.Duration) {
 		case <-a.wake:
 		case <-t.C:
 		case <-a.stop:
+		}
+		// stop wins over a pending wake, so no buffered write runs after Close started
+		select {
+		case <-a.stop:
 			a.closeOut()
 			return
+		default:
 		}
 		a.writeOut()
 	}
