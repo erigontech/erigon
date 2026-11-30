@@ -256,10 +256,9 @@ func TestOnBlockKeepsELVerdictWhenFinalityMovesDuringNewPayload(t *testing.T) {
 	})
 }
 
-// A NOT_VALIDATED verdict is kept even when finality drops the block: the payload really
-// is unvalidated, so the root stays optimistic. The entry is pruned once finality reaches
-// its slot, since the block is not an ancestor of the finalized block.
-func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *testing.T) {
+// A NOT_VALIDATED verdict does not add the block to the optimistic store when finality
+// drops it: the block is not imported, so nothing could remove the entry later.
+func TestOnBlockSkipsOptimisticStoreWhenFinalityMovesDuringNewPayload(t *testing.T) {
 	store, block, run := startOnBlockInsideEL(t, execution_client.PayloadStatusNotValidated, nil)
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: block.Block.ParentRoot})
 
@@ -268,10 +267,7 @@ func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *tes
 
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
-	require.True(t, store.IsRootOptimistic(blockRoot), "an unvalidated payload stays optimistic")
-
-	store.optimisticStore.PruneFinalized(common.HexToHash("0xfeed"), block.Block.Slot, store.blockParent)
-	require.False(t, store.IsRootOptimistic(blockRoot), "finality prunes the entry")
+	require.False(t, store.IsRootOptimistic(blockRoot), "a block that is not imported is not in the optimistic store")
 }
 
 // The VALID result must be published before the admission token is released. Pinning f.mu
@@ -977,20 +973,24 @@ func TestOnBlockUpdatesValidatorsCustodyWithoutForkChoiceLock(t *testing.T) {
 	require.NoError(t, store.OnBlock(context.Background(), block, false, true, false))
 }
 
-// A VALID newPayload says nothing about the beacon block: its payload may build on another
+// A newPayload verdict says nothing about the beacon block: its payload may build on another
 // execution block than the payload of ParentRoot, which only the state transition checks. The
-// optimistic ancestors are validated only once the block passed the state transition.
-func TestOnBlockValidatesOptimisticAncestorsOnlyAfterImport(t *testing.T) {
+// optimistic store is updated only once the block passed the state transition.
+func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		corrupt    bool
-		optimistic bool
+		name             string
+		status           execution_client.PayloadStatus
+		corrupt          bool
+		parentOptimistic bool
+		blockOptimistic  bool
 	}{
-		{name: "imported", optimistic: false},
-		{name: "fails the state transition", corrupt: true, optimistic: true},
+		{name: "VALID, imported", status: execution_client.PayloadStatusValidated},
+		{name: "VALID, fails the state transition", status: execution_client.PayloadStatusValidated, corrupt: true, parentOptimistic: true},
+		{name: "NOT_VALIDATED, imported", status: execution_client.PayloadStatusNotValidated, parentOptimistic: true, blockOptimistic: true},
+		{name: "NOT_VALIDATED, fails the state transition", status: execution_client.PayloadStatusNotValidated, corrupt: true, parentOptimistic: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			engine, _, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+			engine, _, releaseEL := blockingEngine(t, 1, tc.status, nil)
 			close(releaseEL)
 			store, block := buildExAnteStorePendingLast(t, engine)
 			parentRoot := block.Block.ParentRoot
@@ -1000,18 +1000,21 @@ func TestOnBlockValidatesOptimisticAncestorsOnlyAfterImport(t *testing.T) {
 			require.True(t, store.IsRootOptimistic(parentRoot))
 			if tc.corrupt {
 				// The fixture states are pre-merge, so the transition skips the parent hash check.
-				// A broken proposer signature fails the transition after the VALID verdict instead.
+				// A broken proposer signature fails the transition after the EL verdict instead.
 				block.Block.StateRoot = common.HexToHash("0xfeed")
 			}
+			blockRoot, err := block.Block.HashSSZ()
+			require.NoError(t, err)
 
-			err := store.OnBlock(context.Background(), block, true, true, false)
+			err = store.OnBlock(context.Background(), block, true, true, false)
 			if tc.corrupt {
 				require.ErrorContains(t, err, "invalid block signature")
 				requireBlockNotAdded(t, store, block)
 			} else {
 				require.NoError(t, err)
 			}
-			require.Equal(t, tc.optimistic, store.IsRootOptimistic(parentRoot))
+			require.Equal(t, tc.parentOptimistic, store.IsRootOptimistic(parentRoot))
+			require.Equal(t, tc.blockOptimistic, store.IsRootOptimistic(blockRoot))
 		})
 	}
 }

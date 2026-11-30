@@ -26,14 +26,10 @@ type ParentLookup func(blockRoot common.Hash) (parentRoot common.Hash, slot uint
 
 type OptimisticStore interface {
 	AddOptimisticCandidate(blockRoot common.Hash, block *cltypes.BeaconBlock) error
-	// ValidateBlock removes a VALID block and its optimistic ancestors, also when the block itself is not in the store.
-	ValidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock, parentOf ParentLookup)
-	// ValidateChain removes the block and its optimistic ancestors, and keeps the blocks of other forks. parentOf
-	// lets the walk pass ancestors that are not in the store because they were VALID when imported.
+	// ValidateChain removes a VALID block and its optimistic ancestors, and keeps the blocks of other forks.
+	// parentOf lets the walk pass blocks that are not in the store: blocks that were VALID when imported, and
+	// blocks imported without newPayload.
 	ValidateChain(blockRoot common.Hash, parentOf ParentLookup)
-	// PruneFinalized removes the blocks at or below finalizedSlot that the ancestor walk from finalizedRoot
-	// does not reach. A block of another fork above finalizedSlot stays until a later finalized slot passes it.
-	PruneFinalized(finalizedRoot common.Hash, finalizedSlot uint64, parentOf ParentLookup)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
 	IsOptimistic(root common.Hash) bool
 }

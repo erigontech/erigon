@@ -132,15 +132,8 @@ func TestInvalidPayloadKeepsAncestorsOfAnotherExecutionParent(t *testing.T) {
 
 func TestInvalidPayloadInvalidatesAncestorsDroppedFromOptimisticStore(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
-	sibling := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
-	sibling.Block.Slot = 9
-	sibling.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, 9}
-	sibling.Block.Body.ExecutionPayload.BlockNumber = 9
-	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, sibling.Block))
-	// Finalizing the sibling prunes the optimistic roots of the other fork.
-	store.optimisticStore.PruneFinalized(common.Hash{9}, sibling.Block.Slot, store.blockParent)
-	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
-	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+	// The optimistic store is in memory, so after a restart it does not hold 2 and 3.
+	store.optimisticStore = optimistic.NewOptimisticStore()
 	newPayloadErr := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}}
 
 	require.NoError(t, store.invalidateOptimisticAncestorsLocked(newPayloadErr, invalidChildOf3(store)))
@@ -163,32 +156,35 @@ func TestValidPayloadValidatesOptimisticAncestorsPastBlocksNotInStore(t *testing
 	store, graph := invalidAncestorsFixture(t)
 	// 3 (optimistic) <- 4 (in the fork graph, not in the optimistic store) <- 5 (VALID on its first newPayload)
 	addInvalidAncestorsBlock(graph, common.Hash{4}, optimisticAncestorsTestBlock(store, 4, common.Hash{3}))
-	valid := optimisticAncestorsTestBlock(store, 5, common.Hash{4})
+	addInvalidAncestorsBlock(graph, common.Hash{5}, optimisticAncestorsTestBlock(store, 5, common.Hash{4}))
 
-	store.optimisticStore.ValidateBlock(common.Hash{5}, valid.Block, store.blockParent)
+	store.optimisticStore.ValidateChain(common.Hash{5}, store.blockParent)
 
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
 }
 
-func TestOnNewFinalizedPrunesOptimisticRootsOfOtherForks(t *testing.T) {
+func TestOnNewFinalizedKeepsOptimisticRoots(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
-	// 1 <- 2 (optimistic) <- 3 (optimistic, finalized)
-	//   <- side 9 (optimistic, slot 2) <- side 10 (optimistic, slot 40, above the finalized slot 32)
+	// 1 <- 2 (optimistic) <- 3 (optimistic) <- 4 (pruned from the fork graph) <- 5 (optimistic, finalized)
+	//   <- side 9 (optimistic, slot 2)
+	// No payload here has a VALID or INVALID verdict, so finality does not change their status.
+	finalized := optimisticAncestorsTestBlock(store, 5, common.Hash{4})
+	addInvalidAncestorsBlock(graph, common.Hash{5}, finalized)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{5}, finalized.Block))
 	side := optimisticAncestorsTestBlock(store, 2, common.Hash{1})
 	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
 	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
-	sideChild := optimisticAncestorsTestBlock(store, 40, common.Hash{9})
-	addInvalidAncestorsBlock(graph, common.Hash{10}, sideChild)
-	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{10}, sideChild.Block))
 
-	store.onNewFinalized(solid.Checkpoint{Epoch: 1, Root: common.Hash{3}})
+	store.onNewFinalized(solid.Checkpoint{Epoch: 1, Root: common.Hash{5}})
 
-	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{9}))
-	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{10}))
-	// The finalized block and its ancestors keep their status: their payloads are still not validated.
-	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
-	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+	var optimisticRoots []common.Hash
+	for _, root := range []common.Hash{{2}, {3}, {5}, {9}} {
+		if store.optimisticStore.IsOptimistic(root) {
+			optimisticRoots = append(optimisticRoots, root)
+		}
+	}
+	require.Equal(t, []common.Hash{{2}, {3}, {5}, {9}}, optimisticRoots)
 }
 
 func TestInvalidPayloadStopsAtValidatedAncestor(t *testing.T) {
