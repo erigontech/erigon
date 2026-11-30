@@ -732,6 +732,8 @@ func (f *ForkChoiceStore) recordGloasPayloadResultLocked(root common.Hash, paylo
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
+		// Retain the parent link even when INVALID is the first verdict for this payload.
+		f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
 		first := payload.BlockHash
 		if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
 			child := payload.BlockHash

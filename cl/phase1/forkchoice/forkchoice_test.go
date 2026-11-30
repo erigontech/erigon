@@ -113,6 +113,10 @@ func TestHasImportedDescendantAfterInvalidatedGloasPayload(t *testing.T) {
 			store.RecordGloasPayloadResult(root, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
 			require.False(t, store.IsBlockInvalid(root))
 			require.Equal(t, tc.reachable, store.HasImportedDescendantAfter(root, 0))
+			store.verifiedExecutionPayloadHashes.Remove(root)
+			store.eth2Roots.Remove(root)
+			store.executionPayloadStatus.Remove(parentHash)
+			require.Equal(t, tc.reachable, store.HasImportedDescendantAfter(root, 0))
 		})
 	}
 }
@@ -917,7 +921,7 @@ func TestGetHeadOnceReusesCachedHead(t *testing.T) {
 	require.Equal(t, wantHead, head)
 	require.Equal(t, uint64(10), slot)
 	require.Equal(t, map[common.Hash]uint64{root: 17}, store.weights)
-	require.Equal(t, &wantHead, store.selectedHead.Load())
+	require.Equal(t, wantHead, store.selectedHead.Load().ForkChoiceNode)
 }
 
 func TestTryGetHeadNodeDoesNotWaitForStoreLock(t *testing.T) {
@@ -1285,7 +1289,7 @@ func TestGetLightClientUpdatesUsesTheSelectedHead(t *testing.T) {
 	store := &ForkChoiceStore{forkGraph: graph}
 
 	store.GetLightClientUpdates(1, 3)
-	store.selectedHead.Store(&ForkChoiceNode{Root: common.Hash{0x61}})
+	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: common.Hash{0x61}}})
 	store.GetLightClientUpdates(1, 3)
 
 	require.Equal(t, []common.Hash{{}, {0x61}}, graph.lightClientHeads)
@@ -2426,7 +2430,7 @@ func TestHasImportedDescendantAfterFollowsTheServedVariant(t *testing.T) {
 		return store, anchorRoot
 	}
 	serve := func(store *ForkChoiceStore, root common.Hash, status cltypes.PayloadStatus) {
-		store.selectedHead.Store(&ForkChoiceNode{Root: root, PayloadStatus: status})
+		store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: status}})
 	}
 
 	t.Run("served EMPTY, child on an available FULL", func(t *testing.T) {
@@ -2518,16 +2522,59 @@ func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
 	justifiedBlock.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
 	v.graph.headers[root] = v.graph.blocks[root].SignedBeaconBlockHeader().Header
 	v.add(common.Hash{2}, root, 65, true, true)
-	nodes, _ := store.getFilteredNodeTree(root, v.justified, store.Slot())
+	nodes, _, _ := store.getFilteredNodeTree(v.justified, store.Slot())
 	require.NotEmpty(t, nodes)
 
 	store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
-	nodes, _ = store.getFilteredNodeTree(root, v.justified, store.Slot())
+	nodes, _, _ = store.getFilteredNodeTree(v.justified, store.Slot())
 	require.Empty(t, nodes)
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
 	require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
 	require.True(t, store.IsHeadOptimistic())
+}
+
+func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		childViable bool
+		invalidate  bool
+	}{
+		{name: "checkpoint rules alone"},
+		{name: "invalidated branch also fails checkpoint rules", invalidate: true},
+		{name: "invalidation cuts off the last viable child", childViable: true, invalidate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newViabilityTree(t)
+			f, root := v.store, v.justified.Root
+			f.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, f.beaconCfg)
+			var err error
+			f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
+			require.NoError(t, err)
+			bid := v.graph.blocks[root].Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlockHash = common.Hash{11}
+			bid.ParentBlockHash = common.Hash{10}
+			f.unrealizedJustifications.Store(root, solid.Checkpoint{})
+			v.add(common.Hash{2}, root, 65, true, tc.childViable)
+			nodes, _, _ := f.getFilteredNodeTree(v.justified, f.Slot())
+			require.Equal(t, tc.childViable, len(nodes) > 0)
+			if tc.invalidate {
+				f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}, execution_client.PayloadStatusInvalidated, nil)
+			}
+			head, _, err := f.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+			require.Equal(t, tc.childViable, f.IsHeadOptimistic())
+
+			healthyChild := common.Hash{3}
+			v.add(healthyChild, root, 66, false, true)
+			f.invalidateCachedHead()
+			head, _, err = f.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, healthyChild, head.Root)
+			require.False(t, f.IsHeadOptimistic())
+		})
+	}
 }
 
 // A descendant on a branch get_head filters out for its justification does not make the head
@@ -2553,7 +2600,7 @@ func TestHasImportedDescendantAfterSkipsNonViableBranches(t *testing.T) {
 			filtered := store.getFilteredBlockTree(v.justified.Root, v.justified, store.Slot())
 			require.Contains(t, filtered, fullChild)
 			require.Equal(t, tc.viable, filtered[emptyChild] != nil)
-			store.selectedHead.Store(&ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty})
+			store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}})
 			require.Equal(t, tc.lagging, store.HasImportedDescendantAfter(headRoot, 64+store.beaconCfg.SlotsPerEpoch))
 		})
 	}
@@ -2625,7 +2672,7 @@ func TestHasImportedDescendantAfterSkipsABlockViableOnlyThroughAnInvalidatedPayl
 			if tc.invalid {
 				v.graph.invalid = map[common.Hash]bool{c: true}
 			}
-			v.store.selectedHead.Store(&ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty})
+			v.store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}})
 
 			require.Equal(t, tc.lagging, v.store.HasImportedDescendantAfter(headRoot, 64+v.store.beaconCfg.SlotsPerEpoch))
 		})
@@ -2660,7 +2707,7 @@ func TestHasImportedDescendantAfterCountsBothVariantsAfterAPayloadDecisionChange
 	require.True(t, ok)
 	anchorBlock.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xe1}
 	require.Equal(t, cltypes.PayloadStatusEmpty, store.getParentPayloadStatus(child.Block))
-	store.selectedHead.Store(&ForkChoiceNode{Root: anchorRoot, PayloadStatus: cltypes.PayloadStatusFull})
+	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: anchorRoot, PayloadStatus: cltypes.PayloadStatusFull}})
 	require.False(t, store.HasImportedDescendantAfter(anchorRoot, 0))
 
 	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
@@ -2672,7 +2719,7 @@ func TestGetHeadPublishesTheSelectedNode(t *testing.T) {
 	store, _, _ := runEmbeddedPtcVoteBlock(t, clparams.MaxPtcSize, []uint64{42}, []int{0}, false, nil)
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
-	require.Equal(t, &head, store.selectedHead.Load())
+	require.Equal(t, head, store.selectedHead.Load().ForkChoiceNode)
 }
 
 // The case behind the stuck head: a child imported on the FULL variant of a parent whose payload

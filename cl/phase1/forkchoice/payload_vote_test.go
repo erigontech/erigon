@@ -76,6 +76,13 @@ type payloadVoteForkGraph struct {
 	retained           *bool
 }
 
+func (g payloadVoteForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	if g.ForkGraph == nil {
+		return nil, false
+	}
+	return g.ForkGraph.GetBlock(root)
+}
+
 func (g payloadVoteForkGraph) IsBlockRetained(common.Hash) bool {
 	return g.retained == nil || *g.retained
 }
@@ -1000,7 +1007,7 @@ func TestRejectedEnvelopePreservesSiblingAndRejectsLateValidation(t *testing.T) 
 			var err error
 			f.executionPayloadGasLimit, err = lru.New[common.Hash, uint64](2)
 			require.NoError(t, err)
-			f.selectedHead.Store(&ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull})
+			f.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}})
 			f.RejectEnvelope(root)
 			require.Nil(t, f.selectedHead.Load())
 			f.payloadStatusByRoot.Purge()
@@ -1360,8 +1367,10 @@ func TestGloasInvalidationAfterParentBlockPruned(t *testing.T) {
 			f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: validHash})
 			require.Equal(t, !tc.evictBeforeVerdict, f.verifiedExecutionPayloadHashes.Contains(parentRoot))
 			f.verifiedExecutionPayloadHashes.Purge()
+			f.eth2Roots.Purge()
 			f.executionPayloadStatus.Purge()
 			require.ErrorContains(t, f.validateParentPayloadPath(childBlock, false), "parent execution payload is invalid")
+			require.True(t, f.cutOffByInvalidation(childRoot))
 
 			f.queuePrune(childBlock.Slot + 1)
 			f.drainQueuedWork()
@@ -1405,6 +1414,52 @@ func TestGloasPayloadOnInvalidatedParentIsInvalidated(t *testing.T) {
 	status, retained := f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusNotValidated, nil)
 	require.True(t, retained)
 	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+}
+
+func TestGloasInvalidatedFullStaysExcludedAfterCacheEviction(t *testing.T) {
+	for _, firstVerdict := range []bool{true, false} {
+		t.Run(fmt.Sprintf("invalid_first_%t", firstVerdict), func(t *testing.T) {
+			f, _, _ := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			g := newOptimisticTestGraph(f)
+			g.unavailablePayload = new(common.Hash)
+			f.forkGraph = g
+			f.verifiedExecutionPayloadHashes.Resize(1)
+			f.eth2Roots.Resize(1)
+			f.executionPayloadStatus.Resize(1)
+			f.payloadStatusByRoot.Resize(1)
+			root, fullChild, emptyChild := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			payload := &cltypes.Eth1Block{SlotNumber: 1, BlockHash: common.Hash{11}, ParentHash: common.Hash{10}}
+			g.addBlock(root, payload)
+			g.addBlock(fullChild, &cltypes.Eth1Block{SlotNumber: 2, BlockHash: common.Hash{12}, ParentHash: payload.BlockHash}).Block.ParentRoot = root
+			sibling := &cltypes.Eth1Block{SlotNumber: 2, BlockHash: common.Hash{13}, ParentHash: payload.ParentHash}
+			g.addBlock(emptyChild, sibling).Block.ParentRoot = root
+			if !firstVerdict {
+				f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+			}
+			f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: payload.ParentHash})
+			tree := newGloasWeightTree(f)
+			tree.nodes[root] = &gloasWeightNode{directEmpty: 2, children: []common.Hash{fullChild}}
+			tree.nodes[fullChild] = &gloasWeightNode{parentPayloadStatus: cltypes.PayloadStatusFull, directPending: 10}
+			tree.recompute(root)
+			require.EqualValues(t, 2, tree.nodes[root].pendingWeight)
+			f.RecordGloasPayloadResult(emptyChild, sibling, execution_client.PayloadStatusValidated, nil)
+			require.True(t, g.IsBlockRetained(root))
+			require.False(t, f.verifiedExecutionPayloadHashes.Contains(root))
+			require.False(t, f.eth2Roots.Contains(root))
+			tree.recompute(root)
+			require.EqualValues(t, 2, tree.nodes[root].pendingWeight)
+
+			otherBid := common.Hash{4}
+			g.addBlock(otherBid, payload)
+			tree.nodes[otherBid] = &gloasWeightNode{directEmpty: 2, directFull: 10}
+			tree.recompute(otherBid)
+			require.EqualValues(t, 2, tree.nodes[otherBid].pendingWeight)
+
+			f.queuePrune(3)
+			f.drainQueuedWork()
+			require.False(t, f.executionHashMarkedInvalid(payload.BlockHash))
+		})
+	}
 }
 
 func TestGloasInvalidPayloadInvalidatesTrackedDescendants(t *testing.T) {

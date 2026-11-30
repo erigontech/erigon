@@ -120,8 +120,8 @@ type ForkChoiceStore struct {
 	headHash                       common.Hash
 	headSlot                       uint64
 	headPayloadStatus              cltypes.PayloadStatus
-	headIsFallback                 atomic.Bool                    // Gloas get_head found no viable node and fell back to the justified root
-	selectedHead                   atomic.Pointer[ForkChoiceNode] // the head last published, for lock-free readers; nil after a payload decision changes
+	fallbackHead                   *publishedHead
+	selectedHead                   atomic.Pointer[publishedHead] // the head last published, for lock-free readers; nil after a payload decision changes
 	genesisTime                    uint64
 	genesisValidatorsRoot          common.Hash
 	anchorExecutionPayloadBid      *cltypes.ExecutionPayloadBid
@@ -131,7 +131,7 @@ type ForkChoiceStore struct {
 	verifiedExecutionPayload       *lru.Cache[common.Hash, struct{}]
 	verifiedExecutionPayloadHashes *lru.Cache[common.Hash, common.Hash]
 	executionPayloadRoots          map[common.Hash]map[common.Hash]struct{}
-	invalidatedExecutionPayloads   *sync.Map // execution hash -> prior *optimisticPayload, or nil for a cached verdict
+	invalidatedExecutionPayloads   *sync.Map // execution hash -> payload ancestry, or nil for a cached verdict
 	optimisticPayloads             sync.Map  // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
@@ -1224,6 +1224,11 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if f.verifiedExecutionPayloadHashes != nil {
 		executionBlockHash, ok = f.verifiedExecutionPayloadHashes.Get(blockRoot)
 	}
+	if !ok && f.forkGraph != nil {
+		if bid := f.executionPayloadBid(blockRoot); bid != nil {
+			executionBlockHash, ok = bid.BlockHash, true
+		}
+	}
 	if !ok && f.eth2Roots != nil {
 		executionBlockHash, ok = f.eth2Roots.Get(blockRoot)
 	}
@@ -1529,8 +1534,11 @@ func (f *ForkChoiceStore) cutOffByInvalidation(root common.Hash) bool {
 	if block.Version() < clparams.GloasVersion {
 		return f.forkGraph.IsBlockInvalid(root)
 	}
+	if bid := block.Block.Body.GetSignedExecutionPayloadBid(); bid != nil && bid.Message != nil && f.executionHashMarkedInvalid(bid.Message.ParentBlockHash) {
+		return true
+	}
 	parentRoot := block.Block.ParentRoot
-	if !f.forkGraph.IsBlockInvalid(parentRoot) && !f.IsEnvelopeRejected(parentRoot) && !f.payloadExecutionHashInvalidated(parentRoot) {
+	if !f.forkGraph.IsBlockInvalid(parentRoot) && !f.IsEnvelopeRejected(parentRoot) {
 		return false
 	}
 	if parent, ok := f.forkGraph.GetBlock(parentRoot); ok && parent != nil && parent.Version() < clparams.GloasVersion {
@@ -1652,7 +1660,7 @@ func (f *ForkChoiceStore) IsHeadOptimistic() bool {
 	}
 
 	if head := f.selectedHead.Load(); head != nil {
-		return f.headIsFallback.Load() || f.IsNodeOptimistic(*head)
+		return head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
 	}
 	return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
 }
