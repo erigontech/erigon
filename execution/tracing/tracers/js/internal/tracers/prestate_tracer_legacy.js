@@ -52,10 +52,8 @@
 	result: function(ctx, db) {
 		if (this.prestate === null) {
 			this.prestate = {};
-			// If txn is transfer-only, the recipient account
-			// hasn't been populated.
-			this.lookupAccount(ctx.to, db);
 		}
+		this.lookupAccount(ctx.to, db);
 
 		// At this point, we need to deduct the 'value' from the
 		// outer transaction, and move it back to the origin
@@ -76,6 +74,13 @@
 		}
 		// Return the assembled allocations (prestate)
 		return this.prestate;
+	},
+
+	accountRead: function(addr, db) {
+		if (this.prestate === null) {
+			this.prestate = {};
+		}
+		this.lookupAccount(addr, db);
 	},
 
 	// step is invoked for every opcode that the VM executes.

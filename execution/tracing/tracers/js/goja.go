@@ -131,11 +131,12 @@ type jsTracer struct {
 	obj               *goja.Object          // Trace object
 
 	// Methods exposed by tracer
-	result goja.Callable
-	fault  goja.Callable
-	step   goja.Callable
-	enter  goja.Callable
-	exit   goja.Callable
+	result      goja.Callable
+	fault       goja.Callable
+	step        goja.Callable
+	enter       goja.Callable
+	exit        goja.Callable
+	accountRead goja.Callable
 
 	// Underlying structs being passed into JS
 	log         *steplog
@@ -153,8 +154,10 @@ type jsTracer struct {
 // the name of a built-in JS tracer or a Javascript snippet which
 // evaluates to an expression returning an object with certain methods.
 // The methods `result` and `fault` are required to be present.
-// The methods `step`, `enter`, and `exit` are optional, but note that
+// The methods `step`, `enter`, `exit`, and `accountRead` are optional, but note that
 // `enter` and `exit` always go together.
+// accountRead(addr, db) receives a byte-buffer address before a precompile reads
+// that account, after the account access gas is paid.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -199,7 +202,7 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	// ToObject on null/undefined and a getter that throws both panic;
 	// vm.Try returns either as an error.
 	var obj *goja.Object
-	var resultV, faultV, stepV, enterV, exitV, setupV goja.Value
+	var resultV, faultV, stepV, enterV, exitV, accountReadV, setupV goja.Value
 	if ex := vm.Try(func() {
 		obj = ret.ToObject(vm)
 		resultV = obj.Get("result")
@@ -207,6 +210,7 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 		stepV = obj.Get("step")
 		enterV = obj.Get("enter")
 		exitV = obj.Get("exit")
+		accountReadV = obj.Get("accountRead")
 		setupV = obj.Get("setup")
 	}); ex != nil {
 		return nil, ex
@@ -233,6 +237,7 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	t.exit = exit
 	t.result = result
 	t.fault = fault
+	t.accountRead, _ = goja.AssertFunction(accountReadV)
 
 	// Pass in config
 	if setup, ok := goja.AssertFunction(setupV); ok {
@@ -257,16 +262,20 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	t.frameValue = t.frame.setupObject()
 	t.frameResultValue = t.frameResult.setupObject()
 	t.logValue = t.log.setupObject()
+	hooks := &tracing.Hooks{
+		OnTxStart:           t.OnTxStart,
+		OnSystemCallStartV2: t.OnSystemCallStartV2,
+		OnTxEndV2:           t.OnTxEndV2,
+		OnEnterV2:           t.OnEnterV2,
+		OnExitV2:            t.OnExitV2,
+		OnOpcodeV2:          t.OnOpcodeV2,
+		OnFaultV2:           t.OnFaultV2,
+	}
+	if t.accountRead != nil {
+		hooks.OnAccountRead = t.OnAccountRead
+	}
 	return &tracers.Tracer{
-		Hooks: &tracing.Hooks{
-			OnTxStart:           t.OnTxStart,
-			OnSystemCallStartV2: t.OnSystemCallStartV2,
-			OnTxEndV2:           t.OnTxEndV2,
-			OnEnterV2:           t.OnEnterV2,
-			OnExitV2:            t.OnExitV2,
-			OnOpcodeV2:          t.OnOpcodeV2,
-			OnFaultV2:           t.OnFaultV2,
-		},
+		Hooks:     hooks,
 		GetResult: t.GetResult,
 		Stop:      t.Stop,
 	}, nil
@@ -378,6 +387,21 @@ func (t *jsTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.Md
 	log.err = err
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
 		t.onError("step", err)
+	}
+}
+
+func (t *jsTracer) OnAccountRead(addr accounts.Address) {
+	if t.err != nil {
+		return
+	}
+	address := addr.Value()
+	value, err := t.toBuf(t.vm, address[:])
+	if err != nil {
+		t.onError("accountRead", err)
+		return
+	}
+	if _, err := t.accountRead(t.obj, value, t.dbValue); err != nil {
+		t.onError("accountRead", err)
 	}
 }
 
