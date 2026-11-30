@@ -234,14 +234,17 @@ func TestSealLandingAfterTheNextAssembleIsNotServed(t *testing.T) {
 // sealed block's state and transaction numbering must not survive into the replacement or the blocks after it.
 func TestAnotherBuildersBlockReplacesTheOneThisNodeSealed(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		opts       []execmoduletester.Option
-		ownWasHead bool
+		name         string
+		opts         []execmoduletester.Option
+		ownWasHead   bool
+		openedBefore bool
 	}{
-		{"txn ids allocated", nil, false},
-		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, false},
-		{"own block was head, txn ids allocated", nil, true},
-		{"own block was head, txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, true},
+		{"txn ids allocated", nil, false, false},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, false, false},
+		{"own block was head, txn ids allocated", nil, true, false},
+		{"own block was head, txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, true, false},
+		{"successor opened before it became head", nil, true, true},
+		{"successor opened before it became head, txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, err := crypto.GenerateKey()
@@ -261,11 +264,16 @@ func TestAnotherBuildersBlockReplacesTheOneThisNodeSealed(t *testing.T) {
 			a.preExec(ownIn, 1, 2)
 			a.preExecTo(ownIn, common.Address{0xfe}, 3)
 			orphan := a.seal(own, 3)
+			_, nextIn := a.attrs(orphan, orphan.Time+2)
+			if tc.openedBefore {
+				a.preExec(nextIn, 4)
+			}
 			if tc.ownWasHead {
 				a.adopt(orphan)
 			}
-			_, nextIn := a.attrs(orphan, orphan.Time+2)
-			a.preExec(nextIn, 4)
+			if !tc.openedBefore {
+				a.preExec(nextIn, 4)
+			}
 
 			empty, _ := b.attrs(head, head.Time+4)
 			replacement := b.sealBlock(empty, 0)
@@ -704,6 +712,96 @@ func TestTheNextBlockThisNodeBuildsAfterItsSealedBlockLostIsValidEverywhere(t *t
 			vr, err := validateChain(b.ctx, b.m.ExecModule, next)
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+		})
+	}
+}
+
+// The same replacement when this node's block was re-opened under corrected attributes before it sealed.
+func TestAnotherBuildersBlockReplacesAReopenedBlockThisNodeMadeHead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+		{"parallel execution", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			_, firstIn := a.attrs(head, head.Time+2)
+			a.preExec(firstIn, 0, 1)
+			corrected, _ := a.attrs(head, head.Time+4)
+			require.NoError(t, a.m.ExecModule.ReconcileAttrs(a.ctx, corrected))
+			own := a.seal(corrected, 2)
+			a.adopt(own)
+
+			theirs, theirsIn := b.attrs(head, head.Time+6)
+			b.preExec(theirsIn, 0)
+			replacement := b.sealBlock(theirs, 1)
+			b.adopt(replacement.Header())
+			after, afterIn := b.attrs(replacement.Header(), replacement.Time()+2)
+			b.preExec(afterIn, 1)
+			next := b.sealBlock(after, 1)
+			b.adopt(next.Header())
+
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{replacement, next})
+			require.NoError(t, err)
+			a.adoptBlock(replacement)
+			a.adoptBlock(next)
+		})
+	}
+}
+
+// This node sealed and made head several blocks in a row, opening each successor at its seal, and the chain then
+// replaces the last of them: unwinding it removes its writes, so the chain's next block validates.
+func TestTheLastOfSeveralBlocksThisNodeMadeHeadIsReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+		{"parallel execution", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			parent, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			params, in := a.attrs(parent, parent.Time+2)
+			a.preExec(in, 0)
+			var own []*types.Block
+			for n := uint64(1); n <= 3; n++ {
+				block := a.sealBlock(params, 1)
+				own = append(own, block)
+				params, in = a.attrs(block.Header(), block.Time()+2)
+				a.preExec(in, n)
+				a.adopt(block.Header())
+			}
+			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, own[:2]))
+
+			replacedParams, replacedIn := b.attrs(own[1].Header(), own[1].Time()+4)
+			b.preExecTo(replacedIn, common.Address{0xee}, 2)
+			replacement := b.sealBlock(replacedParams, 1)
+			b.adopt(replacement.Header())
+			nextParams, nextIn := b.attrs(replacement.Header(), replacement.Time()+2)
+			b.preExecTo(nextIn, common.Address{0xee}, 3)
+			next := b.sealBlock(nextParams, 1)
+			b.adopt(next.Header())
+
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{replacement, next})
+			require.NoError(t, err)
+			a.adoptBlock(replacement)
+			a.adoptBlock(next)
 		})
 	}
 }
