@@ -110,6 +110,7 @@ func TestValidatorVotesKeepEveryEpochTheGossipWindowAdmits(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		denebEpoch uint64
+		slotRange  uint64
 		oldSlot    uint64
 		newSlot    uint64
 		nowSlot    uint64
@@ -117,6 +118,7 @@ func TestValidatorVotesKeepEveryEpochTheGossipWindowAdmits(t *testing.T) {
 	}{
 		{name: "deneb past disparity", oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: disparity},
 		{name: "deneb future disparity", oldSlot: 288, newSlot: 352, nowSlot: 352, nowOffset: -disparity},
+		{name: "deneb range shorter than an epoch", slotRange: 31, oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: -disparity},
 		{name: "capella past disparity", denebEpoch: farFuture, oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: disparity},
 		{name: "capella future disparity", denebEpoch: farFuture, oldSlot: 319, newSlot: 352, nowSlot: 352, nowOffset: -disparity},
 	} {
@@ -130,13 +132,16 @@ func TestValidatorVotesKeepEveryEpochTheGossipWindowAdmits(t *testing.T) {
 			cfg.FuluForkEpoch = farFuture
 			cfg.GloasForkEpoch = farFuture
 			clock := clockAtSlot(&cfg, tc.nowSlot, tc.nowOffset)
-			netCfg := aggregateTestNetworkConfig
-			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.oldSlot))
-			require.True(t, inGossipSlotWindow(&cfg, netCfg, clock, tc.newSlot))
+			netCfg := *aggregateTestNetworkConfig
+			if tc.slotRange != 0 {
+				netCfg.AttestationPropagationSlotRange = tc.slotRange
+			}
+			require.True(t, inGossipSlotWindow(&cfg, &netCfg, clock, tc.oldSlot))
+			require.True(t, inGossipSlotWindow(&cfg, &netCfg, clock, tc.newSlot))
 			oldEpoch, newEpoch := tc.oldSlot/cfg.SlotsPerEpoch, tc.newSlot/cfg.SlotsPerEpoch
 			require.Equal(t, oldEpoch+2, newEpoch)
 
-			votes := newValidatorVotes(validatorVoteEpochs(&cfg, netCfg))
+			votes := newValidatorVotes(validatorVoteEpochs(&cfg, &netCfg))
 			require.True(t, votes.claim(1, newEpoch))
 			require.True(t, votes.claim(2, oldEpoch))
 		})

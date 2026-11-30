@@ -1398,17 +1398,24 @@ func TestAggregateAndProofElectraRejectIndexNot0(t *testing.T) {
 	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 999999 // Far in the future, so we stay in Fulu
 
-	agg, s := getAggregateAndProofAndStateForVersion(t, clparams.ElectraVersion)
+	// The REJECT comes before the slot checks in the spec, so an aggregate outside the gossip window is rejected too.
+	for _, slotDelta := range []uint64{0, 2} {
+		agg, s := getAggregateAndProofAndStateForVersion(t, clparams.ElectraVersion)
 
-	// Set CommitteeIndex to 1 (invalid for Electra/Fulu, must be 0)
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex = 1
+		// Set CommitteeIndex to 1 (invalid for Electra/Fulu, must be 0)
+		agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex = 1
+		agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot += slotDelta
 
-	aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
-	require.NoError(t, sd.OnHeadState(s))
+		aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
+		require.NoError(t, sd.OnHeadState(s))
+		impl := aggService.(*aggregateAndProofServiceImpl)
+		require.Equal(t, slotDelta == 0, inGossipSlotWindow(&cfg, impl.netCfg, impl.ethClock, s.Slot()+slotDelta))
 
-	err := aggService.ProcessMessage(context.Background(), nil, agg)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid committee_index in aggregate and proof")
+		err := aggService.ProcessMessage(context.Background(), nil, agg)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrIgnore)
+		require.Contains(t, err.Error(), "invalid committee_index in aggregate and proof")
+	}
 }
 
 func aggregationBitsWithLength(length int, trailingSet bool, limit int) *solid.BitList {
@@ -1710,10 +1717,6 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 			committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
 			require.NoError(t, err)
 			agg.SignedAggregateAndProof.Message.AggregatorIndex = committee[0]
-			if tc.ignored {
-				// The window runs before the fork digest check, so a wrong digest must not change the outcome.
-				agg.SetTopicForkDigest(common.Bytes4{0xde, 0xad, 0xbe, 0xef})
-			}
 
 			err = aggService.ProcessMessage(context.Background(), nil, agg)
 			if !tc.ignored {

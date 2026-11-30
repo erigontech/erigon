@@ -31,11 +31,12 @@ type validatorVotes struct {
 	epochs   uint64
 }
 
-// validatorVoteEpochs is the most target epochs that the gossip window can admit at one instant: the slots of the
-// propagation range plus one slot for MAXIMUM_GOSSIP_CLOCK_DISPARITY. The disparity is shorter than half a slot, so it
-// widens the window at one end or the other, never both.
+// validatorVoteEpochs is the most target epochs that the gossip window can admit at one instant. Before Deneb that is
+// the slots of the propagation range plus one slot for MAXIMUM_GOSSIP_CLOCK_DISPARITY; the disparity is shorter than
+// half a slot, so it widens the window at one end or the other, never both. From Deneb the window is the previous and
+// the current epoch, and the disparity at an epoch boundary adds a third, whatever the range.
 func validatorVoteEpochs(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig) uint64 {
-	return (netCfg.AttestationPropagationSlotRange+beaconCfg.SlotsPerEpoch)/beaconCfg.SlotsPerEpoch + 1
+	return max(3, (netCfg.AttestationPropagationSlotRange+beaconCfg.SlotsPerEpoch)/beaconCfg.SlotsPerEpoch+1)
 }
 
 func newValidatorVotes(epochs uint64) *validatorVotes {

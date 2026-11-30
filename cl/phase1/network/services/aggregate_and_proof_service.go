@@ -208,9 +208,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	target := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Target
 	slot := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Slot
 	committeeIndex := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex
-	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
-		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
-	}
 
 	epoch := slot / a.beaconCfg.SlotsPerEpoch
 	clversion := a.beaconCfg.GetCurrentStateVersion(epoch)
@@ -249,6 +246,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			}
 		}
 		committeeIndex = uint64(indices[0])
+	}
+	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
+	// the committee.
+	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
+		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	}
 
 	var (
