@@ -138,7 +138,7 @@ type execRange struct {
 type execV3Outcome struct {
 	applyTx               kv.TemporalRwTx
 	lastCommittedBlockNum uint64
-	verdict               *blockVerdict
+	verdict               *RejectedBlockError
 	exhausted             *ErrLoopExhausted
 }
 
@@ -283,7 +283,7 @@ func ExecV3(ctx context.Context,
 		return finalizeExecV3Outcome(out, execErr)
 	}
 	if out.verdict != nil {
-		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.err, logger)
+		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.Err, logger)
 		return out, nil
 	}
 

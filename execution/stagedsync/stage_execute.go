@@ -522,21 +522,21 @@ func savesExecProgress(execErr error, out execV3Outcome) bool {
 // renderExecOutcome gives operational errors priority over block verdicts and
 // block verdicts priority over a resumable batch boundary. Only a wrong trie
 // root outside the initial cycle and fork validation can schedule a binary-search
-// unwind to locate the bad block. Other verdicts return to the caller with the
-// rejected block's hash when known.
+// unwind to locate the bad block. For other verdicts, return a RejectedBlockError
+// only when the hash identifies the block for recovery.
 func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s *StageState, u Unwinder, logger log.Logger) error {
 	if execErr != nil {
 		return execErr
 	}
 
 	if v := out.verdict; v != nil {
-		if !s.CurrentSyncCycle.IsInitialCycle && errors.Is(v.err, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
-			return handleIncorrectRootHashError(v.blockNum, v.blockHash, out.applyTx, cfg, s, logger, u)
+		if !s.CurrentSyncCycle.IsInitialCycle && errors.Is(v, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
+			return handleIncorrectRootHashError(v.Number, v.Hash, out.applyTx, cfg, s, logger, u)
 		}
-		if v.blockHash != (common.Hash{}) {
-			return &RejectedBlockError{Number: v.blockNum, Hash: v.blockHash, Err: v.err}
+		if v.Hash == (common.Hash{}) {
+			return v.Err
 		}
-		return v.err
+		return v
 	}
 
 	if out.exhausted != nil {
