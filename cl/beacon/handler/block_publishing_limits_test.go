@@ -288,18 +288,45 @@ func TestReadBoundedBodyReturnsTruncationError(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
-func TestReadBoundedBodySmallBodyAllocatesLittle(t *testing.T) {
-	body := []byte("{}")
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", nil)
-	req.ContentLength = int64(len(body))
-	res := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			req.Body = io.NopCloser(bytes.NewReader(body))
-			if _, err := readBoundedBody(req, 1<<20); err != nil {
-				b.Fatal(err)
+type readRecorder struct {
+	r       io.Reader
+	first   []byte
+	largest int
+}
+
+func (f *readRecorder) Read(p []byte) (int, error) {
+	if f.first == nil {
+		f.first = p
+	}
+	f.largest = max(f.largest, len(p))
+	return f.r.Read(p)
+}
+
+func TestReadBoundedBodyChunkSizes(t *testing.T) {
+	small := []byte("{}")
+	large := make([]byte, 4<<20)
+	for _, tc := range []struct {
+		name          string
+		body          []byte
+		contentLength int64
+	}{
+		{"chunked small", small, -1},
+		{"known small", small, int64(len(small))},
+		{"chunked large", large, -1},
+		{"known large", large, int64(len(large))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &readRecorder{r: bytes.NewReader(tc.body)}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", rec)
+			req.ContentLength = tc.contentLength
+			out, err := readBoundedBody(req, 10<<20)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, out)
+			require.LessOrEqual(t, len(rec.first), 512)
+			require.LessOrEqual(t, rec.largest, 1<<20)
+			if len(tc.body) < 512 {
+				require.Same(t, &rec.first[0], &out[0], "a small body must be returned without a copy")
 			}
-		}
-	})
-	require.Less(t, res.AllocedBytesPerOp(), int64(1<<10))
+		})
+	}
 }

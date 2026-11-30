@@ -2994,15 +2994,13 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	// Fixed chunks, not io.ReadAll: its regrowth of large slices allocates about 5x the body.
+	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
+	// 1 MiB, and a body over the limit is never joined.
 	body := io.LimitReader(r.Body, limit+1)
+	size := 512
 	var chunks [][]byte
 	var n int64
-	first := int64(1 << 20)
-	if r.ContentLength >= 0 && r.ContentLength < first {
-		first = r.ContentLength + 1 // +1 so io.EOF arrives without a second chunk
-	}
-	c := make([]byte, 0, first)
+	c := make([]byte, 0, size)
 	for {
 		k, err := body.Read(c[len(c):cap(c)])
 		c = c[:len(c)+k]
@@ -3015,14 +3013,17 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 		}
 		if len(c) == cap(c) {
 			chunks = append(chunks, c)
-			c = make([]byte, 0, 1<<20)
+			size = min(size+size/2, 1<<20)
+			c = make([]byte, 0, size)
 		}
 	}
-	chunks = append(chunks, c)
 	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	return bytes.Join(chunks, nil), nil
+	if len(chunks) == 0 {
+		return c, nil
+	}
+	return bytes.Join(append(chunks, c), nil), nil
 }
 
 func (a *ApiHandler) broadcastBlockWithIntegrationWait(ctx context.Context, blk *cltypes.SignedBeaconBlock, validation BlockPublishingValidation, waitForIntegration bool) error {
