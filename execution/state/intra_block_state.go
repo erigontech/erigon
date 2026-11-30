@@ -709,6 +709,11 @@ func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *acco
 		if nonce != 0 {
 			return false, nil
 		}
+		balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
+		if err != nil {
+			return false, err
+		}
+		return balance.IsZero() && codeHash == accounts.EmptyCodeHash, nil
 	}
 	balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
 	if err != nil {

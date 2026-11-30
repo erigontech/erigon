@@ -24,29 +24,30 @@ import (
 
 var parallelHub = common.HexToAddress("0x00000000000000000000000000000000000000d3")
 
+type hubCreditCase struct {
+	name        string
+	code        []byte
+	balance     uint64
+	nonce       uint64
+	coinbase    bool
+	feeFirst    bool
+	direct      bool
+	laterReader bool
+	beneficiary *common.Address
+}
+
 func TestParallelHubCreditMatchesSerial(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		code        []byte
-		balance     uint64
-		coinbase    bool
-		nonce       uint64
-		feeFirst    bool
-		direct      bool
-		laterReader bool
-	}{
-		{"credit", []byte{0x00}, 120, false, 0, false, false, true},
-		{"top-level", []byte{0x60, 0x00, 0x50, 0x00}, 120, false, 0, false, true, false},
-		{"observed", []byte{0x47, 0x5f, 0x55, 0x00}, 120, false, 0, false, false, false},
-		{"reverted", []byte{0x5f, 0x5f, 0xfd}, 100, false, 0, false, false, false},
-		{"coinbase", []byte{0x00}, 120, true, 0, false, false, true},
-		{"coinbase-eoa", nil, 120, true, 1, false, false, false},
-		{"coinbase-eoa-zero-nonce", nil, 120, true, 0, false, false, false},
-		{"coinbase-after-fee", []byte{0x00}, 119, true, 0, true, false, false},
+	for _, tc := range []hubCreditCase{
+		{name: "credit", code: []byte{0x00}, balance: 120, laterReader: true},
+		{name: "top-level", code: []byte{0x60, 0x00, 0x50, 0x00}, balance: 120, direct: true},
+		{name: "observed", code: []byte{0x47, 0x5f, 0x55, 0x00}, balance: 120},
+		{name: "reverted", code: []byte{0x5f, 0x5f, 0xfd}, balance: 100},
+		{name: "coinbase", code: []byte{0x00}, balance: 120, coinbase: true, laterReader: true},
+		{name: "coinbase-eoa", balance: 120, coinbase: true, nonce: 1},
+		{name: "coinbase-eoa-zero-nonce", balance: 120, coinbase: true},
+		{name: "coinbase-after-fee", code: []byte{0x00}, balance: 119, coinbase: true, feeFirst: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkParallelHubCredit(t, tc.code, tc.balance, tc.coinbase, tc.nonce, tc.feeFirst, tc.direct, tc.laterReader, nil)
-		})
+		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc) })
 	}
 }
 
@@ -82,43 +83,44 @@ func TestParallelHubCreditReadByLaterTxMatchesSerial(t *testing.T) {
 	}
 }
 
-func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64, coinbase bool, nonce uint64, feeFirst, direct, laterReader bool, beneficiary *common.Address) {
+func checkParallelHubCredit(t *testing.T, tc hubCreditCase) {
 	t.Helper()
 	n := 20
-	if laterReader {
+	if tc.laterReader {
 		n++
 	}
-	alloc := types.GenesisAlloc{parallelHub: {Balance: big.NewInt(100), Code: hubCode, Nonce: nonce}}
-	if beneficiary != nil {
-		alloc[*beneficiary] = types.GenesisAccount{Balance: big.NewInt(1), Nonce: 1}
+	alloc := types.GenesisAlloc{parallelHub: {Balance: big.NewInt(100), Code: tc.code, Nonce: tc.nonce}}
+	if tc.beneficiary != nil {
+		alloc[*tc.beneficiary] = types.GenesisAccount{Balance: big.NewInt(1), Nonce: 1}
 	}
 	keys, routers := addParallelSenders(t, alloc, n, func(i int) []byte {
-		if feeFirst && i == 0 {
+		if tc.feeFirst && i == 0 {
 			return []byte{0x00}
 		}
-		if laterReader && i == n-1 {
+		if tc.laterReader && i == n-1 {
 			code := append([]byte{0x73}, parallelHub[:]...)
 			return append(code, 0x31, 0x5f, 0x55, 0x00)
 		}
 		return hubCreditCode()
 	})
 	m, blocks := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
-		if coinbase {
+		if tc.coinbase {
 			b.SetCoinbase(parallelHub)
 		}
 		for i := range n {
 			destination, value := routers[i], uint256.NewInt(0)
-			if direct {
+			if tc.direct {
 				destination, value = parallelHub, uint256.NewInt(1)
 			}
 			addSignedTx(t, b, signer, keys[i], destination, value)
 		}
 	})
+	expectedBalance := tc.balance
 	observedBalance := expectedBalance
-	if coinbase {
+	if tc.coinbase {
 		tip := 10_000_000_000 - blocks.Blocks[0].BaseFee().Uint64()
 		expectedBalance += tip * blocks.Blocks[0].GasUsed()
-		if laterReader {
+		if tc.laterReader {
 			observedBalance += tip * blocks.Receipts[0][n-2].CumulativeGasUsed
 		}
 	}
@@ -127,14 +129,14 @@ func checkParallelHubCredit(t *testing.T, hubCode []byte, expectedBalance uint64
 		require.NoError(t, err)
 		require.NotNil(t, account)
 		require.Equal(t, expectedBalance, account.Balance.Uint64())
-		if laterReader {
+		if tc.laterReader {
 			balance, found, err := m.NewStateReader(tx).ReadAccountStorage(accounts.InternAddress(routers[n-1]), accounts.InternKey(common.Hash{}))
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Equal(t, *uint256.NewInt(observedBalance), balance)
 		}
-		if beneficiary != nil {
-			beneficiaryAccount, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(*beneficiary))
+		if tc.beneficiary != nil {
+			beneficiaryAccount, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(*tc.beneficiary))
 			require.NoError(t, err)
 			require.NotNil(t, beneficiaryAccount)
 			require.Equal(t, uint64(121), beneficiaryAccount.Balance.Uint64())
@@ -147,7 +149,7 @@ func TestParallelDeferredCreditSelfdestructMatchesSerial(t *testing.T) {
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f001")
 	code := append([]byte{0x73}, beneficiary[:]...)
 	code = append(code, 0xff)
-	checkParallelHubCredit(t, code, 0, false, 0, false, false, false, &beneficiary)
+	checkParallelHubCredit(t, hubCreditCase{code: code, beneficiary: &beneficiary})
 }
 
 func hubCreditCode() []byte {
