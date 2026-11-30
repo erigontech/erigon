@@ -436,3 +436,139 @@ func TestAnotherBuildersBlockIsImportedWithoutWaitingForThisNodesBuild(t *testin
 		})
 	}
 }
+
+// Three builders' blocks at one height: this node sealed its own, validated a second, and the chain chooses a third
+// whose newPayload never completed, so the fork choice executes it from the parent's state.
+func TestTheChainChoosesAThirdSiblingThisNodeNeverValidated(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			c := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			own, ownIn := a.attrs(head, head.Time+2)
+			a.preExec(ownIn, 0, 1)
+			sealed := a.seal(own, 2)
+			_, nextIn := a.attrs(sealed, sealed.Time+2)
+			a.preExec(nextIn, 2)
+
+			second, secondIn := b.attrs(head, head.Time+4)
+			b.preExecTo(secondIn, common.Address{0xbb}, 0)
+			validated := b.sealBlock(second, 1)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{validated})
+			require.NoError(t, err)
+			vr, err := validateChain(a.ctx, a.m.ExecModule, validated)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+
+			third, thirdIn := c.attrs(head, head.Time+6)
+			c.preExecTo(thirdIn, common.Address{0xcc}, 0)
+			chosen := c.sealBlock(third, 1)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+			require.NoError(t, err)
+			ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, chosen.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+
+			after, afterIn := a.attrs(chosen.Header(), chosen.Time()+2)
+			a.preExec(afterIn, 1)
+			a.adopt(a.seal(after, 1))
+		})
+	}
+}
+
+// The chain chooses another builder's block at the height this node sealed and opened the next on, without a
+// newPayload for it completing first.
+func TestTheChainChoosesASiblingThisNodeNeverValidatedOverItsOwnSealedBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			c := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			own, ownIn := a.attrs(head, head.Time+2)
+			a.preExec(ownIn, 0, 1)
+			sealed := a.seal(own, 2)
+			_, nextIn := a.attrs(sealed, sealed.Time+2)
+			a.preExec(nextIn, 2)
+
+			third, thirdIn := c.attrs(head, head.Time+6)
+			c.preExecTo(thirdIn, common.Address{0xcc}, 0)
+			chosen := c.sealBlock(third, 1)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+			require.NoError(t, err)
+			ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, chosen.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+
+			after, afterIn := a.attrs(chosen.Header(), chosen.Time()+2)
+			a.preExec(afterIn, 1)
+			a.adopt(a.seal(after, 1))
+		})
+	}
+}
+
+// The same over a parent this node sealed and made head, with the foreign block leaving the open block's sender alone:
+// the open block's state must not reach the chain.
+func TestAnotherBuildersBlockOverThisNodesSealedParentKeepsTheOpenBlockOut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			const bound = 200 * time.Millisecond
+			a := newOrphanHarnessFor(t, key, append(tc.opts, execmoduletester.WithPreExecSealWait(bound))...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			genesis, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			firstParams, firstIn := a.attrs(genesis, genesis.Time+2)
+			a.preExec(firstIn, 0)
+			first := a.sealBlock(firstParams, 1)
+			a.adopt(first.Header())
+			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first}))
+
+			_, ownIn := a.attrs(first.Header(), first.Time()+2)
+			a.preExec(ownIn, 1, 2)
+
+			theirs, _ := b.attrs(first.Header(), first.Time()+2)
+			block := b.sealBlock(theirs, 0)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{block})
+			require.NoError(t, err)
+			vr, err := validateChain(a.ctx, a.m.ExecModule, block)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+			ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, block.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+
+			after, afterIn := a.attrs(block.Header(), block.Time()+2)
+			a.preExec(afterIn, 1)
+			a.adopt(a.seal(after, 1))
+		})
+	}
+}
