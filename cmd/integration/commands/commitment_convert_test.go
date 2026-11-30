@@ -289,10 +289,10 @@ func TestCommitmentBranchStopsProfilingOnError(t *testing.T) {
 }
 
 func TestCommitmentConvertReturnsErrors(t *testing.T) {
-	enabled := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
 	unsetCommitmentV3Env(t)
 	t.Cleanup(func() {
-		convertSqueeze, convertNibblesV2, convertRestore, convertContinue, convertV3, statecfg.ExperimentalCommitmentV3 = false, false, false, false, false, enabled
+		convertSqueeze, convertNibblesV2, convertRestore, convertContinue, convertV3 = false, false, false, false, false
 		convertNoDomain, convertNoHistory = false, false
 		cmdCommitmentConvert.Flags().Lookup("squeeze").Changed = false
 		cmdCommitmentConvert.Flags().Lookup("nibbles.v2").Changed = false
