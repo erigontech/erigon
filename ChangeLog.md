@@ -63,7 +63,7 @@
 
 - caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed, and `Status` and `MetaData` with trailing bytes are rejected (#27014) — by @lystopad
 - caplin: each req/resp response chunk is checked against the largest size of the requested item before it is decompressed, and a peer that sends a longer chunk is banned (#27012) — by @lystopad. Reported by @tcp-raw
-- caplin: the `beacon_block` gossip topic has no per-peer rate limit, so a peer can no longer make the node drop honest copies of a block as duplicates (#27020) — by @lystopad. Reported by @DicksonWu654
+- caplin: the per-peer limiter on the `beacon_block` gossip topic is removed. It could ignore a block after gossipsub marked it as seen, so copies from other peers were dropped as duplicates (#27020) — by @DicksonWu654, @lystopad
 
 ---
 

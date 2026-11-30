@@ -1,18 +1,29 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
 package registry
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
-	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/metrics"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
@@ -25,382 +36,113 @@ import (
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
-	"github.com/erigontech/erigon/cl/utils"
+	service_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
-const acceptedBlockSlot = 100
-
-type blockRateLimitService struct {
-	beaconConfig *clparams.BeaconChainConfig
-	decoded      atomic.Int64
-	ignored      atomic.Int64
-	accepted     atomic.Int64
-}
-
-func (s *blockRateLimitService) Names() []string {
-	return []string{clgossip.TopicNameBeaconBlock}
-}
-
-func (s *blockRateLimitService) DecodeGossipMessage(_ peer.ID, data []byte, version clparams.StateVersion) (*cltypes.SignedBeaconBlock, error) {
-	s.decoded.Add(1)
-	block := cltypes.NewSignedBeaconBlock(s.beaconConfig, version)
-	if err := block.DecodeSSZStrict(data, int(version)); err != nil {
-		return nil, err
-	}
-	return block, nil
-}
-
-func (s *blockRateLimitService) ProcessMessage(_ context.Context, _ *uint64, block *cltypes.SignedBeaconBlock) error {
-	if block.Block.Slot < acceptedBlockSlot {
-		s.ignored.Add(1)
-		return fmt.Errorf("%w: block slot %d is finalized", services.ErrIgnore, block.Block.Slot)
-	}
-	s.accepted.Add(1)
-	return nil
-}
-
-func (*blockRateLimitService) ValidateGossip(context.Context, *cltypes.SignedBeaconBlock) error {
-	return nil
-}
-
-func (*blockRateLimitService) CommitGossipReservation(*cltypes.SignedBeaconBlock) {}
-
-func (*blockRateLimitService) ReleaseGossipReservation(*cltypes.SignedBeaconBlock) {}
-
-func (*blockRateLimitService) ScheduleBlockForLaterProcessing(*cltypes.SignedBeaconBlock) {}
-
-func (*blockRateLimitService) SchedulePublishedBlockForLaterProcessing(*cltypes.SignedBeaconBlock, func(context.Context) error) services.PublishedBlockJob {
-	return nil
-}
-
-type emptyGossipService[T any] struct{}
-
-func (emptyGossipService[T]) Names() []string {
-	return nil
-}
-
-func (emptyGossipService[T]) DecodeGossipMessage(peer.ID, []byte, clparams.StateVersion) (T, error) {
-	var value T
-	return value, nil
-}
-
-func (emptyGossipService[T]) ProcessMessage(context.Context, *uint64, T) error {
-	return nil
-}
-
-type emptySyncCommitteeService struct {
-	emptyGossipService[*services.SyncCommitteeMessageForGossip]
-}
-
-func (emptySyncCommitteeService) MarkPublished(uint64, uint64, uint64, common.Hash, common.Bytes96) {}
-
-type emptyDataColumnSidecarService struct {
-	emptyGossipService[*cltypes.DataColumnSidecar]
-}
-
-func (emptyDataColumnSidecarService) PublishColumns(context.Context, []*cltypes.DataColumnSidecar) {}
-
-func (emptyDataColumnSidecarService) ClaimColumns([]*cltypes.DataColumnSidecar) func(context.Context) {
-	return nil
-}
-
-type emptyPayloadAttestationService struct {
-	emptyGossipService[*cltypes.PayloadAttestationMessage]
-}
-
-func (emptyPayloadAttestationService) ProcessRESTMessage(context.Context, *cltypes.PayloadAttestationMessage, func() error) error {
-	return nil
-}
-
-type blockTrace struct {
-	events chan blockTraceEvent
-}
-
-type blockTraceEvent struct {
-	kind   pubsubpb.TraceEvent_Type
-	id     string
-	from   peer.ID
-	reason string
-}
-
-func (trace *blockTrace) Trace(event *pubsubpb.TraceEvent) {
-	record := blockTraceEvent{kind: event.GetType()}
-	switch event.GetType() {
-	case pubsubpb.TraceEvent_REJECT_MESSAGE:
-		record.id = string(event.GetRejectMessage().GetMessageID())
-		record.from = peer.ID(event.GetRejectMessage().GetReceivedFrom())
-		record.reason = event.GetRejectMessage().GetReason()
-	case pubsubpb.TraceEvent_DUPLICATE_MESSAGE:
-		record.id = string(event.GetDuplicateMessage().GetMessageID())
-		record.from = peer.ID(event.GetDuplicateMessage().GetReceivedFrom())
-	case pubsubpb.TraceEvent_DELIVER_MESSAGE:
-		record.id = string(event.GetDeliverMessage().GetMessageID())
-		record.from = peer.ID(event.GetDeliverMessage().GetReceivedFrom())
-	default:
-		return
-	}
-	select {
-	case trace.events <- record:
-	default:
-	}
-}
-
-func (trace *blockTrace) waitFor(t *testing.T, id string, from peer.ID, eventTypes ...pubsubpb.TraceEvent_Type) blockTraceEvent {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for {
-		select {
-		case event := <-trace.events:
-			if event.id == id && event.from == from && slices.Contains(eventTypes, event.kind) {
-				return event
-			}
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for message %x from %s with event type in %v", []byte(id), from, eventTypes)
-		}
-	}
-}
-
-// graftTrace reports when the peer adds the victim to its mesh, so a publish reaches the victim.
-type graftTrace struct {
-	grafted chan struct{}
-}
-
-func (trace *graftTrace) Trace(event *pubsubpb.TraceEvent) {
-	if event.GetType() == pubsubpb.TraceEvent_GRAFT {
-		select {
-		case trace.grafted <- struct{}{}:
-		default:
-		}
-	}
-}
-
-type blockGossipNetwork struct {
-	beaconConfig *clparams.BeaconChainConfig
-	topic        string
-	messageID    pubsub.MsgIdFunction
-	trace        *blockTrace
-	service      *blockRateLimitService
-	senderA      peer.ID
-	honestB      peer.ID
-	topicA       *pubsub.Topic
-	topicB       *pubsub.Topic
-}
-
-func newBlockGossipNetwork(t *testing.T) *blockGossipNetwork {
-	t.Helper()
+// Blocks that the block service ignores must not stop a later block from the same peer.
+func TestBeaconBlockAfterIgnoredBlocksFromThePeerIsProcessed(t *testing.T) {
 	ctrl := gomock.NewController(t)
+	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
 	beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
-	genesisTime := time.Unix(1_700_000_000, 0)
-	clock := eth_clock.NewEthereumClockWithNow(uint64(genesisTime.Unix()), common.Hash{}, &beaconConfig, func() time.Time { return genesisTime })
-	digest, err := clock.CurrentForkDigest()
-	require.NoError(t, err)
-	version, err := clock.StateVersionByForkDigest(digest)
-	require.NoError(t, err)
-	require.Equal(t, clparams.Phase0Version, version)
-	topic := fmt.Sprintf("/eth2/%x/%s/%s", digest, clgossip.TopicNameBeaconBlock, clgossip.SSZSnappyCodec)
-	messageID := beaconBlockMessageID(&beaconConfig, &networkConfig)
-	trace := &blockTrace{events: make(chan blockTraceEvent, 64)}
-	params := pubsub.DefaultGossipSubParams()
-	params.HeartbeatInitialDelay = 10 * time.Millisecond
-	params.HeartbeatInterval = 50 * time.Millisecond
-	pubsubOptions := []pubsub.Option{
-		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
-		pubsub.WithNoAuthor(),
-		pubsub.WithMessageIdFn(messageID),
-		pubsub.WithGossipSubParams(params),
-		pubsub.WithPeerScore(
-			&pubsub.PeerScoreParams{
-				Topics:            make(map[string]*pubsub.TopicScoreParams),
-				AppSpecificScore:  func(peer.ID) float64 { return 0 },
-				AppSpecificWeight: 1,
-				DecayInterval:     time.Second,
-				DecayToZero:       0.01,
-				RetainScore:       time.Minute,
-			},
-			&pubsub.PeerScoreThresholds{},
-		),
-	}
 
-	victim, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	h, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)
-	victimPubsub, err := pubsub.NewGossipSub(t.Context(), victim, append(pubsubOptions, pubsub.WithEventTracer(trace))...)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	// The block topic has score parameters, so the router needs peer scoring.
+	ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithPeerScore(
+		&pubsub.PeerScoreParams{
+			Topics:            map[string]*pubsub.TopicScoreParams{},
+			AppSpecificScore:  func(peer.ID) float64 { return 0 },
+			AppSpecificWeight: 1,
+			DecayInterval:     time.Second,
+			DecayToZero:       0.01,
+			RetainScore:       time.Minute,
+		},
+		&pubsub.PeerScoreThresholds{},
+	))
 	require.NoError(t, err)
-	senderA, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	graftedA := &graftTrace{grafted: make(chan struct{}, 1)}
-	senderAPubsub, err := pubsub.NewGossipSub(t.Context(), senderA, append(pubsubOptions, pubsub.WithEventTracer(graftedA))...)
-	require.NoError(t, err)
-	honestB, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	graftedB := &graftTrace{grafted: make(chan struct{}, 1)}
-	honestBPubsub, err := pubsub.NewGossipSub(t.Context(), honestB, append(pubsubOptions, pubsub.WithEventTracer(graftedB))...)
-	require.NoError(t, err)
+
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(digest).Return(clparams.Phase0Version, nil).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(digest, nil).AnyTimes()
 
 	p2pManager := p2p_mock.NewMockP2PManager(ctrl)
-	p2pManager.EXPECT().Pubsub().Return(victimPubsub).AnyTimes()
-	p2pManager.EXPECT().Host().Return(victim).AnyTimes()
+	p2pManager.EXPECT().Pubsub().Return(ps).AnyTimes()
+	// A nil host makes local publishes run the validator like a peer's message.
+	p2pManager.EXPECT().Host().Return(nil).AnyTimes()
 	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
 	p2pManager.EXPECT().MarkPeerUseful(gomock.Any()).AnyTimes()
-	manager := gossip.NewGossipManager(
-		t.Context(), p2pManager, &beaconConfig, &networkConfig, clock, false, 0,
-		datasize.MB, datasize.MB, false,
-	)
-	service := &blockRateLimitService{beaconConfig: &beaconConfig}
-	RegisterGossipServices(
-		manager,
-		forkchoice_mock.NewForkChoiceStorageMock(t),
-		clock,
-		&beaconConfig,
-		func() uint64 { return 0 },
-		service,
-		emptyGossipService[*cltypes.AttesterSlashing]{},
-		emptyGossipService[*cltypes.BlobSidecar]{},
-		emptyDataColumnSidecarService{},
-		emptySyncCommitteeService{},
-		emptyGossipService[*services.SignedContributionAndProofForGossip]{},
-		emptyGossipService[*services.SignedAggregateAndProofForGossip]{},
-		emptyGossipService[*services.AttestationForGossip]{},
-		emptyGossipService[*services.SignedVoluntaryExitForGossip]{},
-		emptyGossipService[*services.SignedBLSToExecutionChangeForGossip]{},
-		emptyGossipService[*cltypes.ProposerSlashing]{},
-		emptyGossipService[*cltypes.SignedExecutionPayloadEnvelope]{},
-		emptyPayloadAttestationService{},
-		emptyGossipService[*cltypes.SignedProposerPreferences]{},
-		emptyGossipService[*cltypes.SignedExecutionPayloadBid]{},
-	)
 
-	topicA, err := senderAPubsub.Join(topic)
-	require.NoError(t, err)
-	subscriptionA, err := topicA.Subscribe()
-	require.NoError(t, err)
-	topicB, err := honestBPubsub.Join(topic)
-	require.NoError(t, err)
-	subscriptionB, err := topicB.Subscribe()
-	require.NoError(t, err)
-	require.NoError(t, senderA.Connect(t.Context(), peer.AddrInfo{ID: victim.ID(), Addrs: victim.Addrs()}))
-	require.NoError(t, honestB.Connect(t.Context(), peer.AddrInfo{ID: victim.ID(), Addrs: victim.Addrs()}))
-	require.Eventually(t, func() bool {
-		return len(victimPubsub.ListPeers(topic)) == 2 && len(senderAPubsub.ListPeers(topic)) == 1 && len(honestBPubsub.ListPeers(topic)) == 1
-	}, 5*time.Second, 10*time.Millisecond)
-	for _, trace := range []*graftTrace{graftedA, graftedB} {
-		select {
-		case <-trace.grafted:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for the mesh")
-		}
-	}
+	gm := gossip.NewGossipManager(t.Context(), p2pManager, &beaconConfig, &networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
+	t.Cleanup(func() { require.NoError(t, gm.Close()) })
 
-	t.Cleanup(func() {
-		subscriptionB.Cancel()
-		subscriptionA.Cancel()
-		_ = topicB.Close()
-		_ = topicA.Close()
-		_ = manager.Close()
-		_ = honestB.Close()
-		_ = senderA.Close()
-		_ = victim.Close()
-	})
-	return &blockGossipNetwork{
-		beaconConfig: &beaconConfig,
-		topic:        topic,
-		messageID:    messageID,
-		trace:        trace,
-		service:      service,
-		senderA:      senderA.ID(),
-		honestB:      honestB.ID(),
-		topicA:       topicA,
-		topicB:       topicB,
-	}
-}
-
-func beaconBlockMessageID(beaconConfig *clparams.BeaconChainConfig, networkConfig *clparams.NetworkConfig) pubsub.MsgIdFunction {
-	return func(message *pubsubpb.Message) string {
-		topic := message.GetTopic()
-		domain := networkConfig.MessageDomainValidSnappy
-		payload := message.GetData()
-		if decoded, err := clgossip.DecompressMessage(clgossip.ExtractTopicName(topic), payload, beaconConfig, networkConfig); err != nil {
-			domain = networkConfig.MessageDomainInvalidSnappy
-		} else {
-			payload = decoded
-		}
-		hash := sha256.New()
-		hash.Write(domain[:])
-		hash.Write(utils.Uint64ToLE(uint64(len(topic))))
-		hash.Write([]byte(topic))
-		hash.Write(payload)
-		return string(hash.Sum(nil)[:20])
-	}
-}
-
-func (network *blockGossipNetwork) encodeBlock(t *testing.T, slot uint64) []byte {
-	t.Helper()
-	block := cltypes.NewSignedBeaconBlock(network.beaconConfig, clparams.Phase0Version)
-	block.Block.Slot = slot
-	block.Block.ProposerIndex = slot
-	encoded, err := block.EncodeSSZ(nil)
-	require.NoError(t, err)
-	return utils.CompressSnappy(encoded)
-}
-
-func (network *blockGossipNetwork) id(data []byte) string {
-	topic := network.topic
-	return network.messageID(&pubsubpb.Message{Topic: &topic, Data: data})
-}
-
-func TestBeaconBlockIgnoreCannotSuppressHonestDuplicate(t *testing.T) {
-	network := newBlockGossipNetwork(t)
-	for _, slot := range []uint64{1, 2} {
-		burn := network.encodeBlock(t, slot)
-		require.NoError(t, network.topicA.Publish(t.Context(), burn))
-		outcome := network.trace.waitFor(t, network.id(burn), network.senderA, pubsubpb.TraceEvent_REJECT_MESSAGE)
-		t.Logf("burn slot=%d outcome=%s reason=%q decoded=%d ignored=%d", slot, outcome.kind, outcome.reason, network.service.decoded.Load(), network.service.ignored.Load())
-	}
-
-	block := network.encodeBlock(t, acceptedBlockSlot)
-	require.NoError(t, network.topicA.Publish(t.Context(), block))
-	outcome := network.trace.waitFor(
-		t,
-		network.id(block),
-		network.senderA,
-		pubsubpb.TraceEvent_DELIVER_MESSAGE,
-		pubsubpb.TraceEvent_REJECT_MESSAGE,
-	)
-	require.NoError(t, network.topicB.Publish(t.Context(), block))
-	if outcome.kind == pubsubpb.TraceEvent_REJECT_MESSAGE {
-		duplicate := network.trace.waitFor(t, network.id(block), network.honestB, pubsubpb.TraceEvent_DUPLICATE_MESSAGE)
-		t.Logf("sender A block outcome=%s reason=%q; honest B outcome=%s; processed=%d", outcome.kind, outcome.reason, duplicate.kind, network.service.accepted.Load())
-	}
-	require.Equal(t, int64(1), network.service.accepted.Load())
-}
-
-func TestBeaconBlockWithoutBurnMessagesIsDelivered(t *testing.T) {
-	network := newBlockGossipNetwork(t)
-	block := network.encodeBlock(t, acceptedBlockSlot)
-	require.NoError(t, network.topicA.Publish(t.Context(), block))
-	network.trace.waitFor(t, network.id(block), network.senderA, pubsubpb.TraceEvent_DELIVER_MESSAGE)
-	require.Equal(t, int64(1), network.service.accepted.Load())
-}
-
-func TestBeaconBlockHonestVolumeIsDelivered(t *testing.T) {
-	network := newBlockGossipNetwork(t)
-	for slot := uint64(acceptedBlockSlot); slot < acceptedBlockSlot+3; slot++ {
-		block := network.encodeBlock(t, slot)
-		require.NoError(t, network.topicA.Publish(t.Context(), block))
-		network.trace.waitFor(t, network.id(block), network.senderA, pubsubpb.TraceEvent_DELIVER_MESSAGE)
-		if slot+1 < acceptedBlockSlot+3 {
-			timer := time.NewTimer(1100 * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-t.Context().Done():
-				timer.Stop()
-				t.Fatal(t.Context().Err())
+	blockService := service_mock.NewMockBlockService(ctrl)
+	blockService.EXPECT().Names().Return([]string{clgossip.TopicNameBeaconBlock})
+	blocks := map[string]*cltypes.SignedBeaconBlock{}
+	blockService.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ peer.ID, data []byte, _ clparams.StateVersion) (*cltypes.SignedBeaconBlock, error) {
+			block := new(cltypes.SignedBeaconBlock)
+			blocks[string(data)] = block
+			return block, nil
+		}).AnyTimes()
+	var processed bool
+	blockService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ *uint64, block *cltypes.SignedBeaconBlock) error {
+			if block != blocks["block"] {
+				return services.ErrIgnore
 			}
-		}
+			processed = true
+			return nil
+		}).AnyTimes()
+
+	syncContributionService := service_mock.NewMockSyncContributionService(ctrl)
+	aggregateAndProofService := service_mock.NewMockAggregateAndProofService(ctrl)
+	syncCommitteeMessagesService := service_mock.NewMockSyncCommitteeMessagesService(ctrl)
+	attesterSlashingService := service_mock.NewMockAttesterSlashingService(ctrl)
+	voluntaryExitService := service_mock.NewMockVoluntaryExitService(ctrl)
+	blsToExecutionChangeService := service_mock.NewMockBLSToExecutionChangeService(ctrl)
+	proposerSlashingService := service_mock.NewMockProposerSlashingService(ctrl)
+	attestationService := service_mock.NewMockAttestationService(ctrl)
+	blobService := service_mock.NewMockBlobSidecarsService(ctrl)
+	dataColumnSidecarService := service_mock.NewMockDataColumnSidecarService(ctrl)
+	executionPayloadService := service_mock.NewMockExecutionPayloadService(ctrl)
+	payloadAttestationService := service_mock.NewMockPayloadAttestationService(ctrl)
+	proposerPreferencesService := service_mock.NewMockProposerPreferencesService(ctrl)
+	executionPayloadBidService := service_mock.NewMockExecutionPayloadBidService(ctrl)
+	syncContributionService.EXPECT().Names().Return(nil)
+	aggregateAndProofService.EXPECT().Names().Return(nil)
+	syncCommitteeMessagesService.EXPECT().Names().Return(nil)
+	attesterSlashingService.EXPECT().Names().Return(nil)
+	voluntaryExitService.EXPECT().Names().Return(nil)
+	blsToExecutionChangeService.EXPECT().Names().Return(nil)
+	proposerSlashingService.EXPECT().Names().Return(nil)
+	attestationService.EXPECT().Names().Return(nil)
+	blobService.EXPECT().Names().Return(nil)
+	dataColumnSidecarService.EXPECT().Names().Return(nil)
+	executionPayloadService.EXPECT().Names().Return(nil)
+	payloadAttestationService.EXPECT().Names().Return(nil)
+	proposerPreferencesService.EXPECT().Names().Return(nil)
+	executionPayloadBidService.EXPECT().Names().Return(nil)
+
+	RegisterGossipServices(
+		gm, forkchoice_mock.NewForkChoiceStorageMock(t), clock, &beaconConfig, func() uint64 { return 0 }, blockService,
+		attesterSlashingService, blobService, dataColumnSidecarService, syncCommitteeMessagesService,
+		syncContributionService, aggregateAndProofService, attestationService, voluntaryExitService,
+		blsToExecutionChangeService, proposerSlashingService, executionPayloadService,
+		payloadAttestationService, proposerPreferencesService, executionPayloadBidService,
+	)
+
+	for _, message := range []string{"ignored-1", "ignored-2"} {
+		require.EqualError(t, gm.Publish(t.Context(), clgossip.TopicNameBeaconBlock, []byte(message)), pubsub.RejectValidationIgnored)
 	}
-	require.Equal(t, int64(3), network.service.accepted.Load())
+	require.NoError(t, gm.Publish(t.Context(), clgossip.TopicNameBeaconBlock, []byte("block")))
+	require.True(t, processed)
 }

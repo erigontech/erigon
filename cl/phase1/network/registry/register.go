@@ -48,8 +48,7 @@ func RegisterGossipServices(
 	}
 
 	// register services
-	// No per-peer limiter: gossipsub marks a message as seen before it is validated, so a block ignored
-	// for one peer would also be dropped when honest peers relay it.
+	// No per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, withRateLimiterByPeer(8, 16)))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
@@ -103,24 +102,21 @@ func withGlobalTimeBasedRateLimiter(duration time.Duration, maxRequests func() i
 }
 
 // withPayloadAttestationRateLimiter lets one peer forward a whole PTC's votes at once: the votes
-// are due at the same point in the slot, and a vote ignored here is also dropped from every other
-// peer, because gossipsub has already marked it as seen.
+// are due at the same point in the slot.
 func withPayloadAttestationRateLimiter() gossip.ConditionFunc {
 	return withRateLimiterByPeer(float64(clparams.MaxPtcSize), int(clparams.MaxPtcSize))
 }
 
 // withAggregateAndProofRateLimiter lets one peer forward every aggregate expected in a slot at once
 // (TARGET_AGGREGATORS_PER_COMMITTEE for each committee), refilled over the slot. Aggregates are
-// published at the same point in the slot, and one ignored here is also dropped from every other
-// peer, because gossipsub has already marked it as seen.
+// published at the same point in the slot.
 func withAggregateAndProofRateLimiter(beaconCfg *clparams.BeaconChainConfig) gossip.ConditionFunc {
 	perSlot := beaconCfg.MaxCommitteesPerSlot * beaconCfg.TargetAggregatorsPerCommittee
 	return withRateLimiterByPeer(float64(perSlot)/float64(beaconCfg.SecondsPerSlot), int(perSlot))
 }
 
 // withProposerPreferencesRateLimiter lets one peer relay one preference for every slot of the
-// accepted lookahead epochs at once: as with payload attestations, an ignored preference cannot be
-// redelivered by another peer.
+// accepted lookahead epochs at once.
 func withProposerPreferencesRateLimiter(beaconCfg *clparams.BeaconChainConfig) gossip.ConditionFunc {
 	return withRateLimiterByPeer(2, int((beaconCfg.MinSeedLookahead+1)*beaconCfg.SlotsPerEpoch))
 }
@@ -143,7 +139,9 @@ func syncCommitteeMessageCondition(limiter *tokenBucketRateLimiter) gossip.Condi
 	}
 }
 
-// withRateLimiterByPeer returns a condition that checks if the message can be processed based on the token bucket rate limiter
+// withRateLimiterByPeer limits each peer with a token bucket. Gossipsub marks a message as seen before it is
+// validated, so a message ignored here is also dropped when other peers relay it: the burst must cover all
+// honest messages that one peer can relay at once.
 func withRateLimiterByPeer(ratePerSecond float64, burst int) gossip.ConditionFunc {
 	limiter := newTokenBucketRateLimiter(ratePerSecond, burst)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
