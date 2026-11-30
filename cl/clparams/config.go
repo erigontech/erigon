@@ -508,6 +508,12 @@ func (b *BeaconChainConfig) BlockServeRangeStartSlot(currentSlot uint64) uint64 
 	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, b.MinEpochsForBlockRequests(), 0)
 }
 
+// RetainedBlockRangeStartSlot returns the first slot whose block the retention regime keeps, which
+// is the block-serving range widened to the sidecar window.
+func (b *BeaconChainConfig) RetainedBlockRangeStartSlot(currentSlot uint64) uint64 {
+	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, caplinBlockRetentionMin(b), 0)
+}
+
 // BlobSidecarServeRangeStartSlot returns the first slot in the mandatory blob-serving range.
 func (b *BeaconChainConfig) BlobSidecarServeRangeStartSlot(currentSlot uint64) uint64 {
 	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, b.MinEpochsForBlobSidecarsRequests, b.DenebForkEpoch)
