@@ -235,6 +235,9 @@ endif
 
 test-filtered: export ERIGON_SKIP_CL_SPECTEST = true
 test-filtered:
+	@if $(GO) list $(GOTEST_PACKAGES) | grep -qx 'github.com/erigontech/erigon/cl/ssz/sszspecs'; then \
+		tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs; \
+	fi
 	@_rd=""; \
 	_cleanup() { [ -n "$$_rd" ] && hdiutil detach -force "$$_rd" >/dev/null 2>&1 || true; }; \
 	trap _cleanup EXIT; \
@@ -248,10 +251,10 @@ test-filtered:
 	(set -o pipefail && $(GOTEST) 2>&1 | ./tools/filter-test-output | tee run.log)
 
 test-short: override GO_FLAGS += -short -failfast
-test-short: test-fixtures-ssz test-filtered
+test-short: test-filtered
 
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
-test-all: test-fixtures-ssz test-filtered
+test-all: test-filtered
 
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures
