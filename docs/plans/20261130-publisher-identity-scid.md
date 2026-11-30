@@ -475,9 +475,12 @@ different costs.
 
 ### 8.1 ENR — the locator, and the other half of the binding
 
-A trailing field on the existing `chain-toml` entry (`p2p/enr/chain_toml.go`),
-whose encoding is positional RLP with new fields appended and never reordered,
-so old nodes ignore it by construction.
+**Its own ENR entry, not a trailing field on `chain-toml`.** Measured against
+a live publisher: a record is 255 bytes of the 300 available, `chain-toml`
+takes 79 of them with all three info-hashes set, leaving 45. The 32-byte
+digest costs 38 as its own entry and fits; the base58 spelling costs about 50
+and does not. A separate entry also keeps the immutable name out of a
+structure that is rewritten whenever a manifest regenerates.
 
 **The binding is two-sided and both sides are needed.** The ENR carries the
 SCID; the document carries the ENR key (§2.1). An ENR is self-asserted, so its
@@ -503,8 +506,8 @@ An ENR whose SCID does not resolve, or whose key the document does not name, is
 is Tier 0 and asserts nothing. Only advertising and voting need the binding.
 
 ⚠️ The log never goes in the ENR. The ENR has a 300-byte budget, `ChainToml` is
-already eight fields, and the log grows. Measure the headroom before adding the
-field (§11).
+already eight fields, and the log grows. The headroom measurement that §11
+asked for is above; §13 spends the room it frees.
 
 ### 8.2 Torrent — the documents
 
@@ -657,10 +660,10 @@ it.
 6. **How an ENR key rotation is recorded** — an entry updating the network
    binding, and what a consumer does with in-flight connections to the old
    key while it catches up to the new entry.
-7. **ENR headroom.** `ChainToml` is already eight fields against a 300-byte
-   record budget. Measure what is left before spending 32 bytes of it on the
-   SCID (§8.1); if it does not fit, the SCID moves to its own ENR entry
-   rather than displacing manifest fields.
+7. ~~ENR headroom.~~ **Resolved by measurement**: a live publisher's record is
+   255 bytes of 300, leaving 45. The SCID costs 38 as its own entry, so it
+   fits — but only just, and `MinStep` will take about 3 more when a prune
+   floor is set. §13 drops the V1 info-hash, which returns 21.
 
 ## 12. Build order
 
@@ -689,3 +692,100 @@ it.
    it is cheap enough to land early if it unblocks either.
 7. The ENR locator field (§8.1), subject to the headroom check.
 8. Only then the UCAN 1.0 envelope migration.
+
+## 13. The consumer flow, redesigned for the model
+
+The flow in `manifest_exchange/provider.go` was built before an identity had
+any existence of its own. Every artefact therefore carries its own
+attestation, because "who vouched for this" had no independent answer: the
+Content UCAN exists largely to prove a peer is the peer, and the ENR indexes
+three separate artefacts because nothing else could point at them. Once the
+identity is a first-class thing, several of those indirections stop paying for
+themselves.
+
+### 13.1 Three layers, each answering one question
+
+| Layer | Artefact | Answers |
+|---|---|---|
+| Identity | SCID + log | who is this, and which keys and peers are it at time T? |
+| Authority | UCAN, issuer and audience both DIDs | what may this identity do? |
+| Content | manifest, file hashes | what is offered, and do the bytes match? |
+
+The old flow has no identity layer, so the authority layer carries keys and
+the content layer carries proof-of-peer. Both are jobs the identity layer does
+better.
+
+### 13.2 What collapses
+
+**Delegations address identities, not keys.** With the audience a DID, a key
+rotation reissues nothing, a fleet under one SCID is one grantee, and revoking
+a host does not touch the delegation. Today the audience is 33 bytes of key,
+which is why rotation is a trust event.
+
+**The handshake replaces the Content UCAN on the live path.** Once the log
+says this peer's key is in the identity's binding set, and the ENR was signed
+by that key, the channel is authenticated as that identity — so a manifest it
+serves is from that identity by construction. The Content UCAN stays for
+content fetched where no live identity vouches: a webseed, a stranger in the
+swarm, an archive read years later. That is the job it is actually good at.
+
+**The record carries one immutable name and one mutable pointer.** The SCID
+never changes, so it is written once; everything that churns hangs off the
+manifest, which is already mutable and not size-constrained.
+
+### 13.3 The wire
+
+ENR:
+
+| Entry | Bytes | Why there |
+|---|---|---|
+| `scid` | 38 | immutable; enables rejection before any fetch |
+| manifest infohash | ~21 | the one entry point to everything else |
+| coverage integers | few | skip a peer lacking the wanted range, without fetching |
+
+The V1 `chain.toml` infohash goes. It is a fallback for V1-only consumers,
+which do not exist in this model, and it currently doubles as the
+"does this peer advertise anything" gate — a job the SCID does better, since
+it also says *who* is advertising.
+
+Manifest gains `identity_log_hash` beside the existing `authority_ucan_hash`,
+and absorbs the Content UCAN hash from the ENR. All three are sidecar torrents
+fetched by the mechanism that already exists.
+
+### 13.4 The sequence
+
+| # | Step | Source | Proves |
+|---|---|---|---|
+| 1 | read peer key, SCID, manifest hash, coverage | ENR | nothing yet; all self-asserted |
+| 2 | reject an untrusted or unwanted identity | local | costs no transfer at all |
+| 3 | fetch the manifest | ENR manifest hash | nothing yet |
+| 4 | fetch and verify the log | `identity_log_hash` | the identity is real and these are its keys |
+| 5 | binding names the ENR key; SCID matches the claim | local | this peer **is** that identity |
+| 6 | Authority UCAN traced to a trusted root DID | `authority_ucan_hash` | that identity **may** publish |
+| 7 | accept the manifest | — | it came from an authenticated, authorised identity |
+
+Step 2 is the structural win. Today a consumer fetches before it can tell who
+it is talking to, so a stranger costs a transfer; here an untrusted identity
+costs a comparison. That is the first point in this system where the cost
+asymmetry favours the honest side.
+
+Step 4 is what the `LogResolver` has been missing a source for, and therefore
+what lets a trust root be an SCID at all.
+
+### 13.5 What this costs that the old flow did not
+
+- **Verifying an Authority UCAN now needs the issuer's log**, resolved at the
+  moment of issuance rather than at HEAD. For a trust root that log should be
+  pinned or operator-supplied, not fetched from whoever turns up.
+- **A cached log can be too old.** At-issuance resolution needs the entries
+  covering that moment; a consumer holding a stale copy must refetch rather
+  than conclude the signer held no authority.
+- **It is a schema break, not an edit.** RLP is positional and the V1 infohash
+  sits in the middle of `ChainToml`, so this is a new entry version with the
+  old one decodable through a transition.
+
+### 13.6 What stays exactly as it is
+
+Content addressing, the sidecar fetch, the torrent transport, and the file
+hashes in the manifest. None of this changes — what changes is who is asking
+and how cheaply they can decide not to.
