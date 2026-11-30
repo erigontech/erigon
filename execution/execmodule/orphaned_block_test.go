@@ -397,6 +397,7 @@ func TestAnotherBuildersBlockIsImportedWithoutWaitingForThisNodesBuild(t *testin
 	}{
 		{"txn ids allocated", nil},
 		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+		{"parallel execution", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, err := crypto.GenerateKey()
@@ -536,6 +537,7 @@ func TestAnotherBuildersBlockOverThisNodesSealedParentKeepsTheOpenBlockOut(t *te
 	}{
 		{"txn ids allocated", nil},
 		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+		{"parallel execution", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, err := crypto.GenerateKey()
@@ -569,6 +571,139 @@ func TestAnotherBuildersBlockOverThisNodesSealedParentKeepsTheOpenBlockOut(t *te
 			after, afterIn := a.attrs(block.Header(), block.Time()+2)
 			a.preExec(afterIn, 1)
 			a.adopt(a.seal(after, 1))
+		})
+	}
+}
+
+// This node seals N and opens N+1 on it before the chain adopts N, keeps building N+1, and then another builder's
+// N+1 holding the same sender's next transaction arrives: it validates on N's state, not on this node's N+1.
+func TestAnotherBuildersNextBlockValidatesOnTheParentNotOnTheOpenSuccessor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+		{"parallel execution", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			const bound = 200 * time.Millisecond
+			a := newOrphanHarnessFor(t, key, append(tc.opts, execmoduletester.WithPreExecSealWait(bound))...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			genesis, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			firstParams, firstIn := a.attrs(genesis, genesis.Time+2)
+			a.preExec(firstIn, 0)
+			first := a.sealBlock(firstParams, 1)
+			_, ownIn := a.attrs(first.Header(), first.Time()+2)
+			a.preExec(ownIn, 1)
+			a.adopt(first.Header())
+			a.preExec(ownIn, 2, 3)
+			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first}))
+
+			theirs, theirsIn := b.attrs(first.Header(), first.Time()+4)
+			b.preExec(theirsIn, 1)
+			block := b.sealBlock(theirs, 1)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{block})
+			require.NoError(t, err)
+			vr, err := validateChain(a.ctx, a.m.ExecModule, block)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+			ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, block.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+
+			after, afterIn := a.attrs(block.Header(), block.Time()+2)
+			a.preExec(afterIn, 2)
+			a.adopt(a.seal(after, 1))
+		})
+	}
+}
+
+// The same while this node's rounds keep running during the validation.
+func TestAnotherBuildersNextBlockValidatesWhileThisNodeKeepsBuilding(t *testing.T) {
+	for i := range 5 {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4), execmoduletester.WithPreExecSealWait(time.Millisecond))
+		b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4))
+		genesis, err := a.m.ExecModule.CurrentHeader(a.ctx)
+		require.NoError(t, err)
+
+		firstParams, firstIn := a.attrs(genesis, genesis.Time+2)
+		a.preExec(firstIn, 0)
+		first := a.sealBlock(firstParams, 1)
+		_, ownIn := a.attrs(first.Header(), first.Time()+2)
+		a.preExec(ownIn, 1)
+		a.adopt(first.Header())
+		require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first}))
+
+		theirs, theirsIn := b.attrs(first.Header(), first.Time()+4)
+		b.preExec(theirsIn, 1, 2)
+		block := b.sealBlock(theirs, 2)
+		_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{block})
+		require.NoError(t, err)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for n := uint64(2); n < 40; n++ {
+				_, _, _, _ = a.m.ExecModule.PreExecuteFlashblock(a.ctx, ownIn, [][]byte{a.signTo(n, a.sender)})
+			}
+		}()
+		vr, err := validateChain(a.ctx, a.m.ExecModule, block)
+		<-done
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, "iteration %d: %s", i, vr.ValidationError)
+	}
+}
+
+// The chain takes another builder's block at the height this node sealed and built on, then asks this node for the
+// next block: it is built on the chain's block, so every other node accepts it.
+func TestTheNextBlockThisNodeBuildsAfterItsSealedBlockLostIsValidEverywhere(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+		{"parallel execution", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithExecWorkerCount(4)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, append(tc.opts, execmoduletester.WithPreExecSealWait(100*time.Millisecond))...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			ownParams, ownIn := a.attrs(head, head.Time+2)
+			a.preExec(ownIn, 0, 1)
+			own := a.seal(ownParams, 2)
+			_, nextOnOwn := a.attrs(own, own.Time+2)
+			a.preExec(nextOnOwn, 2)
+
+			theirsParams, theirsIn := b.attrs(head, head.Time+4)
+			b.preExec(theirsIn, 0)
+			chosen := b.sealBlock(theirsParams, 1)
+			b.adopt(chosen.Header())
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+			require.NoError(t, err)
+			a.adoptBlock(chosen)
+
+			nextParams, nextIn := a.attrs(chosen.Header(), chosen.Time()+2)
+			a.preExec(nextIn, 1, 2)
+			next := a.sealBlock(nextParams, 2)
+			a.adopt(next.Header())
+
+			_, err = insertBlocks(b.ctx, b.m.ExecModule, []*types.Block{next})
+			require.NoError(t, err)
+			vr, err := validateChain(b.ctx, b.m.ExecModule, next)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
 		})
 	}
 }
