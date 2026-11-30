@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,7 +100,14 @@ func TestCaplinResetDeletesDerivedRowsAndLowersProgress(t *testing.T) {
 	root := common.HexToHash("0x01")
 	stateRoot := common.HexToHash("0x02")
 	parent := common.HexToHash("0x03")
+	archivedRoot := common.HexToHash("0x05")
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, 60, archivedRoot); err != nil {
+			return err
+		}
+		if err := beacon_indicies.WriteHeaderSlot(tx, archivedRoot, 60); err != nil {
+			return err
+		}
 		if err := beacon_indicies.MarkRootCanonical(tx, 50, root); err != nil {
 			return err
 		}
@@ -131,7 +139,6 @@ func TestCaplinResetDeletesDerivedRowsAndLowersProgress(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, plan.StoredRetentionSet)
 	require.Equal(t, uint64(0), plan.ProgressAfter)
-	require.NotEmpty(t, plan.DBRows)
 	var report bytes.Buffer
 	plan.Format(&report)
 	require.Contains(t, report.String(), "stored regime spec (kept)")
@@ -147,7 +154,14 @@ func TestCaplinResetDeletesDerivedRowsAndLowersProgress(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		require.Empty(t, canonical)
+		require.Equal(t, root[:], canonical)
+		storedSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, storedSlot)
+		require.Equal(t, uint64(50), *storedSlot)
+		archived, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, archivedRoot)
+		require.NoError(t, err)
+		require.Nil(t, archived)
 		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
 		require.NoError(t, err)
 		require.Zero(t, progress)
@@ -157,6 +171,10 @@ func TestCaplinResetDeletesDerivedRowsAndLowersProgress(t *testing.T) {
 		require.Equal(t, clparams.CaplinPruneModeSpec, stored.Mode)
 		return nil
 	}))
+	require.ElementsMatch(t, []CaplinResetDBRows{
+		{Table: kv.CanonicalBlockRoots, To: 100, Rows: 1},
+		{Table: kv.BlockRootToSlot, To: 100, Rows: 1},
+	}, plan.DBRows)
 }
 
 func caplinResetNames(files []CaplinResetFile) []string {
@@ -283,6 +301,98 @@ func TestResetKeepsRowsAboveDeletedRange(t *testing.T) {
 		canonical, err := tx.GetOne(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(150))
 		require.NoError(t, err)
 		require.Empty(t, canonical)
+		return nil
+	}))
+}
+
+func TestCaplinResetWaitsForELReset(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	beaconPath := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100))
+	elPath := filepath.Join(dirs.Snap, "unpublished.txt")
+	for _, path := range []string{beaconPath, elPath, dirs.PreverifiedPath()} {
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+	}
+	reset := Reset{
+		Dirs:          &dirs,
+		Logger:        log.New(),
+		RemoveUnknown: true,
+		CaplinEnabled: true,
+		ApplyCaplin:   func() error { return dir.RemoveFile(beaconPath) },
+		RemoveFunc: func(path OsFilePath) error {
+			if string(path) == elPath {
+				return fs.ErrPermission
+			}
+			return dir.RemoveFile(string(path))
+		},
+	}
+	require.ErrorIs(t, reset.Run(), fs.ErrPermission)
+	require.FileExists(t, beaconPath)
+	require.FileExists(t, dirs.PreverifiedPath())
+}
+
+func TestCaplinResetClearsLockBeforeApplying(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o600))
+	reset := Reset{
+		Dirs:          &dirs,
+		Logger:        log.New(),
+		CaplinEnabled: true,
+		ApplyCaplin:   func() error { return fs.ErrPermission },
+		RemoveFunc:    func(path OsFilePath) error { return dir.RemoveFile(string(path)) },
+	}
+	require.ErrorIs(t, reset.Run(), fs.ErrPermission)
+	require.NoFileExists(t, dirs.PreverifiedPath())
+}
+
+type resetBatchErrorDB struct {
+	kv.RwDB
+	updates int
+}
+
+func (db *resetBatchErrorDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
+	db.updates++
+	if db.updates == 2 {
+		return io.ErrUnexpectedEOF
+	}
+	return db.RwDB.Update(ctx, f)
+}
+
+func TestCaplinResetRetriesBatchedDeletes(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	const mergeLimit = snaptype.CaplinMergeLimit
+	db := reviewResetDB(t, dirs, 2*mergeLimit)
+	path := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 2*mergeLimit))
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot := uint64(0); slot <= mergeLimit; slot++ {
+			if err := beacon_indicies.MarkRootCanonical(tx, slot, common.Hash{byte(slot), byte(slot >> 8)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	plan, err := BuildCaplinResetPlan(t.Context(), dirs, nil, db, true, log.New())
+	require.NoError(t, err)
+	require.ErrorIs(t, plan.Apply(t.Context(), &resetBatchErrorDB{RwDB: db}, dir.RemoveFile, true), io.ErrUnexpectedEOF)
+	require.FileExists(t, path)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		progress, readErr := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, readErr)
+		require.Equal(t, uint64(2*mergeLimit), progress)
+		return nil
+	}))
+	plan, err = BuildCaplinResetPlan(t.Context(), dirs, nil, db, true, log.New())
+	require.NoError(t, err)
+	require.Equal(t, []CaplinResetDBRows{{Table: kv.CanonicalBlockRoots, To: 2 * mergeLimit, Rows: 1}}, plan.DBRows)
+	require.NoError(t, plan.Apply(t.Context(), db, dir.RemoveFile, true))
+	require.NoFileExists(t, path)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		count, err := tx.Count(kv.CanonicalBlockRoots)
+		require.NoError(t, err)
+		require.Zero(t, count)
+		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.Zero(t, progress)
 		return nil
 	}))
 }
@@ -442,9 +552,6 @@ func TestResetRejectsIncompleteRootScan(t *testing.T) {
 	}))
 	name := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o600))
-	plan, err := BuildCaplinResetPlan(t.Context(), dirs, nil, resetCursorErrorDB{RoDB: db, t: t}, true, log.New())
-	if err == nil {
-		t.Fatalf("cursor failed after 1 of 2 roots: plan error = %v, planned roots = %d", err, len(plan.roots))
-	}
+	_, err := BuildCaplinResetPlan(t.Context(), dirs, nil, resetCursorErrorDB{RoDB: db, t: t}, true, log.New())
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }

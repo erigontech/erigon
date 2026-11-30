@@ -186,6 +186,9 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 	var applyCaplin func() error
 	if caplinEnabled && !dryRun {
+		if err := caplinPlan.Validate(caplinForce); err != nil {
+			return err
+		}
 		applyCaplin = func() error {
 			return caplinPlan.Apply(ctx, caplinDB, func(path string) error {
 				return removeFunc(reset.OsFilePath(path))
@@ -214,19 +217,20 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 }
 
 func resetPreverifiedItems(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs, chainName string, caplinEnabled bool) (preverified.SortedItems, error) {
+	source := cliCtx.String(PreverifiedFlag.Name)
 	if caplinEnabled {
-		localPath := dirs.PreverifiedPath()
-		if localData, localErr := os.ReadFile(localPath); localErr == nil {
-			override := os.Getenv(snapcfg.RemotePreverifiedEnvKey)
-			if override == "" {
-				return snapcfg.ParseToml(localData)
+		if !isSetLineage(cliCtx, PreverifiedFlag.Name) {
+			return reset.CaplinResetManifest(ctx, dirs, chainName)
+		}
+		if source == "local" {
+			data, err := os.ReadFile(dirs.PreverifiedPath())
+			if err != nil {
+				return nil, err
 			}
-			if _, overrideErr := os.Stat(override); errors.Is(overrideErr, os.ErrNotExist) {
-				return snapcfg.ParseToml(localData)
-			}
+			return snapcfg.ParseToml(data)
 		}
 	}
-	if err := snapcfg.LoadPreverified(ctx, cliCtx.String(PreverifiedFlag.Name), &dirs, chainName, ""); err != nil {
+	if err := snapcfg.LoadPreverified(ctx, source, &dirs, chainName, ""); err != nil {
 		return nil, err
 	}
 	cfg, known := snapcfg.KnownCfg(chainName)

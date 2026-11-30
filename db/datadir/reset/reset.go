@@ -292,11 +292,6 @@ func (reset *Reset) Run() (err error) {
 			return mixed
 		}
 	}
-	if reset.CaplinEnabled && reset.ApplyCaplin != nil {
-		if applyErr := reset.ApplyCaplin(); applyErr != nil {
-			return applyErr
-		}
-	}
 	logger.Info("Resetting snapshots directory", "path", reset.pathForLog(datadir.SnapDir))
 	err = reset.doSnapshots()
 	if err != nil {
@@ -309,6 +304,15 @@ func (reset *Reset) Run() (err error) {
 	logger.Info("Files removed from snapshots directory",
 		"torrents", reset.stats.removed.TorrentFiles,
 		"data", reset.stats.removed.DataFiles)
+	applyCaplin := reset.CaplinEnabled && reset.ApplyCaplin != nil
+	if applyCaplin {
+		if lockErr := reset.removePreverified(); lockErr != nil {
+			return lockErr
+		}
+		if applyErr := reset.ApplyCaplin(); applyErr != nil {
+			return applyErr
+		}
+	}
 	// Remove chaindata last, so that the config is available if there's an error.
 	// Left over from Polygon support; harmless on chains that never had them.
 	for _, extraDir := range []slashName{
@@ -331,12 +335,18 @@ func (reset *Reset) Run() (err error) {
 		err = fmt.Errorf("removing chaindata dir: %w", err)
 		return
 	}
-	err = reset.remove(OsFilePath(reset.Dirs.PreverifiedPath()))
+	if applyCaplin {
+		return nil
+	}
+	return reset.removePreverified()
+}
+
+func (reset *Reset) removePreverified() error {
+	err := reset.remove(OsFilePath(reset.Dirs.PreverifiedPath()))
 	if err == nil {
-		logger.Info("Removed snapshots lock file", "path", datadir.PreverifiedFileName)
+		reset.Logger.Info("Removed snapshots lock file", "path", datadir.PreverifiedFileName)
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		err = fmt.Errorf("removing snapshot lock file: %w", err)
-		return
+		return fmt.Errorf("removing snapshot lock file: %w", err)
 	}
 	return nil
 }

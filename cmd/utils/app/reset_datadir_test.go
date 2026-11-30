@@ -18,14 +18,20 @@ package app
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	"github.com/erigontech/erigon/cmd/utils/flags"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -206,6 +212,7 @@ func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
 }
 
 func TestResetCaplinDryRun(t *testing.T) {
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
 	dirs := datadir.New(t.TempDir())
 	block := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
 	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
@@ -240,6 +247,7 @@ func TestResetCaplinDryRun(t *testing.T) {
 }
 
 func TestResetWithoutCaplinKeepsExistingRemoval(t *testing.T) {
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
 	dirs := datadir.New(t.TempDir())
 	block := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
 	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
@@ -259,7 +267,23 @@ func runSnapshotsReset(t *testing.T, args ...string) error {
 	t.Helper()
 	for _, command := range snapshotCommand.Commands {
 		if command.Name == "reset" {
-			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{{Name: "reset", Action: command.Action, Flags: command.Flags}}}
+			commandFlags := make([]cli.Flag, 0, len(command.Flags))
+			for _, flag := range command.Flags {
+				switch flag := flag.(type) {
+				case *flags.DirectoryFlag:
+					copied := *flag
+					commandFlags = append(commandFlags, &copied)
+				case *cli.StringFlag:
+					copied := *flag
+					commandFlags = append(commandFlags, &copied)
+				case *cli.BoolFlag:
+					copied := *flag
+					commandFlags = append(commandFlags, &copied)
+				default:
+					t.Fatalf("unhandled reset flag type %T", flag)
+				}
+			}
+			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{{Name: "reset", Action: command.Action, Flags: commandFlags}}}
 			return app.Run(t.Context(), append([]string{"erigon", "reset"}, args...))
 		}
 	}
@@ -328,7 +352,7 @@ func TestResetCaplinUsesELManifest(t *testing.T) {
 			require.NoError(t, snapcfg.SetToml("mainnet", []byte{}, false))
 			path := filepath.Join(dirs.Snap, "erigondb.toml")
 			require.NoError(t, os.WriteFile(path, []byte("step_size = 32\n"), 0o600))
-			require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--preverified", "remote"))
+			require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin"))
 			_, err := os.Stat(path)
 			if os.IsNotExist(err) {
 				t.Fatal("remote-listed EL file erigondb.toml was deleted")
@@ -338,7 +362,113 @@ func TestResetCaplinUsesELManifest(t *testing.T) {
 	}
 }
 
+func TestResetCaplinUsesExplicitLocalManifest(t *testing.T) {
+	preserveResetManifest(t)
+	dirs := resetReviewDatadir(t)
+	path := filepath.Join(dirs.Snap, "erigondb.toml")
+	source := filepath.Join(t.TempDir(), "remote.toml")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'erigondb.toml' = 'local'\n"), 0o600))
+	require.NoError(t, os.WriteFile(source, []byte("'salt-state.txt' = 'remote'\n"), 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--preverified", "local"))
+	require.FileExists(t, path)
+}
+
+type resetManifestTransport struct{}
+
+func (resetManifestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("'erigondb.toml' = 'remote'\n")),
+		Request:    req,
+	}, nil
+}
+
+func TestResetCaplinUsesExplicitRemoteManifest(t *testing.T) {
+	preserveResetManifest(t)
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	client := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: resetManifestTransport{}}
+	t.Cleanup(func() { http.DefaultClient = client })
+	dirs := resetReviewDatadir(t)
+	path := filepath.Join(dirs.Snap, "erigondb.toml")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'salt-state.txt' = 'local'\n"), 0o600))
+	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--preverified", "remote"))
+	require.FileExists(t, path)
+}
+
+func TestResetCaplinRejectsInvalidManifestFlag(t *testing.T) {
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := resetReviewDatadir(t)
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o600))
+	err := runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin", "--preverified", "invalid")
+	require.ErrorContains(t, err, "invalid preverified flag value")
+	require.FileExists(t, dirs.PreverifiedPath())
+}
+
+func TestResetCaplinWritesIndex(t *testing.T) {
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := resetReviewDatadir(t)
+	const lastRetiredSlot = 99
+	root := common.Hash{1}
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	err = db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, lastRetiredSlot, root); err != nil {
+			return err
+		}
+		if err := beacon_indicies.WriteHeaderSlot(tx, root, lastRetiredSlot); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, lastRetiredSlot)
+	})
+	db.Close()
+	require.NoError(t, err)
+	local := snaptype.BeaconBlocks.FileName(version.V1_1, 0, lastRetiredSlot+1)
+	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	path := filepath.Join(dirs.Snap, local)
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	require.NoError(t, runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin"))
+	require.NoFileExists(t, path)
+	require.NoFileExists(t, dirs.PreverifiedPath())
+
+	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.Zero(t, progress)
+		canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, lastRetiredSlot)
+		require.NoError(t, err)
+		require.Zero(t, canonical)
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.Nil(t, slot)
+		return nil
+	}))
+}
+
+func TestResetCaplinOnlyCopyKeepsDatadir(t *testing.T) {
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := resetReviewDatadir(t)
+	beaconPath := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100))
+	elPath := filepath.Join(dirs.Snap, "unpublished.txt")
+	for _, path := range []string{beaconPath, elPath, dirs.PreverifiedPath()} {
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+	}
+	err := runSnapshotsReset(t, "--datadir", dirs.DataDir, "--caplin")
+	require.ErrorContains(t, err, "only copy")
+	require.FileExists(t, beaconPath)
+	require.FileExists(t, elPath)
+	require.FileExists(t, dirs.PreverifiedPath())
+}
+
 func TestResetSkipsUnplannedCaplinStateFile(t *testing.T) {
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
 	dirs := resetReviewDatadir(t)
 	name := "v1.1-000000-000100-BlockProposers.seg"
 	path := filepath.Join(dirs.SnapCaplin, name)

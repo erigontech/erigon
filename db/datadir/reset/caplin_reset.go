@@ -17,6 +17,7 @@
 package reset
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -36,8 +37,10 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/preverified"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 )
@@ -70,33 +73,44 @@ type CaplinResetPlan struct {
 	StoredRetention    clparams.CaplinRetention
 	StoredRetentionSet bool
 
-	roots  []caplinResetRoot
 	tables map[string]struct{}
+	scanTo uint64
 }
 
-type caplinResetRoot struct {
-	slot      uint64
-	root      common.Hash
-	stateRoot common.Hash
-	hasState  bool
-}
-
-type caplinResetDBRow struct {
-	table string
-	key   []byte
-}
-
-func (root caplinResetRoot) derivedRows() []caplinResetDBRow {
-	rows := []caplinResetDBRow{
-		{table: kv.CanonicalBlockRoots, key: base_encoding.Encode64ToBytes4(root.slot)},
-		{table: kv.BlockRootToSlot, key: root.root[:]},
-		{table: kv.BlockRootToStateRoot, key: root.root[:]},
-		{table: kv.BlockRootToParentRoot, key: root.root[:]},
+func CaplinResetManifest(ctx context.Context, dirs datadir.Dirs, chainName string) (preverified.SortedItems, error) {
+	if os.Getenv(snapcfg.RemotePreverifiedEnvKey) == "" {
+		items, err := snapcfg.PreverifiedItemsForDatadir(&dirs, chainName)
+		if err != nil || len(items) != 0 {
+			return items, err
+		}
+		if _, statErr := os.Stat(dirs.PreverifiedPath()); statErr == nil {
+			return items, nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
+		hasFiles := false
+		err = filepath.WalkDir(dirs.Snap, func(_ string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !entry.IsDir() {
+				hasFiles = true
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if !hasFiles {
+			return nil, nil
+		}
 	}
-	if root.hasState {
-		rows = append(rows, caplinResetDBRow{table: kv.StateRootToBlockRoot, key: root.stateRoot[:]})
+	if err := snapcfg.LoadRemotePreverified(ctx, chainName, ""); err != nil {
+		return nil, err
 	}
-	return rows
+	cfg, _ := snapcfg.KnownCfg(chainName)
+	return cfg.Preverified.Items, nil
 }
 
 func OpenCaplinDB(ctx context.Context, path string, logger log.Logger, readonly bool) (kv.RwDB, error) {
@@ -306,62 +320,25 @@ func (plan *CaplinResetPlan) readDB(ctx context.Context, db kv.RoDB) error {
 		if _, ok := plan.tables[kv.CanonicalBlockRoots]; !ok {
 			return nil
 		}
-		var roots []caplinResetRoot
-		for _, resetRange := range plan.BlockRanges {
-			rangeRoots, err := caplinResetRootsInRange(tx, resetRange, plan.Progress)
+		if _, ok := plan.tables[kv.LastBeaconSnapshot]; ok {
+			hasProgress, err := tx.Has(kv.LastBeaconSnapshot, []byte(kv.LastBeaconSnapshotKey))
 			if err != nil {
 				return err
 			}
-			roots = append(roots, rangeRoots...)
-		}
-		seen := make(map[string]struct{}, len(roots))
-		for i := range roots {
-			key := fmt.Sprintf("%d:%x", roots[i].slot, roots[i].root)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			if _, ok := plan.tables[kv.BlockRootToStateRoot]; ok {
-				value, err := tx.GetOne(kv.BlockRootToStateRoot, roots[i].root[:])
-				if err != nil {
-					return err
-				}
-				if len(value) == len(common.Hash{}) {
-					roots[i].stateRoot = common.BytesToHash(value)
-					roots[i].hasState = true
-				}
+			if hasProgress {
+				plan.scanTo = plan.Progress + 1
 			}
 		}
-		plan.roots = roots
 		plan.ProgressAfter = min(plan.Progress, plan.BlockRanges[0].From)
-		if err := plan.buildDBRows(tx); err != nil {
-			return err
-		}
-		return nil
+		return plan.countDBRows(tx)
 	})
 }
 
-func caplinResetRootsInRange(tx kv.Tx, resetRange CaplinResetRange, progress uint64) ([]caplinResetRoot, error) {
-	if progress == 0 {
-		return nil, nil
-	}
-	resetRange.To = min(resetRange.To, progress)
-	if resetRange.From >= resetRange.To {
-		return nil, nil
-	}
-	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
-	if err != nil {
-		return nil, err
-	}
-	defer cursor.Close()
-	var roots []caplinResetRoot
-	key, value, err := cursor.Seek(base_encoding.Encode64ToBytes4(resetRange.From))
-	if err != nil {
-		return nil, err
-	}
-	for ; ; key, value, err = cursor.Next() {
+func (plan CaplinResetPlan) scanRoots(tx kv.Tx, cursor kv.Cursor, from, to uint64, visit func(common.Hash) error) error {
+	_, hasBodies := plan.tables[kv.BeaconBlocks]
+	for key, value, err := cursor.Seek(base_encoding.Encode64ToBytes4(from)); ; key, value, err = cursor.Next() {
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if key == nil {
 			break
@@ -370,87 +347,143 @@ func caplinResetRootsInRange(tx kv.Tx, resetRange CaplinResetRange, progress uin
 			continue
 		}
 		slot := base_encoding.Decode64FromBytes4(key)
-		if slot >= resetRange.To {
+		if slot >= to {
 			break
 		}
-		roots = append(roots, caplinResetRoot{slot: slot, root: common.BytesToHash(value)})
-	}
-	return roots, nil
-}
-
-func (plan *CaplinResetPlan) buildDBRows(tx kv.Tx) error {
-	if len(plan.roots) == 0 {
-		return nil
-	}
-	counts := make(map[string]map[CaplinResetRange]map[string]struct{})
-	rootRanges := make(map[uint64]CaplinResetRange, len(plan.roots))
-	for _, root := range plan.roots {
-		resetRange, ok := rootRanges[root.slot]
-		if !ok {
-			for _, candidate := range plan.BlockRanges {
-				if candidate.From <= root.slot && root.slot < candidate.To {
-					resetRange = candidate
-					break
-				}
-			}
-			rootRanges[root.slot] = resetRange
-		}
-		if resetRange == (CaplinResetRange{}) {
-			continue
-		}
-		for _, row := range root.derivedRows() {
-			if _, ok := plan.tables[row.table]; !ok {
-				continue
-			}
-			value, err := tx.GetOne(row.table, row.key)
+		root := common.BytesToHash(value)
+		if hasBodies {
+			hot, err := tx.Has(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root))
 			if err != nil {
 				return err
 			}
-			if len(value) == 0 {
+			if hot {
 				continue
 			}
-			if counts[row.table] == nil {
-				counts[row.table] = make(map[CaplinResetRange]map[string]struct{})
-			}
-			if counts[row.table][resetRange] == nil {
-				counts[row.table][resetRange] = make(map[string]struct{})
-			}
-			counts[row.table][resetRange][string(row.key)] = struct{}{}
+		}
+		if err := visit(root); err != nil {
+			return err
 		}
 	}
-	for table, ranges := range counts {
-		for resetRange, keys := range ranges {
-			plan.DBRows = append(plan.DBRows, CaplinResetDBRows{Table: table, From: resetRange.From, To: resetRange.To, Rows: len(keys)})
+	return nil
+}
+
+func (plan CaplinResetPlan) visitDerivedRows(tx kv.Tx, root common.Hash, visit func(string, []byte) error) error {
+	_, hasState := plan.tables[kv.BlockRootToStateRoot]
+	_, hasReverse := plan.tables[kv.StateRootToBlockRoot]
+	if hasState && hasReverse {
+		value, err := tx.GetOne(kv.BlockRootToStateRoot, root[:])
+		if err != nil {
+			return err
+		}
+		if len(value) == len(common.Hash{}) {
+			stateRoot := common.BytesToHash(value)
+			blockRoot, err := tx.GetOne(kv.StateRootToBlockRoot, stateRoot[:])
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(blockRoot, root[:]) {
+				if err := visit(kv.StateRootToBlockRoot, stateRoot[:]); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, table := range [...]string{kv.BlockRootToSlot, kv.BlockRootToStateRoot, kv.BlockRootToParentRoot} {
+		if _, ok := plan.tables[table]; ok {
+			if err := visit(table, root[:]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (plan *CaplinResetPlan) countDBRows(tx kv.Tx) error {
+	if plan.scanTo == 0 {
+		return nil
+	}
+	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
+	if err != nil {
+		return err
+	}
+	defer cursor.Close()
+	var scannedTo uint64
+	for _, resetRange := range plan.BlockRanges {
+		from, to := max(scannedTo, resetRange.From), min(resetRange.To, plan.scanTo)
+		if from >= to {
+			continue
+		}
+		scannedTo = to
+		counts := make(map[string]int)
+		err := plan.scanRoots(tx, cursor, from, to, func(root common.Hash) error {
+			counts[kv.CanonicalBlockRoots]++
+			return plan.visitDerivedRows(tx, root, func(table string, key []byte) error {
+				value, err := tx.GetOne(table, key)
+				if err == nil && len(value) != 0 {
+					counts[table]++
+				}
+				return err
+			})
+		})
+		if err != nil {
+			return err
+		}
+		for table, count := range counts {
+			plan.DBRows = append(plan.DBRows, CaplinResetDBRows{Table: table, From: resetRange.From, To: resetRange.To, Rows: count})
 		}
 	}
 	slices.SortFunc(plan.DBRows, func(a, b CaplinResetDBRows) int {
-		return cmp.Or(strings.Compare(a.Table, b.Table), cmp.Compare(a.From, b.From))
+		return cmp.Or(strings.Compare(a.Table, b.Table), cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
 	})
 	return nil
 }
 
-func (plan CaplinResetPlan) Apply(ctx context.Context, db kv.RwDB, remove func(string) error, force bool) error {
+func (plan CaplinResetPlan) deleteDBRows(ctx context.Context, db kv.RwDB) error {
+	var scannedTo uint64
+	for _, resetRange := range plan.BlockRanges {
+		from, to := max(scannedTo, resetRange.From), min(resetRange.To, plan.scanTo)
+		for from < to {
+			batchTo := min(to, from+snaptype.CaplinMergeLimit)
+			if err := db.Update(ctx, func(tx kv.RwTx) error {
+				cursor, err := tx.RwCursor(kv.CanonicalBlockRoots)
+				if err != nil {
+					return err
+				}
+				defer cursor.Close()
+				return plan.scanRoots(tx, cursor, from, batchTo, func(root common.Hash) error {
+					if err := plan.visitDerivedRows(tx, root, tx.Delete); err != nil {
+						return err
+					}
+					return cursor.DeleteCurrent()
+				})
+			}); err != nil {
+				return err
+			}
+			from = batchTo
+		}
+		scannedTo = max(scannedTo, to)
+	}
+	if plan.Progress != plan.ProgressAfter {
+		return db.Update(ctx, func(tx kv.RwTx) error {
+			return beacon_indicies.WriteLastBeaconSnapshot(tx, plan.ProgressAfter)
+		})
+	}
+	return nil
+}
+
+func (plan CaplinResetPlan) Validate(force bool) error {
 	if len(plan.OnlyCopies) != 0 && !force {
 		return fmt.Errorf("caplin reset refuses to delete only copy: %s", formatCaplinResetOnlyCopy(plan.OnlyCopies[0]))
 	}
-	if db != nil && (len(plan.roots) != 0 || plan.Progress != plan.ProgressAfter) {
-		if err := db.Update(ctx, func(tx kv.RwTx) error {
-			for _, root := range plan.roots {
-				for _, row := range root.derivedRows() {
-					if _, ok := plan.tables[row.table]; ok {
-						if err := tx.Delete(row.table, row.key); err != nil {
-							return err
-						}
-					}
-				}
-			}
-			if plan.Progress != plan.ProgressAfter {
-				if _, ok := plan.tables[kv.LastBeaconSnapshot]; ok {
-					return beacon_indicies.WriteLastBeaconSnapshot(tx, plan.ProgressAfter)
-				}
-			}
-			return nil
-		}); err != nil {
+	return nil
+}
+
+func (plan CaplinResetPlan) Apply(ctx context.Context, db kv.RwDB, remove func(string) error, force bool) error {
+	if err := plan.Validate(force); err != nil {
+		return err
+	}
+	if db != nil {
+		if err := plan.deleteDBRows(ctx, db); err != nil {
 			return err
 		}
 	}
@@ -494,7 +527,9 @@ func (plan CaplinResetPlan) Format(w io.Writer) {
 	} else {
 		fmt.Fprintln(w, "stored regime none (kept)")
 	}
-	fmt.Fprintln(w, "next start fetches Caplin files selected by its retention fields")
+	if len(plan.Files) != 0 {
+		fmt.Fprintln(w, "a write clears preverified.toml so the next start can fetch Caplin files for the configured retention")
+	}
 }
 
 func formatCaplinResetRange(from, to uint64) string {

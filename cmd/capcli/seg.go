@@ -96,7 +96,7 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	items, err := caplinResetManifest(ctx, dirs, chainName)
+	items, err := datadirreset.CaplinResetManifest(ctx, dirs, chainName)
 	if err != nil {
 		return err
 	}
@@ -116,7 +116,16 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 		plan.Format(writer)
 		return nil
 	}
-	if err := plan.Apply(ctx, db, dir.RemoveFile, cmd.Bool("force")); err != nil {
+	force := cmd.Bool("force")
+	if err := plan.Validate(force); err != nil {
+		return err
+	}
+	if len(plan.Files) != 0 {
+		if err := dir.RemoveFile(dirs.PreverifiedPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing snapshot lock file: %w", err)
+		}
+	}
+	if err := plan.Apply(ctx, db, dir.RemoveFile, force); err != nil {
 		return err
 	}
 	for _, file := range plan.Files {
@@ -761,41 +770,4 @@ func lockCaplinDirs(path string, create bool) (datadir.Dirs, func(), error) {
 		dirs = datadir.New(path)
 	}
 	return dirs, unlock, nil
-}
-
-func caplinResetManifest(ctx context.Context, dirs datadir.Dirs, chainName string) (snapcfg.PreverifiedItems, error) {
-	items, err := snapcfg.PreverifiedItemsForDatadir(&dirs, chainName)
-	if err != nil {
-		return nil, err
-	}
-	if len(items) != 0 {
-		return items, nil
-	}
-	if _, err := os.Stat(dirs.PreverifiedPath()); err == nil {
-		return items, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if !caplinResetHasFiles(dirs) {
-		return items, nil
-	}
-	if err := snapcfg.LoadRemotePreverified(ctx, chainName, ""); err != nil {
-		return nil, err
-	}
-	return snapcfg.PreverifiedItemsForDatadir(&dirs, chainName)
-}
-
-func caplinResetHasFiles(dirs datadir.Dirs) bool {
-	for _, root := range []string{dirs.Snap, dirs.SnapCaplin} {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				return true
-			}
-		}
-	}
-	return false
 }
