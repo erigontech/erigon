@@ -169,8 +169,17 @@ func (d *typeFilterDrops) unregistered(name string, parsed snaptype.FileInfo) bo
 func registeredTypeToken(name, ext string) bool {
 	_, afterVersion, _ := strings.Cut(filepath.Base(name), "-")
 	afterVersion = strings.TrimSuffix(afterVersion, ext)
-	_, afterFrom, _ := strings.Cut(afterVersion, "-")
-	_, typeToken, _ := strings.Cut(afterFrom, "-")
+	firstField, afterFrom, ok := strings.Cut(afterVersion, "-")
+	if !ok {
+		return false
+	}
+	_, typeToken, ok := strings.Cut(afterFrom, "-")
+	if !ok {
+		typeToken, _, ok = strings.Cut(firstField, ".")
+		if !ok {
+			return false
+		}
+	}
 	for ext := filepath.Ext(typeToken); ext != "" && !strings.Contains(ext, "-"); ext = filepath.Ext(typeToken) {
 		typeToken = strings.TrimSuffix(typeToken, ext)
 	}

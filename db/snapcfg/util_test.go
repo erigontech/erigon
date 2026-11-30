@@ -372,3 +372,19 @@ func TestTypedReportsMalformedRangeByWholeTypeName(t *testing.T) {
 		"v1.1-beaconblocks.0-32.idx-backup",
 	}, drops.unparsableNames)
 }
+
+func TestTypedReportsMalformedStateRanges(t *testing.T) {
+	for _, name := range []string{
+		"caplin/v1.1-BlockRoot.bad-32.seg",
+		"v1.1-BlockRoot.0-18446744073709551616.idx-backup",
+		"v1.1-beaconblocks.0-18446744073709551616.idx-backup",
+	} {
+		t.Run(name, func(t *testing.T) {
+			kept, drops := Preverified{Items: PreverifiedItems{{Name: name}}}.typed(snaptype.CaplinSnapshotTypes)
+			require.Empty(t, kept)
+			require.Equal(t, []string{name}, drops.unparsableNames)
+			require.Equal(t, 1, drops.unparsable)
+			require.Zero(t, drops.unreadable)
+		})
+	}
+}
