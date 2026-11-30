@@ -79,12 +79,12 @@ func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, bl
 	return misc.ValidateBlobs(block.Body.ExecutionPayload.BlobGasUsed, cfg.MaxBlobGasPerBlock, maxBlobsPerBlock, expectedBlobHashes, &transactions)
 }
 
-func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64) {
+func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64, observedAt time.Time) {
 	if slot != currentSlotOnEntry {
 		return
 	}
 	initialSlotTime := ethClock.GetSlotTime(slot)
-	monitor.ObserveBlockImportingLatency(initialSlotTime)
+	monitor.ObserveBlockImportingLatencyAt(initialSlotTime, observedAt)
 }
 
 var ErrBlockInvalid = errors.New("beacon block is permanently invalid")
@@ -469,7 +469,8 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
 
-	startStateProcess := time.Now()
+	importObservedAt := time.Now()
+	startStateProcess := importObservedAt
 
 	// [Modified in Gloas:EIP7732 defer-payload] With deferred payload processing,
 	// there is only one state per block root. The execution effects from the parent's
@@ -553,7 +554,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if slot := block.Block.Slot; slot > f.highestSeen.Load() {
 		f.highestSeen.Store(slot)
 		f.highestSeenRoot.Store(blockRoot)
-		collectOnBlockLatencyToUnixTime(f.ethClock, slot, currentSlotOnEntry)
+		collectOnBlockLatencyToUnixTime(f.ethClock, slot, currentSlotOnEntry, importObservedAt)
 	}
 	if status == fork_graph.PreValidated {
 		unlocked = true
