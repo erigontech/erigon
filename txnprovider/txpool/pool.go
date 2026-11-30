@@ -1813,13 +1813,22 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 			if a.reason == txpoolcfg.Spammer {
 				p.punishSpammer(a.txn.SenderID)
 			}
-			if a.reason == txpoolcfg.NotSet && a.txn.TxType() == BlobTxnType && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
-				reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
-				if err != nil {
-					return err
-				}
-				a.reason = reason
+		}
+		if batch.hasFrames || p.cfg.MaxNonceGap == 0 {
+			return nil
+		}
+		// The nonce-gap check counts possible predecessors still in the pool.
+		// A penalty from a later input can evict some of them.
+		for i := range batch.txns {
+			a := &batch.txns[i]
+			if a.reason != txpoolcfg.NotSet || a.txn.TxType() != BlobTxnType {
+				continue
 			}
+			reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
+			if err != nil {
+				return err
+			}
+			a.reason = reason
 		}
 		return nil
 	})

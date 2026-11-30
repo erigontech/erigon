@@ -3987,6 +3987,31 @@ func TestBlobNonceRetryPrecheck(t *testing.T) {
 	}
 }
 
+func TestBlobNonceRetryAfterSenderPenalty(t *testing.T) {
+	pool, blob := nonceRetryBlob(t, "Prague", 5)
+	pool.cfg.MaxNonceGap = 1
+	pool.cfg.AccountSlots = 2
+	sender := common.Address{1}
+
+	var txns TxnSlots
+	txns.Append(blob, sender[:], true)
+	reasons, err := pool.AddLocalTxns(t.Context(), txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
+
+	reasons = submitRemoteTxns(t, pool, sender,
+		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	// Counting the evicted nonce as a possible predecessor would let the retry
+	// reach insertion, where the higher blob fee would reject it with FeeTooLow.
+	pool.setBlobFee(blob.GetBlobFeeCap().Uint64() + 1)
+	txns.Append(remoteSetCodeTxn(t, 3, 1), sender[:], false)
+	reasons, err = pool.AddLocalTxns(t.Context(), txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Spammer}, reasons)
+}
+
 func TestBlobNonceRetryEligibilityChanges(t *testing.T) {
 	for _, mode := range []string{"sender nonce", "pooled predecessors", "batch predecessors", "reorg", "evicted discard", "disabled gap limit", "gap boundary"} {
 		t.Run(mode, func(t *testing.T) {
