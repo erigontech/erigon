@@ -166,15 +166,33 @@ func (x *Index) SettledAt(number uint64) (uint64, bool) {
 // Covering returns the first settlement that ended at or above L2 block
 // number, the one that settled it, from the lowest block it attributes.
 func (x *Index) Covering(number uint64) (Record, bool) {
-	x.mu.RLock()
-	defer x.mu.RUnlock()
-	if number < x.from {
-		return Record{}, false
-	}
-	for _, r := range x.records {
-		if r.LastL2Block >= number {
-			return r, true
-		}
+	if rs := x.Settling(number, number); len(rs) > 0 {
+		return rs[0], true
 	}
 	return Record{}, false
+}
+
+// Settling returns the settlements that settled L2 blocks from..to, in
+// order, from the lowest block it attributes: each the first to end at or
+// above the block after the one before it. One ending no higher than an
+// earlier one, a batch resumed from its anchor, settled no block.
+func (x *Index) Settling(from, to uint64) []Record {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	from = max(from, x.from)
+	if from > to {
+		return nil
+	}
+	var out []Record
+	for _, r := range x.records {
+		if r.LastL2Block < from {
+			continue
+		}
+		out = append(out, r)
+		if r.LastL2Block >= to {
+			break
+		}
+		from = r.LastL2Block + 1
+	}
+	return out
 }

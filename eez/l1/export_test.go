@@ -25,6 +25,9 @@ import (
 // MapRPCError exposes mapError to the external tests.
 var MapRPCError = mapError
 
+// RegistrationReads exposes registrationReads to the external tests.
+const RegistrationReads = registrationReads
+
 // NewRemoteHeads returns a Remote that only reads the head events of
 // backend, resubscribing after pause.
 func NewRemoteHeads(backend remoteproto.ETHBACKENDClient, pause time.Duration) *Remote {

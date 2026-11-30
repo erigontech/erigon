@@ -22,6 +22,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -503,6 +504,8 @@ func TestHeldPoolHolds(t *testing.T) {
 	p.PopN(1)
 	require.True(t, p.Holds(a.Hash), "in flight")
 	p.Release([]*Held{a})
+	require.True(t, p.Holds(a.Hash), "settled, not final")
+	p.Forget([]*Held{a})
 	require.False(t, p.Holds(a.Hash))
 	in := held(addr(0xb), 0, Inbound, 3)
 	require.NoError(t, p.Push(in, 0))
@@ -611,4 +614,221 @@ func TestHeldPoolPrune(t *testing.T) {
 	require.True(t, p.Holds(c.Hash))
 	require.NoError(t, p.Prune(nonce, 7))
 	require.False(t, p.Holds(c.Hash))
+}
+
+// TestHeldPoolKeepsComposedOutbound: an outbound transaction composed once
+// stays held when a queued replacement takes its nonce, and a stale one,
+// whose nonce is spent, is let go; an inbound one is not held once released.
+func TestHeldPoolKeepsComposedOutbound(t *testing.T) {
+	p := NewHeldPool()
+	x := held(addr(0xa), 0, Outbound, 1)
+	require.NoError(t, p.Push(x, 0))
+	settled := p.PopN(1)
+	p.Composed(settled, 1)
+	p.Release(settled)
+	y := held(addr(0xa), 0, Outbound, 2)
+	y.MaxFee.SetUint64(100)
+	y.Tip.SetUint64(100)
+	require.NoError(t, p.Push(y, 0))
+	p.PushFront([]*Held{x})
+	require.True(t, p.Holds(x.Hash), "dropped for the replacement, still composed")
+	require.Equal(t, []*Held{y}, p.PopN(math.MaxInt))
+	p.mu.Lock()
+	_, discarded := p.discarded[x.Hash]
+	require.True(t, discarded, "tombstoned")
+	require.Nil(t, p.settled[x.Hash], "no ledger entry is left to forget it")
+	p.mu.Unlock()
+
+	stale := held(addr(0xb), 0, Outbound, 3)
+	require.NoError(t, p.Push(stale, 0))
+	p.Drop(p.PopN(1))
+	require.False(t, p.Holds(stale.Hash))
+
+	in := held(addr(0xc), 0, Inbound, 4)
+	require.NoError(t, p.Push(in, 0))
+	p.Release(p.PopN(1))
+	require.False(t, p.Holds(in.Hash))
+}
+
+// TestHeldPoolPushFrontLeavesALaterCopy: a transaction drained earlier
+// returns to the front unless a copy sent again since owns its hash, in
+// flight or settled; its own reservation, still in flight, is released; a
+// queued copy takes what it counted.
+func TestHeldPoolPushFrontLeavesALaterCopy(t *testing.T) {
+	a := addr(0xa)
+	for _, c := range []struct {
+		name string
+		// later puts a copy of old's hash in the state it names.
+		later  func(p *HeldPool, copy *Held)
+		queued func(old, copy *Held) []*Held
+		holder func(old, copy *Held) *Held // the owner of the hold after
+	}{
+		{name: "released", queued: func(old, _ *Held) []*Held { return []*Held{old} }},
+		{name: "a later copy in flight", later: func(p *HeldPool, copy *Held) {
+			require.NoError(t, p.Push(copy, 0))
+			p.PopN(1)
+		}, holder: func(_, copy *Held) *Held { return copy }},
+		{name: "a later copy settled", later: func(p *HeldPool, copy *Held) {
+			require.NoError(t, p.Push(copy, 0))
+			p.Release(p.PopN(1))
+		}, holder: func(_, copy *Held) *Held { return copy }},
+		{
+			name: "a later copy queued", later: func(p *HeldPool, copy *Held) { require.NoError(t, p.Push(copy, 0)) },
+			queued: func(_, copy *Held) []*Held { return []*Held{copy} },
+		},
+		{name: "its own reservation", later: func(p *HeldPool, _ *Held) {}, queued: func(old, _ *Held) []*Held { return []*Held{old} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := NewHeldPool()
+			old := held(a, 0, Outbound, 1)
+			old.Attempts, old.sync = 2, 7
+			require.NoError(t, p.Push(old, 0))
+			p.PopN(1)
+			if c.name != "its own reservation" {
+				p.Release([]*Held{old})
+			}
+			copy := held(a, 0, Outbound, 1)
+			if c.later != nil {
+				c.later(p, copy)
+			}
+			p.PushFront([]*Held{old})
+			var want []*Held
+			if c.queued != nil {
+				want = c.queued(old, copy)
+			}
+			got := p.PopN(math.MaxInt)
+			if len(want) == 0 {
+				require.Empty(t, got)
+			} else {
+				require.Equal(t, want, got)
+			}
+			if c.name == "a later copy queued" {
+				require.Equal(t, uint32(2), copy.Attempts, "the queued copy takes the attempts counted")
+				require.Equal(t, uint64(7), copy.sync)
+			}
+			if c.holder != nil {
+				p.mu.Lock()
+				r, inFlight := p.inFlight[old.Hash]
+				s := p.settled[old.Hash]
+				p.mu.Unlock()
+				require.True(t, (inFlight && r.owner == c.holder(old, copy)) || s == c.holder(old, copy), "the later copy keeps its hold")
+				p.Drop([]*Held{old})
+				require.True(t, p.Holds(old.Hash), "dropping the old copy leaves the later one's")
+				p.Drop([]*Held{copy})
+				p.Forget([]*Held{copy})
+				require.False(t, p.Holds(old.Hash), "the old copy holds nothing")
+			}
+		})
+	}
+}
+
+// TestHeldPoolReserveLeavesALaterCopy: an L1 reorg that rolls out a
+// settlement takes back its reservations, but not one a copy sent again
+// since holds; recovering or releasing the old copy keeps the later one's
+// hold.
+func TestHeldPoolReserveLeavesALaterCopy(t *testing.T) {
+	p := NewHeldPool()
+	old := held(addr(0xa), 0, Outbound, 1)
+	require.NoError(t, p.Push(old, 0))
+	p.Release(p.PopN(1))
+	later := held(addr(0xa), 0, Outbound, 1)
+	require.NoError(t, p.Push(later, 0))
+	p.PopN(1)
+	p.Reserve([]*Held{old})
+	p.mu.Lock()
+	require.Same(t, later, p.inFlight[old.Hash].owner)
+	require.Nil(t, p.settled[old.Hash], "the old copy's settled hold ends")
+	p.mu.Unlock()
+	p.PushFront([]*Held{old})
+	require.Zero(t, p.Len(), "the old copy is not queued beside the later one")
+	p.mu.Lock()
+	require.Same(t, later, p.inFlight[old.Hash].owner)
+	p.mu.Unlock()
+	p.Release([]*Held{later})
+	p.Release([]*Held{old})
+	p.mu.Lock()
+	require.Same(t, later, p.settled[old.Hash])
+	p.mu.Unlock()
+	p.Forget([]*Held{old})
+	require.True(t, p.Holds(old.Hash), "the later copy is held until its own finality")
+	p.Forget([]*Held{later})
+	require.False(t, p.Holds(old.Hash))
+}
+
+// TestHeldPoolYieldsToALaterCopy: a transaction whose hash a copy sent
+// again since holds is left to that copy: its own reservation, taken back
+// once an eviction freed the hash, ends; the copy takes the Sync block it
+// composed in, tombed when the copy is evicted in flight or queued; a
+// replacement of its nonce drops the rest of its chain, as in Reserve.
+func TestHeldPoolYieldsToALaterCopy(t *testing.T) {
+	a := addr(0xa)
+	t.Run("its reservation ends", func(t *testing.T) {
+		p := NewHeldPool()
+		old := held(a, 0, Outbound, 1)
+		push(t, p, old, 0)
+		p.Release(p.PopN(1))
+		later := held(a, 0, Outbound, 1)
+		push(t, p, later, 0)
+		p.PopN(1)
+		p.Evict(a, Outbound, 0)
+		p.Reserve([]*Held{old})
+		p.Release([]*Held{later})
+		p.PushFront([]*Held{old})
+		p.Forget([]*Held{later})
+		require.False(t, p.Holds(old.Hash), "nothing holds the hash once the later copy is final")
+	})
+	for _, requeued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the copy takes the Sync block, requeued=%v", requeued), func(t *testing.T) {
+			p := NewHeldPool()
+			old := held(a, 0, Outbound, 1)
+			push(t, p, old, 0)
+			p.Composed(p.PopN(1), 7)
+			p.Release([]*Held{old})
+			later := held(a, 0, Outbound, 1)
+			push(t, p, later, 0)
+			p.PopN(1)
+			p.Reserve([]*Held{old})
+			p.PushFront([]*Held{old})
+			if requeued {
+				p.PushFront([]*Held{later})
+			}
+			p.Evict(a, Outbound, 0)
+			require.True(t, p.Holds(old.Hash), "Sync block 7 held it")
+		})
+	}
+	t.Run("a replacement drops the chain behind it", func(t *testing.T) {
+		p := NewHeldPool()
+		x, y := held(a, 0, Outbound, 1), held(a, 1, Outbound, 2)
+		push(t, p, x, 0)
+		push(t, p, y, 0)
+		p.Release(p.PopN(2))
+		push(t, p, held(a, 0, Outbound, 1), 0)
+		p.Release(p.PopN(1))
+		// Admitted on a nonce read before the settlement.
+		push(t, p, held(a, 0, Outbound, 9), 0)
+		p.PushFront([]*Held{x, y})
+		require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(math.MaxInt)))
+	})
+}
+
+// TestHeldPoolPushesConcurrently: the fronts push at once; each admitted
+// copy gets its own place in the pool's order.
+func TestHeldPoolPushesConcurrently(t *testing.T) {
+	p := NewHeldPool()
+	var wg sync.WaitGroup
+	txs, errs := make([]*Held, 8), make([]error, 8)
+	for i := range txs {
+		txs[i] = held(addr(byte(0x10+i)), 0, Outbound, byte(0x10+i))
+		wg.Go(func() { errs[i] = p.Push(txs[i], 0) })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	seen := map[uint64]bool{}
+	for _, tx := range txs {
+		require.NotZero(t, tx.seq)
+		require.False(t, seen[tx.seq], "seq %d twice", tx.seq)
+		seen[tx.seq] = true
+	}
 }

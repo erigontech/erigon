@@ -86,6 +86,14 @@ func TestIndexPrune(t *testing.T) {
 	require.True(t, x.Contains(common.Hash{4}))
 }
 
+func txHashes(rs []Record) []common.Hash {
+	var out []common.Hash
+	for _, r := range rs {
+		out = append(out, r.TxHash)
+	}
+	return out
+}
+
 func TestIndexCoveringFrom(t *testing.T) {
 	var x Index
 	x.Seed(record(10, 1, 4))
@@ -101,6 +109,11 @@ func TestIndexCoveringFrom(t *testing.T) {
 	require.Equal(t, common.Hash{3}, r.TxHash)
 	_, ok = x.Covering(10)
 	require.False(t, ok, "not settled yet")
+	require.Equal(t, []common.Hash{{2}, {3}}, txHashes(x.Settling(0, 12)), "from the first attributed block")
+	require.Equal(t, []common.Hash{{2}, {3}}, txHashes(x.Settling(7, 8)))
+	require.Equal(t, []common.Hash{{3}}, txHashes(x.Settling(8, 8)))
+	require.Empty(t, x.Settling(10, 12))
+	require.Empty(t, x.Settling(6, 5))
 
 	// Pruning moves the attributed blocks above the dropped settlements'.
 	x.Prune(15)
@@ -109,6 +122,27 @@ func TestIndexCoveringFrom(t *testing.T) {
 	r, ok = x.Covering(8)
 	require.True(t, ok)
 	require.Equal(t, common.Hash{3}, r.TxHash)
+	require.Equal(t, []common.Hash{{3}}, txHashes(x.Settling(0, 9)))
+}
+
+// TestIndexSettlingSkipsAnEarlierEnd: a settlement ending no higher than
+// one before it, a batch resumed from its anchor, settled no block of a
+// range, whether read whole or in parts.
+func TestIndexSettlingSkipsAnEarlierEnd(t *testing.T) {
+	for name, records := range map[string][]Record{
+		"at the same block": {record(10, 1, 10), record(11, 2, 10), record(12, 3, 20)},
+		"below":             {record(10, 1, 10), record(11, 2, 8), record(12, 3, 20)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var x Index
+			for _, r := range records {
+				require.True(t, x.Append(r))
+			}
+			require.Equal(t, []common.Hash{{1}, {3}}, txHashes(x.Settling(1, 20)))
+			require.Equal(t, []common.Hash{{1}}, txHashes(x.Settling(1, 10)))
+			require.Equal(t, []common.Hash{{3}}, txHashes(x.Settling(11, 20)))
+		})
+	}
 }
 
 func TestCheckpoint(t *testing.T) {
