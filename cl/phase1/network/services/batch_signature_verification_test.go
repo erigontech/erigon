@@ -361,19 +361,13 @@ func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T)
 				results <- verificationResult{queue: queue, elapsed: time.Since(startedAt), err: err}
 			}()
 		}
-		verifyAsync := func(queue string, verify func(*AggregateVerificationData)) {
-			verify(newData(func() {
-				results <- verificationResult{queue: queue, elapsed: time.Since(startedAt)}
-			}))
-		}
-
 		verify("attestation", verifier.VerifyAttestation)
 		verify("aggregate proof", verifier.VerifyAggregateProof)
 		verify("bls to execution change", verifier.VerifyBlsToExecutionChange)
 		verify("voluntary exit", verifier.VerifyVoluntaryExit)
 		verify("payload attestation", verifier.VerifyPayloadAttestation)
 		verify("sync committee message", verifier.VerifySyncCommitteeMessage)
-		verifyAsync("sync contribution", verifier.AsyncVerifySyncContribution)
+		verify("sync contribution", verifier.VerifySyncContribution)
 		synctest.Wait()
 
 		time.Sleep(payloadAttestationBatchCheckInterval)
@@ -460,13 +454,13 @@ func TestBatchSignatureVerifierContinuesAfterBlockingBan(t *testing.T) {
 		release: releaseBan,
 	})
 
-	verifier.AsyncVerifySyncContribution(&AggregateVerificationData{
+	verifier.syncContributionVerify <- &AggregateVerificationData{
 		Signatures:  [][]byte{{2}},
 		SignRoots:   [][]byte{{2}},
 		Pks:         [][]byte{{2}},
 		F:           func() {},
 		SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
-	})
+	}
 	verifier.Start()
 
 	select {
@@ -514,13 +508,13 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 
 	queueInvalidBatch := func() {
 		for range batchSignatureVerificationThreshold {
-			verifier.AsyncVerifySyncContribution(&AggregateVerificationData{
+			verifier.syncContributionVerify <- &AggregateVerificationData{
 				Signatures:  [][]byte{{2}},
 				SignRoots:   [][]byte{{2}},
 				Pks:         [][]byte{{2}},
 				F:           func() {},
 				SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
-			})
+			}
 		}
 	}
 
@@ -536,13 +530,13 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	}
 
 	validResult := make(chan error, 1)
-	verifier.AsyncVerifySyncContribution(&AggregateVerificationData{
+	verifier.syncContributionVerify <- &AggregateVerificationData{
 		Signatures: [][]byte{{1}},
 		SignRoots:  [][]byte{{1}},
 		Pks:        [][]byte{{1}},
 		F:          func() {},
 		result:     validResult,
-	})
+	}
 	select {
 	case err := <-validResult:
 		require.NoError(t, err)

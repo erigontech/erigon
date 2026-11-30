@@ -185,8 +185,8 @@ func makeSyncContributionPoolMock(t *testing.T) sync_contribution_pool.SyncContr
 	u := map[syncContributionKey]*cltypes.Contribution{}
 	pool := syncpoolmock.NewMockSyncContributionPool(ctrl)
 	pool.EXPECT().
-		AddSyncContribution(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+		AddSyncContribution(gomock.Any()).
+		DoAndReturn(func(contribution *cltypes.Contribution) error {
 			key := syncContributionKey{
 				slot:              contribution.Slot,
 				subcommitteeIndex: contribution.SubcommitteeIndex,
@@ -919,7 +919,7 @@ func (f *ForkChoiceStorageMock) GetCurrentParticipationIndicies(
 }
 
 // func (f *ForkChoiceStorageMock) OnSignedContributionAndProof(signedContribution *cltypes.SignedContributionAndProof, test bool) error {
-// 	f.SyncContributionPool.AddSyncContribution(nil, signedContribution.Message.Contribution)
+// 	f.SyncContributionPool.AddSyncContribution(signedContribution.Message.Contribution)
 // 	return nil
 // }
 
