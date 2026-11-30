@@ -1281,6 +1281,55 @@ func (oneBlockReader) BlockByNumber(context.Context, kv.Tx, uint64) (*types.Bloc
 	return types.NewBlockWithHeader(&types.Header{}, nil), nil
 }
 
+type twoTxnReader struct{ dbservices.FullBlockReader }
+
+func (twoTxnReader) BlockByNumber(context.Context, kv.Tx, uint64) (*types.Block, error) {
+	contract := common.Address{19: 1}
+	txs := make([]types.Transaction, 2)
+	for i := range txs {
+		txs[i] = &types.DynamicFeeTransaction{
+			CommonTx:   types.CommonTx{To: &contract},
+			AccessList: types.AccessList{{Address: contract, StorageKeys: make([]common.Hash, 40)}},
+		}
+	}
+	return types.NewBlock(&types.Header{}, txs, nil, nil, nil, nil), nil
+}
+
+const storageRegionAheadHits = 64
+
+type regionHitAggregator struct {
+	resets    int
+	hits      int
+	triggered bool
+}
+
+func (a *regionHitAggregator) ResetRegionHits(blockNum uint64) {
+	a.resets++
+	a.hits = 0
+}
+
+func (a *regionHitAggregator) hit() {
+	a.hits++
+	if a.hits >= storageRegionAheadHits {
+		a.triggered = true
+	}
+}
+
+type regionHitsTx struct {
+	aggTxOnly
+	agg *regionHitAggregator
+}
+
+func (tx regionHitsTx) GetLatest(domain kv.Domain, k []byte, _ kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	switch domain {
+	case kv.AccountsDomain:
+		return accounts.SerialiseV3(&accounts.Account{Nonce: 1}), 0, nil
+	case kv.StorageDomain:
+		tx.agg.hit()
+	}
+	return nil, 0, nil
+}
+
 type emptyStateTx struct{ aggTxOnly }
 
 func (emptyStateTx) GetLatest(kv.Domain, []byte, kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -1293,13 +1342,23 @@ func (authorOnlyEngine) Author(*types.Header) (accounts.Address, error) {
 	return accounts.ZeroAddress, nil
 }
 
-func TestBlocksReadAheadResetsRegionHitsPerBlock(t *testing.T) {
+func TestBlocksReadAheadResetsRegionHitsPerTx(t *testing.T) {
 	rec := &regionHitsRecorder{}
 	tx := emptyStateTx{aggTxOnly{agg: rec}}
 	for n := range uint64(3) {
-		require.NoError(t, blocksReadAheadFunc(t.Context(), tx, n+1, authorOnlyEngine{}, oneBlockReader{}))
+		require.NoError(t, blocksReadAheadFunc(t.Context(), tx, n+1, authorOnlyEngine{}, twoTxnReader{}))
 	}
-	require.Equal(t, []uint64{1, 2, 3}, rec.blocks)
+	require.Equal(t, []uint64{1, 1, 2, 2, 3, 3}, rec.blocks)
+}
+
+func TestBlocksReadAheadStorageHitsDoNotAddUpAcrossTxns(t *testing.T) {
+	agg := &regionHitAggregator{}
+	tx := regionHitsTx{aggTxOnly: aggTxOnly{agg: agg}, agg: agg}
+	for n := range uint64(3) {
+		require.NoError(t, blocksReadAheadFunc(t.Context(), tx, n+1, authorOnlyEngine{}, twoTxnReader{}))
+	}
+	require.False(t, agg.triggered, "40 hits per txn must not arm the region")
+	require.Equal(t, 6, agg.resets)
 }
 
 func TestBALHexTrieWarmupsByVariant(t *testing.T) {
