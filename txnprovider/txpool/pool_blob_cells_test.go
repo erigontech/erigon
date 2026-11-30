@@ -195,22 +195,15 @@ func TestBlobCellsAddIsBoundedAndReplaces(t *testing.T) {
 }
 
 func TestAmsterdamValidationDoesNotAttachCells(t *testing.T) {
-	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Amsterdam")
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Amsterdam")
 	batch, err := pool.prepareTxns(ctx, txns, nil)
 	require.NoError(t, err)
-	coreDB, cache := pool.chainDB()
-	coreTx, err := coreDB.BeginTemporalRo(ctx)
+	err = pool.withLockedState(ctx, &txns, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		return pool.validateTxns(&batch, view)
+	})
 	require.NoError(t, err)
-	defer coreTx.Rollback()
-	cacheView, err := cache.View(ctx, coreTx)
-	require.NoError(t, err)
-
-	pool.lock.Lock()
-	defer pool.lock.Unlock()
-	require.NoError(t, pool.senders.registerNewSenders(&txns, pool.logger))
-	require.NoError(t, pool.validateTxns(&batch, cacheView))
 	require.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
-	for i, bundle := range batch.txns[0].txn.BlobBundles {
+	for i, bundle := range slot.BlobBundles {
 		require.Nil(t, bundle.Cells, "validation attached cells for blob %d", i)
 	}
 }

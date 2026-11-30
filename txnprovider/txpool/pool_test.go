@@ -3962,9 +3962,11 @@ func nonceRetrySender(t testing.TB, pool *TxPool, nonce uint64) {
 	require.NoError(t, pool.OnNewBlock(t.Context(), change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
 
-func prepareTxnReasons(ctx context.Context, pool *TxPool, txns TxnSlots, sources []remoteSource) ([]txpoolcfg.DiscardReason, error) {
-	batch, err := pool.prepareTxns(ctx, txns, sources)
-	return batch.reasons(), err
+func prepareTxnReasons(t *testing.T, pool *TxPool, txns TxnSlots, sources []remoteSource) []txpoolcfg.DiscardReason {
+	t.Helper()
+	batch, err := pool.prepareTxns(t.Context(), txns, sources)
+	require.NoError(t, err)
+	return batch.reasons()
 }
 
 func TestBlobNonceRetryPrecheck(t *testing.T) {
@@ -3979,8 +3981,7 @@ func TestBlobNonceRetryPrecheck(t *testing.T) {
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 			for nonce := uint64(1); nonce <= 3; nonce++ {
 				nonceRetrySender(t, pool, nonce)
-				reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-				require.NoError(t, err)
+				reasons = prepareTxnReasons(t, pool, txns, nil)
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 			}
 		})
@@ -4042,8 +4043,7 @@ func TestBlobNonceRetryEligibilityChanges(t *testing.T) {
 				txns = prefix
 			case "reorg":
 				nonceRetrySender(t, pool, 66)
-				reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-				require.NoError(t, err)
+				reasons = prepareTxnReasons(t, pool, txns, nil)
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow}, reasons)
 				nonceRetrySender(t, pool, 65)
 			case "evicted discard":
@@ -4053,8 +4053,7 @@ func TestBlobNonceRetryEligibilityChanges(t *testing.T) {
 			case "gap boundary":
 				nonceRetrySender(t, pool, 1)
 			}
-			reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-			require.NoError(t, err)
+			reasons = prepareTxnReasons(t, pool, txns, nil)
 			for _, reason := range reasons {
 				require.Equal(t, txpoolcfg.NotSet, reason)
 			}
@@ -4098,8 +4097,7 @@ func TestBlobNonceRetryFrameBypass(t *testing.T) {
 			} else {
 				txns.Append(frame, sender[:], true)
 			}
-			reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-			require.NoError(t, err)
+			reasons = prepareTxnReasons(t, pool, txns, nil)
 			require.Equal(t, txpoolcfg.NotSet, reasons[0])
 		})
 	}
@@ -4114,12 +4112,10 @@ func TestBlobNonceRetryStillChecksHonestSidecar(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 	slot.BlobBundles[0].Blob[31] ^= 1
-	reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-	require.NoError(t, err)
+	reasons = prepareTxnReasons(t, pool, txns, nil)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 	nonceRetrySender(t, pool, 1000)
-	reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-	require.NoError(t, err)
+	reasons = prepareTxnReasons(t, pool, txns, nil)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
 	slot.BlobBundles[0].Blob[31] ^= 1
 	reasons, err = pool.AddLocalTxns(t.Context(), txns)
@@ -4145,8 +4141,7 @@ func TestBlobNonceRetryNonceBounds(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 			nonceRetrySender(t, pool, tc.nonce)
-			reasons, err = prepareTxnReasons(t.Context(), pool, txns, nil)
-			require.NoError(t, err)
+			reasons = prepareTxnReasons(t, pool, txns, nil)
 			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, reasons)
 		})
 	}
