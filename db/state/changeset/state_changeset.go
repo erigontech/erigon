@@ -17,6 +17,7 @@
 package changeset
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -388,6 +389,26 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 	}
 
 	return deserializeKeys(val), true, nil
+}
+
+// ReadDiffSetHashes returns the hashes of the blocks at blockNumber that have a diffset.
+func ReadDiffSetHashes(tx kv.Tx, blockNumber uint64) ([]common.Hash, error) {
+	c, err := tx.Cursor(kv.ChangeSets3)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	prefix := dbutils.EncodeBlockNumber(blockNumber)
+	var hashes []common.Hash
+	var next []byte
+	k, _, err := c.Seek(prefix)
+	for ; err == nil && bytes.HasPrefix(k, prefix); k, _, err = c.Seek(next) {
+		if len(k) == 40 { // chunk rows without a count key are leftovers of a partial prune
+			hashes = append(hashes, common.BytesToHash(k[8:40]))
+		}
+		next, _ = kv.NextSubtree(k[:40]) // skip the chunk rows of this hash
+	}
+	return hashes, err
 }
 
 func ReadLowestUnwindableBlock(tx kv.Tx) (uint64, error) {

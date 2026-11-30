@@ -465,6 +465,10 @@ func (s *simulator) sanitizeCall(
 	gasUsed protocol.GasUsed,
 	globalGasCap uint64,
 ) error {
+	// No transaction type holds both lists, so the block could not record what the call executes.
+	if args.BlobVersionedHashes != nil && args.AuthorizationList != nil {
+		return &rpc.CustomError{Message: "both blobVersionedHashes and authorizationList specified", Code: rpc.ErrCodeInvalidParams}
+	}
 	if args.Nonce == nil {
 		nonce, err := intraBlockState.GetNonce(args.FromOrEmpty())
 		if err != nil {
