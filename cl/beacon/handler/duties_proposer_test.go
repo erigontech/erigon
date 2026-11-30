@@ -1216,6 +1216,65 @@ func TestGetDutiesProposerV2UsesFuluDependentRoot(t *testing.T) {
 	require.Equal(t, v1.Data, v2.Data)
 }
 
+func TestGetDutiesProposerV2UsesPreviousEpochDependentRootBeforeFulu(t *testing.T) {
+	t.Run("head", func(t *testing.T) {
+		_, blocks, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+
+		headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+		require.NoError(t, err)
+		spe := handler.beaconChainCfg.SlotsPerEpoch
+		headEpoch := postState.Slot() / spe
+		require.Greater(t, headEpoch, uint64(1))
+		require.Less(t, handler.beaconChainCfg.GetCurrentStateVersion(headEpoch), clparams.FuluVersion)
+
+		head, err := postState.Copy()
+		require.NoError(t, err)
+		fcu.HeadVal = headRoot
+		fcu.HeadSlotVal = head.Slot()
+		manager, ok := syncedData.(*synced_data.SyncedDataManager)
+		require.True(t, ok)
+		require.NoError(t, manager.OnHeadStateWithBlockRoot(head, headRoot))
+
+		v1 := getProposerDutiesForPath(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(headEpoch, 10))
+		v2 := getProposerDutiesForPath(t, handler, "/eth/v2/validator/duties/proposer/"+strconv.FormatUint(headEpoch, 10))
+		expectedV1Root, err := head.GetBlockRootAtSlot(headEpoch*spe - 1)
+		require.NoError(t, err)
+		expectedV2Root, err := head.GetBlockRootAtSlot((headEpoch-1)*spe - 1)
+		require.NoError(t, err)
+		require.NotEqual(t, expectedV1Root, expectedV2Root)
+
+		require.Equal(t, expectedV1Root.String(), v1.DependentRoot)
+		require.Equal(t, expectedV2Root.String(), v2.DependentRoot)
+		require.Equal(t, v1.Data, v2.Data)
+	})
+
+	t.Run("history", func(t *testing.T) {
+		db, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+
+		spe := handler.beaconChainCfg.SlotsPerEpoch
+		epoch := uint64(1000)
+		require.Less(t, handler.beaconChainCfg.GetCurrentStateVersion(epoch), clparams.FuluVersion)
+		v1Root, v2Root := common.Hash{0x61}, common.Hash{0x62}
+		tx, err := db.BeginRw(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback()
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, epoch*spe-1, v1Root))
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, (epoch-1)*spe-1, v2Root))
+		require.NoError(t, tx.Commit())
+
+		roTx, err := db.BeginRo(t.Context())
+		require.NoError(t, err)
+		defer roTx.Rollback()
+		stateGetter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
+		v1, err := handler.getHistoricalProposerDependentRoot(roTx, stateGetter, epoch, false)
+		require.NoError(t, err)
+		v2, err := handler.getHistoricalProposerDependentRoot(roTx, stateGetter, epoch, true)
+		require.NoError(t, err)
+		require.Equal(t, v1Root, v1)
+		require.Equal(t, v2Root, v2)
+	})
+}
+
 func TestComputeDependentRootSlotNoUnderflow(t *testing.T) {
 	slotsPerEpoch := uint64(32)
 	tests := []struct {

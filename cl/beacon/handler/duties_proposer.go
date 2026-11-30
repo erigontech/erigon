@@ -89,7 +89,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		if useHistory {
 			return nil
 		}
-		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2 && targetVersion >= clparams.FuluVersion)
+		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2)
 		if err != nil {
 			return err
 		}
@@ -226,8 +226,7 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 }
 
 func (a *ApiHandler) getHistoricalProposerDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, v2 bool) (common.Hash, error) {
-	targetVersion := a.beaconChainCfg.GetCurrentStateVersion(epoch)
-	if epoch == 0 || (v2 && targetVersion >= clparams.FuluVersion && epoch <= 1) {
+	if epoch == 0 || (v2 && epoch <= 1) {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
 		if err != nil {
 			return common.Hash{}, err
@@ -246,7 +245,7 @@ func (a *ApiHandler) getHistoricalProposerDependentRoot(tx kv.Tx, stateGetter st
 	}
 
 	dependentRootEpoch := epoch
-	if v2 && targetVersion >= clparams.FuluVersion {
+	if v2 {
 		dependentRootEpoch = epoch - 1
 	}
 	dependentRootSlot := dependentRootEpoch*a.beaconChainCfg.SlotsPerEpoch - 1
