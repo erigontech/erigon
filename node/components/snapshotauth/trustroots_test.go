@@ -57,8 +57,7 @@ func TestParseTrustRoots_HexPubkey(t *testing.T) {
 		roots, err := ParseTrustRoots(spec)
 		require.NoError(t, err)
 		require.Len(t, roots, 1)
-		require.Equal(t, RootENR, roots[0].Kind)
-		require.Equal(t, pub, roots[0].Pubkey)
+		require.Equal(t, mustFrozenSCID(t, pub), roots[0].SCID)
 	}
 }
 
@@ -69,8 +68,8 @@ func TestParseTrustRoots_DIDKey(t *testing.T) {
 	roots, err := ParseTrustRoots(did)
 	require.NoError(t, err)
 	require.Len(t, roots, 1)
-	require.Equal(t, RootDID, roots[0].Kind)
-	require.Equal(t, pub, roots[0].Pubkey)
+	require.Equal(t, mustFrozenSCID(t, pub), roots[0].SCID,
+		"a did:key names the same frozen identity as the bare key inside it")
 	require.Equal(t, did, roots[0].DID)
 }
 
@@ -80,8 +79,7 @@ func TestParseTrustRoots_ENR(t *testing.T) {
 	roots, err := ParseTrustRoots(enrStringFor(t, key))
 	require.NoError(t, err)
 	require.Len(t, roots, 1)
-	require.Equal(t, RootENR, roots[0].Kind)
-	require.Equal(t, crypto.CompressPubkey(&key.PublicKey), roots[0].Pubkey)
+	require.Equal(t, mustFrozenSCID(t, crypto.CompressPubkey(&key.PublicKey)), roots[0].SCID)
 }
 
 func TestParseTrustRoots_MixedAndWhitespace(t *testing.T) {
@@ -91,9 +89,8 @@ func TestParseTrustRoots_MixedAndWhitespace(t *testing.T) {
 	roots, err := ParseTrustRoots("  " + hexPub + " , ," + didKeyFor(pub2) + "  ")
 	require.NoError(t, err)
 	require.Len(t, roots, 2)
-	require.Equal(t, pub, roots[0].Pubkey)
-	require.Equal(t, RootDID, roots[1].Kind)
-	require.Equal(t, pub2, roots[1].Pubkey)
+	require.Equal(t, mustFrozenSCID(t, pub), roots[0].SCID)
+	require.Equal(t, mustFrozenSCID(t, pub2), roots[1].SCID)
 }
 
 func TestParseTrustRoots_Empty(t *testing.T) {
@@ -165,52 +162,6 @@ func bytesN(n int) []byte {
 		b[i] = byte(i + 1)
 	}
 	return b
-}
-
-func TestTrustRootsFingerprint(t *testing.T) {
-	t.Run("empty", func(t *testing.T) {
-		require.Equal(t, TrustRootsFingerprint(nil), TrustRootsFingerprint([]TrustRoot{}))
-	})
-
-	r1 := TrustRoot{Kind: RootENR, Pubkey: bytesN(33)}
-	r2Pub := append([]byte{}, bytesN(33)...)
-	r2Pub[0] = 0xFF
-	r2 := TrustRoot{Kind: RootDID, Pubkey: r2Pub, DID: "did:key:z..."}
-
-	t.Run("order invariant", func(t *testing.T) {
-		fp1 := TrustRootsFingerprint([]TrustRoot{r1, r2})
-		fp2 := TrustRootsFingerprint([]TrustRoot{r2, r1})
-		require.Equal(t, fp1, fp2)
-	})
-
-	t.Run("DID string is diagnostic, not in hash", func(t *testing.T) {
-		r2copy := r2
-		r2copy.DID = "did:key:z-different-string"
-		fp1 := TrustRootsFingerprint([]TrustRoot{r2})
-		fp2 := TrustRootsFingerprint([]TrustRoot{r2copy})
-		require.Equal(t, fp1, fp2)
-	})
-
-	t.Run("Kind change flips fingerprint", func(t *testing.T) {
-		flipped := r1
-		flipped.Kind = RootBootnode
-		fp1 := TrustRootsFingerprint([]TrustRoot{r1})
-		fp2 := TrustRootsFingerprint([]TrustRoot{flipped})
-		require.NotEqual(t, fp1, fp2)
-	})
-
-	t.Run("Pubkey change flips fingerprint", func(t *testing.T) {
-		mutated := r1
-		mutated.Pubkey = append([]byte{}, r1.Pubkey...)
-		mutated.Pubkey[5] ^= 0x01
-		fp1 := TrustRootsFingerprint([]TrustRoot{r1})
-		fp2 := TrustRootsFingerprint([]TrustRoot{mutated})
-		require.NotEqual(t, fp1, fp2)
-	})
-
-	t.Run("empty differs from any non-empty", func(t *testing.T) {
-		require.NotEqual(t, TrustRootsFingerprint(nil), TrustRootsFingerprint([]TrustRoot{r1}))
-	})
 }
 
 // base58Encode is a thin wrapper so the test reads naturally. Uses the

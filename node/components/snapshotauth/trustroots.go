@@ -19,7 +19,6 @@ package snapshotauth
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"sort"
@@ -37,19 +36,47 @@ import (
 // secp256k1 public key.
 var didKeySecp256k1Prefix = []byte{0xe7, 0x01}
 
-// ParseTrustRoots parses the --snapshot.trust-roots specification (a
-// comma-separated list) into TrustRoots. Each element is one of:
+// TrustRoot is an identity we are configured to trust, named by its
+// SCID. It holds no key: which keys speak for an identity is what that
+// identity's log says, and the log answers it differently at different
+// times. ResolveTrustRoots turns a root into the keys it names.
 //
-//   - "enr:..." / "enode://..." — a node record; the embedded
-//     secp256k1 pubkey becomes a RootENR.
-//   - "did:key:z..."            — a base58btc did:key carrying a
-//     secp256k1 pubkey; becomes a RootDID (the DID string is retained
-//     for diagnostics).
-//   - "did:scid:vh:1:..."       — an append-only log; becomes a
-//     RootSCID, which authorises nothing until ResolveTrustRoots
-//     expands it into the authorities the log names.
-//   - 66 hex chars               — a raw 33-byte compressed secp256k1
-//     pubkey; becomes a RootENR.
+// DID is the spelling the operator wrote, kept so diagnostics can say
+// what they configured rather than what it resolved to.
+type TrustRoot struct {
+	SCID string
+	DID  string
+
+	// log is carried only by a root minted from a bare key, where the
+	// identity is synthetic and we already hold every entry it will
+	// ever have. A did:scid root leaves this empty and is resolved.
+	log []map[string]any
+}
+
+// ResolvedRoot is a TrustRoot together with its verified log. Trust
+// decisions are made against State, never against a key held here.
+type ResolvedRoot struct {
+	TrustRoot
+	State *scid.State
+}
+
+// ParseTrustRoots parses the --snapshot.trust-roots specification (a
+// comma-separated list) into TrustRoots. Every element names an
+// identity, whichever way it is spelled:
+//
+//   - "did:scid:vh:1:..."       — an identity's own identifier; its log
+//     is fetched at resolution time.
+//   - "enr:..." / "enode://..." — a node record. The embedded key is
+//     not an identity, so it is wrapped into the frozen identity that
+//     key amounts to.
+//   - "did:key:z..."            — a base58btc did:key over a secp256k1
+//     key; wrapped the same way.
+//   - 66 hex chars              — a raw 33-byte compressed secp256k1
+//     key; wrapped the same way.
+//
+// A wrapped key is a real identity that can never rotate, which is what
+// configuring a bare key has always meant. Writing a did:scid instead
+// is what buys rotation and revocation.
 //
 // Whitespace around elements and empty elements are ignored; an empty
 // spec yields a nil slice and no error.
@@ -76,11 +103,15 @@ func parseTrustRoot(elem string) (TrustRoot, error) {
 		if !ok {
 			return TrustRoot{}, fmt.Errorf("did:scid does not carry a base58 sha256 identifier")
 		}
-		return TrustRoot{Kind: RootSCID, DID: elem, SCID: id}, nil
+		return TrustRoot{SCID: id, DID: elem}, nil
 	case strings.HasPrefix(elem, "did:web:"):
 		return TrustRoot{}, fmt.Errorf("did:web trust roots are not yet supported")
 	case strings.HasPrefix(elem, "did:"):
-		return parseDIDKeyRoot(elem)
+		pub, err := didKeyPubkey(elem)
+		if err != nil {
+			return TrustRoot{}, err
+		}
+		return frozenRoot(pub, elem)
 	case strings.HasPrefix(elem, "enr:"), strings.HasPrefix(elem, "enode://"):
 		n, err := enode.Parse(enode.ValidSchemes, elem)
 		if err != nil {
@@ -90,36 +121,55 @@ func parseTrustRoot(elem string) (TrustRoot, error) {
 		if pub == nil {
 			return TrustRoot{}, fmt.Errorf("node record carries no secp256k1 key")
 		}
-		return TrustRoot{Kind: RootENR, Pubkey: crypto.CompressPubkey(pub)}, nil
+		return frozenRoot(crypto.CompressPubkey(pub), elem)
 	default:
 		pub, err := hex.DecodeString(strings.TrimPrefix(elem, "0x"))
 		if err != nil {
-			return TrustRoot{}, fmt.Errorf("not an enr:, did:key:, or hex pubkey")
+			return TrustRoot{}, fmt.Errorf("not an enr:, did:, or hex pubkey")
 		}
 		if err := validateCompressedPubkey(pub); err != nil {
 			return TrustRoot{}, err
 		}
-		return TrustRoot{Kind: RootENR, Pubkey: pub}, nil
+		return frozenRoot(pub, elem)
 	}
 }
 
-func parseDIDKeyRoot(did string) (TrustRoot, error) {
+// TrustRootForKey returns the identity a bare public key amounts to: a
+// frozen one, holding that key and unable to rotate. Use it where a key
+// arrives from somewhere that predates identities — an old config
+// field, a manifest written before the log existed.
+func TrustRootForKey(pub []byte) (TrustRoot, error) {
+	return frozenRoot(pub, hex.EncodeToString(pub))
+}
+
+// frozenRoot wraps a bare key into the identity it amounts to. The DID
+// kept is the spelling the operator wrote, so an error message names
+// what is in their config file.
+func frozenRoot(pub []byte, spelling string) (TrustRoot, error) {
+	g, err := scid.FrozenKey(pub)
+	if err != nil {
+		return TrustRoot{}, err
+	}
+	return TrustRoot{SCID: g.SCID, DID: spelling, log: []map[string]any{g.Doc}}, nil
+}
+
+func didKeyPubkey(did string) ([]byte, error) {
 	const prefix = "did:key:z"
 	if !strings.HasPrefix(did, prefix) {
-		return TrustRoot{}, fmt.Errorf("only did:key with base58btc multibase (z...) is supported")
+		return nil, fmt.Errorf("only did:key with base58btc multibase (z...) is supported")
 	}
 	decoded, err := base58.Decode(strings.TrimPrefix(did, prefix))
 	if err != nil {
-		return TrustRoot{}, fmt.Errorf("base58 decode: %w", err)
+		return nil, fmt.Errorf("base58 decode: %w", err)
 	}
 	if !bytes.HasPrefix(decoded, didKeySecp256k1Prefix) {
-		return TrustRoot{}, fmt.Errorf("did:key is not a secp256k1 key")
+		return nil, fmt.Errorf("did:key is not a secp256k1 key")
 	}
 	pub := decoded[len(didKeySecp256k1Prefix):]
 	if err := validateCompressedPubkey(pub); err != nil {
-		return TrustRoot{}, err
+		return nil, err
 	}
-	return TrustRoot{Kind: RootDID, Pubkey: pub, DID: did}, nil
+	return pub, nil
 }
 
 func validateCompressedPubkey(pub []byte) error {
@@ -132,77 +182,31 @@ func validateCompressedPubkey(pub []byte) error {
 	return nil
 }
 
-// TrustRootsFingerprint returns a stable 32-byte sha256 over the
-// canonical encoding of the trust-root set: roots sorted by Pubkey,
-// each emitted as Kind(1 byte) || len(Pubkey)(1 byte) || Pubkey.
-// Empty input yields the sha256 of the empty string.
-//
-// Kind is included so that swapping an ENR root for a DID root with the
-// same Pubkey changes the fingerprint (the trust-evaluation path treats
-// them differently). DID strings are NOT in the fingerprint — they are
-// diagnostic, and a did:key's authority IS its Pubkey, so the input is
-// already covered.
-//
-// A RootSCID is the exception: it has no Pubkey, so the SCID itself is
-// what distinguishes two of them. Callers must fingerprint the
-// configured roots, never the resolved ones — resolving an SCID yields
-// the keys it currently names, and those move on every rotation, which
-// is precisely what an SCID exists to hide.
-func TrustRootsFingerprint(roots []TrustRoot) [32]byte {
-	cp := make([]TrustRoot, len(roots))
-	copy(cp, roots)
-	sort.Slice(cp, func(i, j int) bool {
-		if c := bytes.Compare(cp[i].Pubkey, cp[j].Pubkey); c != 0 {
-			return c < 0
-		}
-		if cp[i].Kind != cp[j].Kind {
-			return cp[i].Kind < cp[j].Kind
-		}
-		return cp[i].SCID < cp[j].SCID
-	})
-	h := sha256.New()
-	for _, r := range cp {
-		h.Write([]byte{byte(r.Kind), byte(len(r.Pubkey))})
-		h.Write(r.Pubkey)
-		if r.Kind == RootSCID {
-			var n [2]byte
-			binary.BigEndian.PutUint16(n[:], uint16(len(r.SCID)))
-			h.Write(n[:])
-			h.Write([]byte(r.SCID))
-		}
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
-}
-
 // LogResolver fetches the entries of an append-only log by the SCID it
 // belongs to. Where the log comes from — disk, a peer, a web host — is
 // the caller's concern; ResolveTrustRoots binds the result back to the
 // requested SCID, so a resolver cannot answer with another identity.
 type LogResolver func(scidID string) (entries []map[string]any, err error)
 
-// ResolveTrustRoots turns every RootSCID into the authorities its log
-// currently names, leaving roots of other kinds untouched. One SCID
-// yields one root per authority, each keeping the did:scid it came
-// from so diagnostics still say which identity endorsed a peer.
+// ResolveTrustRoots reads each root's log and returns what it says. A
+// root minted from a bare key carries its own log and never reaches the
+// resolver, so a key-only configuration needs no resolver at all.
 //
-// A log that names no authority is an error rather than an empty set:
+// A log naming no authority is an error rather than an empty set:
 // silently resolving to nothing would leave the operator with a
 // configured root that can never match.
-func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]TrustRoot, error) {
-	out := make([]TrustRoot, 0, len(roots))
+func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]ResolvedRoot, error) {
+	out := make([]ResolvedRoot, 0, len(roots))
 	for _, r := range roots {
-		if r.Kind != RootSCID {
-			out = append(out, r)
-			continue
-		}
-		if resolve == nil {
-			return nil, fmt.Errorf("trust root %s: no log resolver supplied", r.DID)
-		}
-		entries, err := resolve(r.SCID)
-		if err != nil {
-			return nil, fmt.Errorf("trust root %s: resolve log: %w", r.DID, err)
+		entries := r.log
+		if entries == nil {
+			if resolve == nil {
+				return nil, fmt.Errorf("trust root %s: no log resolver supplied", r.DID)
+			}
+			var err error
+			if entries, err = resolve(r.SCID); err != nil {
+				return nil, fmt.Errorf("trust root %s: resolve log: %w", r.DID, err)
+			}
 		}
 		state, err := scid.VerifyLog(entries)
 		if err != nil {
@@ -214,12 +218,34 @@ func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]TrustRoot, err
 		if len(state.Authorities) == 0 {
 			return nil, fmt.Errorf("trust root %s: log names no authority", r.DID)
 		}
-		for _, pub := range state.Authorities {
-			if err := validateCompressedPubkey(pub); err != nil {
-				return nil, fmt.Errorf("trust root %s: %w", r.DID, err)
-			}
-			out = append(out, TrustRoot{Kind: RootDID, Pubkey: pub, DID: r.DID, SCID: r.SCID})
-		}
+		out = append(out, ResolvedRoot{TrustRoot: r, State: state})
 	}
 	return out, nil
+}
+
+// TrustRootPin is the stored form of a configured root set: the SCIDs it
+// names, sorted and comma-joined. It is what locks a trust universe to a
+// datadir, and it is written plainly so an operator can read back what
+// their datadir is pinned to.
+//
+// Rotating the keys behind a root does not change it, which is the whole
+// reason a root is an identity rather than a key.
+func TrustRootPin(roots []TrustRoot) string {
+	ids := make([]string, len(roots))
+	for i, r := range roots {
+		ids[i] = r.SCID
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+// TrustRootPinMatches reports whether a value read back from a datadir
+// still names the configured roots, accepting the opaque 32-byte hash
+// that datadirs created before the pin was readable hold.
+func TrustRootPinMatches(stored []byte, spec string, roots []TrustRoot) bool {
+	if len(stored) == sha256.Size {
+		legacy, err := legacyFingerprint(spec)
+		return err == nil && bytes.Equal(stored, legacy[:])
+	}
+	return string(stored) == TrustRootPin(roots)
 }

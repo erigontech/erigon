@@ -23,63 +23,6 @@ import (
 	"time"
 )
 
-// TrustRootKind tags a trust root by where its authority comes from.
-// The verifier walks roots in priority order DID → ENR → Bootnode, so
-// the most specific external authority wins when multiple kinds could
-// satisfy the same chain.
-type TrustRootKind int
-
-const (
-	// RootDID is an externally-issued DID-bound public key. Most
-	// specific authority — operator opted into a third-party root.
-	RootDID TrustRootKind = iota
-
-	// RootENR is an explicit pinned-ENR allowlist. The pubkey is the
-	// secp256k1 from the trusted ENR.
-	RootENR
-
-	// RootBootnode is a pubkey derived from the operator's configured
-	// bootnode set. Catch-all "trust the fleet" floor when no
-	// explicit ENR/DID list is supplied.
-	RootBootnode
-
-	// RootSCID names an append-only log rather than a key. It carries
-	// no Pubkey of its own and authorises nothing until
-	// ResolveTrustRoots has turned it into the authorities the log
-	// currently names.
-	RootSCID
-)
-
-func (k TrustRootKind) String() string {
-	switch k {
-	case RootDID:
-		return "did"
-	case RootENR:
-		return "enr"
-	case RootBootnode:
-		return "bootnode"
-	case RootSCID:
-		return "scid"
-	}
-	return "unknown"
-}
-
-// TrustRoot is a single configured authority anchor. Pubkey is the
-// 33-byte compressed secp256k1 public key the verifier compares
-// against a chain's root Issuer.
-//
-// DID is informational for the DID kind (e.g. "did:key:z6M..."); the
-// authority itself is the bound Pubkey. Empty for non-DID kinds.
-//
-// SCID is set only for RootSCID, where it names the log to resolve. A
-// RootSCID has no Pubkey, so it must not reach a Verifier unresolved.
-type TrustRoot struct {
-	Kind   TrustRootKind
-	Pubkey []byte
-	DID    string
-	SCID   string
-}
-
 // maxChainDepth bounds the parent walk. Since v2 delegations link
 // parents by hash (resolved out-of-band), a malicious artefact could
 // otherwise present an unbounded — or cyclic — chain. 16 links is far
@@ -98,16 +41,16 @@ type ParentResolver func(parentHash []byte) (parentCBOR []byte, err error)
 // trust roots. Construct once with NewVerifier; Verify is safe to call
 // concurrently — Verifier holds no mutable state.
 type Verifier struct {
-	roots []TrustRoot
+	roots []ResolvedRoot
 }
 
-// NewVerifier returns a Verifier configured with the given roots. The
-// roots slice is copied; the verifier won't observe later mutations.
-//
-// Roots may be supplied in any order; Verify walks them in priority
-// order DID → ENR → Bootnode regardless of the input ordering.
-func NewVerifier(roots []TrustRoot) *Verifier {
-	cp := make([]TrustRoot, len(roots))
+// NewVerifier returns a Verifier configured with the given resolved
+// roots. The slice is copied; the verifier won't observe later
+// mutations. Resolve roots with ResolveTrustRoots first — a Verifier
+// decides against what a root's log says, so an unresolved root has
+// nothing to decide against.
+func NewVerifier(roots []ResolvedRoot) *Verifier {
+	cp := make([]ResolvedRoot, len(roots))
 	copy(cp, roots)
 	return &Verifier{roots: cp}
 }
@@ -143,11 +86,6 @@ type VerifyResult struct {
 func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string, now time.Time, resolveParent ParentResolver) (*VerifyResult, error) {
 	if len(v.roots) == 0 {
 		return nil, errors.New("verifier has no trust roots configured")
-	}
-	for _, r := range v.roots {
-		if r.Kind == RootSCID {
-			return nil, fmt.Errorf("trust root %s is not resolved to an authority set", r.DID)
-		}
 	}
 
 	leaf, err := Decode(leafCBOR)
@@ -192,9 +130,9 @@ func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string
 	}
 	root := chain[0]
 
-	matched, ok := v.matchRoot(root.Issuer)
+	matched, ok := v.matchRoot(root.Issuer, issuedAt(root, now))
 	if !ok {
-		return nil, fmt.Errorf("chain root issuer does not match any configured trust root")
+		return nil, fmt.Errorf("chain root issuer is not an authority of any configured trust root")
 	}
 
 	for i, link := range chain {
@@ -247,23 +185,31 @@ func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string
 	}, nil
 }
 
-// matchRoot walks the configured roots in priority order (DID first,
-// then ENR, then Bootnode) and returns the first whose Pubkey matches
-// the supplied issuer. Pubkey comparison is byte-exact; both forms
-// must be 33-byte compressed.
-func (v *Verifier) matchRoot(issuer []byte) (TrustRoot, bool) {
-	priority := []TrustRootKind{RootDID, RootENR, RootBootnode}
-	for _, kind := range priority {
-		for _, r := range v.roots {
-			if r.Kind != kind {
-				continue
-			}
-			if equalBytes(r.Pubkey, issuer) {
-				return r, true
+// matchRoot returns the first configured root whose log named the
+// issuer as an authority at the given moment.
+//
+// The question is asked at issuance, not now: a key that signed while
+// it held authority goes on having signed, so a later rotation must not
+// retroactively void what it issued. Revoking what a compromised key
+// signed is the revocation list's job, not the log's.
+func (v *Verifier) matchRoot(issuer []byte, at time.Time) (TrustRoot, bool) {
+	for _, r := range v.roots {
+		for _, key := range r.State.AuthoritiesAt(at) {
+			if equalBytes(key, issuer) {
+				return r.TrustRoot, true
 			}
 		}
 	}
 	return TrustRoot{}, false
+}
+
+// issuedAt is when a delegation says it started speaking. A delegation
+// with no NotBefore names no moment, so it is judged as of now.
+func issuedAt(d *Delegation, now time.Time) time.Time {
+	if d.NotBefore == 0 {
+		return now
+	}
+	return time.Unix(d.NotBefore, 0)
 }
 
 // timeWithin reports whether now is in [NotBefore, Expires]. Zero

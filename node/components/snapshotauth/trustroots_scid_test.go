@@ -46,25 +46,38 @@ func mintLog(t *testing.T) (*scid.Genesis, *ecdsa.PrivateKey, *ecdsa.PrivateKey)
 	return g, cur, next
 }
 
-func TestParseTrustRoots_SCIDIsUnresolved(t *testing.T) {
+func TestParseTrustRoots_SCIDNamesTheIdentity(t *testing.T) {
 	g, _, _ := mintLog(t)
 
 	roots, err := ParseTrustRoots(g.DID)
 	require.NoError(t, err)
 	require.Len(t, roots, 1)
-	require.Equal(t, RootSCID, roots[0].Kind)
 	require.Equal(t, g.SCID, roots[0].SCID)
 	require.Equal(t, g.DID, roots[0].DID)
-	require.Empty(t, roots[0].Pubkey, "an SCID names a log, not a key; the key comes from resolving it")
 }
 
-func TestVerify_RefusesUnresolvedSCIDRoot(t *testing.T) {
+// A did:scid names a log we do not hold, so it cannot be resolved
+// without something to fetch it with.
+func TestResolveTrustRoots_SCIDNeedsAResolver(t *testing.T) {
 	g, _, _ := mintLog(t)
 	roots, err := ParseTrustRoots(g.DID)
 	require.NoError(t, err)
 
-	_, err = NewVerifier(roots).Verify(nil, nil, nil, time.Now(), nil)
-	require.ErrorContains(t, err, "not resolved")
+	_, err = ResolveTrustRoots(roots, nil)
+	require.ErrorContains(t, err, "no log resolver supplied")
+}
+
+// A bare key is an identity we minted ourselves, so it carries its own
+// log and resolves with no resolver at all.
+func TestResolveTrustRoots_AFrozenRootNeedsNoResolver(t *testing.T) {
+	hexPub, pub := compressedPubkeyHex(t)
+	roots, err := ParseTrustRoots(hexPub)
+	require.NoError(t, err)
+
+	resolved, err := ResolveTrustRoots(roots, nil)
+	require.NoError(t, err)
+	require.Len(t, resolved, 1)
+	require.Equal(t, [][]byte{pub}, resolved[0].State.Authorities)
 }
 
 func TestResolveTrustRoots_SCIDBecomesItsAuthorities(t *testing.T) {
@@ -87,10 +100,10 @@ func TestResolveTrustRoots_SCIDBecomesItsAuthorities(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, resolved, 1)
-	require.Equal(t, RootDID, resolved[0].Kind)
 	require.Equal(t, g.DID, resolved[0].DID)
-	require.Equal(t, crypto.CompressPubkey(&next.PublicKey), resolved[0].Pubkey,
-		"the rotation moved authority; the trust root follows it")
+	require.Equal(t, g.SCID, resolved[0].SCID, "a rotation is not a new root")
+	require.Equal(t, [][]byte{crypto.CompressPubkey(&next.PublicKey)}, resolved[0].State.Authorities,
+		"the rotation moved authority; the root follows it without changing")
 }
 
 func TestResolveTrustRoots_RefusesALogForAnotherIdentity(t *testing.T) {
@@ -105,20 +118,20 @@ func TestResolveTrustRoots_RefusesALogForAnotherIdentity(t *testing.T) {
 	require.ErrorContains(t, err, "does not identify")
 }
 
-func TestResolveTrustRoots_LeavesOtherKindsAlone(t *testing.T) {
+func TestResolveTrustRoots_FrozenRootsNeverReachTheResolver(t *testing.T) {
 	hexPub, pub := compressedPubkeyHex(t)
 	roots, err := ParseTrustRoots(hexPub + "," + didKeyFor(pub))
 	require.NoError(t, err)
 
 	resolved, err := ResolveTrustRoots(roots, func(string) ([]map[string]any, error) {
-		t.Fatal("no SCID root here, nothing to resolve")
+		t.Fatal("a frozen identity holds its own log")
 		return nil, nil
 	})
 	require.NoError(t, err)
-	require.Equal(t, roots, resolved)
+	require.Len(t, resolved, 2)
 }
 
-func TestTrustRootsFingerprint_DistinguishesSCIDs(t *testing.T) {
+func TestTrustRootPin_DistinguishesSCIDs(t *testing.T) {
 	a, _, _ := mintLog(t)
 	b, _, _ := mintLog(t)
 	require.NotEqual(t, a.SCID, b.SCID)
@@ -128,17 +141,28 @@ func TestTrustRootsFingerprint_DistinguishesSCIDs(t *testing.T) {
 	rootsB, err := ParseTrustRoots(b.DID)
 	require.NoError(t, err)
 
-	require.NotEqual(t, TrustRootsFingerprint(rootsA), TrustRootsFingerprint(rootsB),
-		"an SCID root carries no pubkey, so the identifier is all there is to tell two apart")
+	require.NotEqual(t, TrustRootPin(rootsA), TrustRootPin(rootsB))
 }
 
-// Rotating the keys behind an SCID must not read as a change of trust
+func TestTrustRootPin_IsOrderIndependent(t *testing.T) {
+	a, _, _ := mintLog(t)
+	b, _, _ := mintLog(t)
+
+	ab, err := ParseTrustRoots(a.DID + "," + b.DID)
+	require.NoError(t, err)
+	ba, err := ParseTrustRoots(b.DID + "," + a.DID)
+	require.NoError(t, err)
+
+	require.Equal(t, TrustRootPin(ab), TrustRootPin(ba))
+}
+
+// Rotating the keys behind a root must not read as a change of trust
 // universe, or the first rotation bricks every datadir pinned to it.
-func TestTrustRootsFingerprint_SurvivesARotationBehindTheSCID(t *testing.T) {
+func TestTrustRootPin_SurvivesARotationBehindTheSCID(t *testing.T) {
 	g, _, next := mintLog(t)
 	roots, err := ParseTrustRoots(g.DID)
 	require.NoError(t, err)
-	before := TrustRootsFingerprint(roots)
+	before := TrustRootPin(roots)
 
 	later, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -148,14 +172,34 @@ func TestTrustRootsFingerprint_SurvivesARotationBehindTheSCID(t *testing.T) {
 		Time:          time.Unix(1700001000, 0).UTC(),
 	}, next)
 	require.NoError(t, err)
-	_, err = ResolveTrustRoots(roots, func(string) ([]map[string]any, error) {
+	resolved, err := ResolveTrustRoots(roots, func(string) ([]map[string]any, error) {
 		return []map[string]any{g.Doc, entry}, nil
 	})
 	require.NoError(t, err)
 
-	reparsed, err := ParseTrustRoots(g.DID)
+	pinned := make([]TrustRoot, len(resolved))
+	for i, r := range resolved {
+		pinned[i] = r.TrustRoot
+	}
+	require.Equal(t, before, TrustRootPin(pinned))
+}
+
+// Datadirs created while a trust root was a key hold an opaque hash.
+func TestTrustRootPinMatches_AcceptsTheHashWrittenBeforeIdentities(t *testing.T) {
+	hexPub, _ := compressedPubkeyHex(t)
+	roots, err := ParseTrustRoots(hexPub)
 	require.NoError(t, err)
-	require.Equal(t, before, TrustRootsFingerprint(reparsed))
+
+	legacy, err := legacyFingerprint(hexPub)
+	require.NoError(t, err)
+	require.True(t, TrustRootPinMatches(legacy[:], hexPub, roots))
+	require.True(t, TrustRootPinMatches([]byte(TrustRootPin(roots)), hexPub, roots))
+
+	otherHex, _ := compressedPubkeyHex(t)
+	other, err := ParseTrustRoots(otherHex)
+	require.NoError(t, err)
+	require.False(t, TrustRootPinMatches(legacy[:], otherHex, roots))
+	require.False(t, TrustRootPinMatches([]byte(TrustRootPin(other)), hexPub, roots))
 }
 
 func TestParseTrustRoots_SCIDMalformed(t *testing.T) {

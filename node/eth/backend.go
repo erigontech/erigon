@@ -21,7 +21,6 @@
 package eth
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -461,17 +460,24 @@ func New(
 				return fmt.Errorf("parsing snapshot trust roots: %w", err)
 			}
 		}
-		fp := snapshotauth.TrustRootsFingerprint(trustRoots)
-		stored, err := tx.GetOne(kv.DatabaseInfo, kvcfg.SnapTrustFingerprint)
+		pin := snapshotauth.TrustRootPin(trustRoots)
+		stored, err := tx.GetOne(kv.DatabaseInfo, kvcfg.SnapTrustPin)
 		if err != nil {
 			return err
 		}
-		if stored == nil {
-			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustFingerprint, fp[:]); err != nil {
+		switch {
+		case stored == nil:
+			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
 				return err
 			}
-		} else if !bytes.Equal(stored, fp[:]) {
-			return fmt.Errorf("snapshot trust root universe changed since the datadir was created (stored fingerprint %x, current %x); changing trust roots mid-life is prohibited — reset the datadir to rotate", stored, fp)
+		case !snapshotauth.TrustRootPinMatches(stored, trustSpec, trustRoots):
+			return fmt.Errorf("snapshot trust root universe changed since the datadir was created (pinned to %q, configured %q); changing trust roots mid-life is prohibited — reset the datadir to rotate", stored, pin)
+		default:
+			// A datadir written before the pin was readable still holds
+			// the opaque hash. It matched, so replace it in place.
+			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -1205,12 +1211,12 @@ func New(
 				// A did:scid root names a log, not a key. Until something
 				// can fetch that log, refuse at startup rather than start
 				// and turn every peer away one by one.
-				roots, rerr = snapshotauth.ResolveTrustRoots(roots, nil)
+				resolved, rerr := snapshotauth.ResolveTrustRoots(roots, nil)
 				if rerr != nil {
 					return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
 				}
 				if serr := mx.SetTrust(&manifestexchange.TrustConfig{
-					Verifier:             snapshotauth.NewVerifier(roots),
+					Verifier:             snapshotauth.NewVerifier(resolved),
 					Fetcher:              backend.components.Downloader,
 					RequiredCapabilities: []string{string(snapshotauth.CapAdvertise), string(snapshotauth.CapServe)},
 				}); serr != nil {

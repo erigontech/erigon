@@ -43,7 +43,7 @@ func TestMintForkTransitionUCAN_HappyPath(t *testing.T) {
 	require.Equal(t, []string{"fork:transition:hoodi-fork-42"}, leaf.Capabilities)
 	require.Equal(t, uint16(0), leaf.DepthCap, "no re-delegation permitted")
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 	_, err = v.Verify(enc, leaf.Audience,
 		[]string{"fork:transition:hoodi-fork-42"}, now, nil)
 	require.NoError(t, err)

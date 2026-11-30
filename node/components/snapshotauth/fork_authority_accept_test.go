@@ -54,7 +54,7 @@ func buildForkAcceptFixture(t *testing.T) *forkAcceptFixture {
 	resolver := mapResolver{
 		string(parentTrustRootPub): parentUCAN,
 	}
-	verifier := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, forkTrustRoot)}})
+	verifier := verifierForKeys(t, compressed(t, forkTrustRoot))
 
 	return &forkAcceptFixture{
 		forkTrustRoot:     forkTrustRoot,
@@ -83,7 +83,7 @@ func TestForkAuthorityAccept_WrongForkTrustRootRejects(t *testing.T) {
 	// leaf. Verify layer rejects; no cascade walk runs.
 	f := buildForkAcceptFixture(t)
 	imposter := newKey(t)
-	f.acceptor.ForkVerifier = NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, imposter)}})
+	f.acceptor.ForkVerifier = verifierForKeys(t, compressed(t, imposter))
 
 	err := f.acceptor.Accept(f.forkAuthorityUCAN, f.now)
 	require.Error(t, err)
@@ -148,7 +148,7 @@ func TestForkAuthorityAccept_SelfRootedForkPassesWithEmptyAcceptSet(t *testing.T
 	require.NoError(t, err)
 
 	acceptor := &ForkAuthorityAccept{
-		ForkVerifier:  NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}}),
+		ForkVerifier:  verifierForKeys(t, compressed(t, root)),
 		RootAcceptSet: nil,
 		RequiredCaps:  []string{string(CapAdvertise), string(CapServe)},
 		Audience:      compressed(t, operator),
@@ -179,7 +179,7 @@ func TestForkAuthorityAccept_Depth2ChainWithRootInAcceptSet(t *testing.T) {
 		string(childPub):   childUCAN,
 	}
 	acceptor := &ForkAuthorityAccept{
-		ForkVerifier:   NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, grandchild)}}),
+		ForkVerifier:   verifierForKeys(t, compressed(t, grandchild)),
 		ParentResolver: resolver,
 		RootAcceptSet:  [][]byte{mainnetPub},
 		RequiredCaps:   []string{string(CapAdvertise), string(CapServe)},

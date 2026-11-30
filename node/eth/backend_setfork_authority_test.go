@@ -56,7 +56,9 @@ func operatorRoots(t *testing.T, keys ...*ecdsa.PrivateKey) []snapshotauth.Trust
 	t.Helper()
 	out := make([]snapshotauth.TrustRoot, len(keys))
 	for i, k := range keys {
-		out[i] = snapshotauth.TrustRoot{Kind: snapshotauth.RootENR, Pubkey: compressedPub(k)}
+		r, err := snapshotauth.TrustRootForKey(compressedPub(k))
+		require.NoError(t, err)
+		out[i] = r
 	}
 	return out
 }

@@ -102,10 +102,11 @@ func newTrustHarness(t *testing.T) *trustHarness {
 	t.Helper()
 	rk, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	v := snapshotauth.NewVerifier([]snapshotauth.TrustRoot{{
-		Kind:   snapshotauth.RootENR,
-		Pubkey: compressedPub(&rk.PublicKey),
-	}})
+	root, err := snapshotauth.TrustRootForKey(compressedPub(&rk.PublicKey))
+	require.NoError(t, err)
+	resolved, err := snapshotauth.ResolveTrustRoots([]snapshotauth.TrustRoot{root}, nil)
+	require.NoError(t, err)
+	v := snapshotauth.NewVerifier(resolved)
 	return &trustHarness{rootKey: rk, verifier: v}
 }
 

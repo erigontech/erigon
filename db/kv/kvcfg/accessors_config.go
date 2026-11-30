@@ -39,12 +39,16 @@ var (
 	SnapP2PManifest              = ConfigKey("snap.p2p-manifest")
 	SnapBootstrapFromPreverified = ConfigKey("snap.bootstrap-from-preverified")
 
-	// SnapTrustFingerprint is a 32-byte sha256 over the canonical
-	// encoding of the effective trust-root set (sorted by Pubkey).
-	// Locks the trust universe to the datadir: an operator restart
-	// pointed at a different trust spec is effectively unauthorised
-	// auth rotation, and refuses at startup.
-	SnapTrustFingerprint = ConfigKey("snap.trust.fingerprint")
+	// SnapTrustPin names the identities the datadir was created to
+	// trust, as a sorted comma-joined list of SCIDs. Locks the trust
+	// universe to the datadir: an operator restart pointed at a
+	// different trust spec is effectively unauthorised auth rotation,
+	// and refuses at startup. Rotating the keys behind a pinned
+	// identity is not such a change and does not move the pin.
+	//
+	// Datadirs created before the pin was readable hold a 32-byte hash
+	// under this same key; it is replaced in place on first open.
+	SnapTrustPin = ConfigKey("snap.trust.fingerprint")
 )
 
 func (k ConfigKey) Enabled(tx kv.Tx) (bool, error) { return kv.GetBool(tx, kv.DatabaseInfo, k) }

@@ -59,13 +59,13 @@ func TestVerify_RootDelegationSucceeds(t *testing.T) {
 	enc, err := d.Encode()
 	require.NoError(t, err)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 
 	res, err := v.Verify(enc, compressed(t, leaf),
 		[]string{string(CapAdvertise)}, time.Now(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, res)
-	require.Equal(t, RootENR, res.MatchedRoot.Kind)
+	require.Equal(t, mustFrozenSCID(t, compressed(t, root)), res.MatchedRoot.SCID)
 	require.Len(t, res.Chain, 1)
 }
 
@@ -98,37 +98,11 @@ func TestVerify_TwoHopChainSucceeds(t *testing.T) {
 		1, rootEnc)
 	leafCBOR := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	res, err := v.Verify(leafCBOR, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, now, parentResolver(rootEnc))
 	require.NoError(t, err)
 	require.Len(t, res.Chain, 2, "root + mid")
-}
-
-func TestVerify_DIDRootBeatsENRRoot(t *testing.T) {
-	root := newKey(t)
-	leaf := newKey(t)
-
-	d := mustSignedDelegation(t, root, leaf,
-		[]string{string(CapAdvertise)}, 0, nil)
-	enc := mustEncoded(t, d)
-
-	// Both ENR and DID roots are configured with the same pubkey.
-	// Verifier must report DID as the matched root since DID has
-	// higher priority.
-	pub := compressed(t, root)
-	v := NewVerifier([]TrustRoot{
-		{Kind: RootENR, Pubkey: pub},
-		{Kind: RootDID, Pubkey: pub, DID: "did:key:zABC"},
-		{Kind: RootBootnode, Pubkey: pub},
-	})
-
-	res, err := v.Verify(enc, compressed(t, leaf),
-		[]string{string(CapAdvertise)}, time.Now(), nil)
-	require.NoError(t, err)
-	require.Equal(t, RootDID, res.MatchedRoot.Kind,
-		"DID priority must win over ENR/Bootnode when multiple roots match")
-	require.Equal(t, "did:key:zABC", res.MatchedRoot.DID)
 }
 
 func TestVerify_NoMatchingRoot(t *testing.T) {
@@ -140,11 +114,11 @@ func TestVerify_NoMatchingRoot(t *testing.T) {
 		[]string{string(CapAdvertise)}, 0, nil)
 	enc := mustEncoded(t, d)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, other)}})
+	v := verifierForKeys(t, compressed(t, other))
 	_, err := v.Verify(enc, compressed(t, leaf),
 		[]string{string(CapAdvertise)}, time.Now(), nil)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "does not match any configured trust root")
+	require.Contains(t, err.Error(), "is not an authority of any configured trust root")
 }
 
 func TestVerify_AudienceMismatch(t *testing.T) {
@@ -156,7 +130,7 @@ func TestVerify_AudienceMismatch(t *testing.T) {
 		[]string{string(CapAdvertise)}, 0, nil)
 	enc := mustEncoded(t, d)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 	_, err := v.Verify(enc, compressed(t, other),
 		[]string{string(CapAdvertise)}, time.Now(), nil)
 	require.Error(t, err)
@@ -172,7 +146,7 @@ func TestVerify_RequiredCapabilityMissing(t *testing.T) {
 		[]string{string(CapAdvertise)}, 0, nil)
 	enc := mustEncoded(t, d)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 	_, err := v.Verify(enc, compressed(t, leaf),
 		[]string{string(CapServe)}, time.Now(), nil)
 	require.Error(t, err)
@@ -194,7 +168,7 @@ func TestVerify_TimeWindowEnforced(t *testing.T) {
 	enc, err := d.Encode()
 	require.NoError(t, err)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 	audience := compressed(t, leaf)
 	caps := []string{string(CapAdvertise)}
 
@@ -222,7 +196,7 @@ func TestVerify_IndefiniteExpiry(t *testing.T) {
 		[]string{string(CapServe)}, 0, nil)
 	enc := mustEncoded(t, d)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 	// Far-future timestamp must still verify when Expires == 0.
 	_, err := v.Verify(enc, compressed(t, leaf),
 		[]string{string(CapServe)},
@@ -241,7 +215,7 @@ func TestVerify_CapabilityAttenuationViolation(t *testing.T) {
 		[]string{string(CapAdvertise), string(CapServe)}, 1, rootEnc)
 	enc := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(enc, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, time.Now(), parentResolver(rootEnc))
 	require.Error(t, err)
@@ -260,7 +234,7 @@ func TestVerify_DepthAttenuationViolation(t *testing.T) {
 		[]string{string(CapAdvertise)}, 2, rootEnc)
 	enc := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(enc, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, time.Now(), parentResolver(rootEnc))
 	require.Error(t, err)
@@ -279,7 +253,7 @@ func TestVerify_LeafParentLacksDelegateCap(t *testing.T) {
 		[]string{string(CapAdvertise)}, 0, rootEnc)
 	enc := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(enc, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, time.Now(), parentResolver(rootEnc))
 	require.Error(t, err)
@@ -297,7 +271,7 @@ func TestVerify_TamperedSignature(t *testing.T) {
 	enc, err := d.Encode()
 	require.NoError(t, err)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, root)}})
+	v := verifierForKeys(t, compressed(t, root))
 	_, err = v.Verify(enc, compressed(t, leaf),
 		[]string{string(CapAdvertise)}, time.Now(), nil)
 	require.Error(t, err)
@@ -322,7 +296,7 @@ func TestVerify_ChainIntegrityBreak(t *testing.T) {
 		[]string{string(CapAdvertise)}, 1, parentEnc)
 	enc := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err = v.Verify(enc, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, time.Now(), parentResolver(parentEnc))
 	require.Error(t, err)
@@ -360,7 +334,7 @@ func TestVerify_ParentHashNotResolvable(t *testing.T) {
 		[]string{string(CapAdvertise)}, 1, rootEnc)
 	leafCBOR := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(leafCBOR, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, now,
 		// Empty resolver — knows about no parents.
@@ -393,7 +367,7 @@ func TestVerify_ResolvedParentHashMismatch(t *testing.T) {
 		[]string{string(CapAdvertise), string(CapDelegate)}, 2, nil)
 	otherEnc := mustEncoded(t, otherDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(leafCBOR, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, now,
 		// Resolver returns otherEnc bytes regardless of the requested hash —
@@ -418,7 +392,7 @@ func TestVerify_NonRootWithNilResolver(t *testing.T) {
 		[]string{string(CapAdvertise)}, 1, rootEnc)
 	leafCBOR := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(leafCBOR, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, now, nil) // nil resolver
 	require.Error(t, err)
@@ -456,7 +430,7 @@ func TestVerify_ChainDepthExceeded(t *testing.T) {
 	}
 	leafCBOR := parentEnc
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keysPath[0])}})
+	v := verifierForKeys(t, compressed(t, keysPath[0]))
 	_, err := v.Verify(leafCBOR, compressed(t, keysPath[numLinks]),
 		[]string{string(CapAdvertise)}, now, parentResolver(parents...))
 	require.Error(t, err)
@@ -481,7 +455,7 @@ func TestVerify_ParentDepthCapZero(t *testing.T) {
 		[]string{string(CapAdvertise)}, 0, rootEnc)
 	enc := mustEncoded(t, midDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, keys.root)}})
+	v := verifierForKeys(t, compressed(t, keys.root))
 	_, err := v.Verify(enc, compressed(t, keys.leaf),
 		[]string{string(CapAdvertise)}, time.Now(), parentResolver(rootEnc))
 	require.Error(t, err)
@@ -511,7 +485,7 @@ func TestVerify_LeafNotSelfIssued(t *testing.T) {
 		[]string{string(CapAdvertise)}, 0, authorityEnc)
 	leafEnc := mustEncoded(t, leafDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, rootKey)}})
+	v := verifierForKeys(t, compressed(t, rootKey))
 	res, err := v.Verify(leafEnc, compressed(t, operatorB),
 		[]string{string(CapAdvertise)}, time.Now(), parentResolver(authorityEnc))
 	require.NoError(t, err, "snapshotauth does NOT enforce leaf self-issue; this is a caller invariant")
@@ -546,7 +520,7 @@ func TestVerify_ContentUCANLeaf_NotSelfIssued_Rejected(t *testing.T) {
 		[]string{contentCap}, 0, authorityEnc)
 	leafEnc := mustEncoded(t, leafDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, rootKey)}})
+	v := verifierForKeys(t, compressed(t, rootKey))
 	_, err := v.Verify(leafEnc, compressed(t, operatorB),
 		nil, time.Now(), parentResolver(authorityEnc))
 	require.Error(t, err, "Content UCAN leaf with issuer != audience must be rejected")
@@ -571,7 +545,7 @@ func TestVerify_ContentUCANLeaf_SelfIssued_Accepted(t *testing.T) {
 		[]string{contentCap}, 0, authorityEnc)
 	leafEnc := mustEncoded(t, leafDel)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, rootKey)}})
+	v := verifierForKeys(t, compressed(t, rootKey))
 	_, err := v.Verify(leafEnc, compressed(t, operator),
 		nil, time.Now(), parentResolver(authorityEnc))
 	require.NoError(t, err, "self-issued Content UCAN must Verify")
@@ -591,4 +565,26 @@ func mustEncoded(t *testing.T, d *Delegation) []byte {
 	enc, err := d.Encode()
 	require.NoError(t, err)
 	return enc
+}
+
+// verifierForKeys builds a verifier trusting the frozen identity each key
+// amounts to — the shape every pre-identity config produces.
+func verifierForKeys(t *testing.T, pubs ...[]byte) *Verifier {
+	t.Helper()
+	roots := make([]TrustRoot, len(pubs))
+	for i, pub := range pubs {
+		r, err := TrustRootForKey(pub)
+		require.NoError(t, err)
+		roots[i] = r
+	}
+	resolved, err := ResolveTrustRoots(roots, nil)
+	require.NoError(t, err)
+	return NewVerifier(resolved)
+}
+
+func mustFrozenSCID(t *testing.T, pub []byte) string {
+	t.Helper()
+	r, err := TrustRootForKey(pub)
+	require.NoError(t, err)
+	return r.SCID
 }

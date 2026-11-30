@@ -79,7 +79,7 @@ func mintForkFixture(t *testing.T) forkFixture {
 		encoded:      encoded,
 		notBefore:    now,
 		expires:      expires,
-		verifier:     NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, trustRoot)}}),
+		verifier:     verifierForKeys(t, compressed(t, trustRoot)),
 		audience:     compressed(t, operator),
 		acceptSet:    [][]byte{parentPub},
 		now:          now,
@@ -199,7 +199,7 @@ func TestForkAuthorityCascade_IssuerNotInTrustRootsRejects(t *testing.T) {
 
 	_, err = runFullCascade(t, f, encoded)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "does not match any configured trust root",
+	require.Contains(t, err.Error(), "is not an authority of any configured trust root",
 		"unknown issuer must reject at the trust-root match step")
 }
 
@@ -427,7 +427,7 @@ func TestForkAuthorityCascade_EarliestRejection_TrustRootBeforeSignature(t *test
 
 	_, err = runFullCascade(t, f, tampered)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "does not match any configured trust root",
+	require.Contains(t, err.Error(), "is not an authority of any configured trust root",
 		"trust-root match runs before signature; must reject there first")
 }
 
@@ -642,7 +642,7 @@ func TestForkChainCascade_ParentLacksDelegate(t *testing.T) {
 	leafEnc, err := leaf.Encode()
 	require.NoError(t, err)
 
-	v := NewVerifier([]TrustRoot{{Kind: RootENR, Pubkey: compressed(t, trustRoot)}})
+	v := verifierForKeys(t, compressed(t, trustRoot))
 	res, err := v.Verify(leafEnc, compressed(t, sub), nil, time.Now(), parentResolver(faEnc))
 	require.Nil(t, res)
 	require.Error(t, err)

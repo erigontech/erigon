@@ -846,7 +846,7 @@ func (p *Provider) gateOnUCAN(
 	identity := voterIdentity(res)
 	state.markVerified(peerID, earliestExpiry(cu.Expires, res.Leaf.Expires), identity)
 	logger.Debug("[manifest_exchange] UCAN gate: peer trusted (two-UCAN chain)",
-		"peer", peerID, "root", res.MatchedRoot.Kind.String())
+		"peer", peerID, "root", res.MatchedRoot.SCID)
 	return identity, true
 }
 

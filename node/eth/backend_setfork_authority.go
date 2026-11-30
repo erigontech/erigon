@@ -78,7 +78,11 @@ func verifyForkTransition(targetChainName, authorityUCAN string, roots []snapsho
 		return fmt.Errorf("authority_rejected: build required capability: %w", err)
 	}
 
-	verifier := snapshotauth.NewVerifier(roots)
+	resolved, err := snapshotauth.ResolveTrustRoots(roots, nil)
+	if err != nil {
+		return fmt.Errorf("authority_rejected: %w", err)
+	}
+	verifier := snapshotauth.NewVerifier(resolved)
 	if _, err := verifier.Verify(leafCBOR, leaf.Audience, []string{requiredCap}, now, nil); err != nil {
 		return fmt.Errorf("authority_rejected: %w", err)
 	}
