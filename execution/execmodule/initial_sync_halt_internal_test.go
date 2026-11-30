@@ -28,11 +28,13 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -78,6 +80,25 @@ type startupBlockReader struct {
 
 func (r startupBlockReader) FrozenBlocks() uint64                { return r.frozen }
 func (r startupBlockReader) FrozenBlocksInView(kv.Getter) uint64 { return r.frozen }
+
+func TestProcessFrozenBlocksReturnsRejectionForAcceptedBlock(t *testing.T) {
+	accepted := &types.Header{Number: *uint256.NewInt(1)}
+	bad := &stagedsync.RejectedBlockError{Number: 1, Hash: accepted.Hash(), Err: rules.ErrInvalidBlock}
+	pe, hook, _ := newPinTestExecutor(t, func(_ bool, _ *stagedsync.StageState, _ stagedsync.Unwinder, sd *execctx.SharedDomains, _ kv.TemporalRwTx, _ log.Logger) error {
+		if sd == nil {
+			return nil
+		}
+		return bad
+	})
+	pe.blockReader = startupBlockReader{BlockReader: freezeblocks.NewBlockReader(nil)}
+	require.NoError(t, pe.db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, rawdb.WriteHeader(tx, accepted))
+		rawdb.WriteForkchoiceHead(tx, accepted.Hash())
+		return rawdb.WriteCanonicalHash(tx, accepted.Hash(), 1)
+	}))
+
+	require.ErrorIs(t, pe.ProcessFrozenBlocks(t.Context(), hook, false), bad)
+}
 
 func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 	child := func(parent *types.Header, timestamp uint64) *types.Header {
@@ -170,13 +191,14 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 				return stages.SaveStageProgress(tx, stages.Finish, checkpoint.Number.Uint64())
 			}))
 			bad := &stagedsync.RejectedBlockError{Number: tc.rejected.Number.Uint64(), Hash: tc.rejected.Hash(), Err: rules.ErrInvalidBlock}
-			err := pe.discardRejectedStartupTail(t.Context(), bad)
+			head, err := pe.discardRejectedCanonicalTail(t.Context(), bad, common.Hash{})
+			require.NoError(t, err)
 			wantTip := tip.Hash()
 			if tc.wantDiscard {
-				require.NoError(t, err)
+				require.Equal(t, checkpoint.Hash(), head)
 				wantTip = common.Hash{}
 			} else {
-				require.ErrorIs(t, err, bad)
+				require.Zero(t, head)
 			}
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				canonical, err := rawdb.ReadCanonicalHash(tx, tip.Number.Uint64())

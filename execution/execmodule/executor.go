@@ -350,8 +350,12 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		// cycles still have committed notifications to publish below.
 		doms.Close()
 		tx.Rollback()
-		if err := pe.discardRejectedStartupTail(ctx, bad); err != nil {
+		checkpoint, err := pe.discardRejectedCanonicalTail(ctx, bad, common.Hash{})
+		if err != nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", err)
+		}
+		if checkpoint == (common.Hash{}) {
+			return fmt.Errorf("ProcessFrozenBlocks: %w", bad)
 		}
 		pe.logger.Warn("Discarded unexecuted catch-up blocks at startup", "rejectedBlock", bad.Number, "hash", bad.Hash)
 		if restoreNotifications != nil {
@@ -381,14 +385,6 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		}
 	}
 	return nil
-}
-
-func (pe *PipelineExecutor) discardRejectedStartupTail(ctx context.Context, bad *stagedsync.RejectedBlockError) error {
-	head, err := pe.discardRejectedCanonicalTail(ctx, bad, common.Hash{})
-	if err == nil && head == (common.Hash{}) {
-		return bad
-	}
-	return err
 }
 
 // A committed batch records the proposed chain beyond Finish. Return the checkpoint
