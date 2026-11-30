@@ -825,6 +825,12 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
 
+					// The BAL goroutine has joined and parent-state is copied: the block's
+					// read-set components are done and can return to the pool for reuse.
+					if applyResult.recycleIO != nil {
+						applyResult.recycleIO()
+					}
+
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
 					// that earliest block and stop dispatching further work.
@@ -1727,6 +1733,10 @@ type blockResult struct {
 	// its own commit-window timestamps to measure exec/commit overlap.
 	execStartedAt time.Time
 	execEndedAt   time.Time
+
+	// recycleIO returns the block's pooled read-set components once the apply loop has
+	// fully applied the block (after the BAL join), so they are reused across blocks.
+	recycleIO func()
 }
 
 type txResult struct {
@@ -2488,6 +2498,16 @@ func (be *blockExecutor) ioCounts() (reads, writes int64) {
 		}
 	}
 	return
+}
+
+// recycleReadSets returns each task's read-set component to the pool. Called from the
+// apply loop once the block is fully applied — the BAL goroutine has joined and
+// parent-state is already copied out — so no reader references be.slots any more.
+func (be *blockExecutor) recycleReadSets() {
+	for i := range be.slots {
+		state.RecycleReadSet(be.slots[i].reads)
+		be.slots[i].reads = nil
+	}
 }
 
 type blockExecutor struct {
@@ -3557,6 +3577,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			Header:           header,
 			Txs:              txs,
 			BAL:              be.balSidecar,
+			recycleIO:        be.recycleReadSets,
 			execStartedAt:    be.execStarted,
 			execEndedAt:      time.Now(),
 		}
