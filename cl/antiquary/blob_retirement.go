@@ -109,17 +109,10 @@ func RetireBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_storage.Bl
 }
 
 func PrunePublishedBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_storage.BlobStorage, snapshots *freezeblocks.CaplinSnapshots, onError func(error)) (int, error) {
-	hotFrom, hotFound, err := storage.EarliestStoredSlot()
-	if err != nil || !hotFound {
-		return 0, err
-	}
 	view := snapshots.View()
 	ranges := make([][2]uint64, 0, len(view.BlobSidecars()))
 	for _, segment := range view.BlobSidecars() {
-		from := max(segment.From(), hotFrom)
-		if from < segment.To() {
-			ranges = append(ranges, [2]uint64{from, segment.To()})
-		}
+		ranges = append(ranges, [2]uint64{segment.From(), segment.To()})
 	}
 	view.Close()
 	return removePublishedBlobSidecars(ctx, db, storage, ranges, onError)
@@ -138,9 +131,6 @@ func removePublishedBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_s
 				if err != nil {
 					return err
 				}
-				if count == 0 {
-					continue
-				}
 				if err := storage.RemoveBlobSidecars(ctx, slot, blockRoot); err != nil {
 					if ctx.Err() != nil {
 						return ctx.Err()
@@ -151,7 +141,9 @@ func removePublishedBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_s
 					onError(err)
 					continue
 				}
-				removed++
+				if count != 0 {
+					removed++
+				}
 			}
 		}
 		return nil

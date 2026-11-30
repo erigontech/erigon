@@ -377,6 +377,7 @@ func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo,
 	if batchLimit == 0 {
 		batchLimit = snaptype.CaplinMergeLimit
 	}
+	total := 0
 	for {
 		hasMore := false
 		pruned := 0
@@ -403,8 +404,9 @@ func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo,
 		if pruned != 0 {
 			mxAntiquaryPrunedBlocks.AddInt(pruned)
 		}
+		total += pruned
 		if !hasMore {
-			return pruned, nil
+			return total, nil
 		}
 	}
 }

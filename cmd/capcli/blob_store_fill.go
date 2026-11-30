@@ -99,9 +99,7 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 		}
 	}
 
-	// Open, not New: New creates the datadir's directories, and a dry run writes nothing.
-	dirs := datadir.Open(b.Datadir)
-	unlock, err := dirs.TryFlock()
+	dirs, unlock, err := lockCaplinDirs(b.Datadir)
 	if err != nil {
 		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
 	}

@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -308,6 +309,9 @@ func TestRetireRefusesUnindexedBlockSegments(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteHighestFinalized(tx, 50_000); err != nil {
+			return err
+		}
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(500)); err != nil {
 			return err
 		}
 		return beacon_indicies.WriteLastBeaconSnapshot(tx, 0)
@@ -840,6 +844,86 @@ func TestRetireBeforeFirstBlockSegment(t *testing.T) {
 	require.NoError(t, runRetireFixture(t, dirs, "mainnet"), "no block segment is due")
 }
 
+func TestRetireRefusesToPruneWithoutGenesis(t *testing.T) {
+	dirs, roots := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(0, roots[0])); err != nil {
+			return err
+		}
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(0)); err != nil {
+			return err
+		}
+		return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(1, common.Hash{1}), []byte{1})
+	}))
+	db.Close()
+
+	retireErr := runRetireFixture(t, dirs, "mainnet", "--no-compact")
+	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(500, roots[500]))
+		require.NoError(t, err)
+		require.NotEmpty(t, body, "retire pruned the hot block without genesis")
+		return nil
+	}))
+	require.NoError(t, retireErr)
+	files, err := snaptype.Segments(dirs.Snap)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestRetireChecksParentAfterExtendingFrozenCoverage(t *testing.T) {
+	dirs, roots := prepareCaplinRetireDatadir(t, 60_000, 50_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	for _, from := range []uint64{0, 20_000} {
+		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, from, from+10_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		parent := roots[28_000]
+		for slot := uint64(30_000); slot <= 50_000; slot += 500 {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+			block.Block.Slot = slot
+			block.Block.ParentRoot = parent
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+			var err error
+			if parent, err = block.Block.HashSSZ(); err != nil {
+				return err
+			}
+		}
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, 9_999)
+	}))
+	db.Close()
+	retireErr := runRetireFixture(t, dirs, "mainnet", "--no-compact")
+	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, 10_000, 20_000).Path)
+	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, 30_000, 40_000).Path)
+	require.NoError(t, retireErr)
+}
+
+func TestRetireRefusesOpenCaplinIndex(t *testing.T) {
+	const testDatadir = "CAPCLI_RETIRE_TEST_DATADIR"
+	if path := os.Getenv(testDatadir); path != "" {
+		require.ErrorContains(t, runRetireFixture(t, datadir.Open(path), "mainnet", "--no-compact"), "exclusively")
+		return
+	}
+	dirs, _ := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRetireRefusesOpenCaplinIndex$")
+	child.Env = append(os.Environ(), testDatadir+"="+dirs.DataDir)
+	output, err := child.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	files, err := snaptype.Segments(dirs.Snap)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
 func TestRetireChecksFrozenBlockLink(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -948,6 +1032,84 @@ func TestRetireKeepsCompactDatabaseOnRerun(t *testing.T) {
 	require.Equal(t, before.ModTime(), after.ModTime(), "second retire modified mdbx.dat")
 }
 
+func TestRetireNoOpDoesNotReadFrozenData(t *testing.T) {
+	for _, snapType := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		t.Run(snapType.Name(), func(t *testing.T) {
+			dirs, _ := prepareCaplinRetireDatadir(t, 19_999, 9_999)
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			if snapType.Enum() == snaptype.CaplinEnums.BlobSidecars {
+				require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, 10_000, 0, dirs, 1, log.LvlDebug, log.New()))
+			} else {
+				writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, 10_000, func(slot uint64) []byte {
+					if slot == 9_999 {
+						return []byte{1}
+					}
+					return nil
+				})
+			}
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if _, _, err := beacon_indicies.PruneBlocksLimit(tx, 10_000, 0); err != nil {
+					return err
+				}
+				return beacon_indicies.WriteLastBeaconSnapshot(tx, 9_999)
+			}))
+			db.Close()
+			writeCapcliSnapshotSegment(t, dirs, snaptype.BlobSidecars, 0, 10_000, func(slot uint64) []byte {
+				if snapType.Enum() == snaptype.CaplinEnums.BlobSidecars && slot == 500 {
+					return []byte{1}
+				}
+				return nil
+			})
+			require.NoError(t, runRetireFixture(t, dirs, "hoodi", "--no-compact"))
+		})
+	}
+}
+
+func TestRetireBlobPruneDoesNotForceIndexCompaction(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
+			dirs, roots := prepareCaplinBlobRetireDatadir(t)
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				_, _, err := beacon_indicies.PruneBlocksLimit(tx, 30_000, 0)
+				return err
+			}))
+			if published {
+				_, cfg, _, err := clparams.GetConfigsByNetworkName("hoodi")
+				require.NoError(t, err)
+				store, closeStore, err := openCaplinBlobStore(t.Context(), dirs, false)
+				require.NoError(t, err)
+				sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "hoodi"}, cfg, dirs, log.New())
+				require.NoError(t, sn.OpenFolder())
+				reader := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
+				require.NoError(t, freezeblocks.DumpBlobsSidecar(t.Context(), store, db, 0, 10_000, sn.Salt, dirs, 1,
+					freezeblocks.BlobCountFromBlocks(t.Context(), sn, reader), log.LvlDebug, log.New()))
+				sn.Close()
+				closeStore()
+			}
+			db.Close()
+			previous := caplinNeedsCompaction
+			caplinNeedsCompaction = func(string) (bool, error) { return false, nil }
+			t.Cleanup(func() { caplinNeedsCompaction = previous })
+			path := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+			before, err := os.Stat(path)
+			require.NoError(t, err)
+			require.NoError(t, runRetireFixture(t, dirs, "hoodi"))
+			after, err := os.Stat(path)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(before, after), "blob prune replaced the index database")
+			store, closeStore, err := openCaplinBlobStore(t.Context(), dirs, false)
+			require.NoError(t, err)
+			defer closeStore()
+			count, err := store.KzgCommitmentsCount(t.Context(), roots[500])
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+}
+
 func TestRetireCompactsIdleDatabase(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
@@ -1013,9 +1175,6 @@ func TestRetireRetriesPublishedBlockPrune(t *testing.T) {
 	header, _, _, err := sn.ReadHeader(500, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), header.Header.Slot)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteLastBeaconSnapshot(tx, sn.BlocksAvailable())
-	}))
 	sn.Close()
 	db.Close()
 
