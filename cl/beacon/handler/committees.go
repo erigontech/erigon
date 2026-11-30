@@ -23,6 +23,7 @@ import (
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -151,30 +152,33 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if a.forkchoiceStore.LowestAvailableSlot() <= slot {
 		// non-finality case
 		var resp []*committeeResponse
-		s, err := a.forkchoiceStateAtBlockSlot(blockId, blockRoot, slot)
-		if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+		var matched, unpublished bool
+		err = a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, headSlot uint64) error {
+			if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) {
+				matched = true
+				resp, err = buildResponse(s, epoch)
+				return err
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, synced_data.ErrNotSynced) {
 			return nil, err
 		}
-		if s != nil {
+		unpublished = err != nil
+		if !matched {
+			s, err := a.forkchoiceStateAtBlockSlot(blockId, blockRoot, slot)
+			if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+				return nil, err
+			}
+			if s == nil {
+				if unpublished {
+					return nil, err
+				}
+				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
+			}
 			resp, err = buildResponse(s, epoch)
 			if err != nil {
 				return nil, err
-			}
-		} else {
-			matched := false
-			err = a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, headSlot uint64) error {
-				if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) {
-					matched = true
-					resp, err = buildResponse(s, epoch)
-					return err
-				}
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-			if !matched {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
 			}
 		}
 

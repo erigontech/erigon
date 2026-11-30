@@ -148,6 +148,30 @@ func TestGetCommitteesServesHeldStateWhenHeadCacheUnpublished(t *testing.T) {
 	require.Equal(t, want, body.Data, "committees must come from the held state")
 }
 
+func TestGetCommitteesHeadCacheAvoidsForkChoiceStateLookup(t *testing.T) {
+	_, _, _, _, head, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	epoch := head.Slot() / cfg.SlotsPerEpoch
+
+	calls := 0
+	fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+		calls++
+		return nil, nil
+	}
+
+	want := committeesOf(t, head, epoch, cfg.SlotsPerEpoch)
+	path := fmt.Sprintf("/eth/v1/beacon/states/%d/committees?epoch=%d", head.Slot(), epoch)
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body struct {
+		Data []committeeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, want, body.Data)
+	require.Zero(t, calls, "the head state must be served from the head view without a fork-choice state lookup")
+}
+
 func committeesOf(t *testing.T, s *state.CachingBeaconState, epoch, slotsPerEpoch uint64) []committeeResponse {
 	t.Helper()
 	var out []committeeResponse
