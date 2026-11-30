@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/metrics"
 	"github.com/erigontech/erigon/execution/notifications"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
@@ -821,33 +822,38 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
-		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
-		if !rejected || bad.Hash == (common.Hash{}) {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
-		}
-		// A catch-up batch from this forkchoice or an earlier one may have
-		// marked the rejected block canonical on disk.
-		// Check the committed view before taking the writer lock for cleanup.
-		canonical, cleanupErr := rawdb.ReadCanonicalHash(roTx, bad.Number)
-		if cleanupErr != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
-		}
 		var latestValidHash common.Hash
-		if canonical == bad.Hash {
-			teardownOverlay()
-			roTx.Rollback()
-			latestValidHash, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad, blockHash)
-		} else {
-			// An uncommitted reorg may have unwound to a common ancestor. Its head
-			// marker can also point to an unexecuted proposal from an earlier call.
-			var finish uint64
-			finish, cleanupErr = stages.GetStageProgress(tx, stages.Finish)
-			if cleanupErr == nil {
-				latestValidHash, cleanupErr = e.canonicalHash(ctx, tx, finish)
+		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
+		switch {
+		case rejected && bad.Hash != (common.Hash{}):
+			// A catch-up batch from this forkchoice or an earlier one may have
+			// marked the rejected block canonical on disk.
+			// Check the committed view before taking the writer lock for cleanup.
+			canonical, cleanupErr := rawdb.ReadCanonicalHash(roTx, bad.Number)
+			if cleanupErr != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
 			}
-		}
-		if cleanupErr != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
+			if canonical == bad.Hash {
+				teardownOverlay()
+				roTx.Rollback()
+				latestValidHash, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad, blockHash)
+			} else {
+				// An uncommitted reorg may have unwound to a common ancestor. Its head
+				// marker can also point to an unexecuted proposal from an earlier call.
+				var finish uint64
+				finish, cleanupErr = stages.GetStageProgress(tx, stages.Finish)
+				if cleanupErr == nil {
+					latestValidHash, cleanupErr = e.canonicalHash(ctx, tx, finish)
+				}
+			}
+			if cleanupErr != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
+			}
+		case errors.Is(err, rules.ErrInvalidBlock):
+			// A rejection without a block hash gives us no canonical range to trim.
+			latestValidHash = rawdb.ReadHeadBlockHash(tx)
+		default:
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
 			Status:          ExecutionStatusBadBlock,

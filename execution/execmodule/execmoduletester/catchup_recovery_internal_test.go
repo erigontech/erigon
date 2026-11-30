@@ -31,10 +31,30 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 )
+
+func TestForkchoiceInvalidBlockWithoutHash(t *testing.T) {
+	ctx := t.Context()
+	m := New(t)
+	chain, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(ctx, chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+
+	m.posStagedSync.MockExecFunc(stages.Execution, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
+		return rules.ErrInvalidBlock
+	})
+	result, err := m.UpdateForkChoice(ctx, chain.TopBlock.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, m.Genesis.Hash(), result.LatestValidHash)
+	require.Contains(t, result.ValidationError, rules.ErrInvalidBlock.Error())
+}
 
 func TestRejectedCatchupRetryRestoresCheckpoint(t *testing.T) {
 	for _, accepted := range []int{0, 2} {

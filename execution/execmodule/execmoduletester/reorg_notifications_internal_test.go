@@ -972,16 +972,19 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			sameHead := name == "committed head"
 			m, canonical, side := newReorgChains(t, 2, 27, WithStepSize(16), WithLoopBlockLimit(8))
 			waitForBatchWithHead := subscribeStateChangeHeads(t, m)
-			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), canonical.Blocks))
-			m.ExecModule.WaitIdle(t.Context())
-			waitForBatchWithHead(canonical.TopBlock.Hash())
 
+			// Removed logs come from receipts cached while the old branch was canonical.
 			logs, unsubscribeLogs := m.Notifications.Events.AddLogsSubscription()
 			t.Cleanup(unsubscribeLogs)
 			m.Notifications.Events.EmptyLogSubscription(false)
 			receipts, unsubscribeReceipts := m.Notifications.Events.AddReceiptsSubscription()
 			t.Cleanup(unsubscribeReceipts)
 			m.Notifications.Events.EmptyReceiptSubscription(false)
+			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), canonical.Blocks))
+			m.ExecModule.WaitIdle(t.Context())
+			oldTip := canonical.TopBlock.Hash()
+			waitForBatchWithHead(oldTip)
+			require.Equal(t, 1, collectReorgSubscriptions(nil, logs, receipts).logCount(oldTip, false))
 
 			badTip := rejectCatchupTip(t, m, side.Blocks[1:])
 
@@ -1032,6 +1035,11 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			}
 			got := collectReorgSubscriptions(headers, logs, receipts)
 			require.Equal(t, wantHeaders, got.headerHashes(t), "headers from committed catch-up cycles must also be delivered")
+			require.Equal(t, 1, got.logCount(oldTip, true), "the old tip's log must be announced as removed")
+			require.Zero(t, got.logCount(oldTip, false))
+			replacement := side.Blocks[1]
+			require.Equal(t, 1, got.logCount(replacement.Hash(), false))
+			require.Equal(t, 1, got.receiptCount(replacement.Hash(), replacement.Transactions()[0].Hash()))
 			require.Equal(t, 1, got.logCount(newHead.Hash(), false))
 			require.Equal(t, 1, got.receiptCount(newHead.Hash(), newHead.Transactions()[0].Hash()))
 

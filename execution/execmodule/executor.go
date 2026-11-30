@@ -350,12 +350,12 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		// cycles still have committed notifications to publish below.
 		doms.Close()
 		tx.Rollback()
-		checkpoint, err := pe.discardRejectedCanonicalTail(ctx, bad, common.Hash{})
-		if err != nil {
-			return fmt.Errorf("ProcessFrozenBlocks: %w", err)
+		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad, common.Hash{})
+		if cleanupErr != nil {
+			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
 		}
 		if checkpoint == (common.Hash{}) {
-			return fmt.Errorf("ProcessFrozenBlocks: %w", bad)
+			return fmt.Errorf("ProcessFrozenBlocks: %w", err)
 		}
 		pe.logger.Warn("Discarded unexecuted catch-up blocks at startup", "rejectedBlock", bad.Number, "hash", bad.Hash)
 		if restoreNotifications != nil {

@@ -97,7 +97,9 @@ func TestProcessFrozenBlocksReturnsRejectionForAcceptedBlock(t *testing.T) {
 		return rawdb.WriteCanonicalHash(tx, accepted.Hash(), 1)
 	}))
 
-	require.ErrorIs(t, pe.ProcessFrozenBlocks(t.Context(), hook, false), bad)
+	err := pe.ProcessFrozenBlocks(t.Context(), hook, false)
+	require.ErrorIs(t, err, bad)
+	require.ErrorContains(t, err, string(stages.Snapshots))
 }
 
 func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
