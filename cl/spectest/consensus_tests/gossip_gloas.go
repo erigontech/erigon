@@ -70,8 +70,6 @@ type gloasGossipBlock struct {
 	Pending       bool   `yaml:"pending"`
 	Payload       string `yaml:"payload"`
 	PayloadStatus string `yaml:"payload_status"`
-
-	decoded *cltypes.SignedBeaconBlock
 }
 
 type gloasFinalizedCheckpoint struct {
@@ -189,13 +187,6 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	// configured fork epoch.
 	gossipCfg := *cfg
 	cfg.GloasForkEpoch = 0
-	for i := range meta.Blocks {
-		block := cltypes.NewSignedBeaconBlock(cfg, c.Version())
-		if err := spectest.ReadSsz(root, c.Version(), meta.Blocks[i].Block+".ssz_snappy", block); err != nil {
-			return fmt.Errorf("read setup block %d %s: %w", i, meta.Blocks[i].Block, err)
-		}
-		meta.Blocks[i].decoded = block
-	}
 
 	now := &gossipFixtureNow{now: time.Unix(int64(anchorState.GenesisTime()), 0)}
 	clock := eth_clock.NewEthereumClockWithNow(anchorState.GenesisTime(), anchorState.GenesisValidatorsRoot(), &gossipCfg, now.Get)
@@ -311,32 +302,39 @@ func (s *gossipFixtureStore) setFinalizedCheckpoint(root fs.FS, c spectest.TestC
 }
 
 func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, version clparams.StateVersion, blocks []gloasGossipBlock) error {
-	if len(blocks) == 0 {
-		return nil
-	}
-	anchorRoot, err := blocks[0].decoded.Block.HashSSZ()
-	if err != nil {
-		return err
-	}
-	if common.Hash(anchorRoot) != s.AnchorRoot() {
-		return fmt.Errorf("anchor block %s root does not match anchor state", blocks[0].Block)
-	}
 	floor := s.minTimeMs
 	for i, entry := range blocks {
+		block := cltypes.NewSignedBeaconBlock(s.config, version)
+		if err := spectest.ReadSsz(root, version, entry.Block+".ssz_snappy", block); err != nil {
+			return fmt.Errorf("read setup block %d %s: %w", i, entry.Block, err)
+		}
+		if i == 0 {
+			// Fork choice starts at the anchor. Verify the first fixture block against it
+			// so its envelope can be stored without applying the block a second time.
+			blockRoot, err := block.Block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			if common.Hash(blockRoot) != s.AnchorRoot() {
+				return fmt.Errorf("anchor block %s root does not match anchor state", entry.Block)
+			}
+		}
 		if entry.PayloadStatus != "" {
 			return fmt.Errorf("unsupported setup payload status %q", entry.PayloadStatus)
 		}
 		if entry.Pending {
+			// A pending fixture block has no post-state yet. Caplin adds blocks to the
+			// fork graph after import, so gossip still sees this root as unknown.
 			continue
 		}
-		arrival := (entry.decoded.Block.Slot*s.config.SecondsPerSlot + s.GenesisTime()) * 1000
+		arrival := (block.Block.Slot*s.config.SecondsPerSlot + s.GenesisTime()) * 1000
 		if entry.Late {
 			arrival += s.config.AttestationDueMs(true)
 		}
 		s.tick(arrival)
 		var importErr error
 		if i > 0 {
-			importErr = s.ForkChoiceStore.OnBlock(ctx, entry.decoded, true, true, true)
+			importErr = s.ForkChoiceStore.OnBlock(ctx, block, true, true, true)
 		}
 		if entry.Failed && importErr == nil {
 			return fmt.Errorf("setup block %d %s: expected import failure", i, entry.Block)
@@ -352,7 +350,7 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 					return err
 				}
 				if i == 0 {
-					if err := s.StoreAnchorEnvelope(anchorRoot, envelope); err != nil {
+					if err := s.StoreAnchorEnvelope(s.AnchorRoot(), envelope); err != nil {
 						return err
 					}
 				} else if err := s.OnExecutionPayload(ctx, envelope, false, true); err != nil {
