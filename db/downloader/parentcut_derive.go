@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/jinzhu/copier"
@@ -194,7 +195,7 @@ type ParentSectionOpts struct {
 	// fork-from time. nil/empty leaves the manifest field omitted; a
 	// fork-follower then falls back to its own --accept-parent-
 	// trust-roots config.
-	ValidParentTrustRoots []chain.ParentTrustRoot
+	ValidParentTrustRoots []string
 }
 
 // ParentSectionFromCut populates a manifest [parent] section (the V2
@@ -223,55 +224,10 @@ func ParentSectionFromCut(cut *ParentCut, opts ParentSectionOpts) (*ParentSectio
 		CLGenesisValidatorsRoot: hexNoPrefix(opts.CLGenesisValidatorsRoot[:]),
 		CLForkVersion:           hexNoPrefix(opts.CLForkVersion[:4]),
 		CLConfigName:            opts.CLConfigName,
-		ValidParentTrustRoots:   trustRootsToEntries(opts.ValidParentTrustRoots),
+		ValidParentTrustRoots:   slices.Clone(opts.ValidParentTrustRoots),
 		ParentGenesisHash:       genesisHex,
 		ParentForks:             opts.ParentForks,
 	}, nil
-}
-
-// trustRootsToEntries converts chain.ParentTrustRoot (raw-bytes pubkey,
-// for JSON in chain.Config) to the V2 manifest's ParentTrustRootEntry
-// (hex-string pubkey, for TOML). Returns nil for empty/nil input so the
-// optional `valid_parent_trust_roots` TOML field is omitted entirely
-// when the operator didn't pin a set.
-func trustRootsToEntries(roots []chain.ParentTrustRoot) []ParentTrustRootEntry {
-	if len(roots) == 0 {
-		return nil
-	}
-	out := make([]ParentTrustRootEntry, len(roots))
-	for i, r := range roots {
-		out[i] = ParentTrustRootEntry{
-			Kind:   r.Kind,
-			Pubkey: hexNoPrefix(r.Pubkey),
-			DID:    r.DID,
-		}
-	}
-	return out
-}
-
-// EntriesToTrustRoots is the inverse of trustRootsToEntries: V2
-// manifest hex form → chain.Config raw-bytes form. Used by consumers
-// reading a fork's manifest to populate the structured field for
-// downstream trust-root verification. Hex-decode errors yield an empty
-// pubkey on that entry — the verifier will reject it on subsequent
-// equality check against a configured root.
-func EntriesToTrustRoots(entries []ParentTrustRootEntry) []chain.ParentTrustRoot {
-	if len(entries) == 0 {
-		return nil
-	}
-	out := make([]chain.ParentTrustRoot, len(entries))
-	for i, e := range entries {
-		pk, err := hex.DecodeString(e.Pubkey)
-		if err != nil {
-			pk = nil
-		}
-		out[i] = chain.ParentTrustRoot{
-			Kind:   e.Kind,
-			Pubkey: pk,
-			DID:    e.DID,
-		}
-	}
-	return out
 }
 
 func hexNoPrefix(b []byte) string {

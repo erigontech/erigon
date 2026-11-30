@@ -45,8 +45,7 @@ func TestPickIssuerFromAcceptSet_HappyPathReturnsMatchingIndex(t *testing.T) {
 	trustRootPub, parentUCAN := mintRootAuthorityUCAN(t)
 	otherPub := compressed(t, newKey(t))
 
-	acceptSet := [][]byte{otherPub, trustRootPub}
-	idx, err := PickIssuerFromAcceptSet(parentUCAN, acceptSet)
+	idx, err := PickIssuerFromAcceptSet(parentUCAN, frozenRootsFor(t, otherPub, trustRootPub), time.Now())
 	require.NoError(t, err)
 	require.Equal(t, 1, idx, "should return index of trustRootPub within acceptSet")
 }
@@ -56,7 +55,7 @@ func TestPickIssuerFromAcceptSet_IssuerNotInAcceptSetRejects(t *testing.T) {
 	other1 := compressed(t, newKey(t))
 	other2 := compressed(t, newKey(t))
 
-	idx, err := PickIssuerFromAcceptSet(parentUCAN, [][]byte{other1, other2})
+	idx, err := PickIssuerFromAcceptSet(parentUCAN, frozenRootsFor(t, other1, other2), time.Now())
 	require.ErrorIs(t, err, ErrPickIssuerNotInAcceptSet)
 	require.Equal(t, -1, idx)
 }
@@ -64,16 +63,18 @@ func TestPickIssuerFromAcceptSet_IssuerNotInAcceptSetRejects(t *testing.T) {
 func TestPickIssuerFromAcceptSet_EmptyAcceptSetRejects(t *testing.T) {
 	_, parentUCAN := mintRootAuthorityUCAN(t)
 
-	idx, err := PickIssuerFromAcceptSet(parentUCAN, nil)
+	idx, err := PickIssuerFromAcceptSet(parentUCAN, nil, time.Now())
 	require.ErrorIs(t, err, ErrPickIssuerEmptyAcceptSet)
 	require.Equal(t, -1, idx)
 }
 
-func TestPickIssuerFromAcceptSet_InvalidAcceptSetEntryRejects(t *testing.T) {
+// An unresolved entry names no keys, which would silently read as "this
+// identity endorses nobody". Fail loud instead.
+func TestPickIssuerFromAcceptSet_UnresolvedAcceptSetEntryRejects(t *testing.T) {
 	trustRootPub, parentUCAN := mintRootAuthorityUCAN(t)
-	badLength := []byte{0x02, 0x03}
+	accept := append(frozenRootsFor(t, trustRootPub), ResolvedRoot{})
 
-	idx, err := PickIssuerFromAcceptSet(parentUCAN, [][]byte{trustRootPub, badLength})
+	idx, err := PickIssuerFromAcceptSet(parentUCAN, accept, time.Now())
 	require.ErrorIs(t, err, ErrPickIssuerAcceptSetEntryInvalid)
 	require.Equal(t, -1, idx)
 }
@@ -96,16 +97,16 @@ func TestPickIssuerFromAcceptSet_NonRootUCANRejects(t *testing.T) {
 	nestedEncoded, err := nested.Encode()
 	require.NoError(t, err)
 
-	idx, err := PickIssuerFromAcceptSet(nestedEncoded, [][]byte{trustRootPub})
+	idx, err := PickIssuerFromAcceptSet(nestedEncoded, frozenRootsFor(t, trustRootPub), time.Now())
 	require.ErrorIs(t, err, ErrPickIssuerParentNotRoot)
 	require.Equal(t, -1, idx)
 }
 
 func TestPickIssuerFromAcceptSet_MalformedUCANReturnsDecodeError(t *testing.T) {
 	garbage := []byte{0xff, 0xfe, 0xfd}
-	idx, err := PickIssuerFromAcceptSet(garbage, [][]byte{
+	idx, err := PickIssuerFromAcceptSet(garbage, frozenRootsFor(t,
 		compressed(t, newKey(t)),
-	})
+	), time.Now())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "decode parent authority UCAN")
 	require.Equal(t, -1, idx)

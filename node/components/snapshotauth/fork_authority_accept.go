@@ -29,8 +29,8 @@ import (
 //     the fork trust-root set, required capabilities present.
 //  2. WalkForkAncestry — the arbitrary-depth cascade C.4 uses to walk
 //     from the leaf up to a root-chain UCAN.
-//  3. AcceptSet — the walked terminal trust root must be in the
-//     operator's accept-set for parent chains.
+//  3. RootNaming — the walked terminal key must be an authority of one
+//     of the identities in the operator's accept-set for parent chains.
 //
 // Rejections carry the earliest-layer error to keep the failure mode
 // actionable (which layer said no).
@@ -46,11 +46,11 @@ type ForkAuthorityAccept struct {
 	ParentResolver ForkAncestryResolver
 
 	// RootAcceptSet is the operator's list of acceptable ROOT-chain
-	// trust-root pubkeys (each 33-byte compressed secp256k1). A
-	// walked cascade's terminal must be a byte-equal member. Empty
-	// rejects every fork whose ancestry actually walks (a root-only
-	// UCAN never consults the accept-set — it's already the root).
-	RootAcceptSet [][]byte
+	// identities. A walked cascade's terminal key must be one that an
+	// accepted identity named. Empty rejects every fork whose ancestry
+	// actually walks (a root-only UCAN never consults the accept-set —
+	// it's already the root).
+	RootAcceptSet []ResolvedRoot
 
 	// RequiredCaps is passed to Verifier.Verify — the fork authority
 	// must carry all of these.
@@ -96,7 +96,7 @@ func (a *ForkAuthorityAccept) Accept(leafUCAN []byte, now time.Time) error {
 		// self-rooted forks can post-check chain[0] itself.
 		return nil
 	}
-	if !AcceptSet(terminal, a.RootAcceptSet) {
+	if _, ok := RootNaming(a.RootAcceptSet, terminal, now); !ok {
 		return fmt.Errorf("%w: terminal=%x", ErrForkAuthorityTerminalNotInAcceptSet, terminal)
 	}
 	return nil

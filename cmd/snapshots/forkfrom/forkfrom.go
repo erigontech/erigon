@@ -42,6 +42,8 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/node/components/snapshotauth"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 // CLI flags. Each flag is one input the operator must supply (or an
@@ -337,51 +339,28 @@ func action(cmdCtx context.Context, ctx *cli.Command) error {
 }
 
 // parseValidParentTrustRoots parses the --valid-parent-trust-roots
-// flag value. Format: comma-separated "<kind>:<pubkey-hex>" entries
-// where kind ∈ {did, enr, bootnode} and pubkey is 66 hex chars
-// (33-byte compressed secp256k1). DID strings are not parsed here —
-// the operator who wants to attach a DID label to a trust root uses
-// the JSON config form (or sets it post-hoc); the CLI flag captures
-// just kind + pubkey.
+// flag value: a comma-separated list in the same spellings
+// --snapshot.trust-roots takes. Each is recorded as the identity it
+// names, so a parent rotating its keys leaves the fork's record intact.
 //
 // Empty input is a programming error in the caller (the caller
 // short-circuits when the flag is empty); this function returns an
 // error for safety.
-func parseValidParentTrustRoots(s string) ([]chain.ParentTrustRoot, error) {
+func parseValidParentTrustRoots(s string) ([]string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, fmt.Errorf("empty input")
 	}
-	parts := strings.Split(s, ",")
-	out := make([]chain.ParentTrustRoot, 0, len(parts))
-	for i, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		kind, pubkeyHex, ok := strings.Cut(p, ":")
-		if !ok {
-			return nil, fmt.Errorf("entry %d: expected <kind>:<pubkey-hex>, got %q", i, p)
-		}
-		kind = strings.TrimSpace(strings.ToLower(kind))
-		pubkeyHex = strings.TrimSpace(strings.ToLower(pubkeyHex))
-		switch kind {
-		case "did", "enr", "bootnode":
-			// valid
-		default:
-			return nil, fmt.Errorf("entry %d: unknown kind %q (want did|enr|bootnode)", i, kind)
-		}
-		pk, err := hex.DecodeString(pubkeyHex)
-		if err != nil {
-			return nil, fmt.Errorf("entry %d: pubkey hex decode: %w", i, err)
-		}
-		if len(pk) != 33 {
-			return nil, fmt.Errorf("entry %d: pubkey length %d (want 33 bytes / 66 hex chars)", i, len(pk))
-		}
-		out = append(out, chain.ParentTrustRoot{Kind: kind, Pubkey: pk})
+	roots, err := snapshotauth.ParseTrustRoots(s)
+	if err != nil {
+		return nil, err
 	}
-	if len(out) == 0 {
+	if len(roots) == 0 {
 		return nil, fmt.Errorf("no entries parsed from %q", s)
+	}
+	out := make([]string, len(roots))
+	for i, r := range roots {
+		out[i] = scid.DIDPrefix + r.SCID
 	}
 	return out, nil
 }

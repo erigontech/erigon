@@ -65,7 +65,7 @@ func buildForkAcceptFixture(t *testing.T) *forkAcceptFixture {
 		acceptor: &ForkAuthorityAccept{
 			ForkVerifier:   verifier,
 			ParentResolver: resolver,
-			RootAcceptSet:  [][]byte{parentTrustRootPub},
+			RootAcceptSet:  frozenRootsFor(t, parentTrustRootPub),
 			RequiredCaps:   []string{string(CapAdvertise), string(CapServe)},
 			Audience:       compressed(t, operator),
 		},
@@ -105,7 +105,7 @@ func TestForkAuthorityAccept_ParentNotInAcceptSetRejects(t *testing.T) {
 	// parent-chain identity.
 	f := buildForkAcceptFixture(t)
 	other := compressed(t, newKey(t))
-	f.acceptor.RootAcceptSet = [][]byte{other}
+	f.acceptor.RootAcceptSet = frozenRootsFor(t, other)
 
 	err := f.acceptor.Accept(f.forkAuthorityUCAN, f.now)
 	require.ErrorIs(t, err, ErrForkAuthorityTerminalNotInAcceptSet)
@@ -181,7 +181,7 @@ func TestForkAuthorityAccept_Depth2ChainWithRootInAcceptSet(t *testing.T) {
 	acceptor := &ForkAuthorityAccept{
 		ForkVerifier:   verifierForKeys(t, compressed(t, grandchild)),
 		ParentResolver: resolver,
-		RootAcceptSet:  [][]byte{mainnetPub},
+		RootAcceptSet:  frozenRootsFor(t, mainnetPub),
 		RequiredCaps:   []string{string(CapAdvertise), string(CapServe)},
 		Audience:       compressed(t, operator),
 	}

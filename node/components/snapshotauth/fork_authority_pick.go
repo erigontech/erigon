@@ -17,9 +17,9 @@
 package snapshotauth
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Sentinel errors returned by PickIssuerFromAcceptSet.
@@ -27,7 +27,7 @@ var (
 	ErrPickIssuerParentNotRoot         = errors.New("parent authority UCAN is not a root (has ParentHash)")
 	ErrPickIssuerNotInAcceptSet        = errors.New("parent authority UCAN issuer is not in the operator's accept-set")
 	ErrPickIssuerEmptyAcceptSet        = errors.New("accept-set is empty")
-	ErrPickIssuerAcceptSetEntryInvalid = errors.New("accept-set entry has invalid pubkey length")
+	ErrPickIssuerAcceptSetEntryInvalid = errors.New("accept-set entry has no resolved log")
 )
 
 // PickIssuerFromAcceptSet reads the parent chain's authority UCAN,
@@ -43,17 +43,16 @@ var (
 // A nested chain would require the caller to first walk to the root
 // (out of scope; this picker is a leaf primitive).
 //
-// Byte-length invariant: every accept-set entry must be PubKeyLen
-// (compressed secp256k1). A wrong-length entry is a caller bug and
-// returns ErrPickIssuerAcceptSetEntryInvalid — safer to fail loud
-// than accept a shape that couldn't possibly match the Issuer.
-func PickIssuerFromAcceptSet(parentAuthorityUCAN []byte, acceptSet [][]byte) (int, error) {
+// An accept-set entry without a resolved log is a caller bug and
+// returns ErrPickIssuerAcceptSetEntryInvalid — safer to fail loud than
+// to treat an identity we know nothing about as naming no one.
+func PickIssuerFromAcceptSet(parentAuthorityUCAN []byte, acceptSet []ResolvedRoot, at time.Time) (int, error) {
 	if len(acceptSet) == 0 {
 		return -1, ErrPickIssuerEmptyAcceptSet
 	}
 	for i, entry := range acceptSet {
-		if len(entry) != PubKeyLen {
-			return -1, fmt.Errorf("%w: index=%d len=%d want=%d", ErrPickIssuerAcceptSetEntryInvalid, i, len(entry), PubKeyLen)
+		if entry.State == nil {
+			return -1, fmt.Errorf("%w: index=%d scid=%s", ErrPickIssuerAcceptSetEntryInvalid, i, entry.SCID)
 		}
 	}
 	d, err := Decode(parentAuthorityUCAN)
@@ -64,7 +63,7 @@ func PickIssuerFromAcceptSet(parentAuthorityUCAN []byte, acceptSet [][]byte) (in
 		return -1, ErrPickIssuerParentNotRoot
 	}
 	for i, entry := range acceptSet {
-		if bytes.Equal(entry, d.Issuer) {
+		if _, ok := RootNaming([]ResolvedRoot{entry}, d.Issuer, at); ok {
 			return i, nil
 		}
 	}

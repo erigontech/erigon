@@ -130,7 +130,7 @@ func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string
 	}
 	root := chain[0]
 
-	matched, ok := v.matchRoot(root.Issuer, issuedAt(root, now))
+	matched, ok := RootNaming(v.roots, root.Issuer, issuedAt(root, now))
 	if !ok {
 		return nil, fmt.Errorf("chain root issuer is not an authority of any configured trust root")
 	}
@@ -185,17 +185,21 @@ func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string
 	}, nil
 }
 
-// matchRoot returns the first configured root whose log named the
-// issuer as an authority at the given moment.
+// RootNaming returns the first root whose log named the given key as an
+// authority at the given moment.
 //
-// The question is asked at issuance, not now: a key that signed while
-// it held authority goes on having signed, so a later rotation must not
-// retroactively void what it issued. Revoking what a compromised key
-// signed is the revocation list's job, not the log's.
-func (v *Verifier) matchRoot(issuer []byte, at time.Time) (TrustRoot, bool) {
-	for _, r := range v.roots {
-		for _, key := range r.State.AuthoritiesAt(at) {
-			if equalBytes(key, issuer) {
+// The moment matters, and it is the one the signature was made at, not
+// now: a key that signed while it held authority goes on having signed,
+// so a later rotation must not retroactively void what it issued.
+// Revoking what a compromised key signed is the revocation list's job,
+// not the log's. An empty root set names nothing.
+func RootNaming(roots []ResolvedRoot, key []byte, at time.Time) (TrustRoot, bool) {
+	if len(key) == 0 {
+		return TrustRoot{}, false
+	}
+	for _, r := range roots {
+		for _, authority := range r.State.AuthoritiesAt(at) {
+			if equalBytes(authority, key) {
 				return r.TrustRoot, true
 			}
 		}

@@ -22,54 +22,57 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
-func validPubkeyHex(b byte) string {
-	pk := make([]byte, 33)
-	for i := range pk {
-		pk[i] = b
-	}
-	return hex.EncodeToString(pk)
+func keyHex(t *testing.T) string {
+	t.Helper()
+	k, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	return hex.EncodeToString(crypto.CompressPubkey(&k.PublicKey))
 }
 
-func TestParseValidParentTrustRoots_SingleEntry(t *testing.T) {
-	pkHex := validPubkeyHex(0xab)
-	got, err := parseValidParentTrustRoots("enr:" + pkHex)
+// Whatever an operator writes, what is recorded is the identity.
+func TestParseValidParentTrustRoots_RecordsIdentities(t *testing.T) {
+	got, err := parseValidParentTrustRoots(keyHex(t))
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	require.Equal(t, "enr", got[0].Kind)
-	decoded, _ := hex.DecodeString(pkHex)
-	require.Equal(t, decoded, got[0].Pubkey)
-	require.Empty(t, got[0].DID,
-		"CLI parser doesn't populate DID — that's a JSON-config thing")
+	require.True(t, strings.HasPrefix(got[0], scid.DIDPrefix), got[0])
+	_, ok := scid.ParseDID(got[0])
+	require.True(t, ok)
+}
+
+func TestParseValidParentTrustRoots_OneKeyIsOneIdentityHoweverSpelled(t *testing.T) {
+	k, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	pub := crypto.CompressPubkey(&k.PublicKey)
+
+	viaHex, err := parseValidParentTrustRoots(hex.EncodeToString(pub))
+	require.NoError(t, err)
+	viaPrefixed, err := parseValidParentTrustRoots("0x" + hex.EncodeToString(pub))
+	require.NoError(t, err)
+
+	require.Equal(t, viaHex, viaPrefixed)
 }
 
 func TestParseValidParentTrustRoots_MultipleEntries(t *testing.T) {
-	pk1 := validPubkeyHex(0x11)
-	pk2 := validPubkeyHex(0x22)
-	pk3 := validPubkeyHex(0x33)
-	got, err := parseValidParentTrustRoots(
-		"did:" + pk1 + ",enr:" + pk2 + ",bootnode:" + pk3,
-	)
+	got, err := parseValidParentTrustRoots(keyHex(t) + "," + keyHex(t) + "," + keyHex(t))
 	require.NoError(t, err)
 	require.Len(t, got, 3)
-	require.Equal(t, "did", got[0].Kind)
-	require.Equal(t, "enr", got[1].Kind)
-	require.Equal(t, "bootnode", got[2].Kind)
+	require.Len(t, uniq(got), 3, "distinct keys are distinct identities")
 }
 
-func TestParseValidParentTrustRoots_LowercasesKind(t *testing.T) {
-	pkHex := validPubkeyHex(0xcd)
-	got, err := parseValidParentTrustRoots("ENR:" + strings.ToUpper(pkHex))
+func TestParseValidParentTrustRoots_TakesADIDSCIDDirectly(t *testing.T) {
+	did := scid.DIDPrefix + "5s1UFpk7nvwX47HGTFTVuKzksHW2h41QtBZujdcEw9Bb"
+	got, err := parseValidParentTrustRoots(did)
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.Equal(t, "enr", got[0].Kind,
-		"kind is canonicalised to lowercase")
+	require.Equal(t, []string{did}, got)
 }
 
-func TestParseValidParentTrustRoots_TolersExtraWhitespace(t *testing.T) {
-	pkHex := validPubkeyHex(0xef)
-	got, err := parseValidParentTrustRoots("  enr:" + pkHex + "  ,  did:" + validPubkeyHex(0x12) + "  ")
+func TestParseValidParentTrustRoots_ToleratesExtraWhitespace(t *testing.T) {
+	got, err := parseValidParentTrustRoots("  " + keyHex(t) + "  ,  " + keyHex(t) + "  ")
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 }
@@ -80,46 +83,38 @@ func TestParseValidParentTrustRoots_RejectsEmptyInput(t *testing.T) {
 	require.Contains(t, err.Error(), "empty input")
 }
 
-func TestParseValidParentTrustRoots_RejectsMissingColon(t *testing.T) {
-	// No "<kind>:" separator — invalid.
-	_, err := parseValidParentTrustRoots(validPubkeyHex(0x11))
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "expected <kind>:<pubkey-hex>")
-}
-
-func TestParseValidParentTrustRoots_RejectsUnknownKind(t *testing.T) {
-	_, err := parseValidParentTrustRoots("oops:" + validPubkeyHex(0x11))
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "unknown kind")
-}
-
 func TestParseValidParentTrustRoots_RejectsMalformedHex(t *testing.T) {
-	_, err := parseValidParentTrustRoots("enr:not-hex-at-all")
+	_, err := parseValidParentTrustRoots("not-hex-at-all")
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "pubkey hex decode")
 }
 
 func TestParseValidParentTrustRoots_RejectsWrongLengthPubkey(t *testing.T) {
-	// 32 bytes (64 hex chars) instead of 33.
-	short := hex.EncodeToString(make([]byte, 32))
-	_, err := parseValidParentTrustRoots("enr:" + short)
+	_, err := parseValidParentTrustRoots(hex.EncodeToString(make([]byte, 32)))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "pubkey length 32")
+	require.Contains(t, err.Error(), "33 bytes")
 }
 
 func TestParseValidParentTrustRoots_IgnoresEmptyComponents(t *testing.T) {
-	// Trailing comma / double commas — accepted as empty components,
-	// resulting list excludes them.
-	pkHex := validPubkeyHex(0x77)
-	got, err := parseValidParentTrustRoots("enr:" + pkHex + ",,")
+	got, err := parseValidParentTrustRoots(keyHex(t) + ",,")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 }
 
 func TestParseValidParentTrustRoots_RejectsAllEmptyEntries(t *testing.T) {
-	// Input of just commas / whitespace produces no entries; that's
-	// an error so the operator notices they typed something bogus.
 	_, err := parseValidParentTrustRoots(",,, ,")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no entries parsed")
+}
+
+func uniq(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	var out []string
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }

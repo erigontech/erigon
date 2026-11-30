@@ -17,7 +17,6 @@
 package snapshotauth
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"fmt"
 	"time"
@@ -121,27 +120,4 @@ func ExtractForkedFromCapability(d *Delegation) (parentTrustRootPubkey []byte, o
 		}
 	}
 	return nil, false
-}
-
-// AcceptSet returns true when parentTrustRootPubkey is present in the
-// operator-configured accept-set. Used after ExtractForkedFromCapability
-// to decide whether a fork's claimed parental provenance is acceptable.
-//
-// Empty accept-set returns false for any non-zero input — an operator
-// who hasn't configured any accept-set rejects every fork. Empty
-// accept-set + zero/empty input returns false too (defensive: an
-// uninitialised value can't accidentally pass).
-//
-// Comparison is byte-equal on the 33-byte compressed secp256k1 pubkey;
-// matches the standard TrustRoot.Pubkey equality used by the verifier.
-func AcceptSet(parentTrustRootPubkey []byte, accept [][]byte) bool {
-	if len(parentTrustRootPubkey) == 0 {
-		return false
-	}
-	for _, p := range accept {
-		if bytes.Equal(p, parentTrustRootPubkey) {
-			return true
-		}
-	}
-	return false
 }

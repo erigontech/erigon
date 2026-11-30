@@ -58,7 +58,7 @@ type forkFixture struct {
 	expires      time.Time
 	verifier     *Verifier
 	audience     []byte // compressed pubkey of the operator (Verify's audience input)
-	acceptSet    [][]byte
+	acceptSet    []ResolvedRoot
 	now          time.Time
 	requiredCaps []string
 }
@@ -81,7 +81,7 @@ func mintForkFixture(t *testing.T) forkFixture {
 		expires:      expires,
 		verifier:     verifierForKeys(t, compressed(t, trustRoot)),
 		audience:     compressed(t, operator),
-		acceptSet:    [][]byte{parentPub},
+		acceptSet:    frozenRootsFor(t, parentPub),
 		now:          now,
 		requiredCaps: []string{string(CapAdvertise), string(CapServe)},
 	}
@@ -101,7 +101,7 @@ func runFullCascade(t *testing.T, f forkFixture, leafCBOR []byte) (parentTrustRo
 	if !ok {
 		return nil, errForkedFromMissing
 	}
-	if !AcceptSet(extracted, f.acceptSet) {
+	if _, ok := RootNaming(f.acceptSet, extracted, time.Now()); !ok {
 		return nil, errParentNotInAcceptSet
 	}
 	return extracted, nil
@@ -323,7 +323,7 @@ func TestForkAuthorityCascade_ParentNotInAcceptSetRejects(t *testing.T) {
 	f := mintForkFixture(t)
 	// Configure the fixture's accept-set to a different parent.
 	otherParent := compressed(t, newKey(t))
-	f.acceptSet = [][]byte{otherParent}
+	f.acceptSet = frozenRootsFor(t, otherParent)
 
 	_, err := runFullCascade(t, f, f.encoded)
 	require.Error(t, err)
@@ -492,7 +492,7 @@ func runFullChainCascade(t *testing.T, f forkFixture, subAudience []byte, leafCB
 	if found == nil {
 		return errForkedFromMissing
 	}
-	if !AcceptSet(found, f.acceptSet) {
+	if _, ok := RootNaming(f.acceptSet, found, time.Now()); !ok {
 		return errParentNotInAcceptSet
 	}
 	return nil

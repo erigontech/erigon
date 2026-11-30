@@ -161,46 +161,14 @@ func TestExtractForkedFromCapability_NilDelegationIsSafe(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestAcceptSet_EmptySetRejectsEverything(t *testing.T) {
-	pk := make([]byte, PubKeyLen)
-	require.False(t, AcceptSet(pk, nil))
-	require.False(t, AcceptSet(pk, [][]byte{}))
-}
-
-func TestAcceptSet_EmptyPubkeyAlwaysRejected(t *testing.T) {
-	// Defensive: zero/empty input never passes, even if the accept-set
-	// has nil/empty entries.
-	require.False(t, AcceptSet(nil, [][]byte{nil}))
-	require.False(t, AcceptSet([]byte{}, [][]byte{{}}))
-}
-
-func TestAcceptSet_MatchesByByteEquality(t *testing.T) {
-	pk1 := make([]byte, PubKeyLen)
-	for i := range pk1 {
-		pk1[i] = 0x11
-	}
-	pk2 := make([]byte, PubKeyLen)
-	for i := range pk2 {
-		pk2[i] = 0x22
-	}
-	other := make([]byte, PubKeyLen)
-	for i := range other {
-		other[i] = 0xff
-	}
-
-	require.True(t, AcceptSet(pk1, [][]byte{pk1, pk2}))
-	require.True(t, AcceptSet(pk2, [][]byte{pk1, pk2}))
-	require.False(t, AcceptSet(other, [][]byte{pk1, pk2}))
-}
-
 func TestForkAuthority_EndToEnd_LiteVerification(t *testing.T) {
 	// End-to-end shape of lite-mode verification:
 	//   1. Operator mints a fork authority UCAN against trust-root key,
 	//      embedding parent-trust-root pubkey as fork:from:<id>.
 	//   2. Fork-follower decodes the UCAN, extracts the forked-from
-	//      capability, checks it against an accept-set.
-	//   3. Pass when the embedded pubkey is in the accept-set; fail
-	//      when it isn't.
+	//      capability, and asks whether an accepted identity named that
+	//      key at the time.
+	//   3. Pass when one did; fail when none did.
 	trustRoot := newKey(t)
 	operator := newKey(t)
 	parent1Pub := compressed(t, newKey(t))
@@ -220,9 +188,11 @@ func TestForkAuthority_EndToEnd_LiteVerification(t *testing.T) {
 	extracted, ok := ExtractForkedFromCapability(d)
 	require.True(t, ok)
 
-	// Accept-set containing parent1 accepts the fork.
-	require.True(t, AcceptSet(extracted, [][]byte{parent1Pub, parent2Pub}))
+	// Accept-set naming parent1's identity accepts the fork.
+	_, ok = RootNaming(frozenRootsFor(t, parent1Pub, parent2Pub), extracted, now)
+	require.True(t, ok)
 
-	// Accept-set without parent1 rejects the fork.
-	require.False(t, AcceptSet(extracted, [][]byte{otherPub, parent2Pub}))
+	// Accept-set without it rejects the fork.
+	_, ok = RootNaming(frozenRootsFor(t, otherPub, parent2Pub), extracted, now)
+	require.False(t, ok)
 }

@@ -840,16 +840,9 @@ func TestParentSection_ValidParentTrustRootsRoundTrip(t *testing.T) {
 			CutBlock:     23760000,
 			CutBlockHash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
 			NetworkID:    23760000,
-			ValidParentTrustRoots: []ParentTrustRootEntry{
-				{
-					Kind:   "did",
-					Pubkey: "020304050607080900010203040506070809000102030405060708090001020304",
-					DID:    "did:key:z6MkfooBar",
-				},
-				{
-					Kind:   "enr",
-					Pubkey: "03ffeeddccbbaa998877665544332211ffeeddccbbaa9988776655443322110011",
-				},
+			ValidParentTrustRoots: []string{
+				"did:scid:vh:1:5s1UFpk7nvwX47HGTFTVuKzksHW2h41QtBZujdcEw9Bb",
+				"did:scid:vh:1:2b3Ljd9QwKpYv7rNxTcFmHs4GaZeU6XoWiBvRnMkTqLd",
 			},
 		},
 	}
@@ -857,17 +850,12 @@ func TestParentSection_ValidParentTrustRootsRoundTrip(t *testing.T) {
 	data, err := MarshalV2(original)
 	require.NoError(t, err)
 	require.Contains(t, string(data), "valid_parent_trust_roots")
-	require.Contains(t, string(data), "did:key:z6MkfooBar")
+	require.Contains(t, string(data), "did:scid:vh:1:5s1UFpk7nvwX47HGTFTVuKzksHW2h41QtBZujdcEw9Bb")
 
 	parsed, err := ParseV2(data)
 	require.NoError(t, err)
 	require.NotNil(t, parsed.Parent)
-	require.Len(t, parsed.Parent.ValidParentTrustRoots, 2)
-	require.Equal(t, "did", parsed.Parent.ValidParentTrustRoots[0].Kind)
-	require.Equal(t, "did:key:z6MkfooBar", parsed.Parent.ValidParentTrustRoots[0].DID)
-	require.Equal(t, "enr", parsed.Parent.ValidParentTrustRoots[1].Kind)
-	require.Empty(t, parsed.Parent.ValidParentTrustRoots[1].DID,
-		"non-DID kinds carry no DID")
+	require.Equal(t, original.Parent.ValidParentTrustRoots, parsed.Parent.ValidParentTrustRoots)
 }
 
 // TestParentSection_MinForkUnwindBlockRoundTrip pins the

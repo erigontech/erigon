@@ -26,43 +26,18 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func TestParentTrustRoot_JSONRoundTrip(t *testing.T) {
-	original := ParentTrustRoot{
-		Kind:   "did",
-		Pubkey: []byte{0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09},
-		DID:    "did:key:z6MkfooBar",
-	}
-	data, err := json.Marshal(original)
-	require.NoError(t, err)
-
-	var decoded ParentTrustRoot
-	require.NoError(t, json.Unmarshal(data, &decoded))
-	require.Equal(t, original, decoded)
-}
-
-func TestParentTrustRoot_DIDOmittedWhenEmpty(t *testing.T) {
-	enrRoot := ParentTrustRoot{
-		Kind:   "enr",
-		Pubkey: []byte{0x03, 0xff},
-	}
-	data, err := json.Marshal(enrRoot)
-	require.NoError(t, err)
-	require.NotContains(t, string(data), "did",
-		"non-DID kinds omit the DID field")
-}
-
 func TestConfig_ValidParentTrustRoots_JSONRoundTrip(t *testing.T) {
-	// A fork chain.Config carrying a pinned accept-set of two trust
-	// roots round-trips through JSON exactly.
+	// A fork chain.Config carrying a pinned accept-set of two parent
+	// identities round-trips through JSON exactly.
 	original := &Config{
 		ChainName:          "mainnet-fork-20000000",
 		ChainID:            uint256.NewInt(1),
 		Parent:             "mainnet",
 		CutBlock:           20_000_000,
 		ParentManifestHash: [20]byte{0xab, 0xcd, 0xef},
-		ValidParentTrustRoots: []ParentTrustRoot{
-			{Kind: "did", Pubkey: []byte{0x02, 0x03}, DID: "did:key:zfoo"},
-			{Kind: "enr", Pubkey: []byte{0x03, 0xff}},
+		ValidParentTrustRoots: []string{
+			"did:scid:vh:1:5s1UFpk7nvwX47HGTFTVuKzksHW2h41QtBZujdcEw9Bb",
+			"did:scid:vh:1:2b3Ljd9QwKpYv7rNxTcFmHs4GaZeU6XoWiBvRnMkTqLd",
 		},
 	}
 	data, err := json.Marshal(original)
@@ -71,12 +46,7 @@ func TestConfig_ValidParentTrustRoots_JSONRoundTrip(t *testing.T) {
 
 	var decoded Config
 	require.NoError(t, json.Unmarshal(data, &decoded))
-	require.Len(t, decoded.ValidParentTrustRoots, 2)
-	require.Equal(t, "did", decoded.ValidParentTrustRoots[0].Kind)
-	require.Equal(t, []byte{0x02, 0x03}, decoded.ValidParentTrustRoots[0].Pubkey)
-	require.Equal(t, "did:key:zfoo", decoded.ValidParentTrustRoots[0].DID)
-	require.Equal(t, "enr", decoded.ValidParentTrustRoots[1].Kind)
-	require.Empty(t, decoded.ValidParentTrustRoots[1].DID)
+	require.Equal(t, original.ValidParentTrustRoots, decoded.ValidParentTrustRoots)
 }
 
 func TestConfig_ValidParentTrustRoots_OmittedOnRootChain(t *testing.T) {

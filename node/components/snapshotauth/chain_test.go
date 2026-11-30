@@ -571,6 +571,12 @@ func mustEncoded(t *testing.T, d *Delegation) []byte {
 // amounts to — the shape every pre-identity config produces.
 func verifierForKeys(t *testing.T, pubs ...[]byte) *Verifier {
 	t.Helper()
+	return NewVerifier(frozenRootsFor(t, pubs...))
+}
+
+// frozenRootsFor resolves the frozen identity each key amounts to.
+func frozenRootsFor(t *testing.T, pubs ...[]byte) []ResolvedRoot {
+	t.Helper()
 	roots := make([]TrustRoot, len(pubs))
 	for i, pub := range pubs {
 		r, err := TrustRootForKey(pub)
@@ -579,7 +585,7 @@ func verifierForKeys(t *testing.T, pubs ...[]byte) *Verifier {
 	}
 	resolved, err := ResolveTrustRoots(roots, nil)
 	require.NoError(t, err)
-	return NewVerifier(resolved)
+	return resolved
 }
 
 func mustFrozenSCID(t *testing.T, pub []byte) string {
