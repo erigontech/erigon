@@ -1259,10 +1259,10 @@ func TestGenesisAllocConstructorReplacesEarlierStorage(t *testing.T) {
 	createChild := func(initcode []byte) []byte {
 		return append(append([]byte{0x65}, initcode...), 0x60, 0x00, 0x52, 0x60, 0x06, 0x60, 0x1a, 0x60, 0x00, 0xf0, 0x50)
 	}
-	root := func(initcode []byte) common.Hash {
+	root := func(initcode, constructor []byte) common.Hash {
 		alloc := types.GenesisAlloc{
 			allocA: {Balance: big.NewInt(5), Constructor: createChild(initcode)},
-			child:  {Constructor: []byte{0x00}},
+			child:  {Constructor: constructor},
 		}
 		block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
 		require.NoError(t, err)
@@ -1271,7 +1271,16 @@ func TestGenesisAllocConstructorReplacesEarlierStorage(t *testing.T) {
 	}
 	storesSlot0 := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}   // SSTORE(0, 1) STOP
 	storesNothing := []byte{0x60, 0x00, 0x60, 0x00, 0x55, 0x00} // SSTORE(0, 0) STOP
-	require.Equal(t, root(storesNothing), root(storesSlot0))
+	for name, constructor := range map[string][]byte{
+		"stops":                {0x00},
+		"writes the same slot": storesSlot0,
+		"reads the slot":       {0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x01, 0x55, 0x00}, // SSTORE(1, SLOAD(0)+1) STOP
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, root(storesNothing, constructor), root(storesSlot0, constructor))
+		})
+	}
 }
 
 // Genesis finalizes without EIP-8246: every self-destruct deletes its account, after all
