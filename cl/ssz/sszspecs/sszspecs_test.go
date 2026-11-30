@@ -55,12 +55,14 @@ func decodeHex(t *testing.T, s string) []byte {
 }
 
 func TestSSZFormat(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join(fixturesDir(t), "ssz", "*", "*", "*.json"))
+	root := fixturesDir(t)
+	sszDir := filepath.Join(root, "ssz")
+	files, err := filepath.Glob(filepath.Join(sszDir, "*", "*", "*.json"))
 	require.NoError(t, err)
-	require.NotEmpty(t, files)
+	require.Equal(t, 384, len(files), "ssz vector count")
 	for _, file := range files {
-		rel, _ := filepath.Rel(filepath.Join(fixturesDir(t), "ssz"), file)
-		t.Run(strings.TrimSuffix(rel, ".json"), func(t *testing.T) {
+		rel, _ := filepath.Rel(sszDir, file)
+		t.Run(filepath.ToSlash(strings.TrimSuffix(rel, ".json")), func(t *testing.T) {
 			raw, err := os.ReadFile(file)
 			require.NoError(t, err)
 			var c sszCase

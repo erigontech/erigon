@@ -43,17 +43,19 @@ type gindexCase struct {
 	Gindex         string            `json:"gindex"`
 }
 
-// TestGindexFormatWithErigonProvers checks that the branches Caplin's provers build sit at the
+// TestGindexFormatWithErigonProvers checks that the branches Caplin's proof builders build sit at the
 // generalized index the vectors give. Every node gets a distinct root, so a branch built for
 // another position cannot verify.
 func TestGindexFormatWithErigonProvers(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join(fixturesDir(t), "ssz_gindex", "*", "valid", "*.json"))
+	root := fixturesDir(t)
+	gindexDir := filepath.Join(root, "ssz_gindex")
+	files, err := filepath.Glob(filepath.Join(gindexDir, "*", "valid", "*.json"))
 	require.NoError(t, err)
-	require.NotEmpty(t, files)
+	require.Equal(t, 50, len(files), "gindex vector count")
 	var ran, proved int
 	for _, file := range files {
-		rel, _ := filepath.Rel(filepath.Join(fixturesDir(t), "ssz_gindex"), file)
-		t.Run(strings.TrimSuffix(rel, ".json"), func(t *testing.T) {
+		rel, _ := filepath.Rel(gindexDir, file)
+		t.Run(filepath.ToSlash(strings.TrimSuffix(rel, ".json")), func(t *testing.T) {
 			ran++
 			raw, err := os.ReadFile(file)
 			require.NoError(t, err)
@@ -62,7 +64,7 @@ func TestGindexFormatWithErigonProvers(t *testing.T) {
 			gindex, err := strconv.ParseUint(c.Gindex, 10, 64)
 			require.NoError(t, err)
 			leaf, branch, root, err := syntheticBranch(&c.TypeDescriptor, c.Path, 1)
-			if errors.Is(err, errNoErigonProver) {
+			if errors.Is(err, errNoErigonProofBuilder) {
 				return
 			}
 			require.NoError(t, err)
@@ -76,7 +78,7 @@ func TestGindexFormatWithErigonProvers(t *testing.T) {
 		})
 	}
 	if ran == len(files) {
-		require.Equal(t, 11, proved, "cases checked with Erigon provers")
+		require.Equal(t, 11, proved, "cases checked with Erigon proof builders")
 	}
 }
 
@@ -98,7 +100,7 @@ func syntheticBranch(d *typeDescriptor, path []json.RawMessage, seed uint64) (le
 	case "Container", "ProgressiveContainer":
 		var name string
 		if json.Unmarshal(path[0], &name) != nil {
-			return leaf, nil, root, errNoErigonProver
+			return leaf, nil, root, errNoErigonProofBuilder
 		}
 		i := fieldIndex(d, name)
 		if i < 0 {
@@ -120,7 +122,7 @@ func syntheticBranch(d *typeDescriptor, path []json.RawMessage, seed uint64) (le
 		if d.Kind == "ProgressiveContainer" {
 			for _, bit := range d.ActiveFields {
 				if bit != 1 {
-					return leaf, nil, root, errNoErigonProver
+					return leaf, nil, root, errNoErigonProofBuilder
 				}
 			}
 			if level, err = merkle_tree.ProgressiveContainerProofAll(i, roots...); err != nil {
@@ -137,7 +139,7 @@ func syntheticBranch(d *typeDescriptor, path []json.RawMessage, seed uint64) (le
 	case "List":
 		var pos int
 		if json.Unmarshal(path[0], &pos) != nil || d.ElementType.isBasic() || d.Limit == nil || *d.Limit > maxElementProofLimit {
-			return leaf, nil, root, errNoErigonProver
+			return leaf, nil, root, errNoErigonProofBuilder
 		}
 		var childRoot [32]byte
 		if leaf, branch, childRoot, err = syntheticBranch(d.ElementType, path[1:], seed*64+1); err != nil {
@@ -154,7 +156,7 @@ func syntheticBranch(d *typeDescriptor, path []json.RawMessage, seed uint64) (le
 		}
 		return leaf, append(branch, list.ElementProof(pos)...), root, nil
 	}
-	return leaf, nil, root, errNoErigonProver
+	return leaf, nil, root, errNoErigonProofBuilder
 }
 
 // fixedRoot is a list element that hashes to a given root.

@@ -51,19 +51,21 @@ type pathStep struct {
 	Mixin    *string `json:"mixin"`
 }
 
-var errNoErigonProver = errors.New("no Erigon prover for this step")
+var errNoErigonProofBuilder = errors.New("no Erigon proof builder for this step")
 
 // maxElementProofLimit keeps ListSSZ.ElementProof, which allocates one leaf per list slot, cheap.
 const maxElementProofLimit = 1 << 16
 
 func TestProofFormat(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join(fixturesDir(t), "proof", "*", "*", "*.json"))
+	root := fixturesDir(t)
+	proofDir := filepath.Join(root, "proof")
+	files, err := filepath.Glob(filepath.Join(proofDir, "*", "*", "*.json"))
 	require.NoError(t, err)
-	require.NotEmpty(t, files)
+	require.Equal(t, 37, len(files), "proof vector count")
 	var ran, verified, proved int
 	for _, file := range files {
-		rel, _ := filepath.Rel(filepath.Join(fixturesDir(t), "proof"), file)
-		t.Run(strings.TrimSuffix(rel, ".json"), func(t *testing.T) {
+		rel, _ := filepath.Rel(proofDir, file)
+		t.Run(filepath.ToSlash(strings.TrimSuffix(rel, ".json")), func(t *testing.T) {
 			ran++
 			raw, err := os.ReadFile(file)
 			require.NoError(t, err)
@@ -80,7 +82,7 @@ func TestProofFormat(t *testing.T) {
 	}
 	if ran == len(files) {
 		require.Equal(t, 32, verified, "cases checked with utils.IsValidMerkleBranch")
-		require.Equal(t, 4, proved, "branches rebuilt with Erigon provers")
+		require.Equal(t, 4, proved, "branches rebuilt with Erigon proof builders")
 	}
 }
 
@@ -104,7 +106,7 @@ func runProofCase(t *testing.T, c *proofCase) (verified, proved bool) {
 	}
 
 	branch, err := erigonBranch(n, c.Path)
-	if errors.Is(err, errNoErigonProver) {
+	if errors.Is(err, errNoErigonProofBuilder) {
 		return true, false
 	}
 	require.NoError(t, err)
@@ -143,7 +145,7 @@ func decodeNode(t *testing.T, s string) (common.Hash, bool) {
 	return common.Hash(b), true
 }
 
-// erigonBranch rebuilds the branch for path, leaf first, using only the provers Caplin calls.
+// erigonBranch rebuilds the branch for path, leaf first, using only the proof builders Caplin calls.
 func erigonBranch(n node, path []pathStep) ([][32]byte, error) {
 	if len(path) == 0 {
 		return nil, nil
@@ -152,7 +154,7 @@ func erigonBranch(n node, path []pathStep) ([][32]byte, error) {
 	switch n := n.(type) {
 	case *containerNode:
 		if step.Field == nil {
-			return nil, errNoErigonProver
+			return nil, errNoErigonProofBuilder
 		}
 		i := fieldIndex(n.desc, *step.Field)
 		if i < 0 {
@@ -174,7 +176,7 @@ func erigonBranch(n node, path []pathStep) ([][32]byte, error) {
 		if n.desc.Kind == "ProgressiveContainer" {
 			for _, bit := range n.desc.ActiveFields {
 				if bit != 1 {
-					return nil, errNoErigonProver
+					return nil, errNoErigonProofBuilder
 				}
 			}
 			level, err = merkle_tree.ProgressiveContainerProofAll(i, roots...)
@@ -187,7 +189,7 @@ func erigonBranch(n node, path []pathStep) ([][32]byte, error) {
 		return append(below, level...), nil
 	case *listNode:
 		if n.progressive || n.elem.isBasic() || step.Position == nil || n.limit > maxElementProofLimit {
-			return nil, errNoErigonProver
+			return nil, errNoErigonProofBuilder
 		}
 		pos := *step.Position
 		var below [][32]byte
@@ -202,7 +204,7 @@ func erigonBranch(n node, path []pathStep) ([][32]byte, error) {
 		list := solid.NewDynamicListSSZFromList(n.items, int(n.limit))
 		return append(below, list.ElementProof(pos)...), nil
 	}
-	return nil, errNoErigonProver
+	return nil, errNoErigonProofBuilder
 }
 
 func fieldIndex(d *typeDescriptor, name string) int {
