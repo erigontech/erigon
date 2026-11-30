@@ -282,14 +282,28 @@ func TestGetHistoricalProposerDependentRootEpochZeroReturnsGenesisRoot(t *testin
 	require.NoError(t, err)
 	defer tx.Rollback()
 	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 0, genesisRoot))
+	lastEpochZeroRoot := common.Hash{0x63}
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, handler.beaconChainCfg.SlotsPerEpoch-1, lastEpochZeroRoot))
 	require.NoError(t, tx.Commit())
 
 	roTx, err := db.BeginRo(context.Background())
 	require.NoError(t, err)
 	defer roTx.Rollback()
-	dependentRoot, err := handler.getHistoricalProposerDependentRoot(roTx, state_accessors.GetValFnTxAndSnapshot(roTx, nil), 0, false)
-	require.NoError(t, err)
-	require.Equal(t, genesisRoot, dependentRoot)
+	stateGetter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
+	for _, tc := range []struct {
+		epoch    uint64
+		v2       bool
+		expected common.Hash
+	}{
+		{0, false, genesisRoot},
+		{0, true, genesisRoot},
+		{1, false, lastEpochZeroRoot},
+		{1, true, genesisRoot},
+	} {
+		dependentRoot, err := handler.getHistoricalProposerDependentRoot(roTx, stateGetter, tc.epoch, tc.v2)
+		require.NoError(t, err)
+		require.Equal(t, tc.expected, dependentRoot, "epoch %d v2=%t", tc.epoch, tc.v2)
+	}
 }
 
 func TestGetDutiesProposerEpochZeroReturnsGenesisRootAndDuties(t *testing.T) {

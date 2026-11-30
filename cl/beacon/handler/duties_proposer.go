@@ -226,7 +226,10 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 }
 
 func (a *ApiHandler) getHistoricalProposerDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, v2 bool) (common.Hash, error) {
-	if epoch == 0 || (v2 && epoch <= 1) {
+	if v2 {
+		return a.getHistoricalAttesterDependentRoot(tx, stateGetter, epoch)
+	}
+	if epoch == 0 {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
 		if err != nil {
 			return common.Hash{}, err
@@ -244,11 +247,7 @@ func (a *ApiHandler) getHistoricalProposerDependentRoot(tx kv.Tx, stateGetter st
 		return root, nil
 	}
 
-	dependentRootEpoch := epoch
-	if v2 {
-		dependentRootEpoch = epoch - 1
-	}
-	dependentRootSlot := dependentRootEpoch*a.beaconChainCfg.SlotsPerEpoch - 1
+	dependentRootSlot := epoch*a.beaconChainCfg.SlotsPerEpoch - 1
 	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
 	if err != nil {
 		return common.Hash{}, err
