@@ -296,3 +296,31 @@ func TestPrintTableSizesReturnsMissingDBError(t *testing.T) {
 	root.SetArgs([]string{"--log.dir.disable", "print_table_sizes", "--datadir", dataDir, "--chaindata", filepath.Join(dataDir, "chaindata")})
 	require.ErrorIs(t, root.ExecuteContext(t.Context()), kv2.ErrDBDoesNotExists)
 }
+
+func TestRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	require.NotNil(t, rootCmd.PersistentPreRunE)
+	require.ErrorContains(t, rootCmd.PersistentPreRunE(rootCmd, nil), "accepted values are true or false")
+}
+
+func TestIntegrationRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	require.NoError(t, os.Unsetenv("COMMITMENT_V3"))
+	t.Setenv("ERIGON_COMMITMENT_V3", "bogus")
+	root := integrationRoot()
+	ran := false
+	command := &cobra.Command{
+		Use: "invalid-commitment-v3-env-test",
+		RunE: func(*cobra.Command, []string) error {
+			ran = true
+			return nil
+		},
+	}
+	root.AddCommand(command)
+	t.Cleanup(func() { root.RemoveCommand(command) })
+	root.SetArgs([]string{command.Name()})
+
+	err := root.ExecuteContext(t.Context())
+	require.ErrorContains(t, err, "ERIGON_COMMITMENT_V3")
+	require.False(t, ran)
+}
