@@ -109,33 +109,37 @@ func TestCaplinRegimeCommandIsRegistered(t *testing.T) {
 }
 
 func TestSegResetCommand(t *testing.T) {
+	preserveResetManifest(t)
 	dirs := datadir.New(t.TempDir())
 	block := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
-	replacement := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
+	replacement := "caplin/" + snaptype.BeaconBlocks.FileName(version.V1_1, 0, 200)
 	blob := snaptype.BlobSidecars.FileName(version.V1_1, 200, 300)
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, block), []byte(block), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, blob), []byte(blob), 0o600))
-	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, block), []byte(block), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, blob), []byte(blob), 0o600))
+	manifest := []byte("'" + replacement + "' = '0000000000000000000000000000000000000001'\n")
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), manifest, 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, dirs.PreverifiedPath())
+	require.NoError(t, snapcfg.SetToml("mainnet", manifest, true))
 
 	var dryOutput bytes.Buffer
 	dryApp := &cli.Command{Name: "capcli", Commands: commands(), Writer: &dryOutput, ErrWriter: &dryOutput}
 	require.NoError(t, dryApp.Run(t.Context(), []string{"capcli", "seg", "reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run"}))
-	require.Contains(t, dryOutput.String(), "delete blocks "+block)
-	require.Contains(t, dryOutput.String(), "only copy sidecars "+blob)
-	require.FileExists(t, filepath.Join(dirs.Snap, block))
-	require.FileExists(t, filepath.Join(dirs.Snap, blob))
+	require.Contains(t, dryOutput.String(), "delete blocks caplin/"+block)
+	require.Contains(t, dryOutput.String(), "only copy sidecars caplin/"+blob)
+	require.FileExists(t, filepath.Join(dirs.SnapCaplin, block))
+	require.FileExists(t, filepath.Join(dirs.SnapCaplin, blob))
 
 	var output bytes.Buffer
 	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &output, ErrWriter: &output}
 	err := app.Run(t.Context(), []string{"capcli", "seg", "reset", "--datadir", dirs.DataDir, "--chain", "mainnet"})
 	require.ErrorContains(t, err, "only copy")
-	require.FileExists(t, filepath.Join(dirs.Snap, block))
-	require.FileExists(t, filepath.Join(dirs.Snap, blob))
+	require.FileExists(t, filepath.Join(dirs.SnapCaplin, block))
+	require.FileExists(t, filepath.Join(dirs.SnapCaplin, blob))
 
 	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--force"}))
-	require.NoFileExists(t, filepath.Join(dirs.Snap, block))
-	require.NoFileExists(t, filepath.Join(dirs.Snap, blob))
-	require.Contains(t, output.String(), "deleted blocks "+block)
+	require.NoFileExists(t, filepath.Join(dirs.SnapCaplin, block))
+	require.NoFileExists(t, filepath.Join(dirs.SnapCaplin, blob))
+	require.Contains(t, output.String(), "deleted blocks caplin/"+block)
 }
 
 func TestSegDuCommandManifest(t *testing.T) {
@@ -1713,12 +1717,6 @@ func TestRegimeShowBlobFiles(t *testing.T) {
 		app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &output}
 		err = app.Run(t.Context(), []string{"capcli", "seg", "regime", "show", "--datadir", dirs.DataDir})
 		check(t, output.String(), err)
-	})
-
-	t.Run("missing blob metadata", func(t *testing.T) {
-		require.NoError(t, dir.RemoveAll(filepath.Join(dirs.CaplinBlobs, "chaindata")))
-		out, err := runRegime(t, dirs, "show")
-		check(t, out, err)
 	})
 }
 

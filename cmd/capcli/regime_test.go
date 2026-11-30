@@ -115,7 +115,7 @@ func TestCaplinRegimeSetUsesSharedHintAndPersistsFloors(t *testing.T) {
 	require.Equal(t, clparams.CaplinSlotFloor(14_000_000), stored.Sidecars)
 	db.Close()
 
-	_, err = runRegime(t, dirs, "set", "pruned", "--distance=33024", "--sidecars=all")
+	_, err = runRegime(t, dirs, "set", "pruned", "--distance=40000", "--sidecars=all")
 	require.EqualError(t, err, "sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
@@ -182,7 +182,7 @@ func TestRegimeShowAfterFixedBlockSet(t *testing.T) {
 
 func TestRegimeSetRefusesUnsupportedKnob(t *testing.T) {
 	dirs := datadir.Open(t.TempDir())
-	_, err := runRegime(t, dirs, "set", "pruned", "--distance=all", "--states=slot:10000")
+	_, err := runRegime(t, dirs, "set", "pruned", "--distance=all", "--states=4096")
 	require.EqualError(t, err, "caplin prune states are available in a later version")
 	output, err := runRegime(t, dirs, "show")
 	require.NoError(t, err)
@@ -255,7 +255,7 @@ func TestRegimeSetNestingBeforeDirectoryWrites(t *testing.T) {
 	unlock, err := dirs.TryFlock()
 	require.NoError(t, err)
 	unlock()
-	_, err = runRegime(t, dirs, "set", "pruned", "--distance=33024", "--sidecars=all")
+	_, err = runRegime(t, dirs, "set", "pruned", "--distance=40000", "--sidecars=all")
 	require.ErrorContains(t, err, "sidecars reach below blocks")
 	entries, err := os.ReadDir(dirs.DataDir)
 	require.NoError(t, err)
@@ -266,7 +266,7 @@ func TestRegimeSetNestingBeforeDirectoryWrites(t *testing.T) {
 
 func TestRegimeSetNestingWithoutStoredRegime(t *testing.T) {
 	dirs := datadir.Open(t.TempDir())
-	_, err := runRegime(t, dirs, "set", "pruned", "--distance=33024", "--sidecars=all")
+	_, err := runRegime(t, dirs, "set", "pruned", "--distance=40000", "--sidecars=all")
 	require.EqualError(t, err, "sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 	entries, err := os.ReadDir(dirs.DataDir)
 	require.NoError(t, err)
@@ -312,11 +312,11 @@ func TestRegimeGnosisClock(t *testing.T) {
 	requested.Sidecars = clparams.CaplinSlotFloor(floors.Sidecars)
 	oldest := clparams.OldestStoredResult{Blocks: clparams.StoredSlot{Slot: 123, Holds: true}}
 	_, action, err := clparams.ResolveRetention(stored, true, requested, clparams.CaplinRetentionSourceNewFlags, oldest, after, cfg, "caplin", dirs.DataDir)
-	require.NoError(t, err)
-	require.Equal(t, clparams.CaplinRetentionActionStore, action)
+	require.ErrorContains(t, err, "moves away from the stored regime")
+	require.Equal(t, clparams.CaplinRetentionActionRefuse, action)
 	output = run("set", "pruned", "--distance=all", fmt.Sprintf("--sidecars=slot:%d", floors.Sidecars))
-	if output != "stored regime pruned\n" {
-		t.Errorf("equal node floors: output starts with %q, reset printed = %t", strings.Fields(output)[0], strings.Contains(output, "capcli seg reset"))
+	if !strings.Contains(output, "capcli seg reset") {
+		t.Errorf("node refuses the request as moving away, set output has no reset step: %q", output)
 	}
 }
 

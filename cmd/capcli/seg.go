@@ -415,8 +415,7 @@ func runCaplinRegimeSet(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	requestedFloors, err := requested.Floors(beaconConfig, currentSlot)
-	if err != nil {
+	if _, err := requested.Floors(beaconConfig, currentSlot); err != nil {
 		return err
 	}
 	if err := clparams.ApplyRetention(requested, beaconConfig, &clparams.CaplinConfig{}); err != nil {
@@ -442,8 +441,9 @@ func runCaplinRegimeSet(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 		if stored != requested {
-			storedFloors, storedErr := stored.Floors(beaconConfig, currentSlot)
-			away = storedErr != nil || clparams.CaplinRetentionMovesAwayFromTip(requestedFloors, storedFloors)
+			var moveErr error
+			away, moveErr = clparams.CaplinRetentionMovesAway(stored, requested, beaconConfig, currentSlot)
+			away = away || moveErr != nil
 		}
 	} else {
 		away = (oldest.HoldsData() || oldest.States.Slot > 0) &&

@@ -254,15 +254,11 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		if source != CaplinRetentionSourceNewFlags || normalizedRequested == normalizedStored {
 			return normalizedStored, CaplinRetentionActionKeep, nil
 		}
-		requestedFloors, err := normalizedRequested.exactFloors(beaconCfg, currentSlot)
+		movesAway, err := CaplinRetentionMovesAway(normalizedStored, normalizedRequested, beaconCfg, currentSlot)
 		if err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
-		storedFloors, err := normalizedStored.exactFloors(beaconCfg, currentSlot)
-		if err != nil {
-			return CaplinRetention{}, CaplinRetentionActionRefuse, err
-		}
-		if CaplinRetentionMovesAwayFromTip(requestedFloors, storedFloors) {
+		if movesAway {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("caplin retention request moves away from the stored regime: %s", CaplinRetentionHint(normalizedRequested, oldest, currentSlot, beaconCfg, nodeBinary, datadir))
 		}
 		if _, err := normalizedRequested.Floors(beaconCfg, currentSlot); err != nil {
@@ -296,6 +292,18 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		return CaplinRetention{}, CaplinRetentionActionRefuse, err
 	}
 	return normalizedRequested, CaplinRetentionActionStore, nil
+}
+
+func CaplinRetentionMovesAway(stored, requested CaplinRetention, beaconCfg *BeaconChainConfig, currentSlot uint64) (bool, error) {
+	requestedFloors, err := requested.exactFloors(beaconCfg, currentSlot)
+	if err != nil {
+		return false, err
+	}
+	storedFloors, err := stored.exactFloors(beaconCfg, currentSlot)
+	if err != nil {
+		return false, err
+	}
+	return CaplinRetentionMovesAwayFromTip(requestedFloors, storedFloors), nil
 }
 
 func CaplinRetentionMovesAwayFromTip(requested, stored CaplinRetentionFloors) bool {
