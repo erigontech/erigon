@@ -73,7 +73,10 @@ fi
 # Ctrl-C / SIGTERM) so a leftover .tmp doesn't accumulate across runs.
 tar_path=""
 out_dir=""
-trap 'rm -f "${tar_path}.tmp" 2>/dev/null; rm -rf "${out_dir}.tmp" 2>/dev/null' EXIT
+# Concurrent runs use isolated .tmp.$$ staging directories, so the trap
+# can only clean up paths the shell has assigned. Each iteration's $tmp is
+# removed via the mv or by the next iteration's rm -rf $tmp.
+trap 'rm -f "${tar_path}.tmp" 2>/dev/null' EXIT
 
 # ensure_tarball NAME URL WANT: download & verify $tar_path unless it already
 # matches WANT.
@@ -114,11 +117,39 @@ while IFS=$'\t' read -r name url want; do
 
 	ensure_tarball "$name" "$url" "$want"
 
-	echo "$name: extracting"
-	rm -rf "$out_dir.tmp" "$out_dir"
-	mkdir -p "$out_dir.tmp"
-	tar --no-same-owner --no-same-permissions -xzf "$tar_path" -C "$out_dir.tmp"
-	echo "$want" > "$out_dir.tmp/.sha256"
-	mv "$out_dir.tmp" "$out_dir"
-	echo "$name: ok"
+	# Check sentinel again (another process may have extracted while we downloaded)
+	if [[ -f "$sentinel" ]] && [[ "$(cat "$sentinel")" == "$want" ]]; then
+		echo "$name: cached (sha256 ${want:0:12})"
+		continue
+	fi
+
+	# Acquire lock with mkdir (atomic operation)
+	lock_dir="$out_dir.lock"
+	if mkdir "$lock_dir" 2>/dev/null; then
+		# We hold the lock, extract
+		tmp="$out_dir.tmp.$$"
+		trap "rm -rf '$lock_dir' '$tmp' 2>/dev/null" EXIT
+		echo "$name: extracting"
+		rm -rf "$tmp" "$out_dir"
+		mkdir -p "$tmp"
+		tar --no-same-owner --no-same-permissions -xzf "$tar_path" -C "$tmp"
+		echo "$want" > "$tmp/.sha256"
+		mv "$tmp" "$out_dir"
+		rmdir "$lock_dir"
+		trap 'rm -f "${tar_path}.tmp" 2>/dev/null' EXIT
+		echo "$name: ok"
+	else
+		# Another process holds the lock, wait for it
+		echo "$name: waiting for concurrent extraction"
+		for i in {1..120}; do
+			[[ -d "$lock_dir" ]] || break
+			sleep 0.5
+		done
+		if [[ -f "$sentinel" ]] && [[ "$(cat "$sentinel")" == "$want" ]]; then
+			echo "$name: ok (extracted by another process)"
+		else
+			echo "$name: extraction failed or timed out" >&2
+			exit 1
+		fi
+	fi
 done <<< "$manifest_entries"
