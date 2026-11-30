@@ -815,12 +815,7 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		return err
 	}
 
-	source := config.RetentionSource
-	if source == clparams.CaplinRetentionSourceLegacyInexact && !storedFound && !oldest.HoldsData() &&
-		clparams.LegacyRetentionDiffersOnlyInColumns(*config, config.RequestedRetention, beaconConfig) {
-		source = clparams.CaplinRetentionSourceLegacyExact
-	}
-	resolved, action, err := clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, source, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
+	resolved, action, err := clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, config.RetentionSource, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
 	if err != nil {
 		return err
 	}

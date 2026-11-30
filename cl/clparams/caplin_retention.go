@@ -270,43 +270,28 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		}
 		return normalizedRequested, CaplinRetentionActionStore, nil
 	}
-	if source == CaplinRetentionSourceLegacyInexact {
-		if !oldest.HoldsData() {
-			return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("caplin retention cannot infer an inexact legacy regime on an empty datadir: %s", CaplinRetentionHint(normalizedRequested, oldest, currentSlot, beaconCfg, nodeBinary, datadir))
-		}
-		inferred := CaplinRetention{
-			Mode:     CaplinPruneModePruned,
-			Blocks:   caplinStoredFloor(oldest.Blocks),
-			Sidecars: caplinStoredFloor(oldest.Sidecars),
-			States:   caplinStoredFloor(oldest.States),
-		}
-		if !oldest.Sidecars.Holds {
-			inferred.Sidecars = CaplinRetentionFloor{Kind: CaplinFloorNone}
-		}
-		inferred, err = inferred.Normalize(beaconCfg)
-		if err != nil {
-			return CaplinRetention{}, CaplinRetentionActionRefuse, err
-		}
-		if _, err := inferred.Floors(beaconCfg, currentSlot); err != nil {
-			return CaplinRetention{}, CaplinRetentionActionRefuse, err
-		}
-		return inferred, CaplinRetentionActionStore, nil
-	}
-	if _, err := normalizedRequested.Floors(beaconCfg, currentSlot); err != nil {
+	requestedFloors, err := normalizedRequested.Floors(beaconCfg, currentSlot)
+	if err != nil {
 		return CaplinRetention{}, CaplinRetentionActionRefuse, err
+	}
+	if source != CaplinRetentionSourceDefault && source != CaplinRetentionSourceNewFlags && claimsMoreThanPrunedData(requestedFloors, oldest, beaconCfg, currentSlot) {
+		return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("caplin legacy retention flags claim more history than the datadir holds: %s", CaplinRetentionHint(normalizedRequested, oldest, currentSlot, beaconCfg, nodeBinary, datadir))
 	}
 	return normalizedRequested, CaplinRetentionActionStore, nil
 }
 
-func CaplinRetentionMovesAwayFromTip(requested, stored CaplinRetentionFloors) bool {
-	return requested.Blocks < stored.Blocks || requested.Sidecars < stored.Sidecars || requested.States < stored.States
+func claimsMoreThanPrunedData(requested CaplinRetentionFloors, oldest OldestStoredResult, beaconCfg *BeaconChainConfig, currentSlot uint64) bool {
+	spec, err := CaplinRetention{Mode: CaplinPruneModeSpec}.Floors(beaconCfg, currentSlot)
+	if err != nil {
+		return false
+	}
+	firstSidecar := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
+	return oldest.Blocks.Holds && oldest.Blocks.Slot >= spec.Blocks && requested.Blocks < spec.Blocks ||
+		oldest.Sidecars.Holds && oldest.Sidecars.Slot >= spec.Sidecars && max(requested.Sidecars, firstSidecar) < spec.Sidecars
 }
 
-func caplinStoredFloor(stored StoredSlot) CaplinRetentionFloor {
-	if !stored.Holds {
-		return CaplinDistanceFloor(0)
-	}
-	return CaplinSlotFloor(stored.Slot)
+func CaplinRetentionMovesAwayFromTip(requested, stored CaplinRetentionFloors) bool {
+	return requested.Blocks < stored.Blocks || requested.Sidecars < stored.Sidecars || requested.States < stored.States
 }
 
 func CaplinRetentionHint(retention CaplinRetention, oldest OldestStoredResult, currentSlot uint64, beaconCfg *BeaconChainConfig, nodeBinary, datadir string) string {
@@ -604,15 +589,6 @@ func LegacyRetention(cfg CaplinConfig, beaconCfg *BeaconChainConfig) (CaplinRete
 		return retention, false, nil
 	}
 	return retention, caplinRetentionReadersEqual(cfg, mapped), nil
-}
-
-func LegacyRetentionDiffersOnlyInColumns(cfg CaplinConfig, r CaplinRetention, beaconCfg *BeaconChainConfig) bool {
-	applied := cfg
-	if err := ApplyRetention(r, beaconCfg, &applied); err != nil || cfg.archiveColumns == applied.archiveColumns {
-		return false
-	}
-	cfg.archiveColumns = applied.archiveColumns
-	return caplinRetentionReadersEqual(cfg, applied)
 }
 
 func caplinRetentionReadersEqual(a, b CaplinConfig) bool {
