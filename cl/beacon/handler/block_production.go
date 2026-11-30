@@ -3020,10 +3020,13 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	if len(chunks) == 0 {
-		return c, nil
+	if len(c) > 0 || len(chunks) == 0 {
+		chunks = append(chunks, c)
 	}
-	return bytes.Join(append(chunks, c), nil), nil
+	if len(chunks) == 1 {
+		return chunks[0], nil
+	}
+	return bytes.Join(chunks, nil), nil
 }
 
 func (a *ApiHandler) broadcastBlockWithIntegrationWait(ctx context.Context, blk *cltypes.SignedBeaconBlock, validation BlockPublishingValidation, waitForIntegration bool) error {

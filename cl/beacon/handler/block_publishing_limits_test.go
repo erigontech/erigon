@@ -304,6 +304,7 @@ func (f *readRecorder) Read(p []byte) (int, error) {
 
 func TestReadBoundedBodyChunkSizes(t *testing.T) {
 	small := []byte("{}")
+	oneChunk := make([]byte, 512)
 	large := make([]byte, 4<<20)
 	for _, tc := range []struct {
 		name          string
@@ -312,6 +313,7 @@ func TestReadBoundedBodyChunkSizes(t *testing.T) {
 	}{
 		{"chunked small", small, -1},
 		{"known small", small, int64(len(small))},
+		{"chunked one chunk", oneChunk, -1},
 		{"chunked large", large, -1},
 		{"known large", large, int64(len(large))},
 	} {
@@ -324,7 +326,7 @@ func TestReadBoundedBodyChunkSizes(t *testing.T) {
 			require.Equal(t, tc.body, out)
 			require.LessOrEqual(t, len(rec.first), 512)
 			require.LessOrEqual(t, rec.largest, 1<<20)
-			if len(tc.body) < 512 {
+			if len(tc.body) <= 512 {
 				require.Same(t, &rec.first[0], &out[0], "a small body must be returned without a copy")
 			}
 		})
