@@ -2850,3 +2850,79 @@ func TestWritesAlreadySeededRefusesACellATxOverwrote(t *testing.T) {
 
 	require.False(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 2, 42, ValueChanged)))
 }
+
+// The first run of tx 1 deploys a contract at x and credits it; the re-run only credits x. Both
+// runs write the same account record, which keeps its version, but only the deployment writes the
+// nonce and the incarnation to their own cells. A read of such a cell in tx 2 is invalid once the
+// re-run drops the cell, and the read of the re-run of tx 2 is valid. The access list has only
+// the credit, so it seeds no nonce cell that the drop could put back.
+func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
+	t.Parallel()
+	x := accounts.InternAddress(common.HexToAddress("0x5eed"))
+	credit := types.BlockAccessList{{Address: x.Value(), BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(7)}}}}
+	for _, tc := range []struct {
+		name string
+		read func(*IntraBlockState, accounts.Address) (uint64, error)
+		bal  types.BlockAccessList
+	}{
+		{"nonce", (*IntraBlockState).GetNonce, nil},
+		{"incarnation", (*IntraBlockState).GetIncarnation, nil},
+		{"nonce with an access list", (*IntraBlockState).GetNonce, credit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+			vm := NewVersionMap(tc.bal)
+			if tc.bal != nil {
+				vm.SeedAddresses()
+				require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
+			}
+			runTx1 := func(inc Incarnation, deploy bool) *WriteSet {
+				ibs := NewWithVersionMap(base, vm)
+				defer ibs.Close()
+				ibs.SetTxContext(1, 1)
+				ibs.SetVersion(inc)
+				if deploy {
+					require.NoError(t, ibs.CreateAccount(x, true))
+					require.NoError(t, ibs.SetNonce(x, 1, tracing.NonceChangeContractCreator))
+					require.NoError(t, ibs.SetCode(x, nil, tracing.CodeChangeContractCreation))
+				}
+				require.NoError(t, ibs.AddBalance(x, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+				writes, err := ibs.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
+				require.NoError(t, err)
+				return writes
+			}
+			readInTx2 := func() (uint64, ReadSet) {
+				ibs := NewWithVersionMap(base, vm)
+				defer ibs.Close()
+				ibs.SetTxContext(1, 2)
+				v, err := tc.read(ibs, x)
+				require.NoError(t, err)
+				return v, ibs.Reads()
+			}
+
+			deployed := runTx1(0, true)
+			vm.FlushWrites(deployed, false)
+			vm.MarkWritesValidated(deployed, nil)
+			v, reads := readInTx2()
+			require.Equal(t, uint64(1), v)
+			require.Equal(t, VersionValid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
+
+			credited := runTx1(1, false)
+			for h := range deployed.AllHeaders() {
+				if !credited.Has(h) {
+					vm.DropWrite(h.Address, h.Path, h.Key, Version{TxIndex: 1, Incarnation: 1})
+				}
+			}
+			vm.FlushWrites(credited, false)
+			vm.MarkWritesValidated(credited, nil)
+			_, rr, _ := vm.ReadAddress(x, 2)
+			require.Equal(t, Version{TxIndex: 1}, rr.Version(), "the equal record keeps its version")
+
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
+			v, reads = readInTx2()
+			require.Equal(t, uint64(0), v)
+			require.Equal(t, VersionValid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
+		})
+	}
+}
