@@ -103,6 +103,9 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	if caplinForce && !caplinEnabled {
 		return errors.New("--force requires --caplin")
 	}
+	if caplinEnabled && cliCtx.String(PreverifiedFlag.Name) == "local" {
+		return errors.New("--preverified local cannot be used with --caplin")
+	}
 	dataDirPath := cliCtx.String(utils.DataDirFlag.Name)
 	logger.Info("resetting datadir", "path", dataDirPath)
 
@@ -224,17 +227,8 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 
 func resetPreverifiedItems(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs, chainName string, caplinEnabled bool) (preverified.SortedItems, error) {
 	source := cliCtx.String(PreverifiedFlag.Name)
-	if caplinEnabled {
-		if source == "remote" {
-			return reset.CaplinResetManifest(ctx, dirs, chainName)
-		}
-		if source == "local" {
-			data, err := os.ReadFile(dirs.PreverifiedPath())
-			if err != nil {
-				return nil, err
-			}
-			return snapcfg.ParseToml(data)
-		}
+	if caplinEnabled && source == "remote" {
+		return reset.CaplinResetManifest(ctx, dirs, chainName)
 	}
 	if err := snapcfg.LoadPreverified(ctx, source, &dirs, chainName, ""); err != nil {
 		return nil, err

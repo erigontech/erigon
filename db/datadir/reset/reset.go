@@ -304,11 +304,7 @@ func (reset *Reset) Run() (err error) {
 	logger.Info("Files removed from snapshots directory",
 		"torrents", reset.stats.removed.TorrentFiles,
 		"data", reset.stats.removed.DataFiles)
-	applyCaplin := reset.CaplinEnabled && reset.ApplyCaplin != nil
-	if applyCaplin {
-		if lockErr := reset.removePreverified(); lockErr != nil {
-			return lockErr
-		}
+	if reset.CaplinEnabled && reset.ApplyCaplin != nil {
 		if applyErr := reset.ApplyCaplin(); applyErr != nil {
 			return applyErr
 		}
@@ -334,9 +330,6 @@ func (reset *Reset) Run() (err error) {
 	if err != nil {
 		err = fmt.Errorf("removing chaindata dir: %w", err)
 		return
-	}
-	if applyCaplin {
-		return nil
 	}
 	return reset.removePreverified()
 }

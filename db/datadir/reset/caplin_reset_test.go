@@ -373,18 +373,36 @@ func TestCaplinResetWaitsForELReset(t *testing.T) {
 	require.FileExists(t, dirs.PreverifiedPath())
 }
 
-func TestCaplinResetClearsLockBeforeApplying(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o600))
-	reset := Reset{
-		Dirs:          &dirs,
-		Logger:        log.New(),
-		CaplinEnabled: true,
-		ApplyCaplin:   func() error { return fs.ErrPermission },
-		RemoveFunc:    func(path OsFilePath) error { return dir.RemoveFile(string(path)) },
+func TestCaplinResetKeepsLockOnFailure(t *testing.T) {
+	for _, step := range []string{"caplin", "chaindata"} {
+		t.Run(step, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o600))
+			chainPath := filepath.Join(dirs.Chaindata, "mdbx.dat")
+			require.NoError(t, os.MkdirAll(dirs.Chaindata, 0o700))
+			require.NoError(t, os.WriteFile(chainPath, nil, 0o600))
+			reset := Reset{
+				Dirs:          &dirs,
+				Logger:        log.New(),
+				CaplinEnabled: true,
+				ApplyCaplin: func() error {
+					if step == "caplin" {
+						return fs.ErrPermission
+					}
+					return nil
+				},
+				RemoveFunc: func(path OsFilePath) error {
+					if step == "chaindata" && string(path) == chainPath {
+						return fs.ErrPermission
+					}
+					return dir.RemoveFile(string(path))
+				},
+			}
+			require.ErrorIs(t, reset.Run(), fs.ErrPermission)
+			require.FileExists(t, dirs.PreverifiedPath())
+			require.FileExists(t, chainPath)
+		})
 	}
-	require.ErrorIs(t, reset.Run(), fs.ErrPermission)
-	require.NoFileExists(t, dirs.PreverifiedPath())
 }
 
 type resetBatchErrorDB struct {
