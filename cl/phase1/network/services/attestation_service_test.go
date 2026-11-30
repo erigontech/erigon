@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/aggregation"
@@ -1627,6 +1628,69 @@ func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
 	case <-processed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("attestation was not processed after its block arrived")
+	}
+}
+
+type recordingBanSentinel struct {
+	sentinelproto.SentinelClient
+	banned chan string
+}
+
+func (s *recordingBanSentinel) BanPeer(_ context.Context, p *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.banned <- p.Pid
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func TestAttestationForLateBlockWithInvalidSignatureBansSender(t *testing.T) {
+	saveSignatureGlobals(t)
+	saveCommitteeGlobals(t)
+	computeCommitteeCountPerSlot = func(_ abstract.BeaconStateReader, _, _ uint64) uint64 { return 8 }
+	computeSubnetForAttestation = func(_, _, _, _, _ uint64) uint64 { return 1 }
+	computeSigningRoot = func(ssz.HashableSSZ, []byte) ([32]byte, error) { return [32]byte{}, nil }
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return false, nil })
+
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(mockSlot).AnyTimes()
+	aggregationPool := mockAggregation.NewMockAggregationPool(ctrl)
+	aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Times(0)
+
+	_, st, _ := tests.GetBellatrixRandom()
+	syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	finalizedCheckpoint := solid.Checkpoint{Root: [32]byte{1, 0}, Epoch: 1}
+	forkChoice := &lateBlockForkChoice{
+		ForkChoiceStorageMock: &mock_services.ForkChoiceStorageMock{
+			Headers: map[common.Hash]*cltypes.BeaconBlockHeader{attData.BeaconBlockRoot: {}},
+			Ancestors: map[uint64]forkchoice.ForkChoiceNode{
+				mockEpoch * mockSlotsPerEpoch:                 {Root: attData.Target.Root},
+				finalizedCheckpoint.Epoch * mockSlotsPerEpoch: {Root: finalizedCheckpoint.Root},
+			},
+			FinalizedCheckpointVal: finalizedCheckpoint,
+			HighestSeenVal:         mockSlot,
+		},
+		root: attData.BeaconBlockRoot,
+	}
+
+	sentinel := &recordingBanSentinel{banned: make(chan string, 1)}
+	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
+	verifier.Start()
+	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
+	service := NewAttestationService(t.Context(), forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
+
+	err := service.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{
+		Attestation: att,
+		Receiver:    &sentinelproto.Peer{Pid: "sender"},
+	})
+	require.ErrorIs(t, err, ErrIgnore)
+
+	forkChoice.arrived.Store(true)
+	select {
+	case pid := <-sentinel.banned:
+		require.Equal(t, "sender", pid)
+	case <-time.After(5 * time.Second):
+		t.Fatal("sender of the replayed attestation was not banned")
 	}
 }
 

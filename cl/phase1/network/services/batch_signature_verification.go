@@ -307,14 +307,19 @@ func (b *BatchSignatureVerifier) handleIncorrectSignatures(aggregateVerification
 		v.report(nil)
 		callbacks = append(callbacks, v.F)
 	}
-	if b.peerBanQueue != nil && peerToBan != nil {
-		select {
-		case b.peerBanQueue <- peerToBan:
-		default:
-			log.Debug("[BatchVerifier] peer ban queue full, dropping ban", "peer", peerToBan.Pid)
-		}
-	}
+	b.banPeer(peerToBan)
 	return callbacks
+}
+
+func (b *BatchSignatureVerifier) banPeer(peerToBan *sentinelproto.Peer) {
+	if b.peerBanQueue == nil || peerToBan == nil {
+		return
+	}
+	select {
+	case b.peerBanQueue <- peerToBan:
+	default:
+		log.Debug("[BatchVerifier] peer ban queue full, dropping ban", "peer", peerToBan.Pid)
+	}
 }
 
 func (v *AggregateVerificationData) report(err error) bool {
