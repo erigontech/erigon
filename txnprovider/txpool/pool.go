@@ -2128,6 +2128,9 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	return announcements, err
 }
 
+// addTxnsOnNewBlock uses the announced height for restored transactions and sender
+// activity. The pool publishes that height to lastSeenBlock only after the update succeeds.
+//
 // TODO: Looks like a copy of the above
 func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView, stateChanges *remoteproto.StateChangeBatch,
 	newTxns TxnSlots, cells blobCells,
