@@ -200,6 +200,11 @@ type Downloader struct {
 	// paired UCAN sidecar and stamps the manifest's AuthorityUCANHash.
 	delegationSource DelegationSource
 
+	// identityLogSource is the producer-side SCID log source. A consumer
+	// fetches the log to learn which keys and which peers are this
+	// identity.
+	identityLogSource IdentityLogSource
+
 	// chainIdentity{GenesisFork,Forks} hold this node's chain-identity
 	// fields, stamped into every chain.v2 manifest generation. Set once
 	// at startup via SetChainIdentity from the chain config + genesis
@@ -790,6 +795,14 @@ func (d *Downloader) SetDelegationSource(src DelegationSource) {
 	d.delegationSource = src
 }
 
+// SetIdentityLogSource installs the producer-side SCID log source whose
+// info-hash every published manifest stamps into IdentityLogHash.
+func (d *Downloader) SetIdentityLogSource(src IdentityLogSource) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.identityLogSource = src
+}
+
 // SetChainIdentity installs the chain-identity fields stamped into every
 // chain.v2 manifest generation. Compute via BuildChainIdentity from the
 // chain config + genesis hash + genesis time. Call once at node startup
@@ -1147,6 +1160,7 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 	selfCheck := d.manifestSelfCheck
 	contentMinter := d.contentMinter
 	delegationSource := d.delegationSource
+	identityLogSource := d.identityLogSource
 	chainIdentityGenesisFork := d.chainIdentityGenesisFork
 	chainIdentityForks := d.chainIdentityForks
 	forkCutBlock := d.forkCutBlock
@@ -1162,6 +1176,9 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 	}
 	if delegationSource != nil {
 		pub.SetDelegationSource(delegationSource)
+	}
+	if identityLogSource != nil {
+		pub.SetIdentityLogSource(identityLogSource)
 	}
 	if chainIdentityGenesisFork != "" {
 		pub.SetChainIdentity(chainIdentityGenesisFork, chainIdentityForks)

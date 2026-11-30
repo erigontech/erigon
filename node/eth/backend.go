@@ -105,6 +105,7 @@ import (
 	manifestexchange "github.com/erigontech/erigon/node/components/manifest_exchange"
 	sentrycomp "github.com/erigontech/erigon/node/components/sentry"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	storagecomp "github.com/erigontech/erigon/node/components/storage"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/ops"
@@ -876,6 +877,15 @@ func New(
 			return nil, fmt.Errorf("snapshot node identity: %w", ierr)
 		}
 		backend.snapshotIdentity = nodeIdentity
+		if nodeIdentity != nil && backend.components.Downloader.Downloader != nil {
+			logBytes, lerr := scid.MarshalLog(nodeIdentity.Log)
+			if lerr != nil {
+				return nil, fmt.Errorf("snapshot node identity log: %w", lerr)
+			}
+			backend.components.Downloader.Downloader.SetIdentityLogSource(func() ([]byte, error) {
+				return logBytes, nil
+			})
+		}
 		if len(delegationBytes) > 0 {
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
 				return delegationBytes, nil

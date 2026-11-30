@@ -126,6 +126,15 @@ func (p *Provider) FetchPeerContentUCAN(ctx context.Context, peerID string, info
 	return p.fetchPeerSidecar(ctx, peerID, infoHash, peerIP, peerPort, sidecarContentUCAN)
 }
 
+// FetchPeerIdentityLog downloads a peer's SCID log sidecar — the
+// append-only log naming which keys and which peers are that identity.
+// The infohash comes from the V2 manifest's IdentityLogHash field. The
+// bytes are untrusted: the log certifies itself, so where it came from
+// does not matter and is not checked.
+func (p *Provider) FetchPeerIdentityLog(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error) {
+	return p.fetchPeerSidecar(ctx, peerID, infoHash, peerIP, peerPort, sidecarIdentityLog)
+}
+
 // peerSidecarKind identifies which sidecar artefact a fetch is
 // requesting so the file-name predicate matches and error messages
 // say what they're looking for.
@@ -135,6 +144,7 @@ const (
 	sidecarV2Manifest peerSidecarKind = iota
 	sidecarUCAN
 	sidecarContentUCAN
+	sidecarIdentityLog
 )
 
 func (k peerSidecarKind) label() string {
@@ -145,6 +155,8 @@ func (k peerSidecarKind) label() string {
 		return "chain.ucan.authority.<rev>.bin"
 	case sidecarContentUCAN:
 		return "chain.v2.<genID>.ucan"
+	case sidecarIdentityLog:
+		return "chain.identity.log.<rev>.bin"
 	}
 	return "?"
 }
@@ -162,6 +174,9 @@ func (k peerSidecarKind) parseName(name string) bool {
 		// by info-hash and its authenticity is established by the
 		// consumer's signature + capability checks, not its name.
 		return true
+	case sidecarIdentityLog:
+		kind, _, _, ok := dl.ParseChainSidecarFileName(name)
+		return ok && kind == dl.SidecarKindIdentityLog
 	}
 	return false
 }
