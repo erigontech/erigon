@@ -464,8 +464,8 @@ func caplinBlobDataPresent(ctx context.Context, dirs datadir.Dirs) (bool, error)
 	if !fileExists(filepath.Join(path, "mdbx.dat")) {
 		return false, nil
 	}
-	db, err := antiquary.OpenCaplinDuIndexDB(ctx, path, log.Root())
-	if err != nil {
+	db, err := reset.OpenCaplinDB(ctx, path, log.Root())
+	if err != nil || db == nil {
 		return false, err
 	}
 	defer db.Close()
