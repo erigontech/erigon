@@ -405,20 +405,21 @@ func mempoolWarmupChild(parent *types.Header) *types.Header {
 func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
 	db, _, _, _, _ := newMempoolV3Contract(t)
 	from := common.Address{19: 1}
-	walked := mapset.NewSet[string]()
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
 	walk := func(ctx context.Context, onRead func([]byte, kv.GetLatestOptions)) (mempoolWarmupStats, error) {
 		tx, err := (&mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: onRead}).BeginTemporalRo(ctx)
 		require.NoError(t, err)
 		defer tx.Rollback()
 		stats := mempoolWarmupStats{branchPaths: map[string]struct{}{string(from[:]): {}}}
-		err = walkMempoolV3Branches(ctx, tx, &stats, walked)
+		err = walkMempoolV3Branches(ctx, tx, &stats, paths)
 		return stats, err
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	_, err := walk(ctx, func([]byte, kv.GetLatestOptions) { cancel() })
 	require.ErrorIs(t, err, context.Canceled)
-	require.False(t, walked.Contains(string(from[:])), "an interrupted walk must release its claim")
+	require.True(t, paths.walked.Contains(string(from[:])), "an interrupted walk must keep its place under the cap")
+	require.True(t, paths.retry.Contains(string(from[:])), "an interrupted walk must leave its path for the next walk")
 
 	stats, err := walk(t.Context(), func([]byte, kv.GetLatestOptions) {})
 	require.NoError(t, err)
@@ -619,7 +620,7 @@ func TestMempoolWarmupKeepsFinishedTransactionsAfterReadError(t *testing.T) {
 		txns = append(txns, txn)
 	}
 	seen := mapset.NewSet[[32]byte]()
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, nil, new(mempoolWarmupStats))
 	require.ErrorIs(t, err, readErr)
 	require.True(t, seen.Contains(txns[0].Hash()), "a finished transaction must not run again")
 	require.True(t, seen.Contains(txns[1].Hash()), "a finished transaction must not run again")
@@ -690,18 +691,18 @@ func TestMempoolWarmupSharesBranchPathBudget(t *testing.T) {
 	defer tx.Rollback()
 
 	const free, candidates = 2 * mempoolWarmupWorkers, 3
-	walked := mapset.NewSet[string]()
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
 	for i := range mempoolWarmupMaxBranchPaths - free {
-		walked.Add(strconv.Itoa(i))
+		paths.walked.Add(strconv.Itoa(i))
 	}
 	var workers [mempoolWarmupWorkers]mempoolWarmupStats
 	for w := range workers {
 		workers[w].branchPaths = make(map[string]struct{})
 		getter := &mempoolWarmupGetter{
-			StateGetter:  readAheadGetter(tx, nil, false),
-			ctx:          ctx,
-			stats:        &workers[w],
-			seenBranches: walked,
+			StateGetter: readAheadGetter(tx, nil, false),
+			ctx:         ctx,
+			stats:       &workers[w],
+			v3Paths:     paths,
 		}
 		for c := range candidates {
 			address := common.Address{17: byte(w + 1), 18: byte(c + 1)}
@@ -711,8 +712,30 @@ func TestMempoolWarmupSharesBranchPathBudget(t *testing.T) {
 		require.Len(t, workers[w].branchPaths, free/mempoolWarmupWorkers, "a worker must queue only its share of the free budget")
 	}
 	for w := range workers {
-		require.NoError(t, walkMempoolV3Branches(ctx, tx, &workers[w], walked))
+		require.NoError(t, walkMempoolV3Branches(ctx, tx, &workers[w], paths))
 		require.Equal(t, uint64(free/mempoolWarmupWorkers), workers[w].branchPathsWalked)
 	}
-	require.Equal(t, mempoolWarmupMaxBranchPaths, walked.Cardinality())
+	require.Equal(t, mempoolWarmupMaxBranchPaths, paths.walked.Cardinality())
+}
+
+func TestMempoolWarmupRetriesV3PathAtCap(t *testing.T) {
+	db, head, txn, _, _ := newMempoolV3Contract(t)
+	child := mempoolWarmupChild(head)
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: func([]byte, kv.GetLatestOptions) {}, readErr: errors.New("temporary commitment read error")}
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+	// One worker may queue one path.
+	for i := range mempoolWarmupMaxBranchPaths - mempoolWarmupWorkers {
+		paths.walked.Add(strconv.Itoa(i))
+	}
+	seen := mapset.NewSet[[32]byte]()
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, paths, new(mempoolWarmupStats))
+	require.ErrorIs(t, err, tracked.readErr)
+	require.True(t, seen.Contains(txn.Hash()), "a failed walk must not run the transaction again")
+	require.Equal(t, 1, paths.retry.Cardinality())
+
+	tracked.readErr = nil
+	var stats mempoolWarmupStats
+	require.NoError(t, NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), nil, seen, paths, &stats))
+	require.Equal(t, uint64(1), stats.branchPathsWalked, "the next round must walk the failed path, although the cap admits no new path")
+	require.Zero(t, paths.retry.Cardinality())
 }

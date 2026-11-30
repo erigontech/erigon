@@ -72,11 +72,16 @@ type mempoolWarmupStats struct {
 	branchPathsWalked, branchReads uint64
 }
 
+type mempoolV3Paths struct {
+	walked mapset.Set[string] // walked or reserved paths; the cap counts both
+	retry  mapset.Set[string] // reserved paths that a failed worker did not walk
+}
+
 type mempoolWarmupGetter struct {
 	execctxapi.StateGetter
-	ctx          context.Context
-	stats        *mempoolWarmupStats
-	seenBranches mapset.Set[string]
+	ctx     context.Context
+	stats   *mempoolWarmupStats
+	v3Paths *mempoolV3Paths
 }
 
 func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -92,9 +97,9 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		return g.StateGetter.GetLatest(domain, key, opts)
 	}
 	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
-	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchPaths)+1) <= mempoolWarmupMaxBranchPaths {
+	if err == nil && g.v3Paths != nil && g.v3Paths.walked.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchPaths)+1) <= mempoolWarmupMaxBranchPaths {
 		plainKey := string(key)
-		if !g.seenBranches.Contains(plainKey) {
+		if !g.v3Paths.walked.Contains(plainKey) {
 			g.stats.branchPaths[plainKey] = struct{}{}
 		}
 	}
@@ -111,9 +116,9 @@ func (bra *BlockReadAheader) WarmMempool(
 	ticker := time.NewTicker(mempoolWarmupInterval)
 	defer ticker.Stop()
 	seen := mapset.NewSet[[32]byte]()
-	var seenBranches mapset.Set[string]
+	var v3Paths *mempoolV3Paths
 	if execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
-		seenBranches = mapset.NewSet[string]()
+		v3Paths = &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
 	}
 	var stats mempoolWarmupStats
 	var rounds int
@@ -123,7 +128,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil {
-			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches, &stats)
+			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, v3Paths, &stats)
 		}
 		if err != nil {
 			lastErr = err
@@ -161,19 +166,30 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
-	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], seenBranches mapset.Set[string], total *mempoolWarmupStats,
+	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], v3Paths *mempoolV3Paths, total *mempoolWarmupStats,
 ) error {
 	var next atomic.Int64
 	var stats [mempoolWarmupWorkers]mempoolWarmupStats
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
-	for worker := range min(mempoolWarmupWorkers, len(txns)) {
+	workers := len(txns)
+	if v3Paths != nil && v3Paths.retry.Cardinality() != 0 {
+		workers = max(workers, 1)
+	}
+	for worker := range min(mempoolWarmupWorkers, workers) {
 		group.Go(func() (err error) {
 			// running is the claim of the txn that has not finished; an error releases only it for the next round.
 			var running common.Hash
 			defer func() {
 				if err != nil {
 					seen.Remove(running)
+					if v3Paths != nil {
+						for plainKey := range stats[worker].branchPaths {
+							if v3Paths.walked.Add(plainKey) {
+								v3Paths.retry.Add(plainKey)
+							}
+						}
+					}
 				}
 			}()
 			tx, err := db.BeginTemporalRo(workerCtx)
@@ -188,9 +204,9 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				return err
 			}
 			getter := &mempoolWarmupGetter{
-				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], seenBranches: seenBranches,
+				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], v3Paths: v3Paths,
 			}
-			if seenBranches != nil {
+			if v3Paths != nil {
 				stats[worker].branchPaths = make(map[string]struct{})
 			}
 			ibs := state.New(state.NewReaderV3(getter))
@@ -249,7 +265,8 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return err
 				}
 			}
-			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], seenBranches)
+			running = common.Hash{}
+			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], v3Paths)
 		})
 	}
 	err := group.Wait()
@@ -262,7 +279,10 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 	return err
 }
 
-func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolWarmupStats, walked mapset.Set[string]) error {
+func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolWarmupStats, paths *mempoolV3Paths) error {
+	if paths == nil {
+		return nil
+	}
 	var readErr error
 	read := func(key []byte) []byte {
 		if ctx.Err() != nil {
@@ -276,13 +296,7 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 		}
 		return data
 	}
-	for plainKey := range stats.branchPaths {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !walked.Add(plainKey) {
-			continue
-		}
+	walk := func(plainKey string) error {
 		key := []byte(plainKey)
 		account := crypto.Keccak256Hash(key[:length.Addr])
 		var slotHash []byte
@@ -292,10 +306,27 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 		}
 		commitmentv3.PrefetchPath(read, account[:], slotHash)
 		if err := cmp.Or(readErr, ctx.Err()); err != nil {
-			walked.Remove(plainKey)
+			paths.retry.Add(plainKey)
 			return err
 		}
 		stats.branchPathsWalked++
+		return nil
+	}
+	for plainKey, ok := paths.retry.Pop(); ok; plainKey, ok = paths.retry.Pop() {
+		if err := walk(plainKey); err != nil {
+			return err
+		}
+	}
+	for plainKey := range stats.branchPaths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !paths.walked.Add(plainKey) {
+			continue
+		}
+		if err := walk(plainKey); err != nil {
+			return err
+		}
 	}
 	return nil
 }
