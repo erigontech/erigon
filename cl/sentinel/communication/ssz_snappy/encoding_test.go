@@ -25,6 +25,7 @@ import (
 	"math/rand"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/golang/snappy"
@@ -33,6 +34,8 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 )
 
 var snappyStreamIdentifier = []byte{0xff, 0x06, 0x00, 0x00, 's', 'N', 'a', 'P', 'p', 'Y'}
@@ -166,7 +169,7 @@ func TestDecodeAndReadNoForkDigestBoundsCompressedInput(t *testing.T) {
 	}
 }
 
-func TestDecodeAndReadNoForkDigestExactFailsClosedAtCompressedLimit(t *testing.T) {
+func TestDecodeAndReadNoForkDigestExactProbesEndAtCompressedLimit(t *testing.T) {
 	const payloadSize = 8
 	const maxCompressedSize = 32 + payloadSize + payloadSize/6
 
@@ -185,13 +188,40 @@ func TestDecodeAndReadNoForkDigestExactFailsClosedAtCompressedLimit(t *testing.T
 	require.Len(t, exactMax, 1+maxCompressedSize)
 
 	exactMaxReader := &countingReader{r: bytes.NewReader(exactMax)}
-	require.ErrorIs(t, DecodeAndReadNoForkDigestExact(exactMaxReader, &cltypes.Ping{}, clparams.Phase0Version, payloadSize), errCompressedPayloadLimit)
-	require.LessOrEqual(t, exactMaxReader.bytes, 1+maxCompressedSize)
+	ping = cltypes.Ping{}
+	require.NoError(t, DecodeAndReadNoForkDigestExact(exactMaxReader, &ping, clparams.Phase0Version, payloadSize))
+	require.Equal(t, uint64(1), ping.Id)
+	require.Equal(t, 1+maxCompressedSize, exactMaxReader.bytes)
 
-	overMax := append(append([]byte{}, exactMax...), 0)
+	overMax := append(append([]byte{}, exactMax...), 0, 0)
 	reader := &countingReader{r: bytes.NewReader(overMax)}
-	require.ErrorIs(t, DecodeAndReadNoForkDigestExact(reader, &cltypes.Ping{}, clparams.Phase0Version, payloadSize), errCompressedPayloadLimit)
-	require.LessOrEqual(t, reader.bytes, 1+maxCompressedSize)
+	require.ErrorIs(t, DecodeAndReadNoForkDigestExact(reader, &cltypes.Ping{}, clparams.Phase0Version, payloadSize), ErrTrailingData)
+	require.Equal(t, 1+maxCompressedSize+1, reader.bytes)
+}
+
+func TestDecodeAndReadNoForkDigestMaxAcceptsPayloadAtCompressedLimit(t *testing.T) {
+	const payloadSize = length.Hash
+	maxCompressedSize := snappy.MaxEncodedLen(payloadSize)
+
+	roots := solid.NewHashList(16)
+	roots.Append(common.Hash{1})
+	var encoded bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&encoded, roots))
+	prefix, body := encoded.Bytes()[:1], encoded.Bytes()[1:]
+	padding := make([]byte, maxCompressedSize-len(body))
+	padding[0] = 0xfe
+	padding[1] = byte(len(padding) - 4)
+	exactMax := append(append(append(append([]byte{}, prefix...), body[:len(snappyStreamIdentifier)]...), padding...), body[len(snappyStreamIdentifier):]...)
+	require.Len(t, exactMax, 1+maxCompressedSize)
+
+	decoded := solid.NewHashList(16)
+	require.NoError(t, DecodeAndReadNoForkDigestMax(bytes.NewReader(exactMax), decoded, clparams.Phase0Version, 16*length.Hash))
+	require.Equal(t, 1, decoded.Length())
+	require.Equal(t, common.Hash{1}, decoded.Get(0))
+
+	withTrailer := append(append([]byte{}, exactMax...), 0x00)
+	err := DecodeAndReadNoForkDigestMax(bytes.NewReader(withTrailer), solid.NewHashList(16), clparams.Phase0Version, 16*length.Hash)
+	require.ErrorIs(t, err, ErrTrailingData)
 }
 
 func TestDecodeAndReadNoForkDigestExactPreservesTerminalReadError(t *testing.T) {
@@ -223,3 +253,105 @@ func TestDecodeAndReadNoForkDigestDoesNotPreallocateDeclaredLength(t *testing.T)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(datasize.MB))
 }
+
+func encodeHashList(t *testing.T, count int) []byte {
+	t.Helper()
+	request := solid.NewHashList(count)
+	for i := range count {
+		request.Append(common.Hash{byte(i + 1)})
+	}
+	var encoded bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&encoded, request))
+	return encoded.Bytes()
+}
+
+func TestDecodeAndReadNoForkDigestMaxRejectsTrailingData(t *testing.T) {
+	// Two roots (64 SSZ bytes) with the length prefix rewritten to declare one root.
+	wire := encodeHashList(t, 2)
+	require.Equal(t, byte(2*length.Hash), wire[0])
+	wire[0] = length.Hash
+
+	decoded := solid.NewHashList(16)
+	err := DecodeAndReadNoForkDigestMax(bytes.NewReader(wire), decoded, clparams.Phase0Version, 16*length.Hash)
+	require.ErrorIs(t, err, ErrTrailingData)
+
+	err = DecodeAndReadNoForkDigestExact(bytes.NewReader(wire), solid.NewHashList(16), clparams.Phase0Version, length.Hash)
+	require.ErrorIs(t, err, ErrTrailingData)
+}
+
+func TestDecodeAndReadNoForkDigestMaxRejectsMalformedTrailingBytes(t *testing.T) {
+	const maxSize = 16 * length.Hash
+	for _, test := range []struct {
+		name    string
+		trailer []byte
+	}{
+		{name: "valid snappy frame", trailer: snappyStreamIdentifier},
+		{name: "zero byte", trailer: []byte{0x00}},
+		{name: "one byte", trailer: []byte{0x01}},
+		{name: "three garbage bytes", trailer: []byte{0xab, 0xab, 0xab}},
+		{name: "padding past compressed limit", trailer: append([]byte{0xfe, 0xff, 0xff, 0x00}, make([]byte, snappy.MaxEncodedLen(maxSize))...)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wire := append(encodeHashList(t, 1), test.trailer...)
+
+			err := DecodeAndReadNoForkDigestMax(bytes.NewReader(wire), solid.NewHashList(16), clparams.Phase0Version, maxSize)
+			require.ErrorIs(t, err, ErrTrailingData)
+		})
+	}
+}
+
+func TestDecodeAndReadNoForkDigestMaxAcceptsCompletePayload(t *testing.T) {
+	for _, count := range []int{1, 2, 16} {
+		wire := encodeHashList(t, count)
+
+		decoded := solid.NewHashList(16)
+		require.NoError(t, DecodeAndReadNoForkDigestMax(bytes.NewReader(wire), decoded, clparams.Phase0Version, 16*length.Hash))
+		require.Equal(t, count, decoded.Length())
+		for i := range count {
+			require.Equal(t, common.Hash{byte(i + 1)}, decoded.Get(i))
+		}
+	}
+}
+
+func TestDecodeAndReadNoForkDigestIgnoresTrailingData(t *testing.T) {
+	// The unbounded decoder is also used for stored files and responses, so it keeps its behaviour.
+	wire := encodeHashList(t, 2)
+	wire[0] = length.Hash
+
+	decoded := solid.NewHashList(16)
+	require.NoError(t, DecodeAndReadNoForkDigest(bytes.NewReader(wire), decoded, clparams.Phase0Version))
+	require.Equal(t, 1, decoded.Length())
+}
+
+func TestDecodeAndReadNoForkDigestExactPayloadDoesNotWaitForTheEndOfTheStream(t *testing.T) {
+	r, w := io.Pipe()
+	t.Cleanup(func() { _ = w.Close() })
+	go func() { _ = EncodeAndWrite(w, &cltypes.Ping{Id: 7}) }()
+
+	decoded := make(chan error, 1)
+	ping := &cltypes.Ping{}
+	go func() { decoded <- DecodeAndReadNoForkDigestExactPayload(r, ping, clparams.Phase0Version, 8) }()
+	select {
+	case err := <-decoded:
+		require.NoError(t, err)
+		require.Equal(t, uint64(7), ping.Id)
+	case <-time.After(time.Second):
+		t.Fatal("the decoder waits for the stream to close")
+	}
+}
+
+func TestDecodeAndReadNoForkDigestExactPayloadRejectsSurplusOutputOfTheLastFrame(t *testing.T) {
+	var encoded bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&encoded, rawBytes(make([]byte, 9))))
+	frame := encoded.Bytes()
+	require.Equal(t, byte(9), frame[0])
+	frame[0] = 8 // the frame still decodes to 9 bytes
+
+	err := DecodeAndReadNoForkDigestExactPayload(bytes.NewReader(frame), &cltypes.Ping{}, clparams.Phase0Version, 8)
+	require.ErrorIs(t, err, ErrTrailingData)
+}
+
+type rawBytes []byte
+
+func (r rawBytes) EncodeSSZ(dst []byte) ([]byte, error) { return append(dst, r...), nil }
+func (r rawBytes) EncodingSizeSSZ() int                 { return len(r) }

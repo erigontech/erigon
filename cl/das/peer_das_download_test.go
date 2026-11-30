@@ -81,6 +81,10 @@ func (s *maliciousColumnSentinel) BanPeer(context.Context, *sentinelproto.Peer, 
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
+func (s *maliciousColumnSentinel) BanPeerForInvalidData(ctx context.Context, peer *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return s.BanPeer(ctx, peer, opts...)
+}
+
 func (s *maliciousColumnSentinel) SendPeerRequest(ctx context.Context, req *sentinelproto.RequestDataWithPeer, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	peer := &sentinelproto.Peer{Pid: "malicious-peer"}
 	if strings.Contains(req.Topic, "metadata") {
