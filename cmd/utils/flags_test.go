@@ -44,11 +44,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
-<<<<<<< HEAD
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
-=======
 	"github.com/erigontech/erigon/execution/commitment"
->>>>>>> origin/main
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
