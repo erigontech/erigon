@@ -79,12 +79,12 @@ func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, bl
 	return misc.ValidateBlobs(block.Body.ExecutionPayload.BlobGasUsed, cfg.MaxBlobGasPerBlock, maxBlobsPerBlock, expectedBlobHashes, &transactions)
 }
 
-func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64, observedAt time.Time) {
+func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64) {
 	if slot != currentSlotOnEntry {
 		return
 	}
 	initialSlotTime := ethClock.GetSlotTime(slot)
-	monitor.ObserveBlockImportingLatencyAt(initialSlotTime, observedAt)
+	monitor.ObserveBlockImportingLatency(initialSlotTime)
 }
 
 var ErrBlockInvalid = errors.New("beacon block is permanently invalid")
@@ -469,8 +469,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
 
-	importObservedAt := time.Now()
-	startStateProcess := importObservedAt
+	if block.Block.Slot > f.highestSeen.Load() {
+		collectOnBlockLatencyToUnixTime(f.ethClock, block.Block.Slot, currentSlotOnEntry)
+	}
+	startStateProcess := time.Now()
 
 	// [Modified in Gloas:EIP7732 defer-payload] With deferred payload processing,
 	// there is only one state per block root. The execution effects from the parent's
@@ -541,8 +543,17 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
 	}
+	if (status == fork_graph.Success || status == fork_graph.PreValidated) && block.Block.Slot > f.highestSeen.Load() {
+		f.highestSeen.Store(block.Block.Slot)
+		f.highestSeenRoot.Store(blockRoot)
+	}
 	switch status {
-	case fork_graph.Success, fork_graph.PreValidated:
+	case fork_graph.PreValidated:
+		unlocked = true
+		f.mu.Unlock()
+		f.processPendingEnvelopeAfterBlock(ctx, common.Hash(blockRoot), checkDataAvaiability)
+		return nil
+	case fork_graph.Success:
 	case fork_graph.BelowAnchor:
 		log.Debug("replay block", "status", status.String())
 		return nil
@@ -550,17 +561,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		return ErrMissingSegment
 	default:
 		return fmt.Errorf("replay block, status %+v", status)
-	}
-	if slot := block.Block.Slot; slot > f.highestSeen.Load() {
-		f.highestSeen.Store(slot)
-		f.highestSeenRoot.Store(blockRoot)
-		collectOnBlockLatencyToUnixTime(f.ethClock, slot, currentSlotOnEntry, importObservedAt)
-	}
-	if status == fork_graph.PreValidated {
-		unlocked = true
-		f.mu.Unlock()
-		f.processPendingEnvelopeAfterBlock(ctx, blockRoot, checkDataAvaiability)
-		return nil
 	}
 	storeTimeMs := f.timeMs.Load()
 	var prepared *preparedPostState

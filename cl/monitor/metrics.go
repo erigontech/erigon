@@ -204,12 +204,8 @@ func ObserveTotalOutBytes(count int64) {
 	totalOutBytes.Set(float64(count))
 }
 
-func ObserveBlockImportingLatency(slotStart time.Time) {
-	ObserveBlockImportingLatencyAt(slotStart, time.Now())
-}
-
-func ObserveBlockImportingLatencyAt(slotStart, observedAt time.Time) {
-	blockImportingLatency.Set(microToMilli(observedAt.Sub(slotStart).Microseconds()))
+func ObserveBlockImportingLatency(latency time.Time) {
+	blockImportingLatency.Set(microToMilli(time.Since(latency).Microseconds()))
 }
 
 func ObserveBlobVerificationTime(startTime time.Time) {
