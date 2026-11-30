@@ -322,11 +322,12 @@ func runCaplinRegimeShow(ctx context.Context, cmd *cli.Command) error {
 		}
 		currentSlot, err := caplinCurrentSlotForDatadir(ctx, dirs, chainName, beaconConfig, false)
 		fmt.Fprintf(writer, "stored regime %s\n", stored.Mode)
-		if errors.Is(err, errGenesisDownload) {
+		switch {
+		case errors.Is(err, errGenesisDownload):
 			fmt.Fprintln(writer, "current slot unavailable")
-		} else if err != nil {
+		case err != nil:
 			return err
-		} else {
+		default:
 			floors, err := stored.Floors(beaconConfig, currentSlot)
 			if err != nil {
 				return err
