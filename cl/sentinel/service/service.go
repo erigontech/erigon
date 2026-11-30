@@ -203,6 +203,12 @@ func (s *SentinelServer) dropOnFailure(pid peer.ID, err error) bool {
 }
 
 func (s *SentinelServer) dropFailedPeer(pid peer.ID, err error) {
+	// The cap of a request is above its largest valid response, success or error, so a longer response is invalid
+	// data, whatever the peer count.
+	if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
+		s.banPeerForInvalidData(pid)
+		return
+	}
 	if s.dropOnFailure(pid, err) {
 		s.dropPeer(pid)
 	}
@@ -302,9 +308,10 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// The cap is the largest valid response to the request, so a longer response is invalid data.
+		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status, so
+		// drop the peer as the status path above would.
 		if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
-			s.banPeerForInvalidData(pid)
+			s.dropFailedPeer(pid, err)
 		}
 		return nil, err
 	}
