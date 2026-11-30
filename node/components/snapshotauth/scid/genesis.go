@@ -1,0 +1,255 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package scid
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/mr-tron/base58"
+
+	"github.com/erigontech/erigon/common"
+)
+
+const (
+	placeholder = "{SCID}"
+	didPrefix   = "did:scid:vh:1:"
+	method      = "did:webvh:1.0"
+)
+
+// ForkRef records the chain a forked chain came from. A fork shares history
+// with its parent, so their catalogues overlap; distinct identifiers are what
+// stop one being presented as the other.
+type ForkRef struct {
+	SCID       string
+	AtBlock    uint64
+	ParentHash common.Hash
+}
+
+// ChainRef is the chain an identity speaks for.
+type ChainRef struct {
+	Name        string
+	GenesisHash common.Hash
+	ForkedFrom  *ForkRef
+}
+
+// GenesisParams are the inputs to a chain identity's genesis document.
+type GenesisParams struct {
+	Chain         ChainRef
+	UpdateKeys    [][]byte
+	NextKeyHashes [][]byte
+	Time          time.Time
+}
+
+// Genesis is a chain identity's genesis document and the identifier it commits
+// to.
+type Genesis struct {
+	SCID string
+	DID  string
+	Doc  map[string]any
+}
+
+// NewChainGenesis builds a chain identity's genesis document and derives the
+// identifier that commits to it.
+func NewChainGenesis(p GenesisParams) (*Genesis, error) {
+	if p.Chain.Name == "" {
+		return nil, fmt.Errorf("chain genesis: no chain named")
+	}
+	if len(p.UpdateKeys) == 0 {
+		return nil, fmt.Errorf("chain genesis: no authority named")
+	}
+	if len(p.NextKeyHashes) == 0 {
+		return nil, fmt.Errorf("chain genesis: pre-rotation is required, so nextKeyHashes must name a successor")
+	}
+
+	doc := genesisDoc(p, placeholder)
+	id, err := deriveSCID(doc)
+	if err != nil {
+		return nil, err
+	}
+	return &Genesis{SCID: id, DID: didPrefix + id, Doc: genesisDoc(p, id)}, nil
+}
+
+// ParseGenesis reads a genesis document from the bytes it arrived as.
+//
+// JSON numbers decode as float64 by default, which Canonical refuses, so a
+// received document would be unverifiable. Integers are recovered here instead.
+func ParseGenesis(raw []byte) (*Genesis, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var any0 any
+	if err := dec.Decode(&any0); err != nil {
+		return nil, fmt.Errorf("chain genesis: %w", err)
+	}
+	doc, ok := numbersToIntegers(any0).(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("chain genesis: document is not an object")
+	}
+	id, err := scidOf(doc)
+	if err != nil {
+		return nil, err
+	}
+	return &Genesis{SCID: id, DID: didPrefix + id, Doc: doc}, nil
+}
+
+func numbersToIntegers(v any) any {
+	switch t := v.(type) {
+	case json.Number:
+		n, err := t.Int64()
+		if err != nil {
+			return t.String()
+		}
+		return uint64(n)
+	case []any:
+		for i, el := range t {
+			t[i] = numbersToIntegers(el)
+		}
+		return t
+	case map[string]any:
+		for k, el := range t {
+			t[k] = numbersToIntegers(el)
+		}
+		return t
+	default:
+		return v
+	}
+}
+
+// VerifyChainGenesis checks that a document's identifier is the hash of the
+// document itself.
+func VerifyChainGenesis(doc map[string]any) error {
+	id, err := scidOf(doc)
+	if err != nil {
+		return err
+	}
+	prelim, ok := substitute(doc, id, placeholder).(map[string]any)
+	if !ok {
+		return fmt.Errorf("chain genesis: document is not an object")
+	}
+	want, err := deriveSCID(prelim)
+	if err != nil {
+		return err
+	}
+	if want != id {
+		return fmt.Errorf("chain genesis: document hashes to %s, not the %s it claims", want, id)
+	}
+	return nil
+}
+
+// ChainRef reads back the chain this identity speaks for.
+func (g *Genesis) ChainRef() ChainRef {
+	state, _ := g.Doc["state"].(map[string]any)
+	chain, _ := state["chain"].(map[string]any)
+	name, _ := chain["name"].(string)
+	gh, _ := chain["genesisHash"].(string)
+
+	ref := ChainRef{Name: name, GenesisHash: common.HexToHash(gh)}
+	if from, ok := chain["forkedFrom"].(map[string]any); ok {
+		parentSCID, _ := from["scid"].(string)
+		at, _ := from["atBlock"].(uint64)
+		ph, _ := from["parentHash"].(string)
+		ref.ForkedFrom = &ForkRef{SCID: parentSCID, AtBlock: at, ParentHash: common.HexToHash(ph)}
+	}
+	return ref
+}
+
+func genesisDoc(p GenesisParams, id string) map[string]any {
+	chain := map[string]any{
+		"name":        p.Chain.Name,
+		"genesisHash": p.Chain.GenesisHash.Hex(),
+	}
+	if f := p.Chain.ForkedFrom; f != nil {
+		chain["forkedFrom"] = map[string]any{
+			"scid":       f.SCID,
+			"atBlock":    f.AtBlock,
+			"parentHash": f.ParentHash.Hex(),
+		}
+	}
+	return map[string]any{
+		"versionId":   id,
+		"versionTime": p.Time.UTC().Format(time.RFC3339),
+		"parameters": map[string]any{
+			"method":        method,
+			"scid":          id,
+			"updateKeys":    hexAll(p.UpdateKeys),
+			"nextKeyHashes": hexAll(p.NextKeyHashes),
+			"portable":      true,
+		},
+		"state": map[string]any{
+			"id":    didPrefix + id,
+			"chain": chain,
+		},
+	}
+}
+
+func deriveSCID(doc map[string]any) (string, error) {
+	canon, err := Canonical(doc)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canon)
+	return base58.Encode(sum[:]), nil
+}
+
+func scidOf(doc map[string]any) (string, error) {
+	params, ok := doc["parameters"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("chain genesis: no parameters")
+	}
+	id, ok := params["scid"].(string)
+	if !ok || id == "" {
+		return "", fmt.Errorf("chain genesis: no scid")
+	}
+	return id, nil
+}
+
+// substitute rewrites every occurrence of one string for another throughout a
+// document, which is how the identifier is swapped back for the placeholder it
+// was derived under.
+func substitute(v any, from, to string) any {
+	switch t := v.(type) {
+	case string:
+		return strings.ReplaceAll(t, from, to)
+	case []any:
+		out := make([]any, len(t))
+		for i, el := range t {
+			out[i] = substitute(el, from, to)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, el := range t {
+			out[k] = substitute(el, from, to)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func hexAll(bs [][]byte) []any {
+	out := make([]any, len(bs))
+	for i, b := range bs {
+		out[i] = hex.EncodeToString(b)
+	}
+	return out
+}

@@ -214,8 +214,8 @@ it the same way it verifies everything else, and Otto needs no configuration
 whatsoever. Every other option — a pinned SCID, pinned trust roots — is
 configuration layered above the data, which is exactly what §2 says to minimise.
 
-Not achievable in the short term, and the reasons are worth separating because
-one of them may never go away:
+Not achievable in the short term **for chains we inherit**, and the reasons are
+worth separating because one of them may never go away:
 
 **Engineering.** No mechanism exists: validators have no standard way to sign
 out-of-protocol statements, so this needs a signing path in every CL client and
@@ -231,8 +231,12 @@ mechanism, the right object for them to attest would be a pointer — "this
 chain's archive authority is SCID X" — which is a governance act they happen to
 be well placed to witness, not something their consensus role entails.
 
-**So the pin in §3.3 is an interim that approximates it, and is built to be
-replaced.** If a validator-attested document ever exists, the pinned SCID stops
+**Reachable now for chains we author** (§4.1): a fork or an L2 has a validator
+set we define, so its document can carry a quorum of their signatures today.
+Everything above is about chains we inherit.
+
+**So the pin in §3.3 is an interim that approximates it for those chains, and
+is built to be replaced.** If a validator-attested document ever exists, the pinned SCID stops
 being an input and becomes a check against it, and then it can be dropped. That
 is the only property this design needs to preserve: do not make the pin
 load-bearing anywhere that a chain-supplied document could not take over.
@@ -243,14 +247,28 @@ load-bearing anywhere that a chain-supplied document could not take over.
 the work cleanly in two, and the split is permanent rather than a migration
 stage.
 
-### 4.1 Cocoon chains — the full model, no configuration
+### 4.1 Chains we author — cocoon L2s and every fork we create
 
-For an L2 whose genesis we author, **put the archive governance set in the
+For a chain whose genesis we author, **put the archive governance set in the
 genesis itself**. The chain DID is then derived from the genesis block rather
 than pinned beside it: a node computes `SCID_chain` from the genesis it
 validated, and there is nothing to configure, nothing to embed and nothing to
 get wrong. §3.3's "many candidate documents" problem cannot arise, because the
 chain states which one is its own.
+
+**A fork is one of these.** Minting a fresh SCID is part of the fork process,
+not an optional extra: a fork shares history with its parent, so their
+catalogues overlap file for file below the cut, and distinct chain identities
+are the only thing stopping one being presented as the other. The fork's
+genesis document records its lineage — parent SCID, cut block, parent hash —
+so a reader can relate the two without conflating them, which is what makes
+"a version flip is an archive fork" expressible rather than merely sayable.
+
+**And a fork has the same property a rollup does: its document can be signed
+by its own validators.** We define the fork, so we define its validator set.
+That moves §3.4 out of theory for this tier — the principled answer is
+buildable here, and the fork path is where it can be exercised end to end
+before anyone asks an inherited chain to adopt it.
 
 This is the model the rest of this doc describes with no compromises in it, and
 every new chain we define should use it.
