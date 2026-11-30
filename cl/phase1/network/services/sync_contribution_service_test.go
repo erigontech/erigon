@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -125,6 +126,22 @@ func TestSyncContributionServiceBadAggregationBits(t *testing.T) {
 	msg.SignedContributionAndProof.Message.Contribution.AggregationBits = make([]byte, 16)
 	err := s.ProcessMessage(context.TODO(), nil, msg)
 	require.Error(t, err)
+}
+
+func TestSyncContributionServiceRejectsAggregationBitsOfTheWrongLength(t *testing.T) {
+	for _, length := range []int{1, cltypes.DefaultSyncCommitteeAggregationBitsSize + 1} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			s, sd, clock := setupSyncContributionServiceTest(ctrl)
+			clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
+			state, msg := getObjectsForSyncContributionServiceTest()
+			require.NoError(t, sd.OnHeadState(state))
+			bits := make([]byte, length)
+			bits[0] = 1
+			msg.SignedContributionAndProof.Message.Contribution.AggregationBits = bits
+			require.NotPanics(t, func() { require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, msg), errContributionBitsLength) })
+		})
+	}
 }
 
 func TestSyncContributionServiceBadAggregator(t *testing.T) {
