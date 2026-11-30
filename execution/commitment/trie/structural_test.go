@@ -182,12 +182,13 @@ func TestV2Resolution(t *testing.T) {
 	}
 }
 
-func TestRetainedEmbeddedNodeValues(t *testing.T) {
+func TestRetainedEmbeddedNodes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		keys [][]byte
 	}{
 		{"branch", [][]byte{{0x10}, {0x11}, {0x20}}},
+		{"branch root", [][]byte{{0x10}, {0x20}}},
 		{"extension", [][]byte{{0x10}, {0x11}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,9 +204,19 @@ func TestRetainedEmbeddedNodeValues(t *testing.T) {
 			genStructStepsOver(t, hb, retainRoot, nil, hexKeys, func(i int) GenStructStepData {
 				return &GenStructStepLeafData{Value: rlp.RlpSerializableBytes(tc.keys[i])}
 			}, nil)
-			require.Equal(t, reference.Hash(), hb.rootHash())
+			wantRoot := reference.Hash()
+			require.Equal(t, wantRoot, hb.rootHash())
 
 			retained := NewInMemoryTrie(hb.root())
+			require.Equal(t, wantRoot, retained.Hash())
+
+			h := retained.getHasher()
+			defer returnHasherToPool(h)
+			var childRef [hashStackStride]byte
+			n, err := h.hashChild(retained.RootNode, childRef[:], 0, 0)
+			require.NoError(t, err)
+			require.Equal(t, hb.topHash(), childRef[:n])
+
 			for _, key := range tc.keys {
 				value, found := retained.Get(key)
 				require.True(t, found, "key %x", key)
