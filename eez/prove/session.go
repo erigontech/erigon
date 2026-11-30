@@ -118,6 +118,9 @@ func (a *attachment) ended() error {
 
 var (
 	errEnded = status.Error(codes.Unavailable, "stream ended by the client")
+	// errClosed fails a request whose stream Close ended, which records no
+	// cause: the request outlived the wait for it.
+	errClosed = status.Error(codes.Canceled, "prover client closed")
 	// errYielded ends a prevalidation for a proof.
 	errYielded = errors.New("prevalidation yielded to a proof")
 	// errFallback reports a session that cannot serve a request as it
@@ -278,6 +281,8 @@ func (c *Client) recv(a *attachment, p *pending, id []byte, epoch uint64) (*prov
 	case err == nil:
 	case a.ended() != nil:
 		return nil, a.ended()
+	case c.life.Err() != nil:
+		return nil, errClosed
 	case errors.Is(err, io.EOF):
 		return nil, status.Errorf(codes.Unavailable, "stream ended before the reply to %s", p.name())
 	default:
@@ -631,9 +636,9 @@ func (c *Client) closeAfterProof(a *attachment, w *Window, out outcome) (*provep
 		c.sess = nil
 		return nil, fmt.Errorf("%w: %T after the proof", ErrReply, r.GetKind())
 	case errors.Is(err, io.EOF):
-	case a.ended() != nil:
-		// The request ended as the proof came, ending the stream: the proof
-		// was read whole.
+	case a.ended() != nil, c.life.Err() != nil:
+		// The request ended, or the client closed, as the proof came, ending
+		// the stream: the proof was read whole.
 	default:
 		return nil, sentByProver(received(err, a.stream.Trailer()))
 	}

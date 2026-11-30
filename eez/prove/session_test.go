@@ -535,7 +535,7 @@ func (late) CloseSend() error { return nil }
 func TestReadAsItsTimerFires(t *testing.T) {
 	defer func(d time.Duration) { exchange = d }(exchange)
 	exchange = time.Millisecond
-	c := &Client{}
+	c := &Client{life: t.Context()}
 	proof := outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: &provepb.Proof{}}}}
 	for range 200 {
 		a := &attachment{stream: late{}, cancel: func() {}, endedAt: &c.endedAt}
@@ -561,23 +561,56 @@ func (cancelled) CloseSend() error { return nil }
 
 func (cancelled) Trailer() metadata.MD { return nil }
 
-// TestProofOfARequestEndingAsItCame: a request ending as its proof comes
-// ends the stream before the prover closes it; the proof, read whole,
-// stands.
+// TestProofOfARequestEndingAsItCame: a request ending as its proof comes,
+// or Close, ends the stream before the prover closes it; the proof, read
+// whole, stands.
 func TestProofOfARequestEndingAsItCame(t *testing.T) {
 	stopped, stop := context.WithCancel(t.Context())
 	stop()
 	expired, expire := context.WithDeadline(t.Context(), time.Now())
 	defer expire()
-	for _, ctx := range []context.Context{stopped, expired} {
-		c := &Client{sess: &retained{sent: map[uint64]common.Hash{}}}
-		a := &attachment{stream: cancelled{}, cancel: func() {}, endedAt: &c.endedAt}
-		a.end(ended(ctx))
-		want := &provepb.Proof{Proof: []byte{1}}
-		got, err := c.closeAfterProof(a, &Window{From: 1}, outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: want}}})
-		require.NoError(t, err, "request ended: %v", ctx.Err())
-		require.Same(t, want, got)
+	for _, c := range []struct {
+		name       string
+		life, call context.Context
+	}{
+		{name: "cancelled", life: t.Context(), call: stopped},
+		{name: "expired", life: t.Context(), call: expired},
+		{name: "closed", life: stopped},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cl := &Client{life: c.life, sess: &retained{sent: map[uint64]common.Hash{}}}
+			a := &attachment{stream: cancelled{}, cancel: func() {}, endedAt: &cl.endedAt}
+			if c.call != nil {
+				a.end(ended(c.call))
+			}
+			want := &provepb.Proof{Proof: []byte{1}}
+			got, err := cl.closeAfterProof(a, &Window{From: 1}, outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: want}}})
+			require.NoError(t, err)
+			require.Same(t, want, got)
+		})
 	}
+}
+
+// TestProveClosedMidRequest: Close, waiting at most a second for a proof
+// under way, ends its stream; the request fails as the client's, charged
+// to no one.
+func TestProveClosedMidRequest(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	p.stall = func(f *provepb.ClientFrame) bool { return f.GetFinalize() != nil }
+	cl := dial(t, serve(t, p), f)
+	done := make(chan error, 1)
+	go func() {
+		_, err := cl.Prove(t.Context(), f.window())
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		return p.count() > 0 && slices.Contains(kinds(p.stream(0)), "finalize")
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, cl.Close())
+	err := <-done
+	require.Error(t, err)
+	require.False(t, Charged(err), "%v", err)
 }
 
 // TestProveNamesNoEffectOutsideFinalize: details naming an effect refuse it
