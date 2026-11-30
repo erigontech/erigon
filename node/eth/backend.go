@@ -320,7 +320,9 @@ func New(
 		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		stopOnCallerCancel := context.AfterFunc(callerCtx, ctxCancel)
 		caplinService, err = caplin1.PrepareCaplinService(ctx, config.CaplinConfig, dirs)
-		stopOnCallerCancel()
+		if !stopOnCallerCancel() && err == nil {
+			err = callerCtx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}
