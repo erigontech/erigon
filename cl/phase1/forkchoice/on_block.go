@@ -469,13 +469,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
 
-	// Update highestSeen early so aggregate/attestation acceptance uses the
-	// latest slot even if AddChainSegment returns PreValidated.
-	if block.Block.Slot > f.highestSeen.Load() {
-		f.highestSeen.Store(block.Block.Slot)
-		f.highestSeenRoot.Store(common.Hash(blockRoot))
-		collectOnBlockLatencyToUnixTime(f.ethClock, block.Block.Slot, currentSlotOnEntry)
-	}
 	startStateProcess := time.Now()
 
 	// [Modified in Gloas:EIP7732 defer-payload] With deferred payload processing,
@@ -548,12 +541,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
 	}
 	switch status {
-	case fork_graph.PreValidated:
-		unlocked = true
-		f.mu.Unlock()
-		f.processPendingEnvelopeAfterBlock(ctx, common.Hash(blockRoot), checkDataAvaiability)
-		return nil
-	case fork_graph.Success:
+	case fork_graph.Success, fork_graph.PreValidated:
 	case fork_graph.BelowAnchor:
 		log.Debug("replay block", "status", status.String())
 		return nil
@@ -561,6 +549,17 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		return ErrMissingSegment
 	default:
 		return fmt.Errorf("replay block, status %+v", status)
+	}
+	if slot := block.Block.Slot; slot > f.highestSeen.Load() {
+		f.highestSeen.Store(slot)
+		f.highestSeenRoot.Store(blockRoot)
+		collectOnBlockLatencyToUnixTime(f.ethClock, slot, currentSlotOnEntry)
+	}
+	if status == fork_graph.PreValidated {
+		unlocked = true
+		f.mu.Unlock()
+		f.processPendingEnvelopeAfterBlock(ctx, blockRoot, checkDataAvaiability)
+		return nil
 	}
 	storeTimeMs := f.timeMs.Load()
 	var prepared *preparedPostState

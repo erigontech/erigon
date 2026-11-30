@@ -34,6 +34,36 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+func TestOnBlockHighestSeenTracksAcceptedSegments(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	first, second := blocks[0], blocks[1]
+	store := newBlockTestStore(t, anchor)
+	store.OnTick(slotStartTimeMs(store, second.Block.Slot))
+
+	graph := store.forkGraph
+	header := anchor.LatestBlockHeader()
+	store.forkGraph = &getFinalizedExecutionHashForkGraph{
+		anchorSlot:            graph.AnchorSlot(),
+		headers:               map[common.Hash]*cltypes.BeaconBlockHeader{graph.AnchorRoot(): &header},
+		addChainSegmentStatus: fork_graph.MissingSegment,
+	}
+	require.ErrorIs(t, store.OnBlock(t.Context(), first, false, true, false), ErrMissingSegment)
+	assert.Equal(t, graph.AnchorSlot(), store.HighestSeen())
+	assert.Equal(t, graph.AnchorRoot(), store.HighestSeenRoot())
+
+	store.forkGraph = graph
+	require.NoError(t, store.OnBlock(t.Context(), first, false, true, false))
+	require.Equal(t, first.Block.Slot, store.HighestSeen())
+	require.Equal(t, mustRoot(t, first), store.HighestSeenRoot())
+
+	_, status, err := graph.AddChainSegment(second, true)
+	require.NoError(t, err)
+	require.Equal(t, fork_graph.Success, status)
+	require.NoError(t, store.OnBlock(t.Context(), second, false, true, false))
+	require.Equal(t, second.Block.Slot, store.HighestSeen())
+	require.Equal(t, mustRoot(t, second), store.HighestSeenRoot())
+}
+
 func TestApplyBlockImportUsesCapturedStoreTime(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
