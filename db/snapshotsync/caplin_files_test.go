@@ -229,9 +229,7 @@ func TestStateEventsReplayHasNoGap(t *testing.T) {
 
 func TestSpecFilesIgnoreStateKnob(t *testing.T) {
 	r := clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec, States: clparams.CaplinAllFloor()}
-	if err := clparams.ApplyRetention(r, &clparams.MainnetBeaconConfig, &clparams.CaplinConfig{}); err != nil {
-		return
-	}
+	require.NoError(t, clparams.ApplyRetention(r, &clparams.MainnetBeaconConfig, &clparams.CaplinConfig{}))
 	got, err := CaplinFiles(snapcfg.PreverifiedItems{{Name: "caplin/v1.1-000000-010500-StateEvents.seg"}}, r, &clparams.MainnetBeaconConfig, caplinFilesHeadSlot)
 	if err != nil {
 		t.Fatal(err)

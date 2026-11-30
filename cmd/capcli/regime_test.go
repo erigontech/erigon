@@ -32,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -168,13 +169,62 @@ func TestRegimeSetEmbeddedRestart(t *testing.T) {
 
 func TestRegimeShowAfterFixedBlockSet(t *testing.T) {
 	dirs := writeRegimeFixture(t, clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec})
-	_, err := runRegime(t, dirs, "set", "pruned", "--distance=slot:10000")
+	_, err := runRegime(t, dirs, "set", "pruned", "--distance=slot:0")
 	require.NoError(t, err)
 	output, err := runRegime(t, dirs, "show")
 	if err != nil {
 		t.Fatalf("show after successful set: %v", err)
 	}
+	require.Contains(t, output, "floor blocks all at slot 0")
 	require.Contains(t, output, "oldest blocks 123")
+}
+
+func TestRegimeSetRefusesUnsupportedKnob(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	_, err := runRegime(t, dirs, "set", "pruned", "--distance=all", "--states=slot:10000")
+	require.EqualError(t, err, "caplin prune states are available in a later version")
+	output, err := runRegime(t, dirs, "show")
+	require.NoError(t, err)
+	require.Contains(t, output, "stored regime none stored\n")
+}
+
+func TestRegimeSetResetHintWithoutStoredRegime(t *testing.T) {
+	for _, test := range []struct {
+		table string
+		key   []byte
+	}{
+		{kv.BeaconBlocks, dbutils.BlockBodyKey(123, common.Hash{1})},
+		{kv.StateEvents, base_encoding.Encode64ToBytes4(123)},
+	} {
+		t.Run(test.table, func(t *testing.T) {
+			dirs := datadir.Open(t.TempDir())
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			err = db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(test.table, test.key, []byte{1})
+			})
+			db.Close()
+			require.NoError(t, err)
+			output, err := runRegime(t, dirs, "set", "archive")
+			require.NoError(t, err)
+			require.Contains(t, output, "capcli seg reset --datadir="+dirs.DataDir)
+		})
+	}
+}
+
+func TestRegimeSetOnlyCreatesCaplinIndex(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	output, err := runRegime(t, dirs, "set", "archive")
+	require.NoError(t, err)
+	require.Equal(t, "stored regime archive\n", output)
+	entries, err := os.ReadDir(dirs.DataDir)
+	require.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	require.Equal(t, []string{"LOCK", "caplin"}, names)
+	require.FileExists(t, filepath.Join(dirs.CaplinIndexing, "mdbx.dat"))
 }
 
 func TestRegimeShowLegacyColumns(t *testing.T) {

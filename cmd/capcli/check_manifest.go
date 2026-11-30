@@ -49,6 +49,13 @@ type caplinManifestGroupKey struct {
 	table  string
 }
 
+type caplinManifestPairKey struct {
+	dir       string
+	indexName string
+	span      snapshotsync.CaplinRange
+	isIndex   bool
+}
+
 type caplinManifestRange struct {
 	Family string `json:"family"`
 	Table  string `json:"table,omitempty"`
@@ -71,6 +78,8 @@ type caplinManifestReport struct {
 	Malformed             []caplinManifestRange           `json:"malformed"`
 	StateTableDifferences []caplinManifestStateDifference `json:"state_table_differences"`
 	Unregistered          []string                        `json:"unregistered"`
+	Unpaired              []string                        `json:"unpaired"`
+	MissingRequired       []string                        `json:"missing_required"`
 }
 
 func caplinCheckManifestCommand() *cli.Command {
@@ -107,7 +116,7 @@ func runCaplinCheckManifest(_ context.Context, cmd *cli.Command) error {
 		formatCaplinManifestReport(writer, path, report)
 	}
 	if report.invalid() {
-		return errors.New("manifest has gaps or inconsistent state table ends")
+		return errors.New("invalid Caplin manifest")
 	}
 	return nil
 }
@@ -120,24 +129,21 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 		Malformed:             make([]caplinManifestRange, 0),
 		StateTableDifferences: make([]caplinManifestStateDifference, 0),
 		Unregistered:          make([]string, 0),
+		Unpaired:              make([]string, 0),
+		MissingRequired:       make([]string, 0),
 	}
 	groups := make(map[caplinManifestGroupKey]*caplinManifestGroup)
+	pairs := make(map[caplinManifestPairKey][]string)
 	for _, item := range items {
-		if strings.HasSuffix(item.Name, ".torrent") {
-			continue
-		}
 		name := item.Name
-		info, _, ok := snaptype.ParseFileName("", name)
-		if !ok {
-			report.Unregistered = append(report.Unregistered, item.Name)
-			continue
-		}
+		info, _, _ := snaptype.ParseFileName("", name)
 		if info.Ext != ".seg" && info.Ext != ".idx" {
 			continue
 		}
 		file, ok := snapshotsync.CaplinFileInfo(name, info)
-		if !ok {
-			if info.Type == nil {
+		isIndex := info.Ext == ".idx"
+		if !ok || info.Type == nil && !isIndex {
+			if info.Type == nil && strings.HasPrefix(name, "caplin/") {
 				report.Unregistered = append(report.Unregistered, item.Name)
 			}
 			continue
@@ -151,6 +157,12 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 			report.Malformed = append(report.Malformed, caplinManifestRange{Family: family, Table: table, From: file.From, To: file.To})
 			continue
 		}
+		fileRange := snapshotsync.CaplinRange{From: file.From, To: file.To}
+		pair := caplinManifestPairKey{dir: info.Dir(), indexName: info.TypeString, span: fileRange, isIndex: isIndex}
+		if !isIndex {
+			pair.indexName = info.Type.Indexes()[0].Name
+		}
+		pairs[pair] = append(pairs[pair], name)
 		key := caplinManifestGroupKey{family: file.Family, table: table}
 		group := groups[key]
 		if group == nil {
@@ -158,8 +170,8 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 			groups[key] = group
 		}
 		group.Files++
-		if info.Ext == ".seg" {
-			group.ranges = append(group.ranges, snapshotsync.CaplinRange{From: file.From, To: file.To})
+		if !isIndex {
+			group.ranges = append(group.ranges, fileRange)
 			span := file.To - file.From
 			if group.LargestFile == "" || span > group.LargestSpan || span == group.LargestSpan && item.Name < group.LargestFile {
 				group.LargestFile = item.Name
@@ -170,6 +182,21 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 		}
 	}
 	slices.SortFunc(report.Unregistered, cmp.Compare)
+	for pair, names := range pairs {
+		pair.isIndex = !pair.isIndex
+		if _, ok := pairs[pair]; !ok {
+			report.Unpaired = append(report.Unpaired, names...)
+		}
+	}
+	slices.Sort(report.Unpaired)
+	for _, key := range []caplinManifestGroupKey{
+		{family: snapshotsync.CaplinBlocks},
+		{family: snapshotsync.CaplinStates, table: snaptype.StateEvents.Name()},
+	} {
+		if group := groups[key]; group == nil || len(group.ranges) == 0 {
+			report.MissingRequired = append(report.MissingRequired, cmp.Or(key.table, caplinManifestFamily(key.family)))
+		}
+	}
 
 	groupKeys := slices.SortedFunc(maps.Keys(groups), func(a, b caplinManifestGroupKey) int {
 		return cmp.Or(cmp.Compare(a.family, b.family), cmp.Compare(a.table, b.table))
@@ -178,6 +205,9 @@ func checkCaplinManifest(items snapcfg.PreverifiedItems) caplinManifestReport {
 	for _, key := range groupKeys {
 		group := *groups[key]
 		scan := snapshotsync.ScanCaplinRanges(group.ranges)
+		if key.family != snapshotsync.CaplinSidecars && len(scan.Covered) != 0 && scan.Covered[0].From != 0 {
+			report.Gaps = append(report.Gaps, caplinManifestRange{Family: group.Family, Table: group.Table, To: scan.Covered[0].From})
+		}
 		for _, gap := range scan.Gaps {
 			report.Gaps = append(report.Gaps, caplinManifestRange{Family: group.Family, Table: group.Table, From: gap.From, To: gap.To})
 		}
@@ -212,13 +242,16 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 	groupEnds := make(map[string]uint64, len(groups))
 	groupBoundaries := make(map[string][]string, len(groups))
 	for _, group := range groups {
-		scan := snapshotsync.ScanCaplinRanges(group.ranges)
-		parts := make([]string, len(scan.Covered))
-		for i, item := range scan.Covered {
-			parts[i] = fmt.Sprintf("%d..%d", item.From, item.To)
-		}
+		slices.SortFunc(group.ranges, func(a, b snapshotsync.CaplinRange) int {
+			return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
+		})
+		parts := make([]string, 0, len(group.ranges))
 		end := uint64(0)
-		for _, item := range scan.Covered {
+		for i, item := range group.ranges {
+			if i > 0 && item == group.ranges[i-1] {
+				continue
+			}
+			parts = append(parts, fmt.Sprintf("%d..%d", item.From, item.To))
 			end = max(end, item.To)
 		}
 		ends[end]++
@@ -255,12 +288,11 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 		if end == commonEnd && strings.Join(boundaries, ",") == commonBoundary {
 			continue
 		}
-		parts := boundaries
 		report.StateTableDifferences = append(report.StateTableDifferences, caplinManifestStateDifference{
 			Table:          group.Table,
 			End:            end,
 			CommonEnd:      commonEnd,
-			Boundaries:     parts,
+			Boundaries:     boundaries,
 			CommonBoundary: commonParts,
 		})
 	}
@@ -268,7 +300,7 @@ func stateDifferences(report *caplinManifestReport, groups []caplinManifestGroup
 }
 
 func (r caplinManifestReport) invalid() bool {
-	if len(r.Gaps) != 0 || len(r.Malformed) != 0 {
+	if len(r.Gaps) != 0 || len(r.Malformed) != 0 || len(r.Unpaired) != 0 || len(r.MissingRequired) != 0 {
 		return true
 	}
 	for _, difference := range r.StateTableDifferences {
@@ -305,6 +337,12 @@ func formatCaplinManifestReport(writer io.Writer, path string, report caplinMani
 		for _, name := range report.Unregistered {
 			fmt.Fprintf(writer, "  %s\n", name)
 		}
+	}
+	if len(report.Unpaired) != 0 {
+		fmt.Fprintln(writer, "unpaired files\n  "+strings.Join(report.Unpaired, "\n  "))
+	}
+	if len(report.MissingRequired) != 0 {
+		fmt.Fprintln(writer, "missing required coverage\n  "+strings.Join(report.MissingRequired, "\n  "))
 	}
 	if report.invalid() {
 		fmt.Fprintln(writer, "invalid")
