@@ -23,7 +23,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/protocol/misc"
 )
 
 // ErrForwardSyncStale is returned when forward sync makes no progress for an extended period.
@@ -577,11 +576,7 @@ func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconS
 		return false, err
 	}
 	if err := forkchoice.ValidatePayloadBlobHashes(env.Message.Payload, bid.VersionedHashes()); err != nil {
-		if errors.Is(err, misc.ErrMismatchBlobHashes) {
-			cfg.forkChoice.RejectEnvelope(anchorRoot)
-		} else {
-			cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, execution_client.PayloadStatusInvalidated, err)
-		}
+		cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, execution_client.PayloadStatusInvalidated, err)
 		return true, fmt.Errorf("%w: anchor payload validation failed: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
 	return false, nil

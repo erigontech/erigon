@@ -21,7 +21,6 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/protocol/misc"
 )
 
 const (
@@ -1108,7 +1107,6 @@ type gloasPayloadValidator interface {
 type gloasPayloadRetryResultStore interface {
 	RecordGloasPayloadResult(common.Hash, *cltypes.Eth1Block, execution_client.PayloadStatus, error) (execution_client.PayloadStatus, bool)
 	RequeuePendingELPayload(forkchoice.PendingELPayload)
-	RejectEnvelope(common.Hash)
 }
 
 type storedParentPayloadStore interface {
@@ -1236,7 +1234,6 @@ func acceptedParentPayloadStatus(status execution_client.PayloadStatus, recorded
 }
 
 // recordGloasPayloadRetryResult records validation results for retained roots and requeues retryable payloads.
-// A blob mismatch rejects only the beacon root, preserving verdicts cached by execution hash.
 func recordGloasPayloadRetryResult(
 	store gloasPayloadRetryResultStore,
 	payload forkchoice.PendingELPayload,
@@ -1248,10 +1245,6 @@ func recordGloasPayloadRetryResult(
 		return execution_client.PayloadStatusNone, false
 	}
 	beaconRoot := payload.Envelope.Message.BeaconBlockRoot
-	if errors.Is(validationErr, misc.ErrMismatchBlobHashes) || errors.Is(validationErr, execution_client.ErrInvalidEnvelope) {
-		store.RejectEnvelope(beaconRoot)
-		return execution_client.PayloadStatusNone, false
-	}
 	executionPayload := payload.Envelope.Message.Payload
 	status, recorded := store.RecordGloasPayloadResult(beaconRoot, executionPayload, answer, validationErr)
 	pending := status == execution_client.PayloadStatusNone || status == execution_client.PayloadStatusNotValidated

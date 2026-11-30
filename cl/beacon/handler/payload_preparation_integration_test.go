@@ -461,14 +461,29 @@ func TestGloasGossipRejectsEnvelopeWithMismatchedPrevRandao(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newGloasPreparationIntegrationFixture(t)
-		_, childBlock, childEnvelope, _, childRoot, childSlot := produceGloasIntegrationChild(
+		_, childBlock, childEnvelope, _, _, childSlot := produceGloasIntegrationChild(
 			t, fixture.handler, fixture.parentState, fixture.parentRoot, fixture.parentSlot,
 		)
-		childEnvelope.Message.Payload.PrevRandao[0]++
+		envelope := childEnvelope.Message
+		envelope.Payload.PrevRandao[0]++
+		requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(fixture.handler.beaconChainCfg, envelope.ExecutionRequests))
+		hash, err := envelope.Payload.ComputeBlockHash(&envelope.ParentBeaconBlockRoot, requestsHash, nil)
+		require.NoError(t, err)
+		envelope.Payload.BlockHash = hash
+		childBlock.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = hash
+		postState, err := fixture.parentState.Copy()
+		require.NoError(t, err)
+		require.NoError(t, transition.TransitionState(postState, childBlock, nil, false))
+		childBlock.Block.StateRoot, err = postState.HashSSZ()
+		require.NoError(t, err)
+		envelope.BeaconBlockRoot, err = childBlock.Block.HashSSZ()
+		require.NoError(t, err)
 		fixture.store.OnTick(utils.SecondsToMilliseconds(fixture.anchor.GenesisTime() + childSlot*fixture.handler.beaconChainCfg.SecondsPerSlot))
-		service, _ := prepareGossipIntegrationEnvelope(t, fixture, childBlock, childEnvelope)
+		service, childRoot := prepareGossipIntegrationEnvelope(t, fixture, childBlock, childEnvelope)
 
-		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, childEnvelope), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+		err = service.ProcessMessage(t.Context(), nil, childEnvelope)
+		require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+		require.ErrorContains(t, err, "randao")
 		token, err := fixture.store.TryClaimExecutionPayloadEnvelopeForGossip(childRoot, childEnvelope.Message.BuilderIndex)
 		require.NoError(t, err)
 		fixture.store.FinishExecutionPayloadEnvelopeForGossip(token, false)

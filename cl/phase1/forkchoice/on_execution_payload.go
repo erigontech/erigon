@@ -697,11 +697,7 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 		return nil, fmt.Errorf("%w: local payload hash validation failed: %w", ErrInvalidExecutionPayloadEnvelope, hashErr)
 	}
 	if blobErr != nil {
-		if errors.Is(blobErr, misc.ErrMismatchBlobHashes) {
-			f.rejectEnvelopeLocked(root)
-		} else {
-			f.recordGloasPayloadResultLocked(root, envelope.Payload, execution_client.PayloadStatusInvalidated, blobErr)
-		}
+		f.recordGloasPayloadResultLocked(root, envelope.Payload, execution_client.PayloadStatusInvalidated, blobErr)
 		return nil, fmt.Errorf("%w: local blob validation failed: %w", ErrInvalidExecutionPayloadEnvelope, blobErr)
 	}
 	if err := f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, root, envelope.Payload.BlockHash, true); err != nil {
@@ -906,11 +902,8 @@ func (f *ForkChoiceStore) applyPayloadValidationResultLocked(
 
 	switch payloadStatus {
 	case execution_client.PayloadStatusNone:
-		// EL could not process the block (e.g. parent not yet available because
-		// EL is still catching up after forward sync).  Return errELBehind so that
-		// applyEnvelope can persist the envelope and queue the execution block
-		// for later insertion into EL.
-		log.Warn("validatePayloadWithEL: EL could not process payload (EL behind)",
+		// An unrecognized engine status leaves the envelope pending execution validation.
+		log.Warn("validatePayloadWithEL: EL returned no payload verdict",
 			"beaconBlockRoot", beaconBlockRoot, "blockHash", executionBlockHash, "err", validationErr)
 		if optErr := f.optimisticStore.AddOptimisticCandidate(beaconBlockRoot, block.Block); optErr != nil {
 			return fmt.Errorf("failed to add block to optimistic store: %w", optErr)

@@ -1287,17 +1287,6 @@ type retainedBlockGuard interface {
 	IsBlockRetained(common.Hash) bool
 }
 
-func (f *ForkChoiceStore) MarkPayloadStatusAndGasLimitIfRetained(
-	blockRoot common.Hash,
-	executionBlockHash common.Hash,
-	status execution_client.PayloadStatus,
-	gasLimit uint64,
-) (execution_client.PayloadStatus, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.markPayloadStatusIfRetainedLocked(blockRoot, executionBlockHash, status, &gasLimit, false)
-}
-
 func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	blockRoot common.Hash,
 	executionBlockHash common.Hash,

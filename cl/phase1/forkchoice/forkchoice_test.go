@@ -91,24 +91,30 @@ func TestHasImportedDescendantAfterCountsDescendantsOnly(t *testing.T) {
 	require.True(t, store.HasImportedDescendantAfter(anchorRoot, grandchild.Block.Slot-1))
 }
 
-func TestHasImportedDescendantAfterSkipsBlocksCutOffByAnInvalidPayload(t *testing.T) {
-	store, anchorRoot, child := runEmbeddedPtcVoteBlock(t, clparams.MaxPtcSize, []uint64{42}, []int{0}, false, nil)
-	require.Equal(t, cltypes.PayloadStatusFull, store.getParentPayloadStatus(child.Block))
+func TestHasImportedDescendantAfterInvalidatedGloasPayload(t *testing.T) {
+	parentHash := common.Hash{0xe1}
+	for _, tc := range []struct {
+		name      string
+		buildsOn  common.Hash
+		reachable bool
+	}{
+		{"FULL", parentHash, false},
+		{"EMPTY", common.Hash{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, root, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			parent, ok := store.forkGraph.GetBlock(root)
+			require.True(t, ok)
+			parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
+			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = tc.buildsOn
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			require.True(t, store.HasImportedDescendantAfter(root, 0))
 
-	// The child builds on the anchor's payload, so an INVALID verdict leaves no path to it.
-	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
-	require.False(t, store.HasImportedDescendantAfter(anchorRoot, 0))
-}
-
-func TestHasImportedDescendantAfterKeepsBlocksOnTheEmptyVariantOfAnInvalidPayload(t *testing.T) {
-	store, anchorRoot, child := runEmbeddedPtcVoteBlock(t, clparams.MaxPtcSize, []uint64{42}, []int{0}, false, nil)
-	anchorBlock, ok := store.forkGraph.GetBlock(anchorRoot)
-	require.True(t, ok)
-	anchorBlock.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xe1}
-	require.Equal(t, cltypes.PayloadStatusEmpty, store.getParentPayloadStatus(child.Block))
-
-	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
-	require.True(t, store.HasImportedDescendantAfter(anchorRoot, 0))
+			store.RecordGloasPayloadResult(root, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
+			require.False(t, store.IsBlockInvalid(root))
+			require.Equal(t, tc.reachable, store.HasImportedDescendantAfter(root, 0))
+		})
+	}
 }
 
 // A pre-Gloas block has no EMPTY alternative: an invalid one cuts off itself and every child,
@@ -197,6 +203,45 @@ func (g *embeddedPtcVoteForkGraph) AddChainSegment(block *cltypes.SignedBeaconBl
 
 func (g *embeddedPtcVoteForkGraph) HasEnvelope(root common.Hash) bool {
 	return g.envelopes[root]
+}
+
+func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     execution_client.PayloadStatus
+		optimistic bool
+	}{
+		{"pending", execution_client.PayloadStatusNotValidated, true},
+		{"validated", execution_client.PayloadStatusValidated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, parentRoot, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			parentHash := common.Hash{0xe1}
+			parent, ok := store.forkGraph.GetBlock(parentRoot)
+			require.True(t, ok)
+			parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
+			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
+			status, recorded := store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, tc.status, nil)
+			require.True(t, recorded)
+			require.Equal(t, tc.status, status)
+
+			events := make(chan *beaconevents.EventStream, 8)
+			sub := store.emitters.State().Subscribe(events)
+			defer sub.Unsubscribe()
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			childRoot, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			for len(events) > 0 {
+				if event := <-events; event.Event == beaconevents.StateBlock {
+					require.Equal(t, &beaconevents.BlockData{
+						Slot: child.Block.Slot, Block: childRoot, ExecutionOptimistic: tc.optimistic,
+					}, event.Data)
+					return
+				}
+			}
+			t.Fatal("missing block event")
+		})
+	}
 }
 
 func TestOnBlockFromForwardSyncExpandsEmbeddedPtcVotesForDuplicateValidator(t *testing.T) {
@@ -2457,6 +2502,32 @@ func (v *viabilityTree) add(root, parent common.Hash, slot uint64, full, viable 
 		source = v.justified
 	}
 	v.store.unrealizedJustifications.Store(root, source)
+}
+
+func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
+	v := newViabilityTree(t)
+	store, root := v.store, v.justified.Root
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	parentRoot, parentHash := common.Hash{1}, common.Hash{11}
+	parent := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
+	v.graph.blocks[parentRoot] = parent
+	v.graph.headers[parentRoot] = parent.SignedBeaconBlockHeader().Header
+	justifiedBlock := v.graph.blocks[root].Block
+	justifiedBlock.ParentRoot = parentRoot
+	justifiedBlock.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
+	v.graph.headers[root] = v.graph.blocks[root].SignedBeaconBlockHeader().Header
+	v.add(common.Hash{2}, root, 65, true, true)
+	nodes, _ := store.getFilteredNodeTree(root, v.justified, store.Slot())
+	require.NotEmpty(t, nodes)
+
+	store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
+	nodes, _ = store.getFilteredNodeTree(root, v.justified, store.Slot())
+	require.Empty(t, nodes)
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+	require.True(t, store.IsHeadOptimistic())
 }
 
 // A descendant on a branch get_head filters out for its justification does not make the head

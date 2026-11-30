@@ -105,7 +105,8 @@ func (n *gossipFixtureNow) Set(now time.Time) {
 
 type gossipFixtureStore struct {
 	*forkchoice.ForkChoiceStore
-	admissions           forkchoice.ExecutionPayloadEnvelopeAdmissions
+	admissions forkchoice.ExecutionPayloadEnvelopeAdmissions
+	// The gossip spec counts only payloads seen on gossip. Caplin also knows payloads imported during sync.
 	seenPayloadGasLimits map[common.Hash]uint64
 	finalized            *solid.Checkpoint
 	config               *clparams.BeaconChainConfig

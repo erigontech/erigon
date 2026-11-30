@@ -869,6 +869,7 @@ func newBidValidationView(s *state.CachingBeaconState, cfg *clparams.BeaconChain
 	}
 	state.ForEachPendingBuilderWithdrawal(s, addPending)
 	stateCfg := s.BeaconConfig()
+	const gweiPerEther = common.Ether / common.GWei
 	builders.Range(func(index int, builder *cltypes.Builder, _ int) bool {
 		if builder == nil {
 			return true
@@ -882,7 +883,7 @@ func newBidValidationView(s *state.CachingBeaconState, cfg *clparams.BeaconChain
 			active:           state.IsActiveBuilder(s, uint64(index)),
 			hasBidCapacity:   hasBidCapacity,
 			bidCapacity:      bidCapacity,
-			bidLimit:         (builder.Balance - min(builder.Balance, pendingWithdrawals)) / common.GWei,
+			bidLimit:         (builder.Balance - min(builder.Balance, pendingWithdrawals)) / gweiPerEther,
 		}
 		return true
 	})

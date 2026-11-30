@@ -4153,6 +4153,61 @@ func TestExecutionPayloadGossipRejectsIncorrectBlockHash(t *testing.T) {
 	require.Error(t, f.ValidateExecutionPayloadEnvelopeForGossip(envelope))
 }
 
+func TestExecutionPayloadGossipTransactionLimits(t *testing.T) {
+	txs, err := types.MarshalTransactionsBinary(types.Transactions{
+		&types.LegacyTx{CommonTx: types.CommonTx{To: &common.Address{1}, GasLimit: 21_000}},
+		&types.LegacyTx{CommonTx: types.CommonTx{To: &common.Address{1}, GasLimit: 21_000, Nonce: 1}},
+	})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name           string
+		parentGasLimit uint64
+		transactions   [][]byte
+		wantErr        string
+	}{
+		// The two parent gas limits allow 8,191 and 8,192 gas respectively.
+		{"one gas below two transactions", 8_185, txs, "execution payload contains too many transactions"},
+		{"exactly two transactions", 8_186, txs, ""},
+		{"empty transaction", 8_186, [][]byte{{}}, "execution payload contains an empty transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+			payload := envelope.Message.Payload
+			payload.ParentHash = common.Hash{11}
+			payload.GasLimit = 2 * cfg.MinTransactionGas
+			payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(tc.transactions)
+			bid := block.Block.Body.SignedExecutionPayloadBid.Message
+			bid.ParentBlockHash, bid.GasLimit = payload.ParentHash, payload.GasLimit
+			blockState.SetLatestBlockHash(payload.ParentHash)
+			rebindAdmissionPayload(t, blockState, block, envelope)
+			resignAdmissionEnvelope(t, cfg, blockState, envelope)
+
+			full := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+			full.Block.Slot = block.Block.Slot - 2
+			full.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = payload.ParentHash
+			full.Block.Body.SignedExecutionPayloadBid.Message.GasLimit = tc.parentGasLimit
+			skipped := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+			skipped.Block.Slot = block.Block.Slot - 1
+			skipped.Block.ParentRoot = common.Hash{1}
+			skipped.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = payload.ParentHash
+			skipped.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = common.Hash{12}
+			root := envelope.Message.BeaconBlockRoot
+			store := &ForkChoiceStore{beaconCfg: cfg, forkGraph: &getFinalizedExecutionHashForkGraph{
+				blocks: map[common.Hash]*cltypes.SignedBeaconBlock{root: block, block.Block.ParentRoot: skipped, skipped.Block.ParentRoot: full},
+				states: map[common.Hash]*state2.CachingBeaconState{root: blockState},
+			}}
+			store.finalizedCheckpoint.Store(solid.Checkpoint{})
+
+			err := store.ValidateExecutionPayloadEnvelopeForGossip(envelope)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestExecutionPayloadGossipRejectsMismatchedCommitments(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -5814,13 +5869,8 @@ func validBlobEnvelopeFixture(t testing.TB) (*clparams.BeaconChainConfig, *state
 	payload := envelope.Message.Payload
 	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
 	payload.BlobGasUsed = misc.GetBlobGasUsed(1)
-	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests))
-	payload.BlockHash, err = payload.ComputeBlockHash(&envelope.Message.ParentBeaconBlockRoot, requestsHash, nil)
-	require.NoError(t, err)
-	bid := block.Block.Body.SignedExecutionPayloadBid.Message
-	bid.BlockHash = payload.BlockHash
-	bid.BlobKzgCommitments.Append(commitment)
-	rebindAdmissionBlockRoot(t, blockState, block, envelope)
+	block.Block.Body.SignedExecutionPayloadBid.Message.BlobKzgCommitments.Append(commitment)
+	rebindAdmissionPayload(t, blockState, block, envelope)
 	resignAdmissionEnvelope(t, cfg, blockState, envelope)
 	return cfg, blockState, block, envelope
 }
@@ -5906,8 +5956,13 @@ func setUndecodablePayload(
 	txType byte,
 ) {
 	t.Helper()
+	envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{{txType, 0xc0}})
+	rebindAdmissionPayload(t, blockState, block, envelope)
+}
+
+func rebindAdmissionPayload(t testing.TB, blockState *state2.CachingBeaconState, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+	t.Helper()
 	payload := envelope.Message.Payload
-	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{{txType, 0xc0}})
 	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(blockState.BeaconConfig(), envelope.Message.ExecutionRequests))
 	blockHash, err := payload.ComputeBlockHash(&envelope.Message.ParentBeaconBlockRoot, requestsHash, nil)
 	require.NoError(t, err)

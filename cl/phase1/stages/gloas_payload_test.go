@@ -1700,7 +1700,7 @@ func TestRetryUnverifiedAnchorPayloadRejectsStoredBlobMismatch(t *testing.T) {
 		require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(store.FinalizedCheckpoint().Root))
 	})
 	t.Run("late validation", func(t *testing.T) {
-		status, recorded := store.MarkPayloadStatusAndGasLimitIfRetained(root, envelope.Message.Payload.BlockHash, execution_client.PayloadStatusValidated, envelope.Message.Payload.GasLimit)
+		status, recorded := store.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusValidated, nil)
 		require.EqualValues(t, execution_client.PayloadStatusNone, status)
 		require.False(t, recorded)
 		require.True(t, store.IsEnvelopeRejected(root))
