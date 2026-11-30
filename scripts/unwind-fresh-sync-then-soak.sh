@@ -144,6 +144,7 @@ force_perstep_commitment_rebuild() {
     fi
     last_head=$target
     stagnation=0
+    local last_dl=0 dl_now
     deadline=$(( $(date +%s) + REBUILD_RECOVERY_TIMEOUT_SEC ))
     while [[ $(date +%s) -lt $deadline ]]; do
         sleep 30
@@ -151,17 +152,27 @@ force_perstep_commitment_rebuild() {
         now_hex=$(eth_block_number)
         [[ "$now_hex" == "null" || -z "$now_hex" ]] && continue
         now=$(hex_to_dec "$now_hex")
-        if [[ $now -gt $last_head ]]; then
+        # The CL refetches the unwound gap before the EL can execute any
+        # of it, so head sits still while real work happens. Credit that
+        # or the guard fires on a healthy recovery.
+        dl_now=0
+        if [[ -n "$LOG" && -r "$LOG" ]]; then
+            dl_now=$(grep -oE 'Downloading Execution History +progress=[0-9]+/' "$LOG" 2>/dev/null \
+                | tail -1 | grep -oE '[0-9]+' | head -1 || echo 0)
+            dl_now=${dl_now:-0}
+        fi
+        if [[ $now -gt $last_head || $dl_now -gt $last_dl ]]; then
             stagnation=0
         else
             stagnation=$((stagnation + 1))
             if [[ $stagnation -ge 10 ]]; then
-                echo "  rebuild: head stuck at $now for 5m"
+                echo "  rebuild: no head or download progress for 5m (head=$now dl=$dl_now)"
                 return 1
             fi
         fi
+        last_dl=$dl_now
         last_head=$now
-        echo "  rebuild: head=$now (back to $pre_head)"
+        echo "  rebuild: head=$now dl=$dl_now (back to $pre_head)"
         [[ $now -ge $pre_head ]] && return 0
     done
     echo "  rebuild: did not return to $pre_head within ${REBUILD_RECOVERY_TIMEOUT_SEC}s (reached $last_head)"
