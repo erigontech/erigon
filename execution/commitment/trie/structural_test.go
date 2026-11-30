@@ -236,45 +236,27 @@ func TestRetainedEmbeddedLeafValues(t *testing.T) {
 		{[]byte{0x20}, rlp.RlpEncodedBytes{0x82, 0x12, 0x34}},
 		{[]byte{0x21}, rlp.RlpSerializableBytes{0x12, 0x34}},
 	}
-	hexKeys := make([][]byte, len(leaves))
+	hexKeys := make([][]byte, len(leaves)+1)
 	for i, leaf := range leaves {
 		hexKeys[i] = nibblizeKey(leaf.key, true)
 	}
 	hb := NewHashBuilder(false)
-	genStructStepsOver(t, hb, retainRoot, nil, hexKeys, func(i int) GenStructStepData {
-		return &GenStructStepLeafData{Value: leaves[i].value}
-	}, nil)
+	var groups, hasTree, hasHash []uint16
+	var err error
+	for i, leaf := range leaves {
+		retain := retainNone
+		if i == len(leaves)-1 {
+			retain = retainRoot
+		}
+		data := &GenStructStepLeafData{Value: leaf.value}
+		groups, hasTree, hasHash, err = GenStructStep(retain, hexKeys[i], hexKeys[i+1], hb, nil, data, groups, hasTree, hasHash, false)
+		require.NoError(t, err)
+	}
 	retained := NewInMemoryTrie(hb.root())
 	for _, leaf := range leaves {
 		got, found := retained.Get(leaf.key)
 		require.True(t, found, "key %x", leaf.key)
 		require.Equal(t, leaf.value.RawBytes(), got, "%T at key %x", leaf.value, leaf.key)
-	}
-}
-
-func TestRetainRootAfterEmbeddedExtension(t *testing.T) {
-	keys := [][]byte{{0x10, 0x00}, {0x10, 0x10}, {0x20, 0x00}}
-	leaf := &GenStructStepLeafData{Value: rlp.RlpSerializableBytes{0x99}}
-	hb := NewHashBuilder(false)
-	var groups, hasTree, hasHash []uint16
-	for i, key := range keys {
-		retain := retainNone
-		var next []byte
-		if i+1 < len(keys) {
-			next = nibblizeKey(keys[i+1], true)
-		} else {
-			retain = retainRoot
-		}
-		var err error
-		groups, hasTree, hasHash, err = GenStructStep(retain, nibblizeKey(key, true), next, hb, nil, leaf, groups, hasTree, hasHash, false)
-		require.NoError(t, err)
-	}
-
-	retained := NewInMemoryTrie(hb.root())
-	for _, key := range keys {
-		got, found := retained.Get(key)
-		require.True(t, found, "key %x", key)
-		require.Equal(t, leaf.Value.RawBytes(), got, "key %x", key)
 	}
 }
 
