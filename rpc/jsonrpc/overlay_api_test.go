@@ -669,6 +669,92 @@ func insertConstructorTx(t *testing.T, m *execmoduletester.ExecModuleTester, txn
 	return pack
 }
 
+func deployedCode(t *testing.T, m *execmoduletester.ExecModuleTester, address common.Address) hexutil.Bytes {
+	t.Helper()
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	code, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetCode(m.Ctx, address, &latest)
+	require.NoError(t, err)
+	return code
+}
+
+// originBalanceInitCode deploys the sender's balance and the endowment as its constructor saw them.
+var originBalanceInitCode = program.New().Op(vm.ORIGIN, vm.BALANCE).Push0().Op(vm.MSTORE, vm.SELFBALANCE).Push(32).Op(vm.MSTORE).Return(0, 64).Bytes()
+
+// Replaying a deployment with its own initcode returns the code it deployed: the replacement sees
+// the sender's balance after the original upfront fee, whatever the RPC gas allowance.
+func TestCallConstructorChargesOriginalFee(t *testing.T) {
+	const gasLimit = 100_000
+	factory := common.HexToAddress("0x2000")
+	// The factory deploys its calldata with the call value as endowment.
+	factoryCode := program.New().Op(vm.CALLDATASIZE).Push0().Push0().Op(vm.CALLDATACOPY, vm.CALLDATASIZE).Push0().Op(vm.CALLVALUE, vm.CREATE, vm.STOP).Bytes()
+	dynamicFee := func(to *common.Address, value uint64) *types.DynamicFeeTransaction {
+		return &types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{GasLimit: gasLimit, To: to, Value: *uint256.NewInt(value), Data: originBalanceInitCode},
+			ChainID:  *chain.TestChainOsakaConfig.ChainID, TipCap: *uint256.NewInt(1), FeeCap: *uint256.NewInt(10),
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		balance uint64
+		txn     types.Transaction
+		target  common.Address
+		left    uint64
+		value   uint64
+	}{
+		// A gas limit of 100,000 at 2 wei leaves 800,000 of the sender's 1,000,000 wei.
+		{"top-level", 1_000_000, types.NewContractCreation(0, new(uint256.Int), gasLimit, uint256.NewInt(2), originBalanceInitCode), types.CreateAddress(testAddr, 0), 800_000, 0},
+		{"factory", 1_000_000, types.NewTransaction(0, factory, new(uint256.Int), gasLimit, uint256.NewInt(2), originBalanceInitCode), types.CreateAddress(factory, 0), 800_000, 0},
+		// These senders hold exactly the fee cap, the value and the blob fee cap. The fee is
+		// charged at the effective gas price of 2 wei, and the blob gas at the blob base fee of 1 wei.
+		{"top-level dynamic fee", gasLimit*10 + 7, dynamicFee(nil, 7), types.CreateAddress(testAddr, 0), 800_000, 7},
+		{"factory dynamic fee", gasLimit*10 + 7, dynamicFee(&factory, 7), types.CreateAddress(factory, 0), 800_000, 7},
+		{"factory blob", gasLimit*10 + 3*params.GasPerBlob, &types.BlobTx{
+			DynamicFeeTransaction: *dynamicFee(&factory, 0), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{1}},
+		}, types.CreateAddress(factory, 0), 800_000 + 2*params.GasPerBlob, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newConstructorTestChain(t, types.GenesisAlloc{testAddr: {Balance: new(big.Int).SetUint64(tc.balance)}, factory: {Code: factoryCode}})
+			txn, err := types.SignTx(tc.txn, *types.LatestSigner(m.ChainConfig), testKey)
+			require.NoError(t, err)
+			pack := insertConstructorTx(t, m, txn)
+			require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][0].Status)
+			deployed := deployedCode(t, m, tc.target)
+			require.Equal(t, hexutil.Bytes(append(common.LeftPadBytes(uint256.NewInt(tc.left).Bytes(), 32), common.LeftPadBytes(uint256.NewInt(tc.value).Bytes(), 32)...)), deployed)
+
+			base := newBaseApiForTest(m)
+			ots := NewOtterscanAPI(base, m.DB, 25)
+			// The first allowance is below the gas limit.
+			for _, gasCap := range []uint64{90_000, 1_000_000, 0} {
+				api := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: gasCap}, ots)
+				result, err := api.CallConstructor(m.Ctx, tc.target, originBalanceInitCode)
+				require.NoError(t, err, "gas cap %d", gasCap)
+				require.Equal(t, &CreationCode{Code: &deployed}, result, "gas cap %d", gasCap)
+			}
+		})
+	}
+}
+
+func TestCallConstructorReturnsBalanceReadError(t *testing.T) {
+	m := newConstructorTestChain(t, nil)
+	txn, err := types.SignTx(types.NewContractCreation(0, new(uint256.Int), 100_000, uint256.NewInt(2), originBalanceInitCode), *types.LatestSigner(m.ChainConfig), testKey)
+	require.NoError(t, err)
+	insertConstructorTx(t, m, txn)
+	target := types.CreateAddress(testAddr, 0)
+	base := newBaseApiForTest(m)
+	ots := NewOtterscanAPI(base, m.DB, 25)
+	cfg := &rpccfg.OverlayApiConfig{GasCap: 1_000_000}
+	result, err := NewOverlayAPI(base, m.DB, cfg, ots).CallConstructor(m.Ctx, target, originBalanceInitCode)
+	require.NoError(t, err)
+	deployed := deployedCode(t, m, target)
+	require.Equal(t, &CreationCode{Code: &deployed}, result)
+
+	// A failed balance read is an error, not a null code. The creator lookup keeps the healthy db.
+	api := NewOverlayAPI(base, domainReadFailingDB{TemporalRoDB: m.DB, domain: kv.AccountsDomain}, cfg, ots)
+	result, err = api.CallConstructor(m.Ctx, target, originBalanceInitCode)
+	require.ErrorIs(t, err, errDomainRead)
+	require.Nil(t, result)
+}
+
 func TestCallConstructorFactoryRejectsFailedCreation(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -1355,7 +1441,7 @@ func TestFrameCallConstructorFeeAccounting(t *testing.T) {
 	cfg.BogotaTime = common.NewUint64(0)
 	sender, factory := common.HexToAddress("0x1000"), common.HexToAddress("0x2000")
 	const initialBalance = 1_000_000_000_000_000_000
-	initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
+	initCode := originBalanceInitCode
 	// Skipping the fee debit takes the revert branch before CREATE.
 	code := program.New().Push(sender).Op(vm.BALANCE).Push(initialBalance).Op(vm.EQ)
 	revertJump := code.Size()
@@ -1394,6 +1480,12 @@ func TestFrameCallConstructorFeeAccounting(t *testing.T) {
 	require.NotNil(t, result)
 	require.NotNil(t, result.Code)
 	require.Equal(t, hexutil.Bytes(want), *result.Code)
+
+	// The frame pays its fee once, as on chain.
+	deployed := deployedCode(t, m, types.CreateAddress(factory, 0))
+	result, err = api.CallConstructor(m.Ctx, types.CreateAddress(factory, 0), initCode)
+	require.NoError(t, err)
+	require.Equal(t, &CreationCode{Code: &deployed}, result)
 }
 
 func TestFrameCallConstructorAssertionRollback(t *testing.T) {
