@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/urfave/cli/v3"
@@ -637,4 +638,13 @@ func TestBlobArchiveWithSnapgenStartsOnDenebCoverage(t *testing.T) {
 	require.NoError(t, resolveAndStoreRetention(t.Context(), db, oldest, &cfg, chain, 15_660_000, dirs, log.New()))
 	require.True(t, cfg.SnapshotGenerationEnabled)
 	require.Zero(t, cfg.BlobsArchiveFromSlot)
+}
+
+func TestPrepareCaplinServiceStopsOnCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := clparams.CaplinConfig{NetworkId: clparams.NetworkType(chainspec.HoodiChainID)}
+	service, err := PrepareCaplinService(ctx, cfg, datadir.New(t.TempDir()))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, service)
 }
