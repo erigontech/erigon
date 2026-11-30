@@ -434,7 +434,7 @@ func TestTraceCallStructLoggerHaltedStep(t *testing.T) {
 				StructLogs []map[string]json.RawMessage `json:"structLogs"`
 			}
 			readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
-				return api.TraceCall(m.Ctx, call, &block, &tracersConfig.TraceConfig{StateOverrides: &overrides}, stream)
+				return api.TraceCall(m.Ctx, call, &block, &DebugTraceCallConfig{StateOverrides: &overrides}, stream)
 			})
 			require.Equal(t, depth == 1, trace.Failed)
 			var last map[string]json.RawMessage
