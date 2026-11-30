@@ -696,9 +696,33 @@ func TestProveKeepsAProofPastTheRequestsEnd(t *testing.T) {
 		<-p.linger
 		cancel()
 	}()
+	start := time.Now()
 	sig, err := cl.Prove(ctx, f.window())
 	require.NoError(t, err)
 	require.NotEmpty(t, sig)
+	// The wait for the close running out keeps the proof too: only the time
+	// shows the request's end ended it.
+	require.Less(t, time.Since(start), exchange/2)
+}
+
+// TestProveKeepsAProofTheProverLeavesOpen: a prover that never closes the
+// stream after its proof holds a live request for the wait for the close;
+// the proof, read whole, then stands.
+func TestProveKeepsAProofTheProverLeavesOpen(t *testing.T) {
+	defer func(d time.Duration) { exchange = d }(exchange)
+	exchange = 200 * time.Millisecond
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	p.linger = make(chan struct{})
+	cl := dial(t, serve(t, p), f)
+	sig, err := cl.Prove(t.Context(), f.window())
+	require.NoError(t, err)
+	require.NotEmpty(t, sig)
+	select {
+	case <-p.linger:
+	default:
+		t.Fatal("the prover never saw the client's half-close")
+	}
 }
 
 // long is a window of n blocks on f's anchor, each a copy of f's first block

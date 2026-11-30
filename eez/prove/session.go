@@ -619,7 +619,10 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 }
 
 // closeAfterProof reads the end of the stream a proof closes (control-RPC
-// SPEC §2) and returns the proof.
+// SPEC §2) and returns the proof. The Proof frame alone attests; closing
+// the stream is the prover's part, so a prover that never closes it, ended
+// by the request's end or an exchange's wait, leaves the proof standing for
+// the caller to verify.
 func (c *Client) closeAfterProof(ctx context.Context, a *attachment, w *Window, out outcome) (*provepb.Proof, error) {
 	s := c.sess
 	s.live = nil
@@ -633,8 +636,8 @@ func (c *Client) closeAfterProof(ctx context.Context, a *attachment, w *Window, 
 	r, err := a.stream.Recv()
 	switch {
 	case !t.Stop():
-		a.end(timeout)
-		return nil, a.ended()
+		c.log().Warn("[eez] prover kept the stream open past its proof, which stands", "event", "eez.prover_client.unclosed",
+			"from", w.From, "to", w.To, "within", exchange)
 	case err == nil:
 		c.sess = nil
 		return nil, fmt.Errorf("%w: %T after the proof", ErrReply, r.GetKind())
