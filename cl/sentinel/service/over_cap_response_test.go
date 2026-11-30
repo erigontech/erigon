@@ -39,7 +39,7 @@ import (
 
 // overCapRequest sends one request whose remote peer answers with response, and returns the banned peers, the remote
 // peer and the request error. The stub backend's MaxPeerCount is 1.
-func overCapRequest(t *testing.T, response []byte, maxResponseBytes uint64, active int, lostDuplicate *atomic.Bool) ([]peer.ID, peer.ID, error) {
+func overCapRequest(t *testing.T, requestTopic string, response []byte, maxResponseBytes uint64, active int, lostDuplicate *atomic.Bool) ([]peer.ID, peer.ID, error) {
 	t.Helper()
 	local, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)
@@ -48,8 +48,7 @@ func overCapRequest(t *testing.T, response []byte, maxResponseBytes uint64, acti
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, remote.Close()) })
 
-	topic := communication.BeaconBlocksByRangeProtocolV2
-	remote.SetStreamHandler(protocol.ID(topic), func(stream network.Stream) {
+	remote.SetStreamHandler(protocol.ID(communication.BeaconBlocksByRangeProtocolV2), func(stream network.Stream) {
 		defer stream.Close()
 		_, _ = io.Copy(io.Discard, stream)
 		_, _ = stream.Write(response)
@@ -61,7 +60,7 @@ func overCapRequest(t *testing.T, response []byte, maxResponseBytes uint64, acti
 		handler: httpreqresp.NewRequestHandler(local), banned: &banned, active: active, lostDuplicate: lostDuplicate,
 	}}
 	_, err = server.requestPeer(t.Context(), remote.ID(), &sentinelproto.RequestData{
-		Data: []byte("request"), Topic: topic, MaxResponseBytes: maxResponseBytes,
+		Data: []byte("request"), Topic: requestTopic, MaxResponseBytes: maxResponseBytes,
 	})
 	return banned, remote.ID(), err
 }
@@ -83,18 +82,21 @@ func TestOverCapResponseBansThePeer(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 
+	topic := communication.BeaconBlocksByRangeProtocolV2
 	for name, tc := range map[string]struct {
+		topic    string
 		response []byte
 		active   int
 	}{
-		"success below the peer limit":                    {response: tooLong},
-		"error below the peer limit":                      {response: errorBody.Bytes()},
-		"success at the peer limit with a duplicate loss": {response: tooLong, active: 1},
+		"success below the peer limit":                    {topic: topic, response: tooLong},
+		"error below the peer limit":                      {topic: topic, response: errorBody.Bytes()},
+		"success at the peer limit with a duplicate loss": {topic: topic, response: tooLong, active: 1},
+		"request offering several protocols":              {topic: topic + "," + communication.BeaconBlocksByRangeProtocolV1, response: tooLong},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lost := &atomic.Bool{}
 			lost.Store(true)
-			banned, remote, err := overCapRequest(t, tc.response, maxResponseBytes, tc.active, lost)
+			banned, remote, err := overCapRequest(t, tc.topic, tc.response, maxResponseBytes, tc.active, lost)
 			require.ErrorIs(t, err, httpreqresp.ErrResponseTooLarge)
 			require.Equal(t, []peer.ID{remote}, banned)
 			require.True(t, lost.Load(), "a ban does not use up the duplicate loss")
@@ -103,12 +105,19 @@ func TestOverCapResponseBansThePeer(t *testing.T) {
 }
 
 // A multi-chunk request without a budget gets the single-object cap, which does not bound its valid responses, so
-// a longer response does not ban the peer.
+// a longer response does not ban the peer. The negotiated protocol decides, also for a request that offers several.
 func TestOverCapResponseWithoutABudgetDoesNotBanThePeer(t *testing.T) {
 	response := append([]byte{byte(httpreqresp.ResponseCodeSuccess)}, make([]byte, 2<<20)...)
-	banned, _, err := overCapRequest(t, response, 0, 0, nil)
-	require.ErrorIs(t, err, httpreqresp.ErrResponseTooLarge)
-	require.Empty(t, banned)
+	for _, topic := range []string{
+		communication.BeaconBlocksByRangeProtocolV2,
+		communication.BeaconBlocksByRangeProtocolV2 + "," + communication.BeaconBlocksByRangeProtocolV1,
+	} {
+		t.Run(topic, func(t *testing.T) {
+			banned, _, err := overCapRequest(t, topic, response, 0, 0, nil)
+			require.ErrorIs(t, err, httpreqresp.ErrResponseTooLarge)
+			require.Empty(t, banned)
+		})
+	}
 }
 
 func TestCapBoundsValidResponsesOnlyForTheCallersBudget(t *testing.T) {
@@ -119,4 +128,6 @@ func TestCapBoundsValidResponsesOnlyForTheCallersBudget(t *testing.T) {
 	require.False(t, capBoundsValidResponses(multiChunk, 0), "no budget")
 	require.False(t, capBoundsValidResponses(multiChunk, ceiling+1), "budget above the local ceiling")
 	require.True(t, capBoundsValidResponses(communication.StatusProtocolV1, 0), "single object")
+	require.False(t, capBoundsValidResponses(multiChunk+","+communication.BeaconBlocksByRangeProtocolV1, 100), "not a negotiated protocol")
+	require.False(t, capBoundsValidResponses("/unknown/1", 100), "unknown protocol")
 }

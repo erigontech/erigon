@@ -220,11 +220,17 @@ func (s *SentinelServer) dropFailedRead(pid peer.ID, err error, capBoundsValidRe
 	s.dropFailedPeer(pid, err)
 }
 
-// capBoundsValidResponses reports whether the response cap of a request bounds all its valid responses. A
-// multi-chunk request without a budget, or with a budget above the local ceiling, gets a smaller cap.
-func capBoundsValidResponses(topic string, maxResponseBytes uint64) bool {
-	return !communication.IsMultiChunkProtocol(topic) ||
-		(maxResponseBytes > 0 && httpreqresp.MaxResponseBodySize(topic, maxResponseBytes) == maxResponseBytes)
+// capBoundsValidResponses reports whether the response cap bounds all valid responses of the negotiated protocol,
+// as the reqresp handler sizes the cap by it. A multi-chunk request without a budget, or with a budget above the
+// local ceiling, gets a smaller cap, and an unknown protocol gets the single-object cap.
+func capBoundsValidResponses(negotiatedTopic string, maxResponseBytes uint64) bool {
+	for _, p := range communication.AllProtocols {
+		if p.ID == negotiatedTopic {
+			return !p.MultiChunk ||
+				(maxResponseBytes > 0 && httpreqresp.MaxResponseBodySize(negotiatedTopic, maxResponseBytes) == maxResponseBytes)
+		}
+	}
+	return false
 }
 
 func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sentinelproto.RequestData) (*sentinelproto.ResponseData, error) {
@@ -302,7 +308,7 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			s.dropFailedRead(pid, err, capBoundsValidResponses(req.Topic, req.MaxResponseBytes))
+			s.dropFailedRead(pid, err, capBoundsValidResponses(resp.Header.Get("REQRESP-TOPIC"), req.MaxResponseBytes))
 			return nil, err
 		}
 		peerErr := &PeerResponseError{
@@ -323,7 +329,7 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 		}
 		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status.
 		if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
-			s.dropFailedRead(pid, err, capBoundsValidResponses(req.Topic, req.MaxResponseBytes))
+			s.dropFailedRead(pid, err, capBoundsValidResponses(resp.Header.Get("REQRESP-TOPIC"), req.MaxResponseBytes))
 		}
 		return nil, err
 	}
