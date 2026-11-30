@@ -151,6 +151,14 @@ with silent regime-coverage loss.`,
 			}
 		}
 		if perStepFile == nil {
+			// Name the unwind that would create one, so the caller can act
+			// instead of waiting out a boundary that is hours away at chain
+			// cadence.
+			if step, ok := rebuildTargetStep(commitmentFiles); ok {
+				if bn, berr := blockAtStepEnd(step); berr == nil {
+					fmt.Printf("REBUILD_TARGET=%d\n", bn)
+				}
+			}
 			logger.Error("regime 3 unreachable: no commitment .kv file with width==1")
 			os.Exit(1)
 		}
@@ -262,6 +270,34 @@ type commitmentKV struct {
 }
 
 func (c commitmentKV) width() uint64 { return c.toStep - c.fromStep }
+
+// maxRebuildSteps caps a regime-3 rebuild. On hoodi a step is ~7.5k
+// blocks; past this the unwind costs more than the iteration it is
+// preparing for.
+const maxRebuildSteps = 8
+
+// rebuildTargetStep names the step to unwind to so that forward
+// re-execution leaves a width-1 commitment file behind. A bootstrap
+// whose files all arrive merged has no such file and cannot build one
+// at chain cadence, where a step takes hours. Unwinding into the
+// shallowest merged boundary trims it, and the rebuild then lays the
+// range down one step at a time.
+func rebuildTargetStep(files []commitmentKV) (uint64, bool) {
+	var target, frontier uint64
+	found := false
+	for _, f := range files {
+		if f.toStep > frontier {
+			frontier = f.toStep
+		}
+		if f.width() > 1 && (!found || f.fromStep > target) {
+			target, found = f.fromStep, true
+		}
+	}
+	if !found || frontier-target > maxRebuildSteps {
+		return 0, false
+	}
+	return target, true
+}
 
 func scanCommitmentKVFiles(domainDir string, stepSize uint64) ([]commitmentKV, error) {
 	entries, err := os.ReadDir(domainDir)

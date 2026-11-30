@@ -42,6 +42,11 @@ ITER="${ITER:-4}"
 DEPTHS="${DEPTHS:-}"
 # integration binary path — used by Phase 3.5 to compute regime targets.
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
+# Bounds for the regime-3 rebuild unwind (see
+# force_perstep_commitment_rebuild). The unwind is a handful of steps,
+# far shallower than any soak iteration, so these are safety nets.
+REBUILD_SETHEAD_TIMEOUT_SEC="${REBUILD_SETHEAD_TIMEOUT_SEC:-3600}"
+REBUILD_RECOVERY_TIMEOUT_SEC="${REBUILD_RECOVERY_TIMEOUT_SEC:-7200}"
 SYNC_TIMEOUT_SEC="${SYNC_TIMEOUT_SEC:-1800}"
 # Aggregator step size in txnums. Phase 5's disk-clean assertion needs
 # this to convert v4 raw-txnum filenames to step indices for the shared
@@ -94,6 +99,74 @@ eth_block_number() {
         "$RPC" | jq -r '.result // "null"'
 }
 hex_to_dec() { printf '%d\n' "$1"; }
+
+# force_perstep_commitment_rebuild <target_block>
+# A bootstrap whose commitment files all arrive merged has no per-step
+# file, and at chain cadence the node is hours from the next step
+# boundary that would build one. Unwinding into the shallowest merged
+# boundary trims it; forward re-execution then lays the range down one
+# step at a time. Returns non-zero if the node does not get back past
+# where it started.
+force_perstep_commitment_rebuild() {
+    local target=$1
+    local target_hex pre_head_hex pre_head op_id resp deadline remaining
+    local last_head stagnation
+    pre_head_hex=$(eth_block_number)
+    if [[ "$pre_head_hex" == "null" || -z "$pre_head_hex" ]]; then
+        echo "  rebuild: eth_blockNumber returned null"
+        return 1
+    fi
+    pre_head=$(hex_to_dec "$pre_head_hex")
+    if [[ $target -ge $pre_head ]]; then
+        echo "  rebuild: target $target is not below head $pre_head"
+        return 1
+    fi
+    target_hex=$(printf '0x%x' "$target")
+    op_id="regime3-rebuild-${target}"
+    echo "  rebuild: setHead $pre_head -> $target (depth $((pre_head - target)))"
+    deadline=$(( $(date +%s) + REBUILD_SETHEAD_TIMEOUT_SEC ))
+    while :; do
+        remaining=$(( deadline - $(date +%s) ))
+        [[ $remaining -le 0 ]] && break
+        # The op id makes the node own the unwind: re-issuing the same
+        # call re-attaches instead of starting a second one, so a reply
+        # lost to the write deadline costs a round trip, not the run.
+        resp=$(curl -s --max-time "$remaining" -X POST -H "Content-Type: application/json" \
+            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\"],\"id\":1}" \
+            "$RPC")
+        echo "$resp" | grep -q '"code":-32002' && continue
+        [[ -z "$resp" ]] && { sleep 5; continue; }
+        break
+    done
+    if echo "$resp" | grep -q '"error"'; then
+        echo "  rebuild: setHead refused — $resp"
+        return 1
+    fi
+    last_head=$target
+    stagnation=0
+    deadline=$(( $(date +%s) + REBUILD_RECOVERY_TIMEOUT_SEC ))
+    while [[ $(date +%s) -lt $deadline ]]; do
+        sleep 30
+        local now_hex now
+        now_hex=$(eth_block_number)
+        [[ "$now_hex" == "null" || -z "$now_hex" ]] && continue
+        now=$(hex_to_dec "$now_hex")
+        if [[ $now -gt $last_head ]]; then
+            stagnation=0
+        else
+            stagnation=$((stagnation + 1))
+            if [[ $stagnation -ge 10 ]]; then
+                echo "  rebuild: head stuck at $now for 5m"
+                return 1
+            fi
+        fi
+        last_head=$now
+        echo "  rebuild: head=$now (back to $pre_head)"
+        [[ $now -ge $pre_head ]] && return 0
+    done
+    echo "  rebuild: did not return to $pre_head within ${REBUILD_RECOVERY_TIMEOUT_SEC}s (reached $last_head)"
+    return 1
+}
 
 stage() {
     local msg="$1"
@@ -313,10 +386,11 @@ fi
 
 # Phase 3.5: compute DEPTHS from live file layout via `integration
 # regime-depths`. Requires all 4 regimes to be reachable — a per-step
-# commitment .kv file must exist for regime 3. Retire+merge is chain-
-# cadence-driven and may have consolidated the per-step file already;
-# in that case, wait for the next retire boundary to produce a fresh
-# per-step file. Hard cap 90 min (~1 hoodi step at cadence).
+# commitment .kv file must exist for regime 3. When the bootstrap set
+# has none, unwind into the shallowest merged boundary so forward
+# re-execution builds one; waiting cannot help, since at chain cadence
+# the next step boundary is hours away. The cap covers the case where
+# a retire is genuinely in flight.
 if [[ -z "$DEPTHS" ]]; then
     stage "Phase 3.5: compute DEPTHS from live commitment .kv file layout"
     if [[ ! -x "$INTEGRATION_BIN" ]]; then
@@ -329,6 +403,7 @@ if [[ -z "$DEPTHS" ]]; then
     RD_HARDCAP_SEC=${RD_HARDCAP_SEC:-5400}
     RD_POLL_SEC=${RD_POLL_SEC:-30}
     RD_ATTEMPT=0
+    RD_REBUILT=false
     while true; do
         RD_ATTEMPT=$((RD_ATTEMPT + 1))
         if "$INTEGRATION_BIN" regime-depths --datadir="$DATADIR" --chain=hoodi >"$RD_OUT" 2>&1; then
@@ -341,6 +416,22 @@ if [[ -z "$DEPTHS" ]]; then
             cat "$RD_OUT"
             rm -f "$RD_OUT"
             exit 1
+        fi
+        # Whether the bootstrap set ships a per-step commitment file is
+        # the producer's merge policy, not ours, and polling cannot
+        # change it. When regime-depths names an unwind that would build
+        # one, take it — once.
+        REBUILD_TARGET=$(grep -oE '^REBUILD_TARGET=[0-9]+' "$RD_OUT" | tail -1 | cut -d= -f2)
+        if [[ "$RD_REBUILT" == "false" && -n "$REBUILD_TARGET" ]]; then
+            RD_REBUILT=true
+            echo "  no per-step commitment file in the bootstrap set — forcing one via setHead to $REBUILD_TARGET"
+            if ! force_perstep_commitment_rebuild "$REBUILD_TARGET"; then
+                echo "FAIL: could not rebuild a per-step commitment file for regime 3"
+                cat "$RD_OUT"
+                rm -f "$RD_OUT"
+                exit 1
+            fi
+            continue
         fi
         ELAPSED=$(( $(date +%s) - RD_START ))
         if [[ $ELAPSED -ge $RD_HARDCAP_SEC ]]; then
