@@ -73,10 +73,7 @@ fi
 # Ctrl-C / SIGTERM) so a leftover .tmp doesn't accumulate across runs.
 tar_path=""
 out_dir=""
-# Concurrent runs use isolated .tmp.$$ staging directories, so the trap
-# can only clean up paths the shell has assigned. Each iteration's $tmp is
-# removed via the mv or by the next iteration's rm -rf $tmp.
-trap 'rm -f "${tar_path}.tmp" 2>/dev/null' EXIT
+trap 'rm -f "${tar_path}.tmp.$$" 2>/dev/null' EXIT
 
 # ensure_tarball NAME URL WANT: download & verify $tar_path unless it already
 # matches WANT.
@@ -89,15 +86,15 @@ ensure_tarball() {
 	# Ride out transient upstream 5xx (release CDN) with exponential backoff over a 5-min window.
 	curl -fsSL --retry 10 --retry-all-errors --retry-delay 0 \
 		--retry-max-time 300 --connect-timeout 30 \
-		-o "$tar_path.tmp" "$2"
+		-o "$tar_path.tmp.$$" "$2"
 	local got
-	got=$(sha256 "$tar_path.tmp")
+	got=$(sha256 "$tar_path.tmp.$$")
 	if [[ "$got" != "$3" ]]; then
-		rm -f "$tar_path.tmp"
+		rm -f "$tar_path.tmp.$$"
 		echo "test-fixtures: $1: sha256 mismatch — want $3 got $got" >&2
 		exit 1
 	fi
-	mv "$tar_path.tmp" "$tar_path"
+	mv "$tar_path.tmp.$$" "$tar_path"
 }
 
 while IFS=$'\t' read -r name url want; do
@@ -128,7 +125,7 @@ while IFS=$'\t' read -r name url want; do
 	if mkdir "$lock_dir" 2>/dev/null; then
 		# We hold the lock, extract
 		tmp="$out_dir.tmp.$$"
-		trap "rm -rf '$lock_dir' '$tmp' 2>/dev/null" EXIT
+		trap 'rm -rf "$lock_dir" "$tmp" "${tar_path}.tmp.$$" 2>/dev/null' EXIT
 		echo "$name: extracting"
 		rm -rf "$tmp" "$out_dir"
 		mkdir -p "$tmp"
@@ -136,12 +133,12 @@ while IFS=$'\t' read -r name url want; do
 		echo "$want" > "$tmp/.sha256"
 		mv "$tmp" "$out_dir"
 		rmdir "$lock_dir"
-		trap 'rm -f "${tar_path}.tmp" 2>/dev/null' EXIT
+		trap 'rm -f "${tar_path}.tmp.$$" 2>/dev/null' EXIT
 		echo "$name: ok"
 	else
 		# Another process holds the lock, wait for it
 		echo "$name: waiting for concurrent extraction"
-		for i in {1..120}; do
+		for _ in {1..120}; do
 			[[ -d "$lock_dir" ]] || break
 			sleep 0.5
 		done
