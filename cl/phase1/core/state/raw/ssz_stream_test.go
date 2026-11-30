@@ -41,9 +41,12 @@ func newFakeField(data ...byte) *fakeField { return &fakeField{data: data, decla
 
 func (f *fakeField) EncodeSSZ(dst []byte) ([]byte, error) { return append(dst, f.data...), nil }
 func (f *fakeField) EncodingSizeSSZ() int                 { return f.declared }
-func (f *fakeField) DecodeSSZ(buf []byte, _ int) error    { f.data = bytes.Clone(buf); return nil }
-func (f *fakeField) Static() bool                         { return false }
-func (f *fakeField) Clone() clonable.Clonable             { return &fakeField{} }
+func (f *fakeField) DecodeSSZ(buf []byte, _ int) error {
+	f.data, f.declared = bytes.Clone(buf), len(buf)
+	return nil
+}
+func (f *fakeField) Static() bool             { return false }
+func (f *fakeField) Clone() clonable.Clonable { return &fakeField{} }
 
 const testValidatorLimit = 1 << 10
 
@@ -250,6 +253,77 @@ func TestBeaconStateStreamMatchesSSZ(t *testing.T) {
 			require.Equal(t, wantRoot, gotRoot)
 
 			require.Error(t, New(&clparams.MainnetBeaconConfig).DecodeCanonicalSSZFrom(bytes.NewReader(want[:len(want)-1]), len(want), int(version)))
+		})
+	}
+}
+
+// spliceDynamicField encodes state, replaces the bytes of the dynamic field target and moves the later offsets.
+func spliceDynamicField(t *testing.T, state *BeaconState, target any, content func(old []byte) []byte) []byte {
+	t.Helper()
+	enc, err := state.EncodeSSZ(nil)
+	require.NoError(t, err)
+	var offsetAt []int
+	index, position := -1, 0
+	for _, element := range state.getSchema() {
+		size, err := fixedPartSize([]any{element})
+		require.NoError(t, err)
+		if obj, ok := element.(ssz2.SizedObjectSSZ); ok && !obj.Static() {
+			if element == target {
+				index = len(offsetAt)
+			}
+			offsetAt = append(offsetAt, position)
+		}
+		position += size
+	}
+	require.NotEqual(t, -1, index, "target is not a dynamic field of the state")
+	offset := func(i int) int {
+		if i == len(offsetAt) {
+			return len(enc)
+		}
+		return int(binary.LittleEndian.Uint32(enc[offsetAt[i]:]))
+	}
+	start, end := offset(index), offset(index+1)
+	field := content(bytes.Clone(enc[start:end]))
+	out := append(append(bytes.Clone(enc[:start]), field...), enc[end:]...)
+	for i := index + 1; i < len(offsetAt); i++ {
+		binary.LittleEndian.PutUint32(out[offsetAt[i]:], uint32(offset(i)+len(field)-(end-start)))
+	}
+	return out
+}
+
+func TestDecodeCanonicalSSZFromRejectsMalformedNestedFields(t *testing.T) {
+	appendBytes := func(extra []byte) func([]byte) []byte {
+		return func(old []byte) []byte { return append(old, extra...) }
+	}
+	replace := func(content ...byte) func([]byte) []byte {
+		return func([]byte) []byte { return content }
+	}
+	bid := func(s *BeaconState) any { return s.latestExecutionPayloadBid }
+	// The test bid has no commitments, so it is all fixed part; the commitments offset precedes ExecutionRequestsRoot.
+	padBid := func(old []byte) []byte {
+		padded := append(append(old[:len(old):len(old)], 0), old[len(old):]...)
+		binary.LittleEndian.PutUint32(padded[len(old)-32-4:], uint32(len(old)+1))
+		return padded
+	}
+	attestations := func(s *BeaconState) any { return s.previousEpochAttestations }
+	header := func(s *BeaconState) any { return s.latestExecutionPayloadHeader }
+	cases := []struct {
+		name    string
+		version clparams.StateVersion
+		field   func(*BeaconState) any
+		content func([]byte) []byte
+	}{
+		{"padded Gloas bid", clparams.GloasVersion, bid, padBid},
+		{"1-byte attestation list", clparams.Phase0Version, attestations, replace(4)},
+		{"2-byte attestation list", clparams.Phase0Version, attestations, replace(4, 0)},
+		{"3-byte attestation list", clparams.Phase0Version, attestations, replace(4, 0, 0)},
+		{"33-byte header extra data", clparams.BellatrixVersion, header, appendBytes(make([]byte, 33))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newTestState(tc.version)
+			buf := spliceDynamicField(t, state, tc.field(state), tc.content)
+			require.Error(t, New(&clparams.MainnetBeaconConfig).DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(tc.version)))
 		})
 	}
 }

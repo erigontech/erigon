@@ -443,3 +443,64 @@ func TestDumpBeaconStateObservesTheEncodedSize(t *testing.T) {
 	require.Equal(t, uint64(1), countAfter-countBefore)
 	require.Equal(t, float64(anchor.EncodingSizeSSZ()), sumAfter-sumBefore)
 }
+
+// pruneOnRenameFs runs prune just before the state file of root is published.
+type pruneOnRenameFs struct {
+	afero.Fs
+	root  common.Hash
+	prune func()
+}
+
+func (p *pruneOnRenameFs) Rename(oldname, newname string) error {
+	if newname == getBeaconStateFilename(p.root) {
+		p.prune()
+	}
+	return p.Fs.Rename(oldname, newname)
+}
+
+func newPruneTestGraph(fs afero.Fs, roots map[common.Hash]uint64) *forkGraphDisk {
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig, children: make(map[common.Hash]*validatedChildren)}
+	for root, slot := range roots {
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		block.Block.Slot = slot
+		f.blocks.Store(root, block)
+		f.headers.Store(root, &cltypes.BeaconBlockHeader{Slot: slot})
+	}
+	return f
+}
+
+func prunableState(t *testing.T, slot uint64) *state.CachingBeaconState {
+	t.Helper()
+	st := shareTestState(t)
+	require.NoError(t, st.SetSlot(slot))
+	st.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: slot})
+	return st
+}
+
+func TestPruneDuringStateDumpLeavesNoStateFile(t *testing.T) {
+	oldRoot, newRoot := common.Hash{1}, common.Hash{2}
+	fs := &pruneOnRenameFs{Fs: afero.NewMemMapFs(), root: oldRoot}
+	f := newPruneTestGraph(fs, map[common.Hash]uint64{oldRoot: 100, newRoot: 200})
+	require.NoError(t, afero.WriteFile(fs.Fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	fs.prune = func() { require.NoError(t, f.Prune(150)) }
+
+	require.NoError(t, f.DumpBeaconStateOnDisk(oldRoot, prunableState(t, 100), true))
+
+	exists, err := afero.Exists(fs.Fs, getBeaconStateFilename(oldRoot))
+	require.NoError(t, err)
+	require.False(t, exists, "a dump published the state file of a root pruned while it was written")
+}
+
+func TestDumpBeaconStateOnDiskAfterPruneLeavesNoStateFile(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	oldRoot, newRoot := common.Hash{1}, common.Hash{2}
+	f := newPruneTestGraph(fs, map[common.Hash]uint64{oldRoot: 100, newRoot: 200})
+	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	require.NoError(t, f.Prune(150))
+
+	require.NoError(t, f.DumpBeaconStateOnDisk(oldRoot, prunableState(t, 100), true))
+
+	exists, err := afero.Exists(fs, getBeaconStateFilename(oldRoot))
+	require.NoError(t, err)
+	require.False(t, exists, "a dump published the state file of a pruned root")
+}

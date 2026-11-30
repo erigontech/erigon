@@ -135,7 +135,7 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 }
 
 // unmarshalSSZFrom decodes exactly length bytes of canonical SSZ from r.
-// Offsets must be tight and every dynamic field must consume exactly its span.
+// Offsets must be tight and every dynamic field must consume and decode to exactly its span.
 func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -211,6 +211,9 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 		}
 		if err != nil {
 			return fmt.Errorf("dynamic element (sz:%d) %d/%T: %w", span, i, obj, err)
+		}
+		if size := obj.EncodingSizeSSZ(); size != span {
+			return fmt.Errorf("dynamic element %d/%T decoded to %d of %d bytes", i, obj, size, span)
 		}
 		if field.N != 0 {
 			return fmt.Errorf("dynamic element %d/%T left %d of %d bytes unread", i, obj, field.N, span)
