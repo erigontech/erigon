@@ -55,6 +55,7 @@ import (
 	"github.com/erigontech/erigon/db/compress"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/datadir/reset"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/datastruct/posidx"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -3896,7 +3897,7 @@ func duCaplinBytes(files []duFileInfo) int64 {
 }
 
 func duCollectCaplin(ctx context.Context, dirs datadir.Dirs, cc *chain.Config, chainName string, logger log.Logger, verbose bool) (*antiquary.CaplinDuResult, error) {
-	indexDB, indexErr := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, logger)
+	indexDB, indexErr := reset.OpenCaplinDB(ctx, dirs.CaplinIndexing, logger)
 	if indexDB != nil {
 		defer indexDB.Close()
 	}
