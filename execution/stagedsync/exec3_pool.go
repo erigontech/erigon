@@ -26,6 +26,8 @@ type poolTask struct {
 	result     *exec.TxResult
 	reruns     int
 
+	noop    bool
+
 	mu      sync.Mutex
 	parked  bool
 	pending bool
@@ -65,6 +67,11 @@ type taskPool struct {
 	queue  taskHeap
 	closed bool
 }
+
+// stpxX2 names the part a bound probe runs twice: val (spine validateNow), fee (calcFees), hnd (pool handoff). Probe only.
+var stpxX2 = dbg.EnvString("STPX_X2", "non")
+
+var stpxNoopResult = &exec.TxResult{}
 
 // Test hooks; nil in production.
 var (
@@ -116,6 +123,10 @@ func (p *taskPool) workerLoop(wk *poolWorker) {
 		}
 	}()
 	for pt := p.pop(); pt != nil; pt = p.pop() {
+		if pt.noop {
+			pt.send(p, stpxNoopResult)
+			continue
+		}
 		pt.step(p, wk)
 		wk.w.PublishReadMetrics()
 	}
@@ -143,6 +154,9 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *taskVersion) {
 	pt := &poolTask{be: be, tv: tv, next: psRun}
 	be.poolTasks[tv.index] = pt
+	if stpxX2 == "hnd" {
+		pe.pool.push(&poolTask{be: be, tv: tv, noop: true})
+	}
 	pe.pool.push(pt)
 }
 

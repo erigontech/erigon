@@ -1592,6 +1592,9 @@ func (pe *parallelExecutor) scheduleNextPending() error {
 // processSingleResult routes one worker result to its block executor's
 // nextResult.
 func (pe *parallelExecutor) processSingleResult(ctx context.Context, applyTx kv.TemporalTx, txResult *exec.TxResult) (*blockResult, error) {
+	if txResult == stpxNoopResult {
+		return nil, nil
+	}
 	pe.RLock()
 	blockExecutor, ok := pe.blockExecutors[txResult.Version().BlockNum]
 	pe.RUnlock()
@@ -2985,6 +2988,11 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				txResult.TxOut = ownedWrites
 			}
+			if stpxX2 == "fee" {
+				if _, err := txResult.calcFees(taskVer, be.versionMap, *stateReader, txTask.Rules()); err != nil {
+					return nil, err
+				}
+			}
 			tipWrites, err := txResult.calcFees(taskVer, be.versionMap, *stateReader, txTask.Rules())
 			if err != nil {
 				return nil, err
@@ -3197,6 +3205,13 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
+	if stpxX2 == "val" {
+		be.validateNow1(txIdx)
+	}
+	return be.validateNow1(txIdx)
+}
+
+func (be *blockExecutor) validateNow1(txIdx int) bool {
 	return be.versionMap.ValidateVersion(txIdx, be.blockIO,
 		func(rv, wv state.Version) state.VersionValidity {
 			if rv != wv {
