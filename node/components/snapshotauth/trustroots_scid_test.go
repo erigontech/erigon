@@ -87,11 +87,11 @@ func TestResolveTrustRoots_SCIDBecomesItsAuthorities(t *testing.T) {
 
 	later, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	entry, err := scid.AppendEntry(g.Doc, scid.EntryParams{
+	entry, err := scid.AppendEntry(t.Context(), g.Doc, scid.EntryParams{
 		UpdateKeys:    [][]byte{crypto.CompressPubkey(&next.PublicKey)},
 		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&later.PublicKey))},
 		Time:          time.Unix(1700001000, 0).UTC(),
-	}, next)
+	}, scid.LocalSigner(next))
 	require.NoError(t, err)
 
 	resolved, err := ResolveTrustRoots(roots, func(id string) ([]map[string]any, error) {
@@ -166,11 +166,11 @@ func TestTrustRootPin_SurvivesARotationBehindTheSCID(t *testing.T) {
 
 	later, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	entry, err := scid.AppendEntry(g.Doc, scid.EntryParams{
+	entry, err := scid.AppendEntry(t.Context(), g.Doc, scid.EntryParams{
 		UpdateKeys:    [][]byte{crypto.CompressPubkey(&next.PublicKey)},
 		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&later.PublicKey))},
 		Time:          time.Unix(1700001000, 0).UTC(),
-	}, next)
+	}, scid.LocalSigner(next))
 	require.NoError(t, err)
 	resolved, err := ResolveTrustRoots(roots, func(string) ([]map[string]any, error) {
 		return []map[string]any{g.Doc, entry}, nil

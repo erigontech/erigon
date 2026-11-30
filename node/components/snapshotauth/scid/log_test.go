@@ -67,11 +67,11 @@ func TestLog_RotationKeepsTheIdentityAndMovesTheAuthority(t *testing.T) {
 	_, thirdPub := keyPair(t)
 	g := genesisSignedBy(t, pub, nextPub)
 
-	rotated, err := AppendEntry(g.Doc, EntryParams{
+	rotated, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{KeyHash(thirdPub)},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, nextKey)
+	}, LocalSigner(nextKey))
 	require.NoError(t, err)
 
 	state, err := VerifyLog([]map[string]any{g.Doc, rotated})
@@ -88,11 +88,11 @@ func TestLog_AnEntryNamingAKeyThatWasNotPreCommittedIsRefused(t *testing.T) {
 	thiefKey, thiefPub := keyPair(t)
 	g := genesisSignedBy(t, pub, nextPub)
 
-	forged, err := AppendEntry(g.Doc, EntryParams{
+	forged, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{thiefPub},
 		NextKeyHashes: [][]byte{KeyHash(thiefPub)},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, thiefKey)
+	}, LocalSigner(thiefKey))
 	require.NoError(t, err, "minting it is possible; accepting it must not be")
 
 	_, err = VerifyLog([]map[string]any{g.Doc, forged})
@@ -105,11 +105,11 @@ func TestLog_AnEntrySignedByTheWrongKeyIsRefused(t *testing.T) {
 	otherKey, _ := keyPair(t)
 	g := genesisSignedBy(t, pub, nextPub)
 
-	entry, err := AppendEntry(g.Doc, EntryParams{
+	entry, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{KeyHash(nextPub)},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, otherKey)
+	}, LocalSigner(otherKey))
 	require.NoError(t, err)
 
 	_, err = VerifyLog([]map[string]any{g.Doc, entry})
@@ -121,11 +121,11 @@ func TestLog_ATamperedEntryIsRefused(t *testing.T) {
 	nextKey, nextPub := keyPair(t)
 	g := genesisSignedBy(t, pub, nextPub)
 
-	entry, err := AppendEntry(g.Doc, EntryParams{
+	entry, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{KeyHash(nextPub)},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, nextKey)
+	}, LocalSigner(nextKey))
 	require.NoError(t, err)
 	entry["versionTime"] = "2026-12-25T00:00:00Z"
 
@@ -142,15 +142,15 @@ func TestLog_DroppingAnEntryBreaksTheChain(t *testing.T) {
 	_, pub4 := keyPair(t)
 	g := genesisSignedBy(t, pub, pub2)
 
-	second, err := AppendEntry(g.Doc, EntryParams{
+	second, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys: [][]byte{pub2}, NextKeyHashes: [][]byte{KeyHash(pub3)},
 		Time: time.Unix(1764600000, 0).UTC(),
-	}, k2)
+	}, LocalSigner(k2))
 	require.NoError(t, err)
-	third, err := AppendEntry(second, EntryParams{
+	third, err := AppendEntry(t.Context(), second, EntryParams{
 		UpdateKeys: [][]byte{pub3}, NextKeyHashes: [][]byte{KeyHash(pub4)},
 		Time: time.Unix(1764700000, 0).UTC(),
-	}, k3)
+	}, LocalSigner(k3))
 	require.NoError(t, err)
 
 	_, err = VerifyLog([]map[string]any{g.Doc, third})
@@ -165,10 +165,10 @@ func TestLog_AuthoritiesAreAnsweredAtTheTimeAsked(t *testing.T) {
 	_, thirdPub := keyPair(t)
 	g := genesisSignedBy(t, pub, nextPub)
 
-	rotated, err := AppendEntry(g.Doc, EntryParams{
+	rotated, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys: [][]byte{nextPub}, NextKeyHashes: [][]byte{KeyHash(thirdPub)},
 		Time: time.Unix(1764600000, 0).UTC(),
-	}, nextKey)
+	}, LocalSigner(nextKey))
 	require.NoError(t, err)
 
 	state, err := VerifyLog([]map[string]any{g.Doc, rotated})

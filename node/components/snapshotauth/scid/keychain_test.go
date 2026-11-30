@@ -83,11 +83,11 @@ func TestKeychain_DrivesARotationThatVerifies(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rotated, err := AppendEntry(g.Doc, EntryParams{
+	rotated, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{crypto.CompressPubkey(&gen1.PublicKey)},
 		NextKeyHashes: [][]byte{KeyHash(crypto.CompressPubkey(&gen2.PublicKey))},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, gen1)
+	}, LocalSigner(gen1))
 	require.NoError(t, err)
 
 	state, err := VerifyLog([]map[string]any{g.Doc, rotated})

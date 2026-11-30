@@ -18,13 +18,13 @@ package snapshotauth
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
@@ -53,7 +53,7 @@ type NodeIdentityStore struct {
 // The log is authoritative, never the seed: after an org adopts a node its
 // own key is deliberately out of the authority set, and re-minting then would
 // discard the identity and every delegation issued to it.
-func (s NodeIdentityStore) LoadOrMint(seed []byte, nodeKeys [][]byte, now time.Time) (*NodeIdentity, error) {
+func (s NodeIdentityStore) LoadOrMint(ctx context.Context, ring scid.Keyring, nodeKeys [][]byte, now time.Time) (*NodeIdentity, error) {
 	primary, err := readLog(s.Path)
 	if err != nil {
 		return nil, err
@@ -75,7 +75,7 @@ func (s NodeIdentityStore) LoadOrMint(seed []byte, nodeKeys [][]byte, now time.T
 	case primary == nil && backup != nil:
 		primary = backup
 	case primary == nil && backup == nil:
-		primary, err = mintNodeIdentity(seed, nodeKeys, now)
+		primary, err = mintNodeIdentity(ctx, ring, nodeKeys, now)
 		if err != nil {
 			return nil, err
 		}
@@ -87,18 +87,18 @@ func (s NodeIdentityStore) LoadOrMint(seed []byte, nodeKeys [][]byte, now time.T
 	return primary, nil
 }
 
-func mintNodeIdentity(seed []byte, nodeKeys [][]byte, now time.Time) (*NodeIdentity, error) {
-	authority, err := scid.AuthorityKeyAt(seed, 0)
+func mintNodeIdentity(ctx context.Context, ring scid.Keyring, nodeKeys [][]byte, now time.Time) (*NodeIdentity, error) {
+	authority, err := ring.At(ctx, 0)
 	if err != nil {
 		return nil, err
 	}
-	successor, err := scid.AuthorityKeyAt(seed, 1)
+	successor, err := ring.At(ctx, 1)
 	if err != nil {
 		return nil, err
 	}
 	g, err := scid.NewNodeGenesis(scid.NodeParams{
-		UpdateKeys:    [][]byte{crypto.CompressPubkey(&authority.PublicKey)},
-		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&successor.PublicKey))},
+		UpdateKeys:    [][]byte{authority.PublicKey()},
+		NextKeyHashes: [][]byte{scid.KeyHash(successor.PublicKey())},
 		NodeKeys:      nodeKeys,
 		Time:          now,
 	})
@@ -155,22 +155,24 @@ func (s NodeIdentityStore) write(id *NodeIdentity) error {
 		if path == "" {
 			continue
 		}
-		if err := writeLog(path, raw); err != nil {
+		if err := writeMirrored(path, raw); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeLog(path string, raw []byte) error {
+// writeMirrored writes one of a file's copies, leaving it alone when the
+// bytes already match so a restart does not churn the disk.
+func writeMirrored(path string, raw []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return fmt.Errorf("node identity dir for %s: %w", path, err)
+		return fmt.Errorf("dir for %s: %w", path, err)
 	}
 	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, raw) {
 		return nil
 	}
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		return fmt.Errorf("writing node identity %s: %w", path, err)
+		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	return nil
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 func storeIn(t *testing.T) NodeIdentityStore {
@@ -52,7 +53,7 @@ func nodeKeySet() [][]byte {
 
 func mintAt(t *testing.T, s NodeIdentityStore, seed []byte) *NodeIdentity {
 	t.Helper()
-	id, err := s.LoadOrMint(seed, nodeKeySet(), time.Unix(1764500000, 0).UTC())
+	id, err := s.LoadOrMint(t.Context(), scid.SeedKeyring{Seed: seed}, nodeKeySet(), time.Unix(1764500000, 0).UTC())
 	require.NoError(t, err)
 	return id
 }
@@ -113,7 +114,7 @@ func TestNodeIdentity_CorruptLogIsAnErrorNotAFreshIdentity(t *testing.T) {
 	mintAt(t, s, seedOf(0x11))
 	require.NoError(t, os.WriteFile(s.Path, []byte("{not a log"), 0o600))
 
-	_, err := s.LoadOrMint(seedOf(0x11), nodeKeySet(), time.Unix(1764500000, 0).UTC())
+	_, err := s.LoadOrMint(t.Context(), scid.SeedKeyring{Seed: seedOf(0x11)}, nodeKeySet(), time.Unix(1764500000, 0).UTC())
 	require.Error(t, err, "silently minting a new identity would lose every delegation")
 }
 
@@ -126,7 +127,7 @@ func TestNodeIdentity_TamperedLogIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(s.Path, append(raw[:len(raw)-1], ' '), 0o600))
 
-	_, err = s.LoadOrMint(seedOf(0x11), nodeKeySet(), time.Unix(1764500000, 0).UTC())
+	_, err = s.LoadOrMint(t.Context(), scid.SeedKeyring{Seed: seedOf(0x11)}, nodeKeySet(), time.Unix(1764500000, 0).UTC())
 	require.Error(t, err)
 }
 
@@ -143,7 +144,7 @@ func TestNodeIdentity_DivergedCopiesAreRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(s.BackupPath, raw, 0o600))
 
-	_, err = s.LoadOrMint(seedOf(0x11), nodeKeySet(), time.Unix(1764500000, 0).UTC())
+	_, err = s.LoadOrMint(t.Context(), scid.SeedKeyring{Seed: seedOf(0x11)}, nodeKeySet(), time.Unix(1764500000, 0).UTC())
 	require.Error(t, err, "two different identities, no safe pick")
 	require.NotEmpty(t, stranger.SCID)
 }
@@ -152,7 +153,7 @@ func TestNodeIdentity_NoBackupConfiguredStillWorks(t *testing.T) {
 	dir := t.TempDir()
 	s := NodeIdentityStore{Path: filepath.Join(dir, "snapshot-identity.json")}
 
-	id, err := s.LoadOrMint(seedOf(0x11), nodeKeySet(), time.Unix(1764500000, 0).UTC())
+	id, err := s.LoadOrMint(t.Context(), scid.SeedKeyring{Seed: seedOf(0x11)}, nodeKeySet(), time.Unix(1764500000, 0).UTC())
 	require.NoError(t, err)
 	require.NotEmpty(t, id.SCID)
 }

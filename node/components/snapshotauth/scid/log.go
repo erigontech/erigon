@@ -17,7 +17,7 @@
 package scid
 
 import (
-	"crypto/ecdsa"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -65,7 +65,7 @@ func KeyHash(pub []byte) []byte {
 // Minting an entry is always possible; whether it is accepted is VerifyLog's
 // question, and the two are deliberately separate so a test can present a
 // forgery.
-func AppendEntry(prev map[string]any, p EntryParams, signer *ecdsa.PrivateKey) (map[string]any, error) {
+func AppendEntry(ctx context.Context, prev map[string]any, p EntryParams, signer Signer) (map[string]any, error) {
 	if len(p.UpdateKeys) == 0 {
 		return nil, fmt.Errorf("log entry: no authority named")
 	}
@@ -110,7 +110,7 @@ func AppendEntry(prev map[string]any, p EntryParams, signer *ecdsa.PrivateKey) (
 	if err != nil {
 		return nil, err
 	}
-	sig, err := crypto.Sign(digest, signer)
+	sig, err := signer.Sign(ctx, digest)
 	if err != nil {
 		return nil, err
 	}
@@ -259,14 +259,19 @@ func verifyEntry(entry, prev map[string]any, prevNext [][]byte, pos int) error {
 	if err != nil {
 		return fmt.Errorf("log entry %d: %w", pos, err)
 	}
-	pub, err := crypto.SigToPub(digest, sig)
-	if err != nil {
-		return fmt.Errorf("log entry %d: %w", pos, err)
+	// Check against the keys the entry already names rather than recovering
+	// the signer: a signer holding its key elsewhere returns a plain
+	// signature with no recovery id, and recovery would make every such
+	// signature unverifiable.
+	if len(sig) < 64 {
+		return fmt.Errorf("log entry %d: signature is %d bytes", pos, len(sig))
 	}
-	if !containsKey(keys, crypto.CompressPubkey(pub)) {
-		return fmt.Errorf("log entry %d: signed by a key it does not name", pos)
+	for _, k := range keys {
+		if crypto.VerifySignature(k, digest, sig[:64]) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("log entry %d: signed by a key it does not name", pos)
 }
 
 func entryDigest(entry map[string]any) ([]byte, error) {

@@ -35,11 +35,11 @@ func rotatingRoot(t *testing.T, at time.Time) (ResolvedRoot, []byte, []byte) {
 	later, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	entry, err := scid.AppendEntry(g.Doc, scid.EntryParams{
+	entry, err := scid.AppendEntry(t.Context(), g.Doc, scid.EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&later.PublicKey))},
 		Time:          at,
-	}, next)
+	}, scid.LocalSigner(next))
 	require.NoError(t, err)
 
 	roots, err := ParseTrustRoots(g.DID)

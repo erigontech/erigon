@@ -164,11 +164,11 @@ func TestNodeLog_BindingSurvivesAnAuthorityRotation(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	after, err := AppendEntry(g.Doc, EntryParams{
+	after, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{KeyHash(mustPub(t))},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, next)
+	}, LocalSigner(next))
 	require.NoError(t, err)
 
 	state, err := VerifyLog([]map[string]any{g.Doc, after})
@@ -193,12 +193,12 @@ func TestNodeLog_BindingRotatesInOneEntry(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	after, err := AppendEntry(g.Doc, EntryParams{
+	after, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{KeyHash(mustPub(t))},
 		NodeKeys:      [][]byte{newHost},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, next)
+	}, LocalSigner(next))
 	require.NoError(t, err)
 
 	state, err := VerifyLog([]map[string]any{g.Doc, after})

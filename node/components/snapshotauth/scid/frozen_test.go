@@ -68,11 +68,11 @@ func TestFrozenKey_CanNeverBeExtended(t *testing.T) {
 	g, err := FrozenKey(pub)
 	require.NoError(t, err)
 
-	entry, err := AppendEntry(g.Doc, EntryParams{
+	entry, err := AppendEntry(t.Context(), g.Doc, EntryParams{
 		UpdateKeys:    [][]byte{nextPub},
 		NextKeyHashes: [][]byte{KeyHash(nextPub)},
 		Time:          time.Unix(1764600000, 0).UTC(),
-	}, key)
+	}, LocalSigner(key))
 	require.NoError(t, err, "minting it is possible; accepting it must not be")
 
 	_, err = VerifyLog([]map[string]any{g.Doc, entry})
