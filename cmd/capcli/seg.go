@@ -219,7 +219,9 @@ func caplinOldestStored(ctx context.Context, dirs datadir.Dirs, chainName string
 	return oldest, nil
 }
 
-func caplinGenesisState(ctx context.Context, dirs datadir.Dirs, chainName string, beaconConfig *clparams.BeaconChainConfig) (*state.CachingBeaconState, error) {
+var errGenesisDownload = errors.New("genesis state needs a download")
+
+func caplinGenesisState(ctx context.Context, dirs datadir.Dirs, chainName string, beaconConfig *clparams.BeaconChainConfig, download bool) (*state.CachingBeaconState, error) {
 	genesis := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	initialized, err := genesis.IsInitialized()
 	if err != nil {
@@ -247,11 +249,17 @@ func caplinGenesisState(ctx context.Context, dirs datadir.Dirs, chainName string
 	if chainName == networkname.Bloatnet {
 		networkID = chainspec.BloatnetNetworkID
 	}
+	if !initial_state.IsGenesisStateSupported(networkID) {
+		return nil, fmt.Errorf("no genesis state for chain %s", chainName)
+	}
+	if networkID == chainspec.HoodiChainID && !download {
+		return nil, errGenesisDownload
+	}
 	return initial_state.GetGenesisState(ctx, networkID)
 }
 
-func caplinCurrentSlotForDatadir(ctx context.Context, dirs datadir.Dirs, chainName string, beaconConfig *clparams.BeaconChainConfig) (uint64, error) {
-	genesisState, err := caplinGenesisState(ctx, dirs, chainName, beaconConfig)
+func caplinCurrentSlotForDatadir(ctx context.Context, dirs datadir.Dirs, chainName string, beaconConfig *clparams.BeaconChainConfig, download bool) (uint64, error) {
+	genesisState, err := caplinGenesisState(ctx, dirs, chainName, beaconConfig, download)
 	if err != nil {
 		return 0, err
 	}
@@ -312,19 +320,22 @@ func runCaplinRegimeShow(ctx context.Context, cmd *cli.Command) error {
 		if err != nil {
 			return err
 		}
-		currentSlot, err := caplinCurrentSlotForDatadir(ctx, dirs, chainName, beaconConfig)
-		if err != nil {
-			return err
-		}
-		floors, err := stored.Floors(beaconConfig, currentSlot)
-		if err != nil {
-			return err
-		}
+		currentSlot, err := caplinCurrentSlotForDatadir(ctx, dirs, chainName, beaconConfig, false)
 		fmt.Fprintf(writer, "stored regime %s\n", stored.Mode)
-		fmt.Fprintf(writer, "current slot %d\n", currentSlot)
-		fmt.Fprintf(writer, "floor blocks %s at slot %d\n", stored.Blocks, floors.Blocks)
-		fmt.Fprintf(writer, "floor sidecars %s at slot %d\n", stored.Sidecars, floors.Sidecars)
-		fmt.Fprintf(writer, "floor states %s at slot %d\n", stored.States, floors.States)
+		if errors.Is(err, errGenesisDownload) {
+			fmt.Fprintln(writer, "current slot unavailable")
+		} else if err != nil {
+			return err
+		} else {
+			floors, err := stored.Floors(beaconConfig, currentSlot)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(writer, "current slot %d\n", currentSlot)
+			fmt.Fprintf(writer, "floor blocks %s at slot %d\n", stored.Blocks, floors.Blocks)
+			fmt.Fprintf(writer, "floor sidecars %s at slot %d\n", stored.Sidecars, floors.Sidecars)
+			fmt.Fprintf(writer, "floor states %s at slot %d\n", stored.States, floors.States)
+		}
 		flags, exact, err := clparams.LegacyRetentionFlags(stored, beaconConfig)
 		if err != nil {
 			return err
@@ -395,7 +406,7 @@ func runCaplinRegimeSet(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	currentSlot, err := caplinCurrentSlotForDatadir(ctx, dirs, chainName, beaconConfig)
+	currentSlot, err := caplinCurrentSlotForDatadir(ctx, dirs, chainName, beaconConfig, true)
 	if err != nil {
 		return err
 	}

@@ -89,7 +89,7 @@ func TestCaplinRegimeSetUsesSharedHintAndPersistsFloors(t *testing.T) {
 	dirs := writeRegimeFixture(t, clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec})
 	output, err := runRegime(t, dirs, "set", "archive")
 	require.NoError(t, err)
-	currentSlot, err := caplinCurrentSlotForDatadir(t.Context(), dirs, "mainnet", &clparams.MainnetBeaconConfig)
+	currentSlot, err := caplinCurrentSlotForDatadir(t.Context(), dirs, "mainnet", &clparams.MainnetBeaconConfig, true)
 	require.NoError(t, err)
 	oldest := clparams.OldestStoredResult{Blocks: clparams.StoredSlot{Slot: 123, Holds: true}}
 	archive, err := (clparams.CaplinRetention{Mode: clparams.CaplinPruneModeArchive}).Normalize(&clparams.MainnetBeaconConfig)
@@ -434,4 +434,13 @@ func TestRegimeSetResetHintForPartialStateTables(t *testing.T) {
 	output, err := runRegime(t, dirs, "set", "archive")
 	require.NoError(t, err)
 	require.Contains(t, output, "capcli seg reset --datadir="+dirs.DataDir)
+}
+
+func TestRegimeShowWithoutGenesisDoesNotDownload(t *testing.T) {
+	dirs := writeRegimeFixture(t, clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec})
+	var buf bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &buf}
+	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "regime", "show", "--datadir", dirs.DataDir, "--chain", "hoodi"}))
+	require.Contains(t, buf.String(), "current slot unavailable\n")
+	require.NotContains(t, buf.String(), "floor ")
 }
