@@ -138,37 +138,47 @@ func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32
 		return nil, errors.Join(ErrTooBigList, fmt.Errorf("DecodeDynamicList: expected %d elements, got %d", _max, elementsNum))
 	}
 	objs := make([]T, elementsNum)
+	// Read and validate the whole offset table before decoding any element.
+	offsets := make([]uint32, elementsNum)
+	if elementsNum > 0 {
+		offsets[0] = currentOffset
+	}
+	for i := 1; i < int(elementsNum); i++ {
+		if len(buf[inPos:]) < 4 {
+			return nil, ErrLowBufferSize
+		}
+		offsets[i] = DecodeOffset(buf[inPos:])
+		inPos += 4
+	}
 	// Equal consecutive offsets are valid because variable-size elements may
 	// have empty encodings.
+	for i, offset := range offsets {
+		if int(offset) > len(buf) {
+			return nil, ErrOffsetPastEnd
+		}
+		if i > 0 && offset < offsets[i-1] {
+			return nil, ErrOffsetOrder
+		}
+	}
+	// Decode each element from its validated offset range.
 	for i := range objs {
 		endOffset := uint32(len(buf))
 		if i != len(objs)-1 {
-			if len(buf[inPos:]) < 4 {
-				return nil, ErrLowBufferSize
-			}
-			endOffset = DecodeOffset(buf[inPos:])
-		}
-		inPos += 4
-		if len(buf) < int(endOffset) {
-			return nil, ErrOffsetPastEnd
-		}
-		if endOffset < currentOffset {
-			return nil, ErrOffsetOrder
+			endOffset = offsets[i+1]
 		}
 		objs[i] = objs[i].Clone().(T)
 		var err error
 		switch {
 		case decode != nil:
-			err = decode(objs[i], buf[currentOffset:endOffset], version)
+			err = decode(objs[i], buf[offsets[i]:endOffset], version)
 		case strict:
-			err = decodeObjectStrict(objs[i], buf[currentOffset:endOffset], version)
+			err = decodeObjectStrict(objs[i], buf[offsets[i]:endOffset], version)
 		default:
-			err = objs[i].DecodeSSZ(buf[currentOffset:endOffset], version)
+			err = objs[i].DecodeSSZ(buf[offsets[i]:endOffset], version)
 		}
 		if err != nil {
 			return nil, err
 		}
-		currentOffset = endOffset
 	}
 	return objs, nil
 }

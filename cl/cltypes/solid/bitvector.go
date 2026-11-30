@@ -146,7 +146,7 @@ func (b *BitVector) validateBytes(buf []byte, bitCap int) error {
 	if len(buf) > expectedBytes {
 		return fmt.Errorf("%w: invalid bitvector byte length: %d > %d", ssz.ErrTrailingBytes, len(buf), expectedBytes)
 	}
-	if remainder := bitCap % 8; remainder != 0 && len(buf) > 0 {
+	if remainder := bitCap % 8; remainder != 0 {
 		if buf[len(buf)-1]&byte(0xff<<remainder) != 0 {
 			return ssz.ErrBitvectorPadding
 		}

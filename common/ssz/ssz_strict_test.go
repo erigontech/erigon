@@ -159,3 +159,46 @@ func TestDecodeDynamicListWithDecoderValidatesBeforeCallback(t *testing.T) {
 		})
 	}
 }
+
+var errRefuseNonEmpty = errors.New("test element refuses non-empty body")
+
+type reviewListElement struct{}
+
+func (reviewListElement) Clone() clonable.Clonable { return reviewListElement{} }
+func (reviewListElement) DecodeSSZ(buf []byte, _ int) error {
+	if len(buf) != 0 {
+		return errRefuseNonEmpty
+	}
+	return nil
+}
+
+// Alex's first test: offset table [12, 32, 28] with an element that refuses non-empty.
+// Expects ErrOffsetOrder (offsets 32 > 28), but gets errRefuseNonEmpty from the first element.
+func TestReviewDynamicListChecksOffsetTableBeforeBodies(t *testing.T) {
+	// 12 bytes offset table: 3 elements * 4 bytes
+	// First element: bytes 12..32 (20 bytes, non-empty → will fail decode)
+	// Second element: bytes 32..28 (order violation)
+	input := []byte{
+		12, 0, 0, 0, // offset[0] = 12
+		32, 0, 0, 0, // offset[1] = 32
+		28, 0, 0, 0, // offset[2] = 28 (< 32, order violation)
+		// 20 bytes of data for first element
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+	}
+	_, err := DecodeDynamicListStrict[reviewListElement](input, 0, uint32(len(input)), 10, 0)
+	require.ErrorIs(t, err, ErrOffsetOrder, "should catch offset order before decoding first element")
+}
+
+// Alex's second test: offset past end, but in the first table slot (which is read eagerly).
+// This one passes on main because the bad offset is the first one read.
+func TestReviewDynamicListChecksPastEndBeforeBodies(t *testing.T) {
+	// 2 elements: offsets [8, 64] in a 20-byte buffer
+	input := []byte{
+		8, 0, 0, 0, // offset[0] = 8
+		64, 0, 0, 0, // offset[1] = 64 (past end of 20-byte buffer)
+		// 12 bytes of data
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+	}
+	_, err := DecodeDynamicListStrict[reviewListElement](input, 0, uint32(len(input)), 10, 0)
+	require.ErrorIs(t, err, ErrOffsetPastEnd)
+}
