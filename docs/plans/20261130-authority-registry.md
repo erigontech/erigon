@@ -22,9 +22,107 @@ wrong. A reader outside the network cannot compute it at all.
 
 It is **not** a record of what was published, who holds which files, or which
 catalogue is canonical. Those are the manifest's job and the existing
-file-level quorum's job. §7 says why keeping them apart matters.
+file-level quorum's job. §8 says why keeping them apart matters.
 
-## 2. The circularity, and how it breaks
+## 2. This is an addition — the data is the floor
+
+> *"we should be able to get to a model that only needs the data — the trusted
+> source of that data ideally will be a live node on the chain."* — user,
+> 2026-11-30
+
+Snapshot files **are** the chain's history, and most of what they contain
+proves itself against consensus: headers chain by hash, bodies hash to the
+transactions and withdrawals roots in those headers, receipts to the receipts
+root, state domains to the state root through commitment. A node that follows
+the chain can check all of it with no attestation, no identity and no registry.
+
+So be clear about what the whole apparatus in this doc and its companion is
+for: **quorum is a proxy for verification you cannot afford, not a substitute
+for one you can.** It lets a node decide what to fetch *before* it is in a
+position to check it. Everything above the data is an optimisation on that
+decision:
+
+```
+data verified against the chain     the floor — a live node needs nothing else
+ + attestation  (this set is current)
+   + membership (who may attest)
+     + registry/service             so a reader without the chain can do the same
+```
+
+Each layer is removable by anyone who can afford the one below it. A live node
+following the chain sits on the floor; Otto and an external reader cannot, which
+is the entire reason the layers above exist.
+
+### 2.1 What the data cannot prove about itself
+
+Two things, and naming them says exactly what attestation is still for:
+
+- **Currency.** "Is this the latest published set?" No header answers that.
+- **Packaging.** Which infohash holds which files, and whether this bundle is
+  the one the publisher meant. The canonical binding is a torrent infohash,
+  which is packaging rather than content.
+
+Content is intrinsic; currency and packaging are social. Quorum earns its place
+on the second pair and should not be asked to stand in for the first.
+
+### 2.2 The consequence for trust roots
+
+**A trust root gates what you fetch, not what you believe.** Once content is
+verified against the chain, pinning the wrong root costs bandwidth, not
+correctness — the bad data fails verification and is discarded.
+
+⚠️ That is not how the tree behaves today: startup fails outright without
+`--snapshot.trust-roots`, which is correct *given* that nothing is verified
+intrinsically yet, and becomes wrong the moment it is. A node that will check
+everything it downloads against its own chain should be allowed to run with no
+trust root and no registry, paying in discarded downloads instead. Revisit that
+startup check when intrinsic verification lands, not before.
+
+### 2.3 A live node is the better authority, and can be asked
+
+Membership in a registry is a statement about *who someone is*. Following the
+chain is a statement about *what they can do*, and it is directly testable:
+ask a peer for something you already know, check the answer, weight the peer
+accordingly. That is how block sync has always treated peers, and it needs no
+identity at all.
+
+It does not replace the registry — a peer answering correctly now says nothing
+about what it will serve next, and an external reader cannot run the test at
+all. But where both are available, the testable one should win, and the
+registry should never be the only thing standing between a node and bad data.
+
+### 2.4 And a live node can be reached two ways
+
+The node that holds the chain does not have to be *your* node. The same
+answers reach a reader who has none:
+
+- **Proxied to a website.** An HTTPS front end over a live node, for Otto, an
+  explorer, a researcher — anyone who will never join the swarm. This is what
+  the resolver service in the identity doc's §9 actually is, and saying so
+  settles why it cannot lie: it is relaying bytes that check against the chain,
+  with a node behind it that can be challenged.
+- **Addressable over the network.** A participant finds a live node through
+  discovery and asks it directly, with no HTTPS in the path at all. Mostly
+  already true — a node advertising `chain-toml` in its ENR is advertising
+  that it serves this. What is missing is not the addressing; it is that the
+  answers are not yet checkable.
+
+Two properties fall out, and both matter more than the transports do.
+
+**A proxy must pass through the evidence, not the conclusion.** Serving
+checkable artefacts — the headers, the bundle, the log entries — makes the
+proxy a transport, and a reader that verifies locally never has to trust it.
+Serving derived answers — *"N is 7"*, *"this reached quorum"* — makes it an
+authority, and the entire design regresses to a party you must believe. The
+line is sharp and it is the only rule a proxy really has to follow.
+
+**Addressability is what makes censorship survivable.** A withholding proxy
+costs nothing if another node can be found and asked, which is why the
+website is a convenience with a fallback rather than a dependency. It also
+means a proxy needs no identity of its own: it is serving somebody else's
+verifiable data, so it never enters the registry and adds no trust surface.
+
+## 3. The circularity, and how it breaks
 
 Quorum needs the authorised set. If the authorised set is itself agreed by
 quorum, the definition eats itself.
@@ -43,7 +141,7 @@ does not outrank**:
 A reader with the trust roots and the log computes the authorised set at any
 time, offline, with no registry service and no chain. That is the whole design.
 
-## 3. Entries
+## 4. Entries
 
 An entry records an **admission or a removal**, not a snapshot of the set. The
 set at any point is the fold of entries up to it.
@@ -77,7 +175,7 @@ earlier than anyone noticed, the set needs to say *from when* it stopped
 counting, not merely that it stopped. A reader resolving a past catalogue then
 applies the set as the log says it stood at that catalogue's issuance.
 
-## 4. Dedup stays a read-time computation
+## 5. Dedup stays a read-time computation
 
 The registry records **admissions**, not the deduped count. Collapsing SCIDs
 whose authority sets intersect (identity doc §5.5) depends on the current state
@@ -93,7 +191,7 @@ N = |{ admitted SCIDs, effective at time T }  deduped by intersecting authority 
 Storing a precomputed N would go stale silently, which is the worst available
 failure for a denominator.
 
-## 5. Distribution
+## 6. Distribution
 
 Three surfaces, the same three the identity bundle uses (identity doc §8), for
 the same reasons:
@@ -114,7 +212,7 @@ can withhold entries but cannot forge one — the same "censor but not lie"
 property the resolver service relies on (identity doc §9.1). A reader detects
 withholding by hearing a longer head from any honest peer.
 
-## 6. Liveness, and the escape hatch
+## 7. Liveness, and the escape hatch
 
 If more than half the set becomes unavailable — keys lost, operators gone — no
 further entry can be signed and the registry freezes. This is the same failure
@@ -131,7 +229,7 @@ bootstrap. That is a real concentration of power and should be visible — a
 trust-root-signed entry is distinguishable from a quorum-signed one in the log,
 and a reader can apply its own policy to it.
 
-## 7. Two quorums, and they must not merge
+## 8. Two quorums, and they must not merge
 
 | | Membership quorum | Content quorum |
 |---|---|---|
@@ -146,7 +244,7 @@ vote change membership, or requiring a membership quorum per file — breaks bot
 membership would churn at file cadence, and a file would need a majority rather
 than the configured fraction.
 
-## 8. The chain is now optional even here
+## 9. The chain is now optional even here
 
 The identity doc's §4.4 reached for a chain contract because persistent SCIDs
 make one possible. A distributed log gets the same four benefits without one:
@@ -154,7 +252,7 @@ make one possible. A distributed log gets the same four benefits without one:
 | Wanted from a chain registry | Delivered by the log |
 |---|---|
 | public membership surface | the log is public and self-certifying |
-| countable denominator | §4 |
+| countable denominator | §5 |
 | revocation with a publication guarantee | a removal entry propagates like any other |
 | a cost to sybil | ⚠️ **not delivered** — see below |
 
@@ -169,7 +267,7 @@ A chain mirror remains available later as an additional publication surface,
 subject to the limit already recorded: the chain is the medium, not the
 authority.
 
-## 9. Open questions
+## 10. Open questions
 
 1. **Does an admitted identity vote immediately, or after a delay?** Immediate
    admission lets a majority admit enough members to carry the next change in
@@ -186,7 +284,7 @@ authority.
    trust roots have delegated to, or an explicit entry 0 listing them? The
    second is auditable; the first needs no ceremony.
 
-## 10. Build order
+## 11. Build order
 
 1. The log format, the fold to a set at time T, and verification from a pinned
    trust root. Offline, no network.
