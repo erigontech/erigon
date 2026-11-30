@@ -369,9 +369,9 @@ func TestGetDutiesProposerRecentFuluUsesEpochLookahead(t *testing.T) {
 	}
 	active := epochState.GetActiveValidatorsIndices(epoch)
 	require.Greater(t, len(active), 1)
-	replacementIndex := active[0]
+	replacementIndex := uint64(active[0])
 	if replacementIndex == lookahead.Get(0) {
-		replacementIndex = active[1]
+		replacementIndex = uint64(active[1])
 	}
 	lookahead.Set(0, replacementIndex)
 	newEpochState.SetProposerLookahead(lookahead)
@@ -422,7 +422,7 @@ func TestGetDutiesProposerRecentPreFuluUsesEpochState(t *testing.T) {
 			increaseProposerTestBalance(t, previousState)
 			active := previousState.GetActiveValidatorsIndices(epoch)
 			require.Greater(t, len(active), 3)
-			source, target := active[2], active[3]
+			source, target := uint64(active[2]), uint64(active[3])
 			require.NoError(t, previousState.SetExitEpochForValidatorAtIndex(int(source), epoch))
 			require.NoError(t, previousState.SetWithdrawableEpochForValidatorAtIndex(int(source), epoch+1))
 			for _, index := range []uint64{source, target} {
@@ -642,7 +642,7 @@ func increaseProposerTestBalance(t *testing.T, s *state.CachingBeaconState) uint
 	cfg := s.BeaconConfig()
 	active := s.GetActiveValidatorsIndices(state.Epoch(s) + 1)
 	require.Greater(t, len(active), 1)
-	target := active[1]
+	target := uint64(active[1])
 	require.NoError(t, s.SetWithdrawalCredentialForValidatorAtIndex(int(target), common.Hash{byte(cfg.CompoundingWithdrawalPrefix)}))
 	require.NoError(t, s.SetValidatorBalance(int(target), cfg.MaxEffectiveBalanceElectra))
 	return target
@@ -683,7 +683,7 @@ func TestGetDutiesProposerFuluEpochBounds(t *testing.T) {
 	require.NoError(t, err)
 	activeIndices := fuluHead.GetActiveValidatorsIndices(targetEpoch)
 	require.Greater(t, len(activeIndices), 2)
-	source, target := activeIndices[0], activeIndices[1]
+	source, target := uint64(activeIndices[0]), uint64(activeIndices[1])
 	require.NoError(t, fuluHead.SetExitEpochForValidatorAtIndex(int(source), headEpoch))
 	require.NoError(t, fuluHead.SetWithdrawableEpochForValidatorAtIndex(int(source), targetEpoch))
 	for _, index := range []uint64{source, target} {
