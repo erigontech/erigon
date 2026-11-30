@@ -54,6 +54,15 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 			err = fmt.Errorf("panic while decoding: %v", err2)
 		}
 	}()
+	fixedSize, dynamic := fixedPartSize(schema)
+	if len(buf) < fixedSize {
+		return ssz.ErrLowBufferSize
+	}
+	// Without variable-size fields, a canonical encoding is exactly the fixed section.
+	if strict && !dynamic && len(buf) != fixedSize {
+		return ssz.ErrTrailingBytes
+	}
+
 	position := 0
 	offsets := []int{}
 	dynamicObjs := []SizedObjectSSZ{}
@@ -61,32 +70,20 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 	for i, element := range schema {
 		switch obj := element.(type) {
 		case *uint64:
-			if len(buf) < position+8 {
-				return ssz.ErrLowBufferSize
-			}
 			*obj = binary.LittleEndian.Uint64(buf[position:])
 			position += 8
 		case []byte:
-			if len(buf) < position+len(obj) {
-				return ssz.ErrLowBufferSize
-			}
 			copy(obj, buf[position:])
 			position += len(obj)
 		case *bool:
-			if len(buf) < position+1 {
-				return ssz.ErrLowBufferSize
-			}
 			if strict && buf[position] > 1 {
-				return fmt.Errorf("invalid SSZ boolean value %d", buf[position])
+				return fmt.Errorf("%w: %d", ssz.ErrInvalidBool, buf[position])
 			}
 			*obj = buf[position] != 0
 			position += 1
 		case SizedObjectSSZ:
 			if obj.Static() {
 				size := obj.EncodingSizeSSZ()
-				if len(buf) < position+size {
-					return ssz.ErrLowBufferSize
-				}
 				if strict {
 					err = decodeObjectSSZStrict(obj, buf[position:position+size], version)
 				} else {
@@ -97,9 +94,6 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 				}
 				position += size
 			} else {
-				if len(buf) < position+4 {
-					return ssz.ErrLowBufferSize
-				}
 				offsets = append(offsets, int(binary.LittleEndian.Uint32(buf[position:])))
 				dynamicObjs = append(dynamicObjs, obj)
 				position += 4
@@ -111,11 +105,16 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 
 	// Canonical SSZ has no gap between the fixed and variable sections.
 	if strict && len(offsets) != 0 && offsets[0] != position {
-		return ssz.ErrBadOffset
+		return ssz.ErrFirstOffset
 	}
-	// Without variable-size fields, a canonical encoding is exactly the fixed section.
-	if strict && len(offsets) == 0 && position != len(buf) {
-		return ssz.ErrTrailingBytes
+	// The whole offset table is checked before any variable-size field is decoded.
+	for i, offset := range offsets {
+		if offset > len(buf) {
+			return ssz.ErrOffsetPastEnd
+		}
+		if i > 0 && offset < offsets[i-1] {
+			return ssz.ErrOffsetOrder
+		}
 	}
 
 	// Consecutive offsets delimit each variable-size field; the final field
@@ -124,12 +123,6 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 		endOffset := len(buf)
 		if i != len(dynamicObjs)-1 {
 			endOffset = offsets[i+1]
-		}
-		if offsets[i] > endOffset {
-			return ssz.ErrBadOffset
-		}
-		if len(buf) < endOffset {
-			return ssz.ErrLowBufferSize
 		}
 		if strict {
 			err = decodeObjectSSZStrict(obj, buf[offsets[i]:endOffset], version)
@@ -142,4 +135,27 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 	}
 
 	return
+}
+
+// fixedPartSize returns the size of the fixed section of schema, in which each
+// variable-size field takes a 4-byte offset, and whether schema has such a field.
+func fixedPartSize(schema []any) (size int, dynamic bool) {
+	for _, element := range schema {
+		switch obj := element.(type) {
+		case *uint64:
+			size += 8
+		case []byte:
+			size += len(obj)
+		case *bool:
+			size++
+		case SizedObjectSSZ:
+			if obj.Static() {
+				size += obj.EncodingSizeSSZ()
+			} else {
+				size += 4
+				dynamic = true
+			}
+		}
+	}
+	return size, dynamic
 }

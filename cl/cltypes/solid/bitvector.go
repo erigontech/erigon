@@ -140,12 +140,15 @@ func (b *BitVector) ValidateSize(bitCap int) error {
 
 func (b *BitVector) validateBytes(buf []byte, bitCap int) error {
 	expectedBytes := (bitCap + 7) / 8
-	if len(buf) != expectedBytes {
-		return fmt.Errorf("invalid bitvector byte length: %d != %d", len(buf), expectedBytes)
+	if len(buf) < expectedBytes {
+		return fmt.Errorf("%w: invalid bitvector byte length: %d < %d", ssz.ErrLowBufferSize, len(buf), expectedBytes)
+	}
+	if len(buf) > expectedBytes {
+		return fmt.Errorf("%w: invalid bitvector byte length: %d > %d", ssz.ErrTrailingBytes, len(buf), expectedBytes)
 	}
 	if remainder := bitCap % 8; remainder != 0 && len(buf) > 0 {
 		if buf[len(buf)-1]&byte(0xff<<remainder) != 0 {
-			return errors.New("invalid bitvector unused bits")
+			return ssz.ErrBitvectorPadding
 		}
 	}
 	return nil

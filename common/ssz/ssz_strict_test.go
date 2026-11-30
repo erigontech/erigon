@@ -65,9 +65,10 @@ func TestDecodeDynamicListStrictRejectsNonCanonicalOffsets(t *testing.T) {
 		wantErr error
 	}{
 		{name: "short offset", encoded: []byte{4}, wantErr: ErrLowBufferSize},
-		{name: "zero offset", encoded: []byte{0, 0, 0, 0}, wantErr: ErrBadOffset},
-		{name: "unaligned offset", encoded: []byte{5, 0, 0, 0, 0}, wantErr: ErrBadOffset},
-		{name: "offset past end", encoded: []byte{8, 0, 0, 0}, wantErr: ErrBadOffset},
+		{name: "zero offset", encoded: []byte{0, 0, 0, 0}, wantErr: ErrOffsetBelowTable},
+		{name: "offset inside the table", encoded: []byte{1, 0, 0, 0}, wantErr: ErrOffsetBelowTable},
+		{name: "unaligned offset", encoded: []byte{5, 0, 0, 0, 0}, wantErr: ErrOffsetUnaligned},
+		{name: "offset past end", encoded: []byte{8, 0, 0, 0}, wantErr: ErrOffsetPastEnd},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -134,8 +135,8 @@ func TestDecodeDynamicListWithDecoderValidatesBeforeCallback(t *testing.T) {
 		limit   uint64
 		want    error
 	}{
-		{"offset past end", []byte{8, 0, 0, 0}, 2, ErrBadOffset},
-		{"unaligned offset", []byte{5, 0, 0, 0, 0}, 2, ErrBadOffset},
+		{"offset past end", []byte{8, 0, 0, 0}, 2, ErrOffsetPastEnd},
+		{"unaligned offset", []byte{5, 0, 0, 0, 0}, 2, ErrOffsetUnaligned},
 		{"too many elements", []byte{4, 0, 0, 0}, 0, ErrTooBigList},
 		{"element error", []byte{4, 0, 0, 0}, 1, errStrictListTest},
 	} {

@@ -120,8 +120,13 @@ func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32
 			return nil, ErrLowBufferSize
 		}
 		currentOffset = DecodeOffset(buf)
-		if currentOffset == 0 || currentOffset%4 != 0 || currentOffset > uint32(len(buf)) {
-			return nil, ErrBadOffset
+		switch {
+		case currentOffset < 4:
+			return nil, ErrOffsetBelowTable
+		case currentOffset%4 != 0:
+			return nil, ErrOffsetUnaligned
+		case currentOffset > uint32(len(buf)):
+			return nil, ErrOffsetPastEnd
 		}
 		elementsNum = currentOffset / 4
 	} else if len(buf) >= 4 {
@@ -144,8 +149,11 @@ func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32
 			endOffset = DecodeOffset(buf[inPos:])
 		}
 		inPos += 4
-		if endOffset < currentOffset || len(buf) < int(endOffset) {
-			return nil, ErrBadOffset
+		if len(buf) < int(endOffset) {
+			return nil, ErrOffsetPastEnd
+		}
+		if endOffset < currentOffset {
+			return nil, ErrOffsetOrder
 		}
 		objs[i] = objs[i].Clone().(T)
 		var err error
