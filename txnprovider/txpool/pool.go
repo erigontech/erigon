@@ -1251,15 +1251,7 @@ func (p *TxPool) WarmupTxns(ctx context.Context, head common.Hash, height, gasBu
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		raw := selected.Txns[i]
-		if len(raw) == 0 || len(txn.GetBlobHashes()) != 0 {
-			buf.Reset()
-			if err := txn.MarshalBinary(&buf); err != nil {
-				return nil, err
-			}
-			raw = buf.Bytes()
-		}
-		privateTxn, err := types.DecodeTransaction(raw)
+		privateTxn, err := warmupCopy(txn, selected.Txns[i], &buf)
 		if err != nil {
 			return nil, err
 		}
@@ -1267,6 +1259,17 @@ func (p *TxPool) WarmupTxns(ctx context.Context, head common.Hash, height, gasBu
 		selected.ParsedTxn[i] = privateTxn
 	}
 	return selected.ParsedTxn, nil
+}
+
+func warmupCopy(txn types.Transaction, raw []byte, buf *bytes.Buffer) (types.Transaction, error) {
+	if len(raw) == 0 || len(txn.GetBlobHashes()) != 0 {
+		buf.Reset()
+		if err := txn.MarshalBinary(buf); err != nil {
+			return nil, err
+		}
+		raw = buf.Bytes()
+	}
+	return types.DecodeTransaction(raw)
 }
 
 func (p *TxPool) CountContent() (int, int, int) {

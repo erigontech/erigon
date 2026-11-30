@@ -1026,13 +1026,7 @@ func TestFrameIDHashMatchesWarmupCopyHash(t *testing.T) {
 			sender := make([]byte, 20)
 			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, sender, false, wrapped, nil)
 			require.NoError(t, err)
-			raw := encoded.Bytes()
-			if len(slot.Txn.GetBlobHashes()) != 0 {
-				var buf bytes.Buffer
-				require.NoError(t, slot.Txn.MarshalBinary(&buf))
-				raw = buf.Bytes()
-			}
-			private, err := types.DecodeTransaction(raw)
+			private, err := warmupCopy(slot.Txn, encoded.Bytes(), new(bytes.Buffer))
 			require.NoError(t, err)
 			require.Equal(t, common.Hash(slot.IDHash), private.Hash())
 		})
