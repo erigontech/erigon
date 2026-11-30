@@ -196,6 +196,8 @@ func TestBlobCellsAddIsBoundedAndReplaces(t *testing.T) {
 
 func TestAmsterdamValidationDoesNotAttachCells(t *testing.T) {
 	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Amsterdam")
+	batch, err := pool.prepareTxns(ctx, txns, nil)
+	require.NoError(t, err)
 	coreDB, cache := pool.chainDB()
 	coreTx, err := coreDB.BeginTemporalRo(ctx)
 	require.NoError(t, err)
@@ -206,8 +208,7 @@ func TestAmsterdamValidationDoesNotAttachCells(t *testing.T) {
 	pool.lock.Lock()
 	defer pool.lock.Unlock()
 	require.NoError(t, pool.senders.registerNewSenders(&txns, pool.logger))
-	batch := newAdmissionBatch(txns, nil)
-	require.NoError(t, pool.validateTxns(batch.txns, cacheView, make(blobCells)))
+	require.NoError(t, pool.validateTxns(&batch, cacheView))
 	require.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
 	for i, bundle := range batch.txns[0].txn.BlobBundles {
 		require.Nil(t, bundle.Cells, "validation attached cells for blob %d", i)
