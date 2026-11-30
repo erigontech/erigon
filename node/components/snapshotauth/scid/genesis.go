@@ -31,11 +31,30 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
+// DIDPrefix is the location-free spelling of an identity minted here. The
+// same identity also answers to did:webvh:<scid>:<host>, which adds a place
+// to fetch the log from without changing what the log says.
+const DIDPrefix = "did:scid:vh:1:"
+
 const (
 	placeholder = "{SCID}"
-	didPrefix   = "did:scid:vh:1:"
 	method      = "did:webvh:1.0"
 )
+
+// ParseDID returns the identifier inside a did:scid, and whether the string
+// was a well-formed one. An identifier is base58 over a sha256 digest, so a
+// string that decodes to any other length never named anything we minted.
+func ParseDID(did string) (string, bool) {
+	id, ok := strings.CutPrefix(did, DIDPrefix)
+	if !ok {
+		return "", false
+	}
+	raw, err := base58.Decode(id)
+	if err != nil || len(raw) != sha256.Size {
+		return "", false
+	}
+	return id, true
+}
 
 // ForkRef records the chain a forked chain came from. A fork shares history
 // with its parent, so their catalogues overlap; distinct identifiers are what
@@ -87,7 +106,7 @@ func NewChainGenesis(p GenesisParams) (*Genesis, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Genesis{SCID: id, DID: didPrefix + id, Doc: genesisDoc(p, id)}, nil
+	return &Genesis{SCID: id, DID: DIDPrefix + id, Doc: genesisDoc(p, id)}, nil
 }
 
 // ParseGenesis reads a genesis document from the bytes it arrived as.
@@ -115,7 +134,7 @@ func ParseGenesis(raw []byte) (*Genesis, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Genesis{SCID: id, DID: didPrefix + id, Doc: doc}, nil
+	return &Genesis{SCID: id, DID: DIDPrefix + id, Doc: doc}, nil
 }
 
 func refuseBareNumbers(v any, path string) error {
@@ -200,7 +219,7 @@ func genesisDoc(p GenesisParams, id string) map[string]any {
 			"portable":      true,
 		},
 		"state": map[string]any{
-			"id":    didPrefix + id,
+			"id":    DIDPrefix + id,
 			"chain": chain,
 		},
 	}

@@ -1202,6 +1202,13 @@ func New(
 				if len(roots) == 0 {
 					return nil, fmt.Errorf("snapshot trust roots %q name no root", trustSpec)
 				}
+				// A did:scid root names a log, not a key. Until something
+				// can fetch that log, refuse at startup rather than start
+				// and turn every peer away one by one.
+				roots, rerr = snapshotauth.ResolveTrustRoots(roots, nil)
+				if rerr != nil {
+					return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
+				}
 				if serr := mx.SetTrust(&manifestexchange.TrustConfig{
 					Verifier:             snapshotauth.NewVerifier(roots),
 					Fetcher:              backend.components.Downloader,

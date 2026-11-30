@@ -19,6 +19,7 @@ package snapshotauth
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"sort"
@@ -27,6 +28,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
@@ -43,6 +45,9 @@ var didKeySecp256k1Prefix = []byte{0xe7, 0x01}
 //   - "did:key:z..."            — a base58btc did:key carrying a
 //     secp256k1 pubkey; becomes a RootDID (the DID string is retained
 //     for diagnostics).
+//   - "did:scid:vh:1:..."       — an append-only log; becomes a
+//     RootSCID, which authorises nothing until ResolveTrustRoots
+//     expands it into the authorities the log names.
 //   - 66 hex chars               — a raw 33-byte compressed secp256k1
 //     pubkey; becomes a RootENR.
 //
@@ -66,6 +71,12 @@ func ParseTrustRoots(spec string) ([]TrustRoot, error) {
 
 func parseTrustRoot(elem string) (TrustRoot, error) {
 	switch {
+	case strings.HasPrefix(elem, scid.DIDPrefix):
+		id, ok := scid.ParseDID(elem)
+		if !ok {
+			return TrustRoot{}, fmt.Errorf("did:scid does not carry a base58 sha256 identifier")
+		}
+		return TrustRoot{Kind: RootSCID, DID: elem, SCID: id}, nil
 	case strings.HasPrefix(elem, "did:web:"):
 		return TrustRoot{}, fmt.Errorf("did:web trust roots are not yet supported")
 	case strings.HasPrefix(elem, "did:"):
@@ -131,6 +142,12 @@ func validateCompressedPubkey(pub []byte) error {
 // them differently). DID strings are NOT in the fingerprint — they are
 // diagnostic, and a did:key's authority IS its Pubkey, so the input is
 // already covered.
+//
+// A RootSCID is the exception: it has no Pubkey, so the SCID itself is
+// what distinguishes two of them. Callers must fingerprint the
+// configured roots, never the resolved ones — resolving an SCID yields
+// the keys it currently names, and those move on every rotation, which
+// is precisely what an SCID exists to hide.
 func TrustRootsFingerprint(roots []TrustRoot) [32]byte {
 	cp := make([]TrustRoot, len(roots))
 	copy(cp, roots)
@@ -138,14 +155,71 @@ func TrustRootsFingerprint(roots []TrustRoot) [32]byte {
 		if c := bytes.Compare(cp[i].Pubkey, cp[j].Pubkey); c != 0 {
 			return c < 0
 		}
-		return cp[i].Kind < cp[j].Kind
+		if cp[i].Kind != cp[j].Kind {
+			return cp[i].Kind < cp[j].Kind
+		}
+		return cp[i].SCID < cp[j].SCID
 	})
 	h := sha256.New()
 	for _, r := range cp {
 		h.Write([]byte{byte(r.Kind), byte(len(r.Pubkey))})
 		h.Write(r.Pubkey)
+		if r.Kind == RootSCID {
+			var n [2]byte
+			binary.BigEndian.PutUint16(n[:], uint16(len(r.SCID)))
+			h.Write(n[:])
+			h.Write([]byte(r.SCID))
+		}
 	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
+}
+
+// LogResolver fetches the entries of an append-only log by the SCID it
+// belongs to. Where the log comes from — disk, a peer, a web host — is
+// the caller's concern; ResolveTrustRoots binds the result back to the
+// requested SCID, so a resolver cannot answer with another identity.
+type LogResolver func(scidID string) (entries []map[string]any, err error)
+
+// ResolveTrustRoots turns every RootSCID into the authorities its log
+// currently names, leaving roots of other kinds untouched. One SCID
+// yields one root per authority, each keeping the did:scid it came
+// from so diagnostics still say which identity endorsed a peer.
+//
+// A log that names no authority is an error rather than an empty set:
+// silently resolving to nothing would leave the operator with a
+// configured root that can never match.
+func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]TrustRoot, error) {
+	out := make([]TrustRoot, 0, len(roots))
+	for _, r := range roots {
+		if r.Kind != RootSCID {
+			out = append(out, r)
+			continue
+		}
+		if resolve == nil {
+			return nil, fmt.Errorf("trust root %s: no log resolver supplied", r.DID)
+		}
+		entries, err := resolve(r.SCID)
+		if err != nil {
+			return nil, fmt.Errorf("trust root %s: resolve log: %w", r.DID, err)
+		}
+		state, err := scid.VerifyLog(entries)
+		if err != nil {
+			return nil, fmt.Errorf("trust root %s: %w", r.DID, err)
+		}
+		if state.SCID != r.SCID {
+			return nil, fmt.Errorf("trust root %s: resolved log does not identify it (got %s)", r.DID, state.SCID)
+		}
+		if len(state.Authorities) == 0 {
+			return nil, fmt.Errorf("trust root %s: log names no authority", r.DID)
+		}
+		for _, pub := range state.Authorities {
+			if err := validateCompressedPubkey(pub); err != nil {
+				return nil, fmt.Errorf("trust root %s: %w", r.DID, err)
+			}
+			out = append(out, TrustRoot{Kind: RootDID, Pubkey: pub, DID: r.DID, SCID: r.SCID})
+		}
+	}
+	return out, nil
 }

@@ -42,6 +42,12 @@ const (
 	// bootnode set. Catch-all "trust the fleet" floor when no
 	// explicit ENR/DID list is supplied.
 	RootBootnode
+
+	// RootSCID names an append-only log rather than a key. It carries
+	// no Pubkey of its own and authorises nothing until
+	// ResolveTrustRoots has turned it into the authorities the log
+	// currently names.
+	RootSCID
 )
 
 func (k TrustRootKind) String() string {
@@ -52,6 +58,8 @@ func (k TrustRootKind) String() string {
 		return "enr"
 	case RootBootnode:
 		return "bootnode"
+	case RootSCID:
+		return "scid"
 	}
 	return "unknown"
 }
@@ -62,10 +70,14 @@ func (k TrustRootKind) String() string {
 //
 // DID is informational for the DID kind (e.g. "did:key:z6M..."); the
 // authority itself is the bound Pubkey. Empty for non-DID kinds.
+//
+// SCID is set only for RootSCID, where it names the log to resolve. A
+// RootSCID has no Pubkey, so it must not reach a Verifier unresolved.
 type TrustRoot struct {
 	Kind   TrustRootKind
 	Pubkey []byte
 	DID    string
+	SCID   string
 }
 
 // maxChainDepth bounds the parent walk. Since v2 delegations link
@@ -131,6 +143,11 @@ type VerifyResult struct {
 func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string, now time.Time, resolveParent ParentResolver) (*VerifyResult, error) {
 	if len(v.roots) == 0 {
 		return nil, errors.New("verifier has no trust roots configured")
+	}
+	for _, r := range v.roots {
+		if r.Kind == RootSCID {
+			return nil, fmt.Errorf("trust root %s is not resolved to an authority set", r.DID)
+		}
 	}
 
 	leaf, err := Decode(leafCBOR)
