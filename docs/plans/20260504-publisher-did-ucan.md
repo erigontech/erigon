@@ -1,5 +1,12 @@
 # Publisher DID + embedded trust root
 
+> **Revised (2026-11-30)** by `20261130-publisher-identity-scid.md`. The
+> identity model changes from a pinned **key** to a pinned **document**
+> (SCID + append-only log), which is what gives rotation, revocation and
+> offline verification. The operator tiers below — including Tier 0
+> webpeers — survive; the "DID design decisions (2026-05-04)" section does
+> not.
+
 Follow-up scope item identified during the V2 delivery review. The
 V2 mechanism distributes the *what* (chain.toml manifests) — this
 adds the *who*: a verifiable identity for Erigon's internal
