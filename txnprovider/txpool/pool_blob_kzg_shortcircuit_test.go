@@ -346,7 +346,8 @@ func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 		var slots TxnSlots
 		slots.Append(&bad, a0[:], false)
 		batch := newAdmissionBatch(slots, nil)
-		// The invalid proof makes verification in the locked pass observable.
+		// Bypass preparation with a bad proof. If the locked pass verifies this
+		// type-3 sidecar, it will record UnmatchedBlobTxExt for this input.
 		err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
 			return pool.validateTxns(&batch, view)
 		})

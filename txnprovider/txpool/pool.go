@@ -1729,9 +1729,9 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 	}
 }
 
-// Each request owns its admission records. They stay at their original input
-// indices through preparation, insertion and promotion. Keeping the installed
-// entry ties an eviction to the input that added it, even when inputs share a hash.
+// Each request owns one admission record per input, in submission order through
+// promotion. The installed entry keeps that input's discard reason even if
+// another input shares its hash or the bounded discard cache evicts the hash.
 type txnAdmission struct {
 	txn       *TxnSlot
 	installed *metaTxn
@@ -1786,9 +1786,10 @@ func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 	return reasons
 }
 
-// Precheck SetCode and blob transactions under the pool lock, then recover
-// authorization signers and verify blob sidecars without it. The caller must
-// validate the surviving transactions again with a fresh state view before inserting them.
+// prepareTxns prechecks SetCode and type-3 blob transactions under the pool lock,
+// then recovers authorization signers and verifies type-3 sidecars outside it.
+// Admission keeps preparation rejections and rechecks surviving inputs against
+// a fresh state view before insertion.
 func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remoteSource) (admissionBatch, error) {
 	if err := txns.Valid(); err != nil {
 		return admissionBatch{}, err
@@ -1798,8 +1799,9 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return batch, nil
 	}
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, view kvcache.CacheView) error {
-		// Admission registers the full batch later. Registering every sender here
-		// would allocate temporary IDs even for inputs that skip this precheck.
+		// Register only the senders this precheck uses to avoid allocating IDs for
+		// other inputs. Release unused IDs before unlocking because cancellation
+		// can stop the request before admission registers the full batch.
 		var senderIDs []uint64
 		defer func() { p.forgetUnusedSenders(senderIDs) }()
 		for i := range batch.txns {
@@ -1927,6 +1929,8 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
+			// Frame simulation receives only the transaction body. The pool verifies
+			// the frame's sidecar here under the lock.
 			if reason := p.validateBlobTxnAndSidecar(a.txn, a.local, cells); reason != txpoolcfg.Success {
 				a.reason = reason
 			}
@@ -2139,10 +2143,10 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	return announcements, err
 }
 
-// addTxnsOnNewBlock uses the announced height for restored transactions and sender
-// activity. The pool publishes that height to lastSeenBlock only after the update succeeds.
-//
-// TODO: Looks like a copy of the above
+// addTxnsOnNewBlock returns transactions from unwound blocks to the pool so they
+// can be mined again. It uses the announced height for restored entries and sender
+// activity. The pool publishes that height in lastSeenBlock only after the locked
+// part of the block update succeeds.
 func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView, stateChanges *remoteproto.StateChangeBatch,
 	newTxns TxnSlots, cells blobCells,
 ) (Announcements, error) {
@@ -2153,10 +2157,6 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			}
 		}
 	}
-	// This can be thought of a reverse operation from the one described before.
-	// When a block that was deemed "the best" of its height, is no longer deemed "the best", the
-	// transactions contained in it, are now viable for inclusion in other blocks, and therefore should
-	// be returned into the transaction pool.
 	sendersWithActivity := map[uint64]struct{}{}
 	announcements := Announcements{}
 	for i, txn := range newTxns.Txns {
