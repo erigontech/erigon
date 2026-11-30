@@ -213,7 +213,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	if retirementStore != nil {
-		if _, err := antiquary.PrunePublishedBlobSidecars(ctx, db, retirementStore, snapshots); err != nil {
+		if err := antiquary.PrunePublishedBlobSidecars(ctx, db, retirementStore, snapshots); err != nil {
 			return err
 		}
 	}

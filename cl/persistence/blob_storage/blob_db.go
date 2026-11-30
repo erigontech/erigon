@@ -53,7 +53,7 @@ type BlobStore struct {
 	db kv.RwDB
 }
 
-func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
+func NewBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
 	bs := &BlobStore{db: db}
 	bs.bucketStore.init(fs)
 	bs.dropRows = deleteRootRows(db, kv.BlockRootToKzgCommitments)
@@ -197,6 +197,24 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 		return err
 	}
 	defer tx.Rollback()
+	firstErr := bs.removeSidecarsTx(tx, slot, blockRoot)
+	if err := tx.Commit(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// RemoveBlobSidecarsTx removes the sidecar files and the count row of a block inside the caller's
+// transaction. It returns the first file error after dropping the row, so a caller that must keep
+// the row on failure rolls the transaction back.
+func (bs *BlobStore) RemoveBlobSidecarsTx(tx kv.RwTx, slot uint64, blockRoot common.Hash) error {
+	lock := bs.forSlot(slot)
+	lock.Lock()
+	defer lock.Unlock()
+	return bs.removeSidecarsTx(tx, slot, blockRoot)
+}
+
+func (bs *BlobStore) removeSidecarsTx(tx kv.RwTx, slot uint64, blockRoot common.Hash) error {
 	val, err := tx.GetOne(kv.BlockRootToKzgCommitments, blockRoot[:])
 	if err != nil {
 		return err
@@ -213,13 +231,7 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 	}
 	// Drop the row even after a partial failure: a file missing under a surviving row reads as
 	// unavailable forever, but a dropped row reads as unknown and lets the block be re-fetched.
-	if err := tx.Delete(kv.BlockRootToKzgCommitments, blockRoot[:]); err != nil {
-		if firstErr == nil {
-			firstErr = err
-		}
-		return firstErr
-	}
-	if err := tx.Commit(); err != nil && firstErr == nil {
+	if err := tx.Delete(kv.BlockRootToKzgCommitments, blockRoot[:]); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr

@@ -281,7 +281,7 @@ func TestBlobStoreWriterWaitingForSlotDoesNotBlockPrune(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	storage := NewBlobStore(db, fs)
-	bs := storage.(*BlobStore)
+	bs := storage
 	const slot = 2*subdivisionSlot + 1
 	oldRoot, lateRoot := common.Hash{1}, common.Hash{2}
 	releaseRemove := sync.OnceFunc(func() { close(fs.release) })
@@ -533,7 +533,7 @@ func TestBlobStoreEmptyBatchRecordsItsZeroRowWithoutLocking(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	bs := NewBlobStore(db, afero.NewMemMapFs()).(*BlobStore)
+	bs := NewBlobStore(db, afero.NewMemMapFs())
 	root := common.Hash{3}
 
 	for i := range bs.locks {

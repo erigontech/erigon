@@ -1327,13 +1327,13 @@ func TestRetireBlockOverlapBeforeBlobFailure(t *testing.T) {
 	for _, idx := range small.Type.IdxFileNames(small.From, small.To) {
 		require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, idx)))
 	}
-	obstacle := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, 10_000).Path
-	require.NoError(t, os.Mkdir(obstacle, 0o700))
+	segmentPath := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, 10_000).Path
+	require.NoError(t, os.Mkdir(segmentPath, 0o700))
 	err := runRetireFixture(t, dirs, "hoodi", "--no-compact")
-	require.ErrorContains(t, err, filepath.Base(obstacle))
+	require.ErrorContains(t, err, filepath.Base(segmentPath))
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, 10_000).Path)
 	_, statErr := os.Stat(small.Path)
-	require.NoError(t, dir.RemoveAll(obstacle))
+	require.NoError(t, dir.RemoveAll(segmentPath))
 	require.NoError(t, runRetireFixture(t, dirs, "hoodi", "--no-compact"))
 	require.NoFileExists(t, small.Path)
 	require.ErrorIs(t, statErr, os.ErrNotExist, "block cleanup was deferred past a failing blob step")
