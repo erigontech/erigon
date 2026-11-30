@@ -62,7 +62,7 @@ const (
 
 func (g *GossipManager) topicScoreParams(topic string) *pubsub.TopicScoreParams {
 	switch {
-	case topic == gossip.TopicNameBeaconBlock || gossip.IsTopicBlobSidecar(topic):
+	case topic == gossip.TopicNameBeaconBlock || gossip.IsTopicBlobSidecar(topic) || gossip.IsTopicDataColumnSidecar(topic):
 		return g.defaultBlockTopicParams()
 	case topic == gossip.TopicNameExecutionPayload:
 		return g.defaultExecutionPayloadTopicParams()
@@ -71,9 +71,17 @@ func (g *GossipManager) topicScoreParams(topic string) *pubsub.TopicScoreParams 
 	case topic == gossip.TopicNamePayloadAttestation:
 		return g.defaultPayloadAttestationTopicParams()
 	case topic == gossip.TopicNameProposerPreferences:
-		return g.defaultProposerPreferencesTopicParams()
+		return g.operationTopicParams(proposerPreferencesWeight)
 	case topic == gossip.TopicNameVoluntaryExit:
-		return g.defaultVoluntaryExitTopicParams()
+		return g.operationTopicParams(voluntaryExitWeight)
+	case topic == gossip.TopicNameAttesterSlashing:
+		return g.operationTopicParams(attesterSlashingWeight)
+	case topic == gossip.TopicNameProposerSlashing:
+		return g.operationTopicParams(proposerSlashingWeight)
+	case topic == gossip.TopicNameBlsToExecutionChange:
+		return g.operationTopicParams(blsToExecutionChangeWeight)
+	case topic == gossip.TopicNameSyncCommitteeContributionAndProof:
+		return g.operationTopicParams(syncContributionWeight)
 	case gossip.IsTopicBeaconAttestation(topic):
 		return g.defaultAggregateSubnetTopicParams()
 	case gossip.IsTopicSyncCommittee(topic):
@@ -187,33 +195,12 @@ func (g *GossipManager) defaultPayloadAttestationTopicParams() *pubsub.TopicScor
 	}
 }
 
-// defaultProposerPreferencesTopicParams returns scoring parameters for the proposer_preferences topic.
-// Low-frequency messages from proposers. [New in Gloas:EIP7732]
-func (g *GossipManager) defaultProposerPreferencesTopicParams() *pubsub.TopicScoreParams {
+// operationTopicParams returns scoring parameters for a topic of low-frequency operations, such as voluntary
+// exits, slashings and proposer preferences. Its invalid-message penalty graylists a peer that keeps sending
+// messages that fail validation.
+func (g *GossipManager) operationTopicParams(weight float64) *pubsub.TopicScoreParams {
 	return &pubsub.TopicScoreParams{
-		TopicWeight:                     proposerPreferencesWeight,
-		TimeInMeshWeight:                maxInMeshScore / g.inMeshCap(),
-		TimeInMeshQuantum:               g.oneSlotDuration(),
-		TimeInMeshCap:                   g.inMeshCap(),
-		FirstMessageDeliveriesWeight:    2,
-		FirstMessageDeliveriesDecay:     g.scoreDecay(100 * g.oneEpochDuration()),
-		FirstMessageDeliveriesCap:       5,
-		MeshMessageDeliveriesWeight:     0,
-		MeshMessageDeliveriesDecay:      0,
-		MeshMessageDeliveriesCap:        0,
-		MeshMessageDeliveriesThreshold:  0,
-		MeshMessageDeliveriesWindow:     0,
-		MeshMessageDeliveriesActivation: 0,
-		MeshFailurePenaltyWeight:        0,
-		MeshFailurePenaltyDecay:         0,
-		InvalidMessageDeliveriesWeight:  -2000,
-		InvalidMessageDeliveriesDecay:   g.scoreDecay(50 * g.oneEpochDuration()),
-	}
-}
-
-func (g *GossipManager) defaultVoluntaryExitTopicParams() *pubsub.TopicScoreParams {
-	return &pubsub.TopicScoreParams{
-		TopicWeight:                     voluntaryExitWeight,
+		TopicWeight:                     weight,
 		TimeInMeshWeight:                maxInMeshScore / g.inMeshCap(),
 		TimeInMeshQuantum:               g.oneSlotDuration(),
 		TimeInMeshCap:                   g.inMeshCap(),

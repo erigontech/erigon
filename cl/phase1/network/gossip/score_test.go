@@ -83,3 +83,27 @@ func requireAcceptedTopicScoreParams(t *testing.T, topic *pubsub.Topic, params *
 	require.NoError(t, topic.SetScoreParams(params), "active validators %d", activeValidators)
 	require.InDelta(t, rate, params.FirstMessageDeliveriesCap*(1-params.FirstMessageDeliveriesDecay), 1e-9, "active validators %d", activeValidators)
 }
+
+// A topic without a per-peer limiter relies on the invalid-message penalty of gossipsub scoring, so a peer that keeps
+// sending messages that fail validation loses score and gets graylisted.
+func TestTopicsWithoutAPeerLimiterPenalizeInvalidMessages(t *testing.T) {
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	g := &GossipManager{beaconConfig: beaconConfig, networkConfig: networkConfig}
+	topic := newScoredTopicForTest(t)
+	for _, name := range []string{
+		gossipnames.TopicNameBeaconBlock,
+		gossipnames.TopicNameSyncCommitteeContributionAndProof,
+		gossipnames.TopicNameAttesterSlashing,
+		gossipnames.TopicNameProposerSlashing,
+		gossipnames.TopicNameVoluntaryExit,
+		gossipnames.TopicNameBlsToExecutionChange,
+		gossipnames.TopicNameDataColumnSidecar(0),
+		gossipnames.TopicNameExecutionPayloadBid,
+	} {
+		params := g.topicScoreParams(name)
+		require.NotNil(t, params, name)
+		require.Positive(t, params.TopicWeight, name)
+		require.Negative(t, params.InvalidMessageDeliveriesWeight, name)
+		require.NoError(t, topic.SetScoreParams(params), name)
+	}
+}
