@@ -321,6 +321,9 @@ func (plan *CaplinResetPlan) readDB(ctx context.Context, db kv.RoDB) error {
 			}
 			if hasProgress {
 				plan.scanTo = plan.Progress + 1
+				for _, resetRange := range plan.BlockRanges {
+					plan.scanTo = max(plan.scanTo, resetRange.To)
+				}
 			}
 			scanThrough, scanErr := tx.GetOne(kv.LastBeaconSnapshot, caplinResetScanThroughKey)
 			if scanErr != nil {

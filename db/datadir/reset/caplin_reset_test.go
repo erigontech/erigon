@@ -305,6 +305,32 @@ func TestResetKeepsHotCanonicalLookup(t *testing.T) {
 	}))
 }
 
+func TestResetDeletesLookupsOfBodiesPrunedPastProgress(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := reviewResetDB(t, dirs, 100)
+	file := snaptype.BeaconBlocks.FileName(version.V1_1, 100, 200)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, file), []byte(file), 0o600))
+	root := common.Hash{150}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, 150, root); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteHeaderSlot(tx, root, 150)
+	}))
+	plan, err := BuildCaplinResetPlan(t.Context(), dirs, nil, db, true, log.New())
+	require.NoError(t, err)
+	require.NoError(t, plan.Apply(t.Context(), db, os.Remove, true))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		canonical, err := tx.GetOne(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(150))
+		require.NoError(t, err)
+		require.Empty(t, canonical)
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.Nil(t, slot)
+		return nil
+	}))
+}
+
 func TestResetKeepsRowsAboveDeletedRange(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := reviewResetDB(t, dirs, 400)
