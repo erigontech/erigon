@@ -124,7 +124,7 @@ func ParseGenesis(raw []byte) (*Genesis, error) {
 		return nil, fmt.Errorf("chain genesis: %w", err)
 	}
 	if err := refuseBareNumbers(parsed, "document"); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("chain genesis: %w", err)
 	}
 	doc, ok := parsed.(map[string]any)
 	if !ok {
@@ -140,7 +140,7 @@ func ParseGenesis(raw []byte) (*Genesis, error) {
 func refuseBareNumbers(v any, path string) error {
 	switch t := v.(type) {
 	case json.Number:
-		return fmt.Errorf("chain genesis: %s carries the bare number %s; quantities are 0x-prefixed hex strings", path, t.String())
+		return fmt.Errorf("%s carries the bare number %s; quantities are 0x-prefixed hex strings", path, t.String())
 	case []any:
 		for i, el := range t {
 			if err := refuseBareNumbers(el, fmt.Sprintf("%s[%d]", path, i)); err != nil {
