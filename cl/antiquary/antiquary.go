@@ -201,7 +201,7 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	if _, err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
+	if _, err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, 0, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
 		return err
 	}
 
@@ -373,7 +373,7 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 	return nil
 }
 
-func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo, progress, batchLimit uint64) (int, error) {
+func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneFrom, pruneTo, progress, batchLimit uint64) (int, error) {
 	if batchLimit == 0 {
 		batchLimit = snaptype.CaplinMergeLimit
 	}
@@ -384,7 +384,7 @@ func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo,
 		start := time.Now()
 		if err := db.Update(ctx, func(tx kv.RwTx) error {
 			if pruneTo != 0 {
-				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneTo, int(batchLimit))
+				deleted, more, err := beacon_indicies.PruneBlocksRange(tx, pruneFrom, pruneTo, int(batchLimit))
 				if err != nil {
 					return err
 				}

@@ -611,12 +611,16 @@ func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
 }
 
 func PruneBlocksLimit(tx kv.RwTx, to uint64, limit int) (deleted int, hasMore bool, err error) {
+	return PruneBlocksRange(tx, 0, to, limit)
+}
+
+func PruneBlocksRange(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
 	}
 	defer cursor.Close()
-	for k, _, err := cursor.First(); ; k, _, err = cursor.Next() {
+	for k, _, err := cursor.Seek(dbutils.EncodeBlockNumber(from)); ; k, _, err = cursor.Next() {
 		if err != nil {
 			return deleted, false, err
 		}

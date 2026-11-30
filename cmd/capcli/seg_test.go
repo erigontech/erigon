@@ -66,8 +66,8 @@ func TestSegHelpDescribesDu(t *testing.T) {
 	var output bytes.Buffer
 	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &output, ErrWriter: &output}
 	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "--help"}))
-	require.Contains(t, output.String(), "Use du to show the size of local Caplin snapshots, hot stores, and the Caplin index.")
-	require.Contains(t, output.String(), "capcli seg - show Caplin disk usage")
+	require.Contains(t, output.String(), "Read and manage Caplin snapshot files and retention metadata.")
+	require.Contains(t, output.String(), "capcli seg - inspect and manage snapshot segments")
 }
 
 func TestSegDuCommand(t *testing.T) {
@@ -1453,4 +1453,33 @@ func TestDuChainStatError(t *testing.T) {
 	var statErr *fs.PathError
 	require.ErrorAs(t, err, &statErr)
 	require.Equal(t, path, statErr.Path)
+}
+
+func hotBlockBody(t *testing.T, dirs datadir.Dirs, slot uint64, root common.Hash) []byte {
+	t.Helper()
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	var body []byte
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		body, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root))
+		return err
+	}))
+	return body
+}
+
+func TestRetireKeepsBodiesOutsidePublishedCoverage(t *testing.T) {
+	dirs, roots := prepareCaplinRetireDatadir(t, 60_000, 50_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 10_000, 20_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, 19_999)
+	}))
+	db.Close()
+
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet", "--no-compact"))
+	require.NotEmpty(t, hotBlockBody(t, dirs, 500, roots[500]), "hot body below the first published segment was pruned")
+	require.Empty(t, hotBlockBody(t, dirs, 10_500, roots[10_500]), "hot body inside the published segment was kept")
 }
