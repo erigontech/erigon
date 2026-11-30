@@ -770,7 +770,8 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	return imp.ApplyParentExecutionPayload(s, parentExecutionRequests)
 }
 
-// ProcessExecutionPayloadEnvelope processes the execution payload envelope for the Gloas fork.
+// ProcessExecutionPayloadEnvelope checks a Gloas envelope against the beacon state.
+// When execution validation is enabled, fork choice calls NewPayload after these checks pass.
 // [New in Gloas:EIP7732]
 func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil {

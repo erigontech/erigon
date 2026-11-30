@@ -649,10 +649,9 @@ func TestPayloadValidationResultAfterPruneDoesNotRestoreStatus(t *testing.T) {
 	accepted := map[common.Hash]bool{}
 	f := newPayloadVoteTestStore(t, root, true, false)
 	f.forkGraph = payloadVoteForkGraph{hasEnvelope: true, retained: &retained, acceptedPayloads: accepted}
-	envelope := &cltypes.ExecutionPayloadEnvelope{Payload: &cltypes.Eth1Block{BlockHash: common.HexToHash("0xabcd")}}
-	block := &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{}}
+	envelope := &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root, Payload: &cltypes.Eth1Block{BlockHash: common.HexToHash("0xabcd")}}
 
-	err := f.applyPayloadValidationResultLocked(execution_client.PayloadStatusValidated, nil, envelope, block, root)
+	err := f.applyPayloadValidationResultLocked(execution_client.PayloadStatusValidated, nil, envelope)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Empty(t, accepted)
 	_, ok := f.GetRecentExecutionPayloadStatusByRoot(root)
@@ -848,56 +847,28 @@ func TestParentPayloadStatusFromBidsDoesNotAllocate(t *testing.T) {
 
 func TestApplyPayloadValidationResultRecordsRootAvailability(t *testing.T) {
 	root := common.HexToHash("0x5678")
-	for _, test := range []struct {
-		name      string
-		status    execution_client.PayloadStatus
-		wantErr   error
-		available bool
-	}{
-		{name: "engine error", status: execution_client.PayloadStatusNone, wantErr: errELBehind},
-		{name: "optimistic", status: execution_client.PayloadStatusNotValidated, available: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newPayloadVoteTestStore(t, root, true, false)
-			unavailableRoot := common.Hash{}
-			invalidRoot := common.Hash{}
-			f.forkGraph = payloadVoteForkGraph{
-				hasEnvelope:        true,
-				invalidatedHeader:  &invalidRoot,
-				unavailablePayload: &unavailableRoot,
-				acceptedPayloads:   make(map[common.Hash]bool),
-			}
-			gasLimits, err := lru.New[common.Hash, uint64](16)
-			require.NoError(t, err)
-			f.executionPayloadGasLimit = gasLimits
-			statusByRoot, err := lru.New[common.Hash, execution_client.PayloadStatus](1)
-			require.NoError(t, err)
-			f.payloadStatusByRoot = statusByRoot
-			f.headHash = root
-			f.headPayloadStatus = cltypes.PayloadStatusFull
-			envelope := cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)
-			envelope.Payload.BlockHash = common.HexToHash("0xabcd")
-			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	f := newPayloadVoteTestStore(t, root, true, false)
+	f.payloadStatusByRoot.Resize(1)
+	f.headHash = root
+	f.headPayloadStatus = cltypes.PayloadStatusFull
+	envelope := &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root, Payload: &cltypes.Eth1Block{BlockHash: common.HexToHash("0xabcd")}}
 
-			var validationErr error
-			if test.status == execution_client.PayloadStatusNone {
-				validationErr = errors.New("engine unavailable")
-			}
-			err = f.applyPayloadValidationResultLocked(test.status, validationErr, envelope, block, root)
-			if test.wantErr != nil {
-				require.ErrorIs(t, err, test.wantErr)
-			} else {
-				require.NoError(t, err)
-			}
-			status, found := f.GetRecentExecutionPayloadStatusByRoot(root)
-			require.True(t, found)
-			require.Equal(t, test.status, status)
-			f.payloadStatusByRoot.Add(common.HexToHash("0x9999"), execution_client.PayloadStatusValidated)
-			require.Equal(t, test.available, f.isPayloadAvailable(root))
-			require.Equal(t, common.Hash{}, f.headHash)
-			require.Equal(t, cltypes.PayloadStatusPending, f.headPayloadStatus)
-		})
-	}
+	err := f.applyPayloadValidationResultLocked(execution_client.PayloadStatusNone, errors.New("engine unavailable"), envelope)
+	require.ErrorIs(t, err, ErrNewPayloadNoStatus)
+	_, found := f.GetRecentExecutionPayloadStatusByRoot(root)
+	require.False(t, found)
+	require.False(t, f.isPayloadAvailable(root))
+	require.Equal(t, root, f.headHash)
+	require.Equal(t, cltypes.PayloadStatusFull, f.headPayloadStatus)
+
+	require.NoError(t, f.applyPayloadValidationResultLocked(execution_client.PayloadStatusNotValidated, nil, envelope))
+	status, found := f.GetRecentExecutionPayloadStatusByRoot(root)
+	require.True(t, found)
+	require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+	f.payloadStatusByRoot.Add(common.HexToHash("0x9999"), execution_client.PayloadStatusValidated)
+	require.True(t, f.isPayloadAvailable(root))
+	require.Equal(t, common.Hash{}, f.headHash)
+	require.Equal(t, cltypes.PayloadStatusPending, f.headPayloadStatus)
 }
 
 func TestPayloadStatusTransitionsUpdateDurableAvailability(t *testing.T) {
@@ -1011,10 +982,9 @@ func TestRejectedEnvelopePreservesSiblingAndRejectsLateValidation(t *testing.T) 
 			f.RejectEnvelope(root)
 			require.Nil(t, f.selectedHead.Load())
 			f.payloadStatusByRoot.Purge()
-			envelope := &cltypes.ExecutionPayloadEnvelope{Payload: &cltypes.Eth1Block{BlockHash: executionHash}}
-			block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.GloasVersion)
+			envelope := &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root, Payload: &cltypes.Eth1Block{BlockHash: executionHash}}
 
-			err = f.applyPayloadValidationResultLocked(status, nil, envelope, block, root)
+			err = f.applyPayloadValidationResultLocked(status, nil, envelope)
 
 			require.ErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
 			require.False(t, f.isPayloadAvailable(root))
@@ -1220,14 +1190,13 @@ func TestGloasBlockOptimismFollowsExecutionParent(t *testing.T) {
 	parent := &cltypes.Eth1Block{BlockHash: parentHash}
 	child := &cltypes.Eth1Block{BlockHash: childHash, ParentHash: parentHash}
 	other := &cltypes.Eth1Block{BlockHash: common.Hash{14}}
-	parentBlock := g.addBlock(parentRoot, parent)
+	g.addBlock(parentRoot, parent)
 	childBlock := g.addBlock(childRoot, child)
 	childBlock.Block.ParentRoot = parentRoot
 	g.addBlock(siblingRoot, parent)
 	g.addBlock(otherRoot, other)
-	envelope := cltypes.NewExecutionPayloadEnvelope(f.beaconCfg)
-	envelope.Payload = parent
-	require.NoError(t, f.applyPayloadValidationResultLocked(execution_client.PayloadStatusNotValidated, nil, envelope, parentBlock, parentRoot))
+	parentEnvelope := &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: parentRoot, Payload: parent}
+	require.NoError(t, f.applyPayloadValidationResultLocked(execution_client.PayloadStatusNotValidated, nil, parentEnvelope))
 	require.False(t, f.IsRootOptimistic(parentRoot))
 	require.True(t, f.IsRootOptimistic(childRoot))
 	f.RecordGloasPayloadResult(siblingRoot, parent, execution_client.PayloadStatusNotValidated, nil)
@@ -1236,8 +1205,8 @@ func TestGloasBlockOptimismFollowsExecutionParent(t *testing.T) {
 	require.False(t, f.verifiedExecutionPayloadHashes.Contains(siblingRoot))
 	require.True(t, f.IsNodeOptimistic(ForkChoiceNode{Root: childRoot, PayloadStatus: cltypes.PayloadStatusEmpty}))
 	require.True(t, f.IsNodeOptimistic(ForkChoiceNode{Root: parentRoot, PayloadStatus: cltypes.PayloadStatusFull}))
-	envelope.Payload = child
-	require.NoError(t, f.applyPayloadValidationResultLocked(execution_client.PayloadStatusValidated, nil, envelope, childBlock, childRoot))
+	childEnvelope := &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: childRoot, Payload: child}
+	require.NoError(t, f.applyPayloadValidationResultLocked(execution_client.PayloadStatusValidated, nil, childEnvelope))
 	require.False(t, f.IsRootOptimistic(childRoot))
 	require.True(t, f.IsPayloadVerified(parentRoot))
 	require.True(t, f.IsPayloadVerified(siblingRoot))

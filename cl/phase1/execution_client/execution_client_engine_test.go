@@ -439,6 +439,24 @@ func TestNewPayloadReportsAClientTimeoutAsNoVerdict(t *testing.T) {
 	}
 }
 
+func TestNewPayloadReportsUnknownEngineStatus(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	reply := &engine_types.PayloadStatus{Status: "UNKNOWN"}
+	client := &ExecutionClientEngine{engine: &newPayloadEngineStub{status: reply}, beaconCfg: &cfg}
+
+	status, err := client.NewPayload(t.Context(), gloas(&cfg, nil), nil, nil, nil)
+
+	require.EqualValues(t, PayloadStatusNone, status)
+	require.ErrorContains(t, err, "UNKNOWN")
+
+	engineErr := errors.New("engine diagnostic")
+	reply.ValidationError = engine_types.NewStringifiedError(engineErr)
+	status, err = client.NewPayload(t.Context(), gloas(&cfg, nil), nil, nil, nil)
+	require.EqualValues(t, PayloadStatusNone, status)
+	require.ErrorContains(t, err, "UNKNOWN")
+	require.ErrorIs(t, err, engineErr)
+}
+
 func TestNewPayloadCarriesLatestValidHashOfInvalidStatus(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	payload := cltypes.NewEth1Block(clparams.ElectraVersion, &cfg)

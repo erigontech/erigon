@@ -236,11 +236,9 @@ type ForkChoiceStore struct {
 	blockTimeliness sync.Map // map[common.Hash][clparams.NumBlockTimelinessDeadlines]bool
 	// [New in Gloas:EIP7732]
 	gloasWeightTree *gloasWeightTree
-	// [New in Gloas:EIP7732] Envelopes waiting for their corresponding block to arrive.
-	// In GLOAS, BeaconBlock and ExecutionPayloadEnvelope are gossiped separately.
-	// Due to network timing, the envelope may arrive before its corresponding block.
-	// When this happens, OnExecutionPayload queues the envelope here (keyed by beacon_block_root).
-	// Later, when OnBlock processes the block, it checks this cache and processes any pending envelope.
+	// Gloas gossips the block and its envelope separately, so either can arrive first.
+	// Keep received envelopes by beacon block root while waiting for the block, its data
+	// columns, or an EL verdict. A stored envelope can also wait here for an index write.
 	pendingEnvelopes         *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	envelopeGossipAdmissions ExecutionPayloadEnvelopeAdmissions
 	// Booking that holds back the next retry of a pending envelope, by block root. The background retry and
@@ -248,17 +246,14 @@ type ForkChoiceStore struct {
 	dataAvailableEnvelopeRetryAt *lru.Cache[common.Hash, *pendingEnvelopeRetryBooking]
 	dataAvailableEnvelopeRetryMu sync.Mutex // makes the due check and the booking of a retry one step
 
-	// [New in Gloas:EIP7732] Locally-produced self-build envelopes waiting for their block.
-	// Separate from pendingEnvelopes so that OnBlock replay can distinguish local origin
-	// (skip BLS) from gossip origin (full verification) without inspecting envelope contents.
+	// The separate queue preserves local origin across retries. Only locally built
+	// envelopes may skip the builder signature check.
 	pendingLocalSelfBuildEnvelopes *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	parentBuilderExitsOnce         sync.Once
 	parentBuilderExits             *lru.Cache[common.Hash, []solid.BuilderExitRequest]
 
-	// [New in Gloas:EIP7732] Execution blocks whose CL state transition succeeded but
-	// whose EL newPayload failed (e.g. because EL hasn't caught up after forward sync).
-	// The stages layer drains these into blockCollector before each Flush() so EL
-	// eventually receives the blocks.
+	// Sync retries NewPayload for envelopes already stored by fork choice. The beacon
+	// block supplies the parent beacon root and the bid commitments used to derive versioned hashes.
 	pendingELPayloadsMu         sync.Mutex
 	pendingELPayloads           []PendingELPayload
 	payloadValidationOnce       sync.Once
@@ -1636,6 +1631,8 @@ func (f *ForkChoiceStore) IsRootOptimistic(root common.Hash) bool {
 	return f.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
 }
 
+// IsNodeOptimistic reports optimism for the node's execution head. In Gloas, FULL uses the
+// block's own payload. EMPTY and PENDING use the parent execution hash from the bid.
 func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 	if f.forkGraph != nil {
 		if hash, ok := f.executionHead(node); ok {
@@ -1759,8 +1756,6 @@ func (f *ForkChoiceStore) GetProposerLookahead(slot uint64) (solid.Uint64VectorS
 	return f.proposerLookahead.Get(epoch)
 }
 
-// addPendingELPayload queues an execution block whose CL transition succeeded
-// but whose EL newPayload failed (EL behind).  Thread-safe.
 func (f *ForkChoiceStore) addPendingELPayload(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	f.pendingELPayloadsMu.Lock()
 	defer f.pendingELPayloadsMu.Unlock()
@@ -1794,7 +1789,7 @@ func pendingELPayloadRoot(p PendingELPayload) (common.Hash, bool) {
 	return common.Hash{}, false
 }
 
-// RequeuePendingELPayload queues a drained execution payload for another EL validation attempt.
+// RequeuePendingELPayload schedules another EL validation attempt while the beacon block is retained.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) RequeuePendingELPayload(p PendingELPayload) {
 	root, ok := pendingELPayloadRoot(p)
@@ -1809,7 +1804,6 @@ func (f *ForkChoiceStore) RequeuePendingELPayload(p PendingELPayload) {
 }
 
 // DrainPendingELPayloads returns and clears all queued EL payloads.
-// The stages layer calls this before Flush() to retry them with engine.NewPayload.
 func (f *ForkChoiceStore) DrainPendingELPayloads() []PendingELPayload {
 	return f.DrainPendingELPayloadsLimit(maxPendingELPayloads)
 }
