@@ -376,6 +376,10 @@ func TestTypedReportsMalformedRangeByWholeTypeName(t *testing.T) {
 func TestTypedReportsMalformedStateRanges(t *testing.T) {
 	for _, name := range []string{
 		"caplin/v1.1-BlockRoot.bad-32.seg",
+		"caplin/v1.1-BlockRoot.0--32.seg",
+		"caplin/v1.1-BlockRoot.032.seg",
+		"caplin/v1.1-BlockRoot.0---32.seg",
+		"caplin/v1.1-BlockRoot.0-18446744073709551616.idx",
 		"v1.1-BlockRoot.0-18446744073709551616.idx-backup",
 		"v1.1-beaconblocks.0-18446744073709551616.idx-backup",
 	} {
