@@ -469,6 +469,8 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	return checkSnapshots(ctx, db, csn)
 }
 
+var errGenesisHeaderMissing = errors.New("genesis header is nil")
+
 func checkSnapshots(ctx context.Context, db kv.RoDB, csn *freezeblocks.CaplinSnapshots) error {
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
@@ -480,7 +482,11 @@ func checkSnapshots(ctx context.Context, db kv.RoDB, csn *freezeblocks.CaplinSna
 		return err
 	}
 	to = (to / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
-	return checkSnapshotHeaders(ctx, csn, 0, max(1, to), nil)
+	err = checkSnapshotHeaders(ctx, csn, 0, max(1, to), nil)
+	if errors.Is(err, errGenesisHeaderMissing) {
+		log.Warn("beaconIndices up to", "block", to, "caplinSnapIndexMax", csn.IndicesMax())
+	}
+	return err
 }
 
 func checkSnapshotHeaders(ctx context.Context, csn *freezeblocks.CaplinSnapshots, from, to uint64, index kv.Tx) error {
@@ -507,7 +513,7 @@ func checkSnapshotHeaders(ctx context.Context, csn *freezeblocks.CaplinSnapshots
 			}
 			previousBlockRoot = root
 		} else if slot == 0 {
-			return errors.New("genesis header is nil")
+			return errGenesisHeaderMissing
 		}
 		if index != nil {
 			canonical, err := beacon_indicies.ReadCanonicalBlockRoot(index, slot)

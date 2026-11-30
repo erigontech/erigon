@@ -676,10 +676,12 @@ func TestSegRetireState(t *testing.T) {
 		require.NoError(t, err)
 		before[file.Path] = info
 	}
+	writeCaplinStateSnapshotFixture(t, dirs, kv.PendingDepositsDump, 20_000, 30_000)
 	output.Reset()
 	require.NoError(t, app.Run(t.Context(), args))
 	files, err = snaptype.Segments(dirs.SnapCaplin)
 	require.NoError(t, err)
+	require.Len(t, files, len(before))
 	for _, file := range files {
 		beforeInfo, ok := before[file.Path]
 		require.True(t, ok, file.Path)
@@ -1030,6 +1032,55 @@ func TestRetireKeepsCompactDatabaseOnRerun(t *testing.T) {
 	after, err := os.Stat(path)
 	require.NoError(t, err)
 	require.Equal(t, before.ModTime(), after.ModTime(), "second retire modified mdbx.dat")
+}
+
+func TestCheckSnapshotsWarnsWhenGenesisIsMissing(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	defer sn.Close()
+	require.NoError(t, sn.OpenFolder())
+	var output bytes.Buffer
+	logger := log.Root()
+	previous := logger.GetHandler()
+	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
+	t.Cleanup(func() { logger.SetHandler(previous) })
+
+	require.ErrorContains(t, checkSnapshots(t.Context(), db, sn), "genesis header is nil")
+	require.Contains(t, output.String(), `lvl=warn msg="beaconIndices up to" block=30000 caplinSnapIndexMax=0`)
+}
+
+func TestRetireRecoveredProgressDoesNotForceCompaction(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 30_000, 30_000)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, 10_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 10_000, 0)
+		return err
+	}))
+	db.Close()
+	previous := caplinNeedsCompaction
+	caplinNeedsCompaction = func(string) (bool, error) { return false, nil }
+	t.Cleanup(func() { caplinNeedsCompaction = previous })
+	path := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet"))
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "progress recovery replaced the index database")
+	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(9_999), progress)
+		return nil
+	}))
 }
 
 func TestRetireNoOpDoesNotReadFrozenData(t *testing.T) {

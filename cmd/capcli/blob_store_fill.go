@@ -31,6 +31,7 @@ import (
 	"github.com/spf13/afero"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/blobfetch"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -149,11 +150,37 @@ func openCaplinBlobStore(ctx context.Context, dirs datadir.Dirs, dryRun bool) (b
 	return blob_storage.NewBlobStore(db, afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinBlobs)), db.Close, nil
 }
 
+func openCaplinRetirementBlobStore(ctx context.Context, dirs datadir.Dirs) (*antiquary.BlobRetirementStore, func(), error) {
+	path := filepath.Join(dirs.CaplinBlobs, "chaindata")
+	if _, err := os.Stat(filepath.Join(path, "mdbx.dat")); errors.Is(err, os.ErrNotExist) {
+		return nil, func() {}, nil
+	} else if err != nil {
+		return nil, nil, err
+	}
+	opts := mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).Exclusive(true).Accede(true).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.BlockRootToKzgCommitments: {}}
+	})
+	db, err := opts.Readonly(true).Open(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open the blob store: %w", err)
+	}
+	store := antiquary.NewBlobRetirementStore(db, afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinBlobs), opts.Open)
+	return store, store.Close, nil
+}
+
 // emptyBlobStore stands in for a blob store that does not exist yet; a dry run only reads it.
 type emptyBlobStore struct{ blob_storage.BlobStorage }
 
 func (emptyBlobStore) ReadBlobSidecars(context.Context, uint64, common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
 	return nil, false, nil
+}
+
+func (emptyBlobStore) KzgCommitmentsCount(context.Context, common.Hash) (uint32, error) {
+	return 0, nil
+}
+
+func (emptyBlobStore) RemoveBlobSidecars(context.Context, uint64, common.Hash) error {
+	return nil
 }
 
 func (b *BlobArchiveStoreFill) fill(ctx context.Context, db kv.RoDB, blocks freezeblocks.BeaconSnapshotReader, store blob_storage.BlobStorage, frozenBlobs uint64) error {

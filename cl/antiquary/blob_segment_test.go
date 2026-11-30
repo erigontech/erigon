@@ -255,13 +255,13 @@ func TestBlobRetirementPruneSweepIncludesMetadataBeforeHotSidecars(t *testing.T)
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	storage := NewBlobRetirementStore(db, afero.NewMemMapFs(), nil)
 	metadataRoot, laterRoot := common.Hash{1}, common.Hash{2}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := beacon_indicies.MarkRootCanonical(tx, 1, metadataRoot); err != nil {
+		if err := beacon_indicies.WriteHeaderSlot(tx, metadataRoot, 1); err != nil {
 			return err
 		}
-		return nil
+		return beacon_indicies.MarkRootCanonical(tx, 1, metadataRoot)
 	}))
 	sidecar := &cltypes.BlobSidecar{
 		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: limit}},
@@ -275,7 +275,7 @@ func TestBlobRetirementPruneSweepIncludesMetadataBeforeHotSidecars(t *testing.T)
 			if name == "later hot sidecar" {
 				require.NoError(t, storage.WriteBlobSidecars(t.Context(), laterRoot, []*cltypes.BlobSidecar{sidecar}))
 			}
-			removed, err := PrunePublishedBlobSidecars(t.Context(), db, storage, sn, nil)
+			removed, err := PrunePublishedBlobSidecars(t.Context(), db, storage, sn)
 			require.NoError(t, err)
 			require.Equal(t, 1, removed)
 		})
@@ -301,20 +301,81 @@ func TestBlobRetirementDoesNotPruneHotSidecarsBelowVisibleSegments(t *testing.T)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	root := common.Hash{1}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHeaderSlot(tx, root, 0); err != nil {
+			return err
+		}
 		return beacon_indicies.MarkRootCanonical(tx, 0, root)
 	}))
-	storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	storage := NewBlobRetirementStore(db, afero.NewMemMapFs(), nil)
 	sidecar := &cltypes.BlobSidecar{
 		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 0}},
 		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
 	}
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
 
-	_, err := PrunePublishedBlobSidecars(t.Context(), db, storage, sn, nil)
+	_, err := PrunePublishedBlobSidecars(t.Context(), db, storage, sn)
 	require.NoError(t, err)
 	count, err := storage.KzgCommitmentsCount(t.Context(), root)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), count)
+}
+
+type blobPruneCountingDB struct {
+	kv.RwDB
+	writes int
+}
+
+func (db *blobPruneCountingDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
+	db.writes++
+	return db.RwDB.BeginRw(ctx)
+}
+
+func (db *blobPruneCountingDB) Update(ctx context.Context, update func(kv.RwTx) error) error {
+	db.writes++
+	return db.RwDB.Update(ctx, update)
+}
+
+func TestPublishedBlobPruneRerunUsesNoWriteTransaction(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	writeBlobSweepSegment(t, dirs, 0, limit, log.New())
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+	defer sn.Close()
+	require.NoError(t, sn.OpenFolder())
+	index := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blobDB := &blobPruneCountingDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+	storage := NewBlobRetirementStore(blobDB, afero.NewMemMapFs(), nil)
+	for _, slot := range []uint64{1, 2, limit} {
+		root := common.Hash{byte(slot)}
+		require.NoError(t, index.Update(t.Context(), func(tx kv.RwTx) error {
+			if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		}))
+		sidecar := &cltypes.BlobSidecar{
+			SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
+			CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+		}
+		require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
+	}
+	blobDB.writes = 0
+	removed, err := PrunePublishedBlobSidecars(t.Context(), index, storage, sn)
+	require.NoError(t, err)
+	require.Equal(t, 2, removed)
+	earliest, found, err := storage.EarliestStoredSlot()
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(limit), earliest)
+	firstWrites := blobDB.writes
+	blobDB.writes = 0
+	removed, err = PrunePublishedBlobSidecars(t.Context(), index, storage, sn)
+	require.NoError(t, err)
+	require.Zero(t, removed)
+	require.Zero(t, blobDB.writes, "a rerun opened write transactions on the blob DB")
+	require.Equal(t, 1, firstWrites, "the prune must batch writes")
 }
 
 func writeBlobSweepSegment(t *testing.T, dirs datadir.Dirs, from, to uint64, logger log.Logger) {

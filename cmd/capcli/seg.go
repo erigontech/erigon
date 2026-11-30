@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	cliutils "github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
@@ -139,20 +140,20 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	if err := snapshots.OpenFolder(); err != nil {
 		return err
 	}
-	databaseChanged, err := recoverCaplinSnapshotProgress(ctx, db, snapshots)
-	if err != nil {
+	if err := recoverCaplinSnapshotProgress(ctx, db, snapshots); err != nil {
 		return err
 	}
-	hasBlobData, err := caplinBlobDataPresent(ctx, dirs)
-	if err != nil {
-		return err
-	}
-	blobStorage, closeBlobStorage, err := openCaplinBlobStore(ctx, dirs, false)
+	retirementStore, closeBlobStorage, err := openCaplinRetirementBlobStore(ctx, dirs)
 	if err != nil {
 		return err
 	}
 	defer closeBlobStorage()
+	var blobStorage blob_storage.BlobStorage = emptyBlobStore{}
+	if retirementStore != nil {
+		blobStorage = retirementStore
+	}
 
+	databaseChanged := false
 	blockFrom := snapshots.VisibleSegmentsMaxTo(snaptype.CaplinEnums.BeaconBlocks)
 	canRetireBlocks := blockFrom != 0
 	if !canRetireBlocks {
@@ -194,11 +195,9 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			break
 		}
 		fmt.Fprintf(writer, "freeze blocks %d..%d %d files\n", result.From, result.To, result.Files)
-		recovered, err := recoverCaplinSnapshotProgress(ctx, db, snapshots)
-		if err != nil {
+		if err := recoverCaplinSnapshotProgress(ctx, db, snapshots); err != nil {
 			return err
 		}
-		databaseChanged = databaseChanged || recovered
 	}
 	for {
 		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
@@ -213,8 +212,8 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	if err := snapshots.RemoveOverlaps(nil); err != nil {
 		return err
 	}
-	if hasBlobData {
-		if _, err := antiquary.PrunePublishedBlobSidecars(ctx, db, blobStorage, snapshots, nil); err != nil {
+	if retirementStore != nil {
+		if _, err := antiquary.PrunePublishedBlobSidecars(ctx, db, retirementStore, snapshots); err != nil {
 			return err
 		}
 	}
@@ -258,11 +257,18 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 		}
 		defer stateSnapshots.Close()
 		for {
-			result, err := antiquary.RetireCaplinState(ctx, db, stateSnapshots, stateProgress, snapshots.Salt, dirs, runtime.NumCPU(), log.Root(), antiquary.StateRetireHooks{})
+			result, err := antiquary.RetireCaplinState(ctx, stateSnapshots, stateProgress, snapshots.Salt, dirs, runtime.NumCPU(), log.Root())
 			if err != nil {
 				return err
 			}
-			databaseChanged = databaseChanged || result.DatabaseChanged
+			deleted, err := antiquary.PruneCaplinStateTables(ctx, db, stateSnapshots, stateProgress, log.Root())
+			if err != nil {
+				return err
+			}
+			databaseChanged = databaseChanged || deleted
+			if err := stateSnapshots.RemoveOverlaps(nil); err != nil {
+				log.Warn("[Antiquary] Failed to remove overlaps", "err", err)
+			}
 			if result.IncompleteTable != "" {
 				fmt.Fprintf(writer, "incomplete state table %s at slot %d\n", result.IncompleteTable, result.IncompleteSlot)
 				break
@@ -270,7 +276,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			if result.From == result.To {
 				break
 			}
-			fmt.Fprintf(writer, "retire state %d..%d %d files\n", result.From, result.To, result.Files)
+			fmt.Fprintf(writer, "retire state %d..%d %d files\n", result.From, result.To, len(stateSnapshots.SegFileNames(result.From, result.To))*2)
 		}
 	}
 	db.Close()
@@ -309,7 +315,7 @@ func compactCaplinDatabase(ctx context.Context, dirs datadir.Dirs, writer io.Wri
 
 var caplinNeedsCompaction = backup.NeedsCompaction
 
-func recoverCaplinSnapshotProgress(ctx context.Context, db kv.RwDB, snapshots *freezeblocks.CaplinSnapshots) (bool, error) {
+func recoverCaplinSnapshotProgress(ctx context.Context, db kv.RwDB, snapshots *freezeblocks.CaplinSnapshots) error {
 	coveredTo := snapshots.BlocksAvailable()
 	var progress uint64
 	if err := db.View(ctx, func(tx kv.Tx) error {
@@ -323,12 +329,11 @@ func recoverCaplinSnapshotProgress(ctx context.Context, db kv.RwDB, snapshots *f
 		}
 		return nil
 	}); err != nil || progress >= coveredTo {
-		return false, err
+		return err
 	}
-	err := db.Update(ctx, func(tx kv.RwTx) error {
+	return db.Update(ctx, func(tx kv.RwTx) error {
 		return beacon_indicies.WriteLastBeaconSnapshot(tx, coveredTo)
 	})
-	return err == nil, err
 }
 
 func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots) (bool, uint64, error) {
@@ -418,7 +423,8 @@ func caplinRetireNeedsWrite(ctx context.Context, db kv.RoDB, snapshots *freezebl
 			return nil
 		}
 		coveredTo := snapshots.BlocksAvailable()
-		needsWrite, err = antiquary.CaplinBeaconBlocksBelow(tx, coveredTo+1)
+		firstSlot, found, err := antiquary.CaplinBeaconBlocksFirstSlot(tx)
+		needsWrite = found && firstSlot <= coveredTo
 		if err != nil || needsWrite {
 			return err
 		}

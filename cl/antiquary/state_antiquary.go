@@ -650,9 +650,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		return err
 	}
 
-	if dumpedTo == 0 {
-		s.removeStateOverlapsAndSeed(ctx, 0)
-	}
+	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
 
 	return nil
 }
@@ -672,12 +670,11 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if !s.snapgen || s.stateSn == nil {
 		return 0, nil
 	}
-	seed, remove := s.downloaderFileCallbacks(ctx)
-	result, err := RetireCaplinState(ctx, s.mainDB, s.stateSn, s.currentState.Slot(), s.sn.Salt, s.dirs, 1, s.logger, StateRetireHooks{
-		Seed:           seed,
-		RemoveOverlaps: remove,
-		Prune:          func(ctx context.Context, progress uint64) error { s.pruneFrozenStateTables(ctx, progress); return nil },
-	})
+	progress := s.currentState.Slot()
+	result, err := RetireCaplinState(ctx, s.stateSn, progress, s.sn.Salt, s.dirs, 1, s.logger)
+	if err == nil && result.To != 0 {
+		s.pruneFrozenStateTables(ctx, progress)
+	}
 	return result.To, err
 }
 
