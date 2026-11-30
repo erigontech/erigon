@@ -1275,12 +1275,6 @@ func TestCachePopulatingGetterBoundedReadSkipsAVisibleEntry(t *testing.T) {
 	require.Equal(t, historical, got)
 }
 
-type oneBlockReader struct{ dbservices.FullBlockReader }
-
-func (oneBlockReader) BlockByNumber(context.Context, kv.Tx, uint64) (*types.Block, error) {
-	return types.NewBlockWithHeader(&types.Header{}, nil), nil
-}
-
 type twoTxnReader struct{ dbservices.FullBlockReader }
 
 func (twoTxnReader) BlockByNumber(context.Context, kv.Tx, uint64) (*types.Block, error) {
