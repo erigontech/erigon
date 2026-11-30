@@ -86,8 +86,8 @@ func (b *BatchSignatureVerifier) VerifyBlsToExecutionChange(ctx context.Context,
 	return b.verifyAndWait(ctx, b.blsToExecutionChangeVerify, data)
 }
 
-func (b *BatchSignatureVerifier) AsyncVerifySyncContribution(data *AggregateVerificationData) {
-	b.syncContributionVerify <- data
+func (b *BatchSignatureVerifier) VerifySyncContribution(ctx context.Context, data *AggregateVerificationData) error {
+	return b.verifyAndWait(ctx, b.syncContributionVerify, data)
 }
 
 func (b *BatchSignatureVerifier) VerifySyncCommitteeMessage(ctx context.Context, data *AggregateVerificationData) error {
