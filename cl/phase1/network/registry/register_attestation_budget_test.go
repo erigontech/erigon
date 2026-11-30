@@ -146,7 +146,6 @@ func newTestGossipManager(
 	p2pManager.EXPECT().Pubsub().Return(ps).AnyTimes()
 	p2pManager.EXPECT().Host().Return(nil).AnyTimes()
 	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
-	p2pManager.EXPECT().MarkPeerUseful(gomock.Any()).AnyTimes()
 
 	gm := gossip.NewGossipManager(t.Context(), p2pManager, beaconConfig, networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
 	t.Cleanup(func() { require.NoError(t, gm.Close()) })
