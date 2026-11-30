@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -819,9 +820,28 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 	}
 }
 
+// rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
+// history after the reward txNum differs from history at the block-end txNum.
+type rewardWriteFinalizeEngine struct {
+	protocolrules.Engine
+	contract  accounts.Address
+	writeData []byte
+}
+
+func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader protocolrules.ChainReader,
+	syscall protocolrules.SystemCall, skipReceiptsEval bool, logger log.Logger,
+) (types.FlatRequests, error) {
+	if _, err := syscall(e.contract, e.writeData); err != nil {
+		return nil, err
+	}
+	return e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+}
+
 // TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when
 // trace_block takes the parallel path, the reward system call must still see
-// storage written by user transactions in the block, not the pre-block value.
+// storage written by user transactions in the block, not the pre-block value
+// and not the value the insert-time reward call wrote afterward.
 func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
@@ -848,7 +868,18 @@ func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 			contract: {Code: code, Balance: big.NewInt(0)},
 		},
 	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(bankKey))
+	// Insert-time Finalize writes 0xff after the user txs. History opened at
+	// baseTxNum+len(txs)+1 would see that value; the block-end txNum must not.
+	insertEngine := &rewardWriteFinalizeEngine{
+		Engine:    ethash.NewFaker(),
+		contract:  accounts.InternAddress(contract),
+		writeData: common.LeftPadBytes([]byte{0xff}, 32),
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+		execmoduletester.WithEngine(insertEngine),
+	)
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		for i := 0; i < 2; i++ {
@@ -883,5 +914,5 @@ func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 	require.True(t, engine.called)
 	require.Len(t, engine.result, 32)
 	require.Equal(t, common.BytesToHash([]byte{0x02}), common.BytesToHash(engine.result),
-		"reward syscall must read the last value written by user txs")
+		"reward syscall must read the last user-tx value, not the insert-time reward write")
 }
