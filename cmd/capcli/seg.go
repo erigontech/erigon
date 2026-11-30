@@ -112,7 +112,11 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	writer := cmd.Writer
-	if len(plan.Files) != 0 && fileExists(dirs.PreverifiedPath()) {
+	validErr := plan.Validate(cmd.Bool("force"))
+	if !cmd.Bool("dry-run") && validErr != nil {
+		return validErr
+	}
+	if validErr == nil && len(plan.Files) != 0 && fileExists(dirs.PreverifiedPath()) {
 		fmt.Fprintln(writer, "Run erigon snapshots reset --caplin before the next Erigon start to download published Caplin replacements.")
 	}
 	if cmd.Bool("dry-run") {

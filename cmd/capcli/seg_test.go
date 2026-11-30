@@ -1255,7 +1255,8 @@ func TestSegResetUsesSupportedReplacements(t *testing.T) {
 	cfg, _ := snapcfg.KnownCfg("mainnet")
 	_, available := cfg.Preverified.Items.Get(future)
 	require.False(t, available)
-	app := &cli.Command{Name: "capcli", Commands: commands()}
+	var report bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
 	err := app.Run(t.Context(), []string{"capcli", "seg", "reset", "--chain", "mainnet", "--datadir", dirs.DataDir})
 	if err == nil {
 		_, statErr := os.Stat(filepath.Join(dirs.SnapCaplin, local))
@@ -1263,6 +1264,7 @@ func TestSegResetUsesSupportedReplacements(t *testing.T) {
 	}
 	require.ErrorContains(t, err, "only copy")
 	require.FileExists(t, dirs.PreverifiedPath())
+	require.NotContains(t, report.String(), "Run erigon snapshots reset --caplin")
 }
 
 func TestSegResetPrintsRecoveryStepWhenDeletionFails(t *testing.T) {
