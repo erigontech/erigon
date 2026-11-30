@@ -284,17 +284,17 @@ func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 	assert.Equal(t, []byte("val3"), v)
 }
 
-func putKeyWithLongerKeyAfter(t *testing.T, s *memStore, table string) {
+func putKeyWithLongerKeyAfter(t *testing.T, s *memStore) {
 	t.Helper()
-	require.NoError(t, s.Put(table, []byte("a"), []byte("1")))
-	require.NoError(t, s.Put(table, []byte("a"), []byte("2")))
-	require.NoError(t, s.Put(table, []byte("a\x00"), []byte("9")))
-	require.NoError(t, s.Put(table, []byte("b"), []byte("x")))
+	require.NoError(t, s.Put(kv.TblAccountVals, []byte("a"), []byte("1")))
+	require.NoError(t, s.Put(kv.TblAccountVals, []byte("a"), []byte("2")))
+	require.NoError(t, s.Put(kv.TblAccountVals, []byte("a\x00"), []byte("9")))
+	require.NoError(t, s.Put(kv.TblAccountVals, []byte("b"), []byte("x")))
 }
 
 func TestMemStore_DupSortLastDupWithLongerKey(t *testing.T) {
 	s := newMemStore()
-	putKeyWithLongerKeyAfter(t, s, kv.TblAccountVals)
+	putKeyWithLongerKeyAfter(t, s)
 
 	c := s.newCursor(kv.TblAccountVals)
 	defer c.Close()
@@ -308,7 +308,7 @@ func TestMemStore_DupSortLastDupWithLongerKey(t *testing.T) {
 
 func TestMemStore_DupSortRangeDescWithLongerKey(t *testing.T) {
 	s := newMemStore()
-	putKeyWithLongerKeyAfter(t, s, kv.TblAccountVals)
+	putKeyWithLongerKeyAfter(t, s)
 
 	iter, err := s.RangeDupSort(kv.TblAccountVals, []byte("a"), nil, nil, false, -1)
 	require.NoError(t, err)

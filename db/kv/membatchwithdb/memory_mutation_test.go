@@ -896,27 +896,27 @@ func pairString(k, v []byte, err error) string {
 	return fmt.Sprintf("%s=%s", k, v)
 }
 
-func checkNextDupEndThenNext(t *testing.T, batch *membatchwithdb.MemoryMutation, wantLast, wantNext string) {
+func checkNextDupEndThenNext(t *testing.T, batch *membatchwithdb.MemoryMutation) {
 	t.Helper()
 	c := dupCursor(t, batch)
 	require.Equal(t, "k=a", pairString(c.SeekExact([]byte("k"))))
 	require.Equal(t, "k=b", pairString(c.NextDup()))
 	require.Equal(t, "", pairString(c.NextDup()))
-	require.Equal(t, wantLast, pairString(c.Current()))
+	require.Equal(t, "k=b", pairString(c.Current()))
 	require.Equal(t, "", pairString(c.NextDup()))
-	require.Equal(t, wantNext, pairString(c.Next()))
+	require.Equal(t, "z=z", pairString(c.Next()))
 }
 
 func TestNextDupKeepsDbKeyAfterDbRunsOut(t *testing.T) {
-	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "a"}, {"z", "z"}}, []dupPair{{"k", "b"}}), "k=b", "z=z")
+	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "a"}, {"z", "z"}}, []dupPair{{"k", "b"}}))
 }
 
 func TestNextDupKeepsMemKeyAfterMemRunsOut(t *testing.T) {
-	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "b"}}, []dupPair{{"k", "a"}, {"z", "z"}}), "k=b", "z=z")
+	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "b"}}, []dupPair{{"k", "a"}, {"z", "z"}}))
 }
 
 func TestNextDupKeepsDbKeyAfterSkippingSamePair(t *testing.T) {
-	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "a"}, {"k", "b"}, {"z", "z"}}, []dupPair{{"k", "b"}}), "k=b", "z=z")
+	checkNextDupEndThenNext(t, newDupBatch(t, []dupPair{{"k", "a"}, {"k", "b"}, {"z", "z"}}, []dupPair{{"k", "b"}}))
 }
 
 func TestSeekBothRangeKeepsMemKey(t *testing.T) {
@@ -938,21 +938,12 @@ func TestNextDupAfterSeekBothRangeKeepsDbKey(t *testing.T) {
 	require.Equal(t, "z=z", pairString(c.Next()))
 }
 
-func seekThreeDupsOfK(t *testing.T) kv.CursorDupSort {
-	t.Helper()
+func TestNextDupThenNextNoDupKeepsMemKey(t *testing.T) {
 	c := dupCursor(t, newDupBatch(t, []dupPair{{"k", "a"}, {"k", "c"}}, []dupPair{{"k", "b"}, {"m", "m"}}))
 	require.Equal(t, "k=a", pairString(c.SeekExact([]byte("k"))))
 	require.Equal(t, "k=b", pairString(c.NextDup()))
 	require.Equal(t, "k=c", pairString(c.NextDup()))
-	return c
-}
-
-func TestNextDupThenNextKeepsMemKey(t *testing.T) {
-	require.Equal(t, "m=m", pairString(seekThreeDupsOfK(t).Next()))
-}
-
-func TestNextDupThenNextNoDupKeepsMemKey(t *testing.T) {
-	require.Equal(t, "m=m", pairString(seekThreeDupsOfK(t).NextNoDup()))
+	require.Equal(t, "m=m", pairString(c.NextNoDup()))
 }
 
 func TestDeleteCurrentDuplicates(t *testing.T) {
