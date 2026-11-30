@@ -435,6 +435,46 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		return nil, rwTx, err
 	}
 
+	lastHeader, hasLoggedExecution, execErr := pe.applyLoop(ctx, executorContext, rwTx, startBlockNum, initialCycle, applyResults, rootResults, logEvery.C)
+	executorCancel(nil)
+
+	if !hasLoggedExecution {
+		pe.LogExecution()
+	}
+
+	// Wait for all goroutines to complete before reading shared state.
+	if waitErr := pe.wait(); waitErr != nil {
+		if execErr == nil {
+			execErr = waitErr
+		} else {
+			execErr = errors.Join(execErr, waitErr)
+		}
+	}
+
+	// Commitment is computed per-block by the calculator. Stage progress
+	// is updated in handleCommitResult when results are consumed.
+
+	// execErr now carries only an operational failure or cancellation — a block
+	// verdict and a resumable boundary ride pe.verdict / pe.exhausted as data. A
+	// concurrent operational failure (incl. a worker drain error joined above)
+	// therefore outranks a recorded verdict at the stage boundary.
+	if execErr != nil {
+		if !errors.Is(execErr, context.Canceled) {
+			if lastHeader != nil {
+				pe.logger.Warn(fmt.Sprintf("[%s] Execution failed", pe.logPrefix), "err", execErr, "block", lastHeader.Number.Uint64(), "hash", lastHeader.Hash())
+			} else {
+				pe.logger.Warn(fmt.Sprintf("[%s] Execution failed", pe.logPrefix), "err", execErr)
+			}
+			return nil, rwTx, execErr
+		}
+	}
+
+	return lastHeader, rwTx, execErr
+}
+
+func (pe *parallelExecutor) applyLoop(ctx, executorContext context.Context, tx kv.TemporalTx, startBlockNum uint64, initialCycle bool,
+	applyResults <-chan applyResult, rootResults <-chan commitmentResult, logEvery <-chan time.Time,
+) (*types.Header, bool, error) {
 	var lastExecutedLog time.Time
 	var lastBlockResult blockResult
 	var lastHeader *types.Header
@@ -659,7 +699,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					// every cell a published tx wrote is in the versionMap, so later txs
 					// resolve it there and never read it from sd.mem.
 					if !finalized && foldErr == nil {
-						foldErr = pe.foldTx(ctx, rwTx, applyResult)
+						foldErr = pe.foldTx(ctx, tx, applyResult)
 					}
 					if applyResult.txIO != nil {
 						if balBuilder == nil {
@@ -727,7 +767,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 						header, txs := applyResult.Header, applyResult.Txs
 						if header == nil {
-							b, _, err := pe.cfg.blockReader.BlockWithSenders(ctx, rwTx, applyResult.BlockHash, applyResult.BlockNum)
+							b, _, err := pe.cfg.blockReader.BlockWithSenders(ctx, tx, applyResult.BlockHash, applyResult.BlockNum)
 							if err != nil {
 								failInfra(fmt.Errorf("can't retrieve block %d: for post validation: %w", applyResult.BlockNum, err))
 								continue
@@ -779,7 +819,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 							continue
 						}
 						pe.accumulator.StartChange(applyResult.Header, rawTxs, false)
-						notifyErr := pe.rs.NotifyAccumulator(pe.accumulator, rwTx, pendingAccumulatorWrites)
+						notifyErr := pe.rs.NotifyAccumulator(pe.accumulator, tx, pendingAccumulatorWrites)
 						pendingAccumulatorWrites = pendingAccumulatorWrites[:0]
 						if notifyErr != nil {
 							<-balDone
@@ -850,7 +890,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					continue
 				}
 				processCommit(cr)
-			case <-logEvery.C:
+			case <-logEvery:
 				if time.Since(lastExecutedLog) > logInterval-(logInterval/90) {
 					hasLoggedExecution = true
 					lastExecutedLog = time.Now()
@@ -864,40 +904,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		}
 	}()
 
-	executorCancel(nil)
-
-	if !hasLoggedExecution {
-		pe.LogExecution()
-	}
-
-	// Wait for all goroutines to complete before reading shared state.
-	if waitErr := pe.wait(); waitErr != nil {
-		if execErr == nil {
-			execErr = waitErr
-		} else {
-			execErr = errors.Join(execErr, waitErr)
-		}
-	}
-
-	// Commitment is computed per-block by the calculator. Stage progress
-	// is updated in handleCommitResult when results are consumed.
-
-	// execErr now carries only an operational failure or cancellation — a block
-	// verdict and a resumable boundary ride pe.verdict / pe.exhausted as data. A
-	// concurrent operational failure (incl. a worker drain error joined above)
-	// therefore outranks a recorded verdict at the stage boundary.
-	if execErr != nil {
-		if !errors.Is(execErr, context.Canceled) {
-			if lastHeader != nil {
-				pe.logger.Warn(fmt.Sprintf("[%s] Execution failed", pe.logPrefix), "err", execErr, "block", lastHeader.Number.Uint64(), "hash", lastHeader.Hash())
-			} else {
-				pe.logger.Warn(fmt.Sprintf("[%s] Execution failed", pe.logPrefix), "err", execErr)
-			}
-			return nil, rwTx, execErr
-		}
-	}
-
-	return lastHeader, rwTx, execErr
+	return lastHeader, hasLoggedExecution, execErr
 }
 
 func (pe *parallelExecutor) LogExecution() {

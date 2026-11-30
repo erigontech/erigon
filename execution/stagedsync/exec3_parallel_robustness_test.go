@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -973,44 +974,53 @@ func TestApplyLoopFlush_InvalidTxWritesAreEstimate(t *testing.T) {
 			"OCC must still see it as a dependency")
 }
 
-// A missing result caused by stopping the batch must preserve the original root error.
 func TestApplyLoopCloseBranchSurfacesDeferredRootBeforeMissing(t *testing.T) {
-	closeBranch := func(deferredRootErr error, txResultBlocks, appliedBlocks map[uint64]struct{}) error {
-		if deferredRootErr != nil {
-			return deferredRootErr
-		}
-		return checkAppliedBlockResults(txResultBlocks, appliedBlocks)
+	const blockNum = uint64(5)
+	hash := common.HexToHash("0xbad5")
+	for _, tc := range []struct {
+		name          string
+		missingResult bool
+		rootErr       error
+		wantErr       error
+	}{
+		{name: "wrong_root_and_missing_result", missingResult: true, rootErr: ErrWrongTrieRoot},
+		{name: "missing_result_only", missingResult: true, wantErr: ErrIncompleteExecution},
+		{name: "wrong_root_only", rootErr: ErrWrongTrieRoot},
+		{name: "clean_exit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pe, tx := newResumeTestExec(t, newResumeTestDB(t), chain.TestChainBerlinConfig)
+			executorCtx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			pe.cancelExecLoop = cancel
+			pe.maxBlockNum = blockNum
+
+			applyResults := make(chan applyResult, 1)
+			if tc.missingResult {
+				// A transaction arrived, but the producer closed before sending its block result.
+				applyResults <- &txResult{blockNum: blockNum, blockHash: hash, txNum: 1, writes: &state.WriteSet{}}
+			}
+			close(applyResults)
+			rootResults := make(chan commitmentResult, 1)
+			if tc.rootErr != nil {
+				rootResults <- commitmentResult{blockNum: blockNum, blockHash: hash, err: tc.rootErr}
+			}
+			close(rootResults)
+
+			_, _, err := pe.applyLoop(t.Context(), executorCtx, tx, blockNum, false, applyResults, rootResults, nil)
+			require.Nil(t, pe.exhausted)
+			if tc.rootErr == nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, pe.verdict)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, pe.verdict)
+			require.ErrorIs(t, pe.verdict.err, tc.rootErr)
+			require.Equal(t, blockNum, pe.verdict.blockNum)
+			require.Equal(t, hash, pe.verdict.blockHash)
+		})
 	}
-
-	mkSet := func(ns ...uint64) map[uint64]struct{} {
-		s := make(map[uint64]struct{}, len(ns))
-		for _, n := range ns {
-			s[n] = struct{}{}
-		}
-		return s
-	}
-
-	t.Run("deferred root + missing block — root error wins", func(t *testing.T) {
-		rootErr := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
-		err := closeBranch(rootErr, mkSet(5, 6), mkSet(5))
-		require.ErrorIs(t, err, ErrWrongTrieRoot, "deferred root error must surface ahead of missing-block noise")
-		require.Equal(t, rootErr.Error(), err.Error(), "exact rootErr message must be returned — not the missing-block wrapper")
-	})
-
-	t.Run("missing block only", func(t *testing.T) {
-		err := closeBranch(nil, mkSet(5, 6), mkSet(5))
-		require.ErrorIs(t, err, ErrIncompleteExecution)
-	})
-
-	t.Run("deferred root + no missing block — root error surfaces", func(t *testing.T) {
-		rootErr := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
-		err := closeBranch(rootErr, mkSet(5), mkSet(5))
-		require.ErrorIs(t, err, ErrWrongTrieRoot)
-	})
-
-	t.Run("clean exit — nil", func(t *testing.T) {
-		require.NoError(t, closeBranch(nil, mkSet(5), mkSet(5)))
-	})
 }
 
 // A requested stop explains why some blocks can still be pending at exit.
