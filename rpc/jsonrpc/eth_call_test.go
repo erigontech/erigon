@@ -1778,6 +1778,15 @@ func testGetProofRequestShapes(t *testing.T, v3 bool) {
 		require.Nil(t, proof)
 	})
 
+	t.Run("non-canonical hash", func(t *testing.T) {
+		side := writeNonCanonicalTestBlock(t, m)
+		for _, requireCanonical := range []bool{true, false} {
+			proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithHash(side.Hash(), requireCanonical)))
+			require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{}, "requireCanonical=%v", requireCanonical)
+			require.Nil(t, proof)
+		}
+	})
+
 	t.Run("too many keys", func(t *testing.T) {
 		proof, err := api.GetProof(ctx, contractAddr, make([]hexutil.Bytes, maxGetProofKeys+1), head)
 		require.Nil(t, proof)
