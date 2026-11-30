@@ -675,6 +675,20 @@ func (sd *TemporalMemBatch) GetChangesetByBlockNum(blockNumber uint64) (common.H
 	return common.Hash{}, nil
 }
 
+// DiffsetHashes returns the hashes of the saved changesets at blockNumber.
+func (sd *TemporalMemBatch) DiffsetHashes(blockNumber uint64) []common.Hash {
+	sd.pastChangesLock.RLock()
+	defer sd.pastChangesLock.RUnlock()
+	var hashes []common.Hash
+	for key := range sd.pastChangesAccumulator {
+		keyBytes := common.ToBytesZeroCopy(key)
+		if binary.BigEndian.Uint64(keyBytes[:8]) == blockNumber {
+			hashes = append(hashes, common.BytesToHash(keyBytes[8:]))
+		}
+	}
+	return hashes
+}
+
 // GetChangesetByHash returns the changeset saved under the exact (blockNumber,
 // blockHash) key. Returns nil if not found. Use this in preference to
 // GetChangesetByBlockNum when both pieces of information are known —
