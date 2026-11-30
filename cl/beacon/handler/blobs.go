@@ -290,7 +290,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 			if _, ok := selectedHashes[hash]; !ok {
 				return true
 			}
-			delete(selectedHashes, hash) // later repeats of this commitment are skipped
+			delete(selectedHashes, hash)
 			filtered = append(filtered, uint64(index))
 			return true
 		})
