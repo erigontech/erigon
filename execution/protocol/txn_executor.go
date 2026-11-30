@@ -206,6 +206,22 @@ type upfrontTxnFees struct {
 	blobGasVal uint256.Int
 }
 
+// UpfrontFees returns the fees debited from the sender before execution: the gas limit times the gas price
+// and the blob gas times the blob base fee.
+func UpfrontFees(msg Message, blobBaseFee uint256.Int) (gasFee, blobFee uint256.Int, err error) {
+	gasFee, overflow := u256.MulOverflow(u256.U64(msg.Gas()), *msg.GasPrice())
+	if overflow {
+		return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, msg.From())
+	}
+	if blobGas := msg.BlobGas(); blobGas > 0 {
+		blobFee, overflow = u256.MulOverflow(blobBaseFee, u256.U64(blobGas))
+		if overflow {
+			return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, blobFee.String())
+		}
+	}
+	return gasFee, blobFee, nil
+}
+
 // buyGas reserves blob gas and, unless gas bailout is enabled, debits the
 // precomputed gas and blob fees. It assumes preCheck has validated the
 // transaction.
@@ -361,17 +377,11 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 	var (
 		fees     upfrontTxnFees
 		overflow bool
+		err      error
 	)
-	fees.gasVal, overflow = u256.MulOverflow(u256.U64(gas), *st.gasPrice)
-	if overflow {
-		return upfrontTxnFees{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, from)
-	}
-
-	if hasBlobGas {
-		fees.blobGasVal, overflow = u256.MulOverflow(st.evm.Context.BlobBaseFee, u256.U64(blobGas))
-		if overflow {
-			return upfrontTxnFees{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, fees.blobGasVal.String())
-		}
+	fees.gasVal, fees.blobGasVal, err = UpfrontFees(st.msg, st.evm.Context.BlobBaseFee)
+	if err != nil {
+		return upfrontTxnFees{}, err
 	}
 
 	if !gasBailout && !st.chargeSenderAtValidation {

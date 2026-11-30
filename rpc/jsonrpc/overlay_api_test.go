@@ -721,11 +721,10 @@ func TestCallConstructorChargesOriginalFee(t *testing.T) {
 			deployed := deployedCode(t, m, tc.target)
 			require.Equal(t, hexutil.Bytes(append(common.LeftPadBytes(uint256.NewInt(tc.left).Bytes(), 32), common.LeftPadBytes(uint256.NewInt(tc.value).Bytes(), 32)...)), deployed)
 
-			base := newBaseApiForTest(m)
-			ots := NewOtterscanAPI(base, m.DB, 25)
+			api := newConstructorTestAPI(m, m.DB)
 			// The first allowance is below the gas limit.
 			for _, gasCap := range []uint64{90_000, 1_000_000, 0} {
-				api := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: gasCap}, ots)
+				api.GasCap = gasCap
 				result, err := api.CallConstructor(m.Ctx, tc.target, originBalanceInitCode)
 				require.NoError(t, err, "gas cap %d", gasCap)
 				require.Equal(t, &CreationCode{Code: &deployed}, result, "gas cap %d", gasCap)
@@ -740,18 +739,15 @@ func TestCallConstructorReturnsBalanceReadError(t *testing.T) {
 	require.NoError(t, err)
 	insertConstructorTx(t, m, txn)
 	target := types.CreateAddress(testAddr, 0)
-	base := newBaseApiForTest(m)
-	ots := NewOtterscanAPI(base, m.DB, 25)
-	cfg := &rpccfg.OverlayApiConfig{GasCap: 1_000_000}
-	result, err := NewOverlayAPI(base, m.DB, cfg, ots).CallConstructor(m.Ctx, target, originBalanceInitCode)
+	api := newConstructorTestAPI(m, m.DB)
+	// A healthy call caches the chain config and the creation block, so the failing db below fails only state reads.
+	_, err = api.CallConstructor(m.Ctx, target, originBalanceInitCode)
 	require.NoError(t, err)
-	deployed := deployedCode(t, m, target)
-	require.Equal(t, &CreationCode{Code: &deployed}, result)
 
-	// A failed balance read is an error, not a null code. The creator lookup keeps the healthy db.
-	api := NewOverlayAPI(base, domainReadFailingDB{TemporalRoDB: m.DB, domain: kv.AccountsDomain}, cfg, ots)
-	result, err = api.CallConstructor(m.Ctx, target, originBalanceInitCode)
-	require.ErrorIs(t, err, errDomainRead)
+	// The fee debit reads the sender's balance before the executor does, and returns its error as is.
+	api.db = domainReadFailingDB{TemporalRoDB: m.DB, domain: kv.AccountsDomain}
+	result, err := api.CallConstructor(m.Ctx, target, originBalanceInitCode)
+	require.Equal(t, errDomainRead, err)
 	require.Nil(t, result)
 }
 

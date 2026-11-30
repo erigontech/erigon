@@ -224,8 +224,11 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	if creationTx.Type() != types.FrameTxType {
 		// The gas bailout skips the sender's upfront fee, which the constructor can observe, so charge
 		// it before the RPC allowance replaces the gas limit. Frame transactions pay their own fees.
-		fee := u256.Add(u256.Mul(u256.U64(msg.Gas()), *msg.GasPrice()), u256.Mul(blockCtx.BlobBaseFee, u256.U64(msg.BlobGas())))
-		if err := statedb.SubBalance(msg.From(), fee, tracing.BalanceDecreaseGasBuy); err != nil {
+		gasFee, blobFee, err := protocol.UpfrontFees(msg, blockCtx.BlobBaseFee)
+		if err != nil {
+			return nil, err
+		}
+		if err := statedb.SubBalance(msg.From(), u256.Add(gasFee, blobFee), tracing.BalanceDecreaseGasBuy); err != nil {
 			return nil, err
 		}
 	}
