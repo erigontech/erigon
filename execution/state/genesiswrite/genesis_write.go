@@ -507,6 +507,14 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState,
 		if err != nil {
 			return nil, nil, err
 		}
+		if len(account.Constructor) > 0 {
+			// An earlier constructor may have created this address: deploy over empty storage.
+			for key := range statedb.StorageWrites(address) {
+				if err := statedb.SetState(address, key, uint256.Int{}); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
 		var slotVal uint256.Int
 		for key, value := range account.Storage {
 			slotVal.SetBytes(value[:])
@@ -517,19 +525,19 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState,
 		}
 
 		if len(account.Constructor) > 0 {
-			written := statedb.StorageWrites(address)
 			if _, err := protocol.SysCreate(address, account.Constructor, g.Config, statedb, head, nil); err != nil {
 				return nil, nil, err
 			}
-			// The constructor reads the alloc storage and the storage of earlier
-			// constructors, but deploys over a fresh account: only the slots it changed stay.
-			for key, val := range written {
-				cur, err := statedb.GetState(address, key)
+			// The constructor reads the alloc storage, but deploys over a fresh account:
+			// only the slots it changed stay.
+			for key, value := range account.Storage {
+				slotVal.SetBytes(value[:])
+				cur, err := statedb.GetState(address, accounts.InternKey(key))
 				if err != nil {
 					return nil, nil, err
 				}
-				if cur == val {
-					if err := statedb.SetState(address, key, uint256.Int{}); err != nil {
+				if cur == slotVal {
+					if err := statedb.SetState(address, accounts.InternKey(key), uint256.Int{}); err != nil {
 						return nil, nil, err
 					}
 				}
