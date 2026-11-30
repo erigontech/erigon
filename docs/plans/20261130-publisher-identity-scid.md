@@ -58,6 +58,40 @@ Two surfaces, one object:
 The SCID is the same in both. The host is a **resolution hint, not identity** —
 which is what makes §5's transfer possible at all.
 
+### 2.1 The document names the node, not just its authorities
+
+A DID document carries verification methods under distinct relationships, and
+we need **two** of them kept apart:
+
+| Relationship | Key | Claim |
+|---|---|---|
+| authority / `updateKeys` | the identity's authority set | may **extend the log** |
+| network binding | the node's devp2p key | **this ENR is me** |
+
+They are different claims and must not be the same slot. A key that can extend
+the log can rewrite the identity; a key that merely says "this peer is that
+identity" should never imply that power. The split also survives §5.2: when an
+org adopts a node and the node's own key leaves the **authority** set, its ENR
+binding is untouched, because the binding was never an authority claim. Derive
+the binding from set membership instead and adoption silently breaks every
+node's network identity.
+
+**What this buys is a persistent node id.** Today a node's identity *is* its
+devp2p key, so rotating that key makes it a stranger — a new peer, reconnecting
+and re-earning whatever it had. With the binding in the document the ENR key is
+a **changeable attribute of a persistent identity**: rotate it with one log
+entry and the SCID, the history, and every delegation issued to it carry over.
+The quorum inherits the same property — a node that rotates its p2p key does
+not arrive as a new authority.
+
+So **rolling the ENR becomes routine**: a host move, a re-provision, a
+suspected key compromise, all one entry, with peer standing and every
+delegation issued to the identity carried over. And it runs the other way too
+— a **stolen node key can be disowned**. Today it cannot: the key *is* the
+node, so whoever holds it is the node, permanently. Once the document names
+the binding, the identity can name a different key and the thief is left
+holding an ENR that resolves to nothing.
+
 ## 3. The log
 
 An append-only sequence of entries. Entry *n* is authorised by entry *n−1*;
@@ -79,7 +113,7 @@ named key is controlled, and the log sees one entry either way.
 ## 4. There is no registry, and two of cocoon's decisions turn on that
 
 Cocoon gates every log write on-chain through `IdentityAnchor`. We have no
-chain and want none: the operator already pins `--snapshot.trust-roots`, so
+chain and need none today — §4.3 is what keeps that reversible. The operator already pins `--snapshot.trust-roots`, so
 those anchors decide who may publish and a registry would add a second,
 weaker answer to a question already settled. A snapshot catalogue is a
 transport artefact, not a wallet.
@@ -119,6 +153,34 @@ does all of it from bytes it already holds.
 
 `--snapshot.trust-roots=any` keeps its current meaning: credentials unchecked,
 each peer its own authority, logged as sybil-open.
+
+### 4.3 Having no registry is a choice, not a closed door
+
+The any-of-n authority set is the extension point. Wanting another layer of
+authority later — a chain anchor, a key held at a web origin, a KMS or HSM key,
+a second org — is **one log entry adding a member**. No format change, no
+migration, nothing for a reader to re-learn. That is the payoff for keeping the
+registry out now: we are not choosing between a chain and no chain, we are
+deferring a membership decision that stays open.
+
+**But adding an authority adds a HOLDER, not a REQUIREMENT, and the two pull in
+opposite directions.** Any-of-n means every named key may act alone — including
+evicting the others. So:
+
+| You want | Where it goes |
+|---|---|
+| another way in (chain key, web key, KMS key, the org) | the authority set — one entry, additive |
+| another condition on getting in (chain *and* key must agree) | inside **one** named key: a 2-of-2 signer, an HSM policy, a threshold account |
+
+Putting a second requirement in the set does the reverse of what it looks like:
+it widens the identity instead of narrowing it. The registry sees one address
+either way, and so does a reader.
+
+One real bound on extension: **a new authority kind is only usable once readers
+can verify it.** A key type an older consumer cannot check turns every entry
+signed by it into an entry that consumer must reject, which is a flag day. This
+is the practical argument for settling the curve question once (§10) rather than
+per-authority.
 
 ## 5. Ownership — minted by the node, transferable to an org
 
@@ -240,7 +302,93 @@ requirements, and the SCID model is what satisfies them:
 Keep catalogue verification behind one interface so Otto and erigon share it
 rather than growing two verifiers that drift.
 
-## 8. Delta against 2026-05-04
+## 8. Where the SCID travels
+
+An SCID is self-certifying **given the genesis document**, and only a locator
+without it. So each surface has to be clear about which of the two it carries,
+and three surfaces are needed because they answer different questions at
+different costs.
+
+| Surface | Carries | Answers |
+|---|---|---|
+| ENR | the SCID, 32 bytes | which identity is behind this peer? |
+| Torrent | genesis + log entries | is that identity real, and what are its keys now? |
+| RPC | both, read-only | what does this node believe about itself and its peers? |
+
+### 8.1 ENR — the locator, and the other half of the binding
+
+A trailing field on the existing `chain-toml` entry (`p2p/enr/chain_toml.go`),
+whose encoding is positional RLP with new fields appended and never reordered,
+so old nodes ignore it by construction.
+
+**The binding is two-sided and both sides are needed.** The ENR carries the
+SCID; the document carries the ENR key (§2.1). An ENR is self-asserted, so its
+claim alone proves nothing — that is the same discipline that keeps ENRs out of
+the authority question. The document is what makes it checkable:
+
+```
+ENR says        "my identity is <scid>"      — signed by the node key
+document says   "my node key is <that key>"  — committed to by the SCID
+```
+
+Resolve the SCID, read the network binding out of the document, check it
+against the key that signed the ENR. Offline, no registry, and **independent of
+whether that key is in the authority set** — which is what lets an adopted node
+keep its network identity after the org takes over the log.
+
+What the ENR field buys is cheapness: the SCID is present before any fetch, so
+a consumer that has already resolved this identity skips the bundle entirely,
+and one that has not knows what it is about to fetch.
+
+An ENR whose SCID does not resolve, or whose key the document does not name, is
+**not a rejected peer** — it is an unbound one. It can still serve bytes, which
+is Tier 0 and asserts nothing. Only advertising and voting need the binding.
+
+⚠️ The log never goes in the ENR. The ENR has a 300-byte budget, `ChainToml` is
+already eight fields, and the log grows. Measure the headroom before adding the
+field (§10).
+
+### 8.2 Torrent — the documents
+
+Genesis and log entries travel as part of the bundle beside the Authority UCAN,
+through the plumbing that already exists for it: a field in the V2 manifest
+naming an infohash, fetched and bound in `manifest_exchange/provider.go`.
+
+**Its own torrent, referenced by hash — not inlined in the manifest.** The
+cadences differ by orders of magnitude: a manifest regenerates on retire
+(minutes), a log changes on rotation (months). Inlining would copy the slow
+artefact into every fast generation, which is the same argument that made
+`Delegation.ParentHash` by-hash rather than inline. Content addressing then
+does the rest: a new log entry is a new infohash, so consumers refetch exactly
+when the identity actually changed and never otherwise.
+
+This is also the surface Otto reads (§7) — one artefact, one fetch, never
+partially available.
+
+### 8.3 RPC — what the node believes
+
+`admin_nodeInfo` gains this node's SCID, its current log head, and the surface
+it publishes under; `admin_peers` gains the SCID heard from each peer and
+whether it resolved. Identity is node metadata, so `admin_`, not `debug_`.
+
+Three things need it, and all three are awkward today:
+
+- **Adoption needs it.** To mint the entry in §5.2 the org must know the
+  node's SCID and its current log head. Without an endpoint that is a
+  file-scraping exercise on the node's host.
+- **Operators need to see what a node decided.** Which identity it runs as,
+  which trust roots resolved, how many distinct authorities it counted. A node
+  that cannot reach a quorum currently says nothing; this is where it should
+  be visible.
+- **The harness needs it.** Test and soak scripts scrape ENRs out of log files
+  today.
+
+Two limits. It is **read-only and carries no key material** — never the seed,
+never a private key. And it is **observational, not a verification input**: a
+consumer must not accept an identity because a peer's RPC served it, or the
+torrent path stops being the only way trust arrives.
+
+## 9. Delta against 2026-05-04
 
 | 2026-05-04 | Revised |
 |---|---|
@@ -256,7 +404,7 @@ Tier 0 is worth keeping exactly as written. It is the clearest statement in the
 old doc that distribution and trust are orthogonal, and nothing here disturbs
 it.
 
-## 9. Decisions needed before building
+## 10. Decisions needed before building
 
 1. **One curve or two.** Cocoon pairs Ed25519 update keys with secp256k1
    authority addresses because the chain needs addresses. We are secp256k1
@@ -274,8 +422,15 @@ it.
    can evict the org. Any-of-n makes this a real choice, not a detail.
 4. **Does the dedup rule in §5.4 apply to the quorum floor only, or also to
    `N_authorised`?** They are the same count today.
+5. **How an ENR key rotation is recorded** — an entry updating the network
+   binding, and what a consumer does with in-flight connections to the old
+   key while it catches up to the new entry.
+6. **ENR headroom.** `ChainToml` is already eight fields against a 300-byte
+   record budget. Measure what is left before spending 32 bytes of it on the
+   SCID (§8.1); if it does not fit, the SCID moves to its own ENR entry
+   rather than displacing manifest fields.
 
-## 10. Build order
+## 11. Build order
 
 1. Mint and verify: genesis document, SCID, log entry format, `verify` over a
    log with pre-rotation on. Offline, no network, no chain.
@@ -286,6 +441,11 @@ it.
 4. Adoption: an entry adding an org authority, and the dedup rule in §5.4
    plumbed through to where the vote is counted — the same shape the `Coverage`
    gap had.
-5. Bundle the chain and the logs into the catalogue; one verification interface
+5. Bundle the chain and the logs into the catalogue as their own torrent,
+   referenced by hash from the V2 manifest (§8.2); one verification interface
    shared with Otto.
-6. Only then the UCAN 1.0 envelope migration.
+6. `admin_nodeInfo` / `admin_peers` report the SCID, log head and resolution
+   outcome (§8.3). Read-only. This is what adoption and the harness need, and
+   it is cheap enough to land early if it unblocks either.
+7. The ENR locator field (§8.1), subject to the headroom check.
+8. Only then the UCAN 1.0 envelope migration.
