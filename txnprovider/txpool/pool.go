@@ -1771,7 +1771,9 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 	return batch
 }
 
-// Read the results under the pool lock, after all replacements and evictions.
+// Before insertion, reasons reads only the batch's own records. Once entries
+// are installed, read the final results after promotion while still holding the
+// pool lock so they include any replacements and evictions from this batch.
 func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 	reasons := make([]txpoolcfg.DiscardReason, len(batch.txns))
 	for i := range batch.txns {
