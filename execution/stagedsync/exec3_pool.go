@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
@@ -258,7 +259,20 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
+	wrkStart := time.Now()
+	result := wk.w.RunTxTask(tv)
+	stpxSpinAgain("wrk", wrkStart)
+	return pt.afterRun(p, result, finalExec)
+}
+
+// stpxSpinAgain busy-waits as long as the part that started at start took, so the part costs twice its wall time. Probe only.
+func stpxSpinAgain(part string, start time.Time) {
+	if stpxX2 != part {
+		return
+	}
+	d := time.Since(start)
+	for t := time.Now(); time.Since(t) < d; {
+	}
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.

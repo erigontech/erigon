@@ -275,7 +275,10 @@ func (pe *parallelExecutor) bindBlockChangesetForFold(blockNum uint64, blockHash
 func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *txResult) error {
 	restoreCS := pe.bindBlockChangesetForFold(r.blockNum, r.blockHash)
 	defer restoreCS()
-	if err := pe.rs.ApplyStateWrites(ctx, rwTx, r.blockNum, r.txNum, r.writes); err != nil {
+	apwStart := time.Now()
+	err := pe.rs.ApplyStateWrites(ctx, rwTx, r.blockNum, r.txNum, r.writes)
+	stpxSpinAgain("apw", apwStart)
+	if err != nil {
 		return fmt.Errorf("fold state block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 	}
 	if err := pe.rs.ApplyTxIndexes(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.logs, r.traceFroms, r.traceTos, r.isFinalize); err != nil {
@@ -3019,7 +3022,10 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			be.versionMap.SealUpTo(txVersion.TxIndex)
 		}
 
-		if r, ferr := be.finalizeValidatedTx(pe, applyTx, tx, txTask, txResult, txVersion, stateReader); ferr != nil || r != nil {
+		finStart := time.Now()
+		r, ferr := be.finalizeValidatedTx(pe, applyTx, tx, txTask, txResult, txVersion, stateReader)
+		stpxSpinAgain("spg", finStart)
+		if ferr != nil || r != nil {
 			return r, ferr
 		}
 		be.signalCommitted(tx)
@@ -3331,11 +3337,13 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	txVersion := res.Version()
 
+	spgStart := time.Now()
 	be.blockIO.RecordReads(txVersion, res.TxIn)
 	be.indexReads(tx, res.TxIn)
 	// This tx's writes just published; flag any successor that already read one of
 	// its cells for finalize-boundary re-validation.
 	be.markReadersDirty(tx, res.TxOut)
+	stpxSpinAgain("spg", spgStart)
 
 	if res.Version().Incarnation == 0 {
 		be.blockIO.RecordWrites(txVersion, res.TxOut)
