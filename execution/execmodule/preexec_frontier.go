@@ -218,11 +218,8 @@ func (f *preExecFrontier) Active() (common.Hash, uint64, *execctx.SharedDomains)
 	return common.Hash{}, 0, nil
 }
 
-// ParentFor returns the live SharedDomains a block opening at `number` should chain to: its IMMEDIATE
-// predecessor (number-1) when that is live, else the newest generation below it. Picking the immediate
-// predecessor matters — chaining to a grandparent copies a txNum index missing the parent's entry, so
-// AppendCanonicalTxNums for the new block fails with an append gap and the block cannot open.
-// Returns nil when there is no live ancestor (the caller falls back to the canonical context).
+// ParentFor returns the live SharedDomains of parent for a block opening at number, or nil when parent is not live and
+// the caller reads it from the canonical context: an older generation would replay parent into the new block's state.
 func (f *preExecFrontier) ParentFor(number uint64, parent common.Hash) *execctx.SharedDomains {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -233,25 +230,12 @@ func (f *preExecFrontier) ParentFor(number uint64, parent common.Hash) *execctx.
 			}
 		}
 	}
-	var best *preExecGen
 	for _, g := range f.gens {
-		if g.sd == nil || g.number >= number {
-			continue
-		}
-		if number > 0 && g.number == number-1 {
-			if g.headHash != parent {
-				return nil
-			}
+		if g.sd != nil && number > 0 && g.number == number-1 && g.headHash == parent {
 			return g.sd
 		}
-		if best == nil || g.number > best.number {
-			best = g
-		}
 	}
-	if best == nil {
-		return nil
-	}
-	return best.sd
+	return nil
 }
 
 // Abandon closes and drops the ACTIVE generation, leaving its ancestors intact. Used to DISCARD a

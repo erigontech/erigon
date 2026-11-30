@@ -90,11 +90,12 @@ func TestPreExecFrontier_ParentForRefusesAnotherForkAtTheParentHeight(t *testing
 	assert.Nil(t, f.ParentFor(6, common.Hash{0xaa}), "a block on another block 5 does not chain onto this node's own 5")
 }
 
-func TestPreExecFrontier_ParentForFallsBackBelow(t *testing.T) {
+func TestPreExecFrontier_AParentThatIsNotLiveIsReadFromTheCanonicalContext(t *testing.T) {
 	f := newPreExecFrontier()
-	sd4 := openGen(f, 4, common.Hash{4})
+	openGen(f, 4, common.Hash{4})
 
-	assert.Same(t, sd4, f.ParentFor(9, common.Hash{8}), "with no immediate predecessor, the newest generation below is the parent")
+	assert.Nil(t, f.ParentFor(9, common.Hash{8}), "an older generation is not the parent")
+	assert.Nil(t, f.ParentFor(6, common.Hash{5}), "nor is it for the block right above a parent it does not hold")
 }
 
 // The validation side asks these two questions, and only these two.
