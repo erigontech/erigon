@@ -249,7 +249,9 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 					}
 					return nil
 				}
-				unwind := func(u *UnwindState, _ *StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+				unwind := func(u *UnwindState, s *StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+					assert.False(t, s.CurrentSyncCycle.IsInitialCycle, "stage cycle")
+					assert.False(t, u.CurrentSyncCycle.IsInitialCycle, "unwind cycle")
 					flow = append(flow, unwindOf(u.ID))
 					if u.ID == stages.Senders || u.UnwindPoint == firstTarget {
 						return u.Done(tx)
@@ -458,6 +460,8 @@ func TestUnwind(t *testing.T) {
 				return nil
 			},
 			Unwind: func(u *UnwindState, s *StageState, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
+				assert.True(t, s.CurrentSyncCycle.IsInitialCycle, "stage cycle")
+				assert.True(t, u.CurrentSyncCycle.IsInitialCycle, "unwind cycle")
 				flow = append(flow, unwindOf(stages.Headers))
 				return u.Done(tx)
 			},

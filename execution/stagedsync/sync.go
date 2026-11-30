@@ -250,6 +250,10 @@ func (s *Sync) RunSnapshots(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error
 }
 
 func (s *Sync) RunUnwind(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
+	return s.runUnwind(false, sd, tx)
+}
+
+func (s *Sync) runUnwind(initialCycle bool, sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
 	if s.unwindPoint == nil {
 		return nil
 	}
@@ -265,7 +269,7 @@ func (s *Sync) RunUnwind(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
 		if stage == nil || stage.Disabled || stage.Unwind == nil {
 			continue
 		}
-		if err := s.unwindStage(stage, sd, tx); err != nil {
+		if err := s.unwindStage(initialCycle, stage, sd, tx); err != nil {
 			return err
 		}
 	}
@@ -380,7 +384,7 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 		var badBlockUnwind bool
 		if s.unwindPoint != nil {
 			reason := s.unwindReason
-			if err := s.RunUnwind(sd, tx); err != nil {
+			if err := s.runUnwind(initialCycle, sd, tx); err != nil {
 				return false, err
 			}
 			if reason.IsBadBlock() {
@@ -513,14 +517,14 @@ func (s *Sync) logRunStageDone(stageState *StageState, start time.Time) {
 	s.metricsCache.stageRunDurationSummary(stageState.ID).Observe(took.Seconds())
 }
 
-func (s *Sync) unwindStage(stage *Stage, sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
+func (s *Sync) unwindStage(initialCycle bool, stage *Stage, sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
 	start := time.Now()
-	stageState, err := s.StageState(stage.ID, tx, false, false)
+	stageState, err := s.StageState(stage.ID, tx, initialCycle, false)
 	if err != nil {
 		return err
 	}
 
-	unwind := s.NewUnwindState(stage.ID, *s.unwindPoint, stageState.BlockNumber, false, false)
+	unwind := s.NewUnwindState(stage.ID, *s.unwindPoint, stageState.BlockNumber, initialCycle, false)
 	unwind.Reason = s.unwindReason
 
 	if stageState.BlockNumber <= unwind.UnwindPoint {
