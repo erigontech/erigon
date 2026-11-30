@@ -543,7 +543,10 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 			minedTxns.Append(txn, consumed.Senders.At(i), false)
 		}
 	}
-	unwindTxns, unwindFrames := p.splitRestoredTxns(unwindTxns)
+	unwindTxns, unwindFrames, err := p.splitRestoredTxns(unwindTxns, cacheView)
+	if err != nil {
+		return frames, err
+	}
 
 	_, unwindTxns, cells, err := p.validateTxns(&unwindTxns, cacheView, nil, nil, true)
 	if err != nil {
@@ -1391,6 +1394,9 @@ func (p *TxPool) validateTxWithCells(txn *TxnSlot, isLocal bool, stateCache kvca
 		if txn.frameValidation == nil {
 			return txpoolcfg.InvalidFrame, nil
 		}
+		if err := txn.readFrameAccountNonce(stateCache, p.senders.senderID2Addr[txn.SenderID]); err != nil {
+			return txpoolcfg.ErrGetSenderInfo, err
+		}
 		if txn.HasBlobs() {
 			return p.validateBlobTxnAndSidecar(txn, isLocal, cells), nil
 		}
@@ -1475,6 +1481,7 @@ func (p *TxPool) validateTxWithCells(txn *TxnSlot, isLocal bool, stateCache kvca
 	if err != nil {
 		return txpoolcfg.ErrGetSenderInfo, fmt.Errorf("validateTx: sender info for idHash=%x senderID=%d: %w", txn.IDHash, txn.SenderID, err)
 	}
+	txn.admissionStateNonce = senderNonce
 	if senderNonce > txn.Nonce {
 		if txn.Traced {
 			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx nonce too low idHash=%x nonce in state=%d, txn.nonce=%d", txn.IDHash, senderNonce, txn.Nonce))
@@ -2322,14 +2329,23 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		return txpoolcfg.FeeTooLow
 	}
 
-	// Do not allow transaction from this same (sender + nonce) if sender has existing pooled authorization as authority
 	senderAddr, ok := p.senders.senderID2Addr[mt.TxnSlot.SenderID]
 	if !ok {
 		p.logger.Info("senderID not registered, discarding transaction for safety")
 		return txpoolcfg.InvalidSender
 	}
-	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; !mt.keyedNonce && ok && owner != found {
-		return txpoolcfg.ErrAuthorityReserved
+	// A pooled authorization leaves the authority free to spend its current nonce.
+	stateNonce := mt.TxnSlot.admissionStateNonce
+	if !mt.keyedNonce && mt.TxnSlot.Nonce != stateNonce {
+		if owner := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; owner != nil && owner != found {
+			return txpoolcfg.ErrAuthorityReserved
+		}
+		if found == nil && p.auths[AuthAndNonce{senderAddr, stateNonce}] != nil {
+			if p.all.get(mt.TxnSlot.SenderID, stateNonce) != nil {
+				return txpoolcfg.DelegatedTxnLimit
+			}
+			return txpoolcfg.DelegatedNonceGap
+		}
 	}
 
 	// Check if we have txn with same authorization in the pool
@@ -3444,7 +3460,10 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 		restored.Append(txn, addr[:], false)
 	}
 
-	immediate, frames := p.splitRestoredTxns(restored)
+	immediate, frames, err := p.splitRestoredTxns(restored, cacheView)
+	if err != nil {
+		return err
+	}
 	*parked = p.restoreFramesLocked(p.lastSeenBlock.Load(), frames)
 	if header != nil {
 		// Expired roots must not occupy a sender's frame slot while validation is unavailable.

@@ -808,6 +808,32 @@ func TestFramePoolKeyedNonceDoesNotConflictWithAuthorization(t *testing.T) {
 	require.Same(t, reservation, pool.auths[AuthAndNonce{frameSender, 0}])
 }
 
+func TestFramePoolRestoresAndReplacesFrameAtAuthorizedNonce(t *testing.T) {
+	ctx, pool, sponsor := keyedFramePoolEnv(t)
+	authority := common.Address{2}
+	sponsored := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	sponsored.AuthAndNonces = []AuthAndNonce{{authority, 4}}
+	var txns TxnSlots
+	txns.Append(sponsored, sponsor[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	frame := framePoolSlotWithNonce(t, authority, 4, 1, 2)
+	var unwind TxnSlots
+	unwind.Append(frame, authority[:], false)
+	change := newBlockChangeForAccounts(common.Hash{1}, 4, authority)
+	require.NoError(t, pool.OnNewBlock(ctx, change, unwind, TxnSlots{}, TxnSlots{}))
+	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+
+	txns = TxnSlots{}
+	txns.Append(framePoolSlotWithNonce(t, authority, 4, 2, 4), authority[:], true)
+	reasons, err = pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+}
+
 func TestFramePoolKeyedNonceIndependent(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	slot := framePoolSlot(t, sender, 1, 2, uint256.Int{1})

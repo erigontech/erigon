@@ -520,6 +520,8 @@ type TxnSlot struct {
 	// Gas accounting must use the full Txn.GetAuthorizations() list because
 	// EIP-7702 charges for every tuple, including invalid ones.
 	AuthAndNonces []AuthAndNonce
+	// Insertion uses the validated account nonce to check authorizations added earlier in the batch.
+	admissionStateNonce uint64
 	// A pooled frame without a validation result is restored and parked. It has
 	// no payer reservation until its first successful validation.
 	frameValidation *protocol.FrameValidation
