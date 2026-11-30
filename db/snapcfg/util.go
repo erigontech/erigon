@@ -677,6 +677,11 @@ func fetchSnapshotFile(ctx context.Context, url string, cloudflare bool) ([]byte
 	return res, nil
 }
 
+// HasPreverifiedOverride reports whether SNAPS_GIT_BRANCH or ERIGON_REMOTE_PREVERIFIED replaces the published snapshot list.
+func HasPreverifiedOverride() bool {
+	return snapshotGitBranchEnv != "" || os.Getenv(RemotePreverifiedEnvKey) != ""
+}
+
 // LoadRemotePreverified fetches and loads snapshot hashes for a single chain.
 //
 // forceChainTomlURL, when non-empty, replaces the default R2/GitHub fetch with

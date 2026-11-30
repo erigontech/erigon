@@ -304,6 +304,7 @@ func New(
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
 
+	callerCtx := ctx
 	ctx, ctxCancel := context.WithCancel(context.Background())
 	var caplinService *caplin1.CaplinService
 	defer func() {
@@ -317,7 +318,11 @@ func New(
 	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
 		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
 		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+		stopOnCallerCancel := context.AfterFunc(callerCtx, ctxCancel)
 		caplinService, err = caplin1.PrepareCaplinService(ctx, config.CaplinConfig, dirs)
+		if !stopOnCallerCancel() && err == nil {
+			err = callerCtx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -908,6 +913,9 @@ func New(
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
+	if backend.txPool != nil {
+		backend.execModule.SetMempoolWarmup(backend.txPool.WarmupTxns)
+	}
 
 	var executionEngine executionclient.ExecutionEngine
 

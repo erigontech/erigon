@@ -128,7 +128,7 @@ func TestCommitmentV3OfDatadirWithoutCommitmentTable(t *testing.T) {
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).MustOpen()
 	db.Close()
 
-	v3, found, err := CommitmentV3OfDatadir(t.Context(), dirs, log.Root())
+	v3, found, err := CommitmentV3OfDatadir(t.Context(), dirs, log.Root(), nil)
 	require.NoError(t, err)
 	require.False(t, v3)
 	require.False(t, found)
