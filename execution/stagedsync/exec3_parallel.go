@@ -1874,9 +1874,9 @@ type execResult struct {
 	cumulativeBlobGasUsed uint64
 }
 
-// isProvisionalFeeRecipient returns a predicate that reports whether calcFees credits an address after the
+// isFeeRecipient returns a predicate that reports whether calcFees credits an address after the
 // tx of result is validated: the coinbase, or the burnt-fee recipient.
-func (be *blockExecutor) isProvisionalFeeRecipient(result *execResult) func(accounts.Address) bool {
+func (be *blockExecutor) isFeeRecipient(result *execResult) func(accounts.Address) bool {
 	burnt := result.ExecutionResult.BurntContractAddress
 	return func(addr accounts.Address) bool { return addr == be.coinbase || addr == burnt }
 }
@@ -2324,6 +2324,25 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	}
 	msg, err := txTask.TxMessage()
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
+}
+
+func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
+	writes := &state.WriteSet{}
+	reader := state.NewVersionedStateReader(version.TxIndex, state.ReadSet{}, vm, stateReader)
+	for addr, amount := range credits {
+		acc, err := reader.ReadAccountData(addr)
+		if err != nil {
+			return nil, err
+		}
+		if acc == nil {
+			return nil, fmt.Errorf("deferred credit to absent account %x", addr.Value())
+		}
+		state.SeedOrigin(vm, addr, acc)
+		balance := acc.Balance
+		balance.Add(&balance, &amount)
+		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
+	}
+	return writes, nil
 }
 
 // chargeSenderAtValidation returns the sender charge writes and the account it charged, or nil when the sender's nonce or balance after prior txs rejects the tx.
@@ -2966,20 +2985,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				txResult.TxOut = ownedWrites
 			}
 			if len(txResult.DeferredCredits) > 0 {
-				credits := &state.WriteSet{}
-				reader := state.NewVersionedStateReader(txVersion.TxIndex, state.ReadSet{}, be.versionMap, *stateReader)
-				for addr, amount := range txResult.DeferredCredits {
-					acc, err := reader.ReadAccountData(addr)
-					if err != nil {
-						return nil, err
-					}
-					if acc == nil {
-						return nil, fmt.Errorf("deferred credit to absent account %x", addr.Value())
-					}
-					state.SeedOrigin(be.versionMap, addr, acc)
-					balance := acc.Balance
-					balance.Add(&balance, &amount)
-					credits.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: txVersion}, Val: balance})
+				credits, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.versionMap, *stateReader)
+				if err != nil {
+					return nil, err
 				}
 				be.versionMap.FlushWrites(credits, false)
 				if ownedWrites != nil {
@@ -3289,7 +3297,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				if txVersion.TxIndex < 0 || be.tasks[tx].Task.IsBlockEnd() {
 					be.versionMap.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
 				} else {
-					be.versionMap.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isProvisionalFeeRecipient(txResult))
+					be.versionMap.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
 				be.signalValidated(tx)

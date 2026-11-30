@@ -1560,7 +1560,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isProvisionalFeeRecipient(r))
+		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
 
 		for addr, want := range map[accounts.Address]int{
 			s.coinbase:  state.MVReadResultDependency,
@@ -1587,7 +1587,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isProvisionalFeeRecipient(r))
+		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
 		_, res, ok := vm.ReadSelfDestruct(s.burntAddr, 1)
 		require.True(t, ok)
 		require.Equal(t, state.MVReadResultDependency, res.Status())
@@ -1906,7 +1906,7 @@ func TestValidatedDeferredCreditDoesNotHoldStorage(t *testing.T) {
 	vm := state.NewVersionMap(nil)
 	vm.FlushWrites(r.TxOut, false)
 	be := &blockExecutor{coinbase: s.coinbase}
-	vm.MarkWritesValidated(r.TxOut, be.isProvisionalFeeRecipient(r))
+	vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
 	value, result, ok := vm.ReadStorage(hub, key, 1)
 	require.True(t, ok)
 	require.Equal(t, uint64(7), value.Uint64())
