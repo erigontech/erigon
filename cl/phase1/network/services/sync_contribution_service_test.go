@@ -298,7 +298,7 @@ func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTe
 	tc.valid.Store(true)
 	mockFuncs := &mockFuncs{ctrl: ctrl}
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = withoutDecompressed(mockFuncs.BlsVerifyMultipleSignatures)
+	blsVerifyMultipleSignatures = mockFuncs.BlsVerifyMultipleSignatures
 	ctrl.RecordCall(mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_, _, _ [][]byte) (bool, error) {
 		if tc.slotEndsDuringVerification.Load() {
 			tc.slotEnded.Store(true)
