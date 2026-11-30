@@ -23,7 +23,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"os"
@@ -1474,32 +1473,22 @@ func visualizeCommitmentFiles(files []string) error {
 		return errors.Join(failed...)
 	}
 
-	dir := filepath.Dir(files[0])
+	outDir := filepath.Dir(files[0])
 	if visualizeOutputDir != "" {
-		dir = visualizeOutputDir
+		outDir = visualizeOutputDir
 	}
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		err := os.MkdirAll(dir, os.ModePerm)
-		if err != nil {
-			panic(err)
-		}
+	if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
+		return fmt.Errorf("create output dir: %w", err)
 	}
-	outPath := path.Join(dir, "analysis.html")
+	outPath := path.Join(outDir, "analysis.html")
 	fmt.Printf("rendering total graph to %s\n", outPath)
 
-	f, err := os.Create(outPath)
-	if err != nil {
-		panic(err)
+	var out bytes.Buffer
+	if err := page.Render(&out); err != nil {
+		return fmt.Errorf("render output file: %w", err)
 	}
-	defer f.Close()
-	defer func() {
-		if err := f.Sync(); err != nil {
-			panic(err)
-		}
-	}()
-
-	if err := page.Render(io.MultiWriter(f)); err != nil {
-		panic(err)
+	if err := dir.WriteFileWithFsync(outPath, out.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write output file: %w", err)
 	}
 	return errors.Join(failed...)
 }
