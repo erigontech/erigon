@@ -1138,6 +1138,71 @@ func TestFramePoolSenderConflictClearedDuringAdmission(t *testing.T) {
 	}
 }
 
+func TestFramePoolUnavailableWithConsumedAccountNonce(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 1, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
+	frame := framePoolSlot(t, sender, 1, 2)
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow}, reasons)
+}
+
+func TestFramePoolUnavailableWithConsumedKeyedNonce(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	key := uint256.Int{7}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
+	change.StateVersionId = writeFrameNonceSequence(t, pool, sender, key, uint256.Int{1})
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
+
+	var txns TxnSlots
+	for _, nonce := range []uint64{0, 1} {
+		txns.Append(framePoolSlotWithNonce(t, sender, nonce, 1, 2, key), sender[:], true)
+	}
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow, txpoolcfg.FrameValidationUnavailable}, reasons)
+}
+
+func TestFramePoolUnavailableWithNewSenderConflict(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 1, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	blocker := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	var restored TxnSlots
+	restored.Append(blocker, sender[:], true)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.err = status.Error(codes.Unavailable, "backend unavailable")
+	backend.onValidate = func() {
+		backend.onValidate = nil
+		pool.lock.Lock()
+		defer pool.lock.Unlock()
+		require.Len(t, pool.restoreFramesLocked(pool.lastSeenBlock.Load(), restored), 1)
+	}
+
+	staleLegacy := framePoolSlot(t, sender, 1, 2)
+	currentLegacy := framePoolSlotWithNonce(t, sender, 1, 1, 2)
+	keyed := framePoolSlot(t, sender, 1, 2, uint256.Int{2})
+	var txns TxnSlots
+	txns.Append(staleLegacy, sender[:], true)
+	txns.Append(currentLegacy, sender[:], true)
+	txns.Append(keyed, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow, txpoolcfg.InvalidFrame, txpoolcfg.InvalidFrame}, reasons)
+
+	rejection, ok := pool.frameRejections.Peek(string(staleLegacy.IDHash[:]))
+	require.True(t, ok)
+	require.Equal(t, frameRejection{generation: pool.stateGeneration, reason: txpoolcfg.NonceTooLow}, rejection)
+	for _, candidate := range []*TxnSlot{currentLegacy, keyed} {
+		rejection, ok := pool.frameRejections.Peek(string(candidate.IDHash[:]))
+		require.True(t, ok)
+		require.Equal(t, common.Hash(blocker.IDHash), rejection.blocker)
+	}
+}
+
 func TestFramePoolConsumedNonceBeforeSenderConflict(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
@@ -1403,71 +1468,6 @@ func TestFramePoolBatchKeepsFirstValidationForRepeatedSlot(t *testing.T) {
 	require.Equal(t, sender, frame.frameValidation.Payer)
 	require.Contains(t, pool.frameReservations, sender)
 	require.NotContains(t, pool.frameReservations, secondPayer)
-}
-
-func TestFramePoolUnavailableWithConsumedAccountNonce(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 1, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
-	frame := framePoolSlot(t, sender, 1, 2)
-	var txns TxnSlots
-	txns.Append(frame, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow}, reasons)
-}
-
-func TestFramePoolUnavailableWithConsumedKeyedNonce(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	key := uint256.Int{7}
-	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
-	change.StateVersionId = writeFrameNonceSequence(t, pool, sender, key, uint256.Int{1})
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
-
-	var txns TxnSlots
-	for _, nonce := range []uint64{0, 1} {
-		txns.Append(framePoolSlotWithNonce(t, sender, nonce, 1, 2, key), sender[:], true)
-	}
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow, txpoolcfg.FrameValidationUnavailable}, reasons)
-}
-
-func TestFramePoolUnavailableWithNewSenderConflict(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 1, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	blocker := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
-	var restored TxnSlots
-	restored.Append(blocker, sender[:], true)
-	backend := pool.ethBackend.(*frameValidationBackend)
-	backend.err = status.Error(codes.Unavailable, "backend unavailable")
-	backend.onValidate = func() {
-		backend.onValidate = nil
-		pool.lock.Lock()
-		defer pool.lock.Unlock()
-		require.Len(t, pool.restoreFramesLocked(pool.lastSeenBlock.Load(), restored), 1)
-	}
-
-	staleLegacy := framePoolSlot(t, sender, 1, 2)
-	currentLegacy := framePoolSlotWithNonce(t, sender, 1, 1, 2)
-	keyed := framePoolSlot(t, sender, 1, 2, uint256.Int{2})
-	var txns TxnSlots
-	txns.Append(staleLegacy, sender[:], true)
-	txns.Append(currentLegacy, sender[:], true)
-	txns.Append(keyed, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow, txpoolcfg.InvalidFrame, txpoolcfg.InvalidFrame}, reasons)
-
-	rejection, ok := pool.frameRejections.Peek(string(staleLegacy.IDHash[:]))
-	require.True(t, ok)
-	require.Equal(t, frameRejection{generation: pool.stateGeneration, reason: txpoolcfg.NonceTooLow}, rejection)
-	for _, candidate := range []*TxnSlot{currentLegacy, keyed} {
-		rejection, ok := pool.frameRejections.Peek(string(candidate.IDHash[:]))
-		require.True(t, ok)
-		require.Equal(t, common.Hash(blocker.IDHash), rejection.blocker)
-	}
 }
 
 func TestFramePoolStaleBatchPreservesPrecheckRejection(t *testing.T) {
