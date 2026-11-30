@@ -863,6 +863,9 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 	if len(legacyFlags) > 0 && (ignoreLegacy || legacyRemoved) {
 		logger.Warn("Legacy Caplin retention flags are deprecated and ignored. Use --caplin.prune.mode or capcli seg regime set")
 	}
+	if legacyRemoved && config.RetentionSource == clparams.CaplinRetentionSourceDefault {
+		logger.Warn("Legacy Caplin retention flags were removed, but the stored regime stays in force. Use --caplin.prune.mode=spec to return to the spec window", "regime", resolved.Mode.String())
+	}
 	if config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact && !ignoreLegacy {
 		archive, err := clparams.CaplinRetention{Mode: clparams.CaplinPruneModeArchive}.Normalize(beaconConfig)
 		if err != nil {

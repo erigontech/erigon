@@ -371,7 +371,7 @@ func TestStoredRetentionWarnsWhenLegacyFlagsAreRemoved(t *testing.T) {
 		{name: "all still set", flags: []string{blockFlag, stateFlag}},
 		{name: "one removed", flags: []string{stateFlag}, warning: true},
 		{name: "same remaining flag", flags: []string{stateFlag}},
-		{name: "all removed"},
+		{name: "all removed", warning: true},
 		{name: "legacy again", flags: []string{stateFlag}},
 		{name: "equivalent new flags", flags: []string{"--caplin.prune.mode=pruned", "--caplin.prune.distance=all", "--caplin.prune.states=all"}},
 		{name: "no flags after new flags"},
@@ -392,9 +392,14 @@ func TestStoredRetentionWarnsWhenLegacyFlagsAreRemoved(t *testing.T) {
 			}
 			if tc.warning {
 				require.Len(t, warnings, 1)
-				require.Contains(t, warnings[0], "deprecated and ignored")
-				require.Contains(t, warnings[0], "--caplin.prune.mode")
-				require.Contains(t, warnings[0], "capcli seg regime set")
+				if len(tc.flags) == 0 {
+					require.Contains(t, warnings[0], "stored regime")
+					require.Contains(t, warnings[0], "--caplin.prune.mode=spec")
+				} else {
+					require.Contains(t, warnings[0], "deprecated and ignored")
+					require.Contains(t, warnings[0], "--caplin.prune.mode")
+					require.Contains(t, warnings[0], "capcli seg regime set")
+				}
 			} else {
 				require.Empty(t, warnings)
 			}
