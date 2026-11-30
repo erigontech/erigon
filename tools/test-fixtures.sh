@@ -114,16 +114,15 @@ while IFS=$'\t' read -r name url want; do
 
 	ensure_tarball "$name" "$url" "$want"
 
-	# Check sentinel again (another process may have extracted while we downloaded)
-	if [[ -f "$sentinel" ]] && [[ "$(cat "$sentinel")" == "$want" ]]; then
-		echo "$name: cached (sha256 ${want:0:12})"
-		continue
-	fi
-
 	# Acquire lock with mkdir (atomic operation)
 	lock_dir="$out_dir.lock"
 	if mkdir "$lock_dir" 2>/dev/null; then
-		# We hold the lock, extract
+		# Another process may have finished extracting since the check above.
+		if [[ -f "$sentinel" ]] && [[ "$(cat "$sentinel")" == "$want" ]]; then
+			rmdir "$lock_dir"
+			echo "$name: cached (sha256 ${want:0:12})"
+			continue
+		fi
 		tmp="$out_dir.tmp.$$"
 		trap 'rm -rf "$lock_dir" "$tmp" "${tar_path}.tmp.$$" 2>/dev/null' EXIT
 		echo "$name: extracting"
