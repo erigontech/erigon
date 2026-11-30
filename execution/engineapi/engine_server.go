@@ -983,11 +983,7 @@ func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *e
 		}
 	}
 
-	// No need for payload building:
-	// 1. No payload attributes provided
-	// 2. Status is not VALID
-	// 3. Head is below finalized block: per engine_forkchoiceUpdated spec, client
-	//    MUST NOT begin a payload build process and MUST return payloadId: null.
+	// No need for payload building
 	if payloadAttributes == nil || status.Status != engine_types.ValidStatus || status.HeadBelowFinalized {
 		return &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status}, nil
 	}
