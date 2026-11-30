@@ -45,10 +45,11 @@ const mdbxWannaRecovery = mdbx.Errno(-30419)
 var rootCmd = &cobra.Command{
 	Use:   "integration",
 	Short: "long and heavy integration tests for Erigon",
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if chaindata == "" {
 			chaindata = filepath.Join(datadirCli, "chaindata")
 		}
+		return utils.CheckCommitmentV3Env()
 	},
 }
 
@@ -168,6 +169,10 @@ func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger
 	}
 	rawDB, err := openRawDB(ctx, opts, applyMigrations, logger)
 	if err != nil {
+		return nil, err
+	}
+	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, rawDB); err != nil {
+		rawDB.Close()
 		return nil, err
 	}
 	if err := CheckSaltFilesExist(dirs); err != nil {
