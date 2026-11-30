@@ -816,7 +816,7 @@ func TestTraceCallExcludesNextBlockSystemCall(t *testing.T) {
 	traceAPI := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 	traceRead := func(slot common.Hash) common.Hash {
 		t.Helper()
-		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: new(hexutil.Bytes(slot[:]))}, []string{"trace"}, at, nil)
+		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: new(hexutil.Bytes(slot[:]))}, []string{"trace"}, at, nil, nil)
 		require.NoError(t, err)
 		return common.BytesToHash(res.Output)
 	}
@@ -869,7 +869,7 @@ func TestTraceCallManyExcludesNextBlockSystemCall(t *testing.T) {
 	}
 	traceCall := func(t *testing.T, at rpc.BlockNumberOrHash, data hexutil.Bytes) common.Hash {
 		t.Helper()
-		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: &data}, []string{"trace"}, &at, nil)
+		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: &data}, []string{"trace"}, &at, nil, nil)
 		require.NoError(t, err)
 		return common.BytesToHash(res.Output)
 	}
@@ -879,7 +879,7 @@ func TestTraceCallManyExcludesNextBlockSystemCall(t *testing.T) {
 		for i, call := range calls {
 			items[i] = fmt.Sprintf(`[{"to":%q,"data":%q},["trace"]]`, call.To.Hex(), call.Data.String())
 		}
-		res, err := traceAPI.CallMany(context.Background(), json.RawMessage("["+strings.Join(items, ",")+"]"), &at, nil)
+		res, err := traceAPI.CallMany(context.Background(), json.RawMessage("["+strings.Join(items, ",")+"]"), &at, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, res, len(calls))
 		outputs := make([]common.Hash, len(res))
