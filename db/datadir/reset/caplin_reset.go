@@ -126,9 +126,7 @@ func OpenCaplinDB(ctx context.Context, path string, logger log.Logger, readonly 
 		}
 		tables = make(kv.TableCfg, len(names))
 		for _, name := range names {
-			if cfg, ok := kv.ChaindataTablesCfg[name]; ok {
-				tables[name] = cfg
-			}
+			tables[name] = kv.ChaindataTablesCfg[name]
 		}
 		return nil
 	})
