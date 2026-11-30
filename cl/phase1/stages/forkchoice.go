@@ -408,7 +408,7 @@ func emitNextPaylodAttributesEvent(ctx context.Context, cfg *Cfg, headSlot uint6
 	// STATE — a follower cannot be told the proposer's local registration, it has to be able to
 	// derive it.
 	if cfg.executionClient != nil {
-		if err := cfg.executionClient.NewPayloadAttrs(ctx, headPayloadHeader.BlockHash, &payloadAttributes, proposerIndex); err != nil {
+		if err := cfg.executionClient.NewPayloadAttrs(ctx, headPayloadHeader.BlockHash, &payloadAttributes); err != nil {
 			// RETURNED, not just logged: the caller records the head as emitted only on success, so a
 			// failed delivery is retried on the next pass. This is an in-process synchronous call — it
 			// cannot be dropped by a queue — but swallowing the error here used to rely on the caller

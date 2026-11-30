@@ -72,7 +72,7 @@ type ExecutionEngine interface {
 	// NewPayloadAttrs delivers the next block's payload attributes (built per slot from the head beacon state,
 	// on every client) to the EL ahead of block production, so a DAG-L2 based rollup can start executing the
 	// block early. head is the parent (fork-choice head) execution hash. No-op on engines that don't support it.
-	NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes, proposerIndex uint64) error
+	NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) error
 	// ProposalLookaheadUpdated replaces the EL's set of upcoming slots this node's validators propose (EIP-8449).
 	ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error
 	SupportInsertion() bool
