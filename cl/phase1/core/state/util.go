@@ -17,6 +17,7 @@
 package state
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -218,4 +219,11 @@ func IsAttestationSameSlot(s abstract.BeaconState, data *solid.AttestationData) 
 	}
 
 	return blockRoot == slotBlockRoot && blockRoot != prevBlockRoot, nil
+}
+
+// CheckValidatorCountFitsUint32 panics when a registry of n entries has an index that does not fit in uint32, i.e. n > 1<<32.
+func CheckValidatorCountFitsUint32(n int) {
+	if uint64(n) > 1<<32 {
+		panic(fmt.Sprintf("validator registry length %d has indices that do not fit in uint32", n))
+	}
 }

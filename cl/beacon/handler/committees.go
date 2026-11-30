@@ -63,8 +63,10 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	}
 
 	buildResponse := func(s *state.CachingBeaconState, epoch uint64) ([]*committeeResponse, error) {
-		if epoch > state.Epoch(s)+maxEpochsLookaheadForDuties {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync committees duties: epoch %d is too far in the future", epoch))
+		cfg := s.BeaconConfig()
+		stateEpoch := state.Epoch(s)
+		if !randaoMixAvailable(stateEpoch+cfg.MinSeedLookahead+1, epoch, cfg.EpochsPerHistoricalVector) {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("committees for epoch %d require a RANDAO mix unavailable in state epoch %d", epoch, stateEpoch))
 		}
 		resp := make([]*committeeResponse, 0, a.beaconChainCfg.SlotsPerEpoch*a.beaconChainCfg.MaxCommitteesPerSlot)
 		committeeCount := s.CommitteeCount(epoch)
@@ -82,7 +84,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 					return nil, err
 				}
 				for _, idx := range idxs {
-					data.Validators = append(data.Validators, strconv.FormatUint(idx, 10))
+					data.Validators = append(data.Validators, strconv.FormatUint(uint64(idx), 10))
 				}
 				resp = append(resp, data)
 			}

@@ -45,19 +45,17 @@
 #                                              export EVM_BIN to the race-built
 #                                              binary; otherwise -race
 #                                              detection doesn't fire.
-#   blocktests-devnet-race-amsterdam-parallel
-#                                              race-detector variants filtered
-#                                              to the Amsterdam fork only.
+#   blocktests-devnet-race-{amsterdam,amsterdam-to-bogota}-parallel
+#                                              Amsterdam and its transition to Bogota.
 #   zkevm-witness                              zkevm execution-witness conformance
 #                                              (eest_zkevm corpus) via the zkevmtest
 #                                              runner; compares debug_executionWitness
 #                                              (canonical) per block.
-#   zkevm-witness-race                         race-detector variant of the above over
-#                                              the whole corpus (run via evm.race).
-#   zkevm-witness-v3                           zkevm-witness on serial commitment v3.
-#   Every other shard runs with parallel commitment; the manifest pins the mode
-#   through commitment-parallel and commitment-v3. Execution is parallel in
-#   every shard.
+#   zkevm-witness-race                         full witness corpus via evm.race.
+#   zkevm-witness-race-{a-h,rest}              CI partitions of the witness race corpus.
+#   zkevm-witness-v3                           zkevm-witness on commitment v3.
+#   The manifest pins commitment v3 through commitment-v3. Shards that run
+#   blocks use parallel commitment and parallel execution.
 #
 # Each shard maps to one cmd/evm subcommand running with --jsonout. Pass/fail
 # is decided here from the JSON (exit 1 only means a test failed): the shard
@@ -109,7 +107,7 @@ fixture_base() {
 }
 base=$(fixture_base "${fixture_sets[0]}")
 
-# Resolve workers + failure budget + commitment-parallel + the optional race
+# Resolve workers + failure budget + commitment-v3 + the optional race
 # --run regex from the single-source manifest. This script, the test-eest-spec.yml
 # load-matrix job, and the coverage guard all read tools/eest-spec-shards.yml, so
 # adding a shard / tweaking a budget / changing a fork filter is a one-file edit.
@@ -117,27 +115,18 @@ base=$(fixture_base "${fixture_sets[0]}")
 manifest=tools/eest-spec-shards.yml
 shard_row=$(yq -o=json '.' "$manifest" | jq -r --arg s "$shard" '
 	.[] | select(.shard == $s)
-	| if (."commitment-parallel" | type) != "boolean"
-		then error("shard \($s) must define boolean commitment-parallel")
-		else "\(.workers)\t\(."max-allowed-failures")\t\(."commitment-parallel")\t\(."commitment-v3" // false)\t\(."no-ramdisk" // false)\t\(."expected-tests" // 0)\t\(."evm-timeout-minutes" // 0)\t\(.run // "")"
-	end')
+	| "\(.workers)\t\(."max-allowed-failures")\t\(."commitment-v3" // false)\t\(."no-ramdisk" // false)\t\(."expected-tests" // 0)\t\(."evm-timeout-minutes" // 0)\t\(.run // "")"')
 if [[ -z "$shard_row" ]]; then
 	echo "shard $shard not found in $manifest" >&2
 	exit 2
 fi
-IFS=$'\t' read -r default_workers default_max commitment_parallel commitment_v3 shard_no_ramdisk expected_tests evm_timeout_minutes run_regex <<<"$shard_row"
-# Always set ERIGON_COMMITMENT_PARALLEL explicitly (true or false) so the shard's
-# commitment mode is pinned to the manifest, independent of whatever
-# statecfg.ExperimentalParallelCommitment defaults to at runtime.
-export ERIGON_COMMITMENT_PARALLEL="$commitment_parallel"
+IFS=$'\t' read -r default_workers default_max commitment_v3 shard_no_ramdisk expected_tests evm_timeout_minutes run_regex <<<"$shard_row"
 unset COMMITMENT_V3
 export ERIGON_COMMITMENT_V3="$commitment_v3"
 
-# Strip "-parallel" / "-sequential" suffix for case-arm routing — both variants
-# share the same fixture path / regex as the parent shard; only the
-# ERIGON_COMMITMENT_PARALLEL env var differs.
+# Strip the "-parallel" suffix for case-arm routing: such a shard shares the
+# fixture path / regex of its parent shard.
 shard_route="${shard%-parallel}"
-shard_route="${shard_route%-sequential}"
 
 # Per-shard structural config (cmd / fixture path / extra CLI flags). Match
 # against shard_route so "-parallel" variants reuse the same arm as their
@@ -181,8 +170,7 @@ case "$shard_route" in
 		paths=("$base/blockchain_tests_engine_x/$gas_dir")
 		extra=(--pre-alloc-dir "$base/blockchain_tests_engine_x/pre_alloc" --time) ;;
 	zkevm-witness*)
-		# Whole eest_zkevm blockchain_tests corpus; the "-race" variant differs
-		# only in the binary (evm.race, picked by the Makefile), not the fixtures.
+		# Witness references can come from cases outside a shard's --run filter.
 		cmd=zkevmtest;   paths=("$base/blockchain_tests") ;;
 	*) echo "unknown shard: $shard (route: $shard_route)" >&2; exit 2 ;;
 esac

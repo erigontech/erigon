@@ -252,8 +252,9 @@ type ExecModule struct {
 	publishedSD    func() *execctx.SharedDomains // fallback while an FCU commits
 
 	// stateCache is a cache for state data (accounts, storage, code)
-	stateCache  *cache.StateCache
-	readAheader *exec.BlockReadAheader
+	stateCache    *cache.StateCache
+	readAheader   *exec.BlockReadAheader
+	mempoolWarmup *mempoolWarmup
 
 	stateTransitionObserver StateTransitionObserver
 
@@ -354,6 +355,7 @@ func (e *ExecModule) WaitIdle(ctx context.Context) {
 // close while execution still holds a transaction.
 func (e *ExecModule) Drain() {
 	e.WaitIdle(context.Background())
+	e.resetMempoolWarmup()
 }
 
 // newDomainStateCache is the module's one construction site of the domain
@@ -559,6 +561,7 @@ func closeWithoutView(view *func() error, close func()) {
 // validateChain with revalidate executes again a non-canonical block that passed validation before, so the fork
 // validator holds its state.
 func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, revalidate bool) (ValidationResult, error) {
+	e.stopMempoolWarmup()
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	if e.readAheader != nil {
 		defer e.readAheader.CancelWarmup()
@@ -705,6 +708,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	var suspendReadAheadOnce sync.Once
 	ensureReadAheadSuspended := func() error {
 		suspendReadAheadOnce.Do(func() {
+			e.waitMempoolWarmup()
 			resumeReadAhead, suspendReadAheadErr = e.suspendReadAhead(ctx)
 		})
 		return suspendReadAheadErr
@@ -983,7 +987,9 @@ func (e *ExecModule) purgeBadChain(ctx context.Context, tx kv.RwTx, latestValidH
 			return nil
 		}
 
-		rawdb.DeleteHeader(tx, currentHash, currentNumber)
+		if err := rawdb.DeleteBadBlock(tx, currentHash, currentNumber); err != nil {
+			return err
+		}
 		currentHash = currentHeader.ParentHash
 		currentNumber--
 	}

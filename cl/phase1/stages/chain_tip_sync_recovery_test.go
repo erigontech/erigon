@@ -106,6 +106,10 @@ func (*chainTipBatchEnvelopeSentinel) BanPeer(context.Context, *sentinelproto.Pe
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
+func (*chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
 func (g *chainTipBatchForkGraph) AddChainSegment(block *cltypes.SignedBeaconBlock, _ bool) (*state2.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
 	root, err := block.Block.HashSSZ()
 	if err != nil {
@@ -2465,4 +2469,8 @@ func TestChainTipPollBatchCarriesThePeerThatServedIt(t *testing.T) {
 			require.Equal(t, pollPeer, batch.Peer)
 		})
 	}
+}
+
+func (*chainTipBatchEnvelopeSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return &sentinelproto.EmptyMessage{}, nil
 }

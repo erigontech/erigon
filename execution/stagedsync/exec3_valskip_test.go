@@ -51,7 +51,7 @@ func newArrivalExecutor(t *testing.T) (*blockExecutor, *exec.TxResult) {
 	}
 	tv := &taskVersion{execTask: &execTask{index: arrivalReader + 1}, version: state.Version{TxIndex: arrivalReader}}
 	res := &exec.TxResult{TxIn: rs}
-	valid, _, _ := be.selfLoopEvaluate(tv, res)
+	valid, _, _, _ := be.selfLoopEvaluate(tv, res)
 	require.True(t, valid)
 	return be, res
 }
@@ -62,7 +62,7 @@ func writeBalanceBelowReader(vm *state.VersionMap) {
 		WriteHeader: state.WriteHeader{Address: arrivalAddr, Version: state.Version{TxIndex: arrivalReader - 1}, Path: state.BalancePath},
 		Val:         *uint256.NewInt(2),
 	})
-	vm.FlushVersionedWrites(ws, true)
+	vm.FlushWrites(ws, true)
 }
 
 // A stale read must not commit on arrival, with or without asserts.
