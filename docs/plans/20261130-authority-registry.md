@@ -278,12 +278,14 @@ changes it. §3.4's principled answer is what would, if it ever arrives.
 
 ### 4.3 Key custody, and the one rule that matters
 
-The private halves live in a team-private repo — **erigon-devops** rather than
-**erigon-documents**. Either answers custody, which is already more than the
-2026-05-04 design did: it specified an air-gapped ceremony and no home for the
-result.
+The private halves live in a team-private repo. Naming custody at all is more
+than the 2026-05-04 design did — it specified an air-gapped ceremony and no
+home for the result.
 
-Decide it on properties, not on which repo is nearer to hand:
+There is no repo called `erigon-devops`; the real candidates under the org are
+`erigon-infrastructure-configurations`, `erigon-infra` and
+`erigon-aws-devops-images`, all private, against `erigon-documents`. Decide
+between them on properties, not on which is nearer to hand:
 
 | | Why it decides the question |
 |---|---|
