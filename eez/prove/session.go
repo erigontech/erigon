@@ -265,12 +265,13 @@ func ended(ctx context.Context) error {
 // recv returns the reply to p, which it checks answers p, within one
 // exchange's wait.
 func (c *Client) recv(a *attachment, p *pending, id []byte, epoch uint64) (*provepb.ServerFrame, error) {
-	t := time.AfterFunc(exchange, func() {
-		a.end(status.Errorf(codes.DeadlineExceeded, "no reply to %s within %v", p.name(), exchange))
-	})
+	timeout := status.Errorf(codes.DeadlineExceeded, "no reply to %s within %v", p.name(), exchange)
+	t := time.AfterFunc(exchange, func() { a.end(timeout) })
 	r, err := a.stream.Recv()
-	// A timer that fired has ended the stream, whatever came back.
+	// A timer that fired has ended the stream, whatever came back, though it
+	// may not have recorded why yet.
 	if !t.Stop() {
+		a.end(timeout)
 		return nil, a.ended()
 	}
 	switch {
@@ -617,12 +618,12 @@ func (c *Client) closeAfterProof(a *attachment, w *Window, out outcome) (*provep
 	s.live = nil
 	defer a.end(nil)
 	_ = a.stream.CloseSend()
-	t := time.AfterFunc(exchange, func() {
-		a.end(status.Errorf(codes.DeadlineExceeded, "stream not ended within %v of the proof", exchange))
-	})
+	timeout := status.Errorf(codes.DeadlineExceeded, "stream not ended within %v of the proof", exchange)
+	t := time.AfterFunc(exchange, func() { a.end(timeout) })
 	r, err := a.stream.Recv()
 	switch {
 	case !t.Stop():
+		a.end(timeout)
 		return nil, a.ended()
 	case err == nil:
 		c.sess = nil

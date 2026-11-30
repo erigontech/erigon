@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -474,6 +475,40 @@ func TestProveCancelsAnAbandonedSession(t *testing.T) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	require.Empty(t, p.held)
+}
+
+// late is a stream whose replies come as their timer fires.
+type late struct {
+	grpc.BidiStreamingClient[provepb.ClientFrame, provepb.ServerFrame]
+	eof bool
+}
+
+func (s late) Recv() (*provepb.ServerFrame, error) {
+	time.Sleep(exchange)
+	if s.eof {
+		return nil, io.EOF
+	}
+	return &provepb.ServerFrame{RequestId: 1, Kind: &provepb.ServerFrame_Cancelled{Cancelled: &provepb.Cancelled{}}}, nil
+}
+
+func (late) CloseSend() error { return nil }
+
+// TestReadAsItsTimerFires: a read its timer ends is a timeout, never one
+// with neither a reply nor an error.
+func TestReadAsItsTimerFires(t *testing.T) {
+	defer func(d time.Duration) { exchange = d }(exchange)
+	exchange = time.Millisecond
+	c := &Client{}
+	proof := outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: &provepb.Proof{}}}}
+	for range 200 {
+		a := &attachment{stream: late{}, cancel: func() {}, endedAt: &c.endedAt}
+		r, err := c.recv(a, &pending{frame: &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Cancel{Cancel: &provepb.Cancel{}}}}, nil, 0)
+		require.True(t, r != nil || err != nil, "a reply read with neither")
+		c.sess = &retained{sent: map[uint64]common.Hash{}}
+		a = &attachment{stream: late{eof: true}, cancel: func() {}, endedAt: &c.endedAt}
+		got, err := c.closeAfterProof(a, &Window{From: 1}, proof)
+		require.True(t, got != nil || err != nil, "a proof's close with neither")
+	}
 }
 
 // TestProveNamesNoEffectOutsideFinalize: details naming an effect refuse it
