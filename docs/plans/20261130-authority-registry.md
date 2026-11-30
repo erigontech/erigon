@@ -22,7 +22,7 @@ wrong. A reader outside the network cannot compute it at all.
 
 It is **not** a record of what was published, who holds which files, or which
 catalogue is canonical. Those are the manifest's job and the existing
-file-level quorum's job. §8 says why keeping them apart matters.
+file-level quorum's job. §9 says why keeping them apart matters.
 
 ## 2. This is an addition — the data is the floor
 
@@ -122,7 +122,121 @@ website is a convenience with a fallback rather than a dependency. It also
 means a proxy needs no identity of its own: it is serving somebody else's
 verifiable data, so it never enters the registry and adds no trust surface.
 
-## 3. The circularity, and how it breaks
+## 3. The registry is the chain's own identity, anchored to its genesis
+
+> *"the registry could in fact be a chain did — which gives out authorities —
+> it should be tied to the chain genesis somehow."* — user, 2026-11-30
+
+The registry does not need to be a new kind of object. **The chain gets an
+SCID**, and the registry is that identity's log. "Who may attest catalogues
+for hoodi" becomes a question hoodi's own identity answers.
+
+```
+SCID_chain = sha256( genesis document naming the chain's GENESIS BLOCK HASH
+                     and the initial governance set )
+```
+
+### 3.1 Why anchoring to the genesis block is the right move
+
+Because it is the one chain identifier that is **intrinsically verifiable and
+already in hand**. §2 said the data is the floor; the genesis hash is the part
+of that floor every node has validated before it does anything else. So:
+
+- **The anchor moves from configuration to consensus.** The registry doc
+  previously rooted entry 0 in the pinned trust roots — operator config, which
+  is outside the quorum loop but also outside anything checkable. Rooting it in
+  genesis makes it checkable.
+- **Chain confusion becomes impossible.** A catalogue attested under another
+  chain's identity cannot be mistaken for yours, because the SCID binds to the
+  genesis block.
+- **Forks get identity for free.** A fork has its own genesis or its own
+  declared cut, so it has its own chain DID — which is what the fork-identity
+  work has been reaching for with `fork:transition:<chain>` capabilities, and
+  what makes "a version flip is an archive fork" expressible.
+- **The blank table becomes fillable.** `snapcfg.EmbeddedTrustRoots` ships
+  empty on every chain because it holds a *key*, and nobody wants to embed a
+  key that will rotate. A chain SCID never rotates — rotation lives in the log
+  — so it can be embedded once and left alone.
+
+### 3.2 Two sets, and conflating them breaks it
+
+"Gives out authorities" is a **delegation**, not a membership change. Keep them
+apart exactly as the identity doc's §4.3 does:
+
+| | What it is | Changed by |
+|---|---|---|
+| **Governance set** | who may extend the chain's identity log | a log entry, majority of the current set (§5) |
+| **Publishers** | who may attest catalogues | an Authority UCAN the chain DID issues |
+
+Admitting a publisher is issuing a delegation; it does not make that publisher
+part of the chain's governance. This is the same mistake the identity doc warns
+against one level down, and it is easier to make here because "authority" names
+both things in ordinary speech.
+
+Downstream nothing changes shape: `--snapshot.trust-roots` names the chain DID
+instead of a bare pubkey, delegations chain to it as they already do, and
+`N_authorised` still counts distinct audiences.
+
+### 3.3 The hole: genesis does not name an authority set
+
+A genesis **block** commits to no publisher. Anyone can author a document that
+references hoodi's genesis hash and names themselves, so there are many
+candidate chain DIDs per chain and the data alone cannot pick one.
+
+Three ways out, and only one survives:
+
+- ~~Derive the SCID deterministically from the genesis block~~ — then the
+  document has no variable content, so it cannot name an initial set, and the
+  first entry is signed by nobody.
+- ~~Converge on whichever chain DID most peers reference~~ — sybil-open, and
+  it is the question the registry exists to answer.
+- **Pin the chain SCID per chain.** One constant, embedded, and — unlike
+  today's pinned key — **verifiable**: a node checks that the pinned SCID's
+  genesis document names the genesis block it already validated. A wrong pin
+  is detected rather than silently trusted, and it never needs replacing,
+  because every later change is a log entry.
+
+So configuration does not disappear. It shrinks to one value per chain that is
+checkable against consensus and stable for the life of the chain, which is a
+different thing from the rotating key fingerprint it replaces.
+
+### 3.4 The principled answer, and why the pin stands in for it
+
+The honest resolution of §3.3 is that **the chain's own validators should
+authorise the document** — a DID document carrying a quorum of validator
+signatures is the chain speaking for itself, and it needs no pinned constant
+at all.
+
+It is also the only variant that stays on the floor §2 describes. A validator
+attestation recorded in chain data *is* data: a reader with the chain verifies
+it the same way it verifies everything else, and Otto needs no configuration
+whatsoever. Every other option — a pinned SCID, pinned trust roots — is
+configuration layered above the data, which is exactly what §2 says to minimise.
+
+Not achievable in the short term, and the reasons are worth separating because
+one of them may never go away:
+
+**Engineering.** No mechanism exists: validators have no standard way to sign
+out-of-protocol statements, so this needs a signing path in every CL client and
+agreement to adopt it. Aggregating a quorum across a set of mainnet's size is
+tractable — it is what attestation aggregation already does — but only inside
+protocol. And validator keys carry consensus duties, so repurposing them is an
+opsec and slashing question before it is a feature.
+
+**Conceptual, and harder.** Validators agree on *chain state*. Who may
+distribute archives is **governance**, not consensus, and asking the validator
+set to attest it conflates two different authorities. Even granted the
+mechanism, the right object for them to attest would be a pointer — "this
+chain's archive authority is SCID X" — which is a governance act they happen to
+be well placed to witness, not something their consensus role entails.
+
+**So the pin in §3.3 is an interim that approximates it, and is built to be
+replaced.** If a validator-attested document ever exists, the pinned SCID stops
+being an input and becomes a check against it, and then it can be dropped. That
+is the only property this design needs to preserve: do not make the pin
+load-bearing anywhere that a chain-supplied document could not take over.
+
+## 4. The circularity, and how it breaks
 
 Quorum needs the authorised set. If the authorised set is itself agreed by
 quorum, the definition eats itself.
@@ -134,14 +248,16 @@ does not outrank**:
    membership change.
 2. **Agreement is over a transition, not over a state.** Nobody votes on "the
    set is X". Entry *n* is signed by a quorum of the set named in entry *n−1*.
-3. **Entry 0 is signed by the trust roots**, which are pinned configuration and
-   therefore outside the loop. The initial set is whoever the trust roots
-   delegated to — computable from documents a reader already holds.
+3. **Entry 0 is the chain DID's genesis document** (§3), pinned per chain and
+   checkable against the genesis block the node already validated. The initial
+   governance set is what that document names. A pinned trust root remains as
+   an override for an operator running their own swarm, but it is no longer
+   the foundation.
 
 A reader with the trust roots and the log computes the authorised set at any
 time, offline, with no registry service and no chain. That is the whole design.
 
-## 4. Entries
+## 5. Entries
 
 An entry records an **admission or a removal**, not a snapshot of the set. The
 set at any point is the fold of entries up to it.
@@ -175,7 +291,7 @@ earlier than anyone noticed, the set needs to say *from when* it stopped
 counting, not merely that it stopped. A reader resolving a past catalogue then
 applies the set as the log says it stood at that catalogue's issuance.
 
-## 5. Dedup stays a read-time computation
+## 6. Dedup stays a read-time computation
 
 The registry records **admissions**, not the deduped count. Collapsing SCIDs
 whose authority sets intersect (identity doc §5.5) depends on the current state
@@ -191,7 +307,7 @@ N = |{ admitted SCIDs, effective at time T }  deduped by intersecting authority 
 Storing a precomputed N would go stale silently, which is the worst available
 failure for a denominator.
 
-## 6. Distribution
+## 7. Distribution
 
 Three surfaces, the same three the identity bundle uses (identity doc §8), for
 the same reasons:
@@ -212,7 +328,7 @@ can withhold entries but cannot forge one — the same "censor but not lie"
 property the resolver service relies on (identity doc §9.1). A reader detects
 withholding by hearing a longer head from any honest peer.
 
-## 7. Liveness, and the escape hatch
+## 8. Liveness, and the escape hatch
 
 If more than half the set becomes unavailable — keys lost, operators gone — no
 further entry can be signed and the registry freezes. This is the same failure
@@ -229,7 +345,7 @@ bootstrap. That is a real concentration of power and should be visible — a
 trust-root-signed entry is distinguishable from a quorum-signed one in the log,
 and a reader can apply its own policy to it.
 
-## 8. Two quorums, and they must not merge
+## 9. Two quorums, and they must not merge
 
 | | Membership quorum | Content quorum |
 |---|---|---|
@@ -244,7 +360,7 @@ vote change membership, or requiring a membership quorum per file — breaks bot
 membership would churn at file cadence, and a file would need a majority rather
 than the configured fraction.
 
-## 9. The chain is now optional even here
+## 10. The chain is now optional even here
 
 The identity doc's §4.4 reached for a chain contract because persistent SCIDs
 make one possible. A distributed log gets the same four benefits without one:
@@ -252,7 +368,7 @@ make one possible. A distributed log gets the same four benefits without one:
 | Wanted from a chain registry | Delivered by the log |
 |---|---|
 | public membership surface | the log is public and self-certifying |
-| countable denominator | §5 |
+| countable denominator | §6 |
 | revocation with a publication guarantee | a removal entry propagates like any other |
 | a cost to sybil | ⚠️ **not delivered** — see below |
 
@@ -267,7 +383,13 @@ A chain mirror remains available later as an additional publication surface,
 subject to the limit already recorded: the chain is the medium, not the
 authority.
 
-## 10. Open questions
+⚠️ **Distinguish the chain from a contract on it.** §3 anchors the registry to
+the chain's *genesis block* — data every node validates, costing no network
+and no deployment. That is not the same as putting the registry *in a
+contract*, which remains optional and carries all the dependencies §2 is
+trying to avoid. Anchoring to the chain is free; running on it is not.
+
+## 11. Open questions
 
 1. **Does an admitted identity vote immediately, or after a delay?** Immediate
    admission lets a majority admit enough members to carry the next change in
@@ -284,7 +406,7 @@ authority.
    trust roots have delegated to, or an explicit entry 0 listing them? The
    second is auditable; the first needs no ceremony.
 
-## 11. Build order
+## 12. Build order
 
 1. The log format, the fold to a set at time T, and verification from a pinned
    trust root. Offline, no network.
