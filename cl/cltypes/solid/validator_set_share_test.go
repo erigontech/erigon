@@ -205,17 +205,17 @@ func TestValidatorSetShareChunksReleasesDecodeSlab(t *testing.T) {
 
 		require.Positive(t, recv.set.ShareChunks(ref.set))
 
-		unshared := 0
+		private := 0
 		for ci := range before {
 			ch := recv.set.list.chunks[ci].Load()
 			if ch == ref.set.list.chunks[ci].Load() {
 				continue
 			}
-			unshared++
+			private++
 			require.NotSame(t, &before[ci][0], &ch.data[0], "chunk %d still points into the decode slab", ci)
 			require.True(t, bytes.Equal(before[ci], ch.data), "chunk %d bytes changed", ci)
 		}
-		require.Positive(t, unshared)
+		require.Positive(t, private)
 	})
 }
 

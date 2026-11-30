@@ -58,12 +58,13 @@ var errValidatorLayout = errors.New("validator set hashed with the wrong layout"
 
 func NewValidatorSet(c int) *ValidatorSet {
 	v := &ValidatorSet{}
-	v.list.init(validatorSize, c, validatorLeaf)
+	v.list.init(ValidatorSize, c, validatorLeaf)
 	return v
 }
 
-func NewValidatorSetWithLength(c int, l int) *ValidatorSet {
+func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
 	v := NewValidatorSet(c)
+	v.SetProgressiveHashing(progressive)
 	v.list.reset(l, nil)
 	v.attesterBits = make([]byte, l)
 	return v
@@ -116,10 +117,10 @@ func (v *ValidatorSet) CopyTo(t *ValidatorSet) {
 }
 
 func (v *ValidatorSet) DecodeSSZ(buf []byte, _ int) error {
-	if len(buf)%validatorSize > 0 {
+	if len(buf)%ValidatorSize > 0 {
 		return ssz.ErrBufferNotRounded
 	}
-	if l := len(buf) / validatorSize; l > v.list.c {
+	if l := len(buf) / ValidatorSize; l > v.list.c {
 		return fmt.Errorf("validator set length exceeds limit: %d > %d", l, v.list.c)
 	}
 	v.list.decode(buf)
@@ -136,7 +137,7 @@ func (v *ValidatorSet) EncodingSizeSSZ() int {
 	if v == nil {
 		return 0
 	}
-	return v.list.l * validatorSize
+	return v.list.l * ValidatorSize
 }
 
 func (*ValidatorSet) Static() bool {

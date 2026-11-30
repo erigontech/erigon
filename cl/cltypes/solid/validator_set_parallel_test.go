@@ -269,7 +269,7 @@ func TestValidatorRootMatchesSerialReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	var chunks [8][32]byte
 	for range 1_000 {
-		validator := make(Validator, validatorSize)
+		validator := make(Validator, ValidatorSize)
 		_, err := rng.Read(validator)
 		require.NoError(t, err)
 
@@ -437,9 +437,9 @@ func useFixedValidatorRootWorkerPool(t *testing.T) *atomic.Int64 {
 const parallelMinValidatorCount = parallelMinChunks * 256
 
 func testValidatorSet(count int) *ValidatorSet {
-	encoded := make([]byte, count*validatorSize)
+	encoded := make([]byte, count*ValidatorSize)
 	for i := range encoded {
-		encoded[i] = byte(i*31 + i/validatorSize)
+		encoded[i] = byte(i*31 + i/ValidatorSize)
 	}
 	validators := NewValidatorSet(1_000_000)
 	if err := validators.DecodeSSZ(encoded, 0); err != nil {
@@ -449,7 +449,7 @@ func testValidatorSet(count int) *ValidatorSet {
 }
 
 func randomValidatorSet(count int) *ValidatorSet {
-	encoded := make([]byte, count*validatorSize)
+	encoded := make([]byte, count*ValidatorSize)
 	rng := rand.New(rand.NewSource(int64(count) + 1))
 	if _, err := rng.Read(encoded); err != nil {
 		panic(err)
@@ -463,7 +463,7 @@ func randomValidatorSet(count int) *ValidatorSet {
 
 func mutateValidator(validators *ValidatorSet, index int) {
 	validator := validators.Get(index).Clone()
-	validator[index%validatorSize]++
+	validator[index%ValidatorSize]++
 	validators.Set(index, validator)
 }
 

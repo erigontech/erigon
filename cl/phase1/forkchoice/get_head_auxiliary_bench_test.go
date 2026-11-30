@@ -73,12 +73,9 @@ func benchmarkGetHeadAuxiliary(b *testing.B, probabilistic bool) {
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := range b.N {
-		b.StopTimer()
+	for range b.N {
 		f.headHash = common.Hash{}
-		gen := rand.New(rand.NewSource(int64(i)))
-		b.StartTimer()
-		if _, _, err := f.getHead(view, false, gen); err != nil {
+		if _, _, err := f.getHead(view, false); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -1083,7 +1083,7 @@ func TestResponseValidatorsDoesNotParkResponseInPool(t *testing.T) {
 	t.Cleanup(func() { stringsBuilderPool = saved })
 
 	const count = 16
-	validators := solid.NewValidatorSetWithLength(count, count)
+	validators := solid.NewValidatorSetWithLength(count, count, false)
 	balances := solid.NewUint64ListSSZ(count)
 	for i := range count {
 		balances.Append(uint64(i))

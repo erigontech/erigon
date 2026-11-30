@@ -644,7 +644,7 @@ func copyValidatorEntries(s *state.CachingBeaconState, filterIndicies []uint64) 
 	if len(filterIndicies) > 0 {
 		end, _ := slices.BinarySearch(filterIndicies, uint64(s.ValidatorLength()))
 		entries := make([]validatorEntry, end)
-		records := make([]byte, 0, end*solid.NewValidator().EncodingSizeSSZ())
+		records := make([]byte, 0, end*solid.ValidatorSize)
 		for i, idx := range filterIndicies[:end] {
 			start := len(records)
 			records, _ = s.Validators().Get(int(idx)).EncodeSSZ(records)

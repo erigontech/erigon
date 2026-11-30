@@ -32,7 +32,7 @@ import (
 )
 
 // validatorModel is a cache-free reference registry: flat validators plus
-// per-validator leaf roots, merkleized with the stock helpers.
+// per-validator leaf roots, hashed with the stock helpers.
 type validatorModel struct {
 	vals  []Validator
 	roots [][32]byte
@@ -80,7 +80,7 @@ func (m *validatorModel) clone() *validatorModel {
 }
 
 func (m *validatorModel) encode() []byte {
-	out := make([]byte, 0, len(m.vals)*validatorSize)
+	out := make([]byte, 0, len(m.vals)*ValidatorSize)
 	for _, v := range m.vals {
 		out = append(out, v...)
 	}
@@ -110,7 +110,7 @@ func (m *validatorModel) truncated(n int) *validatorModel {
 }
 
 func randomValidatorBytes(rng *rand.Rand) Validator {
-	v := make(Validator, validatorSize)
+	v := make(Validator, ValidatorSize)
 	if _, err := rng.Read(v); err != nil {
 		panic(err)
 	}

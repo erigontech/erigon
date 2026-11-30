@@ -37,7 +37,7 @@ import (
 // WithdrawableEpoch 8
 //
 // total: 121
-const validatorSize = 48 + 32 + 8 + 1 + 8 + 8 + 8 + 8
+const ValidatorSize = 48 + 32 + 8 + 1 + 8 + 8 + 8 + 8
 
 // The Validator type represents an Ethereum 2.0 validator.
 // It is stored as a flat buffer, which is a serialized representation of the struct.
@@ -109,7 +109,7 @@ func (v ValidatorView) MarshalJSON() ([]byte, error) {
 }
 
 func NewValidator() Validator {
-	return make([]byte, validatorSize)
+	return make([]byte, ValidatorSize)
 }
 
 // NewValidatorFromParameters creates a new Validator object from the provided parameters.

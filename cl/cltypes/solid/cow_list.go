@@ -57,6 +57,7 @@ type cowChunk struct {
 // cowSlot caches its chunk's data pointer so a random element read is one
 // dependent load instead of slot, chunk, data. Store publishes base before
 // chunk, so a writer that sees the new chunk also reads through its base.
+// Write a slot only with Store or by copying whole slots.
 type cowSlot struct {
 	chunk atomic.Pointer[cowChunk]
 	base  atomic.Pointer[byte]
@@ -72,8 +73,6 @@ func (s *cowSlot) Store(ch *cowChunk) {
 	s.base.Store(base)
 	s.chunk.Store(ch)
 }
-
-func copySlots(dst, src []cowSlot) { copy(dst, src) }
 
 func (s *cowSlot) dataBase() *byte { return s.base.Load() }
 
@@ -202,7 +201,7 @@ func (l *cowList) growSlots() {
 		return
 	}
 	grown := newSlots(n + 1)
-	copySlots(grown, l.chunks)
+	copy(grown, l.chunks)
 	l.chunks = grown
 }
 
@@ -310,7 +309,7 @@ func (l *cowList) copyTo(dst *cowList) {
 		}
 		dst.chunks = dst.chunks[:n]
 	}
-	copySlots(dst.chunks, l.chunks)
+	copy(dst.chunks, l.chunks)
 	dst.layout, dst.l, dst.c = l.layout, l.l, l.c
 
 	l.hashMu.Lock()
@@ -340,7 +339,7 @@ func (l *cowList) shareChunks(ref *cowList) int {
 	}
 	ref.owner.Store(new(cowOwner))
 	owner := l.owner.Load()
-	// Each unshared chunk gets its own bytes: one of them would otherwise keep the whole decode slab alive.
+	// Each private chunk gets its own bytes: one of them would otherwise keep the whole decode slab alive.
 	for ci := range l.chunks {
 		if ch := l.chunks[ci].Load(); ci >= len(ref.chunks) || ch != ref.chunks[ci].Load() {
 			l.chunks[ci].Store(ch.clone(owner, l.layout.elemSize, l.leafFn))

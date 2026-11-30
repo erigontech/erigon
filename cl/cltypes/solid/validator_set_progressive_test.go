@@ -16,7 +16,7 @@ func TestValidatorSetProgressiveRootMatchesReference(t *testing.T) {
 			validators := NewValidatorSet(1_000_000)
 			validators.SetProgressiveHashing(true)
 			for i := range count {
-				validator := make(Validator, validatorSize)
+				validator := make(Validator, ValidatorSize)
 				validator[0] = byte(i + 1)
 				validators.Append(validator)
 			}
@@ -27,7 +27,7 @@ func TestValidatorSetProgressiveRootMatchesReference(t *testing.T) {
 			require.Equal(t, want, got)
 
 			if count > 0 {
-				validator := make(Validator, validatorSize)
+				validator := make(Validator, ValidatorSize)
 				validator[0] = 0xff
 				validators.Set(count/2, validator)
 				want = validatorSetProgressiveRootReference(t, validators)
@@ -36,7 +36,7 @@ func TestValidatorSetProgressiveRootMatchesReference(t *testing.T) {
 				require.Equal(t, want, got)
 			}
 
-			appended := make(Validator, validatorSize)
+			appended := make(Validator, ValidatorSize)
 			appended[0] = 0xee
 			validators.Append(appended)
 			want = validatorSetProgressiveRootReference(t, validators)
@@ -55,7 +55,7 @@ func TestValidatorSetProgressiveRootMatchesReference(t *testing.T) {
 
 func TestValidatorSetSwitchesHashingLayout(t *testing.T) {
 	validators := NewValidatorSet(16)
-	validators.Append(make(Validator, validatorSize))
+	validators.Append(make(Validator, ValidatorSize))
 	want, err := validators.HashSSZ()
 	require.NoError(t, err)
 
@@ -165,7 +165,7 @@ func validatorSetWithCount(count int) *ValidatorSet {
 }
 
 func validatorForProgressiveTest(firstByte byte) Validator {
-	validator := make(Validator, validatorSize)
+	validator := make(Validator, ValidatorSize)
 	validator[0] = firstByte
 	return validator
 }

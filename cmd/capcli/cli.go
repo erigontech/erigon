@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"math"
 	"net/http"
 	"net/url"
@@ -737,13 +736,8 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if hRoot != wRoot {
 		haveState.PrintLeaves()
 		wantState.PrintLeaves()
-		nextWant, stopWant := iter.Pull2(wantState.ValidatorSet().All(0, wantState.ValidatorLength()))
-		defer stopWant()
-		for i, have := range haveState.ValidatorSet().All(0, haveState.ValidatorLength()) {
-			_, want, ok := nextWant()
-			if !ok {
-				break
-			}
+		for i := range min(haveState.ValidatorLength(), wantState.ValidatorLength()) {
+			have, want := haveState.ValidatorSet().Get(i), wantState.ValidatorSet().Get(i)
 			// Compare each field
 			if have.PublicKey() != want.PublicKey() {
 				log.Error("PublicKey mismatch", "index", i, "have", have.PublicKey(), "want", want.PublicKey())

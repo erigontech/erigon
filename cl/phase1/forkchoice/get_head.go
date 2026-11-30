@@ -76,36 +76,34 @@ const (
 	sampleBasis  = 80
 )
 
-func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, justificationState *checkpointState, auxilliaryState *state.CachingBeaconState, gen *rand.Rand) map[common.Hash]uint64 {
+func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, justificationState *checkpointState, auxilliaryState *state.CachingBeaconState) map[common.Hash]uint64 {
 	votes := make(map[common.Hash]uint64)
+	// make an rng generator
+	gen := rand.New(rand.NewSource(time.Now().UnixNano()))
 	if auxilliaryState != nil {
 		count := f.latestMessages.latestMessagesCount()
 		if validatorCount := auxilliaryState.ValidatorSet().Length(); validatorCount < count {
 			count = validatorCount
 		}
+		addVote := func(validatorIndex int, v solid.ValidatorView) {
+			message, _ := f.latestMessages.get(validatorIndex)
+			if !v.Active(justifiedCheckpoint.Epoch) || v.Slashed() {
+				return
+			}
+			if _, hasLatestMessage := f.getLatestMessage(uint64(validatorIndex)); !hasLatestMessage || f.isUnequivocating(uint64(validatorIndex)) {
+				return
+			}
+			votes[message.Root] += v.EffectiveBalance()
+		}
+		validators := auxilliaryState.ValidatorSet()
 		startIdx, step := voteSampleBounds(count, f.probabilisticHeadGetter, gen)
 		if step == 1 {
-			for validatorIndex, v := range auxilliaryState.ValidatorSet().All(startIdx, count) {
-				message, _ := f.latestMessages.get(validatorIndex)
-				if !v.Active(justifiedCheckpoint.Epoch) || v.Slashed() {
-					continue
-				}
-				if _, hasLatestMessage := f.getLatestMessage(uint64(validatorIndex)); !hasLatestMessage || f.isUnequivocating(uint64(validatorIndex)) {
-					continue
-				}
-				votes[message.Root] += v.EffectiveBalance()
+			for validatorIndex, v := range validators.All(startIdx, count) {
+				addVote(validatorIndex, v)
 			}
 		} else {
 			for validatorIndex := startIdx; validatorIndex < count; validatorIndex += step {
-				message, _ := f.latestMessages.get(validatorIndex)
-				v := auxilliaryState.ValidatorSet().Get(validatorIndex)
-				if !v.Active(justifiedCheckpoint.Epoch) || v.Slashed() {
-					continue
-				}
-				if _, hasLatestMessage := f.getLatestMessage(uint64(validatorIndex)); !hasLatestMessage || f.isUnequivocating(uint64(validatorIndex)) {
-					continue
-				}
-				votes[message.Root] += v.EffectiveBalance()
+				addVote(validatorIndex, validators.Get(validatorIndex))
 			}
 		}
 		boostRoot := f.proposerBoostRoot.Load().(common.Hash)
@@ -201,7 +199,7 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 	if f.beaconCfg.GetCurrentStateVersion(currentEpoch) >= clparams.GloasVersion {
 		return f.getHeadGloas(try)
 	}
-	return f.getHead(viewAuxiliaryState, try, rand.New(rand.NewSource(time.Now().UnixNano())))
+	return f.getHead(viewAuxiliaryState, try)
 }
 
 // GetHeadNode returns the root, payload status, and slot from one head snapshot.
@@ -437,10 +435,10 @@ func (f *ForkChoiceStore) getFilteredNodeTree(base common.Hash, justifiedCheckpo
 }
 
 // getHead returns the head using pre-GLOAS fork choice rules.
-func (f *ForkChoiceStore) getHead(viewAuxiliaryState auxiliaryStateView, try bool, gen *rand.Rand) (ForkChoiceNode, uint64, error) {
+func (f *ForkChoiceStore) getHead(viewAuxiliaryState auxiliaryStateView, try bool) (ForkChoiceNode, uint64, error) {
 	for {
 		justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
-		head, headSlot, ok, err := f.getHeadOnce(viewAuxiliaryState, justifiedCheckpoint, try, gen)
+		head, headSlot, ok, err := f.getHeadOnce(viewAuxiliaryState, justifiedCheckpoint, try)
 		if err != nil {
 			return ForkChoiceNode{}, 0, err
 		}
@@ -457,7 +455,7 @@ func (f *ForkChoiceStore) getHead(viewAuxiliaryState auxiliaryStateView, try boo
 // ok=false when the checkpoint moved while it waited for f.mu, so the caller retries:
 // caching a head computed from a superseded checkpoint would leave it stale until the next
 // attestation, tick or block clears it.
-func (f *ForkChoiceStore) getHeadOnce(viewAuxiliaryState auxiliaryStateView, justifiedCheckpoint solid.Checkpoint, try bool, gen *rand.Rand) (ForkChoiceNode, uint64, bool, error) {
+func (f *ForkChoiceStore) getHeadOnce(viewAuxiliaryState auxiliaryStateView, justifiedCheckpoint solid.Checkpoint, try bool) (ForkChoiceNode, uint64, bool, error) {
 	var justificationState *checkpointState
 	var err error
 	if viewAuxiliaryState == nil {
@@ -499,9 +497,9 @@ func (f *ForkChoiceStore) getHeadOnce(viewAuxiliaryState auxiliaryStateView, jus
 
 	var votes map[common.Hash]uint64
 	if viewAuxiliaryState == nil {
-		votes = f.computeVotes(justifiedCheckpoint, justificationState, nil, gen)
+		votes = f.computeVotes(justifiedCheckpoint, justificationState, nil)
 	} else if err := viewAuxiliaryState(func(auxiliaryState *state.CachingBeaconState) error {
-		votes = f.computeVotes(justifiedCheckpoint, justificationState, auxiliaryState, gen)
+		votes = f.computeVotes(justifiedCheckpoint, justificationState, auxiliaryState)
 		return nil
 	}); err != nil {
 		return ForkChoiceNode{}, 0, false, err
@@ -581,7 +579,7 @@ func (f *ForkChoiceStore) headBeforeBlockPreGloasLocked(currentSlot uint64) (com
 	if err != nil {
 		return common.Hash{}, err
 	}
-	head, _, _, err := f.selectHeadLocked(justifiedCheckpoint, f.computeVotes(justifiedCheckpoint, justificationState, nil, nil), currentSlot)
+	head, _, _, err := f.selectHeadLocked(justifiedCheckpoint, f.computeVotes(justifiedCheckpoint, justificationState, nil), currentSlot)
 	return head, err
 }
 
