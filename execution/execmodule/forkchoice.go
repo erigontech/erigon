@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/blockmetrics"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/metrics"
+	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
@@ -781,11 +782,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}); err != nil {
 				return nil, nil, fmt.Errorf("updateForkChoice: flush+commit sd after hasMore: %w", err)
 			}
-			checkpointStateChanges()
 			// Keep the committed receipts if a later cycle fails.
-			if hasMore && e.accum != nil && e.accum.RecentReceipts != nil {
-				restoreRecentReceipts = e.accum.RecentReceipts.Snapshot()
+			if hasMore && e.accum != nil {
+				restoreStateChanges, restoreRecentReceipts = notifications.Checkpoint(e.accum.Accumulator, e.accum.RecentReceipts)
 			} else {
+				checkpointStateChanges()
 				restoreRecentReceipts = nil
 			}
 			e.observeStateTransition(ctx, StateTransitionFCUCatchupCommitComplete)
