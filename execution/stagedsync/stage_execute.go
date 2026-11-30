@@ -184,13 +184,13 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
 // topDiffsetHash returns the canonical hash at blockNum, or else the only hash with a
-// diffset there (a zero hash if none).
+// diffset there.
 func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
 	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if ok { // the live unwind paths run before they write the new canonical markers, so this is the executed block
+	if ok {
 		return canonical, nil
 	}
 	hashes, err := doms.DiffsetHashes(rwTx, blockNum)
@@ -199,7 +199,7 @@ func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.Ful
 	}
 	switch len(hashes) {
 	case 0:
-		return common.Hash{}, nil
+		return common.Hash{}, fmt.Errorf("no canonical hash and no diffset at block %d", blockNum)
 	case 1:
 		return hashes[0], nil
 	}

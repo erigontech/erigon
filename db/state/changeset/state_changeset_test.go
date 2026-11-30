@@ -244,11 +244,7 @@ func TestReadDiffSetHashes(t *testing.T) {
 	defer tx.Rollback()
 
 	write := func(number uint64, hash common.Hash, keys int) {
-		cs := &changeset.StateChangeSet{}
-		for i := range keys {
-			cs.Diffs[kv.AccountsDomain].DomainUpdate(binary.BigEndian.AppendUint64(make([]byte, 12), uint64(i)), kv.Step(0), nil)
-		}
-		require.NoError(t, changeset.WriteDiffSet(tx, number, hash, cs))
+		require.NoError(t, changeset.WriteDiffSet(tx, number, hash, createTestDiffSet(t, keys, 0, 0, 0)))
 	}
 	multiChunk, oneChunk := common.Hash{0x01}, common.Hash{0xff}
 	write(4, common.Hash{0x04}, 1)
@@ -275,11 +271,7 @@ func TestReadDiffSetHashesSkipsChunksWithoutCountKey(t *testing.T) {
 
 	orphan, complete := common.Hash{0x01}, common.Hash{0xff}
 	for _, h := range []common.Hash{orphan, complete} {
-		cs := &changeset.StateChangeSet{}
-		for i := range 500 {
-			cs.Diffs[kv.AccountsDomain].DomainUpdate(binary.BigEndian.AppendUint64(make([]byte, 12), uint64(i)), kv.Step(0), nil)
-		}
-		require.NoError(t, changeset.WriteDiffSet(tx, 5, h, cs))
+		require.NoError(t, changeset.WriteDiffSet(tx, 5, h, createTestDiffSet(t, 500, 0, 0, 0)))
 	}
 	countKey := append(binary.BigEndian.AppendUint64(nil, 5), orphan[:]...)
 	require.NoError(t, tx.Delete(kv.ChangeSets3, countKey))

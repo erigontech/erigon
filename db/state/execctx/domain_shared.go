@@ -840,11 +840,7 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 		return nil, err
 	}
 	for s := sd; s != nil; s = s.parent {
-		mem, ok := s.mem.(interface{ DiffsetHashes(uint64) []common.Hash })
-		if !ok {
-			continue
-		}
-		for _, h := range mem.DiffsetHashes(blockNumber) {
+		for _, h := range s.mem.DiffsetHashes(blockNumber) {
 			if !slices.Contains(hashes, h) {
 				hashes = append(hashes, h)
 			}
