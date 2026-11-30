@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -120,11 +121,19 @@ var caplinRetentionFloorKinds = [...]clparams.CaplinFloorKind{
 	clparams.CaplinFloorDistance,
 	clparams.CaplinFloorSlot,
 	clparams.CaplinFloorAll,
+	clparams.CaplinFloorNone,
 }
 
-var caplinRetentionKey = []byte("CaplinRetention")
+var (
+	caplinRetentionKey            = []byte("CaplinRetention")
+	caplinRetentionLegacyFlagsKey = []byte("CaplinRetentionLegacyFlags")
+)
 
 func WriteCaplinRetention(tx kv.RwTx, r clparams.CaplinRetention) error {
+	return WriteCaplinRetentionWithLegacyFlags(tx, r, nil)
+}
+
+func WriteCaplinRetentionWithLegacyFlags(tx kv.RwTx, r clparams.CaplinRetention, flags []string) error {
 	mode, err := encodeCaplinRetentionMode(r.Mode)
 	if err != nil {
 		return err
@@ -140,7 +149,21 @@ func WriteCaplinRetention(tx kv.RwTx, r clparams.CaplinRetention) error {
 		}
 		binary.BigEndian.PutUint64(value[offset+1:], floor.Value)
 	}
-	return tx.Put(kv.DatabaseInfo, caplinRetentionKey, value)
+	if err := tx.Put(kv.DatabaseInfo, caplinRetentionKey, value); err != nil {
+		return err
+	}
+	if len(flags) == 0 {
+		return tx.Delete(kv.DatabaseInfo, caplinRetentionLegacyFlagsKey)
+	}
+	return tx.Put(kv.DatabaseInfo, caplinRetentionLegacyFlagsKey, []byte(strings.Join(flags, " ")))
+}
+
+func ReadCaplinRetentionLegacyFlags(tx kv.Tx) ([]string, error) {
+	value, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionLegacyFlagsKey)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(value)), nil
 }
 
 func ReadCaplinRetention(tx kv.Tx) (clparams.CaplinRetention, bool, error) {

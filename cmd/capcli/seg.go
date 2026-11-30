@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/datadir/reset"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -491,7 +492,7 @@ func caplinDuCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "du",
 		Usage:       "show Caplin disk usage; reads files and the index without the datadir lock",
-		Description: "Reads local Caplin files, hot stores, the Caplin index, and a manifest when supplied. It does not write the datadir or take its lock.",
+		Description: "Reads local Caplin files, hot stores, the Caplin index, and a manifest when supplied. It opens the Caplin index read-only without taking the Erigon datadir lock.",
 		Flags: []cli.Flag{
 			&chainFlag,
 			&cliutils.DataDirFlag,
@@ -513,7 +514,7 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	indexDB, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
+	indexDB, err := reset.OpenCaplinDB(ctx, dirs.CaplinIndexing, log.Root())
 	if err != nil {
 		return err
 	}

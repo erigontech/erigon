@@ -33,7 +33,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		if err != nil {
 			return err
 		}
-		if err := beacon_indicies.PruneBlocks(tx, pruneTo); err != nil {
+		if err := beacon_indicies.PruneBlocks(tx, cfg.caplinConfig.BlockRetentionFloor(pruneTo)); err != nil {
 			return err
 		}
 	}

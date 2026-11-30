@@ -34,9 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	datadirreset "github.com/erigontech/erigon/db/datadir/reset"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/snapcfg"
@@ -108,6 +106,7 @@ type caplinDuFile struct {
 	from   uint64
 	to     uint64
 	bytes  uint64
+	seg    bool
 }
 
 type caplinDuSpan struct {
@@ -118,15 +117,12 @@ type caplinDuSpan struct {
 	has   bool
 }
 
-func OpenCaplinDuIndexDB(ctx context.Context, dir string, logger log.Logger) (kv.RwDB, error) {
-	return datadirreset.OpenCaplinDB(ctx, dir, logger)
-}
-
 func CollectCaplinDu(ctx context.Context, req CaplinDuRequest) (CaplinDuResult, error) {
 	files, filesErr := collectCaplinDuFiles(req.Dirs, os.ReadDir)
 	blocks := caplinDuFilesSpan(files, snapshotsync.CaplinBlocks)
 	blobs := caplinDuFilesSpan(files, snapshotsync.CaplinSidecars)
 	states := caplinDuFilesSpan(files, snapshotsync.CaplinStates)
+	segHead, hasSegHead := caplinDuSegmentHead(files)
 	blobHot, blobErr := caplinDuHotSpan(req.Dirs.CaplinBlobs)
 	if blobErr != nil {
 		blobErr = fmt.Errorf("read blob store: %w", blobErr)
@@ -140,8 +136,8 @@ func CollectCaplinDu(ctx context.Context, req CaplinDuRequest) (CaplinDuResult, 
 	result := CaplinDuResult{
 		Chain:                req.Chain,
 		Regime:               "none stored",
-		HeadSlot:             blocks.to,
-		HeadSlotFromSegment:  blocks.has,
+		HeadSlot:             segHead,
+		HeadSlotFromSegment:  hasSegHead,
 		EstimatesUnavailable: true,
 		Rows: []CaplinDuRow{
 			caplinDuRow("beacon blocks", "cold", blocks, false, false),
@@ -165,19 +161,19 @@ func CollectCaplinDu(ctx context.Context, req CaplinDuRequest) (CaplinDuResult, 
 
 	var stored clparams.CaplinRetention
 	if req.IndexDB != nil {
-		retention, found, dbRange, dbBytes, tables, dbErr := readCaplinDuDB(ctx, req.IndexDB, req.Dirs.CaplinIndexing, req.Verbose)
-		stored = retention
-		result.RegimeStored = found
-		if found {
+		db, dbErr := readCaplinDuDB(ctx, req.IndexDB, req.Dirs.CaplinIndexing, req.Verbose)
+		stored = db.retention
+		result.RegimeStored = db.retentionFound
+		if db.retentionFound {
 			result.Regime = stored.Mode.String()
 		}
-		if dbRange.has {
-			result.HeadSlot = dbRange.to
+		if db.hasHead {
+			result.HeadSlot = db.head
 			result.HeadSlotFromSegment = false
 		}
-		result.Rows[1] = caplinDuRow("beacon blocks", "hot", dbRange, true, false)
-		result.MDBX = CaplinDuMDBX{Bytes: dbBytes, Tables: tables}
-		result.TotalBytes += dbBytes
+		result.Rows[1] = caplinDuRow("beacon blocks", "hot", db.blocks, true, false)
+		result.MDBX = CaplinDuMDBX{Bytes: db.bytes, Tables: db.tables}
+		result.TotalBytes += db.bytes
 		err = errors.Join(err, dbErr)
 	}
 	for _, row := range result.Rows {
@@ -234,11 +230,17 @@ func collectCaplinDuFiles(dirs datadir.Dirs, readDir func(string) ([]fs.DirEntry
 				continue
 			}
 			stat, err := entry.Info()
+			if err == nil && stat.Mode()&fs.ModeSymlink != 0 {
+				stat, err = os.Stat(filepath.Join(dir, name))
+			}
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			if err != nil {
 				return files, err
+			}
+			if !stat.Mode().IsRegular() {
+				continue
 			}
 			file := caplinDuFile{
 				item:   snapcfg.PreverifiedItem{Name: itemName},
@@ -246,11 +248,24 @@ func collectCaplinDuFiles(dirs datadir.Dirs, readDir func(string) ([]fs.DirEntry
 				from:   classified.From,
 				to:     classified.To,
 				bytes:  uint64(stat.Size()),
+				seg:    info.Ext == ".seg",
 			}
 			files = append(files, file)
 		}
 	}
 	return files, nil
+}
+
+func caplinDuSegmentHead(files []caplinDuFile) (uint64, bool) {
+	var head uint64
+	var found bool
+	for _, file := range files {
+		if file.family == snapshotsync.CaplinBlocks && file.seg {
+			head = max(head, file.to)
+			found = true
+		}
+	}
+	return head, found
 }
 
 func caplinDuFilesSpan(files []caplinDuFile, family snapshotsync.CaplinFileFamily) caplinDuSpan {
@@ -277,6 +292,9 @@ func caplinDuRow(family, tier string, span caplinDuSpan, inMDBX, bucketGranular 
 }
 
 func caplinDuHotSpan(root string) (caplinDuSpan, error) {
+	if info, err := os.Stat(root); err == nil && !info.IsDir() {
+		return caplinDuSpan{}, fmt.Errorf("%s is not a directory", root)
+	}
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return caplinDuSpan{}, nil
@@ -343,12 +361,18 @@ func caplinDuDirectoryStats(root string, walkDir func(string, fs.WalkDirFunc) er
 	return bytes, files, err
 }
 
-func readCaplinDuDB(ctx context.Context, db kv.RoDB, dbPath string, verbose bool) (clparams.CaplinRetention, bool, caplinDuSpan, uint64, []CaplinDuTable, error) {
-	var stored clparams.CaplinRetention
-	var storedFound bool
-	var blockRange caplinDuSpan
-	var blockBytes uint64
-	var tables []CaplinDuTable
+type caplinDuDB struct {
+	retention      clparams.CaplinRetention
+	retentionFound bool
+	blocks         caplinDuSpan
+	head           uint64
+	hasHead        bool
+	bytes          uint64
+	tables         []CaplinDuTable
+}
+
+func readCaplinDuDB(ctx context.Context, db kv.RoDB, dbPath string, verbose bool) (caplinDuDB, error) {
+	var out caplinDuDB
 	err := db.View(ctx, func(tx kv.Tx) error {
 		names, err := tx.ListTables()
 		if err != nil {
@@ -360,21 +384,21 @@ func readCaplinDuDB(ctx context.Context, db kv.RoDB, dbPath string, verbose bool
 			return !ok
 		})
 		if slices.Contains(names, kv.DatabaseInfo) {
-			stored, storedFound, err = beacon_indicies.ReadCaplinRetention(tx)
+			out.retention, out.retentionFound, err = beacon_indicies.ReadCaplinRetention(tx)
 			if err != nil {
 				return err
 			}
 		}
 		if slices.Contains(names, kv.BeaconBlocks) {
-			blockRange, err = caplinDuTableRange(tx, kv.BeaconBlocks)
+			out.blocks, err = caplinDuTableRange(tx, kv.BeaconBlocks)
 			if err != nil {
 				return err
 			}
-			blockBytes, err = tx.BucketSize(kv.BeaconBlocks)
+			out.blocks.bytes, err = tx.BucketSize(kv.BeaconBlocks)
 			if err != nil {
 				return err
 			}
-			blockRange.bytes = blockBytes
+			out.head, out.hasHead = out.blocks.to, out.blocks.has
 		}
 		if slices.Contains(names, kv.CanonicalBlockRoots) {
 			rows, err := tx.Count(kv.CanonicalBlockRoots)
@@ -386,15 +410,16 @@ func readCaplinDuDB(ctx context.Context, db kv.RoDB, dbPath string, verbose bool
 				if err != nil {
 					return err
 				}
-				blockRange.to = max(blockRange.to, canonicalSlot)
-				blockRange.has = true
+				out.head = max(out.head, canonicalSlot)
+				out.hasHead = true
 			}
 		}
-		tables, err = caplinDuTables(tx, names, verbose)
+		out.tables, err = caplinDuTables(tx, names, verbose)
 		return err
 	})
-	dataBytes, sizeErr := caplinDuFileSize(filepath.Join(dbPath, "mdbx.dat"))
-	return stored, storedFound, blockRange, dataBytes, tables, errors.Join(err, sizeErr)
+	var sizeErr error
+	out.bytes, sizeErr = caplinDuFileSize(filepath.Join(dbPath, "mdbx.dat"))
+	return out, errors.Join(err, sizeErr)
 }
 
 func caplinDuTableRange(tx kv.Tx, table string) (caplinDuSpan, error) {
@@ -468,7 +493,7 @@ func caplinDuEstimates(req CaplinDuRequest, files []caplinDuFile, stored clparam
 	items := req.Manifest
 	if req.Manifest == nil {
 		var err error
-		items, err = snapcfg.PreverifiedItemsForDatadir(&req.Dirs, req.Chain)
+		items, err = snapcfg.PreverifiedItemsForDatadir(&req.Dirs)
 		if err != nil || items == nil {
 			return nil, err
 		}
@@ -527,7 +552,7 @@ func FormatCaplinDu(w io.Writer, result CaplinDuResult) {
 	if result.Floors != nil {
 		floors = result.Floors.String()
 	}
-	head := formatCaplinDuNumber(result.HeadSlot)
+	head := strconv.FormatUint(result.HeadSlot, 10)
 	if result.HeadSlotFromSegment {
 		head += " (segment upper bound)"
 	}
@@ -536,7 +561,7 @@ func FormatCaplinDu(w io.Writer, result CaplinDuResult) {
 	for _, row := range result.Rows {
 		from, to := "-", "-"
 		if row.HasData {
-			from, to = formatCaplinDuNumber(row.FromSlot), formatCaplinDuNumber(row.ToSlot)
+			from, to = strconv.FormatUint(row.FromSlot, 10), strconv.FormatUint(row.ToSlot, 10)
 			if row.BucketGranular {
 				from, to = "~"+from, "~"+to
 			}
@@ -563,10 +588,10 @@ func FormatCaplinDu(w io.Writer, result CaplinDuResult) {
 	fmt.Fprintf(w, "%-15s %-5s %9s %9s %5s %9s%s\n", "caplin mdbx", "-", "-", "-", "-", common.ByteCount(result.MDBX.Bytes), tableText)
 	fmt.Fprintf(w, "total                                             %10s\n\n", common.ByteCount(result.TotalBytes))
 	if result.EstimatesUnavailable {
-		fmt.Fprintln(w, "estimated size per regime unavailable")
+		fmt.Fprintln(w, "local published snapshot bytes by regime unavailable")
 		return
 	}
-	fmt.Fprintln(w, "estimated size per regime")
+	fmt.Fprintln(w, "local published snapshot bytes by regime")
 	for _, estimate := range result.Estimates {
 		notLocal := ""
 		if estimate.NotLocal > 0 {
@@ -580,8 +605,4 @@ func FormatCaplinDuJSON(w io.Writer, result CaplinDuResult) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(result)
-}
-
-func formatCaplinDuNumber(value uint64) string {
-	return strconv.FormatUint(value, 10)
 }

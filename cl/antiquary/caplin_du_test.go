@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/datadir/reset"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -157,8 +158,66 @@ func TestDuCanonicalSlotZero(t *testing.T) {
 	}))
 	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
 	require.NoError(t, err)
-	require.True(t, result.Rows[1].HasData)
-	require.Zero(t, result.Rows[1].ToSlot)
+	require.False(t, result.Rows[1].HasData)
+	require.Zero(t, result.HeadSlot)
+}
+
+func TestDuCanonicalRootDoesNotExtendHotRow(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, 100, common.Hash{1}); err != nil {
+			return err
+		}
+		return nil
+	}))
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
+	require.NoError(t, err)
+	require.False(t, result.Rows[1].HasData)
+	require.Equal(t, uint64(100), result.HeadSlot)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(40, common.Hash{2}), []byte{1}); err != nil {
+			return err
+		}
+		return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(60, common.Hash{3}), []byte{1})
+	}))
+	result, err = CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
+	require.NoError(t, err)
+	require.Equal(t, uint64(40), result.Rows[1].FromSlot)
+	require.Equal(t, uint64(60), result.Rows[1].ToSlot)
+	require.Equal(t, uint64(100), result.HeadSlot)
+}
+
+func TestDuIndexAloneCannotSetHead(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeCaplinDuFile(t, dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 10_000), 11)
+	writeCaplinDuFile(t, dirs.Snap, snaptype.BeaconBlocks.IdxFileNames(0, 20_000)[0], 13)
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs})
+	require.NoError(t, err)
+	require.Equal(t, uint64(10_000), result.HeadSlot)
+	require.Equal(t, uint64(24), result.TotalBytes)
+}
+
+func TestDuLinkedAndBrokenSegments(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	target := filepath.Join(t.TempDir(), "target.seg")
+	require.NoError(t, os.WriteFile(target, bytes.Repeat([]byte{'x'}, 4096), 0o644))
+	linked := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	broken := snaptype.BeaconBlocks.FileName(version.V1_1, 100, 200)
+	require.NoError(t, os.Symlink(target, filepath.Join(dirs.Snap, linked)))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(dirs.Snap, broken)))
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{
+		Chain: "mainnet", Dirs: dirs, BeaconConfig: &clparams.MainnetBeaconConfig,
+		Manifest: snapcfg.PreverifiedItems{{Name: linked}, {Name: broken}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(4096), result.Rows[0].Bytes)
+	require.Equal(t, 1, result.Rows[0].Files)
+	archive := estimateByName(t, result, "archive")
+	require.Equal(t, uint64(4096), archive.Bytes)
+	require.Equal(t, 1, archive.NotLocal)
 }
 
 func TestDuEmptyDBFilesDoNotImplyData(t *testing.T) {
@@ -292,7 +351,7 @@ func TestDuNonSchemaTableSize(t *testing.T) {
 		return err
 	}))
 	db.Close()
-	indexDB, err := OpenCaplinDuIndexDB(t.Context(), dirs.CaplinIndexing, log.New())
+	indexDB, err := reset.OpenCaplinDB(t.Context(), dirs.CaplinIndexing, log.New())
 	require.NoError(t, err)
 	defer indexDB.Close()
 	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: indexDB})
@@ -323,7 +382,7 @@ func TestFormatCaplinDu(t *testing.T) {
 		"beacon blocks   hot         150       250     -        0B\n\n"+
 		"caplin mdbx     -             -         -     -     4.0KB (BeaconBlock 2.0KB)\n"+
 		"total                                                  4.0KB\n\n"+
-		"estimated size per regime\n"+
+		"local published snapshot bytes by regime\n"+
 		"archive           24B\n"+
 		"spec              24B\n", human.String())
 
@@ -508,7 +567,7 @@ func TestDuLargeColumns(t *testing.T) {
 		value := fields[i+3]
 		end := strings.Index(header, name) + len(name)
 		if got := strings.Index(row, value) + len(value); got != end {
-			t.Errorf("%s ends at column %d; heading ends at %d", name, got, end)
+			t.Errorf("%s ends at column %d; header ends at %d", name, got, end)
 		}
 	}
 }

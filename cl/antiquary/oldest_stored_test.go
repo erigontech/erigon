@@ -57,7 +57,7 @@ func TestOldestStoredReadsTheLowestVisibleBlockSegment(t *testing.T) {
 	stored, err := OldestStored(t.Context(), nil, snapshots, nil, nil, nil)
 
 	require.NoError(t, err)
-	require.Equal(t, StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
+	require.Equal(t, clparams.StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
 }
 
 func TestOldestStoredSources(t *testing.T) {
@@ -97,11 +97,11 @@ func TestOldestStoredSources(t *testing.T) {
 		stored, err := OldestStored(t.Context(), nil, snapshots, stateSnapshots, nil, nil)
 
 		require.NoError(t, err)
-		require.Equal(t, StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
-		require.Equal(t, StoredSlot{Slot: blobFrom, Holds: true}, stored.Sidecars)
-		require.Equal(t, StoredSlot{Slot: 300, Holds: true}, stored.States)
+		require.Equal(t, clparams.StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
+		require.Equal(t, clparams.StoredSlot{Slot: blobFrom, Holds: true}, stored.Sidecars)
+		require.Equal(t, clparams.StoredSlot{Slot: 300, Holds: true}, stored.States)
 		for table, value := range stored.StateTables {
-			require.Equal(t, StoredSlot{Slot: 300, Holds: true}, value, table)
+			require.Equal(t, clparams.StoredSlot{Slot: 300, Holds: true}, value, table)
 		}
 	})
 
@@ -126,9 +126,9 @@ func TestOldestStoredSources(t *testing.T) {
 		stored, err := OldestStored(t.Context(), db, nil, nil, blobStorage, columnStorage)
 
 		require.NoError(t, err)
-		require.Equal(t, StoredSlot{Slot: 42, Holds: true}, stored.Blocks)
-		require.Equal(t, StoredSlot{Slot: 84, Holds: true}, stored.Sidecars)
-		require.Equal(t, StoredSlot{Slot: 90, Holds: true}, stored.States)
+		require.Equal(t, clparams.StoredSlot{Slot: 42, Holds: true}, stored.Blocks)
+		require.Equal(t, clparams.StoredSlot{Slot: 84, Holds: true}, stored.Sidecars)
+		require.Equal(t, clparams.StoredSlot{Slot: 90, Holds: true}, stored.States)
 	})
 
 	for _, tc := range []struct {
@@ -155,7 +155,7 @@ func TestOldestStoredSources(t *testing.T) {
 			stored, err := OldestStored(t.Context(), db, snapshots, nil, nil, nil)
 
 			require.NoError(t, err)
-			require.Equal(t, StoredSlot{Slot: tc.want, Holds: true}, stored.Blocks)
+			require.Equal(t, clparams.StoredSlot{Slot: tc.want, Holds: true}, stored.Blocks)
 		})
 	}
 }
@@ -179,8 +179,8 @@ func TestOldestStoredUsesTheHighestStateTableSlot(t *testing.T) {
 	stored, err := OldestStored(t.Context(), db, nil, nil, nil, nil)
 
 	require.NoError(t, err)
-	require.Equal(t, StoredSlot{Slot: 200, Holds: true}, stored.States)
-	require.Equal(t, StoredSlot{Slot: 200, Holds: true}, stored.StateTables[lateTable])
+	require.Equal(t, clparams.StoredSlot{Slot: 200, Holds: true}, stored.States)
+	require.Equal(t, clparams.StoredSlot{Slot: 200, Holds: true}, stored.StateTables[lateTable])
 }
 
 func TestOldestStoredBucketZero(t *testing.T) {
@@ -213,7 +213,7 @@ func TestOldestStoredBucketZero(t *testing.T) {
 			}
 			got, err := OldestStored(t.Context(), nil, nil, nil, blobs, columns)
 			require.NoError(t, err)
-			if got.Sidecars != (StoredSlot{Slot: 0, Holds: true}) {
+			if got.Sidecars != (clparams.StoredSlot{Slot: 0, Holds: true}) {
 				t.Fatalf("readable %s in bucket 0: Sidecars=%+v", store, got.Sidecars)
 			}
 		})
@@ -234,5 +234,47 @@ func TestPartialStateCountsAsExistingData(t *testing.T) {
 	_, action, err := clparams.ResolveRetention(clparams.CaplinRetention{}, false, requested, clparams.CaplinRetentionSourceLegacyInexact, oldest, 15660000, cfg, "erigon", "<dir>")
 	if action != clparams.CaplinRetentionActionStore || err != nil {
 		t.Fatalf("one state table holds data: action=%s err=%v", action, err)
+	}
+}
+
+func TestOldestStoredStateForkCoverage(t *testing.T) {
+	const start, fork, end = 20_000, 32_000, 40_000
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.GloasForkEpoch = fork / cfg.SlotsPerEpoch
+	for _, tc := range []struct {
+		name       string
+		to         uint64
+		gloasStart uint64
+		want       uint64
+	}{
+		{name: "pre-Gloas", to: fork, want: start},
+		{name: "spans Gloas", to: end, gloasStart: fork, want: start},
+		{name: "gap after Gloas", to: end, gloasStart: fork + 1000, want: fork + 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			dirs := datadir.New(t.TempDir())
+			types := snapshotsync.MakeCaplinStateSnapshotsTypes(nil, &cfg)
+			for table := range types.KeyValueGetters {
+				switch table {
+				case kv.Builders, kv.BuildersDump, kv.BuilderPendingWithdrawals, kv.BuilderPendingWithdrawalsDump,
+					kv.PayloadExpectedWithdrawals, kv.PayloadExpectedWithdrawalsDump, kv.ExecutionPayloadAvailabilityTable,
+					kv.BuilderPendingPaymentsTable, kv.LatestExecutionPayloadBidTable, kv.PtcWindowEpochTable:
+					if tc.gloasStart != 0 {
+						writeStateFixture(t, dirs.SnapCaplin, table, tc.gloasStart, tc.to, logger)
+					}
+				default:
+					writeStateFixture(t, dirs.SnapCaplin, table, start, tc.to, logger)
+				}
+			}
+			snapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+			t.Cleanup(snapshots.Close)
+			require.NoError(t, snapshots.OpenFolder())
+			stored, err := OldestStored(t.Context(), nil, nil, snapshots, nil, nil, &cfg)
+			require.NoError(t, err)
+			require.Equal(t, clparams.StoredSlot{Slot: tc.want, Holds: true}, stored.States)
+		})
 	}
 }

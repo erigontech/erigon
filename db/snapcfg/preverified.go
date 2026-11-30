@@ -11,7 +11,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 )
 
-func PreverifiedItemsForDatadir(dirs *datadir.Dirs, _ string) (PreverifiedItems, error) {
+func PreverifiedItemsForDatadir(dirs *datadir.Dirs) (PreverifiedItems, error) {
 	data, err := os.ReadFile(dirs.PreverifiedPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

@@ -1426,7 +1426,7 @@ func TestDuUnknownManifestChain(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte("CONFIG_NAME: local\n"), 0o600))
 	output, err := runSegDu(t, dirs.DataDir, "--chain", "dev")
 	require.NoError(t, err)
-	require.Contains(t, string(output), "estimated size per regime unavailable")
+	require.Contains(t, string(output), "local published snapshot bytes by regime unavailable")
 }
 
 func TestDuUnresolvedBeaconConfig(t *testing.T) {
