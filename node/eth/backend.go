@@ -271,7 +271,7 @@ func New(
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
-) (*Ethereum, error) {
+) (_ *Ethereum, retErr error) {
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -302,6 +302,26 @@ func New(
 		return nil, err
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
+
+	ctx, ctxCancel := context.WithCancel(context.Background())
+	var caplinService *caplin1.CaplinService
+	defer func() {
+		if retErr != nil {
+			ctxCancel()
+			if caplinService != nil {
+				caplinService.Close()
+			}
+		}
+	}()
+	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
+		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+		caplinService, err = caplin1.PrepareCaplinService(ctx, config.CaplinConfig, dirs)
+		if err != nil {
+			return nil, err
+		}
+		config.CaplinConfig = caplinService.Config()
+	}
 
 	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) error {
 		var notChanged bool
@@ -344,8 +364,6 @@ func New(
 		return nil, err
 	}
 
-	ctx, ctxCancel := context.WithCancel(context.Background())
-
 	// kv_remote architecture does blocks on stream.Send - means current architecture require unlimited amount of txs to provide good throughput
 	backend := &Ethereum{
 		sentryCtx:                 ctx,
@@ -387,7 +405,7 @@ func New(
 	logger.Info("Initialised chain configuration", "config", chainConfig, "genesis", genesis.Hash())
 	if dbg.OnlyCreateDB {
 		logger.Info("done")
-		os.Exit(1)
+		os.Exit(1) //nolint:gocritic
 	}
 
 	segmentsBuildLimiter := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
@@ -920,9 +938,7 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
-		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+	if caplinService != nil {
 		if config.CaplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
 				engineBackendRPC,
@@ -935,15 +951,15 @@ func New(
 				return nil, err
 			}
 		}
-		go func() {
+		go func(service *caplin1.CaplinService) {
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
-			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
+			if err := service.Run(executionEngine, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
 				}
 			}
 			ctxCancel()
-		}()
+		}(caplinService)
 		// Start embedded dev validator if configured.
 		if config.CaplinConfig.DevValidatorSeed != "" {
 			go func() {

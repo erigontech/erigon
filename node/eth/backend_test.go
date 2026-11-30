@@ -1,15 +1,30 @@
 package eth
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
@@ -23,12 +38,17 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/txnprovider/shutter"
@@ -148,4 +168,113 @@ func TestSetUpBlockReaderRebuildsMissedAccessor(t *testing.T) {
 	t.Cleanup(blockSnapshots.Close)
 	t.Cleanup(temporalDB.Close)
 	require.FileExists(t, accessors[0])
+}
+
+type recordingSnapshotDownloader struct {
+	downloaderproto.UnimplementedDownloaderServer
+	requests chan *downloaderproto.DownloadRequest
+}
+
+func (d *recordingSnapshotDownloader) Download(ctx context.Context, req *downloaderproto.DownloadRequest) (*emptypb.Empty, error) {
+	if req.GetLogTarget() == "header-chain" {
+		return &emptypb.Empty{}, nil
+	}
+	select {
+	case d.requests <- req:
+		return nil, status.Error(codes.InvalidArgument, "snapshot request recorded")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestEmbeddedCaplinSnapshotDownloadsUseStoredRetention(t *testing.T) {
+	const env = "ERIGON_TEST_EMBEDDED_CAPLIN_RETENTION"
+	if os.Getenv(env) == "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		defer cancel()
+		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEmbeddedCaplinSnapshotDownloadsUseStoredRetention$", "-test.v")
+		child.Env = append(os.Environ(), env+"=1")
+		output, err := child.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	dirs := datadir.New(t.TempDir())
+	indexDB, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	err = indexDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{Mode: clparams.CaplinPruneModeArchive})
+	})
+	indexDB.Close()
+	require.NoError(t, err)
+
+	files := []string{
+		"v1.1-008620-008630-beaconblocks.seg",
+		"v1.1-008620-008630-blobsidecars.seg",
+		"caplin/v1.0-008620-008630-stateEvents.seg",
+	}
+	var manifest strings.Builder
+	for _, name := range files {
+		fmt.Fprintf(&manifest, "%q = %q\n", name, "0123456789abcdef0123456789abcdef01234567")
+	}
+	require.NoError(t, snapcfg.SetToml(networkname.Mainnet, []byte(manifest.String()), false))
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	downloader := &recordingSnapshotDownloader{requests: make(chan *downloaderproto.DownloadRequest, 2)}
+	server := grpc.NewServer()
+	downloaderproto.RegisterDownloaderServer(server, downloader)
+	t.Cleanup(server.Stop)
+	go func() { _ = server.Serve(listener) }()
+
+	nodeConfig := nodecfg.DefaultConfig
+	nodeConfig.Dirs = dirs
+	nodeConfig.DisableSentry = true
+	logger := log.New()
+	stack, err := node.New(t.Context(), &nodeConfig, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stack.Close()) })
+
+	checkpoint := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		<-req.Context().Done()
+	}))
+	t.Cleanup(checkpoint.Close)
+	clparams.ConfigurableCheckpointsURLs = []string{checkpoint.URL}
+
+	config := ethconfig.Defaults
+	config.Dirs = dirs
+	config.InternalCL = true
+	config.Snapshot.ChainName = networkname.Mainnet
+	config.Snapshot.DownloaderAddr = listener.Addr().String()
+	config.Downloader = nil
+	config.TxPool.Disable = true
+	backend, err := New(t.Context(), stack, &config, logger, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, backend.Stop()) })
+
+	for _, stage := range []struct {
+		name string
+		sync *stagedsync.Sync
+	}{
+		{name: "default", sync: backend.stagedSync},
+		{name: "pipeline", sync: backend.pipelineStagedSync},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			tx, err := backend.chainDB.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			require.ErrorContains(t, stage.sync.RunSnapshots(nil, tx), "snapshot request recorded")
+
+			select {
+			case request := <-downloader.requests:
+				var got []string
+				for _, item := range request.GetItems() {
+					got = append(got, item.GetPath())
+				}
+				require.ElementsMatch(t, files, got)
+			default:
+				t.Fatal("snapshot download request was not recorded")
+			}
+		})
+	}
 }

@@ -398,7 +398,7 @@ func TestCleanupAndPruningFollowsBlockArchivePolicyForEnvelopeSignatures(t *test
 	}
 }
 
-func runBlockPruning(t *testing.T, seenSlot, currentSlot, highestFinalized uint64, slots []uint64) map[uint64]bool {
+func runBlockPruning(t *testing.T, seenSlot, currentSlot, highestFinalized uint64, slots []uint64, configs ...clparams.CaplinConfig) map[uint64]bool {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	blobStore := blob_mock_services.NewMockBlobStorage(ctrl)
@@ -412,6 +412,10 @@ func runBlockPruning(t *testing.T, seenSlot, currentSlot, highestFinalized uint6
 		beaconCfg:  &beaconCfg,
 		blobStore:  blobStore,
 		peerDas:    peerDas,
+	}
+
+	if len(configs) > 0 {
+		cfg.caplinConfig = configs[0]
 	}
 
 	tx, err := db.BeginRw(t.Context())
@@ -438,6 +442,15 @@ func runBlockPruning(t *testing.T, seenSlot, currentSlot, highestFinalized uint6
 		kept[slot] = found
 	}
 	return kept
+}
+
+func TestCleanupAndPruningKeepsMigratedBlocksAtTheFixedFloor(t *testing.T) {
+	const head, fixedFloor = 2_000_017, 900_000
+	retention := clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Blocks: clparams.CaplinSlotFloor(fixedFloor)}
+	var runtime clparams.CaplinConfig
+	require.NoError(t, clparams.ApplyRetention(retention, &clparams.MainnetBeaconConfig, &runtime))
+	kept := runBlockPruning(t, head, head, head, []uint64{fixedFloor - 1, fixedFloor, fixedFloor + 1}, runtime)
+	require.Equal(t, map[uint64]bool{fixedFloor - 1: false, fixedFloor: true, fixedFloor + 1: true}, kept)
 }
 
 func TestCleanupAndPruningKeepsBlocksForTheBlockRequestWindow(t *testing.T) {

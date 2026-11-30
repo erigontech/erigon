@@ -66,6 +66,7 @@ const (
 	CaplinFloorDistance CaplinFloorKind = iota
 	CaplinFloorSlot
 	CaplinFloorAll
+	CaplinFloorNone
 )
 
 type CaplinRetentionFloor struct {
@@ -93,6 +94,8 @@ func (f CaplinRetentionFloor) String() string {
 		return "slot " + strconv.FormatUint(f.Value, 10)
 	case CaplinFloorAll:
 		return "all"
+	case CaplinFloorNone:
+		return "none"
 	default:
 		return "unknown"
 	}
@@ -176,41 +179,50 @@ func (a CaplinRetentionAction) String() string {
 	return "unknown"
 }
 
-func ParseCaplinRetention(mode, distance, sidecars, states string, set ...bool) (CaplinRetention, error) {
-	return parseCaplinRetention(mode, distance, sidecars, states, false, set...)
+type CaplinRetentionFlagSet struct {
+	Distance bool
+	Sidecars bool
+	States   bool
 }
 
-func ParseCaplinRetentionWithSlots(mode, distance, sidecars, states string, set ...bool) (CaplinRetention, error) {
-	return parseCaplinRetention(mode, distance, sidecars, states, true, set...)
+func ParseCaplinRetention(mode, distance, sidecars, states string, explicit ...CaplinRetentionFlagSet) (CaplinRetention, error) {
+	return parseCaplinRetention(mode, distance, sidecars, states, false, explicit)
 }
 
-func parseCaplinRetention(mode, distance, sidecars, states string, allowSlots bool, set ...bool) (CaplinRetention, error) {
-	if len(set) != 0 && len(set) != 3 {
+func ParseCaplinRetentionWithSlots(mode, distance, sidecars, states string, explicit ...CaplinRetentionFlagSet) (CaplinRetention, error) {
+	return parseCaplinRetention(mode, distance, sidecars, states, true, explicit)
+}
+
+func parseCaplinRetention(mode, distance, sidecars, states string, allowSlots bool, explicit []CaplinRetentionFlagSet) (CaplinRetention, error) {
+	if len(explicit) > 1 {
 		return CaplinRetention{}, fmt.Errorf("invalid Caplin retention flag state")
 	}
 	pruneMode, err := ParseCaplinPruneMode(mode)
 	if err != nil {
 		return CaplinRetention{}, err
 	}
+	set := CaplinRetentionFlagSet{
+		Distance: strings.TrimSpace(distance) != "",
+		Sidecars: strings.TrimSpace(sidecars) != "",
+		States:   strings.TrimSpace(states) != "",
+	}
+	if len(explicit) == 1 {
+		set = explicit[0]
+	}
 	retention := CaplinRetention{Mode: pruneMode}
 	values := []struct {
 		name  string
 		value string
+		set   bool
 		dst   *CaplinRetentionFloor
 	}{
-		{name: "distance", value: distance, dst: &retention.Blocks},
-		{name: "sidecars", value: sidecars, dst: &retention.Sidecars},
-		{name: "states", value: states, dst: &retention.States},
-	}
-	knobSet := func(index int, value string) bool {
-		if len(set) == 3 {
-			return set[index]
-		}
-		return strings.TrimSpace(value) != ""
+		{name: "distance", value: distance, set: set.Distance, dst: &retention.Blocks},
+		{name: "sidecars", value: sidecars, set: set.Sidecars, dst: &retention.Sidecars},
+		{name: "states", value: states, set: set.States, dst: &retention.States},
 	}
 	if pruneMode != CaplinPruneModePruned {
-		for index, knob := range values {
-			if knobSet(index, knob.value) {
+		for _, knob := range values {
+			if knob.set {
 				return CaplinRetention{}, fmt.Errorf("--caplin.prune.%s can only be used with --caplin.prune.mode=pruned", knob.name)
 			}
 		}
@@ -231,7 +243,7 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 	if err != nil {
 		return CaplinRetention{}, CaplinRetentionActionRefuse, err
 	}
-	if source < CaplinRetentionSourceDefault || source > CaplinRetentionSourceLegacyInexact {
+	if source > CaplinRetentionSourceLegacyInexact {
 		return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("invalid Caplin retention source: %d", source)
 	}
 	if storedFound {
@@ -239,22 +251,22 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		if err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
-		if source == CaplinRetentionSourceDefault || source == CaplinRetentionSourceLegacyInexact {
+		if source != CaplinRetentionSourceNewFlags || normalizedRequested == normalizedStored {
 			return normalizedStored, CaplinRetentionActionKeep, nil
 		}
-		if normalizedRequested == normalizedStored {
-			return normalizedStored, CaplinRetentionActionKeep, nil
-		}
-		requestedFloors, err := normalizedRequested.Floors(beaconCfg, currentSlot)
+		requestedFloors, err := normalizedRequested.exactFloors(beaconCfg, currentSlot)
 		if err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
-		storedFloors, err := normalizedStored.Floors(beaconCfg, currentSlot)
+		storedFloors, err := normalizedStored.exactFloors(beaconCfg, currentSlot)
 		if err != nil {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
 		if CaplinRetentionMovesAwayFromTip(requestedFloors, storedFloors) {
 			return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("caplin retention request moves away from the stored regime: %s", CaplinRetentionHint(normalizedRequested, oldest, currentSlot, beaconCfg, nodeBinary, datadir))
+		}
+		if _, err := normalizedRequested.Floors(beaconCfg, currentSlot); err != nil {
+			return CaplinRetention{}, CaplinRetentionActionRefuse, err
 		}
 		return normalizedRequested, CaplinRetentionActionStore, nil
 	}
@@ -267,6 +279,9 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 			Blocks:   caplinStoredFloor(oldest.Blocks),
 			Sidecars: caplinStoredFloor(oldest.Sidecars),
 			States:   caplinStoredFloor(oldest.States),
+		}
+		if !oldest.Sidecars.Holds {
+			inferred.Sidecars = CaplinRetentionFloor{Kind: CaplinFloorNone}
 		}
 		inferred, err = inferred.Normalize(beaconCfg)
 		if err != nil {
@@ -297,16 +312,15 @@ func caplinStoredFloor(stored StoredSlot) CaplinRetentionFloor {
 func CaplinRetentionHint(retention CaplinRetention, oldest OldestStoredResult, currentSlot uint64, beaconCfg *BeaconChainConfig, nodeBinary, datadir string) string {
 	setArgs := []string{"capcli", "seg", "regime", "set", retention.Mode.String()}
 	if retention.Mode == CaplinPruneModePruned {
-		setArgs = append(
-			setArgs,
-			"--distance="+retentionFloorArgument(retention.Blocks),
-			"--sidecars="+retentionFloorArgument(retention.Sidecars),
-			"--states="+retentionFloorArgument(retention.States),
-		)
+		setArgs = append(setArgs, "--distance="+retentionFloorArgument(retention.Blocks))
+		if retention.Sidecars.Kind != CaplinFloorNone {
+			setArgs = append(setArgs, "--sidecars="+retentionFloorArgument(retention.Sidecars))
+		}
+		setArgs = append(setArgs, "--states="+retentionFloorArgument(retention.States))
 	}
 	setArgs = append(setArgs, "--datadir="+datadir)
 	commands := []string{strings.Join(setArgs, " ")}
-	if caplinRetentionNeedsReset(retention, oldest, currentSlot, beaconCfg) {
+	if oldest.HoldsData() && caplinRetentionNeedsReset(retention, oldest, currentSlot, beaconCfg) {
 		commands = append(commands, "capcli seg reset --datadir="+datadir)
 	}
 	nodeFlagsExact := caplinRetentionNodeFlagsExact(retention, beaconCfg)
@@ -370,7 +384,7 @@ func caplinRetentionNodeFlagsExact(retention CaplinRetention, beaconCfg *BeaconC
 		return retention.Mode != CaplinPruneModePruned || retention.Blocks.Kind != CaplinFloorSlot && retention.Sidecars.Kind != CaplinFloorSlot && retention.States.Kind != CaplinFloorSlot
 	}
 	for _, floor := range []CaplinRetentionFloor{retention.Blocks, retention.Sidecars, retention.States} {
-		if floor.Kind == CaplinFloorSlot {
+		if floor.Kind == CaplinFloorSlot || floor.Kind == CaplinFloorNone {
 			return false
 		}
 	}
@@ -393,7 +407,7 @@ func (r CaplinRetention) Normalize(beaconCfg *BeaconChainConfig) (CaplinRetentio
 	case CaplinPruneModeMinimal, CaplinPruneModeTip:
 		return r, nil
 	case CaplinPruneModeSpec, CaplinPruneModePruned:
-		blockMin, sidecarMin, err := caplinRetentionMinimums(beaconCfg)
+		blockMin, sidecarMin, err := caplinRetentionMins(beaconCfg)
 		if err != nil {
 			return CaplinRetention{}, err
 		}
@@ -434,19 +448,19 @@ func normalizeRetentionFloor(floor CaplinRetentionFloor, minimum uint64) CaplinR
 	return floor
 }
 
-func caplinRetentionMinimums(beaconCfg *BeaconChainConfig) (uint64, uint64, error) {
+func caplinRetentionMins(beaconCfg *BeaconChainConfig) (uint64, uint64, error) {
 	if beaconCfg == nil || beaconCfg.SlotsPerEpoch == 0 {
 		return 0, 0, fmt.Errorf("beacon chain config has no slots per epoch")
 	}
-	return caplinBlockRetentionMinimum(beaconCfg), caplinSidecarRetentionMinimum(beaconCfg), nil
+	return caplinBlockRetentionMin(beaconCfg), caplinSidecarRetentionMin(beaconCfg), nil
 }
 
-func caplinSidecarRetentionMinimum(beaconCfg *BeaconChainConfig) uint64 {
+func caplinSidecarRetentionMin(beaconCfg *BeaconChainConfig) uint64 {
 	return max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
 }
 
-func caplinBlockRetentionMinimum(beaconCfg *BeaconChainConfig) uint64 {
-	return max(beaconCfg.MinEpochsForBlockRequests(), caplinSidecarRetentionMinimum(beaconCfg))
+func caplinBlockRetentionMin(beaconCfg *BeaconChainConfig) uint64 {
+	return max(beaconCfg.MinEpochsForBlockRequests(), caplinSidecarRetentionMin(beaconCfg))
 }
 
 func parseCaplinFloor(value, name string, allowSlots bool) (CaplinRetentionFloor, error) {
@@ -479,36 +493,53 @@ func (r CaplinRetention) Floors(beaconCfg *BeaconChainConfig, headSlot uint64) (
 	if err != nil {
 		return CaplinRetentionFloors{}, err
 	}
-	r = normalized
-	if r.Mode == CaplinPruneModeMinimal || r.Mode == CaplinPruneModeTip {
-		return CaplinRetentionFloors{}, fmt.Errorf("caplin prune mode %s is available in a later version", r.Mode)
-	}
-	if r.Mode == CaplinPruneModeArchive {
-		return CaplinRetentionFloors{}, nil
-	}
-	blockMin := caplinBlockRetentionMinimum(beaconCfg)
-	sidecarMin := caplinSidecarRetentionMinimum(beaconCfg)
-	if err := validateDistance(r.Blocks, blockMin, "--caplin.prune.distance"); err != nil {
+	floors, err := normalized.exactFloors(beaconCfg, headSlot)
+	if err != nil {
 		return CaplinRetentionFloors{}, err
-	}
-	if err := validateDistance(r.Sidecars, sidecarMin, "--caplin.prune.sidecars"); err != nil {
-		return CaplinRetentionFloors{}, err
-	}
-
-	headEpoch := headSlot / beaconCfg.SlotsPerEpoch
-	floors := CaplinRetentionFloors{
-		Blocks:   floorSlot(r.Blocks, headEpoch, beaconCfg.SlotsPerEpoch),
-		Sidecars: floorSlot(r.Sidecars, headEpoch, beaconCfg.SlotsPerEpoch),
-		States:   floorSlot(r.States, headEpoch, beaconCfg.SlotsPerEpoch),
 	}
 	floors.Blocks = roundDown(floors.Blocks, snaptype.CaplinMergeLimit)
 	floors.Sidecars = roundDown(floors.Sidecars, snaptype.CaplinMergeLimit)
 	floors.States = roundDown(floors.States, SlotsPerDump)
-	if floors.Sidecars < floors.Blocks {
+	if normalized.Sidecars.Kind != CaplinFloorNone && floors.Sidecars < floors.Blocks && !normalized.keepsAllSidecarsWithSpecBlocks(beaconCfg) {
 		return CaplinRetentionFloors{}, fmt.Errorf("sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 	}
 	if floors.States < floors.Blocks {
 		return CaplinRetentionFloors{}, fmt.Errorf("states reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.states")
+	}
+	return floors, nil
+}
+
+func (r CaplinRetention) keepsAllSidecarsWithSpecBlocks(beaconCfg *BeaconChainConfig) bool {
+	return r.Blocks == CaplinDistanceFloor(caplinBlockRetentionMin(beaconCfg)) &&
+		r.Sidecars == CaplinAllFloor() && r.States == CaplinDistanceFloor(0)
+}
+
+func (r CaplinRetention) exactFloors(beaconCfg *BeaconChainConfig, headSlot uint64) (CaplinRetentionFloors, error) {
+	switch r.Mode {
+	case CaplinPruneModeMinimal, CaplinPruneModeTip:
+		return CaplinRetentionFloors{}, fmt.Errorf("caplin prune mode %s is available in a later version", r.Mode)
+	case CaplinPruneModeArchive:
+		return CaplinRetentionFloors{}, nil
+	}
+	if err := validateDistance(r.Blocks, caplinBlockRetentionMin(beaconCfg), "--caplin.prune.distance"); err != nil {
+		return CaplinRetentionFloors{}, err
+	}
+	sidecarMin := caplinSidecarRetentionMin(beaconCfg)
+	sidecarFloor := r.Sidecars
+	if sidecarFloor.Kind == CaplinFloorNone {
+		sidecarFloor = CaplinDistanceFloor(sidecarMin)
+	}
+	if err := validateDistance(sidecarFloor, sidecarMin, "--caplin.prune.sidecars"); err != nil {
+		return CaplinRetentionFloors{}, err
+	}
+	headEpoch := headSlot / beaconCfg.SlotsPerEpoch
+	floors := CaplinRetentionFloors{
+		Blocks:   floorSlot(r.Blocks, headEpoch, beaconCfg.SlotsPerEpoch),
+		Sidecars: floorSlot(sidecarFloor, headEpoch, beaconCfg.SlotsPerEpoch),
+		States:   floorSlot(r.States, headEpoch, beaconCfg.SlotsPerEpoch),
+	}
+	if sidecarFloor.Kind == CaplinFloorSlot {
+		floors.Sidecars = MinBlobRetentionFloor(floors.Sidecars, beaconCfg.BlobSidecarServeRangeStartSlot(headSlot))
 	}
 	return floors, nil
 }
@@ -549,11 +580,8 @@ func LegacyRetention(cfg CaplinConfig, beaconCfg *BeaconChainConfig) (CaplinRete
 		return CaplinRetention{}, false, fmt.Errorf("beacon chain config has no slots per epoch")
 	}
 	blocksAll := cfg.ArchiveBlocks || cfg.ArchiveStates || cfg.ArchiveBlobs || cfg.BlobsArchiveFromSlot > 0
-	if cfg.BlobPruningDisabled && !blocksAll {
-		return CaplinRetention{}, false, fmt.Errorf("--caplin.blobs-no-pruning requires --caplin.blocks-archive; add --caplin.blocks-archive, or use --caplin.blobs-archive")
-	}
-	blockMin := caplinBlockRetentionMinimum(beaconCfg)
-	sidecarMin := caplinSidecarRetentionMinimum(beaconCfg)
+	blockMin := caplinBlockRetentionMin(beaconCfg)
+	sidecarMin := caplinSidecarRetentionMin(beaconCfg)
 	sidecarsAll := cfg.BlobPruningDisabled || cfg.ArchiveBlobs && cfg.BlobsArchiveFromSlot == 0
 	retention := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinDistanceFloor(blockMin), Sidecars: CaplinDistanceFloor(0)}
 	if blocksAll {
@@ -583,14 +611,23 @@ func LegacyRetention(cfg CaplinConfig, beaconCfg *BeaconChainConfig) (CaplinRete
 	if err := ApplyRetention(retention, beaconCfg, &mapped); err != nil {
 		return retention, false, nil
 	}
-	return retention, caplinRetentionReadersEqual(cfg, mapped, beaconCfg), nil
+	return retention, caplinRetentionReadersEqual(cfg, mapped), nil
 }
 
-func caplinRetentionReadersEqual(a, b CaplinConfig, _ *BeaconChainConfig) bool {
+func LegacyRetentionDiffersOnlyInColumns(cfg CaplinConfig, r CaplinRetention, beaconCfg *BeaconChainConfig) bool {
+	applied := cfg
+	if err := ApplyRetention(r, beaconCfg, &applied); err != nil || cfg.archiveColumns == applied.archiveColumns {
+		return false
+	}
+	cfg.archiveColumns = applied.archiveColumns
+	return caplinRetentionReadersEqual(cfg, applied)
+}
+
+func caplinRetentionReadersEqual(a, b CaplinConfig) bool {
 	if a.ArchiveBlocks != b.ArchiveBlocks || a.ArchiveBlobs != b.ArchiveBlobs || a.ArchiveStates != b.ArchiveStates {
 		return false
 	}
-	if a.ColumnKeepSlots != b.ColumnKeepSlots || a.SnapshotBlobsFromSlot() != b.SnapshotBlobsFromSlot() {
+	if a.archiveColumns != b.archiveColumns || a.ColumnKeepSlots != b.ColumnKeepSlots || a.SnapshotBlobsFromSlot() != b.SnapshotBlobsFromSlot() {
 		return false
 	}
 	aRule, aSlot := blobRetentionRule(a)
@@ -629,6 +666,7 @@ func ApplyRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *Caplin
 		cfg.ArchiveBlocks = true
 		cfg.ArchiveBlobs = true
 		cfg.ArchiveStates = true
+		cfg.archiveColumns = true
 		return nil
 	case CaplinPruneModePruned:
 		return applyPrunedRetention(r, beaconCfg, cfg)
@@ -644,6 +682,9 @@ func clearCaplinRetention(cfg *CaplinConfig) {
 	cfg.BlobPruningDisabled = false
 	cfg.BlobsArchiveFromSlot = 0
 	cfg.ColumnKeepSlots = 0
+	cfg.archiveColumns = false
+	cfg.blocksRetainedFromSlot = 0
+	cfg.retainedStateHistory = false
 }
 
 func ApplyCaplinRetentionRestrictions(cfg *CaplinConfig) error {
@@ -656,6 +697,9 @@ func ApplyCaplinRetentionRestrictions(cfg *CaplinConfig) error {
 		cfg.ArchiveStates = false
 		cfg.BlobPruningDisabled = false
 		cfg.BlobsArchiveFromSlot = 0
+		cfg.archiveColumns = false
+		cfg.blocksRetainedFromSlot = 0
+		cfg.retainedStateHistory = false
 		return nil
 	}
 	if cfg.SnapshotGenerationEnabled && cfg.BlobsArchiveFromSlot > 0 {
@@ -665,15 +709,13 @@ func ApplyCaplinRetentionRestrictions(cfg *CaplinConfig) error {
 }
 
 func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *CaplinConfig) error {
-	sidecarMin := caplinSidecarRetentionMinimum(beaconCfg)
-	blockMin := caplinBlockRetentionMinimum(beaconCfg)
+	sidecarMin := caplinSidecarRetentionMin(beaconCfg)
+	blockMin := caplinBlockRetentionMin(beaconCfg)
 	blockDistance, blocksAll, err := finiteRetentionDistance(r.Blocks, blockMin, "--caplin.prune.distance")
 	if err != nil {
 		return err
 	}
-	if r.Blocks.Kind == CaplinFloorSlot {
-		return fmt.Errorf("caplin prune distance is available in a later version")
-	}
+	keepAllSidecars := r.keepsAllSidecarsWithSpecBlocks(beaconCfg)
 	var sidecarDistance, sidecarSlot uint64
 	var sidecarsAll bool
 	switch r.Sidecars.Kind {
@@ -681,6 +723,7 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 		sidecarsAll = true
 	case CaplinFloorSlot:
 		sidecarSlot = r.Sidecars.Value
+	case CaplinFloorNone:
 	case CaplinFloorDistance:
 		sidecarDistance = r.Sidecars.Value
 		if sidecarDistance < sidecarMin {
@@ -689,24 +732,26 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 	default:
 		return fmt.Errorf("invalid caplin prune sidecars floor")
 	}
-	if err := validateCaplinNesting(blockDistance, blocksAll, r.Sidecars, sidecarDistance, r.States); err != nil {
-		return err
-	}
-	if r.States.Kind == CaplinFloorSlot {
-		return fmt.Errorf("caplin prune states are available in a later version")
+	if !keepAllSidecars && r.Blocks.Kind != CaplinFloorSlot {
+		if err := validateCaplinNesting(blockDistance, blocksAll, r.Sidecars, sidecarDistance, r.States); err != nil {
+			return err
+		}
 	}
 	if r.States.Kind == CaplinFloorDistance && r.States.Value != 0 {
 		return fmt.Errorf("caplin prune states are available in a later version")
 	}
 
-	if blocksAll {
-		cfg.ArchiveBlocks = true
+	cfg.ArchiveBlocks = blocksAll
+	if r.Blocks.Kind == CaplinFloorSlot {
+		cfg.blocksRetainedFromSlot = r.Blocks.Value
 	}
 	switch {
-	case sidecarsAll:
+	case keepAllSidecars:
+		cfg.BlobPruningDisabled = true
+		cfg.archiveColumns = true
+	case sidecarsAll || sidecarSlot > 0:
 		cfg.ArchiveBlobs = true
-	case sidecarSlot > 0:
-		cfg.ArchiveBlobs = true
+		cfg.archiveColumns = true
 		cfg.BlobsArchiveFromSlot = sidecarSlot
 	case sidecarDistance > sidecarMin:
 		if sidecarDistance > math.MaxUint64/beaconCfg.SlotsPerEpoch {
@@ -714,9 +759,8 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 		}
 		cfg.ColumnKeepSlots = sidecarDistance * beaconCfg.SlotsPerEpoch
 	}
-	if r.States.Kind == CaplinFloorAll {
-		cfg.ArchiveStates = true
-	}
+	cfg.ArchiveStates = r.States.Kind == CaplinFloorAll
+	cfg.retainedStateHistory = r.States.Kind == CaplinFloorSlot
 	return nil
 }
 
@@ -741,10 +785,10 @@ func validateCaplinNesting(blockDistance uint64, blocksAll bool, sidecar CaplinR
 	if blocksAll {
 		return nil
 	}
-	if sidecar.Kind == CaplinFloorAll || sidecar.Kind == CaplinFloorSlot || sidecarDistance > blockDistance {
+	if sidecar.Kind == CaplinFloorAll || sidecarDistance > blockDistance {
 		return fmt.Errorf("sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars")
 	}
-	if states.Kind == CaplinFloorAll || states.Kind == CaplinFloorSlot || states.Kind == CaplinFloorDistance && states.Value > blockDistance {
+	if states.Kind == CaplinFloorAll || states.Kind == CaplinFloorDistance && states.Value > blockDistance {
 		return fmt.Errorf("states reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.states")
 	}
 	return nil
