@@ -784,7 +784,24 @@ what lets a trust root be an SCID at all.
   sits in the middle of `ChainToml`, so this is a new entry version with the
   old one decodable through a transition.
 
-### 13.6 What stays exactly as it is
+### 13.6 Built, and what is deliberately not
+
+Built and additive, so a peer that claims no identity is unaffected:
+the log published as a sidecar and named by `identity_log_hash`; the
+consumer fetch; `VerifyPeerClaim`, which holds a claiming peer to the
+identity's binding set at a given moment; `DirLogResolver`, so a
+`did:scid` trust root resolves from logs an operator supplied.
+
+Not built, and not to be done piecemeal: DID-addressed delegations,
+dropping the V1 info-hash and the Content UCAN hash from the record,
+and rejecting an untrusted identity before any fetch. Each is a wire
+change, and each is worth little alone — pre-fetch rejection needs the
+record change, and the record change needs consumers that read the
+SCID. Landing them as optional fields beside the old ones would
+reproduce exactly the "this will do for now" shape this section exists
+to replace. They go together, against a soak boundary.
+
+### 13.7 What stays exactly as it is
 
 Content addressing, the sidecar fetch, the torrent transport, and the file
 hashes in the manifest. None of this changes — what changes is who is asking
