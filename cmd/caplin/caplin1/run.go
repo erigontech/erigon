@@ -803,9 +803,14 @@ func (s *CaplinService) Run(engine execution_client.ExecutionEngine, eth1Getter 
 func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clparams.OldestStoredResult, config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, currentSlot uint64, dirs datadir.Dirs, logger log.Logger) error {
 	var stored clparams.CaplinRetention
 	var storedFound bool
+	var storedLegacyFlags []string
 	if err := indexDB.View(ctx, func(tx kv.Tx) error {
 		var err error
 		stored, storedFound, err = beacon_indicies.ReadCaplinRetention(tx)
+		if err != nil || !storedFound {
+			return err
+		}
+		storedLegacyFlags, err = beacon_indicies.ReadCaplinRetentionLegacyFlags(tx)
 		return err
 	}); err != nil {
 		return err
@@ -842,7 +847,7 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 
 	if action == clparams.CaplinRetentionActionStore {
 		if err := indexDB.Update(ctx, func(tx kv.RwTx) error {
-			return beacon_indicies.WriteCaplinRetention(tx, resolved)
+			return beacon_indicies.WriteCaplinRetentionWithLegacyFlags(tx, resolved, config.LegacyRetentionFlags)
 		}); err != nil {
 			return err
 		}
@@ -855,7 +860,10 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		"source", config.RetentionSource.String(),
 		"action", action.String(),
 	}
-	if ignoreLegacy {
+	legacyRemoved := slices.ContainsFunc(storedLegacyFlags, func(flag string) bool {
+		return !slices.Contains(config.LegacyRetentionFlags, flag)
+	})
+	if ignoreLegacy || legacyRemoved {
 		logger.Warn("Legacy Caplin retention flags are deprecated and ignored. Use --caplin.prune.mode or capcli seg regime set")
 	}
 	if config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact && !ignoreLegacy {

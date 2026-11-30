@@ -57,7 +57,7 @@ func TestOldestStoredReadsTheLowestVisibleBlockSegment(t *testing.T) {
 	stored, err := OldestStored(t.Context(), nil, snapshots, nil, nil, nil)
 
 	require.NoError(t, err)
-	require.Equal(t, StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
+	require.Equal(t, clparams.StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
 }
 
 func TestOldestStoredSources(t *testing.T) {
@@ -97,11 +97,11 @@ func TestOldestStoredSources(t *testing.T) {
 		stored, err := OldestStored(t.Context(), nil, snapshots, stateSnapshots, nil, nil)
 
 		require.NoError(t, err)
-		require.Equal(t, StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
-		require.Equal(t, StoredSlot{Slot: blobFrom, Holds: true}, stored.Sidecars)
-		require.Equal(t, StoredSlot{Slot: 300, Holds: true}, stored.States)
+		require.Equal(t, clparams.StoredSlot{Slot: 100, Holds: true}, stored.Blocks)
+		require.Equal(t, clparams.StoredSlot{Slot: blobFrom, Holds: true}, stored.Sidecars)
+		require.Equal(t, clparams.StoredSlot{Slot: 300, Holds: true}, stored.States)
 		for table, value := range stored.StateTables {
-			require.Equal(t, StoredSlot{Slot: 300, Holds: true}, value, table)
+			require.Equal(t, clparams.StoredSlot{Slot: 300, Holds: true}, value, table)
 		}
 	})
 
@@ -126,9 +126,9 @@ func TestOldestStoredSources(t *testing.T) {
 		stored, err := OldestStored(t.Context(), db, nil, nil, blobStorage, columnStorage)
 
 		require.NoError(t, err)
-		require.Equal(t, StoredSlot{Slot: 42, Holds: true}, stored.Blocks)
-		require.Equal(t, StoredSlot{Slot: 84, Holds: true}, stored.Sidecars)
-		require.Equal(t, StoredSlot{Slot: 90, Holds: true}, stored.States)
+		require.Equal(t, clparams.StoredSlot{Slot: 42, Holds: true}, stored.Blocks)
+		require.Equal(t, clparams.StoredSlot{Slot: 84, Holds: true}, stored.Sidecars)
+		require.Equal(t, clparams.StoredSlot{Slot: 90, Holds: true}, stored.States)
 	})
 
 	for _, tc := range []struct {
@@ -155,7 +155,7 @@ func TestOldestStoredSources(t *testing.T) {
 			stored, err := OldestStored(t.Context(), db, snapshots, nil, nil, nil)
 
 			require.NoError(t, err)
-			require.Equal(t, StoredSlot{Slot: tc.want, Holds: true}, stored.Blocks)
+			require.Equal(t, clparams.StoredSlot{Slot: tc.want, Holds: true}, stored.Blocks)
 		})
 	}
 }
@@ -179,8 +179,8 @@ func TestOldestStoredUsesTheHighestStateTableSlot(t *testing.T) {
 	stored, err := OldestStored(t.Context(), db, nil, nil, nil, nil)
 
 	require.NoError(t, err)
-	require.Equal(t, StoredSlot{Slot: 200, Holds: true}, stored.States)
-	require.Equal(t, StoredSlot{Slot: 200, Holds: true}, stored.StateTables[lateTable])
+	require.Equal(t, clparams.StoredSlot{Slot: 200, Holds: true}, stored.States)
+	require.Equal(t, clparams.StoredSlot{Slot: 200, Holds: true}, stored.StateTables[lateTable])
 }
 
 func TestOldestStoredBucketZero(t *testing.T) {
@@ -213,7 +213,7 @@ func TestOldestStoredBucketZero(t *testing.T) {
 			}
 			got, err := OldestStored(t.Context(), nil, nil, nil, blobs, columns)
 			require.NoError(t, err)
-			if got.Sidecars != (StoredSlot{Slot: 0, Holds: true}) {
+			if got.Sidecars != (clparams.StoredSlot{Slot: 0, Holds: true}) {
 				t.Fatalf("readable %s in bucket 0: Sidecars=%+v", store, got.Sidecars)
 			}
 		})
@@ -274,7 +274,7 @@ func TestOldestStoredStateForkCoverage(t *testing.T) {
 			require.NoError(t, snapshots.OpenFolder())
 			stored, err := OldestStored(t.Context(), nil, nil, snapshots, nil, nil, &cfg)
 			require.NoError(t, err)
-			require.Equal(t, StoredSlot{Slot: tc.want, Holds: true}, stored.States)
+			require.Equal(t, clparams.StoredSlot{Slot: tc.want, Holds: true}, stored.States)
 		})
 	}
 }

@@ -327,6 +327,56 @@ func TestStoredRetentionIgnoresConflictingLegacyFlags(t *testing.T) {
 	}
 }
 
+func TestStoredRetentionWarnsWhenLegacyFlagsAreRemoved(t *testing.T) {
+	chain := &clparams.MainnetBeaconConfig
+	db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
+	dirs := datadir.New(t.TempDir())
+	const blockFlag = "--caplin.blocks-archive"
+	const stateFlag = "--caplin.states-archive"
+	first := parseStartupRetentionConfig(t, dirs, "--chain=mainnet", blockFlag, stateFlag).CaplinConfig
+	require.NoError(t, resolveAndStoreRetention(t.Context(), db, clparams.OldestStoredResult{}, &first, chain, 15_660_000, dirs, log.New()))
+
+	for _, tc := range []struct {
+		name    string
+		flags   []string
+		removed bool
+	}{
+		{name: "all still set", flags: []string{blockFlag, stateFlag}},
+		{name: "one removed", flags: []string{stateFlag}, removed: true},
+		{name: "all removed", removed: true},
+		{name: "explicit write supersedes legacy mapping"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "explicit write supersedes legacy mapping" {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.WriteCaplinRetention(tx, first.RequestedRetention)
+				}))
+			}
+			cfg := parseStartupRetentionConfig(t, dirs, append([]string{"--chain=mainnet"}, tc.flags...)...).CaplinConfig
+			recorder := &retentionLogRecorder{}
+			logger := log.New()
+			logger.SetHandler(recorder)
+			require.NoError(t, resolveAndStoreRetention(t.Context(), db, clparams.OldestStoredResult{}, &cfg, chain, 15_660_000, dirs, logger))
+			require.True(t, cfg.ArchiveBlocks)
+			require.True(t, cfg.ArchiveStates)
+			var warnings []string
+			for _, record := range recorder.records {
+				if record.Lvl == log.LvlWarn {
+					warnings = append(warnings, record.Msg)
+				}
+			}
+			if tc.removed {
+				require.Len(t, warnings, 1)
+				require.Contains(t, warnings[0], "deprecated and ignored")
+				require.Contains(t, warnings[0], "--caplin.prune.mode")
+				require.Contains(t, warnings[0], "capcli seg regime set")
+			} else {
+				require.Empty(t, warnings)
+			}
+		})
+	}
+}
+
 func TestLegacyBlobNoPruningMigratesExistingData(t *testing.T) {
 	chain := &clparams.MainnetBeaconConfig
 	cfg := clparams.CaplinConfig{BlobPruningDisabled: true}

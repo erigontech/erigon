@@ -29,11 +29,6 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
-type (
-	StoredSlot         = clparams.StoredSlot
-	OldestStoredResult = clparams.OldestStoredResult
-)
-
 func OldestStored(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, stateSnapshots *snapshotsync.CaplinStateSnapshots, blobStorage blob_storage.BlobStorage, columnStorage blob_storage.DataColumnStorage, beaconConfigs ...*clparams.BeaconChainConfig) (clparams.OldestStoredResult, error) {
 	result := clparams.OldestStoredResult{StateTables: make(map[string]clparams.StoredSlot)}
 	var tx kv.Tx
@@ -84,7 +79,7 @@ func OldestStored(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.Capli
 	}
 	stateNames := snapshotsync.MakeCaplinStateSnapshotsTypes(nil, nil).KeyValueGetters
 	for table := range stateNames {
-		stored := StoredSlot{}
+		stored := clparams.StoredSlot{}
 		if stateView != nil {
 			stored = lowestVisibleSlot(stateView.VisibleSegments(table))
 		}
@@ -102,7 +97,7 @@ func OldestStored(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.Capli
 	if stateView != nil {
 		segments := stateView.VisibleSegments(kv.StateEvents)
 		if len(segments) > 0 {
-			last = StoredSlot{Slot: max(last.Slot, segments[len(segments)-1].To()-1), Holds: true}
+			last = clparams.StoredSlot{Slot: max(last.Slot, segments[len(segments)-1].To()-1), Holds: true}
 		}
 	}
 	if last.Holds {
@@ -121,7 +116,7 @@ func OldestStored(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.Capli
 	return result, nil
 }
 
-func oldestStateCoverage(tables map[string]StoredSlot, lastSlot uint64, cfg *clparams.BeaconChainConfig) StoredSlot {
+func oldestStateCoverage(tables map[string]clparams.StoredSlot, lastSlot uint64, cfg *clparams.BeaconChainConfig) clparams.StoredSlot {
 	var start uint64
 	if cfg != nil {
 		start = cfg.GenesisSlot
@@ -136,13 +131,13 @@ func oldestStateCoverage(tables map[string]StoredSlot, lastSlot uint64, cfg *clp
 			forkSlot = forkEpoch * cfg.SlotsPerEpoch
 		}
 		if !stored.Holds || stored.Slot > lastSlot {
-			return StoredSlot{}
+			return clparams.StoredSlot{}
 		}
 		if stored.Slot > forkSlot {
 			start = max(start, stored.Slot)
 		}
 	}
-	return StoredSlot{Slot: start, Holds: true}
+	return clparams.StoredSlot{Slot: start, Holds: true}
 }
 
 func stateTableFork(table string) clparams.StateVersion {
@@ -161,21 +156,21 @@ func stateTableFork(table string) clparams.StateVersion {
 	}
 }
 
-func lowestVisibleSlot(segments []*snapshotsync.VisibleSegment) StoredSlot {
+func lowestVisibleSlot(segments []*snapshotsync.VisibleSegment) clparams.StoredSlot {
 	if len(segments) == 0 {
-		return StoredSlot{}
+		return clparams.StoredSlot{}
 	}
-	return StoredSlot{Slot: segments[0].From(), Holds: true}
+	return clparams.StoredSlot{Slot: segments[0].From(), Holds: true}
 }
 
-func lowerStoredSlot(left, right StoredSlot) StoredSlot {
+func lowerStoredSlot(left, right clparams.StoredSlot) clparams.StoredSlot {
 	if !right.Holds || left.Holds && left.Slot <= right.Slot {
 		return left
 	}
 	return right
 }
 
-func addHotSlot(stored StoredSlot, source interface{ EarliestStoredSlot() (uint64, bool, error) }) (StoredSlot, error) {
+func addHotSlot(stored clparams.StoredSlot, source interface{ EarliestStoredSlot() (uint64, bool, error) }) (clparams.StoredSlot, error) {
 	if source == nil {
 		return stored, nil
 	}
@@ -186,25 +181,25 @@ func addHotSlot(stored StoredSlot, source interface{ EarliestStoredSlot() (uint6
 	if !found {
 		return stored, nil
 	}
-	return lowerStoredSlot(stored, StoredSlot{Slot: slot, Holds: true}), nil
+	return lowerStoredSlot(stored, clparams.StoredSlot{Slot: slot, Holds: true}), nil
 }
 
-func tableSlot(tx kv.Tx, tables map[string]struct{}, table string, keyLength int, readKey func(kv.Tx, string) ([]byte, error), decode func([]byte) uint64) (StoredSlot, error) {
+func tableSlot(tx kv.Tx, tables map[string]struct{}, table string, keyLength int, readKey func(kv.Tx, string) ([]byte, error), decode func([]byte) uint64) (clparams.StoredSlot, error) {
 	if tx == nil {
-		return StoredSlot{}, nil
+		return clparams.StoredSlot{}, nil
 	}
 	if _, ok := tables[table]; !ok {
-		return StoredSlot{}, nil
+		return clparams.StoredSlot{}, nil
 	}
 	key, err := readKey(tx, table)
 	if err != nil {
-		return StoredSlot{}, fmt.Errorf("read %s key: %w", table, err)
+		return clparams.StoredSlot{}, fmt.Errorf("read %s key: %w", table, err)
 	}
 	if key == nil {
-		return StoredSlot{}, nil
+		return clparams.StoredSlot{}, nil
 	}
 	if len(key) < keyLength {
-		return StoredSlot{}, fmt.Errorf("invalid %s key length: %d", table, len(key))
+		return clparams.StoredSlot{}, fmt.Errorf("invalid %s key length: %d", table, len(key))
 	}
-	return StoredSlot{Slot: decode(key[:keyLength]), Holds: true}, nil
+	return clparams.StoredSlot{Slot: decode(key[:keyLength]), Holds: true}, nil
 }

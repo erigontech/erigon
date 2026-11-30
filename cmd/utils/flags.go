@@ -1975,6 +1975,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 func applyCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) error {
 	cfg.CaplinConfig.RequestedRetention = clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec}
 	cfg.CaplinConfig.RetentionSource = clparams.CaplinRetentionSourceDefault
+	cfg.CaplinConfig.LegacyRetentionFlags = nil
 	newFlag := firstSetFlag(ctx, caplinNewRetentionFlags)
 	legacyFlag := firstSetFlag(ctx, caplinLegacyRetentionFlags)
 	newFlagsSet := newFlag != ""
@@ -2003,6 +2004,12 @@ func applyCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) error {
 		return err
 	}
 	cfg.CaplinConfig.RequestedRetention = retention
+	for _, flag := range caplinLegacyRetentionFlags {
+		name := flag.Names()[0]
+		if ctx.IsSet(name) {
+			cfg.CaplinConfig.LegacyRetentionFlags = append(cfg.CaplinConfig.LegacyRetentionFlags, name)
+		}
+	}
 	if exact {
 		cfg.CaplinConfig.RetentionSource = clparams.CaplinRetentionSourceLegacyExact
 	} else {
@@ -2022,9 +2029,11 @@ func ApplyCaplinNewRetentionFlags(ctx *cli.Command, cfg *clparams.CaplinConfig, 
 		ctx.String(CaplinPruneDistanceFlag.Name),
 		ctx.String(CaplinPruneSidecarsFlag.Name),
 		ctx.String(CaplinPruneStatesFlag.Name),
-		ctx.IsSet(CaplinPruneDistanceFlag.Name),
-		ctx.IsSet(CaplinPruneSidecarsFlag.Name),
-		ctx.IsSet(CaplinPruneStatesFlag.Name),
+		clparams.CaplinRetentionFlagSet{
+			Distance: ctx.IsSet(CaplinPruneDistanceFlag.Name),
+			Sidecars: ctx.IsSet(CaplinPruneSidecarsFlag.Name),
+			States:   ctx.IsSet(CaplinPruneStatesFlag.Name),
+		},
 	)
 	if err != nil {
 		return err

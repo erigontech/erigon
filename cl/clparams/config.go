@@ -51,6 +51,7 @@ type CaplinConfig struct {
 	ArchiveStates             bool
 	RequestedRetention        CaplinRetention
 	RetentionSource           CaplinRetentionSource
+	LegacyRetentionFlags      []string
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
 	// BlobsArchiveFromSlot bounds ArchiveBlobs: blob sidecars are kept from the lower of this
