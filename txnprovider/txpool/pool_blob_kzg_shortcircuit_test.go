@@ -307,6 +307,32 @@ func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	}, reasons)
 }
 
+func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.AccountSlots = 1
+	sender := common.Address{2}
+	highest := newTestSenderTxnSlot(t, sender, 1)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success},
+		submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), highest))
+
+	bad, later := makeBlobSlot(0x61, true), makeBlobSlot(0x62, false)
+	// Both blobs exceed the initial block gas limit. Once it rises, the first
+	// needs proof verification and the second sender is already over its slot limit.
+	limit := pool.blockGasLimit.Swap(bad.GetGas() - 1)
+	onAdmissionView(pool, func() { pool.blockGasLimit.Store(limit) })
+	var batch TxnSlots
+	firstSender := common.Address{1}
+	batch.Append(&bad, firstSender[:], false)
+	batch.Append(&later, sender[:], false)
+	pool.AddRemoteTxns(ctx, batch, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+	require.Contains(t, pool.byHash, string(highest.IDHash[:]), "a skipped input must not evict a transaction")
+}
+
 func TestBlobPoolLimitsApplyToNewHashesBeforeKZG(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -360,6 +386,9 @@ func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 		require.NoError(t, pool.senders.registerNewSenders(&slots, pool.logger))
 		batch := newAdmissionBatch(slots, nil)
 		require.ErrorIs(t, pool.planPreparation(&batch, cacheView), errPreparationRequired)
+		// The invalid proof makes a second verification in the locked pass observable.
+		batch.txns[0].needsPreparation = false
+		require.NoError(t, pool.validateAdmissionPolicy(&batch.txns[0], cacheView))
 		assert.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
 	})
 
