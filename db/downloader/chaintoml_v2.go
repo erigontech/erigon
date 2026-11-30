@@ -92,6 +92,12 @@ type ChainTomlV2 struct {
 	// (chain.v2.<enr-fp>.<seq>.ucan), so it needs no manifest field.
 	AuthorityUCANHash string `toml:"authority_ucan_hash,omitempty"`
 
+	// IdentityLogHash is the torrent infohash of this publisher's SCID
+	// log sidecar. A consumer fetches it to learn which keys and which
+	// peers are this identity, which is what lets a trust root name an
+	// identity rather than a key. Empty when the node has no identity.
+	IdentityLogHash string `toml:"identity_log_hash,omitempty"`
+
 	// Block snapshot files — deterministic, all nodes produce identical
 	// files. Typed list of BlockFileEntry (name + range + hash + trust +
 	// optional proof_root). The wire form is `[[blocks]]` array-of-tables;
@@ -623,6 +629,7 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Forks             []ForkActivation           `toml:"forks,omitempty"`
 		Parent            *ParentSection             `toml:"parent,omitempty"`
 		AuthorityUCANHash string                     `toml:"authority_ucan_hash,omitempty"`
+		IdentityLogHash   string                     `toml:"identity_log_hash,omitempty"`
 		Blocks            any                        `toml:"blocks,omitempty"`
 		Meta              map[string]string          `toml:"meta,omitempty"`
 		Salt              map[string]string          `toml:"salt,omitempty"`
@@ -646,6 +653,7 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Forks:             raw.Forks,
 		Parent:            raw.Parent,
 		AuthorityUCANHash: raw.AuthorityUCANHash,
+		IdentityLogHash:   raw.IdentityLogHash,
 		Blocks:            blocks,
 		Meta:              raw.Meta,
 		Salt:              raw.Salt,

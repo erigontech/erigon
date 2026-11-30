@@ -97,6 +97,34 @@ var chainTomlV2NameRE = regexp.MustCompile(`^chain\.v2\.([0-9a-f]{16})\.([0-9a-f
 // (see ChainAuthorityUCANFileName), not a generation <genID>.
 var chainAuthorityUCANNameRE = regexp.MustCompile(`^chain\.ucan\.authority\.([0-9a-f]{16})\.([0-9a-f]{16})\.bin$`)
 
+// Sidecar kinds. A sidecar is a publisher artefact named by its own
+// content and shared across generations, so a republish that does not
+// change it reuses the same file, torrent and info-hash.
+const (
+	SidecarKindAuthorityUCAN = "ucan.authority"
+	SidecarKindIdentityLog   = "identity.log"
+)
+
+// chainSidecarNameRE matches chain.<kind>.<enr-fp>.<rev>.bin. The
+// Authority UCAN's existing name is already of this shape, so one
+// parser serves every sidecar rather than a parallel set per artefact.
+var chainSidecarNameRE = regexp.MustCompile(`^chain\.([a-z]+(?:\.[a-z]+)*)\.([0-9a-f]{16})\.([0-9a-f]{16})\.bin$`)
+
+// ChainSidecarFileName formats a content-addressed sidecar filename.
+func ChainSidecarFileName(kind, enrFP, rev string) string {
+	return fmt.Sprintf("chain.%s.%s.%s.bin", kind, enrFP, rev)
+}
+
+// ParseChainSidecarFileName splits a sidecar filename into its kind,
+// ENR fingerprint and content-addressed revision.
+func ParseChainSidecarFileName(name string) (kind, enrFP, rev string, ok bool) {
+	m := chainSidecarNameRE.FindStringSubmatch(name)
+	if m == nil {
+		return "", "", "", false
+	}
+	return m[1], m[2], m[3], true
+}
+
 // chainV2ContentUCANNameRE matches chain.v2.<enr-fp>.<genID>.ucan — the
 // Content UCAN sidecar shape paired with each V2 generation.
 var chainV2ContentUCANNameRE = regexp.MustCompile(`^chain\.v2\.([0-9a-f]{16})\.([0-9a-f]{16})\.ucan$`)
@@ -229,6 +257,7 @@ type RollingV2Publisher struct {
 	mu               sync.Mutex
 	history          []generationEntry // chronological, oldest first
 	delegationSource DelegationSource
+	identityLogSrc   IdentityLogSource
 
 	// mergedHold is how long a file stays in the merged directory after
 	// the last generation naming it is gone. It covers the window in
@@ -353,6 +382,20 @@ func (r *RollingV2Publisher) SetDelegationSource(src DelegationSource) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.delegationSource = src
+}
+
+// IdentityLogSource yields this publisher's own SCID log. Returning
+// (nil, nil) means the node has no identity to advertise and the
+// manifest's IdentityLogHash stays empty. An error aborts Publish.
+type IdentityLogSource func() ([]byte, error)
+
+// SetIdentityLogSource configures the publisher to write its SCID log
+// as a sidecar beside each manifest and stamp its info-hash into
+// IdentityLogHash. Pass nil to clear.
+func (r *RollingV2Publisher) SetIdentityLogSource(src IdentityLogSource) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.identityLogSrc = src
 }
 
 // SetSelfCheck configures the producer-side fail-loud check called
@@ -748,6 +791,13 @@ func (r *RollingV2Publisher) Publish(
 			return metainfo.Hash{}, fmt.Errorf("delegation source: %w", err)
 		}
 	}
+	var identityLog []byte
+	if r.identityLogSrc != nil {
+		identityLog, err = r.identityLogSrc()
+		if err != nil {
+			return metainfo.Hash{}, fmt.Errorf("identity log source: %w", err)
+		}
+	}
 	genID := genIDFromContent(append(append([]byte(nil), coreBytes...), ucanBytes...))
 	name := ChainTomlV2FileName(enrFP, genID)
 	path := filepath.Join(r.snapDir, name)
@@ -759,31 +809,19 @@ func (r *RollingV2Publisher) Publish(
 	// not the manifest's genID — a generation republish that does not
 	// rotate the delegation reuses the exact same file/torrent/info-hash
 	// (the writes below are all idempotent for byte-identical content).
-	var ucanHashHex string
-	if len(ucanBytes) > 0 {
-		ucanName := ChainAuthorityUCANFileName(enrFP, genIDFromContent(ucanBytes))
-		ucanPath := filepath.Join(r.snapDir, ucanName)
-		if rerr := saveChainTomlFile(ucanPath, ucanBytes); rerr != nil {
-			return metainfo.Hash{}, fmt.Errorf("save %s: %w", ucanName, rerr)
-		}
-		if _, rerr := BuildTorrentIfNeed(ctx, ucanName, r.snapDir, r.torrentFS); rerr != nil {
-			return metainfo.Hash{}, fmt.Errorf("build %s.torrent: %w", ucanName, rerr)
-		}
-		ucanSpec, rerr := r.torrentFS.LoadByName(ucanName + ".torrent")
-		if rerr != nil {
-			return metainfo.Hash{}, fmt.Errorf("load %s.torrent: %w", ucanName, rerr)
-		}
-		if r.downloader != nil {
-			if perr := r.downloader.AddNewSeedableFile(ctx, ucanName); perr != nil {
-				return metainfo.Hash{}, fmt.Errorf("seed %s: %w", ucanName, perr)
-			}
-		}
-		ucanHashHex = hex.EncodeToString(ucanSpec.InfoHash[:])
+	ucanHashHex, err := r.publishSidecar(ctx, SidecarKindAuthorityUCAN, enrFP, ucanBytes)
+	if err != nil {
+		return metainfo.Hash{}, err
+	}
+	logHashHex, err := r.publishSidecar(ctx, SidecarKindIdentityLog, enrFP, identityLog)
+	if err != nil {
+		return metainfo.Hash{}, err
 	}
 
 	tomlBytes := coreBytes
-	if ucanHashHex != "" {
+	if ucanHashHex != "" || logHashHex != "" {
 		manifest.AuthorityUCANHash = ucanHashHex
+		manifest.IdentityLogHash = logHashHex
 		tomlBytes, err = MarshalV2(manifest)
 		if err != nil {
 			return metainfo.Hash{}, fmt.Errorf("marshal chain.v2 manifest: %w", err)
@@ -1219,4 +1257,35 @@ func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) 
 	// "caplin/" prefix in Name — NOT in chainTomlScanSubdirs (that's V1's
 	// state-only scan list); scan it explicitly so caplin hashes land.
 	stamp(filepath.Join(snapDir, "caplin"), "caplin")
+}
+
+// publishSidecar writes a content-addressed sidecar, builds its torrent
+// and seeds it, returning the info-hash to stamp into the manifest.
+// Empty content means there is nothing to advertise.
+//
+// The name carries a revision taken from the content, not the
+// manifest's generation: a republish that does not change the artefact
+// reuses the same file, torrent and info-hash, so consumers refetch
+// exactly when it actually changed.
+func (r *RollingV2Publisher) publishSidecar(ctx context.Context, kind, enrFP string, content []byte) (string, error) {
+	if len(content) == 0 {
+		return "", nil
+	}
+	name := ChainSidecarFileName(kind, enrFP, genIDFromContent(content))
+	if err := saveChainTomlFile(filepath.Join(r.snapDir, name), content); err != nil {
+		return "", fmt.Errorf("save %s: %w", name, err)
+	}
+	if _, err := BuildTorrentIfNeed(ctx, name, r.snapDir, r.torrentFS); err != nil {
+		return "", fmt.Errorf("build %s.torrent: %w", name, err)
+	}
+	spec, err := r.torrentFS.LoadByName(name + ".torrent")
+	if err != nil {
+		return "", fmt.Errorf("load %s.torrent: %w", name, err)
+	}
+	if r.downloader != nil {
+		if err := r.downloader.AddNewSeedableFile(ctx, name); err != nil {
+			return "", fmt.Errorf("seed %s: %w", name, err)
+		}
+	}
+	return hex.EncodeToString(spec.InfoHash[:]), nil
 }
