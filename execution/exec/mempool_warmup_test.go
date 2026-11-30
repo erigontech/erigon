@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,6 +42,8 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
+	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
@@ -267,10 +270,163 @@ func (tx *mempoolWarmupReadTx) GetLatest(domain kv.Domain, key []byte, opts kv.G
 	return tx.TemporalTx.GetLatest(domain, key, opts)
 }
 
+func TestMempoolWarmupWalksV3AccountAndSlot(t *testing.T) {
+	db, head, txn, accountNode, storageNode := newMempoolV3Contract(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	reads := make(map[string]int)
+	var branchCacheUsed bool
+	var mu sync.Mutex
+	counted := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: func(key []byte, opts kv.GetLatestOptions) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads[string(key)]++
+		branchCacheUsed = branchCacheUsed || opts.BranchCache()
+	}}
+	NewBlockReadAheader().WarmMempool(ctx, counted, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), offerOnce(cancel, txn), log.New())
+
+	require.Positive(t, reads[string(accountNode)], "the pass must read the touched account's v3 branch")
+	require.Positive(t, reads[string(storageNode)], "the pass must read the touched slot's v3 branch")
+	require.False(t, branchCacheUsed)
+}
+
+func TestMempoolWarmupWaitsForV3WalkOnCancel(t *testing.T) {
+	db, head, txn, _, _ := newMempoolV3Contract(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	started, release, passDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	allowReadToFinish := sync.OnceFunc(func() { close(release) })
+	defer func() {
+		cancel()
+		allowReadToFinish()
+		<-passDone
+	}()
+	var startRead sync.Once
+	var reads atomic.Int64
+	blocking := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: func([]byte, kv.GetLatestOptions) {
+		reads.Add(1)
+		startRead.Do(func() { close(started) })
+		<-release
+	}}
+	go func() {
+		defer close(passDone)
+		NewBlockReadAheader().WarmMempool(ctx, blocking, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			return types.Transactions{txn}, nil
+		}, log.New())
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pass did not start a v3 branch read")
+	}
+	cancel()
+	select {
+	case <-passDone:
+		t.Fatal("the pass returned before its v3 branch read finished")
+	case <-time.After(25 * time.Millisecond):
+	}
+	allowReadToFinish()
+	select {
+	case <-passDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pass did not stop after its v3 branch read finished")
+	}
+	require.Equal(t, int64(1), reads.Load(), "cancellation must stop the walk before its next branch read")
+}
+
+func newMempoolV3Contract(t *testing.T) (kv.TemporalRoDB, *types.Header, types.Transaction, []byte, []byte) {
+	t.Helper()
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	head := &types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000, Coinbase: common.Address{19: 4}}
+	from, to := common.Address{19: 1}, common.Address{18: 1}
+	slotKey := make([]byte, 52)
+	copy(slotKey, to[:])
+	accountPath := commitment.KeyToHexNibbleHash(from[:])
+	storagePath := commitment.KeyToHexNibbleHash(slotKey)
+	accountNodes := commitmentv3.PathNodeKeys(nil, accountPath, 1)
+	storageNodes := commitmentv3.PathNodeKeys(nil, storagePath, 1)
+	accountNode, storageNode := accountNodes[len(accountNodes)-1], storageNodes[len(storageNodes)-1]
+
+	accountSibling := common.Address{18: 0xff}
+	for id := range 256 {
+		accountSibling[19] = byte(id)
+		path := commitment.KeyToHexNibbleHash(accountSibling[:])
+		if path[0] == accountPath[0] && path[1] != accountPath[1] {
+			break
+		}
+	}
+	slotSibling := bytes.Clone(slotKey)
+	for id := 1; id < 256; id++ {
+		slotSibling[len(slotSibling)-1] = byte(id)
+		path := commitment.KeyToHexNibbleHash(slotSibling)
+		if path[64] == storagePath[64] && path[65] != storagePath[65] {
+			break
+		}
+	}
+
+	code := []byte{0x60, 0, 0x54, 0x00}
+	funded := accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(1_000_000)})
+	contract := accounts.SerialiseV3(&accounts.Account{CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(code))})
+	ctx := t.Context()
+	rw, sd := temporaltest.NewTestTxSD(t, db)
+	sd.SetTxNum(10)
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rw, from[:], funded, 10, nil))
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rw, accountSibling[:], funded, 10, nil))
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rw, to[:], contract, 10, nil))
+	require.NoError(t, sd.DomainPut(kv.CodeDomain, rw, to[:], code, 10, nil))
+	require.NoError(t, sd.DomainPut(kv.StorageDomain, rw, slotKey, []byte{1}, 10, nil))
+	require.NoError(t, sd.DomainPut(kv.StorageDomain, rw, slotSibling, []byte{2}, 10, nil))
+	_, err := sd.ComputeCommitment(ctx, rw, true, head.Number.Uint64(), 10, "", nil)
+	require.NoError(t, err)
+	rawdb.WriteHeadBlockHash(rw, head.Hash())
+	require.NoError(t, stages.SaveStageProgress(rw, stages.Execution, head.Number.Uint64()))
+	require.NoError(t, sd.Commit(ctx, rw))
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		for _, key := range [][]byte{accountNode, storageNode} {
+			data, _, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.NotEmpty(t, data, "fixture must have a v3 branch at %x", key)
+		}
+		return nil
+	}))
+
+	txn := types.NewTransaction(0, to, new(uint256.Int), 60_000, uint256.NewInt(1), nil)
+	txn.SetSender(accounts.InternAddress(from))
+	return db, head, txn, accountNode, storageNode
+}
+
 func mempoolWarmupChild(parent *types.Header) *types.Header {
 	child := &types.Header{ParentHash: parent.Hash(), GasLimit: parent.GasLimit, Coinbase: parent.Coinbase, Time: parent.Time + 12}
 	child.Number.AddUint64(&parent.Number, 1)
 	return child
+}
+
+func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
+	db, _, _, _, _ := newMempoolV3Contract(t)
+	from := common.Address{19: 1}
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+	walk := func(ctx context.Context, onRead func([]byte, kv.GetLatestOptions)) (mempoolWarmupStats, error) {
+		tx, err := (&mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: onRead}).BeginTemporalRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		stats := mempoolWarmupStats{branchPaths: map[string]struct{}{string(from[:]): {}}}
+		err = walkMempoolV3Branches(ctx, tx, &stats, paths)
+		return stats, err
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err := walk(ctx, func([]byte, kv.GetLatestOptions) { cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, paths.walked.Contains(string(from[:])), "an interrupted walk must keep its place under the cap")
+	require.True(t, paths.retry.Contains(string(from[:])), "an interrupted walk must leave its path for the next walk")
+
+	stats, err := walk(t.Context(), func([]byte, kv.GetLatestOptions) {})
+	require.NoError(t, err)
+	require.Positive(t, stats.branchReads)
+	stats, err = walk(t.Context(), func([]byte, kv.GetLatestOptions) {})
+	require.NoError(t, err)
+	require.Zero(t, stats.branchReads, "a key another worker walked must not be read again")
 }
 
 func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
@@ -427,7 +583,7 @@ func TestMempoolWarmupCapsFrameGas(t *testing.T) {
 			reads.Add(1)
 		}
 	}}
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats))
 	require.NoError(t, err)
 	require.Zero(t, reads.Load(), "the frame must not reach a read that requires more than the warmup gas cap")
 }
@@ -445,7 +601,7 @@ func TestMempoolWarmupRetriesAfterStateReadError(t *testing.T) {
 		readErr:      readErr,
 	}
 	seen := mapset.NewSet[[32]byte]()
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, nil, new(mempoolWarmupStats))
 	require.ErrorIs(t, err, readErr)
 	require.Zero(t, tracked.open.Load())
 	require.False(t, seen.Contains(txn.Hash()), "a read error must leave the transaction eligible for the next round")
@@ -464,7 +620,7 @@ func TestMempoolWarmupKeepsFinishedTransactionsAfterReadError(t *testing.T) {
 		txns = append(txns, txn)
 	}
 	seen := mapset.NewSet[[32]byte]()
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, nil, new(mempoolWarmupStats))
 	require.ErrorIs(t, err, readErr)
 	require.True(t, seen.Contains(txns[0].Hash()), "a finished transaction must not run again")
 	require.True(t, seen.Contains(txns[1].Hash()), "a finished transaction must not run again")
@@ -486,4 +642,100 @@ func TestMempoolWarmupRetriesAfterHeadReadError(t *testing.T) {
 		return types.Transactions{txn}, nil
 	}, log.New())
 	require.Equal(t, 2, rounds, "a failed head read must not end the pass as a head change")
+}
+
+func TestMempoolWarmupRetriesCommitmentRead(t *testing.T) {
+	db, head, txn, _, storageNode := newMempoolV3Contract(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	readErr := errors.New("temporary commitment read error")
+	var storageRead bool
+	var failedReads int
+	tracked := &mempoolWarmupReadDB{
+		TemporalRoDB: db,
+		domain:       kv.CommitmentDomain,
+		readErr:      readErr,
+	}
+	tracked.onRead = func(key []byte, _ kv.GetLatestOptions) {
+		if tracked.readErr != nil {
+			failedReads++
+			return
+		}
+		storageRead = storageRead || bytes.Equal(storageNode, key)
+	}
+	rounds := 0
+	NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(_ context.Context, _ common.Hash, _, _ uint64, _ int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
+		rounds++
+		if rounds == 2 {
+			tracked.readErr = nil
+		}
+		if rounds == 3 {
+			cancel()
+			return nil, nil
+		}
+		if seen.Contains(txn.Hash()) {
+			return nil, nil
+		}
+		return types.Transactions{txn}, nil
+	}, log.New())
+	require.Equal(t, 3, rounds)
+	require.Positive(t, failedReads)
+	require.True(t, storageRead, "the round after a temporary commitment read error must reach the storage branch")
+}
+
+func TestMempoolWarmupSharesBranchPathBudget(t *testing.T) {
+	db, _, _, _, _ := newMempoolV3Contract(t)
+	ctx := t.Context()
+	tx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	const free, candidates = 2 * mempoolWarmupWorkers, 3
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+	for i := range mempoolWarmupMaxBranchPaths - free {
+		paths.walked.Add(strconv.Itoa(i))
+	}
+	var workers [mempoolWarmupWorkers]mempoolWarmupStats
+	for w := range workers {
+		workers[w].branchPaths = make(map[string]struct{})
+		getter := &mempoolWarmupGetter{
+			StateGetter: readAheadGetter(tx, nil, false),
+			ctx:         ctx,
+			stats:       &workers[w],
+			v3Paths:     paths,
+		}
+		for c := range candidates {
+			address := common.Address{17: byte(w + 1), 18: byte(c + 1)}
+			_, _, err := getter.GetLatest(kv.AccountsDomain, address[:], kv.GetLatestOptions{})
+			require.NoError(t, err)
+		}
+		require.Len(t, workers[w].branchPaths, free/mempoolWarmupWorkers, "a worker must queue only its share of the free budget")
+	}
+	for w := range workers {
+		require.NoError(t, walkMempoolV3Branches(ctx, tx, &workers[w], paths))
+		require.Equal(t, uint64(free/mempoolWarmupWorkers), workers[w].branchPathsWalked)
+	}
+	require.Equal(t, mempoolWarmupMaxBranchPaths, paths.walked.Cardinality())
+}
+
+func TestMempoolWarmupRetriesV3PathAtCap(t *testing.T) {
+	db, head, txn, _, _ := newMempoolV3Contract(t)
+	child := mempoolWarmupChild(head)
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: func([]byte, kv.GetLatestOptions) {}, readErr: errors.New("temporary commitment read error")}
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+	// One worker may queue one path.
+	for i := range mempoolWarmupMaxBranchPaths - mempoolWarmupWorkers {
+		paths.walked.Add(strconv.Itoa(i))
+	}
+	seen := mapset.NewSet[[32]byte]()
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, paths, new(mempoolWarmupStats))
+	require.ErrorIs(t, err, tracked.readErr)
+	require.True(t, seen.Contains(txn.Hash()), "a failed walk must not run the transaction again")
+	require.Equal(t, 1, paths.retry.Cardinality())
+
+	tracked.readErr = nil
+	var stats mempoolWarmupStats
+	require.NoError(t, NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), nil, seen, paths, &stats))
+	require.Equal(t, uint64(1), stats.branchPathsWalked, "the next round must walk the failed path, although the cap admits no new path")
+	require.Zero(t, paths.retry.Cardinality())
 }

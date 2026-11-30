@@ -17,6 +17,7 @@
 package exec
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -27,11 +28,16 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
+	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -52,18 +58,30 @@ const (
 // mempoolWarmupTxGas bounds each transaction: evm.Cancel cannot stop a running precompile, and its gas bounds its time.
 var mempoolWarmupTxGas uint64 = 500_000
 
+// mempoolWarmupMaxBranchPaths bounds the account and storage paths a pass walks in the v3 trie, since pending transactions choose them.
+// Each worker may queue only its share of the budget that is left.
+const mempoolWarmupMaxBranchPaths = 50_000
+
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
 type mempoolWarmupStats struct {
-	accounts, slots int
+	accounts, slots                int
+	branchPaths                    map[string]struct{}
+	branchPathsWalked, branchReads uint64
+}
+
+type mempoolV3Paths struct {
+	walked mapset.Set[string] // walked or reserved paths; the cap counts both
+	retry  mapset.Set[string] // reserved paths that a failed worker did not walk
 }
 
 type mempoolWarmupGetter struct {
 	execctxapi.StateGetter
-	ctx   context.Context
-	stats *mempoolWarmupStats
+	ctx     context.Context
+	stats   *mempoolWarmupStats
+	v3Paths *mempoolV3Paths
 }
 
 func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -75,8 +93,17 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		g.stats.accounts++
 	case kv.StorageDomain:
 		g.stats.slots++
+	default:
+		return g.StateGetter.GetLatest(domain, key, opts)
 	}
-	return g.StateGetter.GetLatest(domain, key, opts)
+	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
+	if err == nil && g.v3Paths != nil && g.v3Paths.walked.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchPaths)+1) <= mempoolWarmupMaxBranchPaths {
+		plainKey := string(key)
+		if !g.v3Paths.walked.Contains(plainKey) {
+			g.stats.branchPaths[plainKey] = struct{}{}
+		}
+	}
+	return value, step, err
 }
 
 func (bra *BlockReadAheader) WarmMempool(
@@ -89,6 +116,10 @@ func (bra *BlockReadAheader) WarmMempool(
 	ticker := time.NewTicker(mempoolWarmupInterval)
 	defer ticker.Stop()
 	seen := mapset.NewSet[[32]byte]()
+	var v3Paths *mempoolV3Paths
+	if execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
+		v3Paths = &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+	}
 	var stats mempoolWarmupStats
 	var rounds int
 	var lastErr error
@@ -97,7 +128,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil {
-			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, &stats)
+			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, v3Paths, &stats)
 		}
 		if err != nil {
 			lastErr = err
@@ -111,7 +142,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		}
 	}
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
-		"accounts", stats.accounts, "slots", stats.slots,
+		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
 
@@ -135,19 +166,30 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
-	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], total *mempoolWarmupStats,
+	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], v3Paths *mempoolV3Paths, total *mempoolWarmupStats,
 ) error {
 	var next atomic.Int64
 	var stats [mempoolWarmupWorkers]mempoolWarmupStats
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
-	for worker := range min(mempoolWarmupWorkers, len(txns)) {
+	workers := len(txns)
+	if v3Paths != nil && v3Paths.retry.Cardinality() != 0 {
+		workers = max(workers, 1)
+	}
+	for worker := range min(mempoolWarmupWorkers, workers) {
 		group.Go(func() (err error) {
 			// running is the claim of the txn that has not finished; an error releases only it for the next round.
 			var running common.Hash
 			defer func() {
 				if err != nil {
 					seen.Remove(running)
+					if v3Paths != nil {
+						for plainKey := range stats[worker].branchPaths {
+							if v3Paths.walked.Add(plainKey) {
+								v3Paths.retry.Add(plainKey)
+							}
+						}
+					}
 				}
 			}()
 			tx, err := db.BeginTemporalRo(workerCtx)
@@ -162,7 +204,10 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				return err
 			}
 			getter := &mempoolWarmupGetter{
-				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker],
+				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], v3Paths: v3Paths,
+			}
+			if v3Paths != nil {
+				stats[worker].branchPaths = make(map[string]struct{})
 			}
 			ibs := state.New(state.NewReaderV3(getter))
 			defer ibs.Close()
@@ -220,13 +265,68 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return err
 				}
 			}
-			return nil
+			running = common.Hash{}
+			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], v3Paths)
 		})
 	}
 	err := group.Wait()
 	for _, worker := range stats {
 		total.accounts += worker.accounts
 		total.slots += worker.slots
+		total.branchPathsWalked += worker.branchPathsWalked
+		total.branchReads += worker.branchReads
 	}
 	return err
+}
+
+func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolWarmupStats, paths *mempoolV3Paths) error {
+	if paths == nil {
+		return nil
+	}
+	var readErr error
+	read := func(key []byte) []byte {
+		if ctx.Err() != nil {
+			return nil
+		}
+		stats.branchReads++
+		data, _, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
+		if err != nil {
+			readErr = err
+			return nil
+		}
+		return data
+	}
+	walk := func(plainKey string) error {
+		key := []byte(plainKey)
+		account := crypto.Keccak256Hash(key[:length.Addr])
+		var slotHash []byte
+		if len(key) > length.Addr {
+			slot := crypto.Keccak256Hash(key[length.Addr:])
+			slotHash = slot[:]
+		}
+		commitmentv3.PrefetchPath(read, account[:], slotHash)
+		if err := cmp.Or(readErr, ctx.Err()); err != nil {
+			paths.retry.Add(plainKey)
+			return err
+		}
+		stats.branchPathsWalked++
+		return nil
+	}
+	for plainKey, ok := paths.retry.Pop(); ok; plainKey, ok = paths.retry.Pop() {
+		if err := walk(plainKey); err != nil {
+			return err
+		}
+	}
+	for plainKey := range stats.branchPaths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !paths.walked.Add(plainKey) {
+			continue
+		}
+		if err := walk(plainKey); err != nil {
+			return err
+		}
+	}
+	return nil
 }
