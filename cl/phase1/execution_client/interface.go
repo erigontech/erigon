@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
@@ -72,6 +73,8 @@ type ExecutionEngine interface {
 	// on every client) to the EL ahead of block production, so a DAG-L2 based rollup can start executing the
 	// block early. head is the parent (fork-choice head) execution hash. No-op on engines that don't support it.
 	NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes, proposerIndex uint64) error
+	// ProposalLookaheadUpdated replaces the EL's set of upcoming slots this node's validators propose (EIP-8449).
+	ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error
 	SupportInsertion() bool
 	InsertBlocks(ctx context.Context, blocks []*types.Block) error
 	InsertBlock(ctx context.Context, block *types.Block) error

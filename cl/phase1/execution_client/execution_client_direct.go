@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
@@ -274,6 +275,10 @@ func (cc *ExecutionClientDirect) NewPayloadAttrs(ctx context.Context, head commo
 		return nil
 	}
 	return cc.chainRW.NewPayloadAttrs(ctx, head, attributes, proposerIndex)
+}
+
+func (cc *ExecutionClientDirect) ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error {
+	return cc.chainRW.ProposalLookaheadUpdated(ctx, proposals)
 }
 
 func (cc *ExecutionClientDirect) SupportInsertion() bool {

@@ -18,6 +18,7 @@ import (
 	cltypes "github.com/erigontech/erigon/cl/cltypes"
 	common "github.com/erigontech/erigon/common"
 	hexutil "github.com/erigontech/erigon/common/hexutil"
+	builder "github.com/erigontech/erigon/execution/builder"
 	engine_types "github.com/erigontech/erigon/execution/engineapi/engine_types"
 	types "github.com/erigontech/erigon/execution/types"
 	typesproto "github.com/erigontech/erigon/node/gointerfaces/typesproto"
@@ -705,6 +706,44 @@ func (c *MockExecutionEngineNewPayloadAttrsCall) Do(f func(context.Context, comm
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockExecutionEngineNewPayloadAttrsCall) DoAndReturn(f func(context.Context, common.Hash, *engine_types.PayloadAttributes, uint64) error) *MockExecutionEngineNewPayloadAttrsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// ProposalLookaheadUpdated mocks base method.
+func (m *MockExecutionEngine) ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ProposalLookaheadUpdated", ctx, proposals)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ProposalLookaheadUpdated indicates an expected call of ProposalLookaheadUpdated.
+func (mr *MockExecutionEngineMockRecorder) ProposalLookaheadUpdated(ctx, proposals any) *MockExecutionEngineProposalLookaheadUpdatedCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ProposalLookaheadUpdated", reflect.TypeOf((*MockExecutionEngine)(nil).ProposalLookaheadUpdated), ctx, proposals)
+	return &MockExecutionEngineProposalLookaheadUpdatedCall{Call: call}
+}
+
+// MockExecutionEngineProposalLookaheadUpdatedCall wrap *gomock.Call
+type MockExecutionEngineProposalLookaheadUpdatedCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockExecutionEngineProposalLookaheadUpdatedCall) Return(arg0 error) *MockExecutionEngineProposalLookaheadUpdatedCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockExecutionEngineProposalLookaheadUpdatedCall) Do(f func(context.Context, []builder.Proposal) error) *MockExecutionEngineProposalLookaheadUpdatedCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockExecutionEngineProposalLookaheadUpdatedCall) DoAndReturn(f func(context.Context, []builder.Proposal) error) *MockExecutionEngineProposalLookaheadUpdatedCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

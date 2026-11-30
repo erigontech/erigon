@@ -565,6 +565,11 @@ func NewForkChoiceStore(
 	return f, nil
 }
 
+// LocalValidators are the validators attached to this node.
+func (f *ForkChoiceStore) LocalValidators() *validator_params.ValidatorParams {
+	return f.localValidators
+}
+
 func (f *ForkChoiceStore) InitPeerDas(peerDas das.PeerDas) {
 	// this is a hack to inject the peer das
 	f.peerDas = peerDas

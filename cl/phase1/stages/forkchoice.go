@@ -594,6 +594,10 @@ func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger
 			}
 		}
 
+		if err := announceProposalLookahead(ctx, cfg, headSlot, headState); err != nil {
+			logger.Warn("proposal lookahead not delivered, will retry", "headSlot", headSlot, "err", err)
+		}
+
 		if _, err = cfg.attestationDataProducer.ProduceAndCacheAttestationData(headState, headRoot, headState.Slot()); err != nil {
 			logger.Warn("failed to produce and cache attestation data", "err", err)
 		}

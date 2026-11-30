@@ -44,11 +44,13 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
+	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/execution/builder"
 )
 
 type Cfg struct {
@@ -103,6 +105,9 @@ type Cfg struct {
 	chainTipResumeSlot atomic.Uint64
 	pendingBlockWrite  *pendingBlockWrite
 	lastAttrsHeadRoot  common.Hash
+	localValidators    *validator_params.ValidatorParams
+	lastLookahead      []builder.Proposal
+	lookaheadSent      bool
 }
 
 type pendingBlockWrite struct {
@@ -173,6 +178,7 @@ func ClStagesCfg(
 		state:                   state,
 		executionClient:         executionClient,
 		forkChoice:              forkChoice,
+		localValidators:         forkChoice.LocalValidators(),
 		dirs:                    dirs,
 		indiciesDB:              indiciesDB,
 		sn:                      sn,
