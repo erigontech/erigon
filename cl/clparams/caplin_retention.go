@@ -710,6 +710,9 @@ func applyPrunedRetention(r CaplinRetention, beaconCfg *BeaconChainConfig, cfg *
 			return err
 		}
 	}
+	if r.Blocks.Kind == CaplinFloorSlot && r.States.Kind == CaplinFloorAll {
+		return fmt.Errorf("states reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.states")
+	}
 	if r.States.Kind == CaplinFloorSlot || r.States.Kind == CaplinFloorDistance && r.States.Value != 0 {
 		return fmt.Errorf("caplin prune states are available in a later version")
 	}
