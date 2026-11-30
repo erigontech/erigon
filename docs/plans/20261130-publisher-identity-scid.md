@@ -634,14 +634,17 @@ it.
    everywhere already — ENR, devp2p, UCAN signatures. Recommend secp256k1
    throughout; a second curve buys nothing without a chain and costs a
    verifier.
-2. **Where a node's log lives, and what a datadir wipe does to it.** Now a
-   quorum question as well as an operational one — a re-minted SCID is a voter
-   with no standing until the root delegates to it again (§5.4). If the log
-   sits under the datadir, every rebuild mints a new SCID and the org must
-   re-delegate. The fork-parent launcher already auto-provisions its trust-root
-   key per datadir with exactly this property. For a node that is churn; for a
-   publisher it is an operational trap. Recommend: outside the chain data,
-   alongside the node key.
+2. ~~Where a node's log lives, and what a datadir wipe does to it.~~
+   **Resolved**: the log lives in the datadir, with a **backup location the
+   node actively maintains** and that startup can source, so the datadir can
+   be removed safely. The catalogue torrent (§8.2) is how logs are published;
+   the backup is what makes a node's own datadir disposable.
+
+   What this does **not** settle: restoring the log restores the SCID and the
+   identity's standing as a voter, but *extending* it needs a key the latest
+   entry committed to. So either the backup covers key material, or the key
+   chain is derivable from one secret the way cocoon derives its identity priv
+   from a BIP-39 seed. That is item 3's neighbour and still open.
 3. **Does adoption drop the node's key, or keep it?** Dropping it means the org
    can lock a node out of its own identity; keeping it means a compromised node
    can evict the org. Any-of-n makes this a real choice, not a detail.
@@ -661,12 +664,20 @@ it.
 
 ## 12. Build order
 
-1. Mint and verify: genesis document, SCID, log entry format, `verify` over a
-   log with pre-rotation on. Offline, no network, no chain.
+1. ~~Mint and verify: genesis document, SCID, log entry format, `verify` over a
+   log with pre-rotation on. Offline, no network, no chain.~~ **Done.**
 2. `--snapshot.trust-roots` accepts an SCID; resolution yields the current
    authority set. Transitional raw-key spelling keeps working throughout.
+   **Half done**: parsing, the datadir pin and matching-by-identity are live,
+   and a bare key becomes a frozen identity that carries its own log.
+   Resolution is not: nothing can fetch a log, so a `did:scid` root is refused
+   at startup rather than starting a node that turns every peer away.
 3. Node self-mint at first start; self-signed Authority UCAN publishes and does
-   not vote (unchanged rule, new identity).
+   not vote (unchanged rule, new identity). **In progress**: the node identity
+   document exists (§2.1's two slots — authority keys and the ENR binding set
+   — kept apart), and a log entry now carries the binding forward so rotating
+   an authority does not un-name the peers serving the identity. Persisting
+   and reloading the log is next, then the backup of item 2 above.
 4. Adoption: an entry adding an org authority, and the dedup rule in §5.4
    plumbed through to where the vote is counted — the same shape the `Coverage`
    gap had.

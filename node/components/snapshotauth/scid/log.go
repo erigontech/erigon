@@ -32,7 +32,11 @@ import (
 type EntryParams struct {
 	UpdateKeys    [][]byte
 	NextKeyHashes [][]byte
-	Time          time.Time
+	// NodeKeys replaces the network binding. Nil carries the previous
+	// entry's binding forward, so rotating an authority does not un-name
+	// the peers serving the identity.
+	NodeKeys [][]byte
+	Time     time.Time
 }
 
 // State is what a verified log says about an identity.
@@ -43,8 +47,9 @@ type State struct {
 }
 
 type entryView struct {
-	at   time.Time
-	keys [][]byte
+	at    time.Time
+	keys  [][]byte
+	bound [][]byte
 }
 
 // KeyHash is how a key appears in nextKeyHashes: sha256 over the key's
@@ -76,6 +81,11 @@ func AppendEntry(prev map[string]any, p EntryParams, signer *ecdsa.PrivateKey) (
 		return nil, err
 	}
 
+	bound := p.NodeKeys
+	if bound == nil {
+		bound, _ = NodeKeysOf(prev)
+	}
+
 	entry := map[string]any{
 		"versionId":   prevVersion,
 		"versionTime": p.Time.UTC().Format(time.RFC3339),
@@ -86,6 +96,12 @@ func AppendEntry(prev map[string]any, p EntryParams, signer *ecdsa.PrivateKey) (
 			"nextKeyHashes": hexAll(p.NextKeyHashes),
 			"portable":      true,
 		},
+	}
+	if len(bound) > 0 {
+		entry["state"] = map[string]any{
+			"id":      DIDPrefix + id,
+			"network": map[string]any{"nodeKeys": hexAll(bound)},
+		}
 	}
 	// The identifier and the signature are the same digest, taken while
 	// versionId still names the previous entry. Signing after it is replaced
@@ -136,7 +152,8 @@ func VerifyLog(entries []map[string]any) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	state.entries = append(state.entries, entryView{at: at, keys: prevKeys})
+	bound, _ := NodeKeysOf(genesis)
+	state.entries = append(state.entries, entryView{at: at, keys: prevKeys, bound: bound})
 
 	for i, entry := range entries[1:] {
 		pos := i + 1
@@ -155,7 +172,10 @@ func VerifyLog(entries []map[string]any) (*State, error) {
 		if err != nil {
 			return nil, fmt.Errorf("log entry %d: %w", pos, err)
 		}
-		state.entries = append(state.entries, entryView{at: at, keys: keys})
+		if b, berr := NodeKeysOf(entry); berr == nil {
+			bound = b
+		}
+		state.entries = append(state.entries, entryView{at: at, keys: keys, bound: bound})
 		prev, prevKeys, prevNext = entry, keys, next
 	}
 
@@ -175,6 +195,20 @@ func (s *State) AuthoritiesAt(t time.Time) [][]byte {
 		keys = e.keys
 	}
 	return keys
+}
+
+// BindingAt answers which devp2p keys were this identity at a given moment.
+// A removed host stops advertising immediately, but what it published while
+// it was bound stays published by this identity.
+func (s *State) BindingAt(t time.Time) [][]byte {
+	var bound [][]byte
+	for _, e := range s.entries {
+		if e.at.After(t) {
+			break
+		}
+		bound = e.bound
+	}
+	return bound
 }
 
 func verifyEntry(entry, prev map[string]any, prevNext [][]byte, pos int) error {
@@ -296,7 +330,11 @@ func hexListOf(doc map[string]any, field string) ([][]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("no parameters")
 	}
-	raw, ok := params[field].([]any)
+	return hexListIn(params, field)
+}
+
+func hexListIn(m map[string]any, field string) ([][]byte, error) {
+	raw, ok := m[field].([]any)
 	if !ok {
 		return nil, fmt.Errorf("no %s", field)
 	}
