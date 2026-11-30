@@ -22,7 +22,7 @@ wrong. A reader outside the network cannot compute it at all.
 
 It is **not** a record of what was published, who holds which files, or which
 catalogue is canonical. Those are the manifest's job and the existing
-file-level quorum's job. §9 says why keeping them apart matters.
+file-level quorum's job. §10 says why keeping them apart matters.
 
 ## 2. This is an addition — the data is the floor
 
@@ -165,7 +165,7 @@ apart exactly as the identity doc's §4.3 does:
 
 | | What it is | Changed by |
 |---|---|---|
-| **Governance set** | who may extend the chain's identity log | a log entry, majority of the current set (§5) |
+| **Governance set** | who may extend the chain's identity log | a log entry, majority of the current set (§6) |
 | **Publishers** | who may attest catalogues | an Authority UCAN the chain DID issues |
 
 Admitting a publisher is issuing a delegation; it does not make that publisher
@@ -197,8 +197,9 @@ Three ways out, and only one survives:
   because every later change is a log entry.
 
 So configuration does not disappear. It shrinks to one value per chain that is
-checkable against consensus and stable for the life of the chain, which is a
-different thing from the rotating key fingerprint it replaces.
+stable for the life of the chain, which is a different thing from the rotating
+key fingerprint it replaces — and §4 shows it disappears entirely for chains
+whose genesis we author.
 
 ### 3.4 The principled answer, and why the pin stands in for it
 
@@ -236,7 +237,88 @@ being an input and becomes a check against it, and then it can be dropped. That
 is the only property this design needs to preserve: do not make the pin
 load-bearing anywhere that a chain-supplied document could not take over.
 
-## 4. The circularity, and how it breaks
+## 4. Two tiers — chains we author, and chains we inherit
+
+§3.3's hole only exists for chains whose genesis we did not write. That splits
+the work cleanly in two, and the split is permanent rather than a migration
+stage.
+
+### 4.1 Cocoon chains — the full model, no configuration
+
+For an L2 whose genesis we author, **put the archive governance set in the
+genesis itself**. The chain DID is then derived from the genesis block rather
+than pinned beside it: a node computes `SCID_chain` from the genesis it
+validated, and there is nothing to configure, nothing to embed and nothing to
+get wrong. §3.3's "many candidate documents" problem cannot arise, because the
+chain states which one is its own.
+
+This is the model the rest of this doc describes with no compromises in it, and
+every new chain we define should use it.
+
+### 4.2 Existing chains — an embedded proxy, and who holds the key
+
+Mainnet, hoodi, sepolia, gnosis and the rest have a genesis we cannot change.
+The compromise: **Erigon embeds a per-chain genesis key that stands in for what
+the genesis would have said**, and that key authors the chain's DID document.
+
+Two things to be clear about, because they pull in opposite directions.
+
+**It is not a new trust assumption.** Nodes already trust the executable for
+`preverified.toml` — build-time constants the consumer accepts implicitly. The
+2026-05-04 design cited that precedent for embedding a fingerprint and it is
+the right one. Embedding a proxy key is the same trust, spent once more.
+
+**It is weaker than §4.1 in exactly one way, and the difference should be
+stated rather than blurred.** The proxy document should still reference the
+chain's genesis block hash, which is worth doing: it makes cross-chain
+confusion impossible, so a document for hoodi cannot be presented as mainnet's.
+What it cannot establish is **canonicity** — that this is *the* document for
+that chain. That rests on the executable, and no amount of referencing genesis
+changes it. §3.4's principled answer is what would, if it ever arrives.
+
+### 4.3 Key custody, and the one rule that matters
+
+The private halves live in a team-private repo — **erigon-devops** rather than
+**erigon-documents**. Either answers custody, which is already more than the
+2026-05-04 design did: it specified an air-gapped ceremony and no home for the
+result.
+
+Decide it on properties, not on which repo is nearer to hand:
+
+| | Why it decides the question |
+|---|---|
+| **Reviewed writes** | erigon-documents has none — doc changes go straight to master by convention, because no review happens there. Key material should not live where a write needs nobody's agreement. |
+| **Narrowest access** | custody should not default to everyone who can read docs. |
+| **Existing secret handling** | a devops repo usually already has an encrypted-at-rest convention and somewhere to say who may decrypt. |
+
+⚠️ **Private is access control, not encryption.** Whichever repo wins, encrypt
+the key material in it, so a clone, a laptop backup or a CI token with read
+access is not the same as holding the key.
+
+A git repo is not an HSM either, so shape the usage around what it is:
+
+- **Cold use only.** The embedded key signs the chain's genesis document and,
+  later, recovery entries. It never signs day-to-day publication. Publishing
+  authority reaches nodes as **delegations** to their own SCIDs — leaf
+  credentials that cannot rewrite an identity, so their signing keys can be
+  online (identity doc §2.3).
+- ⚠️ **Pre-rotation successors must not live beside the current key.** Every
+  identity here runs with pre-rotation on, and its entire value is that a
+  stolen update key is not enough on its own. Commit both halves to the same
+  repo and a repo compromise takes both, buying nothing.
+- **A leak is recoverable, which is new.** Today's pinned fingerprint cannot
+  be rotated without a release to every consumer. A leaked proxy key is a log
+  entry — provided the successor was held elsewhere.
+
+### 4.4 One code path
+
+The two tiers must resolve through the same interface: *given a chain, produce
+its DID document and the governance set*. Tier one answers from the genesis
+block, tier two from an embedded constant. Nothing above that call should know
+which it got, so that a chain moving from tier two to tier one — or to a
+validator-attested document — changes one resolver and nothing else.
+
+## 5. The circularity, and how it breaks
 
 Quorum needs the authorised set. If the authorised set is itself agreed by
 quorum, the definition eats itself.
@@ -257,7 +339,7 @@ does not outrank**:
 A reader with the trust roots and the log computes the authorised set at any
 time, offline, with no registry service and no chain. That is the whole design.
 
-## 5. Entries
+## 6. Entries
 
 An entry records an **admission or a removal**, not a snapshot of the set. The
 set at any point is the fold of entries up to it.
@@ -291,7 +373,7 @@ earlier than anyone noticed, the set needs to say *from when* it stopped
 counting, not merely that it stopped. A reader resolving a past catalogue then
 applies the set as the log says it stood at that catalogue's issuance.
 
-## 6. Dedup stays a read-time computation
+## 7. Dedup stays a read-time computation
 
 The registry records **admissions**, not the deduped count. Collapsing SCIDs
 whose authority sets intersect (identity doc §5.5) depends on the current state
@@ -307,7 +389,7 @@ N = |{ admitted SCIDs, effective at time T }  deduped by intersecting authority 
 Storing a precomputed N would go stale silently, which is the worst available
 failure for a denominator.
 
-## 7. Distribution
+## 8. Distribution
 
 Three surfaces, the same three the identity bundle uses (identity doc §8), for
 the same reasons:
@@ -328,7 +410,7 @@ can withhold entries but cannot forge one — the same "censor but not lie"
 property the resolver service relies on (identity doc §9.1). A reader detects
 withholding by hearing a longer head from any honest peer.
 
-## 8. Liveness, and the escape hatch
+## 9. Liveness, and the escape hatch
 
 If more than half the set becomes unavailable — keys lost, operators gone — no
 further entry can be signed and the registry freezes. This is the same failure
@@ -345,7 +427,7 @@ bootstrap. That is a real concentration of power and should be visible — a
 trust-root-signed entry is distinguishable from a quorum-signed one in the log,
 and a reader can apply its own policy to it.
 
-## 9. Two quorums, and they must not merge
+## 10. Two quorums, and they must not merge
 
 | | Membership quorum | Content quorum |
 |---|---|---|
@@ -360,7 +442,7 @@ vote change membership, or requiring a membership quorum per file — breaks bot
 membership would churn at file cadence, and a file would need a majority rather
 than the configured fraction.
 
-## 10. The chain is now optional even here
+## 11. The chain is now optional even here
 
 The identity doc's §4.4 reached for a chain contract because persistent SCIDs
 make one possible. A distributed log gets the same four benefits without one:
@@ -368,7 +450,7 @@ make one possible. A distributed log gets the same four benefits without one:
 | Wanted from a chain registry | Delivered by the log |
 |---|---|
 | public membership surface | the log is public and self-certifying |
-| countable denominator | §6 |
+| countable denominator | §7 |
 | revocation with a publication guarantee | a removal entry propagates like any other |
 | a cost to sybil | ⚠️ **not delivered** — see below |
 
@@ -389,7 +471,7 @@ and no deployment. That is not the same as putting the registry *in a
 contract*, which remains optional and carries all the dependencies §2 is
 trying to avoid. Anchoring to the chain is free; running on it is not.
 
-## 11. Open questions
+## 12. Open questions
 
 1. **Does an admitted identity vote immediately, or after a delay?** Immediate
    admission lets a majority admit enough members to carry the next change in
@@ -406,7 +488,7 @@ trying to avoid. Anchoring to the chain is free; running on it is not.
    trust roots have delegated to, or an explicit entry 0 listing them? The
    second is auditable; the first needs no ceremony.
 
-## 12. Build order
+## 13. Build order
 
 1. The log format, the fold to a set at time T, and verification from a pinned
    trust root. Offline, no network.
