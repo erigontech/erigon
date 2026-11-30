@@ -362,6 +362,14 @@ func TestOperationsPoolPruneFinalizedConcurrentInsert(t *testing.T) {
 	require.False(t, pools.VoluntaryExitsPool.Has(0))
 }
 
+func TestOperationPoolInsertOfKnownKeyDoesNotAllocate(t *testing.T) {
+	pool := NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](8, "test")
+	change := blsChange(1, 1)
+	require.True(t, pool.Insert(change.Signature, change))
+
+	require.Zero(t, testing.AllocsPerRun(100, func() { pool.Insert(change.Signature, change) }))
+}
+
 func TestOperationPoolPruneTimeKeepsMonotonicReading(t *testing.T) {
 	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](8, "test")
 	pool.Insert(1, blsChange(1, 0))

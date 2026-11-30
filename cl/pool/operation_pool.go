@@ -46,6 +46,10 @@ func NewOperationPool[K comparable, T any](capacity int, matricName string) *Ope
 // Insert reports whether it stored the operation. A key inserted within lifeSpan is skipped,
 // even if the pool has dropped it since.
 func (o *OperationPool[K, T]) Insert(k K, operation T) bool {
+	// LoadOrStore boxes the key and the value even when the key is present; Load does not.
+	if _, ok := o.recentlySeen.Load(k); ok {
+		return false
+	}
 	now := time.Now()
 	if _, loaded := o.recentlySeen.LoadOrStore(k, now); loaded {
 		return false
