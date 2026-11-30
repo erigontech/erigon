@@ -143,12 +143,11 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
 	for worker := range min(mempoolWarmupWorkers, len(txns)) {
 		group.Go(func() (err error) {
-			var claimed []common.Hash
+			// running is the claim of the txn that has not finished; an error releases only it for the next round.
+			var running common.Hash
 			defer func() {
 				if err != nil {
-					for _, hash := range claimed {
-						seen.Remove(hash)
-					}
+					seen.Remove(running)
 				}
 			}()
 			tx, err := db.BeginTemporalRo(workerCtx)
@@ -177,6 +176,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			gp := protocol.NewGasPool(0, 0)
 
 			for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
+				running = common.Hash{}
 				if err := workerCtx.Err(); err != nil {
 					return err
 				}
@@ -185,7 +185,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if !seen.Add(hash) {
 					continue
 				}
-				claimed = append(claimed, hash)
+				running = hash
 				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
 				if err != nil {
 					continue
