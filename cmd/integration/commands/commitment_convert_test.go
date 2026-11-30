@@ -147,11 +147,21 @@ func TestCommitmentRebuildGapCheckFollowsSelectedTrie(t *testing.T) {
 			output, err := cmd.CombinedOutput()
 			if tc.wantExitCode {
 				require.Error(t, err, string(output))
+				require.Contains(t, string(output), "gap between snapshot files and DB")
 			} else {
 				require.NoError(t, err, string(output))
 			}
 		})
 	}
+}
+
+func TestCommitmentConvertNamesBareCommitmentV3(t *testing.T) {
+	unsetCommitmentV3Env(t)
+	t.Setenv("COMMITMENT_V3", "true")
+	dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
+	err := runCommitmentConvert(t, dirs)
+	require.ErrorContains(t, err, "COMMITMENT_V3=true")
+	require.NotContains(t, err.Error(), "ERIGON_COMMITMENT_V3")
 }
 
 func datadirWithCommitmentGap(t *testing.T) datadir.Dirs {
@@ -245,6 +255,10 @@ func TestCommitmentVerifySelectsV3Files(t *testing.T) {
 }
 
 func TestCommitmentBranchRejectsCommitmentV3(t *testing.T) {
+	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
+	unsetCommitmentV3Env(t)
+	statecfg.SetCommitmentV3(true)
 	db, dirs := dbWithV3State(t)
 	db.Close()
 	files, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment.*"))
@@ -303,6 +317,7 @@ func TestCommitmentConvertReturnsErrors(t *testing.T) {
 }
 
 func TestCommitmentVerifyRejectsAsOfWithoutHistory(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	previousDatadir, previousVerifyAsOf := datadirCli, verifyAsOf
 	t.Cleanup(func() { datadirCli, verifyAsOf = previousDatadir, previousVerifyAsOf })
@@ -314,6 +329,7 @@ func TestCommitmentVerifyRejectsAsOfWithoutHistory(t *testing.T) {
 
 // verify reads the state files only: it runs without chaindata, and creates none.
 func TestCommitmentVerifyRunsWithoutChaindata(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	previousDatadir, previousVerifyAsOf := datadirCli, verifyAsOf
 	t.Cleanup(func() { datadirCli, verifyAsOf = previousDatadir, previousVerifyAsOf })
@@ -329,6 +345,7 @@ func TestCommitmentVerifyRunsWithoutChaindata(t *testing.T) {
 }
 
 func TestCommitmentVerifyNeedsStateSalt(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	previousDatadir, previousVerifyAsOf := datadirCli, verifyAsOf
 	t.Cleanup(func() { datadirCli, verifyAsOf = previousDatadir, previousVerifyAsOf })
@@ -343,6 +360,7 @@ func TestCommitmentVerifyNeedsStateSalt(t *testing.T) {
 }
 
 func TestCommitmentVerifyChecksSnapshotFileVersions(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	previousDatadir, previousVerifyAsOf := datadirCli, verifyAsOf
 	t.Cleanup(func() { datadirCli, verifyAsOf = previousDatadir, previousVerifyAsOf })
@@ -355,6 +373,7 @@ func TestCommitmentVerifyChecksSnapshotFileVersions(t *testing.T) {
 }
 
 func TestCommitmentVerifyRejectsAsOfBelowHistory(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	statecfg.EnableHistoricalCommitment()
 	previousDatadir, previousVerifyAsOf := datadirCli, verifyAsOf

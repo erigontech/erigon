@@ -127,6 +127,10 @@ func useTestBlockReader(t *testing.T, dirs datadir.Dirs) {
 }
 
 func TestCommitmentRebuildWithoutHistoryDropsTheDBTail(t *testing.T) {
+	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
+	unsetCommitmentV3Env(t)
+	statecfg.SetCommitmentV3(true)
 	db, dirs, countTail := dbWithState(t, true)
 	useTestBlockReader(t, dirs)
 	prevDatadir, prevNoHistory, prevYes := datadirCli, noHistory, yes
@@ -138,6 +142,10 @@ func TestCommitmentRebuildWithoutHistoryDropsTheDBTail(t *testing.T) {
 }
 
 func TestCommitmentRebuildRefusesUnretiredSteps(t *testing.T) {
+	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
+	unsetCommitmentV3Env(t)
+	statecfg.SetCommitmentV3(true)
 	db, dirs, countTail := dbWithState(t, false)
 	useTestBlockReader(t, dirs)
 	prevDatadir, prevNoHistory, prevYes := datadirCli, noHistory, yes

@@ -645,13 +645,13 @@ Examples:
 			return commitmentRestore(ctx, logger)
 		}
 		dirs := datadir.Open(datadirCli)
-		_, filesFound, envSet, err := utils.SetCommitmentV3FromFiles(dirs)
+		_, filesFound, envName, err := utils.SetCommitmentV3FromFiles(dirs)
 		if err != nil {
 			return err
 		}
 		if statecfg.ExperimentalCommitmentV3 && !convertV3 {
-			if envSet {
-				return errors.New("commitment convert opens legacy commitment files; ERIGON_COMMITMENT_V3=true is set")
+			if envName != "" {
+				return fmt.Errorf("commitment convert opens legacy commitment files; %s=true is set", envName)
 			}
 			if filesFound {
 				return errors.New("commitment convert opens legacy commitment files; the datadir already holds v3 commitment files")

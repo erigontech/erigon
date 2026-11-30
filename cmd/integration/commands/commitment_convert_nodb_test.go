@@ -243,6 +243,7 @@ func TestCommitmentConvertModesWithoutChaindata(t *testing.T) {
 		{name: "nibbles.v2", kvPrefix: "v2.2-", flags: []string{"--nibbles.v2=true"}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
+			unsetCommitmentV3Env(t)
 			dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
 
 			require.NoError(t, runCommitmentConvert(t, dirs, mode.flags...))
@@ -254,6 +255,7 @@ func TestCommitmentConvertModesWithoutChaindata(t *testing.T) {
 }
 
 func TestCommitmentConvertRestoreWithoutChaindata(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
 	require.NoError(t, runCommitmentConvert(t, dirs, "--squeeze=true"))
 	requireCommitmentKVPrefix(t, dirs, "v2.1-")

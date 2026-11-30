@@ -2008,7 +2008,7 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, downloadsEnabled bool) {
 	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
 		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
-		envV3, envSet, err := commitmentV3Env()
+		envV3, envSet, _, err := commitmentV3Env()
 		if err != nil {
 			Fatalf("%v", err)
 		}
@@ -2031,32 +2031,32 @@ func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dir
 }
 
 func CheckCommitmentV3Env() error {
-	_, _, err := commitmentV3Env()
+	_, _, _, err := commitmentV3Env()
 	return err
 }
 
-func commitmentV3Env() (v3, set bool, err error) {
-	name := "COMMITMENT_V3"
+func commitmentV3Env() (v3, set bool, name string, err error) {
+	name = "COMMITMENT_V3"
 	value, set := os.LookupEnv(name)
 	if !set {
 		name = dbg.ErigonEnvPrefix + name
 		value, set = os.LookupEnv(name)
 	}
 	if !set || value == "" {
-		return false, false, nil
+		return false, false, "", nil
 	}
 	switch {
 	case strings.EqualFold(value, "true"):
-		return true, true, nil
+		return true, true, name, nil
 	case strings.EqualFold(value, "false"):
-		return false, true, nil
+		return false, true, name, nil
 	default:
-		return false, true, fmt.Errorf("%s=%q is invalid; accepted values are true or false", name, value)
+		return false, true, name, fmt.Errorf("%s=%q is invalid; accepted values are true or false", name, value)
 	}
 }
 
 func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger, openedDB ...kv.RoDB) (v3, found bool, err error) {
-	if v3, set, err := commitmentV3Env(); err != nil || set {
+	if v3, set, _, err := commitmentV3Env(); err != nil || set {
 		if err != nil {
 			return false, false, err
 		}
@@ -2073,22 +2073,22 @@ func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger l
 	return v3, found, nil
 }
 
-func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found, envSet bool, err error) {
-	if v3, set, err := commitmentV3Env(); err != nil || set {
+func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found bool, envName string, err error) {
+	if v3, set, name, err := commitmentV3Env(); err != nil || set {
 		if err != nil {
-			return false, false, false, err
+			return false, false, "", err
 		}
 		statecfg.SetCommitmentV3(v3)
-		return v3, false, true, nil
+		return v3, false, name, nil
 	}
 	v3, found, err = dbstate.CommitmentV3OfFiles(dirs)
 	if err != nil {
-		return false, false, false, err
+		return false, false, "", err
 	}
 	if found {
 		statecfg.SetCommitmentV3(v3)
 	}
-	return v3, found, false, nil
+	return v3, found, "", nil
 }
 
 func hasSnapshotListOverride(ctx *cli.Command) bool {
