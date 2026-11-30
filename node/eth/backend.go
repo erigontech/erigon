@@ -913,6 +913,9 @@ func New(
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
+	if backend.txPool != nil {
+		backend.execModule.SetMempoolWarmup(backend.txPool.WarmupTxns)
+	}
 
 	var executionEngine executionclient.ExecutionEngine
 

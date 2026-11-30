@@ -88,19 +88,7 @@ func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
 	blobDir string,
 	wipeout bool,
-) (kv.RwDB, blob_storage.BlobStorage, error) {
-	db, blobs, closeDBs, err := openCaplinDatabase(ctx, dbPath, blobDir, wipeout)
-	if err != nil {
-		return nil, nil, err
-	}
-	go func() {
-		<-ctx.Done()
-		closeDBs()
-	}()
-	return db, blobs, nil
-}
-
-func openCaplinDatabase(ctx context.Context, dbPath, blobDir string, wipeout bool) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
+) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
 	dataDirIndexer := path.Join(dbPath, "beacon_indicies")
 	blobDbPath := path.Join(blobDir, "chaindata")
 
@@ -324,7 +312,7 @@ func PrepareCaplinService(ctx context.Context, config clparams.CaplinConfig, dir
 			service.Close()
 		}
 	}()
-	indexDB, blobStorage, closeDBs, err := openCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	indexDB, blobStorage, closeDBs, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -407,6 +395,17 @@ func (s *CaplinService) Run(engine execution_client.ExecutionEngine, eth1Getter 
 		return err
 	}
 	ethClock := eth_clock.NewEthereumClock(state.GenesisTime(), state.GenesisValidatorsRoot(), beaconConfig)
+
+	// Write the genesis beacon block to the index DB before the sentinel and fork
+	// choice are created. This ensures the genesis block is available when peers
+	// ask for it via beacon_blocks_by_root (otherwise we return empty and get banned).
+	// Previously this only ran for dev mode, but Kurtosis devnets also start from
+	// genesis and need the block written early.
+	if state != nil && state.Slot() == 0 {
+		if err := writeDevGenesisBeaconBlock(ctx, state, beaconConfig, indexDB); err != nil {
+			return fmt.Errorf("write genesis beacon block: %w", err)
+		}
+	}
 
 	caplinOptions := []CaplinOption{}
 	if builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig); builderOption != nil {
