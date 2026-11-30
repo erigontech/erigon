@@ -382,6 +382,10 @@ func StartPProf(address string, metricsMux *http.ServeMux) *http.ServeMux {
 // respective file.
 func Exit() {
 	defer logging.CloseFileLogs()
+	stopProfiling()
+}
+
+func stopProfiling() {
 	_ = Handler.StopPyroscopeProfiler()
 	_ = Handler.StopCPUProfile()
 	_ = Handler.StopGoTrace()

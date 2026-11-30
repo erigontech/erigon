@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/node/logging"
 )
 
 func listenSignalsInner(handle func(), logger log.Logger, shutdown []os.Signal, prof g.Option[os.Signal]) {
@@ -56,7 +57,8 @@ func waitSignals(sigc, usr1 <-chan os.Signal, handle func(), logger log.Logger) 
 					go logger.Warn("Already shutting down, interrupt more to panic.", "times", i-1)
 				}
 			}
-			exitWithin(2 * time.Second) // ensure trace and CPU profile data is flushed.
+			stopProfiling() // ensure trace and CPU profile data is flushed.
+			closeFileLogsWithin(2 * time.Second)
 			LoudPanic("boom")
 		case <-usr1:
 			if err := pprof.Lookup("goroutine").WriteTo(os.Stdout, 1); err != nil {
@@ -66,12 +68,12 @@ func waitSignals(sigc, usr1 <-chan os.Signal, handle func(), logger log.Logger) 
 	}
 }
 
-// exitWithin runs Exit, but returns after d if a stuck write holds it.
-func exitWithin(d time.Duration) {
+// closeFileLogsWithin drains the log files, but returns after d if a stuck write holds them.
+func closeFileLogsWithin(d time.Duration) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Exit()
+		logging.CloseFileLogs()
 	}()
 	select {
 	case <-done:

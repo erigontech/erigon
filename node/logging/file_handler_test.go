@@ -315,6 +315,7 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 	lj := &lumberjack.Logger{Filename: filepath.Join(dir, "test.log"), MaxSize: 100}
 	t.Cleanup(func() { _ = lj.Close() })
 	h, stop := newFileHandler(lj, log.TerminalFormatNoColor())
+	t.Cleanup(stop)
 
 	const writers, rotations = 4, 10
 	rotated := make(chan struct{})
@@ -333,6 +334,11 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 			}
 		})
 	}
+	stopWriters := sync.OnceFunc(func() {
+		close(rotated)
+		wg.Wait()
+	})
+	t.Cleanup(stopWriters)
 	aw := h.(flushOnErrorHandler).w
 	for range rotations {
 		// lumberjack names backups by millisecond, so faster rotations overwrite each other.
@@ -346,8 +352,7 @@ func TestFileHandlerKeepsLinesAcrossRotation(t *testing.T) {
 			t.Fatal("Flush did not return")
 		}
 	}
-	close(rotated)
-	wg.Wait()
+	stopWriters()
 	require.NoError(t, h.Log(&log.Record{Time: time.Now(), Lvl: log.LvlDebug, Msg: "line", Ctx: []any{"g", 0, "i", counts[0]}}))
 	counts[0]++
 	stop()
