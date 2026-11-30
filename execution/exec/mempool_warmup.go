@@ -58,18 +58,18 @@ const (
 // mempoolWarmupTxGas bounds each transaction: evm.Cancel cannot stop a running precompile, and its gas bounds its time.
 var mempoolWarmupTxGas uint64 = 500_000
 
-// mempoolWarmupMaxBranchKeys bounds the v3 branch keys a pass keeps, since pending transactions choose them.
+// mempoolWarmupMaxBranchPaths bounds the account and storage paths a pass walks in the v3 trie, since pending transactions choose them.
 // Each worker may queue only its share of the budget that is left.
-const mempoolWarmupMaxBranchKeys = 50_000
+const mempoolWarmupMaxBranchPaths = 50_000
 
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
 type mempoolWarmupStats struct {
-	accounts, slots               int
-	branchKeys                    map[string]struct{}
-	branchKeysWalked, branchReads uint64
+	accounts, slots                int
+	branchPaths                    map[string]struct{}
+	branchPathsWalked, branchReads uint64
 }
 
 type mempoolWarmupGetter struct {
@@ -92,10 +92,10 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		return g.StateGetter.GetLatest(domain, key, opts)
 	}
 	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
-	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchKeys)+1) <= mempoolWarmupMaxBranchKeys {
+	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchPaths)+1) <= mempoolWarmupMaxBranchPaths {
 		plainKey := string(key)
 		if !g.seenBranches.Contains(plainKey) {
-			g.stats.branchKeys[plainKey] = struct{}{}
+			g.stats.branchPaths[plainKey] = struct{}{}
 		}
 	}
 	return value, step, err
@@ -137,7 +137,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		}
 	}
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
-		"accounts", stats.accounts, "slots", stats.slots, "branchKeysWalked", stats.branchKeysWalked, "branchReads", stats.branchReads,
+		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
 
@@ -192,7 +192,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], seenBranches: seenBranches,
 			}
 			if seenBranches != nil {
-				stats[worker].branchKeys = make(map[string]struct{})
+				stats[worker].branchPaths = make(map[string]struct{})
 			}
 			ibs := state.New(state.NewReaderV3(getter))
 			defer ibs.Close()
@@ -249,17 +249,14 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return err
 				}
 			}
-			if seenBranches != nil {
-				return walkMempoolV3Branches(workerCtx, tx, &stats[worker], seenBranches)
-			}
-			return nil
+			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], seenBranches)
 		})
 	}
 	err := group.Wait()
 	for _, worker := range stats {
 		total.accounts += worker.accounts
 		total.slots += worker.slots
-		total.branchKeysWalked += worker.branchKeysWalked
+		total.branchPathsWalked += worker.branchPathsWalked
 		total.branchReads += worker.branchReads
 	}
 	return err
@@ -279,7 +276,7 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 		}
 		return data
 	}
-	for plainKey := range stats.branchKeys {
+	for plainKey := range stats.branchPaths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -298,7 +295,7 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 			walked.Remove(plainKey)
 			return err
 		}
-		stats.branchKeysWalked++
+		stats.branchPathsWalked++
 	}
 	return nil
 }

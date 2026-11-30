@@ -404,7 +404,7 @@ func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
 		tx, err := (&mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: onRead}).BeginTemporalRo(ctx)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		stats := mempoolWarmupStats{branchKeys: map[string]struct{}{string(from[:]): {}}}
+		stats := mempoolWarmupStats{branchPaths: map[string]struct{}{string(from[:]): {}}}
 		err = walkMempoolV3Branches(ctx, tx, &stats, walked)
 		return stats, err
 	}
@@ -656,7 +656,7 @@ func TestMempoolWarmupRetriesCommitmentRead(t *testing.T) {
 	require.True(t, storageRead, "the round after a temporary commitment read error must reach the storage branch")
 }
 
-func TestMempoolWarmupSharesBranchKeyBudget(t *testing.T) {
+func TestMempoolWarmupSharesBranchPathBudget(t *testing.T) {
 	db, _, _, _, _ := newMempoolV3Contract(t)
 	ctx := t.Context()
 	tx, err := db.BeginTemporalRo(ctx)
@@ -665,12 +665,12 @@ func TestMempoolWarmupSharesBranchKeyBudget(t *testing.T) {
 
 	const free, candidates = 2 * mempoolWarmupWorkers, 3
 	walked := mapset.NewSet[string]()
-	for i := range mempoolWarmupMaxBranchKeys - free {
+	for i := range mempoolWarmupMaxBranchPaths - free {
 		walked.Add(strconv.Itoa(i))
 	}
 	var workers [mempoolWarmupWorkers]mempoolWarmupStats
 	for w := range workers {
-		workers[w].branchKeys = make(map[string]struct{})
+		workers[w].branchPaths = make(map[string]struct{})
 		getter := &mempoolWarmupGetter{
 			StateGetter:  readAheadGetter(tx, nil, false),
 			ctx:          ctx,
@@ -682,11 +682,11 @@ func TestMempoolWarmupSharesBranchKeyBudget(t *testing.T) {
 			_, _, err := getter.GetLatest(kv.AccountsDomain, address[:], kv.GetLatestOptions{})
 			require.NoError(t, err)
 		}
-		require.Len(t, workers[w].branchKeys, free/mempoolWarmupWorkers, "a worker must queue only its share of the free budget")
+		require.Len(t, workers[w].branchPaths, free/mempoolWarmupWorkers, "a worker must queue only its share of the free budget")
 	}
 	for w := range workers {
 		require.NoError(t, walkMempoolV3Branches(ctx, tx, &workers[w], walked))
-		require.Equal(t, uint64(free/mempoolWarmupWorkers), workers[w].branchKeysWalked)
+		require.Equal(t, uint64(free/mempoolWarmupWorkers), workers[w].branchPathsWalked)
 	}
-	require.Equal(t, mempoolWarmupMaxBranchKeys, walked.Cardinality())
+	require.Equal(t, mempoolWarmupMaxBranchPaths, walked.Cardinality())
 }
