@@ -428,7 +428,11 @@ var manifestVerifyCmd = &cobra.Command{
 	Aliases: []string{"manifest-verify"},
 	Example: "go run ./cmd/downloader manifest_verify --chain <chain> [--webseed 'a','b','c']",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return manifestVerify(cmd.Context(), logger)
+		if err := manifestVerify(cmd.Context(), logger); err != nil {
+			logger.Error(err.Error())
+			return err
+		}
+		return nil
 	},
 }
 

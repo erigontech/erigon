@@ -161,7 +161,13 @@ func newGatedAsyncWriter(t *testing.T, limit int, keys ...string) (*asyncWriter,
 		for _, release := range releases {
 			release()
 		}
-		a.Close()
+		closed := make(chan struct{})
+		go func() { defer close(closed); a.Close() }()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Error("Close did not return in cleanup")
+		}
 	})
 	_, err := a.Write([]byte("first\n"))
 	require.NoError(t, err)

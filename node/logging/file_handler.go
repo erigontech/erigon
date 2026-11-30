@@ -48,8 +48,7 @@ func newFileHandler(w io.Writer, f log.Format) (log.Handler, func()) {
 	return flushOnErrorHandler{Handler: log.StreamHandler(aw, f), w: aw}, aw.Close
 }
 
-// flushOnErrorHandler writes Error and Crit records to the file before Log returns:
-// Crit exits the process right after logging.
+// flushOnErrorHandler writes Error and Crit records to the file before Log returns.
 type flushOnErrorHandler struct {
 	log.Handler
 	w *asyncWriter
