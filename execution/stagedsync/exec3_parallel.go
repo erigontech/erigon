@@ -1757,6 +1757,9 @@ type txResult struct {
 // selfLoopFlush publishes the writes of the run at version to the versionMap, after dropping the
 // writes of the previous run that this run no longer makes.
 func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxResult, prevWrites *state.WriteSet) {
+	if be.stubWrites() {
+		return
+	}
 	if prevWrites != nil {
 		be.dropUnwritten(version, prevWrites, result.TxOut)
 	}
@@ -1792,6 +1795,9 @@ func (be *blockExecutor) taskIndexOf(versionTxIndex int) int {
 // out of order rather than behind the whole linear prefix. valid=false forces
 // re-exec; blocker is the highest stale writer to wait for.
 func (be *blockExecutor) selfLoopEvaluate(tv *taskVersion, result *exec.TxResult) (valid bool, target int, blocker int) {
+	if be.stubValidation() {
+		return true, -1, -1
+	}
 	blocker = -1
 	v := be.versionMap.ValidateReadSet(tv.version.TxIndex, result.TxIn,
 		func(rv, wv state.Version) state.VersionValidity {
@@ -2652,6 +2658,19 @@ type blockExecutor struct {
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous
 // order: exec-complete and not already validated. The self-loop worker only sends a
 // result once its read-set re-validates, so no dependency/coinbase gate is needed.
+// markModelStub is an upper-bound stub of the BAL execution model where workers only
+// read the seed: it trusts the BAL and cannot detect a bad one. Never for merge.
+var markModelStub = dbg.EnvString("MARK_MODEL_STUB", "all")
+
+var (
+	markStubWrites     = markModelStub == "all" || markModelStub == "writes"
+	markStubValidation = markModelStub == "all" || markModelStub == "validation"
+	markStubRoot       = markModelStub == "all" || markModelStub == "root"
+)
+
+func (be *blockExecutor) stubWrites() bool     { return markStubWrites && be.versionMap.HasBAL }
+func (be *blockExecutor) stubValidation() bool { return markStubValidation && be.versionMap.HasBAL }
+
 func (be *blockExecutor) readyForDepOrderValidation(tx int) bool {
 	if !be.execTasks.checkComplete(tx) || be.validateTasks.checkComplete(tx) {
 		return false
@@ -2696,6 +2715,9 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 // bits only accumulate across incarnations, so the mask over-approximates the latest read
 // set; the DependsOn re-check filters stale entries at the cost of a redundant check.
 func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
+	if be.stubValidation() {
+		return
+	}
 	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, _ accounts.StorageKey, _ state.ReadHeader) bool {
 		l := be.readerByAddr[a]
 		i, found := slices.BinarySearchFunc(l, taskIdx, cmpReaderTx)
@@ -2737,7 +2759,7 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 // on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
 // reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
-	if ws == nil {
+	if ws == nil || be.stubValidation() {
 		return
 	}
 	written := map[accounts.Address]uint16{}
@@ -2890,7 +2912,9 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 
 		// Flush the merged writes (including fee changes) so subsequent per-tx
 		// finalizations see the full post-tx state via the versionMap fallback chain.
-		be.versionMap.FlushWrites(merged, true)
+		if !be.stubWrites() {
+			be.versionMap.FlushWrites(merged, true)
+		}
 		be.markReadersDirty(tx, merged)
 	}
 
@@ -2992,7 +3016,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			if !tipWrites.IsEmpty() {
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
-				be.versionMap.FlushWrites(tipWrites, false)
+				if !be.stubWrites() {
+					be.versionMap.FlushWrites(tipWrites, false)
+				}
 				if ownedWrites != nil {
 					ownedWrites.MergeFrom(tipWrites)
 				} else {
@@ -3006,7 +3032,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		// only at the seal frontier, so no committed-dependent re-exec can downgrade a
 		// Done cell a reader already consumed, and a later write to a sealed cell trips
 		// assertUnsealed. System/init and block-end txs are seal-exempt (final already).
-		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() {
+		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && !be.stubWrites() {
 			be.versionMap.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
 			be.versionMap.SealUpTo(txVersion.TxIndex)
 		}
@@ -3128,6 +3154,9 @@ func (be *blockExecutor) checkWaitTarget(tx, target int) {
 // NEW write-set — NEW for added/revalued keys, OLD for dropped ones. oldWrites is
 // nil for a validation failure (no prior incarnation).
 func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites *state.WriteSet) {
+	if be.stubValidation() {
+		return
+	}
 	// be.tasks / status lists are keyed by task index; be.blockIO by block-level
 	// TxIndex. They differ by the block's leading system tx, so blockIO reads map
 	// through be.tasks[i].Task.Version().TxIndex.
@@ -3197,6 +3226,9 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
+	if be.stubValidation() {
+		return true
+	}
 	return be.versionMap.ValidateVersion(txIdx, be.blockIO,
 		func(rv, wv state.Version) state.VersionValidity {
 			if rv != wv {
@@ -3240,7 +3272,8 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				// continues on them (early break) but they stay revertible until the
 				// in-order seal promotes them to Done. System and block-end txs are
 				// seal-exempt and final now.
-				if txVersion.TxIndex < 0 || be.tasks[tx].Task.IsBlockEnd() {
+				if be.stubWrites() {
+				} else if txVersion.TxIndex < 0 || be.tasks[tx].Task.IsBlockEnd() {
 					be.versionMap.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
 				} else {
 					be.versionMap.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
