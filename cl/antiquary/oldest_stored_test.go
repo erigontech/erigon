@@ -236,3 +236,45 @@ func TestPartialStateCountsAsExistingData(t *testing.T) {
 		t.Fatalf("one state table holds data: action=%s err=%v", action, err)
 	}
 }
+
+func TestOldestStoredStateForkCoverage(t *testing.T) {
+	const start, fork, end = 20_000, 32_000, 40_000
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.GloasForkEpoch = fork / cfg.SlotsPerEpoch
+	for _, tc := range []struct {
+		name       string
+		to         uint64
+		gloasStart uint64
+		want       uint64
+	}{
+		{name: "pre-Gloas", to: fork, want: start},
+		{name: "spans Gloas", to: end, gloasStart: fork, want: start},
+		{name: "gap after Gloas", to: end, gloasStart: fork + 1000, want: fork + 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			dirs := datadir.New(t.TempDir())
+			types := snapshotsync.MakeCaplinStateSnapshotsTypes(nil, &cfg)
+			for table := range types.KeyValueGetters {
+				switch table {
+				case kv.Builders, kv.BuildersDump, kv.BuilderPendingWithdrawals, kv.BuilderPendingWithdrawalsDump,
+					kv.PayloadExpectedWithdrawals, kv.PayloadExpectedWithdrawalsDump, kv.ExecutionPayloadAvailabilityTable,
+					kv.BuilderPendingPaymentsTable, kv.LatestExecutionPayloadBidTable, kv.PtcWindowEpochTable:
+					if tc.gloasStart != 0 {
+						writeStateFixture(t, dirs.SnapCaplin, table, tc.gloasStart, tc.to, logger)
+					}
+				default:
+					writeStateFixture(t, dirs.SnapCaplin, table, start, tc.to, logger)
+				}
+			}
+			snapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+			t.Cleanup(snapshots.Close)
+			require.NoError(t, snapshots.OpenFolder())
+			stored, err := OldestStored(t.Context(), nil, nil, snapshots, nil, nil, &cfg)
+			require.NoError(t, err)
+			require.Equal(t, StoredSlot{Slot: tc.want, Holds: true}, stored.States)
+		})
+	}
+}

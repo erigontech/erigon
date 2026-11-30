@@ -120,6 +120,7 @@ var caplinRetentionFloorKinds = [...]clparams.CaplinFloorKind{
 	clparams.CaplinFloorDistance,
 	clparams.CaplinFloorSlot,
 	clparams.CaplinFloorAll,
+	clparams.CaplinFloorNone,
 }
 
 var caplinRetentionKey = []byte("CaplinRetention")

@@ -68,6 +68,7 @@ type CaplinConfig struct {
 	// Increase for DA oracle nodes or rollups that need longer history; decrease only if disk is constrained
 	// and spec compliance for column serving is not required.
 	ColumnKeepSlots uint64
+	archiveColumns  bool
 	// Network related config
 	NetworkId NetworkType
 	// DisableCheckpointSync is optional and is used to disable checkpoint sync used by default in the node
@@ -177,7 +178,11 @@ func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, current
 		}
 		return currentSlot - c.ColumnKeepSlots
 	}
-	return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	serveFloor := beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	if c.archiveColumns {
+		return min(c.BlobsArchiveFromSlot, serveFloor)
+	}
+	return serveFloor
 }
 
 type NetworkType int

@@ -301,6 +301,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	ethClock := eth_clock.NewEthereumClock(state.GenesisTime(), state.GenesisValidatorsRoot(), beaconConfig)
 
+	ctx, cn := context.WithCancel(ctx)
+	defer cn()
+
 	indexDB, blobStorage, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
@@ -323,9 +326,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if engineWithCfg, ok := engine.(*execution_client.ExecutionClientEngine); ok {
 		engineWithCfg.SetBeaconChainConfig(beaconConfig)
 	}
-
-	ctx, cn := context.WithCancel(ctx)
-	defer cn()
 
 	option := &option{}
 	for _, opt := range caplinOptions {
@@ -371,12 +371,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err := stateSnapshots.OpenFolder(); err != nil {
 		return err
 	}
-	oldestStored, err := antiquary.OldestStored(ctx, indexDB, csn, stateSnapshots, blobStorage, columnStorage)
+	oldestStored, err := antiquary.OldestStored(ctx, indexDB, csn, stateSnapshots, blobStorage, columnStorage, beaconConfig)
 	if err != nil {
 		return err
 	}
 	if err := resolveAndStoreRetention(ctx, indexDB, oldestStored, &config, beaconConfig, ethClock.GetCurrentSlot(), dirs, logger); err != nil {
-		indexDB.Close()
 		return err
 	}
 	if state != nil && state.Slot() == 0 {
@@ -744,20 +743,17 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		return err
 	}
 
-	inherited := storedFound && config.RetentionSource == clparams.CaplinRetentionSourceDefault
-	fieldsKept := false
+	inherited := storedFound && (config.RetentionSource == clparams.CaplinRetentionSourceDefault ||
+		config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact)
 	if config.RetentionSource == clparams.CaplinRetentionSourceNewFlags || inherited {
 		candidate := *config
 		if err := clparams.ApplyRetention(resolved, beaconConfig, &candidate); err != nil {
-			if !inherited {
-				return err
-			}
-			fieldsKept = true
-		} else if err := clparams.ApplyCaplinRetentionRestrictions(&candidate); err != nil {
 			return err
-		} else {
-			*config = candidate
 		}
+		if err := clparams.ApplyCaplinRetentionRestrictions(&candidate); err != nil {
+			return err
+		}
+		*config = candidate
 	}
 
 	if action == clparams.CaplinRetentionActionStore {
@@ -774,9 +770,6 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		"slots", floors.String(),
 		"source", config.RetentionSource.String(),
 		"action", action.String(),
-	}
-	if fieldsKept {
-		logArgs = append(logArgs, "fields", "kept parsed")
 	}
 	if config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact {
 		archive, err := clparams.CaplinRetention{Mode: clparams.CaplinPruneModeArchive}.Normalize(beaconConfig)

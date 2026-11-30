@@ -472,21 +472,22 @@ func TestCaplinRetentionFlagsRejectMixing(t *testing.T) {
 }
 
 func TestCaplinPruneFlagUsage(t *testing.T) {
-	for _, flag := range []struct {
-		name  string
-		usage string
-	}{
-		{name: CaplinPruneModeFlag.Name, usage: CaplinPruneModeFlag.Usage},
-		{name: CaplinPruneDistanceFlag.Name, usage: CaplinPruneDistanceFlag.Usage},
-		{name: CaplinPruneSidecarsFlag.Name, usage: CaplinPruneSidecarsFlag.Usage},
-		{name: CaplinPruneStatesFlag.Name, usage: CaplinPruneStatesFlag.Usage},
+	for _, flag := range []*cli.StringFlag{
+		&CaplinPruneModeFlag, &CaplinPruneDistanceFlag, &CaplinPruneSidecarsFlag, &CaplinPruneStatesFlag,
 	} {
-		usage := flag.name + ": " + flag.usage
-		require.Contains(t, usage, "all")
-		require.Contains(t, usage, "later version")
-		require.Contains(t, usage, "15,660,000")
-		require.Contains(t, usage, "12,460,000 / 15,390,000 / 15,527,424")
+		require.Contains(t, flag.Usage, "all", flag.Name)
+		require.Contains(t, flag.Usage, "later version", flag.Name)
+		if flag != &CaplinPruneModeFlag {
+			require.NotContains(t, flag.Usage, "alignment example", flag.Name)
+		}
 	}
+	require.Contains(t, CaplinPruneModeFlag.Usage, "distance all, sidecars 4,096, states 0 give floors 0 / 15,520,000 / 15,659,520")
+	target, err := clparams.ParseCaplinRetention("pruned", "all", "4096", "0")
+	require.NoError(t, err)
+	require.NoError(t, clparams.ApplyRetention(target, &clparams.MainnetBeaconConfig, &clparams.CaplinConfig{}))
+	floors, err := target.Floors(&clparams.MainnetBeaconConfig, 15_660_000)
+	require.NoError(t, err)
+	require.Equal(t, clparams.CaplinRetentionFloors{Sidecars: 15_520_000, States: 15_659_520}, floors)
 }
 
 func TestCaplinRetentionFlagsSkipUnknownNetwork(t *testing.T) {
@@ -698,12 +699,12 @@ func TestIgnoredRetentionKeepsDefaultRegime(t *testing.T) {
 			cmd := &cli.Command{Flags: []cli.Flag{&engine, &mode}, Action: func(_ context.Context, c *cli.Command) error {
 				cfg := ethconfig.Config{NetworkID: tc.id}
 				setCaplin(c, &cfg)
-				if cfg.CaplinConfig.RequestedRetention.Mode != clparams.CaplinPruneModeSpec {
-					t.Fatalf("ignored flag: source=%s mode=%s, want default/spec", cfg.CaplinConfig.RetentionSource, cfg.CaplinConfig.RequestedRetention.Mode)
-				}
+				require.NoError(t, applyCaplinRetentionFlags(c, &cfg))
+				require.Equal(t, clparams.CaplinRetentionSourceDefault, cfg.CaplinConfig.RetentionSource)
+				require.Equal(t, clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec}, cfg.CaplinConfig.RequestedRetention)
 				return nil
 			}}
-			args := []string{"erigon", "--caplin.prune.mode=pruned"}
+			args := []string{"erigon", "--caplin.prune.mode=archive"}
 			if tc.engine {
 				args = append(args, "--caplin.use-engine-api")
 			}

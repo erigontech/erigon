@@ -1083,20 +1083,20 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "Caplin retention mode: archive keeps all blocks, sidecars and states; spec uses the chain's block and sidecar serve windows and no state history; pruned accepts epoch counts or all, honors the minimum windows and all in this version, while minimal and tip are available in a later version; alignment example at head slot 15,660,000: distance 100,000, sidecars 8,192, states 4,096 give floors 12,460,000 / 15,390,000 / 15,527,424",
+		Usage: "Caplin retention mode: archive keeps all blocks, sidecars and states; spec uses the chain's block and sidecar serve windows and no state history; pruned accepts epoch counts or all, honors the minimum windows and all in this version, while minimal and tip are available in a later version; alignment example at mainnet head slot 15,660,000: distance all, sidecars 4,096, states 0 give floors 0 / 15,520,000 / 15,659,520",
 		Value: "spec",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
-		Usage: "block retention distance in epochs; the minimum is the chain's spec window (33024 / 4096 epochs on mainnet), or all; this version honors the minimum and all, while larger finite distances are available in a later version; alignment example at head slot 15,660,000: distance 100,000, sidecars 8,192, states 4,096 give floors 12,460,000 / 15,390,000 / 15,527,424",
+		Usage: "block retention distance in epochs; the minimum is the chain's spec window (33024 / 4096 epochs on mainnet), or all; this version honors the minimum and all, while larger finite distances are available in a later version",
 	}
 	CaplinPruneSidecarsFlag = cli.StringFlag{
 		Name:  "caplin.prune.sidecars",
-		Usage: "blob sidecar and data-column retention distance in epochs; the minimum is the chain's spec window (33024 / 4096 epochs on mainnet), or all; this version honors the minimum and all, and a distance above the minimum keeps data columns that long while blob sidecars keep the spec window; other finite sidecar distances are available in a later version; alignment example at head slot 15,660,000: distance 100,000, sidecars 8,192, states 4,096 give floors 12,460,000 / 15,390,000 / 15,527,424",
+		Usage: "blob sidecar and data-column retention distance in epochs; the minimum is the chain's spec window (33024 / 4096 epochs on mainnet), or all; this version honors the minimum and all, and a distance above the minimum keeps data columns that long while blob sidecars keep the spec window; other finite sidecar distances are available in a later version",
 	}
 	CaplinPruneStatesFlag = cli.StringFlag{
 		Name:  "caplin.prune.states",
-		Usage: "state retention distance in epochs; the minimum is 0 epochs, or all; this version honors 0 and all, while finite state distances are available in a later version; alignment example at head slot 15,660,000: distance 100,000, sidecars 8,192, states 4,096 give floors 12,460,000 / 15,390,000 / 15,527,424",
+		Usage: "state retention distance in epochs; the minimum is 0 epochs, or all; this version honors 0 and all, while finite state distances are available in a later version",
 	}
 	CaplinArchiveStatesFlag = cli.BoolFlag{
 		Name:  "caplin.states-archive",
