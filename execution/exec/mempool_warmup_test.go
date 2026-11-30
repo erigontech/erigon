@@ -220,11 +220,17 @@ type mempoolWarmupReadDB struct {
 	domain  kv.Domain
 	onRead  func([]byte, kv.GetLatestOptions)
 	readErr error
+	errKey  []byte // when set, readErr applies only to this key
 	headErr error
 	open    atomic.Int64
+	maxTxs  int64 // when set, later read transactions fail with kv.ErrReadTxLimitExceeded
+	begun   atomic.Int64
 }
 
 func (db *mempoolWarmupReadDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if db.maxTxs > 0 && db.begun.Add(1) > db.maxTxs {
+		return nil, kv.ErrReadTxLimitExceeded
+	}
 	return db.wrap(db.TemporalRoDB.BeginTemporalRo(ctx))
 }
 
@@ -257,7 +263,7 @@ func (tx *mempoolWarmupReadTx) GetOne(table string, key []byte) ([]byte, error) 
 func (tx *mempoolWarmupReadTx) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	if domain == tx.db.domain {
 		tx.db.onRead(key, opts)
-		if tx.db.readErr != nil {
+		if tx.db.readErr != nil && (tx.db.errKey == nil || bytes.Equal(key, tx.db.errKey)) {
 			return nil, 0, tx.db.readErr
 		}
 	}
@@ -598,6 +604,26 @@ func TestMempoolWarmupRetriesAfterStateReadError(t *testing.T) {
 	require.ErrorIs(t, err, readErr)
 	require.Zero(t, tracked.open.Load())
 	require.False(t, seen.Contains(txn.Hash()), "a read error must leave the transaction eligible for the next round")
+}
+
+func TestMempoolWarmupKeepsFinishedTransactionsAfterReadError(t *testing.T) {
+	db, _, head, from, _ := newMempoolWarmupTestState(t)
+	failing := common.Address{18: 0xff}
+	readErr := errors.New("state read error")
+	// One read transaction makes one worker run the txns in order.
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.AccountsDomain, onRead: func([]byte, kv.GetLatestOptions) {}, readErr: readErr, errKey: failing[:], maxTxs: 1}
+	var txns types.Transactions
+	for i, to := range []common.Address{{18: 1}, {18: 2}, failing} {
+		txn := types.NewTransaction(uint64(i), to, new(uint256.Int), 21_000, uint256.NewInt(1), nil)
+		txn.SetSender(accounts.InternAddress(from))
+		txns = append(txns, txn)
+	}
+	seen := mapset.NewSet[[32]byte]()
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, new(mempoolWarmupStats))
+	require.ErrorIs(t, err, readErr)
+	require.True(t, seen.Contains(txns[0].Hash()), "a finished transaction must not run again")
+	require.True(t, seen.Contains(txns[1].Hash()), "a finished transaction must not run again")
+	require.False(t, seen.Contains(txns[2].Hash()), "the failed transaction must stay eligible for the next round")
 }
 
 func TestMempoolWarmupRetriesAfterHeadReadError(t *testing.T) {
