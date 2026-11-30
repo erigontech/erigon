@@ -412,7 +412,7 @@ func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, ba
 			return nil
 		}
 
-		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, proposedHead)
+		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, bad.Number, proposedHead)
 		if err != nil {
 			return err
 		}
@@ -448,11 +448,26 @@ func (pe *PipelineExecutor) resetCanonicalToCheckpoint(ctx context.Context, tx k
 	return head, rawdb.WriteHeadHeaderHash(tx, head)
 }
 
-func (pe *PipelineExecutor) preservesAcceptedChain(ctx context.Context, tx kv.Tx, finish uint64, proposedHead common.Hash) (bool, error) {
+func (pe *PipelineExecutor) preservesAcceptedChain(ctx context.Context, tx kv.Tx, finish, rejectedHeight uint64, proposedHead common.Hash) (bool, error) {
 	accepted := rawdb.ReadForkchoiceHead(tx)
 	if accepted == (common.Hash{}) {
-		// Before the first accepted forkchoice, a live request can identify its
-		// own persisted proposal. Startup has no such request.
+		if proposedHead == (common.Hash{}) {
+			// On restart, infer a first proposal only if all accepted forkchoice markers
+			// are absent. Catch-up commits the proposed header head and Headers progress
+			// together, even before execution reaches that head.
+			markers, err := tx.Count(kv.LastForkchoice)
+			if err != nil || markers != 0 {
+				return false, err
+			}
+			headers, err := stages.GetStageProgress(tx, stages.Headers)
+			if err != nil || headers < rejectedHeight {
+				return false, err
+			}
+			proposedHead, err = rawdb.ReadCanonicalHash(tx, headers)
+			if err != nil {
+				return false, err
+			}
+		}
 		return proposedHead != (common.Hash{}) && rawdb.ReadHeadHeaderHash(tx) == proposedHead, nil
 	}
 	number, err := pe.blockReader.HeaderNumber(ctx, tx, accepted)

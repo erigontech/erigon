@@ -93,7 +93,10 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		accepted        common.Hash
+		finalized       common.Hash
 		rejected        *types.Header
+		headHeader      common.Hash
+		headersThrough  uint64
 		frozenThrough   uint64
 		executedThrough uint64
 		wantDiscard     bool
@@ -123,8 +126,24 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 			frozenThrough: 0, executedThrough: 2, wantDiscard: false,
 		},
 		{
-			name: "unknown_accepted_head", accepted: common.Hash{}, rejected: tip,
-			frozenThrough: 0, executedThrough: 1, wantDiscard: false,
+			name: "first_forkchoice_at_header_tip", rejected: tip,
+			headHeader: tip.Hash(), headersThrough: tip.Number.Uint64(), executedThrough: 1, wantDiscard: true,
+		},
+		{
+			name: "header_head_below_rejection", rejected: tip,
+			headHeader: next.Hash(), headersThrough: next.Number.Uint64(), executedThrough: 1, wantDiscard: false,
+		},
+		{
+			name: "noncanonical_header_head", rejected: tip,
+			headHeader: sideTip.Hash(), headersThrough: tip.Number.Uint64(), executedThrough: 1, wantDiscard: false,
+		},
+		{
+			name: "missing_header_head", rejected: tip,
+			headersThrough: tip.Number.Uint64() + 1, executedThrough: 1, wantDiscard: false,
+		},
+		{
+			name: "finalized_without_accepted_head", finalized: tip.Hash(), rejected: tip,
+			headHeader: tip.Hash(), headersThrough: tip.Number.Uint64(), executedThrough: 1, wantDiscard: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,7 +156,16 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 				for _, header := range []*types.Header{genesis, checkpoint, next, tip} {
 					require.NoError(t, rawdb.WriteCanonicalHash(tx, header.Hash(), header.Number.Uint64()))
 				}
-				rawdb.WriteForkchoiceHead(tx, tc.accepted)
+				if tc.accepted != (common.Hash{}) {
+					rawdb.WriteForkchoiceHead(tx, tc.accepted)
+				}
+				if tc.finalized != (common.Hash{}) {
+					rawdb.WriteForkchoiceFinalized(tx, tc.finalized)
+				}
+				if tc.headHeader != (common.Hash{}) {
+					require.NoError(t, rawdb.WriteHeadHeaderHash(tx, tc.headHeader))
+				}
+				require.NoError(t, stages.SaveStageProgress(tx, stages.Headers, tc.headersThrough))
 				require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, tc.executedThrough))
 				return stages.SaveStageProgress(tx, stages.Finish, checkpoint.Number.Uint64())
 			}))
@@ -155,6 +183,7 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, wantTip, canonical)
 				require.Equal(t, tc.accepted, rawdb.ReadForkchoiceHead(tx))
+				require.Equal(t, tc.finalized, rawdb.ReadForkchoiceFinalized(tx))
 				return nil
 			}))
 		})

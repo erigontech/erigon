@@ -103,7 +103,7 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 	result := rejectForkchoice(t, eat, slices.Concat(blocks[:firstInvalid], rejected))
 	require.Nil(t, result.LatestValidHash)
 
-	assertCheckpoint := func(t *testing.T, node engineapitester.EngineApiTester) uint64 {
+	assertCheckpoint := func(t *testing.T, node engineapitester.EngineApiTester, wantForkchoice execmodule.ForkChoiceState) uint64 {
 		t.Helper()
 		var committed uint64
 		require.NoError(t, node.ChainDB.View(ctx, func(tx kv.Tx) error {
@@ -130,10 +130,10 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 		}))
 		forkchoice, err := node.ExecutionModule.GetForkChoice(ctx)
 		require.NoError(t, err)
-		require.Equal(t, lastAccepted, forkchoice, "rejecting a forkchoice must preserve the last accepted head, safe and finalized blocks")
+		require.Equal(t, wantForkchoice, forkchoice, "rejecting a forkchoice must preserve the last accepted head, safe and finalized blocks")
 		return committed
 	}
-	committed := assertCheckpoint(t, eat)
+	committed := assertCheckpoint(t, eat, lastAccepted)
 	require.Less(t, committed, badParent.NumberU64()-1, "the failing cycle must also contain a valid block")
 
 	require.NoError(t, eat.Close())
@@ -180,7 +180,7 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 
 	t.Run("restart_after_rejection", func(t *testing.T) {
 		node := restart(t, args.DataDir)
-		require.Equal(t, committed, assertCheckpoint(t, node))
+		require.Equal(t, committed, assertCheckpoint(t, node, lastAccepted))
 		require.NoError(t, node.MockCl.UpdateForkChoice(ctx, payloads[committed-1]))
 		resumeValidChain(t, node)
 	})
@@ -201,24 +201,27 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 		require.Equal(t, blocks[committed-1].Hash(), *status.LatestValidHash)
 	})
 
-	t.Run("interrupted_before_rejection", func(t *testing.T) {
+	for i, block := range rejected {
+		data, err := rlp.EncodeToBytes(block)
+		require.NoError(t, err)
+		downloaded[firstInvalid+i].RLP = data
+	}
+	testInterruptedCatchup := func(t *testing.T, acceptedChain []*engineapitester.MockClPayload, wantForkchoice execmodule.ForkChoiceState) {
+		t.Helper()
 		if testing.Short() {
 			t.Skip("subprocess crash recovery")
 		}
 		dir := newSmallStepDataDir(t)
-		for i, block := range rejected {
-			data, err := rlp.EncodeToBytes(block)
-			require.NoError(t, err)
-			downloaded[firstInvalid+i].RLP = data
-		}
 		killAtUnwindBoundary(t, crashRecoveryRequest{
 			Genesis: genesis, CoinbaseKey: crypto.FromECDSA(key), DataDir: dir,
 			Point: execmodule.StateTransitionFCUCatchupCommitComplete, CatchupCycle: 1,
-			Canonical: []*engineapitester.MockClPayload{empty, acceptedTip}, Downloaded: downloaded[1:],
+			Canonical: acceptedChain, Downloaded: downloaded,
 		})
 		var interruptedAt uint64
 		inspectCrashRecoveryDataDir(t, dir, func(db kv.TemporalRoDB) {
 			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+				require.Equal(t, wantForkchoice.HeadHash, rawdb.ReadForkchoiceHead(tx))
+				require.Equal(t, rejected[len(rejected)-1].Hash(), rawdb.ReadHeadHeaderHash(tx))
 				for _, block := range rejected {
 					canonical, err := rawdb.ReadCanonicalHash(tx, block.NumberU64())
 					require.NoError(t, err)
@@ -229,7 +232,13 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 			}))
 		})
 		node := restart(t, dir)
-		require.Greater(t, assertCheckpoint(t, node), interruptedAt, "startup must keep the cycles it committed before finding the invalid block")
+		require.Greater(t, assertCheckpoint(t, node, wantForkchoice), interruptedAt, "startup must keep the cycles it committed before finding the invalid block")
 		resumeValidChain(t, node)
+	}
+	t.Run("interrupted_before_rejection", func(t *testing.T) {
+		testInterruptedCatchup(t, []*engineapitester.MockClPayload{empty, acceptedTip}, lastAccepted)
+	})
+	t.Run("interrupted_first_forkchoice", func(t *testing.T) {
+		testInterruptedCatchup(t, nil, execmodule.ForkChoiceState{})
 	})
 }
