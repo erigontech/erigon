@@ -27,11 +27,27 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+func TestPruneBeaconBlocksCountsEveryBatch(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot := range uint64(4) {
+			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, common.Hash{1}), []byte{1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	pruned, err := pruneBeaconBlocksAndWriteProgress(t.Context(), db, 3, 2, 2)
+	require.NoError(t, err)
+	require.Equal(t, 3, pruned)
+}
 
 func TestCaplinBlockRetireRangeSafetyMarginBoundary(t *testing.T) {
 	for _, test := range []struct {

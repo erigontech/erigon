@@ -18,7 +18,6 @@ package antiquary
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -124,17 +123,9 @@ func (s *Antiquary) floorStatePruneMarkers(ctx context.Context, replayFrom uint6
 // batchLimit-sized transactions with the per-table marker persisted in the same
 // transaction. ctx is checked only between transactions; on expiry the current
 // table index is returned as nextStartIdx so the next call resumes there.
-func pruneStateTables(ctx context.Context, db kv.RwDB, tables []string, boundaryFn func(table string) uint64, startIdx, batchLimit int, logger log.Logger) (int, error) {
-	next, _, err := pruneStateTablesWithProgress(ctx, db, tables, boundaryFn, startIdx, batchLimit, logger)
-	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		err = nil
-	}
-	return next, err
-}
-
-func pruneStateTablesWithProgress(ctx context.Context, db kv.RwDB, tables []string, boundaryFn func(table string) uint64, startIdx, batchLimit int, logger log.Logger) (nextStartIdx int, changed bool, err error) {
+func pruneStateTables(ctx context.Context, db kv.RwDB, tables []string, boundaryFn func(table string) uint64, startIdx, batchLimit int, logger log.Logger) (nextStartIdx int, err error) {
 	if len(tables) == 0 {
-		return 0, false, nil
+		return 0, nil
 	}
 	if startIdx < 0 || startIdx >= len(tables) {
 		startIdx = 0
@@ -143,7 +134,7 @@ func pruneStateTablesWithProgress(ctx context.Context, db kv.RwDB, tables []stri
 		idx := (startIdx + i) % len(tables)
 		table := tables[idx]
 		if ctx.Err() != nil {
-			return idx, false, ctx.Err()
+			return idx, nil
 		}
 		boundary := boundaryFn(table)
 		if boundary == 0 {
@@ -156,9 +147,9 @@ func pruneStateTablesWithProgress(ctx context.Context, db kv.RwDB, tables []stri
 			return err
 		}); err != nil {
 			if ctx.Err() != nil {
-				return idx, false, ctx.Err()
+				return idx, nil
 			}
-			return idx, false, err
+			return idx, err
 		}
 		if marker >= boundary {
 			continue
@@ -169,20 +160,19 @@ func pruneStateTablesWithProgress(ctx context.Context, db kv.RwDB, tables []stri
 			deleted, newMarker, err := pruneStateBatch(ctx, db, table, marker, boundary, batchLimit, logger)
 			if err != nil {
 				if ctx.Err() != nil {
-					return idx, changed, ctx.Err()
+					return idx, nil
 				}
-				return idx, changed, err
+				return idx, err
 			}
-			changed = changed || marker != newMarker
 			totalDeleted += deleted
 			marker = newMarker
 			if marker < boundary && ctx.Err() != nil {
-				return idx, changed, ctx.Err()
+				return idx, nil
 			}
 		}
 		logger.Info("[Antiquary] Pruned state table to boundary", "table", table, "from", pruneFrom, "boundary", boundary, "deleted", totalDeleted)
 	}
-	return startIdx, changed, nil
+	return startIdx, nil
 }
 
 func pruneStateBatch(ctx context.Context, db kv.RwDB, table string, marker, boundary uint64, batchLimit int, logger log.Logger) (deleted int, newMarker uint64, err error) {

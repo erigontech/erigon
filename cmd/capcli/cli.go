@@ -469,58 +469,83 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	return checkSnapshots(ctx, db, csn)
 }
 
+var errGenesisHeaderMissing = errors.New("genesis header is nil")
+
 func checkSnapshots(ctx context.Context, db kv.RoDB, csn *freezeblocks.CaplinSnapshots) error {
-	var to uint64
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	to, err = beacon_indicies.ReadHighestFinalized(tx)
+	to, err := beacon_indicies.ReadHighestFinalized(tx)
 	if err != nil {
 		return err
 	}
 	to = (to / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
-
-	genesisHeader, _, _, err := csn.ReadHeader(0, nil)
-	if err != nil {
-		return err
-	}
-
-	if genesisHeader == nil {
+	err = checkSnapshotHeaders(ctx, csn, 0, max(1, to), nil)
+	if errors.Is(err, errGenesisHeaderMissing) {
 		log.Warn("beaconIndices up to", "block", to, "caplinSnapIndexMax", csn.IndicesMax())
-		return errors.New("genesis header is nil")
 	}
-	previousBlockRoot, err := genesisHeader.Header.HashSSZ()
+	return err
+}
+
+func checkSnapshotHeaders(ctx context.Context, csn *freezeblocks.CaplinSnapshots, from, to uint64, index kv.Tx) error {
+	previousBlockRoot, err := frozenBlockRootBefore(ctx, csn, from)
 	if err != nil {
 		return err
 	}
-	previousBlockSlot := genesisHeader.Header.Slot
-	for i := uint64(1); i < to; i++ {
-		if min(0, i-320) > previousBlockSlot {
-			return fmt.Errorf("snapshot %d has invalid slot", i)
+	for slot := from; slot < to; slot++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		// Checking of snapshots is a chain contiguity problem
-		currentHeader, _, _, err := csn.ReadHeader(i, nil)
+		header, _, _, err := csn.ReadHeader(slot, nil)
 		if err != nil {
 			return err
 		}
-		if currentHeader == nil {
-			continue
+		var root common.Hash
+		if header != nil {
+			if slot != 0 && header.Header.ParentRoot != previousBlockRoot {
+				return fmt.Errorf("snapshot %d has invalid parent root", slot)
+			}
+			root, err = header.Header.HashSSZ()
+			if err != nil {
+				return err
+			}
+			previousBlockRoot = root
+		} else if slot == 0 {
+			return errGenesisHeaderMissing
 		}
-		if currentHeader.Header.ParentRoot != previousBlockRoot {
-			return fmt.Errorf("snapshot %d has invalid parent root", i)
+		if index != nil {
+			canonical, err := beacon_indicies.ReadCanonicalBlockRoot(index, slot)
+			if err != nil {
+				return err
+			}
+			if root != canonical {
+				return fmt.Errorf("snapshot %d does not match the canonical index", slot)
+			}
 		}
-		previousBlockRoot, err = currentHeader.Header.HashSSZ()
-		if err != nil {
-			return err
-		}
-		previousBlockSlot = currentHeader.Header.Slot
-		if i%2000 == 0 {
-			log.Info("Successfully checked", "slot", i)
+		if header != nil && slot != 0 && slot%2000 == 0 {
+			log.Info("Successfully checked", "slot", slot)
 		}
 	}
 	return nil
+}
+
+func frozenBlockRootBefore(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, slot uint64) (common.Hash, error) {
+	for slot > 0 {
+		if err := ctx.Err(); err != nil {
+			return common.Hash{}, err
+		}
+		slot--
+		header, _, _, err := snapshots.ReadHeader(slot, nil)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if header != nil {
+			return header.Header.HashSSZ()
+		}
+	}
+	return common.Hash{}, nil
 }
 
 type LoopSnapshots struct {
@@ -1350,14 +1375,17 @@ func (c *CheckBlobsSnapshots) Run(ctx context.Context) error {
 }
 
 func checkBlobsSnapshots(ctx context.Context, db kv.RoDB, blobStorage blob_storage.BlobStorage, csn *freezeblocks.CaplinSnapshots, beaconConfig *clparams.BeaconChainConfig) error {
+	from := beaconConfig.SlotsPerEpoch*beaconConfig.DenebForkEpoch + 1
+	return checkBlobSnapshotRange(ctx, db, blobStorage, csn, from, csn.FrozenBlobs())
+}
+
+func checkBlobSnapshotRange(ctx context.Context, db kv.RoDB, blobStorage blob_storage.BlobStorage, csn *freezeblocks.CaplinSnapshots, from, to uint64) error {
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	to := csn.FrozenBlobs()
-
-	for i := beaconConfig.SlotsPerEpoch*beaconConfig.DenebForkEpoch + 1; i < to; i++ {
+	for i := from; i < to; i++ {
 		sds, err := csn.ReadBlobSidecars(i)
 		if err != nil {
 			return err

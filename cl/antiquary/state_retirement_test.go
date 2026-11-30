@@ -18,7 +18,6 @@ package antiquary
 
 import (
 	"context"
-	"errors"
 	"os"
 	"testing"
 
@@ -79,7 +78,7 @@ func TestRetireCaplinStateCapsPruneAtProgress(t *testing.T) {
 		return nil
 	}))
 
-	_, err := RetireCaplinState(ctx, db, stateSnapshots, 25_000, 0, dirs, 1, log.New(), StateRetireHooks{})
+	_, err := PruneCaplinStateTables(ctx, db, stateSnapshots, 25_000, log.New())
 	require.NoError(t, err)
 	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
 		below, err := tx.GetOne(kv.PendingDepositsDump, base_encoding.Encode64ToBytes4(10_000))
@@ -118,7 +117,7 @@ func TestNodeStateDumpBelowMarginKeepsRows(t *testing.T) {
 	require.Equal(t, []uint64{10}, tableSlots(t, db, kv.PendingDepositsDump), "no dump is due, so the node must not start another prune pass")
 }
 
-func TestRetireStateRetriesOverlapWithoutDump(t *testing.T) {
+func TestRetireCaplinStateLeavesPruneAndOverlapToCaller(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	seedStateSlots(t, db, kv.StateEvents, []uint64{10})
@@ -132,21 +131,23 @@ func TestRetireStateRetriesOverlapWithoutDump(t *testing.T) {
 	sn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, log.New())
 	defer sn.Close()
 	require.NoError(t, sn.OpenFolder())
-	fault := errors.New("stop after prune")
-	hooks := StateRetireHooks{Prune: func(ctx context.Context, progress uint64) error {
-		_, err := pruneCaplinStateTablesChanged(ctx, db, sn, progress, log.New())
-		require.NoError(t, err)
-		return fault
-	}}
-	_, err := RetireCaplinState(t.Context(), db, sn, 120_000, 0, dirs, 1, log.New(), hooks)
-	require.ErrorIs(t, err, fault)
+	result, err := RetireCaplinState(t.Context(), sn, 120_000, 0, dirs, 1, log.New())
+	require.NoError(t, err)
+	require.Equal(t, uint64(50_000), result.To)
+	require.FileExists(t, sub)
+	require.Equal(t, []uint64{10}, tableSlots(t, db, kv.StateEvents))
+	deleted, err := PruneCaplinStateTables(t.Context(), db, sn, 120_000, log.New())
+	require.NoError(t, err)
+	require.True(t, deleted)
 	require.Empty(t, tableSlots(t, db, kv.StateEvents))
 	value, err := sn.Get(kv.StateEvents, 10)
 	require.NoError(t, err)
 	require.Equal(t, []byte{1}, value)
 	require.NoError(t, sn.OpenFolder())
-	_, err = RetireCaplinState(t.Context(), db, sn, 120_000, 0, dirs, 1, log.New(), StateRetireHooks{})
+	result, err = RetireCaplinState(t.Context(), sn, 120_000, 0, dirs, 1, log.New())
 	require.NoError(t, err)
+	require.Zero(t, result.To)
+	require.NoError(t, sn.RemoveOverlaps(nil))
 	_, err = os.Stat(sub)
-	require.ErrorIs(t, err, os.ErrNotExist, "retire left the covered state segment on disk")
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
