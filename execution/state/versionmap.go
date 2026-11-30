@@ -1558,7 +1558,7 @@ func flushAllNoOp(e *AddressEntry, writes *WriteSet, addr accounts.Address, flag
 }
 
 // StpxX2 names the part a bound probe changes: val, fee, hnd (stagedsync), spn (FlushWrites takes the entry lock without parking). Probe only.
-var StpxX2 = dbg.EnvString("STPX_X2", "wrk")
+var StpxX2 = dbg.EnvString("STPX_X2", "apw")
 
 // FlushWrites routes a tx's typed write collections into the version map. Each
 // cell is positioned by the write's (txIndex, incarnation), so the loop order is irrelevant.
