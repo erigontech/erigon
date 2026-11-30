@@ -165,6 +165,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 			return nil, err
 		}
 		unpublished = err != nil
+		headErr := err
 		if !matched {
 			s, err := a.forkchoiceStateAtBlockSlot(blockId, blockRoot, slot)
 			if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
@@ -172,7 +173,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 			}
 			if s == nil {
 				if unpublished {
-					return nil, err
+					return nil, headErr
 				}
 				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
 			}
