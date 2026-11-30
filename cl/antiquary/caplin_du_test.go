@@ -19,6 +19,7 @@ package antiquary
 import (
 	"bytes"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -142,7 +144,160 @@ func TestCollectCaplinDuEmpty(t *testing.T) {
 	require.Zero(t, result.HeadSlot)
 	for _, row := range result.Rows {
 		require.Zero(t, row.Bytes, row.Family, row.Tier)
+		require.False(t, row.HasData, row.Family, row.Tier)
 	}
+}
+
+func TestDuCanonicalSlotZero(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{1})
+	}))
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: db})
+	require.NoError(t, err)
+	require.True(t, result.Rows[1].HasData)
+	require.Zero(t, result.Rows[1].ToSlot)
+}
+
+func TestDuEmptyDBFilesDoNotImplyData(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	indexDB := openCaplinDuDB(t, dirs.CaplinIndexing)
+	defer indexDB.Close()
+	blobIndexDir := filepath.Join(dirs.CaplinBlobs, "chaindata")
+	blobIndexDB := openCaplinDuDB(t, blobIndexDir)
+	defer blobIndexDB.Close()
+	blobIndexFile, err := os.Stat(filepath.Join(blobIndexDir, "mdbx.dat"))
+	require.NoError(t, err)
+	require.Positive(t, blobIndexFile.Size())
+
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: indexDB})
+	require.NoError(t, err)
+	require.Positive(t, result.MDBX.Bytes)
+	require.Equal(t, result.MDBX.Bytes+uint64(blobIndexFile.Size()), result.TotalBytes)
+	require.False(t, result.HasData())
+}
+
+func TestDuTotalCountsLocalStores(t *testing.T) {
+	for _, name := range []string{"blob index", "latest", "history", "genesis"} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			switch name {
+			case "blob index":
+				writeCaplinDuFile(t, filepath.Join(dirs.CaplinBlobs, "chaindata"), "mdbx.dat", 11)
+				writeCaplinDuFile(t, filepath.Join(dirs.CaplinBlobs, "chaindata"), "mdbx.lck", 5)
+			case "latest":
+				writeCaplinDuFile(t, dirs.CaplinLatest, clparams.LatestFinalizedStateFileName, 11)
+			case "history":
+				writeCaplinDuFile(t, filepath.Join(dirs.CaplinHistory, "nested"), "blocks", 11)
+			case "genesis":
+				writeCaplinDuFile(t, dirs.CaplinGenesis, "genesis_state.ssz_snappy", 11)
+			}
+			result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs})
+			require.NoError(t, err)
+			require.Equal(t, uint64(11), result.TotalBytes)
+			require.Equal(t, name != "blob index", result.HasData())
+		})
+	}
+}
+
+type caplinDuTestEntry struct {
+	fs.DirEntry
+	path string
+}
+
+func (entry caplinDuTestEntry) Info() (fs.FileInfo, error) {
+	return os.Lstat(entry.path)
+}
+
+func TestDuSegmentRemovedDuringScan(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	removed := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	kept := snaptype.BeaconBlocks.FileName(version.V1_1, 100, 200)
+	writeCaplinDuFile(t, dirs.Snap, removed, 11)
+	writeCaplinDuFile(t, dirs.Snap, kept, 17)
+	files, err := collectCaplinDuFiles(dirs, func(snapDir string) ([]fs.DirEntry, error) {
+		entries, err := os.ReadDir(snapDir)
+		for i, entry := range entries {
+			if entry.Name() == removed {
+				path := filepath.Join(snapDir, removed)
+				require.NoError(t, dir.RemoveFile(path))
+				entries[i] = caplinDuTestEntry{entry, path}
+			}
+		}
+		return entries, err
+	})
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, kept, files[0].item.Name)
+}
+
+func TestDuBucketPrunedDuringScan(t *testing.T) {
+	t.Run("bucket removed", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "1")
+		bytes, files, err := caplinDuDirectoryStats(root, filepath.WalkDir, true)
+		require.NoError(t, err)
+		require.Zero(t, bytes)
+		require.Zero(t, files)
+	})
+	t.Run("entries removed", func(t *testing.T) {
+		root := t.TempDir()
+		writeCaplinDuFile(t, root, "a-removed", 11)
+		writeCaplinDuFile(t, filepath.Join(root, "b-removed"), "sidecar", 17)
+		writeCaplinDuFile(t, root, "c-kept", 23)
+		bytes, files, err := caplinDuDirectoryStats(root, func(root string, visit fs.WalkDirFunc) error {
+			return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+				if err == nil && strings.HasSuffix(entry.Name(), "-removed") {
+					require.NoError(t, dir.RemoveAll(path))
+					entry = caplinDuTestEntry{entry, path}
+				}
+				return visit(path, entry, err)
+			})
+		}, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, files)
+		require.Equal(t, uint64(23), bytes)
+	})
+}
+
+func TestDuUnavailableManifest(t *testing.T) {
+	for _, name := range []string{"mainnet", "custom"} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			writeCaplinDuFile(t, dirs.Snap, snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100), 11)
+			result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{
+				Chain: name, Dirs: dirs, BeaconConfig: &clparams.MainnetBeaconConfig,
+			})
+			require.NoError(t, err)
+			require.True(t, result.EstimatesUnavailable)
+			require.Empty(t, result.Estimates)
+			require.Equal(t, uint64(11), result.TotalBytes)
+		})
+	}
+}
+
+func TestDuNonSchemaTableSize(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	const table = "ExtraIndex"
+	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{table: {}} }).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(table, []byte{1}, make([]byte, 64<<10))
+	}))
+	var size uint64
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		size, err = tx.BucketSize(table)
+		return err
+	}))
+	db.Close()
+	indexDB, err := OpenCaplinDuIndexDB(t.Context(), dirs.CaplinIndexing, log.New())
+	require.NoError(t, err)
+	defer indexDB.Close()
+	result, err := CollectCaplinDu(t.Context(), CaplinDuRequest{Dirs: dirs, IndexDB: indexDB})
+	require.NoError(t, err)
+	require.Equal(t, []CaplinDuTable{{Name: table, Bytes: size}}, result.MDBX.Tables)
 }
 
 func TestFormatCaplinDu(t *testing.T) {

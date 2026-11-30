@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -60,6 +61,14 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+func TestSegHelpDescribesDu(t *testing.T) {
+	var output bytes.Buffer
+	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &output, ErrWriter: &output}
+	require.NoError(t, app.Run(t.Context(), []string{"capcli", "seg", "--help"}))
+	require.Contains(t, output.String(), "Use du to show the size of local Caplin snapshots, hot stores, and the Caplin index.")
+	require.Contains(t, output.String(), "capcli seg - show Caplin disk usage")
+}
 
 func TestSegDuCommand(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
@@ -152,15 +161,7 @@ func TestDuOlderCaplinSchema(t *testing.T) {
 
 func TestDuDatadirChain(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	el := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	require.NoError(t, el.Update(t.Context(), func(tx kv.RwTx) error {
-		hash := common.Hash{1}
-		if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
-			return err
-		}
-		return rawdb.WriteChainConfig(tx, hash, &chain.Config{ChainName: "gnosis", ChainID: uint256.NewInt(100)})
-	}))
-	el.Close()
+	writeSegDuChain(t, dirs, "gnosis", 100, false)
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -1367,4 +1368,89 @@ func TestRetireReportsBlobPruneError(t *testing.T) {
 	reader := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
 	result, err := antiquary.RetireBlobSidecars(t.Context(), db, failSidecarPrune{store, fault}, sn, reader, cfg, dirs, sn.Salt, log.New(), antiquary.BlobRetireHooks{})
 	require.ErrorIs(t, err, fault, "reported retirement through %d despite the hot prune failure", result.To)
+}
+
+func writeSegDuChain(t *testing.T, dirs datadir.Dirs, name string, id uint64, olderSchema bool) {
+	t.Helper()
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata)
+	if olderSchema {
+		opts = opts.WithTableCfg(func(tables kv.TableCfg) kv.TableCfg {
+			return kv.TableCfg{kv.HeaderCanonical: tables[kv.HeaderCanonical], kv.ConfigTable: tables[kv.ConfigTable]}
+		})
+	}
+	db := opts.MustOpen()
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		hash := common.Hash{1}
+		if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, hash, &chain.Config{ChainName: name, ChainID: uint256.NewInt(id)})
+	}))
+}
+
+func TestDuOlderExecutionSchema(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeSegDuChain(t, dirs, "gnosis", 100, true)
+	output, err := runSegDu(t, dirs.DataDir)
+	require.NoError(t, err)
+	require.Contains(t, string(output), "chain gnosis")
+}
+
+func TestDuHotFilesWithEmptyIndex(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	db.Close()
+	bucket := filepath.Join(dirs.CaplinBlobs, "1")
+	require.NoError(t, os.Mkdir(bucket, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bucket, "blob"), []byte("blob"), 0o600))
+	_, err = runSegDu(t, dirs.DataDir)
+	require.ErrorContains(t, err, "caplin data found but chain is unknown; pass --chain")
+}
+
+func TestDuEmptyNonSchemaTable(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{"ExtraIndex": {}} }).MustOpen()
+	db.Close()
+	output, err := runSegDu(t, dirs.DataDir)
+	require.NoError(t, err)
+	require.Contains(t, string(output), "chain unknown")
+}
+
+func TestDuUnknownManifestChain(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	configDir := filepath.Join(dirs.DataDir, "dev-beacon")
+	require.NoError(t, os.Mkdir(configDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte("CONFIG_NAME: local\n"), 0o600))
+	output, err := runSegDu(t, dirs.DataDir, "--chain", "dev")
+	require.NoError(t, err)
+	require.Contains(t, string(output), "estimated size per regime unavailable")
+}
+
+func TestDuUnresolvedBeaconConfig(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeSegDuChain(t, dirs, "custom", 424242, false)
+	name := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("block"), 0o600))
+	output, err := runSegDu(t, dirs.DataDir, "--json")
+	require.NoError(t, err)
+	var result antiquary.CaplinDuResult
+	require.NoError(t, json.Unmarshal(output, &result))
+	require.Equal(t, "custom", result.Chain)
+	require.Equal(t, uint64(5), result.TotalBytes)
+	require.Nil(t, result.Floors)
+	require.True(t, result.EstimatesUnavailable)
+}
+
+func TestDuChainStatError(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	path := filepath.Join(dirs.Chaindata, "mdbx.dat")
+	require.NoError(t, os.MkdirAll(dirs.Chaindata, 0o755))
+	require.NoError(t, os.Symlink("mdbx.dat", path))
+	_, err := runSegDu(t, dirs.DataDir)
+	var statErr *fs.PathError
+	require.ErrorAs(t, err, &statErr)
+	require.Equal(t, path, statErr.Path)
 }

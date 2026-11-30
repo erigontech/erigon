@@ -3895,56 +3895,14 @@ func duCaplinBytes(files []duFileInfo) int64 {
 	return total
 }
 
-func duCaplinDataPresent(dirs datadir.Dirs, files []duFileInfo) bool {
-	if duCaplinBytes(files) > 0 {
-		return true
-	}
-	if slices.ContainsFunc([]string{dirs.CaplinBlobs, dirs.CaplinColumnData}, duHasRegularFile) {
-		return true
-	}
-	_, err := os.Stat(filepath.Join(dirs.CaplinIndexing, "mdbx.dat"))
-	return err == nil
-}
-
-func duHasRegularFile(root string) bool {
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		path := filepath.Join(root, entry.Name())
-		if entry.IsDir() {
-			if duHasRegularFile(path) {
-				return true
-			}
-			continue
-		}
-		info, err := entry.Info()
-		if err == nil && info.Mode().IsRegular() {
-			return true
-		}
-	}
-	return false
-}
-
-func duCollectCaplin(ctx context.Context, dirs datadir.Dirs, files []duFileInfo, cc *chain.Config, chainName string, logger log.Logger, verbose bool) (*antiquary.CaplinDuResult, error) {
-	if !duCaplinDataPresent(dirs, files) {
-		return nil, nil
-	}
-	var beaconConfig *clparams.BeaconChainConfig
-	var err error
-	if cc != nil && cc.ChainID != nil {
-		beaconConfig, err = clparams.ResolveBeaconConfig(cc.ChainID.Uint64(), "", false)
-		if err != nil {
-			return nil, err
-		}
-	}
-	indexDB, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, logger)
-	if err != nil {
-		return nil, err
-	}
+func duCollectCaplin(ctx context.Context, dirs datadir.Dirs, cc *chain.Config, chainName string, logger log.Logger, verbose bool) (*antiquary.CaplinDuResult, error) {
+	indexDB, indexErr := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, logger)
 	if indexDB != nil {
 		defer indexDB.Close()
+	}
+	var beaconConfig *clparams.BeaconChainConfig
+	if indexErr == nil && cc != nil && cc.ChainID != nil {
+		beaconConfig, _ = clparams.ResolveBeaconConfig(cc.ChainID.Uint64(), "", false)
 	}
 	result, err := antiquary.CollectCaplinDu(ctx, antiquary.CaplinDuRequest{
 		Chain:        chainName,
@@ -3953,30 +3911,11 @@ func duCollectCaplin(ctx context.Context, dirs datadir.Dirs, files []duFileInfo,
 		IndexDB:      indexDB,
 		Verbose:      verbose,
 	})
-	if err != nil {
+	err = errors.Join(indexErr, err)
+	if !result.HasData() {
 		return nil, err
 	}
-	if !duCaplinResultHasData(result) {
-		return nil, nil
-	}
-	return &result, nil
-}
-
-func duCaplinResultHasData(result antiquary.CaplinDuResult) bool {
-	if result.RegimeStored {
-		return true
-	}
-	for _, row := range result.Rows {
-		if row.HasData {
-			return true
-		}
-	}
-	for _, table := range result.MDBX.Tables {
-		if table.Bytes > 0 {
-			return true
-		}
-	}
-	return false
+	return &result, err
 }
 
 func duChainInfo(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*chain.Config, string) {
@@ -4127,6 +4066,7 @@ type duResult struct {
 	Estimates       []duEstimate                         `json:"estimates"`
 	CaplinBytes     int64                                `json:"caplin_bytes"` // excluded from Estimates
 	Caplin          *antiquary.CaplinDuResult            `json:"caplin,omitempty"`
+	caplinErr       error
 }
 
 // duAggregateCategories computes per-category byte totals and file counts.
@@ -4307,6 +4247,9 @@ func duFormatHuman(w io.Writer, result duResult, verbose bool) {
 		fmt.Fprintf(w, "\n  caplin rows are not governed by --prune.mode; the %s Caplin regime governs them.\n", regime)
 		antiquary.FormatCaplinDu(w, *result.Caplin)
 	}
+	if result.caplinErr != nil {
+		fmt.Fprintf(w, "\n  Caplin breakdown incomplete (%v)\n", result.caplinErr)
+	}
 }
 
 // duFormatJSON writes the du result as JSON to w.
@@ -4367,10 +4310,7 @@ func duCollect(ctx context.Context, dirs datadir.Dirs, logger log.Logger, verbos
 	if err != nil {
 		return duResult{}, fmt.Errorf("walking snapshots: %w", err)
 	}
-	caplin, err := duCollectCaplin(ctx, dirs, files, cc, chainName, logger, verbose)
-	if err != nil {
-		logger.Warn("seg du: Caplin breakdown omitted", "err", err)
-	}
+	caplin, caplinErr := duCollectCaplin(ctx, dirs, cc, chainName, logger, verbose)
 
 	// Compute ranges.
 	var maxBlock, maxStep uint64
@@ -4416,6 +4356,7 @@ func duCollect(ctx context.Context, dirs datadir.Dirs, logger log.Logger, verbos
 		Estimates:       estimates,
 		CaplinBytes:     duCaplinBytes(files),
 		Caplin:          caplin,
+		caplinErr:       caplinErr,
 	}, nil
 }
 
@@ -4429,6 +4370,9 @@ func doDU(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs, logger lo
 
 	// Output.
 	if cliCtx.Bool("json") {
+		if result.caplinErr != nil {
+			logger.Warn("seg du: Caplin breakdown incomplete", "err", result.caplinErr)
+		}
 		return duFormatJSON(os.Stdout, result)
 	}
 	duFormatHuman(os.Stdout, result, verbose)

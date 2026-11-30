@@ -11,23 +11,19 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 )
 
-func PreverifiedItemsForDatadir(dirs *datadir.Dirs, chainName string) (PreverifiedItems, error) {
+func PreverifiedItemsForDatadir(dirs *datadir.Dirs, _ string) (PreverifiedItems, error) {
 	data, err := os.ReadFile(dirs.PreverifiedPath())
-	if err == nil {
-		items, parseErr := ParseToml(data)
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse manifest: %w", parseErr)
-		}
-		return items, nil
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
 		return nil, err
 	}
-	cfg, ok := KnownCfg(chainName)
-	if !ok {
-		return nil, fmt.Errorf("config for chain %q is not known", chainName)
+	items, err := ParseToml(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
-	return cfg.Preverified.Items, nil
+	return items, nil
 }
 
 // Loads preverified from locations other than just remote. Usually for utility commands that want
