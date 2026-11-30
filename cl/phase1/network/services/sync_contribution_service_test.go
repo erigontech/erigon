@@ -283,7 +283,6 @@ func TestSyncContributionServiceSeenSetHoldsThreeSlots(t *testing.T) {
 type gossipContributionTest struct {
 	s      *syncContributionService
 	msg    *SignedContributionAndProofForGossip
-	pool   *syncpoolmock.MockSyncContributionPool
 	events chan *beaconevents.EventStream
 	valid  atomic.Bool // the verdict of the signature check
 	// slotEndsDuringVerification makes the clock stop admitting the slot once the signature check ran.
@@ -320,7 +319,7 @@ func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTe
 	tc.events = make(chan *beaconevents.EventStream, 64)
 	t.Cleanup(s.emitters.Operation().Subscribe(tc.events).Unsubscribe)
 	msg.ImmediateVerification = false
-	tc.s, tc.msg, tc.pool = s, msg, pool
+	tc.s, tc.msg = s, msg
 	return tc
 }
 
@@ -407,6 +406,14 @@ func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *test
 	forged := *tc.msg.SignedContributionAndProof
 	forged.Signature[0] = 0xff
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, &SignedContributionAndProofForGossip{SignedContributionAndProof: &forged, ImmediateVerification: true}), ErrIgnore)
+
+	// HashSSZ zero-pads the bits, so longer bits with an extra zero byte have the root of the verified contribution.
+	padded := *tc.msg.SignedContributionAndProof
+	message := *padded.Message
+	message.Contribution = message.Contribution.Copy()
+	message.Contribution.AggregationBits = append(message.Contribution.AggregationBits, 0)
+	padded.Message = &message
+	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, &SignedContributionAndProofForGossip{SignedContributionAndProof: &padded, ImmediateVerification: true}), errContributionBitsLength)
 	tc.requireEvents(t, 1)
 }
 
