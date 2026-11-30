@@ -124,14 +124,16 @@ func TestCommitmentRebuildGapHelperProcess(t *testing.T) {
 func TestCommitmentRebuildGapCheckFollowsSelectedTrie(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
+		fixture      func(*testing.T) datadir.Dirs
 		forceLegacy  bool
 		wantExitCode bool
 	}{
-		{name: "v3", wantExitCode: false},
-		{name: "legacy", forceLegacy: true, wantExitCode: true},
+		{name: "v3", fixture: datadirWithCommitmentGap, wantExitCode: false},
+		{name: "legacy", fixture: datadirWithCommitmentGap, forceLegacy: true, wantExitCode: true},
+		{name: "legacy selected from datadir", fixture: datadirWithLegacyCommitmentGap, wantExitCode: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dirs := datadirWithCommitmentGap(t)
+			dirs := tc.fixture(t)
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommitmentRebuildGapHelperProcess$")
 			cmd.Env = slices.DeleteFunc(os.Environ(), func(value string) bool {
 				return strings.HasPrefix(value, "COMMITMENT_V3=") ||
@@ -200,6 +202,29 @@ func datadirWithCommitmentGap(t *testing.T) datadir.Dirs {
 		return state.SavePruneValProgress(tx, cfg.ValuesTable, stat)
 	}))
 	rawDB.Close()
+	return dirs
+}
+
+func datadirWithLegacyCommitmentGap(t *testing.T) datadir.Dirs {
+	t.Helper()
+	restore := statecfg.SetCommitmentV3(false)
+	db, dirs := dbWithV3State(t)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	at := agg.BeginFilesRo()
+	files := at.Files(kv.CommitmentDomain)
+	require.NotEmpty(t, files)
+	prunedTo := uint64(math.MaxUint64)
+	stat := &prune.Stat{TxTo: prunedTo}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		cfg := statecfg.Schema.GetDomainCfg(kv.CommitmentDomain)
+		return state.SavePruneValProgress(tx, cfg.ValuesTable, stat)
+	}))
+	require.ErrorContains(t, db.View(t.Context(), func(tx kv.Tx) error {
+		return at.CheckFilesDBGap(tx)
+	}), "gap between snapshot files and DB")
+	at.Close()
+	db.Close()
+	restore()
 	return dirs
 }
 
