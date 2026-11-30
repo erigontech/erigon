@@ -145,3 +145,7 @@ _artifacts
 gocache
 .claude/scheduled_tasks.lock
 test-fixtures-cache
+
+# Per-chain genesis keys (docs/plans/20261130-authority-registry.md).
+# Private key material: never committed. Custody for release is unsettled.
+/.keys/
