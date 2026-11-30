@@ -138,7 +138,7 @@ func Keccak256(data ...[]byte) []byte {
 
 func keccak256Hash(data [][]byte) common.Hash {
 	if len(data) == 1 { // fast-path
-		return keccak.Sum256(data[0])
+		return Keccak256Hash(data[0])
 	}
 	total := 0
 	for _, b := range data {
