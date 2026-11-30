@@ -19,7 +19,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -161,14 +160,6 @@ func TestFailedRequestKeepsAPeerThatJustLostADuplicateConnection(t *testing.T) {
 	server.peerRequestBackend = peerRequestBackendStub{active: 1, lostDuplicate: lost}
 	require.False(t, server.dropOnFailure(peer.ID("peer"), nil))
 	require.True(t, server.dropOnFailure(peer.ID("peer"), nil), "one loss excuses one failure")
-}
-
-func TestOverCapResponseIsNotExcusedByADuplicateLoss(t *testing.T) {
-	lost := &atomic.Bool{}
-	lost.Store(true)
-	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{active: 1, lostDuplicate: lost}}
-	require.True(t, server.dropOnFailure(peer.ID("peer"), fmt.Errorf("read body: %w", httpreqresp.ErrResponseTooLarge)))
-	require.True(t, lost.Load(), "the loss stays for a failure it can excuse")
 }
 
 // A cut stream cannot send an error code, so a peer-sent error code drops the peer at the limit

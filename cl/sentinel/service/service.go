@@ -169,10 +169,14 @@ func (s *SentinelServer) BanPeerForInvalidData(_ context.Context, p *sentinelpro
 	if err := pid.UnmarshalText([]byte(p.GetPid())); err != nil {
 		return nil, err
 	}
+	s.banPeerForInvalidData(pid)
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (s *SentinelServer) banPeerForInvalidData(pid peer.ID) {
 	s.logger.Debug("[Sentinel] Banning peer", "peer", pid)
 	s.sentinel.Peers().SetBanStatus(pid, true)
 	s.dropPeer(pid)
-	return &sentinelproto.EmptyMessage{}, nil
 }
 
 // RewardPeer records that the peer answered one of our data requests with data that decoded.
@@ -188,16 +192,14 @@ func (s *SentinelServer) RewardPeer(_ context.Context, p *sentinelproto.Peer) (*
 // dropOnFailure reports whether a request that failed with err drops pid: only at the peer limit,
 // unless the failure is excused by a duplicate loss. It is asked when the request fails, as the
 // duplicate can close while it runs, and uses up the loss only when the peer would otherwise be
-// dropped. A cut stream can neither exceed the response cap nor send an error code, so an over-cap
-// response and a peer-sent error code are never excused.
+// dropped. A cut stream cannot send an error code, so a peer-sent error code is never excused.
 func (s *SentinelServer) dropOnFailure(pid peer.ID, err error) bool {
 	activePeers, _, _ := s.peerRequestBackend.GetPeersCount()
 	if activePeers < int(s.peerRequestBackend.Config().MaxPeerCount) {
 		return false
 	}
 	var peerErr *PeerResponseError
-	return errors.Is(err, httpreqresp.ErrResponseTooLarge) || errors.As(err, &peerErr) ||
-		!s.peerRequestBackend.ConsumeDuplicateLoss(pid)
+	return errors.As(err, &peerErr) || !s.peerRequestBackend.ConsumeDuplicateLoss(pid)
 }
 
 func (s *SentinelServer) dropFailedPeer(pid peer.ID, err error) {
@@ -300,10 +302,9 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status, so
-		// drop the peer as the status path above would.
+		// The cap is the largest valid response to the request, so a longer response is invalid data.
 		if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
-			s.dropFailedPeer(pid, err)
+			s.banPeerForInvalidData(pid)
 		}
 		return nil, err
 	}
