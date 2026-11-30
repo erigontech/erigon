@@ -31,6 +31,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/cmd/utils/flags"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -46,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -529,4 +531,21 @@ func preserveResetManifest(t *testing.T) {
 	raw := append([]byte{}, snapcfg.GetToml("mainnet")...)
 	local := cfg.Local
 	t.Cleanup(func() { require.NoError(t, snapcfg.SetToml("mainnet", raw, local)) })
+}
+
+func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'domain/v2.0-commitment.0-1.kv' = '0000000000000000000000000000000000000000'\n"), 0o644))
+
+	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
+	cmd := &cli.Command{
+		Name:   "reset",
+		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
+		Action: resetCliAction,
+	}
+	require.NoError(t, cmd.Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
+	require.Equal(t, statecfg.DefaultCommitmentV3, statecfg.ExperimentalCommitmentV3, "reset is the way off the legacy trie, so the legacy files must not select the manifest")
 }

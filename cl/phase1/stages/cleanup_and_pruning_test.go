@@ -534,3 +534,18 @@ func TestCleanupAndPruningKeepsBlocksWhileFinalityIsUnknown(t *testing.T) {
 	kept := runBlockPruning(t, 2_000_017, 2_000_017, 0, []uint64{0, 943_231})
 	require.Equal(t, map[uint64]bool{0: true, 943_231: true}, kept)
 }
+
+func TestBlockPruneSlotHonorsRaisedBlockMinimum(t *testing.T) {
+	beaconCfg := clparams.MainnetBeaconConfig
+	beaconCfg.MinEpochsForBlockRequestsConfig = 66
+	const head = 200_000
+	db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, beacon_indicies.WriteHighestFinalized(tx, head))
+	got, err := blockPruneSlot(tx, &beaconCfg, head)
+	require.NoError(t, err)
+	want := (head/beaconCfg.SlotsPerEpoch - beaconCfg.MinEpochsForBlobSidecarsRequests) * beaconCfg.SlotsPerEpoch
+	require.EqualValues(t, want, got)
+}

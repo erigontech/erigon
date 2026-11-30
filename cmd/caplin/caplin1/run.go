@@ -88,19 +88,7 @@ func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
 	blobDir string,
 	wipeout bool,
-) (kv.RwDB, blob_storage.BlobStorage, error) {
-	db, blobs, closeDBs, err := openCaplinDatabase(ctx, dbPath, blobDir, wipeout)
-	if err != nil {
-		return nil, nil, err
-	}
-	go func() {
-		<-ctx.Done()
-		closeDBs()
-	}()
-	return db, blobs, nil
-}
-
-func openCaplinDatabase(ctx context.Context, dbPath, blobDir string, wipeout bool) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
+) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
 	dataDirIndexer := path.Join(dbPath, "beacon_indicies")
 	blobDbPath := path.Join(blobDir, "chaindata")
 
@@ -324,7 +312,7 @@ func PrepareCaplinService(ctx context.Context, config clparams.CaplinConfig, dir
 			service.Close()
 		}
 	}()
-	indexDB, blobStorage, closeDBs, err := openCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	indexDB, blobStorage, closeDBs, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -338,19 +326,18 @@ func PrepareCaplinService(ctx context.Context, config clparams.CaplinConfig, dir
 	if err := service.csn.RemoveOwnTmpFiles(); err != nil {
 		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
 	}
-	if err := service.csn.OpenFolder(); err != nil {
-		return nil, err
-	}
 	service.columnStorage = blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, service.emitters)
 	service.stateSnapshots = snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
-	if err := service.stateSnapshots.OpenFolder(); err != nil {
-		return nil, err
+	loadOldest := func() (clparams.OldestStoredResult, error) {
+		if err := service.csn.OpenFolder(); err != nil {
+			return clparams.OldestStoredResult{}, err
+		}
+		if err := service.stateSnapshots.OpenFolder(); err != nil {
+			return clparams.OldestStoredResult{}, err
+		}
+		return antiquary.OldestStored(ctx, indexDB, service.csn, service.stateSnapshots, blobStorage, service.columnStorage, beaconConfig)
 	}
-	oldestStored, err := antiquary.OldestStored(ctx, indexDB, service.csn, service.stateSnapshots, blobStorage, service.columnStorage, beaconConfig)
-	if err != nil {
-		return nil, err
-	}
-	if err := resolveAndStoreRetention(ctx, indexDB, oldestStored, &config, beaconConfig, clock.GetCurrentSlot(), dirs, logger); err != nil {
+	if err := resolveAndStoreRetention(ctx, indexDB, loadOldest, &config, beaconConfig, clock.GetCurrentSlot(), dirs, logger); err != nil {
 		return nil, err
 	}
 	service.config = config
@@ -408,6 +395,17 @@ func (s *CaplinService) Run(engine execution_client.ExecutionEngine, eth1Getter 
 		return err
 	}
 	ethClock := eth_clock.NewEthereumClock(state.GenesisTime(), state.GenesisValidatorsRoot(), beaconConfig)
+
+	// Write the genesis beacon block to the index DB before the sentinel and fork
+	// choice are created. This ensures the genesis block is available when peers
+	// ask for it via beacon_blocks_by_root (otherwise we return empty and get banned).
+	// Previously this only ran for dev mode, but Kurtosis devnets also start from
+	// genesis and need the block written early.
+	if state != nil && state.Slot() == 0 {
+		if err := writeDevGenesisBeaconBlock(ctx, state, beaconConfig, indexDB); err != nil {
+			return fmt.Errorf("write genesis beacon block: %w", err)
+		}
+	}
 
 	caplinOptions := []CaplinOption{}
 	if builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig); builderOption != nil {
@@ -799,7 +797,7 @@ func (s *CaplinService) Run(engine execution_client.ExecutionEngine, eth1Getter 
 	return err
 }
 
-func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clparams.OldestStoredResult, config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, currentSlot uint64, dirs datadir.Dirs, logger log.Logger) error {
+func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, loadOldest func() (clparams.OldestStoredResult, error), config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, currentSlot uint64, dirs datadir.Dirs, logger log.Logger) error {
 	var stored clparams.CaplinRetention
 	var storedFound bool
 	var storedLegacyFlags []string
@@ -815,13 +813,11 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 		return err
 	}
 
-	source := config.RetentionSource
-	if source == clparams.CaplinRetentionSourceLegacyInexact && !storedFound && !oldest.HoldsData() &&
-		clparams.LegacyRetentionDiffersOnlyInColumns(*config, config.RequestedRetention, beaconConfig) {
-		source = clparams.CaplinRetentionSourceLegacyExact
-	}
-	resolved, action, err := clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, source, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
+	resolved, action, err := clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, config.RetentionSource, clparams.OldestStoredResult{}, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
 	if err != nil {
+		if oldest, loadErr := loadOldest(); loadErr == nil {
+			_, _, err = clparams.ResolveRetention(stored, storedFound, config.RequestedRetention, config.RetentionSource, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir)
+		}
 		return err
 	}
 	floors, err := resolved.Floors(beaconConfig, currentSlot)
@@ -868,18 +864,24 @@ func resolveAndStoreRetention(ctx context.Context, indexDB kv.RwDB, oldest clpar
 	if len(legacyFlags) > 0 && (ignoreLegacy || legacyRemoved) {
 		logger.Warn("Legacy Caplin retention flags are deprecated and ignored. Use --caplin.prune.mode or capcli seg regime set")
 	}
+	if legacyRemoved && config.RetentionSource == clparams.CaplinRetentionSourceDefault {
+		logger.Warn("Legacy Caplin retention flags were removed, but the stored regime stays in force. Use --caplin.prune.mode=spec to return to the spec window", "regime", resolved.Mode.String())
+	}
 	if config.RetentionSource == clparams.CaplinRetentionSourceLegacyInexact && !ignoreLegacy {
 		archive, err := clparams.CaplinRetention{Mode: clparams.CaplinPruneModeArchive}.Normalize(beaconConfig)
 		if err != nil {
 			return err
 		}
+		oldest, _ := loadOldest()
 		logArgs = append(logArgs, "archive_hint", clparams.CaplinRetentionHint(archive, oldest, currentSlot, beaconConfig, config.NodeBinary, dirs.DataDir))
 	}
-	if resolved.Mode == clparams.CaplinPruneModeArchive && oldest.HoldsData() {
-		if info, err := os.Stat(path.Join(dirs.CaplinIndexing, "mdbx.dat")); err == nil {
-			logArgs = append(logArgs, "mdbx_size", info.Size())
+	if resolved.Mode == clparams.CaplinPruneModeArchive {
+		if oldest, err := loadOldest(); err == nil && oldest.HoldsData() {
+			if info, err := os.Stat(path.Join(dirs.CaplinIndexing, "mdbx.dat")); err == nil {
+				logArgs = append(logArgs, "mdbx_size", info.Size())
+			}
+			logArgs = append(logArgs, "hint", "capcli seg retire --datadir="+dirs.DataDir)
 		}
-		logArgs = append(logArgs, "hint", "capcli seg retire --datadir="+dirs.DataDir)
 	}
 	logger.Info("Caplin retention", logArgs...)
 	return nil

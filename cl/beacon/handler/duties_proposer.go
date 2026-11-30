@@ -18,15 +18,12 @@ package handler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
@@ -89,7 +86,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		if useHistory {
 			return nil
 		}
-		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2 && targetVersion >= clparams.FuluVersion)
+		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2)
 		if err != nil {
 			return err
 		}
@@ -124,7 +121,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		}
 		stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
 
-		dependentRoot, err = a.getHistoricalProposerDependentRoot(tx, stateGetter, epoch, v2)
+		dependentRoot, err = a.getHistoricalDependentRoot(tx, stateGetter, epoch, v2)
 		if err != nil {
 			return nil, err
 		}
@@ -223,56 +220,6 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 		}
 	}
 	return nil
-}
-
-func (a *ApiHandler) getHistoricalProposerDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, v2 bool) (common.Hash, error) {
-	targetVersion := a.beaconChainCfg.GetCurrentStateVersion(epoch)
-	if epoch == 0 || (v2 && targetVersion >= clparams.FuluVersion && epoch <= 1) {
-		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
-		if err != nil {
-			return common.Hash{}, err
-		}
-		if len(rootBytes) == 32 {
-			return common.BytesToHash(rootBytes), nil
-		}
-		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 0)
-		if err != nil {
-			return common.Hash{}, err
-		}
-		if root == (common.Hash{}) {
-			return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("genesis block not found"))
-		}
-		return root, nil
-	}
-
-	dependentRootEpoch := epoch
-	if v2 && targetVersion >= clparams.FuluVersion {
-		dependentRootEpoch = epoch - 1
-	}
-	dependentRootSlot := dependentRootEpoch*a.beaconChainCfg.SlotsPerEpoch - 1
-	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
-	if err != nil {
-		return common.Hash{}, err
-	}
-	if len(dependentRootBytes) == 32 {
-		return common.BytesToHash(dependentRootBytes), nil
-	}
-
-	maxIterations := int(maxEpochsLookaheadForDuties * 2 * a.beaconChainCfg.SlotsPerEpoch)
-	for range maxIterations {
-		dependentRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, dependentRootSlot)
-		if err != nil {
-			return common.Hash{}, err
-		}
-		if dependentRoot != (common.Hash{}) {
-			return dependentRoot, nil
-		}
-		if dependentRootSlot == 0 {
-			break
-		}
-		dependentRootSlot--
-	}
-	return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("dependent root not found for epoch %d", epoch))
 }
 
 func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) ([]proposerDuties, error) {

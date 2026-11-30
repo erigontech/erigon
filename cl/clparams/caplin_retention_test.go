@@ -484,3 +484,20 @@ func TestCaplinRetentionLegacyFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyRetentionRefusesStateSlotFloor(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	retention := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor(), States: CaplinSlotFloor(10_000)}
+	err := ApplyRetention(retention, &beaconCfg, &CaplinConfig{})
+	require.ErrorContains(t, err, "caplin prune states are available in a later version")
+}
+
+func TestApplyRetentionStatesAllNeedBlocksAll(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	retention := CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinSlotFloor(14_000_000), Sidecars: CaplinSlotFloor(14_000_000), States: CaplinAllFloor()}
+	cfg := CaplinConfig{}
+	err := ApplyRetention(retention, &beaconCfg, &cfg)
+	require.Error(t, err)
+	_, err = retention.Floors(&beaconCfg, 15_660_000)
+	require.Error(t, err)
+}
