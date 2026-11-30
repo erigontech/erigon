@@ -152,7 +152,7 @@ type TxPool struct {
 	isLocalLRU              *simplelru.LRU[string, struct{}] // txn_hash => is_local : to restore isLocal flag of unwinded transactions
 	newPendingTxns          chan Announcements               // notifications about new txns in Pending sub-pool
 	all                     *BySenderAndNonce                // Ordered by sender ID, nonce domain (account or keyed), then nonce
-	deletedTxns             []*metaTxn                       // list of discarded txns since last db commit
+	deletedTxns             []*metaTxn                       // rows to delete and unused sender IDs to release at the next flush
 	cfg                     txpoolcfg.Config
 	chainID                 uint256.Int
 	chainConfig             *chain.Config
@@ -855,8 +855,8 @@ func (p *TxPool) KnownTxnReason(hash []byte) txpoolcfg.DiscardReason {
 	if reason, ok := p.discardReasonsLRU.Get(hashS); ok && reason == txpoolcfg.InvalidAuthorizationNonce {
 		return reason
 	}
-	// Sender-policy rejections still need admission's current nonce and membership checks.
-	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.appliesToHead(p.stateGeneration) {
+	// Sender-policy rejections still need admission's current account-nonce check.
+	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.blocker == (common.Hash{}) && rejection.applies(p, p.stateGeneration) {
 		return rejection.reason
 	}
 	return txpoolcfg.NotSet
@@ -1743,7 +1743,7 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 
 // Each request owns its admission records. They stay at their original input
 // indices through preparation, insertion and promotion. Keeping the installed
-// entry ties an eviction to the input that added it, even for repeated hashes.
+// entry ties an eviction to the input that added it, even when inputs share a hash.
 type txnAdmission struct {
 	txn       *TxnSlot
 	sender    common.Address
@@ -1820,13 +1820,20 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if len(candidates) == 0 {
 		return batch, nil
 	}
-	err := p.withLockedState(ctx, &txns, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		// Admission registers the full batch later. Registering every sender here
+		// would allocate temporary IDs even for inputs that skip this precheck.
+		var senderIDs []uint64
+		defer func() { p.forgetUnusedSenders(senderIDs) }()
 		for i := range candidates {
 			a := &candidates[i]
-			if a.needsPreparation {
-				if err := p.precheckCandidate(a, &batch, view); err != nil {
-					return err
-				}
+			if !a.needsPreparation {
+				continue
+			}
+			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
+			senderIDs = append(senderIDs, a.txn.SenderID)
+			if err := p.precheckCandidate(a, &batch, view); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -2221,16 +2228,18 @@ func (p *TxPool) addTxns(batch *admissionBatch, view kvcache.CacheView) (Announc
 			return announcements, first, err
 		}
 		if a.reason == txpoolcfg.Spammer {
-			p.insertTxns(batch.txns[first:i+1], batch.preparedCells, &announcements, &offenders)
+			p.insertTxns(batch.txns[first:i+1], batch.preparedCells, &announcements, &offenders, false)
 			first = i + 1
 		}
 	}
-	p.insertTxns(batch.txns[first:], batch.preparedCells, &announcements, &offenders)
+	p.insertTxns(batch.txns[first:], batch.preparedCells, &announcements, &offenders, false)
 	err := p.promoteAddedTxns(view, batch.txns, &announcements)
 	return announcements, len(batch.txns), err
 }
 
-func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements *Announcements, offenders *kzgOffenders) {
+// On reload, queue rows rejected at insertion for deletion. Entries evicted
+// later are queued by discardLocked.
+func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements *Announcements, offenders *kzgOffenders, fromDB bool) {
 	blockNum := p.lastSeenBlock.Load()
 	for i := range txns {
 		a := &txns[i]
@@ -2252,10 +2261,13 @@ func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements 
 				continue
 			}
 		}
+		if a.local && a.reason != txpoolcfg.NotSet {
+			continue
+		}
 		if found != nil {
 			a.reason = txpoolcfg.DuplicateHash
 			// A local resubmission can help the pooled transaction propagate again.
-			if a.local && (found.currentSubPool == PendingSubPool || found.currentSubPool == BaseFeeSubPool) {
+			if !fromDB && a.local && (found.currentSubPool == PendingSubPool || found.currentSubPool == BaseFeeSubPool) {
 				announcements.Append(found.TxnSlot.TxType(), found.TxnSlot.Size, found.TxnSlot.IDHash[:])
 			}
 			continue
@@ -2263,8 +2275,6 @@ func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements 
 		if a.reason != txpoolcfg.NotSet {
 			if a.reason == txpoolcfg.Spammer {
 				p.punishSpammer(txn.SenderID)
-			} else if txn.TxType() == FrameTxnType {
-				a.reason = p.finalizeFrameRejection(txn, a.reason)
 			}
 			continue
 		}
@@ -2278,6 +2288,10 @@ func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements 
 		}
 		mt := newMetaTxn(txn, a.local, blockNum)
 		if reason := p.addLocked(mt, announcements, cells); reason != txpoolcfg.NotSet {
+			if fromDB {
+				mt.TxnSlot = &TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}
+				p.deletedTxns = append(p.deletedTxns, mt)
+			}
 			a.reason = reason
 			continue
 		}
@@ -3623,7 +3637,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 	}
 
 	var announcements Announcements
-	p.insertTxns(txns, cells, &announcements, &kzgOffenders{})
+	p.insertTxns(txns, cells, &announcements, &kzgOffenders{}, true)
 	if err := p.promoteAddedTxns(cacheView, txns, &announcements); err != nil {
 		return err
 	}
