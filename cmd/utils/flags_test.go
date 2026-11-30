@@ -510,6 +510,7 @@ func TestCommitmentPlainValuesFromCtx(t *testing.T) {
 }
 
 func TestSetEthConfigWiresCommitmentV3Flag(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	prefetch, mmapPrefetch, asyncIO, asyncIOMultiPage := dbg.BALBatchPrefetch, mmap.BatchPrefetch, dbg.FilesBlockingAsyncIO, dbg.FilesBlockingAsyncIOMultiPage
 	t.Cleanup(func() {
