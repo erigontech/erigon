@@ -78,33 +78,23 @@ const (
 
 func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, justificationState *checkpointState, auxilliaryState *state.CachingBeaconState) map[common.Hash]uint64 {
 	votes := make(map[common.Hash]uint64)
-	// make an rng generator
-	gen := rand.New(rand.NewSource(time.Now().UnixNano()))
 	if auxilliaryState != nil {
+		gen := rand.New(rand.NewSource(time.Now().UnixNano()))
 		count := f.latestMessages.latestMessagesCount()
 		if validatorCount := auxilliaryState.ValidatorSet().Length(); validatorCount < count {
 			count = validatorCount
 		}
-		addVote := func(validatorIndex int, v solid.ValidatorView) {
+		startIdx, step := voteSampleBounds(count, f.probabilisticHeadGetter, gen)
+		for validatorIndex := startIdx; validatorIndex < count; validatorIndex += step {
 			message, _ := f.latestMessages.get(validatorIndex)
+			v := auxilliaryState.ValidatorSet().Get(validatorIndex)
 			if !v.Active(justifiedCheckpoint.Epoch) || v.Slashed() {
-				return
+				continue
 			}
 			if _, hasLatestMessage := f.getLatestMessage(uint64(validatorIndex)); !hasLatestMessage || f.isUnequivocating(uint64(validatorIndex)) {
-				return
+				continue
 			}
 			votes[message.Root] += v.EffectiveBalance()
-		}
-		validators := auxilliaryState.ValidatorSet()
-		startIdx, step := voteSampleBounds(count, f.probabilisticHeadGetter, gen)
-		if step == 1 {
-			for validatorIndex, v := range validators.All(startIdx, count) {
-				addVote(validatorIndex, v)
-			}
-		} else {
-			for validatorIndex := startIdx; validatorIndex < count; validatorIndex += step {
-				addVote(validatorIndex, validators.Get(validatorIndex))
-			}
 		}
 		boostRoot := f.proposerBoostRoot.Load().(common.Hash)
 		if boostRoot != (common.Hash{}) {
