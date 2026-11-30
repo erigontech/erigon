@@ -126,11 +126,10 @@ func (p *Provider) FetchPeerContentUCAN(ctx context.Context, peerID string, info
 	return p.fetchPeerSidecar(ctx, peerID, infoHash, peerIP, peerPort, sidecarContentUCAN)
 }
 
-// FetchPeerIdentityLog downloads a peer's SCID log sidecar — the
-// append-only log naming which keys and which peers are that identity.
-// The infohash comes from the V2 manifest's IdentityLogHash field. The
-// bytes are untrusted: the log certifies itself, so where it came from
-// does not matter and is not checked.
+// FetchPeerIdentityLog downloads a peer's SCID log sidecar, by the
+// infohash in the V2 manifest's IdentityLogHash. The bytes are
+// untrusted: the log certifies itself, so where it came from does not
+// matter and is not checked.
 func (p *Provider) FetchPeerIdentityLog(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error) {
 	return p.fetchPeerSidecar(ctx, peerID, infoHash, peerIP, peerPort, sidecarIdentityLog)
 }

@@ -200,9 +200,8 @@ type Downloader struct {
 	// paired UCAN sidecar and stamps the manifest's AuthorityUCANHash.
 	delegationSource DelegationSource
 
-	// identityLogSource is the producer-side SCID log source. A consumer
-	// fetches the log to learn which keys and which peers are this
-	// identity.
+	// identityLogSource is the producer-side SCID log source, stamped
+	// into every manifest's IdentityLogHash.
 	identityLogSource IdentityLogSource
 
 	// chainIdentity{GenesisFork,Forks} hold this node's chain-identity
