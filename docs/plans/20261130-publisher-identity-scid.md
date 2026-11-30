@@ -245,7 +245,13 @@ signed by it into an entry that consumer must reject, which is a flag day. This
 is the practical argument for settling the curve question once (§11) rather than
 per-authority.
 
-### 4.4 Persistent ids are what make a chain registry possible later
+### 4.4 Persistent ids are what make a registry possible later
+
+> **Designed in `20261130-authority-registry.md`** (2026-11-30). It lands as a
+> **distributed, quorum-agreed log** rather than a chain contract — same four
+> benefits, no chain dependency, so Otto still works. A chain mirror stays
+> available later as an extra publication surface. The rest of this section is
+> the reasoning that got there.
 
 A registry of **keys** was never viable: keys churn, so every rotation would
 need a write, and the registry would be stale between them. A registry of
@@ -284,7 +290,8 @@ Three limits on it, each of which is load-bearing:
    it comes up.
 
 It is, however, what §9 needs: a reader outside the network can only check a
-quorum if the denominator is published somewhere it can read.
+quorum if the denominator is published somewhere it can read. The registry doc
+takes that requirement and drops the chain from it.
 
 ## 5. Ownership — minted by the node, transferable to an org
 
@@ -565,7 +572,7 @@ an oracle, not a resolver.
 So the dependency runs one way and sequences the work:
 
 ```
-registry (§4.4)  →  service (§9)  →  an external reader validates a chain.toml
+registry (20261130-authority-registry.md)  →  service (§9)  →  external validation
 ```
 
 With the registry, the service returns the authorised SCID set and the votes,
