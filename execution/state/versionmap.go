@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/puzpuzpuz/xsync/v4"
@@ -1559,6 +1560,16 @@ func flushAllNoOp(e *AddressEntry, writes *WriteSet, addr accounts.Address, flag
 
 // StpxX2 names the part a bound probe changes: val, fee, hnd (stagedsync), spn (FlushWrites takes the entry lock without parking). Probe only.
 var StpxX2 = dbg.EnvString("STPX_X2", "non")
+
+// stpxSpinAgain busy-waits as long as the part that started at start took, so the part costs twice its wall time. Probe only.
+func stpxSpinAgain(part string, start time.Time) {
+	if StpxX2 != part {
+		return
+	}
+	d := time.Since(start)
+	for t := time.Now(); time.Since(t) < d; {
+	}
+}
 
 // FlushWrites routes a tx's typed write collections into the version map. Each
 // cell is positioned by the write's (txIndex, incarnation), so the loop order is irrelevant.

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	g "github.com/anacrolix/generics"
 	"github.com/heimdalr/dag"
@@ -186,6 +187,9 @@ func (s *ReadSet) clearForReuse() {
 const maxReusedStorageAddrs = 64
 
 func readSetPut[T any](m *map[accounts.Address]VersionedRead[T], addr accounts.Address, tr VersionedRead[T]) {
+	if StpxX2 == "rsr" {
+		defer stpxSpinAgain("rsr", time.Now())
+	}
 	if *m == nil {
 		*m = make(map[accounts.Address]VersionedRead[T])
 	}
@@ -229,6 +233,9 @@ func (s *ReadSet) SetCodeSize(addr accounts.Address, tr VersionedRead[int]) {
 }
 
 func (s *ReadSet) SetStorage(addr accounts.Address, key accounts.StorageKey, tr VersionedRead[uint256.Int]) {
+	if StpxX2 == "rsr" {
+		defer stpxSpinAgain("rsr", time.Now())
+	}
 	if s.storage == nil {
 		s.storage = make(map[accounts.Address]map[accounts.StorageKey]VersionedRead[uint256.Int])
 	}
@@ -380,6 +387,9 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 // read purely for ValidateVersion's version check — the value is never
 // consulted there (it was zero in the legacy VersionedRead path too).
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
+	if StpxX2 == "rsr" {
+		defer stpxSpinAgain("rsr", time.Now())
+	}
 	switch path {
 	case AddressPath:
 		s.SetAddress(addr, VersionedRead[AccountView]{hdr, nil})
