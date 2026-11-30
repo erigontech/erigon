@@ -18,8 +18,10 @@ package snapshotsync
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
@@ -35,6 +37,47 @@ func recoverPanic(f func()) (p any) {
 	defer func() { p = recover() }()
 	f()
 	return nil
+}
+
+type blockedIndexType struct {
+	snaptype.Type
+	release <-chan struct{}
+}
+
+func (typ blockedIndexType) IdxFileNames(from, to uint64) []string {
+	<-typ.release
+	return typ.Type.IdxFileNames(from, to)
+}
+
+func TestStrictOpenListWaitsForIndexOnSegmentError(t *testing.T) {
+	dir := t.TempDir()
+	typ := snaptype.BeaconBlocks
+	ver := typ.Versions().Current
+	logger := log.New()
+	createTestSegmentFile(t, 0, 2, typ.Enum(), dir, ver, logger)
+	broken := typ.FileName(ver, 2, 4)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, broken), []byte("corrupt"), 0o644))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, logger)
+	defer s.Close()
+
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		sn := &DirtySegment{segType: blockedIndexType{Type: typ, release: release}, version: ver, Range: NewRange(0, 2)}
+		require.NoError(t, sn.Open(dir))
+		s.dirty[typ.Enum()].Set(sn)
+
+		name := sn.FileName()
+		result := make(chan error, 1)
+		go func() { result <- s.OpenList([]string{name, broken}, false) }()
+		synctest.Wait()
+		returned := len(result) != 0
+		close(release)
+
+		require.False(t, returned, "strict open returned while the index worker was blocked")
+		require.ErrorContains(t, <-result, broken)
+		require.Equal(t, []string{name}, s.Files())
+	})
 }
 
 func TestCaplinStateSnapshotOpenRejectsUnsupportedVersions(t *testing.T) {

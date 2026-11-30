@@ -1090,6 +1090,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 	// concurrent OpenIdxIfNeed on it, which race on its index slice.
 	seen := make(map[string]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
+	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
@@ -1098,7 +1099,11 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue
 		}
-		if !s.HasType(f.Type) || s.isInProgress(f.Type.Enum(), f.From, f.To) {
+		if !s.HasType(f.Type) {
+			continue
+		}
+		files = append(files, f)
+		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
 		listedSegment := f.Ext == ".seg"
@@ -1119,22 +1124,13 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 	var unsupported *DirtySegment
 	var openErr error
 
-	for _, fName := range fileNames {
+	for i := range files {
+		f := &files[i]
+		fName := f.Name()
 		if _, dup := seen[fName]; dup {
 			continue
 		}
 		seen[fName] = struct{}{}
-		if _, dead := pendingUnlink[fName]; dead {
-			continue
-		}
-
-		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
-		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
-			continue
-		}
-		if !s.HasType(f.Type) {
-			continue
-		}
 		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
@@ -1147,7 +1143,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 		sn, exists := FindOpenSegment(segtype, fName)
 		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
+			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
 		}
 
 		if open {
