@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -544,6 +545,38 @@ func TestReadAsItsTimerFires(t *testing.T) {
 		a = &attachment{stream: late{eof: true}, cancel: func() {}, endedAt: &c.endedAt}
 		got, err := c.closeAfterProof(a, &Window{From: 1}, proof)
 		require.True(t, got != nil || err != nil, "a proof's close with neither")
+	}
+}
+
+// cancelled is a stream the client cancelled after its last reply.
+type cancelled struct {
+	grpc.BidiStreamingClient[provepb.ClientFrame, provepb.ServerFrame]
+}
+
+func (cancelled) Recv() (*provepb.ServerFrame, error) {
+	return nil, status.Error(codes.Canceled, context.Canceled.Error())
+}
+
+func (cancelled) CloseSend() error { return nil }
+
+func (cancelled) Trailer() metadata.MD { return nil }
+
+// TestProofOfARequestEndingAsItCame: a request ending as its proof comes
+// ends the stream before the prover closes it; the proof, read whole,
+// stands.
+func TestProofOfARequestEndingAsItCame(t *testing.T) {
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	expired, expire := context.WithDeadline(t.Context(), time.Now())
+	defer expire()
+	for _, ctx := range []context.Context{stopped, expired} {
+		c := &Client{sess: &retained{sent: map[uint64]common.Hash{}}}
+		a := &attachment{stream: cancelled{}, cancel: func() {}, endedAt: &c.endedAt}
+		a.end(ended(ctx))
+		want := &provepb.Proof{Proof: []byte{1}}
+		got, err := c.closeAfterProof(a, &Window{From: 1}, outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: want}}})
+		require.NoError(t, err, "request ended: %v", ctx.Err())
+		require.Same(t, want, got)
 	}
 }
 

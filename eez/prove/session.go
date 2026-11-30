@@ -630,7 +630,11 @@ func (c *Client) closeAfterProof(a *attachment, w *Window, out outcome) (*provep
 	case err == nil:
 		c.sess = nil
 		return nil, fmt.Errorf("%w: %T after the proof", ErrReply, r.GetKind())
-	case !errors.Is(err, io.EOF):
+	case errors.Is(err, io.EOF):
+	case a.ended() != nil:
+		// The request ended as the proof came, ending the stream: the proof
+		// was read whole.
+	default:
 		return nil, sentByProver(received(err, a.stream.Trailer()))
 	}
 	// The prover keeps the window's anchor and what follows it.
