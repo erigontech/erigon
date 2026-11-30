@@ -443,6 +443,51 @@ func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
 	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
 }
 
+// A tick that runs a slot start itself sends the queued work without taking f.mu again, so a reader admitted when
+// the slot-start work releases f.mu does not hold the ticker back.
+func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	tickMs := slotStartTimeMs(f, epochStart) + 2
+	justified := f.JustifiedCheckpoint()
+	f.unrealizedJustifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root})
+
+	// The epoch-start promotion waits for checkpointStatesMu while the ticker holds f.mu.
+	f.checkpointStatesMu.Lock()
+	ticked := make(chan struct{})
+	go func() {
+		f.OnTick(tickMs)
+		close(ticked)
+	}()
+	require.Eventually(t, func() bool {
+		if f.timeMs.Load() != tickMs {
+			return false
+		}
+		if f.mu.TryRLock() {
+			f.mu.RUnlock()
+			return false
+		}
+		return true
+	}, lockScopeTimeout, time.Millisecond)
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		f.mu.RLock()
+		defer f.mu.RUnlock()
+		time.Sleep(2 * time.Second)
+	}()
+	defer func() { <-readerDone }()
+	time.Sleep(50 * time.Millisecond)
+	f.checkpointStatesMu.Unlock()
+
+	select {
+	case <-ticked:
+	case <-time.After(time.Second):
+		t.Fatal("the tick waited for a reader that took f.mu after the slot-start work")
+	}
+}
+
 // The deferred slot-start worker sends the queued events after it stops, so an event stuck on a stalled subscriber
 // does not keep later ticks from running their slot-start work.
 func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
@@ -511,6 +556,8 @@ func TestSpecTestTimeMovedBackKeepsProposerBoost(t *testing.T) {
 
 	root := mustRoot(t, block)
 	assert.Equal(t, root, f.ProposerBoostRoot())
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot+1))
+	assert.Zero(t, f.ProposerBoostRoot())
 }
 
 func TestRecordBlockTimeliness_PreGloas_Timely(t *testing.T) {
@@ -887,4 +934,10 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 	f, headRoot, justifiedState := newHeadWeakCommitteeStore(t, false)
 	f.setUnequivocating(16)
 	require.False(t, f.isHeadWeakWith(headRoot, justifiedState, noAttestations))
+}
+
+// runSlotStart runs the slot-start work of currentSlot without advancing the time.
+func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
+	f.mu.Lock()
+	f.runSlotStartLocked(currentSlot)
 }

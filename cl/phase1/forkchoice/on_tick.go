@@ -116,18 +116,13 @@ func (f *ForkChoiceStore) runDeferredSlotStarts() {
 	f.drainQueuedWork()
 }
 
-// runSlotStart runs the work of on_tick_per_slot for the start of currentSlot. The tick advances the
-// time before it takes f.mu for this work.
-func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
-	f.mu.Lock()
-	f.runSlotStartLocked(currentSlot)
-}
-
-// runSlotStartLocked runs the slot-start work with f.mu held, and releases it.
+// runSlotStartLocked runs the slot-start work with f.mu held, and releases it. It takes the queued work before it
+// releases f.mu, so the ticker does not wait for f.mu again to send it.
 func (f *ForkChoiceStore) runSlotStartLocked(currentSlot uint64) {
-	defer f.drainQueuedWork()
-	defer f.mu.Unlock()
 	f.slotStartWorkLocked(currentSlot)
+	work := f.takeQueuedWorkLocked()
+	f.mu.Unlock()
+	f.runQueuedWork(work)
 }
 
 func (f *ForkChoiceStore) slotStartWorkLocked(currentSlot uint64) {
