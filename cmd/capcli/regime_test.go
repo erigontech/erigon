@@ -182,7 +182,7 @@ func TestRegimeShowAfterFixedBlockSet(t *testing.T) {
 
 func TestRegimeSetRefusesUnsupportedKnob(t *testing.T) {
 	dirs := datadir.Open(t.TempDir())
-	_, err := runRegime(t, dirs, "set", "pruned", "--distance=all", "--states=4096")
+	_, err := runRegime(t, dirs, "set", "pruned", "--distance=all", "--states=slot:10000")
 	require.EqualError(t, err, "caplin prune states are available in a later version")
 	output, err := runRegime(t, dirs, "show")
 	require.NoError(t, err)
