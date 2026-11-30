@@ -77,7 +77,7 @@ func (reqGen *requestGenerator) EstimateGas(args bind.CallMsg, blockRef BlockNum
 	}
 
 	if b.Error != nil {
-		return 0, fmt.Errorf("EstimateGas rpc failed: %w", b.Error)
+		return 0, fmt.Errorf("EstimateGas rpc failed: %w", *b.Error)
 	}
 
 	return uint64(b.Number), nil

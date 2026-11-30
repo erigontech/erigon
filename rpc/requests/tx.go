@@ -41,7 +41,7 @@ func (reqGen *requestGenerator) TxpoolContent() (int, int, int, error) {
 	}
 
 	if b.Error != nil {
-		return 0, 0, 0, fmt.Errorf("txpool_content rpc failed: %w", b.Error)
+		return 0, 0, 0, fmt.Errorf("txpool_content rpc failed: %w", *b.Error)
 	}
 
 	resp, ok := b.Result.(map[string]any)
@@ -99,7 +99,7 @@ func (reqGen *requestGenerator) TxpoolPendingHashesFrom(address common.Address) 
 		return nil, fmt.Errorf("failed to fetch txpool content: %w", res.Err)
 	}
 	if b.Error != nil {
-		return nil, fmt.Errorf("txpool_contentFrom rpc failed: %w", b.Error)
+		return nil, fmt.Errorf("txpool_contentFrom rpc failed: %w", *b.Error)
 	}
 	hashes := make(map[common.Hash]struct{}, len(b.Result["pending"]))
 	for _, txn := range b.Result["pending"] {
