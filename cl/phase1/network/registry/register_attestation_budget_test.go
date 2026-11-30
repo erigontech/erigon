@@ -128,7 +128,6 @@ func TestAttestationGossipBudgetScalesWithExpectedTraffic(t *testing.T) {
 	}
 }
 
-// registerWithAttestationService registers the gossip services with attestationService and no other topics.
 // newTestGossipManager returns a gossip manager on ps whose clock is at slot 0 of phase0, with the given fork digest.
 func newTestGossipManager(
 	t *testing.T, ctrl *gomock.Controller, ps *pubsub.PubSub,
@@ -154,6 +153,7 @@ func newTestGossipManager(
 	return gm, clock
 }
 
+// registerWithAttestationService registers the gossip services with attestationService and no other topics.
 func registerWithAttestationService(
 	t *testing.T, ctrl *gomock.Controller, gm *gossip.GossipManager, clock eth_clock.EthereumClock,
 	beaconConfig *clparams.BeaconChainConfig, activeValidators func() uint64, attestationService services.AttestationService,
