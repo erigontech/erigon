@@ -158,7 +158,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	ibs.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")
 
-	rules := txTask.Rules()
+	chainRules := txTask.Rules()
 	header := txTask.Header
 
 	var hooks *tracing.Hooks
@@ -183,7 +183,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			defer genesisIbs.Close()
 			ibs = genesisIbs
 			// For Genesis, rules should be empty, so that empty accounts can be included
-			rules = &chain.Rules{} //nolint
+			chainRules = &chain.Rules{} //nolint
 			break
 		}
 
@@ -195,7 +195,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 		}
 		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ibs, syscall, rw.logger, hooks)
 		if result.Err == nil {
-			result.Err = ibs.FinalizeTx(rules, noop)
+			result.Err = ibs.FinalizeTx(chainRules, noop)
 		}
 	case txTask.IsBlockEnd():
 		if txTask.BlockNumber() == 0 {
@@ -224,7 +224,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 					return err
 				}
 
-				rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, protocol.NewEVMTxContext(msg), ibs, *rw.vmCfg, rules)
+				rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, protocol.NewEVMTxContext(msg), ibs, *rw.vmCfg, chainRules)
 				result := rw.execAATxn(txTask, tracer)
 				return result.Err
 			}
@@ -234,13 +234,21 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				return err
 			}
 			txContext := protocol.NewEVMTxContext(msg)
-			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ibs, *rw.vmCfg, rules)
+			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ibs, *rw.vmCfg, chainRules)
 			if hooks != nil && hooks.OnTxStart != nil {
 				hooks.OnTxStart(rw.evm.GetVMContext(), txn, msg.From())
 			}
 
-			// MA applytx
-			applyRes, err := protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
+			isSystemTx, err := SystemTxFlag(rw.execArgs.Engine, txTask.Txs, txTask.TxIndex, header)
+			if err != nil {
+				return err
+			}
+			var applyRes *evmtypes.ExecutionResult
+			if isSystemTx {
+				applyRes, err = protocol.ApplySystemTransaction(rw.execArgs.Engine.(rules.SystemTxEngine), rw.evm, ibs, header, txn, msg)
+			} else {
+				applyRes, err = protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
+			}
 			if err != nil {
 				return err
 			} else {
