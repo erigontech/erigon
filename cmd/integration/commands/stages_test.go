@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -33,7 +34,9 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/kvcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	chain2 "github.com/erigontech/erigon/execution/chain"
@@ -221,4 +224,46 @@ func TestCompareStatesReturnsDBOpenError(t *testing.T) {
 
 	require.Error(t, compareStates(t.Context(), notDir, notDir))
 	require.Error(t, compareBucketBetweenDatabases(t.Context(), notDir, notDir, kv.TxLookup))
+}
+
+func TestEnableReceiptsForRCache(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		domains   []string
+		stored    bool
+		answer    string
+		want      bool
+		wantErr   bool
+		wantAsked bool
+	}{
+		{name: "rcache, yes", domains: []string{"rcache"}, answer: "y\n", want: true, wantAsked: true},
+		{name: "rcache among others, yes", domains: []string{"receipt", " rcache"}, answer: "yes\n", want: true, wantAsked: true},
+		{name: "rcache, no", domains: []string{"rcache"}, answer: "n\n", wantErr: true, wantAsked: true},
+		{name: "rcache, already enabled", domains: []string{"rcache"}, stored: true, want: true},
+		{name: "no rcache", domains: []string{"receipt", "logaddrs"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				return kvcfg.PersistReceipts.ForceWrite(tx, tc.stored)
+			}))
+
+			var out strings.Builder
+			err := enableReceiptsForRCache(ctx, db, tc.domains, strings.NewReader(tc.answer), &out)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantAsked, out.Len() > 0)
+
+			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+				enabled, err := kvcfg.PersistReceipts.Enabled(tx)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, enabled)
+				return nil
+			}))
+		})
+	}
 }
