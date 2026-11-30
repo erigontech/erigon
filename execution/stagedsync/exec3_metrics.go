@@ -822,8 +822,8 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 	p.logger.Log(lvl, fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
 }
 
-// execLogLvl keeps per-block execution logs of fork validation (newPayload) at Debug;
-// the forkchoice head line reports each block at Info.
+// execLogLvl keeps the execution logs of fork validation (newPayload) at Debug. The
+// forkchoice head line stays at Info: it reports each new head, not every validated block.
 func execLogLvl(isForkValidation bool) log.Lvl {
 	if isForkValidation {
 		return log.LvlDebug
