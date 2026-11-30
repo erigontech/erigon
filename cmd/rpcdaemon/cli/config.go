@@ -339,7 +339,7 @@ func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger lo
 	if !ok {
 		return dbstate.ErrCannotStartWithoutSaltFiles
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger); err != nil {
+	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
 		return err
 	}
 	return dbstate.CheckSnapshotsCompatibility(dirs)

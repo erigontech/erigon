@@ -2005,27 +2005,27 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 	}
 }
 
-func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, downloadsEnabled bool) {
+func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
 	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
 		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
 		envV3, envSet, err := commitmentV3Env()
 		if err != nil {
 			Fatalf("%v", err)
 		}
-		if !on && envSet && envV3 {
-			Fatalf("--%s=false conflicts with ERIGON_COMMITMENT_V3=true", ExperimentalCommitmentV3Flag.Name)
+		if envSet && envV3 != on {
+			Fatalf("--%s=%t conflicts with ERIGON_COMMITMENT_V3=%t", ExperimentalCommitmentV3Flag.Name, on, envV3)
 		}
 		statecfg.SetCommitmentV3(on)
 		return
 	}
-	v3, found, err := SetCommitmentV3FromDatadir(nodeCtx, dirs, logger)
+	v3, found, err := SetCommitmentV3FromDatadir(nodeCtx, dirs, logger, nil)
 	if err != nil {
 		Fatalf("reading the commitment state of the datadir: %v", err)
 	}
 	if found {
 		logger.Info("[commitment] the datadir selects the commitment trie", "v3", v3)
 		if !v3 {
-			warnLegacyCommitmentDatadir(dirs, chain, logger, downloadsEnabled, hasSnapshotListOverride(ctx))
+			warnLegacyCommitmentDatadir(dirs, chain, logger, !snCfg.NoDownloader && !snCfg.DisableDownloadE3, hasSnapshotListOverride(snCfg))
 		}
 	}
 }
@@ -2055,15 +2055,16 @@ func commitmentV3Env() (v3, set bool, err error) {
 	}
 }
 
-func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger, openedDB ...kv.RoDB) (v3, found bool, err error) {
-	if v3, set, err := commitmentV3Env(); err != nil || set {
-		if err != nil {
-			return false, false, err
-		}
+func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger, db kv.RoDB) (v3, found bool, err error) {
+	v3, set, err := commitmentV3Env()
+	if err != nil {
+		return false, false, err
+	}
+	if set {
 		statecfg.SetCommitmentV3(v3)
 		return v3, false, nil
 	}
-	v3, found, err = dbstate.CommitmentV3OfDatadir(ctx, dirs, logger, openedDB...)
+	v3, found, err = dbstate.CommitmentV3OfDatadir(ctx, dirs, logger, db)
 	if err != nil {
 		return false, false, err
 	}
@@ -2073,12 +2074,8 @@ func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger l
 	return v3, found, nil
 }
 
-func hasSnapshotListOverride(ctx *cli.Command) bool {
-	return os.Getenv("SNAPS_GIT_BRANCH") != "" ||
-		os.Getenv(dbg.ErigonEnvPrefix+"SNAPS_GIT_BRANCH") != "" ||
-		os.Getenv(snapcfg.RemotePreverifiedEnvKey) != "" ||
-		strings.TrimSpace(ctx.String(SnapChainTomlURLFlag.Name)) != "" ||
-		ctx.Bool(SnapP2PManifestFlag.Name)
+func hasSnapshotListOverride(snCfg ethconfig.BlocksFreezing) bool {
+	return snapcfg.HasPreverifiedOverride() || snCfg.ChainTomlURL != "" || snCfg.P2PManifest
 }
 
 func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Logger, downloadsEnabled, snapshotListOverride bool) {
@@ -2199,7 +2196,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
 
 	warnParallelCommitmentDeprecated(ctx, logger)
-	setCommitmentV3(nodeCtx, ctx, nodeConfig.Dirs, chain, logger, !cfg.Snapshot.NoDownloader && !cfg.Snapshot.DisableDownloadE3)
+	setCommitmentV3(nodeCtx, ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
 
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)
