@@ -638,6 +638,22 @@ func (p *TxPool) bogotaActivationAfter(changes *remoteproto.StateChangeBatch) bo
 	return activation
 }
 
+// A canonical paymaster approves by its code and storage alone, and a balance that
+// did not fall still covers the reservations made against it.
+func canonicalPaymasterFunded(v *protocol.FrameValidation, codeChanged, storageChanged map[common.Address]struct{}, data []byte) bool {
+	if !v.CanonicalPaymaster || len(data) == 0 {
+		return false
+	}
+	if _, ok := codeChanged[v.Payer]; ok {
+		return false
+	}
+	if _, ok := storageChanged[v.Payer]; ok {
+		return false
+	}
+	var account accounts.Account
+	return accounts.DeserialiseV3(&account, data) == nil && !account.Balance.Lt(&v.PayerBalance)
+}
+
 func recentRootsUnusable(roots []protocol.RecentRootReference, slot uint64) bool {
 	return slices.ContainsFunc(roots, func(ref protocol.RecentRootReference) bool {
 		return !ref.ValidAt(slot)
@@ -658,6 +674,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	touched := make(map[common.Address]struct{})
 	codeChanged := make(map[common.Address]struct{})
 	accountChanges := make(map[common.Address][]byte)
+	storageChanged := make(map[common.Address]struct{})
 	nonceSlots := make(map[common.Hash]struct{})
 	rootSlots := make(map[common.Hash]struct{})
 	activationCrossedBack := p.bogotaActivationAfter(changes).crossedBack
@@ -671,6 +688,9 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
+			}
+			if len(change.StorageChanges) > 0 {
+				storageChanged[address] = struct{}{}
 			}
 			var slots map[common.Hash]struct{}
 			switch {
@@ -726,10 +746,14 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
 				changed = touched
 			}
-			if _, ok := changed[dependency]; ok {
-				affected = true
-				break
+			if _, ok := changed[dependency]; !ok {
+				continue
 			}
+			if dependency == previous.Payer && canonicalPaymasterFunded(previous, codeChanged, storageChanged, accountChanges[dependency]) {
+				continue
+			}
+			affected = true
+			break
 		}
 		if !affected {
 			for _, dependency := range previous.CreationNonces {

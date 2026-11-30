@@ -3117,3 +3117,30 @@ func TestFramePoolCanonicalPaymasterRevalidation(t *testing.T) {
 		})
 	}
 }
+
+func TestFramePoolCanonicalPaymasterDeposit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		canonical   bool
+		storage     bool
+		revalidated bool
+	}{
+		"canonical deposit":     {canonical: true},
+		"canonical storage":     {canonical: true, storage: true, revalidated: true},
+		"non-canonical deposit": {revalidated: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, backend, add := canonicalPaymasterPoolEnv(t)
+			backend.canonical, backend.balance = tc.canonical, common.Ether
+			_, reason := add(common.Address{1})
+			require.Equal(t, txpoolcfg.Success, reason)
+			calls := len(backend.calls)
+			block := newBlockChangeForAccounts(common.Hash{1}, 0, backend.payer)
+			if tc.storage {
+				block.ChangeBatch[0].Changes[0].StorageChanges = []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(common.Hash{31: 1})}}
+			}
+			require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			require.Equal(t, tc.revalidated, len(backend.calls) > calls)
+			require.Len(t, pool.all.senderIDFrameTxn, 1)
+		})
+	}
+}
