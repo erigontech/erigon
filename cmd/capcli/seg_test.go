@@ -1483,3 +1483,29 @@ func TestRetireKeepsBodiesOutsidePublishedCoverage(t *testing.T) {
 	require.NotEmpty(t, hotBlockBody(t, dirs, 500, roots[500]), "hot body below the first published segment was pruned")
 	require.Empty(t, hotBlockBody(t, dirs, 10_500, roots[10_500]), "hot body inside the published segment was kept")
 }
+
+func TestRetireRejectsWrongChain(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 50_000, 40_000)
+	writeSegDuChain(t, dirs, "mainnet", 1, false)
+	require.Error(t, runRetireFixture(t, dirs, "hoodi"))
+	files, err := snaptype.Segments(dirs.Snap)
+	require.NoError(t, err)
+	require.Empty(t, files, "retire wrote segments for the wrong chain")
+}
+
+func TestRetireRemovesOverlapsWhenIndexIsIdle(t *testing.T) {
+	dirs, _ := prepareCaplinRetireDatadir(t, 50_000, 40_000)
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet", "--no-compact"))
+	covered := snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, 10_000)
+	wider := snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, 20_000)
+	require.FileExists(t, covered.Path)
+	for _, pair := range [][2]string{{covered.Path, wider.Path}, {covered.Path + ".idx", wider.Path + ".idx"}} {
+		data, err := os.ReadFile(pair[0])
+		if err != nil {
+			continue
+		}
+		require.NoError(t, os.WriteFile(pair[1], data, 0o644))
+	}
+	require.NoError(t, runRetireFixture(t, dirs, "mainnet", "--no-compact"))
+	require.NoFileExists(t, covered.Path, "overlap cleanup was skipped on an idle index")
+}

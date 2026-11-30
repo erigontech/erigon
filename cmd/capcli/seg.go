@@ -37,6 +37,7 @@ import (
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	cliutils "github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -83,16 +84,24 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	if err := folder.fromCmd(cmd); err != nil {
 		return err
 	}
-	_, unlock, err := lockCaplinDirs(folder.Datadir)
+	dirs, unlock, err := lockCaplinDirs(folder.Datadir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	dirs := datadir.New(folder.Datadir)
 
 	chainName, beaconConfig, err := caplinDuChainConfig(ctx, cmd, dirs)
 	if err != nil {
 		return err
+	}
+	if cmd.IsSet(cliutils.ChainFlag.Name) {
+		storedChain, err := caplinDuChainName(ctx, dirs)
+		if err != nil && !errors.Is(err, errCaplinDuUnknownChain) {
+			return err
+		}
+		if storedChain != "" && storedChain != chainName {
+			return fmt.Errorf("datadir holds chain %s, not %s", storedChain, chainName)
+		}
 	}
 	if beaconConfig == nil {
 		return nil
@@ -104,6 +113,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	} else if err != nil {
 		return err
 	}
+	dir.MustExist(dirs.Snap, dirs.Tmp)
 	index := mdbx.New(dbcfg.CaplinDB, log.Root()).Path(dirs.CaplinIndexing).Exclusive(true)
 	probe, err := index.Accede(true).Readonly(true).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 		return kv.TableCfg{kv.BeaconBlocks: {}, kv.CanonicalBlockRoots: {}, kv.HighestFinalized: {}, kv.LastBeaconSnapshot: {}, kv.StatesProcessingProgress: {}}
@@ -130,6 +140,9 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	probe.Close()
 	writer := cmd.Writer
 	if !needsWrite {
+		if err := mergeCaplinBlocks(ctx, snapshots, dirs, writer); err != nil {
+			return err
+		}
 		return compactCaplinDatabase(ctx, dirs, writer, cmd.Bool("no-compact"), false)
 	}
 	db, err := index.Open(ctx)
@@ -199,17 +212,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 	}
-	for {
-		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
-		if err != nil {
-			return err
-		}
-		if result.From == result.To {
-			break
-		}
-		fmt.Fprintf(writer, "merge blocks %d..%d %d files\n", result.From, result.To, result.Files)
-	}
-	if err := snapshots.RemoveOverlaps(nil); err != nil {
+	if err := mergeCaplinBlocks(ctx, snapshots, dirs, writer); err != nil {
 		return err
 	}
 	if retirementStore != nil {
@@ -439,6 +442,20 @@ func caplinRetireNeedsWrite(ctx context.Context, db kv.RoDB, snapshots *freezebl
 	needsWrite = len(view.BlobSidecars()) != 0
 	view.Close()
 	return needsWrite, nil
+}
+
+func mergeCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, dirs datadir.Dirs, writer io.Writer) error {
+	for {
+		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		if result.From == result.To {
+			break
+		}
+		fmt.Fprintf(writer, "merge blocks %d..%d %d files\n", result.From, result.To, result.Files)
+	}
+	return snapshots.RemoveOverlaps(nil)
 }
 
 func caplinBlobDataPresent(ctx context.Context, dirs datadir.Dirs) (bool, error) {
