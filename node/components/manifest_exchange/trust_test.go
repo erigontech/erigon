@@ -41,25 +41,25 @@ import (
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
-// mockUCANFetcher returns canned UCAN bytes by infohash. Same shape as
+// mockSidecarFetcher returns canned UCAN bytes by infohash. Same shape as
 // mockFetcher (manifest side); they share none of their state.
-type mockUCANFetcher struct {
+type mockSidecarFetcher struct {
 	mu      sync.Mutex
 	sources map[[20]byte][]byte
 	calls   int
 }
 
-func newMockUCANFetcher() *mockUCANFetcher {
-	return &mockUCANFetcher{sources: make(map[[20]byte][]byte)}
+func newMockSidecarFetcher() *mockSidecarFetcher {
+	return &mockSidecarFetcher{sources: make(map[[20]byte][]byte)}
 }
 
-func (m *mockUCANFetcher) register(hash [20]byte, ucanBytes []byte) {
+func (m *mockSidecarFetcher) register(hash [20]byte, ucanBytes []byte) {
 	m.mu.Lock()
 	m.sources[hash] = ucanBytes
 	m.mu.Unlock()
 }
 
-func (m *mockUCANFetcher) FetchPeerUCAN(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
+func (m *mockSidecarFetcher) FetchPeerUCAN(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
@@ -73,7 +73,18 @@ func (m *mockUCANFetcher) FetchPeerUCAN(_ context.Context, _ string, infoHash [2
 // FetchPeerContentUCAN resolves from the same registry as FetchPeerUCAN
 // — both are "fetch bytes by info-hash"; the test registers the
 // Authority and Content UCANs under distinct fake hashes.
-func (m *mockUCANFetcher) FetchPeerContentUCAN(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
+func (m *mockSidecarFetcher) FetchPeerIdentityLog(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	bytes, ok := m.sources[infoHash]
+	if !ok {
+		return nil, fmt.Errorf("identity log hash %x not registered", infoHash)
+	}
+	return bytes, nil
+}
+
+func (m *mockSidecarFetcher) FetchPeerContentUCAN(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
@@ -84,13 +95,13 @@ func (m *mockUCANFetcher) FetchPeerContentUCAN(_ context.Context, _ string, info
 	return bytes, nil
 }
 
-func (m *mockUCANFetcher) callCount() int {
+func (m *mockSidecarFetcher) callCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.calls
 }
 
-var _ UCANFetcher = (*mockUCANFetcher)(nil)
+var _ SidecarFetcher = (*mockSidecarFetcher)(nil)
 
 // trustHarness owns the keys + verifier for trust-gated tests.
 type trustHarness struct {
@@ -189,7 +200,7 @@ func fakeHash(label string) [20]byte {
 // teardown when the goroutine reads from disk).
 type trustEnv struct {
 	*env
-	ucanFetcher *mockUCANFetcher
+	ucanFetcher *mockSidecarFetcher
 	harness     *trustHarness
 	dir         string
 }
@@ -203,7 +214,7 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig)) *trustEnv {
 
 	bus := newTestBus()
 	manifestFetcher := newMockFetcher()
-	ucanFetcher := newMockUCANFetcher()
+	ucanFetcher := newMockSidecarFetcher()
 	harness := newTrustHarness(t)
 
 	sp := &sentry.Provider{}

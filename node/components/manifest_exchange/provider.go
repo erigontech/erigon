@@ -235,7 +235,7 @@ func (p *Provider) SetCacheDir(dir string) {
 // Passing nil disables the gate (trust-everyone). When trust is
 // non-nil, the same Fetcher must support FetchPeerUCAN — typically
 // the production downloader.Provider satisfies both ManifestFetcher
-// and UCANFetcher.
+// and SidecarFetcher.
 func (p *Provider) SetTrust(cfg *TrustConfig) error {
 	if p == nil {
 		return fmt.Errorf("manifest_exchange.SetTrust: nil provider")
@@ -518,6 +518,10 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 	// fetcher will rely on static peers or discovery in that case.
 	var btPort enr.BT
 	_ = e.Peer.Record().Load(&btPort)
+	// Absent for a peer that advertises no identity, which leaves the
+	// claim empty and the identity check inert.
+	var claimedSCID enr.SCID
+	_ = e.Peer.Record().Load(&claimedSCID)
 	peerIP := e.Peer.IP()
 
 	p.mu.Lock()
@@ -559,7 +563,7 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 
 	go func() {
 		defer p.fetchWG.Done()
-		p.fetchAndPublish(ctx, peerID, ct.InfoHash, ct.ContentUCANHash, peerIP, uint16(btPort), peerPub)
+		p.fetchAndPublish(ctx, peerID, ct.InfoHash, ct.ContentUCANHash, claimedSCID, peerIP, uint16(btPort), peerPub)
 	}()
 }
 
@@ -598,7 +602,7 @@ func (p *Provider) onPeerDisconnected(e sentry.PeerDisconnected) {
 // publish PeerManifestReceived on success. Failures are warn-logged
 // and the peer is added to the in-memory blacklist for
 // trust.BlacklistDuration.
-func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash, contentUCANHash [20]byte, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
+func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash, contentUCANHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
 	defer p.clearInflight(peerID)
 
 	p.mu.Lock()
@@ -625,6 +629,15 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	manifest, err := downloader.ParseV2(data)
 	if err != nil {
 		logger.Warn("[manifest_exchange] parse peer manifest", "peer", peerID, "err", err)
+		return
+	}
+
+	// A peer that claims an identity must be in that identity's binding
+	// set. Inert for a peer that claims none.
+	logFetcher, _ := fetcher.(identityLogFetcher)
+	if err := verifyPeerIdentity(ctx, logFetcher, peerID, claimed, manifest.IdentityLogHash,
+		peerIP, peerPort, peerPub, now()); err != nil {
+		logger.Warn("[manifest_exchange] peer manifest dropped — identity claim", "err", err)
 		return
 	}
 

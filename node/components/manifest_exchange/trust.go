@@ -25,15 +25,16 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 )
 
-// UCANFetcher fetches the two UCAN sidecars the consumer's trust gate
-// needs: the Authority UCAN (FetchPeerUCAN, by the V2 manifest's
-// AuthorityUCANHash) and the per-generation Content UCAN
-// (FetchPeerContentUCAN, by the peer ENR's ContentUCANHash). Production
-// wires downloader.Provider, which satisfies both; tests substitute a
-// stub.
-type UCANFetcher interface {
+// SidecarFetcher fetches the sidecars the consumer's gate needs: the
+// Authority UCAN (by the V2 manifest's AuthorityUCANHash), the
+// per-generation Content UCAN (by the peer ENR's ContentUCANHash) and
+// the peer's identity log (by the manifest's IdentityLogHash).
+// Production wires downloader.Provider, which satisfies all three;
+// tests substitute a stub.
+type SidecarFetcher interface {
 	FetchPeerUCAN(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
 	FetchPeerContentUCAN(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
+	FetchPeerIdentityLog(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
 }
 
 // DefaultBlacklistDuration is the time a peer stays on the blacklist
@@ -52,7 +53,7 @@ type TrustConfig struct {
 
 	// Fetcher pulls the UCAN sidecar bytes for a peer. Required when
 	// TrustConfig is non-nil. Production: downloader.Provider.
-	Fetcher UCANFetcher
+	Fetcher SidecarFetcher
 
 	// RequiredCapabilities is the set of capabilities a peer's leaf
 	// delegation must grant for the verifier to accept. For the
