@@ -28,6 +28,8 @@ exec "$BIN" \
   --chain=hoodi --prune.mode=minimal \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.bootstrap-from-preverified \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-any}" \
+  --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool \
   --http.port=19545 --authrpc.port=19551 --private.api.addr=127.0.0.1:11590 \
   --torrent.port=43369 --port=31503 \

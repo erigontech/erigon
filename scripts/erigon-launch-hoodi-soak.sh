@@ -78,8 +78,14 @@ fi
 if [[ -n "$STATICPEERS" ]]; then
   EXTRA_ARGS+=(--staticpeers="$STATICPEERS")
 fi
+# Leg P has no publisher peer and bootstraps from preverified hashes
+# over webseeds, where files are verified by hash and no publisher
+# credential exists to pin. Startup refuses to run with no trust root
+# at all, so say "unchecked" explicitly rather than leave it unset.
 if [[ -n "$TRUST_ROOTS" ]]; then
   EXTRA_ARGS+=(--snapshot.trust-roots="$TRUST_ROOTS")
+else
+  EXTRA_ARGS+=(--snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-any}")
 fi
 # One operator runs every publisher in this swarm, so the per-chain floor of
 # three authorities can never be reached and nothing above genesis would ever
