@@ -37,3 +37,9 @@ func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
 
 	require.ErrorContains(t, err, corrupt)
 }
+
+func TestRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	require.NotNil(t, rootCmd.PersistentPreRunE)
+	require.ErrorContains(t, rootCmd.PersistentPreRunE(rootCmd, nil), "accepted values are true or false")
+}

@@ -1619,6 +1619,16 @@ func (ibs *IntraBlockState) SetStorage(addr accounts.Address, storage Storage) e
 	return nil
 }
 
+// StorageWrites returns a copy of the storage writes this tx recorded for addr.
+func (ibs *IntraBlockState) StorageWrites(addr accounts.Address) Storage {
+	slots := ibs.writes.storage[addr]
+	storage := make(Storage, len(slots))
+	for key, vw := range slots {
+		storage[key] = vw.Val
+	}
+	return storage
+}
+
 // SetIncarnation sets incarnation for account if account exists
 func (ibs *IntraBlockState) SetIncarnation(addr accounts.Address, incarnation uint64) error {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
