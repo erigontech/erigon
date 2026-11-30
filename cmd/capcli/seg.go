@@ -122,7 +122,7 @@ func runCaplinReset(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Bool("dry-run") {
 		plan.Format(writer)
 	} else {
-		if err := plan.Apply(ctx, db, dir.RemoveFile, cmd.Bool("force")); err != nil {
+		if err := plan.Apply(ctx, db, caplinResetRemove, cmd.Bool("force")); err != nil {
 			return err
 		}
 		for _, file := range plan.Files {
@@ -385,6 +385,8 @@ func compactCaplinDatabase(ctx context.Context, dirs datadir.Dirs, writer io.Wri
 }
 
 var caplinNeedsCompaction = backup.NeedsCompaction
+
+var caplinResetRemove = dir.RemoveFile
 
 func caplinFrozenBlockLink(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, hasFrozenSegments bool) (bool, uint64, error) {
 	coveredTo := snapshots.BlocksAvailable()

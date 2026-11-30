@@ -1278,8 +1278,9 @@ func TestSegResetPrintsRecoveryStepWhenDeletionFails(t *testing.T) {
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+local+"' = 'local'\n"), 0o600))
 	require.NoError(t, os.WriteFile(source, []byte("'"+replacement+"' = 'replacement'\n"), 0o600))
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
-	require.NoError(t, os.Chmod(dirs.Snap, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(dirs.Snap, 0o700) })
+	remove := caplinResetRemove
+	caplinResetRemove = func(string) error { return os.ErrPermission }
+	t.Cleanup(func() { caplinResetRemove = remove })
 
 	var report bytes.Buffer
 	app := &cli.Command{Name: "capcli", Commands: commands(), Writer: &report}
