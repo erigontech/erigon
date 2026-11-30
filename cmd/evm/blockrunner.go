@@ -243,7 +243,7 @@ func exitIncomplete(err error) error {
 }
 
 // collectArgFiles returns the fixture files under every path argument that
-// filter includes, or an error for one that cannot be read.
+// filter includes.
 func collectArgFiles(ctx *cli.Command, filter testFilter) ([]string, error) {
 	files := make([]string, 0, ctx.Args().Len())
 	for _, path := range ctx.Args().Slice() {
@@ -253,15 +253,7 @@ func collectArgFiles(ctx *cli.Command, filter testFilter) ([]string, error) {
 		}
 		files = append(files, found...)
 	}
-	files = filter.filterFiles(files)
-	for _, path := range files {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		f.Close()
-	}
-	return files, nil
+	return filter.filterFiles(files), nil
 }
 
 // collectFiles returns path if it is a file, else every JSON file under it. It

@@ -19,8 +19,7 @@ package stagedsync
 import (
 	"slices"
 
-	keccak "github.com/erigontech/fastkeccak"
-
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
@@ -105,7 +104,7 @@ func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
 		if len(plainKey) > length.Addr {
 			plainKey = plainKey[length.Addr:]
 		}
-		hash := keccak.Sum256(plainKey)
+		hash := crypto.Keccak256Hash(plainKey)
 		return hash[:]
 	}
 	if cc.hashAtFold {
