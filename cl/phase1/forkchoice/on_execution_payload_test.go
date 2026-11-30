@@ -1212,26 +1212,10 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 			envelope.Message.Payload.GasLimit = 36_000_000
-			requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests))
-			payloadHash, err := envelope.Message.Payload.ComputeBlockHash(&envelope.Message.ParentBeaconBlockRoot, requestsHash, nil)
-			require.NoError(t, err)
-			envelope.Message.Payload.BlockHash = payloadHash
-			parentBid := block.Block.Body.GetSignedExecutionPayloadBid().Message
-			parentBid.BlockHash = payloadHash
-			parentBid.GasLimit = envelope.Message.Payload.GasLimit
-			bodyRoot, err := block.Block.Body.HashSSZ()
-			require.NoError(t, err)
-			blockState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{
-				Slot:          block.Block.Slot,
-				ProposerIndex: block.Block.ProposerIndex,
-				ParentRoot:    block.Block.ParentRoot,
-				BodyRoot:      bodyRoot,
-			})
-			blockRoot, err := block.Block.HashSSZ()
-			require.NoError(t, err)
-			root := common.Hash(blockRoot)
-			envelope.Message.BeaconBlockRoot = root
+			block.Block.Body.GetSignedExecutionPayloadBid().Message.GasLimit = envelope.Message.Payload.GasLimit
+			rebindAdmissionPayload(t, blockState, block, envelope)
 			resignAdmissionEnvelope(t, cfg, blockState, envelope)
+			root := envelope.Message.BeaconBlockRoot
 			f := newPayloadVoteTestStore(t, root, false, false)
 			gasLimits, err := lru.New[common.Hash, uint64](1)
 			require.NoError(t, err)
@@ -4813,24 +4797,8 @@ func TestLocalSelfBuildValidatesPayloadHashWhenEngineUnavailable(t *testing.T) {
 			envelope.Message.ExecutionRequests.BuilderExits.Append(&exit)
 			requestsRoot, err := envelope.Message.ExecutionRequests.HashSSZ()
 			require.NoError(t, err)
-			bid := block.Block.Body.GetSignedExecutionPayloadBid().Message
-			bid.ExecutionRequestsRoot = requestsRoot
-			requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests))
-			blockHash, err := envelope.Message.Payload.ComputeBlockHash(&envelope.Message.ParentBeaconBlockRoot, requestsHash, nil)
-			require.NoError(t, err)
-			envelope.Message.Payload.BlockHash = blockHash
-			bid.BlockHash = blockHash
-			bodyRoot, err := block.Block.Body.HashSSZ()
-			require.NoError(t, err)
-			blockState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{
-				Slot:          block.Block.Slot,
-				ProposerIndex: block.Block.ProposerIndex,
-				ParentRoot:    block.Block.ParentRoot,
-				BodyRoot:      bodyRoot,
-			})
-			blockRoot, err := block.Block.HashSSZ()
-			require.NoError(t, err)
-			envelope.Message.BeaconBlockRoot = blockRoot
+			block.Block.Body.GetSignedExecutionPayloadBid().Message.ExecutionRequestsRoot = requestsRoot
+			rebindAdmissionPayload(t, blockState, block, envelope)
 			if !valid {
 				envelope.Message.Payload.GasUsed++
 			}

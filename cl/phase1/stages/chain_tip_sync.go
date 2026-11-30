@@ -1345,15 +1345,6 @@ func retryGloasPayloadWithEL(ctx context.Context, cfg *Cfg, block *cltypes.Signe
 	return cfg.gloasPayloadValidator.NewPayloadWithAdmission(ctx, envelope.Message.Payload, &parentRoot, versionedHashes, executionRequestsList)
 }
 
-func isGloasPayloadKnownInvalid(cfg *Cfg, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
-	executionBlockHash, ok := gloasEnvelopePayloadHash(envelope)
-	if !ok {
-		return false
-	}
-	status, ok := cfg.forkChoice.GetRecentExecutionPayloadStatus(executionBlockHash)
-	return ok && status == execution_client.PayloadStatusInvalidated
-}
-
 func drainPendingGloasPayloads(ctx context.Context, cfg *Cfg) {
 	pending := cfg.forkChoice.DrainPendingELPayloadsLimit(maxPendingGloasPayloadsPerCycle)
 	if len(pending) == 0 {
@@ -1529,12 +1520,13 @@ func verifyUnverifiedGloasPayloads(ctx context.Context, cfg *Cfg) {
 			log.Debug("[chainTipSync] failed to read GLOAS envelope for verification sweep", "slot", item.block.Block.Slot, "blockRoot", item.root, "err", err)
 			return continueGloasVerificationAfterItemFailure(ctx, &completeBatch)
 		}
-		_, ok := gloasEnvelopePayloadHash(envelope)
+		executionBlockHash, ok := gloasEnvelopePayloadHash(envelope)
 		if !ok {
 			log.Warn("[chainTipSync] missing GLOAS envelope payload during verification sweep", "slot", item.block.Block.Slot, "blockRoot", item.root)
 			return continueGloasVerificationAfterItemFailure(ctx, &completeBatch)
 		}
-		if isGloasPayloadKnownInvalid(cfg, envelope) {
+		cachedStatus, known := cfg.forkChoice.GetRecentExecutionPayloadStatus(executionBlockHash)
+		if known && cachedStatus == execution_client.PayloadStatusInvalidated {
 			cfg.forkChoice.RecordGloasPayloadResult(item.root, envelope.Message.Payload, execution_client.PayloadStatusInvalidated, nil)
 			return true
 		}
