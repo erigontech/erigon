@@ -7,7 +7,7 @@ replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilte
 replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3
 
 require (
-	github.com/erigontech/evmone_precompiles v0.0.0-20261129175212-45bb94d39d7d
+	github.com/erigontech/evmone_precompiles v0.0.0-20261130054132-3e4281515919
 	github.com/erigontech/fastkeccak v1.1.0
 	github.com/erigontech/mdbx-go v0.43.1
 	github.com/erigontech/secp256k1 v1.4.1
