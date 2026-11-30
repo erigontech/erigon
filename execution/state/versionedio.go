@@ -157,6 +157,25 @@ func RecycleReadSet(rs *ReadSet) {
 	readSetPool.Put(rs)
 }
 
+// writeSetPool backs the executor's write-set component. FinalizedWrites detaches a
+// committable write-set that escapes into the task result (result.TxOut / slot.writes)
+// and is returned once the block is applied, so the set and its per-path VWs cycle
+// through the pools rather than being reallocated per tx.
+var writeSetPool = sync.Pool{New: func() any { return &WriteSet{} }}
+
+// AcquireWriteSet borrows a cleared write-set from the pool.
+func AcquireWriteSet() *WriteSet { return writeSetPool.Get().(*WriteSet) }
+
+// RecycleWriteSet returns a write-set to the pool once the executor is done with it,
+// releasing its VWs and per-path maps back to their pools first.
+func RecycleWriteSet(ws *WriteSet) {
+	if ws == nil {
+		return
+	}
+	ws.ReleaseAndReset()
+	writeSetPool.Put(ws)
+}
+
 func (s *ReadSet) clearForReuse() {
 	clear(s.accountValues)
 	clear(s.balance)
@@ -726,6 +745,15 @@ func cloneVW[T any](w *VersionedWrite[T]) *VersionedWrite[T] {
 	return &c
 }
 
+// clonePooled is cloneVW drawing the copy from a typed pool, so a Snapshot that
+// escapes into the task result and is later recycled returns its VWs to the pools
+// rather than being GC'd.
+func clonePooled[T any](w *VersionedWrite[T], get func() *VersionedWrite[T]) *VersionedWrite[T] {
+	c := get()
+	*c = *w
+	return c
+}
+
 func (w *VersionedWrite[T]) String() string {
 	return fmt.Sprintf("%s: %v", w.WriteHeader, w.Val)
 }
@@ -1268,50 +1296,57 @@ func (ws *WriteSet) zeroSameTxCreateDestructStorage() {
 // balance, the calculator the per-slot deletes, and fee finalization the creation
 // marker); the rest drop.
 func (ws *WriteSet) Snapshot() *WriteSet {
-	out := &WriteSet{}
+	out := AcquireWriteSet()
 
-	addrs := make(map[accounts.Address]struct{})
-	for h := range ws.AllHeaders() {
-		addrs[h.Address] = struct{}{}
+	// The single accountValues VW carries the record plus the selfDestruct and
+	// createContract markers. Under self-destruct, drop the surviving record but keep
+	// the markers (account = nil): fee finalization and the BAL need the creation
+	// marker, and the destruct marker records the wipe. Self-destructed addresses also
+	// drop their nonce/code/codeHash/codeSize below, so collect them first.
+	var selfDestructed map[accounts.Address]struct{}
+	for addr, vw := range ws.accountValues {
+		c := clonePooled(vw, getVWAccountValues)
+		if vw.Val.selfDestruct {
+			c.Val.account = nil
+			if selfDestructed == nil {
+				selfDestructed = make(map[accounts.Address]struct{})
+			}
+			selfDestructed[addr] = struct{}{}
+		} else if ws.cells != nil && c.Val.account != nil {
+			c.Val.account = c.Val.account.SelfCopy()
+		}
+		out.SetAccountValues(addr, c)
 	}
-
-	for addr := range addrs {
-		sd := false
-		// The single accountValues VW carries the record plus the selfDestruct and
-		// createContract markers. Under self-destruct, drop the surviving record but keep
-		// the markers (account = nil): fee finalization and the BAL need the creation
-		// marker, and the destruct marker records the wipe.
-		if vw, ok := ws.accountValues[addr]; ok {
-			sd = vw.Val.selfDestruct
-			c := cloneVW(vw)
-			if sd {
-				c.Val.account = nil
-			} else if ws.cells != nil && c.Val.account != nil {
-				c.Val.account = c.Val.account.SelfCopy()
-			}
-			out.SetAccountValues(addr, c)
+	for addr, vw := range ws.balance {
+		out.SetBalance(addr, clonePooled(vw, getVWBalance))
+	}
+	for addr, inner := range ws.storage {
+		for k, vw := range inner {
+			out.SetStorage(addr, k, clonePooled(vw, getVWStorage))
 		}
-		if vw, ok := ws.balance[addr]; ok {
-			out.SetBalance(addr, cloneVW(vw))
+	}
+	isSelfDestructed := func(addr accounts.Address) bool {
+		_, ok := selfDestructed[addr]
+		return ok
+	}
+	for addr, vw := range ws.nonce {
+		if !isSelfDestructed(addr) {
+			out.SetNonce(addr, clonePooled(vw, getVWNonce))
 		}
-		if inner, ok := ws.storage[addr]; ok {
-			for k, vw := range inner {
-				out.SetStorage(addr, k, cloneVW(vw))
-			}
+	}
+	for addr, vw := range ws.code {
+		if !isSelfDestructed(addr) {
+			out.SetCode(addr, clonePooled(vw, getVWCode))
 		}
-		if !sd {
-			if vw, ok := ws.nonce[addr]; ok {
-				out.SetNonce(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.code[addr]; ok {
-				out.SetCode(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.codeHash[addr]; ok {
-				out.SetCodeHash(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.codeSize[addr]; ok {
-				out.SetCodeSize(addr, cloneVW(vw))
-			}
+	}
+	for addr, vw := range ws.codeHash {
+		if !isSelfDestructed(addr) {
+			out.SetCodeHash(addr, clonePooled(vw, getVWCodeHash))
+		}
+	}
+	for addr, vw := range ws.codeSize {
+		if !isSelfDestructed(addr) {
+			out.SetCodeSize(addr, clonePooled(vw, getVWCodeSize))
 		}
 	}
 	return out
@@ -1632,6 +1667,13 @@ func (ws *WriteSet) CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[acc
 		return maps.All(map[accounts.Address]*VersionedWrite[accounts.CodeHash](nil))
 	}
 	return maps.All(ws.codeHash)
+}
+
+func (ws *WriteSet) CodeSizes() iter.Seq2[accounts.Address, *VersionedWrite[int]] {
+	if ws == nil {
+		return maps.All(map[accounts.Address]*VersionedWrite[int](nil))
+	}
+	return maps.All(ws.codeSize)
 }
 
 // StorageChanges has nothing to filter: a plain WriteSet carries no version map
@@ -2381,6 +2423,10 @@ type TxIO interface {
 	Len() int
 	ReadSet(txIndex int) ReadSet
 	WriteSet(txIndex int) *WriteSet
+	// VersionMap returns the block's value store, or nil when there is none (the
+	// serial path). When present, a tx's write values can be read from it via the
+	// write key-set instead of the WriteSet's own copies.
+	VersionMap() *VersionMap
 }
 
 // TxIOEntry is one transaction's IO yielded by AllTxIO.
@@ -2453,6 +2499,8 @@ func (io *VersionedIO) WriteSet(txnIdx int) *WriteSet {
 	}
 	return io.outputs[txnIdx+1]
 }
+
+func (io *VersionedIO) VersionMap() *VersionMap { return nil }
 
 func (io *VersionedIO) WriteCount() (count int64) {
 	for _, output := range io.outputs {
@@ -2577,14 +2625,25 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 func (b *BlockAccessListBuilder) Next() int { return b.next }
 
 // AddRemaining adds every index of io from Next on.
+// WriteView returns the tx's writes as a WriteSetView. When the block has a
+// version map, the values come from it via the write key-set
+// (NewVersionMapWriteView); otherwise (serial path) the WriteSet's own copies
+// are used.
+func WriteView(io TxIO, txIndex int) WriteSetView {
+	if vm := io.VersionMap(); vm != nil {
+		return NewVersionMapWriteView(io.WriteSet(txIndex), vm, txIndex)
+	}
+	return io.WriteSet(txIndex)
+}
+
 func (b *BlockAccessListBuilder) AddRemaining(io TxIO) {
 	for txIndex := b.next; txIndex <= io.Len()-1; txIndex++ {
-		b.Add(txIndex, io.ReadSet(txIndex), io.WriteSet(txIndex))
+		b.Add(txIndex, io.ReadSet(txIndex), WriteView(io, txIndex))
 	}
 }
 
 // Add folds the reads and writes recorded for txIndex, which must be Next.
-func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) {
+func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetView) {
 	if txIndex != b.next {
 		panic(fmt.Sprintf("block access list: added tx %d, expected %d", txIndex, b.next))
 	}
@@ -2708,10 +2767,10 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 		}
 		// EIP-7928 requires every touched address to appear; these paths carry
 		// no value the loops above record.
-		registerAddrs(ac, writes.accountValues)
-		registerAddrs(ac, writes.codeHash)
-		registerAddrs(ac, writes.codeSize)
-		for addr, w := range writes.accountValues {
+		registerAddrs(ac, writes.AccountValues())
+		registerAddrs(ac, writes.CodeHashes())
+		registerAddrs(ac, writes.CodeSizes())
+		for addr, w := range writes.AccountValues() {
 			if addr.IsNil() || !w.Val.createContract {
 				continue
 			}
@@ -2959,7 +3018,7 @@ func (ct *changeTracker[T]) apply(applyFn func(uint32, T)) {
 	}
 }
 
-func registerAddrs[V any](ac map[accounts.Address]*accountState, writes map[accounts.Address]V) {
+func registerAddrs[V any](ac map[accounts.Address]*accountState, writes iter.Seq2[accounts.Address, *VersionedWrite[V]]) {
 	for addr := range writes {
 		if !addr.IsNil() {
 			ensureAccountState(ac, addr)

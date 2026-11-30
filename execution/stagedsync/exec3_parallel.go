@@ -115,6 +115,10 @@ type parallelExecutor struct {
 	results        chan *exec.TxResult
 	workerCount    int
 	blockExecutors map[uint64]*blockExecutor
+	// io owns the per-block IO-component lifecycle (read-sets recycled at apply,
+	// write-sets + versionMap at commit), durable across the per-block
+	// blockExecutor, which is dropped at exec-done before commitment runs.
+	io *ioCoordinator
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
 	// before execLoop starts. The exec loop closes it on exit to drain the consumers.
 	consumers   *resultStream
@@ -427,6 +431,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		return nil, nil, err
 	}
 	calculator.Start(ctx)
+	// Registered before calculator.Stop so LIFO runs it AFTER the committer
+	// goroutine has joined: only then is it safe to reclaim the write side of
+	// blocks that never got a committed(N) signal (e.g. the operational-abort
+	// path, which discards commitmentResults).
+	defer pe.io.forgetAll()
 	defer calculator.Stop()
 
 	if err := pe.executeBlocks(executorContext, startBlockNum, maxBlockNum, blockLimit, initialTxNum, restoredTxNum, readAhead, initialCycle, pe.consumers, blockRequests); err != nil {
@@ -526,6 +535,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 			}
 			pe.txExecutor.lastCommittedBlockNum.Store(cr.blockNum)
 			pe.txExecutor.lastCommittedTxNum.Store(cr.txNum)
+			// Commitment is done with every block at or below cr.blockNum: the
+			// committer has published its verdict and no longer reads their
+			// writes/versionMap, so the coordinator can reclaim the write side.
+			pe.io.committed(cr.blockNum)
 			return nil
 		}
 
@@ -671,7 +684,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						}
 						for balBuilder.Next()+1 < applyResult.balSealed {
 							i := balBuilder.Next()
-							balBuilder.Add(i, applyResult.txIO.ReadSet(i), applyResult.txIO.WriteSet(i))
+							balBuilder.Add(i, applyResult.txIO.ReadSet(i), state.WriteView(applyResult.txIO, i))
 						}
 					}
 					if pe.accumulator != nil {
@@ -827,9 +840,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 					// The BAL goroutine has joined and parent-state is copied: the block's
 					// read-set components are done and can return to the pool for reuse.
-					if applyResult.recycleIO != nil {
-						applyResult.recycleIO()
-					}
+					// Write-sets + versionMap wait for committed(N) — commitment is a later
+					// consumer.
+					pe.io.applied(applyResult.BlockNum)
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
@@ -1142,6 +1155,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				// save must land before the blockResult, else the calculator races ahead,
 				// looks up an unsaved CS and leaks branch deltas into the next block's CS.
 				pe.ensureChangesetAccumulator(blockResult.BlockNum, blockResult.BlockHash)
+
+				// Hand the block's IO components to the coordinator before the
+				// blockResult crosses to the apply loop (which recycles reads at
+				// apply), and before the blockExecutor is dropped below.
+				pe.io.handOff(blockResult.BlockNum, blockExecutor.slots, blockExecutor.blockState.VersionMap)
 
 				// Decide the stop BEFORE sending, so a terminal stop publishes the
 				// stopCause before blockResult(M) crosses the channel: the calculator
@@ -1733,10 +1751,6 @@ type blockResult struct {
 	// its own commit-window timestamps to measure exec/commit overlap.
 	execStartedAt time.Time
 	execEndedAt   time.Time
-
-	// recycleIO returns the block's pooled read-set components once the apply loop has
-	// fully applied the block (after the BAL join), so they are reused across blocks.
-	recycleIO func()
 }
 
 type txResult struct {
@@ -2488,6 +2502,13 @@ func (s slotTxIO) WriteSet(txIndex int) *state.WriteSet {
 	return nil
 }
 
+func (s slotTxIO) VersionMap() *state.VersionMap {
+	if s.be.blockState == nil {
+		return nil
+	}
+	return s.be.blockState.VersionMap
+}
+
 func (be *blockExecutor) ioCounts() (reads, writes int64) {
 	for i := range be.slots {
 		if be.slots[i].reads != nil {
@@ -2498,16 +2519,6 @@ func (be *blockExecutor) ioCounts() (reads, writes int64) {
 		}
 	}
 	return
-}
-
-// recycleReadSets returns each task's read-set component to the pool. Called from the
-// apply loop once the block is fully applied — the BAL goroutine has joined and
-// parent-state is already copied out — so no reader references be.slots any more.
-func (be *blockExecutor) recycleReadSets() {
-	for i := range be.slots {
-		state.RecycleReadSet(be.slots[i].reads)
-		be.slots[i].reads = nil
-	}
 }
 
 type blockExecutor struct {
@@ -3577,7 +3588,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			Header:           header,
 			Txs:              txs,
 			BAL:              be.balSidecar,
-			recycleIO:        be.recycleReadSets,
 			execStartedAt:    be.execStarted,
 			execEndedAt:      time.Now(),
 		}

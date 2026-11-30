@@ -330,7 +330,18 @@ func (ts *TransactionState) hasWrite(addr accounts.Address, path AccountPath, ke
 
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
+// It binds a fresh empty version map so the state is immediately reusable
+// standalone; the pooled path (resetForPool) skips that bind, since every
+// acquire rebinds the block's shared store anyway.
 func (ts *TransactionState) Reset() {
+	ts.resetFields()
+	ts.setVersionMap(NewVersionMap(nil))
+}
+
+// resetFields clears every per-run field except the block store binding, which
+// the caller sets: Reset binds a fresh map, resetForPool nils it for the next
+// acquire to overwrite.
+func (ts *TransactionState) resetFields() {
 	ts.lastCode = accounts.Code{}
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
@@ -338,7 +349,6 @@ func (ts *TransactionState) Reset() {
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
 	clear(ts.transientStorage)
-	ts.setVersionMap(NewVersionMap(nil))
 	ts.noConflictDetection = false
 	ts.codeByHash = nil
 	clear(ts.committedBase)
@@ -451,7 +461,10 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 		readEntries = reads.entries()
 	}
 	poolable := ts.accessList.entries()+readEntries <= maxPooledEntries
-	ts.Reset()
+	ts.resetFields()
+	// Skip Reset's fresh version-map bind: the next AcquireExec/NewPooled rebinds
+	// the block store before use, so allocating one here is pure waste.
+	ts.blockState = nil
 	if !poolable {
 		return false
 	}

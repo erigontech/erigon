@@ -33,7 +33,7 @@ func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedW
 	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
 		var vw VersionedWrite[uint256.Int]
 		for addr, kw := range v.keys.Balances() {
-			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, valStatus: kw.valStatus}, Val: kw.Val}
+			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: kw.Version, valStatus: kw.valStatus}, Val: kw.Val}
 			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
 				vw.Val, vw.valStatus = val, res.ValStatus()
 			}
@@ -52,7 +52,7 @@ func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWri
 			if !ok {
 				val = kw.Val
 			}
-			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: val}
+			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: kw.Version}, Val: val}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -68,7 +68,7 @@ func (v *versionMapWriteView) AccountValues() iter.Seq2[accounts.Address, *Versi
 			if acc, res, ok := v.vm.ReadAccountValues(addr, v.txIdx+1); ok && res.resolved() {
 				val.account = acc
 			}
-			vw = VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath}, Val: val}
+			vw = VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: kw.Version}, Val: val}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -84,7 +84,23 @@ func (v *versionMapWriteView) CodeHashes() iter.Seq2[accounts.Address, *Versione
 			if !ok {
 				val = kw.Val
 			}
-			vw = VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath}, Val: val}
+			vw = VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath, Version: kw.Version}, Val: val}
+			if !yield(addr, &vw) {
+				return
+			}
+		}
+	}
+}
+
+func (v *versionMapWriteView) CodeSizes() iter.Seq2[accounts.Address, *VersionedWrite[int]] {
+	return func(yield func(accounts.Address, *VersionedWrite[int]) bool) {
+		var vw VersionedWrite[int]
+		for addr, kw := range v.keys.CodeSizes() {
+			val := kw.Val
+			if sz, res, ok := v.vm.ReadCodeSize(addr, v.txIdx+1); ok && res.resolved() {
+				val = sz
+			}
+			vw = VersionedWrite[int]{WriteHeader: WriteHeader{Address: addr, Path: CodeSizePath, Version: kw.Version}, Val: val}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -100,7 +116,7 @@ func (v *versionMapWriteView) Codes() iter.Seq2[accounts.Address, *VersionedWrit
 			if val, ok := versionedUpdateCode(v.vm, addr, v.txIdx+1); ok {
 				code = val
 			}
-			vw = VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: code}
+			vw = VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: kw.Version}, Val: code}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -116,7 +132,7 @@ func (v *versionMapWriteView) SelfDestructs() iter.Seq2[accounts.Address, *Versi
 			if sd, res, ok := v.vm.ReadSelfDestruct(addr, v.txIdx+1); ok && res.resolved() {
 				val = sd
 			}
-			vw = VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath}, Val: val}
+			vw = VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: kw.Version}, Val: val}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -151,7 +167,7 @@ func (v *versionMapWriteView) Storages() iter.Seq2[accounts.Address, map[account
 			scratch = scratch[:len(inner)]
 			i := 0
 			for key, kw := range inner {
-				scratch[i] = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key}, Val: kw.Val}
+				scratch[i] = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key, Version: kw.Version}, Val: kw.Val}
 				out[key] = &scratch[i]
 				i++
 			}
@@ -187,7 +203,7 @@ func (v *versionMapWriteView) StorageChanges() iter.Seq2[accounts.Address, map[a
 				if kw.valStatus == ValueUnchanged {
 					continue
 				}
-				scratch[i] = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key}, Val: kw.Val}
+				scratch[i] = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key, Version: kw.Version}, Val: kw.Val}
 				if !createdEarlier {
 					scratch[i].valStatus, scratch[i].orig = kw.valStatus, kw.orig
 				}

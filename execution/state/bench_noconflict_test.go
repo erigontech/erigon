@@ -73,3 +73,36 @@ func BenchmarkExecCycleIO(b *testing.B) {
 		RecycleReadSet(rs)
 	}
 }
+
+// BenchmarkExecCycleFinalize extends BenchmarkExecCycleIO to the full per-tx IO
+// escape the executor forces: it also calls FinalizedWrites, whose Snapshot
+// detaches a committable write-set that escapes into result.TxOut / slot.writes
+// and lives until the block is applied. It measures the per-tx write-set
+// allocation a pooled, executor-recycled write-set has to drive to zero.
+func BenchmarkExecCycleFinalize(b *testing.B) {
+	bs := NewBlockState(nil)
+	reader := NewNoopReader()
+	sender := accounts.InternAddress(common.BigToAddress(big.NewInt(1)))
+	recipient := accounts.InternAddress(common.BigToAddress(big.NewInt(2)))
+	one := uint256.NewInt(1)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ts := AcquireExec(reader, bs, 1, i)
+		_, _ = ts.GetBalance(sender)
+		_, _ = ts.GetNonce(sender)
+		_, _ = ts.GetBalance(recipient)
+		_ = ts.SubBalance(sender, *one, tracing.BalanceChangeUnspecified)
+		_ = ts.AddBalance(recipient, *one, tracing.BalanceChangeUnspecified)
+		_ = ts.SetNonce(sender, uint64(i+1), tracing.NonceChangeUnspecified)
+		rs := ts.Reads()
+		writes, err := ts.FinalizedWrites(nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		ReleaseExec(ts)
+		RecycleReadSet(rs)
+		RecycleWriteSet(writes)
+	}
+}

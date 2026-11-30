@@ -1202,7 +1202,11 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	require.NotNil(t, ts.reads.accountValues, "the read set keeps its maps")
 	require.Empty(t, ts.reads.accountValues)
 
+	// The next call re-acquires the state, binding its reader and block store;
+	// resetForPool leaves the store nil for that acquire to set.
+	require.Nil(t, ts.blockState)
 	ts.stateReader = NewNoopReader()
+	ts.setVersionMap(NewVersionMap(nil))
 	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero())

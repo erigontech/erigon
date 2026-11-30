@@ -17,6 +17,7 @@ type WriteSetView interface {
 	Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]]
 	Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]]
 	CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.CodeHash]]
+	CodeSizes() iter.Seq2[accounts.Address, *VersionedWrite[int]]
 	Codes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.Code]]
 	SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]]
 	CreateContracts() iter.Seq2[accounts.Address, *VersionedWrite[bool]]
