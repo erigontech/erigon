@@ -475,11 +475,6 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 		return []types.Transaction{}, nil
 	}
 	txs := make([]types.Transaction, amount)
-	var encodings *types.TxnEncodings
-	if txnHashes {
-		encodings = types.NewTxnEncodings()
-		defer encodings.Release()
-	}
 	i := uint32(0)
 	if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(txnID), amount, func(k, v []byte) error {
 		var err error
@@ -487,7 +482,7 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 			return err
 		}
 		if txnHashes {
-			if err := encodings.Add(v); err != nil {
+			if err := types.CacheHashFromEncoding(txs[i], v); err != nil {
 				return err
 			}
 		}
@@ -497,9 +492,6 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 		return nil, err
 	}
 	txs = txs[:i] // user may request big "amount", but db can return small "amount". Return as much as we found.
-	if txnHashes {
-		encodings.CacheHashes(txs)
-	}
 	return txs, nil
 }
 

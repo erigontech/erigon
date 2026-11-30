@@ -178,6 +178,16 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
+// CacheHashFromEncoding sets the cached hash of txn to the hash of stored, its stored encoding.
+func CacheHashFromEncoding(txn Transaction, stored []byte) error {
+	h, err := TransactionHashFromEncoding(stored)
+	if err != nil {
+		return err
+	}
+	txn.setCachedHash(&h)
+	return nil
+}
+
 // TxnEncodings collects the stored encodings of a block's transactions, so their hashes are
 // computed in one batch instead of by a re-encode per Hash() call.
 type TxnEncodings struct {

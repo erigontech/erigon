@@ -1294,11 +1294,6 @@ func BodyForStorageFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegm
 func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, txnHashes bool) (txs []types.Transaction, senders []common.Address, err error) {
 	txs = make([]types.Transaction, txCount)
 	senders = make([]common.Address, txCount)
-	var encodings *types.TxnEncodings
-	if txnHashes {
-		encodings = types.NewTxnEncodings()
-		defer encodings.Release()
-	}
 	ok, err := frozenTxns(baseTxnID, txCount, txsSeg, buf, func(i uint32, sender, txRlp []byte) error {
 		senders[i].SetBytes(sender)
 		var err error
@@ -1307,15 +1302,12 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 		}
 		txs[i].SetSender(accounts.InternAddress(senders[i]))
 		if txnHashes {
-			return encodings.Add(txRlp)
+			return types.CacheHashFromEncoding(txs[i], txRlp)
 		}
 		return nil
 	})
 	if err != nil || !ok {
 		return nil, nil, err
-	}
-	if txnHashes {
-		encodings.CacheHashes(txs)
 	}
 	return txs, senders, nil
 }
