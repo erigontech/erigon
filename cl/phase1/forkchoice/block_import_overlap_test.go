@@ -88,23 +88,23 @@ type verifiedBlockImportForkGraph struct {
 
 type overlapLightClientForkGraph struct {
 	productionTestForkGraph
-	update    *cltypes.LightClientUpdate
-	commitErr error
-	committed bool
+	update       *cltypes.LightClientUpdate
+	commitErr    error
+	commitCalled bool
 }
 
 func (g *overlapLightClientForkGraph) CommitChainSegment(segment *fork_graph.ChainSegment) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
 	if g.commitErr != nil {
-		g.committed = true
+		g.commitCalled = true
 		return nil, fork_graph.LogisticError, g.commitErr
 	}
 	postState, status, err := g.productionTestForkGraph.CommitChainSegment(segment)
-	g.committed = true
+	g.commitCalled = true
 	return postState, status, err
 }
 
 func (g *overlapLightClientForkGraph) NewestLightClientUpdate() *cltypes.LightClientUpdate {
-	if g.committed {
+	if g.commitCalled {
 		return g.update
 	}
 	return nil
@@ -363,7 +363,7 @@ func TestBlockImportOverlapPublishesProgressAndLightClientEventsOnCommit(t *test
 				require.Equal(t, block.Block.Slot, test.store.HighestSeen())
 				require.Equal(t, mustRoot(t, block), test.store.HighestSeenRoot())
 			}
-			require.True(t, graph.committed)
+			require.True(t, graph.commitCalled)
 
 			events := drainBlockImportEvents(t, test.events)
 			finalityEvents := 0
@@ -1482,7 +1482,7 @@ func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T)
 	go func() { waiterDone <- test.store.OnBlock(t.Context(), block, false, false, false) }()
 	awaitSignal(t, checks, "waiter admission")
 	assertOnBlockWaiting(t, test.store, waiterDone)
-	seenSlot, seenRoot := test.store.HighestSeen(), test.store.HighestSeenRoot()
+	slotWhileWaiting, rootWhileWaiting := test.store.HighestSeen(), test.store.HighestSeenRoot()
 
 	test.store.mu.Lock()
 	test.store.unrealizedFinalizedCheckpoint.Store(solid.Checkpoint{Epoch: nextEpoch, Root: block.Block.ParentRoot})
@@ -1493,8 +1493,8 @@ func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T)
 	test.store.mu.Unlock()
 	require.NoError(t, awaitOnBlock(t, waiterDone))
 
-	require.Equal(t, test.graph.AnchorSlot(), seenSlot)
-	require.Equal(t, test.graph.AnchorRoot(), seenRoot)
+	require.Equal(t, test.graph.AnchorSlot(), slotWhileWaiting)
+	require.Equal(t, test.graph.AnchorRoot(), rootWhileWaiting)
 	require.Equal(t, nextEpoch, test.store.finalizedCheckpoint.Load().(solid.Checkpoint).Epoch)
 	_, imported := test.graph.GetHeader(root)
 	require.False(t, imported)
