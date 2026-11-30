@@ -132,15 +132,24 @@ func (a *asyncWriter) loop(interval time.Duration) {
 		case <-a.wake:
 		case <-t.C:
 		case <-a.stop:
-			a.writeOut()
-			a.mu.Lock()
-			a.closed = true
-			a.changed.Broadcast()
-			a.mu.Unlock()
+			a.closeOut()
 			return
 		}
 		a.writeOut()
 	}
+}
+
+// closeOut holds the lock over the last write, so no line lands in the buffer after it.
+func (a *asyncWriter) closeOut() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.buf) > 0 {
+		_, _ = a.w.Write(a.buf)
+		a.written += uint64(len(a.buf))
+		a.buf = nil
+	}
+	a.closed = true
+	a.changed.Broadcast()
 }
 
 func (a *asyncWriter) writeOut() {
