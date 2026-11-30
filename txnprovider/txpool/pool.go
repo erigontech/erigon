@@ -1734,10 +1734,10 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 // entry ties an eviction to the input that added it, even when inputs share a hash.
 type txnAdmission struct {
 	txn       *TxnSlot
-	sender    common.Address
+	installed *metaTxn
 	source    remoteSource
 	frame     frameValidationResult
-	installed *metaTxn
+	sender    common.Address
 	reason    txpoolcfg.DiscardReason
 	local     bool
 }
