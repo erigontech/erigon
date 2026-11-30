@@ -669,6 +669,9 @@ func WithFlushCallback(domain Domain, cb func(k []byte, v []byte, step Step, txN
 
 type TemporalMemBatch interface {
 	DomainPut(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
+	// DomainPutOwned is DomainPut that keeps v instead of a copy: v must be heap
+	// memory that nobody changes after the call.
+	DomainPutOwned(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
 	DomainDel(domain Domain, k string, txNum uint64, preval []byte) error
 	// GetLatest returns the key's latest in-mem value. On a miss, step carries
 	// the key's in-flight-unwind bound — NoStepBound when none — so callers
@@ -750,11 +753,11 @@ type TemporalRwDB interface {
 	BeginTemporalRwNosync(ctx context.Context) (TemporalRwTx, error)
 	UpdateTemporal(ctx context.Context, f func(tx TemporalRwTx) error) error
 	OpenStateSnapshots(ctx context.Context) error
-	// irreversibleTxNum is the last txnum no unwind can reach; only steps ending at or below it are collated.
-	BuildFiles2(ctx context.Context, fromStep, toStep Step, irreversibleTxNum uint64, doMerge bool) error
-	BuildFilesInBackground(irreversibleTxNum uint64) chan struct{}
+	// collateToTxNum is the last txnum no unwind can reach; only steps ending at or below it are collated.
+	BuildFiles2(ctx context.Context, fromStep, toStep Step, collateToTxNum uint64, doMerge bool) error
+	BuildFilesInBackground(collateToTxNum uint64) chan struct{}
 	BuildMissedAccessors(ctx context.Context, workers int, opts ...BuildAccessorsOption) error
-	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (irreversibleTxNum uint64, err error)) (bool, <-chan struct{}, error)
+	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (collateToTxNum uint64, err error)) (bool, <-chan struct{}, error)
 }
 
 // ---- non-important utilities

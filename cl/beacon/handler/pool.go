@@ -740,12 +740,14 @@ func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWri
 		return
 	}
 	failures := []poolingFailure{}
+	bitsSize := a.beaconChainCfg.SyncCommitteeAggregationBitsSize()
 	for idx, v := range msgs {
 		if v.Message == nil || v.Message.Contribution == nil {
-			failures = append(failures, poolingFailure{Index: idx, Message: "invalid contribution and proof"})
+			failures = append(failures, poolingFailure{Index: idx, Message: "missing contribution"})
 			continue
 		}
-		if bytes.Equal(v.Message.Contribution.AggregationBits, make([]byte, len(v.Message.Contribution.AggregationBits))) {
+		// An empty contribution of the wrong length goes to the service, which rejects its length.
+		if bits := v.Message.Contribution.AggregationBits; len(bits) == bitsSize && bytes.Equal(bits, make([]byte, bitsSize)) {
 			continue // skip empty contributions
 		}
 
