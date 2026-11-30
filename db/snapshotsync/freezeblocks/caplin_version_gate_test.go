@@ -85,7 +85,7 @@ func TestCaplinSnapshotOpenAcceptsSupportedVersions(t *testing.T) {
 	}
 }
 
-func TestELBlockSnapshotOpenKeepsV2Behaviour(t *testing.T) {
+func TestVersionGateSkipsELTypes(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	name := snaptype.SegmentFileName(version.V2_0, 0, 2, snaptype2.Headers.Enum())
 	createTestSegmentFile(t, 0, 2, snaptype2.Headers.Enum(), dirs.Snap, version.V2_0, log.New())
@@ -188,6 +188,18 @@ func TestOpenListSkipsPartialUnsupportedSegmentInBothModes(t *testing.T) {
 			require.Empty(t, s.Files())
 		})
 	}
+}
+
+func TestOpenListPanicsWhenMajorOnlyNameBackedByV2Segment(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	typ := snaptype.BeaconBlocks
+	writeCaplinSegment(t, dirs, typ, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+	name := "v2-000000000-000000002-beaconblocks.seg"
+	s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(s.Close)
+	panicValue := recoverPanic(func() { _ = s.OpenList([]string{name}, false) })
+	require.Contains(t, fmt.Sprint(panicValue), typ.FileName(version.V2_0, 0, 2))
+	require.Contains(t, fmt.Sprint(panicValue), "Snapshot file")
 }
 
 func TestOpenListReportsUnsupportedMajorOnlySegmentName(t *testing.T) {

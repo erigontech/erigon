@@ -1115,7 +1115,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			if !listedSegment {
 				segmentName = f.Type.FileName(f.Version, f.From, f.To)
 			}
-			if info, err := os.Stat(filepath.Join(s.dir, segmentName)); err == nil && info.Mode().IsRegular() {
+			if _, err := os.Stat(filepath.Join(s.dir, segmentName)); err == nil {
 				f.Type.Versions().MustSupport(f.Version, segmentName)
 			}
 		}
