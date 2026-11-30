@@ -17,13 +17,13 @@
 package sszspecs
 
 import (
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"slices"
+	"strconv"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
@@ -118,7 +118,9 @@ func newNode(d *typeDescriptor) (node, error) {
 	switch d.Kind {
 	case "Boolean":
 		return &boolNode{}, nil
-	case "Byte", "Uint8", "Uint16", "Uint32", "Uint64", "Uint128", "Uint256":
+	case "Uint64":
+		return &uint64Node{}, nil
+	case "Byte", "Uint8", "Uint16", "Uint32", "Uint128", "Uint256":
 		return &uintNode{desc: d, data: make([]byte, d.Bits/8)}, nil
 	case "BitVector":
 		return &bitVectorNode{desc: d, bits: solid.NewBitVector(d.Length)}, nil
@@ -226,6 +228,27 @@ func (n *uintNode) jsonValue() any {
 	bigEndian := slices.Clone(n.data)
 	slices.Reverse(bigEndian)
 	return new(big.Int).SetBytes(bigEndian).String()
+}
+
+// uint64Node uses the uint64 schema branches that Caplin's containers use.
+type uint64Node struct{ value uint64 }
+
+func (*uint64Node) Static() bool                 { return true }
+func (*uint64Node) EncodingSizeSSZ() int         { return 8 }
+func (*uint64Node) Clone() clonable.Clonable     { return &uint64Node{} }
+func (n *uint64Node) HashSSZ() ([32]byte, error) { return merkle_tree.Uint64Root(n.value), nil }
+func (n *uint64Node) jsonValue() any             { return strconv.FormatUint(n.value, 10) }
+
+func (n *uint64Node) EncodeSSZ(dst []byte) ([]byte, error) {
+	return ssz2.MarshalSSZ(dst, n.value)
+}
+
+func (n *uint64Node) DecodeSSZ(buf []byte, version int) error {
+	return ssz2.UnmarshalSSZ(buf, version, &n.value)
+}
+
+func (n *uint64Node) DecodeSSZStrict(buf []byte, version int) error {
+	return ssz2.UnmarshalSSZStrict(buf, version, &n.value)
 }
 
 type bitVectorNode struct {
@@ -494,35 +517,35 @@ func (n *listNode) DecodeSSZ(buf []byte, version int) error {
 
 func (n *listNode) DecodeSSZStrict(buf []byte, version int) error {
 	n.elem = n.desc.ElementType
-	count, err := listLength(buf, n.elem)
+	var raw []*rawElement
+	var err error
+	if n.elem.isStatic() {
+		raw, err = ssz.DecodeStaticListStrict[*rawElement](buf, 0, uint32(len(buf)), uint32(n.elem.fixedSize()), n.limit, version)
+	} else {
+		raw, err = ssz.DecodeDynamicListStrict[*rawElement](buf, 0, uint32(len(buf)), n.limit, version)
+	}
 	if err != nil {
 		return err
 	}
-	if uint64(count) > n.limit {
-		return ssz.ErrTooBigList
+	n.items = make([]node, len(raw))
+	for i := range raw {
+		n.items[i] = mustNewNode(n.elem)
+		if err := n.items[i].DecodeSSZStrict(raw[i].data, version); err != nil {
+			return err
+		}
 	}
-	return n.decode(buf, version, count)
+	return nil
 }
 
-func listLength(buf []byte, elem *typeDescriptor) (int, error) {
-	if elem.isStatic() {
-		size := elem.fixedSize()
-		if len(buf)%size != 0 {
-			return 0, ssz.ErrBufferNotRounded
-		}
-		return len(buf) / size, nil
-	}
-	if len(buf) == 0 {
-		return 0, nil
-	}
-	if len(buf) < 4 {
-		return 0, ssz.ErrLowBufferSize
-	}
-	first := binary.LittleEndian.Uint32(buf)
-	if first == 0 || first%4 != 0 || int(first) > len(buf) {
-		return 0, ssz.ErrBadOffset
-	}
-	return int(first / 4), nil
+// rawElement keeps an element's bytes, so a list's offsets and limit are checked by
+// common/ssz before the runner decodes the element into its runtime type.
+type rawElement struct{ data []byte }
+
+func (*rawElement) Clone() clonable.Clonable { return &rawElement{} }
+
+func (e *rawElement) DecodeSSZ(buf []byte, _ int) error {
+	e.data = buf
+	return nil
 }
 
 func (n *listNode) HashSSZ() ([32]byte, error) {
