@@ -986,27 +986,29 @@ func TestBlobsFromColumnsCompletesAndCachesTheBuildWhenEveryRequestIsCancelled(t
 }
 
 func TestBlobsFromColumnsEndsABuildThatIsBlockedPastTheOwnerDeadline(t *testing.T) {
-	s := startSharedBuilds(t, 2, 2, withSlotSeconds(1))
-	var blocked atomic.Bool
-	blocked.Store(true)
-	s.seams.setBeforeRead(func(ctx context.Context, column int64) error {
-		if column == 1 && blocked.Load() {
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		s := startSharedBuilds(t, 2, 2, withSlotSeconds(1))
+		var blocked atomic.Bool
+		blocked.Store(true)
+		s.seams.setBeforeRead(func(ctx context.Context, column int64) error {
+			if column == 1 && blocked.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		})
+
+		got := awaitBlobs(t, s.startFullRequest(t.Context()))
+
+		require.ErrorIs(t, got.err, ErrReconstructionBusy)
+		require.Nil(t, got.sidecars)
+		s.awaitNoBuildLeft(t, 0)
+		s.requireNothingCached(t)
+		blocked.Store(false)
+		_, sidecars, err := s.blobsFromColumns(nil, true)
+		require.NoError(t, err)
+		require.Len(t, sidecars, 2)
 	})
-
-	got := awaitBlobs(t, s.startFullRequest(t.Context()))
-
-	require.ErrorIs(t, got.err, ErrReconstructionBusy)
-	require.Nil(t, got.sidecars)
-	s.awaitNoBuildLeft(t, 0)
-	s.requireNothingCached(t)
-	blocked.Store(false)
-	_, sidecars, err := s.blobsFromColumns(nil, true)
-	require.NoError(t, err)
-	require.Len(t, sidecars, 2)
 }
 
 func TestBlobsFromColumnsEndsABuildThatWaitsForAPermitPastTheOwnerDeadline(t *testing.T) {
