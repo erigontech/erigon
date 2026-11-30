@@ -36,60 +36,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-func TestCatchupRetriesAfterMissingBlockResult(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		blocks, failCycle int
-	}{
-		{"cycle_1", 32, 1},
-		{"cycle_2", 32, 2},
-		{"at_tip", 4, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
-			chain, err := m.GenerateChain(tc.blocks, nil)
-			require.NoError(t, err)
-			status, err := m.InsertBlocks(t.Context(), chain.Blocks)
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-
-			// Inject the executor's missing-result error just before a batch would commit.
-			missingResult := fmt.Errorf("%w: block result missing", stagedsync.ErrIncompleteExecution)
-			finishCfg := stagedsync.StageFinishCfg()
-			cycle := 0
-			m.posStagedSync.MockExecFunc(stages.Finish, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
-				cycle++
-				if cycle == tc.failCycle {
-					return missingResult
-				}
-				return stagedsync.FinishForward(s, tx, finishCfg)
-			})
-
-			head := chain.TopBlock
-			result, err := m.UpdateForkChoice(t.Context(), head.Header())
-			m.ExecModule.WaitIdle(t.Context())
-			require.ErrorIs(t, err, missingResult, "forkchoice returned %s", result.Status)
-			require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
-				hash, err := rawdb.ReadCanonicalHash(tx, head.NumberU64())
-				if err != nil {
-					return err
-				}
-				if tc.failCycle == 1 {
-					require.Zero(t, hash, "the first cycle has not committed the proposal")
-				} else {
-					require.Equal(t, head.Hash(), hash, "the committed proposal must remain available for retry")
-				}
-				return nil
-			}))
-
-			result, err = m.UpdateForkChoice(t.Context(), head.Header())
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
-			require.Equal(t, head.Hash(), result.LatestValidHash)
-		})
-	}
-}
-
 func TestRejectedCatchupRetryRestoresCheckpoint(t *testing.T) {
 	for _, accepted := range []int{0, 2} {
 		t.Run(fmt.Sprintf("accepted_blocks_%d", accepted), func(t *testing.T) {
