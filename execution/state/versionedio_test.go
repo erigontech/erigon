@@ -1893,35 +1893,57 @@ func TestReusedReadSetDropsSlotMapsItNoLongerUses(t *testing.T) {
 	}
 }
 
-// A cleared slot map keeps the buckets it grew, so reading one slot of every
-// kept contract while another one grows must not pile up their capacities.
-func TestReusedReadSetBoundsTheSlotsItsMapsHeld(t *testing.T) {
+// Fresh addresses each reuse a harvested slot map rather than allocating, and the
+// free-list stays bounded so a wide block cannot pin a map for every address it touched.
+func TestReusedReadSetReusesSpareSlotMapsAcrossAddresses(t *testing.T) {
 	var rs ReadSet
-	addrs := make([]accounts.Address, 4)
-	for i := range addrs {
-		addrs[i] = accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i + 1))))
+	addr := func(i int) accounts.Address {
+		return accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i + 1))))
 	}
-	held := map[accounts.Address]int{}
-	for call := range addrs {
-		for _, a := range addrs {
-			if _, kept := rs.storage[a]; !kept {
-				held[a] = 0
-			}
-			rs.SetStorage(a, accounts.InternKey(common.HexToHash("0x01")), VersionedRead[uint256.Int]{})
-		}
-		for j := range maxPooledEntries / 2 {
-			rs.SetStorage(addrs[call], accounts.InternKey(common.BigToHash(big.NewInt(int64(j+2)))), VersionedRead[uint256.Int]{})
-		}
-		for _, a := range addrs {
-			held[a] = max(held[a], len(rs.storage[a]))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+
+	// Warm the free-list: a tx touching a handful of addresses, then recycled.
+	warm := make([]accounts.Address, 8)
+	for i := range warm {
+		warm[i] = addr(i)
+		rs.SetStorage(warm[i], key, VersionedRead[uint256.Int]{})
+	}
+	rs.clearForReuse()
+	require.NotEmpty(t, rs.spareSlotMaps, "recycling harvests the slot maps")
+
+	// A later tx on entirely different addresses must not allocate: it draws the
+	// inner maps from the free-list. Addresses are precomputed so the measured
+	// closure only exercises the read-set.
+	churn := make([]accounts.Address, 8)
+	for i := range churn {
+		churn[i] = addr(100 + i)
+	}
+	allocs := testing.AllocsPerRun(10, func() {
+		for _, a := range churn {
+			rs.SetStorage(a, key, VersionedRead[uint256.Int]{})
 		}
 		rs.clearForReuse()
-		kept := 0
-		for a := range rs.storage {
-			kept += held[a]
-		}
-		require.LessOrEqual(t, kept, maxPooledEntries, "call %d: kept slot maps once held too many slots", call)
+	})
+	require.Zero(t, allocs, "churning addresses must reuse spare slot maps")
+
+	// A very wide tx cannot grow the free-list without bound.
+	for i := range maxSpareSlotMaps * 4 {
+		rs.SetStorage(addr(10_000+i), key, VersionedRead[uint256.Int]{})
 	}
+	rs.clearForReuse()
+	require.LessOrEqual(t, len(rs.spareSlotMaps), maxSpareSlotMaps, "free-list stays bounded")
+}
+
+// A slot map that grew past the per-map bound is dropped on reuse rather than
+// pinning its buckets in the free-list.
+func TestReusedReadSetDropsOversizedSlotMaps(t *testing.T) {
+	var rs ReadSet
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	for i := range maxReusedSlotMapSlots + 1 {
+		rs.SetStorage(addr, accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))), VersionedRead[uint256.Int]{})
+	}
+	rs.clearForReuse()
+	require.Empty(t, rs.spareSlotMaps, "an oversized slot map is not kept")
 }
 
 // An arena-backed set copies ValuesPath values onto its own slab, and a

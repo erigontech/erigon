@@ -119,9 +119,10 @@ type ReadSet struct {
 	codeHash       map[accounts.Address]VersionedRead[accounts.CodeHash]
 	codeSize       map[accounts.Address]VersionedRead[int]
 	storage        map[accounts.Address]map[accounts.StorageKey]VersionedRead[uint256.Int]
-	// slotMapPeak is the most slots each kept storage map has held: a cleared
-	// map keeps the buckets it grew.
-	slotMapPeak map[accounts.Address]int
+	// spareSlotMaps holds cleared per-address slot maps harvested on reuse, so a new
+	// address reuses one instead of allocating. Address-decoupled: the keyed keep only
+	// helped a recurring address, but the executor churns through fresh addresses.
+	spareSlotMaps []map[accounts.StorageKey]VersionedRead[uint256.Int]
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
@@ -185,39 +186,52 @@ func (s *ReadSet) clearForReuse() {
 	clear(s.code)
 	clear(s.codeHash)
 	clear(s.codeSize)
-	// Keep the per-address slot maps: a call that reads one contract's slots
-	// would otherwise regrow its map from scratch on every later call. Only
-	// this call's contracts stay, or a run of calls on different contracts
-	// would pin a map each while every entries() count looked small.
-	if len(s.storage) <= maxReusedStorageAddrs {
-		held := 0
-		for addr, inner := range s.storage {
-			if len(inner) == 0 {
-				delete(s.storage, addr)
-				delete(s.slotMapPeak, addr)
-				continue
-			}
-			if s.slotMapPeak == nil {
-				s.slotMapPeak = make(map[accounts.Address]int, len(s.storage))
-			}
-			peak := max(s.slotMapPeak[addr], len(inner))
-			s.slotMapPeak[addr] = peak
-			held += peak
-			clear(inner)
-		}
-		if held > maxPooledEntries {
-			s.storage, s.slotMapPeak = nil, nil
-		}
+	// Harvest the per-address slot maps into the free-list so the next tx's fresh
+	// addresses reuse them instead of allocating. The outer map is kept (emptied)
+	// unless it grew large enough that its buckets are worth dropping.
+	preAddrs := len(s.storage)
+	for _, inner := range s.storage {
+		s.recycleSlotMap(inner)
+	}
+	if preAddrs > maxReusedStorageAddrs {
+		s.storage = nil
 	} else {
-		// Nil, not cleared: a cleared map keeps the buckets those addresses grew.
-		s.storage, s.slotMapPeak = nil, nil
+		clear(s.storage)
 	}
 	s.access = nil
 }
 
-// maxReusedStorageAddrs bounds how many per-address slot maps a reused read set
-// keeps; past it the outer map is dropped with them.
+// maxReusedStorageAddrs bounds how large the outer storage map may grow before a
+// reuse drops its buckets.
 const maxReusedStorageAddrs = 64
+
+// maxSpareSlotMaps caps the free-list length; maxReusedSlotMapSlots drops a map
+// that grew past it rather than pinning its buckets.
+const (
+	maxSpareSlotMaps      = 64
+	maxReusedSlotMapSlots = 256
+)
+
+// recycleSlotMap clears inner and returns it to the free-list, dropping it when
+// it grew too large or the list is full.
+func (s *ReadSet) recycleSlotMap(inner map[accounts.StorageKey]VersionedRead[uint256.Int]) {
+	if len(inner) > maxReusedSlotMapSlots || len(s.spareSlotMaps) >= maxSpareSlotMaps {
+		return
+	}
+	clear(inner)
+	s.spareSlotMaps = append(s.spareSlotMaps, inner)
+}
+
+// takeSlotMap returns a cleared slot map from the free-list or a fresh one.
+func (s *ReadSet) takeSlotMap() map[accounts.StorageKey]VersionedRead[uint256.Int] {
+	if n := len(s.spareSlotMaps); n > 0 {
+		m := s.spareSlotMaps[n-1]
+		s.spareSlotMaps[n-1] = nil
+		s.spareSlotMaps = s.spareSlotMaps[:n-1]
+		return m
+	}
+	return make(map[accounts.StorageKey]VersionedRead[uint256.Int])
+}
 
 func readSetPut[T any](m *map[accounts.Address]VersionedRead[T], addr accounts.Address, tr VersionedRead[T]) {
 	if *m == nil {
@@ -264,7 +278,7 @@ func (s *ReadSet) SetStorage(addr accounts.Address, key accounts.StorageKey, tr 
 	}
 	inner := s.storage[addr]
 	if inner == nil {
-		inner = make(map[accounts.StorageKey]VersionedRead[uint256.Int])
+		inner = s.takeSlotMap()
 		s.storage[addr] = inner
 	}
 	inner[key] = tr
