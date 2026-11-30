@@ -119,8 +119,8 @@ type TxPool struct {
 	// and lock contention. A batch in progress still counts toward the queue limits
 	// until its transactions are removed.
 	unprocessedRemoteTxns   *TxnSlots
-	unprocessedRemotePeers  []remoteSource                                  // per-slot peer source for KZG-fail kick
-	unprocessedRemoteByHash map[string]*TxnSlot                             // to reject duplicates
+	unprocessedRemotePeers  []remoteSource      // per-slot peer source for KZG-fail kick
+	unprocessedRemoteByHash map[string]*TxnSlot // to reject duplicates
 	unprocessedRemoteAuths  int
 	byHash                  map[string]*metaTxn                             // txn_hash => txn : only those records not committed to db yet
 	discardReasonsLRU       *simplelru.LRU[string, txpoolcfg.DiscardReason] // txn_hash => discard_reason : non-persisted
