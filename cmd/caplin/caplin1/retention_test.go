@@ -259,30 +259,6 @@ func parseStartupRetentionConfig(t *testing.T, dirs datadir.Dirs, args ...string
 	return cfg
 }
 
-func TestRefusedInferenceLeavesDBUnchanged(t *testing.T) {
-	db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
-	chain := &clparams.MainnetBeaconConfig
-	cfg := clparams.CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, ArchiveStates: true}
-	requested, exact, err := clparams.LegacyRetention(cfg, chain)
-	require.NoError(t, err)
-	require.False(t, exact)
-	cfg.RequestedRetention, cfg.RetentionSource = requested, clparams.CaplinRetentionSourceLegacyInexact
-	oldest := clparams.OldestStoredResult{
-		Blocks:   clparams.StoredSlot{Slot: 15_100_000, Holds: true},
-		Sidecars: clparams.StoredSlot{Slot: 15_540_000, Holds: true},
-	}
-	err = resolveAndStoreRetention(t.Context(), db, oldest, &cfg, chain, 15_660_000, datadir.New(t.TempDir()), log.New())
-	require.ErrorContains(t, err, "capcli seg reset")
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		got, found, err := beacon_indicies.ReadCaplinRetention(tx)
-		require.NoError(t, err)
-		if found {
-			t.Fatalf("refused start stored %s %s", got.Mode, got)
-		}
-		return nil
-	}))
-}
-
 func TestInheritedUnsupportedRetentionRefuses(t *testing.T) {
 	for _, tc := range []struct {
 		name, message string

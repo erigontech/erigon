@@ -254,35 +254,6 @@ func TestResolveLegacyNoPruningExistingDatadirStarts(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestResolveLegacyArchiveFlagsOnPrunedDatadirRefused(t *testing.T) {
-	beaconCfg := MainnetBeaconConfig
-	legacy := CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, ArchiveStates: true}
-	requested, _, err := LegacyRetention(legacy, &beaconCfg)
-	require.NoError(t, err)
-	oldest := OldestStoredResult{
-		Blocks:   StoredSlot{Slot: 15_100_000, Holds: true},
-		Sidecars: StoredSlot{Slot: 15_540_000, Holds: true},
-	}
-	_, action, err := ResolveRetention(CaplinRetention{}, false, requested, CaplinRetentionSourceLegacyInexact, oldest, resolveLegacyHead, &beaconCfg, "erigon", "/d")
-	require.Error(t, err)
-	require.Equal(t, CaplinRetentionActionRefuse, action)
-	require.Contains(t, err.Error(), "capcli seg reset")
-}
-
-func TestResolveLegacyArchiveFlagsMixedBackfillProgressStarts(t *testing.T) {
-	beaconCfg := MainnetBeaconConfig
-	legacy := CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, ArchiveStates: true}
-	requested, _, err := LegacyRetention(legacy, &beaconCfg)
-	require.NoError(t, err)
-	oldest := OldestStoredResult{
-		Blocks:   StoredSlot{Slot: 8_000_000, Holds: true},
-		Sidecars: StoredSlot{Slot: 15_540_000, Holds: true},
-	}
-	resolved, _, err := ResolveRetention(CaplinRetention{}, false, requested, CaplinRetentionSourceLegacyInexact, oldest, resolveLegacyHead, &beaconCfg, "erigon", "/d")
-	require.NoError(t, err)
-	require.Equal(t, CaplinPruneModeArchive, resolved.Mode)
-}
-
 func TestResolveLegacyLongColumnWindowStarts(t *testing.T) {
 	beaconCfg := MainnetBeaconConfig
 	legacy := CaplinConfig{ColumnKeepSlots: 2_000_000}
@@ -305,4 +276,26 @@ func TestHintNamesBuiltInChain(t *testing.T) {
 	}
 	hint := CaplinRetentionHint(archive, OldestStoredResult{}, 15_660_000, &MainnetBeaconConfig, "erigon", "<dir>")
 	require.NotContains(t, hint, "--chain")
+}
+
+func TestResolveLegacySidecarWideningStartsWithSidecarsInsideWindow(t *testing.T) {
+	beaconCfg := MainnetBeaconConfig
+	oldest := OldestStoredResult{
+		Blocks:   StoredSlot{Slot: 14_700_000, Holds: true},
+		Sidecars: StoredSlot{Slot: 15_540_000, Holds: true},
+	}
+	for _, test := range []struct {
+		name   string
+		legacy CaplinConfig
+	}{
+		{name: "blobs no pruning", legacy: CaplinConfig{BlobPruningDisabled: true}},
+		{name: "long column window", legacy: CaplinConfig{ColumnKeepSlots: 2_000_000}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requested, _, err := LegacyRetention(test.legacy, &beaconCfg)
+			require.NoError(t, err)
+			_, _, err = ResolveRetention(CaplinRetention{}, false, requested, CaplinRetentionSourceLegacyInexact, oldest, resolveLegacyHead, &beaconCfg, "erigon", "/d")
+			require.NoError(t, err)
+		})
+	}
 }

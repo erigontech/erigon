@@ -270,31 +270,10 @@ func ResolveRetention(stored CaplinRetention, storedFound bool, requested Caplin
 		}
 		return normalizedRequested, CaplinRetentionActionStore, nil
 	}
-	requestedFloors, err := normalizedRequested.Floors(beaconCfg, currentSlot)
-	if err != nil {
+	if _, err := normalizedRequested.Floors(beaconCfg, currentSlot); err != nil {
 		return CaplinRetention{}, CaplinRetentionActionRefuse, err
 	}
-	if source != CaplinRetentionSourceDefault && source != CaplinRetentionSourceNewFlags && claimsMoreThanPrunedData(requestedFloors, oldest, beaconCfg, currentSlot) {
-		return CaplinRetention{}, CaplinRetentionActionRefuse, fmt.Errorf("caplin legacy retention flags claim more history than the datadir holds: %s", CaplinRetentionHint(normalizedRequested, oldest, currentSlot, beaconCfg, nodeBinary, datadir))
-	}
 	return normalizedRequested, CaplinRetentionActionStore, nil
-}
-
-func claimsMoreThanPrunedData(requested CaplinRetentionFloors, oldest OldestStoredResult, beaconCfg *BeaconChainConfig, currentSlot uint64) bool {
-	spec, err := CaplinRetention{Mode: CaplinPruneModeSpec}.Floors(beaconCfg, currentSlot)
-	if err != nil {
-		return false
-	}
-	firstSidecar := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
-	blocksPruned := oldest.Blocks.Holds && oldest.Blocks.Slot >= spec.Blocks
-	sidecarsPruned := oldest.Sidecars.Holds && oldest.Sidecars.Slot >= spec.Sidecars
-	blocksBelowSpec := oldest.Blocks.Holds && oldest.Blocks.Slot < spec.Blocks
-	sidecarsBelowSpec := oldest.Sidecars.Holds && oldest.Sidecars.Slot < spec.Sidecars
-	if blocksBelowSpec || sidecarsBelowSpec {
-		return false
-	}
-	return blocksPruned && requested.Blocks < spec.Blocks ||
-		sidecarsPruned && max(requested.Sidecars, firstSidecar) < spec.Sidecars
 }
 
 func CaplinRetentionMovesAwayFromTip(requested, stored CaplinRetentionFloors) bool {
