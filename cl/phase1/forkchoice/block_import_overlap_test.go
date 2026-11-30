@@ -1466,12 +1466,10 @@ func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T)
 	block := blocks[0]
 	test := newOverlapTestStore(t, anchor, nil, false)
 	tickOverlapStore(test, block)
-	slotsPerEpoch := test.store.beaconCfg.SlotsPerEpoch
-	nextEpoch := block.Block.Slot/slotsPerEpoch + 1
-	require.True(t, test.store.nearChainTip(nextEpoch*slotsPerEpoch))
-	blockRoot, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	root := common.Hash(blockRoot)
+	nextEpoch := test.store.computeEpochAtSlot(block.Block.Slot) + 1
+	nextEpochSlot := test.store.computeStartSlotAtEpoch(nextEpoch)
+	require.True(t, test.store.nearChainTip(nextEpochSlot))
+	root := mustRoot(t, block)
 	overlap := &blockImportOverlap{settled: make(chan struct{})}
 	test.store.mu.Lock()
 	test.store.blockImportsInFlight = map[common.Hash]chan struct{}{root: overlap.settled}
@@ -1487,7 +1485,7 @@ func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T)
 	test.store.mu.Lock()
 	test.store.unrealizedFinalizedCheckpoint.Store(solid.Checkpoint{Epoch: nextEpoch, Root: block.Block.ParentRoot})
 	// The epoch tick advances the time; its slot-start work waits for f.mu.
-	test.store.timeMs.Store((test.store.genesisTime+nextEpoch*slotsPerEpoch*test.store.beaconCfg.SecondsPerSlot)*1000 + 100)
+	test.store.timeMs.Store(slotStartTimeMs(test.store, nextEpochSlot) + 100)
 	test.store.settleBlockImportOverlapLocked(root, overlap)
 	test.store.mu.Unlock()
 	require.NoError(t, awaitOnBlock(t, waiterDone))
