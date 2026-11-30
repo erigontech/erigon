@@ -1142,7 +1142,7 @@ func (e *ExecModule) logHeadUpdated(blockHash common.Hash, fcuHeader *types.Head
 	alloc, sys := dbg.MemUsage()
 	blockTimings := e.forkValidator.GetTimings(blockHash)
 
-	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64()}
+	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64(), "gas", fcuHeader.GasUsed}
 	if txnum != 0 {
 		logArgs = append(logArgs, "txnum", txnum)
 	}
