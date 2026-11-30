@@ -2660,7 +2660,7 @@ type blockExecutor struct {
 // result once its read-set re-validates, so no dependency/coinbase gate is needed.
 // markModelStub is an upper-bound stub of the BAL execution model where workers only
 // read the seed: it trusts the BAL and cannot detect a bad one. Never for merge.
-var markModelStub = dbg.EnvString("MARK_MODEL_STUB", "all")
+var markModelStub = dbg.EnvString("MARK_MODEL_STUB", "root")
 
 var (
 	markStubWrites     = markModelStub == "all" || markModelStub == "writes"
