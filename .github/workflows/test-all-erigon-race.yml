@@ -85,6 +85,7 @@ jobs:
           cache-namespace: test-all-erigon-race
 
       - name: Cache ssz_specs tarball
+        if: matrix.test-group == 'consensus'
         uses: actions/cache@v6
         with:
           path: test-fixtures-cache/ssz_specs.tar.gz
