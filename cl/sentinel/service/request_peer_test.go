@@ -19,6 +19,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -98,8 +99,15 @@ var _ io.ReadCloser = (*blockingResponseBody)(nil)
 type peerRequestBackendStub struct {
 	handler       http.Handler
 	useful        *[]peer.ID
+	banned        *[]peer.ID
 	active        int
 	lostDuplicate *atomic.Bool
+}
+
+func (p peerRequestBackendStub) BanPeer(pid peer.ID) {
+	if p.banned != nil {
+		*p.banned = append(*p.banned, pid)
+	}
 }
 
 func (p peerRequestBackendStub) MarkPeerUseful(pid peer.ID) {
@@ -160,6 +168,14 @@ func TestFailedRequestKeepsAPeerThatJustLostADuplicateConnection(t *testing.T) {
 	server.peerRequestBackend = peerRequestBackendStub{active: 1, lostDuplicate: lost}
 	require.False(t, server.dropOnFailure(peer.ID("peer"), nil))
 	require.True(t, server.dropOnFailure(peer.ID("peer"), nil), "one loss excuses one failure")
+}
+
+func TestOverCapResponseIsNotExcusedByADuplicateLoss(t *testing.T) {
+	lost := &atomic.Bool{}
+	lost.Store(true)
+	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{active: 1, lostDuplicate: lost}}
+	require.True(t, server.dropOnFailure(peer.ID("peer"), fmt.Errorf("read body: %w", httpreqresp.ErrResponseTooLarge)))
+	require.True(t, lost.Load(), "the loss stays for a failure it can excuse")
 }
 
 // A cut stream cannot send an error code, so a peer-sent error code drops the peer at the limit

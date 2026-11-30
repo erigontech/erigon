@@ -121,6 +121,7 @@ type peerRequestBackend interface {
 	GetPeersCount() (active int, connected int, disconnected int)
 	MarkPeerUseful(pid peer.ID)
 	ConsumeDuplicateLoss(pid peer.ID) bool
+	BanPeer(pid peer.ID)
 	Config() *sentinel.SentinelConfig
 	ReqRespHandler() http.Handler
 }
@@ -175,8 +176,7 @@ func (s *SentinelServer) BanPeerForInvalidData(_ context.Context, p *sentinelpro
 
 func (s *SentinelServer) banPeerForInvalidData(pid peer.ID) {
 	s.logger.Debug("[Sentinel] Banning peer", "peer", pid)
-	s.sentinel.Peers().SetBanStatus(pid, true)
-	s.dropPeer(pid)
+	s.peerRequestBackend.BanPeer(pid)
 }
 
 // RewardPeer records that the peer answered one of our data requests with data that decoded.
@@ -192,26 +192,39 @@ func (s *SentinelServer) RewardPeer(_ context.Context, p *sentinelproto.Peer) (*
 // dropOnFailure reports whether a request that failed with err drops pid: only at the peer limit,
 // unless the failure is excused by a duplicate loss. It is asked when the request fails, as the
 // duplicate can close while it runs, and uses up the loss only when the peer would otherwise be
-// dropped. A cut stream cannot send an error code, so a peer-sent error code is never excused.
+// dropped. A cut stream can neither exceed the response cap nor send an error code, so an over-cap
+// response and a peer-sent error code are never excused.
 func (s *SentinelServer) dropOnFailure(pid peer.ID, err error) bool {
 	activePeers, _, _ := s.peerRequestBackend.GetPeersCount()
 	if activePeers < int(s.peerRequestBackend.Config().MaxPeerCount) {
 		return false
 	}
 	var peerErr *PeerResponseError
-	return errors.As(err, &peerErr) || !s.peerRequestBackend.ConsumeDuplicateLoss(pid)
+	return errors.Is(err, httpreqresp.ErrResponseTooLarge) || errors.As(err, &peerErr) ||
+		!s.peerRequestBackend.ConsumeDuplicateLoss(pid)
 }
 
 func (s *SentinelServer) dropFailedPeer(pid peer.ID, err error) {
-	// The cap of a request is above its largest valid response, success or error, so a longer response is invalid
-	// data, whatever the peer count.
-	if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
-		s.banPeerForInvalidData(pid)
-		return
-	}
 	if s.dropOnFailure(pid, err) {
 		s.dropPeer(pid)
 	}
+}
+
+// dropFailedRead handles a response body that could not be read. A response over a cap that bounds every valid
+// response to the request is invalid data, so the peer is banned whatever the peer count.
+func (s *SentinelServer) dropFailedRead(pid peer.ID, err error, capBoundsValidResponses bool) {
+	if capBoundsValidResponses && errors.Is(err, httpreqresp.ErrResponseTooLarge) {
+		s.banPeerForInvalidData(pid)
+		return
+	}
+	s.dropFailedPeer(pid, err)
+}
+
+// capBoundsValidResponses reports whether the response cap of a request bounds all its valid responses. A
+// multi-chunk request without a budget, or with a budget above the local ceiling, gets a smaller cap.
+func capBoundsValidResponses(topic string, maxResponseBytes uint64) bool {
+	return !communication.IsMultiChunkProtocol(topic) ||
+		(maxResponseBytes > 0 && httpreqresp.MaxResponseBodySize(topic, maxResponseBytes) == maxResponseBytes)
 }
 
 func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sentinelproto.RequestData) (*sentinelproto.ResponseData, error) {
@@ -289,7 +302,7 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			s.dropFailedPeer(pid, err)
+			s.dropFailedRead(pid, err, capBoundsValidResponses(req.Topic, req.MaxResponseBytes))
 			return nil, err
 		}
 		peerErr := &PeerResponseError{
@@ -308,10 +321,9 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status, so
-		// drop the peer as the status path above would.
+		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status.
 		if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
-			s.dropFailedPeer(pid, err)
+			s.dropFailedRead(pid, err, capBoundsValidResponses(req.Topic, req.MaxResponseBytes))
 		}
 		return nil, err
 	}
