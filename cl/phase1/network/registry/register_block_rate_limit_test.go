@@ -18,6 +18,7 @@ package registry
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -140,8 +141,9 @@ func TestBeaconBlockAfterIgnoredBlocksFromThePeerIsProcessed(t *testing.T) {
 		payloadAttestationService, proposerPreferencesService, executionPayloadBidService,
 	)
 
-	for _, message := range []string{"ignored-1", "ignored-2"} {
-		require.EqualError(t, gm.Publish(t.Context(), clgossip.TopicNameBeaconBlock, []byte(message)), pubsub.RejectValidationIgnored)
+	// More ignored blocks than any plausible burst.
+	for i := range 32 {
+		require.EqualError(t, gm.Publish(t.Context(), clgossip.TopicNameBeaconBlock, fmt.Appendf(nil, "ignored-%d", i)), pubsub.RejectValidationIgnored)
 	}
 	require.NoError(t, gm.Publish(t.Context(), clgossip.TopicNameBeaconBlock, []byte("block")))
 	require.True(t, processed)

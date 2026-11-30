@@ -48,7 +48,7 @@ func RegisterGossipServices(
 	}
 
 	// register services
-	// No per-peer limiter, see withRateLimiterByPeer.
+	// No per-peer limiter: ignored blocks also use tokens, so a peer can use up any burst before it relays the real block.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, withRateLimiterByPeer(8, 16)))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
