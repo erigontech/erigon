@@ -63,6 +63,7 @@
 
 - caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed, and `Status` and `MetaData` with trailing bytes are rejected (#27014) — by @lystopad
 - caplin: each req/resp response chunk is checked against the largest size of the requested item before it is decompressed, and a peer that sends a longer chunk is banned (#27012) — by @lystopad. Reported by @tcp-raw
+- caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
 - caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
 
 ---
