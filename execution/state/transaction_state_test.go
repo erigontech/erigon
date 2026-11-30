@@ -905,7 +905,7 @@ func TestVersionMapOverwrite(t *testing.T) {
 	states[1].writes = WriteSet{}
 
 	// Tx2 read should get Tx0's value
-	states[2].reads = ReadSet{}
+	states[2].reads = &ReadSet{}
 	v, err = states[2].GetState(addr, key)
 	assert.NoError(t, err)
 	b, err = states[2].GetBalance(addr)
@@ -928,7 +928,7 @@ func TestVersionMapOverwrite(t *testing.T) {
 	states[0].writes = WriteSet{}
 
 	// Tx2 read again should get default vals
-	states[2].reads = ReadSet{}
+	states[2].reads = &ReadSet{}
 	v, err = states[2].GetState(addr, key)
 	assert.NoError(t, err)
 	b, err = states[2].GetBalance(addr)
@@ -994,7 +994,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	// recorded when Tx1 hadn't flushed yet (Tx0's version). Now that Tx1 has
 	// flushed, re-reading without stale cache simulates a re-execution that the
 	// scheduler would trigger on dependency.
-	states[2].reads = ReadSet{}
+	states[2].reads = &ReadSet{}
 	v, err = states[2].GetState(addr, key2)
 	assert.NoError(t, err)
 	assert.Equal(t, val2, v)
@@ -1024,7 +1024,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	states[2].writes = WriteSet{}
 
 	// Tx3 read
-	states[3].reads = ReadSet{}
+	states[3].reads = &ReadSet{}
 	v, err = states[3].GetState(addr, key1)
 	assert.NoError(t, err)
 	assert.Equal(t, val1, v)
@@ -1048,7 +1048,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	// Tx3 read
 	// we need to flush the cached reads as we're not
 	// resetting the state - which is artificial for the test
-	states[3].reads = ReadSet{}
+	states[3].reads = &ReadSet{}
 	v, err = states[3].GetState(addr, key1)
 	assert.NoError(t, err)
 	assert.Equal(t, uint256.Int{}, v)
@@ -1066,7 +1066,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	states[1].writes = WriteSet{}
 
 	// Tx3 read
-	states[3].reads = ReadSet{}
+	states[3].reads = &ReadSet{}
 	v, err = states[3].GetState(addr, key1)
 	assert.NoError(t, err)
 	assert.Equal(t, uint256.Int{}, v)

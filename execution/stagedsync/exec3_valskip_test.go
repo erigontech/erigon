@@ -42,15 +42,14 @@ func newArrivalExecutor(t *testing.T) (*blockExecutor, *exec.TxResult) {
 		ReadHeader: state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: arrivalWriter}},
 		Val:        *uint256.NewInt(1),
 	})
-	io := state.NewVersionedIO(arrivalReader + 2)
-	io.RecordReads(state.Version{TxIndex: arrivalReader}, rs)
 	be := &blockExecutor{
 		blockState: &state.BlockState{VersionMap: vm},
-		blockIO:    io,
+		slots:      make([]taskSlot, arrivalReader+2),
 		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
 	}
+	be.recordReads(state.Version{TxIndex: arrivalReader}, &rs)
 	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: arrivalReader + 1, TxIndex: arrivalReader}
-	res := &exec.TxResult{TxIn: rs}
+	res := &exec.TxResult{TxIn: &rs}
 	valid, _, _ := be.selfLoopEvaluate(tv, res)
 	require.True(t, valid)
 	return be, res

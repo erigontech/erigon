@@ -32,7 +32,7 @@ func TestDestructWipe_WipedStorageReadRecorded(t *testing.T) {
 	require.True(t, ok, "wiped storage read must be recorded")
 	require.True(t, read.Val.IsZero())
 	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, reads)
+	io.RecordReads(Version{TxIndex: 1}, *reads)
 	bal := io.AsBlockAccessList()
 	require.Len(t, bal, 1)
 	require.Equal(t, []common.Hash{key.Value()}, bal[0].StorageReads, "slot must appear in BAL storage_reads")

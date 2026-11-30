@@ -140,6 +140,23 @@ func (s *ReadSet) entries() int {
 	return n
 }
 
+// readSetPool backs the executor's read-set component. A per-tx read-set is borrowed
+// here, escapes into the task result, and is returned once no reader references it, so
+// the read-set is reused across the executor lifecycle rather than reallocated per tx.
+var readSetPool = sync.Pool{New: func() any { return &ReadSet{} }}
+
+// AcquireReadSet borrows a cleared read-set from the pool.
+func AcquireReadSet() *ReadSet { return readSetPool.Get().(*ReadSet) }
+
+// RecycleReadSet returns a read-set to the pool once the executor is done with it.
+func RecycleReadSet(rs *ReadSet) {
+	if rs == nil {
+		return
+	}
+	rs.clearForReuse()
+	readSetPool.Put(rs)
+}
+
 func (s *ReadSet) clearForReuse() {
 	clear(s.accountValues)
 	clear(s.balance)
@@ -2356,6 +2373,35 @@ func (ws *WriteSet) StripBalanceWrite(addr accounts.Address, readSet ReadSet) (s
 	return
 }
 
+// TxIO is a block's per-transaction reads and writes, addressed by block-TxIndex
+// (starting at -1 for the begin system tx). Both the materialized VersionedIO and the
+// parallel executor's task-backed view implement it, so consumers (BAL, parent-state,
+// dep graph) iterate the tasks without the executor exporting its internals.
+type TxIO interface {
+	Len() int
+	ReadSet(txIndex int) ReadSet
+	WriteSet(txIndex int) *WriteSet
+}
+
+// TxIOEntry is one transaction's IO yielded by AllTxIO.
+type TxIOEntry struct {
+	TxIndex int
+	Reads   ReadSet
+	Writes  *WriteSet
+}
+
+// AllTxIO ranges over every transaction's IO in block order (TxIndex -1..Len()-2),
+// for `for e := range state.AllTxIO(io)`.
+func AllTxIO(io TxIO) iter.Seq[TxIOEntry] {
+	return func(yield func(TxIOEntry) bool) {
+		for tx := -1; tx < io.Len()-1; tx++ {
+			if !yield(TxIOEntry{tx, io.ReadSet(tx), io.WriteSet(tx)}) {
+				return
+			}
+		}
+	}
+}
+
 // note that TxIndex starts at -1 (the begin system tx)
 type VersionedIO struct {
 	inputs  []versionedReadSet
@@ -2531,7 +2577,7 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 func (b *BlockAccessListBuilder) Next() int { return b.next }
 
 // AddRemaining adds every index of io from Next on.
-func (b *BlockAccessListBuilder) AddRemaining(io *VersionedIO) {
+func (b *BlockAccessListBuilder) AddRemaining(io TxIO) {
 	for txIndex := b.next; txIndex <= io.Len()-1; txIndex++ {
 		b.Add(txIndex, io.ReadSet(txIndex), io.WriteSet(txIndex))
 	}
@@ -3117,13 +3163,6 @@ type versionedReadSet struct {
 	readSet     ReadSet
 }
 
-// AllHeaders iterates the type-agnostic header of every read in the set.
-func (s versionedReadSet) AllHeaders() iter.Seq[ReadHeader] {
-	return func(yield func(ReadHeader) bool) {
-		s.readSet.EachHeader(yield)
-	}
-}
-
 func (s versionedReadSet) Merge(o versionedReadSet) versionedReadSet {
 	if s.incarnation > o.incarnation {
 		return versionedReadSet{
@@ -3203,12 +3242,12 @@ func (s ReadSet) DependsOn(h WriteHeader) bool {
 	return h.Path.AffectsAccountLifecycle() && s.hasAnyReadAt(h.Address)
 }
 
-func BuildDAG(deps *VersionedIO, logger log.Logger) (d DAG) {
+func BuildDAG(deps TxIO, logger log.Logger) (d DAG) {
 	d = DAG{dag.NewDAG()}
 	ids := make(map[int]string)
 
-	for i := len(deps.inputs) - 1; i > 0; i-- {
-		txTo := deps.inputs[i]
+	for i := deps.Len() - 1; i > 0; i-- {
+		txToReads := deps.ReadSet(i - 1)
 
 		var txToId string
 
@@ -3220,9 +3259,9 @@ func BuildDAG(deps *VersionedIO, logger log.Logger) (d DAG) {
 		}
 
 		for j := i - 1; j >= 0; j-- {
-			txFrom := deps.outputs[j]
+			txFrom := deps.WriteSet(j - 1)
 
-			if HasReadDep(txFrom, txTo.readSet) {
+			if HasReadDep(txFrom, txToReads) {
 				var txFromId string
 				if _, ok := ids[j]; ok {
 					txFromId = ids[j]
@@ -3272,18 +3311,18 @@ func UpdateDeps(deps map[int]map[int]bool, t TxDep) map[int]map[int]bool {
 	return deps
 }
 
-func GetDep(deps *VersionedIO) map[int]map[int]bool {
+func GetDep(deps TxIO) map[int]map[int]bool {
 	newDependencies := map[int]map[int]bool{}
 
-	for i := 1; i < len(deps.inputs); i++ {
-		txTo := deps.inputs[i]
+	for i := 1; i < deps.Len(); i++ {
+		txToReads := deps.ReadSet(i - 1)
 
 		newDependencies[i] = map[int]bool{}
 
 		for j := 0; j <= i-1; j++ {
-			txFrom := deps.outputs[j]
+			txFrom := deps.WriteSet(j - 1)
 
-			newDependencies = depsHelper(newDependencies, txFrom, txTo.readSet, i, j)
+			newDependencies = depsHelper(newDependencies, txFrom, txToReads, i, j)
 		}
 	}
 

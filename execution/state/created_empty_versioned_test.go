@@ -205,7 +205,7 @@ func TestEmptyAccountTouchInvalidatedByFunding(t *testing.T) {
 	require.NoError(t, ts.TouchAccount(addr))
 
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
 
 	account := accounts.NewAccount()
 	account.Balance = *uint256.NewInt(32649)
@@ -232,7 +232,7 @@ func TestDestroyedAccountReadRemainsValid(t *testing.T) {
 	require.False(t, exists)
 
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
 	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, false, ""))
 }
 
@@ -257,7 +257,7 @@ func TestFinalizedWritesRemoveTouchedEmptyAccount(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, early.Reads())
+	io.RecordReads(Version{TxIndex: 2}, *early.Reads())
 
 	toucher := newTx(1)
 	exists, err = toucher.Exist(addr)

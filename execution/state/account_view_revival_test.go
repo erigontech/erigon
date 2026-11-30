@@ -76,7 +76,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, ownNonce)
 			credit.EndTransaction()
-			require.Equal(t, VersionValid, vm.ValidateReadSet(2, credit.Reads(), validateEqualVersion, false, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(2, *credit.Reads(), validateEqualVersion, false, ""))
 			vm.FlushWrites(credit.Writes(), true)
 
 			ts := NewWithVersionMap(reader, vm)
@@ -85,7 +85,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 			nonce, err := ts.GetNonce(x)
 			require.NoError(t, err)
 			require.Zero(t, nonce)
-			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ts.Reads(), validateEqualVersion, false, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, *ts.Reads(), validateEqualVersion, false, ""))
 			acc, ok, _ := vm.ViewAtTxIndex(3, reader).GetAccount(x)
 			require.True(t, ok)
 			require.Zero(t, acc.Nonce)

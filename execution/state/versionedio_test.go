@@ -166,7 +166,7 @@ func TestPrepareRecordsSystemCoinbaseInBlockAccessList(t *testing.T) {
 	ts.Prepare(&chain.Rules{IsShanghai: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
 
 	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 0}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 0}, *ts.Reads())
 	bal := io.AsBlockAccessList()
 
 	require.Len(t, bal, 1)
@@ -512,7 +512,7 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 	ts := NewWithVersionMap(sr, NewVersionMap(nil))
 	ts.WithTxContext(2, 0)
 
-	ts.reads = ReadSet{}
+	ts.reads = &ReadSet{}
 	ts.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 1, Incarnation: 0}},
 		Val:        *uint256.NewInt(0xBB),
@@ -739,7 +739,7 @@ func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T)
 	ts.PublishOrigins()
 
 	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, *ts.Reads())
 
 	checkVersionEqual := func(rv, wv Version) VersionValidity {
 		if rv == wv {
@@ -1327,7 +1327,7 @@ func TestCreateAccount_InternalBalanceReadPromotedOnCreate_NoSpuriousBalanceChan
 	require.NoError(t, ts.CreateAccount(addr, true))
 
 	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 0}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 0}, *ts.Reads())
 	io.RecordWrites(Version{TxIndex: 0}, ts.Writes())
 	bal := io.AsBlockAccessList()
 
@@ -1454,7 +1454,7 @@ func TestVersionedIO_RemovalFlushedDuringCodeHashReadEmptyCodeChangeOmitted(t *t
 	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsByzantium: true, IsCancun: true, IsPrague: true, IsAmsterdam: true})
 	require.NoError(t, err)
 	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 1}, *ts.Reads())
 	io.RecordWrites(Version{TxIndex: 1}, writes)
 	bal := io.AsBlockAccessList()
 	idx := slices.IndexFunc(bal, func(ac types.AccountChanges) bool { return ac.Address == authority.Value() })

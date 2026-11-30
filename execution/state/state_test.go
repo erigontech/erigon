@@ -136,6 +136,7 @@ func TestTouchDelete(t *testing.T) {
 	require.NoError(t, ApplyWrites(writes, domains, tx, 1, txNum, false))
 
 	state.Reset()
+	state.ResetReads()
 
 	snapshot := state.PushSnapshot()
 	defer state.PopSnapshot(snapshot)

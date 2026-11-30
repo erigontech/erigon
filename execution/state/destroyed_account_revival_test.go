@@ -97,7 +97,7 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 
 func validateReads(vm *VersionMap, ts *TransactionState, txIdx int) VersionValidity {
 	io := NewVersionedIO(txIdx + 1)
-	io.RecordReads(Version{TxIndex: txIdx}, ts.Reads())
+	io.RecordReads(Version{TxIndex: txIdx}, *ts.reads)
 	return vm.ValidateVersion(txIdx, io, validateEqualVersion, true, "")
 }
 

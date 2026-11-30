@@ -260,7 +260,7 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 		pe, be := newPoolUnit(t, 3)
 		pt := newPoolUnitTask(be, 2)
 		pt.next = psRecheck
-		pt.result = &exec.TxResult{}
+		pt.result = &exec.TxResult{TxIn: &state.ReadSet{}}
 		pt.pending = pending
 
 		pt.step(pe.pool, nil)

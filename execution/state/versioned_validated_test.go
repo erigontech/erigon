@@ -92,7 +92,7 @@ func TestValidated_SealTimeReadDepMustMatchFinalDep(t *testing.T) {
 	// value at a new incarnation.
 	vm.WriteStorage(addr, slot, Version{TxIndex: 3, Incarnation: 1}, v2, true)
 
-	valid := vm.ValidateReadSet(16, r.Reads(),
+	valid := vm.ValidateReadSet(16, *r.Reads(),
 		func(rv, wv Version) VersionValidity {
 			if rv != wv {
 				return VersionInvalid
@@ -129,7 +129,7 @@ func TestValidated_SealSameIncarnationStaysValid(t *testing.T) {
 	// incarnation, same value.
 	vm.MarkWritesComplete(wWrites)
 
-	valid := vm.ValidateReadSet(16, r.Reads(),
+	valid := vm.ValidateReadSet(16, *r.Reads(),
 		func(rv, wv Version) VersionValidity {
 			if rv != wv {
 				return VersionInvalid

@@ -165,7 +165,7 @@ type TransactionState struct {
 	// at the block level.
 	blockState *BlockState
 	writes     WriteSet
-	reads      ReadSet
+	reads      *ReadSet
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -226,6 +226,7 @@ func New(stateReader StateReader) *TransactionState {
 		dep:              UnknownDep,
 	}
 	ts.codeAccess, _ = stateReader.(codeAccessTracker)
+	ts.ensureReads()
 	ts.revisions.init()
 	// The TransactionState is always versioned: it reads through the version-map view and never
 	// materializes a stateObject. Callers that need a shared block-level map construct
@@ -341,10 +342,10 @@ func (ts *TransactionState) Reset() {
 	ts.noConflictDetection = false
 	ts.codeByHash = nil
 	clear(ts.committedBase)
-	// Read side rebinds to a fresh empty set: Reads() at end of
-	// tx hands the per-path maps to result.TxIn, so rebinding leaves the
-	// handed-over maps intact while the next tx lazily reallocs.
-	ts.reads = ReadSet{}
+	// Read side: resetForPool owns the read-set component's fate (recycle it when the
+	// TS still holds it, keep it for reuse on the call path, or leave nil once Reads()
+	// transferred it to the result). Just relinquish the reference here.
+	ts.reads = nil
 	// Write side: Writes() returns Cloned snapshots, so the
 	// originals in ts.writes are no longer referenced after the
 	// boundary call, so recycle can take every VW back.
@@ -380,6 +381,7 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	ts.stateReader = stateReader
 	ts.codeAccess, _ = stateReader.(codeAccessTracker)
 	ts.setVersionMap(NewVersionMap(nil))
+	ts.ensureReads()
 	// A pooled state is reset to (0, 0); resetForPool cleared its probe cache.
 	ts.SetNoConflictDetection()
 	return ts
@@ -416,6 +418,7 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 	}
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	ts.blockState = bs
+	ts.ensureReads()
 	return ts
 }
 
@@ -440,16 +443,21 @@ const maxPooledEntries = 16 * 1024
 // resetForPool clears everything one call left and reports whether ts is
 // small enough to pool.
 func (ts *TransactionState) resetForPool(reuseReads bool) bool {
-	reads := ts.reads
-	poolable := ts.accessList.entries()+reads.entries() <= maxPooledEntries
+	reads := ts.reads // *ReadSet; nil once Reads() transferred it to the result
+	readEntries := 0
+	if reads != nil {
+		readEntries = reads.entries()
+	}
+	poolable := ts.accessList.entries()+readEntries <= maxPooledEntries
 	ts.Reset()
 	if !poolable {
 		return false
 	}
-	// An eth_call never hands its read set out, so the maps keep their capacity
-	// instead of the empty set Reset installs. An executor run's reads escape into
-	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
-	if reuseReads {
+	// A call path never hands its read set out, so keep the component and its capacity
+	// for this pooled TS's next run. An executor run's read-set escapes into the result
+	// (result.TxIn / the slot); the executor recycles it once the block is applied, so
+	// here we only relinquish the reference (Reset set ts.reads to nil).
+	if reuseReads && reads != nil {
 		reads.clearForReuse()
 		ts.reads = reads
 	}
@@ -2213,7 +2221,7 @@ func (ts *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 // MergeTxIOInto folds the current transaction's reads and supplied writes into io.
 func (ts *TransactionState) MergeTxIOInto(io *VersionedIO, writes *WriteSet) {
 	version := Version{BlockNum: ts.blockNum, TxIndex: ts.txIndex, Incarnation: ts.version}
-	io.mergeTx(version, ts.reads, writes)
+	io.mergeTx(version, *ts.reads, writes)
 }
 
 // FlushWritesToVersionMap publishes the supplied writes to this state's version map.
@@ -2809,12 +2817,26 @@ func (ts *TransactionState) Version() Version {
 // value shares the underlying maps with the TransactionState; it is handed over at
 // end of tx (RecordReads / TxIn), after which ResetIO rebinds
 // the TransactionState field to a fresh set.
-func (ts *TransactionState) Reads() ReadSet {
+func (ts *TransactionState) Reads() *ReadSet {
 	return ts.reads
 }
 
+// ensureReads makes ts.reads a ready-to-use read-set component: a cleared reuse of the
+// one it still holds, or a fresh borrow from the pool once a prior run relinquished it.
+// Only safe when the held set is not shared elsewhere (construction / pool reuse).
+func (ts *TransactionState) ensureReads() {
+	if ts.reads == nil {
+		ts.reads = AcquireReadSet()
+	} else {
+		ts.reads.clearForReuse()
+	}
+}
+
+// ResetIO/ResetReads rebind to a FRESH read-set rather than clearing in place: a phase's
+// read-set may already have been shared out (MergeTxIOInto folds it into a BAL VersionedIO
+// that keeps those maps), so clearing in place would wipe the handed-over set.
 func (ts *TransactionState) ResetIO() {
-	ts.reads = ReadSet{}
+	ts.reads = AcquireReadSet()
 	ts.writes.recycle()
 	ts.dep = UnknownDep
 	ts.recordAccess = false
@@ -2823,7 +2845,7 @@ func (ts *TransactionState) ResetIO() {
 
 // ResetReads clears tracked reads without affecting writes.
 func (ts *TransactionState) ResetReads() {
-	ts.reads = ReadSet{}
+	ts.reads = AcquireReadSet()
 }
 
 // Writes returns a frozen typed snapshot of this tx's recorded writes.

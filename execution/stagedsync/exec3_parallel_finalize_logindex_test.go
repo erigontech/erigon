@@ -72,7 +72,7 @@ func newLogIndexTestBlock(tasks []*exec.TxTask) (*blockExecutor, chan applyResul
 	be := newBlockExec(tasks[0].Version().BlockNum, tasks[0].BlockHash(),
 		new(protocol.GasPool).AddGas(tasks[0].BlockGasLimit()), nil, consumers, false, nil)
 	be.tasks = make([]*exec.TxTask, len(tasks))
-	be.results = make([]*execResult, len(tasks))
+	be.slots = make([]taskSlot, len(tasks))
 	for i, task := range tasks {
 		task.Index = i
 		be.tasks[i] = task
@@ -125,6 +125,7 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
 		TxTask: &regularResultTask,
+		TxIn:   &state.ReadSet{},
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 21_000,
 			TxnGasUsage: mdgas.TxnGasUsage{
@@ -144,6 +145,7 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 	be.execTasks.setInProgress(1)
 	res, err = be.nextResult(t.Context(), pe, &exec.TxResult{
 		TxTask: &finalResultTask,
+		TxIn:   &state.ReadSet{},
 	}, rwTx)
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -210,6 +212,7 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 		resultTask.Incarnation = 1
 		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
 			TxTask: &resultTask,
+			TxIn:   &state.ReadSet{},
 		}, rwTx)
 		require.NoError(t, err)
 		if i < len(tasks)-1 {
@@ -275,6 +278,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
 		TxTask:   regular,
+		TxIn:     &state.ReadSet{},
 		TxOut:    workerWrites,
 		Coinbase: accounts.InternAddress(coinbase),
 		ExecutionResult: evmtypes.ExecutionResult{
@@ -286,9 +290,9 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, res)
 
-	finalized := be.finalizedResults[0]
+	finalized := be.slots[0].finalized
 	require.NotNil(t, finalized, "the tx must reach the finalize tail")
-	recorded := be.blockIO.WriteSet(regular.Version().TxIndex)
+	recorded := be.slotWrites(regular.Version().TxIndex)
 	require.Same(t, recorded, finalized.TxOut)
 
 	_, charged := recorded.GetBalance(accounts.InternAddress(sender))

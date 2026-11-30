@@ -311,7 +311,7 @@ func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	vm.FlushWrites(ws, true)
 
 	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 5}, *ts.Reads())
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
 }
 
@@ -326,7 +326,7 @@ func TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead(t *testing.T) {
 	vm.FlushWrites(ws, true)
 
 	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 5}, *ts.Reads())
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
 }
 
@@ -399,7 +399,7 @@ func TestCodeSegment_CopiesCodeAnEarlierTxWrote(t *testing.T) {
 
 func TestCodeSegment_VersionedReaderKeepsTheFirstReadCode(t *testing.T) {
 	ts, vm, addr, code := segmentReadThenLowerCodeWrite(t)
-	vr := NewVersionedStateReader(5, ts.Reads(), vm, ts.stateReader)
+	vr := NewVersionedStateReader(5, *ts.Reads(), vm, ts.stateReader)
 	got, err := vr.ReadAccountCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, code, got)

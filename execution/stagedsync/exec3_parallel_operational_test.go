@@ -115,7 +115,7 @@ func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chai
 		TxIndex: 0,
 	}
 	be.tasks = []*exec.TxTask{txTask}
-	be.results = make([]*execResult, 1)
+	be.slots = make([]taskSlot, 1)
 	be.execTasks.pushPending(0)
 	be.validateTasks.pushPending(0)
 	be.publishTasks.pushPending(0)
@@ -129,9 +129,9 @@ func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chai
 // driveToFinalize marks the single task complete and seeds the finalized snapshot so
 // nextResult enters its block-completion/finalize branch.
 func driveToFinalize(be *blockExecutor, task *exec.TxTask) {
-	res := &execResult{TxResult: &exec.TxResult{TxTask: task}}
-	be.results[0] = res
-	be.finalizedResults[0] = res
+	res := &execResult{TxResult: &exec.TxResult{TxTask: task, TxIn: &state.ReadSet{}, TxOut: &state.WriteSet{}}}
+	be.slots[0].result = res
+	be.slots[0].finalized = res
 	be.execTasks.setComplete(0)
 	be.validateTasks.setComplete(0)
 }
@@ -187,7 +187,7 @@ func TestParallelFinalizeClassifiesRulesEngineError(t *testing.T) {
 
 			result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
 				TxTask: task,
-				TxIn:   state.ReadSet{},
+				TxIn:   &state.ReadSet{},
 				TxOut:  &state.WriteSet{},
 			}, roTx)
 
@@ -216,7 +216,7 @@ func TestParallelFinalizeStateReadErrorUsesOperationalBlockResult(t *testing.T) 
 
 	result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
 		TxTask: task,
-		TxIn:   state.ReadSet{},
+		TxIn:   &state.ReadSet{},
 		TxOut:  &state.WriteSet{},
 	}, failingAccountTemporalTx{TemporalTx: roTx, address: beneficiary.Value(), err: cause})
 
@@ -244,7 +244,7 @@ func TestParallelStateReadErrorUsesOperationalBlockResult(t *testing.T) {
 	require.NoError(t, task.Reset(evm, ts, nil))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
-	require.Zero(t, result.TxIn.Len())
+	require.Nil(t, result.TxIn)
 	require.True(t, result.Operational)
 
 	blockResult, err := be.nextResult(context.Background(), pe, result, roTx)
@@ -332,17 +332,17 @@ func TestNextResultDropsAResultForAPublishedTx(t *testing.T) {
 	driveToFinalize(be, task)
 	be.publishTasks.setComplete(0)
 	sealed := &state.WriteSet{}
-	be.blockIO.RecordWrites(task.Version(), sealed)
+	be.recordWrites(task.Version(), sealed)
 
 	result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
 		TxTask: task,
-		TxIn:   state.ReadSet{},
+		TxIn:   &state.ReadSet{},
 		TxOut:  &state.WriteSet{},
 	}, roTx)
 
 	require.NoError(t, err)
 	require.Nil(t, result)
-	require.Same(t, sealed, be.blockIO.WriteSet(0))
+	require.Same(t, sealed, be.slotWrites(0))
 }
 
 type rulesEngineWithErrors struct {

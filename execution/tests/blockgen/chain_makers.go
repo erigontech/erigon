@@ -149,7 +149,7 @@ func (b *BlockGen) AddTxWithChain(getHeader func(hash common.Hash, number uint64
 	if err != nil {
 		panic(err)
 	}
-	b.blockIO.RecordReads(txVersion, b.ts.Reads())
+	b.blockIO.RecordReads(txVersion, *b.ts.Reads())
 	b.blockIO.RecordWrites(txVersion, writes)
 	b.versionMap.FlushWrites(writes, true)
 	b.ts.ResetIO()
@@ -189,7 +189,7 @@ func (b *BlockGen) AddFailedTxWithChain(getHeader func(hash common.Hash, number 
 		if err != nil {
 			panic(err)
 		}
-		b.blockIO.RecordReads(txVersion, b.ts.Reads())
+		b.blockIO.RecordReads(txVersion, *b.ts.Reads())
 		b.blockIO.RecordWrites(txVersion, writes)
 		b.versionMap.FlushWrites(writes, true)
 		b.ts.ResetIO()
@@ -496,7 +496,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			if err != nil {
 				return nil, nil, err
 			}
-			b.blockIO.RecordReads(initVersion, ts.Reads())
+			b.blockIO.RecordReads(initVersion, *ts.Reads())
 			b.blockIO.RecordWrites(initVersion, writes)
 			b.versionMap.FlushWrites(writes, true)
 			ts.ResetIO()
@@ -528,7 +528,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			if err != nil {
 				return nil, nil, err
 			}
-			b.blockIO.RecordReads(finalizeVersion, ts.Reads())
+			b.blockIO.RecordReads(finalizeVersion, *ts.Reads())
 			b.blockIO.RecordWrites(finalizeVersion, writes)
 			b.versionMap.FlushWrites(writes, true)
 			ts.ResetIO()

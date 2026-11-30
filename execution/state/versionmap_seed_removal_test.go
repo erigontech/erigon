@@ -819,7 +819,7 @@ func TestPresentAccountReadFromTheMarkerNeedsASealedRevival(t *testing.T) {
 	existsOnRerun, err := rerun.Exist(x)
 	require.NoError(t, err)
 	require.True(t, existsOnRerun)
-	require.Equal(t, VersionValid, vm.ValidateReadSet(2, rerun.Reads(), validateEqualVersion, false, ""), "a re-run validates, so the rule does not loop")
+	require.Equal(t, VersionValid, vm.ValidateReadSet(2, *rerun.Reads(), validateEqualVersion, false, ""), "a re-run validates, so the rule does not loop")
 
 	vm.MarkWritesComplete(credit)
 	require.Equal(t, VersionValid, vm.ValidateReadSet(2, presentRead, validateEqualVersion, false, ""))
@@ -1180,7 +1180,7 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 		ok, err := ts.Exist(x)
 		require.NoError(t, err)
 		require.False(t, ts.HadInvalidRead())
-		return ok, ts.Reads()
+		return ok, *ts.Reads()
 	}
 
 	run0 := &WriteSet{}
@@ -1335,7 +1335,7 @@ func TestRepeatLoadsOfAnAccountCreatedByTheRemovingTx(t *testing.T) {
 		require.Equal(t, first, again, l.name)
 	}
 	require.False(t, repeated.HadInvalidRead())
-	require.Equal(t, VersionValid, vm.ValidateReadSet(4, repeated.Reads(), validateEqualVersion, false, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(4, *repeated.Reads(), validateEqualVersion, false, ""))
 }
 
 // existsInTx4 runs Exist(x) in tx 4 and returns its result with every read the tx recorded.
@@ -1347,7 +1347,7 @@ func existsInTx4(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Ad
 	exists, err := ts.Exist(x)
 	require.NoError(t, err)
 	require.False(t, ts.HadInvalidRead())
-	return exists, ts.Reads()
+	return exists, *ts.Reads()
 }
 
 // createAtTheSeededRemoval seeds a removal of the prefunded x at tx 3 and flushes and validates
@@ -1428,7 +1428,7 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 		require.NoError(t, err)
 		require.False(t, ts.HadInvalidRead())
 		require.Equal(t, *uint256.NewInt(want), balance)
-		return ts.Reads()
+		return *ts.Reads()
 	}
 
 	first := &WriteSet{}

@@ -66,7 +66,10 @@ func BenchmarkExecCycleIO(b *testing.B) {
 		_ = ts.SubBalance(sender, *one, tracing.BalanceChangeUnspecified)
 		_ = ts.AddBalance(recipient, *one, tracing.BalanceChangeUnspecified)
 		_ = ts.SetNonce(sender, uint64(i+1), tracing.NonceChangeUnspecified)
-		_ = ts.Reads()
+		rs := ts.Reads()
 		ReleaseExec(ts)
+		// The executor recycles a tx's read-set once the block is applied; model that
+		// here so the benchmark measures the steady state where the component is reused.
+		RecycleReadSet(rs)
 	}
 }

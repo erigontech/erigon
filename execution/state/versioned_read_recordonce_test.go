@@ -66,7 +66,7 @@ func TestVersionedRead_RecordOnce_DirtyReResolveDoesNotOverwrite(t *testing.T) {
 		"repeat read must return the first-recorded value (record-once), not re-resolve to v2")
 
 	// Final dep check: reader consumed v1, committed value is now v2 -> invalid.
-	valid := mvhm.ValidateReadSet(2, r.Reads(),
+	valid := mvhm.ValidateReadSet(2, *r.Reads(),
 		func(rv, wv Version) VersionValidity {
 			if rv != wv {
 				return VersionInvalid

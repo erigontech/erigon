@@ -120,7 +120,7 @@ func TestVersionedRead_B_DeletedStateObjectBeatsWarmStorageRead(t *testing.T) {
 
 	// Snapshot this tx's reads for OCC validation.
 	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, *ts.Reads())
 
 	// A prior tx destroys the account after this tx's warm read. The cache-free
 	// path keeps no deleted stateObject to shadow the recorded read; the staleness
@@ -141,7 +141,7 @@ func TestVersionedRead_B_DeletedStateObjectBeatsWarmCodeSizeRead(t *testing.T) {
 	require.Equal(t, 7, size, "first read resolves from the version map")
 
 	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, *ts.Reads())
 
 	// A prior tx destroys the account after the warm read: OCC validation catches it.
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
@@ -285,7 +285,7 @@ func TestVersionedRead_DestructedStorageRecordsBALReadAfterRevert(t *testing.T) 
 	require.True(t, ok)
 	require.True(t, read.Val.IsZero())
 	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, reads)
+	io.RecordReads(Version{TxIndex: 1}, *reads)
 	require.Equal(t, VersionValid, vm.ValidateVersion(1, io, validateEqualVersion, true, ""))
 	blockAccessList := io.AsBlockAccessList()
 	require.Len(t, blockAccessList, 1)
@@ -314,7 +314,7 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	require.Equal(t, accounts.EmptyCodeHash, codeHash)
 	reads := ts.Reads()
 	io := NewVersionedIO(4)
-	io.RecordReads(Version{TxIndex: 3}, reads)
+	io.RecordReads(Version{TxIndex: 3}, *reads)
 	require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
 }
 
@@ -384,7 +384,7 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 			reads := ts.Reads()
 
 			io := NewVersionedIO(4)
-			io.RecordReads(Version{TxIndex: 3}, reads)
+			io.RecordReads(Version{TxIndex: 3}, *reads)
 			require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
 			tt.revive(vm, addr, Version{TxIndex: 2})
 			require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
@@ -700,7 +700,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, vm.fieldMissHook, "the flush must land after the field probe")
 			assert.Equal(t, tt.want, got)
-			recHdr, recVal := tt.recorded(&ts.reads, addr)
+			recHdr, recVal := tt.recorded(ts.reads, addr)
 			assert.Equal(t, ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}}, recHdr)
 			assert.Equal(t, tt.want, recVal)
 		})

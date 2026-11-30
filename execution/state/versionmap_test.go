@@ -1466,7 +1466,7 @@ func TestAbsentConclusionThenCreatorFlushAborts(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, exists)
 	io := NewVersionedIO(10)
-	io.RecordReads(Version{TxIndex: 9}, ts.reads)
+	io.RecordReads(Version{TxIndex: 9}, *ts.reads)
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(9, io, validateEqualVersion, true, ""))
 }
 
@@ -1503,7 +1503,7 @@ func TestColdFieldReadAfterReconciledLoadValidates(t *testing.T) {
 	}
 	ts.PublishOrigins()
 	io := NewVersionedIO(61)
-	io.RecordReads(Version{TxIndex: 60}, ts.reads)
+	io.RecordReads(Version{TxIndex: 60}, *ts.reads)
 	require.Equal(t, VersionValid, vm.ValidateVersion(60, io, checkVersionEqual, true, ""))
 }
 
@@ -1647,7 +1647,7 @@ func TestValidateRead_WipedSlotReadInvalidatedWhenLaterDestructGoes(t *testing.T
 		require.Equal(t, 20, read.Version.TxIndex, "the read is anchored on the later destruct")
 	}
 	io := NewVersionedIO(31)
-	io.RecordReads(Version{TxIndex: 30, Incarnation: 0}, reads)
+	io.RecordReads(Version{TxIndex: 30, Incarnation: 0}, *reads)
 	require.Equal(t, VersionValid, vm.ValidateVersion(30, io, validateEqualVersion, false, ""))
 
 	readA, _ := reads.GetStorage(addr, keyA)
@@ -1728,7 +1728,7 @@ func TestCommittedReadsBeforeDestructWithBalanceOnlyRevival(t *testing.T) {
 			require.True(t, nonEmpty)
 			ts.PublishOrigins()
 			io := NewVersionedIO(3)
-			io.RecordReads(Version{TxIndex: 2}, ts.reads)
+			io.RecordReads(Version{TxIndex: 2}, *ts.reads)
 			require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
@@ -1767,7 +1767,7 @@ func TestCodeHashReadAfterSelfDestruct(t *testing.T) {
 			require.Equal(t, accounts.EmptyCodeHash, codeHash)
 
 			io := NewVersionedIO(3)
-			io.RecordReads(Version{TxIndex: 2}, ts.Reads())
+			io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(tc.preservedBalance), true)
 
@@ -1942,7 +1942,7 @@ func TestMetamorphicShadowedDestruct_ReaderValidatorRoundTrip(t *testing.T) {
 	}
 	validate := func(vm *VersionMap, ts *TransactionState) VersionValidity {
 		io := NewVersionedIO(6)
-		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, ts.reads)
+		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, *ts.reads)
 		return vm.ValidateVersion(5, io, validateEqualVersion, true, "")
 	}
 	t.Run("code read is witnessed and a redeploy flush invalidates it", func(t *testing.T) {

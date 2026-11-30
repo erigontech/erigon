@@ -132,8 +132,9 @@ type testFinalizeScenario struct {
 }
 
 // copyReadSet makes a copy of a ReadSet for test isolation.
-func copyReadSet(rs state.ReadSet) state.ReadSet {
-	return rs.Merge(state.ReadSet{})
+func copyReadSet(rs state.ReadSet) *state.ReadSet {
+	out := rs.Merge(state.ReadSet{})
+	return &out
 }
 
 // copyWrites makes a deep copy of a WriteSet so a test scenario's baseline
@@ -1692,7 +1693,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 	io := state.NewVersionedIO(3)
-	io.RecordReads(state.Version{TxIndex: 2}, later.Reads())
+	io.RecordReads(state.Version{TxIndex: 2}, *later.Reads())
 
 	result, task := coinbaseTipResult(coinbase, 0)
 	result.TxOut = &state.WriteSet{}

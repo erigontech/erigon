@@ -52,7 +52,7 @@ type TxResult struct {
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
 	Operational bool
 	Coinbase    accounts.Address
-	TxIn        state.ReadSet
+	TxIn        *state.ReadSet
 	TxOut       *state.WriteSet
 
 	Receipt *types.Receipt
@@ -411,7 +411,7 @@ func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
 
-func (t *TxTask) Reads(ts *state.TransactionState) state.ReadSet {
+func (t *TxTask) Reads(ts *state.TransactionState) *state.ReadSet {
 	return ts.Reads()
 }
 

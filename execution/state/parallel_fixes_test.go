@@ -110,7 +110,9 @@ func TestAddressAccessResetInTSReset(t *testing.T) {
 	// Tx aborts: AccessedAddresses is never harvested. The worker resets
 	// the shared TransactionState before the next task.
 	ts.Reset()
-	assert.Empty(t, ts.reads.access, "no recorded accesses should survive Reset")
+	if ts.reads != nil {
+		assert.Empty(t, ts.reads.access, "no recorded accesses should survive Reset")
+	}
 }
 
 // TestTransientStorageResetInTSReset verifies that TransactionState.Reset() clears

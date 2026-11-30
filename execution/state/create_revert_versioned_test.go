@@ -214,7 +214,7 @@ func TestNoMaterialize_CreateAfterBurnedCreditAndDestructValidates(t *testing.T)
 	require.NoError(t, ts.CreateAccount(addr, false))
 
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
 	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 }
 
@@ -235,7 +235,7 @@ func TestNoMaterialize_CreateAfterBurnedCreditDependsOnDestruct(t *testing.T) {
 	ts = newNoMaterializeTx(vm, 2)
 	require.NoError(t, ts.CreateAccount(addr, false))
 	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
+	io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
 	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
 
 	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, true)
@@ -490,7 +490,7 @@ func TestRevertedCreateOfAbsentAddressSkipsQuietBaseReads(t *testing.T) {
 		snap := ts.PushSnapshot()
 		require.NoError(t, ts.CreateAccount(addr, true))
 		ts.RevertToSnapshot(snap, nil)
-		return ts.Reads()
+		return *ts.Reads()
 	}
 
 	checks := 0

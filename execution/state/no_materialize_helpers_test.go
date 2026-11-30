@@ -47,6 +47,7 @@ func newNoMaterializeTS(reader StateReader) (*TransactionState, *VersionMap) {
 
 func startNoMaterializeTx(ts *TransactionState, vm *VersionMap, txIndex int) {
 	ts.Reset()
+	ts.ensureReads()
 	ts.setVersionMap(vm)
 	ts.WithTxContext(1, txIndex)
 }

@@ -187,10 +187,10 @@ func TestEmpty_WarmReadsKeepConflictTracking(t *testing.T) {
 				require.False(t, empty)
 			}
 			ts.PublishOrigins()
-			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ts.reads, validateEqualVersion, false, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, *ts.reads, validateEqualVersion, false, ""))
 
 			writeFor(vm, addr, c.path, accounts.NilKey, Version{TxIndex: 1}, c.value, true)
-			require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, ts.reads, validateEqualVersion, false, ""))
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, *ts.reads, validateEqualVersion, false, ""))
 		})
 	}
 }

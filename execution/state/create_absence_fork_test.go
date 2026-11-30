@@ -63,7 +63,7 @@ func TestCreateOverAbsenceConsumedBeforeDestructFlush(t *testing.T) {
 			diverged := ts.HadInvalidRead()
 			if !diverged {
 				io := NewVersionedIO(2)
-				io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ts.Reads())
+				io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, *ts.Reads())
 				diverged = vm.ValidateVersion(1, io, validateEqualVersion, false, "") != VersionValid
 			}
 			require.True(t, diverged,
