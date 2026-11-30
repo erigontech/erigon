@@ -49,6 +49,8 @@ type CaplinConfig struct {
 	ArchiveBlocks             bool
 	ArchiveBlobs              bool
 	ArchiveStates             bool
+	blocksRetainedFromSlot    uint64
+	retainedStateHistory      bool
 	RequestedRetention        CaplinRetention
 	RetentionSource           CaplinRetentionSource
 	LegacyRetentionFlags      []string
@@ -153,6 +155,17 @@ func (c CaplinConfig) ApplyNetworkOverrides(networkConfig *NetworkConfig) {
 
 func (c CaplinConfig) RelayUrlExist() bool {
 	return c.MevRelayUrl != ""
+}
+
+func (c CaplinConfig) BlockRetentionFloor(pruneTo uint64) uint64 {
+	if c.blocksRetainedFromSlot > 0 {
+		return min(c.blocksRetainedFromSlot, pruneTo)
+	}
+	return pruneTo
+}
+
+func (c CaplinConfig) HasStateHistory() bool {
+	return c.ArchiveStates || c.retainedStateHistory
 }
 
 func MinBlobRetentionFloor(fromSlot, serveFloor uint64) uint64 {

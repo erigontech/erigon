@@ -106,7 +106,7 @@ func TestHintPreservesFixedSidecar(t *testing.T) {
 	cfg := &MainnetBeaconConfig
 	target, exact, err := LegacyRetention(CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, BlobsArchiveFromSlot: 14_000_000}, cfg)
 	require.NoError(t, err)
-	require.True(t, exact)
+	require.False(t, exact)
 	_, _, err = ResolveRetention(CaplinRetention{Mode: CaplinPruneModeSpec}, true, target, CaplinRetentionSourceNewFlags, OldestStoredResult{}, 15_660_000, cfg, "erigon", "<dir>")
 	require.ErrorContains(t, err, "capcli seg regime set")
 	_, start, ok := strings.Cut(err.Error(), "; erigon ")

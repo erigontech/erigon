@@ -89,10 +89,12 @@ func TestStartupRetentionMatrix(t *testing.T) {
 	sidecarMin := max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
 	columnsValues := []uint64{0, sidecarMin * beaconCfg.SlotsPerEpoch, 1, sidecarMin*beaconCfg.SlotsPerEpoch + 1}
 	type testCase struct {
-		name    string
-		args    []string
-		want    clparams.CaplinConfig
-		inexact bool
+		name          string
+		args          []string
+		want          clparams.CaplinConfig
+		inexact       bool
+		acceptEmpty   bool
+		noPruningOnly bool
 	}
 	var cases []testCase
 	for bits := range 16 {
@@ -121,11 +123,14 @@ func TestStartupRetentionMatrix(t *testing.T) {
 					if from.set {
 						want.BlobsArchiveFromSlot = from.value
 					}
+					noPruningOnly := noPruning && !want.ArchiveBlocks && columns == 0
 					cases = append(cases, testCase{
-						name:    fmt.Sprintf("%d/from-%t-%d/columns-%d/snapgen-%t", bits, from.set, from.value, columns, snapgen),
-						args:    startupRetentionArgs(bits, from.set, from.value, columns, snapgen),
-						want:    want,
-						inexact: columns != 0 || noPruning && (!archiveBlobs || from.value > 0),
+						name:          fmt.Sprintf("%d/from-%t-%d/columns-%d/snapgen-%t", bits, from.set, from.value, columns, snapgen),
+						args:          startupRetentionArgs(bits, from.set, from.value, columns, snapgen),
+						want:          want,
+						inexact:       columns != 0 || archiveBlobs || noPruning,
+						acceptEmpty:   noPruningOnly || columns == 0 && archiveBlobs && (!noPruning || from.value == 0),
+						noPruningOnly: noPruningOnly,
 					})
 				}
 			}
@@ -151,18 +156,40 @@ func TestStartupRetentionMatrix(t *testing.T) {
 						}
 					}
 					err := resolveAndStoreRetention(t.Context(), db, oldest, &cfg.CaplinConfig, &beaconCfg, 15_660_000, dirs, log.New())
-					if !nonEmpty && test.inexact {
+					if !nonEmpty && test.inexact && !test.acceptEmpty {
 						require.ErrorContains(t, err, "capcli seg regime set")
 						return
 					}
 					require.NoError(t, err)
-					require.Equal(t, test.want.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlocks)
-					require.Equal(t, test.want.ArchiveBlobs, cfg.CaplinConfig.ArchiveBlobs)
-					require.Equal(t, test.want.ArchiveStates, cfg.CaplinConfig.ArchiveStates)
-					require.Equal(t, test.want.BlobPruningDisabled, cfg.CaplinConfig.BlobPruningDisabled)
-					require.Equal(t, test.want.BlobsArchiveFromSlot, cfg.CaplinConfig.BlobsArchiveFromSlot)
-					require.Equal(t, test.want.ColumnKeepSlots, cfg.CaplinConfig.ColumnKeepSlots)
-					require.Equal(t, test.want.SnapshotGenerationEnabled, cfg.CaplinConfig.SnapshotGenerationEnabled)
+					want := test.want
+					if nonEmpty && test.inexact {
+						want = clparams.CaplinConfig{
+							ArchiveBlocks: true, ArchiveBlobs: true, ArchiveStates: true,
+							SnapshotGenerationEnabled: test.want.SnapshotGenerationEnabled,
+						}
+					}
+					if want.ArchiveBlobs {
+						want.BlobPruningDisabled = false
+					}
+					require.Equal(t, want.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlocks)
+					require.Equal(t, want.ArchiveBlobs, cfg.CaplinConfig.ArchiveBlobs)
+					require.Equal(t, want.ArchiveStates, cfg.CaplinConfig.ArchiveStates)
+					require.Equal(t, want.BlobPruningDisabled, cfg.CaplinConfig.BlobPruningDisabled)
+					require.Equal(t, want.BlobsArchiveFromSlot, cfg.CaplinConfig.BlobsArchiveFromSlot)
+					require.Equal(t, want.ColumnKeepSlots, cfg.CaplinConfig.ColumnKeepSlots)
+					require.Equal(t, want.SnapshotGenerationEnabled, cfg.CaplinConfig.SnapshotGenerationEnabled)
+					if test.noPruningOnly && !nonEmpty {
+						retention := clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Sidecars: clparams.CaplinAllFloor()}
+						expected, err := retention.Normalize(&beaconCfg)
+						require.NoError(t, err)
+						require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+							stored, found, err := beacon_indicies.ReadCaplinRetention(tx)
+							require.NoError(t, err)
+							require.True(t, found)
+							require.Equal(t, expected, stored)
+							return nil
+						}))
+					}
 				})
 			}
 		})
@@ -200,6 +227,10 @@ func startupRetentionArgs(bits int, fromSet bool, fromSlot, columns uint64, snap
 func parseStartupRetentionConfig(t *testing.T, dirs datadir.Dirs, args ...string) ethconfig.Config {
 	t.Helper()
 	flagValues := []cli.Flag{
+		&utils.CaplinPruneModeFlag,
+		&utils.CaplinPruneDistanceFlag,
+		&utils.CaplinPruneSidecarsFlag,
+		&utils.CaplinPruneStatesFlag,
 		&utils.CaplinArchiveBlocksFlag,
 		&utils.CaplinArchiveStatesFlag,
 		&utils.CaplinArchiveBlobsFlag,
@@ -258,8 +289,8 @@ func TestInheritedUnsupportedRetentionRefuses(t *testing.T) {
 		name, message string
 		target        clparams.CaplinRetention
 	}{
-		{name: "block floor", message: "prune distance", target: clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Blocks: clparams.CaplinSlotFloor(100_000), Sidecars: clparams.CaplinSlotFloor(200_000)}},
-		{name: "state floor", message: "prune states", target: clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Blocks: clparams.CaplinAllFloor(), States: clparams.CaplinSlotFloor(100_000)}},
+		{name: "longer block distance", message: "prune distance", target: clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Blocks: clparams.CaplinDistanceFloor(33_025)}},
+		{name: "finite state distance", message: "prune states", target: clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Blocks: clparams.CaplinAllFloor(), States: clparams.CaplinDistanceFloor(1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
@@ -333,25 +364,21 @@ func TestStoredRetentionWarnsWhenLegacyFlagsAreRemoved(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	const blockFlag = "--caplin.blocks-archive"
 	const stateFlag = "--caplin.states-archive"
-	first := parseStartupRetentionConfig(t, dirs, "--chain=mainnet", blockFlag, stateFlag).CaplinConfig
-	require.NoError(t, resolveAndStoreRetention(t.Context(), db, clparams.OldestStoredResult{}, &first, chain, 15_660_000, dirs, log.New()))
-
 	for _, tc := range []struct {
 		name    string
 		flags   []string
-		removed bool
+		warning bool
 	}{
+		{name: "first start", flags: []string{blockFlag, stateFlag}},
 		{name: "all still set", flags: []string{blockFlag, stateFlag}},
-		{name: "one removed", flags: []string{stateFlag}, removed: true},
-		{name: "all removed", removed: true},
-		{name: "explicit write supersedes legacy mapping"},
+		{name: "one removed", flags: []string{stateFlag}, warning: true},
+		{name: "same remaining flag", flags: []string{stateFlag}},
+		{name: "all removed"},
+		{name: "legacy again", flags: []string{stateFlag}},
+		{name: "equivalent new flags", flags: []string{"--caplin.prune.mode=pruned", "--caplin.prune.distance=all", "--caplin.prune.states=all"}},
+		{name: "no flags after new flags"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "explicit write supersedes legacy mapping" {
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.WriteCaplinRetention(tx, first.RequestedRetention)
-				}))
-			}
 			cfg := parseStartupRetentionConfig(t, dirs, append([]string{"--chain=mainnet"}, tc.flags...)...).CaplinConfig
 			recorder := &retentionLogRecorder{}
 			logger := log.New()
@@ -365,7 +392,7 @@ func TestStoredRetentionWarnsWhenLegacyFlagsAreRemoved(t *testing.T) {
 					warnings = append(warnings, record.Msg)
 				}
 			}
-			if tc.removed {
+			if tc.warning {
 				require.Len(t, warnings, 1)
 				require.Contains(t, warnings[0], "deprecated and ignored")
 				require.Contains(t, warnings[0], "--caplin.prune.mode")
@@ -373,28 +400,103 @@ func TestStoredRetentionWarnsWhenLegacyFlagsAreRemoved(t *testing.T) {
 			} else {
 				require.Empty(t, warnings)
 			}
+			if tc.name == "equivalent new flags" {
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					flags, err := beacon_indicies.ReadCaplinRetentionLegacyFlags(tx)
+					require.NoError(t, err)
+					require.Empty(t, flags)
+					return nil
+				}))
+			}
 		})
 	}
 }
 
 func TestLegacyBlobNoPruningMigratesExistingData(t *testing.T) {
 	chain := &clparams.MainnetBeaconConfig
-	cfg := clparams.CaplinConfig{BlobPruningDisabled: true}
-	requested, exact, err := clparams.LegacyRetention(cfg, chain)
-	require.NoError(t, err)
-	require.False(t, exact)
-	cfg.RequestedRetention, cfg.RetentionSource = requested, clparams.CaplinRetentionSourceLegacyInexact
-	db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
-	oldest := clparams.OldestStoredResult{
+	const head = 15_660_000
+	nonEmpty := clparams.OldestStoredResult{
 		Blocks:   clparams.StoredSlot{Slot: 100_000, Holds: true},
 		Sidecars: clparams.StoredSlot{Slot: 200_000, Holds: true},
+		States:   clparams.StoredSlot{Slot: 300_000, Holds: true},
 	}
-	require.NoError(t, resolveAndStoreRetention(t.Context(), db, oldest, &cfg, chain, 15_660_000, datadir.New(t.TempDir()), log.New()))
-	require.True(t, cfg.BlobPruningDisabled)
-	require.False(t, cfg.ArchiveBlocks)
-	require.False(t, cfg.ArchiveBlobs)
-	require.Zero(t, cfg.BlobRetentionFloor(chain, 15_660_000))
-	require.Equal(t, chain.DataColumnSidecarServeRangeStartSlot(15_660_000), cfg.ColumnRetentionFloor(chain, 15_660_000))
+	for _, tc := range []struct {
+		name      string
+		oldest    clparams.OldestStoredResult
+		want      clparams.CaplinRetention
+		blobFloor uint64
+	}{
+		{
+			name: "existing data", oldest: nonEmpty,
+			want: clparams.CaplinRetention{
+				Mode:     clparams.CaplinPruneModePruned,
+				Blocks:   clparams.CaplinSlotFloor(nonEmpty.Blocks.Slot),
+				Sidecars: clparams.CaplinSlotFloor(nonEmpty.Sidecars.Slot),
+				States:   clparams.CaplinSlotFloor(nonEmpty.States.Slot),
+			},
+			blobFloor: nonEmpty.Sidecars.Slot,
+		},
+		{
+			name: "empty datadir",
+			want: clparams.CaplinRetention{Mode: clparams.CaplinPruneModePruned, Sidecars: clparams.CaplinAllFloor()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
+			dirs := datadir.New(t.TempDir())
+			want, err := tc.want.Normalize(chain)
+			require.NoError(t, err)
+			var configs []clparams.CaplinConfig
+			for range 2 {
+				cfg := parseStartupRetentionConfig(t, dirs, "--chain=mainnet", "--caplin.blobs-no-pruning").CaplinConfig
+				require.Equal(t, clparams.CaplinRetentionSourceLegacyInexact, cfg.RetentionSource)
+				require.NoError(t, resolveAndStoreRetention(t.Context(), db, tc.oldest, &cfg, chain, head, dirs, log.New()))
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					stored, found, err := beacon_indicies.ReadCaplinRetention(tx)
+					require.NoError(t, err)
+					require.True(t, found)
+					require.Equal(t, want, stored)
+					return nil
+				}))
+				configs = append(configs, cfg)
+			}
+			require.Equal(t, configs[0], configs[1])
+			require.False(t, configs[1].ArchiveBlocks)
+			require.Equal(t, tc.oldest.Sidecars.Holds, configs[1].ArchiveBlobs)
+			require.Equal(t, tc.oldest.States.Holds, configs[1].HasStateHistory())
+			require.Equal(t, tc.blobFloor, configs[1].BlobRetentionFloor(chain, head))
+			require.Equal(t, tc.blobFloor, configs[1].ColumnRetentionFloor(chain, head))
+		})
+	}
+}
+
+func TestLegacyBlobArchiveAppliesStoredColumnFloor(t *testing.T) {
+	chain := &clparams.MainnetBeaconConfig
+	head := (chain.FuluForkEpoch + 2*chain.MinEpochsForDataColumnSidecarsRequests) * chain.SlotsPerEpoch
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		floor clparams.CaplinRetentionFloor
+	}{
+		{name: "full archive", flags: []string{"--caplin.blocks-archive", "--caplin.blobs-archive", "--caplin.states-archive"}, floor: clparams.CaplinAllFloor()},
+		{name: "blobs archive", flags: []string{"--caplin.blobs-archive"}, floor: clparams.CaplinAllFloor()},
+		{name: "bounded blobs", flags: []string{"--caplin.blobs-archive-from-slot=12345"}, floor: clparams.CaplinSlotFloor(12345)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
+			dirs := datadir.New(t.TempDir())
+			cfg := parseStartupRetentionConfig(t, dirs, append([]string{"--chain=mainnet"}, tc.flags...)...).CaplinConfig
+			require.NoError(t, resolveAndStoreRetention(t.Context(), db, clparams.OldestStoredResult{}, &cfg, chain, head, dirs, log.New()))
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				stored, found, err := beacon_indicies.ReadCaplinRetention(tx)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, tc.floor, stored.Sidecars)
+				require.Equal(t, tc.floor.Value, cfg.ColumnRetentionFloor(chain, head))
+				return nil
+			}))
+		})
+	}
 }
 
 func TestRestartUsesRequestedColumnWindow(t *testing.T) {
@@ -501,8 +603,8 @@ func TestInheritedBlobBoundAndSnapgen(t *testing.T) {
 	bounded := clparams.CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, BlobsArchiveFromSlot: 14_000_000}
 	requested, exact, err := clparams.LegacyRetention(bounded, chain)
 	require.NoError(t, err)
-	require.True(t, exact)
-	bounded.RequestedRetention, bounded.RetentionSource = requested, clparams.CaplinRetentionSourceLegacyExact
+	require.False(t, exact)
+	bounded.RequestedRetention, bounded.RetentionSource = requested, clparams.CaplinRetentionSourceLegacyInexact
 	require.NoError(t, resolveAndStoreRetention(t.Context(), db, clparams.OldestStoredResult{}, &bounded, chain, 15_660_000, dirs, log.New()))
 	cfg := clparams.CaplinConfig{SnapshotGenerationEnabled: true}
 	err = resolveAndStoreRetention(t.Context(), db, clparams.OldestStoredResult{}, &cfg, chain, 15_660_000, dirs, log.New())

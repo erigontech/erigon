@@ -191,17 +191,17 @@ func TestLegacyRetentionReaders(t *testing.T) {
 		{
 			name: "blobs archive",
 			cfg:  CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true},
-			want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor()}, exact: true,
+			want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor()}, exact: false,
 		},
 		{
 			name: "full archive",
 			cfg:  CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, ArchiveStates: true},
-			want: CaplinRetention{Mode: CaplinPruneModeArchive, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor(), States: CaplinAllFloor()}, exact: true,
+			want: CaplinRetention{Mode: CaplinPruneModeArchive, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor(), States: CaplinAllFloor()}, exact: false,
 		},
 		{
 			name: "bounded blobs",
 			cfg:  CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, BlobsArchiveFromSlot: 12345},
-			want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinSlotFloor(12345)}, exact: true,
+			want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinSlotFloor(12345)}, exact: false,
 		},
 		{
 			name: "columns aligned",
@@ -221,7 +221,7 @@ func TestLegacyRetentionReaders(t *testing.T) {
 		{
 			name: "no pruning with blobs archive",
 			cfg:  CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true, BlobPruningDisabled: true},
-			want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor()}, exact: true,
+			want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinAllFloor(), Sidecars: CaplinAllFloor()}, exact: false,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -332,7 +332,7 @@ func TestApplyRetentionRefusals(t *testing.T) {
 		{name: "minimal", want: CaplinRetention{Mode: CaplinPruneModeMinimal}, text: "caplin prune mode minimal is available in a later version"},
 		{name: "tip", want: CaplinRetention{Mode: CaplinPruneModeTip}, text: "caplin prune mode tip is available in a later version"},
 		{name: "longer blocks", want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinDistanceFloor(33025)}, text: "caplin prune distance is available in a later version"},
-		{name: "sidecars below blocks", want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinDistanceFloor(33024), Sidecars: CaplinAllFloor()}, text: "sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars"},
+		{name: "sidecars below blocks", want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinDistanceFloor(33024), Sidecars: CaplinAllFloor(), States: CaplinAllFloor()}, text: "sidecars reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.sidecars"},
 		{name: "states below blocks", want: CaplinRetention{Mode: CaplinPruneModePruned, Blocks: CaplinDistanceFloor(33024), States: CaplinAllFloor()}, text: "states reach below blocks: raise --caplin.prune.distance or lower --caplin.prune.states"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -439,7 +439,7 @@ func TestLegacyBoundedBlobsWithArchivedStates(t *testing.T) {
 	require.Equal(t, applied, check)
 	got, exact, err := LegacyRetention(cfg, &MainnetBeaconConfig)
 	require.NoError(t, err)
-	require.True(t, exact)
+	require.False(t, exact)
 	require.Equal(t, want, got)
 }
 
