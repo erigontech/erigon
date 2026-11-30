@@ -1007,3 +1007,28 @@ func TestKnownWrappedBlobTxnRejectedBeforeBlobs(t *testing.T) {
 	require.ErrorIs(t, err, ErrRejected)
 	require.Empty(t, slot.BlobBundles)
 }
+
+func TestFrameIDHashMatchesWarmupCopyHash(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(strconv.FormatBool(wrapped), func(t *testing.T) {
+			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+			frame.Frames[0].Data = []byte{1, 2, 3}
+			var encoded bytes.Buffer
+			if wrapped {
+				frame.BlobVersionedHashes = []common.Hash{{1}}
+				w := &types.FrameTxWrapper{FrameTransaction: frame, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
+				require.NoError(t, w.MarshalBinaryWrapped(&encoded))
+			} else {
+				require.NoError(t, frame.MarshalBinary(&encoded))
+			}
+			ctx := NewTxnParseContext(*uint256.NewInt(1))
+			var slot TxnSlot
+			sender := make([]byte, 20)
+			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, sender, false, wrapped, nil)
+			require.NoError(t, err)
+			private, err := warmupCopy(slot.Txn, encoded.Bytes(), new(bytes.Buffer))
+			require.NoError(t, err)
+			require.Equal(t, common.Hash(slot.IDHash), private.Hash())
+		})
+	}
+}
