@@ -290,7 +290,7 @@ var cmdCommitmentVerify = &cobra.Command{
 
 func commitmentVerify(ctx context.Context, logger log.Logger) error {
 	dirs := datadir.Open(datadirCli)
-	if _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	if !statecfg.ExperimentalCommitmentV3 {
@@ -350,15 +350,18 @@ var cmdCommitmentRebuild = &cobra.Command{
 		defer debug.Exit()
 		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
 		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
+		commitmentRebuildOpen = true
+		defer func() { commitmentRebuildOpen = false }()
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
 			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
-		skipFilesDBGapCheck = statecfg.ExperimentalCommitmentV3
 		return commitmentRebuild(db, cmd.Context(), logger)
 	},
 }
+
+var commitmentRebuildOpen bool
 
 func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {
 	if clearCommitment && resume {
@@ -642,15 +645,11 @@ Examples:
 			return commitmentRestore(ctx, logger)
 		}
 		dirs := datadir.Open(datadirCli)
-		_, filesFound, err := utils.SetCommitmentV3FromFiles(dirs)
+		_, filesFound, envSet, err := utils.SetCommitmentV3FromFiles(dirs)
 		if err != nil {
 			return err
 		}
 		if statecfg.ExperimentalCommitmentV3 && !convertV3 {
-			_, envSet, err := utils.CommitmentV3Env()
-			if err != nil {
-				return err
-			}
 			if envSet {
 				return errors.New("commitment convert opens legacy commitment files; ERIGON_COMMITMENT_V3=true is set")
 			}

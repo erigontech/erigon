@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -33,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -53,6 +57,8 @@ func unsetCommitmentV3Env(t *testing.T) {
 	t.Helper()
 	t.Setenv("COMMITMENT_V3", "")
 	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	require.NoError(t, os.Unsetenv("COMMITMENT_V3"))
+	require.NoError(t, os.Unsetenv("ERIGON_COMMITMENT_V3"))
 }
 
 func TestOpenDBSelectsLegacyCommitmentFromDatadir(t *testing.T) {
@@ -105,24 +111,88 @@ func TestOpenDBSelectsV3CommitmentFromDatadir(t *testing.T) {
 	require.NoError(t, checkCommitmentTrieMatchesFiles())
 }
 
-func TestCommitmentRebuildUsesSelectedCommitmentForDBGapCheck(t *testing.T) {
-	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
-	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
-	unsetCommitmentV3Env(t)
-	previousDatadir, previousChaindata, previousReset, previousYes, previousSkip := datadirCli, chaindata, reset, yes, skipFilesDBGapCheck
-	t.Cleanup(func() {
-		datadirCli, chaindata, reset, yes, skipFilesDBGapCheck = previousDatadir, previousChaindata, previousReset, previousYes, previousSkip
-	})
+const commitmentRebuildGapPathEnv = "ERIGON_TEST_COMMITMENT_REBUILD_GAP_PATH"
 
+func TestCommitmentRebuildGapHelperProcess(t *testing.T) {
+	datadir := os.Getenv(commitmentRebuildGapPathEnv)
+	if datadir == "" {
+		return
+	}
+	root := integrationRoot()
+	root.SetArgs([]string{"--log.dir.disable", "commitment", "rebuild", "--clear-commitment", "--yes", "--datadir", datadir, "--chain", networkname.Test})
+	require.NoError(t, root.ExecuteContext(t.Context()))
+}
+
+func TestCommitmentRebuildGapCheckFollowsSelectedTrie(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		forceLegacy  bool
+		wantExitCode bool
+	}{
+		{name: "v3", wantExitCode: false},
+		{name: "legacy", forceLegacy: true, wantExitCode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadirWithCommitmentGap(t)
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommitmentRebuildGapHelperProcess$")
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(value string) bool {
+				return strings.HasPrefix(value, "COMMITMENT_V3=") ||
+					strings.HasPrefix(value, "ERIGON_COMMITMENT_V3=") ||
+					strings.HasPrefix(value, commitmentRebuildGapPathEnv+"=")
+			})
+			cmd.Env = append(cmd.Env, commitmentRebuildGapPathEnv+"="+dirs.DataDir)
+			if tc.forceLegacy {
+				cmd.Env = append(cmd.Env, "ERIGON_COMMITMENT_V3=false")
+			}
+			output, err := cmd.CombinedOutput()
+			if tc.wantExitCode {
+				require.Error(t, err, string(output))
+			} else {
+				require.NoError(t, err, string(output))
+			}
+		})
+	}
+}
+
+func datadirWithCommitmentGap(t *testing.T) datadir.Dirs {
+	t.Helper()
 	restore := statecfg.SetCommitmentV3(false)
 	db, dirs := dbWithV3State(t)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	require.NoError(t, commitmentConvert(agg, t.Context(), log.New(), state.ConvertOpts{TargetV3: true, NoHistory: true}))
+	agg.Close()
+	statecfg.SetCommitmentV3(true)
+	v3Agg, err := state.NewTest(dirs).Open(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, v3Agg.OpenFolder(db))
+	require.NoError(t, v3Agg.BuildMissedAccessors(t.Context(), db, 1))
+	legacyAccessors, err := filepath.Glob(filepath.Join(dirs.Snap, "backup", "domains", "*-commitment.*.kvi"))
+	require.NoError(t, err)
+	require.NotEmpty(t, legacyAccessors)
+	for _, accessor := range legacyAccessors {
+		contents, err := os.ReadFile(accessor)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, filepath.Base(accessor)), contents, 0o644))
+	}
+	at := v3Agg.BeginFilesRo()
+	files := at.Files(kv.CommitmentDomain)
+	require.NotEmpty(t, files)
+	source := files[len(files)-1].Fullpath()
+	prunedTo := files[len(files)-1].EndRootNum() + 1
+	at.Close()
+	v3Agg.Close()
 	db.Close()
 	restore()
-	statecfg.SetCommitmentV3(true)
-	root := integrationRoot()
-	root.SetArgs([]string{"--log.dir.disable", "commitment", "rebuild", "--reset", "--yes", "--datadir", dirs.DataDir, "--chain", networkname.Test})
-	_ = root.ExecuteContext(t.Context())
-	require.False(t, skipFilesDBGapCheck)
+	require.FileExists(t, source)
+
+	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	stat := &prune.Stat{TxTo: prunedTo}
+	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
+		cfg := statecfg.Schema.GetDomainCfg(kv.CommitmentDomain)
+		return state.SavePruneValProgress(tx, cfg.ValuesTable, stat)
+	}))
+	rawDB.Close()
+	return dirs
 }
 
 func TestCommitmentConvertSelectsLegacyFilesBeforeModeCheck(t *testing.T) {

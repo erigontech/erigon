@@ -39,6 +39,7 @@ import (
 
 func TestIntegrationRootRejectsInvalidCommitmentV3Env(t *testing.T) {
 	t.Setenv("COMMITMENT_V3", "")
+	require.NoError(t, os.Unsetenv("COMMITMENT_V3"))
 	t.Setenv("ERIGON_COMMITMENT_V3", "bogus")
 	root := integrationRoot()
 	ran := false
