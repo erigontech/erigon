@@ -294,3 +294,15 @@ func TestResolveLegacyLongColumnWindowStarts(t *testing.T) {
 	require.NoError(t, ApplyRetention(resolved, &beaconCfg, &cfg))
 	require.EqualValues(t, 2_000_000, cfg.ColumnKeepSlots)
 }
+
+func TestHintNamesBuiltInChain(t *testing.T) {
+	archive := CaplinRetention{Mode: CaplinPruneModeArchive}
+	for _, chain := range []string{"sepolia", "hoodi", "gnosis", "chiado"} {
+		cfg := MainnetBeaconConfig
+		cfg.ConfigName = chain
+		hint := CaplinRetentionHint(archive, OldestStoredResult{}, 15_660_000, &cfg, "erigon", "<dir>")
+		require.Equal(t, 2, strings.Count(hint, "--chain="+chain), hint)
+	}
+	hint := CaplinRetentionHint(archive, OldestStoredResult{}, 15_660_000, &MainnetBeaconConfig, "erigon", "<dir>")
+	require.NotContains(t, hint, "--chain")
+}

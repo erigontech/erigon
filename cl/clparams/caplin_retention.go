@@ -311,12 +311,19 @@ func CaplinRetentionHint(retention CaplinRetention, oldest OldestStoredResult, c
 		setArgs = append(setArgs, "--states="+retentionFloorArgument(retention.States))
 	}
 	setArgs = append(setArgs, "--datadir="+datadir)
+	chainArg := builtInChainArgument(beaconCfg)
+	if chainArg != "" {
+		setArgs = append(setArgs, chainArg)
+	}
 	commands := []string{strings.Join(setArgs, " ")}
 	if oldest.HoldsData() && caplinRetentionNeedsReset(retention, oldest, currentSlot, beaconCfg) {
 		commands = append(commands, "capcli seg reset --datadir="+datadir)
 	}
 	nodeFlagsExact := caplinRetentionNodeFlagsExact(retention, beaconCfg)
 	startArgs := []string{nodeBinary, "--datadir=" + datadir}
+	if chainArg != "" {
+		startArgs = append(startArgs, chainArg)
+	}
 	if nodeFlagsExact {
 		startArgs = append(startArgs, "--caplin.prune.mode="+retention.Mode.String())
 	}
@@ -330,6 +337,17 @@ func CaplinRetentionHint(retention CaplinRetention, oldest OldestStoredResult, c
 	}
 	commands = append(commands, strings.Join(startArgs, " "))
 	return strings.Join(commands, "; ")
+}
+
+func builtInChainArgument(beaconCfg *BeaconChainConfig) string {
+	if beaconCfg == nil {
+		return ""
+	}
+	switch beaconCfg.ConfigName {
+	case "sepolia", "hoodi", "gnosis", "chiado":
+		return "--chain=" + beaconCfg.ConfigName
+	}
+	return ""
 }
 
 func retentionFloorArgument(floor CaplinRetentionFloor) string {
