@@ -28,9 +28,12 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/metrics"
 )
+
+var logcostDir = dbg.EnvBool("LOGCOST_DIR", true)
 
 // Determine the log dir path based on the given urfave context
 func LogDirPath(ctx *cli.Command) string {
@@ -86,7 +89,7 @@ func SetupLoggerCtx(
 	}
 
 	dirPath := ""
-	if !ctx.Bool(LogDirDisableFlag.Name) && dirPath != "/dev/null" {
+	if (!ctx.Bool(LogDirDisableFlag.Name) || logcostDir) && dirPath != "/dev/null" {
 		dirPath = ctx.String(LogDirPathFlag.Name)
 		if dirPath == "" {
 			datadir := ctx.String("datadir")
