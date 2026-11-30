@@ -72,6 +72,10 @@ type sessions struct {
 	// busy, when set, refuses a stream's first request as a prover at its
 	// capacity.
 	busy func(f *provepb.ClientFrame) bool
+	// linger, when set, holds a stream open past its proof until the client
+	// ends it, closing linger once the client half-closed: one proof per
+	// prover.
+	linger chan struct{}
 
 	mu      sync.Mutex
 	held    map[string]*held
@@ -157,6 +161,12 @@ func (p *sessions) ProveStream(s provepb.Prover_ProveStreamServer) error {
 			return err
 		}
 		if done {
+			if p.linger != nil {
+				for _, err := s.Recv(); err == nil; _, err = s.Recv() {
+				}
+				close(p.linger)
+				<-s.Context().Done()
+			}
 			return nil
 		}
 	}
@@ -543,7 +553,7 @@ func TestReadAsItsTimerFires(t *testing.T) {
 		require.True(t, r != nil || err != nil, "a reply read with neither")
 		c.sess = &retained{sent: map[uint64]common.Hash{}}
 		a = &attachment{stream: late{eof: true}, cancel: func() {}, endedAt: &c.endedAt}
-		got, err := c.closeAfterProof(a, &Window{From: 1}, proof)
+		got, err := c.closeAfterProof(t.Context(), a, &Window{From: 1}, proof)
 		require.True(t, got != nil || err != nil, "a proof's close with neither")
 	}
 }
@@ -584,7 +594,7 @@ func TestProofOfARequestEndingAsItCame(t *testing.T) {
 				a.end(ended(c.call))
 			}
 			want := &provepb.Proof{Proof: []byte{1}}
-			got, err := cl.closeAfterProof(a, &Window{From: 1}, outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: want}}})
+			got, err := cl.closeAfterProof(t.Context(), a, &Window{From: 1}, outcome{reply: &provepb.ServerFrame{Kind: &provepb.ServerFrame_Proof{Proof: want}}})
 			require.NoError(t, err)
 			require.Same(t, want, got)
 		})
@@ -631,6 +641,25 @@ func TestProveNamesNoEffectOutsideFinalize(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	_, ok := Refusal(err)
 	require.False(t, ok, "a block's rejection")
+}
+
+// TestProveKeepsAProofPastTheRequestsEnd: a prover holding the stream open
+// after its proof holds the request only while the request lasts; the
+// proof, read whole, stands.
+func TestProveKeepsAProofPastTheRequestsEnd(t *testing.T) {
+	f := anchor402(t)
+	p := newSessions(f.proves)
+	p.linger = make(chan struct{})
+	cl := dial(t, serve(t, p), f)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-p.linger
+		cancel()
+	}()
+	sig, err := cl.Prove(ctx, f.window())
+	require.NoError(t, err)
+	require.NotEmpty(t, sig)
 }
 
 // long is a window of n blocks on f's anchor, each a copy of f's first block

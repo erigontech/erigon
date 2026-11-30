@@ -588,7 +588,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 		}
 		rej, code := out.rejected()
 		if rej == nil {
-			proof, err := c.closeAfterProof(a, w, out)
+			proof, err := c.closeAfterProof(ctx, a, w, out)
 			return proof, w.To + 1 - from, err
 		}
 		switch {
@@ -620,10 +620,13 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 
 // closeAfterProof reads the end of the stream a proof closes (control-RPC
 // SPEC §2) and returns the proof.
-func (c *Client) closeAfterProof(a *attachment, w *Window, out outcome) (*provepb.Proof, error) {
+func (c *Client) closeAfterProof(ctx context.Context, a *attachment, w *Window, out outcome) (*provepb.Proof, error) {
 	s := c.sess
 	s.live = nil
 	defer a.end(nil)
+	// The request ending ends the wait for the stream's end.
+	unwatch := context.AfterFunc(ctx, func() { a.end(ended(ctx)) })
+	defer unwatch()
 	_ = a.stream.CloseSend()
 	timeout := status.Errorf(codes.DeadlineExceeded, "stream not ended within %v of the proof", exchange)
 	t := time.AfterFunc(exchange, func() { a.end(timeout) })
