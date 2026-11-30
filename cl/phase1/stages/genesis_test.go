@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -101,12 +100,11 @@ func newGenesisStartCfg(t *testing.T) *Cfg {
 	return cfg
 }
 
-// A genesis start returns from DownloadHistoricalBlocks before the history download
-// stage, which is the only other place that marks the block and blob backfills.
+// A genesis start returns from DownloadHistoricalBlocks without running the history
+// download stage, so it must mark the antiquary backfilled itself.
 func TestDownloadHistoricalBlocksMarksAntiquaryBackfilledAtGenesis(t *testing.T) {
 	cfg := newGenesisStartCfg(t)
 	require.False(t, cfg.antiquary.Backfilled())
-	require.False(t, cfg.antiquary.BlobBackfilled())
 
 	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
 	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
@@ -121,22 +119,7 @@ func TestDownloadHistoricalBlocksMarksAntiquaryBackfilledAtGenesis(t *testing.T)
 	require.NotNil(t, header, "the genesis block must be written before the backfills are marked")
 
 	require.True(t, cfg.antiquary.Backfilled(), "a genesis start has nothing to download, so the antiquary must be marked backfilled")
-	require.True(t, cfg.antiquary.BlobBackfilled(), "a chain still inside the blob serving window has no blobs to download, so the blob backfill must be marked complete")
-}
-
-// A node that forward-syncs an older chain from slot 0 can't fetch blobs from before the
-// serving window, so the blob backfill must stay incomplete.
-func TestDownloadHistoricalBlocksLeavesBlobBackfillOpenOutsideServeWindow(t *testing.T) {
-	cfg := newGenesisStartCfg(t)
-	epochs := cfg.beaconCfg.DenebForkEpoch + cfg.beaconCfg.MinEpochsForBlobSidecarsRequests + 2
-	genesisTime := uint64(time.Now().Unix()) - epochs*cfg.beaconCfg.SlotsPerEpoch*cfg.beaconCfg.SecondsPerSlot
-	cfg.ethClock = eth_clock.NewEthereumClock(genesisTime, common.Hash{}, cfg.beaconCfg)
-
-	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
-	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
-
-	require.True(t, cfg.antiquary.Backfilled())
-	require.False(t, cfg.antiquary.BlobBackfilled(), "blobs older than the serving window can't be downloaded")
+	require.True(t, cfg.hasDownloaded)
 }
 
 // If the genesis write fails, the stage must run again instead of being marked done,
@@ -146,7 +129,9 @@ func TestDownloadHistoricalBlocksRetriesAfterGenesisWriteFails(t *testing.T) {
 	cfg.indiciesDB = failingUpdateDB{RwDB: cfg.indiciesDB}
 
 	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
+	start := time.Now()
 	require.ErrorContains(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}), "update failed")
+	require.GreaterOrEqual(t, time.Since(start), genesisRetryDelay, "a failed genesis start must wait before it is retried")
 
 	require.Equal(t, DownloadHistoricalBlocks, MetaCatchingUp(Args{hasDownloaded: cfg.hasDownloaded}))
 	require.False(t, cfg.antiquary.Backfilled())
