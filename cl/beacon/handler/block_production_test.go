@@ -1473,6 +1473,30 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
 }
 
+func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
+	slotStart := time.Now()
+	block, collectedAt := produceBlockWithBuilderAt(t, slotStart, func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
+		header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
+		header.Data.Message.Value = "1000000"
+		signBuilderHeaderForTest(t, postState, header)
+		builderClient := relayClient(ctrl)
+		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
+		handler.builderClient = builderClient
+	})
+
+	require.True(t, block.IsBlinded())
+	window := computeBlockBuilderWindow(slotStart, slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+	require.False(t, collectedAt.Before(window.earliestGetAt), "the unprepared builder must keep its minimum build time")
+	require.True(t, collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+}
+
+func TestBuilderBidCanWin(t *testing.T) {
+	require.True(t, builderBidCanWin(big.NewInt(1), 1))
+	require.False(t, builderBidCanWin(big.NewInt(1), 0), "a zero boost factor always selects the local payload")
+	require.False(t, builderBidCanWin(big.NewInt(0), 100), "a zero-value bid never beats the local payload")
+	require.False(t, builderBidCanWin(nil, 100))
+}
+
 func requireProductionUsesLocalPayload(
 	t *testing.T,
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
@@ -1488,6 +1512,18 @@ func produceBlockWithBuilderForTest(
 	t *testing.T,
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) *cltypes.BlindOrExecutionBeaconBlock {
+	t.Helper()
+	block, _ := produceBlockWithBuilderAt(t, time.Now().Add(-10*time.Second), configureBuilder)
+	return block
+}
+
+// produceBlockWithBuilderAt produces a block for a slot that starts at slotStart and returns when the
+// local payload was collected.
+func produceBlockWithBuilderAt(
+	t *testing.T,
+	slotStart time.Time,
+	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
+) (*cltypes.BlindOrExecutionBeaconBlock, time.Time) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	_, _, _, _, postState, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
@@ -1511,18 +1547,16 @@ func produceBlockWithBuilderForTest(
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(payloadID, nil)
+	var collectedAt time.Time
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
-		Return(
-			payload,
-			&engine_types.BlobsBundle{},
-			nil,
-			big.NewInt(7),
-			nil,
-		)
+		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+			collectedAt = time.Now()
+			return payload, &engine_types.BlobsBundle{}, nil, big.NewInt(7), nil
+		})
 	handler.engine = engine
 
 	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetSlotTime(targetSlot).Return(time.Now().Add(-10 * time.Second))
+	clock.EXPECT().GetSlotTime(targetSlot).Return(slotStart)
 	handler.ethClock = clock
 
 	block, err := handler.produceBlock(
@@ -1537,7 +1571,7 @@ func produceBlockWithBuilderForTest(
 	)
 
 	require.NoError(t, err)
-	return block
+	return block, collectedAt
 }
 
 func validBuilderHeaderForTest(
@@ -3772,6 +3806,34 @@ func TestValidateBuilderExecutionRequestsPreservesOtherProtocolLimits(t *testing
 	require.ErrorContains(t, validateBuilderExecutionRequests(&cfg, clparams.GloasVersion, gloas), "too many withdrawal requests")
 }
 
+func TestBlockBuilderWindowEarliestCollectionKeepsMinimumBuildTime(t *testing.T) {
+	cfg := &clparams.BeaconChainConfig{
+		SecondsPerSlot:         12,
+		IntervalsPerSlot:       3,
+		AttestationDueBps:      clparams.AttestationDueBps,
+		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
+	}
+	slotStart := time.Unix(100, 0)
+
+	for _, test := range []struct {
+		name      string
+		startedAt time.Duration
+		warmup    time.Duration
+		earliest  time.Duration
+	}{
+		{"unprepared", 0, 0, minimumPayloadBuildTime},
+		{"short warmup", 0, 200 * time.Millisecond, 300 * time.Millisecond},
+		{"prepared", 0, 2 * time.Second, 0},
+		{"late start", 2950 * time.Millisecond, 0, 2950 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, clparams.ElectraVersion, test.warmup)
+			require.Equal(t, slotStart.Add(test.earliest), window.earliestGetAt)
+			require.False(t, window.earliestGetAt.After(window.firstGetAt))
+		})
+	}
+}
+
 func TestBlockBuilderWindowLateStartKeepsPublicationMargin(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
 		SecondsPerSlot:         12,
@@ -3854,6 +3916,39 @@ func TestPollAssembledPayloadReturnsReadyPayload(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, want, payload)
 	require.Equal(t, 1, calls)
+}
+
+func TestPollAssembledPayloadCollectsEarlyWhenSignalled(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		signalIn time.Duration
+	}{
+		{"signal before the earliest collection", 0},
+		{"signal after the earliest collection", 100 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			started := time.Now()
+			collectEarly := make(chan struct{})
+			time.AfterFunc(test.signalIn, func() { close(collectEarly) })
+			window := blockBuilderWindow{
+				firstGetAt:    started.Add(time.Minute),
+				earliestGetAt: started.Add(50 * time.Millisecond),
+				pollUntil:     started.Add(time.Minute),
+				collectEarly:  collectEarly,
+			}
+			var collectedAt time.Time
+			payload, _, _, _, err := pollAssembledPayload(t.Context(), window, time.Millisecond,
+				func() (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+					collectedAt = time.Now()
+					return &cltypes.Eth1Block{}, nil, nil, big.NewInt(1), nil
+				})
+			require.NoError(t, err)
+			require.NotNil(t, payload)
+			require.False(t, collectedAt.Before(window.earliestGetAt))
+			require.False(t, collectedAt.Before(started.Add(test.signalIn)))
+			require.Less(t, time.Since(started), 10*time.Second)
+		})
+	}
 }
 
 func TestPollAssembledPayloadRetriesWhileBusy(t *testing.T) {
