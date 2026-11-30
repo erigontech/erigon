@@ -151,29 +151,30 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if a.forkchoiceStore.LowestAvailableSlot() <= slot {
 		// non-finality case
 		var resp []*committeeResponse
-		matched := false
-		err = a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, headSlot uint64) error {
-			if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) {
-				matched = true
-				resp, err = buildResponse(s, epoch)
-				return err
-			}
-			return nil
-		})
-		if err != nil {
+		s, err := a.forkchoiceStateAtBlockSlot(blockId, blockRoot, slot)
+		if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
 			return nil, err
 		}
-		if !matched {
-			s, err := a.forkchoiceStateAtBlockSlot(blockId, blockRoot, slot)
-			if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
-				return nil, err
-			}
-			if s == nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
-			}
+		if s != nil {
 			resp, err = buildResponse(s, epoch)
 			if err != nil {
 				return nil, err
+			}
+		} else {
+			matched := false
+			err = a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, headSlot uint64) error {
+				if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) {
+					matched = true
+					resp, err = buildResponse(s, epoch)
+					return err
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			if !matched {
+				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
 			}
 		}
 

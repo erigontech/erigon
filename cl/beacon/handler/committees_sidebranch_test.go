@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -33,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"go.uber.org/mock/gomock"
 )
 
 func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
@@ -104,6 +107,45 @@ func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	require.Equal(t, committeesOf(t, side, epoch, cfg.SlotsPerEpoch), body.Data)
 	require.True(t, body.Finalized)
+}
+
+func TestGetCommitteesServesHeldStateWhenHeadCacheUnpublished(t *testing.T) {
+	db, _, _, _, head, h, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	cfg := h.beaconChainCfg
+	epoch := head.Slot() / cfg.SlotsPerEpoch
+
+	side, err := head.Copy()
+	require.NoError(t, err)
+	mixIdx := int((epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector)
+	require.NoError(t, side.SetRandaoMixAt(mixIdx, common.Hash{0xde, 0xad, 0xbe, 0xef}))
+
+	sideHeader := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
+		Slot:       head.Slot(),
+		ParentRoot: common.Hash{0x01},
+		Root:       common.Hash{0x02},
+		BodyRoot:   common.Hash{0x03},
+	}}
+	sideRoot, err := sideHeader.Header.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, sideHeader, false)
+	}))
+	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{sideRoot: side}
+	lowestAvailable := uint64(0)
+	fcu.LowestAvailableSlotVal = &lowestAvailable
+	fcu.FinalizedSlotVal = head.Slot()
+	syncedData.(*sync_mock_services.MockSyncedData).EXPECT().ViewHeadStateWithIdentity(gomock.Any()).Return(synced_data.ErrNotSynced).AnyTimes()
+
+	want := committeesOf(t, side, epoch, cfg.SlotsPerEpoch)
+	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", sideHeader.Header.Root.Hex(), epoch)
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body struct {
+		Data []committeeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, want, body.Data, "committees must come from the held state")
 }
 
 func committeesOf(t *testing.T, s *state.CachingBeaconState, epoch, slotsPerEpoch uint64) []committeeResponse {
