@@ -2077,7 +2077,8 @@ func hasSnapshotListOverride(ctx *cli.Command) bool {
 	return os.Getenv("SNAPS_GIT_BRANCH") != "" ||
 		os.Getenv(dbg.ErigonEnvPrefix+"SNAPS_GIT_BRANCH") != "" ||
 		os.Getenv(snapcfg.RemotePreverifiedEnvKey) != "" ||
-		strings.TrimSpace(ctx.String(SnapChainTomlURLFlag.Name)) != ""
+		strings.TrimSpace(ctx.String(SnapChainTomlURLFlag.Name)) != "" ||
+		ctx.Bool(SnapP2PManifestFlag.Name)
 }
 
 func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Logger, downloadsEnabled, snapshotListOverride bool) {
@@ -2086,7 +2087,11 @@ func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Log
 		if snapshotListOverride {
 			logger.Warn("[commitment] the snapshot list override must be removed before moving this node to the v3 trie")
 		} else {
-			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=\"" + dirs.DataDir + "\" --chain=" + chain)
+			datadirArg := `"` + dirs.DataDir + `"`
+			if runtime.GOOS != "windows" {
+				datadirArg = "'" + strings.ReplaceAll(dirs.DataDir, "'", "'\\''") + "'"
+			}
+			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + datadirArg + " --chain=" + chain)
 			logger.Warn("[commitment] `erigon seg reset` removes chaindata and the snapshot files that are not in the published snapshot list, which includes the legacy commitment files; add --dry-run to list them first")
 		}
 	}

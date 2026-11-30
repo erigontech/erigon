@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -582,8 +583,9 @@ func runSetCommitmentV3(t *testing.T, dirs datadir.Dirs, chain string, logger lo
 	t.Helper()
 	flag := ExperimentalCommitmentV3Flag
 	chainTomlURL := SnapChainTomlURLFlag
+	p2pManifest := SnapP2PManifestFlag
 	app := &cli.Command{
-		Flags: []cli.Flag{&flag, &chainTomlURL},
+		Flags: []cli.Flag{&flag, &chainTomlURL, &p2pManifest},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			setCommitmentV3(context.Background(), cmd, dirs, chain, logger, true)
 			return nil
@@ -646,8 +648,20 @@ func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {
 	v3, logs := run(legacyDirs, "sepolia")
 	require.False(t, v3)
 	require.Contains(t, logs, warning)
-	command := "erigon seg reset --datadir=\"" + legacyDirs.DataDir + "\" --chain=sepolia"
+	quoteDatadir := func(path string) string {
+		if runtime.GOOS == "windows" {
+			return `"` + path + `"`
+		}
+		return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+	}
+	command := "erigon seg reset --datadir=" + quoteDatadir(legacyDirs.DataDir) + " --chain=sepolia"
 	require.Contains(t, logs, "[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: "+command)
+
+	oddPathDirs := datadir.New(filepath.Join(t.TempDir(), "legacy $ ' datadir"))
+	require.NoError(t, os.WriteFile(filepath.Join(oddPathDirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	_, logs = run(oddPathDirs, "sepolia")
+	command = "erigon seg reset --datadir=" + quoteDatadir(oddPathDirs.DataDir) + " --chain=sepolia"
+	require.Contains(t, logs, command)
 
 	v3, logs = run(legacyDirs, "dev")
 	require.False(t, v3)
@@ -671,6 +685,7 @@ func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {
 		{name: "erigon snapshot branch", env: "ERIGON_SNAPS_GIT_BRANCH"},
 		{name: "remote preverified", env: snapcfg.RemotePreverifiedEnvKey},
 		{name: "chain toml url", args: []string{"--" + SnapChainTomlURLFlag.Name + "=https://example.com/chain.toml"}},
+		{name: "p2p manifest", args: []string{"--" + SnapP2PManifestFlag.Name}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.env != "" {
