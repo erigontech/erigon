@@ -60,10 +60,11 @@ func TestProofFormat(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(fixturesDir(t), "proof", "*", "*", "*.json"))
 	require.NoError(t, err)
 	require.NotEmpty(t, files)
-	var verified, proved int
+	var ran, verified, proved int
 	for _, file := range files {
 		rel, _ := filepath.Rel(filepath.Join(fixturesDir(t), "proof"), file)
 		t.Run(strings.TrimSuffix(rel, ".json"), func(t *testing.T) {
+			ran++
 			raw, err := os.ReadFile(file)
 			require.NoError(t, err)
 			var c proofCase
@@ -77,8 +78,10 @@ func TestProofFormat(t *testing.T) {
 			}
 		})
 	}
-	require.Equal(t, 32, verified, "cases checked with utils.IsValidMerkleBranch")
-	require.Equal(t, 4, proved, "branches rebuilt with Erigon provers")
+	if ran == len(files) {
+		require.Equal(t, 32, verified, "cases checked with utils.IsValidMerkleBranch")
+		require.Equal(t, 4, proved, "branches rebuilt with Erigon provers")
+	}
 }
 
 func runProofCase(t *testing.T, c *proofCase) (verified, proved bool) {

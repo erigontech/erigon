@@ -50,10 +50,11 @@ func TestGindexFormatWithErigonProvers(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(fixturesDir(t), "ssz_gindex", "*", "valid", "*.json"))
 	require.NoError(t, err)
 	require.NotEmpty(t, files)
-	var proved int
+	var ran, proved int
 	for _, file := range files {
 		rel, _ := filepath.Rel(filepath.Join(fixturesDir(t), "ssz_gindex"), file)
 		t.Run(strings.TrimSuffix(rel, ".json"), func(t *testing.T) {
+			ran++
 			raw, err := os.ReadFile(file)
 			require.NoError(t, err)
 			var c gindexCase
@@ -74,7 +75,9 @@ func TestGindexFormatWithErigonProvers(t *testing.T) {
 			require.True(t, utils.IsValidMerkleBranch(leaf, hashes, uint64(len(branch)), gindex, root), "branch does not verify at gindex %d", gindex)
 		})
 	}
-	require.Equal(t, 11, proved, "cases checked with Erigon provers")
+	if ran == len(files) {
+		require.Equal(t, 11, proved, "cases checked with Erigon provers")
+	}
 }
 
 func syntheticRoot(seed uint64, i int) [32]byte {
