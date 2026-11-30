@@ -173,6 +173,7 @@ func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 		wantErr bool
 	}{
 		"HezeBeforeGloas":     {yaml: "GLOAS_FORK_EPOCH: 10\nHEZE_FORK_EPOCH: 5\n", wantErr: true},
+		"HezeWithoutGloas":    {yaml: "HEZE_FORK_EPOCH: 5\n", wantErr: true},
 		"HezeAtGloas":         {yaml: "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 5\n"},
 		"HezeAfterGloas":      {yaml: "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n"},
 		"ElectraBeforeDeneb":  {yaml: "DENEB_FORK_EPOCH: 3\nELECTRA_FORK_EPOCH: 2\n", wantErr: true},

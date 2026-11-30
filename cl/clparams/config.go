@@ -1367,6 +1367,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		}
 		prevKey, prevEpoch = fork.key, *fork.epoch
 	}
+	if beaconCfg.HezeForkEpoch != math.MaxUint64 && beaconCfg.GloasForkEpoch == math.MaxUint64 {
+		return BeaconChainConfig{}, NetworkConfig{}, errors.New("HEZE_FORK_EPOCH requires GLOAS_FORK_EPOCH")
+	}
 
 	beaconCfg.InitializeForkSchedule()
 	if err := beaconCfg.ValidateExecutionRequestTypeConstants(); err != nil {
