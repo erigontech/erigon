@@ -1088,7 +1088,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	// A repeated name resolves to the same DirtySegment twice and would schedule two
 	// concurrent OpenIdxIfNeed on it, which race on its index slice.
-	seen := make(map[string]struct{}, len(fileNames))
 	listed := make(map[string]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
 	files := make([]snaptype.FileInfo, 0, len(fileNames))
@@ -1133,10 +1132,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 	for i := range files {
 		f := &files[i]
 		fName := f.Name()
-		if _, dup := seen[fName]; dup {
-			continue
-		}
-		seen[fName] = struct{}{}
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
