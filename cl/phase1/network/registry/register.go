@@ -57,7 +57,7 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, waitReady, withGlobalTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, waitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
 	add(gossip.RegisterGossipService(gm, blobService, withEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
@@ -97,6 +97,15 @@ func withGlobalTimeBasedRateLimiter(duration time.Duration, maxRequests func() i
 	limiter := newTimeBasedRateLimiter(duration, maxRequests)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
 		return limiter.tryAcquire()
+	}
+}
+
+// withPeerTimeBasedRateLimiter gives every peer its own budget per window: as with payload attestations, a message
+// ignored here cannot be redelivered by another peer.
+func withPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) gossip.ConditionFunc {
+	limiter := newPeerTimeBasedRateLimiter(duration, maxRequests)
+	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
+		return limiter.tryAcquire(string(pid))
 	}
 }
 
