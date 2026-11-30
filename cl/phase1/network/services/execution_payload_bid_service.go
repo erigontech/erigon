@@ -121,8 +121,8 @@ type bidBuilder struct {
 	version          uint8
 	active           bool
 	hasBidCapacity   bool
-	bidLimit         uint64
-	bidCapacity      uint64
+	maxBidValueGwei  uint64
+	maxForwardedBids uint64
 }
 
 type parentBuilderExitsCall struct {
@@ -316,7 +316,7 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	if err != nil {
 		return fmt.Errorf("bid validation failed: %w", err)
 	}
-	overLimit := s.seenCache.Count(newSeenBidKey(bid)) >= builder.bidLimit
+	overLimit := s.seenCache.Count(newSeenBidKey(bid)) >= builder.maxForwardedBids
 	if !localProposer && overLimit {
 		return fmt.Errorf("%w: builder bid limit reached", ErrIgnore)
 	}
@@ -326,7 +326,7 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 		}
 		return err
 	}
-	if err := s.storeValidBidAt(msg, now, builder.bidLimit, localProposer); err != nil {
+	if err := s.storeValidBidAt(msg, now, builder.maxForwardedBids, localProposer); err != nil {
 		return err
 	}
 	s.emitters.Operation().SendExecutionPayloadBid(msg)
@@ -634,7 +634,7 @@ func (s *executionPayloadBidService) readParentBuilderExitRequests(root common.H
 	return requests, nil
 }
 
-func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutionPayloadBid, now time.Time, limit uint64, localProposer bool) error {
+func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutionPayloadBid, now time.Time, maxForwardedBids uint64, localProposer bool) error {
 	bid := msg.Message
 	seenKey := newSeenBidKey(bid)
 
@@ -651,7 +651,7 @@ func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutio
 		return err
 	}
 	bidKey := pool.HighestBidKey{Slot: bid.Slot, ParentBlockHash: bid.ParentBlockHash, ParentBlockRoot: bid.ParentBlockRoot}
-	if s.seenCache.Count(seenKey) >= limit {
+	if s.seenCache.Count(seenKey) >= maxForwardedBids {
 		if localProposer {
 			s.epbsPool.ConsiderProposerBid(bidKey, msg)
 		}
@@ -877,15 +877,15 @@ func newBidValidationView(s *state.CachingBeaconState, cfg *clparams.BeaconChain
 			return true
 		}
 		pendingWithdrawals := pending[index]
-		bidCapacity, hasBidCapacity := state.BuilderBidCapacity(builder.Balance, stateCfg.MinDepositAmount, pendingWithdrawals)
+		maxBidValueGwei, hasBidCapacity := state.BuilderBidCapacity(builder.Balance, stateCfg.MinDepositAmount, pendingWithdrawals)
 		view.builders[index] = bidBuilder{
 			pubkey:           builder.Pubkey,
 			executionAddress: builder.ExecutionAddress,
 			version:          builder.Version,
 			active:           state.IsActiveBuilder(s, uint64(index)),
 			hasBidCapacity:   hasBidCapacity,
-			bidCapacity:      bidCapacity,
-			bidLimit:         (builder.Balance - min(builder.Balance, pendingWithdrawals)) / gweiPerEther,
+			maxBidValueGwei:  maxBidValueGwei,
+			maxForwardedBids: (builder.Balance - min(builder.Balance, pendingWithdrawals)) / gweiPerEther,
 		}
 		return true
 	})
@@ -907,7 +907,7 @@ func (v *bidValidationView) builderForBid(bid *cltypes.ExecutionPayloadBid, cfg 
 	if !builder.active {
 		return bidBuilder{}, fmt.Errorf("builder %d is not active", builderIndex)
 	}
-	if !builder.hasBidCapacity || bid.Value > builder.bidCapacity {
+	if !builder.hasBidCapacity || bid.Value > builder.maxBidValueGwei {
 		return bidBuilder{}, fmt.Errorf("%w: builder %d cannot cover bid value %d", ErrIgnore, builderIndex, bid.Value)
 	}
 	return builder, nil

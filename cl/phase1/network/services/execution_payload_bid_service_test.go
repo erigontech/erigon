@@ -282,7 +282,7 @@ func TestBidValidationStateAdvancesPendingPaymentsAcrossEpoch(t *testing.T) {
 	wantCapacity, ok := state2.BuilderBidCapacity(wantBuilder.Balance, service.beaconCfg.MinDepositAmount, state2.GetPendingBalanceToWithdrawForBuilder(expected, bid.BuilderIndex))
 	require.True(t, ok)
 	require.Equal(t, uint64(150), wantCapacity)
-	require.Equal(t, wantCapacity, gotBuilder.bidCapacity)
+	require.Equal(t, wantCapacity, gotBuilder.maxBidValueGwei)
 	require.Equal(t, 1, viewCalls)
 	require.Equal(t, uint64(127), parent.Slot())
 }
@@ -523,12 +523,12 @@ func TestBidValidationViewMatchesState(t *testing.T) {
 					require.Equal(t, wantBuilder.Version, gotBuilder.version)
 					wantCapacity, ok := state2.BuilderBidCapacity(wantBuilder.Balance, cfg.MinDepositAmount, state2.GetPendingBalanceToWithdrawForBuilder(advancedState, bid.BuilderIndex))
 					require.True(t, ok)
-					require.Equal(t, wantCapacity, gotBuilder.bidCapacity)
+					require.Equal(t, wantCapacity, gotBuilder.maxBidValueGwei)
 				} else {
 					require.Equal(t, common.Bytes48{0x21}, gotBuilder.pubkey)
 					require.Equal(t, common.Address{0x22}, gotBuilder.executionAddress)
 					require.Equal(t, cfg.PayloadBuilderVersion, gotBuilder.version)
-					require.Equal(t, test.wantCapacity, gotBuilder.bidCapacity)
+					require.Equal(t, test.wantCapacity, gotBuilder.maxBidValueGwei)
 				}
 			}
 

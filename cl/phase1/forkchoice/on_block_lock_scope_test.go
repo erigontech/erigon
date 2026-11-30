@@ -121,7 +121,7 @@ func TestValidPreGloasBlockVerifiesOptimisticParentPayload(t *testing.T) {
 	store, block := buildExAnteStorePendingLast(t, engine)
 	selfConsistentPayload(t, block)
 	parentHash := block.Block.Body.ExecutionPayload.ParentHash
-	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: parentHash, ParentHash: common.Hash{0xaa}}, false)
+	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: parentHash, ParentHash: common.Hash{0xaa}}, payloadInBeaconBlock)
 	require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
 	_, optimistic := store.optimisticPayloads.Load(parentHash)
 	require.False(t, optimistic)
@@ -174,7 +174,7 @@ func TestValidForkchoiceUpdateClearsOptimisticExecutionHashes(t *testing.T) {
 	store, block := buildExAnteStorePendingLast(t, engine)
 	selfConsistentPayload(t, block)
 	payload := block.Block.Body.ExecutionPayload
-	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: payload.ParentHash}, false)
+	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: payload.ParentHash}, payloadInBeaconBlock)
 	require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)

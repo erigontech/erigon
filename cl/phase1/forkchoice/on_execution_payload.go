@@ -542,7 +542,7 @@ func (f *ForkChoiceStore) validatePayloadHashFallbackLocked(blockRoot, execution
 	if err := f.withForkChoiceLockYielded(validate); err != nil {
 		return err
 	}
-	return f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, blockRoot, executionBlockHash, true)
+	return f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, blockRoot, executionBlockHash, payloadInEnvelope)
 }
 
 // Multiple beacon roots can claim the same execution hash. Verify that this payload
@@ -694,7 +694,7 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 		f.recordGloasPayloadResultLocked(root, envelope.Payload, execution_client.PayloadStatusInvalidated, blobErr)
 		return nil, fmt.Errorf("%w: local blob validation failed: %w", ErrInvalidExecutionPayloadEnvelope, blobErr)
 	}
-	if err := f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, root, envelope.Payload.BlockHash, true); err != nil {
+	if err := f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, root, envelope.Payload.BlockHash, payloadInEnvelope); err != nil {
 		return nil, err
 	}
 	return block, nil
@@ -720,67 +720,43 @@ func (f *ForkChoiceStore) recordGloasPayloadResultLocked(root common.Hash, paylo
 	} else if status == execution_client.PayloadStatusNotValidated && f.payloadValidatedLocked(root, payload.BlockHash) {
 		status = execution_client.PayloadStatusValidated
 	}
-	effective, retained := f.markPayloadStatusIfRetainedLocked(root, payload.BlockHash, status, &payload.GasLimit, true)
+	effective, retained := f.markPayloadStatusIfRetainedLocked(root, payload.BlockHash, status, &payload.GasLimit, payloadInEnvelope)
 	if !retained {
 		return effective, false
 	}
 	switch effective {
 	case execution_client.PayloadStatusNotValidated:
-		f.trackOptimisticPayloadLocked(root, payload, true)
+		f.trackOptimisticPayloadLocked(root, payload, payloadInEnvelope)
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
-		// Retain the parent link even when INVALID is the first verdict for this payload.
-		f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
-		// If the tracked ancestry reaches latestValidHash, its child is the first invalid
-		// payload. Otherwise start at the reported payload. All tracked optimistic
-		// descendants of that starting point inherit the verdict across beacon roots.
-		first := payload.BlockHash
-		if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
-			child := payload.BlockHash
-			for parent := payload.ParentHash; ; {
-				if parent == invalid.LatestValidHash {
-					first = child
-					break
-				}
-				next, ok := f.optimisticPayloads.Load(parent)
-				if !ok || next.(*optimisticPayload).parentHash == parent {
-					break
-				}
-				child, parent = parent, next.(*optimisticPayload).parentHash
-			}
-		}
-		children := make(map[common.Hash][]common.Hash)
-		f.optimisticPayloads.Range(func(hash, payload any) bool {
-			p := payload.(*optimisticPayload).parentHash
-			children[p] = append(children[p], hash.(common.Hash))
-			return true
-		})
-		pending := []common.Hash{first}
-		for len(pending) != 0 {
-			hash := pending[len(pending)-1]
-			pending = pending[:len(pending)-1]
-			f.resolveOptimisticPayloadLocked(hash, effective)
-			pending = append(pending, children[hash]...)
-			delete(children, hash)
-		}
+		f.invalidateOptimisticPayloadSubtreeLocked(payload, validationErr)
 	}
 	return effective, true
 }
 
+// An invalid payload carried in a beacon block also invalidates its header.
+// With a separate envelope, the block's EMPTY variant can remain viable.
+type payloadLocation uint8
+
+const (
+	payloadInBeaconBlock payloadLocation = iota
+	payloadInEnvelope
+)
+
 type optimisticPayload struct {
 	parentHash common.Hash
-	roots      map[common.Hash]bool // true if the beacon block has a separate payload envelope
+	roots      map[common.Hash]payloadLocation // keyed by beacon block root
 }
 
-func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload *cltypes.Eth1Block, separatePayload bool) {
+func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload *cltypes.Eth1Block, location payloadLocation) {
 	if entry, ok := f.optimisticPayloads.Load(payload.BlockHash); ok {
-		entry.(*optimisticPayload).roots[root] = separatePayload
+		entry.(*optimisticPayload).roots[root] = location
 		return
 	}
 	f.optimisticPayloads.Store(payload.BlockHash, &optimisticPayload{
 		parentHash: payload.ParentHash,
-		roots:      map[common.Hash]bool{root: separatePayload},
+		roots:      map[common.Hash]payloadLocation{root: location},
 	})
 }
 
@@ -796,17 +772,56 @@ func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.
 	}
 }
 
+func (f *ForkChoiceStore) invalidateOptimisticPayloadSubtreeLocked(payload *cltypes.Eth1Block, validationErr error) {
+	// Retain the parent link even when INVALID is the first verdict for this payload.
+	f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
+
+	// If the tracked ancestry reaches latestValidHash, its child is the first invalid
+	// payload. Otherwise start at the reported payload. All tracked optimistic
+	// descendants of that starting point inherit the verdict across beacon roots.
+	firstInvalid := payload.BlockHash
+	if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
+		child := payload.BlockHash
+		for parent := payload.ParentHash; ; {
+			if parent == invalid.LatestValidHash {
+				firstInvalid = child
+				break
+			}
+			next, ok := f.optimisticPayloads.Load(parent)
+			if !ok || next.(*optimisticPayload).parentHash == parent {
+				break
+			}
+			child, parent = parent, next.(*optimisticPayload).parentHash
+		}
+	}
+
+	childrenByParent := make(map[common.Hash][]common.Hash)
+	f.optimisticPayloads.Range(func(hash, entry any) bool {
+		parent := entry.(*optimisticPayload).parentHash
+		childrenByParent[parent] = append(childrenByParent[parent], hash.(common.Hash))
+		return true
+	})
+	pending := []common.Hash{firstInvalid}
+	for len(pending) != 0 {
+		hash := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusInvalidated)
+		pending = append(pending, childrenByParent[hash]...)
+		delete(childrenByParent, hash)
+	}
+}
+
 func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, status execution_client.PayloadStatus) {
 	entry, ok := f.optimisticPayloads.Load(hash)
 	if !ok {
 		return
 	}
 	payload := entry.(*optimisticPayload)
-	for root, separatePayload := range payload.roots {
-		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, separatePayload)
+	for root, location := range payload.roots {
+		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, location)
 		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
 		// applies after the block or its cached status is pruned.
-		if separatePayload {
+		if location == payloadInEnvelope {
 			continue
 		}
 		switch status {
@@ -896,11 +911,11 @@ func (f *ForkChoiceStore) applyPayloadValidationResultLocked(
 	if err := validatePayloadValidationResult(payloadStatus, validationErr); err != nil {
 		return err
 	}
-	if err := f.rejectKnownInvalidPayloadStatusLocked(payloadStatus, beaconBlockRoot, executionBlockHash, true); err != nil {
+	if err := f.rejectKnownInvalidPayloadStatusLocked(payloadStatus, beaconBlockRoot, executionBlockHash, payloadInEnvelope); err != nil {
 		return err
 	}
 	if payloadStatus != execution_client.PayloadStatusValidated && payloadStatus != execution_client.PayloadStatusInvalidated && f.payloadValidatedLocked(beaconBlockRoot, executionBlockHash) {
-		f.markPayloadStatusIfRetainedLocked(beaconBlockRoot, executionBlockHash, execution_client.PayloadStatusValidated, nil, true)
+		f.markPayloadStatusIfRetainedLocked(beaconBlockRoot, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInEnvelope)
 		return nil
 	}
 	if payloadStatus == execution_client.PayloadStatusNone {
@@ -940,14 +955,14 @@ func validatePayloadValidationResult(payloadStatus execution_client.PayloadStatu
 	return nil
 }
 
-func (f *ForkChoiceStore) rejectKnownInvalidPayloadStatusLocked(payloadStatus execution_client.PayloadStatus, blockRoot, executionBlockHash common.Hash, payloadOnly bool) error {
+func (f *ForkChoiceStore) rejectKnownInvalidPayloadStatusLocked(payloadStatus execution_client.PayloadStatus, blockRoot, executionBlockHash common.Hash, location payloadLocation) error {
 	if f.IsEnvelopeRejected(blockRoot) {
 		return fmt.Errorf("%w: envelope previously rejected for root %x", ErrInvalidExecutionPayloadEnvelope, blockRoot)
 	}
 	if payloadStatus == execution_client.PayloadStatusInvalidated || !f.payloadInvalidatedLocked(blockRoot, executionBlockHash) {
 		return nil
 	}
-	f.markPayloadStatusIfRetainedLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated, nil, payloadOnly)
+	f.markPayloadStatusIfRetainedLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated, nil, location)
 	return fmt.Errorf("%w: execution payload was invalidated while validation was in progress", ErrInvalidExecutionPayloadEnvelope)
 }
 
