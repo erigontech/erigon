@@ -90,3 +90,18 @@ func TestEncodedSingleByteTrieValueLength(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyEncodedTrieValue(t *testing.T) {
+	value := RlpEncodedBytes{}
+	var encoded bytes.Buffer
+	var prefix [8]byte
+	if err := value.ToDoubleRLP(&encoded, prefix[:]); err != nil {
+		t.Fatal(err)
+	}
+	if got := encoded.Bytes(); !bytes.Equal(got, []byte{0x80}) {
+		t.Errorf("empty value encoded as %x, want 80", got)
+	}
+	if got := value.DoubleRLPLen(); got != 1 {
+		t.Errorf("encoded length = %d, want 1", got)
+	}
+}
