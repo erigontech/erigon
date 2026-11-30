@@ -44,6 +44,8 @@ type Service struct {
 	lifecycleCtx          context.Context
 	cancel                context.CancelFunc
 	envelopeSubmissions   sync.Map
+	subscribedEpoch       uint64
+	subscribed            bool
 }
 
 // NewService creates a dev validator service running validators [first, first+run) of a validatorCount set; run 0 runs through the last.
@@ -621,6 +623,24 @@ func (s *Service) signExecutionPayloadEnvelope(block *cltypes.BeaconBlock, data 
 }
 
 // maybeAttest submits attestations for validators with duties at this slot.
+func committeeSubscription(validatorIndex, committeeIndex, committeesAtSlot, slot string) (*cltypes.BeaconCommitteeSubscription, error) {
+	var sub cltypes.BeaconCommitteeSubscription
+	var err error
+	if sub.ValidatorIndex, err = strconv.ParseUint(validatorIndex, 10, 64); err != nil {
+		return nil, err
+	}
+	if sub.CommitteeIndex, err = strconv.ParseUint(committeeIndex, 10, 64); err != nil {
+		return nil, err
+	}
+	if sub.CommitteesAtSlot, err = strconv.ParseUint(committeesAtSlot, 10, 64); err != nil {
+		return nil, err
+	}
+	if sub.Slot, err = strconv.ParseUint(slot, 10, 64); err != nil {
+		return nil, err
+	}
+	return &sub, nil
+}
+
 func (s *Service) maybeAttest(ctx context.Context, slot uint64) {
 	epoch := slot / s.cfg.SlotsPerEpoch
 	version := s.cfg.GetCurrentStateVersion(epoch)
@@ -632,6 +652,7 @@ func (s *Service) maybeAttest(ctx context.Context, slot uint64) {
 		Slot                    string `json:"slot"`
 		CommitteeIndex          string `json:"committee_index"`
 		CommitteeLength         string `json:"committee_length"`
+		CommitteesAtSlot        string `json:"committees_at_slot"`
 		ValidatorCommitteeIndex string `json:"validator_committee_index"`
 	}
 
@@ -651,6 +672,22 @@ func (s *Service) maybeAttest(ctx context.Context, slot uint64) {
 		return
 	}
 	dutiesMs := time.Since(dutiesStart).Milliseconds()
+
+	if !s.subscribed || s.subscribedEpoch != epoch {
+		subs := make([]*cltypes.BeaconCommitteeSubscription, 0, len(duties))
+		for _, d := range duties {
+			if sub, err := committeeSubscription(d.ValidatorIndex, d.CommitteeIndex, d.CommitteesAtSlot, d.Slot); err == nil {
+				subs = append(subs, sub)
+			}
+		}
+		if len(subs) > 0 {
+			if err := s.client.post(ctx, "/eth/v1/validator/beacon_committee_subscriptions", subs); err != nil {
+				s.logger.Warn("[dev-validator] committee subscriptions not accepted", "epoch", epoch, "err", err)
+			} else {
+				s.subscribedEpoch, s.subscribed = epoch, true
+			}
+		}
+	}
 
 	// WHERE THE ATTEST ACTUALLY GOES. Every duty is served one at a time, and each one costs a GET for
 	// attestation data, a POST to submit, and on Electra a second POST to aggregate. The slot loop is
