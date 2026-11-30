@@ -470,7 +470,7 @@ func (pe *PipelineExecutor) preservesAcceptedChain(ctx context.Context, tx kv.Tx
 	if err != nil || number == nil {
 		return false, err
 	}
-	// A taller accepted fork is safe only if it diverged at or below Finish.
+	// Refuse to trim if the accepted chain contains a canonical block higher than Finish.
 	for height := *number; height > finish; height-- {
 		canonical, err := rawdb.ReadCanonicalHash(tx, height)
 		if err != nil || accepted == canonical {
