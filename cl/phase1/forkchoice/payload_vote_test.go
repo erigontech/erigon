@@ -546,7 +546,7 @@ func TestGloasForkChoiceUsesPersistedPayload(t *testing.T) {
 				f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusNotValidated)
 			}
 
-			children := f.getNodeChildren(ForkChoiceNode{
+			children, _ := f.getNodeChildren(ForkChoiceNode{
 				Root:          root,
 				PayloadStatus: cltypes.PayloadStatusPending,
 			})
@@ -563,14 +563,14 @@ func TestGloasForkChoiceUsesPersistedPayload(t *testing.T) {
 func TestGetNodeChildrenUsesAllStoreBlocks(t *testing.T) {
 	parentRoot := common.HexToHash("0x1234")
 	childRoot := common.HexToHash("0x5678")
+	child := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	child.Block.ParentRoot = parentRoot
 	f := &ForkChoiceStore{
-		forkGraph: ptcVoteForkGraph{blocks: map[common.Hash]*cltypes.SignedBeaconBlock{
-			childRoot: {Block: &cltypes.BeaconBlock{ParentRoot: parentRoot}},
-		}},
+		forkGraph: ptcVoteForkGraph{blocks: map[common.Hash]*cltypes.SignedBeaconBlock{childRoot: child}},
 	}
 	f.updateChildren(0, parentRoot, childRoot)
 
-	children := f.getNodeChildren(ForkChoiceNode{Root: parentRoot, PayloadStatus: cltypes.PayloadStatusEmpty})
+	children, _ := f.getNodeChildren(ForkChoiceNode{Root: parentRoot, PayloadStatus: cltypes.PayloadStatusEmpty})
 	require.Equal(t, []ForkChoiceNode{{Root: childRoot, PayloadStatus: cltypes.PayloadStatusPending}}, children)
 }
 
@@ -632,7 +632,7 @@ func TestMarkPayloadInvalidRecordsELRejection(t *testing.T) {
 	f.MarkPayloadInvalid(root, execHash)
 
 	require.False(t, f.IsPayloadVerified(root))
-	children := f.getNodeChildren(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
+	children, _ := f.getNodeChildren(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
 	require.False(t, hasPayloadStatus(children, cltypes.PayloadStatusFull))
 	status, ok := f.GetRecentExecutionPayloadStatus(execHash)
 	require.True(t, ok)

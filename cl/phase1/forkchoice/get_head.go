@@ -387,7 +387,8 @@ func (f *ForkChoiceStore) getFilteredNodeTree(justifiedCheckpoint solid.Checkpoi
 		return nodes, nodeChildren, false
 	}
 	bid := f.executionPayloadBid(base)
-	onInvalidBranch := bid != nil && f.executionHashMarkedInvalid(bid.ParentBlockHash)
+	baseVersion := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(baseHeader.Slot))
+	onInvalidBranch := f.invalidPreGloasBlock(base, baseVersion) || (bid != nil && f.executionHashMarkedInvalid(bid.ParentBlockHash))
 	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
 	genesisEpoch := f.beaconCfg.GenesisEpoch
 	finalizedSlot := f.computeStartSlotAtEpoch(finalizedCheckpoint.Epoch)
@@ -435,15 +436,17 @@ func (f *ForkChoiceStore) getFilteredNodeTree(justifiedCheckpoint solid.Checkpoi
 		if finalizedCheckpoint.Epoch != genesisEpoch && header.Slot <= finalizedSlot {
 			current.checkpointRoot = current.node.Root
 		}
-		children := f.getNodeChildren(current.node)
-		nodeChildren[current.node] = children
-		if current.node.PayloadStatus == cltypes.PayloadStatusPending && len(children) == 1 &&
-			!f.IsEnvelopeRejected(current.node.Root) && f.payloadExecutionHashInvalidated(current.node.Root) {
-			invalidated = append(invalidated, frame{
-				node:           ForkChoiceNode{Root: current.node.Root, PayloadStatus: cltypes.PayloadStatusFull},
-				checkpointRoot: current.checkpointRoot,
-			})
+		children, cutOff := f.getNodeChildren(current.node)
+		if onInvalidBranch {
+			// To tell whether invalidation caused the fallback, apply the checkpoint
+			// checks to the leaves the branch had before the verdict.
+			children = append(children, cutOff...)
+		} else {
+			for _, child := range cutOff {
+				invalidated = append(invalidated, frame{node: child, checkpointRoot: current.checkpointRoot})
+			}
 		}
+		nodeChildren[current.node] = children
 		if len(children) == 0 {
 			finalizedOK := finalizedCheckpoint.Epoch == genesisEpoch || finalizedCheckpoint.Root == current.checkpointRoot
 			if finalizedOK && f.hasCorrectJustification(current.node.Root, header, currentEpoch, justifiedCheckpoint) {

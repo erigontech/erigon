@@ -148,7 +148,7 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 				continue
 			}
 			block, hasBlock := t.f.forkGraph.GetBlock(child)
-			if !hasBlock || block == nil {
+			if !hasBlock || block == nil || t.f.invalidPreGloasBlock(child, block.Version()) {
 				continue
 			}
 			if liveCount < len(node.children) {

@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/optimistic"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
@@ -2534,15 +2535,98 @@ func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
 	require.True(t, store.IsHeadOptimistic())
 }
 
+func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
+	v := newViabilityTree(t)
+	f, justified := v.store, v.justified.Root
+	f.beaconCfg.GloasForkEpoch = 2
+	f.beaconCfg.InitializeForkSchedule()
+	f.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, f.beaconCfg)
+	f.optimisticStore = optimistic.NewOptimisticStore()
+	var err error
+	f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
+	require.NoError(t, err)
+	v.graph.noEnvelope = make(map[common.Hash]bool)
+	addBlock := func(root, parent common.Hash, slot uint64, payload *cltypes.Eth1Block) {
+		version := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(slot))
+		block := cltypes.NewSignedBeaconBlock(f.beaconCfg, version)
+		block.Block.Slot, block.Block.ParentRoot = slot, parent
+		if version < clparams.GloasVersion {
+			block.Block.Body.ExecutionPayload.BlockHash = payload.BlockHash
+			block.Block.Body.ExecutionPayload.ParentHash = payload.ParentHash
+		} else {
+			bid := block.Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, payload.ParentHash
+		}
+		v.graph.blocks[root] = block
+		v.graph.headers[root] = block.SignedBeaconBlockHeader().Header
+		v.graph.noEnvelope[root] = true
+		if root != justified {
+			f.updateChildren(v.graph.headers[parent].Slot, parent, root)
+			f.unrealizedJustifications.Store(root, v.justified)
+		}
+	}
+	latestValid := common.Hash{10}
+	parentRoot, childRoot := common.Hash{2}, common.Hash{3}
+	parent := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
+	child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+	addBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: latestValid})
+	addBlock(parentRoot, justified, 63, parent)
+	addBlock(childRoot, parentRoot, 65, child)
+	f.trackOptimisticPayloadLocked(parentRoot, parent, payloadInBeaconBlock)
+	f.setLatestMessage(0, LatestMessage{Slot: 65, Root: childRoot})
+	ancestor := ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}
+	requireEmptyHead := func(root common.Hash, wantOptimistic bool) {
+		t.Helper()
+		head, _, err := f.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+		require.Equal(t, wantOptimistic, f.IsHeadOptimistic())
+	}
+	requireEmptyHead(childRoot, true)
+	require.EqualValues(t, 32, f.gloasWeightTree.GetAttestationScore(ancestor))
+
+	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated,
+		&execution_client.InvalidPayloadError{LatestValidHash: latestValid})
+	require.True(t, f.IsBlockInvalid(parentRoot))
+	require.True(t, headOptimisticDuringImport(t, f), "the last published EMPTY head builds on the invalid parent")
+	requireEmptyHead(justified, true)
+	require.Zero(t, f.gloasWeightTree.GetAttestationScore(ancestor), "votes below the invalid block cannot count for its ancestors")
+
+	// A skipped fork slot can leave a pre-Gloas block as the first Gloas checkpoint.
+	checkpoint := solid.Checkpoint{Epoch: 2, Root: parentRoot}
+	f.unrealizedJustifications.Store(childRoot, checkpoint)
+	nodes, _, fallbackOptimistic := f.getFilteredNodeTree(checkpoint, f.Slot())
+	require.Empty(t, nodes)
+	require.True(t, fallbackOptimistic)
+
+	f.unrealizedJustifications.Store(childRoot, solid.Checkpoint{})
+	nodes, _, fallbackOptimistic = f.getFilteredNodeTree(v.justified, f.Slot())
+	require.Empty(t, nodes)
+	require.False(t, fallbackOptimistic, "the invalid branch also fails the checkpoint rules")
+
+	// The parent becomes a candidate when every child is cut off and its own checkpoint agrees.
+	f.unrealizedJustifications.Store(justified, v.justified)
+	f.invalidateCachedHead()
+	requireEmptyHead(justified, false)
+
+	sibling := common.Hash{4}
+	addBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: latestValid})
+	f.invalidateCachedHead()
+	requireEmptyHead(sibling, false)
+}
+
 func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		childViable bool
-		invalidate  bool
+		name           string
+		childViable    bool
+		invalidate     bool
+		rejectEnvelope bool
+		wantOptimistic bool
 	}{
 		{name: "checkpoint rules alone"},
 		{name: "invalidated branch also fails checkpoint rules", invalidate: true},
-		{name: "invalidation cuts off the last viable child", childViable: true, invalidate: true},
+		{name: "invalidation cuts off the last viable child", childViable: true, invalidate: true, wantOptimistic: true},
+		{name: "rejected envelope with an invalid execution hash", childViable: true, invalidate: true, rejectEnvelope: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := newViabilityTree(t)
@@ -2558,10 +2642,14 @@ func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
 			v.add(common.Hash{2}, root, 65, true, tc.childViable)
 			nodes, _, _ := f.getFilteredNodeTree(v.justified, f.Slot())
 			require.Equal(t, tc.childViable, len(nodes) > 0)
+			payload := &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}
 			if tc.invalidate {
-				f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}, execution_client.PayloadStatusInvalidated, nil)
+				f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, nil)
 			}
-			require.Equal(t, tc.childViable, f.IsHeadOptimistic())
+			if tc.rejectEnvelope {
+				f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+			}
+			require.Equal(t, tc.wantOptimistic, f.IsHeadOptimistic())
 			head, _, err := f.GetHeadNode()
 			require.NoError(t, err)
 			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
@@ -2715,6 +2803,46 @@ func TestHasImportedDescendantAfterCountsBothVariantsAfterAPayloadDecisionChange
 	require.True(t, store.HasImportedDescendantAfter(anchorRoot, 0), "the FULL head is ruled out, so its EMPTY child counts")
 }
 
+// Duty requests read the published head even while block import holds the store lock.
+func headOptimisticDuringImport(t *testing.T, store *ForkChoiceStore) bool {
+	t.Helper()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	result := make(chan bool, 1)
+	go func() { result <- store.IsHeadOptimistic() }()
+	select {
+	case optimistic := <-result:
+		return optimistic
+	case <-time.After(lockScopeTimeout):
+		t.Fatal("reading head optimism waited for block import")
+		return false
+	}
+}
+
+func TestGloasHeadOptimisticBeforeFirstPublication(t *testing.T) {
+	store, _ := newHeadSnapshotTestStore()
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	require.True(t, headOptimisticDuringImport(t, store))
+}
+
+func TestPreGloasHeadOptimismUsesSyncedHead(t *testing.T) {
+	store, _ := newHeadSnapshotTestStore()
+	store.beaconCfg.GloasForkEpoch = store.beaconCfg.FarFutureEpoch
+	store.beaconCfg.InitializeForkSchedule()
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	store.optimisticStore = optimistic.NewOptimisticStore()
+	store.syncedDataManager = synced_data.NewSyncedDataManager(store.beaconCfg, true)
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.FuluVersion)
+	block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(state.New(store.beaconCfg), root))
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+	require.True(t, store.IsHeadOptimistic())
+	store.optimisticStore.ValidateChain(root)
+	require.False(t, store.IsHeadOptimistic())
+}
+
 func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -2746,23 +2874,9 @@ func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
 
 			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusValidated, nil)
 			require.False(t, store.IsRootOptimistic(root))
-			// Duty requests must be able to read the published head while import holds the store lock.
-			headOptimisticDuringImport := func() bool {
-				store.mu.Lock()
-				defer store.mu.Unlock()
-				optimistic := make(chan bool, 1)
-				go func() { optimistic <- store.IsHeadOptimistic() }()
-				select {
-				case result := <-optimistic:
-					return result
-				case <-time.After(lockScopeTimeout):
-					t.Fatal("reading head optimism waited for block import")
-					return false
-				}
-			}
-			require.True(t, headOptimisticDuringImport(), "the FULL head's own payload still has no VALID verdict")
+			require.True(t, headOptimisticDuringImport(t, store), "the FULL head's own payload still has no VALID verdict")
 			store.RecordGloasPayloadResult(root, payload, tc.status, nil)
-			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, headOptimisticDuringImport(), "an invalidated FULL head cannot be reported as verified")
+			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, headOptimisticDuringImport(t, store), "an invalidated FULL head cannot be reported as verified")
 			require.False(t, store.IsHeadOptimistic(), "fork choice now selects a node with a validated execution head")
 		})
 	}
