@@ -69,7 +69,7 @@ type taskPool struct {
 }
 
 // stpxX2 names the part a bound probe runs twice: val (spine validateNow), fee (calcFees), hnd (pool handoff). Probe only.
-var stpxX2 = dbg.EnvString("STPX_X2", "fee")
+var stpxX2 = dbg.EnvString("STPX_X2", "hnd")
 
 var stpxNoopResult = &exec.TxResult{}
 
