@@ -613,7 +613,7 @@ func TestMempoolWarmupConcurrentLifecycle(t *testing.T) {
 	}
 	wg.Wait()
 	cancel()
-	module.stopMempoolWarmup()
+	module.resetMempoolWarmup()
 	module.prepareMempoolWarmup()(&types.Header{})
 	module.BeginPayload()()
 	require.Nil(t, module.mempoolWarmup.cancel, "no pass may start after the background context ends")
