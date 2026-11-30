@@ -151,17 +151,17 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 	if !f.rlockStore(try) {
 		return ForkChoiceNode{}, 0, errHeadWouldWait
 	}
-	// The cached head and the proposer boost belong to the last slot whose start has run.
+	// The cached head and the proposer boost belong to the last slot whose start has run. A try call leaves the slot
+	// start to the worker, because an epoch-start promotion can wait for checkpointStatesMu.
 	if f.deferredSlotStarts.hasPending() {
 		f.mu.RUnlock()
-		if !f.lockStore(try) {
+		if try {
 			return ForkChoiceNode{}, 0, errHeadWouldWait
 		}
+		f.mu.Lock()
 		f.runDeferredSlotStartsLocked(false)
 		f.mu.Unlock()
-		if !f.rlockStore(try) {
-			return ForkChoiceNode{}, 0, errHeadWouldWait
-		}
+		f.mu.RLock()
 	}
 	if f.headHash != (common.Hash{}) {
 		head := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
@@ -212,7 +212,8 @@ func (f *ForkChoiceStore) GetHeadNode() (ForkChoiceNode, uint64, error) {
 	return f.getHeadNode(nil, false)
 }
 
-// TryGetHeadNode is GetHeadNode that reports false instead of waiting for the store lock or loading a checkpoint state.
+// TryGetHeadNode is GetHeadNode that reports false instead of waiting for the store lock, loading a checkpoint state,
+// or running a deferred slot start.
 func (f *ForkChoiceStore) TryGetHeadNode() (ForkChoiceNode, bool) {
 	head, _, err := f.getHeadNode(nil, true)
 	return head, err == nil

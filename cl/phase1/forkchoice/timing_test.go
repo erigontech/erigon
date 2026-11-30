@@ -512,6 +512,35 @@ func TestGetHeadRunsTheDeferredSlotStartFirst(t *testing.T) {
 	require.False(t, d.hasPending())
 }
 
+// TryGetHeadNode leaves a deferred slot start to the worker: an epoch-start promotion can wait for checkpointStatesMu.
+func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	justified := f.JustifiedCheckpoint()
+	f.unrealizedJustifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root})
+	f.mu.Lock()
+	f.timeMs.Store(slotStartTimeMs(f, epochStart) + 2)
+	// The worker of this slot start has not taken f.mu yet.
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, epochStart, epochStart, true
+	f.mu.Unlock()
+
+	f.checkpointStatesMu.Lock()
+	defer f.checkpointStatesMu.Unlock()
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := f.TryGetHeadNode()
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("TryGetHeadNode waited for checkpointStatesMu")
+	}
+	require.True(t, d.hasPending())
+}
+
 func holdReadLockAfterTheTick(f *ForkChoiceStore) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
