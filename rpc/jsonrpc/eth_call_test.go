@@ -1779,16 +1779,7 @@ func testGetProofRequestShapes(t *testing.T, v3 bool) {
 	})
 
 	t.Run("non-canonical hash", func(t *testing.T) {
-		var side *types.Header
-		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-			mid, err := m.BlockReader.HeaderByNumber(ctx, tx, 3)
-			if err != nil {
-				return err
-			}
-			side = types.CopyHeader(mid)
-			side.Extra = []byte("side")
-			return rawdb.WriteHeader(tx, side)
-		}))
+		side := writeNonCanonicalTestBlock(t, m)
 		for _, requireCanonical := range []bool{true, false} {
 			proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithHash(side.Hash(), requireCanonical)))
 			require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{}, "requireCanonical=%v", requireCanonical)

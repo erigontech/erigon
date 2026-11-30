@@ -105,8 +105,11 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 
 	for _, e := range endpoints {
 		t.Run(e.name+"/unknown hash", func(t *testing.T) {
-			_, err := e.call(unknown)
+			res, err := e.call(unknown)
 			e.unknown(t, err)
+			if err == nil {
+				require.Empty(t, res)
+			}
 		})
 		t.Run(e.name+"/non-canonical hash", func(t *testing.T) {
 			_, err := e.call(side)
@@ -123,8 +126,14 @@ func TestPendingSelectorContracts(t *testing.T) {
 
 	t.Run("eth_getLogs", func(t *testing.T) {
 		eth := newEthApiForTest(base, m.DB, nil, nil)
-		_, err := logsOf(eth.GetLogs(m.Ctx, filters.FilterCriteria{FromBlock: pending, ToBlock: pending}))
-		require.NoError(t, err)
+		getLogs := func(from, to *big.Int) error {
+			_, err := logsOf(eth.GetLogs(m.Ctx, filters.FilterCriteria{FromBlock: from, ToBlock: to}))
+			return err
+		}
+		head := big.NewInt(overlayRaceChainSize)
+		require.NoError(t, getLogs(pending, head))
+		require.NoError(t, getLogs(head, pending))
+		require.ErrorContains(t, getLogs(pending, big.NewInt(overlayRaceChainSize-1)), "invalid block range")
 	})
 
 	t.Run("debug_accountRange", func(t *testing.T) {
