@@ -413,8 +413,8 @@ func TestNewPayloadCancelsMempoolWarmup(t *testing.T) {
 			require.ErrorContains(t, err, "invalid logsBloom")
 			select {
 			case <-stopped:
-			default:
-				t.Fatal("newPayload returned before it stopped the mempool pass")
+			case <-time.After(time.Second):
+				t.Fatal("newPayload did not stop the mempool pass")
 			}
 		})
 	}

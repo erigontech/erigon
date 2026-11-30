@@ -51,11 +51,12 @@ func (e *ExecModule) SetMempoolWarmup(provide exec.MempoolTransactions) {
 	}
 }
 
-func (p *mempoolWarmup) stopLocked() {
+// cancelLocked does not wait: like the block read-ahead, a cancelled pass may still fill the state cache,
+// so a head change or an unwind waits for it.
+func (p *mempoolWarmup) cancelLocked() {
 	if p.cancel != nil {
 		p.cancel()
-		<-p.done
-		p.cancel, p.done = nil, nil
+		p.cancel = nil
 	}
 }
 
@@ -68,7 +69,7 @@ func (e *ExecModule) BeginPayload() func() {
 	p.active++
 	p.generation++
 	p.pending = nil
-	p.stopLocked()
+	p.cancelLocked()
 	p.mu.Unlock()
 	return func() {
 		p.mu.Lock()
@@ -86,7 +87,7 @@ func (e *ExecModule) BeginPayload() func() {
 func (e *ExecModule) stopMempoolWarmup() {
 	if p := e.mempoolWarmup; p != nil {
 		p.mu.Lock()
-		p.stopLocked()
+		p.cancelLocked()
 		p.mu.Unlock()
 	}
 }
@@ -95,8 +96,20 @@ func (e *ExecModule) resetMempoolWarmup() {
 	if p := e.mempoolWarmup; p != nil {
 		p.mu.Lock()
 		p.pending = nil
-		p.stopLocked()
 		p.mu.Unlock()
+	}
+	e.waitMempoolWarmup()
+}
+
+func (e *ExecModule) waitMempoolWarmup() {
+	if p := e.mempoolWarmup; p != nil {
+		p.mu.Lock()
+		p.cancelLocked()
+		done := p.done
+		p.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 	}
 }
 
@@ -132,11 +145,14 @@ func (e *ExecModule) startMempoolWarmupLocked(head *types.Header) {
 		child.SlotNumber = common.NewUint64(*head.SlotNumber + 1)
 	}
 	ctx, cancel := context.WithCancel(e.backgroundCtx)
-	done := make(chan struct{})
+	prev, done := p.done, make(chan struct{})
 	p.cancel, p.done = cancel, done
 	go func() {
 		defer close(done)
 		defer cancel()
+		if prev != nil {
+			<-prev
+		}
 		e.readAheader.WarmMempool(ctx, e.db, e.blockReader, e.config, e.engine, child, p.provide, e.logger)
 	}()
 }
