@@ -96,10 +96,11 @@ func adjustBlockPrune(blocks, minBlocksToDownload uint64) uint64 {
 	return blocks - blocks%snaptype.Erigon2MergeLimit
 }
 
-// IsBlobSidecarFile matches blob sidecar segments and their index, which is named after
+// isBlobSidecarFile matches blob sidecar segments and their index, which is named after
 // the index (blocksidecars), not the segment type.
-func IsBlobSidecarFile(name string) bool {
-	return strings.Contains(name, snaptype.BlobSidecars.Name()) || strings.Contains(name, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+func isBlobSidecarFile(name string) bool {
+	info, _, ok := snaptype.ParseFileName("", name)
+	return ok && info.Type != nil && info.Type.Enum() == snaptype.BlobSidecars.Enum()
 }
 
 // BlobRetention bounds the blob sidecar snapshots a bounded blob archive downloads.
@@ -121,7 +122,7 @@ func (r BlobRetention) downloadFloor(items snapcfg.PreverifiedItems) (uint64, er
 	}
 	var tip uint64
 	for _, p := range items {
-		if !IsBlobSidecarFile(p.Name) {
+		if !isBlobSidecarFile(p.Name) {
 			continue
 		}
 		if info, _, ok := snaptype.ParseFileName("", p.Name); ok {
@@ -147,7 +148,7 @@ func (r BlobRetention) downloadFloor(items snapcfg.PreverifiedItems) (uint64, er
 // skipBlobDownload reports whether a preverified file is a blob segment or index the node does
 // not download: every one when blobs are not archived, else those below floor.
 func skipBlobDownload(name string, blobs bool, floor uint64) bool {
-	return IsBlobSidecarFile(name) && (!blobs || blobSegmentBelow(name, floor))
+	return isBlobSidecarFile(name) && (!blobs || blobSegmentBelow(name, floor))
 }
 
 // blobSegmentBelow reports whether a blob sidecar segment ends at or before floor,
@@ -674,11 +675,11 @@ func SnapshotsToDownload(
 	}
 
 	for _, p := range preverifiedBlockSnapshots.Items {
-		isCaplinFile := strings.Contains(p.Name, "beaconblocks") || IsBlobSidecarFile(p.Name) || strings.Contains(p.Name, "caplin")
-		if caplin == NoCaplin && isCaplinFile {
+		caplinFile := strings.HasPrefix(p.Name, datadir.SnapCaplinDir+"/") || snaptype.IsCaplinBlockOrBlobFile(p.Name)
+		if caplin == NoCaplin && caplinFile {
 			continue
 		}
-		if caplin == OnlyCaplin && !isCaplinFile {
+		if caplin == OnlyCaplin && !caplinFile {
 			continue
 		}
 
@@ -688,7 +689,7 @@ func SnapshotsToDownload(
 		if skipBlobDownload(p.Name, blobs, blobFloor) {
 			continue
 		}
-		if !caplinState && strings.Contains(p.Name, "caplin/") {
+		if !caplinState && strings.HasPrefix(p.Name, datadir.SnapCaplinDir+"/") {
 			continue
 		}
 		if headerchain &&
@@ -891,14 +892,14 @@ func filterToBlock(name string, toBlock uint64, toStep kv.Step, headerchain bool
 		return false // toBlock filtering is not enabled
 	}
 	fileInfo, stateFile, ok := snaptype.ParseFileName("", name)
-	if !ok {
-		return true
-	}
-	if strings.HasPrefix(name, "salt") {
+	if ok && strings.HasPrefix(name, "salt") {
 		return false // not applicable
 	}
-	if strings.HasPrefix(name, "caplin/") {
+	if strings.HasPrefix(name, datadir.SnapCaplinDir+"/") && (ok || fileInfo.TypeString != "") {
 		return false // not applicable, caplin files are slot-based
+	}
+	if !ok {
+		return true
 	}
 	if stateFile {
 		return kv.Step(fileInfo.To) > toStep

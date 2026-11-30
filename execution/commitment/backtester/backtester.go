@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/felixge/fgprof"
@@ -109,9 +110,6 @@ func (bt Backtester) Run(ctx context.Context, fromBlock uint64, toBlock uint64) 
 func (bt Backtester) run(ctx context.Context, tx kv.TemporalTx, fromBlock uint64, toBlock uint64) error {
 	start := time.Now()
 	bt.logger.Info("starting commitment backtest", "fromBlock", fromBlock, "toBlock", toBlock)
-	if fromBlock > toBlock || fromBlock == 0 {
-		return fmt.Errorf("invalid block range for backtest: fromBlock=%d, toBlock=%d", fromBlock, toBlock)
-	}
 	tnr := bt.blockReader.TxnumReader()
 	if toBlock == math.MaxUint64 {
 		var err error
@@ -119,6 +117,9 @@ func (bt Backtester) run(ctx context.Context, tx kv.TemporalTx, fromBlock uint64
 		if err != nil {
 			return err
 		}
+	}
+	if fromBlock > toBlock || fromBlock == 0 {
+		return fmt.Errorf("invalid block range for backtest: fromBlock=%d, toBlock=%d", fromBlock, toBlock)
 	}
 	err := checkDataAvailable(ctx, tx, fromBlock, toBlock, tnr)
 	if err != nil {
@@ -251,16 +252,20 @@ func (bt Backtester) backtestBlock(ctx context.Context, tx kv.TemporalTx, block 
 	if !cpuProfiling {
 		bt.logger.Warn("cpu profile not taken: another one is running", "block", block)
 	}
+	stopProfilers := sync.OnceValue(func() error {
+		if cpuProfiling {
+			pprof.StopCPUProfile()
+		}
+		return stopFgprofProfile(stopFgprof)
+	})
+	defer func() { _ = stopProfilers() }()
 	commitmentStart := time.Now()
 	root, err := sd.ComputeCommitment(ctx, tx, false /*saveState*/, block, maxTxNum, "commitment-backtester", nil /*progress*/)
 	if err != nil {
 		return err
 	}
 	bt.logger.Info("computed commitment", "block", block, "in", time.Since(commitmentStart))
-	if cpuProfiling {
-		pprof.StopCPUProfile()
-	}
-	err = stopFgprofProfile(stopFgprof)
+	err = stopProfilers()
 	if err != nil {
 		return fmt.Errorf("failed to stop fgprof: %w", err)
 	}

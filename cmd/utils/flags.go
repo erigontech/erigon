@@ -59,13 +59,14 @@ import (
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
-	"github.com/erigontech/erigon/execution/commitment"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
@@ -1973,9 +1974,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 }
 
 func applyCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) error {
-	cfg.CaplinConfig.RequestedRetention = clparams.CaplinRetention{Mode: clparams.CaplinPruneModeSpec}
-	cfg.CaplinConfig.RetentionSource = clparams.CaplinRetentionSourceDefault
-	cfg.CaplinConfig.LegacyRetentionFlags = nil
 	newFlag := firstSetFlag(ctx, caplinNewRetentionFlags)
 	legacyFlag := firstSetFlag(ctx, caplinLegacyRetentionFlags)
 	newFlagsSet := newFlag != ""
@@ -2122,13 +2120,26 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 	}
 }
 
-func setCommitmentV3(ctx *cli.Command) {
+func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dirs, logger log.Logger) {
+	envSet := dbg.EnvString("COMMITMENT_V3", "") != ""
 	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
-		if ctx.Bool(ExperimentalCommitmentV3Flag.Name) {
-			statecfg.SetCommitmentV3(true)
-		} else if statecfg.ExperimentalCommitmentV3 {
+		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
+		if !on && envSet && statecfg.ExperimentalCommitmentV3 {
 			Fatalf("--%s=false conflicts with ERIGON_COMMITMENT_V3=true", ExperimentalCommitmentV3Flag.Name)
 		}
+		statecfg.SetCommitmentV3(on)
+		return
+	}
+	if envSet {
+		return
+	}
+	v3, found, err := dbstate.CommitmentV3OfDatadir(nodeCtx, dirs, logger)
+	if err != nil {
+		Fatalf("reading the commitment state of the datadir: %v", err)
+	}
+	if found {
+		statecfg.SetCommitmentV3(v3)
+		logger.Info("[commitment] the datadir selects the commitment trie", "v3", v3)
 	}
 }
 
@@ -2233,7 +2244,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
 
 	warnParallelCommitmentDeprecated(ctx, logger)
-	setCommitmentV3(ctx)
+	setCommitmentV3(nodeCtx, ctx, nodeConfig.Dirs, logger)
 
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)
@@ -2274,7 +2285,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if c := ctx.Int(DBReadConcurrencyFlag.Name); c > 0 {
 		warmupWorkers := dbg.BALCommitmentWarmupReaders()
 		blockReadAheadWorkers := dbg.ReadAheadWorkerReaders()
-		parallelCommitmentReaders := commitment.ParallelCommitmentReadTxs()
+		parallelCommitmentReaders := v2.ParallelCommitmentReadTxs()
 		if limit := httpcfg.RoTxsLimit(c, cfg.ExecWorkerCount, parallelCommitmentReaders, warmupWorkers, blockReadAheadWorkers); int64(c) < limit {
 			logger.Warn("db.read.concurrency below the exec read-tx floor; raising to avoid a parallel-exec deadlock",
 				"configured", c, "using", limit, "execWorkers", cfg.ExecWorkerCount,
