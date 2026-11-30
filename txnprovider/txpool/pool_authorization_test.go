@@ -259,6 +259,47 @@ func TestRemoteAuthorizationRecoveryReleasesPoolLock(t *testing.T) {
 	require.True(t, unlocked, "authorization recovery must not hold the pool lock")
 }
 
+func TestQueuedAuthorizationFollowsAuthorityNonce(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	sponsor, authority := common.Address{1}, common.Address{2}
+	change := newBlockChangeForAccounts(common.Hash{1}, 4, sponsor, authority)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+
+	sponsored := newTestSetCodeTxnSlot(5, 0, 1, 2, 100_000)
+	sponsored.AuthAndNonces = []AuthAndNonce{{authority, 4}, {authority, 5}}
+	sponsored.IDHash[0] = 1
+	current := newTestSenderTxnSlot(t, authority, 4)
+	next := newTestSenderTxnSlot(t, authority, 5)
+	var batch TxnSlots
+	batch.Append(sponsored, sponsor[:], true)
+	batch.Append(next, authority[:], true)
+	batch.Append(newTestSenderTxnSlot(t, authority, 6), authority[:], true)
+	batch.Append(current, authority[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.Success, txpoolcfg.ErrAuthorityReserved, txpoolcfg.DelegatedNonceGap, txpoolcfg.Success,
+	}, reasons)
+
+	submitAuthorityTxn := func(txn *TxnSlot) {
+		t.Helper()
+		var txns TxnSlots
+		txns.Append(txn, authority[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		require.Equal(t, PendingSubPool, pool.byHash[string(txn.IDHash[:])].currentSubPool)
+	}
+	replacement := newTestTxnSlot(4, 0, 2, 4, 100_000)
+	replacement.IDHash[0] = 2
+	submitAuthorityTxn(replacement)
+
+	change = newBlockChangeForAccounts(common.Hash{2}, 5, authority)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	submitAuthorityTxn(next)
+	require.Equal(t, QueuedSubPool, pool.byHash[string(sponsored.IDHash[:])].currentSubPool)
+}
+
 func TestRejectedUnwindKeepsAuthorityReservation(t *testing.T) {
 	ctx, pool, db, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	key, err := crypto.GenerateKey()

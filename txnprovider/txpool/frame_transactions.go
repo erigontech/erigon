@@ -110,10 +110,19 @@ func (tx *TxnSlot) hasKeyedNonce() bool {
 	return ok && !frame.UsesLegacyNonce()
 }
 
+func (tx *TxnSlot) readFrameAccountNonce(view kvcache.CacheView, sender common.Address) error {
+	if tx.hasKeyedNonce() {
+		return nil
+	}
+	nonce, _, _, err := readSenderInfo(view, sender)
+	tx.admissionStateNonce = nonce
+	return err
+}
+
 // Restore frames before ordinary transactions so their parked entries protect
 // nonce successors until validation finishes outside the pool lock.
 // The caller must hold the pool lock to read the local transaction history.
-func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
+func (p *TxPool) splitRestoredTxns(txns TxnSlots, view kvcache.CacheView) (ordinary, frames TxnSlots, err error) {
 	for i, txn := range txns.Txns {
 		// Replayed notifications must not apply admission penalties to pooled transactions.
 		if p.byHash[string(txn.IDHash[:])] != nil {
@@ -121,12 +130,15 @@ func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
 		}
 		isLocal := p.isLocalLRU.Contains(string(txn.IDHash[:]))
 		if txn.TxType() == FrameTxnType {
+			if err := txn.readFrameAccountNonce(view, txns.Senders.AddressAt(i)); err != nil {
+				return ordinary, frames, err
+			}
 			frames.Append(txn, txns.Senders.At(i), isLocal)
 		} else {
 			ordinary.Append(txn, txns.Senders.At(i), isLocal)
 		}
 	}
-	return ordinary, frames
+	return ordinary, frames, nil
 }
 
 // Restored frames have no current validation or payer reservation. Keep them
