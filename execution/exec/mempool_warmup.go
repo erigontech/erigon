@@ -17,7 +17,6 @@
 package exec
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -28,16 +27,11 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/commitment"
-	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -58,25 +52,18 @@ const (
 // mempoolWarmupTxGas bounds each transaction: evm.Cancel cannot stop a running precompile, and its gas bounds its time.
 var mempoolWarmupTxGas uint64 = 500_000
 
-// mempoolWarmupMaxBranchKeys bounds the v3 branch keys a pass keeps, since pending transactions choose them.
-// Each worker may queue only its share of the budget that is left.
-const mempoolWarmupMaxBranchKeys = 50_000
-
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
 type mempoolWarmupStats struct {
-	accounts, slots               int
-	branchKeys                    map[string]struct{}
-	branchKeysWalked, branchReads uint64
+	accounts, slots int
 }
 
 type mempoolWarmupGetter struct {
 	execctxapi.StateGetter
-	ctx          context.Context
-	stats        *mempoolWarmupStats
-	seenBranches mapset.Set[string]
+	ctx   context.Context
+	stats *mempoolWarmupStats
 }
 
 func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -88,17 +75,8 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		g.stats.accounts++
 	case kv.StorageDomain:
 		g.stats.slots++
-	default:
-		return g.StateGetter.GetLatest(domain, key, opts)
 	}
-	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
-	if err == nil && g.seenBranches != nil && g.seenBranches.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchKeys)+1) <= mempoolWarmupMaxBranchKeys {
-		plainKey := string(key)
-		if !g.seenBranches.Contains(plainKey) {
-			g.stats.branchKeys[plainKey] = struct{}{}
-		}
-	}
-	return value, step, err
+	return g.StateGetter.GetLatest(domain, key, opts)
 }
 
 func (bra *BlockReadAheader) WarmMempool(
@@ -111,10 +89,6 @@ func (bra *BlockReadAheader) WarmMempool(
 	ticker := time.NewTicker(mempoolWarmupInterval)
 	defer ticker.Stop()
 	seen := mapset.NewSet[[32]byte]()
-	var seenBranches mapset.Set[string]
-	if execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
-		seenBranches = mapset.NewSet[string]()
-	}
 	var stats mempoolWarmupStats
 	var rounds int
 	var lastErr error
@@ -123,7 +97,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil && ctx.Err() == nil && len(txns) != 0 {
-			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, seenBranches, &stats)
+			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, &stats)
 		}
 		if err != nil {
 			lastErr = err
@@ -137,7 +111,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		}
 	}
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
-		"accounts", stats.accounts, "slots", stats.slots, "branchKeysWalked", stats.branchKeysWalked, "branchReads", stats.branchReads,
+		"accounts", stats.accounts, "slots", stats.slots,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
 
@@ -161,7 +135,7 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
-	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], seenBranches mapset.Set[string], total *mempoolWarmupStats,
+	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], total *mempoolWarmupStats,
 ) error {
 	var next atomic.Int64
 	var stats [mempoolWarmupWorkers]mempoolWarmupStats
@@ -189,10 +163,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				return err
 			}
 			getter := &mempoolWarmupGetter{
-				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], seenBranches: seenBranches,
-			}
-			if seenBranches != nil {
-				stats[worker].branchKeys = make(map[string]struct{})
+				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker],
 			}
 			ibs := state.New(state.NewReaderV3(getter))
 			defer ibs.Close()
@@ -249,9 +220,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					return err
 				}
 			}
-			if seenBranches != nil {
-				return walkMempoolV3Branches(workerCtx, tx, &stats[worker], seenBranches)
-			}
 			return nil
 		})
 	}
@@ -259,46 +227,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 	for _, worker := range stats {
 		total.accounts += worker.accounts
 		total.slots += worker.slots
-		total.branchKeysWalked += worker.branchKeysWalked
-		total.branchReads += worker.branchReads
 	}
 	return err
-}
-
-func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempoolWarmupStats, walked mapset.Set[string]) error {
-	var readErr error
-	read := func(key []byte) []byte {
-		if ctx.Err() != nil {
-			return nil
-		}
-		stats.branchReads++
-		data, _, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
-		if err != nil {
-			readErr = err
-			return nil
-		}
-		return data
-	}
-	for plainKey := range stats.branchKeys {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !walked.Add(plainKey) {
-			continue
-		}
-		key := []byte(plainKey)
-		account := crypto.Keccak256Hash(key[:length.Addr])
-		var slotHash []byte
-		if len(key) > length.Addr {
-			slot := crypto.Keccak256Hash(key[length.Addr:])
-			slotHash = slot[:]
-		}
-		commitmentv3.PrefetchPath(read, account[:], slotHash)
-		if err := cmp.Or(readErr, ctx.Err()); err != nil {
-			walked.Remove(plainKey)
-			return err
-		}
-		stats.branchKeysWalked++
-	}
-	return nil
 }
