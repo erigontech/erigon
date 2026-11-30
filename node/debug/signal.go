@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/pprof"
+	"time"
 
 	g "github.com/anacrolix/generics"
 
@@ -50,12 +51,25 @@ func listenSignalsInner(handle func(), logger log.Logger, shutdown []os.Signal, 
 					logger.Warn("Already shutting down, interrupt more to panic.", "times", i-1)
 				}
 			}
-			Exit() // ensure trace and CPU profile data is flushed.
+			exitWithin(2 * time.Second) // ensure trace and CPU profile data is flushed.
 			LoudPanic("boom")
 		case <-usr1:
 			if err := pprof.Lookup("goroutine").WriteTo(os.Stdout, 1); err != nil {
 				logger.Warn("Failed to write goroutine profile", "err", err)
 			}
 		}
+	}
+}
+
+// exitWithin runs Exit, but returns after d if a stuck write holds it.
+func exitWithin(d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Exit()
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
 	}
 }

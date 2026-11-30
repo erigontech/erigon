@@ -30,6 +30,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/node/logging"
 )
 
 // NewApp creates an app with sane defaults.
@@ -64,6 +65,7 @@ func NewApp(desc string) *cli.Command {
 		if err.Error() != "" {
 			fmt.Fprintf(errWriter(cmd.Root()), format, err)
 		}
+		logging.CloseFileLogs()
 		cli.OsExiter(code)
 	}
 

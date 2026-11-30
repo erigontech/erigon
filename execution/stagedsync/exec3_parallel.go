@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"runtime/pprof"
 	"slices"
 	"sort"
@@ -43,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/node/logging"
 	"github.com/erigontech/erigon/node/shards"
 )
 
@@ -837,9 +837,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 					if dbg.StopAfterBlock > 0 && applyResult.BlockNum == dbg.StopAfterBlock {
 						pe.logger.Warn(fmt.Sprintf("[%s] STOP_AFTER_BLOCK reached, exiting without commit (debug mode)", pe.logPrefix), "block", applyResult.BlockNum)
-						// Intentional os.Exit (debug only): returning would run deferred
+						// Intentional exit (debug only): returning would run deferred
 						// commit/flush and overwrite the state we want to capture unchanged.
-						os.Exit(0)
+						logging.Exit(0)
 					}
 				}
 
