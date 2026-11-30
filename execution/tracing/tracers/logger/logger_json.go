@@ -142,7 +142,7 @@ func (l *JSONLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost mdgas
 // OnFaultV2 marks the pending step with the exceptional halt of its opcode. A REVERT that
 // completes also ends with an error here, but it is not a halt.
 func (l *JSONLogger) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
-	if l.hasPending && l.pending.Pc == pc && l.pending.Op == vm.OpCode(op) && l.pending.Depth == depth &&
+	if l.pending.Pc == pc && l.pending.Op == vm.OpCode(op) && l.pending.Depth == depth &&
 		!errors.Is(err, vm.ErrExecutionReverted) {
 		l.pending.ErrorString = err.Error()
 	}

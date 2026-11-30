@@ -100,15 +100,13 @@ func stateTestCmd(_ context.Context, ctx *cli.Command) error {
 	traceOut := newTraceSink(workers)
 	defer traceOut.flush()
 	// A logger keeps the state of a test between its hooks, so each parallel worker gets its own.
-	var newTracer func() *tracing.Hooks
+	newTracer := func() *tracing.Hooks { return nil }
 	if machineFriendlyOutput {
 		newTracer = func() *tracing.Hooks { return logger.NewJSONLogger(config, traceOut).Tracer().Hooks }
 	} else if ctx.Bool(DebugFlag.Name) {
 		newTracer = func() *tracing.Hooks { return logger.NewStructLogger(config).Tracer().Hooks }
 	}
-	if newTracer != nil {
-		cfg.Tracer = newTracer()
-	}
+	cfg.Tracer = newTracer()
 
 	filter, err := compileTestFilter(ctx.String(RunFlag.Name), ctx.StringSlice(ExcludeFlag.Name))
 	if err != nil {
@@ -246,9 +244,7 @@ func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, newTracer func() *tr
 			}
 			defer env.Close()
 			workerCfg := cfg
-			if newTracer != nil {
-				workerCfg.Tracer = newTracer()
-			}
+			workerCfg.Tracer = newTracer()
 			for item := range fileCh {
 				r, err := runStateTest(ctx, workerCfg, traceOut, env, item.fname, filter)
 				resultCh <- fileResult{index: item.index, results: r, err: err}
