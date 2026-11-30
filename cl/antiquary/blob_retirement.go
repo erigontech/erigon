@@ -19,9 +19,7 @@ package antiquary
 import (
 	"context"
 	"encoding/binary"
-	"errors"
-	"slices"
-	"sort"
+	"fmt"
 
 	"github.com/spf13/afero"
 
@@ -37,12 +35,11 @@ import (
 )
 
 type BlobRetireResult struct {
-	From            uint64
-	To              uint64
-	Gap             uint64
-	Blocked         bool
-	Files           int
-	SidecarsRemoved int
+	From    uint64
+	To      uint64
+	Gap     uint64
+	Blocked bool
+	Files   int
 }
 
 type BlobRetireHooks struct {
@@ -108,39 +105,40 @@ func RetireBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_storage.Bl
 		}
 	}
 
-	var newRemoved int
 	if offline, ok := storage.(*BlobRetirementStore); ok {
-		newRemoved, err = offline.prunePublished(ctx, db, [][2]uint64{{from, to}})
+		err = offline.prunePublished(ctx, db, snapshots, [][2]uint64{{from, to}})
 	} else {
-		newRemoved, err = pruneNodeBlobSidecars(ctx, db, storage, from, to, hooks.PruneError)
+		err = pruneNodeBlobSidecars(ctx, db, storage, from, to, hooks.PruneError)
 	}
 	if err != nil {
 		return BlobRetireResult{}, err
 	}
-	return BlobRetireResult{From: from, To: to, Files: len(paths) * 2, SidecarsRemoved: newRemoved}, nil
+	return BlobRetireResult{From: from, To: to, Files: len(paths) * 2}, nil
 }
 
 type BlobRetirementStore struct {
 	blob_storage.BlobStorage
+	store        *blob_storage.BlobStore
 	db           kv.RwDB
 	fs           afero.Fs
 	openWritable func(context.Context) (kv.RwDB, error)
 }
 
 func NewBlobRetirementStore(db kv.RwDB, fs afero.Fs, openWritable func(context.Context) (kv.RwDB, error)) *BlobRetirementStore {
-	return &BlobRetirementStore{BlobStorage: blob_storage.NewBlobStore(db, fs), db: db, fs: fs, openWritable: openWritable}
+	store := blob_storage.NewBlobStore(db, fs)
+	return &BlobRetirementStore{BlobStorage: store, store: store, db: db, fs: fs, openWritable: openWritable}
 }
 
 func (s *BlobRetirementStore) Close() { s.db.Close() }
 
-func PrunePublishedBlobSidecars(ctx context.Context, db kv.RwDB, storage *BlobRetirementStore, snapshots *freezeblocks.CaplinSnapshots) (int, error) {
+func PrunePublishedBlobSidecars(ctx context.Context, db kv.RwDB, storage *BlobRetirementStore, snapshots *freezeblocks.CaplinSnapshots) error {
 	view := snapshots.View()
 	ranges := make([][2]uint64, 0, len(view.BlobSidecars()))
 	for _, segment := range view.BlobSidecars() {
 		ranges = append(ranges, [2]uint64{segment.From(), segment.To()})
 	}
 	view.Close()
-	return storage.prunePublished(ctx, db, ranges)
+	return storage.prunePublished(ctx, db, snapshots, ranges)
 }
 
 type publishedBlobRow struct {
@@ -149,113 +147,130 @@ type publishedBlobRow struct {
 	count uint32
 }
 
-func (s *BlobRetirementStore) prunePublished(ctx context.Context, index kv.RoDB, ranges [][2]uint64) (int, error) {
-	if len(ranges) == 0 {
-		return 0, nil
+func (s *BlobRetirementStore) prunePublished(ctx context.Context, index kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, ranges [][2]uint64) error {
+	for _, r := range ranges {
+		for slot := r[0]; slot < r[1]; {
+			var rows []publishedBlobRow
+			var err error
+			rows, slot, err = s.collectPublishedRows(ctx, index, snapshots, slot, r[1])
+			if err != nil {
+				return err
+			}
+			if err := s.removePublishedRows(ctx, rows); err != nil {
+				return err
+			}
+		}
 	}
+	return nil
+}
+
+func (s *BlobRetirementStore) collectPublishedRows(ctx context.Context, index kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, from, to uint64) ([]publishedBlobRow, uint64, error) {
 	var rows []publishedBlobRow
-	if err := index.View(ctx, func(indexTx kv.Tx) error {
+	next := from
+	err := index.View(ctx, func(indexTx kv.Tx) error {
 		return s.db.View(ctx, func(blobTx kv.Tx) error {
-			return blobTx.ForEach(kv.BlockRootToKzgCommitments, nil, func(key, value []byte) error {
+			for ; next < to && len(rows) < snaptype.CaplinMergeLimit; next++ {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if len(key) != len(common.Hash{}) || len(value) != 4 {
-					return nil
-				}
-				root := common.BytesToHash(key)
-				slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(indexTx, root)
-				if err != nil || slot == nil {
+				root, err := beacon_indicies.ReadCanonicalBlockRoot(indexTx, next)
+				if err != nil {
 					return err
 				}
-				i := sort.Search(len(ranges), func(i int) bool { return ranges[i][1] > *slot })
-				if i == len(ranges) || *slot < ranges[i][0] {
-					return nil
+				if root == (common.Hash{}) {
+					continue
 				}
-				canonical, err := beacon_indicies.ReadCanonicalBlockRoot(indexTx, *slot)
-				if err == nil && canonical == root {
-					rows = append(rows, publishedBlobRow{root: root, slot: *slot, count: binary.LittleEndian.Uint32(value)})
+				value, err := blobTx.GetOne(kv.BlockRootToKzgCommitments, root[:])
+				if err != nil {
+					return err
 				}
-				return err
-			})
+				if len(value) != 4 {
+					continue
+				}
+				row := publishedBlobRow{root: root, slot: next, count: binary.LittleEndian.Uint32(value)}
+				if err := s.checkPublishedRow(ctx, snapshots, row); err != nil {
+					return err
+				}
+				rows = append(rows, row)
+			}
+			return nil
 		})
-	}); err != nil || len(rows) == 0 {
-		return 0, err
+	})
+	return rows, next, err
+}
+
+func (s *BlobRetirementStore) checkPublishedRow(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, row publishedBlobRow) error {
+	if row.count == 0 {
+		return nil
 	}
-	hotFrom, hasFiles, err := s.EarliestStoredSlot()
+	sidecars, err := snapshots.ReadBlobSidecars(row.slot)
 	if err != nil {
-		return 0, err
+		return err
+	}
+	mismatch := fmt.Errorf("frozen blob segment holds %d of %d sidecars of block %x at slot %d", len(sidecars), row.count, row.root, row.slot)
+	if len(sidecars) == int(row.count) {
+		mismatch = nil
+		for i, sidecar := range sidecars {
+			root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
+			if err != nil {
+				return err
+			}
+			if sidecar.Index != uint64(i) {
+				mismatch = fmt.Errorf("frozen blob segment holds sidecar index %d at position %d of block %x at slot %d", sidecar.Index, i, row.root, row.slot)
+				break
+			}
+			if root != row.root {
+				mismatch = fmt.Errorf("frozen blob segment holds sidecars of block %x at slot %d, want %x", root, row.slot, row.root)
+				break
+			}
+		}
+	}
+	if mismatch == nil {
+		return nil
+	}
+	for idx := range row.count {
+		present, err := s.BlobSidecarExists(ctx, row.slot, row.root, uint64(idx))
+		if err != nil {
+			return err
+		}
+		if present {
+			return mismatch
+		}
+	}
+	return nil
+}
+
+func (s *BlobRetirementStore) removePublishedRows(ctx context.Context, rows []publishedBlobRow) error {
+	if len(rows) == 0 {
+		return nil
 	}
 	if s.db.ReadOnly() {
 		s.db.Close()
 		db, err := s.openWritable(ctx)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		s.db = db
-		s.BlobStorage = blob_storage.NewBlobStore(db, s.fs)
+		s.store = blob_storage.NewBlobStore(db, s.fs)
+		s.BlobStorage = s.store
 	}
-	removed := 0
-	for batch := range slices.Chunk(rows, snaptype.CaplinMergeLimit) {
-		batchRemoved := 0
-		var pruneErr error
-		err := s.db.Update(ctx, func(tx kv.RwTx) error {
-			storage := blob_storage.NewBlobStore(blobPruneBatchDB{tx: tx}, s.fs)
-			for _, row := range batch {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if row.count == 0 || !hasFiles || row.slot < hotFrom {
-					if err := tx.Delete(kv.BlockRootToKzgCommitments, row.root[:]); err != nil {
-						return err
-					}
-				} else if err := storage.RemoveBlobSidecars(ctx, row.slot, row.root); err != nil {
-					pruneErr = err
-					break
-				}
-				if row.count != 0 {
-					batchRemoved++
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return removed, errors.Join(err, pruneErr)
-		}
-		removed += batchRemoved
-		if pruneErr != nil {
-			return removed, pruneErr
-		}
-	}
-	return removed, nil
-}
-
-type blobPruneBatchDB struct {
-	kv.RwDB
-	tx kv.RwTx
-}
-
-func (db blobPruneBatchDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return blobPruneBatchTx{db.tx}, nil
-}
-
-type blobPruneBatchTx struct{ kv.RwTx }
-
-func (blobPruneBatchTx) Commit() error { return nil }
-func (blobPruneBatchTx) Rollback()     {}
-
-func pruneNodeBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_storage.BlobStorage, from, to uint64, onError func(error)) (int, error) {
-	removed := 0
-	err := db.View(ctx, func(tx kv.Tx) error {
-		for slot := from; slot < to; slot++ {
-			blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
-			if err != nil {
+	return s.db.Update(ctx, func(tx kv.RwTx) error {
+		for _, row := range rows {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			count, err := storage.KzgCommitmentsCount(ctx, blockRoot)
+			if err := s.store.RemoveBlobSidecarsTx(tx, row.slot, row.root); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func pruneNodeBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_storage.BlobStorage, from, to uint64, onError func(error)) error {
+	return db.View(ctx, func(tx kv.Tx) error {
+		for slot := from; slot < to; slot++ {
+			blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 			if err != nil {
 				return err
 			}
@@ -267,15 +282,10 @@ func pruneNodeBlobSidecars(ctx context.Context, db kv.RwDB, storage blob_storage
 					return err
 				}
 				onError(err)
-				continue
-			}
-			if count != 0 {
-				removed++
 			}
 		}
 		return nil
 	})
-	return removed, err
 }
 
 func blobSegmentComplete(ctx context.Context, tx kv.Tx, storage blob_storage.BlobStorage, from, to uint64, checkedTo *uint64, blobCount freezeblocks.BlobCountBySlotFn, reportGap func(from, gap uint64)) (bool, uint64, error) {

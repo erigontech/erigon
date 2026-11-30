@@ -111,7 +111,7 @@ func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks
 		if !found || firstSlot > coveredTo {
 			return result, nil
 		}
-		pruned, err := pruneBeaconBlocksAndWriteProgress(ctx, db, coveredTo+1, coveredTo, snaptype.CaplinMergeLimit)
+		pruned, err := pruneFrozenBeaconBlocks(ctx, db, snapshots, coveredTo+1, coveredTo)
 		if err != nil {
 			return BlockRetireResult{}, err
 		}
@@ -126,7 +126,7 @@ func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks
 	if err := snapshots.OpenFolder(); err != nil {
 		return BlockRetireResult{}, err
 	}
-	pruned, err := pruneBeaconBlocksAndWriteProgress(ctx, db, result.To, result.To-1, snaptype.CaplinMergeLimit)
+	pruned, err := pruneFrozenBeaconBlocks(ctx, db, snapshots, result.To, result.To-1)
 	if err != nil {
 		return BlockRetireResult{}, err
 	}
@@ -145,6 +145,26 @@ func RetireBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks
 	result.Files = len(paths) * 2
 	result.RowsPruned = pruned
 	return result, nil
+}
+
+func pruneFrozenBeaconBlocks(ctx context.Context, db kv.RwDB, snapshots *freezeblocks.CaplinSnapshots, upTo, progress uint64) (int, error) {
+	view := snapshots.View()
+	var ranges [][2]uint64
+	for _, segment := range view.BeaconBlocks() {
+		if from, to := segment.From(), min(segment.To(), upTo); from < to {
+			ranges = append(ranges, [2]uint64{from, to})
+		}
+	}
+	view.Close()
+	total := 0
+	for _, r := range ranges {
+		pruned, err := pruneBeaconBlocksAndWriteProgress(ctx, db, r[0], r[1], progress, snaptype.CaplinMergeLimit)
+		if err != nil {
+			return 0, err
+		}
+		total += pruned
+	}
+	return total, nil
 }
 
 func CaplinBeaconBlocksFirstSlot(tx kv.Tx) (uint64, bool, error) {

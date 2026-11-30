@@ -45,6 +45,8 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
+var errContributionBitsLength = errors.New("contribution aggregation bits have the wrong length")
+
 type seenSyncCommitteeContribution struct {
 	aggregatorIndex   uint64
 	slot              uint64
@@ -186,6 +188,12 @@ func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *ui
 		// [IGNORE] The contribution's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. contribution.slot == current_slot.
 		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(contributionAndProof.Contribution.Slot) {
 			return ErrIgnore
+		}
+
+		// The aggregation bits are a Bitvector[SYNC_COMMITTEE_SIZE // SYNC_COMMITTEE_SUBNET_COUNT]. Gossip decodes them at that
+		// size, but a Beacon API submission can carry any length.
+		if len(aggregationBits) != s.beaconCfg.SyncCommitteeAggregationBitsSize() {
+			return errContributionBitsLength
 		}
 
 		// [REJECT] The contribution has participants -- that is, any(contribution.aggregation_bits).

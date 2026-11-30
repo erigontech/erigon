@@ -26,8 +26,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/urfave/cli/v3"
 
@@ -55,6 +53,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+var errCaplinDuUnknownChain = errors.New("caplin data found but chain is unknown; pass --chain")
 
 func segCommand() *cli.Command {
 	return &cli.Command{
@@ -159,16 +159,24 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	if err := folder.fromCmd(cmd); err != nil {
 		return err
 	}
-	_, unlock, err := lockCaplinDirs(folder.Datadir)
+	dirs, unlock, err := lockCaplinDirs(folder.Datadir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	dirs := datadir.New(folder.Datadir)
 
 	chainName, beaconConfig, err := caplinDuChainConfig(ctx, cmd, dirs)
 	if err != nil {
 		return err
+	}
+	if cmd.IsSet(cliutils.ChainFlag.Name) {
+		storedChain, err := caplinDuChainName(ctx, dirs)
+		if err != nil && !errors.Is(err, errCaplinDuUnknownChain) {
+			return err
+		}
+		if storedChain != "" && storedChain != chainName {
+			return fmt.Errorf("datadir holds chain %s, not %s", storedChain, chainName)
+		}
 	}
 	if beaconConfig == nil {
 		return nil
@@ -180,6 +188,7 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	} else if err != nil {
 		return err
 	}
+	dir.MustExist(dirs.Snap, dirs.Tmp)
 	index := mdbx.New(dbcfg.CaplinDB, log.Root()).Path(dirs.CaplinIndexing).Exclusive(true)
 	probe, err := index.Accede(true).Readonly(true).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 		return kv.TableCfg{kv.BeaconBlocks: {}, kv.CanonicalBlockRoots: {}, kv.HighestFinalized: {}, kv.LastBeaconSnapshot: {}, kv.StatesProcessingProgress: {}}
@@ -206,6 +215,9 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 	probe.Close()
 	writer := cmd.Writer
 	if !needsWrite {
+		if err := mergeCaplinBlocks(ctx, snapshots, dirs, writer); err != nil {
+			return err
+		}
 		return compactCaplinDatabase(ctx, dirs, writer, cmd.Bool("no-compact"), false)
 	}
 	db, err := index.Open(ctx)
@@ -275,21 +287,11 @@ func runCaplinRetire(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 	}
-	for {
-		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
-		if err != nil {
-			return err
-		}
-		if result.From == result.To {
-			break
-		}
-		fmt.Fprintf(writer, "merge blocks %d..%d %d files\n", result.From, result.To, result.Files)
-	}
-	if err := snapshots.RemoveOverlaps(nil); err != nil {
+	if err := mergeCaplinBlocks(ctx, snapshots, dirs, writer); err != nil {
 		return err
 	}
 	if retirementStore != nil {
-		if _, err := antiquary.PrunePublishedBlobSidecars(ctx, db, retirementStore, snapshots); err != nil {
+		if err := antiquary.PrunePublishedBlobSidecars(ctx, db, retirementStore, snapshots); err != nil {
 			return err
 		}
 	}
@@ -519,13 +521,27 @@ func caplinRetireNeedsWrite(ctx context.Context, db kv.RoDB, snapshots *freezebl
 	return needsWrite, nil
 }
 
+func mergeCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, dirs datadir.Dirs, writer io.Writer) error {
+	for {
+		result, err := antiquary.MergeBeaconBlocks(ctx, snapshots, dirs.Tmp, log.Root(), nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		if result.From == result.To {
+			break
+		}
+		fmt.Fprintf(writer, "merge blocks %d..%d %d files\n", result.From, result.To, result.Files)
+	}
+	return snapshots.RemoveOverlaps(nil)
+}
+
 func caplinBlobDataPresent(ctx context.Context, dirs datadir.Dirs) (bool, error) {
 	path := filepath.Join(dirs.CaplinBlobs, "chaindata")
 	if !fileExists(filepath.Join(path, "mdbx.dat")) {
 		return false, nil
 	}
-	db, err := antiquary.OpenCaplinDuIndexDB(ctx, path, log.Root())
-	if err != nil {
+	db, err := datadirreset.OpenCaplinDB(ctx, path, log.Root(), true)
+	if err != nil || db == nil {
 		return false, err
 	}
 	defer db.Close()
@@ -536,11 +552,11 @@ func caplinBlobDataPresent(ctx context.Context, dirs datadir.Dirs) (bool, error)
 			return err
 		}
 		if slices.Contains(names, kv.BlockRootToKzgCommitments) {
-			hasRows, err := caplinDuTableHasRows(tx, kv.BlockRootToKzgCommitments)
+			key, err := kv.FirstKey(tx, kv.BlockRootToKzgCommitments)
 			if err != nil {
 				return err
 			}
-			present = hasRows
+			present = key != nil
 		}
 		return nil
 	})
@@ -552,7 +568,7 @@ func caplinDuCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "du",
 		Usage:       "show Caplin disk usage; reads files and the index without the datadir lock",
-		Description: "Reads local Caplin files, hot stores, the Caplin index, and a manifest when supplied. It does not write the datadir or take its lock.",
+		Description: "Reads local Caplin files, hot stores, the Caplin index, and a manifest when supplied. It opens the Caplin index read-only without taking the Erigon datadir lock.",
 		Flags: []cli.Flag{
 			&chainFlag,
 			&cliutils.DataDirFlag,
@@ -574,7 +590,7 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	indexDB, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
+	indexDB, err := datadirreset.OpenCaplinDB(ctx, dirs.CaplinIndexing, log.Root(), true)
 	if err != nil {
 		return err
 	}
@@ -605,6 +621,12 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if chainName == "" {
+		if result.HasData() {
+			return errCaplinDuUnknownChain
+		}
+		result.Chain = "unknown"
+	}
 	writer := cmd.Writer
 	if cmd.Bool("json") {
 		return antiquary.FormatCaplinDuJSON(writer, result)
@@ -615,35 +637,42 @@ func runCaplinDu(ctx context.Context, cmd *cli.Command) error {
 
 func caplinDuChainConfig(ctx context.Context, cmd *cli.Command, dirs datadir.Dirs) (string, *clparams.BeaconChainConfig, error) {
 	chainName := cmd.String(cliutils.ChainFlag.Name)
-	if !cmd.IsSet(cliutils.ChainFlag.Name) {
-		switch {
-		case fileExists(filepath.Join(dirs.Chaindata, "mdbx.dat")):
-			var err error
-			chainName, err = caplinDuChainName(ctx, dirs)
-			if err != nil {
-				return "", nil, err
-			}
-		case caplinDuDataPresent(ctx, dirs):
-			return "", nil, errors.New("caplin data found but chain is unknown; pass --chain")
-		default:
-			return "unknown", nil, nil
+	explicit := cmd.IsSet(cliutils.ChainFlag.Name)
+	if !explicit {
+		var err error
+		chainName, err = caplinDuChainName(ctx, dirs)
+		if err != nil || chainName == "" {
+			return chainName, nil, err
 		}
 	}
+	var beaconConfig *clparams.BeaconChainConfig
+	var err error
 	if chainName == networkname.Dev {
 		path := filepath.Join(dirs.DataDir, "dev-beacon", "config.yaml")
-		beaconConfig, _, err := clparams.CustomConfig(path)
-		return chainName, &beaconConfig, err
+		var config clparams.BeaconChainConfig
+		config, _, err = clparams.CustomConfig(path)
+		if err == nil {
+			beaconConfig = &config
+		}
+	} else {
+		_, beaconConfig, _, err = clparams.GetConfigsByNetworkName(chainName)
 	}
-	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(chainName)
-	return chainName, beaconConfig, err
+	if explicit && err != nil {
+		return chainName, nil, err
+	}
+	return chainName, beaconConfig, nil
 }
 
 func caplinDuChainName(ctx context.Context, dirs datadir.Dirs) (string, error) {
-	if !fileExists(filepath.Join(dirs.Chaindata, "mdbx.dat")) {
-		return "", errors.New("caplin data found but chain is unknown; pass --chain")
+	if _, err := os.Stat(filepath.Join(dirs.Chaindata, "mdbx.dat")); errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
 	}
 	db, err := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).Accede(true).Readonly(true).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).Open(ctx)
+		WithTableCfg(func(tables kv.TableCfg) kv.TableCfg {
+			return kv.TableCfg{kv.HeaderCanonical: tables[kv.HeaderCanonical], kv.ConfigTable: tables[kv.ConfigTable]}
+		}).Open(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -659,7 +688,7 @@ func caplinDuChainName(ctx context.Context, dirs datadir.Dirs) (string, error) {
 			return err
 		}
 		if cfg == nil || cfg.ChainName == "" {
-			return errors.New("caplin data found but chain is unknown; pass --chain")
+			return errCaplinDuUnknownChain
 		}
 		name = cfg.ChainName
 		return nil
@@ -667,116 +696,13 @@ func caplinDuChainName(ctx context.Context, dirs datadir.Dirs) (string, error) {
 	return name, err
 }
 
-func caplinDuDataPresent(ctx context.Context, dirs datadir.Dirs) bool {
-	for _, prefix := range []string{"", "caplin"} {
-		dir := filepath.Join(dirs.Snap, prefix)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			name = filepath.ToSlash(filepath.Join(prefix, name))
-			info, _, ok := snaptype.ParseFileName("", name)
-			if ok && (info.Ext == ".seg" || info.Ext == ".idx") {
-				if _, ok := snapshotsync.CaplinFileInfo(name, info); ok {
-					return true
-				}
-			}
-		}
-	}
-	if fileExists(filepath.Join(dirs.CaplinIndexing, "mdbx.dat")) {
-		db, err := antiquary.OpenCaplinDuIndexDB(ctx, dirs.CaplinIndexing, log.Root())
-		if err != nil {
-			return true
-		}
-		if db == nil {
-			return false
-		}
-		defer db.Close()
-		var present bool
-		if err := db.View(ctx, func(tx kv.Tx) error {
-			names, err := tx.ListTables()
-			if err != nil {
-				return err
-			}
-			for _, name := range names {
-				hasRows, err := caplinDuTableHasRows(tx, name)
-				if err != nil {
-					return err
-				}
-				if hasRows {
-					present = true
-					break
-				}
-			}
-			return nil
-		}); err != nil {
-			return true
-		}
-		return present
-	}
-	for _, root := range []string{dirs.CaplinBlobs, dirs.CaplinColumnData} {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			bucket, err := strconv.ParseUint(entry.Name(), 10, 64)
-			if err != nil || strconv.FormatUint(bucket, 10) != entry.Name() {
-				continue
-			}
-			if caplinDuCompletedFiles(filepath.Join(root, entry.Name())) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func caplinDuTableHasRows(tx kv.Tx, name string) (bool, error) {
-	key, err := kv.FirstKey(tx, name)
-	return key != nil, err
-}
-
-func caplinDuCompletedFiles(root string) bool {
-	found := false
-	err := fs.WalkDir(os.DirFS(root), ".", func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasPrefix(filepath.Ext(entry.Name()), ".torrent") {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
-			found = true
-			return fs.SkipAll
-		}
-		return nil
-	})
-	return err == nil && found
+func lockCaplinDirs(path string) (datadir.Dirs, func(), error) {
+	dirs := datadir.Open(path)
+	unlock, err := dirs.TryFlock()
+	return dirs, unlock, err
 }
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
-}
-
-func lockCaplinDirs(path string) (datadir.Dirs, func(), error) {
-	dirs := datadir.Open(path)
-	unlock, err := dirs.TryFlock()
-	return dirs, unlock, err
 }

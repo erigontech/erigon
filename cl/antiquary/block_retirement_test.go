@@ -44,7 +44,7 @@ func TestPruneBeaconBlocksCountsEveryBatch(t *testing.T) {
 		}
 		return nil
 	}))
-	pruned, err := pruneBeaconBlocksAndWriteProgress(t.Context(), db, 3, 2, 2)
+	pruned, err := pruneBeaconBlocksAndWriteProgress(t.Context(), db, 0, 3, 2, 2)
 	require.NoError(t, err)
 	require.Equal(t, 3, pruned)
 }
