@@ -1232,10 +1232,12 @@ func New(
 				if len(roots) == 0 {
 					return nil, fmt.Errorf("snapshot trust roots %q name no root", trustSpec)
 				}
-				// A did:scid root names a log, not a key. Until something
-				// can fetch that log, refuse at startup rather than start
-				// and turn every peer away one by one.
-				resolved, rerr := snapshotauth.ResolveTrustRoots(roots, nil)
+				// A did:scid root names a log, not a key. Resolving it
+				// needs that log; refuse at startup when it cannot be
+				// had, rather than start and turn every peer away one
+				// by one.
+				resolved, rerr := snapshotauth.ResolveTrustRoots(roots,
+					identityLogResolver(config.Snapshot.IdentityLogDir))
 				if rerr != nil {
 					return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
 				}
@@ -2968,4 +2970,14 @@ func apisForNamespaces(apis []rpc.API, namespaces []string) []rpc.API {
 		}
 	}
 	return out
+}
+
+// identityLogResolver reads trust-root logs an operator supplied. Nil
+// when none were, so a did:scid root fails loudly instead of resolving
+// to nothing.
+func identityLogResolver(dir string) snapshotauth.LogResolver {
+	if dir == "" {
+		return nil
+	}
+	return snapshotauth.DirLogResolver(dir)
 }

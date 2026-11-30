@@ -402,6 +402,12 @@ var (
 		Value: "",
 	}
 
+	SnapshotIdentityLogs = cli.StringFlag{
+		Name:  "snapshot.identity-logs",
+		Usage: "Directory of identity logs this node was given rather than fetched, one file per identity named <scid>.json. Needed to resolve a did:scid trust root offline.",
+		Value: "",
+	}
+
 	SnapshotTrustRoots = cli.StringFlag{
 		Name:  "snapshot.trust-roots",
 		Usage: "Trust roots the consumer UCAN gate verifies peer V2 manifests against: a comma-separated list of enr:/did:key:/33-byte-hex-pubkey roots. Empty uses the binary's per-chain default, and a node with neither refuses to start; \"any\" disables credential checks, leaving the quorum open to sybils.",
@@ -2109,6 +2115,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.BlockAlignedBoundaries = ctx.Bool(SnapBlockAlignedBoundariesFlag.Name)
 	cfg.Snapshot.DelegationPath = ctx.String(SnapshotDelegationPath.Name)
 	cfg.Snapshot.IdentityBackupDir = ctx.String(SnapshotIdentityBackup.Name)
+	cfg.Snapshot.IdentityLogDir = ctx.String(SnapshotIdentityLogs.Name)
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
 	cfg.Snapshot.QuorumFloor = ctx.Int(SnapshotQuorumFlag.Name)
 	cfg.Snapshot.AdoptionPolicy = ctx.String(SnapshotAdoptionPolicyFlag.Name)

@@ -228,6 +228,12 @@ type BlocksFreezing struct {
 	// disposable as the datadir.
 	IdentityBackupDir string
 
+	// IdentityLogDir is where the node looks for identity logs it was
+	// given rather than fetched (--snapshot.identity-logs), one file per
+	// identity named <scid>.json. A did:scid trust root needs its log
+	// before the node can tell which keys speak for it.
+	IdentityLogDir string
+
 	// TrustRoots is the operator override for the consumer-side UCAN
 	// trust gate (--snapshot.trust-roots): a comma-separated list of
 	// enr:/did:key:/hex-pubkey roots. Empty → use the compiled-in
