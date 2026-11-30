@@ -102,7 +102,7 @@ func (reqGen *requestGenerator) DebugAccountAt(blockHash common.Hash, txIndex ui
 	}
 
 	if b.Error != nil {
-		return nil, fmt.Errorf("failed to get account: rpc failed: %w", b.Error)
+		return nil, fmt.Errorf("failed to get account: rpc failed: %w", *b.Error)
 	}
 
 	return &b.Result, nil
