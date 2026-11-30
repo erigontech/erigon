@@ -45,10 +45,11 @@ const mdbxWannaRecovery = mdbx.Errno(-30419)
 var rootCmd = &cobra.Command{
 	Use:   "integration",
 	Short: "long and heavy integration tests for Erigon",
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if chaindata == "" {
 			chaindata = filepath.Join(datadirCli, "chaindata")
 		}
+		return utils.CheckCommitmentV3Env()
 	},
 }
 
