@@ -1217,7 +1217,7 @@ func newTemporalDB(ctx context.Context, db kv.RwDB, logger log.Logger) (kv.Tempo
 		return nil, err
 	}
 	aggOpts := dbstate.New(dirs).Logger(logger).WithErigonDBSettings(erigonDBSettings)
-	if reset || skipFilesDBGapCheck {
+	if reset || (commitmentRebuildOpen && statecfg.ExperimentalCommitmentV3) {
 		aggOpts = aggOpts.SkipFilesDBGapCheck()
 	}
 	agg := aggOpts.MustOpen(ctx)
@@ -1232,7 +1232,7 @@ func checkCommitmentTrieMatchesFiles() error {
 	cfg := statecfg.Schema.CommitmentDomain
 	if cfg.CommitmentV3Records != statecfg.ExperimentalCommitmentV3 {
 		if statecfg.ExperimentalCommitmentV3 {
-			return errors.New("commitment domain files are legacy and ERIGON_COMMITMENT_V3=true; run `integration commitment convert --v3` first")
+			return errors.New("commitment v3 is enabled, but the datadir holds legacy commitment: convert it with `integration commitment convert --v3` first, or set ERIGON_COMMITMENT_V3=false to keep the legacy trie")
 		}
 		return errors.New("commitment domain files are v3 and ERIGON_COMMITMENT_V3 is off; set ERIGON_COMMITMENT_V3=true")
 	}
