@@ -315,6 +315,38 @@ func TestEmbeddedStorage11(t *testing.T) {
 	require.NotEmpty(t, hb.rootHash())
 }
 
+func TestHashCollectorEmbeddedBranch(t *testing.T) {
+	hexKeys := [][]byte{{1, 0, 16}, {1, 1, 16}, {2, 0, 16}, {2, 1, 16}}
+	// A 31-byte branch is embedded. At 32 bytes its parent uses a hash reference.
+	values := []rlp.RlpSerializableBytes{{1}, bytes.Repeat([]byte{1}, 8), {1}, bytes.Repeat([]byte{1}, 9)}
+
+	var branchRoots [][]byte
+	var childMask uint16
+	var childHashes []byte
+	collect := func(prefix []byte, _, _, hasHash uint16, hashes, rootHash []byte) error {
+		if len(prefix) == 0 {
+			childMask = hasHash
+			childHashes = bytes.Clone(hashes)
+		} else {
+			branchRoots = append(branchRoots, bytes.Clone(rootHash))
+		}
+		return nil
+	}
+	genStructStepsOver(t, NewHashBuilder(false), retainNone, collect, hexKeys, func(i int) GenStructStepData {
+		return &GenStructStepLeafData{Value: values[i]}
+	}, nil)
+
+	require.Len(t, branchRoots, 2)
+	for i, root := range branchRoots {
+		branch := &FullNode{}
+		branch.Children[0] = NewShortNode([]byte{16}, ValueNode(values[2*i]))
+		branch.Children[1] = NewShortNode([]byte{16}, ValueNode(values[2*i+1]))
+		require.Equal(t, NewInMemoryTrie(branch).Root(), root)
+	}
+	require.Equal(t, uint16(1<<2), childMask)
+	require.Equal(t, branchRoots[1], childHashes)
+}
+
 func TestAccountsOnly(t *testing.T) {
 	keys := []struct {
 		k []byte

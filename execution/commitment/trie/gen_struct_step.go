@@ -39,6 +39,7 @@ type structInfoReceiver interface {
 	branchHash(set uint16) error
 	hash(hash []byte) error
 	topHash() []byte
+	rootHash() common.Hash
 	topHashes(prefix []byte, branches, children uint16) []byte
 	printTopHashes(prefix []byte, branches, children uint16)
 }
@@ -229,19 +230,6 @@ func GenStructStep(
 
 		// Close the immediately encompassing prefix group, if needed
 		if len(succ) > 0 || precExists {
-			if maxLen > 0 {
-				if trace {
-					fmt.Printf("Branch before: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
-				}
-				hasHash[maxLen-1] |= 1 << curr[maxLen-1]
-				if hasTree[maxLen] != 0 {
-					hasTree[maxLen-1] |= 1 << curr[maxLen-1]
-				}
-				if trace {
-					fmt.Printf("Branch: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
-				}
-			}
-
 			if trace {
 				e.printTopHashes(curr[:maxLen], 0, groups[maxLen])
 			}
@@ -254,12 +242,27 @@ func GenStructStep(
 					return nil, nil, nil, err
 				}
 			}
+			if maxLen > 0 {
+				if trace {
+					fmt.Printf("Branch before: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
+				}
+				if len(e.topHash()) == hashStackStride {
+					hasHash[maxLen-1] |= 1 << curr[maxLen-1]
+				}
+				if hasTree[maxLen] != 0 {
+					hasTree[maxLen-1] |= 1 << curr[maxLen-1]
+				}
+				if trace {
+					fmt.Printf("Branch: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
+				}
+			}
 		}
 		if h != nil {
 			send := maxLen == 0 && (hasTree[maxLen] != 0 || hasHash[maxLen] != 0) // account.root - store only if have useful info
 			send = send || (maxLen == 1 && groups[maxLen] != 0)                   // first level of trie_account - store in any case
 			if send {
-				if err := h(curr[:maxLen], groups[maxLen], hasTree[maxLen], hasHash[maxLen], usefulHashes, e.topHash()[1:]); err != nil {
+				rootHash := e.rootHash()
+				if err := h(curr[:maxLen], groups[maxLen], hasTree[maxLen], hasHash[maxLen], usefulHashes, rootHash[:]); err != nil {
 					return nil, nil, nil, err
 				}
 			}
