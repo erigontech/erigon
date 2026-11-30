@@ -514,13 +514,14 @@ func (api *BaseAPI) canonicalHeaderByNumber(ctx context.Context, tx kv.Getter, n
 	return api.headerByHashAndNumber(ctx, tx, hash, number)
 }
 
-// canonicalHeaderByNumberOrHash resolves the selector and header through tx.
-// It never selects an overlay, so callers can keep dependent reads on one view.
+// canonicalHeaderByNumberOrHash resolves the selector and header through tx and
+// rejects a block that tx has not executed yet. It never selects an overlay, so
+// callers can keep dependent reads on one view.
 func (api *BaseAPI) canonicalHeaderByNumberOrHash(ctx context.Context, tx kv.Tx, blockNrOrHash rpc.BlockNumberOrHash) (*types.Header, bool, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		return nil, false, nil
 	}
-	blockNum, hash, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNum, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1352,7 +1353,7 @@ func NewEthAPI(base *BaseAPI, db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPo
 
 // newRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation
 func newRPCPendingTransaction(txn types.Transaction) *ethapi.RPCTransaction {
-	return ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil)
+	return ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil, nil, 0)
 }
 
 // newRPCRawTransactionFromBlockIndex returns the bytes of a transaction given a block and a transaction index.

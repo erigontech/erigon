@@ -27,7 +27,9 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"time"
 
+	"github.com/dlclark/regexp2/v2"
 	"github.com/dop251/goja"
 	"github.com/holiman/uint256"
 
@@ -53,11 +55,28 @@ func init() {
 		panic(err)
 	}
 	tracers.RegisterLookup(true, newJsTracer)
+	// goja runs some patterns on regexp2, whose matches ignore Interrupt and by default never time out.
+	// A pattern takes the timeout when it is compiled, so the timeout is set first.
+	regexp2.DefaultMatchTimeout = regexpMatchTimeout
+	bigIntProgram = goja.MustCompile("bigInt", bigIntegerJS, false)
 }
 
-// bigIntProgram is compiled once and the exported function mostly invoked to convert
-// hex strings into big ints.
-var bigIntProgram = goja.MustCompile("bigInt", bigIntegerJS, false)
+// regexpMatchTimeout bounds, to about one second, how long a trace can run past its deadline inside one
+// regexp2 match: regexp2 has no per-match cancel, adds its clock period to the deadline and checks it
+// from time to time, so it cannot use the deadline of each trace.
+const regexpMatchTimeout = time.Second
+
+// bigIntProgram converts hex strings into big ints. Only init compiles it, after it sets the regexp2 timeout.
+var bigIntProgram *goja.Program
+
+// maxCallStackSize leaves room for a tracer that walks the call tree through a native callback
+// such as Array.map, which uses two frames per EVM call frame (up to 1024 when the 63/64 gas rule
+// does not apply), and stops runaway recursion before it exhausts memory or the Go stack.
+// Recursion through JS getters costs more than quadratic time in goja, so a much larger limit makes
+// such a tracer run for seconds.
+const maxCallStackSize = 4096
+
+var errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
 
 type (
 	toBigFn   = func(vm *goja.Runtime, val string) (goja.Value, error)
@@ -141,18 +160,15 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 		code = c
 	}
 	vm := goja.New()
+	vm.SetMaxCallStackSize(maxCallStackSize)
+	defer func() {
+		if r := recover(); r != nil {
+			tracer, err = nil, uncatchableError(r)
+		}
+		err = describeStackOverflow(err)
+	}()
 	if ctx != nil && ctx.Ctx != nil {
 		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
-		// A timeout inside a JS getter reaches Go as a panic from Object.Get.
-		defer func() {
-			if r := recover(); r != nil {
-				interrupted, ok := r.(*goja.InterruptedError)
-				if !ok {
-					panic(r)
-				}
-				tracer, err = nil, interrupted
-			}
-		}()
 	}
 	// By default field names are exported to JS as is, i.e. capitalized.
 	vm.SetFieldNameMapper(goja.UncapFieldNameMapper())
@@ -324,6 +340,10 @@ func (t *jsTracer) onStart(from accounts.Address, to accounts.Address, create bo
 	t.ctx["from"] = t.vm.ToValue(fromValue[:])
 	toValue := to.Value()
 	t.ctx["to"] = t.vm.ToValue(toValue[:])
+	// goja turns a nil slice into null, which the buffer helpers reject; an empty call has an empty buffer.
+	if input == nil {
+		input = []byte{}
+	}
 	t.ctx["input"] = t.vm.ToValue(input)
 	if gas.State != 0 {
 		t.ctx["stateGas"] = t.vm.ToValue(gas.State)
@@ -376,7 +396,7 @@ func (t *jsTracer) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdG
 
 // onEnd is called after the call finishes to finalize the tracing.
 func (t *jsTracer) onEnd(output []byte, err error) {
-	t.ctx["output"] = t.vm.ToValue(bytes.Clone(output))
+	t.ctx["output"] = t.vm.ToValue(append([]byte{}, output...))
 	if err != nil {
 		t.ctx["error"] = t.vm.ToValue(err.Error())
 	}
@@ -442,11 +462,37 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, wrapError("result", err)
 	}
-	encoded, err := json.Marshal(res)
+	encoded, err := marshalResult(t.vm, res)
 	if err != nil {
 		return nil, err
 	}
 	return json.RawMessage(encoded), t.err
+}
+
+func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			encoded, err = nil, wrapError("result", uncatchableError(r))
+		}
+	}()
+	if !goja.IsString(res) && !goja.IsBigInt(res) {
+		return json.Marshal(res)
+	}
+	// A string or BigInt is stringified as the "" property of an object without a prototype, as
+	// JSON.stringify does: a string keeps its UTF-16 code units and runs no toJSON hook, and a BigInt
+	// hook gets the key "". json.Marshal does not encode a long concatenated string as a string.
+	holder := vm.CreateObject(nil)
+	if err := holder.Set("", res); err != nil {
+		return nil, err
+	}
+	encoded, err = json.Marshal(holder)
+	if err != nil {
+		return nil, err
+	}
+	if string(encoded) == "{}" { // a toJSON hook returned undefined, a Symbol or a function
+		return json.Marshal(goja.Undefined())
+	}
+	return encoded[len(`{"":`) : len(encoded)-1], nil
 }
 
 // Stop terminates execution of the tracer at the first opportune moment.
@@ -462,7 +508,26 @@ func (t *jsTracer) onError(context string, err error) {
 }
 
 func wrapError(context string, err error) error {
-	return fmt.Errorf("%w    in server-side tracer function '%v'", err, context)
+	return fmt.Errorf("%w    in server-side tracer function '%v'", describeStackOverflow(err), context)
+}
+
+// uncatchableError returns the goja error that vm.Try does not catch and that reaches Go as a panic,
+// for instance from Object.Get or Object.MarshalJSON. It re-panics on any other value.
+func uncatchableError(r any) error {
+	switch err := r.(type) {
+	case *goja.InterruptedError, *goja.StackOverflowError:
+		return err.(error)
+	default:
+		panic(r)
+	}
+}
+
+// describeStackOverflow replaces goja's StackOverflowError, whose message is "<nil>".
+func describeStackOverflow(err error) error {
+	if _, ok := errors.AsType[*goja.StackOverflowError](err); ok {
+		return errStackOverflow
+	}
+	return err
 }
 
 // setBuiltinFunctions injects Go functions which are available to tracers into the environment.
@@ -580,7 +645,6 @@ func (t *jsTracer) setBuiltinFunctions() {
 // suitable for JS consumption.
 func (t *jsTracer) setTypeConverters() error {
 	// Inject bigint logic.
-	// TODO: To be replaced after goja adds support for native JS bigint.
 	toBigCode, err := t.vm.RunProgram(bigIntProgram)
 	if err != nil {
 		return err
