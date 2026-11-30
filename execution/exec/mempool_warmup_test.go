@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -662,29 +663,30 @@ func TestMempoolWarmupSharesBranchKeyBudget(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
+	const free, candidates = 2 * mempoolWarmupWorkers, 3
 	walked := mapset.NewSet[string]()
-	for i := range mempoolWarmupMaxBranchKeys - 1 {
-		walked.Add(string(rune(i)))
+	for i := range mempoolWarmupMaxBranchKeys - free {
+		walked.Add(strconv.Itoa(i))
 	}
-	first := &mempoolWarmupStats{branchKeys: make(map[string]struct{})}
-	second := &mempoolWarmupStats{branchKeys: make(map[string]struct{})}
-	from := common.Address{19: 1}
-	to := common.Address{18: 1}
-	for _, worker := range []struct {
-		address common.Address
-		stats   *mempoolWarmupStats
-	}{{from, first}, {to, second}} {
+	var workers [mempoolWarmupWorkers]mempoolWarmupStats
+	for w := range workers {
+		workers[w].branchKeys = make(map[string]struct{})
 		getter := &mempoolWarmupGetter{
 			StateGetter:  readAheadGetter(tx, nil, false),
 			ctx:          ctx,
-			stats:        worker.stats,
+			stats:        &workers[w],
 			seenBranches: walked,
 		}
-		_, _, err := getter.GetLatest(kv.AccountsDomain, worker.address[:], kv.GetLatestOptions{})
-		require.NoError(t, err)
+		for c := range candidates {
+			address := common.Address{17: byte(w + 1), 18: byte(c + 1)}
+			_, _, err := getter.GetLatest(kv.AccountsDomain, address[:], kv.GetLatestOptions{})
+			require.NoError(t, err)
+		}
+		require.Len(t, workers[w].branchKeys, free/mempoolWarmupWorkers, "a worker must queue only its share of the free budget")
 	}
-
-	require.NoError(t, walkMempoolV3Branches(ctx, tx, first, walked))
-	require.NoError(t, walkMempoolV3Branches(ctx, tx, second, walked))
-	require.LessOrEqual(t, walked.Cardinality(), mempoolWarmupMaxBranchKeys)
+	for w := range workers {
+		require.NoError(t, walkMempoolV3Branches(ctx, tx, &workers[w], walked))
+		require.Equal(t, uint64(free/mempoolWarmupWorkers), workers[w].branchKeysWalked)
+	}
+	require.Equal(t, mempoolWarmupMaxBranchKeys, walked.Cardinality())
 }
