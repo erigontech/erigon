@@ -221,26 +221,10 @@ func normalizeCheckpointURL(uri string) string {
 
 // cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.
 func cycleDetectVersion(header string) (clparams.StateVersion, bool) {
-	switch strings.ToLower(header) {
-	case "phase0":
-		return clparams.Phase0Version, true
-	case "altair":
-		return clparams.AltairVersion, true
-	case "bellatrix":
-		return clparams.BellatrixVersion, true
-	case "capella":
-		return clparams.CapellaVersion, true
-	case "deneb":
-		return clparams.DenebVersion, true
-	case "electra":
-		return clparams.ElectraVersion, true
-	case "fulu":
-		return clparams.FuluVersion, true
-	case "gloas", "glamsterdam":
+	name := strings.ToLower(header)
+	if name == "glamsterdam" {
 		return clparams.GloasVersion, true
-	case "heze":
-		return clparams.HezeVersion, true
-	default:
-		return 0, false
 	}
+	version, err := clparams.StringToClVersion(name)
+	return version, err == nil
 }

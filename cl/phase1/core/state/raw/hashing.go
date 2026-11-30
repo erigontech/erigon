@@ -71,13 +71,7 @@ func (b *BeaconState) HashSSZ() (out [32]byte, err error) {
 	return
 }
 
-var gloasStateActiveFields = func() []bool {
-	active := make([]bool, StateLeafSizeGloas)
-	for i := range active {
-		active[i] = true
-	}
-	return active
-}()
+var gloasStateActiveFields = slices.Repeat([]bool{true}, StateLeafSizeGloas)
 
 // hezeStateActiveFields marks the leaves removed in Heze as gaps.
 var hezeStateActiveFields = func() []bool {

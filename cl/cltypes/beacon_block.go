@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -631,8 +631,14 @@ func (b *BeaconBody) hashSSZGloas() ([32]byte, error) {
 	return merkle_tree.ProgressiveContainerRoot(b.activeFields(), schema...)
 }
 
+var gloasBodyActiveFields = slices.Repeat([]bool{true}, 13)
+
 // hezeBodyActiveFields marks the eth1_data and deposits slots removed in Heze as gaps.
-var hezeBodyActiveFields = []bool{true, false, true, true, true, true, false, true, true, true, true, true, true}
+var hezeBodyActiveFields = func() []bool {
+	active := slices.Clone(gloasBodyActiveFields)
+	active[1], active[6] = false, false
+	return active
+}()
 
 func (b *BeaconBody) activeFields() []bool {
 	if b.Version >= clparams.HezeVersion {
@@ -640,8 +646,6 @@ func (b *BeaconBody) activeFields() []bool {
 	}
 	return gloasBodyActiveFields
 }
-
-var gloasBodyActiveFields = []bool{true, true, true, true, true, true, true, true, true, true, true, true, true}
 
 func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 	proposerSlashings, err := b.ProposerSlashings.HashSSZProgressive(nil)
@@ -676,36 +680,13 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var s []any
 	if b.Version >= clparams.HezeVersion {
-		return []any{
-			b.RandaoReveal[:],
-			b.Graffiti[:],
-			proposerSlashings[:],
-			attesterSlashings[:],
-			attestations[:],
-			voluntaryExits[:],
-			b.SyncAggregate,
-			executionChanges[:],
-			b.SignedExecutionPayloadBid,
-			payloadAttestations[:],
-			b.ParentExecutionRequests,
-		}, nil
+		s = []any{b.RandaoReveal[:], b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], voluntaryExits[:]}
+	} else {
+		s = []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], deposits[:], voluntaryExits[:]}
 	}
-	return []any{
-		b.RandaoReveal[:],
-		b.Eth1Data,
-		b.Graffiti[:],
-		proposerSlashings[:],
-		attesterSlashings[:],
-		attestations[:],
-		deposits[:],
-		voluntaryExits[:],
-		b.SyncAggregate,
-		executionChanges[:],
-		b.SignedExecutionPayloadBid,
-		payloadAttestations[:],
-		b.ParentExecutionRequests,
-	}, nil
+	return append(s, b.SyncAggregate, executionChanges[:], b.SignedExecutionPayloadBid, payloadAttestations[:], b.ParentExecutionRequests), nil
 }
 
 func (b *BeaconBody) getSchema(storage bool) []any {
@@ -886,21 +867,19 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	isHeze := b.Version >= clparams.HezeVersion
+	emptyEth1Data, emptyDeposits := tmp.Eth1Data, tmp.Deposits
 	if isHeze {
-		var keys map[string]json.RawMessage
-		if err := json.Unmarshal(buf, &keys); err != nil {
-			return err
-		}
-		for key := range keys {
-			// encoding/json matches field names case-insensitively.
-			if strings.EqualFold(key, "eth1_data") || strings.EqualFold(key, "deposits") {
-				return fmt.Errorf("heze beacon body contains removed field %s", key)
-			}
-		}
+		tmp.Eth1Data, tmp.Deposits = nil, nil
 	}
 
 	if err := json.Unmarshal(buf, &tmp); err != nil {
 		return err
+	}
+	if isHeze {
+		if tmp.Eth1Data != nil || tmp.Deposits != nil {
+			return errors.New("heze beacon body contains removed field eth1_data or deposits")
+		}
+		tmp.Eth1Data, tmp.Deposits = emptyEth1Data, emptyDeposits
 	}
 	if err := rejectNullBodyFields("beacon body",
 		requiredBodyField{"eth1 data", !isHeze && tmp.Eth1Data == nil},

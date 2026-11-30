@@ -113,12 +113,7 @@ func TestUpgradeToGloasStateRootMatchesDecodedState(t *testing.T) {
 	require.Equal(t, expected, actual)
 }
 
-func gloasStateForHezeUpgrade(t *testing.T) *CachingBeaconState {
-	t.Helper()
-	return gloasStateForHezeUpgradeWithConfig(t, &clparams.MainnetBeaconConfig)
-}
-
-func gloasStateForHezeUpgradeWithConfig(t *testing.T, cfg *clparams.BeaconChainConfig) *CachingBeaconState {
+func gloasStateForHezeUpgrade(t *testing.T, cfg *clparams.BeaconChainConfig) *CachingBeaconState {
 	t.Helper()
 	s := New(cfg)
 	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
@@ -133,7 +128,7 @@ func gloasStateForHezeUpgradeWithConfig(t *testing.T, cfg *clparams.BeaconChainC
 }
 
 func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
-	s := gloasStateForHezeUpgrade(t)
+	s := gloasStateForHezeUpgrade(t, &clparams.MainnetBeaconConfig)
 	s.SetEth1Data(&cltypes.Eth1Data{DepositCount: 5, BlockHash: common.Hash{1}})
 	require.NoError(t, s.AddEth1DataVote(&cltypes.Eth1Data{DepositCount: 6}))
 	s.SetEth1DepositIndex(7)
@@ -173,7 +168,7 @@ func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
 func TestUpgradeToHezeIgnoresConfiguredInclusionListCommitteeSize(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.InclusionListCommitteeSize = 8
-	s := gloasStateForHezeUpgradeWithConfig(t, &cfg)
+	s := gloasStateForHezeUpgrade(t, &cfg)
 
 	require.NoError(t, s.UpgradeToHeze())
 	encoded, err := s.EncodeSSZ(nil)
@@ -182,7 +177,7 @@ func TestUpgradeToHezeIgnoresConfiguredInclusionListCommitteeSize(t *testing.T) 
 }
 
 func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {
-	s := gloasStateForHezeUpgrade(t)
+	s := gloasStateForHezeUpgrade(t, &clparams.MainnetBeaconConfig)
 	require.Equal(t, s.BeaconConfig().UnsetDepositRequestsStartIndex, s.GetDepositRequestsStartIndex())
 	require.NotEqual(t, s.Eth1DepositIndex(), s.GetDepositRequestsStartIndex())
 

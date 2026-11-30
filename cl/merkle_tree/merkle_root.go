@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"unsafe"
 
 	"github.com/prysmaticlabs/gohashtree"
@@ -142,19 +143,11 @@ func progressiveContainerChunks(activeFields []bool, schema []any) ([][32]byte, 
 }
 
 func ProgressiveContainerRootAll(schema ...any) ([32]byte, error) {
-	activeFields := make([]bool, len(schema))
-	for i := range activeFields {
-		activeFields[i] = true
-	}
-	return ProgressiveContainerRoot(activeFields, schema...)
+	return ProgressiveContainerRoot(slices.Repeat([]bool{true}, len(schema)), schema...)
 }
 
 func ProgressiveContainerProofAll(fieldIndex int, schema ...any) ([][32]byte, error) {
-	activeFields := make([]bool, len(schema))
-	for i := range activeFields {
-		activeFields[i] = true
-	}
-	return ProgressiveContainerProof(activeFields, fieldIndex, schema...)
+	return ProgressiveContainerProof(slices.Repeat([]bool{true}, len(schema)), fieldIndex, schema...)
 }
 
 // ProgressiveContainerProof proves the field at position fieldIndex of activeFields.

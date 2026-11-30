@@ -18,7 +18,6 @@ package cltypes
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -57,7 +56,7 @@ func TestHezeBidSSZ(t *testing.T) {
 	require.Equal(t, root, decodedRoot)
 
 	empty := bid.Copy()
-	empty.InclusionListBits = solid.NewBitVector(16)
+	empty.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 	emptyRoot, err := empty.HashSSZ()
 	require.NoError(t, err)
 	require.NotEqual(t, root, emptyRoot)
@@ -182,11 +181,12 @@ func TestBeaconBodyJSONInclusionListBitsFollowFork(t *testing.T) {
 }
 
 func TestHezeBeaconBodyJSONRejectsRemovedFields(t *testing.T) {
+	eth1 := marshalBodyFields(t, clparams.GloasVersion)["eth1_data"]
 	for name, value := range map[string]any{
-		"eth1_data": map[string]any{"deposit_root": "0x" + strings.Repeat("00", 32), "deposit_count": "9", "block_hash": "0x" + strings.Repeat("00", 32)},
+		"eth1_data": eth1,
 		"deposits":  []any{},
 		"DEPOSITS":  []any{},
-		"Eth1_Data": map[string]any{"deposit_root": "0x" + strings.Repeat("00", 32), "deposit_count": "9", "block_hash": "0x" + strings.Repeat("00", 32)},
+		"Eth1_Data": eth1,
 	} {
 		fields := marshalBodyFields(t, clparams.HezeVersion)
 		fields[name] = value
@@ -305,4 +305,18 @@ func TestSignedBeaconBlockEncodingSizeMatchesEncoding(t *testing.T) {
 			require.Equal(t, len(encoded)-100, blk.Block.EncodingSizeSSZ())
 		})
 	}
+}
+
+func TestBidStrictDecodeRejectsTheOtherForkLayoutWithCommitments(t *testing.T) {
+	heze := newHezeBid(t)
+	heze.BlobKzgCommitments.Append(&KZGCommitment{1})
+	gloas := heze.Copy()
+	gloas.InclusionListBits = nil
+	hezeEncoded, err := heze.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gloasEncoded, err := gloas.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	require.Error(t, new(ExecutionPayloadBid).DecodeSSZStrict(gloasEncoded, int(clparams.HezeVersion)))
+	require.Error(t, new(ExecutionPayloadBid).DecodeSSZStrict(hezeEncoded, int(clparams.GloasVersion)))
 }

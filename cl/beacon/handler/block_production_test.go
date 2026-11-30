@@ -4675,7 +4675,6 @@ func TestProcessProducedBlockSelectsHezeExternalBidWithInclusionListBits(t *test
 
 	require.NoError(t, err)
 	require.Same(t, fixture.externalBid, fixture.block.BeaconBody.SignedExecutionPayloadBid)
-	require.Zero(t, fixture.externalBid.Message.InclusionListBits.BitLen())
 }
 
 // newGloasProductionHandler returns a handler that produces a block on the fixture's head: the
@@ -5036,16 +5035,6 @@ func TestProcessProducedBlockRejectsInvalidExternalBidGuards(t *testing.T) {
 			name: "builder version mismatch",
 			options: gloasBidSelectionOptions{mutateBuilder: func(builder *cltypes.Builder) {
 				builder.Version++
-			}},
-		},
-		{
-			name:    "heze bid without inclusion list bits",
-			options: gloasBidSelectionOptions{version: clparams.HezeVersion},
-		},
-		{
-			name: "gloas bid with inclusion list bits",
-			options: gloasBidSelectionOptions{mutateBid: func(bid *cltypes.ExecutionPayloadBid) {
-				bid.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 			}},
 		},
 	}

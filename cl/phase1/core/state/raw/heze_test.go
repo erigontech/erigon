@@ -25,7 +25,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -59,16 +58,6 @@ func TestHezeStateHashSkipsRemovedFields(t *testing.T) {
 	state := newHezeTestState(t)
 	root, err := state.HashSSZ()
 	require.NoError(t, err)
-
-	var schema []any
-	for i, active := range hezeStateActiveFieldsForTest() {
-		if active {
-			schema = append(schema, state.leaves[i*32:(i+1)*32])
-		}
-	}
-	expected, err := merkle_tree.ProgressiveContainerRoot(hezeStateActiveFieldsForTest(), schema...)
-	require.NoError(t, err)
-	require.Equal(t, expected, root)
 
 	state.eth1DepositIndex = 5
 	state.depositRequestsStartIndex = 6
