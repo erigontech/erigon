@@ -210,10 +210,14 @@ func (s *BlobRetirementStore) checkPublishedRow(ctx context.Context, snapshots *
 	mismatch := fmt.Errorf("frozen blob segment holds %d of %d sidecars of block %x at slot %d", len(sidecars), row.count, row.root, row.slot)
 	if len(sidecars) == int(row.count) {
 		mismatch = nil
-		for _, sidecar := range sidecars {
+		for i, sidecar := range sidecars {
 			root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
 			if err != nil {
 				return err
+			}
+			if sidecar.Index != uint64(i) {
+				mismatch = fmt.Errorf("frozen blob segment holds sidecar index %d at position %d of block %x at slot %d", sidecar.Index, i, row.root, row.slot)
+				break
 			}
 			if root != row.root {
 				mismatch = fmt.Errorf("frozen blob segment holds sidecars of block %x at slot %d, want %x", root, row.slot, row.root)
