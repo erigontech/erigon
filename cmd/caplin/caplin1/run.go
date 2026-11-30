@@ -302,10 +302,10 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	go func() {
+	go func(ctx context.Context) {
 		<-ctx.Done()
 		closeDBs()
-	}()
+	}(ctx)
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers
