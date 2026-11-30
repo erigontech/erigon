@@ -838,6 +838,18 @@ func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types
 	return e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
 }
 
+func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
+	chainReader protocolrules.ChainReader, syscall protocolrules.SystemCall, call protocolrules.Call, logger log.Logger,
+) (*types.Block, types.FlatRequests, error) {
+	// GenerateChain uses FinalizeAndAssemble; InsertChain uses Finalize. Keep the
+	// 0xff write on both paths so the produced block's state root matches.
+	if _, err := syscall(e.contract, e.writeData); err != nil {
+		return nil, nil, err
+	}
+	return e.Engine.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
+}
+
 // TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when
 // trace_block takes the parallel path, the reward system call must still see
 // storage written by user transactions in the block, not the pre-block value
@@ -915,4 +927,76 @@ func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
 	require.Len(t, engine.result, 32)
 	require.Equal(t, common.BytesToHash([]byte{0x02}), common.BytesToHash(engine.result),
 		"reward syscall must read the last user-tx value, not the insert-time reward write")
+}
+
+// TestCallBlockRewardSeesBlockOverrideTimestamp pins that reward syscalls that
+// depend on overridden tx writes stay on the sequential path. Parallel history
+// would still hold the canonical TIMESTAMP values.
+func TestCallBlockRewardSeesBlockOverrideTimestamp(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de1")
+	// Non-empty calldata → SSTORE(0, TIMESTAMP). Empty calldata → return SLOAD(0).
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 10, byte(vm.JUMPI),
+		byte(vm.TIMESTAMP),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 10
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for i := 0; i < 2; i++ {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					Data:     []byte{0x01},
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+	canonicalTime := block.Time()
+	overrideTime := canonicalTime + 12345
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(overrideTime)},
+	})
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideTime)), common.BytesToHash(engine.result),
+		"reward syscall must see TIMESTAMP from BlockOverrides, not the canonical header time %d", canonicalTime)
 }

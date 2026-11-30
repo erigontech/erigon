@@ -823,7 +823,13 @@ func (api *TraceAPIImpl) callBlock(
 	var traces []*TraceCallResult
 	cmErr := errNoReplayReadTx
 	usedParallel := false
-	if isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks {
+	// Parallel workers read canonical history. BlockOverrides only reshape the
+	// EVM context, so a reward syscall that depends on overridden tx writes
+	// (for example TIMESTAMP) would see the wrong storage. Stay sequential when
+	// a reward callback and block overrides are both present.
+	hasBlockOverrides := traceConfig != nil && traceConfig.BlockOverrides != nil
+	canParallel := isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks
+	if canParallel && !(withSyscall != nil && hasBlockOverrides) {
 		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
 		usedParallel = cmErr == nil
 	}
@@ -868,27 +874,40 @@ func (api *TraceAPIImpl) callBlock(
 	getHash := protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
 		return api._blockReader.Header(ctx, dbtx, hash, number)
 	})
+	// Parallel path: reward/finalize may need post-tx history. Allocate that
+	// IBS only on the first syscall. Ethash and post-Merge CalculateRewards
+	// often never call syscall, so eager allocation would be wasted on every
+	// mainnet trace_block (issue #26963).
 	syscallIbs := ibs
-	// Only allocate the block-end history IBS when a reward/finalize syscall
-	// will run. trace_replayBlockTransactions passes nil and must not pay for
-	// an unused journal / version map (issue #26963).
-	if usedParallel && withSyscall != nil {
-		// History at baseTxNum+len(txs) is the block-end txNum: after all user
-		// txs, before the reward call's own writes.
-		syscallIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
-		defer syscallIbs.Close()
-		syscallIbs.SetTxContext(block.NumberU64(), len(txs))
-	}
+	var parallelRewardIbs *state.IntraBlockState
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		ret, err := protocol.SysCallContract(contract, data, cfg, syscallIbs, header, engine, false /* constCall */, vm.Config{}, getHash)
+		ibsForCall := syscallIbs
+		if usedParallel {
+			if parallelRewardIbs == nil {
+				// History at baseTxNum+len(txs) is the block-end txNum: after all
+				// user txs, before the reward call's own writes.
+				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
+				parallelRewardIbs.SetTxContext(block.NumberU64(), len(txs))
+			}
+			ibsForCall = parallelRewardIbs
+		}
+		ret, err := protocol.SysCallContract(contract, data, cfg, ibsForCall, header, engine, false /* constCall */, vm.Config{}, getHash)
 		return ret, err
 	}
 
 	if withSyscall != nil {
-		if err := withSyscall(syscall); err != nil {
+		err := withSyscall(syscall)
+		if parallelRewardIbs != nil {
+			defer parallelRewardIbs.Close()
+		}
+		if err != nil {
 			return nil, nil, err
 		}
-		if err := syscallIbs.StateReadError(); err != nil {
+		checkIbs := syscallIbs
+		if parallelRewardIbs != nil {
+			checkIbs = parallelRewardIbs
+		}
+		if err := checkIbs.StateReadError(); err != nil {
 			return nil, nil, err
 		}
 	}
