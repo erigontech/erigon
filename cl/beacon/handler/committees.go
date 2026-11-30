@@ -155,6 +155,13 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 
 		return newBeaconResponse(resp).WithFinalized(isFinalized).WithOptimistic(isOptimistic), nil
 	}
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return nil, err
+	}
+	if canonicalRoot != blockRoot {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
+	}
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)

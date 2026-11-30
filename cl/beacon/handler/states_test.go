@@ -906,6 +906,32 @@ func TestGetCommitteesMissingRandaoMixReturns404(t *testing.T) {
 	require.Contains(t, response.Message, "randao mix")
 }
 
+func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	epoch := post.Slot()/h.beaconChainCfg.SlotsPerEpoch - 1
+	request := func(stateID string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", stateID, epoch)
+		h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		return rec
+	}
+	canonical := request(fmt.Sprint(post.Slot()))
+	require.Equal(t, http.StatusOK, canonical.Code, canonical.Body.String())
+
+	side := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
+		Slot:       post.Slot(),
+		ParentRoot: common.Hash{0x01},
+		Root:       common.Hash{0x02},
+		BodyRoot:   common.Hash{0x03},
+	}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, side, false)
+	}))
+	rec := request(side.Header.Root.Hex())
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+}
+
 func TestGetCommitteesMalformedRandaoMixReturns500(t *testing.T) {
 	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = post.Slot() + 1
