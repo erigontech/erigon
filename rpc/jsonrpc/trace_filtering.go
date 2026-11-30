@@ -829,13 +829,19 @@ func (api *TraceAPIImpl) callBlock(
 	// a reward callback and block overrides are both present.
 	hasBlockOverrides := traceConfig != nil && traceConfig.BlockOverrides != nil
 	canParallel := isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks
-	if canParallel && !(withSyscall != nil && hasBlockOverrides) {
+	// When BlockOverrides reshape tx execution, keep the history reader pinned
+	// at baseTxNum. Advancing it would let a cache miss pull canonical writes
+	// that the overridden replay never made; ibs already carries the simulated
+	// post-state for the reward syscall.
+	freezeHistoryForOverrides := withSyscall != nil && hasBlockOverrides
+	if canParallel && !freezeHistoryForOverrides {
 		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
 		usedParallel = cmErr == nil
 	}
 	if errors.Is(cmErr, errNoReplayReadTx) {
+		advanceTxNum := !freezeHistoryForOverrides
 		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
-			header, true /* requireCanonical */, true /* advanceTxNum */, false /* noBaseFee */, traceConfig, nil /* overrides */)
+			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
 	}
 
 	if cmErr != nil {
@@ -896,10 +902,15 @@ func (api *TraceAPIImpl) callBlock(
 	}
 
 	if withSyscall != nil {
+		// Register cleanup before the callback: AuRa's reward helper can panic
+		// after the first syscall (for example while decoding return data). A
+		// defer placed after withSyscall would never run in that case.
+		defer func() {
+			if parallelRewardIbs != nil {
+				parallelRewardIbs.Close()
+			}
+		}()
 		err := withSyscall(syscall)
-		if parallelRewardIbs != nil {
-			defer parallelRewardIbs.Close()
-		}
 		if err != nil {
 			return nil, nil, err
 		}

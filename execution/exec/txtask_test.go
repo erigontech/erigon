@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -327,7 +328,7 @@ func TestHistoricalBlockEndRewardSeesPreRewardState(t *testing.T) {
 		}
 		// Prior execution of this block-end already wrote slot 0 = 1 at blockEndTxNum.
 		var slot common.Hash
-		slotKey := append(contract[:], slot[:]...)
+		slotKey := slices.Concat(contract[:], slot[:])
 		if err := putter.DomainPut(kv.StorageDomain, slotKey, []byte{1}, blockEndTxNum, nil); err != nil {
 			return err
 		}
