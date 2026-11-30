@@ -1164,6 +1164,67 @@ func TestDUCollect_CaplinBreakdown(t *testing.T) {
 	require.Contains(t, decoded, "caplin")
 }
 
+func TestDUCollect_EmptyCaplinIndex(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	db.Close()
+	result, err := duCollect(t.Context(), dirs, log.New(), false)
+	require.NoError(t, err)
+	require.Nil(t, result.Caplin)
+}
+
+func TestDUCollect_CustomBeaconConfigUnavailable(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	writeChainMetadata(t, t.Context(), db, "custom", 424242)
+	db.Close()
+	name := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("block"), 0o600))
+	result, err := duCollect(t.Context(), dirs, log.New(), false)
+	require.NoError(t, err)
+	require.NotNil(t, result.Caplin)
+	require.Equal(t, "custom", result.Caplin.Chain)
+	require.Equal(t, uint64(5), result.Caplin.TotalBytes)
+	require.Nil(t, result.Caplin.Floors)
+	require.True(t, result.Caplin.EstimatesUnavailable)
+}
+
+func TestDUFormatHuman_PartialCaplinBreakdown(t *testing.T) {
+	for _, source := range []string{"manifest", "index DB", "blob store"} {
+		t.Run(source, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+			writeChainMetadata(t, t.Context(), db, "mainnet", 1)
+			db.Close()
+			name := snaptype.BeaconBlocks.FileName(version.V1_1, 0, 100)
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("block"), 0o600))
+			switch source {
+			case "manifest":
+				require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("["), 0o600))
+			case "index DB":
+				require.NoError(t, os.Mkdir(filepath.Join(dirs.CaplinIndexing, "mdbx.dat"), 0o700))
+			case "blob store":
+				require.NoError(t, dir2.RemoveAll(dirs.CaplinBlobs))
+				require.NoError(t, os.WriteFile(dirs.CaplinBlobs, nil, 0o600))
+			}
+			result, err := duCollect(t.Context(), dirs, log.New(), false)
+			require.NoError(t, err)
+			var report bytes.Buffer
+			duFormatHuman(&report, result, false)
+			require.Contains(t, report.String(), "beacon blocks   cold")
+			require.Contains(t, report.String(), "5B")
+			require.Contains(t, report.String(), "Caplin breakdown incomplete")
+			switch source {
+			case "manifest":
+				require.Contains(t, report.String(), "parse manifest")
+			case "blob store":
+				require.Contains(t, report.String(), "read blob store")
+			}
+		})
+	}
+}
+
 func duTestDatadirWithBlocks(t *testing.T, ranges ...[2]uint64) datadir.Dirs {
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE), []byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))

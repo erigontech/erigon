@@ -48,7 +48,7 @@ func OpenCaplinDB(ctx context.Context, path string, logger log.Logger, readonly 
 		}
 		tables = make(kv.TableCfg, len(names))
 		for _, name := range names {
-			if cfg, ok := kv.ChaindataTablesCfg[name]; ok {
+			if cfg, ok := kv.ChaindataTablesCfg[name]; ok || readonly {
 				tables[name] = cfg
 			}
 		}
