@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -40,11 +39,13 @@ type sszCase struct {
 }
 
 func fixturesDir(t *testing.T) string {
-	dir := filepath.Join("..", "..", "..", "test-fixtures-cache", "ssz_specs", "fixtures")
-	if _, err := os.Stat(dir); err != nil {
+	root := filepath.Join("..", "..", "..", "test-fixtures-cache", "ssz_specs")
+	// Go's test cache keys opened files by size and mtime. The vectors keep the tarball's
+	// mtimes, so reading the sentinel that each extraction rewrites ties a cached result to it.
+	if _, err := os.ReadFile(filepath.Join(root, ".sha256")); err != nil {
 		t.Fatalf("ssz-specs fixtures not found, run `make test-fixtures-ssz`: %v", err)
 	}
-	return dir
+	return filepath.Join(root, "fixtures")
 }
 
 func decodeHex(t *testing.T, s string) []byte {
@@ -74,7 +75,7 @@ func runSSZCase(t *testing.T, c *sszCase) {
 	n, err := newNode(&c.TypeDescriptor)
 	require.NoError(t, err)
 
-	err = decodeRecovering(n, serialized)
+	err = n.DecodeSSZStrict(serialized, 0)
 	if !c.Valid {
 		require.Errorf(t, err, "decoder accepted input that must be refused with %s", c.RejectionReason)
 		return
@@ -95,13 +96,4 @@ func runSSZCase(t *testing.T, c *sszCase) {
 	root, err := n.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, c.Root, hexValue(root[:]))
-}
-
-func decodeRecovering(n node, buf []byte) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("panic while decoding: %v", r)
-		}
-	}()
-	return n.DecodeSSZStrict(buf, 0)
 }

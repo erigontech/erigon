@@ -77,7 +77,8 @@ func TestProofFormat(t *testing.T) {
 			}
 		})
 	}
-	t.Logf("%d cases, %d checked with utils.IsValidMerkleBranch, %d branches rebuilt with Erigon provers", len(files), verified, proved)
+	require.Equal(t, 32, verified, "cases checked with utils.IsValidMerkleBranch")
+	require.Equal(t, 4, proved, "branches rebuilt with Erigon provers")
 }
 
 func runProofCase(t *testing.T, c *proofCase) (verified, proved bool) {

@@ -59,9 +59,7 @@ func TestGindexFormatWithErigonProvers(t *testing.T) {
 			var c gindexCase
 			require.NoError(t, json.Unmarshal(raw, &c))
 			gindex, err := strconv.ParseUint(c.Gindex, 10, 64)
-			if err != nil {
-				return
-			}
+			require.NoError(t, err)
 			leaf, branch, root, err := syntheticBranch(&c.TypeDescriptor, c.Path, 1)
 			if errors.Is(err, errNoErigonProver) {
 				return
@@ -76,7 +74,7 @@ func TestGindexFormatWithErigonProvers(t *testing.T) {
 			require.True(t, utils.IsValidMerkleBranch(leaf, hashes, uint64(len(branch)), gindex, root), "branch does not verify at gindex %d", gindex)
 		})
 	}
-	t.Logf("%d valid cases, %d checked with Erigon provers", len(files), proved)
+	require.Equal(t, 11, proved, "cases checked with Erigon provers")
 }
 
 func syntheticRoot(seed uint64, i int) [32]byte {

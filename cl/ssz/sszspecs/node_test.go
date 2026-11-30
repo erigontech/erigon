@@ -410,12 +410,6 @@ func (s *sequence) decode(buf []byte, version int, count int) error {
 	for i := range s.items {
 		s.items[i] = mustNewNode(s.elem)
 	}
-	if count == 0 {
-		if len(buf) != 0 {
-			return ssz.ErrTrailingBytes
-		}
-		return nil
-	}
 	return ssz2.UnmarshalSSZStrict(buf, version, s.schema()...)
 }
 
@@ -555,6 +549,9 @@ func (n *listNode) HashSSZ() ([32]byte, error) {
 	}
 	if n.progressive {
 		return merkle_tree.ProgressiveListRoot(chunks, uint64(len(n.items)))
+	}
+	if !n.elem.isBasic() {
+		return merkle_tree.ListObjectSSZRoot(n.items, n.limit)
 	}
 	root, err := merkle_tree.MerkleizeVector(chunks, n.chunkLimit(n.limit))
 	if err != nil {
