@@ -1746,7 +1746,7 @@ type admissionBatch struct {
 	txns             []txnAdmission
 	hasFrames        bool
 	needsPreparation bool // at least one SetCode or blob input needs a precheck
-	preparedCells    blobCells
+	cellsByHash      blobCells
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1758,8 +1758,8 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 		if i < len(sources) {
 			a.source = sources[i]
 		}
-		if batch.preparedCells == nil && len(txn.BlobBundles) != 0 {
-			batch.preparedCells = make(blobCells)
+		if batch.cellsByHash == nil && len(txn.BlobBundles) != 0 {
+			batch.cellsByHash = make(blobCells)
 		}
 		switch txn.TxType() {
 		case SetCodeTxnType, BlobTxnType:
@@ -1853,7 +1853,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 				a.reason = txpoolcfg.SkippedAfterKZGFailure
 				continue
 			}
-			if reason := p.validateBlobSidecar(a.txn, batch.preparedCells); reason != txpoolcfg.Success {
+			if reason := p.validateBlobSidecar(a.txn, batch.cellsByHash); reason != txpoolcfg.Success {
 				a.reason = reason
 				if reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 					offenders.add(a.source)
@@ -1870,8 +1870,11 @@ func (p *TxPool) precheckBlobNonceGap(txn *TxnSlot, view kvcache.CacheView, batc
 		return txpoolcfg.NotSet, nil
 	}
 	nonce, _, _, err := p.senders.info(view, txn.SenderID)
-	if err != nil || txn.Nonce <= nonce {
+	if err != nil {
 		return txpoolcfg.NotSet, err
+	}
+	if txn.Nonce <= nonce {
+		return txpoolcfg.NotSet, nil
 	}
 	// Pool and batch counts overestimate how far predecessors can advance the nonce.
 	predecessors := uint64(p.all.count(txn.SenderID)) + uint64(batchLen) - 1
@@ -1909,7 +1912,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 				a.reason = txpoolcfg.SkippedAfterKZGFailure
 				continue
 			}
-			if err := p.validateCandidate(a, view, batch.preparedCells, false); err != nil {
+			if err := p.validateCandidate(a, view, batch.cellsByHash, false); err != nil {
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
@@ -2056,7 +2059,7 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if len(sources) != 0 {
 				p.kickKZGOffenders(ctx, batch.txns)
 			}
-			announcements, err := p.addTxns(cacheView, batch.txns, batch.preparedCells, false)
+			announcements, err := p.addTxns(cacheView, batch.txns, batch.cellsByHash, false)
 			if err != nil {
 				return err
 			}
