@@ -11,6 +11,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/blockreplay"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -78,6 +80,75 @@ func TestParallelBalanceDeltaCredits(t *testing.T) {
 	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+}
+
+type balanceDeltaFeeReader struct {
+	state.StateReader
+	burntAddress    accounts.Address
+	beforeBurntRead func()
+}
+
+func (r balanceDeltaFeeReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	if addr == r.burntAddress {
+		r.beforeBurntRead()
+	}
+	return r.StateReader.ReadAccountData(addr)
+}
+
+func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
+	coinbase := accounts.InternAddress(common.Address{0xcb})
+	burntAddress := accounts.InternAddress(common.Address{0xfe})
+	for name, recipient := range map[string]accounts.Address{
+		"recipient": accounts.InternAddress(counterAddr),
+		"coinbase":  coinbase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := newDetExecutor(t, 3)
+			be.gasPool = new(protocol.GasPool).AddGas(50_000)
+			config := chain.TestChainOsakaConfig
+			result := (&testFinalizeScenario{
+				coinbase:  coinbase,
+				burntAddr: burntAddress,
+				config:    config,
+				header:    &types.Header{Number: *uint256.NewInt(1), Coinbase: coinbase.Value(), BaseFee: uint256.NewInt(1)},
+				txs:       []types.Transaction{signSelfSendTx(t, 0, 0, 1, 21_000, config, 0)},
+			}).buildExecResult()
+			result.TxOut = &state.WriteSet{}
+			result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+			be.tasks[0] = result.Task.(*taskVersion).execTask
+			be.finalizedResults[0] = result
+
+			base := newMapStateReader()
+			account := accounts.NewAccount()
+			account.Balance.SetUint64(100)
+			account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+			base.accounts[recipient] = &account
+			ibs := state.NewWithVersionMap(base, be.versionMap)
+			defer ibs.Close()
+			reader := be.tasks[2].Task.Version()
+			ibs.SetTxContext(reader.BlockNum, reader.TxIndex)
+			balance, err := ibs.GetBalance(recipient)
+			require.NoError(t, err)
+			require.Equal(t, account.Balance, balance)
+			be.blockIO.RecordReads(reader, ibs.Reads())
+			be.indexReads(2, ibs.Reads())
+			require.True(t, be.validateNow(reader.TxIndex))
+			markValidated(be, 2)
+			markValidated(be, 0)
+
+			var flaggedBeforeFees bool
+			var stateReader state.StateReader = balanceDeltaFeeReader{
+				StateReader:     base,
+				burntAddress:    burntAddress,
+				beforeBurntRead: func() { flaggedBeforeFees = be.revalidate[2] },
+			}
+			blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
+			require.NoError(t, err)
+			require.Nil(t, blockResult)
+			require.False(t, be.validateNow(reader.TxIndex))
+			require.True(t, flaggedBeforeFees, "publishing the credit must flag the reader before fee writes")
+		})
+	}
 }
 
 func balanceCreditHubCode(t *testing.T, fx *blockreplay.Fixture, code []byte, gas uint64) {

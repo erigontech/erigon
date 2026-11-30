@@ -688,6 +688,11 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
+// emptyFromFields computes the EIP-161 emptiness verdict for an
+// account that accountBase resolved as existing, reading the current
+// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
+// field) instead of reconstructing the whole account. The per-field refresh
+// reads apply the same self-destruct gate as the whole-account path.
 func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
 	if ibs.deferCredits {
 		codeHash, _, _, err := refreshCodeHash(ibs, addr, account.CodeHash)
@@ -1067,6 +1072,9 @@ func (ibs *IntraBlockState) EnableDeferredCredits(sender, coinbase accounts.Addr
 }
 
 func (ibs *IntraBlockState) DeferredCredits() map[accounts.Address]uint256.Int {
+	if len(ibs.deferredCredits) == 0 {
+		return nil
+	}
 	return maps.Clone(ibs.deferredCredits)
 }
 
