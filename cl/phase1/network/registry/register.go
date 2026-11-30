@@ -48,27 +48,28 @@ func RegisterGossipServices(
 	}
 
 	// register services
-	// No per-peer limiter: ignored blocks also use tokens, so a peer can use up any burst before it relays the real block.
+	// A topic without a per-peer limiter is one where a peer can relay any number of distinct valid messages: ignored
+	// messages also use tokens, so a peer can use up any burst before it relays the real one.
 	add(gossip.RegisterGossipService(gm, blockService))
-	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, withRateLimiterByPeer(8, 16)))
+	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
-	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
-	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady, withRateLimiterByPeer(2, 8)))
-	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, withRateLimiterByPeer(2, 8)))
-	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
+	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady))
+	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady))
+	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady))
+	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
 	add(gossip.RegisterGossipService(gm, attestationService, waitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
 	add(gossip.RegisterGossipService(gm, blobService, withEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
 	// fulu
-	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, withBeginVersion(clparams.FuluVersion), withRateLimiterByPeer(32, 64)))
+	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, withBeginVersion(clparams.FuluVersion)))
 	// gloas
 	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(2, 4)))
 	add(gossip.RegisterGossipService(gm, payloadAttestationService, waitReady, withBeginVersion(clparams.GloasVersion), withPayloadAttestationRateLimiter()))
 	add(gossip.RegisterGossipService(gm, proposerPreferencesService, waitReady, withProposerPreferencesRateLimiter(beaconCfg)))
-	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
+	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, withBeginVersion(clparams.GloasVersion)))
 
 	log.Info("[GossipManager] Registered services", "subscribed", subscribed, "expired", expired)
 }
