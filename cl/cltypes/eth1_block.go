@@ -598,8 +598,9 @@ func (b *Eth1Block) rlpHeader(parentRoot *common.Hash, executionReqHash common.H
 		header.RequestsHash = &executionReqHash
 	}
 
-	// [New in Gloas:EIP7928/EIP7843] Populate block access list hash and slot number.
-	// Matches the engine API pattern in engine_server.go: keccak256(raw RLP bytes).
+	// The Gloas header commits to the slot number and block access list. Without a
+	// sidecar, hash the payload's raw RLP bytes as received. An absent list uses
+	// the hash of the RLP empty list, which differs from hashing zero bytes.
 	if b.version >= clparams.GloasVersion {
 		blockAccessListHash := new(common.Hash)
 		switch {

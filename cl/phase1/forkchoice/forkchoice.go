@@ -132,8 +132,10 @@ type ForkChoiceStore struct {
 	verifiedExecutionPayload       *lru.Cache[common.Hash, struct{}]
 	verifiedExecutionPayloadHashes *lru.Cache[common.Hash, common.Hash]
 	executionPayloadRoots          map[common.Hash]map[common.Hash]struct{}
-	invalidatedExecutionPayloads   *sync.Map // execution hash -> payload ancestry, or nil for a cached verdict
-	optimisticPayloads             sync.Map  // execution hash -> *optimisticPayload
+	// Keyed by execution hash. A nil value marks an INVALID verdict tied to cached beacon
+	// roots. A parent link survives cache eviction so fork choice can still follow that chain.
+	invalidatedExecutionPayloads *sync.Map
+	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
 	inFlightInvalidPayloads *sync.Map
@@ -238,8 +240,8 @@ type ForkChoiceStore struct {
 	// [New in Gloas:EIP7732]
 	gloasWeightTree *gloasWeightTree
 	// Gloas gossips the block and its envelope separately, so either can arrive first.
-	// Keep received envelopes by beacon block root while waiting for the block, its data
-	// columns, or an EL verdict. A stored envelope can also wait here for an index write.
+	// OnBlock retries a received envelope queued under its beacon block root. Envelopes
+	// can also wait here for data columns, an EL verdict, or an index write after storage.
 	pendingEnvelopes         *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	envelopeGossipAdmissions ExecutionPayloadEnvelopeAdmissions
 	// Booking that holds back the next retry of a pending envelope, by block root. The background retry and
@@ -562,8 +564,7 @@ func (f *ForkChoiceStore) GetPeerDas() das.PeerDas {
 	return f.peerDas
 }
 
-// GetRecentExecutionPayloadStatus returns the validation status of a recently validated execution payload
-// by its execution block hash. This is an LRU cache lookup; older payloads may not be found.
+// GetRecentExecutionPayloadStatus looks up the cached payload status by execution block hash.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool) {
 	return f.executionPayloadStatus.Get(executionBlockHash)
@@ -613,7 +614,7 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 	})
 }
 
-// GetExecutionPayloadGasLimit returns the gas_limit of a recently validated execution payload.
+// GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
 }
@@ -1350,8 +1351,11 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	}
 }
 
-// validateAncestorsLocked marks the NotValidated blocks of root and its ancestors Validated. The walk ends at the
-// finalized slot or the chain of the previous VALID head. A missing block leaves the walk open for the next update.
+// validateAncestorsLocked clears optimistic status along a pre-Gloas head's beacon chain.
+// A block with a cached VALID verdict can still have optimistic ancestors. The walk
+// continues to finality, a block without an execution payload, or the chain of the last
+// head whose walk completed. A missing block returns false so the caller keeps the
+// previous validated head and retries on a later VALID update.
 func (f *ForkChoiceStore) validateAncestorsLocked(root common.Hash) bool {
 	finalized := f.finalizedCheckpoint.Load().(solid.Checkpoint)
 	finalizedSlot := f.computeStartSlotAtEpoch(finalized.Epoch)
@@ -1628,12 +1632,15 @@ func (f *ForkChoiceStore) GetCurrentParticipationIndicies(blockRoot common.Hash)
 	return f.forkGraph.GetCurrentParticipationIndicies(header.Slot / f.beaconCfg.SlotsPerEpoch)
 }
 
+// IsRootOptimistic treats a Gloas beacon block as PENDING. Use IsNodeOptimistic for
+// a specific payload variant, such as the FULL envelope or the selected head.
 func (f *ForkChoiceStore) IsRootOptimistic(root common.Hash) bool {
 	return f.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
 }
 
 // IsNodeOptimistic reports optimism for the node's execution head. In Gloas, FULL uses the
 // block's own payload. EMPTY and PENDING use the parent execution hash from the bid.
+// When the bid is unavailable, use the status tracked by beacon root.
 func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 	if f.forkGraph != nil {
 		if hash, ok := f.executionHead(node); ok {
@@ -1663,8 +1670,9 @@ func (f *ForkChoiceStore) IsHeadOptimistic() bool {
 		if epoch < f.beaconCfg.GloasForkEpoch {
 			return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
 		}
-		// A Gloas root alone cannot tell us which payload the head uses. If block
-		// import holds the lock, use the last published variant while it is viable.
+		// A Gloas execution head depends on its payload variant. If fork choice is busy,
+		// use the last published variant. Report optimism if it was cut off, lost its
+		// FULL payload, or no head has been published yet.
 		f.TryGetHeadNode()
 		head = f.selectedHead.Load()
 		if head == nil {

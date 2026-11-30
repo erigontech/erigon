@@ -334,7 +334,8 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 
 	b.SetNextWithdrawalBuilderIndex(0)
 
-	// Pre-fork slots had payloads. The fork slot starts without one.
+	// Treat historical payloads as available, including for skipped slots. The fork
+	// slot starts with its availability bit clear.
 	for i := uint64(0); i < cfg.SlotsPerHistoricalRoot; i++ {
 		b.SetExecutionPayloadAvailability(i, i != b.Slot()%cfg.SlotsPerHistoricalRoot)
 	}
@@ -380,13 +381,13 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 	return nil
 }
 
-// onboardBuildersFromPendingDeposits processes pending deposits to onboard builders at the fork.
-// Applies any pending deposit for builders, effectively onboarding builders at the fork.
+// onboardBuildersFromPendingDeposits applies deposits with builder credentials in queue order.
+// If the pubkey is still unregistered as a builder, keep the deposit for a validator
+// that already exists or has an earlier valid deposit in the pending queue.
 // [New in Gloas:EIP7732]
 func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 	cfg := b.BeaconConfig()
 
-	// Process pending deposits
 	pendingDeposits := b.GetPendingDeposits()
 	newPendingDeposits := solid.NewPendingDepositList(cfg)
 

@@ -306,7 +306,8 @@ func (f *ForkChoiceStore) computeHeadGloas(justifiedCheckpoint solid.Checkpoint,
 		if !hasHeader {
 			return ForkChoiceNode{}, 0, errors.New("no slot for head is stored")
 		}
-		// A fallback leaves both payload variants open for descendant queries.
+		// Return the justified root as EMPTY. Publish it as PENDING so descendant
+		// queries can still follow children on either payload variant.
 		f.fallbackHead = &publishedHead{
 			ForkChoiceNode:     ForkChoiceNode{Root: justifiedCheckpoint.Root, PayloadStatus: cltypes.PayloadStatusPending},
 			optimisticFallback: optimisticFallback,
@@ -403,7 +404,9 @@ func (f *ForkChoiceStore) getFilteredNodeTree(justifiedCheckpoint solid.Checkpoi
 		node:           ForkChoiceNode{Root: base, PayloadStatus: cltypes.PayloadStatusPending},
 		checkpointRoot: checkpointRoot,
 	}}
-	// Check the FFG viability of invalidated branches only when no other branch survives.
+	// The justified and finalized checkpoint checks can also leave the tree empty.
+	// Mark the fallback optimistic only if an invalidated branch has a leaf that would
+	// pass both checks. Defer that search until no viable branch remains.
 	var invalidated []frame
 	for len(stack) > 0 || len(invalidated) > 0 {
 		if len(stack) == 0 {

@@ -348,6 +348,8 @@ func (t *gloasWeightTree) recompute(root common.Hash) {
 		}
 		if node.fullWeight > 0 && t.f != nil && t.f.forkGraph != nil &&
 			(t.f.IsEnvelopeRejected(item.root) || t.f.forkGraph.IsBlockInvalid(item.root) || t.f.payloadExecutionHashInvalidated(item.root)) {
+			// Ancestors inherit pendingWeight. Clearing fullWeight alone would still
+			// count votes for the invalid FULL branch at every ancestor.
 			node.pendingWeight -= node.fullWeight
 			node.fullWeight = 0
 		}

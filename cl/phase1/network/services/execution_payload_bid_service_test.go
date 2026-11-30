@@ -852,7 +852,7 @@ func TestExecutionPayloadBidServiceNextSlot(t *testing.T) {
 	parentState := fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot]
 	addPreferencesToPool(epbsPool, 101)
 
-	// Current slot is 100, bid for slot 101 → valid (next slot)
+	// A next-slot bid becomes eligible at the current slot's payload attestation deadline.
 	service.now = func() time.Time {
 		return ethClockMock.GetSlotTime(100).Add(time.Duration(service.beaconCfg.PayloadAttestationDueMs()) * time.Millisecond)
 	}
@@ -1165,7 +1165,7 @@ func TestExecutionPayloadBidServiceDuplicate(t *testing.T) {
 	err := service.ProcessMessage(context.Background(), nil, msg)
 	require.NoError(t, err)
 
-	// Second call → IGNORE (already seen from this builder for this slot)
+	// An equal-value bid is ignored before looking up the builder's state.
 	delete(fcMock.StateAtBlockRootVal, msg.Message.ParentBlockRoot)
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 

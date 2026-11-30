@@ -954,6 +954,8 @@ func (b *BeaconChainConfig) AttestationDueMs(gloas bool) uint64 {
 	return b.BpsToMs(b.AttestationDueBps)
 }
 
+// BpsToMs converts a fraction of a slot in basis points to the nearest millisecond.
+// A half millisecond rounds up.
 func (b *BeaconChainConfig) BpsToMs(bps uint64) uint64 {
 	return (b.SecondsPerSlot*bps*1000 + BpsFactor/2) / BpsFactor
 }

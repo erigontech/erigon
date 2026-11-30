@@ -545,9 +545,10 @@ func (f *ForkChoiceStore) validatePayloadHashFallbackLocked(blockRoot, execution
 	return f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, blockRoot, executionBlockHash, true)
 }
 
-// Multiple beacon roots can share an execution hash. Check that this envelope produces
-// its claimed hash before reusing a cached VALID verdict, recording an INVALID reply, or
-// queuing the envelope after NewPayload returned no verdict.
+// Multiple beacon roots can claim the same execution hash. Verify that this payload
+// produces the claimed hash before reusing a cached VALID verdict or recording INVALID.
+// A completed NewPayload call with no status needs the same check before the envelope
+// can be queued for retry. Cancellation leaves hash verification to a later attempt.
 func (f *ForkChoiceStore) authenticatePayloadHashBeforeStatusProjectionLocked(
 	payloadStatus execution_client.PayloadStatus,
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
@@ -594,9 +595,11 @@ func (f *ForkChoiceStore) withPayloadValidationAdmission(ctx context.Context, va
 	return status, err
 }
 
-// NewPayloadWithAdmission serializes payload validation across fork-choice and stage retries.
-// For Gloas, misc.ErrMismatchBlobHashes takes precedence over PayloadStatusInvalidated: callers must
-// reject only the beacon root and must not mark its execution hash invalid.
+// NewPayloadWithAdmission serializes NewPayload calls from fork choice and sync retries.
+// ErrPayloadValidationInterrupted means there is no verdict to record. For a Gloas
+// verdict, pass both the status and the error to RecordGloasPayloadResult.
+// PayloadStatusInvalidated with misc.ErrMismatchBlobHashes means the transactions disagree
+// with this bid's blob commitments. Other bids may still use the same execution hash.
 func (f *ForkChoiceStore) NewPayloadWithAdmission(
 	ctx context.Context,
 	payload *cltypes.Eth1Block,
@@ -617,7 +620,7 @@ func (f *ForkChoiceStore) NewPayloadWithAdmission(
 		if payload != nil && payload.Version() >= clparams.GloasVersion && versionedHashes != nil {
 			blobErr := ValidatePayloadBlobHashes(payload, versionedHashes)
 			if errors.Is(blobErr, misc.ErrMismatchBlobHashes) {
-				// Callers may reject the beacon root only after the payload matches its claimed block hash.
+				// A mismatch can reject this root's envelope only after we verify the claimed block hash.
 				requestsHash := cltypes.ComputeExecutionRequestHash(executionRequestsList)
 				if _, headerErr := payload.RlpHeader(parentBlockRoot, requestsHash, nil); headerErr != nil {
 					return execution_client.PayloadStatusInvalidated, headerErr
@@ -659,8 +662,9 @@ func ValidatePayloadBlobHashes(payload *cltypes.Eth1Block, versionedHashes []com
 	return nil
 }
 
-// validateEnvelopeBlobHashesLocked requires signature and consensus validation first.
-// It authenticates the payload's block hash before recording a terminal failure.
+// validateEnvelopeBlobHashesLocked expects consensus checks to have passed and the signature
+// on a received envelope to have been verified. It checks the payload's claimed block hash
+// before recording a blob error as a terminal verdict.
 func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
@@ -696,6 +700,10 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 	return block, nil
 }
 
+// RecordGloasPayloadResult returns the status fork choice will use. A cached VALID
+// survives an optimistic reply, and a known invalid parent makes its child INVALIDATED.
+// The boolean is false if the beacon root is no longer retained or its envelope was
+// rejected. ErrInvalidEnvelope and blob hash mismatches reject only that root's envelope.
 func (f *ForkChoiceStore) RecordGloasPayloadResult(root common.Hash, payload *cltypes.Eth1Block, status execution_client.PayloadStatus, validationErr error) (execution_client.PayloadStatus, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -724,6 +732,9 @@ func (f *ForkChoiceStore) recordGloasPayloadResultLocked(root common.Hash, paylo
 	case execution_client.PayloadStatusInvalidated:
 		// Retain the parent link even when INVALID is the first verdict for this payload.
 		f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
+		// If the tracked ancestry reaches latestValidHash, its child is the first invalid
+		// payload. Otherwise start at the reported payload. All tracked optimistic
+		// descendants of that starting point inherit the verdict across beacon roots.
 		first := payload.BlockHash
 		if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
 			child := payload.BlockHash
@@ -1030,9 +1041,9 @@ func (f *ForkChoiceStore) payloadValidatedLocked(blockRoot, executionBlockHash c
 	return false
 }
 
-// Fork choice releases its lock during NewPayload, so another import can store the same envelope.
-// Apply a terminal verdict before the caller returns for a duplicate. A false result with
-// no error means the caller must recheck that the block is retained before recording an optimistic reply.
+// Another import can store the envelope while NewPayload runs without the fork-choice lock.
+// A terminal verdict still applies to that payload. A (false, nil) result leaves an optimistic
+// reply for the caller to record after it checks that the block is still retained.
 func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 	payloadStatus execution_client.PayloadStatus,
 	validationErr error,
@@ -1045,7 +1056,7 @@ func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 	envelope := signedEnvelope.Message
 	root := envelope.BeaconBlockRoot
 	if errors.Is(validationErr, ErrPayloadValidationInterrupted) {
-		// A context can expire before the EL gives a verdict, so keep the envelope for retry.
+		// Cancellation gives no verdict. A new import queues the envelope if it still needs storing.
 		if missingMode == queueMissingEnvelope && !f.forkGraph.HasEnvelope(root) {
 			enqueue(root, signedEnvelope)
 		}
@@ -1199,6 +1210,9 @@ func (f *ForkChoiceStore) replayAndVerifyEnvelopeOffLock(
 	return blockState, true, releaseValidation, nil
 }
 
+// A bid's execution parent can be several beacon blocks back. Find the largest gas limit
+// that parent permits. If the parent is unavailable, gossip uses the bid's gas limit
+// as the bound for the transaction-count check.
 func (f *ForkChoiceStore) maxPayloadGasLimit(block *cltypes.BeaconBlock) uint64 {
 	bid := block.Body.SignedExecutionPayloadBid.Message
 	for {
@@ -1524,9 +1538,11 @@ func (f *ForkChoiceStore) validatePendingEnvelopeCommitments(signedEnvelope *clt
 	return true, nil
 }
 
-// applyEnvelopeCoordinated temporarily yields the caller-held fork-choice lock during validation.
-// It returns true only when this call persists the envelope. An already stored envelope returns
-// (false, nil); missing blocks or states return errors.
+// applyEnvelopeCoordinated returns true only when this call stores the envelope. A duplicate
+// found on entry returns (false, nil) unless the envelope was rejected. A new import
+// returns an error if the block or its state is missing.
+// Validation temporarily releases the caller's fork-choice lock. If another import stores
+// the envelope during NewPayload, this call still handles its own terminal EL verdict.
 func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	ctx context.Context,
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
@@ -1824,10 +1840,9 @@ func pendingEnvelopeArrivalIdentity(envelope *cltypes.SignedExecutionPayloadEnve
 	return key, true
 }
 
-// StoreAnchorEnvelope persists an envelope to disk and updates eth2Roots without
-// running the CL state transition. Used during checkpoint sync where the finalized
-// state already includes the envelope's effects but forward sync needs the envelope
-// on disk to resolve parent execution payloads for subsequent blocks.
+// StoreAnchorEnvelope persists the checkpoint envelope without replaying the beacon state
+// transition. Forward sync needs it when a child builds on the anchor's payload. The
+// caller verifies the envelope against the anchor state's bid and handles EL validation separately.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) StoreAnchorEnvelope(blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil || signedEnvelope.Message.Payload == nil {
@@ -1858,7 +1873,7 @@ func (f *ForkChoiceStore) StoreAnchorEnvelope(blockRoot common.Hash, signedEnvel
 			return fmt.Errorf("%w: StoreAnchorEnvelope failed to dump envelope: %w", ErrExecutionPayloadEnvelopePersistenceFailed, err)
 		}
 	}
-	// Until the EL answers, the anchor's payload counts as NotValidated; a later verdict replaces it.
+	// Start the anchor payload as optimistic unless a known verdict or an invalid parent decides its status.
 	if _, retained := f.recordGloasPayloadResultLocked(blockRoot, envelope.Payload, execution_client.PayloadStatusNotValidated, nil); !retained {
 		f.mu.Unlock()
 		return fmt.Errorf("%w: block disappeared while storing anchor payload status for beacon_block_root %v", ErrIgnore, blockRoot)
@@ -1892,11 +1907,14 @@ func (f *ForkChoiceStore) StoreAnchorEnvelope(blockRoot common.Hash, signedEnvel
 	return nil
 }
 
-// OnExecutionPayload processes an incoming envelope, queuing it if its beacon block is missing.
-// checkBlobData enables PeerDAS availability checks. validatePayload enables immediate EL
-// validation after consensus envelope verification, when an execution client is configured.
-// Setting validatePayload to false defers only the EL call; local signature, commitment and
-// blob checks still run before persistence.
+// OnExecutionPayload imports a received envelope or queues it if the beacon block is missing.
+// New envelopes must pass local signature, commitment and blob-hash checks even when
+// validatePayload is false. checkBlobData also requires PeerDAS availability.
+//
+// When validatePayload is set and an EL is available, fork choice calls NewPayload
+// before storage. SYNCING and ACCEPTED allow optimistic import. If neither the EL nor
+// the cache has a usable verdict, the new envelope waits for a retry. When the EL call
+// is deferred, fork choice can store the envelope as optimistic.
 func (f *ForkChoiceStore) OnExecutionPayload(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error {
 	return f.OnExecutionPayloadAt(ctx, signedEnvelope, checkBlobData, validatePayload, time.Now())
 }
@@ -1986,18 +2004,13 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelope(ctx context.Context, 
 	return f.validateEnvelopeAgainstBlock(signedEnvelope, block, blockState)
 }
 
-// ApplyLocalSelfBuildEnvelope processes a locally-produced self-build envelope
-// that carries InfiniteSignature. The CL node constructs these when the VC does
-// not provide a pre-signed envelope; the private key lives in the VC and is not
-// available here.
+// ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes built by this node.
+// The validator client holds the signing key, so a locally built envelope can carry
+// InfiniteSignature when the validator client supplies no signature. A received envelope
+// must go through OnExecutionPayload even if its builder index says SELF_BUILD.
 //
-// Unlike OnExecutionPayload, this method skips BLS signature verification
-// (both the forkchoice-level check and the CL state-transition check) since
-// we produced the envelope ourselves. EL validation via NewPayload still runs.
-//
-// This method MUST only be called from the local block production path.
-// Gossip-received envelopes MUST go through OnExecutionPayload which always
-// verifies BLS signatures.
+// Fork choice calls NewPayload when an EL is configured. Otherwise it verifies the
+// claimed block hash locally.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) ApplyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil || signedEnvelope.Message.Payload == nil {
@@ -2236,7 +2249,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signe
 	return f.applyLocalSelfBuildEnvelopeCoordinated(ctx, signedEnvelope, missingMode)
 }
 
-// applyLocalSelfBuildEnvelopeCoordinated skips only BLS verification for locally produced envelopes.
+// applyLocalSelfBuildEnvelopeCoordinated starts with f.mu held and releases it during payload validation.
 func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode) (bool, error) {
 	if signedEnvelope.Message == nil {
 		return false, errors.New("signed envelope has nil message")

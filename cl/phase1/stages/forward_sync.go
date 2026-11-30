@@ -531,10 +531,9 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 		return fmt.Errorf("invalid anchor envelope: %w", err)
 	}
 
-	// Use StoreAnchorEnvelope instead of OnExecutionPayload because the checkpoint
-	// sync state already incorporates the envelope's effects.
-	// We only need to persist the envelope to disk so forward sync can resolve parent
-	// execution payloads for subsequent blocks.
+	// Ordinary envelope import needs the block body. Checking the envelope against the
+	// checkpoint state's bid lets us store it for children that build on the anchor
+	// payload, even when the EL has yet to validate it.
 	if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
 		return fmt.Errorf("failed to store anchor envelope: %w", err)
 	}
@@ -549,7 +548,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 
 func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) error {
 	if !canValidateGloasPayloads(cfg) {
-		return nil // StoreAnchorEnvelope recorded NotValidated
+		return nil
 	}
 	status, err := validateAnchorPayloadWithEL(ctx, cfg, bid, env)
 	if errors.Is(err, forkchoice.ErrPayloadValidationInterrupted) {

@@ -243,7 +243,9 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 		"parentBlockHash", bid.ParentBlockHash)
 
 	now := s.now()
-	// [IGNORE] bid.slot is the current or next slot
+	// A bid must be for the current or next slot, allowing for gossip clock disparity.
+	// Its window opens at the previous slot's payload attestation deadline. Slot zero
+	// has no previous deadline.
 	if slot == 0 || !isCurrentOrNextSlot(s.ethClock, s.beaconCfg, now, slot, maximumGossipClockDisparity) {
 		return fmt.Errorf("%w: bid slot %d is not current or next slot", ErrIgnore, slot)
 	}

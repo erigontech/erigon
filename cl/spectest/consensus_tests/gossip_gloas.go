@@ -104,7 +104,8 @@ func (n *gossipFixtureNow) Set(now time.Time) {
 type gossipFixtureStore struct {
 	*forkchoice.ForkChoiceStore
 	admissions forkchoice.ExecutionPayloadEnvelopeAdmissions
-	// The gossip spec counts only payloads seen on gossip. Caplin also knows payloads imported during sync.
+	// The gossip spec recognizes a bid's parent payload only after its envelope passes
+	// gossip validation. Caplin's production lookup also includes payloads imported during sync.
 	seenPayloadGasLimits map[common.Hash]uint64
 	finalized            *solid.Checkpoint
 	config               *clparams.BeaconChainConfig
@@ -323,8 +324,8 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 			return fmt.Errorf("unsupported setup payload status %q", entry.PayloadStatus)
 		}
 		if entry.Pending {
-			// A pending fixture block has no post-state yet. Caplin adds blocks to the
-			// fork graph after import, so gossip still sees this root as unknown.
+			// A pending fixture block has no post-state yet. Importing it here would
+			// make gossip treat its root as known.
 			continue
 		}
 		arrival := (block.Block.Slot*s.config.SecondsPerSlot + s.GenesisTime()) * 1000

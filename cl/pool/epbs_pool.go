@@ -127,6 +127,8 @@ type HighestBidKey struct {
 // EpbsPool holds EPBS-related gossip data caches.
 // [New in Gloas:EIP7732]
 type EpbsPool struct {
+	// A local proposer can keep a bid after its builder reaches the forwarding limit.
+	// Only forwarded bids set the value that the next gossip bid must beat.
 	ForwardedBidValues *slotMap[HighestBidKey, uint64]
 	HighestBids        *slotMap[HighestBidKey, *cltypes.SignedExecutionPayloadBid]
 

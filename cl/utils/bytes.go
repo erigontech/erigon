@@ -145,7 +145,8 @@ func IsBitOn(b []byte, idx int) bool {
 	return b[idx/8]&i == i
 }
 
-// IsNonStrictSupersetBitlist checks if bitlist 'a' is a non-strict superset of bitlist 'b'
+// IsNonStrictSupersetBitlist reports whether the SSZ bitlists have the same bit length
+// and a contains every bit set in b. Equal bitlists satisfy the test.
 func IsNonStrictSupersetBitlist(a, b []byte) bool {
 	if len(a) != len(b) || GetBitlistLength(a) != GetBitlistLength(b) {
 		return false
