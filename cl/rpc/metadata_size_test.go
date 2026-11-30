@@ -19,6 +19,7 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"maps"
 	"runtime"
 	"strings"
 	"testing"
@@ -30,10 +31,12 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
+	"github.com/erigontech/erigon/p2p/enode"
 )
 
 type metadataResponseSentinel struct {
@@ -52,9 +55,8 @@ func requestMetadata(t *testing.T, response []byte) (*cltypes.Metadata, error) {
 	return metadata, peers.simpleReuqest(t.Context(), "peer", "topic", metadata, nil)
 }
 
-func encodedMetadata(t *testing.T, size int) []byte {
+func encodedMetadata(t *testing.T, size int, cgc uint64) []byte {
 	t.Helper()
-	cgc := uint64(4)
 	raw, err := (&cltypes.Metadata{SeqNumber: 1, Syncnets: &[1]byte{}, CustodyGroupCount: &cgc}).EncodeSSZ(nil)
 	require.NoError(t, err)
 	raw = append(raw, make([]byte, 100)...)[:size]
@@ -65,14 +67,14 @@ func encodedMetadata(t *testing.T, size int) []byte {
 
 // The peer selector requests MetaData v3, which encodes to 25 bytes.
 func TestPeerMetadataRequestAcceptsOnlyMetadataV3Size(t *testing.T) {
-	metadata, err := requestMetadata(t, encodedMetadata(t, 25))
+	metadata, err := requestMetadata(t, encodedMetadata(t, 25, 4))
 	require.NoError(t, err)
 	require.Equal(t, uint64(4), *metadata.CustodyGroupCount)
 	for size := 16; size <= 26; size++ {
 		if size == 25 {
 			continue
 		}
-		_, err = requestMetadata(t, encodedMetadata(t, size))
+		_, err = requestMetadata(t, encodedMetadata(t, size, 4))
 		require.Error(t, err, "size %d", size)
 	}
 }
@@ -104,7 +106,6 @@ func (s *connectedPeerSentinel) SendPeerRequest(ctx context.Context, req *sentin
 	return s.metadataResponseSentinel.SendPeerRequest(ctx, req, opts...)
 }
 
-// The peer selector learns a peer's custody columns from its MetaData v3 answer.
 func TestPeerSelectorAddsAPeerFromItsMetadataV3(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	if clparams.GetBeaconConfig() == nil {
@@ -113,18 +114,29 @@ func TestPeerSelectorAddsAPeerFromItsMetadataV3(t *testing.T) {
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
 	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.FuluVersion).AnyTimes()
+	// Neither the custody requirement nor the full custody, so the mask shows that the advertised count is used.
+	const cgc = 8
+	require.NotEqual(t, uint64(cgc), cfg.CustodyRequirement)
+	enodeID := strings.Repeat("01", 32)
+	want, err := peerdasutils.GetCustodyColumns(enode.HexID(enodeID), cgc)
+	require.NoError(t, err)
+	require.Len(t, want, cgc)
 	sentinel := &connectedPeerSentinel{
-		metadataResponseSentinel: metadataResponseSentinel{response: encodedMetadata(t, 25)},
-		enodeID:                  strings.Repeat("01", 32),
+		metadataResponseSentinel: metadataResponseSentinel{response: encodedMetadata(t, 25, cgc)},
+		enodeID:                  enodeID,
 		topics:                   make(chan string, 1),
 	}
 
 	peers := newColumnPeers(t.Context(), sentinel, &cfg, clock)
-	require.Equal(t, communication.MetadataProtocolV3, <-sentinel.topics)
+	select {
+	case topic := <-sentinel.topics:
+		require.Equal(t, communication.MetadataProtocolV3, topic)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer selector did not request the peer's metadata")
+	}
 	require.Eventually(t, func() bool {
 		peers.peersMutex.RLock()
 		defer peers.peersMutex.RUnlock()
-		// encodedMetadata has a custody group count of 4, one column per group on mainnet.
-		return len(peers.peersQueue) == 1 && peers.peersQueue[0].pid == "peer" && len(peers.peersQueue[0].mask) == 4
+		return len(peers.peersQueue) == 1 && peers.peersQueue[0].pid == "peer" && maps.Equal(peers.peersQueue[0].mask, want)
 	}, 5*time.Second, 10*time.Millisecond)
 }
