@@ -56,6 +56,9 @@ func TestOnBlockHighestSeenTracksAcceptedSegments(t *testing.T) {
 	require.Equal(t, first.Block.Slot, store.HighestSeen())
 	require.Equal(t, mustRoot(t, first), store.HighestSeenRoot())
 
+	// Insert the second block directly into the graph so HighestSeen still reports the
+	// first block's slot. OnBlock must record the second block's slot and root when
+	// the graph returns PreValidated.
 	_, status, err := graph.AddChainSegment(second, true)
 	require.NoError(t, err)
 	require.Equal(t, fork_graph.Success, status)

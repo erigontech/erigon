@@ -1458,9 +1458,10 @@ func TestBlockImportOverlapParentNotSyncedHeadUsesSerialPath(t *testing.T) {
 	require.Zero(t, hooks.Load())
 }
 
-// A same-root waiter checks admission again after the other import settles. An epoch tick that
-// advanced the time meanwhile and still waits for f.mu promotes first, and a block that this
-// promotion puts at the finalized horizon must not be imported.
+// Waiting for another import of the same root leaves fork-choice progress at the
+// highest accepted block. If the clock enters a new epoch during that wait, the
+// waiter must apply any pending checkpoint promotion before rechecking admission.
+// It skips the block if its slot is at or below the new finalized slot.
 func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T) {
 	blocks, anchor, _ := tests.GetElectraRandom()
 	block := blocks[0]
@@ -1468,6 +1469,7 @@ func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T)
 	tickOverlapStore(test, block)
 	nextEpoch := test.store.computeEpochAtSlot(block.Block.Slot) + 1
 	nextEpochSlot := test.store.computeStartSlotAtEpoch(nextEpoch)
+	// The anchor alone must be close enough to the next epoch for checkpoint promotion.
 	require.True(t, test.store.nearChainTip(nextEpochSlot))
 	root := mustRoot(t, block)
 	overlap := &blockImportOverlap{settled: make(chan struct{})}
@@ -1484,7 +1486,8 @@ func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T)
 
 	test.store.mu.Lock()
 	test.store.unrealizedFinalizedCheckpoint.Store(solid.Checkpoint{Epoch: nextEpoch, Root: block.Block.ParentRoot})
-	// The epoch tick advances the time; its slot-start work waits for f.mu.
+	// Set the clock directly to model the interval between OnTick advancing time
+	// and acquiring f.mu for its epoch-start work.
 	test.store.timeMs.Store(slotStartTimeMs(test.store, nextEpochSlot) + 100)
 	test.store.settleBlockImportOverlapLocked(root, overlap)
 	test.store.mu.Unlock()
