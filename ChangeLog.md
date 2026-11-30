@@ -66,7 +66,7 @@
 - caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
 - caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
 - caplin: the per-peer limiter on the `beacon_block` gossip topic is removed. It could ignore a block after gossipsub marked it as seen, so copies from other peers were dropped as duplicates (#27020) — by @DicksonWu654, @lystopad
-- caplin: the per-peer limiters on the `data_column_sidecar`, `sync_committee_contribution_and_proof`, `execution_payload_bid`, `attester_slashing`, `proposer_slashing`, `voluntary_exit` and `bls_to_execution_change` gossip topics are removed for the same reason; one honest peer could also relay more first copies than the limit, for example columns on a node that custodies all of them (#PR) — by @lystopad
+- caplin: the per-peer limiters on the `data_column_sidecar`, `sync_committee_contribution_and_proof`, `execution_payload_bid`, `attester_slashing`, `proposer_slashing`, `voluntary_exit` and `bls_to_execution_change` gossip topics are removed for the same reason; one honest peer could also relay more first copies than the limit, for example columns on a node that custodies all of them (#27101) — by @lystopad
 
 ---
 
