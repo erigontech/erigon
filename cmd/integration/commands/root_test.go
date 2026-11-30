@@ -17,6 +17,7 @@
 package commands
 
 import (
+	"bytes"
 	"maps"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -36,28 +38,6 @@ import (
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
 )
-
-func TestIntegrationRootRejectsInvalidCommitmentV3Env(t *testing.T) {
-	t.Setenv("COMMITMENT_V3", "")
-	require.NoError(t, os.Unsetenv("COMMITMENT_V3"))
-	t.Setenv("ERIGON_COMMITMENT_V3", "bogus")
-	root := integrationRoot()
-	ran := false
-	command := &cobra.Command{
-		Use: "invalid-commitment-v3-env-test",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ran = true
-			return nil
-		},
-	}
-	root.AddCommand(command)
-	t.Cleanup(func() { root.RemoveCommand(command) })
-	root.SetArgs([]string{command.Name()})
-
-	err := root.ExecuteContext(t.Context())
-	require.ErrorContains(t, err, "ERIGON_COMMITMENT_V3")
-	require.False(t, ran)
-}
 
 const uncleanShutdownPathEnv = "ERIGON_TEST_UNCLEAN_SHUTDOWN_PATH"
 
@@ -71,7 +51,7 @@ func TestOpenRawDBCreatesTableForPendingMigration(t *testing.T) {
 
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
-	db, err := openRawDB(dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
+	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
 	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
@@ -101,7 +81,7 @@ func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {
 	require.ErrorIs(t, err, mdbxWannaRecovery)
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
-	db, err := openRawDB(dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
+	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
 	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
@@ -138,7 +118,7 @@ func TestOpenRawDBRejectsMissingDatabaseForPendingMigration(t *testing.T) {
 	dataDir := useTestDatadir(t)
 	missingPath := filepath.Join(dataDir, "missing-chaindata")
 
-	db, err := openRawDB(dbCfg(dbcfg.ChainDB, missingPath), true, logger)
+	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, missingPath), true, logger)
 	if db != nil {
 		t.Cleanup(db.Close)
 	}
@@ -157,7 +137,7 @@ func TestOpenRawDBRejectsEmptyDatabaseForPendingMigration(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(databasePath, "mdbx.dat"), nil, 0o600))
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
-	db, err := openRawDB(dbCfg(dbcfg.ChainDB, databasePath), true, logger)
+	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, databasePath), true, logger)
 	if db != nil {
 		db.Close()
 	}
@@ -175,7 +155,7 @@ func TestOpenRawDBRejectsNonChaindataForPendingMigration(t *testing.T) {
 	beforeSize := databaseFileSize(t, databasePath)
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
-	db, err := openRawDB(dbCfg(dbcfg.ChainDB, databasePath), true, logger)
+	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, databasePath), true, logger)
 	if db != nil {
 		db.Close()
 	}
@@ -278,4 +258,47 @@ func tableNames(t *testing.T, opts kv2.MdbxOpts) []string {
 	}))
 	slices.Sort(names)
 	return names
+}
+
+func TestCommandsReturnErrors(t *testing.T) {
+	var walk func(cmd *cobra.Command)
+	walk = func(cmd *cobra.Command) {
+		assert.Nil(t, cmd.Run, "%q must use RunE so a failure exits non-zero", cmd.CommandPath())
+		for _, sub := range cmd.Commands() {
+			if sub.Name() != "help" {
+				walk(sub)
+			}
+		}
+	}
+	walk(integrationRoot())
+}
+
+func TestFailedCommandReturnsError(t *testing.T) {
+	dataDir := useTestDatadir(t)
+	root := integrationRoot()
+	var stderr bytes.Buffer
+	root.SetErr(&stderr)
+	t.Cleanup(func() { root.SetErr(nil) })
+	root.SetArgs([]string{"--log.dir.disable", "commitment", "print", "--chain", "mainnet", "--datadir", dataDir, "--chaindata", filepath.Join(dataDir, "chaindata")})
+	require.ErrorIs(t, root.ExecuteContext(t.Context()), kv2.ErrDBDoesNotExists)
+	require.Empty(t, stderr.String(), "main prints the error, cobra must not")
+}
+
+func TestAllocRequiresSize(t *testing.T) {
+	root := integrationRoot()
+	root.SetArgs([]string{"--log.dir.disable", "alloc"})
+	require.ErrorContains(t, root.ExecuteContext(t.Context()), "accepts 1 arg(s), received 0")
+}
+
+func TestPrintTableSizesReturnsMissingDBError(t *testing.T) {
+	dataDir := useTestDatadir(t)
+	root := integrationRoot()
+	root.SetArgs([]string{"--log.dir.disable", "print_table_sizes", "--datadir", dataDir, "--chaindata", filepath.Join(dataDir, "chaindata")})
+	require.ErrorIs(t, root.ExecuteContext(t.Context()), kv2.ErrDBDoesNotExists)
+}
+
+func TestRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	require.NotNil(t, rootCmd.PersistentPreRunE)
+	require.ErrorContains(t, rootCmd.PersistentPreRunE(rootCmd, nil), "accepted values are true or false")
 }

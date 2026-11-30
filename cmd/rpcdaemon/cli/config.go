@@ -192,6 +192,9 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	}
 
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return err
+		}
 		err := cfg.StateCache.CacheSize.UnmarshalText([]byte(stateCacheStr))
 		if err != nil {
 			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
@@ -339,7 +342,7 @@ func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger lo
 	if !ok {
 		return dbstate.ErrCannotStartWithoutSaltFiles
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger); err != nil {
+	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
 		return err
 	}
 	return dbstate.CheckSnapshotsCompatibility(dirs)

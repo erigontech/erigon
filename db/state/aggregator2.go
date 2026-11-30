@@ -255,12 +255,13 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 	return nil
 }
 
-func CommitmentV3OfDatadir(ctx context.Context, d datadir.Dirs, logger log.Logger, openedDB ...kv.RoDB) (v3, found bool, err error) {
+// CommitmentV3OfDatadir opens chaindata itself when db is nil.
+func CommitmentV3OfDatadir(ctx context.Context, d datadir.Dirs, logger log.Logger, db kv.RoDB) (v3, found bool, err error) {
 	if v3, found, err = CommitmentV3OfFiles(d); err != nil || found {
 		return v3, found, err
 	}
-	if len(openedDB) > 0 && openedDB[0] != nil {
-		return commitmentV3OfDB(ctx, openedDB[0])
+	if db != nil {
+		return commitmentV3OfDB(ctx, db)
 	}
 	return commitmentV3OfChaindata(ctx, d.Chaindata, logger)
 }
@@ -272,18 +273,21 @@ func commitmentV3OfChaindata(ctx context.Context, path string, logger log.Logger
 	}
 	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
-			return kv.TableCfg{kv.TblCommitmentVals: {Flags: kv.DupSort}}
+			return kv.TableCfg{kv.TblCommitmentVals: {Flags: kv.DupSort, IsDeprecated: true}}
 		}).Open(ctx)
 	if err != nil {
 		return false, false, fmt.Errorf("opening chaindata to read its commitment state: %w", err)
 	}
 	defer db.Close()
-	v3, found, err = commitmentV3OfDB(ctx, db)
-	return v3, found, err
+	return commitmentV3OfDB(ctx, db)
 }
 
 func commitmentV3OfDB(ctx context.Context, db kv.RoDB) (v3, found bool, err error) {
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
+		exists, err := tx.(kv.BucketMigrator).ExistsTable(kv.TblCommitmentVals)
+		if err != nil || !exists {
+			return err
+		}
 		if v3, err = tx.Has(kv.TblCommitmentVals, commitment.KeyCommitmentV3State); err != nil || v3 {
 			found = v3
 			return err

@@ -354,3 +354,9 @@ func TestGraphQLHandlerAdmissionControl(t *testing.T) {
 	<-done
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
+
+func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	cmd, _ := RootCommand()
+	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
+}

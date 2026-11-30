@@ -587,7 +587,8 @@ func runSetCommitmentV3(t *testing.T, dirs datadir.Dirs, chain string, logger lo
 	app := &cli.Command{
 		Flags: []cli.Flag{&flag, &chainTomlURL, &p2pManifest},
 		Action: func(_ context.Context, cmd *cli.Command) error {
-			setCommitmentV3(context.Background(), cmd, dirs, chain, logger, true)
+			snCfg := ethconfig.BlocksFreezing{ChainTomlURL: cmd.String(SnapChainTomlURLFlag.Name), P2PManifest: cmd.Bool(SnapP2PManifestFlag.Name)}
+			setCommitmentV3(context.Background(), cmd, dirs, chain, logger, snCfg)
 			return nil
 		},
 	}
@@ -681,8 +682,6 @@ func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {
 		env  string
 		args []string
 	}{
-		{name: "snapshot branch", env: "SNAPS_GIT_BRANCH"},
-		{name: "erigon snapshot branch", env: "ERIGON_SNAPS_GIT_BRANCH"},
 		{name: "remote preverified", env: snapcfg.RemotePreverifiedEnvKey},
 		{name: "chain toml url", args: []string{"--" + SnapChainTomlURLFlag.Name + "=https://example.com/chain.toml"}},
 		{name: "p2p manifest", args: []string{"--" + SnapP2PManifestFlag.Name}},
@@ -737,6 +736,23 @@ func TestSetCommitmentV3RejectsInvalidEnv(t *testing.T) {
 			output, err := cmd.CombinedOutput()
 			require.Error(t, err)
 			require.Contains(t, string(output), "ERIGON_COMMITMENT_V3=\"0\" is invalid; accepted values are true or false")
+		})
+	}
+}
+
+func TestSetCommitmentV3RejectsFlagEnvConflict(t *testing.T) {
+	if flag := os.Getenv("ERIGON_COMMITMENT_CONFLICT_FLAG"); flag != "" {
+		runSetCommitmentV3(t, datadirWith(t), "mainnet", log.Root(), "--"+ExperimentalCommitmentV3Flag.Name+"="+flag)
+		return
+	}
+
+	for _, flag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flag=%t", flag), func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetCommitmentV3RejectsFlagEnvConflict$")
+			cmd.Env = append(os.Environ(), fmt.Sprintf("ERIGON_COMMITMENT_CONFLICT_FLAG=%t", flag), fmt.Sprintf("ERIGON_COMMITMENT_V3=%t", !flag))
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), fmt.Sprintf("--%s=%t conflicts with ERIGON_COMMITMENT_V3=%t", ExperimentalCommitmentV3Flag.Name, flag, !flag))
 		})
 	}
 }
