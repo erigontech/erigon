@@ -218,8 +218,12 @@ func (args *TraceCallParam) toCallArgs() ethapi.CallArgs {
 }
 
 // ToMessage converts args to the Message eth_call would run for them: omitted fees are zero,
-// and a call with no gas price is not repriced to the base fee.
+// and a call with no gas price is not repriced to the base fee. Unlike eth_call, blob fields
+// without a blob hash are rejected as invalid params at every fork.
 func (args *TraceCallParam) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*types.Message, error) {
+	if (args.BlobVersionedHashes != nil || args.MaxFeePerBlobGas != nil) && len(args.BlobVersionedHashes) == 0 {
+		return nil, &rpc.InvalidParamsError{Message: types.ErrBlobTxnEmptyBlobs.Error()}
+	}
 	callArgs := args.toCallArgs()
 	return callArgs.ToMessage(globalGasCap, baseFee)
 }
@@ -511,7 +515,8 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 				ot.lastVmOp.Cost += int(gas.Execution)
 			}
 		} else {
-			vmTrace.Code = code
+			// The code may reference transaction-scoped mmap memory, so detach before rollback.
+			vmTrace.Code = bytes.Clone(code)
 		}
 	}
 	ot.builtin = precompile
@@ -1013,7 +1018,9 @@ func (sd *StateDiff) CompareStates(initialIbs, ibs *state.IntraBlockState) error
 					accountDiff.Code = "="
 				} else {
 					m := make(map[string]*StateDiffCode)
-					m["*"] = &StateDiffCode{From: fromCode, To: toCode}
+					// The pre-state code may reference transaction-scoped mmap memory, so detach before rollback. The
+					// changed code was written by this transaction.
+					m["*"] = &StateDiffCode{From: bytes.Clone(fromCode), To: toCode}
 					accountDiff.Code = m
 					allEqual = false
 				}
@@ -1052,7 +1059,8 @@ func (sd *StateDiff) CompareStates(initialIbs, ibs *state.IntraBlockState) error
 						return err
 					}
 					m := make(map[string]hexutil.Bytes)
-					m["-"] = code
+					// The code may reference transaction-scoped mmap memory, so detach before rollback.
+					m["-"] = bytes.Clone(code)
 					accountDiff.Code = m
 				}
 				{
@@ -1670,6 +1678,10 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		ibs.Reset()
 		transactions.VersionedBlockState(ibs)
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return nil, nil, err
+	}
 	var tracer *tracers.Tracer
 	var tracingHooks *tracing.Hooks
 
@@ -1691,10 +1703,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		vmConfig := vm.Config{NoBaseFee: noBaseFee}
 		if traceTypeTrace || traceTypeVmTrace {
 			var ot OeTracer
-			ot.config, err = parseOeTracerConfig(traceConfig)
-			if err != nil {
-				return nil, nil, err
-			}
+			ot.config = oeConfig
 			ot.compat = api.compatibility
 			ot.r = traceResult
 			if traceTypeTrace {
@@ -1827,15 +1836,16 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 	if err != nil {
 		return nil, err
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return nil, err
+	}
 
 	traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: args.txHash}
 	vmConfig := vm.Config{}
 	if traceTypeTrace || traceTypeVmTrace {
 		var ot OeTracer
-		ot.config, err = parseOeTracerConfig(traceConfig)
-		if err != nil {
-			return nil, err
-		}
+		ot.config = oeConfig
 		ot.compat = api.compatibility
 		ot.r = traceResult
 		if traceTypeTrace {
