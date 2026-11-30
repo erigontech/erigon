@@ -292,16 +292,13 @@ func spliceDynamicField(t *testing.T, state *BeaconState, target any, content fu
 }
 
 func TestDecodeCanonicalSSZFromRejectsMalformedNestedFields(t *testing.T) {
-	appendBytes := func(extra []byte) func([]byte) []byte {
-		return func(old []byte) []byte { return append(old, extra...) }
-	}
 	replace := func(content ...byte) func([]byte) []byte {
 		return func([]byte) []byte { return content }
 	}
 	bid := func(s *BeaconState) any { return s.latestExecutionPayloadBid }
 	// The test bid has no commitments, so it is all fixed part; the commitments offset precedes ExecutionRequestsRoot.
 	padBid := func(old []byte) []byte {
-		padded := append(append(old[:len(old):len(old)], 0), old[len(old):]...)
+		padded := append(bytes.Clone(old), 0)
 		binary.LittleEndian.PutUint32(padded[len(old)-32-4:], uint32(len(old)+1))
 		return padded
 	}
@@ -317,13 +314,14 @@ func TestDecodeCanonicalSSZFromRejectsMalformedNestedFields(t *testing.T) {
 		{"1-byte attestation list", clparams.Phase0Version, attestations, replace(4)},
 		{"2-byte attestation list", clparams.Phase0Version, attestations, replace(4, 0)},
 		{"3-byte attestation list", clparams.Phase0Version, attestations, replace(4, 0, 0)},
-		{"33-byte header extra data", clparams.BellatrixVersion, header, appendBytes(make([]byte, 33))},
+		{"33-byte header extra data", clparams.BellatrixVersion, header, func(old []byte) []byte { return append(old, make([]byte, 33)...) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			state := newTestState(tc.version)
 			buf := spliceDynamicField(t, state, tc.field(state), tc.content)
-			require.Error(t, New(&clparams.MainnetBeaconConfig).DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(tc.version)))
+			err := New(&clparams.MainnetBeaconConfig).DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(tc.version))
+			require.ErrorContains(t, err, "decoded to")
 		})
 	}
 }

@@ -168,9 +168,9 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 	}
 	renamed = true
 	// Prune raises the boundary before it removes state files, so either that Prune or this check removes the file.
-	if blockRoot != f.anchorRoot && isBelowPrunedBoundary(slot, f.lowestAvailableBlock.Load()) {
+	if blockRoot != f.anchorRoot && isBelowPrunedBoundary(bs.LatestBlockHeader().Slot, f.lowestAvailableBlock.Load()) {
 		if err := f.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			log.Debug("failed to remove pruned beacon state file", "root", blockRoot, "err", err)
 		}
 		return nil
 	}
