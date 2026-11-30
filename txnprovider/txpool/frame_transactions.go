@@ -63,10 +63,6 @@ func (r frameRejection) applies(p *TxPool, generation uint64) bool {
 	return r.generation == generation
 }
 
-func (r frameRejection) appliesToHead(generation uint64) bool {
-	return r.blocker == (common.Hash{}) && r.generation == generation
-}
-
 func (r frameRejection) validationResult() frameValidationResult {
 	return frameValidationResult{reason: r.reason, senderConflict: r.blocker != (common.Hash{})}
 }
@@ -276,16 +272,16 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
 		}
-		if (result.senderConflict || result.reason == txpoolcfg.FrameValidationUnavailable) && !txn.hasKeyedNonce() {
-			// A consumed account nonce takes precedence over an unavailable simulation
-			// and any sender conflict, whether cached or first seen at insertion.
-			// Check it against the same state view as the rest of admission.
+		if result.senderConflict && !txn.hasKeyedNonce() {
+			// A consumed account nonce takes precedence over sender policy, including
+			// cached conflicts. Use the same state view as the rest of admission.
 			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 			if err != nil {
 				return err
 			}
 			if txn.Nonce < senderNonce {
 				result.reason = txpoolcfg.NonceTooLow
+				p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: result.reason})
 			}
 		}
 		// Pool membership can change without advancing the state generation.
@@ -300,23 +296,11 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			continue
 		}
 		a.reason = result.reason
+		if result.reason == txpoolcfg.FrameValidationUnavailable {
+			p.discardReasonsLRU.Add(string(txn.IDHash[:]), result.reason)
+		}
 	}
 	return nil
-}
-
-// Earlier inputs may have added or replaced the sender's frame since simulation.
-// Resolve an unavailable result against the pool at this input's turn.
-func (p *TxPool) finalizeFrameRejection(txn *TxnSlot, reason txpoolcfg.DiscardReason) txpoolcfg.DiscardReason {
-	switch reason {
-	case txpoolcfg.NonceTooLow:
-		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: reason})
-	case txpoolcfg.FrameValidationUnavailable:
-		if senderReason := p.checkFrameSender(txn, txn.SenderID); senderReason != txpoolcfg.Success {
-			return senderReason
-		}
-		p.discardReasonsLRU.Add(string(txn.IDHash[:]), reason)
-	}
-	return reason
 }
 
 func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash) frameValidationResult {
