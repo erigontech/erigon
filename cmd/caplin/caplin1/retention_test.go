@@ -624,3 +624,17 @@ func TestEngineAPIRestartKeepsBackfillDisabled(t *testing.T) {
 		t.Fatalf("engine API backfill: blocks=%t states=%t blobs=%t", cfg.ArchiveBlocks, cfg.ArchiveStates, cfg.ArchiveBlobs)
 	}
 }
+
+func TestBlobArchiveWithSnapgenStartsOnDenebCoverage(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbxtest.NewTestDB(t, dbcfg.CaplinDB)
+	chain := &clparams.MainnetBeaconConfig
+	cfg := parseStartupRetentionConfig(t, dirs, "--chain=mainnet", "--caplin.blobs-archive", "--caplin.snapgen").CaplinConfig
+	oldest := clparams.OldestStoredResult{
+		Blocks:   clparams.StoredSlot{Slot: 0, Holds: true},
+		Sidecars: clparams.StoredSlot{Slot: chain.DenebForkEpoch * chain.SlotsPerEpoch, Holds: true},
+	}
+	require.NoError(t, resolveAndStoreRetention(t.Context(), db, oldest, &cfg, chain, 15_660_000, dirs, log.New()))
+	require.True(t, cfg.SnapshotGenerationEnabled)
+	require.Zero(t, cfg.BlobsArchiveFromSlot)
+}
