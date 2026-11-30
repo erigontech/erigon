@@ -60,8 +60,12 @@ const (
 	executionPayloadEnvelopeRebuildTimeout = 5 * time.Second
 )
 
-func maxSignedExecutionPayloadBidSSZSize() int64 {
-	emptyBidSize := (&cltypes.SignedExecutionPayloadBid{Message: &cltypes.ExecutionPayloadBid{}}).EncodingSizeSSZ()
+func maxSignedExecutionPayloadBidSSZSize(version clparams.StateVersion) int64 {
+	emptyBid := &cltypes.ExecutionPayloadBid{}
+	if version >= clparams.HezeVersion {
+		emptyBid.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
+	}
+	emptyBidSize := (&cltypes.SignedExecutionPayloadBid{Message: emptyBid}).EncodingSizeSSZ()
 	return int64(emptyBidSize + cltypes.MaxBlobsCommittmentsPerBlock*length.Bytes48)
 }
 
@@ -1696,9 +1700,15 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBidLegacy(w http.ResponseWri
 }
 
 func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r *http.Request, canonical bool) {
-	if canonical && r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
-		return
+	header := r.Header.Get("Eth-Consensus-Version")
+	version := clparams.GloasVersion
+	if header != "" || canonical {
+		var err error
+		version, err = clparams.StringToClVersion(header)
+		if err != nil || version < clparams.GloasVersion {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("an Eth-Consensus-Version header of Gloas or later is required")).WriteTo(w)
+			return
+		}
 	}
 	req := new(cltypes.SignedExecutionPayloadBid)
 	contentType, err := requestContentType(r)
@@ -1718,12 +1728,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			return
 		}
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedExecutionPayloadBidSSZSize()))
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedExecutionPayloadBidSSZSize(version)))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
-		if err := req.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+		if err := req.DecodeSSZStrict(octets, int(version)); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1737,7 +1747,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 		return
 	}
 	bidEpoch := req.Message.Slot / a.beaconChainCfg.SlotsPerEpoch
-	if err := req.Message.ValidateInclusionListBits(a.beaconChainCfg.GetCurrentStateVersion(bidEpoch)); err != nil {
+	bidVersion := a.beaconChainCfg.GetCurrentStateVersion(bidEpoch)
+	if header != "" && bidVersion >= clparams.GloasVersion && version != bidVersion {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("Eth-Consensus-Version %s does not match the fork %s of the bid slot", header, bidVersion)).WriteTo(w)
+		return
+	}
+	if err := req.Message.ValidateInclusionListBits(bidVersion); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}

@@ -67,7 +67,7 @@ func (a *ApiHandler) getSpec(w http.ResponseWriter, r *http.Request) (*beaconhtt
 		KzgCommitmentsInclusionProofDepth: cltypes.KzgCommitmentsInclusionProofDepth,
 		MaxAttesterSlashingSize:           gossip.MaxSSZSize(gossip.TopicNameAttesterSlashing, a.beaconChainCfg),
 		MaxSignedAggregateAndProofSize:    gossip.MaxSSZSize(gossip.TopicNameBeaconAggregateAndProof, a.beaconChainCfg),
-		MaxSignedExecutionPayloadBidSize:  uint64(maxSignedExecutionPayloadBidSSZSize()),
+		MaxSignedExecutionPayloadBidSize:  uint64(maxSignedExecutionPayloadBidSSZSize(clparams.GloasVersion)),
 		UpdateTimeout:                     a.beaconChainCfg.SlotsPerEpoch * a.beaconChainCfg.EpochsPerSyncCommitteePeriod,
 		SlotDurationMs:                    a.beaconChainCfg.SecondsPerSlot * 1000,
 		MinEpochsForBlockRequests:         a.beaconChainCfg.MinEpochsForBlockRequests(),

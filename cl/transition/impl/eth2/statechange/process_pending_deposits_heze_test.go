@@ -109,7 +109,6 @@ func TestProcessPendingDepositsSkippedBlsDepositsConsumeChurnInHeze(t *testing.T
 		deposits.Append(last)
 	}
 	s.SetPendingDeposits(deposits)
-	s.SetDepositRequestsStartIndex(s.Eth1DepositIndex())
 	require.NoError(t, s.UpgradeToHeze())
 	before := s.ValidatorLength()
 

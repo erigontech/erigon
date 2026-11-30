@@ -1341,20 +1341,31 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
-	forkEpochs := map[string]*uint64{
-		"ALTAIR_FORK_EPOCH":    &beaconCfg.AltairForkEpoch,
-		"BELLATRIX_FORK_EPOCH": &beaconCfg.BellatrixForkEpoch,
-		"CAPELLA_FORK_EPOCH":   &beaconCfg.CapellaForkEpoch,
-		"DENEB_FORK_EPOCH":     &beaconCfg.DenebForkEpoch,
-		"ELECTRA_FORK_EPOCH":   &beaconCfg.ElectraForkEpoch,
-		"FULU_FORK_EPOCH":      &beaconCfg.FuluForkEpoch,
-		"GLOAS_FORK_EPOCH":     &beaconCfg.GloasForkEpoch,
-		"HEZE_FORK_EPOCH":      &beaconCfg.HezeForkEpoch,
+	forkEpochs := []struct {
+		key   string
+		epoch *uint64
+	}{
+		{"ALTAIR_FORK_EPOCH", &beaconCfg.AltairForkEpoch},
+		{"BELLATRIX_FORK_EPOCH", &beaconCfg.BellatrixForkEpoch},
+		{"CAPELLA_FORK_EPOCH", &beaconCfg.CapellaForkEpoch},
+		{"DENEB_FORK_EPOCH", &beaconCfg.DenebForkEpoch},
+		{"ELECTRA_FORK_EPOCH", &beaconCfg.ElectraForkEpoch},
+		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch},
+		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch},
+		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch},
 	}
-	for key, epoch := range forkEpochs {
-		if _, ok := rawCfg[key]; !ok {
-			*epoch = math.MaxUint64
+	prevKey, prevEpoch := "", uint64(0)
+	for _, fork := range forkEpochs {
+		if _, ok := rawCfg[fork.key]; !ok {
+			*fork.epoch = math.MaxUint64
 		}
+		if *fork.epoch == math.MaxUint64 {
+			continue
+		}
+		if *fork.epoch < prevEpoch {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
+		}
+		prevKey, prevEpoch = fork.key, *fork.epoch
 	}
 
 	beaconCfg.InitializeForkSchedule()

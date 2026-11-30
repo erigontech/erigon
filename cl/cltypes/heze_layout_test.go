@@ -245,3 +245,64 @@ func TestBeaconBodyShortBufferKeepsTheReceiver(t *testing.T) {
 		})
 	}
 }
+
+func TestBidJSONIntoReusedHezeBidDropsInclusionListBits(t *testing.T) {
+	gloas := newHezeBid(t).Copy()
+	gloas.InclusionListBits = nil
+	encoded, err := json.Marshal(gloas)
+	require.NoError(t, err)
+
+	reused := newHezeBid(t)
+	require.NoError(t, json.Unmarshal(encoded, reused))
+	require.Nil(t, reused.InclusionListBits)
+}
+
+func TestHezeBodyDecodeIntoReusedGloasBodyDropsRemovedFields(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	newGloasBody := func() *BeaconBody {
+		body := NewBeaconBody(cfg, clparams.GloasVersion)
+		body.Eth1Data.DepositCount = 9
+		body.Deposits.Append(&Deposit{Data: &DepositData{}})
+		return body
+	}
+	heze := NewBeaconBody(cfg, clparams.HezeVersion)
+	encoded, err := heze.EncodeSSZ(nil)
+	require.NoError(t, err)
+	encodedJSON, err := json.Marshal(heze)
+	require.NoError(t, err)
+	wantRoot, err := heze.HashSSZ()
+	require.NoError(t, err)
+
+	for name, decode := range map[string]func(*BeaconBody) error{
+		"SSZ":  func(b *BeaconBody) error { return b.DecodeSSZ(encoded, int(clparams.HezeVersion)) },
+		"JSON": func(b *BeaconBody) error { b.Version = clparams.HezeVersion; return json.Unmarshal(encodedJSON, b) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := newGloasBody()
+			require.NoError(t, decode(body))
+			require.Zero(t, body.Eth1Data.DepositCount)
+			require.Zero(t, body.Deposits.Len())
+			root, err := body.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, wantRoot, root)
+		})
+	}
+}
+
+func TestBeaconBodyShortBufferKeepsTheVersion(t *testing.T) {
+	body := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	require.ErrorIs(t, body.DecodeSSZ(nil, int(clparams.HezeVersion)), ssz.ErrLowBufferSize)
+	require.Equal(t, clparams.GloasVersion, body.Version)
+}
+
+func TestSignedBeaconBlockEncodingSizeMatchesEncoding(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.FuluVersion, clparams.GloasVersion, clparams.HezeVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			blk := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, version)
+			encoded, err := blk.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, len(encoded), blk.EncodingSizeSSZ())
+			require.Equal(t, len(encoded)-100, blk.Block.EncodingSizeSSZ())
+		})
+	}
+}

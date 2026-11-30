@@ -167,6 +167,30 @@ func TestCustomConfigRejectsUnsupportedInclusionListCommitteeSize(t *testing.T) 
 	}
 }
 
+func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr bool
+	}{
+		"HezeBeforeGloas":     {yaml: "GLOAS_FORK_EPOCH: 10\nHEZE_FORK_EPOCH: 5\n", wantErr: true},
+		"HezeAtGloas":         {yaml: "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 5\n"},
+		"HezeAfterGloas":      {yaml: "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n"},
+		"ElectraBeforeDeneb":  {yaml: "DENEB_FORK_EPOCH: 3\nELECTRA_FORK_EPOCH: 2\n", wantErr: true},
+		"AllForksUnscheduled": {yaml: "SECONDS_PER_SLOT: 12\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(configPath)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "FORK_EPOCH")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestCustomConfigGasLimitSchedule(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`GLOAS_FORK_EPOCH: 10

@@ -35,7 +35,6 @@ func fuluStateForForkBoundary(t *testing.T, cfg *clparams.BeaconChainConfig) *st
 	require.NoError(t, s.UpgradeToDeneb())
 	require.NoError(t, s.UpgradeToElectra())
 	require.NoError(t, s.UpgradeToFulu())
-	s.SetDepositRequestsStartIndex(s.Eth1DepositIndex())
 	return s
 }
 

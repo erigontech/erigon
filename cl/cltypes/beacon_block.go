@@ -199,9 +199,9 @@ func (b *BeaconBlock) EncodeSSZ(buf []byte) (dst []byte, err error) {
 
 func (b *BeaconBlock) EncodingSizeSSZ() int {
 	if b.Body == nil {
-		return 80
+		return 84
 	}
-	return 80 + b.Body.EncodingSizeSSZ()
+	return 84 + b.Body.EncodingSizeSSZ()
 }
 
 func (b *BeaconBlock) DecodeSSZ(buf []byte, version int) error {
@@ -519,12 +519,17 @@ func (b *BeaconBody) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
+	previousVersion := b.Version
 	b.Version = clparams.StateVersion(version)
 	if len(buf) < b.sszSize(false) {
+		b.Version = previousVersion
 		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)
 	}
 	if b.Version >= clparams.GloasVersion {
 		b.resetGloasProgressiveLists()
+	}
+	if b.Version >= clparams.HezeVersion {
+		b.Eth1Data = &Eth1Data{}
 	}
 
 	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
@@ -966,10 +971,8 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	b.ProposerSlashings = tmp.ProposerSlashings
 	b.AttesterSlashings = tmp.AttesterSlashings
 	b.Attestations = tmp.Attestations
-	if !isHeze {
-		b.Eth1Data = tmp.Eth1Data
-		b.Deposits = tmp.Deposits
-	}
+	b.Eth1Data = tmp.Eth1Data
+	b.Deposits = tmp.Deposits
 	b.VoluntaryExits = tmp.VoluntaryExits
 	b.SyncAggregate = tmp.SyncAggregate
 	b.ExecutionChanges = tmp.ExecutionChanges

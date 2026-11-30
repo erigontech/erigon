@@ -3014,7 +3014,7 @@ func TestPostExecutionPayloadBidRejectsHardIgnore(t *testing.T) {
 func TestPostExecutionPayloadBidRejectsOversizedSSZ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", strings.NewReader(strings.Repeat("\x00", int(maxSignedExecutionPayloadBidSSZSize())+1)))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", strings.NewReader(strings.Repeat("\x00", int(maxSignedExecutionPayloadBidSSZSize(clparams.GloasVersion))+1)))
 	request.Header.Set("Content-Type", "application/octet-stream")
 	request.Header.Set("Eth-Consensus-Version", "gloas")
 	recorder := httptest.NewRecorder()
@@ -4874,4 +4874,51 @@ func TestPostExecutionPayloadBidPublishesOnTheBidSlotFork(t *testing.T) {
 	handler.postEthV1BeaconExecutionPayloadBidLegacy(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	gloasBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(1, 3, 1000)}
+	hezeBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
+	hezeBid.Message.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
+	hezeBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
+
+	for name, tc := range map[string]struct {
+		bid      *cltypes.SignedExecutionPayloadBid
+		ssz      bool
+		header   string
+		wantCode int
+	}{
+		"HezeSSZWithHezeHeader":    {bid: hezeBid, ssz: true, header: "heze", wantCode: http.StatusOK},
+		"HezeJSONWithHezeHeader":   {bid: hezeBid, header: "heze", wantCode: http.StatusOK},
+		"HezeSSZWithGloasHeader":   {bid: hezeBid, ssz: true, header: "gloas", wantCode: http.StatusBadRequest},
+		"HezeJSONWithGloasHeader":  {bid: hezeBid, header: "gloas", wantCode: http.StatusBadRequest},
+		"GloasJSONWithGloasHeader": {bid: gloasBid, header: "gloas", wantCode: http.StatusOK},
+		"GloasSSZWithHezeHeader":   {bid: gloasBid, ssz: true, header: "heze", wantCode: http.StatusBadRequest},
+		"FuluHeader":               {bid: gloasBid, header: "fulu", wantCode: http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var body []byte
+			var err error
+			contentType := "application/json"
+			if tc.ssz {
+				body, err = tc.bid.EncodeSSZ(nil)
+				contentType = "application/octet-stream"
+			} else {
+				body, err = json.Marshal(tc.bid)
+			}
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bids", bytes.NewReader(body))
+			request.Header.Set("Content-Type", contentType)
+			request.Header.Set("Eth-Consensus-Version", tc.header)
+			recorder := httptest.NewRecorder()
+
+			handler.PostEthV1BeaconExecutionPayloadBid(recorder, request)
+
+			require.Equal(t, tc.wantCode, recorder.Code, recorder.Body.String())
+		})
+	}
 }

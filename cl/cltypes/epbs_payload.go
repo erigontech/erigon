@@ -484,6 +484,7 @@ func (e *ExecutionPayloadBid) UnmarshalJSON(data []byte) error {
 		return errors.New("execution payload bid contains null blob KZG commitments")
 	}
 	e.BlobKzgCommitments.EnsureStaticProgressive(maxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
+	e.InclusionListBits = nil
 	type executionPayloadBid ExecutionPayloadBid
 	if err := json.Unmarshal(data, (*executionPayloadBid)(e)); err != nil {
 		return err

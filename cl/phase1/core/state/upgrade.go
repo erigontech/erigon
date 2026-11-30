@@ -381,9 +381,6 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 }
 
 func (b *CachingBeaconState) UpgradeToHeze() error {
-	if b.Eth1DepositIndex() != b.GetDepositRequestsStartIndex() {
-		return fmt.Errorf("UpgradeToHeze: eth1 deposit index %d differs from deposit requests start index %d", b.Eth1DepositIndex(), b.GetDepositRequestsStartIndex())
-	}
 	b.previousStateRoot = common.Hash{}
 	epoch := Epoch(b.BeaconState)
 	cfg := b.BeaconConfig()

@@ -128,7 +128,6 @@ func gloasStateForHezeUpgradeWithConfig(t *testing.T, cfg *clparams.BeaconChainC
 	require.NoError(t, s.UpgradeToDeneb())
 	require.NoError(t, s.UpgradeToElectra())
 	require.NoError(t, s.UpgradeToFulu())
-	s.SetDepositRequestsStartIndex(s.Eth1DepositIndex())
 	require.NoError(t, s.UpgradeToGloas())
 	return s
 }
@@ -182,12 +181,13 @@ func TestUpgradeToHezeIgnoresConfiguredInclusionListCommitteeSize(t *testing.T) 
 	require.NoError(t, New(&cfg).DecodeSSZ(encoded, int(clparams.HezeVersion)))
 }
 
-func TestUpgradeToHezeRequiresDisabledDepositMechanism(t *testing.T) {
+func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {
 	s := gloasStateForHezeUpgrade(t)
-	s.SetDepositRequestsStartIndex(s.Eth1DepositIndex() + 1)
+	require.Equal(t, s.BeaconConfig().UnsetDepositRequestsStartIndex, s.GetDepositRequestsStartIndex())
+	require.NotEqual(t, s.Eth1DepositIndex(), s.GetDepositRequestsStartIndex())
 
-	require.Error(t, s.UpgradeToHeze())
-	require.Equal(t, clparams.GloasVersion, s.Version())
+	require.NoError(t, s.UpgradeToHeze())
+	require.Equal(t, clparams.HezeVersion, s.Version())
 }
 
 // TestUpgradeToElectraPropagatesQueueExcessActiveBalanceError pins that a
