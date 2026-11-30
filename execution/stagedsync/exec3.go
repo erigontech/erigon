@@ -554,7 +554,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			} else if err != nil && !errors.Is(err, context.Canceled) {
 				err = fmt.Errorf("exec blocks error: %w", err)
 			} else {
-				te.logger.Debug("[" + te.logPrefix + "] exec blocks exit")
+				te.logger.Log(execLogLvl(te.isForkValidation, log.LvlDebug), "["+te.logPrefix+"] exec blocks exit")
 			}
 		}()
 

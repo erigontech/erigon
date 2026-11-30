@@ -458,7 +458,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 			case err != nil && !(errors.Is(err, context.Canceled) || errors.Is(err, &ErrLoopExhausted{})):
 				pe.logger.Warn("["+pe.logPrefix+"] rw exit", "err", err, "stack", dbg.Stack())
 			default:
-				pe.logger.Debug("[" + pe.logPrefix + "] rw exit")
+				pe.logger.Log(execLogLvl(pe.isForkValidation, log.LvlDebug), "["+pe.logPrefix+"] rw exit")
 			}
 			if rec != nil || err != nil {
 				pe.cancelExecLoop(&stopCause{kind: stopOperational, err: err})
@@ -913,7 +913,7 @@ func (pe *parallelExecutor) LogExecution() {
 }
 
 func (pe *parallelExecutor) logDomainMetrics(msg string) {
-	if lvl := execLogLvl(pe.isForkValidation); pe.logger.Enabled(context.Background(), lvl) {
+	if lvl := execLogLvl(pe.isForkValidation, log.LvlInfo); pe.logger.Enabled(context.Background(), lvl) {
 		if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
 			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
 		}
@@ -994,7 +994,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		} else {
-			pe.logger.Debug("[" + pe.logPrefix + "] exec loop exit")
+			pe.logger.Log(execLogLvl(pe.isForkValidation, log.LvlDebug), "["+pe.logPrefix+"] exec loop exit")
 		}
 		// The errgroup cancels with err only after closeApplyChannels; publish it first
 		// so the apply loop does not read the leftover tx results as an invalid block.
