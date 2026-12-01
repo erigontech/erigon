@@ -2130,9 +2130,10 @@ func (s *BaseRoSnapshots) SetExpectedByDownload(fn func(name string) bool) {
 	s.expectedByDownload.Store(&fn)
 }
 
-// IndexWaitBound is how long an index build defers to a download that has not
-// produced the file. Past it the node builds rather than wait on something
-// that may never arrive.
+// IndexWaitBound is how long a download owns a name before the wait is
+// reported. It never ends the wait: a locally built index is not the file the
+// downloader is fetching, so building one would leave the node holding bytes
+// it cannot advertise.
 const IndexWaitBound = 10 * time.Minute
 
 // SetIndexWaitClock overrides the clock the wait bound is measured against.
@@ -2151,10 +2152,11 @@ func (s *BaseRoSnapshots) indexWaitClock() time.Time {
 	return time.Now()
 }
 
-// waitedTooLong records when this name was first deferred and reports whether
-// it has been waiting past the bound. A download that resolves stops being
-// asked about, so the entry simply goes stale.
-func (s *BaseRoSnapshots) waitedTooLong(name string) bool {
+// overdue reports whether this name has been waited on for longer than the
+// bound, rearming so a wait that goes on is reported once per bound rather
+// than once per sweep. A download that resolves stops being asked about, so
+// the entry simply goes stale.
+func (s *BaseRoSnapshots) overdue(name string) bool {
 	now := s.indexWaitClock()
 	s.indexWaitMu.Lock()
 	defer s.indexWaitMu.Unlock()
@@ -2166,7 +2168,11 @@ func (s *BaseRoSnapshots) waitedTooLong(name string) bool {
 		s.indexWaitSince[name] = now
 		return false
 	}
-	return now.Sub(first) > IndexWaitBound
+	if now.Sub(first) <= IndexWaitBound {
+		return false
+	}
+	s.indexWaitSince[name] = now
+	return true
 }
 
 // comingByDownload reports the first of these names already on its way.
@@ -2275,14 +2281,15 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 				// Missing on disk is not the same as needed. A file the
 				// downloader has been asked for is in flight, not absent.
 				if coming, ok := s.comingByDownload(idxNames); ok {
-					if !s.waitedTooLong(coming) {
+					if s.overdue(coming) {
+						logger.Warn(fmt.Sprintf("[%s] index has been coming for longer than %s, still waiting", logPrefix, IndexWaitBound),
+							"seg", info.Name(), "index", coming)
+					} else {
 						logger.Debug(fmt.Sprintf("[%s] index is already coming, not building it", logPrefix),
 							"seg", info.Name(), "index", coming)
-						s.ReleaseRange(t, from, to)
-						continue
 					}
-					logger.Warn(fmt.Sprintf("[%s] index has been coming for longer than %s; building it", logPrefix, IndexWaitBound),
-						"seg", info.Name(), "index", coming)
+					s.ReleaseRange(t, from, to)
+					continue
 				}
 
 				onDisk, _ := indexFileOnDisk(dir, idxNames)

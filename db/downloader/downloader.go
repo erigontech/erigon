@@ -1982,34 +1982,48 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 	// then decode foreign bytes. Unlinking keeps their mapping valid on the detached inode
 	// until they reopen.
 	var discarded bool
-	for _, member := range d.atomicSetOf(string(name)) {
-		switch rmErr := dir.RemoveFile(d.filePathForName(snapshotName(member))); {
-		case rmErr == nil:
-			discarded = true
-		case !errors.Is(rmErr, os.ErrNotExist):
+	switch rmErr := dir.RemoveFile(d.filePathForName(name)); {
+	case rmErr == nil:
+		discarded = true
+	case !errors.Is(rmErr, os.ErrNotExist):
+		return rmErr
+	}
+	// The metainfo hashes the bytes just discarded, so it goes with them — and
+	// goes even when there were none, because a sidecar left behind condemns
+	// the replacement and is itself what stops a new one being minted.
+	if rmErr := d.torrentFS.Delete(string(name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return rmErr
+	}
+	// Accessors go only when the primary's own bytes did. Before a first
+	// download there are none, and an accessor already on disk arrived by a
+	// download of its own, so sweeping it would discard canonical data to make
+	// way for a file that was never there.
+	if !discarded {
+		return nil
+	}
+	for _, member := range d.accessorsOf(string(name)) {
+		if rmErr := dir.RemoveFile(d.filePathForName(snapshotName(member))); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return rmErr
 		}
-		// The metainfo hashes the bytes just discarded, so it goes with them.
-		// Left behind it condemns the replacement, and because a sidecar that
-		// exists is what stops a new one being minted, nothing heals it.
 		if rmErr := d.torrentFS.Delete(member); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return rmErr
 		}
-	}
-	if !discarded {
-		return nil
+		// An accessor that arrived by download owns its bytes through a
+		// torrent that now reports complete over nothing. Dropping it is what
+		// makes the name fetchable again; left registered, only a local
+		// rebuild fills the hole, and a rebuild is not the canonical file.
+		d.dropTorrentByNameLocked(member)
 	}
 	d.log(log.LvlWarn, "invalidated local snapshot data, will re-download",
 		"name", name, "preverified", preverifiedInfoHash)
 	return
 }
 
-// atomicSetOf names a primary together with the accessors built from it. An
-// accessor's offsets only mean anything against the bytes it was built from, so
-// whatever ends a primary's life ends theirs. Removing them is also what makes
-// them count as missed, which is what rebuilds them from the replacement bytes.
-func (d *Downloader) atomicSetOf(name string) []string {
-	return append([]string{name}, snapshotinv.AccessorsOnDisk(d.snapDir(), snapshotNameKey(name))...)
+// accessorsOf names the accessors built from a primary. An accessor's offsets
+// only mean anything against the bytes it was built from, so whatever ends a
+// primary's life ends theirs.
+func (d *Downloader) accessorsOf(name string) []string {
+	return snapshotinv.AccessorsOnDisk(d.snapDir(), snapshotNameKey(name))
 }
 
 // Download a preverified file. That means it has a published manifest (metainfo), and a known info

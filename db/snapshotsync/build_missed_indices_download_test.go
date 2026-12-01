@@ -88,11 +88,10 @@ func TestBuildMissedIndices_NoDownloaderStillBuilds(t *testing.T) {
 	require.FileExists(t, idxPath)
 }
 
-// Waiting for a download that never produces a file is a stall, not
-// patience: the publisher sat on block 0 with seventy completions and
-// no index on disk. Past the bound the node builds rather than wait on
-// something that may never arrive.
-func TestBuildMissedIndices_BuildsOnceTheWaitHasGoneOnTooLong(t *testing.T) {
+// A locally built index is not byte-identical to the published one, so a node
+// that builds what the downloader owns ends up holding a file it cannot
+// advertise. However long the wait, building is the wrong answer to it.
+func TestBuildMissedIndices_NeverBuildsWhatTheDownloaderOwns(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
 	}
@@ -107,12 +106,33 @@ func TestBuildMissedIndices_BuildsOnceTheWaitHasGoneOnTooLong(t *testing.T) {
 
 	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
 	require.NoError(t, err)
-	require.False(t, built, "still within the bound, so still waiting")
+	require.False(t, built)
 	require.NoFileExists(t, idxPath)
 
+	// Past the bound the wait is reported, never ended: a locally built index
+	// is not the file the downloader is fetching, so building one would leave
+	// the node holding bytes it cannot advertise.
 	now = now.Add(IndexWaitBound + time.Second)
 	built, err = s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
 	require.NoError(t, err)
-	require.True(t, built, "the download has had long enough")
-	require.FileExists(t, idxPath)
+	require.False(t, built, "a long wait is not a licence to build a different file")
+	require.NoFileExists(t, idxPath)
+}
+
+// A wait that goes on is worth saying out loud, but once per bound — not once
+// per sweep, which on a real node is thousands of times a minute.
+func TestBuildMissedIndices_ReportsALongWaitOncePerBound(t *testing.T) {
+	s := &BaseRoSnapshots{}
+	now := time.Unix(1764600000, 0).UTC()
+	s.SetIndexWaitClock(func() time.Time { return now })
+
+	require.False(t, s.overdue("v2.0-000000-000100-headers.idx"))
+	require.False(t, s.overdue("v2.0-000000-000100-headers.idx"))
+
+	now = now.Add(IndexWaitBound + time.Second)
+	require.True(t, s.overdue("v2.0-000000-000100-headers.idx"))
+	require.False(t, s.overdue("v2.0-000000-000100-headers.idx"), "rearmed, not latched")
+
+	now = now.Add(IndexWaitBound + time.Second)
+	require.True(t, s.overdue("v2.0-000000-000100-headers.idx"))
 }

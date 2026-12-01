@@ -107,3 +107,53 @@ func TestInvalidateDataDiscardsTheMetainfoOfWhatItRemoved(t *testing.T) {
 	require.NoFileExists(accessor+".torrent",
 		"the accessor's hash describes discarded bytes")
 }
+
+// The accessor sweep is justified by the primary's bytes being replaced. On a
+// first download there are none, and accessors already on disk arrived by
+// download of their own — sweeping them destroys canonical data to make way
+// for a file that was never there.
+func TestInvalidateDataLeavesAccessorsWhenThePrimaryHasNoData(t *testing.T) {
+	require := require.New(t)
+	d := newDownloaderTest(t).downloader
+
+	primary := "domain/v2.0-accounts.0-1024.kv"
+	accessor := writeSnapFile(t, d, "domain/v2.0-accounts.0-1024.bt")
+	require.NoFileExists(d.filePathForName(snapshotName(primary)))
+
+	d.lock.Lock()
+	err := d.invalidateData(snapshotName(primary), snaptype.Hex2InfoHash("aa"))
+	d.lock.Unlock()
+	require.NoError(err)
+
+	require.FileExists(accessor,
+		"a downloaded accessor must survive a primary that had nothing to invalidate")
+}
+
+// Deleting an accessor's bytes behind its own completed torrent leaves that
+// torrent reporting complete with nothing on disk, so nothing fetches it again
+// and only a local rebuild fills the hole — with bytes that are not canonical.
+// The sweep has to hand the name back to the downloader.
+func TestInvalidateDataDropsTheTorrentOfEachAccessorItDeletes(t *testing.T) {
+	require := require.New(t)
+	d, _, name, _ := newLocalSnapshotTest(t)
+	const accessor = "domain/v2.0-accounts.0-1024.bt"
+	writeSnapFile(t, d, accessor)
+
+	d.lock.Lock()
+	_, _, err := d.addTorrent(accessor, snaptype.Hex2InfoHash("bb"))
+	require.NoError(err)
+	_, registered := d.torrentsByName[snapshotNameKey(accessor)]
+	d.lock.Unlock()
+	require.True(registered, "precondition: the accessor has a torrent of its own")
+
+	d.lock.Lock()
+	err = d.invalidateData(name, snaptype.Hex2InfoHash("aa"))
+	d.lock.Unlock()
+	require.NoError(err)
+
+	d.lock.RLock()
+	_, stillRegistered := d.torrentsByName[snapshotNameKey(accessor)]
+	d.lock.RUnlock()
+	require.False(stillRegistered,
+		"a deleted accessor must stop being a complete torrent, or nothing re-downloads it")
+}
