@@ -483,7 +483,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		onNewSnapshot = func() {
 			wg.Go(func() error {
 				// don't block events processing by network communication
-				reopenSnapshots(ctx, allSnapshots, temporalDB, logSnapshotStats, logger)
+				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB, logSnapshotStats, logger, rootCancel)
 				return nil
 			})
 		}
@@ -584,8 +584,13 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 	return db, eth, txPool, mining, stateCache, blockReader, engine, ff, err
 }
 
-func reopenSnapshots(ctx context.Context, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger) {
+func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger, stop context.CancelFunc) {
 	logger.Info("on new snapshots triggered...")
+	if err := dbstate.CheckSnapshotsCompatibility(dirs); err != nil {
+		logger.Error("[snapshots] the new files do not match this rpcdaemon; stopping it, a restart selects the commitment trie again", "err", err)
+		stop()
+		return
+	}
 	if err := blocks.OpenFolder(); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
 	} else {

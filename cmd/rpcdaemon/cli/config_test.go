@@ -39,11 +39,15 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv/temporal"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/rpc"
 )
 
@@ -67,6 +71,31 @@ func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 			statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
 			require.NoError(t, checkDatadirCompatibility(t.Context(), dirs, log.New()))
 			require.Equal(t, tc.v3, statecfg.ExperimentalCommitmentV3)
+		})
+	}
+}
+
+func TestReopenSnapshotsStopsOnFilesOfTheOtherTrie(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
+	for _, tc := range []struct {
+		name string
+		v3   bool
+		file string
+	}{
+		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv"},
+		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statecfg.SetCommitmentV3(tc.v3)
+			dirs := datadir.New(t.TempDir())
+			db := temporaltest.NewTestDB(t, dirs).(*temporal.DB)
+			blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
+			t.Cleanup(blocks.Close)
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+
+			var stopped bool
+			reopenSnapshots(t.Context(), dirs, blocks, db, func() {}, log.New(), func() { stopped = true })
+			require.True(t, stopped, "rpcdaemon reopened commitment files of the other trie instead of stopping")
 		})
 	}
 }
