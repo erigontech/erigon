@@ -166,7 +166,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 
 	// 1. Require stage_exec > 0: means don't need handle "half-block execution case here"
 	// 2. Require stage_exec > 0: means has enough state-history
-	var startBlock, endBlock uint64
+	var startBlock, endBlock, targetTxNum uint64
 	if err := cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) (err error) {
 		endBlock, err = stages.GetStageProgress(tx, stages.Execution)
 		if err != nil {
@@ -180,7 +180,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		if err != nil {
 			return err
 		}
-		targetTxNum := last + 1
+		targetTxNum = last + 1
 		fromTxNum := progressOfIndexes(tx, cfg.Produce)
 		for _, domain := range cfg.Produce.receiptDomains() {
 			next, err := dbstate.AggTx(tx).BeginReceiptBackfill(tx, domain, targetTxNum)
@@ -210,10 +210,17 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	//defer tx.(dbstate.HasAggTx).AggTx().(*dbstate.AggregatorRoTx).MadvNormal().DisableReadAhead()
 
 	log.Info("SpawnCustomTrace", "startBlock", startBlock, "endBlock", endBlock)
+	if startBlock > endBlock {
+		// The last replay batch commits its checkpoint before publishing its files.
+		// A retry may still have whole steps to build after replay has finished.
+		if err := buildCustomTraceFiles(ctx, cfg, targetTxNum); err != nil {
+			return err
+		}
+	}
 	batchSize := uint64(50_000)
 	for startBlock <= endBlock {
 		to := min(endBlock+1, startBlock+batchSize)
-		if err := customTraceBatchProduce(ctx, cfg.Produce, cfg.ExecArgs, cfg.db, cfg.maxReorgDepth, startBlock, to, "custom_trace", logger); err != nil {
+		if err := customTraceBatchProduce(ctx, cfg, startBlock, to, "custom_trace", logger); err != nil {
 			return err
 		}
 		startBlock = to
@@ -266,8 +273,8 @@ Loop:
 // it doesn't need to account for "half-block execution" case, because it
 // must have some stage_exec progress, which means it resumes from full blocks.
 // also, it appends/puts to db blockResults and not "txResult".
-func customTraceBatchProduce(ctx context.Context, produce Produce, cfg *exec.ExecArgs, db kv.TemporalRwDB, maxReorgDepth, fromBlock, toBlock uint64, logPrefix string, logger log.Logger) error {
-	if err := db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, fromBlock, toBlock uint64, logPrefix string, logger log.Logger) error {
+	if err := cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 		if _, err := tx.PruneSmallBatches(ctx, 10*time.Hour); err != nil {
 			return err
 		}
@@ -277,26 +284,26 @@ func customTraceBatchProduce(ctx context.Context, produce Produce, cfg *exec.Exe
 	}
 	var endTxNum uint64
 	{
-		tx, err := db.BeginTemporalRw(ctx)
+		tx, err := cfg.db.BeginTemporalRw(ctx)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
 
-		doms, err := newCustomTraceSharedDomains(ctx, db, tx, logger)
+		doms, err := newCustomTraceSharedDomains(ctx, cfg.db, tx, logger)
 		if err != nil {
 			return err
 		}
 		defer doms.Close()
 
-		endTxNum, err = customTraceBatch(ctx, produce, cfg, tx, doms, fromBlock, toBlock, logPrefix, logger)
+		endTxNum, err = customTraceBatch(ctx, cfg.Produce, cfg.ExecArgs, tx, doms, fromBlock, toBlock, logPrefix, logger)
 		if err != nil {
 			return err
 		}
 
 		if err := doms.Commit(ctx, tx, func(tx kv.RwTx) error {
-			if produce.ReceiptDomain {
-				return AssertReceipts(ctx, cfg, db, fromBlock, toBlock)
+			if cfg.Produce.ReceiptDomain {
+				return AssertReceipts(ctx, cfg.ExecArgs, cfg.db, fromBlock, toBlock)
 			}
 			return nil
 		}); err != nil {
@@ -305,33 +312,28 @@ func customTraceBatchProduce(ctx context.Context, produce Produce, cfg *exec.Exe
 
 	}
 
-	stepSize := db.StepSize()
+	if err := buildCustomTraceFiles(ctx, cfg, endTxNum); err != nil {
+		return err
+	}
+	return cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		_, err := tx.PruneSmallBatches(ctx, 10*time.Hour)
+		return err
+	})
+}
+
+func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uint64) error {
 	var fromStep kv.Step
 	var collateToTxNum uint64
-	if err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+	if err := cfg.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		fromStep = firstStepNotInFiles(tx, cfg.Produce)
 		var err error
-		collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, maxReorgDepth, false, cfg.BlockReader.TxnumReader())
-		if err != nil {
-			return err
-		}
-		fromStep = firstStepNotInFiles(tx, produce)
-		return nil
+		collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, cfg.maxReorgDepth, false, cfg.ExecArgs.BlockReader.TxnumReader())
+		return err
 	}); err != nil {
 		return err
 	}
-	if err := db.BuildFiles2(ctx, fromStep, kv.Step(endTxNum/stepSize), collateToTxNum, true); err != nil {
-		return err
-	}
-	if err := db.Update(ctx, func(tx kv.RwTx) error {
-		if _, err := tx.(kv.TemporalRwTx).PruneSmallBatches(ctx, 10*time.Hour); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	return nil
+	toStep := kv.Step(endTxNum / cfg.db.StepSize())
+	return cfg.db.BuildFiles2(ctx, fromStep, toStep, collateToTxNum, true)
 }
 
 func AssertReceipts(ctx context.Context, cfg *exec.ExecArgs, db kv.TemporalRoDB, fromBlock, toBlock uint64) (err error) {

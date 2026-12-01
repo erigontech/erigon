@@ -24,13 +24,19 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestCustomTraceReceiptDomain(t *testing.T) {
@@ -89,6 +95,41 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 	})
 	require.NoError(err)
 	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
+}
+
+func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
+	ctx := t.Context()
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(4))
+	reader := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+	cfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, db, dirs, reader, nil, nil, nil, ethconfig.Sync{MaxReorgDepth: 1})
+
+	// The final replay batch committed its receipts and checkpoint before publishing any files.
+	// Only the block-to-transaction index is present, so the retry cannot replay blocks.
+	tx, doms := temporaltest.NewTestTxSD(t, db)
+	const head = 4
+	for block := uint64(0); block <= head; block++ {
+		require.NoError(t, rawdbv3.TxNums.Append(tx, block, block*3+2))
+	}
+	require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, head))
+	const target = (head + 1) * 3
+	next, err := dbstate.AggTx(tx).BeginReceiptBackfill(tx, kv.ReceiptDomain, target)
+	require.NoError(t, err)
+	_, err = dbstate.AdvanceReceiptBackfill(tx, kv.ReceiptDomain, next, target)
+	require.NoError(t, err)
+	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 1, 21_000, 0, 4))
+	require.NoError(t, doms.Commit(ctx, tx))
+
+	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, log.New()))
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		// Block 2 ends at transaction 8. Only the first two four-transaction steps can be published.
+		require.Equal(t, uint64(8), tx.Debug().TxNumsInFiles(kv.ReceiptDomain))
+		value, found, _, _, err := tx.Debug().GetLatestFromFiles(kv.ReceiptDomain, rawtemporaldb.LogIndexAfterTxKey, 8)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, []byte{1}, value)
+		return nil
+	}))
 }
 
 func TestCustomTraceInvalidProduceMode(t *testing.T) {
