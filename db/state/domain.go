@@ -683,7 +683,7 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 	}
 
 	if w.largeVals {
-		if err := w.values.Load(tx, w.valsTable, loadFunc, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true}); err != nil {
+		if err := w.values.Load(tx, w.valsTable, loadFunc, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true, BatchPuts: true}); err != nil {
 			return err
 		}
 		w.Close()
@@ -695,16 +695,31 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return err
 	}
 	defer valuesCursor.Close()
-	if err := w.values.Load(tx, w.valsTable, func(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
-		foundVal, err := valuesCursor.SeekBothRange(k, v[:8])
+	// A value starts with its step, and a key holds one value per step.
+	const stepLen = 8
+	upsert := func(k, v []byte) error {
+		foundVal, err := valuesCursor.SeekBothRange(k, v[:stepLen])
 		if err != nil {
 			return err
 		}
-		if len(foundVal) == 0 || !bytes.Equal(foundVal[:8], v[:8]) {
+		if len(foundVal) == 0 || !bytes.Equal(foundVal[:stepLen], v[:stepLen]) {
 			return valuesCursor.Put(k, v)
 		}
 		return valuesCursor.PutCurrent(k, v) // DeleteCurrent+Put
+	}
+	flushUpserts := func() error { return nil }
+	if batched, ok := valuesCursor.(interface {
+		DupUpsertBatcher(prefixLen uint) kv.PutBatcher
+	}); ok {
+		batcher := batched.DupUpsertBatcher(stepLen)
+		upsert, flushUpserts = batcher.Put, batcher.Flush
+	}
+	if err := w.values.Load(tx, w.valsTable, func(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
+		return upsert(k, v)
 	}, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true}); err != nil {
+		return err
+	}
+	if err := flushUpserts(); err != nil {
 		return err
 	}
 	w.Close()
