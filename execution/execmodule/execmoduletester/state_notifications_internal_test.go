@@ -63,6 +63,44 @@ func newAccountDeletionTester(t *testing.T) (*ExecModuleTester, func(types.Trans
 	return m, sign, uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
 }
 
+func requireSingleAccountChange(t *testing.T, batch *remoteproto.StateChangeBatch, address common.Address) *remoteproto.AccountChange {
+	t.Helper()
+	require.Len(t, batch.ChangeBatch, 1)
+	var changes []*remoteproto.AccountChange
+	for _, change := range batch.ChangeBatch[0].Changes {
+		if gointerfaces.ConvertH160toAddress(change.Address) == address {
+			changes = append(changes, change)
+		}
+	}
+	require.Len(t, changes, 1, "changes for %s", address)
+	return changes[0]
+}
+
+func TestForkchoiceReportsContractCreation(t *testing.T) {
+	m := New(t, WithChainConfig(chain.TestChainOsakaConfig))
+	const slot, value = 1, 7
+	runtimeCode := []byte{byte(vm.CALLER), byte(vm.STOP)}
+	constructor := program.New().Sstore(slot, value).ReturnData(runtimeCode).Bytes()
+	gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
+	deploy := types.NewContractCreation(0, uint256.NewInt(0), 100_000, gasPrice, constructor)
+	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		b.AddTx(types.MustSignNewTx(m.Key, signer, deploy))
+	})
+	require.NoError(t, err)
+
+	waitForHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), blocks.Blocks))
+	m.ExecModule.WaitIdle(t.Context())
+	change := requireSingleAccountChange(t, waitForHead(blocks.TopBlock.Hash()), types.CreateAddress(m.Address, 0))
+	require.Equal(t, remoteproto.Action_UPSERT_CODE, change.Action)
+	require.Equal(t, runtimeCode, change.Code)
+	require.Len(t, change.StorageChanges, 1)
+	storage := change.StorageChanges[0]
+	require.Equal(t, [32]byte{31: slot}, gointerfaces.ConvertH256ToHash(storage.Location))
+	require.Equal(t, []byte{value}, storage.Data)
+}
+
 func TestForkchoiceReportsAccountDeletion(t *testing.T) {
 	m, sign, gasPrice := newAccountDeletionTester(t)
 	address := types.CreateAddress(m.Address, 0)
@@ -82,18 +120,11 @@ func TestForkchoiceReportsAccountDeletion(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 	m.ExecModule.WaitIdle(t.Context())
 	batch := waitForHead(blocks.TopBlock.Hash())
-	require.Len(t, batch.ChangeBatch, 1)
-	var changes []*remoteproto.AccountChange
-	for _, change := range batch.ChangeBatch[0].Changes {
-		if gointerfaces.ConvertH160toAddress(change.Address) == address {
-			changes = append(changes, change)
-		}
-	}
-	require.Len(t, changes, 1)
-	require.Equal(t, remoteproto.Action_REMOVE, changes[0].Action)
-	require.Empty(t, changes[0].Data)
-	require.Empty(t, changes[0].Code)
-	require.Empty(t, changes[0].StorageChanges)
+	change := requireSingleAccountChange(t, batch, address)
+	require.Equal(t, remoteproto.Action_REMOVE, change.Action)
+	require.Empty(t, change.Data)
+	require.Empty(t, change.Code)
+	require.Empty(t, change.StorageChanges)
 
 	cache := kvcache.New(kvcache.DefaultCoherentConfig)
 	cache.OnNewBlock(batch)
