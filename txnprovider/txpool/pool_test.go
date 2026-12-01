@@ -4167,8 +4167,9 @@ func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(t.Context(), inputs)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
+	highest := newTestSenderTxnSlot(t, sender, 2)
 	submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0),
-		newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
+		newTestSenderTxnSlot(t, sender, 1), highest)
 	require.Len(t, pool.byHash, 3)
 
 	// The local SetCode input forces a preparation retry. The remote SetCode
@@ -4183,6 +4184,7 @@ func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {
 	reasons, err = pool.AddLocalTxns(t.Context(), inputs)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Success, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the sender penalty must evict nonce 2")
 }
 
 func TestBlobNonceRetryEligibilityChanges(t *testing.T) {
