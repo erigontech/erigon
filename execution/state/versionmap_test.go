@@ -2784,3 +2784,38 @@ func TestVersionMapResetClearsAllState(t *testing.T) {
 	require.True(t, ok)
 	require.EqualValues(t, 5, val.Uint64())
 }
+
+// Reset must harvest a block's AccountEntry objects into the free-list, and a
+// subsequent block must draw from it instead of allocating fresh entries.
+func TestVersionMapEntryFreeListReuse(t *testing.T) {
+	vm := NewVersionMap(nil)
+	vm.entryFreeList = make(chan *AccountEntry, entryFreeListCap)
+
+	const n = 10
+	for i := range n {
+		vm.WriteBalance(getAddress(i), Version{TxIndex: 0}, *uint256.NewInt(uint64(i + 1)), true)
+	}
+	require.Equal(t, n, vm.s.Load().Size(), "one entry per address")
+	require.Empty(t, vm.entryFreeList)
+
+	vm.Reset(nil)
+	require.Len(t, vm.entryFreeList, n, "reset harvests the block's entries")
+
+	harvested := make(map[*AccountEntry]bool, n)
+	drained := make([]*AccountEntry, 0, n)
+	for range n {
+		e := <-vm.entryFreeList
+		harvested[e] = true
+		drained = append(drained, e)
+	}
+	for _, e := range drained {
+		vm.entryFreeList <- e
+	}
+
+	// A second block on different addresses draws the same entries from the free-list.
+	for i := range n {
+		e := vm.entryOrCreate(getAddress(100 + i))
+		require.True(t, harvested[e], "entry %d reused from the free-list, not allocated", i)
+	}
+	require.Empty(t, vm.entryFreeList, "the new block drained the free-list")
+}

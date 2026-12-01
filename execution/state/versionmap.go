@@ -302,6 +302,12 @@ type VersionMap struct {
 	writeSeq atomic.Uint64
 	stamps   *writeStamps
 
+	// entryFreeList recycles AccountEntry objects across blocks. Reset harvests a
+	// block's entries into it; entryOrCreate draws from it before allocating. It
+	// travels with a pooled version map and is not drained by GC, so entry reuse
+	// survives block boundaries. Bounded; overflow is dropped to GC.
+	entryFreeList chan *AccountEntry
+
 	// fieldMissHook runs after an account-field probe missed, before the
 	// fallbacks probe the version map again. Tests set it to land a flush there.
 	fieldMissHook func()
@@ -471,6 +477,9 @@ var versionMapPool = sync.Pool{New: func() any { return &VersionMap{} }}
 // NewVersionMap produces for changes.
 func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
 	vm := versionMapPool.Get().(*VersionMap)
+	if vm.entryFreeList == nil {
+		vm.entryFreeList = make(chan *AccountEntry, entryFreeListCap)
+	}
 	vm.Reset(changes)
 	return vm
 }
@@ -490,6 +499,13 @@ func RecycleVersionMap(vm *VersionMap) {
 // its maps so a pooled version map can serve the next block.
 func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	if m := vm.s.Load(); m != nil {
+		if vm.entryFreeList != nil {
+			m.Range(func(_ accounts.Address, e *AccountEntry) bool {
+				resetEntry(e)
+				vm.releaseEntry(e)
+				return true
+			})
+		}
 		m.Clear()
 	}
 	if m := vm.originAccounts.Load(); m != nil {
@@ -838,8 +854,50 @@ func (vm *VersionMap) entryOrCreate(addr accounts.Address) *AccountEntry {
 	if e, ok := m.Load(addr); ok {
 		return e
 	}
-	e, _ := m.LoadOrStore(addr, &AccountEntry{})
+	e := vm.acquireEntry()
+	actual, loaded := m.LoadOrStore(addr, e)
+	if loaded {
+		vm.releaseEntry(e)
+		return actual
+	}
 	return e
+}
+
+const entryFreeListCap = 4096
+
+func (vm *VersionMap) acquireEntry() *AccountEntry {
+	if vm.entryFreeList != nil {
+		select {
+		case e := <-vm.entryFreeList:
+			return e
+		default:
+		}
+	}
+	return &AccountEntry{}
+}
+
+func (vm *VersionMap) releaseEntry(e *AccountEntry) {
+	if vm.entryFreeList == nil {
+		return
+	}
+	select {
+	case vm.entryFreeList <- e:
+	default:
+	}
+}
+
+// resetEntry returns an entry to the empty state so it can back a different address.
+// Its cell btrees are dropped (GC); the Storage map is kept cleared for reuse. The
+// entry's mutex is unlocked at the recycle point, so it is reused as-is.
+func resetEntry(e *AccountEntry) {
+	e.AccountValues = nil
+	e.Balance = nil
+	e.Nonce = nil
+	e.Code = nil
+	e.CodeHash = nil
+	e.CodeSize = nil
+	clear(e.Storage)
+	e.destructed.Store(false)
 }
 
 func flagFor(complete bool) statusFlag {
