@@ -57,6 +57,9 @@ type TxResult struct {
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
+	// LogsBuf backs a pooled Logs copy; the executor recycles it once the block is
+	// applied and its receipts were not retained by a receipt cache.
+	LogsBuf *types.LogsBuf
 
 	TraceFroms map[accounts.Address]struct{}
 	TraceTos   map[accounts.Address]struct{}
@@ -555,7 +558,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}()
 
 		if result.Err == nil {
-			result.Logs = ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
+			result.Logs, result.LogsBuf = ts.GetLogsPooled(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
 		}
 
 	}

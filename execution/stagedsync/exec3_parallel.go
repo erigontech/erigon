@@ -807,9 +807,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						}
 					}
 
-					if applyResult.BlockNum > 0 && applyResult.receiptsComplete && applyResult.Header != nil &&
+					receiptsRetained := applyResult.BlockNum > 0 && applyResult.receiptsComplete && applyResult.Header != nil &&
 						pe.cfg.notifications != nil && pe.cfg.notifications.RecentReceipts != nil &&
-						(!initialCycle || pe.cfg.notifications.Events.HasReceiptOrLogSubscribers()) {
+						(!initialCycle || pe.cfg.notifications.Events.HasReceiptOrLogSubscribers())
+					if receiptsRetained {
 						pe.cfg.notifications.RecentReceipts.Add(applyResult.Receipts, applyResult.Txs, applyResult.Header)
 					}
 
@@ -844,7 +845,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					// read-set components are done and can return to the pool for reuse.
 					// Write-sets + versionMap wait for committed(N) — commitment is a later
 					// consumer.
-					pe.io.applied(applyResult.BlockNum)
+					pe.io.applied(applyResult.BlockNum, !receiptsRetained)
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
@@ -2338,6 +2339,7 @@ func (result *execResult) runPostApplyMessageOnMinTS(
 	defer ts.Close()
 	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
 	result.Logs = append(result.Logs, ts.GetLogs(task.TxIndex, task.TxHash(), blockNum, task.BlockHash())...)
+	result.LogsBuf = nil
 	return nil
 }
 
@@ -3499,6 +3501,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 						return nil, err
 					}
 					lastResult.Logs = append(lastResult.Logs, syscallTS.GetRawLogs(tt.TxIndex)...)
+					lastResult.LogsBuf = nil
 					return ret, err
 				}
 
