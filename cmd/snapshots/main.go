@@ -85,9 +85,8 @@ func main() {
 
 	if err := app.Run(context.Background(), os.Args); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
-		logging.Exit(1)
+		os.Exit(1)
 	}
-	logging.CloseFileLogs()
 }
 
 func setupLogger(ctx *cli.Command) (log.Logger, error) {

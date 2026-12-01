@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime/debug"
 	"time"
 
@@ -32,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/node/ethconfig"
-	"github.com/erigontech/erigon/node/logging"
 )
 
 type Sync struct {
@@ -657,6 +657,6 @@ func (s *Sync) checkStopStage(stage *Stage, envName, value string) {
 		s.logger.Warn("env flag forced to stop app", "env", envName, "value", value)
 		// None of the wrappers check the stop error reason anymore, and so they ignore this.
 		debug.PrintStack()
-		logging.Exit(0)
+		os.Exit(0)
 	}
 }

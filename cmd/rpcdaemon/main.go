@@ -20,13 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/node/debug"
-	"github.com/erigontech/erigon/node/logging"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 
@@ -61,6 +61,6 @@ func main() {
 
 	if err := cmd.ExecuteContext(rootCtx); err != nil {
 		fmt.Printf("ExecuteContext: %v\n", err)
-		logging.Exit(1)
+		os.Exit(1)
 	}
 }

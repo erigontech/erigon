@@ -28,14 +28,13 @@ import (
 	"github.com/erigontech/erigon/cmd/integration/commands"
 	"github.com/erigontech/erigon/common"
 	commonerrors "github.com/erigontech/erigon/common/errors"
-	"github.com/erigontech/erigon/node/logging"
 )
 
 func main() {
 	ctx, _ := common.RootContext()
 	if err := run(ctx, commands.RootCommand()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		logging.Exit(1)
+		os.Exit(1)
 	}
 }
 

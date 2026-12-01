@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -236,7 +237,7 @@ func doTxpool(ctx context.Context, logger log.Logger) error {
 func main() {
 	if err := run(); err != nil {
 		fmt.Println(err)
-		logging.Exit(1)
+		os.Exit(1)
 	}
 }
 

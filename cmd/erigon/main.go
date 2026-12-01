@@ -36,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/diagnostics/syscheck"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
-	"github.com/erigontech/erigon/node/logging"
 )
 
 func main() {
@@ -52,7 +51,7 @@ func main() {
 		}
 	})
 	if err != nil {
-		logging.Exit(1)
+		os.Exit(1)
 	}
 }
 

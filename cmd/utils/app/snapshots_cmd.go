@@ -1049,7 +1049,7 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 			if exitNow, err := promptExit(q); err != nil {
 				return err
 			} else if exitNow {
-				logging.Exit(0)
+				os.Exit(0)
 			}
 		}
 
@@ -1059,7 +1059,7 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 		if exitNow, err := promptExit(q); err != nil {
 			return err
 		} else if exitNow {
-			logging.Exit(0)
+			os.Exit(0)
 		}
 	} else {
 		for i := range files {

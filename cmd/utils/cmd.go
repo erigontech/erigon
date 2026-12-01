@@ -29,7 +29,6 @@ import (
 	"syscall"
 
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/node/logging"
 )
 
 // Fatalf formats a message to standard error and exits the program.
@@ -49,7 +48,7 @@ func Fatalf(format string, args ...any) {
 		}
 	}
 	fmt.Fprintf(w, "Fatal: "+format+"\n", args...)
-	logging.Exit(1)
+	os.Exit(1)
 }
 
 // HandleTerminationSignals blocks until SIGTERM or SIGINT is received.
@@ -64,6 +63,6 @@ func HandleTerminationSignals(stopFunc func(), logger log.Logger) {
 		stopFunc()
 	case syscall.SIGINT:
 		logger.Info("Terminating")
-		logging.Exit(-int(syscall.SIGINT))
+		os.Exit(-int(syscall.SIGINT))
 	}
 }
