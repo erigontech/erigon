@@ -586,17 +586,17 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger, stop context.CancelFunc) {
 	logger.Info("on new snapshots triggered...")
-	if err := dbstate.CheckSnapshotsCompatibility(dirs); err != nil {
-		logger.Error("[snapshots] the new files do not match this rpcdaemon; stopping it, a restart selects the commitment trie again", "err", err)
-		stop()
-		return
-	}
 	if err := blocks.OpenFolder(); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
 	} else {
 		blocks.LogStat("reopen")
 	}
 
+	if err := dbstate.CheckSnapshotsCompatibility(dirs); err != nil {
+		logger.Error("[snapshots] new state files are incompatible with this rpcdaemon; stopping", "err", err)
+		stop()
+		return
+	}
 	if err := state.OpenStateSnapshots(ctx); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
 	} else {

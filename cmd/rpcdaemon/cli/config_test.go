@@ -75,15 +75,19 @@ func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 	}
 }
 
-func TestReopenSnapshotsStopsOnFilesOfTheOtherTrie(t *testing.T) {
+func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
 	for _, tc := range []struct {
 		name string
 		v3   bool
 		file string
+		stop bool
 	}{
-		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv"},
-		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv"},
+		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv", stop: true},
+		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv", stop: true},
+		{name: "v3 rpcdaemon, v3 files", v3: true, file: "v3.0-commitment.0-1.kv"},
+		{name: "legacy rpcdaemon, legacy files", v3: false, file: "v2.0-commitment.0-1.kv"},
+		{name: "v3 rpcdaemon, no commitment files", v3: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			statecfg.SetCommitmentV3(tc.v3)
@@ -91,11 +95,14 @@ func TestReopenSnapshotsStopsOnFilesOfTheOtherTrie(t *testing.T) {
 			db := temporaltest.NewTestDB(t, dirs).(*temporal.DB)
 			blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
 			t.Cleanup(blocks.Close)
-			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+			if tc.file != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+			}
 
-			var stopped bool
-			reopenSnapshots(t.Context(), dirs, blocks, db, func() {}, log.New(), func() { stopped = true })
-			require.True(t, stopped, "rpcdaemon reopened commitment files of the other trie instead of stopping")
+			var stopped, reopened bool
+			reopenSnapshots(t.Context(), dirs, blocks, db, func() { reopened = true }, log.New(), func() { stopped = true })
+			require.Equal(t, tc.stop, stopped)
+			require.Equal(t, !tc.stop, reopened)
 		})
 	}
 }
