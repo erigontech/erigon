@@ -79,6 +79,11 @@ type TransformArgs struct {
 	BufferType      int
 	BufferSize      int
 	EmptyVals       bool // `v=nil` case: `false` means `Del(k)`, `true` means `Put(k, nil)`
+	// BatchPuts lets Load write its puts in batches, when the cursor of the
+	// table can. A pair then reaches the table later than the call that put it.
+	// The CurrentTableReader still sees every earlier pair; a load function
+	// that reads the table in another way must not set it.
+	BatchPuts bool
 }
 
 func Transform(
@@ -164,11 +169,15 @@ func extractBucketIntoFiles(
 }
 
 type currentTableReader struct {
-	getter kv.Tx
-	bucket string
+	getter    kv.Tx
+	bucket    string
+	flushPuts func() error
 }
 
 func (s *currentTableReader) Get(key []byte) ([]byte, error) {
+	if err := s.flushPuts(); err != nil {
+		return nil, err
+	}
 	return s.getter.GetOne(s.bucket, key)
 }
 
