@@ -588,6 +588,10 @@ type BaseRoSnapshots struct {
 	downloadReady atomic.Bool
 	segmentsReady atomic.Bool
 
+	// expectedByDownload answers whether a file is already on its way.
+	// A view with no downloader behind it knows of nothing in flight.
+	expectedByDownload atomic.Pointer[func(name string) bool]
+
 	types []snaptype.Type //immutable
 	enums []snaptype.Enum //immutable
 
@@ -2105,6 +2109,35 @@ func snapshotDirEntries(dir string) ([]string, error) {
 	return names, nil
 }
 
+// SetExpectedByDownload installs the predicate that answers whether a file
+// has already been asked for from the downloader.
+//
+// Index building decides what is missing by looking at the disk, which cannot
+// see that a canonical copy is in flight. Without this, a build races that
+// download and the node ends up holding a file under a name whose agreed
+// bytes are something else — whichever of the two lands second wins.
+func (s *BaseRoSnapshots) SetExpectedByDownload(fn func(name string) bool) {
+	if fn == nil {
+		s.expectedByDownload.Store(nil)
+		return
+	}
+	s.expectedByDownload.Store(&fn)
+}
+
+// comingByDownload reports the first of these names already on its way.
+func (s *BaseRoSnapshots) comingByDownload(names []string) (string, bool) {
+	fn := s.expectedByDownload.Load()
+	if fn == nil {
+		return "", false
+	}
+	for _, name := range names {
+		if (*fn)(name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Context, dirs datadir.Dirs, chainConfig *chain.Config, workers int, logger log.Logger) (newIdxBuilt bool, err error) {
 	if s == nil {
 		return
@@ -2194,6 +2227,15 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 				// already describes. Nothing logged it before, and
 				// without it the two are indistinguishable after the
 				// fact.
+				// Missing on disk is not the same as needed. A file the
+				// downloader has been asked for is in flight, not absent.
+				if coming, ok := s.comingByDownload(idxNames); ok {
+					logger.Debug(fmt.Sprintf("[%s] index is already coming, not building it", logPrefix),
+						"seg", info.Name(), "index", coming)
+					s.ReleaseRange(t, from, to)
+					continue
+				}
+
 				onDisk, _ := indexFileOnDisk(dir, idxNames)
 				logger.Info(fmt.Sprintf("[%s] building index locally", logPrefix),
 					"seg", info.Name(), "indexes", strings.Join(idxNames, ","), "onDisk", onDisk)

@@ -2829,6 +2829,23 @@ func (d *Downloader) spawn(f func()) bool {
 // "snapshot already loaded with different infohash".
 //
 // No-op if no torrent is registered under name.
+// ComingByName reports whether this file has been asked for and has not
+// finished arriving.
+//
+// Index building decides what is missing by looking at the disk, which cannot
+// see that a canonical copy is in flight. A file that is coming is not
+// missing, and building it anyway produces a different file under the same
+// name — whichever of the two lands second is the one the node keeps.
+func (d *Downloader) ComingByName(name string) bool {
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	t, ok := d.torrentsByName[snapshotNameKey(name)]
+	if !ok {
+		return false
+	}
+	return !t.Complete().Bool()
+}
+
 func (d *Downloader) DropTorrentByName(name string) {
 	d.lock.Lock()
 	defer d.lock.Unlock()

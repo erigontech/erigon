@@ -868,6 +868,14 @@ func New(
 			return nil, fmt.Errorf("loading snapshot delegation: %w", derr)
 		}
 
+		// Index building decides what is missing from the disk, which
+		// cannot see that a canonical copy is in flight. Without this
+		// the build races the download and the node keeps whichever
+		// landed second, under a name whose agreed bytes are the other.
+		if dl := backend.components.Downloader.Downloader; dl != nil && allSnapshots != nil {
+			allSnapshots.SetExpectedByDownload(dl.ComingByName)
+		}
+
 		// The node's own identity. Nothing verifies against it yet: trust
 		// roots still name keys, and moving them to SCIDs needs a resolver
 		// that can fetch a log.
