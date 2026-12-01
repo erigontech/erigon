@@ -22,6 +22,7 @@ type domainMemo struct {
 	snap    atomic.Pointer[map[string]memoEntry]
 	mu      sync.Mutex
 	pending map[string]memoEntry
+	adds    int
 }
 
 func (m *domainMemo) get(key []byte) ([]byte, uint64, bool) {
@@ -34,19 +35,23 @@ func (m *domainMemo) get(key []byte) ([]byte, uint64, bool) {
 }
 
 func (m *domainMemo) add(key, val []byte, txNum uint64) {
-	m.mu.Lock()
+	if !m.mu.TryLock() {
+		return
+	}
 	defer m.mu.Unlock()
 	if m.pending == nil {
 		m.pending = map[string]memoEntry{}
 	}
 	m.pending[string(key)] = memoEntry{val: val, txNum: txNum}
+	m.adds++
+	if m.adds < 256 {
+		return
+	}
+	m.adds = 0
 	old := m.snap.Load()
 	n := 0
 	if old != nil {
 		n = len(*old)
-	}
-	if len(m.pending) < max(64, n/4) {
-		return
 	}
 	next := make(map[string]memoEntry, n+len(m.pending))
 	if old != nil {
@@ -64,6 +69,7 @@ func (m *domainMemo) add(key, val []byte, txNum uint64) {
 func (m *domainMemo) drop() {
 	m.mu.Lock()
 	m.pending = nil
+	m.adds = 0
 	m.snap.Store(nil)
 	m.mu.Unlock()
 }
