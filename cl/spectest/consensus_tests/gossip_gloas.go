@@ -19,7 +19,6 @@ package consensus_tests
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -163,17 +162,6 @@ type gloasGossipServices struct {
 	preferences services.ProposerPreferencesService
 }
 
-var allowGloasEnvelopeHashMismatches = flag.Bool("gloas-envelope-failure-budget", false, "allow three known execution block hash mismatches in Gloas gossip fixtures")
-
-const mainnetGloasEnvelopeCase = "Test/mainnet/gloas/networking/gossip_execution_payload_envelope/pyspec_tests/gossip_execution_payload_envelope__"
-
-// Budget removal is tracked in https://github.com/erigontech/erigon/issues/27044.
-var gloasEnvelopeHashMismatches = map[string]string{
-	mainnetGloasEnvelopeCase + "valid_max_transactions":                  "0xe294d6c9e448ffc8c6de4bda82c7d1a7e6ee8251dbbbd5c9f62277943d4aef56 != 0x2ea366f2c6c5628a586ec16b168e18e88e60031c16c786a9e179f9abd261acbb",
-	mainnetGloasEnvelopeCase + "valid_max_transactions_parent_gas_limit": "0x181827a0b913923f5a3bd9248d9992e0102c586b7f123ee0d3014fc9ad5d6733 != 0x4138521767200c4b5247942cbe2a7185ae311791c719b8f62e6dce573f69cc01",
-	mainnetGloasEnvelopeCase + "valid_max_transactions_withheld_parent":  "0x16e22aa1d4d2013df374dedd43aebcd37cca580d7ba53913f6bcb3e7c1b667c6 != 0x911e8e6da933d6a22985620f15d11af6bac2ab6ceb793b6d4739e96103ba7301",
-}
-
 func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	var meta gloasGossipMeta
 	if err := spectest.ReadMeta(root, "meta.yaml", &meta); err != nil {
@@ -262,13 +250,6 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		if actual != message.Expected {
 			if serviceErr == nil {
 				return fmt.Errorf("message %d %s: expected %s, got valid", i, message.Message, message.Expected)
-			}
-			if *allowGloasEnvelopeHashMismatches && i == 0 && message.Expected == "valid" && actual == "reject" {
-				hashes, ok := gloasEnvelopeHashMismatches[t.Name()]
-				if ok && serviceErr.Error() == "invalid execution payload envelope: cannot derive rlp header: mismatching hash: "+hashes+", [0 0 0 0]" {
-					t.Logf("Gloas envelope failure budget used for %s: %v", c.CaseName, serviceErr)
-					continue
-				}
 			}
 			return fmt.Errorf("message %d %s: expected %s, got %s: %w", i, message.Message, message.Expected, actual, serviceErr)
 		}

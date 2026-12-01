@@ -9,7 +9,7 @@ clean:
 	rm -rf ../../test-fixtures-cache/cl_mainnet
 
 mainnet:
-	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/ -v --timeout 30m -gloas-envelope-failure-budget
+	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/ -v --timeout 30m
 
 whisk:
 	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/whisk/ -v --timeout 30m
