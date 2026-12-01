@@ -76,6 +76,8 @@ func (t *muxTracer) tracer() *tracers.Tracer {
 			OnOpcodeV2:          t.OnOpcodeV2,
 			OnFaultV2:           t.OnFaultV2,
 			OnGasChangeV2:       t.OnGasChangeV2,
+			OnAccountAccess:     t.OnAccountAccess,
+			OnAccountRead:       t.OnAccountRead,
 			OnBalanceChange:     t.OnBalanceChange,
 			OnNonceChangeV2:     t.OnNonceChangeV2,
 			OnCodeChangeV2:      t.OnCodeChangeV2,
@@ -133,6 +135,28 @@ func (t *muxTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from
 func (t *muxTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
 	for _, child := range t.tracers {
 		child.Hooks.EmitTxEnd(receipt, txnGasUsage, err)
+	}
+}
+
+func (t *muxTracer) OnAccountAccess(addr accounts.Address) {
+	for _, child := range t.tracers {
+		if child.Hooks == nil {
+			continue
+		}
+		if child.OnAccountAccess != nil {
+			child.OnAccountAccess(addr)
+		}
+	}
+}
+
+func (t *muxTracer) OnAccountRead(addr accounts.Address) {
+	for _, child := range t.tracers {
+		if child.Hooks == nil {
+			continue
+		}
+		if child.OnAccountRead != nil {
+			child.OnAccountRead(addr)
+		}
 	}
 }
 
@@ -209,7 +233,7 @@ func (t *muxTracer) OnSystemCallStartV2(vm *tracing.VMContext) {
 }
 
 // OnSystemCallEnd fans out to children. None of the data-extracting leaf
-// tracers (StructLogger, JSONLogger, JsonStreamLogger, mdLogger, goja JS,
+// tracers (StructLogger, JSONLogger, JsonStreamLogger, goja JS,
 // prestate) wire this today — they let the next OnTxStart /
 // OnSystemCallStartV2 overwrite their env reference. The debug tracer
 // (tracers/debug) does register it, to record and forward the signal to

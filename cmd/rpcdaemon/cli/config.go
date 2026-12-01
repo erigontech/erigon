@@ -109,7 +109,6 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	flags.DirVar(rootCmd.PersistentFlags(), &cfg.DataDir, "datadir", "", "path to Erigon working directory")
 	rootCmd.PersistentFlags().BoolVar(&cfg.GraphQLEnabled, "graphql", false, "enables graphql endpoint (disabled by default)")
 	rootCmd.PersistentFlags().Uint64Var(&cfg.Gascap, "rpc.gascap", 50_000_000, "Sets a cap on gas that can be used in eth_call/estimateGas")
-	rootCmd.PersistentFlags().Uint64Var(&cfg.MaxTraces, "trace.maxtraces", 200, "Sets a limit on traces that can be returned in trace_filter")
 
 	rootCmd.PersistentFlags().StringVar(&cfg.RpcAllowListFilePath, utils.RpcAccessListFlag.Name, "", "Specify granular (method-by-method) API allowlist")
 	rootCmd.PersistentFlags().UintVar(&cfg.RpcBatchConcurrency, utils.RpcBatchConcurrencyFlag.Name, 2, utils.RpcBatchConcurrencyFlag.Usage)
@@ -193,6 +192,9 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	}
 
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return err
+		}
 		err := cfg.StateCache.CacheSize.UnmarshalText([]byte(stateCacheStr))
 		if err != nil {
 			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
@@ -228,25 +230,16 @@ type StateChangesClient interface {
 
 func subscribeToStateChangesLoop(ctx context.Context, client StateChangesClient, cache kvcache.Cache) {
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
+		for ctx.Err() == nil {
+			err := subscribeToStateChanges(ctx, client, cache)
+			if ctx.Err() != nil {
 				return
-			default:
 			}
-			if err := subscribeToStateChanges(ctx, client, cache); err != nil {
-				if grpcutil.IsRetryLater(err) || grpcutil.IsEndOfStream(err) {
-					// ctx-aware retry delay so callers cancelling ctx don't have to
-					// wait up to 3s for the next retry cycle.
-					err = common.Sleep(ctx, 3*time.Second)
-					if err == nil {
-						continue
-					}
-				}
-				if errors.Is(err, context.Canceled) {
-					return
-				}
+			if err != nil && !grpcutil.IsRetryLater(err) && !grpcutil.IsEndOfStream(err) {
 				log.Warn("[rpcdaemon subscribeToStateChanges]", "err", err)
+			}
+			if common.Sleep(ctx, 3*time.Second) != nil {
+				return
 			}
 		}
 	}()
@@ -340,6 +333,21 @@ func EmbeddedServices(ctx context.Context,
 	return
 }
 
+func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+	// using salt files as proxy for empty directory or not
+	ok, err := dbstate.CheckSaltFilesExist(dirs)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return dbstate.ErrCannotStartWithoutSaltFiles
+	}
+	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
+		return err
+	}
+	return dbstate.CheckSnapshotsCompatibility(dirs)
+}
+
 // RemoteServices - use when RPCDaemon run as independent process. Still it can use --datadir flag to enable
 // `cfg.WithDatadir` (mode when it on 1 machine with Erigon)
 func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger, rootCancel context.CancelFunc) (
@@ -385,13 +393,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		//    at first start RpcDaemon may start earlier than Erigon
 		//    Accede mode will check db existence (may wait with retries). It's ok to fail in this case - some supervisor will restart us.
 
-		// using salt files as proxy for empty directory or not
-		ok, err := dbstate.CheckSaltFilesExist(cfg.Dirs)
-		if err != nil {
+		if err := checkDatadirCompatibility(ctx, cfg.Dirs, logger); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
-		}
-		if !ok {
-			return nil, nil, nil, nil, nil, nil, nil, ff, dbstate.ErrCannotStartWithoutSaltFiles
 		}
 
 		logger.Warn("Opening chain db", "path", cfg.Dirs.Chaindata)
@@ -423,10 +426,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 		blockReader = freezeblocks.NewBlockReader(allSnapshots)
 		txNumsReader := blockReader.TxnumReader()
-
-		if err := dbstate.CheckSnapshotsCompatibility(cfg.Dirs); err != nil {
-			return nil, nil, nil, nil, nil, nil, nil, nil, err
-		}
 
 		erigonDBSettings, err := dbstate.ResolveErigonDBSettings(cfg.Dirs, logger, false)
 		if err != nil {

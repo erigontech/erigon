@@ -408,26 +408,15 @@ func (api *ErigonImpl) GetBlockReceiptsByBlockHash(ctx context.Context, cannonic
 	}
 	defer tx.Rollback()
 
-	{
-		blockNum, err := api._blockReader.HeaderNumber(ctx, tx, cannonicalBlockHash)
-		if err != nil {
-			return nil, err
-		}
-		if blockNum == nil {
-			return nil, fmt.Errorf("block not found %x", cannonicalBlockHash)
-		}
-		isCanonicalHash, err := api._blockReader.IsCanonical(ctx, tx, cannonicalBlockHash, *blockNum)
-		if err != nil {
-			return nil, err
-		}
-		if !isCanonicalHash {
-			return nil, fmt.Errorf("the hash %s is not cannonical", cannonicalBlockHash)
-		}
-	}
-
-	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(cannonicalBlockHash, true), tx, api._blockReader)
+	blockNum, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, cannonicalBlockHash, tx, api._blockReader)
 	if err != nil {
 		return nil, err
+	}
+	if !known {
+		return nil, fmt.Errorf("block not found %x", cannonicalBlockHash)
+	}
+	if !canonical {
+		return nil, fmt.Errorf("the hash %s is not cannonical", cannonicalBlockHash)
 	}
 
 	err = api.BaseAPI.checkBlockReceiptsAvailable(ctx, tx, blockNum)
@@ -454,7 +443,7 @@ func (api *ErigonImpl) GetBlockReceiptsByBlockHash(ctx context.Context, cannonic
 	result := make(ethutils.RPCReceipts, 0, len(receipts))
 	for _, receipt := range receipts {
 		txn := block.Transactions()[receipt.TransactionIndex]
-		result = append(result, ethutils.MarshalReceipt(receipt, txn, chainConfig, block.HeaderNoCopy(), true, false))
+		result = append(result, ethutils.MarshalReceipt(receipt, txn, chainConfig, block.HeaderNoCopy(), true))
 	}
 
 	return result, nil

@@ -65,6 +65,8 @@ func (cc *ExecutionClientDirect) NewPayload(
 		return PayloadStatusValidated, nil
 	}
 
+	defer cc.chainRW.BeginPayload()()
+
 	var requestsHash common.Hash
 	if payload.Version() >= clparams.ElectraVersion {
 		requestsHash = cltypes.ComputeExecutionRequestHash(executionRequestsList)
@@ -100,7 +102,8 @@ func (cc *ExecutionClientDirect) NewPayload(
 
 	cc.chainRW.StartSendersRecovery(ctx, payload.BlockHash, header, txs)
 	startInsertBlock := time.Now()
-	if err := cc.chainRW.InsertBlock(ctx, types.NewBlockFromStorageWithBinaryTxs(payload.BlockHash, header, txs, body.Transactions, nil, body.Withdrawals, bal)); err != nil {
+	block := types.NewBlockFromStorageWithBinaryTxs(payload.BlockHash, header, txs, body.Transactions, nil, body.Withdrawals, bal)
+	if err := cc.chainRW.InsertBlock(ctx, block); err != nil {
 		if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) {
 			return PayloadStatusInvalidated, err
 		}
@@ -123,7 +126,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	startValidateChain := time.Now()
-	status, _, lvh, err := cc.chainRW.ValidateChain(ctx, payload.BlockHash, payload.BlockNumber)
+	status, _, lvh, err := cc.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return PayloadStatusNone, err
 	}
@@ -144,22 +147,13 @@ func (cc *ExecutionClientDirect) NewPayload(
 	return PayloadStatusNone, errors.New("unexpected status")
 }
 
-func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
-	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
-	if err != nil {
-		return nil, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
-	}
-	if result.Status == execmodule.ExecutionStatusInvalidForkchoice {
-		return nil, errors.New("forkchoice was invalid")
-	}
-	if result.Status == execmodule.ExecutionStatusBadBlock {
-		return nil, errors.New("bad block as forkchoice")
-	}
+func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
 	if attr == nil {
-		if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
-			return nil, ErrForkChoiceUpdateBusy
-		}
-		return nil, nil
+		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		return nil, err
+	}
+	if _, err := cc.updateForkChoice(ctx, finalized, safe, head); err != nil {
+		return nil, err
 	}
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
 	// build that follows it is usually busy for tens of milliseconds.
@@ -170,6 +164,35 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 		return nil, err
 	}
 	return encodeDirectPayloadID(id), nil
+}
+
+// ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
+// the chain up to it.
+func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, _ clparams.StateVersion) (bool, error) {
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head)
+	if err != nil {
+		return false, err
+	}
+	if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
+		return false, ErrForkChoiceUpdateBusy
+	}
+	return result.Status == execmodule.ExecutionStatusSuccess, nil
+}
+
+func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {
+	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
+	if err != nil {
+		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
+	}
+	switch result.Status {
+	case execmodule.ExecutionStatusInvalidForkchoice:
+		return result, errors.New("forkchoice was invalid")
+	case execmodule.ExecutionStatusBadBlock:
+		return result, errors.New("bad block as forkchoice")
+	case execmodule.ExecutionStatusReorgTooDeep:
+		return result, errors.New("forkchoice reorg is too deep")
+	}
+	return result, nil
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {

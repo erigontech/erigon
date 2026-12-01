@@ -809,7 +809,7 @@ func TestEIP8037IntrinsicGasCapWithoutCheckGas(t *testing.T) {
 				msg.SetSkipExecutionGasCap(skipExecutionGasCap)
 				gp := NewGasPool(gasLimit, 0)
 				executor := NewTxnExecutor(newTestEVM(ibs, chain.AllProtocolChanges, gasLimit), msg, gp)
-				intrinsic, overflow := executor.calcIntrinsicGas(false, nil, test.accessList)
+				intrinsic, overflow := intrinsicGas(msg, executor.evm.ChainRules(), false)
 				require.False(t, overflow)
 				require.Equal(t, test.wantErr, max(intrinsic.ExecutionGas, intrinsic.FloorGasCost) > params.MaxTxnGasLimit)
 
@@ -961,25 +961,13 @@ func TestGasChangeTxReturn(t *testing.T) {
 	}
 }
 
-type completionErrorWriter struct {
-	state.StateWriter
-	err error
-}
-
-func (w *completionErrorWriter) UpdateAccountData(accounts.Address, *accounts.Account, *accounts.Account) error {
-	return w.err
-}
-
 func TestApplyTransactionTxEndV2(t *testing.T) {
-	finalizeErr := errors.New("finalization failed")
 	for _, test := range []struct {
 		name       string
 		noReceipts bool
-		writerErr  error
 	}{
 		{name: "receipt"},
 		{name: "without receipt", noReceipts: true},
-		{name: "finalization failure", writerErr: finalizeErr},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const blockGasLimit = 1_000_000
@@ -1006,17 +994,12 @@ func TestApplyTransactionTxEndV2(t *testing.T) {
 			}}
 			evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
 			var gasUsed GasUsed
-			writer := &completionErrorWriter{StateWriter: state.NewNoopWriter(), err: test.writerErr}
 			receipt, err := applyTransaction(chain.AllProtocolChanges, nil, NewGasPool(blockGasLimit, 0), ibs,
-				writer, &types.Header{GasLimit: blockGasLimit}, txn, &gasUsed, evm, cfg)
-			require.ErrorIs(t, err, test.writerErr)
+				&types.Header{GasLimit: blockGasLimit}, txn, &gasUsed, evm, cfg)
+			require.NoError(t, err)
 			require.Equal(t, 1, calls)
-			require.ErrorIs(t, completionErr, test.writerErr)
+			require.NoError(t, completionErr)
 			require.EqualValues(t, params.StateGasPerStorageSet, received.BlockStateGasUsed)
-			if test.writerErr != nil {
-				require.Nil(t, receivedReceipt)
-				return
-			}
 			require.Equal(t, mdgas.TxnGasUsage{
 				BlockExecutionGasUsed: gasUsed.BlockExecution,
 				BlockStateGasUsed:     params.StateGasPerStorageSet,
@@ -1382,8 +1365,8 @@ func TestPreCheck_NilMaxFeePerBlobGas(t *testing.T) {
 }
 
 // TestType4Prereq_NoStateMutationOnReject verifies that SetCode prerequisites
-// take precedence over affordability and intrinsic gas, leaving sender state
-// unchanged on rejection.
+// take precedence over insufficient funds and a gas limit below the intrinsic
+// cost. Rejection must preserve the sender's balance and nonce.
 func TestType4Prereq_NoStateMutationOnReject(t *testing.T) {
 	t.Parallel()
 
@@ -1828,29 +1811,99 @@ func TestApplyTransactionTxEndSeesTxWrites(t *testing.T) {
 	signer := types.MakeSigner(cfg, 1, 0)
 	txn, err := types.SignTx(types.NewTransaction(0, to, uint256.NewInt(7), 100_000, uint256.NewInt(0), nil), *signer, key)
 	require.NoError(t, err)
-	for _, versioned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("versioned=%v", versioned), func(t *testing.T) {
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	ibs.SetTxContext(1, 0)
+	require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
+	var balance uint256.Int
+	var nonce uint64
+	hooks := &tracing.Hooks{OnTxEndV2: func(*types.Receipt, mdgas.TxnGasUsage, error) {
+		balance, err = ibs.GetBalance(accounts.InternAddress(to))
+		require.NoError(t, err)
+		nonce, err = ibs.GetNonce(sender)
+		require.NoError(t, err)
+	}}
+	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
+	_, err = ApplyTransaction(cfg, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, nil, coinbase,
+		NewGasPool(header.GasLimit, 0), ibs, header, txn, &GasUsed{}, vm.Config{Tracer: hooks, NoBaseFee: true})
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), balance.Uint64())
+	require.Equal(t, uint64(1), nonce)
+}
+
+// A precompile frame that cannot pay the precompile gas fails and reverts the transfer, so the
+// call writes nothing to the recipient.
+func TestPrecompileCallRunsOutOfGas(t *testing.T) {
+	rules := &chain.Rules{IsHomestead: true, IsIstanbul: true, IsBerlin: true, IsPrague: true, IsOsaka: true}
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	ecrecover := accounts.InternAddress(common.BytesToAddress([]byte{1}))
+	plain := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	call := func(to accounts.Address, gas uint64) Message {
+		return types.NewMessage(sender, to, 0, uint256.NewInt(1), gas, uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+			nil, nil, false, false, true, false, nil)
+	}
+	require.True(t, PrecompileCallRunsOutOfGas(call(ecrecover, params.TxGas), rules))
+	require.True(t, PrecompileCallRunsOutOfGas(call(ecrecover, params.TxGas+params.EcrecoverGas-1), rules))
+	require.False(t, PrecompileCallRunsOutOfGas(call(ecrecover, params.TxGas+params.EcrecoverGas), rules))
+	require.False(t, PrecompileCallRunsOutOfGas(call(plain, params.TxGas), rules))
+
+	sha256 := accounts.InternAddress(common.BytesToAddress([]byte{2}))
+	words := make([]byte, 64)
+	hash := func(gas uint64) Message {
+		return types.NewMessage(sender, sha256, 0, uint256.NewInt(1), gas, uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+			words, nil, false, false, true, false, nil)
+	}
+	// From Prague the calldata floor leaves execution more gas than this precompile price, so the boundary needs earlier rules.
+	beforeFloor := &chain.Rules{IsHomestead: true, IsIstanbul: true, IsBerlin: true}
+	need := params.TxGas + uint64(len(words))*params.TxDataZeroGas + params.Sha256BaseGas + 2*params.Sha256PerWordGas
+	require.True(t, PrecompileCallRunsOutOfGas(hash(need-1), beforeFloor), "the per-word price counts")
+	require.False(t, PrecompileCallRunsOutOfGas(hash(need), beforeFloor))
+}
+
+// TestSenderWithDelegationDesignatorIsNotEOABeforePrague pins that the EIP-7702 exemption
+// from EIP-3607 starts at Prague: before it, a sender whose code is a delegation designator
+// is a contract like any other.
+func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	const gasLimit = 100_000
+
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
+	cancun := chain.TestChainOsakaConfig.Copy()
+	cancun.PragueTime = nil
+	cancun.OsakaTime = nil
+
+	for _, tc := range []struct {
+		name   string
+		config *chain.Config
+		prague bool
+	}{
+		{"cancun", cancun, false},
+		{"prague", chain.TestChainOsakaConfig, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ibs := state.New(state.NewNoopReader())
-			if versioned {
-				ibs = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-			}
 			defer ibs.Close()
-			ibs.SetTxContext(1, 0)
-			require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
-			var balance uint256.Int
-			var nonce uint64
-			hooks := &tracing.Hooks{OnTxEndV2: func(*types.Receipt, mdgas.TxnGasUsage, error) {
-				balance, err = ibs.GetBalance(accounts.InternAddress(to))
+			require.NoError(t, ibs.SetCode(sender, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
+
+			evm := newTestEVM(ibs, tc.config, blockGasLimit)
+			msg := types.NewMessage(
+				sender, recipient, 0, uint256.NewInt(0), gasLimit,
+				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+				nil, nil,
+				false, // checkNonce
+				true,  // checkTransaction
+				true,  // checkGas
+				false, // isFree
+				nil,   // maxFeePerBlobGas
+			)
+			_, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
+			if tc.prague {
 				require.NoError(t, err)
-				nonce, err = ibs.GetNonce(sender)
-				require.NoError(t, err)
-			}}
-			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
-			_, err := ApplyTransaction(cfg, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, nil, coinbase,
-				NewGasPool(header.GasLimit, 0), ibs, state.NewNoopWriter(), header, txn, &GasUsed{}, vm.Config{Tracer: hooks, NoBaseFee: true})
-			require.NoError(t, err)
-			require.Equal(t, uint64(7), balance.Uint64())
-			require.Equal(t, uint64(1), nonce)
+				return
+			}
+			require.ErrorIs(t, err, ErrSenderNoEOA)
 		})
 	}
 }

@@ -22,11 +22,22 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/erigontech/erigon/db/config3"
+	"github.com/erigontech/erigon/db/version"
 )
 
 func TestCommitmentReferencesDefault(t *testing.T) {
 	assert.False(t, config3.DefaultReferencesInCommitmentBranches)
 	assert.Equal(t, config3.DefaultReferencesInCommitmentBranches, Schema.CommitmentDomain.ReferencesInCommitmentBranches)
+}
+
+func TestCommitmentV3RejectsLegacyFiles(t *testing.T) {
+	cfg := Schema.CommitmentDomain
+	EnableCommitmentV3Records(&cfg)
+	for _, v := range []version.Versions{cfg.FileVersion.DataKV, cfg.Hist.FileVersion.DataV} {
+		assert.False(t, v.Supports(version.V2_0))
+		assert.False(t, v.Supports(version.Version{Major: 2, Minor: 2}))
+		assert.True(t, v.Supports(version.V3_0))
+	}
 }
 
 // TestSchemaEntityEnabled pins which schema entities participate in writes and
@@ -50,4 +61,20 @@ func TestSchemaEntityEnabled(t *testing.T) {
 	} {
 		assert.Equal(t, tc.enabled, tc.cfg.Enabled, tc.name)
 	}
+}
+
+func TestSetCommitmentV3KeepsHistoricalCommitment(t *testing.T) {
+	t.Cleanup(SetCommitmentV3(true))
+	EnableHistoricalCommitment()
+
+	SetCommitmentV3(false)
+	assert.False(t, Schema.CommitmentDomain.Hist.HistoryDisabled, "switching to legacy must keep commitment history enabled")
+	assert.False(t, Schema.CommitmentDomain.Hist.SnapshotsDisabled)
+	assert.False(t, Schema.CommitmentDomain.CommitmentV3Records)
+	assert.Equal(t, legacyCommitmentDomain.FileVersion, Schema.CommitmentDomain.FileVersion)
+	assert.Equal(t, legacyCommitmentDomain.Accessors, Schema.CommitmentDomain.Accessors)
+
+	SetCommitmentV3(true)
+	assert.False(t, Schema.CommitmentDomain.Hist.HistoryDisabled, "switching to v3 must keep commitment history enabled")
+	assert.True(t, Schema.CommitmentDomain.CommitmentV3Records)
 }

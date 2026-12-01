@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"runtime"
 	"runtime/debug"
 
@@ -157,6 +156,38 @@ func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Ha
 	}
 	defer tx.Rollback()
 
+	return readWithStableTxView(ctx, tx, func() (StorageRangeResult, error) {
+		return api.storageRangeAt(ctx, tx, blockHash, txIndex, contractAddress, keyStart, maxResult)
+	})
+}
+
+// Remote cursor operations can renew the database view even on Close.
+// ViewID is always checked; history generation is also checked when the backend
+// provides it, because file retirement need not change MDBX's ViewID.
+// The callback must be safe to repeat and must close its cursors before returning.
+// Results and errors from reads that cross either change are discarded.
+func readWithStableTxView[T any](ctx context.Context, tx kv.TemporalTx, read func() (T, error)) (T, error) {
+	for range 3 {
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, err
+		}
+		viewID := tx.ViewID()
+		generation, hasGeneration := historyFilesGeneration(tx)
+		result, err := read()
+		currentGeneration, hasCurrentGeneration := historyFilesGeneration(tx)
+		if tx.ViewID() == viewID && hasCurrentGeneration == hasGeneration && currentGeneration == generation {
+			return result, err
+		}
+	}
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	return zero, errors.New("database view changed repeatedly during read; retry the request")
+}
+
+func (api *DebugAPIImpl) storageRangeAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
 	if maxResult < 0 {
 		maxResult = 0
 	}
@@ -172,11 +203,8 @@ func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Ha
 	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return StorageRangeResult{}, err
 	}
-	minTxNum, err := api.checkTxIndexInBlock(ctx, tx, blockNumber, int(min(txIndex, math.MaxInt)))
+	minTxNum, _, err := checkTxIndexInBlock(ctx, api.BaseAPI, tx, blockNumber, txIndex)
 	if err != nil {
-		if _, ok := errors.AsType[*rpc.InvalidParamsError](err); ok {
-			err = &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction index %d out of range for block %d", txIndex, blockNumber)}
-		}
 		return StorageRangeResult{}, err
 	}
 
@@ -252,11 +280,8 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 			blockNrOrHash = rpc.BlockNumberOrHashWithNumber(rpc.LatestExecutedBlockNumber)
 		}
 	}
-	blockNumber, _, _, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNumber, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
-		return state.IteratorDump{}, err
-	}
-	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return state.IteratorDump{}, err
 	}
 
@@ -585,45 +610,38 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 	}
 	defer tx.Rollback()
 
-	// Committed view: the canonical-hash check and the GetAsOf reads below all
-	// go through this plain tx.
-	blockNumber, err := api._blockReader.HeaderNumber(ctx, tx, blockHash)
+	return readWithStableTxView(ctx, tx, func() (*AccountResult, error) {
+		return api.accountAt(ctx, tx, blockHash, txIndex, address)
+	})
+}
+
+func (api *DebugAPIImpl) accountAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
+	// The requested hash and the indexed state must belong to the same canonical view.
+	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, canonicalViewReader{api._blockReader})
 	if err != nil {
 		return nil, err
 	}
-	if blockNumber == nil {
+	if !known {
 		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 	}
-	canonicalHash, ok, err := api._blockReader.CanonicalHash(ctx, tx, *blockNumber)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("canonical hash not found %d", *blockNumber)
-	}
-	isCanonical := canonicalHash == blockHash
-	if !isCanonical {
+	if !canonical {
 		return nil, errors.New("block hash is not canonical")
 	}
-	if err := rpchelper.CheckBlockExecuted(tx, *blockNumber); err != nil {
+	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return nil, err
 	}
-	minTxNum, err := api.checkTxIndexInBlock(ctx, tx, *blockNumber, int(min(txIndex, math.MaxInt)))
-	if err != nil {
-		if _, ok := errors.AsType[*rpc.InvalidParamsError](err); ok {
-			err = &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction index %d out of range for block %d", txIndex, *blockNumber)}
-		}
-		return nil, err
-	}
-
-	err = api.BaseAPI.checkPruneTransactionHistoryAtIndex(ctx, tx, *blockNumber, txIndex)
+	minTxNum, _, err := checkTxIndexInBlock(ctx, api.BaseAPI, tx, blockNumber, txIndex)
 	if err != nil {
 		return nil, err
 	}
 
-	ttx := tx
+	err = api.BaseAPI.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNumber, txIndex)
+	if err != nil {
+		return nil, err
+	}
+
 	asOfTxNum := minTxNum + txIndex + 1
-	v, ok, err := ttx.GetAsOf(kv.AccountsDomain, address[:], asOfTxNum)
+	v, ok, err := tx.GetAsOf(kv.AccountsDomain, address[:], asOfTxNum)
 	if err != nil {
 		return nil, err
 	}
@@ -640,11 +658,12 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 	result.Nonce = hexutil.Uint64(a.Nonce)
 	result.CodeHash = a.CodeHash.Value()
 
-	code, _, err := ttx.GetAsOf(kv.CodeDomain, address[:], asOfTxNum)
+	code, _, err := tx.GetAsOf(kv.CodeDomain, address[:], asOfTxNum)
 	if err != nil {
 		return nil, err
 	}
-	result.Code = code
+	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	result.Code = bytes.Clone(code)
 	return result, nil
 }
 
@@ -657,7 +676,7 @@ type AccountResult struct {
 
 // GetRawHeader implements debug_getRawHeader and returns an RLP-encoded header for a block number or hash.
 func (api *DebugAPIImpl) GetRawHeader(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
 		}
@@ -686,7 +705,7 @@ func (api *DebugAPIImpl) GetRawHeader(ctx context.Context, blockNrOrHash rpc.Blo
 
 // Implements debug_getRawBlock - Returns an RLP-encoded block
 func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
 		}
@@ -721,7 +740,7 @@ func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.Bloc
 
 // GetRawReceipts implements debug_getRawReceipts - retrieves and returns an array of EIP-2718 binary-encoded receipts of a single block
 func (api *DebugAPIImpl) GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
 		}
@@ -784,6 +803,10 @@ func (api *DebugAPIImpl) GetBadBlocks(ctx context.Context) ([]map[string]any, er
 
 	results := make([]map[string]any, 0, len(blocks))
 	for _, block := range blocks {
+		response, err := api.marshalBlock(ctx, tx, block, true, false)
+		if err != nil {
+			return nil, err
+		}
 		var blockRlp string
 		if rlpBytes, err := rlp.EncodeToBytes(block); err != nil {
 			blockRlp = err.Error() // hack
@@ -793,7 +816,7 @@ func (api *DebugAPIImpl) GetBadBlocks(ctx context.Context) ([]map[string]any, er
 
 		results = append(results, map[string]any{
 			"hash":  block.Hash(),
-			"block": ethapi.RPCMarshalBlock(block, true, true),
+			"block": response,
 			"rlp":   blockRlp,
 		})
 	}
@@ -843,7 +866,7 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 // MemStats returns detailed runtime memory statistics.
 func (api *DebugAPIImpl) MemStats() *runtime.MemStats {
 	s := new(runtime.MemStats)
-	runtime.ReadMemStats(s)
+	runtime.ReadMemStats(s) //nolint:forbidigo // The debug RPC returns the full runtime snapshot.
 	return s
 }
 

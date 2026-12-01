@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -40,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/validator/validator_params"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -76,7 +74,6 @@ type aggregateAndProofServiceImpl struct {
 	batchSignatureVerifier *BatchSignatureVerifier
 	seenAggreatorIndexes   *lru.Cache[seenAggregateIndex, common.Hash]
 	targetStateBuildClaims *lru.Cache[targetStateBuildClaim, struct{}]
-	validatorParams        *validator_params.ValidatorParams
 
 	awaitingBlock *blockArrivalQueue
 }
@@ -90,7 +87,6 @@ func NewAggregateAndProofService(
 	opPool pool.OperationsPool,
 	test bool,
 	batchSignatureVerifier *BatchSignatureVerifier,
-	validatorParams *validator_params.ValidatorParams,
 ) AggregateAndProofService {
 	seenAggCache, err := lru.New[seenAggregateIndex, common.Hash]("seenAggregate", seenAggregateCacheSize)
 	if err != nil {
@@ -106,7 +102,6 @@ func NewAggregateAndProofService(
 		batchSignatureVerifier: batchSignatureVerifier,
 		seenAggreatorIndexes:   seenAggCache,
 		targetStateBuildClaims: newTargetStateBuildClaims(),
-		validatorParams:        validatorParams,
 		awaitingBlock: newBlockArrivalQueue(
 			forkchoiceStore,
 			int(beaconCfg.MaxCommitteesPerSlot*beaconCfg.TargetAggregatorsPerCommittee),
@@ -177,7 +172,7 @@ func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndPr
 	}); err != nil {
 		return err
 	}
-	valid, err := blsVerifyMultipleSignatures(
+	valid, _, err := blsVerifyMultipleSignatures(
 		[][]byte{signature1, signature2},
 		[][]byte{signingRoot1, signingRoot2},
 		[][]byte{pubKey1, pubKey2},
@@ -254,10 +249,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 
 	var (
-		aggregateVerificationData *AggregateVerificationData
-		aggregateRoot             common.Hash
-		attestingIndices          []uint64
-		seenIndex                 seenAggregateIndex
+		aggregateRoot    common.Hash
+		attestingIndices []uint64
+		seenIndex        seenAggregateIndex
 	)
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// If our head state is too far from the aggregate's epoch, committee
@@ -338,14 +332,14 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 	for i, validatorIndex := range committee {
 		if aggregate.AggregationBits.GetBitAt(i) {
-			attestingIndices = append(attestingIndices, validatorIndex)
+			attestingIndices = append(attestingIndices, uint64(validatorIndex))
 		}
 	}
 	if len(attestingIndices) == 0 {
 		return errors.New("no attesting indicies")
 	}
 	// [REJECT] The aggregator's validator index is within the committee -- i.e. aggregate_and_proof.aggregator_index in get_beacon_committee(state, aggregate.data.slot, index).
-	if !slices.Contains(committee, aggregateAndProof.SignedAggregateAndProof.Message.AggregatorIndex) {
+	if contains(aggregateAndProof.SignedAggregateAndProof.Message.AggregatorIndex, committee) < 0 {
 		return errors.New("committee index not in committee")
 	}
 	// [REJECT] The aggregate attestation's target block is an ancestor of the block named in the LMD vote -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, aggregate.data.target.epoch) == aggregate.data.target.root
@@ -369,22 +363,17 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	monitor.ObserveAggregateQuality(len(attestingIndices), len(committee))
 	monitor.ObserveCommitteeSize(float64(len(committee)))
 
-	// A node with validators verifies every aggregate: it relays them and packs them into its own blocks.
-	if len(a.validatorParams.GetValidators()) > 0 || aggregateAndProof.ImmediateProcess {
-		// Set beacon config on the aggregate's attestation so HashSSZ uses the correct
-		// AggregationBits limit for the active preset (e.g. minimal: 8192, mainnet: 131072).
-		aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.SetBeaconConfig(a.beaconCfg)
-		// aggregate signatures for later verification
-		if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
-			var err error
-			aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-			return err
-		}); err != nil {
-			return err
-		}
-	}
-	if aggregateVerificationData == nil {
-		return ErrIgnore
+	// Set beacon config on the aggregate's attestation so HashSSZ uses the correct
+	// AggregationBits limit for the active preset (e.g. minimal: 8192, mainnet: 131072).
+	aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.SetBeaconConfig(a.beaconCfg)
+	// aggregate signatures for later verification
+	var aggregateVerificationData *AggregateVerificationData
+	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		var err error
+		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
+		return err
+	}); err != nil {
+		return err
 	}
 	aggregateVerificationData.F = func() {
 		a.opPool.AttestationsPool.Insert(

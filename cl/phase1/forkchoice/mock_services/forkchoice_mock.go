@@ -90,6 +90,7 @@ type ForkChoiceStorageMock struct {
 	WeightsMock                                        []forkchoice.ForkNode
 	LightClientBootstraps                              map[common.Hash]*cltypes.LightClientBootstrap
 	NewestLCUpdate                                     *cltypes.LightClientUpdate
+	NewestLCFinalityUpdate                             *cltypes.LightClientUpdate
 	LCUpdates                                          map[uint64]*cltypes.LightClientUpdate
 	SyncContributionPool                               sync_contribution_pool.SyncContributionPool
 	Headers                                            map[common.Hash]*cltypes.BeaconBlockHeader
@@ -124,7 +125,7 @@ type ForkChoiceStorageMock struct {
 	ReadEnvelopeFromDiskFunc                           func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	GetBeaconCommitteeMock                             func(slot, committeeIndex uint64) ([]uint64, error)
 	HeadLacksTargetShuffling                           bool
-	TargetBeaconCommitteeFn                            func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error)
+	TargetBeaconCommitteeFn                            func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 
 	Pool pool.OperationsPool
 
@@ -184,8 +185,8 @@ func makeSyncContributionPoolMock(t *testing.T) sync_contribution_pool.SyncContr
 	u := map[syncContributionKey]*cltypes.Contribution{}
 	pool := syncpoolmock.NewMockSyncContributionPool(ctrl)
 	pool.EXPECT().
-		AddSyncContribution(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+		AddSyncContribution(gomock.Any()).
+		DoAndReturn(func(contribution *cltypes.Contribution) error {
 			key := syncContributionKey{
 				slot:              contribution.Slot,
 				subcommitteeIndex: contribution.SubcommitteeIndex,
@@ -370,7 +371,7 @@ func (f *ForkChoiceStorageMock) HeadStateHasTargetShuffling(*state.CachingBeacon
 	return !f.HeadLacksTargetShuffling
 }
 
-func (f *ForkChoiceStorageMock) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+func (f *ForkChoiceStorageMock) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 	if f.TargetBeaconCommitteeFn == nil {
 		return nil, 0, errors.New("target beacon committee not implemented")
 	}
@@ -415,7 +416,7 @@ func (f *ForkChoiceStorageMock) GetStateAtBlockRoot(blockRoot common.Hash) (*sta
 	return st.Copy()
 }
 
-func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
+func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash, _ *state.CachingBeaconState) (*state.CachingBeaconState, error) {
 	return f.GetStateAtBlockRoot(blockRoot)
 }
 
@@ -750,14 +751,20 @@ func (f *ForkChoiceStorageMock) GetLightClientBootstrap(
 	return f.LightClientBootstraps[blockRoot], f.LightClientBootstraps[blockRoot] != nil
 }
 
+func (f *ForkChoiceStorageMock) NewestLightClientFinalityUpdate() *cltypes.LightClientUpdate {
+	return f.NewestLCFinalityUpdate
+}
+
 func (f *ForkChoiceStorageMock) NewestLightClientUpdate() *cltypes.LightClientUpdate {
 	return f.NewestLCUpdate
 }
 
-func (f *ForkChoiceStorageMock) GetLightClientUpdate(
-	period uint64,
-) (*cltypes.LightClientUpdate, bool) {
-	return f.LCUpdates[period], f.LCUpdates[period] != nil
+func (f *ForkChoiceStorageMock) GetLightClientUpdates(startPeriod, endPeriod uint64) []*cltypes.LightClientUpdate {
+	var updates []*cltypes.LightClientUpdate
+	for period := startPeriod; period < endPeriod; period++ {
+		updates = append(updates, f.LCUpdates[period])
+	}
+	return updates
 }
 
 func (f *ForkChoiceStorageMock) GetHeader(
@@ -912,7 +919,7 @@ func (f *ForkChoiceStorageMock) GetCurrentParticipationIndicies(
 }
 
 // func (f *ForkChoiceStorageMock) OnSignedContributionAndProof(signedContribution *cltypes.SignedContributionAndProof, test bool) error {
-// 	f.SyncContributionPool.AddSyncContribution(nil, signedContribution.Message.Contribution)
+// 	f.SyncContributionPool.AddSyncContribution(signedContribution.Message.Contribution)
 // 	return nil
 // }
 
