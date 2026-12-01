@@ -17,8 +17,10 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -28,22 +30,31 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/aggregation"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
+	clgossip "github.com/erigontech/erigon/cl/gossip"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/services"
+	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
@@ -106,6 +117,14 @@ func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
 }
 
 func newRealAttesterDutiesHandler(t *testing.T, version clparams.StateVersion) (*ApiHandler, *forkchoice.ForkChoiceStore, *state.CachingBeaconState, common.Hash) {
+	return newRealAttesterDutiesHandlerWithSetup(t, version, nil)
+}
+
+func newRealAttesterDutiesHandlerWithSetup(
+	t *testing.T,
+	version clparams.StateVersion,
+	setup func(*state.CachingBeaconState, *clparams.BeaconChainConfig),
+) (*ApiHandler, *forkchoice.ForkChoiceStore, *state.CachingBeaconState, common.Hash) {
 	t.Helper()
 	_, _, _, _, headState, handler, _, syncedValue, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 	manager, ok := syncedValue.(*synced_data.SyncedDataManager)
@@ -119,7 +138,16 @@ func newRealAttesterDutiesHandler(t *testing.T, version clparams.StateVersion) (
 		headState = fuluHead
 		require.NoError(t, manager.OnHeadState(headState))
 	}
+	if setup != nil {
+		setup(headState, handler.beaconChainCfg)
+	}
 	headRoot := manager.HeadRoot()
+	if setup != nil {
+		var err error
+		headRoot, err = headState.BlockRoot()
+		require.NoError(t, err)
+		require.NoError(t, manager.OnHeadStateWithBlockRoot(headState, headRoot))
+	}
 	graph, err := fork_graph.NewForkGraphDisk(headState, manager, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
 	store, err := forkchoice.NewForkChoiceStore(
@@ -339,4 +367,118 @@ func TestGetAttesterDutiesStallUnknownIndex(t *testing.T) {
 		require.Len(t, response.Data, 1)
 		require.Equal(t, known, response.Data[0].ValidatorIndex)
 	}
+}
+
+func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
+	h, store, headState, headRoot := newRealAttesterDutiesHandlerWithSetup(t, clparams.ElectraVersion, func(head *state.CachingBeaconState, cfg *clparams.BeaconChainConfig) {
+		stateConfig := head.BeaconConfig()
+		previousTargetCommitteeSize := stateConfig.TargetCommitteeSize
+		previousMaxSeedLookahead := stateConfig.MaxSeedLookahead
+		t.Cleanup(func() {
+			stateConfig.TargetCommitteeSize = previousTargetCommitteeSize
+			stateConfig.MaxSeedLookahead = previousMaxSeedLookahead
+		})
+		stateConfig.TargetCommitteeSize = 1
+		stateConfig.MaxSeedLookahead = 1
+		cfg.TargetCommitteeSize = 1
+		cfg.MaxSeedLookahead = 1
+		for range 12 {
+			index := head.ValidatorLength()
+			keyBytes := new(big.Int).SetUint64(uint64(index + 1)).FillBytes(make([]byte, 32))
+			key, err := bls.NewPrivateKeyFromBytes(keyBytes)
+			require.NoError(t, err)
+			validator := solid.NewValidatorFromParameters(
+				common.Bytes48(bls.CompressPublicKey(key.PublicKey())),
+				common.Hash{}, stateConfig.MaxEffectiveBalance, false, 0, stateConfig.FarFutureEpoch,
+				stateConfig.FarFutureEpoch, stateConfig.FarFutureEpoch,
+			)
+			require.NoError(t, head.AddValidator(validator, stateConfig.MaxEffectiveBalance))
+		}
+	})
+	headEpoch := state.Epoch(headState)
+	targetEpoch := headEpoch + 3
+	targetSlot := targetEpoch * h.beaconChainCfg.SlotsPerEpoch
+	currentSlot := targetSlot + h.beaconChainCfg.SlotsPerEpoch - 1
+	genesisTime, genesisRoot := testGenesisClock()
+	h.ethClock = eth_clock.NewEthereumClockWithNow(genesisTime, genesisRoot, h.beaconChainCfg, func() time.Time {
+		return time.Unix(int64(genesisTime+currentSlot*h.beaconChainCfg.SecondsPerSlot), 0)
+	})
+	store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+
+	attestationSlot := targetSlot + 1
+	advanced, err := headState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, targetSlot))
+	committee, err := advanced.GetBeaconCommitee(attestationSlot, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, committee)
+	validatorIndex := uint64(committee[0])
+	requestBody := `["` + strconv.FormatUint(validatorIndex, 10) + `"]`
+	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(requestBody))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	h.mux.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+	var duties struct {
+		Data []attesterDutyResponse `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&duties))
+	require.Len(t, duties.Data, 1, recorder.Body.String())
+	duty := duties.Data[0]
+	require.Equal(t, validatorIndex, duty.ValidatorIndex)
+
+	committeeCount := advanced.CommitteeCount(targetEpoch)
+	require.NotEqual(t, headState.CommitteeCount(targetEpoch), committeeCount)
+	require.Equal(t, attestationSlot, duty.Slot)
+	require.Zero(t, duty.CommitteeIndex)
+	require.Zero(t, duty.ValidatorCommitteeIndex)
+	require.Equal(t, uint64(len(committee)), duty.CommitteeLength)
+	require.Equal(t, committeeCount, duty.CommitteesAtSlot)
+
+	attestation := &solid.SingleAttestation{
+		CommitteeIndex: duty.CommitteeIndex,
+		AttesterIndex:  duty.ValidatorIndex,
+		Data: &solid.AttestationData{
+			Slot:            duty.Slot,
+			CommitteeIndex:  duty.CommitteeIndex,
+			BeaconBlockRoot: headRoot,
+			Source:          store.FinalizedCheckpoint(),
+			Target:          solid.Checkpoint{Epoch: targetEpoch, Root: headRoot},
+		},
+	}
+	domain, err := fork.ComputeDomainAtEpoch(h.beaconChainCfg, h.beaconChainCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(attestation.Data, domain)
+	require.NoError(t, err)
+	keyBytes := new(big.Int).SetUint64(validatorIndex + 1).FillBytes(make([]byte, 32))
+	key, err := bls.NewPrivateKeyFromBytes(keyBytes)
+	require.NoError(t, err)
+	require.Equal(t, duty.Pubkey, common.Bytes48(bls.CompressPublicKey(key.PublicKey())))
+	copy(attestation.Signature[:], key.Sign(signingRoot[:]).Bytes())
+
+	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	h.netConfig = &netCfg
+	aggregationPool := aggregation.NewAggregationPool(t.Context(), h.beaconChainCfg, &netCfg, h.ethClock)
+	h.attestationService = services.NewAttestationService(
+		t.Context(), store, aggregationPool, h.ethClock, h.syncedData, h.beaconChainCfg,
+		&netCfg, beaconevents.NewEventEmitter(), services.NewBatchSignatureVerifier(t.Context(), nil),
+	)
+	expectedSubnet := subnets.ComputeSubnetForAttestation(
+		committeeCount, duty.Slot, duty.CommitteeIndex, h.beaconChainCfg.SlotsPerEpoch, netCfg.AttestationSubnetCount,
+	)
+	ctrl := gomock.NewController(t)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), clgossip.TopicNameBeaconAttestation(expectedSubnet), gomock.Any()).Return(nil).Times(1)
+	h.gossipManager = gossipManager
+
+	body, err := json.Marshal([]*solid.SingleAttestation{attestation})
+	require.NoError(t, err)
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/pool/attestations", bytes.NewReader(body))
+	req.Header.Set("Eth-Consensus-Version", clparams.ElectraVersion.String())
+	recorder = httptest.NewRecorder()
+	h.PostEthV2BeaconPoolAttestations(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Empty(t, recorder.Body.String())
 }

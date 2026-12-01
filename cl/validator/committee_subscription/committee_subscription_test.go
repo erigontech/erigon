@@ -26,8 +26,11 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/common"
 )
@@ -72,6 +75,7 @@ func TestAddAttestationSubscriptionSubscribesAggregator(t *testing.T) {
 		beaconConfig:    &cfg,
 		netConfig:       &netCfg,
 		syncedData:      syncedData,
+		forkchoiceStore: forkchoice_mock.NewForkChoiceStorageMock(t),
 		gossipManager:   gossipManager,
 		aggregationPool: pool,
 	}
@@ -85,6 +89,42 @@ func TestAddAttestationSubscriptionSubscribesAggregator(t *testing.T) {
 	})
 
 	require.NoError(t, err)
+}
+
+func TestAddAttestationSubscriptionUsesTargetCommitteeCount(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	netCfg := clparams.NetworkConfig{AttestationSubnetCount: 64}
+	ctrl := gomock.NewController(t)
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	headRoot := common.Hash{1}
+	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(state.New(&cfg), headRoot))
+	forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+	forkChoice.HeadLacksTargetShuffling = true
+	forkChoice.Ancestors[0] = forkchoice.ForkChoiceNode{Root: headRoot}
+	forkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		return []uint32{0}, 2, nil
+	}
+	p := &cltypes.BeaconCommitteeSubscription{
+		ValidatorIndex:   1,
+		CommitteeIndex:   0,
+		CommitteesAtSlot: 2,
+		Slot:             1,
+		IsAggregator:     true,
+	}
+	pool := aggregation_mock.NewMockAggregationPool(ctrl)
+	pool.EXPECT().AddAggregatorDuty(p.Slot, p.CommitteeIndex).Times(1)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().SubscribeWithExpiry(gossip.TopicNameBeaconAttestation(2), gomock.Any()).Times(1)
+	c := &CommitteeSubscribeMgmt{
+		beaconConfig:    &cfg,
+		netConfig:       &netCfg,
+		syncedData:      syncedData,
+		forkchoiceStore: forkChoice,
+		gossipManager:   gossipManager,
+		aggregationPool: pool,
+	}
+
+	require.NoError(t, c.AddAttestationSubscription(t.Context(), p))
 }
 
 // The REST layer turns this into 503 CurrentlySyncing by matching the sentinel, so a bare error

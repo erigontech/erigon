@@ -56,6 +56,8 @@
   - Stall signal from forward-sync block requests. Rejected: peer Status (unauthenticated, not stored), and `HighestSeen` alone (cannot tell a stall from a sync). Risk: forward-sync peers that withhold blocks make a lagging node look stalled; the gate then serves duties for missed slots, as Fulu proposer duties, attestation data and block production already do today without any signal.
   - Not applied (external review): requiring `headLag()` in gossip. Gossip already checks target and finalized ancestry (`attestation_service.go:470-478`), and votes for our head on any branch are valid fork-choice input.
   - Clock window: not implemented here; #26754 adds it. Owner decision 2026-11-30: narrow Task 3, PR A merges after #26754. Risk: until #26754 lands, a stall-epoch aggregate from an older epoch is accepted inside the 4-epoch horizon.
+  - Consensus-core empty active set: the handler answers 503; the core deviation is reverted as pre-existing and has no live effect.
+  - Horizon definition: the fork-choice age check is the single definition used by stall validation.
   - `/eth/v1/node/syncing` does not change.
 
 ## Technical Details
@@ -68,9 +70,9 @@
 - PR 1: Tasks 1-2 (stall signal, gossip readiness).
 - PR 2: Task 3 (validation range for stall epochs); blocked by #26754 (clock window).
 - PR 3: Tasks 5-6 (proposer duties gate before dispatch, pre-Fulu advance).
-- PR 4: Tasks 7 and 9 (attester duties through a stall, duties and gossip agree).
-- PR 5: Task 8 (subnet from the target committee count).
-- Each PR: its own mutation pass, `-race`, trial merge with main and ponytail review before it opens; Task 4 is PR 2's gate, Task 9's last items are PR 4's.
+- PR 4: Task 7 (attester duties through a stall).
+- PR 5: Tasks 8-9 (subnet from the target committee count, duties and gossip agree).
+- Each PR: its own mutation pass, `-race`, trial merge with main and ponytail review before it opens; Task 4 is PR 2's gate.
 - Post-Completion: a devnet stall run (manual).
 
 ## Implementation Steps
@@ -136,22 +138,22 @@
 ### Task 8: Subnet from the target committee count
 **Files:**
 - Modify: `cl/beacon/handler/pool.go`, `cl/validator/committee_subscription/committee_subscription.go` and their tests
-- [ ] red test: stall with an activation that changes the committee count between H and H+3; a duty-derived attestation submitted through the v2 pool endpoint gets `wrong subnet` today; expect published
-- [ ] use the target committee count for E > H+2 in v1 and v2 submission and in subscription
-- [ ] tests and lint
+- [x] red test: stall with an activation that changes the committee count between H and H+3; a duty-derived attestation submitted through the v2 pool endpoint gets `wrong subnet` today; expect published
+- [x] use the target committee count for E > H+2 in v1 and v2 submission and in subscription
+- [x] tests and lint
 
 ### Task 9: Duties and gossip agree
 **Files:**
 - Create: one test in `cl/beacon/handler`
-- [ ] test with a real store: the committee an attester duty names is the committee gossip validation accepts for that validator's attestation, and the attestation is published
-- [ ] mutation pass over Tasks 5-8; `-race` on handler, services, forkchoice, committee_subscription; trial merge with main; ponytail review
+- [x] test with a real store: the committee an attester duty names is the committee gossip validation accepts for that validator's attestation, and the attestation is published
+- [x] mutation pass over Tasks 5-8; `-race` on handler, services, forkchoice, committee_subscription; trial merge with main; ponytail review
 
 ### Task 10: Verify acceptance criteria
-- [ ] every red named with its assert and value
-- [ ] all touched packages green with `-race`; lint clean
+- [x] every red named with its assert and value
+- [x] all touched packages green with `-race`; lint clean
 
 ### Task 11: [Final] Plan bookkeeping
-- [ ] mark done and move this plan to `docs/plans/completed/`
+- [x] mark done and move this plan to `docs/plans/completed/`
 
 ## Post-Completion
 - Manual: devnet or kurtosis run with block production halted for 3+ epochs: Caplin validators get attester duties, their attestations publish and peers accept them, production resumes.

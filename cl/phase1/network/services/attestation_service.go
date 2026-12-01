@@ -81,17 +81,17 @@ func beaconCommittee(
 		committeesPerSlot uint64
 		useTargetState    bool
 	)
-	err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		if !fc.HeadStateHasTargetShuffling(headState, headRoot, target) {
-			useTargetState = true
+	err := syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
+		useTargetState = !fc.HeadStateHasTargetShuffling(s, root, target)
+		if useTargetState {
 			return nil
 		}
-		committeesPerSlot = computeCommitteeCountPerSlot(headState, slot, slotsPerEpoch)
+		committeesPerSlot = computeCommitteeCountPerSlot(s, slot, slotsPerEpoch)
 		if committeeIndex >= committeesPerSlot {
 			return nil
 		}
 		var err error
-		committee, err = headState.GetBeaconCommitee(slot, committeeIndex)
+		committee, err = s.GetBeaconCommitee(slot, committeeIndex)
 		return err
 	})
 	if err != nil {
@@ -114,6 +114,28 @@ func beaconCommittee(
 		return nil, 0, fmt.Errorf("%w: target beacon committee: %w", ErrIgnore, err)
 	}
 	return committee, committeesPerSlot, nil
+}
+
+func CommitteeCountPerSlot(
+	fc forkchoice.ForkChoiceStorageReader,
+	syncedData synced_data.SyncedData,
+	target solid.Checkpoint,
+	blockRoot common.Hash,
+	slot,
+	slotsPerEpoch uint64,
+) (uint64, error) {
+	_, committeesPerSlot, err := beaconCommittee(
+		fc,
+		syncedData,
+		target,
+		blockRoot,
+		slot,
+		0,
+		slotsPerEpoch,
+		nil,
+		nil,
+	)
+	return committeesPerSlot, err
 }
 
 // Each entry is added by an uncached target state build, so a signer's claim is only evicted after that many other builds.

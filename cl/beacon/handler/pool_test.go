@@ -784,7 +784,9 @@ func TestPoolV1AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	require.NoError(t, err)
 	clock.EXPECT().ComputeForkDigest(messageEpoch).Return(messageDigest, nil).Times(1)
 	syncedData.EXPECT().Syncing().Return(false).Times(1)
-	syncedData.EXPECT().CommitteeCount(messageEpoch).Return(uint64(1)).Times(1)
+	syncedData.EXPECT().ViewHeadStateWithIdentity(gomock.Any()).DoAndReturn(func(fn synced_data.ViewHeadStateWithIdentityFn) error {
+		return fn(state.New(&cfg), common.Hash{}, 0)
+	}).Times(1)
 
 	requestBody, err := json.Marshal([]*solid.Attestation{{
 		AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxValidatorsPerCommittee)),
@@ -808,11 +810,14 @@ func TestPoolV1AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 		gomock.Any(),
 		gomock.Any(),
 	).Return(nil).Times(1)
+	forkChoice := mock_services2.NewForkChoiceStorageMock(t)
+	forkChoice.Headers[common.Hash{}] = &cltypes.BeaconBlockHeader{Slot: messageSlot}
 	handler := &ApiHandler{
 		logger:             log.Root(),
 		netConfig:          &clparams.NetworkConfig{AttestationSubnetCount: 64},
 		ethClock:           clock,
 		beaconChainCfg:     &cfg,
+		forkchoiceStore:    forkChoice,
 		syncedData:         syncedData,
 		attestationService: service,
 		gossipManager:      gossipManager,
@@ -847,7 +852,9 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	require.NoError(t, err)
 	clock.EXPECT().ComputeForkDigest(messageEpoch).Return(messageDigest, nil).Times(1)
 	syncedData.EXPECT().Syncing().Return(false).Times(1)
-	syncedData.EXPECT().CommitteeCount(messageEpoch).Return(uint64(1)).Times(1)
+	syncedData.EXPECT().ViewHeadStateWithIdentity(gomock.Any()).DoAndReturn(func(fn synced_data.ViewHeadStateWithIdentityFn) error {
+		return fn(state.New(&cfg), common.Hash{}, 0)
+	}).Times(1)
 
 	requestBody, err := json.Marshal([]*solid.SingleAttestation{{
 		Data: &solid.AttestationData{
@@ -871,11 +878,14 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 		gomock.Any(),
 		gomock.Any(),
 	).Return(publishErr).Times(1)
+	forkChoice := mock_services2.NewForkChoiceStorageMock(t)
+	forkChoice.Headers[common.Hash{}] = &cltypes.BeaconBlockHeader{Slot: messageSlot}
 	handler := &ApiHandler{
 		logger:             log.Root(),
 		netConfig:          &clparams.NetworkConfig{AttestationSubnetCount: 64},
 		ethClock:           clock,
 		beaconChainCfg:     &cfg,
+		forkchoiceStore:    forkChoice,
 		syncedData:         syncedData,
 		attestationService: service,
 		gossipManager:      gossipManager,
@@ -890,6 +900,79 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	var response poolingError
 	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
 	require.Equal(t, []poolingFailure{{Index: 0, Message: publishErr.Error()}}, response.Failures)
+}
+
+func TestPoolAttestationsUseTargetCommitteeCountForSubnets(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		path           string
+		v2             bool
+		version        clparams.StateVersion
+		targetState    bool
+		committeeIndex uint64
+		wantSubnet     uint64
+	}{
+		{name: "v1_target", path: "/eth/v1/beacon/pool/attestations", version: clparams.ElectraVersion, targetState: true, wantSubnet: 2},
+		{name: "v2_target", path: "/eth/v2/beacon/pool/attestations", v2: true, version: clparams.FuluVersion, targetState: true, committeeIndex: 3, wantSubnet: 5},
+		{name: "v1_head", path: "/eth/v1/beacon/pool/attestations", version: clparams.ElectraVersion, wantSubnet: 1},
+		{name: "v2_head", path: "/eth/v2/beacon/pool/attestations", v2: true, version: clparams.FuluVersion, wantSubnet: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cfg := clparams.MainnetBeaconConfig
+			slot := 3*cfg.SlotsPerEpoch + 1
+			targetRoot := common.Hash{1}
+			syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+			headState := state.New(&cfg)
+			require.NoError(t, syncedData.OnHeadStateWithBlockRoot(headState, targetRoot))
+			forkChoice := mock_services2.NewForkChoiceStorageMock(t)
+			forkChoice.HeadLacksTargetShuffling = test.targetState
+			forkChoice.Ancestors[slot/cfg.SlotsPerEpoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: targetRoot}
+			forkChoice.Headers[targetRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
+			forkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+				return []uint32{0}, 2, nil
+			}
+			service := services_mock.NewMockAttestationService(ctrl)
+			gossipManager := gossip_mock.NewMockGossip(ctrl)
+			service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, subnetID *uint64, _ *services.AttestationForGossip) error {
+					require.Equal(t, test.wantSubnet, *subnetID)
+					return nil
+				},
+			).Times(1)
+			clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+			digest, err := clock.ComputeForkDigest(slot / cfg.SlotsPerEpoch)
+			require.NoError(t, err)
+			gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), digest, clgossip.TopicNameBeaconAttestation(test.wantSubnet), gomock.Any()).Return(nil).Times(1)
+			handler := &ApiHandler{
+				logger:             log.Root(),
+				netConfig:          &clparams.NetworkConfig{AttestationSubnetCount: 64},
+				ethClock:           clock,
+				beaconChainCfg:     &cfg,
+				forkchoiceStore:    forkChoice,
+				syncedData:         syncedData,
+				attestationService: service,
+				gossipManager:      gossipManager,
+			}
+			data := &solid.AttestationData{Slot: slot, CommitteeIndex: 0, BeaconBlockRoot: targetRoot, Target: solid.Checkpoint{Epoch: slot / cfg.SlotsPerEpoch, Root: targetRoot}}
+			var requestBody []byte
+			if test.v2 {
+				requestBody, err = json.Marshal([]*solid.SingleAttestation{{CommitteeIndex: test.committeeIndex, AttesterIndex: 0, Data: data}})
+			} else {
+				requestBody, err = json.Marshal([]*solid.Attestation{{AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxValidatorsPerCommittee)), Data: data}})
+			}
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, test.path, bytes.NewReader(requestBody))
+			if test.v2 {
+				request.Header.Set("Eth-Consensus-Version", test.version.String())
+				handler.PostEthV2BeaconPoolAttestations(recorder, request)
+			} else {
+				handler.PostEthV1BeaconPoolAttestations(recorder, request)
+			}
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		})
+	}
 }
 
 func TestPoolAggregatesAndProofsDoesNotPublishIgnoredAggregate(t *testing.T) {
@@ -1976,6 +2059,11 @@ func TestPoolAttestationsWaitForUnseenBlock(t *testing.T) {
 			netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
 			handler.netConfig = &netCfg
 			store := &arrivingHeaderStore{ForkChoiceStorageMock: fcu}
+			fcu.HeadLacksTargetShuffling = true
+			fcu.Ancestors[0] = forkchoice.ForkChoiceNode{Root: common.Hash{1}}
+			fcu.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+				return []uint32{0}, 1, nil
+			}
 			handler.forkchoiceStore = store
 
 			ctrl := gomock.NewController(t)
@@ -1987,6 +2075,42 @@ func TestPoolAttestationsWaitForUnseenBlock(t *testing.T) {
 						return blockNotSeen
 					}),
 				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+			)
+			handler.attestationService = attestationService
+			mockGossip := gossip_mock.NewMockGossip(ctrl)
+			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			handler.gossipManager = mockGossip
+
+			recorder := servePoolAttestations(t, handler, tt)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
+func TestPoolAttestationsProcessBlockArrivingDuringProbe(t *testing.T) {
+	for _, tt := range poolAttestationRequests(t, 1) {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
+			handler.netConfig = &netCfg
+			store := &arrivingHeaderStore{ForkChoiceStorageMock: fcu}
+			fcu.HeadLacksTargetShuffling = true
+			fcu.Ancestors[0] = forkchoice.ForkChoiceNode{Root: common.Hash{1}}
+			fcu.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+				return []uint32{0}, 1, nil
+			}
+			handler.forkchoiceStore = store
+
+			ctrl := gomock.NewController(t)
+			attestationService := services_mock.NewMockAttestationService(ctrl)
+			gomock.InOrder(
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+					func(context.Context, *uint64, *services.AttestationForGossip) error {
+						store.arrived.Store(true)
+						return errors.New("wrong subnet")
+					}),
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Not(gomock.Nil()), gomock.Any()).Return(nil),
 			)
 			handler.attestationService = attestationService
 			mockGossip := gossip_mock.NewMockGossip(ctrl)
