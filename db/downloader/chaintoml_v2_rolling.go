@@ -175,7 +175,7 @@ func ChainAuthorityUCANFileName(enrFP, rev string) string {
 // to the .toml bytes; per
 // docs/plans/20260520-chaintoml-ucan-flow-spec.md it replaces the
 // interim .sig sidecar. A consumer name-derives it from the publisher
-// ENR fingerprint + the genID carried in the peer's ENR chain-toml
+// ENR fingerprint + the genID carried in the peer's ENR manifest
 // entry.
 func ChainV2ContentUCANFileName(enrFP, genID string) string {
 	return fmt.Sprintf("%s.%s.%s.ucan", ChainTomlV2BaseName, enrFP, genID)

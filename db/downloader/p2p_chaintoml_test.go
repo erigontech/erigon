@@ -90,9 +90,9 @@ func TestDiscoverChainToml_MixedPeers(t *testing.T) {
 
 	src := &mockNodeSource{
 		nodes: []*enode.Node{
-			makeTestNode(t, key1, nil), // no chain-toml
+			makeTestNode(t, key1, nil), // no manifest
 			makeTestNode(t, key2, &enr.Manifest{KnownBlocks: 42, InfoHash: [20]byte{0xab}}),
-			makeTestNode(t, key3, nil), // no chain-toml
+			makeTestNode(t, key3, nil), // no manifest
 		},
 	}
 

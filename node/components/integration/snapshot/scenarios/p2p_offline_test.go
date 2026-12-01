@@ -89,7 +89,7 @@ func TestP2P_OnePeerOffline_SurvivorCompletes(t *testing.T) {
 	require.Equal(t, v2HashA, v2HashB,
 		"identical inventory must produce identical V2 manifest hashes")
 
-	// Both seeders advertise the same V2 chain-toml entry + their own
+	// Both seeders advertise the same V2 manifest entry + their own
 	// BT port. Leecher will reach A's and B's BT addresses separately
 	// even though the manifest is the same.
 	_, btPortA := seederA.LocalTorrentAddr()

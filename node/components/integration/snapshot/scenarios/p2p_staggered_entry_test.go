@@ -146,7 +146,7 @@ func TestP2P_Swarm_StaggeredEntry(t *testing.T) {
 	// fetch (entry present but ENR didn't carry V2).
 	type connectionEvent struct {
 		peerID  string // remote peer's enode ID, hex
-		hasV2   bool   // whether the snapshot ENR carried a chain-toml InfoHash
+		hasV2   bool   // whether the snapshot ENR carried a manifest InfoHash
 		fromIdx int    // matched against the peers slice; -1 if unknown
 		when    time.Duration
 	}

@@ -557,7 +557,7 @@ func TestServerInboundUsesStaticEnode(t *testing.T) {
 	logger := log.New()
 
 	// The remote peer's key. The static-peer enode advertises a custom
-	// "ct" (chain-toml v2 stand-in) entry that should survive the
+	// "ct" (manifest v2 stand-in) entry that should survive the
 	// inbound handshake.
 	remoteKey := newkey()
 	remoteCustom := enr.WithEntry("ct", uint64(0xabcdef))

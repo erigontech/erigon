@@ -241,13 +241,13 @@ type Downloader struct {
 	resumeSeedingOnce sync.Once
 
 	// onPeerWithChainTomlDiscovered is called whenever the legacy
-	// chain.toml discovery loop finds a peer advertising a chain-toml
+	// chain.toml discovery loop finds a peer advertising a manifest
 	// ENR entry. Production wiring (backend.go) plugs in a function
 	// that publishes sentry.PeerConnected on the shared bus, so
 	// manifest_exchange (which subscribes to PeerConnected) can fetch
 	// the peer's V2 manifest. Without this hook, the orchestrator
 	// only sees the FIRST PeerConnected for each peer — fired before
-	// the peer's ENR has the chain-toml extension propagated, so
+	// the peer's ENR has the manifest extension propagated, so
 	// manifest_exchange's ENR check returns empty and silently skips.
 	onPeerWithChainTomlDiscovered func(*ChainTomlPeer)
 
@@ -995,7 +995,7 @@ func (d *Downloader) SetInventory(inv *storagesnapshot.Inventory) {
 }
 
 // SetOnPeerWithChainTomlDiscovered installs the callback the discovery
-// loop fires whenever it finds a peer advertising a chain-toml ENR
+// loop fires whenever it finds a peer advertising a manifest ENR
 // entry. Production wiring uses this to (re-)publish sentry.PeerConnected
 // for that peer so manifest_exchange can fetch its V2 manifest.
 func (d *Downloader) SetOnPeerWithChainTomlDiscovered(fn func(*ChainTomlPeer)) {

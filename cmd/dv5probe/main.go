@@ -1,6 +1,6 @@
 // dv5probe brings up a minimal discv5 endpoint, calls Resolve() against a
 // target enode URL, and prints what comes back — specifically whether the
-// resolved ENR carries a "chain-toml" entry.
+// resolved ENR carries a "manifest" entry.
 //
 // Use this to isolate whether discv5 ENR discovery is working independent
 // of the rest of Erigon's startup (sentry, staging, etc.).
@@ -136,9 +136,9 @@ func describe(label string, n *enode.Node) {
 
 	var ct enr.Manifest
 	if err := n.Record().Load(&ct); err != nil {
-		fmt.Printf("%s: chain-toml entry: NOT PRESENT (%v)\n", label, err)
+		fmt.Printf("%s: manifest entry: NOT PRESENT (%v)\n", label, err)
 	} else {
-		fmt.Printf("%s: chain-toml entry: authoritativeBlocks=%d knownBlocks=%d infoHash=%s\n",
+		fmt.Printf("%s: manifest entry: authoritativeBlocks=%d knownBlocks=%d infoHash=%s\n",
 			label, ct.AuthoritativeBlocks, ct.KnownBlocks, hex.EncodeToString(ct.InfoHash[:]))
 	}
 	var bt enr.BT

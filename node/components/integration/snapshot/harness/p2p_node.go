@@ -181,7 +181,7 @@ func (n *P2PNode) AddDevP2PPeer(node *enode.Node) {
 // mesh setups must call this on every pair BEFORE any AddDevP2PPeer:
 // otherwise a dial completing early on one side races the registration
 // on the other side, and setupConn's inbound branch has to fall back
-// to a stub enode — stripping ENR entries (chain-toml, bt) that
+// to a stub enode — stripping ENR entries (manifest, bt) that
 // downstream subscribers depend on.
 func (n *P2PNode) PreRegisterDevP2PPeer(node *enode.Node) {
 	for _, srv := range n.Sentry.Servers {
@@ -433,7 +433,7 @@ func (n *P2PNode) SetPublisherDelegationSource(src dl.DelegationSource) {
 // PublishV2Manifest writes the next chain.v2.<seq>.toml generation
 // from the node's inventory via a long-lived RollingV2Publisher, builds
 // + seeds its .torrent, and returns the new V2 infohash suitable for
-// the peer's ENR chain-toml entry. Subsequent calls advance seq. Older
+// the peer's ENR manifest entry. Subsequent calls advance seq. Older
 // generations stay seedable as long as their name-sets remain a subset
 // of the current inventory (validity rule, see RollingV2Publisher).
 //

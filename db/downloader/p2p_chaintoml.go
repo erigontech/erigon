@@ -57,7 +57,7 @@ type NodeResolver interface {
 
 // ResolvingPeerNodeSource wraps a PeerNodeSource and resolves each peer's
 // ENR record via discv5. This is needed because devp2p peer records from the
-// handshake may be stale — they don't reflect ENR updates (like chain-toml)
+// handshake may be stale — they don't reflect ENR updates (like manifest)
 // that occurred after the connection was established.
 type ResolvingPeerNodeSource struct {
 	PeersFn  func() []*enode.Node
@@ -79,27 +79,27 @@ func (r *ResolvingPeerNodeSource) AllNodes() []*enode.Node {
 	return resolved
 }
 
-// ChainTomlPeer pairs a chain-toml ENR entry with the node that advertised it.
+// ChainTomlPeer pairs a manifest ENR entry with the node that advertised it.
 type ChainTomlPeer struct {
 	ChainToml enr.Manifest
 	Node      *enode.Node
 }
 
-// DiscoverChainToml queries all known peers for their "chain-toml" ENR entry
+// DiscoverChainToml queries all known peers for their "manifest" ENR entry
 // and returns the one with the highest KnownBlocks. This represents the most
 // advanced snapshot set available on the network.
 //
 // Entries with a zero InfoHash or with KnownBlocks < AuthoritativeBlocks are skipped
 // as malformed — their peer advertisement is not trustworthy.
 //
-// Returns nil if no peers have a valid chain-toml entry.
+// Returns nil if no peers have a valid manifest entry.
 func DiscoverChainToml(nodes NodeSource) *ChainTomlPeer {
 	var best *ChainTomlPeer
 
 	for _, node := range nodes.AllNodes() {
 		var ct enr.Manifest
 		if err := node.Record().Load(&ct); err != nil {
-			continue // peer doesn't have chain-toml entry
+			continue // peer doesn't have manifest entry
 		}
 
 		// Sanity checks: reject entries we can't act on.
@@ -118,7 +118,7 @@ func DiscoverChainToml(nodes NodeSource) *ChainTomlPeer {
 	return best
 }
 
-// DiscoverAllChainToml collects all "chain-toml" ENR entries from known peers.
+// DiscoverAllChainToml collects all "manifest" ENR entries from known peers.
 // Useful for future statistical trust (quorum agreement).
 func DiscoverAllChainToml(nodes NodeSource) []enr.Manifest {
 	var results []enr.Manifest

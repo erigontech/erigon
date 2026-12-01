@@ -28,7 +28,7 @@ func newTestLocalNode(t *testing.T) *enode.LocalNode {
 
 // backendENRUpdater mirrors the closure wired at
 // node/eth/backend.go:1144-1157: on each Publish, stamp both the
-// "chain-toml" entry and the "bt" torrent port on the publisher's
+// "manifest" entry and the "bt" torrent port on the publisher's
 // LocalNode. torrentPort==0 skips the BT stamp (matches production's
 // validPort check).
 func backendENRUpdater(ln *enode.LocalNode, torrentPort uint16) func(enr.Manifest) {
@@ -59,12 +59,12 @@ func (s *staticResolver) Resolve(n *enode.Node) *enode.Node {
 
 // TestChainTomlENRExchange_TwoLocalNodes_RoundTrip drives the exact seam
 // wired at backend.go:1144: the downloader-side updater callback stamps
-// chain-toml + BT on the publisher's LocalNode; a consumer holding the
+// manifest + BT on the publisher's LocalNode; a consumer holding the
 // publisher's node record picks the entry up via DiscoverChainToml.
 //
 // This is the unit-level shape of the wire we've been unable to verify
 // live: it doesn't run discv5 lookups, but it proves the Set → sign →
-// Record().Load() pipeline round-trips faithfully for both chain-toml
+// Record().Load() pipeline round-trips faithfully for both manifest
 // and BT entries.
 func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 	publisher := newTestLocalNode(t)
@@ -72,13 +72,13 @@ func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 	require.NotEqual(t, publisher.ID(), consumer.ID(), "test nodes must be distinct")
 
 	// Before Publish: consumer's node source sees the publisher but
-	// no chain-toml entry — DiscoverChainToml returns nil.
+	// no manifest entry — DiscoverChainToml returns nil.
 	src := &ResolvingPeerNodeSource{
 		PeersFn:  func() []*enode.Node { return []*enode.Node{publisher.Node()} },
 		Resolver: &staticResolver{resolveFn: func(id enode.ID) *enode.Node { return publisher.Node() }},
 	}
 	require.Nil(t, DiscoverChainToml(src),
-		"consumer must see no chain-toml before publisher stamps its ENR")
+		"consumer must see no manifest before publisher stamps its ENR")
 
 	// Publish: apply the backend.go closure.
 	ct := enr.Manifest{
@@ -91,10 +91,10 @@ func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 	}
 	backendENRUpdater(publisher, 42069)(ct)
 
-	// Consumer now discovers the chain-toml — the resolver returns
+	// Consumer now discovers the manifest — the resolver returns
 	// the publisher's freshly-signed record.
 	got := DiscoverChainToml(src)
-	require.NotNil(t, got, "consumer must discover publisher's chain-toml")
+	require.NotNil(t, got, "consumer must discover publisher's manifest")
 	assert.Equal(t, publisher.ID(), got.Node.ID())
 	assert.Equal(t, ct.AuthoritativeBlocks, got.ChainToml.AuthoritativeBlocks)
 	assert.Equal(t, ct.KnownBlocks, got.ChainToml.KnownBlocks)
@@ -112,7 +112,7 @@ func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 
 // TestChainTomlENRExchange_RepublishBumpsSeq guards the property the
 // live E2E depends on: a consumer that captured a stale copy of the
-// publisher's ENR must see the new chain-toml after the publisher
+// publisher's ENR must see the new manifest after the publisher
 // republishes, provided it re-resolves via discv5. Without the
 // re-resolve step, the stale record wins.
 func TestChainTomlENRExchange_RepublishBumpsSeq(t *testing.T) {
@@ -127,7 +127,7 @@ func TestChainTomlENRExchange_RepublishBumpsSeq(t *testing.T) {
 	staleCopy := publisher.Node()
 	staleSeq := staleCopy.Seq()
 
-	// Publisher advances — new chain-toml, later InfoHash.
+	// Publisher advances — new manifest, later InfoHash.
 	second := enr.Manifest{
 		AuthoritativeBlocks: 200,
 		KnownBlocks:         200,
@@ -159,7 +159,7 @@ func TestChainTomlENRExchange_RepublishBumpsSeq(t *testing.T) {
 	freshGot := DiscoverChainToml(freshSrc)
 	require.NotNil(t, freshGot)
 	assert.Equal(t, [20]byte{0x02}, freshGot.ChainToml.InfoHash,
-		"resolving source must see the republished chain-toml")
+		"resolving source must see the republished manifest")
 }
 
 // TestChainTomlENRExchange_MultiplePublishers picks the highest-KnownBlocks

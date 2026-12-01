@@ -109,12 +109,12 @@ wait_publisher_tip() {
 
 wait_publisher_manifest() {
   # Being at tip is not the same as being able to serve. Leg M bootstraps from
-  # the publisher's manifest, which it advertises as a "chain-toml" ENR entry —
+  # the publisher's manifest, which it advertises as a "manifest" ENR entry —
   # and that entry only appears once the torrent client can serve the set. A
   # publisher at tip with no entry is invisible to every consumer, which cost a
-  # cycle to a 4h sync deadline with withChainToml=0 throughout.
+  # cycle to a 4h sync deadline with no entry throughout.
   local MANIFEST_WAIT_MIN="${MANIFEST_WAIT_MIN:-60}"
-  echo "[continuous-soak] waiting for publisher to advertise a chain-toml ENR entry (${MANIFEST_WAIT_MIN}m cap)..."
+  echo "[continuous-soak] waiting for publisher to advertise a manifest ENR entry (${MANIFEST_WAIT_MIN}m cap)..."
   for i in $(seq 1 "$MANIFEST_WAIT_MIN"); do
     local enr
     enr=$(curl -sS -m 5 -X POST -H "Content-Type: application/json" \
@@ -126,15 +126,15 @@ e = sys.argv[1]
 b = e[4:] if e.startswith("enr:") else e
 b = b.replace("-", "+").replace("_", "/")
 b += "=" * (-len(b) % 4)
-sys.exit(0 if b"chain-toml" in base64.b64decode(b) else 1)
+sys.exit(0 if b"manifest" in base64.b64decode(b) else 1)
 ' "$enr" 2>/dev/null; then
-      echo "[continuous-soak] publisher advertising chain-toml after ${i}m"
+      echo "[continuous-soak] publisher advertising its manifest after ${i}m"
       return 0
     fi
     echo "[continuous-soak] publisher at tip but not advertising a manifest yet (attempt $i / $MANIFEST_WAIT_MIN)"
     sleep 60
   done
-  echo "[continuous-soak] FAIL: publisher never advertised a chain-toml ENR entry within ${MANIFEST_WAIT_MIN}m" >&2
+  echo "[continuous-soak] FAIL: publisher never advertised a manifest ENR entry within ${MANIFEST_WAIT_MIN}m" >&2
   return 1
 }
 

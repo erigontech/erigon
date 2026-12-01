@@ -21,9 +21,9 @@
 // publishes ITS OWN per-node V2 manifest — the chain.v2.<enr-fp>.<seq>
 // sidecar is bound to the node's enode key, so two independent nodes
 // on the same fork spec produce different sidecar infohashes even
-// with byte-identical underlying files. Each stamps chain-toml on
+// with byte-identical underlying files. Each stamps manifest on
 // its own ENR pointing at its own sidecar; each observes the other's
-// chain-toml over the wire; each fetches the other's V2 sidecar and
+// manifest over the wire; each fetches the other's V2 sidecar and
 // publishes flow.PeerManifestReceived — feeding the canonical-view
 // aggregator on both sides so quorum can form across the pair.
 //
@@ -50,7 +50,7 @@ import (
 )
 
 // TestP2P_TwoNode_SameFork_BidirectionalConvergence: each node stamps
-// its OWN chain-toml on its OWN ENR and the pair converges via mutual
+// its OWN manifest on its OWN ENR and the pair converges via mutual
 // V2 manifest fetch. Both hold the same fixture file (byte-identical
 // content, same info-hash on the shared torrent); the per-node V2
 // sidecars differ because the sidecar filename embeds the node's
@@ -92,9 +92,9 @@ func TestP2P_TwoNode_SameFork_BidirectionalConvergence(t *testing.T) {
 	require.NotEqual(t, [20]byte{}, v2HashB)
 	require.NotEqual(t, v2HashA, v2HashB, "each per-node V2 sidecar must have its own infohash")
 
-	// Each stamps its OWN chain-toml (pointing at its OWN V2 sidecar)
+	// Each stamps its OWN manifest (pointing at its OWN V2 sidecar)
 	// on its OWN ENR. Peer resolves the ENR on inbound handshake +
-	// mx.onPeerConnected pulls chain-toml → triggers fetch of the
+	// mx.onPeerConnected pulls manifest → triggers fetch of the
 	// advertised infohash.
 	_, btPortA := nodeA.LocalTorrentAddr()
 	_, btPortB := nodeB.LocalTorrentAddr()
@@ -116,7 +116,7 @@ func TestP2P_TwoNode_SameFork_BidirectionalConvergence(t *testing.T) {
 	// multi-node RegisterStaticPeer fix (commit 348b4ca56e) enables:
 	// both peers' static-peer maps are populated synchronously with
 	// zero dials in flight, so setupConn's inbound branch on either
-	// end resolves the dialer's full ENR (chain-toml intact) instead
+	// end resolves the dialer's full ENR (manifest intact) instead
 	// of falling back to a stub.
 	nodeA.PreRegisterDevP2PPeer(nodeB.DevP2PSelf())
 	nodeB.PreRegisterDevP2PPeer(nodeA.DevP2PSelf())

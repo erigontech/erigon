@@ -1033,7 +1033,7 @@ func New(
 				// the swarm can already fetch; withholding the ENR entry
 				// until the InitialDownloadsComplete + InitialValidationComplete
 				// AND fires produces a bootstrap stall — consumers scan
-				// its peers and see zero chain-toml, so the canonical
+				// its peers and see no manifest entry, so the canonical
 				// view can't converge. Gate is only useful for the
 				// fresh-sync-consumer trajectory where the first
 				// publish shouldn't advertise files we can't self-serve;
@@ -1264,9 +1264,9 @@ func New(
 				return nil, fmt.Errorf("manifest_exchange BindBus: %w", err)
 			}
 			// Re-fire PeerConnected via sentry whenever the legacy
-			// chain.toml discovery loop finds a peer with chain-toml
+			// chain.toml discovery loop finds a peer advertising a manifest
 			// ENR. The original observer-fired PeerConnected may have
-			// happened before the peer's ENR propagated the chain-toml
+			// happened before the peer's ENR propagated the manifest
 			// entry; this gives manifest_exchange a second look with a
 			// known-populated ENR.
 			if dl := backend.components.Downloader.Downloader; dl != nil {

@@ -120,7 +120,7 @@ func TestP2P_TwoNode_ChainTomlV2Exchange(t *testing.T) {
 	v2Hash := seeder.PublishV2Manifest()
 	require.NotEqual(t, [20]byte{}, v2Hash)
 
-	// Seeder publishes its V2 chain-toml + BT port on its live signed
+	// Seeder publishes its V2 manifest + BT port on its live signed
 	// ENR via real sentry LocalNode. Any peer connecting afterwards
 	// sees these in the handshake.
 	_, btPort := seeder.LocalTorrentAddr()

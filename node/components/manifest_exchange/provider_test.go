@@ -118,7 +118,7 @@ var _ ManifestFetcher = (*mockFetcher)(nil)
 func newTestBus() event.EventBus { return event.NewEventBus(nil) }
 
 // makePeerNode builds an enode.Node whose ENR carries the given
-// chain-toml entry. If ct is nil, no chain-toml entry is added.
+// manifest entry. If ct is nil, no manifest entry is added.
 func makePeerNode(t *testing.T, ct *enr.Manifest) *enode.Node {
 	t.Helper()
 	key, err := crypto.GenerateKey()
@@ -281,14 +281,14 @@ func TestOnPeerConnectedFetchesAndPublishes(t *testing.T) {
 func TestOnPeerConnectedNoENRIsNoop(t *testing.T) {
 	e := newEnv(t)
 
-	peer := makePeerNode(t, nil) // no chain-toml entry
+	peer := makePeerNode(t, nil) // no manifest entry
 	e.sentry.PublishPeerConnected(peer)
 
 	e.bus.WaitAsync()
 	time.Sleep(20 * time.Millisecond)
 
 	require.Zero(t, e.receivedCount())
-	require.Zero(t, e.fetcher.callCount(), "no download should fire for peer without chain-toml ENR")
+	require.Zero(t, e.fetcher.callCount(), "no download should fire for peer without manifest ENR")
 }
 
 func TestOnPeerConnectedZeroInfoHashIsNoop(t *testing.T) {

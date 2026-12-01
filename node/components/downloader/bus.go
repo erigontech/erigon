@@ -117,7 +117,7 @@ func (p *Provider) FetchPeerUCAN(ctx context.Context, peerID string, infoHash [2
 
 // FetchPeerContentUCAN downloads a peer's Content UCAN sidecar — the
 // per-generation attestation binding the V2 manifest's bytes. The
-// infohash comes from the peer's ENR chain-toml entry
+// infohash comes from the peer's ENR manifest entry
 // (ChainToml.ContentUCANHash). Same per-peer-scoped storage + inflight
 // dedup as FetchPeerManifestV2; the fetched torrent's file name is not
 // predicate-checked — the Content UCAN's identity is its info-hash plus

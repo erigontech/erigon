@@ -20,7 +20,7 @@ import "github.com/erigontech/erigon/p2p/enode"
 
 // PeerConnected fires when the P2P layer completes a handshake with a new
 // peer. Carries the full resolved enode so subscribers can read ENR entries
-// (e.g. the chain-toml advertisement) without re-resolving.
+// (e.g. the manifest advertisement) without re-resolving.
 //
 // This is the production signal the manifest-exchange component subscribes
 // to in order to drive V2 chain.toml fetches. Test harnesses can drive the

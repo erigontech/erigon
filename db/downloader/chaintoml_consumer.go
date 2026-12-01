@@ -648,20 +648,19 @@ func (d *Downloader) chainTomlDiscoveryLoop(ctx context.Context, networkName str
 // new entries into the preverified registry.
 func (d *Downloader) acquireChainToml(ctx context.Context, networkName string, ns NodeSource) {
 	allNodes := ns.AllNodes()
-	// Count chain-toml entries and log details for debugging
-	var withChainToml int
+	var withManifest int
 	for _, node := range allNodes {
 		var ct enr.Manifest
 		if err := node.Record().Load(&ct); err == nil {
-			withChainToml++
-			d.logger.Debug("[chaintoml] found chain-toml entry", "node", node.ID().TerminalString(), "authoritativeTx", ct.AuthoritativeBlocks, "knownTx", ct.KnownBlocks)
+			withManifest++
+			d.logger.Debug("[chaintoml] found manifest entry", "node", node.ID().TerminalString(), "authoritativeTx", ct.AuthoritativeBlocks, "knownTx", ct.KnownBlocks)
 		}
 	}
-	d.logger.Info("[chaintoml] scanning peers for chain-toml ENR entry", "peers", len(allNodes), "withChainToml", withChainToml)
+	d.logger.Info("[chaintoml] scanning peers for manifest ENR entry", "peers", len(allNodes), "withManifest", withManifest)
 
 	best := DiscoverChainToml(ns)
 	if best == nil {
-		d.logger.Info("[chaintoml] no peers with chain-toml ENR entry")
+		d.logger.Info("[chaintoml] no peers with a manifest ENR entry")
 		return
 	}
 
@@ -672,11 +671,11 @@ func (d *Downloader) acquireChainToml(ctx context.Context, networkName string, n
 
 	// Fire the production hook so manifest_exchange (subscribed to
 	// sentry.PeerConnected on the shared bus) can fetch the peer's V2
-	// manifest. The chain-toml ENR entry is now confirmed populated
+	// manifest. The manifest ENR entry is now confirmed populated
 	// for this peer — re-publishing PeerConnected here gives
 	// manifest_exchange the up-to-date ENR view it didn't have when
 	// the original PeerConnected event fired (peer's discv5 ENR
-	// hadn't propagated chain-toml yet).
+	// hadn't propagated manifest yet).
 	//
 	// When the hook is set, manifest_exchange owns the chain.toml fetch
 	// end-to-end (fetch → parse → orchestrator). Running the legacy
@@ -778,7 +777,7 @@ func (d *Downloader) verifyChainToml(ctx context.Context, networkName string, ns
 
 	best := DiscoverChainToml(ns)
 	if best == nil {
-		d.logger.Debug("[chaintoml] verify: no peers with chain-toml ENR entry")
+		d.logger.Debug("[chaintoml] verify: no peers with manifest ENR entry")
 		return
 	}
 

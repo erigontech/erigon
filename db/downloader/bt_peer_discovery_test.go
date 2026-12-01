@@ -54,7 +54,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, seederTorrent.Complete().Bool(), "seeder should have the complete file")
 
-	// Build a fake ENR for the seeder with chain-toml + bt entries.
+	// Build a fake ENR for the seeder with manifest + bt entries.
 	seederKey, _ := crypto.GenerateKey()
 	seederNode := makeNodeWithBT(t, seederKey, net.IPv4(127, 0, 0, 1),
 		&enr.Manifest{KnownBlocks: 100, InfoHash: [20]byte(infoHash)},

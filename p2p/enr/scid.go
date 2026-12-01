@@ -4,7 +4,7 @@ package enr
 // identity this node claims to be part of.
 //
 // The digest, not its base58 spelling — a record has around 45 bytes of
-// headroom once chain-toml is carrying its three info-hashes, and the
+// headroom once manifest is carrying its three info-hashes, and the
 // spelling does not fit in that.
 //
 // A claim here proves nothing on its own. It is a locator: it says which

@@ -399,7 +399,7 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 	// requests: without it the preverified registry is empty and OtterSync
 	// would complete instantly with nothing to download.
 	//
-	// Bounded wait: if discovery never succeeds (no peers with chain-toml ENR,
+	// Bounded wait: if discovery never succeeds (no peers with manifest ENR,
 	// unreachable info-hash, etc.) we fall through to the centralized preverified
 	// registry rather than stalling the sync indefinitely.
 	//

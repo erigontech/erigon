@@ -15,7 +15,7 @@
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
 // Package manifest_exchange is the consumer side of chain.toml v2: on
-// every peer-connect event from sentry it reads the peer's chain-toml
+// every peer-connect event from sentry it reads the peer's manifest
 // ENR entry, fetches the peer's V2 manifest via the downloader
 // (BitTorrent), parses it, and publishes flow.PeerManifestReceived so the
 // flow orchestrator can compute gap-fill downloads.
@@ -478,7 +478,7 @@ func (p *Provider) onForkBootstrapRequired(e flow.ForkBootstrapRequired) {
 	}()
 }
 
-// onPeerConnected reads the peer's chain-toml ENR entry and kicks off a
+// onPeerConnected reads the peer's manifest ENR entry and kicks off a
 // manifest fetch in a goroutine. If the peer has no ENR entry or the
 // advertised InfoHash is zero, the event is silently dropped — the peer
 // doesn't advertise a V2 manifest.
@@ -496,7 +496,7 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 	var ct enr.Manifest
 	if err := e.Peer.Record().Load(&ct); err != nil {
 		if p.log != nil {
-			p.log.Debug("[manifest_exchange] onPeerConnected: no chain-toml in ENR", "peer", peerID[:16], "err", err)
+			p.log.Debug("[manifest_exchange] onPeerConnected: no manifest in ENR", "peer", peerID[:16], "err", err)
 		}
 		return
 	}
