@@ -253,8 +253,10 @@ func (v *frameValidationTracer) fail(err error) {
 	}
 }
 
-// checkTarget records code dependencies, including a sender's delegated code.
-// A change to either account can invalidate an otherwise unchanged sender's approval.
+// checkTarget records the accounts whose code affects prefix validation.
+// At the top level, the sender's own code is exempt from the static scan. If the
+// sender delegates, its target is also a dependency and any regular bytecode
+// there is scanned. Delegation is followed once.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return
@@ -315,6 +317,7 @@ const (
 	mutableValidationCode
 )
 
+// classifyValidationCode considers opcodes even on paths that simulation did not take.
 func classifyValidationCode(code []byte) validationCodeKind {
 	kind := fixedValidationCode
 	for pc := 0; pc < len(code); pc++ {
@@ -327,7 +330,8 @@ func classifyValidationCode(code []byte) validationCodeKind {
 		case op.IsPushWithImmediateArgs():
 			pc += int(op-vm.PUSH1) + 1
 		case op == vm.DUPN || op == vm.SWAPN || op == vm.EXCHANGE:
-			// A PUSH is not a valid immediate, and the jump analysis reads it as an instruction.
+			// PUSH1 through PUSH32 are invalid operands here. Jump destination analysis
+			// treats them as opcodes, so this scan must skip their data the same way.
 			if pc+1 < len(code) && !vm.OpCode(code[pc+1]).IsPushWithImmediateArgs() {
 				pc++
 			}
@@ -400,6 +404,7 @@ func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 }
 
 func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, opErr error) {
+	// Attempting SETCODEFROM disqualifies the validation prefix even if the opcode faults.
 	if v.err != nil || (opErr != nil && vm.OpCode(op) != vm.SETCODEFROM) {
 		return
 	}

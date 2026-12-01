@@ -2242,8 +2242,9 @@ type FrameValidationReply struct {
 	Dependencies   []*typesproto.H160     `protobuf:"bytes,7,rep,name=dependencies,proto3" json:"dependencies,omitempty"`
 	CreationNonces []*FrameCreationNonce  `protobuf:"bytes,8,rep,name=creation_nonces,json=creationNonces,proto3" json:"creation_nonces,omitempty"`
 	// Only meaningful when valid is false; unspecified reasons are generic rejections.
-	RejectionReason   FrameValidationReply_RejectionReason `protobuf:"varint,9,opt,name=rejection_reason,json=rejectionReason,proto3,enum=remote.FrameValidationReply_RejectionReason" json:"rejection_reason,omitempty"`
-	ProxyDependencies []*typesproto.H160                   `protobuf:"bytes,10,rep,name=proxy_dependencies,json=proxyDependencies,proto3" json:"proxy_dependencies,omitempty"`
+	RejectionReason FrameValidationReply_RejectionReason `protobuf:"varint,9,opt,name=rejection_reason,json=rejectionReason,proto3,enum=remote.FrameValidationReply_RejectionReason" json:"rejection_reason,omitempty"`
+	// Subset of dependencies that count toward the pool's per-proxy transaction limit.
+	ProxyDependencies []*typesproto.H160 `protobuf:"bytes,10,rep,name=proxy_dependencies,json=proxyDependencies,proto3" json:"proxy_dependencies,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }

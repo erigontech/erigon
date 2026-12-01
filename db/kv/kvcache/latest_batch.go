@@ -28,15 +28,9 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-// LatestBatchCache serves the most recent announced state-change batch on top
-// of the caller's tx — freshness over snapshot-consistency, with staleness
-// bounded to one batch by FCU serialization (contrast Coherent, which keys
-// entries by state version so readers stay consistent with their own
-// snapshot). It does not track versions: the map remembers account data from
-// the latest OnNewBlock batch so that callers (e.g. the txpool) see the
-// announced nonce, balance and code even when their read-only DB transaction was opened
-// before that data was committed. The map is replaced on every batch, so
-// memory stays proportional to one batch (~400 addresses per 60 M-gas block).
+// LatestBatchCache serves account records and bytecode from the latest batch,
+// even when the caller's database snapshot predates the announcement. Other
+// reads use the caller's snapshot. Each batch replaces the previous one.
 type LatestBatchCache struct {
 	mu       sync.RWMutex
 	accounts map[common.Address][]byte // address → latest serialised account
@@ -59,9 +53,7 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Replace the map — only the latest batch's data is needed.
-	// By the time the next batch arrives, the DB commit for the
-	// previous batch should be visible to new RO transactions.
+	// By this point new database transactions should see the previous batch's commit.
 	c.accounts = nil
 	c.code = nil
 	for _, change := range sc.ChangeBatch {

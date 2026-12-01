@@ -1375,7 +1375,8 @@ func printCode(c []byte) (int, string) {
 	return lenc, fmt.Sprintf("%x...", c)
 }
 
-// SetCode keeps code, also after a revert or Reset: the caller must not modify it afterwards.
+// SetCode may retain the bytecode slice. The caller must leave it unchanged
+// after the call, even if the write is reverted or the state is reset.
 //
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
@@ -1394,6 +1395,7 @@ func (ibs *IntraBlockState) SetCode(addr accounts.Address, code []byte, reason t
 	return ibs.setCode(addr, canonical, reason)
 }
 
+// AdoptCode reuses the source's hash and immutable bytecode.
 func (ibs *IntraBlockState) AdoptCode(addr accounts.Address, code accounts.Code) error {
 	return ibs.setCode(addr, code, tracing.CodeChangeAdoption)
 }
@@ -1406,8 +1408,8 @@ func (ibs *IntraBlockState) setCode(addr accounts.Address, canonical accounts.Co
 	return ibs.writeCode(addr, canonical, reason)
 }
 
-// writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
-// drops those writes when the code is unchanged.
+// writeCodeCells keeps the transaction's bytecode, hash, and size writes together.
+// When unchanged is true it removes all three so later reads see the underlying state.
 func (ibs *IntraBlockState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool, reason tracing.CodeChangeReason) {
 	if unchanged {
 		ibs.writes.DelCode(addr)
@@ -1517,13 +1519,11 @@ func (ibs *IntraBlockState) writeCode(addr accounts.Address, code accounts.Code,
 	if seed.Hash == code.Hash && bytes.Equal(seed.Bytes, code.Bytes) {
 		return nil
 	}
-	// The code hash cell can lag a code write in this transaction. Revert to the code seen by the write.
+	// The code hash cell can lag an earlier write in this transaction.
+	// A revert must restore the hash paired with the previous bytecode.
 	ibs.journalCodeChange(addr, seed, code, reason)
-	// Skip when the new code matches either the value seen by this SetCode call
-	// (revert to in-tx base) or the pre-tx original (cumulative net-zero, e.g. an
-	// EIP-7702 delegate-then-reset in the same tx). The net-zero case is disabled
-	// for an account this tx created — its origHash is a pre-creation snapshot, not a
-	// value the tx reverts to.
+	// Returning to the code hash at transaction start cancels the transaction's code writes.
+	// For an account created in this transaction, that earlier hash predates its creation.
 	matchesOriginal := !createdThisTx && code.Hash == origHash
 	unchanged := code.Hash == baseCodeHash || matchesOriginal
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {

@@ -32,6 +32,8 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+// gasSetCodeFrom checks each account access charge before reading that account.
+// It saves a valid source for opSetCodeFrom even when the destination already has the same code.
 func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint64) (mdgas.MdGasCost, error) {
 	if evm.readOnly {
 		return mdgas.MdGasCost{}, ErrWriteProtection

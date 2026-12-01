@@ -1380,6 +1380,8 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 		first := be.tasks[0]
 		v := first.Version()
 		if first.IsHistoric() || v.TxIndex >= 0 {
+			// Seeding needs the state before the block, even when execution resumes partway through it.
+			// The block's initialization task has index -1.
 			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), v.TxNum-uint64(v.TxIndex+1))
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)

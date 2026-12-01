@@ -49,6 +49,7 @@ func changedIn[T indexedChange](changes []T, afterTxIndex int64, maxTxIndex uint
 }
 
 // ToWriteSet returns the latest BAL changes at or before maxTxIndex as state writes.
+// For an adoption it emits only the code hash, which is enough to compute the state root.
 func ToWriteSet(blockAccessList types.BlockAccessList, maxTxIndex uint32) *state.WriteSet {
 	return ToWriteSetAfter(blockAccessList, -1, maxTxIndex)
 }

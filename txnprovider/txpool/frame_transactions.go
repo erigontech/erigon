@@ -444,7 +444,8 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 }
 
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse the previous reservation, so only their net change counts against balance.
+// reuse slots for proxies they still depend on. If the payer is unchanged,
+// its existing fee reservation counts toward the new one.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	var old *protocol.FrameValidation
 	if previous != nil {

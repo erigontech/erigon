@@ -693,15 +693,13 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 	}
 }
 
-// WriteHeader is the type-agnostic part of a versioned write: address,
-// path, optional storage key and tx-version.
-// Shared across every per-path write via embedding in VersionedWrite[T].
+// WriteHeader holds the metadata shared by all types of versioned write.
 type WriteHeader struct {
 	Address    accounts.Address
 	Key        accounts.StorageKey
 	Version    Version
 	Path       AccountPath
-	CodeReason tracing.CodeChangeReason
+	CodeReason tracing.CodeChangeReason // For CodePath, determines how the BAL represents the write.
 	valStatus  valueStatus
 }
 
@@ -3019,9 +3017,8 @@ func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, i
 	})
 }
 
-// changeTracker stores the latest written value per access index. For CodePath
-// the entry borrows the canonical bytecode owned by cache.StateCache; applyToCode
-// clones it into the BAL CodeChange so the consensus-visible output owns its bytes.
+// changeTracker keeps the last write at each block access index. Inline bytecode
+// is borrowed here and copied by applyToCode so the block access list owns its bytes.
 type changeTracker[T any] struct {
 	entries map[uint32]T
 }

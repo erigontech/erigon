@@ -267,7 +267,7 @@ type VersionMap struct {
 	s atomic.Pointer[xsync.Map[accounts.Address, *AddressEntry]]
 	// nonEmpty latches before the first entry is taken: nothing removes entries.
 	nonEmpty  atomic.Bool
-	HasBAL    bool // When true, all significant writes are pre-populated from BAL
+	HasBAL    bool // A non-empty block access list is available for seeding.
 	bal       types.BlockAccessList
 	adoptions map[accounts.CodeHash]*balAdoption
 	// derivedRemovals holds the account and tx of each removal that SeedEmptyRemovals derives from
@@ -548,9 +548,8 @@ func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
 	return keys
 }
 
-// WriteChanges pre-populates the version map from a BAL (EIP-7928), routing each
-// per-path change through the typed Write primitive so the value type is enforced at
-// compile time.
+// WriteChanges seeds the version map with values carried in the block access list.
+// SeedAdoptedCode fills in adopted bytecode once a pre-block state reader is available.
 func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 	for i := range changes {
 		accountChanges := &changes[i]
@@ -649,9 +648,10 @@ func (vm *VersionMap) seedCodeBytes(addr accounts.Address, v Version, e *Address
 	seed(e.CodeSize, v.TxIndex)
 }
 
-// SeedAdoptedCode resolves each hash before execution starts. The first adoption
-// reads a source listed in the BAL, so its bytes come from an earlier deposit or
-// from a listed account in the pre-block state.
+// SeedAdoptedCode fills in the bytecode and size for each adoption before execution.
+// An inline code change can supply the bytes only if its block access index is lower
+// than the first adoption of that hash. Otherwise a listed account must have the
+// matching code in the pre-block state.
 func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
 	missing := 0
 	for _, ref := range vm.adoptions {
@@ -2044,8 +2044,9 @@ func (vm *VersionMap) DropWrite(addr accounts.Address, path AccountPath, key acc
 	vm.Delete(addr, path, key, v.TxIndex, false)
 }
 
-// resetToSeed puts the value the access list seeds for addr's path at v.TxIndex, or the deleted balance
-// of a removal that seeding derives there, back into the cell there, and reports whether there is one.
+// resetToSeed restores the BAL value for this path and transaction index and
+// reports whether it found one. This includes balances marked deleted by
+// account removals inferred from the BAL.
 func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key accounts.StorageKey, v Version) bool {
 	ac := vm.balAccount(addr)
 	e := vm.load(addr)

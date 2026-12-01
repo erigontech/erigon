@@ -621,7 +621,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 		return acc, nil
 	}
 
-	// Every call for an address carries its final state, so a repeat would change nothing.
+	// One final account record covers all balance, nonce, and code hash changes for an address.
 	changed := make(map[accounts.Address]struct{}, len(blockWrites))
 	changeAccount := func(addr accounts.Address) error {
 		if _, ok := changed[addr]; ok {

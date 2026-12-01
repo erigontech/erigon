@@ -233,6 +233,9 @@ type NonceChange struct {
 	Value uint64
 }
 
+// CodeChange records the new code at a block access index. An adoption sets
+// CodeHash and leaves Bytecode empty. With no CodeHash, Bytecode is the new
+// code and may be empty to clear it.
 type CodeChange struct {
 	Index    uint32
 	Bytecode []byte

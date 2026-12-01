@@ -517,7 +517,7 @@ type CodeChangeReason byte
 const (
 	CodeChangeUnspecified CodeChangeReason = 0
 
-	// CodeChangeContractCreation is when a new contract is deployed via CREATE/CREATE2 operations.
+	// CodeChangeContractCreation records code deposited from the initcode's return data.
 	CodeChangeContractCreation CodeChangeReason = 1
 
 	// CodeChangeGenesis is when contract code is set during blockchain genesis or initial setup.
@@ -536,6 +536,7 @@ const (
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
 
+	// CodeChangeAdoption records a code hash change made by SETCODEFROM, including during creation.
 	CodeChangeAdoption CodeChangeReason = 7
 )
 

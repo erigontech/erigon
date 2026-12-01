@@ -47,7 +47,7 @@ type CacheValidationResult struct {
 }
 
 type Cache interface {
-	// View - returns CacheView consistent with given kv.Tx
+	// View uses tx as its database snapshot. A cache may overlay newer announcements.
 	View(ctx context.Context, tx kv.TemporalTx) (CacheView, error)
 	OnNewBlock(sc *remoteproto.StateChangeBatch)
 	Len() int
@@ -58,45 +58,17 @@ type CacheView interface {
 	GetCode(k []byte) ([]byte, error)
 }
 
-// Coherent works on top of Database Transaction and pair Coherent+ReadTransaction must
-// provide "Serializable Isolation Level" semantic: all data form consistent db view at moment
-// when read transaction started, read data are immutable until end of read transaction, reader can't see newer updates
+// Coherent selects a cache root by the state version of the caller's database
+// transaction. Cache misses read from that transaction. Callers must treat
+// returned values as read-only and use them only while the transaction is open.
+// A nil account entry records a deletion.
 //
-// Every time a new state change comes, we do the following:
-// - Check that prevBlockHeight and prevBlockHash match what is the top values we have, and if they don't we
-// invalidate the cache, because we missed some messages and cannot consider the cache coherent anymore.
-// - Clone the cache pointer (such that the previous pointer is still accessible, but new one shared the content with it),
-// apply state updates to the cloned cache pointer and save under the new identified made from blockHeight and blockHash.
-// - If there is a conditional variable corresponding to the identifier, remove it from the map and notify conditional
-// variable, waking up the read-only transaction waiting on it.
+// Only OnNewBlock can carry entries forward from the preceding canonical version.
+// An incomplete batch starts with empty caches. Only the latest version updates
+// the eviction lists.
 //
-// On the other hand, whenever we have a cache miss (by looking at the top cache), we do the following:
-// - Once read the current block height and block hash (canonical) from underlying db transaction
-// - Construct the identifier from the current block height and block hash
-// - Look for the constructed identifier in the cache. If the identifier is found, use the corresponding
-// cache in conjunction with this read-only transaction (it will be consistent with it). If the identifier is
-// not found, it means that the transaction has been committed in Erigon, but the state update has not
-// arrived yet (as shown in the picture on the right). Insert conditional variable for this identifier and wait on
-// it until either cache with the given identifier appears, or timeout (indicating that the cache update
-// mechanism is broken and cache is likely invalidated).
-//
-
-// Pair.Value == nil - is a marker of absense key in db
-
-// Coherent
-// High-level guaranties:
-// - Keys/Values returned by cache are valid/immutable until end of db transaction
-// - CacheView is always coherent with given db transaction -
-//
-// Rules of set view.isCanonical value:
-//   - method View can't parent.Clone() - because parent view is not coherent with current kv.Tx
-//   - only OnNewBlock method may do parent.Clone() and apply StateChanges to create coherent view of kv.Tx
-//   - parent.Clone() can't be called if parent.isCanonical=false
-//   - only OnNewBlock method can set view.isCanonical=true
-//
-// Rules of filling cache.stateEvict:
-//   - changes in Canonical View SHOULD reflect in stateEvict
-//   - changes in Non-Canonical View SHOULD NOT reflect in stateEvict
+// If a view opens before its batch arrives, it can wait up to NewBlockWait for
+// that version to be ready. After a timeout it can still read from its transaction.
 type Coherent struct {
 	codeEvictLen         metrics.Gauge
 	codeKeys             metrics.Gauge
@@ -125,8 +97,7 @@ type CoherentRoot struct {
 	isCanonical     bool
 }
 
-// CoherentView - dumb object, which proxy all requests to Coherent object.
-// It's thread-safe, because immutable
+// CoherentView pairs a database transaction with the cache root for its state version.
 type CoherentView struct {
 	tx             kv.TemporalTx
 	cache          *Coherent
@@ -403,6 +374,8 @@ func (c *Coherent) Get(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err err
 	return v, nil
 }
 
+// GetCode caches bytecode by hash. For an address lookup it takes the hash from
+// the account in this view and uses the address to read the database on a miss.
 func (c *Coherent) GetCode(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
 	cacheKey := k
 	if len(k) == length.Addr {
@@ -510,6 +483,8 @@ func (c *Coherent) addCode(k, v []byte, r *CoherentRoot, id uint64) *Element {
 	return it
 }
 
+// ValidateCurrentRoot checks cached entries against the database. For bytecode
+// cached by hash, it checks that the bytes hash to the cache key.
 func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*CacheValidationResult, error) {
 	result := &CacheValidationResult{
 		Enabled:          true,
@@ -530,8 +505,6 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	result.LatestStateID = stateID
 
-	// if the latest view id in the cache is not the same as the tx or one below it
-	// then the cache will be a new one for the next call so return early
 	if stateID > c.latestStateVersionID {
 		result.LatestStateBehind = true
 		return result, nil

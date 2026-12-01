@@ -195,12 +195,7 @@ type TxPool struct {
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
 
-	// Dormancy eviction: tracks the block number of the last on-chain state change (nonce or
-	// balance) for each sender that has transactions in the queued sub-pool. Senders absent
-	// from on-chain activity for longer than cfg.QueuedDormancyDuration are evicted. The timer
-	// resets only on real on-chain state changes — not on new transaction submissions — so
-	// senders cannot game it by re-submitting transactions.
-	senderLastActivity   map[uint64]uint64 // senderID → block of last on-chain state change
+	senderLastActivity   map[uint64]uint64 // sender ID → block that starts the dormancy timer for its queued transactions
 	avgBlockTimeMs       atomic.Int64      // EWMA of block-to-block wall-clock interval (ms); default 12 000
 	lastBlockTimestampMs atomic.Int64      // unix-ms timestamp of the last processed block
 
@@ -2470,9 +2465,8 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	}
 }
 
-// sweepDormantQueued evicts all queued transactions from senders that have had no on-chain
-// state change for longer than cfg.QueuedDormancyDuration. It also prunes stale entries from
-// the senderLastActivity map (senders that are no longer in the queued sub-pool).
+// sweepDormantQueued evicts a sender's queued transactions once its dormancy timer expires.
+// It also removes timers for senders that have left the queued sub-pool.
 //
 // The dormancy threshold is expressed in blocks, not wall-clock time. It is computed as:
 //

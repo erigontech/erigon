@@ -385,8 +385,9 @@ func codeAccessGas(ibs *state.IntraBlockState, address accounts.Address, tracer 
 }
 
 func recordCodeAccess(ibs *state.IntraBlockState, address accounts.Address, tracer *tracing.Hooks) {
+	// A frame revert restores the address's previous warmth. The paid read
+	// remains in the block access list.
 	ibs.AddAddressToAccessList(address)
-	// A paid code read stays in the block access list after a revert.
 	ibs.MarkAddressAccess(address, false)
 	if tracer != nil && tracer.OnAccountRead != nil {
 		tracer.OnAccountRead(address)
