@@ -27,6 +27,32 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+// sliceTxIO is a read-only state.TxIO over per-tx read sets, for driving a TxIO
+// consumer in tests (the executor supplies a task-backed view in production).
+// TxIndex -1 is the pre-block system call, so slot i holds TxIndex i-1.
+type sliceTxIO struct {
+	reads []state.ReadSet
+}
+
+func newSliceTxIO(numTx int) *sliceTxIO {
+	return &sliceTxIO{reads: make([]state.ReadSet, numTx+1)}
+}
+
+func (io *sliceTxIO) setReads(txIndex int, rs state.ReadSet) { io.reads[txIndex+1] = rs }
+
+func (io *sliceTxIO) Len() int { return len(io.reads) }
+
+func (io *sliceTxIO) ReadSet(txIndex int) state.ReadSet {
+	if i := txIndex + 1; i >= 0 && i < len(io.reads) {
+		return io.reads[i]
+	}
+	return state.ReadSet{}
+}
+
+func (io *sliceTxIO) WriteSet(int) *state.WriteSet { return nil }
+
+func (io *sliceTxIO) VersionMap() *state.VersionMap { return nil }
+
 func TestParentStateServesOnlyPreBlockReads(t *testing.T) {
 	stored, written, absent := accounts.InternAddress(common.Address{1}), accounts.InternAddress(common.Address{2}), accounts.InternAddress(common.Address{3})
 	slotA, slotB := accounts.InternKey(common.Hash{1}), accounts.InternKey(common.Hash{2})
@@ -35,17 +61,17 @@ func TestParentStateServesOnlyPreBlockReads(t *testing.T) {
 	fromStorage := state.ReadHeader{Source: state.StorageRead}
 	fromMap := state.ReadHeader{Source: state.MapRead}
 
-	io := state.NewVersionedIO(2)
+	io := newSliceTxIO(2)
 	var first state.ReadSet
 	first.SetAccountValues(stored, state.VersionedRead[state.AccountView]{ReadHeader: fromStorage, Val: state.NewAccountView(&pre)})
 	first.SetAccountValues(absent, state.VersionedRead[state.AccountView]{ReadHeader: fromStorage, Val: state.NewAccountView(nil)})
 	first.SetStorage(stored, slotA, state.VersionedRead[uint256.Int]{ReadHeader: fromStorage, Val: *uint256.NewInt(7)})
-	io.RecordReads(state.Version{TxIndex: 0}, first)
+	io.setReads(0, first)
 	var second state.ReadSet
 	second.SetAccountValues(stored, state.VersionedRead[state.AccountView]{ReadHeader: fromMap, Val: state.NewAccountView(&mid)})
 	second.SetAccountValues(written, state.VersionedRead[state.AccountView]{ReadHeader: fromMap, Val: state.NewAccountView(&mid)})
 	second.SetStorage(stored, slotB, state.VersionedRead[uint256.Int]{ReadHeader: fromMap, Val: *uint256.NewInt(9)})
-	io.RecordReads(state.Version{TxIndex: 1}, second)
+	io.setReads(1, second)
 
 	p := parentStateFromReads(io)
 	acc, ok := p.GetCommittedAccount(stored)
@@ -71,15 +97,15 @@ func TestParentStateDoesNotServeOriginVersionReads(t *testing.T) {
 	fromOrigin := state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -2}}
 	fromTx := state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}}
 
-	io := state.NewVersionedIO(2)
+	io := newSliceTxIO(2)
 	var first state.ReadSet
 	first.SetAccountValues(seeded, state.VersionedRead[state.AccountView]{ReadHeader: fromOrigin, Val: state.NewAccountView(&pre)})
 	first.SetStorage(seeded, slot, state.VersionedRead[uint256.Int]{ReadHeader: fromOrigin, Val: *uint256.NewInt(5)})
-	io.RecordReads(state.Version{TxIndex: 0}, first)
+	io.setReads(0, first)
 	var second state.ReadSet
 	second.SetAccountValues(written, state.VersionedRead[state.AccountView]{ReadHeader: fromTx, Val: state.NewAccountView(&mid)})
 	second.SetStorage(seeded, inBlock, state.VersionedRead[uint256.Int]{ReadHeader: fromTx, Val: *uint256.NewInt(6)})
-	io.RecordReads(state.Version{TxIndex: 1}, second)
+	io.setReads(1, second)
 
 	p := parentStateFromReads(io)
 	_, ok := p.GetCommittedAccount(seeded)

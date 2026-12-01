@@ -89,11 +89,11 @@ type ExecuteBlockCfg struct {
 	// read only at package init.
 	discardCommitment bool
 
-	// balSink, when set, receives the BAL derived from each executed block's
-	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay
-	// harness capture the derived BAL for a block whose header carries no BAL
-	// hash (pre-Amsterdam), so the harness can own the pre-seed==post-output
-	// reference instead of the header.
+	// balSink, when set, receives the BAL derived from each executed block (see
+	// ProcessBAL). Test-only seam: lets the block-replay harness capture the
+	// derived BAL for a block whose header carries no BAL hash (pre-Amsterdam),
+	// so the harness can own the pre-seed==post-output reference instead of the
+	// header.
 	balSink func(blockNum uint64, bal types.BlockAccessList)
 }
 

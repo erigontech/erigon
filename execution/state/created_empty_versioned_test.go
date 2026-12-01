@@ -204,15 +204,14 @@ func TestEmptyAccountTouchInvalidatedByFunding(t *testing.T) {
 	require.True(t, empty)
 	require.NoError(t, ts.TouchAccount(addr))
 
-	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
+	rs := *ts.Reads()
 
 	account := accounts.NewAccount()
 	account.Balance = *uint256.NewInt(32649)
 	vm.WriteAccountValues(addr, Version{TxIndex: 1}, &account, true)
 	vm.WriteBalance(addr, Version{TxIndex: 1}, account.Balance, true)
 
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, rs, validateEqualVersion, false, ""))
 }
 
 func TestDestroyedAccountReadRemainsValid(t *testing.T) {
@@ -231,9 +230,7 @@ func TestDestroyedAccountReadRemainsValid(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, exists)
 
-	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
-	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(2, *ts.Reads(), validateEqualVersion, false, ""))
 }
 
 // An account that exists before a tx and that the tx touches and leaves empty is
@@ -256,8 +253,7 @@ func TestFinalizedWritesRemoveTouchedEmptyAccount(t *testing.T) {
 	exists, err := early.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists)
-	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, *early.Reads())
+	rs := *early.Reads()
 
 	toucher := newTx(1)
 	exists, err = toucher.Exist(addr)
@@ -273,7 +269,7 @@ func TestFinalizedWritesRemoveTouchedEmptyAccount(t *testing.T) {
 	exists, err = newTx(2).Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, rs, validateEqualVersion, false, ""))
 }
 
 // Sequential executors run FinalizeTx, which clears the journal, before

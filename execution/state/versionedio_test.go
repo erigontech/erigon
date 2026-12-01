@@ -165,9 +165,9 @@ func TestPrepareRecordsSystemCoinbaseInBlockAccessList(t *testing.T) {
 	ts.WithTxContext(1, 0)
 	ts.Prepare(&chain.Rules{IsShanghai: true, IsAmsterdam: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
 
-	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 0}, *ts.Reads())
-	bal := io.AsBlockAccessList()
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, *ts.Reads(), nil)
+	bal := b.Build()
 
 	require.Len(t, bal, 1)
 	require.Equal(t, params.SystemAddress.Value(), bal[0].Address)
@@ -182,15 +182,15 @@ func TestAsBlockAccessList_SystemAddressIncludedWithNonRevertableAccess(t *testi
 
 	sysAddr := params.SystemAddress
 
-	io := NewVersionedIO(1) // system call at -1, user tx at 0
+	b := NewBlockAccessListBuilder()
 
 	// System call (txIndex = -1): revertable access (as usual).
-	recordTouch(io, -1, sysAddr, true)
+	b.AddAt(-1, touchReadSet(sysAddr, true), nil)
 
 	// User tx (txIndex = 0): non-revertable access (e.g. BALANCE opcode on system address).
-	recordTouch(io, 0, sysAddr, false)
+	b.AddAt(0, touchReadSet(sysAddr, false), nil)
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -211,19 +211,18 @@ func TestAsBlockAccessList_SystemAddressIncludedWithStateChanges(t *testing.T) {
 
 	sysAddr := params.SystemAddress
 
-	io := NewVersionedIO(1)
+	b := NewBlockAccessListBuilder()
 
 	// System call (txIndex = -1): revertable access only.
-	recordTouch(io, -1, sysAddr, true)
+	b.AddAt(-1, touchReadSet(sysAddr, true), nil)
 
 	// User tx (txIndex = 0): revertable access BUT with a balance change
 	// (e.g. ETH transferred to system address).
-	recordTouch(io, 0, sysAddr, true)
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b.AddAt(0, touchReadSet(sysAddr, true), newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: sysAddr, Path: BalancePath, Version: Version{TxIndex: 0}}, Val: *uint256.NewInt(42)},
 	))
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -245,18 +244,18 @@ func TestAsBlockAccessList_NonRevertableOverridesRevertable(t *testing.T) {
 
 	sysAddr := params.SystemAddress
 
-	io := NewVersionedIO(2) // 3 slots: system call at -1, user tx 0, user tx 1
+	b := NewBlockAccessListBuilder()
 
 	// System call: revertable.
-	recordTouch(io, -1, sysAddr, true)
+	b.AddAt(-1, touchReadSet(sysAddr, true), nil)
 
 	// User tx 0: revertable access (e.g. gas calc).
-	recordTouch(io, 0, sysAddr, true)
+	b.AddAt(0, touchReadSet(sysAddr, true), nil)
 
 	// User tx 1: non-revertable access (e.g. BALANCE opcode).
-	recordTouch(io, 1, sysAddr, false)
+	b.AddAt(1, touchReadSet(sysAddr, false), nil)
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -278,19 +277,19 @@ func TestVersionedIO_BalanceNetZeroWriteOmittedFromBAL(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xaaaa"))
 	initial := *uint256.NewInt(100)
 
-	io := NewVersionedIO(1)
+	b := NewBlockAccessListBuilder()
 
 	// System tx reads the pre-block balance (establishes initialBalanceValue).
 	reads := ReadSet{}
 	reads.SetBalance(addr, VersionedRead[uint256.Int]{Val: initial})
-	io.RecordReads(Version{TxIndex: -1}, reads)
+	b.AddAt(-1, reads, nil)
 
 	// User tx writes the exact same balance back — net-zero, should be omitted.
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b.AddAt(0, ReadSet{}, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 0}}, Val: initial},
 	))
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 	for _, ac := range bal {
 		if ac.Address == addr.Value() {
 			require.Empty(t, ac.BalanceChanges,
@@ -310,24 +309,24 @@ func TestVersionedIO_BalanceRestoreAfterIntermediateIsRecorded(t *testing.T) {
 	initial := *uint256.NewInt(100)
 	intermediate := *uint256.NewInt(200)
 
-	io := NewVersionedIO(2)
+	b := NewBlockAccessListBuilder()
 
 	// System tx establishes pre-block balance.
 	reads := ReadSet{}
 	reads.SetBalance(addr, VersionedRead[uint256.Int]{Val: initial})
-	io.RecordReads(Version{TxIndex: -1}, reads)
+	b.AddAt(-1, reads, nil)
 
 	// tx0: intermediate write (changes balance away from initial).
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b.AddAt(0, ReadSet{}, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 0}}, Val: intermediate},
 	))
 
 	// tx1: restores initial balance — must be recorded because an intermediate exists.
-	io.RecordWrites(Version{TxIndex: 1}, newWriteSet(
+	b.AddAt(1, ReadSet{}, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: initial},
 	))
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -348,24 +347,22 @@ func TestVersionedIO_StaleBalanceReadAfterWriteDoesNotCorruptNoOpCheck(t *testin
 	t.Parallel()
 
 	addr := accounts.InternAddress(common.HexToAddress("0xcccc"))
-	io := NewVersionedIO(2)
+	b := NewBlockAccessListBuilder()
 
 	// tx0: writes balance=200.
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b.AddAt(0, ReadSet{}, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 0}}, Val: *uint256.NewInt(200)},
 	))
 
-	// tx1: stale DB read of balance=100 (DB value predates tx0's write).
+	// tx1: stale DB read of balance=100 (DB value predates tx0's write), then a
+	// write of balance=200 again — same as tx0, a true no-op.
 	reads := ReadSet{}
 	reads.SetBalance(addr, VersionedRead[uint256.Int]{Val: *uint256.NewInt(100)})
-	io.RecordReads(Version{TxIndex: 1}, reads)
-
-	// tx1: writes balance=200 again — same as tx0, a true no-op.
-	io.RecordWrites(Version{TxIndex: 1}, newWriteSet(
+	b.AddAt(1, reads, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: *uint256.NewInt(200)},
 	))
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -402,10 +399,10 @@ func TestVersionedIO_PostWriteBalanceReadDoesNotPoisonInitialBalance(t *testing.
 	addr := accounts.InternAddress(common.HexToAddress("0x0000000000000000000000000000000000000000"))
 	burned := *uint256.NewInt(0x16eaeb76)
 
-	io := NewVersionedIO(2)
+	b := NewBlockAccessListBuilder()
 
 	// Tx 1 burns the base fee to addr (value goes from pre-block balance to `burned`).
-	io.RecordWrites(Version{TxIndex: 1}, newWriteSet(
+	b.AddAt(1, ReadSet{}, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: burned},
 	))
 
@@ -413,9 +410,9 @@ func TestVersionedIO_PostWriteBalanceReadDoesNotPoisonInitialBalance(t *testing.
 	// finalize / BAL pre-pop. Before the fix, this poisoned initialBalanceValue.
 	reads := ReadSet{}
 	reads.SetBalance(addr, VersionedRead[uint256.Int]{Val: burned})
-	io.RecordReads(Version{TxIndex: 2}, reads)
+	b.AddAt(2, reads, nil)
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -444,9 +441,9 @@ func TestVersionedIO_StorageNoOpWriteAfterChangeOmittedFromBAL(t *testing.T) {
 	valA := *uint256.NewInt(0x111)
 	valB := *uint256.NewInt(0x222)
 
-	io := NewVersionedIO(4)
+	b := NewBlockAccessListBuilder()
 	write := func(txIndex int, v uint256.Int) {
-		io.RecordWrites(Version{TxIndex: txIndex}, newWriteSet(
+		b.AddAt(txIndex, ReadSet{}, newWriteSet(
 			&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: slot, Version: Version{TxIndex: txIndex}}, Val: v},
 		))
 	}
@@ -455,7 +452,7 @@ func TestVersionedIO_StorageNoOpWriteAfterChangeOmittedFromBAL(t *testing.T) {
 	write(2, valB) // slot: B -> B  (no-op)
 	write(3, valB) // slot: B -> B  (no-op)
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -706,15 +703,12 @@ func newAccountStateReader(addrs ...accounts.Address) *accountStateReader {
 	return r
 }
 
-// recordTouch records an address-level ephemeral access for txIndex on the
-// read-set (accesses feed the BAL through the read-set now).
-func recordTouch(io *VersionedIO, txIndex int, addr accounts.Address, revertable bool) {
-	rs := io.ReadSet(txIndex)
-	if rs.access == nil {
-		rs.access = make(AccessSet)
-	}
-	rs.access[addr] = accessOptions{revertable: revertable}
-	io.RecordReads(Version{TxIndex: txIndex}, rs)
+// touchReadSet builds an address-level ephemeral access read-set for a tx
+// (accesses feed the BAL through the read-set now).
+func touchReadSet(addr accounts.Address, revertable bool) ReadSet {
+	rs := ReadSet{}
+	rs.access = AccessSet{addr: accessOptions{revertable: revertable}}
+	return rs
 }
 
 func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T) {
@@ -738,16 +732,13 @@ func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T)
 	require.NoError(t, ts.CreateAccount(addr, false))
 	ts.PublishOrigins()
 
-	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, *ts.Reads())
-
 	checkVersionEqual := func(rv, wv Version) VersionValidity {
 		if rv == wv {
 			return VersionValid
 		}
 		return VersionInvalid
 	}
-	valid := vm.ValidateVersion(1, io, checkVersionEqual, true, "TestCreateAccount_SyntheticIncarnationStamp")
+	valid := vm.ValidateReadSet(1, *ts.Reads(), checkVersionEqual, true, "TestCreateAccount_SyntheticIncarnationStamp")
 
 	require.Equal(t, VersionValid, valid,
 		"CreateAccount on an address with only a BalancePath cell must not "+
@@ -947,15 +938,14 @@ func TestUpdateWrite_StorageReadThenWriteDifferentValue_BecomesWrite(t *testing.
 func TestAsBlockAccessList_SelfdestructNoBurn(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x9e1989c1ba17e9b8fdae0b5d43a2b0c676a2070f"))
-	io := NewVersionedIO(1)
 	readSets := ReadSet{}
 	readSets.SetBalance(addr, VersionedRead[uint256.Int]{Val: *uint256.NewInt(100000)})
-	io.RecordReads(Version{TxIndex: 0}, readSets)
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, readSets, newWriteSet(
 		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 0}}, Val: *uint256.NewInt(1)},
 		&VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 0}}, Val: true},
 	))
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 	require.Len(t, bal, 1)
 	require.Equal(t, addr.Value(), bal[0].Address)
 	require.Len(t, bal[0].BalanceChanges, 1)
@@ -966,11 +956,11 @@ func TestAsBlockAccessList_SelfdestructNoBurn(t *testing.T) {
 func TestAsBlockAccessList_SelfdestructTouchKeepsEntry(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x2222"))
-	io := NewVersionedIO(1)
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, ReadSet{}, newWriteSet(
 		&VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 0}}, Val: true},
 	))
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 	require.Len(t, bal, 1, "a destroyed account with no net changes is still a touched BAL entry")
 	require.Equal(t, addr.Value(), bal[0].Address)
 	require.Empty(t, bal[0].BalanceChanges)
@@ -1202,89 +1192,6 @@ func TestWriteSet_AllHeaders_RoundTrip(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-// TestVersionedIO_mergeTxEquivalentToMerge asserts that folding per-tx IO into
-// an accumulator via mergeTx matches repeated Merge channel by channel (reads,
-// writes, accesses) and as a whole BAL — including the begin-system tx at index
-// -1 and two txs touching the same index.
-func TestVersionedIO_mergeTxEquivalentToMerge(t *testing.T) {
-	t.Parallel()
-
-	addrs := []accounts.Address{
-		accounts.InternAddress(common.HexToAddress("0x1111")),
-		accounts.InternAddress(common.HexToAddress("0x2222")),
-		accounts.InternAddress(common.HexToAddress("0x3333")),
-	}
-	slots := []accounts.StorageKey{
-		accounts.InternKey(common.HexToHash("0x01")),
-		accounts.InternKey(common.HexToHash("0x02")),
-	}
-	type txIO struct {
-		txIdx int
-		inc   Incarnation
-		addr  accounts.Address
-		slot  accounts.StorageKey
-		val   uint64
-	}
-	// A StoragePath read on a slot the tx does not write surfaces in the BAL as
-	// a StorageRead, so a dropped read also changes the hash; a balance read
-	// would contribute no BAL field.
-	reads := func(x txIO) ReadSet {
-		rs := ReadSet{}
-		rs.SetStorage(x.addr, x.slot, VersionedRead[uint256.Int]{
-			ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: x.txIdx, Incarnation: x.inc}},
-			Val:        *uint256.NewInt(x.val),
-		})
-		// Access marks travel on the read-set now.
-		rs.access = AccessSet{x.addr: accessOptions{}}
-		return rs
-	}
-	writes := func(x txIO) *WriteSet {
-		ws := &WriteSet{}
-		ws.SetBalance(x.addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x.addr, Path: BalancePath, Version: Version{TxIndex: x.txIdx, Incarnation: x.inc}}, Val: *uint256.NewInt(x.val + 1)})
-		return ws
-	}
-
-	txs := []txIO{
-		{-1, 0, addrs[0], slots[0], 5}, // begin-system tx (TxIndex -1)
-		{0, 0, addrs[0], slots[0], 10},
-		{1, 0, addrs[1], slots[0], 20},
-		{2, 1, addrs[2], slots[0], 30},
-		{2, 2, addrs[0], slots[1], 40}, // same index, higher incarnation: merge-into-existing
-	}
-
-	// Oracle: build a single-tx VersionedIO per tx and fold via repeated Merge.
-	merged := &VersionedIO{}
-	for _, x := range txs {
-		v := Version{TxIndex: x.txIdx, Incarnation: x.inc}
-		io := &VersionedIO{}
-		io.RecordReads(v, reads(x))
-		io.RecordWrites(v, writes(x))
-		merged = merged.Merge(io)
-	}
-
-	fused := &VersionedIO{}
-	for _, x := range txs {
-		fused.mergeTx(Version{TxIndex: x.txIdx, Incarnation: x.inc}, reads(x), writes(x))
-	}
-
-	require.Equal(t, merged.Len(), fused.Len(), "Len mismatch")
-	require.Equal(t, merged.AsBlockAccessList().Hash(), fused.AsBlockAccessList().Hash(),
-		"mergeTx must produce a BAL identical to repeated Merge")
-
-	// The BAL hash does not surface a dropped access (a non-system access adds
-	// no BAL field), so compare every channel at every index directly: a mergeTx
-	// that overwrote instead of merged a slot passes the hash check but fails here.
-	// Access marks travel on the read-set now, so the ReadSet compare covers them.
-	for i := -1; i < merged.Len()-1; i++ {
-		require.Equal(t, merged.ReadSet(i), fused.ReadSet(i), "reads differ at tx %d", i)
-		require.Equal(t, merged.ReadSetIncarnation(i), fused.ReadSetIncarnation(i), "incarnation differs at tx %d", i)
-		require.Equal(t, merged.WriteSet(i), fused.WriteSet(i), "writes differ at tx %d", i)
-	}
-
-	require.True(t, len(fused.inputs) == len(fused.outputs),
-		"mergeTx must keep inputs/outputs equal length")
-}
-
 func TestCreateAccount_FundedThenCreated_SyntheticReadKeepsPreTxBalance(t *testing.T) {
 	t.Parallel()
 
@@ -1326,10 +1233,9 @@ func TestCreateAccount_InternalBalanceReadPromotedOnCreate_NoSpuriousBalanceChan
 	// The parent frame CREATE2-deploys to that same pre-funded address.
 	require.NoError(t, ts.CreateAccount(addr, true))
 
-	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 0}, *ts.Reads())
-	io.RecordWrites(Version{TxIndex: 0}, ts.Writes())
-	bal := io.AsBlockAccessList()
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, *ts.Reads(), ts.Writes())
+	bal := b.Build()
 
 	for _, ac := range bal {
 		if ac.Address == addr.Value() {
@@ -1344,19 +1250,17 @@ func TestVersionedIO_CreatedAccountEmptyCodeChangeOmitted(t *testing.T) {
 
 	addr := accounts.InternAddress(common.HexToAddress("0xc0f6dc9"))
 
-	io := NewVersionedIO(1)
-
 	// The authority did not exist pre-block: its CodeHash reads as empty.
 	reads := ReadSet{}
 	reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{Val: accounts.EmptyCodeHash})
-	io.RecordReads(Version{TxIndex: 0}, reads)
 
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, reads, newWriteSet(
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(2)},
 		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 0}}, Val: accounts.Code{}},
 	))
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -1376,15 +1280,14 @@ func TestVersionedIO_CreatedAccountEmptyCodeChangeOmitted(t *testing.T) {
 func TestVersionedIO_AbsentAccountEmptyCodeChangeOmitted(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0xc0f6dca"))
-	io := NewVersionedIO(1)
 	reads := ReadSet{}
 	reads.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead}})
-	io.RecordReads(Version{TxIndex: 0}, reads)
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, reads, newWriteSet(
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(2)},
 		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 0}}, Val: accounts.Code{}},
 	))
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 	require.Len(t, bal, 1)
 	require.Empty(t, bal[0].CodeChanges, "\n%s", bal.DebugString())
 }
@@ -1394,16 +1297,15 @@ func TestVersionedIO_PresentAccountClearedDelegationKept(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0xc0f6dcb"))
 	delegation := accounts.NewCode([]byte{0xef, 0x01, 0x00, 0x11, 0x22})
-	io := NewVersionedIO(1)
 	reads := ReadSet{}
 	reads.SetAccountValues(addr, VersionedRead[AccountView]{Val: NewAccountView(&accounts.Account{Nonce: 4, CodeHash: delegation.Hash})})
 	reads.SetSelfDestruct(addr, VersionedRead[bool]{Val: false})
-	io.RecordReads(Version{TxIndex: 0}, reads)
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b := NewBlockAccessListBuilder()
+	b.AddAt(0, reads, newWriteSet(
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(5)},
 		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 0}}, Val: accounts.Code{}},
 	))
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 	require.Len(t, bal, 1)
 	require.Len(t, bal[0].CodeChanges, 1, "\n%s", bal.DebugString())
 }
@@ -1453,10 +1355,9 @@ func TestVersionedIO_RemovalFlushedDuringCodeHashReadEmptyCodeChangeOmitted(t *t
 
 	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsByzantium: true, IsCancun: true, IsPrague: true, IsAmsterdam: true})
 	require.NoError(t, err)
-	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, *ts.Reads())
-	io.RecordWrites(Version{TxIndex: 1}, writes)
-	bal := io.AsBlockAccessList()
+	b := NewBlockAccessListBuilder()
+	b.AddAt(1, *ts.Reads(), writes)
+	bal := b.Build()
 	idx := slices.IndexFunc(bal, func(ac types.AccountChanges) bool { return ac.Address == authority.Value() })
 	require.GreaterOrEqual(t, idx, 0, "\n%s", bal.DebugString())
 	require.Equal(t, []*types.NonceChange{{Index: 2, Value: 2}}, bal[idx].NonceChanges, "\n%s", bal.DebugString())
@@ -1469,14 +1370,13 @@ func TestVersionedIO_MidBlockEmptyCodeHashReadMustNotDropRealClear(t *testing.T)
 	addr := accounts.InternAddress(common.HexToAddress("0xdead7702"))
 	delegation := accounts.NewCode([]byte{0xef, 0x01, 0x00, 0x11, 0x22})
 
-	io := NewVersionedIO(2)
+	b := NewBlockAccessListBuilder()
 
 	// tx0: auth processing reads the authority's pre-tx (non-empty) code hash,
 	// then clears the delegation and bumps the nonce.
 	reads0 := ReadSet{}
 	reads0.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{Val: delegation.Hash})
-	io.RecordReads(Version{TxIndex: 0}, reads0)
-	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+	b.AddAt(0, reads0, newWriteSet(
 		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(5)},
 		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 0}}, Val: accounts.Code{}},
 	))
@@ -1484,9 +1384,9 @@ func TestVersionedIO_MidBlockEmptyCodeHashReadMustNotDropRealClear(t *testing.T)
 	// tx1: reads the (now cleared) code hash mid-block.
 	reads1 := ReadSet{}
 	reads1.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{Val: accounts.EmptyCodeHash})
-	io.RecordReads(Version{TxIndex: 1}, reads1)
+	b.AddAt(1, reads1, nil)
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	found := false
 	for _, ac := range bal {
@@ -1980,12 +1880,12 @@ func TestArenaAddressWritesOutliveTheSlab(t *testing.T) {
 func TestAsBlockAccessList_SystemAddressIsOrdinary(t *testing.T) {
 	t.Parallel()
 
-	io := NewVersionedIO(1)
-	rs := io.ReadSet(-1)
+	rs := ReadSet{}
 	rs.access = AccessSet{params.SystemAddress: accessOptions{revertable: true}}
-	io.RecordReads(Version{TxIndex: -1}, rs)
+	b := NewBlockAccessListBuilder()
+	b.AddAt(-1, rs, nil)
 
-	bal := io.AsBlockAccessList()
+	bal := b.Build()
 
 	require.Len(t, bal, 1)
 	require.Equal(t, params.SystemAddress.Value(), bal[0].Address)

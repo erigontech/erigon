@@ -119,15 +119,14 @@ func TestVersionedRead_B_DeletedStateObjectBeatsWarmStorageRead(t *testing.T) {
 	require.EqualValues(t, 99, v.Uint64(), "first read resolves from the version map")
 
 	// Snapshot this tx's reads for OCC validation.
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, *ts.Reads())
+	rs := *ts.Reads()
 
 	// A prior tx destroys the account after this tx's warm read. The cache-free
 	// path keeps no deleted stateObject to shadow the recorded read; the staleness
 	// is caught by OCC validation, which fails and forces re-execution rather than
 	// letting the pre-destruct value stand.
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
-	require.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, rs, validateEqualVersion, false, ""))
 }
 
 func TestVersionedRead_B_DeletedStateObjectBeatsWarmCodeSizeRead(t *testing.T) {
@@ -140,12 +139,11 @@ func TestVersionedRead_B_DeletedStateObjectBeatsWarmCodeSizeRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 7, size, "first read resolves from the version map")
 
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, *ts.Reads())
+	rs := *ts.Reads()
 
 	// A prior tx destroys the account after the warm read: OCC validation catches it.
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
-	require.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, rs, validateEqualVersion, false, ""))
 }
 
 // The read-once fast path must return exactly what the read-set-hit branch it
@@ -284,10 +282,10 @@ func TestVersionedRead_DestructedStorageRecordsBALReadAfterRevert(t *testing.T) 
 	read, ok := reads.GetStorage(addr, key)
 	require.True(t, ok)
 	require.True(t, read.Val.IsZero())
-	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, *reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(1, io, validateEqualVersion, true, ""))
-	blockAccessList := io.AsBlockAccessList()
+	require.Equal(t, VersionValid, vm.ValidateReadSet(1, *reads, validateEqualVersion, true, ""))
+	b := NewBlockAccessListBuilder()
+	b.AddAt(1, *reads, nil)
+	blockAccessList := b.Build()
 	require.Len(t, blockAccessList, 1)
 	require.Equal(t, addr.Value(), blockAccessList[0].Address)
 	require.Equal(t, []common.Hash{key.Value()}, blockAccessList[0].StorageReads)
@@ -313,9 +311,7 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, codeHash)
 	reads := ts.Reads()
-	io := NewVersionedIO(4)
-	io.RecordReads(Version{TxIndex: 3}, *reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(3, *reads, validateEqualVersion, true, ""))
 }
 
 // A field read past a self-destruct returns zero and records the wiped read at
@@ -381,13 +377,11 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 			zero, err := tt.read(ts, addr)
 			require.NoError(t, err)
 			require.True(t, zero)
-			reads := ts.Reads()
+			reads := *ts.Reads()
 
-			io := NewVersionedIO(4)
-			io.RecordReads(Version{TxIndex: 3}, *reads)
-			require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, reads, validateEqualVersion, true, ""))
 			tt.revive(vm, addr, Version{TxIndex: 2})
-			require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, reads, validateEqualVersion, true, ""))
 		})
 	}
 }
@@ -1098,9 +1092,7 @@ func TestVersionedRead_E2_StaleMapReadCaughtAtCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, *uint256.NewInt(99), got, "read-once returns the recorded value")
 
-	var io VersionedIO
-	ts.MergeTxIOInto(&io, ts.Writes())
-	valid := mvhm.ValidateVersion(10, &io, func(rv, wv Version) VersionValidity {
+	valid := mvhm.ValidateReadSet(10, *ts.Reads(), func(rv, wv Version) VersionValidity {
 		if rv == wv {
 			return VersionValid
 		}
@@ -1217,9 +1209,7 @@ func TestVersionedRead_E2_StorageOnWrittenAddressCaughtAtCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 99, got.Uint64(), "read-once returns the recorded value")
 
-	var io VersionedIO
-	ts.MergeTxIOInto(&io, ts.Writes())
-	assert.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, &io, validateEqualVersion, true, ""), "commit-time validation catches the stale read")
+	assert.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, true, ""), "commit-time validation catches the stale read")
 }
 
 // E2 for the code size of an address this tx wrote another field of.
@@ -1244,9 +1234,7 @@ func TestVersionedRead_E2_CodeSizeOnWrittenAddressCaughtAtCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 99, got, "read-once returns the recorded value")
 
-	var io VersionedIO
-	ts.MergeTxIOInto(&io, ts.Writes())
-	assert.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, &io, validateEqualVersion, true, ""), "commit-time validation catches the stale read")
+	assert.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, true, ""), "commit-time validation catches the stale read")
 }
 
 // CREATE over an account with storage but no code or nonce: the slot read

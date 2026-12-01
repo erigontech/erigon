@@ -82,10 +82,10 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 	recreateWrites := finalizedWrites(t, recreator, amsterdamRules)
 	t.Cleanup(recreateWrites.ReleaseAndReset)
 
-	io := NewVersionedIO(3)
-	destroyer.MergeTxIOInto(io, destroyWrites)
-	recreator.MergeTxIOInto(io, recreateWrites)
-	changes := io.AsBlockAccessList()
+	b := NewBlockAccessListBuilder()
+	b.AddAt(destroyer.Version().TxIndex, *destroyer.Reads(), destroyWrites)
+	b.AddAt(recreator.Version().TxIndex, *recreator.Reads(), recreateWrites)
+	changes := b.Build()
 	for i := range changes {
 		if changes[i].Address == addr.Value() {
 			require.NotEmpty(t, changes[i].NonceChanges)
@@ -96,9 +96,7 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 }
 
 func validateReads(vm *VersionMap, ts *TransactionState, txIdx int) VersionValidity {
-	io := NewVersionedIO(txIdx + 1)
-	io.RecordReads(Version{TxIndex: txIdx}, *ts.reads)
-	return vm.ValidateVersion(txIdx, io, validateEqualVersion, true, "")
+	return vm.ValidateReadSet(txIdx, *ts.reads, validateEqualVersion, true, "")
 }
 
 // A later tx's CREATE2 at a destroyed address is visible to a concurrent

@@ -335,10 +335,8 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	reads := ts.Reads()
 	_, tracked := reads.GetCode(authority)
 	require.True(t, tracked)
-	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, *reads)
 	vm.WriteCode(authority, priorVersion, delegation, true)
-	validity := vm.ValidateVersion(1, io, func(readVersion, writeVersion Version) VersionValidity {
+	validity := vm.ValidateReadSet(1, *reads, func(readVersion, writeVersion Version) VersionValidity {
 		if readVersion == writeVersion {
 			return VersionValid
 		}

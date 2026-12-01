@@ -78,14 +78,12 @@ func TestRevivalConsistency_SameTxMetamorphic_ReaderAndValidatorAgree(t *testing
 	// Validator: tx4 recorded the pre-destruct balance (1000 @ {0,0}). The
 	// re-create re-wrote balance at tx3, so this read is genuinely stale and
 	// must invalidate — caught by version mismatch, not the revival arm.
-	io := NewVersionedIO(5)
 	rs := ReadSet{}
 	rs.SetBalance(addr, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}},
 		Val:        *uint256.NewInt(1_000),
 	})
-	io.RecordReads(Version{TxIndex: 4}, rs)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(4, io, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, rs, validateEqualVersion, false, ""),
 		"pre-destruct field read is stale after same-tx re-create — reader and validator agree the old value is gone")
 }
 
@@ -118,13 +116,11 @@ func TestRevivalConsistency_AddressPathOnly_ReaderAndValidatorDiverge(t *testing
 	// ({0,0}=1000, since revival wrote no balance), so checkVersion passes and
 	// the SD-staleness revival arm is actually reached — and the validator,
 	// lacking the ValuesPath arm, invalidates where the reader revived.
-	io := NewVersionedIO(6)
 	rs := ReadSet{}
 	rs.SetBalance(addr, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}},
 		Val:        *uint256.NewInt(1_000),
 	})
-	io.RecordReads(Version{TxIndex: 5}, rs)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, rs, validateEqualVersion, false, ""),
 		"validator lacks the ValuesPath >= revival arm, so it diverges from the reader on a ValuesPath-only revival")
 }

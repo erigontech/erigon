@@ -19,6 +19,7 @@ package bal_test
 import (
 	"fmt"
 	"math/big"
+	"sort"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -33,13 +34,44 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+// sliceTxIO is a read-only state.TxIO over per-tx read and write sets, for driving
+// a TxIO consumer in tests. TxIndex -1 is the pre-block system call, so slot i
+// holds TxIndex i-1.
+type sliceTxIO struct {
+	reads  []state.ReadSet
+	writes []*state.WriteSet
+}
+
+func newSliceTxIO(numTx int) *sliceTxIO {
+	return &sliceTxIO{reads: make([]state.ReadSet, numTx+1), writes: make([]*state.WriteSet, numTx+1)}
+}
+
+func (io *sliceTxIO) setReads(txIndex int, rs state.ReadSet)    { io.reads[txIndex+1] = rs }
+func (io *sliceTxIO) setWrites(txIndex int, ws *state.WriteSet) { io.writes[txIndex+1] = ws }
+
+func (io *sliceTxIO) Len() int { return len(io.reads) }
+
+func (io *sliceTxIO) ReadSet(txIndex int) state.ReadSet {
+	if i := txIndex + 1; i >= 0 && i < len(io.reads) {
+		return io.reads[i]
+	}
+	return state.ReadSet{}
+}
+
+func (io *sliceTxIO) WriteSet(txIndex int) *state.WriteSet {
+	if i := txIndex + 1; i >= 0 && i < len(io.writes) {
+		return io.writes[i]
+	}
+	return nil
+}
+
+func (io *sliceTxIO) VersionMap() *state.VersionMap { return nil }
+
 func TestCreateBALOrdering(t *testing.T) {
 	addrA := accounts.InternAddress(common.HexToAddress("0x0000000000000000000000000000000000000001"))
 	addrB := accounts.InternAddress(common.HexToAddress("0x0000000000000000000000000000000000000002"))
 	slot1 := accounts.InternKey(common.BigToHash(big.NewInt(1)))
 	slot2 := accounts.InternKey(common.BigToHash(big.NewInt(2)))
-
-	io := state.NewVersionedIO(4)
 
 	readSets := map[int]state.ReadSet{}
 	writeSets := map[int]*state.WriteSet{}
@@ -61,9 +93,9 @@ func TestCreateBALOrdering(t *testing.T) {
 	// Post-execution: balance update for addrA.
 	addBalanceWrite(writeSets, 2, addrA, 99)
 
-	recordAll(io, readSets, writeSets)
+	b := recordAll(readSets, writeSets)
 
-	bal := balpkg.Create(0, nil, io, "", log.New())
+	bal := balpkg.Create(0, b, nil, "", log.New())
 
 	if len(bal) != 2 {
 		t.Fatalf("expected two accounts in BAL, got %d", len(bal))
@@ -149,13 +181,29 @@ func addBalanceWrite(writeSets map[int]*state.WriteSet, txIdx int, addr accounts
 	writeSetFor(writeSets, txIdx).SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: state.Version{TxIndex: txIdx}}, Val: *uint256.NewInt(value)})
 }
 
-func recordAll(io *state.VersionedIO, reads map[int]state.ReadSet, writes map[int]*state.WriteSet) {
-	for txIdx, rs := range reads {
-		io.RecordReads(state.Version{TxIndex: txIdx}, rs)
+func recordAll(reads map[int]state.ReadSet, writes map[int]*state.WriteSet) *state.BlockAccessListBuilder {
+	indexSet := map[int]struct{}{}
+	for txIdx := range reads {
+		indexSet[txIdx] = struct{}{}
 	}
-	for txIdx, ws := range writes {
-		io.RecordWrites(state.Version{TxIndex: txIdx}, ws)
+	for txIdx := range writes {
+		indexSet[txIdx] = struct{}{}
 	}
+	indices := make([]int, 0, len(indexSet))
+	for txIdx := range indexSet {
+		indices = append(indices, txIdx)
+	}
+	sort.Ints(indices)
+
+	b := state.NewBlockAccessListBuilder()
+	for _, txIdx := range indices {
+		if ws, ok := writes[txIdx]; ok {
+			b.AddAt(txIdx, reads[txIdx], ws)
+		} else {
+			b.AddAt(txIdx, reads[txIdx], nil)
+		}
+	}
+	return b
 }
 
 // TestBALBlock943Direct constructs the BAL for bal-devnet-2 block 943
@@ -175,7 +223,7 @@ func TestCreateBALFromPublishedPrefix(t *testing.T) {
 	addrB := accounts.InternAddress(common.HexToAddress("0x0000000000000000000000000000000000000002"))
 	slot1 := accounts.InternKey(common.BigToHash(big.NewInt(1)))
 
-	io := state.NewVersionedIO(4)
+	io := newSliceTxIO(4)
 	readSets := map[int]state.ReadSet{}
 	writeSets := map[int]*state.WriteSet{}
 	addBalanceRead(readSets, -1, addrA, uint64(5))
@@ -183,7 +231,12 @@ func TestCreateBALFromPublishedPrefix(t *testing.T) {
 	addStorageWrite(writeSets, 0, addrB, slot1, 10)
 	addStorageWrite(writeSets, 1, addrB, slot1, 5)
 	addBalanceWrite(writeSets, 2, addrA, 99)
-	recordAll(io, readSets, writeSets)
+	for txIdx, rs := range readSets {
+		io.setReads(txIdx, rs)
+	}
+	for txIdx, ws := range writeSets {
+		io.setWrites(txIdx, ws)
+	}
 
 	want := balpkg.Create(0, nil, io, "", log.New()).Hash()
 	for last := -1; last <= 2; last++ {
@@ -305,8 +358,6 @@ func TestBALBlock943ViaVersionedIO(t *testing.T) {
 	// Block 943 has 0 user txs. Tasks: txIndex=-1 (Initialize), txIndex=0 (Finalize).
 	// NewVersionedIO(numTx) where numTx is the count of user transactions (0).
 	// However, the Finalize task at txIndex=0 needs to be accommodated.
-	vio := state.NewVersionedIO(0)
-
 	readSets := map[int]state.ReadSet{}
 	writeSets := map[int]*state.WriteSet{}
 
@@ -350,9 +401,9 @@ func TestBALBlock943ViaVersionedIO(t *testing.T) {
 	addStorageWrite(writeSets, 0, eip7251Addr, slot2, 0)
 	addStorageWrite(writeSets, 0, eip7251Addr, slot3, 0)
 
-	recordAll(vio, readSets, writeSets)
+	b := recordAll(readSets, writeSets)
 
-	bal := balpkg.Create(943, nil, vio, "", log.New())
+	bal := balpkg.Create(943, b, nil, "", log.New())
 
 	t.Logf("BAL accounts: %d", len(bal))
 	for i, ac := range bal {
@@ -388,7 +439,7 @@ func TestBALBlock943ViaVersionedIO(t *testing.T) {
 }
 
 func TestProcessChecksBALSidecarAndComputedBAL(t *testing.T) {
-	computed := balpkg.Create(1, nil, state.NewVersionedIO(0), "", log.New())
+	computed := balpkg.Create(1, state.NewBlockAccessListBuilder(), nil, "", log.New())
 	computedBytes, err := types.EncodeBlockAccessListBytes(computed)
 	require.NoError(t, err)
 	other := types.BlockAccessList{{Address: common.HexToAddress("0x01")}}
@@ -402,7 +453,7 @@ func TestProcessChecksBALSidecarAndComputedBAL(t *testing.T) {
 
 	process := func(headerHash common.Hash, stored *types.BlockAccessListSidecar) error {
 		h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
-		_, err := balpkg.Process(stored, h, nil, state.NewVersionedIO(0), true, false, "", log.New())
+		_, err := balpkg.Process(stored, h, state.NewBlockAccessListBuilder(), nil, true, false, "", log.New())
 		return err
 	}
 	require.NoError(t, process(computed.Hash(), sidecar(computedBytes)))
@@ -413,29 +464,31 @@ func TestProcessChecksBALSidecarAndComputedBAL(t *testing.T) {
 	require.ErrorContains(t, process(other.Hash(), nil), "block access list mismatch")
 }
 
-func executedBALSidecar(t *testing.T) (*state.VersionedIO, types.BlockAccessList, *types.BlockAccessListSidecar) {
+// executedBALSidecar returns a builder factory (each call yields a fresh,
+// single-use builder equivalent to the executed block's IO), the computed BAL,
+// and its sidecar.
+func executedBALSidecar(t *testing.T) (func() *state.BlockAccessListBuilder, types.BlockAccessList, *types.BlockAccessListSidecar) {
 	addr := accounts.InternAddress(common.HexToAddress("0x01"))
 	slot := accounts.InternKey(common.BigToHash(big.NewInt(1)))
-	io := state.NewVersionedIO(2)
 	writeSets := map[int]*state.WriteSet{}
 	addBalanceWrite(writeSets, 0, addr, 7)
 	addStorageWrite(writeSets, 1, addr, slot, 9)
-	recordAll(io, map[int]state.ReadSet{}, writeSets)
+	newBuilder := func() *state.BlockAccessListBuilder { return recordAll(map[int]state.ReadSet{}, writeSets) }
 
-	computed := balpkg.Create(1, nil, io, "", log.New())
+	computed := balpkg.Create(1, newBuilder(), nil, "", log.New())
 	raw, err := types.EncodeBlockAccessListBytes(computed)
 	require.NoError(t, err)
 	sidecar, err := types.DecodeBlockAccessListSidecar(raw)
 	require.NoError(t, err)
-	return io, computed, sidecar
+	return newBuilder, computed, sidecar
 }
 
 func TestProcessReturnsTheSidecarListWhenItMatches(t *testing.T) {
-	io, computed, sidecar := executedBALSidecar(t)
+	newBuilder, computed, sidecar := executedBALSidecar(t)
 	headerHash := computed.Hash()
 	h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
 
-	got, err := balpkg.Process(sidecar, h, nil, io, true, false, "", log.New())
+	got, err := balpkg.Process(sidecar, h, newBuilder(), nil, true, false, "", log.New())
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Same(t, &sidecar.BlockAccessList()[0], &got[0])
@@ -443,9 +496,9 @@ func TestProcessReturnsTheSidecarListWhenItMatches(t *testing.T) {
 
 func TestProcessRejectsAMatchingSidecarTheHeaderDoesNotAllow(t *testing.T) {
 	process := func(headerHash *common.Hash, gasLimit uint64) error {
-		io, _, sidecar := executedBALSidecar(t)
+		newBuilder, _, sidecar := executedBALSidecar(t)
 		h := &types.Header{Number: *uint256.NewInt(1), GasLimit: gasLimit, BlockAccessListHash: headerHash}
-		_, err := balpkg.Process(sidecar, h, nil, io, true, false, "", log.New())
+		_, err := balpkg.Process(sidecar, h, newBuilder(), nil, true, false, "", log.New())
 		return err
 	}
 	_, computed, _ := executedBALSidecar(t)

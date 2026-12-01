@@ -80,9 +80,9 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 		_, read := reads.GetAccountValues(target)
 		require.Equal(t, transfersValue, read, "transfersValue=%v", transfersValue)
 
-		var io state.VersionedIO
-		ts.MergeTxIOInto(&io, ts.Writes())
-		require.True(t, slices.ContainsFunc(io.AsBlockAccessList(), func(a types.AccountChanges) bool { return a.Address == target.Value() }),
+		b := state.NewBlockAccessListBuilder()
+		b.AddAt(ts.Version().TxIndex, *ts.Reads(), ts.Writes())
+		require.True(t, slices.ContainsFunc(b.Build(), func(a types.AccountChanges) bool { return a.Address == target.Value() }),
 			"transfersValue=%v: the target must stay a BAL access", transfersValue)
 	}
 }

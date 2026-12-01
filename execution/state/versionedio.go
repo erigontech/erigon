@@ -2449,9 +2449,9 @@ func (ws *WriteSet) StripBalanceWrite(addr accounts.Address, readSet ReadSet) (s
 }
 
 // TxIO is a block's per-transaction reads and writes, addressed by block-TxIndex
-// (starting at -1 for the begin system tx). Both the materialized VersionedIO and the
-// parallel executor's task-backed view implement it, so consumers (BAL, parent-state,
-// dep graph) iterate the tasks without the executor exporting its internals.
+// (starting at -1 for the begin system tx). The parallel executor's task-backed view
+// implements it, so consumers (BAL, parent-state, dep graph) iterate the tasks without
+// the executor exporting its internals.
 type TxIO interface {
 	Len() int
 	ReadSet(txIndex int) ReadSet
@@ -2479,168 +2479,6 @@ func AllTxIO(io TxIO) iter.Seq[TxIOEntry] {
 			}
 		}
 	}
-}
-
-// note that TxIndex starts at -1 (the begin system tx)
-type VersionedIO struct {
-	inputs  []versionedReadSet
-	outputs []*WriteSet // write sets that should be checked during validation
-}
-
-func NewVersionedIO(numTx int) *VersionedIO {
-	return &VersionedIO{
-		inputs:  make([]versionedReadSet, numTx+1),
-		outputs: make([]*WriteSet, numTx+1),
-	}
-}
-
-func (io *VersionedIO) Len() int {
-	if io == nil {
-		return 0
-	}
-	return max(len(io.inputs), len(io.outputs))
-}
-
-func (io *VersionedIO) Inputs() []versionedReadSet {
-	return io.inputs
-}
-
-func (io *VersionedIO) Outputs() []*WriteSet {
-	return io.outputs
-}
-
-func (io *VersionedIO) ReadSet(txnIdx int) ReadSet {
-	if len(io.inputs) <= txnIdx+1 {
-		return ReadSet{}
-	}
-	return io.inputs[txnIdx+1].readSet
-}
-
-func (io *VersionedIO) ReadSetIncarnation(txnIdx int) int {
-	if len(io.inputs) <= txnIdx+1 {
-		return -1
-	}
-	if io.inputs[txnIdx+1].readSet.Len() > 0 {
-		return int(io.inputs[txnIdx+1].incarnation)
-	}
-	return 0
-}
-
-func (io *VersionedIO) WriteSet(txnIdx int) *WriteSet {
-	if len(io.outputs) <= txnIdx+1 {
-		return nil
-	}
-	return io.outputs[txnIdx+1]
-}
-
-func (io *VersionedIO) VersionMap() *VersionMap { return nil }
-
-func (io *VersionedIO) WriteCount() (count int64) {
-	for _, output := range io.outputs {
-		count += int64(output.Count())
-	}
-
-	return count
-}
-
-func (io *VersionedIO) ReadCount() (count int64) {
-	for _, input := range io.inputs {
-		count += int64(input.readSet.Len())
-	}
-
-	return count
-}
-
-func (io *VersionedIO) HasReads(txnIdx int) bool {
-	if len(io.inputs) <= txnIdx+1 {
-		return false
-	}
-	return io.inputs[txnIdx+1].readSet.Len() > 0
-}
-
-func (io *VersionedIO) RecordReads(txVersion Version, input ReadSet) {
-	if len(io.inputs) <= txVersion.TxIndex+1 {
-		io.inputs = append(io.inputs, make([]versionedReadSet, txVersion.TxIndex+2-len(io.inputs))...)
-	}
-	io.inputs[txVersion.TxIndex+1] = versionedReadSet{txVersion.Incarnation, input}
-}
-
-func (io *VersionedIO) RecordWrites(txVersion Version, output *WriteSet) {
-	txId := txVersion.TxIndex
-
-	if len(io.outputs) <= txId+1 {
-		io.outputs = append(io.outputs, make([]*WriteSet, txId+2-len(io.outputs))...)
-	}
-	io.outputs[txId+1] = output
-}
-
-func (io *VersionedIO) Merge(other *VersionedIO) *VersionedIO {
-	mergedLen := max(io.Len(), other.Len())
-	merged := NewVersionedIO(mergedLen - 1)
-
-	for i := range mergedLen {
-		if i < len(io.inputs) {
-			if i < len(other.inputs) {
-				merged.inputs[i] = io.inputs[i].Merge(other.inputs[i])
-			} else {
-				merged.inputs[i] = io.inputs[i].Merge(versionedReadSet{})
-			}
-		} else if i < len(other.inputs) {
-			merged.inputs[i] = other.inputs[i].Merge(versionedReadSet{})
-		}
-		if i < len(io.outputs) {
-			if i < len(other.outputs) {
-				merged.outputs[i] = io.outputs[i].Merge(other.outputs[i])
-			} else {
-				merged.outputs[i] = io.outputs[i].Merge(nil)
-			}
-		} else if i < len(other.outputs) {
-			merged.outputs[i] = other.outputs[i].Merge(nil)
-		}
-	}
-	return merged
-}
-
-// mergeTx folds a single transaction's reads, writes and accesses (recorded at
-// version.TxIndex) into io at that index, accumulating into the slot rather
-// than overwriting it the way RecordReads does. The three per-tx slices grow in
-// lockstep so they stay equal length.
-func (io *VersionedIO) mergeTx(version Version, reads ReadSet, writes *WriteSet) {
-	idx := version.TxIndex + 1
-	n := max(idx+1, len(io.inputs), len(io.outputs))
-	if n > len(io.inputs) {
-		io.inputs = append(io.inputs, make([]versionedReadSet, n-len(io.inputs))...)
-	}
-	if n > len(io.outputs) {
-		io.outputs = append(io.outputs, make([]*WriteSet, n-len(io.outputs))...)
-	}
-	// Fold the read set when it carries typed reads OR access-only marks: an
-	// access-only phase has Len()==0 but must still reach io.inputs for the
-	// EIP-7928 BAL.
-	if reads.Len() > 0 || len(reads.access) > 0 {
-		if io.inputs[idx].readSet.Len() == 0 && len(io.inputs[idx].readSet.access) == 0 {
-			// First merge into an empty slot: hand the read set over directly
-			// instead of deep-copying.
-			io.inputs[idx] = versionedReadSet{version.Incarnation, reads}
-		} else {
-			io.inputs[idx] = io.inputs[idx].Merge(versionedReadSet{version.Incarnation, reads})
-		}
-	}
-	if !writes.IsEmpty() {
-		io.outputs[idx] = io.outputs[idx].Merge(writes)
-	}
-}
-
-// AsBlockAccessList assembles the EIP-7928 block access list. EIP-7928 and
-// EIP-8246 both activate with Amsterdam, so balance writes always use the
-// no-burn SELFDESTRUCT semantics.
-func (io *VersionedIO) AsBlockAccessList() types.BlockAccessList {
-	if io == nil {
-		return nil
-	}
-	b := NewBlockAccessListBuilder()
-	b.AddRemaining(io)
-	return b.Build()
 }
 
 // BlockAccessListBuilder assembles the block access list one tx index at a time,
@@ -2676,6 +2514,17 @@ func (b *BlockAccessListBuilder) AddRemaining(io TxIO) {
 	for txIndex := b.next; txIndex <= io.Len()-1; txIndex++ {
 		b.Add(txIndex, io.ReadSet(txIndex), WriteView(io, txIndex))
 	}
+}
+
+// AddAt adds the reads and writes recorded at txIndex, filling any gap since the
+// last Add with empty entries so a sparse set of indices still forms the
+// contiguous sequence Add requires. For assembling an access list from explicit
+// per-index reads and writes.
+func (b *BlockAccessListBuilder) AddAt(txIndex int, rs ReadSet, writes WriteSetView) {
+	for b.next < txIndex {
+		b.Add(b.next, ReadSet{}, nil)
+	}
+	b.Add(txIndex, rs, writes)
 }
 
 // Add folds the reads and writes recorded for txIndex, which must be Next.
@@ -3251,24 +3100,6 @@ func (account *accountState) removeStorageRead(slot accounts.StorageKey) {
 		account.slotReads[reads[i]] = i
 	}
 	account.storageReads = reads[:last]
-}
-
-type versionedReadSet struct {
-	incarnation Incarnation
-	readSet     ReadSet
-}
-
-func (s versionedReadSet) Merge(o versionedReadSet) versionedReadSet {
-	if s.incarnation > o.incarnation {
-		return versionedReadSet{
-			incarnation: s.incarnation,
-			readSet:     o.readSet.Merge(s.readSet),
-		}
-	}
-	return versionedReadSet{
-		incarnation: o.incarnation,
-		readSet:     s.readSet.Merge(o.readSet),
-	}
 }
 
 type DAG struct {

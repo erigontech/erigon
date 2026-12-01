@@ -831,9 +831,7 @@ func TestEstimateDependencyCaughtAtCommit(t *testing.T) {
 	_, err = states[2].GetBalance(addr)
 	assert.NoError(t, err)
 
-	var io2 VersionedIO
-	states[2].MergeTxIOInto(&io2, states[2].Writes())
-	valid := mvhm.ValidateVersion(2, &io2, func(rv, wv Version) VersionValidity {
+	valid := mvhm.ValidateReadSet(2, *states[2].Reads(), func(rv, wv Version) VersionValidity {
 		if rv == wv {
 			return VersionValid
 		}

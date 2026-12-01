@@ -368,10 +368,10 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 				run(ts)
 				ws, err := ts.FinalizedWrites(rules)
 				require.NoError(t, err)
-				io := NewVersionedIO(4)
-				ts.MergeTxIOInto(io, ws)
+				b := NewBlockAccessListBuilder()
+				b.AddAt(ts.Version().TxIndex, *ts.Reads(), ws)
 				var changes types.AccountChanges
-				for _, ac := range io.AsBlockAccessList() {
+				for _, ac := range b.Build() {
 					if ac.Address == addr.Value() {
 						changes = ac
 					}
@@ -498,10 +498,10 @@ func TestEIP8246_CreateDestructOverAnExistingAccountPublishesACreation(t *testin
 
 			sd, ok := ws.GetSelfDestruct(addr)
 			require.Equal(t, tc.destruct, ok && sd.Val)
-			io := NewVersionedIO(4)
-			ts.MergeTxIOInto(io, ws)
+			b := NewBlockAccessListBuilder()
+			b.AddAt(ts.Version().TxIndex, *ts.Reads(), ws)
 			found := false
-			for _, ac := range io.AsBlockAccessList() {
+			for _, ac := range b.Build() {
 				if ac.Address == addr.Value() {
 					found = true
 					require.Equal(t, []common.Hash{slot.Value()}, ac.StorageReads, "the dead slot stays in the access list as a read")

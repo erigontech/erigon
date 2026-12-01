@@ -961,7 +961,6 @@ func TestFinalizeTxSimple_FeeWriteInvalidatesStaleCoinbaseRead(t *testing.T) {
 	// validateCoinbaseRead validates a dependent tx (txIndex 1) whose only
 	// recorded read is the coinbase balance.
 	validateCoinbaseRead := func(source state.ReadSource, readVal uint256.Int) state.VersionValidity {
-		io := state.NewVersionedIO(2)
 		rs := state.ReadSet{}
 		rs.SetBalance(s.coinbase, state.VersionedRead[uint256.Int]{
 			ReadHeader: state.ReadHeader{
@@ -970,8 +969,7 @@ func TestFinalizeTxSimple_FeeWriteInvalidatesStaleCoinbaseRead(t *testing.T) {
 			},
 			Val: readVal,
 		})
-		io.RecordReads(state.Version{TxIndex: 1}, rs)
-		return vm.ValidateVersion(1, io, checkVersion, false, "")
+		return vm.ValidateReadSet(1, rs, checkVersion, false, "")
 	}
 
 	// Stale timing — the dependent worker read the coinbase via stateReader
@@ -1692,8 +1690,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 	exists, err := later.Exist(coinbase)
 	require.NoError(t, err)
 	require.True(t, exists)
-	io := state.NewVersionedIO(3)
-	io.RecordReads(state.Version{TxIndex: 2}, *later.Reads())
+	rs := *later.Reads()
 
 	result, task := coinbaseTipResult(coinbase, 0)
 	result.TxOut = &state.WriteSet{}
@@ -1710,7 +1707,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 		}
 		return state.VersionValid
 	}
-	require.Equal(t, state.VersionInvalid, vm.ValidateVersion(2, io, equalVersion, false, ""))
+	require.Equal(t, state.VersionInvalid, vm.ValidateReadSet(2, rs, equalVersion, false, ""))
 }
 
 // coinbaseTipResult is the result of tx 1 of block 1 whose only fee is a tip of

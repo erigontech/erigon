@@ -2230,12 +2230,6 @@ func (ts *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 	}
 }
 
-// MergeTxIOInto folds the current transaction's reads and supplied writes into io.
-func (ts *TransactionState) MergeTxIOInto(io *VersionedIO, writes *WriteSet) {
-	version := Version{BlockNum: ts.blockNum, TxIndex: ts.txIndex, Incarnation: ts.version}
-	io.mergeTx(version, *ts.reads, writes)
-}
-
 // FlushWritesToVersionMap publishes the supplied writes to this state's version map.
 func (ts *TransactionState) FlushWritesToVersionMap(writes *WriteSet) {
 	writes.assertNotArena("flush")

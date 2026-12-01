@@ -347,14 +347,12 @@ func TestValidateRead_HasBAL_NoBypassForAddressPath(t *testing.T) {
 	writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(ValuesPath, 0, 1), true)
 
 	// Tx 2 originally read from storage (no map entry at execution time).
-	io := NewVersionedIO(2)
 	rs := ReadSet{}
 	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: 2, Incarnation: 1}},
 	})
-	io.RecordReads(Version{TxIndex: 2, Incarnation: 1}, rs)
 
-	valid := vm.ValidateVersion(2, io, checkVersionEqual, false, "")
+	valid := vm.ValidateReadSet(2, rs, checkVersionEqual, false, "")
 	require.Equal(t, VersionInvalid, valid,
 		"HasBAL should NOT bypass invalidation for ValuesPath — new entry means real state change")
 }
@@ -382,12 +380,10 @@ func TestValidateRead_NoHasBAL_InvalidatesAllPaths(t *testing.T) {
 			writeFor(vm, addr, path, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(path, 0, 1), true)
 
 			// Tx 2 originally read from storage (no map entry).
-			io := NewVersionedIO(2)
 			rs := ReadSet{}
 			rs.SetHeader(addr, path, accounts.NilKey, ReadHeader{Source: StorageRead, Version: Version{TxIndex: 2, Incarnation: 1}})
-			io.RecordReads(Version{TxIndex: 2, Incarnation: 1}, rs)
 
-			valid := vm.ValidateVersion(2, io, checkVersionEqual, false, "")
+			valid := vm.ValidateReadSet(2, rs, checkVersionEqual, false, "")
 			require.Equal(t, VersionInvalid, valid,
 				"without HasBAL, StorageRead finding MVReadResultDone should invalidate for %s", path)
 		})
@@ -492,19 +488,17 @@ func TestValidateRead_StoragePath_RemovalUnderBALSubsumed(t *testing.T) {
 	// A self-destruct at tx3 with no revival wipes the account's pre-block storage.
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 3, Incarnation: 1}, true, true)
 
-	io := NewVersionedIO(10)
 	rs := ReadSet{}
 	rs.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: originIndex}},
 		Val:        *uint256.NewInt(100),
 	})
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 1}, rs)
 
 	// The validator stands on the wipe anchor (tx3), not the origin — so the cold origin
 	// read version-mismatches and is rejected, even with HasBAL set.
 	_, live, _, _ := liveStorageValue(vm, addr, key, 5)
 	require.Equal(t, 3, live.Version().TxIndex, "the live anchor is the wipe (tx3), not the origin")
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, checkVersionEqual, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, rs, checkVersionEqual, false, ""),
 		"a cold origin read under a later destruct invalidates by version even under BAL")
 }
 
@@ -723,18 +717,16 @@ func TestValidateRead_StoragePath_ColdOriginRead_StaysValid(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.StoreOriginStorage(addr, key, origin)
 
-	io := NewVersionedIO(10)
 	rs := ReadSet{}
 	rs.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: originIndex}},
 		Val:        origin,
 	})
-	io.RecordReads(Version{TxIndex: 10, Incarnation: 1}, rs)
 
 	liveVal, _, ok := vm.ReadStorage(addr, key, 10)
 	require.True(t, ok)
 	require.Equal(t, origin, liveVal, "the live value still equals the origin the read saw")
-	require.Equal(t, VersionValid, vm.ValidateVersion(10, io, checkVersionEqual, false, ""),
+	require.Equal(t, VersionValid, vm.ValidateReadSet(10, rs, checkVersionEqual, false, ""),
 		"a cold read of the unchanged origin validates on version alone")
 }
 
@@ -754,18 +746,16 @@ func TestValidateRead_StoragePath_StaleColdRead_InvalidByVersion(t *testing.T) {
 	)
 	vm.FlushWrites(shadow, true)
 
-	io := NewVersionedIO(10)
 	rs := ReadSet{}
 	rs.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: originIndex}},
 		Val:        *uint256.NewInt(100),
 	})
-	io.RecordReads(Version{TxIndex: 10, Incarnation: 1}, rs)
 
 	liveVal, _, ok := vm.ReadStorage(addr, key, 10)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(200), liveVal, "the live value (200) diverged from the stale cold read (100)")
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(10, io, checkVersionEqual, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(10, rs, checkVersionEqual, false, ""),
 		"the stale cold read is rejected on version alone, despite the shadow cell being net-zero")
 }
 
@@ -969,15 +959,13 @@ func TestValidateRead_SDStaleness_InvalidatesPreDestructRead(t *testing.T) {
 
 	// Tx 5 read BalancePath as a MapRead at (0,0) — consistent on Balance alone,
 	// but stale because tx 2's destruct came after.
-	io := NewVersionedIO(5)
 	rs := ReadSet{}
 	rs.SetBalance(addr, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 0, Incarnation: 0}},
 		Val:        *uint256.NewInt(1_000),
 	})
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, rs)
 
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, rs, validateEqualVersion, false, ""),
 		"a later self-destruct with no revival must invalidate the pre-destruct BalancePath read")
 }
 
@@ -993,15 +981,13 @@ func TestValidateRead_SDStaleness_RevivalKeepsReadValid(t *testing.T) {
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2, Incarnation: 0}, true, true)
 	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: 3, Incarnation: 0}, uint64(1), true)
 
-	io := NewVersionedIO(5)
 	rs := ReadSet{}
 	rs.SetBalance(addr, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 0, Incarnation: 0}},
 		Val:        *uint256.NewInt(1_000),
 	})
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, rs)
 
-	require.Equal(t, VersionValid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""),
+	require.Equal(t, VersionValid, vm.ValidateReadSet(5, rs, validateEqualVersion, false, ""),
 		"a revival write after the destruct re-creates the account — the read stays valid")
 }
 
@@ -1023,15 +1009,13 @@ func TestValidateRead_BALStorage_InvalidatedByInRangeRemoval(t *testing.T) {
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 3, Incarnation: 0}, true, true)
 
 	// Tx 5 read the slot cold, served from the origin at {originIndex, 0}.
-	io := NewVersionedIO(6)
 	rs := ReadSet{}
 	rs.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: originIndex, Incarnation: 0}},
 		Val:        *uint256.NewInt(7),
 	})
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, rs)
 
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, rs, validateEqualVersion, false, ""),
 		"a slot wiped by an in-range self-destruct must invalidate the committed-origin read, even on a BAL block")
 }
 
@@ -1061,11 +1045,9 @@ func TestValidateRead_NonceBeforeDestructStaleAfterRevival(t *testing.T) {
 				read = VersionedRead[uint64]{ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 2}}}
 			}
 
-			io := NewVersionedIO(4)
 			rs := ReadSet{}
 			rs.SetNonce(addr, read)
-			io.RecordReads(Version{TxIndex: 3}, rs)
-			require.Equal(t, tc.want, vm.ValidateVersion(3, io, validateEqualVersion, false, ""))
+			require.Equal(t, tc.want, vm.ValidateReadSet(3, rs, validateEqualVersion, false, ""))
 		})
 	}
 }
@@ -1111,11 +1093,9 @@ func TestValidateRead_CodeBeforeDestructStaleAfterRevival(t *testing.T) {
 					writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
 				}
 
-				io := NewVersionedIO(4)
 				rs := ReadSet{}
 				read.record(&rs, addr, ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}})
-				io.RecordReads(Version{TxIndex: 3}, rs)
-				require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, false, ""))
+				require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, rs, validateEqualVersion, false, ""))
 			})
 		}
 	}
@@ -1193,7 +1173,7 @@ func TestBALPrePop_SameSenderTxs_NoConflicts(t *testing.T) {
 		return StorageRead
 	}
 
-	io := NewVersionedIO(numTxs)
+	readsByTx := make([]ReadSet, numTxs)
 	for txIdx := range numTxs {
 		rs := ReadSet{}
 		rs.SetAccountValues(sender, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
@@ -1207,11 +1187,11 @@ func TestBALPrePop_SameSenderTxs_NoConflicts(t *testing.T) {
 		cbBalVal, cbBalRes, _ := readFor(vm, coinbase, BalancePath, accounts.NilKey, txIdx)
 		cbv, _ := cbBalVal.(uint256.Int)
 		rs.SetBalance(coinbase, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{Source: sourceFor(cbBalRes), Version: cbBalRes.Version()}, Val: cbv})
-		io.RecordReads(Version{TxIndex: txIdx, Incarnation: 0}, rs)
+		readsByTx[txIdx] = rs
 	}
 
 	for txIdx := range numTxs {
-		valid := vm.ValidateVersion(txIdx, io, checkVersionEqual, false, "")
+		valid := vm.ValidateReadSet(txIdx, readsByTx[txIdx], checkVersionEqual, false, "")
 		require.Equal(t, VersionValid, valid,
 			"tx %d: BAL-pre-populated reads should validate without conflicts; got %s", txIdx, valid)
 	}
@@ -1239,13 +1219,13 @@ func TestNoBAL_SameSenderTxs_DetectsConflicts(t *testing.T) {
 
 	origBalance := *uint256.NewInt(1_000_000)
 	origNonce := uint64(42)
-	io := NewVersionedIO(numTxs)
+	readsByTx := make([]ReadSet, numTxs)
 	for txIdx := range numTxs {
 		rs := ReadSet{}
 		rs.SetBalance(sender, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}, Val: origBalance})
 		rs.SetNonce(sender, VersionedRead[uint64]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}, Val: origNonce})
 		rs.SetAccountValues(sender, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion}})
-		io.RecordReads(Version{TxIndex: txIdx, Incarnation: 0}, rs)
+		readsByTx[txIdx] = rs
 	}
 
 	postBalance := *uint256.NewInt(900_000)
@@ -1255,11 +1235,11 @@ func TestNoBAL_SameSenderTxs_DetectsConflicts(t *testing.T) {
 	ws.SetNonce(sender, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: sender, Path: NoncePath, Version: Version{TxIndex: 0, Incarnation: 0}}, Val: postNonce})
 	vm.FlushWrites(ws, true)
 
-	require.Equal(t, VersionValid, vm.ValidateVersion(0, io, checkVersionEqual, false, ""),
+	require.Equal(t, VersionValid, vm.ValidateReadSet(0, readsByTx[0], checkVersionEqual, false, ""),
 		"tx 0 should validate (no prior writes to conflict with)")
 
 	for txIdx := 1; txIdx < numTxs; txIdx++ {
-		valid := vm.ValidateVersion(txIdx, io, checkVersionEqual, false, "")
+		valid := vm.ValidateReadSet(txIdx, readsByTx[txIdx], checkVersionEqual, false, "")
 		require.Equal(t, VersionInvalid, valid,
 			"tx %d: recorded StorageRead of sender.BalancePath conflicts with tx 0's flushed Done; got %s", txIdx, valid)
 	}
@@ -1298,21 +1278,19 @@ func TestGetCodeAfterDestructThenRevivalIsEmpty(t *testing.T) {
 func TestValidateRead_CodeReadMustSeeLaterSD(t *testing.T) {
 	addr := getAddress(161)
 	code := []byte{0x60, 0x00}
-	newIO := func(readVer Version) *VersionedIO {
-		io := NewVersionedIO(6)
+	newRS := func(readVer Version) ReadSet {
 		rs := ReadSet{}
 		rs.SetCode(addr, VersionedRead[accounts.Code]{ReadHeader: ReadHeader{Source: MapRead, Version: readVer}, Val: accounts.NewCode(code)})
-		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, rs)
-		return io
+		return rs
 	}
 	vm := NewVersionMap(nil)
 	vm.WriteCode(addr, Version{TxIndex: 3}, accounts.NewCode(code), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 4}, true, true)
 	t.Run("version-churn value-equal read sees the later SD", func(t *testing.T) {
-		require.Equal(t, VersionInvalid, vm.ValidateVersion(5, newIO(Version{TxIndex: 0}), validateEqualVersion, true, ""))
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, newRS(Version{TxIndex: 0}), validateEqualVersion, true, ""))
 	})
 	t.Run("version-match read sees the later SD", func(t *testing.T) {
-		require.Equal(t, VersionInvalid, vm.ValidateVersion(5, newIO(Version{TxIndex: 3}), validateEqualVersion, true, ""))
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, newRS(Version{TxIndex: 3}), validateEqualVersion, true, ""))
 	})
 }
 
@@ -1328,27 +1306,25 @@ func TestValidateRead_NilReadOfPreservedBalanceDestructInvalid(t *testing.T) {
 		}
 		return VersionInvalid
 	}
-	newIO := func() *VersionedIO {
-		io := NewVersionedIO(2)
+	newRS := func() ReadSet {
 		rs := ReadSet{}
 		rs.SetAccountValues(addr, VersionedRead[AccountView]{
 			ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion},
 		})
-		io.RecordReads(Version{TxIndex: 1}, rs)
-		return io
+		return rs
 	}
 	t.Run("preserved non-zero balance keeps the account alive", func(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 		vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(3), true)
 		vm.WriteAccountValues(addr, Version{TxIndex: 0}, &accounts.Account{Balance: *uint256.NewInt(3), CodeHash: accounts.EmptyCodeHash}, true)
-		require.Equal(t, VersionInvalid, vm.ValidateVersion(1, newIO(), checkVersionEqual, true, ""))
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(1, newRS(), checkVersionEqual, true, ""))
 	})
 	t.Run("zero-balance destroyed account stays relaxed", func(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 		vm.WriteBalance(addr, Version{TxIndex: 0}, uint256.Int{}, true)
-		require.Equal(t, VersionValid, vm.ValidateVersion(1, newIO(), checkVersionEqual, true, ""))
+		require.Equal(t, VersionValid, vm.ValidateReadSet(1, newRS(), checkVersionEqual, true, ""))
 	})
 }
 
@@ -1378,21 +1354,19 @@ func TestValidateRead_StorageReadMustSeeShadowedSD(t *testing.T) {
 		vm.WriteNonce(addr, Version{TxIndex: 3}, 1, true)
 		return vm
 	}
-	newIO := func(readVer Version) *VersionedIO {
-		io := NewVersionedIO(6)
+	newRS := func(readVer Version) ReadSet {
 		rs := ReadSet{}
 		rs.SetStorage(addr, key, VersionedRead[uint256.Int]{
 			ReadHeader: ReadHeader{Source: MapRead, Version: readVer},
 			Val:        val,
 		})
-		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, rs)
-		return io
+		return rs
 	}
 	t.Run("version-match read sees the shadowed SD", func(t *testing.T) {
-		require.Equal(t, VersionInvalid, newVM().ValidateVersion(5, newIO(Version{TxIndex: 1}), checkVersionEqual, true, ""))
+		require.Equal(t, VersionInvalid, newVM().ValidateReadSet(5, newRS(Version{TxIndex: 1}), checkVersionEqual, true, ""))
 	})
 	t.Run("value tiebreaker sees the shadowed SD", func(t *testing.T) {
-		require.Equal(t, VersionInvalid, newVM().ValidateVersion(5, newIO(Version{TxIndex: 0}), checkVersionEqual, true, ""))
+		require.Equal(t, VersionInvalid, newVM().ValidateReadSet(5, newRS(Version{TxIndex: 0}), checkVersionEqual, true, ""))
 	})
 }
 
@@ -1465,9 +1439,7 @@ func TestAbsentConclusionThenCreatorFlushAborts(t *testing.T) {
 	exists, err = ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
-	io := NewVersionedIO(10)
-	io.RecordReads(Version{TxIndex: 9}, *ts.reads)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(9, io, validateEqualVersion, true, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(9, *ts.reads, validateEqualVersion, true, ""))
 }
 
 // A cold account-field read resolves the account through readAccountInternal;
@@ -1502,9 +1474,7 @@ func TestColdFieldReadAfterReconciledLoadValidates(t *testing.T) {
 		require.NotEqual(t, ReadSetRead, tr.Source)
 	}
 	ts.PublishOrigins()
-	io := NewVersionedIO(61)
-	io.RecordReads(Version{TxIndex: 60}, *ts.reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(60, io, checkVersionEqual, true, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(60, *ts.reads, checkVersionEqual, true, ""))
 }
 
 // A DB-present account resolved after a ValuesPath map-miss must reconcile
@@ -1584,23 +1554,21 @@ func TestAccountBase_NoSynthesisAfterSelfDestruct(t *testing.T) {
 func TestValidateRead_NilReadOfDestroyedAccountStaysValid(t *testing.T) {
 	t.Parallel()
 	addr := getAddress(77)
-	newIO := func() *VersionedIO {
-		io := NewVersionedIO(4)
+	newRS := func() ReadSet {
 		rs := ReadSet{}
 		rs.SetAccountValues(addr, VersionedRead[AccountView]{
 			ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion},
 		})
-		io.RecordReads(Version{TxIndex: 3, Incarnation: 0}, rs)
-		return io
+		return rs
 	}
 	vm := NewVersionMap(nil)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	valid := vm.ValidateVersion(3, newIO(), validateEqualVersion, true, "")
+	valid := vm.ValidateReadSet(3, newRS(), validateEqualVersion, true, "")
 	require.Equal(t, VersionValid, valid)
 	// A revival re-creates the account record above the destruct, making the stale nil read invalid.
 	vm.WriteBalance(addr, Version{TxIndex: 2}, *uint256.NewInt(100), true)
 	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}, true)
-	valid = vm.ValidateVersion(3, newIO(), validateEqualVersion, true, "")
+	valid = vm.ValidateReadSet(3, newRS(), validateEqualVersion, true, "")
 	require.Equal(t, VersionInvalid, valid)
 }
 
@@ -1646,16 +1614,12 @@ func TestValidateRead_WipedSlotReadInvalidatedWhenLaterDestructGoes(t *testing.T
 		require.True(t, ok)
 		require.Equal(t, 20, read.Version.TxIndex, "the read is anchored on the later destruct")
 	}
-	io := NewVersionedIO(31)
-	io.RecordReads(Version{TxIndex: 30, Incarnation: 0}, *reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(30, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(30, *reads, validateEqualVersion, false, ""))
 
 	readA, _ := reads.GetStorage(addr, keyA)
 	onlyA := ReadSet{}
 	onlyA.SetStorage(addr, keyA, readA)
-	ioA := NewVersionedIO(31)
-	ioA.RecordReads(Version{TxIndex: 30, Incarnation: 0}, onlyA)
-	require.Equal(t, VersionInvalid, newVM(false).ValidateVersion(30, ioA, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, newVM(false).ValidateReadSet(30, onlyA, validateEqualVersion, false, ""),
 		"slot A reads 7 once the tx20 destruct is gone")
 }
 
@@ -1663,27 +1627,25 @@ func TestValidateRead_WipedSlotReadInvalidatedWhenLaterDestructGoes(t *testing.T
 // later record with a different nonce, or one still being written, invalidates it.
 func TestValidateRead_FoldedNonceChangedOrEstimateInvalidates(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xee, 0x2d})
-	newIO := func() *VersionedIO {
-		io := NewVersionedIO(100)
+	newRS := func() ReadSet {
 		rs := ReadSet{}
 		rs.SetNonce(addr, VersionedRead[uint64]{
 			ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 4}},
 			Val:        69,
 		})
-		io.RecordReads(Version{TxIndex: 99}, rs)
-		return io
+		return rs
 	}
 	t.Run("changed nonce in a later record invalidates", func(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteAccountValues(addr, Version{TxIndex: 4}, &accounts.Account{Nonce: 69, CodeHash: accounts.EmptyCodeHash}, true)
 		vm.WriteAccountValues(addr, Version{TxIndex: 98}, &accounts.Account{Nonce: 70, Balance: *uint256.NewInt(123), CodeHash: accounts.EmptyCodeHash}, true)
-		require.Equal(t, VersionInvalid, vm.ValidateVersion(99, newIO(), validateEqualVersion, false, ""))
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(99, newRS(), validateEqualVersion, false, ""))
 	})
 	t.Run("estimate record cannot prove equality", func(t *testing.T) {
 		vm := NewVersionMap(nil)
 		vm.WriteAccountValues(addr, Version{TxIndex: 4}, &accounts.Account{Nonce: 69, CodeHash: accounts.EmptyCodeHash}, true)
 		vm.WriteAccountValues(addr, Version{TxIndex: 98}, nil, false)
-		require.Equal(t, VersionInvalid, vm.ValidateVersion(99, newIO(), validateEqualVersion, false, ""))
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(99, newRS(), validateEqualVersion, false, ""))
 	})
 }
 
@@ -1727,14 +1689,13 @@ func TestCommittedReadsBeforeDestructWithBalanceOnlyRevival(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, nonEmpty)
 			ts.PublishOrigins()
-			io := NewVersionedIO(3)
-			io.RecordReads(Version{TxIndex: 2}, *ts.reads)
-			require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
+			rs := *ts.reads
+			require.Equal(t, VersionValid, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}, true)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(1), true)
-			require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 		})
 	}
 }
@@ -1766,12 +1727,11 @@ func TestCodeHashReadAfterSelfDestruct(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, accounts.EmptyCodeHash, codeHash)
 
-			io := NewVersionedIO(3)
-			io.RecordReads(Version{TxIndex: 2}, *ts.Reads())
+			rs := *ts.Reads()
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(tc.preservedBalance), true)
 
-			require.Equal(t, tc.want, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
+			require.Equal(t, tc.want, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 		})
 	}
 }
@@ -1810,12 +1770,10 @@ func TestValidateRead_ChangedValueInvalidatesStorageRead(t *testing.T) {
 			writeFor(vm, addr, path, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(path, 0, 1), true)
 
 			// Tx 2 originally read from storage (no map entry).
-			io := NewVersionedIO(2)
 			rs := ReadSet{}
 			rs.SetHeader(addr, path, accounts.NilKey, ReadHeader{Source: StorageRead, Version: Version{TxIndex: 2, Incarnation: 1}})
-			io.RecordReads(Version{TxIndex: 2, Incarnation: 1}, rs)
 
-			valid := vm.ValidateVersion(2, io, checkVersionEqual, false, "")
+			valid := vm.ValidateReadSet(2, rs, checkVersionEqual, false, "")
 			require.Equal(t, VersionInvalid, valid)
 		})
 	}
@@ -1838,14 +1796,12 @@ func TestValidateRead_NewAddressEntryInvalidatesStorageRead(t *testing.T) {
 	writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 1}, valueFor(ValuesPath, 0, 1), true)
 
 	// Tx 2 originally read from storage (no map entry at execution time).
-	io := NewVersionedIO(2)
 	rs := ReadSet{}
 	rs.SetAccountValues(addr, VersionedRead[AccountView]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: Version{TxIndex: 2, Incarnation: 1}},
 	})
-	io.RecordReads(Version{TxIndex: 2, Incarnation: 1}, rs)
 
-	valid := vm.ValidateVersion(2, io, checkVersionEqual, false, "")
+	valid := vm.ValidateReadSet(2, rs, checkVersionEqual, false, "")
 	require.Equal(t, VersionInvalid, valid)
 }
 
@@ -1861,36 +1817,32 @@ func TestValidateRead_CodeReadRevivedWithoutCode(t *testing.T) {
 		vm.WriteBalance(addr, Version{TxIndex: 3}, *uint256.NewInt(1), true)
 		return vm
 	}
-	newIO := func(hdr ReadHeader, readVal []byte) *VersionedIO {
-		io := NewVersionedIO(6)
+	newRS := func(hdr ReadHeader, readVal []byte) ReadSet {
 		rs := ReadSet{}
 		rs.SetCode(addr, VersionedRead[accounts.Code]{ReadHeader: hdr, Val: accounts.NewCode(readVal)})
-		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, rs)
-		return io
+		return rs
 	}
 	t.Run("cold read of dead bytes invalidates", func(t *testing.T) {
-		require.Equal(t, VersionInvalid, newVM().ValidateVersion(5, newIO(ReadHeader{Source: StorageRead, Version: UnknownVersion}, code), validateEqualVersion, false, ""))
+		require.Equal(t, VersionInvalid, newVM().ValidateReadSet(5, newRS(ReadHeader{Source: StorageRead, Version: UnknownVersion}, code), validateEqualVersion, false, ""))
 	})
 	t.Run("version-match read of dead bytes invalidates", func(t *testing.T) {
-		require.Equal(t, VersionInvalid, newVM().ValidateVersion(5, newIO(ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, code), validateEqualVersion, false, ""))
+		require.Equal(t, VersionInvalid, newVM().ValidateReadSet(5, newRS(ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, code), validateEqualVersion, false, ""))
 	})
 	t.Run("wiped empty read at the cell version stays valid", func(t *testing.T) {
-		require.Equal(t, VersionValid, newVM().ValidateVersion(5, newIO(ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, nil), validateEqualVersion, false, ""))
+		require.Equal(t, VersionValid, newVM().ValidateReadSet(5, newRS(ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, nil), validateEqualVersion, false, ""))
 	})
 }
 
 func TestValidateRead_StaleCodeReadOfDestroyedAccountMustInvalidate(t *testing.T) {
 	addr := getAddress(151)
-	io := NewVersionedIO(4)
 	rs := ReadSet{}
 	rs.SetCode(addr, VersionedRead[accounts.Code]{
 		ReadHeader: ReadHeader{Source: StorageRead, Version: UnknownVersion},
 		Val:        accounts.NewCode([]byte{0x60, 0x00}),
 	})
-	io.RecordReads(Version{TxIndex: 3, Incarnation: 0}, rs)
 	vm := NewVersionMap(nil)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, rs, validateEqualVersion, false, ""))
 }
 
 func TestGetStateObject_SelfDestructedButBALFunded_StaysAlive(t *testing.T) {
@@ -1941,9 +1893,7 @@ func TestMetamorphicShadowedDestruct_ReaderValidatorRoundTrip(t *testing.T) {
 		return ts
 	}
 	validate := func(vm *VersionMap, ts *TransactionState) VersionValidity {
-		io := NewVersionedIO(6)
-		io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, *ts.reads)
-		return vm.ValidateVersion(5, io, validateEqualVersion, true, "")
+		return vm.ValidateReadSet(5, *ts.reads, validateEqualVersion, true, "")
 	}
 	t.Run("code read is witnessed and a redeploy flush invalidates it", func(t *testing.T) {
 		addr := getAddress(220)

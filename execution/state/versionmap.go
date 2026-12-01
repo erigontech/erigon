@@ -2762,11 +2762,6 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 	return valid
 }
 
-// ValidateVersion check if transaction's readSet is still valid based on the current multi-versioned memory
-func (vm *VersionMap) ValidateVersion(txIdx int, lastIO *VersionedIO, checkVersion func(readVersion, writeVersion Version) VersionValidity, traceInvalid bool, tracePrefix string) (valid VersionValidity) {
-	return vm.ValidateReadSet(txIdx, lastIO.ReadSet(txIdx), checkVersion, traceInvalid, tracePrefix)
-}
-
 // validateBalanceAtDestruct rejects a stale balance read at a destruct's version. A non-zero balance
 // read at a destruct's version came from the balance cell. A re-run can move that cell to a new
 // incarnation while the seeded destruct keeps its version.
