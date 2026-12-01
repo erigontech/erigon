@@ -1815,9 +1815,10 @@ type txnAdmission struct {
 }
 
 type admissionBatch struct {
-	txns        []txnAdmission
-	hasFrames   bool
-	cellsByHash blobCells
+	txns             []txnAdmission
+	hasFrames        bool
+	needsPreparation bool // at least one SetCode or blob input needs a precheck
+	cellsByHash      blobCells
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1835,21 +1836,12 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 		switch txn.TxType() {
 		case SetCodeTxnType, BlobTxnType:
 			a.needsPreparation = true
+			batch.needsPreparation = true
 		case FrameTxnType:
 			batch.hasFrames = true
 		}
 	}
 	return batch
-}
-
-func (batch *admissionBatch) hasPreparationCandidates() bool {
-	for i := range batch.txns {
-		a := &batch.txns[i]
-		if a.needsPreparation && a.reason == txpoolcfg.NotSet {
-			return true
-		}
-	}
-	return false
 }
 
 // Before insertion, reasons reads only the batch's own records. Once entries
@@ -1876,7 +1868,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return admissionBatch{}, err
 	}
 	batch := newAdmissionBatch(txns, sources)
-	if !batch.hasPreparationCandidates() {
+	if !batch.needsPreparation {
 		return batch, nil
 	}
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, state kvcache.CacheView) error {
@@ -2002,7 +1994,7 @@ func (o *kzgOffenders) add(source remoteSource) {
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
 	view := admissionView{state: state}
 	var offenders kzgOffenders
-	var retry, pendingBlobGap bool
+	var stopForPreparation, needsPreparation bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		if a.needsPreparation {
@@ -2010,7 +2002,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 				return err
 			}
 		}
-		if retry {
+		if stopForPreparation {
 			// Collect the other eligible inputs for the same preparation pass.
 			// A pending remote proof can still cause later peer inputs to be skipped.
 			continue
@@ -2024,11 +2016,8 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			if a.needsPreparation {
 				// A later penalty can remove a local blob's nonce predecessors.
 				// Decide whether that retry needs a proof after planning the penalties.
-				if a.local && p.isBlobNonceRetry(a, batch) {
-					pendingBlobGap = true
-				} else {
-					retry = true
-				}
+				needsPreparation = true
+				stopForPreparation = !a.local || !p.isBlobNonceRetry(a, batch)
 				continue
 			}
 			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
@@ -2041,17 +2030,22 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			offenders.add(a.source)
 		}
 	}
-	if (retry || len(view.evicted) > 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
+	if (stopForPreparation || len(view.evicted) > 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
 		// Even a later penalty can remove a predecessor needed by an earlier blob.
 		// When preparation interrupts this pass, some penalties are still undecided.
-		view.penaltiesPending = retry
+		view.penaltiesPending = stopForPreparation
+		needsPreparation = false
 		for i := range batch.txns {
-			if err := p.precheckBlobNonceGap(&batch.txns[i], batch, &view); err != nil {
+			a := &batch.txns[i]
+			if err := p.precheckBlobNonceGap(a, batch, &view); err != nil {
 				return err
+			}
+			if a.needsPreparation && a.reason == txpoolcfg.NotSet {
+				needsPreparation = true
 			}
 		}
 	}
-	if retry || (pendingBlobGap && batch.hasPreparationCandidates()) {
+	if needsPreparation {
 		return errPreparationRequired
 	}
 	for _, mt := range view.evicted {
