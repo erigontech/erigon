@@ -389,14 +389,15 @@ func maximumPreparedAdvance(cfg *clparams.BeaconChainConfig, stateVersion clpara
 }
 
 // computeBlockBuilderWindow returns when to first poll for the assembled payload and when to stop,
-// reserving a publication margin before the attestation deadline. Work completed before production
-// moves the first poll that much before the prepared collection point, up to the advance cap, when that is
-// earlier than the unprepared first poll.
+// reserving a publication margin before the attestation deadline. Any work completed before
+// production moves pollUntil to the prepared collection point. It also moves the first poll that
+// much before the prepared first poll, up to the advance cap, when that is earlier than the
+// unprepared first poll.
 func computeBlockBuilderWindow(now, slotStart time.Time, cfg *clparams.BeaconChainConfig, stateVersion clparams.StateVersion, warmup time.Duration) blockBuilderWindow {
 	due := attestationDue(cfg, stateVersion)
 	preparedBy := slotStart.Add(preparedGrabOffset(due))
-	// A builder started after the unprepared collection point still gets a minimum build time, but
-	// is never collected later than the prepared collection point.
+	// A builder that starts less than minimumPayloadBuildTime before the unprepared collection point
+	// is collected that long after its start, but never later than the prepared collection point.
 	grabBy := slotStart.Add(due / unpreparedPayloadCollectionDivisor)
 	if lateGrab := now.Add(minimumPayloadBuildTime); lateGrab.After(grabBy) {
 		grabBy = lateGrab
