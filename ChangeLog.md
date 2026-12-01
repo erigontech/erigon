@@ -32,18 +32,53 @@ consensus layer. From that slot, Caplin's default gas-limit target for block pro
 - **Gossip performance.** Caplin sends blocks and attestations ahead of queued blob and data column
   sidecars. On a mainnet node subscribed to all gossip topics, batched signature verification used
   0.17 CPU cores, down from 1.31 (#26569, #26406) — by @domiwei, @lystopad
+- **Attestation and sync committee gossip.** Attestation validation reads fewer blocks and headers
+  per gossip attestation, and sync committee messages cost less CPU each (#26470, #26546, #26640,
+  #26721) — by @lystopad, @domiwei
+- **Data columns.** Caplin accepts Fulu custody columns after gossip validation and stores them in
+  the background. Blob recovery writes rebuilt columns in one batch and before the blob sidecars,
+  and later gossip columns no longer restart its wait (#26758, #26425, #26672, #26674)
+  — by @domiwei
+- **Failover validators.** A validator that no request refreshed for an hour is no longer treated
+  as attached, so a beacon node that the validator left stops subscribing to every attestation
+  subnet before its proposals (#26927) — by @lystopad
+- **Blobs API.** `/eth/v1/beacon/blobs` and `/eth/v1/beacon/blob_sidecars` answer `400` for a
+  malformed or duplicated selector, and `/blobs` returns blobs in commitment order (#26775)
+  — by @domiwei
 - **Parallel execution.** Erigon avoids retries caused by many senders transferring ETH to the same
   recipient in one block (#25040) — by @AskAlexSharov
 - **Node stability.** Fixes crashes when merging overlapping block snapshots, when reading block
   data during rejected-payload cleanup, and when the peer broadcast queue fills during a block-range
-  announcement (#26801, #26444, #26025) — by @AskAlexSharov, @yperbasis, @Prudentdev-xyz
+  announcement (#26801, #26444, #26025) — by @AskAlexSharov, @yperbasis, @Prudentdev-xyz. A
+  snapshot merge now fails instead of reusing an output file that is missing (#26956)
+  — by @AskAlexSharov
 - **Trace RPC.** `trace_call` and `trace_callMany` now apply address-keyed state overrides passed
   directly as their fourth and third arguments, respectively. Earlier versions silently ignored this
   form (#26785) — by @lupin012
-- **Peer traffic.** Caplin checks peer request sizes and limits both the size and number of items in
-  a response. The transaction pool caps EIP-7702 authorization checks per incoming batch
-  (#27080, #26777) — by @AskAlexSharov, @lystopad, @yperbasis. @tcp-raw reported the response-size
-  issue.
+
+### Security
+
+- **Peer requests and responses.** Caplin checks peer request sizes and limits both the size and
+  number of items in a response (#27080) — by @AskAlexSharov, @Prudentdev-xyz, @lystopad. Reported
+  by @tcp-raw
+- **Sync contributions.** Caplin accepts and relays a gossip sync committee contribution only after
+  its signatures are verified, and ignores another contribution of the same aggregator, slot and
+  subcommittee. The Beacon API answers `400` for a contribution that is missing or has aggregation
+  bits of the wrong length. Every peer has its own attestation gossip budget, and the per-peer
+  `beacon_block` limiter that could drop valid blocks is removed (#27102) — by @lystopad. Reported
+  by @DicksonWu654
+- **Gloas gossip.** A block with an invalid proposer signature no longer marks its root as invalid,
+  and payload envelopes and payload attestations for a block that failed validation are rejected
+  (#25657) — by @domiwei
+- **Gossip subscriptions.** Caplin accepts gossip subscriptions only for known topics and limits
+  the subscriptions in one RPC message (#26006, #26058) — by @AskAlexSharov
+- **Data column work.** Deferred Gloas data column checks are bounded per retry pass and per
+  forwarding peer and subnet, and a malformed stored column no longer crashes blob recovery
+  (#26500, #26783) — by @domiwei
+- **EIP-7702 authorizations.** The transaction pool caps EIP-7702 authorization checks per incoming
+  batch (#26777) — by @yperbasis
+- **Dependencies.** `go.opentelemetry.io/otel` v1.47.0 clears two medium-severity advisories.
+  Neither is reachable in Erigon (#26971) — by @lystopad
 
 ### Chain-specific changes
 
