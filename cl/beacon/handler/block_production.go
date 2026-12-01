@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -671,21 +672,26 @@ func attemptsMade(attempts int) string {
 }
 
 const (
-	defaultAttestationDataImportWait  = time.Second
-	attestationDataImportPollInterval = 5 * time.Millisecond
+	defaultImportWait  = time.Second
+	importPollInterval = 5 * time.Millisecond
 )
 
-func (a *ApiHandler) waitForAttestationHead(ctx context.Context, slot uint64) (forkchoice.ForkChoiceNode, bool) {
-	waitedSlot := slot + 1
-	deadline := time.Now().Add(a.attestationDataImportWait)
+func (a *ApiHandler) importInProgress(slot uint64) bool {
+	return a.forkchoiceStore.HighestSeen() < slot && a.forkchoiceStore.PayloadImportInProgress(slot)
+}
+
+// waitForImportedHead returns the fork choice head once the import of the slot's block ends. waitedSlot records the
+// slot whose wait reached the cap, so later callers sharing it do not wait again for that slot.
+func (a *ApiHandler) waitForImportedHead(ctx context.Context, slot uint64, waitedSlot *atomic.Uint64) (forkchoice.ForkChoiceNode, bool) {
+	spentMarker := slot + 1
+	deadline := time.Now().Add(a.importWait)
 	for {
-		waitSpent := a.attestationDataWaitedSlot.Load() == waitedSlot
+		waitSpent := waitedSlot.Load() == spentMarker
 		if !waitSpent && !time.Now().Before(deadline) {
-			a.attestationDataWaitedSlot.Store(waitedSlot)
+			waitedSlot.Store(spentMarker)
 			waitSpent = true
 		}
-		importInProgress := a.forkchoiceStore.HighestSeen() < slot && a.forkchoiceStore.PayloadImportInProgress(slot)
-		if !importInProgress || waitSpent {
+		if !a.importInProgress(slot) || waitSpent {
 			if head, ok := a.forkchoiceStore.TryGetHeadNode(); ok {
 				return head, true
 			}
@@ -696,7 +702,7 @@ func (a *ApiHandler) waitForAttestationHead(ctx context.Context, slot uint64) (f
 		select {
 		case <-ctx.Done():
 			return forkchoice.ForkChoiceNode{}, false
-		case <-time.After(attestationDataImportPollInterval):
+		case <-time.After(importPollInterval):
 		}
 	}
 }
@@ -727,7 +733,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 	if *slot > a.ethClock.GetCurrentSlot() {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("slot is in the future"))
 	}
-	head, haveHead := a.waitForAttestationHead(r.Context(), *slot)
+	head, haveHead := a.waitForImportedHead(r.Context(), *slot, &a.attestationDataWaitedSlot)
 	if err := r.Context().Err(); err != nil {
 		return nil, err
 	}
@@ -1782,6 +1788,9 @@ func (a *ApiHandler) getBuilderPayload(
 		if err := validateBuilderExecutionRequests(a.beaconChainCfg, baseState.Version(), header.Data.Message.ExecutionRequests); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := header.VerifySignature(a.beaconChainCfg, baseState.Version()); err != nil {
+		return nil, nil, err
 	}
 
 	return header, blockValue, nil
@@ -2881,7 +2890,7 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.NewDecoder(bytes.NewReader(body)).Decode(block)
+		err = json.Unmarshal(body, block)
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -2985,14 +2994,39 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil {
-		return nil, err
+	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
+	// 1 MiB, and a body over the limit is never joined.
+	body := io.LimitReader(r.Body, limit+1)
+	size := 512
+	var chunks [][]byte
+	var n int64
+	c := make([]byte, 0, size)
+	for {
+		k, err := body.Read(c[len(c):cap(c)])
+		c = c[:len(c)+k]
+		n += int64(k)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(c) == cap(c) {
+			chunks = append(chunks, c)
+			size = min(size+size/2, 1<<20)
+			c = make([]byte, 0, size)
+		}
 	}
-	if int64(len(b)) > limit {
+	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	return b, nil
+	if len(c) > 0 || len(chunks) == 0 {
+		chunks = append(chunks, c)
+	}
+	if len(chunks) == 1 {
+		return chunks[0], nil
+	}
+	return bytes.Join(chunks, nil), nil
 }
 
 func (a *ApiHandler) broadcastBlockWithIntegrationWait(ctx context.Context, blk *cltypes.SignedBeaconBlock, validation BlockPublishingValidation, waitForIntegration bool) error {

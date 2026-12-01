@@ -1556,9 +1556,9 @@ func flushAllNoOp(e *AddressEntry, writes *WriteSet, addr accounts.Address, flag
 	return true
 }
 
-// FlushVersionedWrites routes a tx's typed write collections into the version map. Each
+// FlushWrites routes a tx's typed write collections into the version map. Each
 // cell is positioned by the write's (txIndex, incarnation), so the loop order is irrelevant.
-func (vm *VersionMap) FlushVersionedWrites(writes *WriteSet, complete bool) {
+func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 	if writes == nil {
 		return
 	}
@@ -1750,7 +1750,7 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 	}
 	for addr, inner := range writes.storage {
 		for _, vw := range inner {
-			// Net-zero writes are never materialized on a BAL block (see FlushVersionedWrites),
+			// Net-zero writes are never materialized on a BAL block (see FlushWrites),
 			// so there is no cell to mark.
 			if vm.HasBAL && vw.valStatus == ValueUnchanged {
 				continue
@@ -2069,6 +2069,8 @@ func (v VersionValidity) String() string {
 		return "invalid"
 	case VersionTooEarly:
 		return "too early"
+	case VersionStale:
+		return "stale"
 	default:
 		return "unknown"
 	}
@@ -2078,6 +2080,9 @@ const (
 	VersionValid VersionValidity = iota
 	VersionInvalid
 	VersionTooEarly
+	// VersionStale is an invalid read that does not stop ValidateReadSet. Only a checkVersion that
+	// collects every stale writer returns it; an unresolved Estimate is stale only for such a callback.
+	VersionStale
 )
 
 func wipedByDestruct(path AccountPath) bool {
@@ -2242,6 +2247,9 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		}
 	case MVReadResultDependency:
 		valid = VersionInvalid
+		if version != rr.Version() && checkVersion(version, rr.Version()) == VersionStale {
+			valid = VersionStale
+		}
 	case MVReadResultNone:
 		switch {
 		case source == MapRead && !recursive &&
@@ -2382,8 +2390,13 @@ func (vm *VersionMap) validateAccountAtSeed(addr accounts.Address, tr VersionedR
 // read-set in parallel, before the exec loop commits.
 func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(readVersion, writeVersion Version) VersionValidity, traceInvalid bool, tracePrefix string) (valid VersionValidity) {
 	valid = VersionValid
-	// ok latches valid and stops the scan on the first invalid result.
-	ok := func(v VersionValidity) bool { valid = v; return v == VersionValid }
+	// ok keeps the last non-valid result and stops the scan unless that result is only stale.
+	ok := func(v VersionValidity) bool {
+		if v != VersionValid {
+			valid = v
+		}
+		return v == VersionValid || v == VersionStale
+	}
 	// validatePath validates any non-storage path on the plain ReadStatus result:
 	// validation never compares the recorded value, so version + status is the
 	// authoritative basis for every path except storage, which needs the wipe-aware
