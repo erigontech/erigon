@@ -18,8 +18,10 @@ package state
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	mdbx1 "github.com/erigontech/mdbx-go/mdbx"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 // A background build and merge can overlap; editing must stay disabled until
@@ -157,6 +160,36 @@ func TestCommitmentV3OfDatadirKeepsChaindataGeometry(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 	require.Equal(t, before, geometry(), "the commitment probe changed the chaindata geometry")
+}
+
+const uncleanChaindataEnv = "ERIGON_TEST_UNCLEAN_CHAINDATA"
+
+func TestCommitmentV3OfDatadirAfterUncleanShutdown(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommitmentV3OfDatadirUncleanShutdownHelperProcess$")
+	cmd.Env = append(os.Environ(), uncleanChaindataEnv+"="+dirs.Chaindata)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	v3, found, err := CommitmentV3OfDatadir(t.Context(), dirs, log.Root(), nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, v3)
+}
+
+func TestCommitmentV3OfDatadirUncleanShutdownHelperProcess(t *testing.T) {
+	path := os.Getenv(uncleanChaindataEnv)
+	if path == "" {
+		return
+	}
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		SafeNoSync().PollerSyncPeriod(time.Hour).SyncBytes(10 * datasize.GB).SyncInCommitIfUnsyncedFor(time.Hour).
+		MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentV3State, []byte{0, 0, 0, 0, 0, 0, 0, 1, 1})
+	}))
+	os.Exit(0)
 }
 
 func TestCheckSnapshotsCompatibilityV3RecordsIgnoresConvertBackups(t *testing.T) {

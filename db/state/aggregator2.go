@@ -271,7 +271,7 @@ func commitmentV3OfChaindata(ctx context.Context, path string, logger log.Logger
 	if err != nil || !exists {
 		return false, false, err
 	}
-	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).Readonly(true).
+	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 			return kv.TableCfg{kv.TblCommitmentVals: {Flags: kv.DupSort, IsDeprecated: true}}
 		}).Open(ctx)
