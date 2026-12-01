@@ -125,7 +125,7 @@ func (a *Accumulator) accountChange(address common.Address, incarnation uint64) 
 	return accountChange
 }
 
-// ChangeAccount adds modification of account balance or nonce (or both) to the latest change.
+// ChangeAccount records the full encoded account, even if only its balance or nonce changed.
 func (a *Accumulator) ChangeAccount(address common.Address, incarnation uint64, data []byte) {
 	accountChange := a.accountChange(address, incarnation)
 	switch accountChange.Action {

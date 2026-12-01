@@ -593,9 +593,9 @@ func (c *versionedWriteCollector) WriteAccountStorage(address accounts.Address, 
 
 func (c *versionedWriteCollector) CreateContract(_ accounts.Address) error { return nil }
 
-// NotifyAccumulator sends a block's state changes to the accumulator. It reads every
-// account's latest state, so the block's writes must already be applied. StartChange
-// must be called on the accumulator first.
+// NotifyAccumulator records a block's changes from write sets supplied in
+// transaction order. All writes must already be applied so account reads see the
+// end-of-block state. Call StartChange on the accumulator first.
 func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []WriteSetView) error {
 	if accumulator == nil {
 		return nil
@@ -623,7 +623,8 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 		return &acc, nil
 	}
 
-	// Account fields are final for the block; deduplicate them until a removal resets the change.
+	// Balance and nonce writes for an address all read the same end-of-block
+	// account. One update is enough until a removal replaces it.
 	changed := make(map[accounts.Address]struct{}, len(blockWrites))
 	changeAccount := func(addr accounts.Address) error {
 		if _, ok := changed[addr]; ok {
@@ -690,7 +691,9 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			if !write.Val {
 				continue
 			}
-			// A removal clears storage even if a later transaction recreates the account.
+			// A later transaction can fund this address again. Subscribers need the
+			// removal to discard its old storage. DeleteAccount also replaces any
+			// earlier account update, so record the final account again if it exists.
 			accumulator.DeleteAccount(addr.Value())
 			delete(changed, addr)
 			if err := changeAccount(addr); err != nil {
