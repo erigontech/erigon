@@ -1,5 +1,9 @@
 # Erigon v3.8.3 — Watery Whiskers — TBD
 
+Erigon 3.8.3 schedules Glamsterdam on Hoodi and fixes security issues in payload validation, the
+Engine API and peer traffic. We recommend this release for all users. Nodes can upgrade from 3.8.2
+without a re-sync.
+
 ### Glamsterdam on Hoodi
 
 **Upgrade Hoodi nodes to Erigon 3.8.3 before 15 December 2026 at 19:12:24 UTC.** If you use an
@@ -11,9 +15,17 @@ consensus layer. From that slot, Caplin's default gas-limit target for block pro
 **200 million** (#26968) — by @yperbasis.
 [Hoodi network schedule](https://github.com/eth-clients/hoodi/pull/35)
 
-- **Validator clients.** From the first Gloas slot, Caplin requires
-  `POST /eth/v4/validator/blocks/{slot}` for block production. Upgrade validator clients that still
-  use `GET` before the fork (#26490) — by @domiwei
+### Caplin on Hoodi and Sepolia
+
+Sepolia has run Gloas since epoch `353024` on 6 October 2026. The Gloas changes below take effect
+on Sepolia as soon as you upgrade Caplin to 3.8.3.
+[Sepolia fork schedule](https://blog.ethereum.org/2026/09/17/glamsterdam-testnet-announcement)
+
+- **Validator clients.** Check that your validator client uses `POST /eth/v4/validator/blocks/{slot}`
+  before upgrading Caplin on Sepolia. A client that only uses `GET` will miss proposals. On Hoodi,
+  validators need `POST` by the first Gloas slot. The v2 and v3 `GET` block-production endpoints
+  return HTTP `400` for Gloas slots. The v4 `GET` alias returns HTTP `405` on every network as soon
+  as Caplin is upgraded (#26490, #26980) — by @domiwei
 - **Builder bids and payloads.** Caplin updates Gloas bid gossip and payload validation for
   `consensus-specs` v1.7.0-beta.5. It checks gossiped payload envelopes against the signed bid and
   drops votes for branches that depend on a rejected execution payload (#27152) — by @yperbasis
@@ -22,13 +34,15 @@ consensus layer. From that slot, Caplin's default gas-limit target for block pro
 
 ### Important fixes and improvements
 
-- **Chain head after a reorg.** The Engine API now honors a request to switch back to the previous
-  head while an earlier head update is being committed. Repeated fork-choice updates can return
-  `SYNCING` while execution is busy (#26441) — by @yperbasis
+- **Mainnet validator duties.** For a pre-Gloas head, Caplin clears the optimistic status of the
+  head and its ancestors when the execution client returns `VALID` to a fork-choice update. This
+  lets validator clients use the head event and sign sync committee messages (#26967, #27152)
+  — by @lystopad
 - **Validator votes.** Caplin now verifies gossiped aggregate votes on nodes without validators.
-  This uses more CPU on those nodes and keeps their head from briefly returning to an orphaned block
-  after a reorg. The head-root endpoint waits for an in-progress block import so sync committee
-  signers can vote for the current block (#26713, #26787) — by @domiwei, @lystopad
+  This keeps their head from briefly returning to an orphaned block after a reorg. On one mainnet
+  full node without validators, CPU use rose from 0.30 to 0.45 cores. The head-root endpoint waits
+  for an in-progress block import so sync committee signers can vote for the current block
+  (#26713, #26787) — by @domiwei, @lystopad
 - **Gossip performance.** Caplin sends blocks and attestations ahead of queued blob and data column
   sidecars. On a mainnet node subscribed to all gossip topics, batched signature verification used
   0.17 CPU cores, down from 1.31 (#26569, #26406) — by @domiwei, @lystopad
@@ -36,9 +50,9 @@ consensus layer. From that slot, Caplin's default gas-limit target for block pro
   per gossip attestation, and sync committee messages cost less CPU each (#26470, #26546, #26640,
   #26721) — by @lystopad, @domiwei
 - **Data columns.** Caplin accepts Fulu custody columns after gossip validation and stores them in
-  the background. Blob recovery writes rebuilt columns in one batch and before the blob sidecars,
-  and later gossip columns no longer restart its wait (#26758, #26425, #26672, #26674)
-  — by @domiwei
+  the background. Blob recovery writes rebuilt columns in one batch before the blob sidecars. For
+  most blocks, later gossip columns no longer restart the recovery wait
+  (#26758, #26425, #26672, #26674) — by @domiwei
 - **Failover validators.** A validator that no request refreshed for an hour is no longer treated
   as attached, so a beacon node that the validator left stops subscribing to every attestation
   subnet before its proposals (#26927) — by @lystopad
@@ -46,49 +60,59 @@ consensus layer. From that slot, Caplin's default gas-limit target for block pro
   malformed or duplicated selector, and `/blobs` returns blobs in commitment order (#26775)
   — by @domiwei
 - **Parallel execution.** Erigon avoids retries caused by many senders transferring ETH to the same
-  recipient in one block (#25040) — by @AskAlexSharov
-- **Node stability.** Fixes crashes when merging overlapping block snapshots, when reading block
-  data during rejected-payload cleanup, and when the peer broadcast queue fills during a block-range
-  announcement (#26801, #26444, #26025) — by @AskAlexSharov, @yperbasis, @Prudentdev-xyz. A
-  snapshot merge now fails instead of reusing an output file that is missing (#26956)
+  recipient in one block. In a 3.8 mainnet replay, total `engine_newPayload` time for 18 spam blocks
+  fell by 46%. The block that took 1,817 ms before the fix took 365 ms (#25040, #26910)
   — by @AskAlexSharov
+- **Snapshot merges.** Fixes a crash when merging overlapping block snapshots. Erigon reports an
+  error when an output file that a merge would reuse is missing (#26801, #26956) — by @AskAlexSharov
+- **Node stability.** Fixes crashes when reading block data during rejected-payload cleanup, when a
+  full peer broadcast queue drops a block-range announcement, and when Caplin reads a damaged data
+  column during blob recovery (#26444, #26025, #26783) — by @yperbasis, @Prudentdev-xyz, @domiwei
 - **Trace RPC.** `trace_call` and `trace_callMany` now apply address-keyed state overrides passed
   directly as their fourth and third arguments, respectively. Earlier versions silently ignored this
   form (#26785) — by @lupin012
 
 ### Security
 
-- **Peer requests and responses.** Caplin checks peer request sizes and limits both the size and
-  number of items in a response (#27080) — by @AskAlexSharov, @Prudentdev-xyz, @lystopad. Reported
-  by @tcp-raw
+- **Gloas blob validation.** Caplin with Erigon's built-in execution client now rejects Gloas
+  payload envelopes whose blob transactions disagree with the commitments in the signed bid. This
+  closes a validation gap on Sepolia and applies on Hoodi from the fork. Caplin already checked
+  blob commitments for pre-Gloas mainnet blocks (#24852, #27152) — by @yperbasis. Reported by
+  @gitToki (Ethereum bug bounty report 49)
+- **Chain head after a reorg.** The Engine API now honors a request to switch back to the previous
+  head while an earlier head update is being committed. Repeated fork-choice updates can return
+  `SYNCING` while execution is busy (#26441) — by @yperbasis. Reported by @bshastry (Ethereum bug
+  bounty report 77)
+- **Peer requests and responses.** Caplin checks the size of incoming requests. When reading a
+  response, it bans peers that send more items than requested or an item above the size limit for
+  its type (#27080) — by @AskAlexSharov, @Prudentdev-xyz, @lystopad. @tcp-raw reported the
+  response-size issue
 - **Sync contributions.** Caplin accepts and relays a gossip sync committee contribution only after
   its signatures are verified, and ignores another contribution of the same aggregator, slot and
   subcommittee. The Beacon API answers `400` for a contribution that is missing or has aggregation
   bits of the wrong length. Every peer has its own attestation gossip budget, and the per-peer
-  `beacon_block` limiter that could drop valid blocks is removed (#27102) — by @lystopad. Reported
-  by @DicksonWu654
+  `beacon_block` limiter that could drop valid blocks is removed (pending backport #27102) — by
+  @lystopad. @DicksonWu654 reported the sync contribution signature issue
 - **Gloas gossip.** A block with an invalid proposer signature no longer marks its root as invalid,
   and payload envelopes and payload attestations for a block that failed validation are rejected
   (#25657) — by @domiwei
-- **Gossip subscriptions.** Caplin accepts gossip subscriptions only for known topics and limits
-  the subscriptions in one RPC message (#26006, #26058) — by @AskAlexSharov
+- **Gossip subscriptions.** Caplin accepts subscriptions only for known gossip topics and allows
+  at most 500 subscriptions per gossip RPC message (#26006, #26058) — by @AskAlexSharov
 - **Data column work.** Deferred Gloas data column checks are bounded per retry pass and per
-  forwarding peer and subnet, and a malformed stored column no longer crashes blob recovery
-  (#26500, #26783) — by @domiwei
+  forwarding peer and subnet (#26500) — by @domiwei
 - **EIP-7702 authorizations.** The transaction pool caps EIP-7702 authorization checks per incoming
-  batch (#26777) — by @yperbasis
-- **Dependencies.** `go.opentelemetry.io/otel` v1.47.0 clears two medium-severity advisories.
-  Neither is reachable in Erigon (#26971) — by @lystopad
+  batch (#26777) — by @yperbasis. Reported by @MatusKysel (Ethereum bug bounty report 83)
 
 ### Chain-specific changes
 
-- **Chiado.** Caplin uses the Gnosis limit of six pending partial withdrawals per sweep, fixing a
-  mismatch in expected withdrawals (#26002) — by @AskAlexSharov
-- **RIP-7560 chains.** On chains with `AllowAA` enabled, the corrected trie encoding changes the
+- **Chiado.** Caplin uses the Gnosis limit of six pending partial withdrawals per sweep. Earlier
+  versions could compute a different withdrawals list when more than six were pending (#26002)
+  — by @AskAlexSharov
+- **RIP-7560 chains.** On chains using `--aa`, the corrected trie encoding changes the
   receipts root for blocks containing type-5 receipts. Operators of these chains should coordinate
   the upgrade (#27139) — by @yperbasis
 
-[Full Changelog](https://github.com/erigontech/erigon/compare/v3.8.2...v3.8.3)
+**Full Changelog**: https://github.com/erigontech/erigon/compare/v3.8.2...v3.8.3
 
 ---
 
