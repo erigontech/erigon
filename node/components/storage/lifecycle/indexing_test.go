@@ -323,3 +323,34 @@ func TestBuildOnIndexing_OneScanPerSweep(t *testing.T) {
 	require.Equal(t, 2, builder.calls,
 		"the next sweep gets its own scan — accessors are still missing")
 }
+
+// A dependency the inventory knows about but does not yet have is one
+// somebody advertises, so a canonical copy is on its way. Building it
+// locally races that download, and whichever lands second wins — which
+// is how a freshly synced publisher ends up advertising accessors whose
+// hashes nobody else agrees with.
+func TestBuildOnIndexing_DoesNotBuildADependencyThatIsExpected(t *testing.T) {
+	inv := snapshot.NewInventory()
+	primary := &snapshot.FileEntry{
+		Name:         "v1.0-accounts.0-256.kv",
+		Domain:       snapshot.DomainAccounts,
+		Local:        true,
+		Dependencies: []string{"v1.0-accounts.0-256.kvi"},
+	}
+	_ = inv.AddFile(primary)
+	// Declared by the manifest, not on disk yet.
+	_ = inv.AddFile(&snapshot.FileEntry{
+		Name:   "v1.0-accounts.0-256.kvi",
+		Domain: snapshot.DomainAccounts,
+		Local:  false,
+	})
+
+	builder := &fakeBuilder{inv: inv}
+	require.NoError(t, BuildOnIndexing(builder, inv, "", nil, nil)(context.Background(), primary))
+
+	require.Equal(t, 0, builder.calls,
+		"a file that is coming must not be built; the build would be a different file under the same name")
+	state, _ := inv.LifecycleState(primary.Name)
+	require.Equal(t, snapshot.LifecycleDownloaded, state,
+		"not advanced either — a later sweep decides once the download resolves")
+}

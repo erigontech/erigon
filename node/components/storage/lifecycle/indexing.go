@@ -71,6 +71,21 @@ type IndexBuilder interface {
 func BuildOnIndexing(builder IndexBuilder, inv *snapshot.Inventory, snapDir string, epoch func() uint64, logger log.Logger) Handler {
 	sweep := &sweepScope{snapDir: snapDir, epoch: epoch}
 	return func(ctx context.Context, e *snapshot.FileEntry) error {
+		// A dependency the inventory knows about but does not have is
+		// one somebody advertises, so a canonical copy is on its way.
+		// Building it here races that download, and whichever lands
+		// second wins — either way the node ends up holding a file
+		// under a name whose agreed bytes are something else.
+		if waiting, ok := depsExpected(inv, e.Dependencies); ok {
+			// Logged because a download that never resolves leaves this
+			// file here indefinitely, and a silent wait looks exactly
+			// like a file nothing ever asked about.
+			if logger != nil {
+				logger.Debug("[storage-lifecycle] waiting for a dependency that is coming, not building it",
+					"file", e.Name, "dep", waiting)
+			}
+			return nil
+		}
 		if !canAskDisk(snapDir, e) {
 			if depsAllLocal(inv, e.Dependencies) {
 				advance(inv, e.Name, logger)
@@ -184,6 +199,18 @@ func canAskDisk(snapDir string, e *snapshot.FileEntry) bool {
 		return false
 	}
 	return snapshot.HasAccessors(e.Name)
+}
+
+// depsExpected reports whether any dependency is one the inventory
+// knows about but does not have yet. Absent from the inventory means
+// nobody offers it, which is the case a local build is for.
+func depsExpected(inv *snapshot.Inventory, deps []string) (string, bool) {
+	for _, depName := range deps {
+		if dep, ok := inv.GetByName(depName); ok && !dep.Local {
+			return depName, true
+		}
+	}
+	return "", false
 }
 
 func depsAllLocal(inv *snapshot.Inventory, deps []string) bool {
