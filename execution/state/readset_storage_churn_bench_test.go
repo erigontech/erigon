@@ -54,9 +54,9 @@ func BenchmarkReadSetStorageChurn(b *testing.B) {
 	rs := AcquireReadSet()
 	for i := 0; i < b.N; i++ {
 		base := (i * addrsPerTx) % (universe - addrsPerTx)
-		for a := 0; a < addrsPerTx; a++ {
+		for a := range addrsPerTx {
 			addr := addrs[base+a]
-			for s := 0; s < slotsPerAddr; s++ {
+			for s := range slotsPerAddr {
 				rs.SetStorage(addr, keys[s], tr)
 			}
 		}
