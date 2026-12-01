@@ -2160,6 +2160,12 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 				// would write over an index that is on disk and fine.
 				// Leave it to a later sweep, once the segment opens.
 				if segment.Decompressor == nil {
+					// Normally transient — the segment opens and a later
+					// sweep decides properly. Logged because a segment
+					// that never opens would otherwise defer in silence,
+					// and the deferral has no other symptom.
+					logger.Debug(fmt.Sprintf("[%s] segment not open, deferring its index decision", logPrefix),
+						"seg", segment.FileInfo(dir).Name())
 					s.ReleaseRange(t, from, to)
 					continue
 				}
