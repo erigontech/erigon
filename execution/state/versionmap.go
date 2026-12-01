@@ -465,6 +465,53 @@ func NewVersionMap(changes types.BlockAccessList) *VersionMap {
 	return vm
 }
 
+var versionMapPool = sync.Pool{New: func() any { return &VersionMap{} }}
+
+// AcquireVersionMap borrows a version map from the pool, reset to the empty state
+// NewVersionMap produces for changes.
+func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
+	vm := versionMapPool.Get().(*VersionMap)
+	vm.Reset(changes)
+	return vm
+}
+
+// RecycleVersionMap returns a version map to the pool once no reader references it
+// (the block is both applied and committed), clearing it so it holds no state while
+// parked.
+func RecycleVersionMap(vm *VersionMap) {
+	if vm == nil {
+		return
+	}
+	vm.Reset(nil)
+	versionMapPool.Put(vm)
+}
+
+// Reset returns vm to the empty state NewVersionMap produces for changes, reusing
+// its maps so a pooled version map can serve the next block.
+func (vm *VersionMap) Reset(changes types.BlockAccessList) {
+	if m := vm.s.Load(); m != nil {
+		m.Clear()
+	}
+	if m := vm.originAccounts.Load(); m != nil {
+		m.Clear()
+	}
+	if m := vm.originStorage.Load(); m != nil {
+		m.Clear()
+	}
+	vm.nonEmpty.Store(false)
+	vm.sealed.Store(0)
+	vm.sealedArmed.Store(false)
+	vm.baseTxNum.Store(0)
+	vm.writeSeq.Store(0)
+	vm.derivedRemovals = nil
+	vm.stamps = nil
+	vm.fieldMissHook = nil
+	vm.absentAccountHook = nil
+	vm.HasBAL = len(changes) > 0
+	vm.bal = changes
+	vm.WriteChanges(changes)
+}
+
 // balAccount returns the access list's changes of addr. The access list is validated, so its
 // accounts, slots and changes are in increasing order.
 func (vm *VersionMap) balAccount(addr accounts.Address) *types.AccountChanges {

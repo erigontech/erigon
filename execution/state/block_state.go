@@ -45,6 +45,13 @@ func NewBlockState(changes types.BlockAccessList) *BlockState {
 	return &BlockState{VersionMap: NewVersionMap(changes)}
 }
 
+// NewPooledBlockState is NewBlockState drawing its version map from the pool; the
+// caller must return it (via the IO coordinator) once the block is applied and
+// committed.
+func NewPooledBlockState(changes types.BlockAccessList) *BlockState {
+	return &BlockState{VersionMap: AcquireVersionMap(changes)}
+}
+
 // Receipts returns the block-wide receipt/log accumulator.
 func (bs *BlockState) Receipts() *ReceiptState { return &bs.receipts }
 

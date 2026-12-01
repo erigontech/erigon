@@ -2754,3 +2754,33 @@ func TestWritesAlreadySeededRefusesACellATxOverwrote(t *testing.T) {
 
 	require.False(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 2, 42, ValueChanged)))
 }
+
+// Reset must leave a pooled version map indistinguishable from a fresh one: no
+// cell, origin, seal, or counter from the prior block may leak into the next.
+func TestVersionMapResetClearsAllState(t *testing.T) {
+	addr := getAddress(1)
+	key := accounts.InternKey(common.Hash{0x01})
+
+	vm := NewVersionMap(nil)
+	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(99), true)
+	vm.WriteStorage(addr, key, Version{TxIndex: 0}, *uint256.NewInt(7), true)
+	vm.baseTxNum.Store(123)
+	vm.SealUpTo(0)
+	require.True(t, vm.nonEmpty.Load())
+
+	vm.Reset(nil)
+
+	require.False(t, vm.nonEmpty.Load())
+	require.Nil(t, vm.load(addr))
+	if _, _, ok := vm.ReadBalance(addr, 1); ok {
+		t.Fatal("balance survived reset")
+	}
+	require.EqualValues(t, 0, vm.baseTxNum.Load())
+	require.EqualValues(t, 0, vm.sealed.Load())
+	require.False(t, vm.sealedArmed.Load())
+
+	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(5), true)
+	val, _, ok := vm.ReadBalance(addr, 1)
+	require.True(t, ok)
+	require.EqualValues(t, 5, val.Uint64())
+}
