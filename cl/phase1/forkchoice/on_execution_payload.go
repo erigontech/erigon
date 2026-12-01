@@ -749,7 +749,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
-		f.invalidateOptimisticPayloadSubtreeLocked(payload, validationErr)
+		f.invalidateGloasPayloadLocked(payload, validationErr)
 	}
 	return effective, true
 }
@@ -802,36 +802,43 @@ func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.
 	}
 }
 
-func (f *ForkChoiceStore) invalidateOptimisticPayloadSubtreeLocked(payload *cltypes.Eth1Block, validationErr error) {
+func (f *ForkChoiceStore) invalidateGloasPayloadLocked(payload *cltypes.Eth1Block, validationErr error) {
 	// Retain the parent link even when INVALID is the first verdict for this payload.
 	f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
 
-	// If the tracked ancestry reaches latestValidHash, its child is the first invalid
-	// payload. Otherwise start at the reported payload. All tracked optimistic
-	// descendants of that starting point inherit the verdict across beacon roots.
-	firstInvalid := payload.BlockHash
+	// Include the ancestors back to the child of latestValidHash only if the
+	// retained links reach it. An unknown latestValidHash invalidates just the
+	// reported payload and its descendants.
+	invalidHashes := []common.Hash{payload.BlockHash}
 	if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
-		child := payload.BlockHash
-		for parent := payload.ParentHash; ; {
-			if parent == invalid.LatestValidHash {
-				firstInvalid = child
+		visited := make(map[common.Hash]bool)
+		for parent := payload.ParentHash; parent != invalid.LatestValidHash; {
+			entry, ok := f.optimisticPayloads.Load(parent)
+			if !ok {
+				// A previous verdict can move a link out of the optimistic set.
+				entry, _ = f.invalidatedExecutionPayloads.Load(parent)
+			}
+			next, _ := entry.(*optimisticPayload)
+			if next == nil || visited[parent] {
+				invalidHashes = invalidHashes[:1]
 				break
 			}
-			next, ok := f.optimisticPayloads.Load(parent)
-			if !ok || next.(*optimisticPayload).parentHash == parent {
-				break
-			}
-			child, parent = parent, next.(*optimisticPayload).parentHash
+			visited[parent] = true
+			invalidHashes = append(invalidHashes, parent)
+			parent = next.parentHash
 		}
 	}
+	f.invalidateOptimisticPayloadsLocked(invalidHashes)
+}
 
+// Each invalid execution hash cuts off its optimistic descendants across beacon roots and forks.
+func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Hash) {
 	childrenByParent := make(map[common.Hash][]common.Hash)
 	f.optimisticPayloads.Range(func(hash, entry any) bool {
 		parent := entry.(*optimisticPayload).parentHash
 		childrenByParent[parent] = append(childrenByParent[parent], hash.(common.Hash))
 		return true
 	})
-	pending := []common.Hash{firstInvalid}
 	for len(pending) != 0 {
 		hash := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
@@ -996,13 +1003,14 @@ func (f *ForkChoiceStore) rejectKnownInvalidPayloadStatusLocked(payloadStatus ex
 	return fmt.Errorf("%w: execution payload was invalidated while validation was in progress", ErrInvalidExecutionPayloadEnvelope)
 }
 
-// invalidateOptimisticAncestorsLocked invalidates the ancestors of invalidBlock that descend from
-// the latestValidHash block. It follows the execution parent hashes, so an ancestor is only
-// invalidated when the EL verdict is about its payload. It invalidates nothing when the walk
-// reaches the finalized slot or a validated payload first. It does not mark the justified root or
-// its ancestors: get_head starts from that root, and an invalidated root would be returned as a
-// head that is no longer reported as optimistic.
-func (f *ForkChoiceStore) invalidateOptimisticAncestorsLocked(newPayloadErr error, invalidBlock *cltypes.BeaconBlock) error {
+// A pre-Gloas verdict always applies to the reported payload and its execution descendants.
+// Earlier payloads qualify only when their execution hashes lead back to latestValidHash
+// without crossing finality or a validated payload. The ancestor walk stops at the
+// justified chain because pre-Gloas fork choice starts its head search there.
+func (f *ForkChoiceStore) invalidatePreGloasPayloadLocked(newPayloadErr error, invalidBlock *cltypes.BeaconBlock) error {
+	invalidHashes := []common.Hash{invalidBlock.Body.ExecutionPayload.BlockHash}
+	defer func() { f.invalidateOptimisticPayloadsLocked(invalidHashes) }()
+
 	var invalidPayload *execution_client.InvalidPayloadError
 	if !errors.As(newPayloadErr, &invalidPayload) {
 		return nil
@@ -1037,7 +1045,7 @@ func (f *ForkChoiceStore) invalidateOptimisticAncestorsLocked(newPayloadErr erro
 			break
 		}
 		hash := a.block.Body.ExecutionPayload.BlockHash
-		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusInvalidated)
+		invalidHashes = append(invalidHashes, hash)
 		f.markPayloadStatusLocked(a.root, hash, execution_client.PayloadStatusInvalidated)
 		if err := f.optimisticStore.InvalidateBlock(a.root, a.block); err != nil {
 			return fmt.Errorf("failed to remove block from optimistic store: %w", err)

@@ -1496,3 +1496,30 @@ func TestGloasInvalidationFollowsPayloadsAcrossBids(t *testing.T) {
 	require.False(t, f.isPayloadAvailable(child))
 	require.Equal(t, common.Hash{}, badHeader)
 }
+
+func TestGloasLatestValidHashAcrossInvalidatedPayload(t *testing.T) {
+	firstRoot, middleRoot, tipRoot, siblingRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	latestValid := common.Hash{10}
+	first := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
+	middle := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: first.BlockHash}
+	tip := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: middle.BlockHash}
+	sibling := &cltypes.Eth1Block{BlockHash: common.Hash{14}, ParentHash: first.BlockHash}
+	f := newPayloadVoteTestStore(t, firstRoot, true, false)
+	f.RecordGloasPayloadResult(firstRoot, first, execution_client.PayloadStatusNotValidated, nil)
+	f.RecordGloasPayloadResult(middleRoot, middle, execution_client.PayloadStatusNotValidated, nil)
+	f.RecordGloasPayloadResult(tipRoot, tip, execution_client.PayloadStatusNotValidated, nil)
+	f.RecordGloasPayloadResult(siblingRoot, sibling, execution_client.PayloadStatusNotValidated, nil)
+
+	f.RecordGloasPayloadResult(middleRoot, middle, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+	require.False(t, f.isPayloadAvailable(tipRoot))
+
+	unknown := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{99}}
+	f.RecordGloasPayloadResult(tipRoot, tip, execution_client.PayloadStatusInvalidated, unknown)
+	require.True(t, f.isPayloadAvailable(firstRoot))
+	require.True(t, f.isPayloadAvailable(siblingRoot))
+
+	f.RecordGloasPayloadResult(tipRoot, tip, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: latestValid})
+	require.True(t, f.executionHashMarkedInvalid(first.BlockHash))
+	require.False(t, f.isPayloadAvailable(siblingRoot))
+	require.False(t, f.executionHashMarkedInvalid(latestValid))
+}

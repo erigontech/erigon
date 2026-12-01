@@ -438,9 +438,8 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					return fmt.Errorf("failed to add block to optimistic store: %w", err)
 				}
 			case execution_client.PayloadStatusInvalidated:
-				f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusInvalidated)
 				log.Warn("OnBlock: block is invalid", "block", common.Hash(blockRoot), "err", err)
-				if ancestorsErr := f.invalidateOptimisticAncestorsLocked(err, block.Block); ancestorsErr != nil {
+				if ancestorsErr := f.invalidatePreGloasPayloadLocked(err, block.Block); ancestorsErr != nil {
 					return ancestorsErr
 				}
 				// remove from optimistic candidate
