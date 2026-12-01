@@ -303,12 +303,23 @@ func TestBlockBuilderWindowUsesPartialWarmup(t *testing.T) {
 	}
 	slotStart := time.Unix(100, 0)
 
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, 1800*time.Millisecond)
-
-	// 1.8s of work before production advances collection by 1.8s. It does not have to cross a
-	// minimum-age threshold before it becomes useful.
-	require.Equal(t, slotStart.Add(1_199_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+	for _, test := range []struct {
+		name      string
+		warmup    time.Duration
+		firstPoll time.Duration
+	}{
+		// Work before production moves the first poll earlier by the same time, once that is earlier
+		// than the unprepared collection point.
+		{"advances the first poll", 1800 * time.Millisecond, 1_099_250 * time.Microsecond},
+		// A shorter warmup is first polled at the unprepared collection point, like an unprepared payload.
+		{"polls no later than unprepared", time.Second, 1233 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, test.warmup)
+			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
+			require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+		})
+	}
 }
 
 func TestPreparedPayloadMatchesOnlyTheSamePrime(t *testing.T) {
