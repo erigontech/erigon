@@ -45,18 +45,25 @@ func TestRootRejectsInvalidCommitmentV3Env(t *testing.T) {
 	require.ErrorContains(t, rootCmd.PersistentPreRunE(rootCmd, nil), "accepted values are true or false")
 }
 
-func TestCommandsSelectTheCommitmentTrieOfTheDatadir(t *testing.T) {
+func TestDownloaderCommitmentTrieSelection(t *testing.T) {
 	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
-	t.Cleanup(statecfg.SetCommitmentV3(true))
-	dataDir := t.TempDir()
-	dirs := datadir.New(dataDir)
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	t.Run("root selects legacy trie", func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(true))
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+		require.NoError(t, rootCmd.ParseFlags([]string{"--datadir", dirs.DataDir, "--log.dir.disable"}))
+		rootCmd.SetContext(t.Context())
+		require.NoError(t, rootCmd.PersistentPreRunE(rootCmd, nil))
+		require.False(t, statecfg.ExperimentalCommitmentV3)
+	})
 
-	rootCmd.SetArgs([]string{"torrent_hashes", "--datadir", dataDir, "--chain", "mainnet", "--log.dir.disable"})
-	_ = rootCmd.ExecuteContext(t.Context())
-
-	require.False(t, statecfg.ExperimentalCommitmentV3, "the downloader kept the v3 trie on a datadir with legacy commitment files")
+	t.Run("torrent clean skips chaindata", func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), make([]byte, 3*65536), 0o644))
+		rootCmd.SetArgs([]string{"torrent_clean", "--datadir", dirs.DataDir, "--log.dir.disable"})
+		require.NoError(t, rootCmd.ExecuteContext(t.Context()))
+	})
 }
