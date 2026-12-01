@@ -7,7 +7,7 @@ replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilte
 replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3
 
 require (
-	github.com/erigontech/evmone_precompiles v0.0.0-20261020072006-fc5972e25a08
+	github.com/erigontech/evmone_precompiles v0.26.0
 	github.com/erigontech/fastkeccak v1.1.0
 	github.com/erigontech/mdbx-go v0.43.1
 	github.com/erigontech/secp256k1 v1.4.1
@@ -40,7 +40,8 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/deckarep/golang-set/v2 v2.8.0
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
-	github.com/dop251/goja v0.0.0-20230605162241-28ee0ee714f3
+	github.com/dlclark/regexp2/v2 v2.11.0
+	github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/elastic/go-freelru v0.16.0
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
