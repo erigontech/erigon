@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -369,4 +370,22 @@ func TestDecodeCanonicalSSZFromRejectsAttestationOffsetsThatCancelOut(t *testing
 	})
 
 	require.ErrorIs(t, decodeCanonical(buf, clparams.Phase0Version), errNotCanonical)
+}
+
+func TestDecodeCanonicalSSZFromRejectsNonBooleanSlashed(t *testing.T) {
+	state := newTestState(clparams.Phase0Version)
+	require.NoError(t, state.AddValidator(solid.NewValidator(), 1))
+	for _, b := range []byte{0, 1, 2, 0xff} {
+		t.Run(fmt.Sprint(b), func(t *testing.T) {
+			buf := spliceDynamicField(t, state, state.validators, func(old []byte) []byte {
+				old[88] = b
+				return old
+			})
+			if b <= 1 {
+				require.NoError(t, decodeCanonical(buf, clparams.Phase0Version))
+			} else {
+				require.Error(t, decodeCanonical(buf, clparams.Phase0Version))
+			}
+		})
+	}
 }

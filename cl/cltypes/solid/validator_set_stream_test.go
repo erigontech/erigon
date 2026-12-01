@@ -54,12 +54,21 @@ func TestValidatorSetEncodeSSZToReturnsWriterError(t *testing.T) {
 	require.ErrorIs(t, set.EncodeSSZTo(failingWriter{sentinel}), sentinel)
 }
 
+// encodedTestSet encodes a random set with canonical booleans, which the streamed decode requires.
+func encodedTestSet(t *testing.T, count int, progressive bool) []byte {
+	encoded, err := allTestSet(t, count, progressive).set.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for i := 88; i < len(encoded); i += ValidatorSize {
+		encoded[i] &= 1
+	}
+	return encoded
+}
+
 func TestValidatorSetDecodeSSZFromMatchesDecodeSSZ(t *testing.T) {
 	for _, progressive := range []bool{false, true} {
 		for _, count := range streamTestCounts {
 			t.Run(fmt.Sprint(progressive, count), func(t *testing.T) {
-				encoded, err := allTestSet(t, count, progressive).set.EncodeSSZ(nil)
-				require.NoError(t, err)
+				encoded := encodedTestSet(t, count, progressive)
 
 				want := NewValidatorSet(1 << 20)
 				want.SetProgressiveHashing(progressive)
@@ -104,6 +113,23 @@ func TestValidatorSetDecodeSSZFromRejectsBadInput(t *testing.T) {
 		require.Zero(t, r.n)
 		require.Zero(t, set.Length())
 	})
+}
+
+func TestValidatorSetDecodeSSZFromRejectsNonBooleanSlashed(t *testing.T) {
+	encoded := encodedTestSet(t, 300, false)
+	const slashedAt = 299*ValidatorSize + 88
+	for _, b := range []byte{0, 1, 2, 0xff} {
+		t.Run(fmt.Sprint(b), func(t *testing.T) {
+			buf := bytes.Clone(encoded)
+			buf[slashedAt] = b
+			err := NewValidatorSet(1<<20).DecodeSSZFrom(bytes.NewReader(buf), len(buf))
+			if b <= 1 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }
 
 type countingReader struct {

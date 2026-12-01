@@ -150,6 +150,11 @@ func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int) error {
 		return err
 	}
 	v.resetDerived()
+	for i, val := range v.All(0, v.list.l) {
+		if val.b[88] > 1 {
+			return fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", i, val.b[88])
+		}
+	}
 	return nil
 }
 
