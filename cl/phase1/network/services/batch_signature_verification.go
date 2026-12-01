@@ -36,6 +36,8 @@ type BatchSignatureVerifier struct {
 	voluntaryExitVerify        chan *AggregateVerificationData
 	payloadAttestationVerify   chan *AggregateVerificationData
 	peerBanQueue               chan *sentinelproto.Peer
+	pendingPeerBansMu          sync.Mutex
+	pendingPeerBans            map[string]struct{}
 	fallbackVerificationBudget int64
 	fallbackVerificationLimit  *semaphore.Weighted
 	ctx                        context.Context
@@ -80,6 +82,7 @@ func NewBatchSignatureVerifier(ctx context.Context, sentinel sentinelproto.Senti
 	}
 	if sentinel != nil {
 		verifier.peerBanQueue = make(chan *sentinelproto.Peer, peerBanQueueSize)
+		verifier.pendingPeerBans = make(map[string]struct{})
 	}
 	return verifier
 }
@@ -166,6 +169,9 @@ func (b *BatchSignatureVerifier) runPeerBans() {
 			if _, err := b.sentinel.BanPeer(b.ctx, peerToBan); err != nil {
 				log.Debug("[BatchVerifier] failed to ban peer", "peer", peerToBan.Pid, "err", err)
 			}
+			b.pendingPeerBansMu.Lock()
+			delete(b.pendingPeerBans, peerToBan.Pid)
+			b.pendingPeerBansMu.Unlock()
 		}
 	}
 }
@@ -315,8 +321,14 @@ func (b *BatchSignatureVerifier) banPeer(peerToBan *sentinelproto.Peer) {
 	if b.peerBanQueue == nil || peerToBan == nil {
 		return
 	}
+	b.pendingPeerBansMu.Lock()
+	defer b.pendingPeerBansMu.Unlock()
+	if _, pending := b.pendingPeerBans[peerToBan.Pid]; pending {
+		return
+	}
 	select {
 	case b.peerBanQueue <- peerToBan:
+		b.pendingPeerBans[peerToBan.Pid] = struct{}{}
 	default:
 		log.Debug("[BatchVerifier] peer ban queue full, dropping ban", "peer", peerToBan.Pid)
 	}

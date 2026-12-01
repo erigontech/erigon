@@ -829,3 +829,58 @@ func TestBatchVerificationHandsEachItemItsDecompressedSignatures(t *testing.T) {
 		require.Nil(t, item.VerifiedSignature(1))
 	}
 }
+
+func TestBatchSignatureVerifierQueuesOneBanPerPeer(t *testing.T) {
+	verifier := NewBatchSignatureVerifier(t.Context(), &recordingBanSentinel{})
+
+	for range 2 * peerBanQueueSize {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	}
+	require.Len(t, verifier.peerBanQueue, 1)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 2)
+}
+
+func TestBatchSignatureVerifierSkipsPeerWhileItsBanRuns(t *testing.T) {
+	banStarted := make(chan struct{})
+	releaseBan := make(chan struct{})
+	t.Cleanup(func() { close(releaseBan) })
+	verifier := NewBatchSignatureVerifier(t.Context(), &blockingBanSentinel{
+		started: banStarted,
+		release: releaseBan,
+	})
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	select {
+	case <-banStarted:
+	case <-time.After(time.Second):
+		t.Fatal("peer ban did not start")
+	}
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Empty(t, verifier.peerBanQueue)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 1)
+}
+
+func TestBatchSignatureVerifierQueuesPeerAgainAfterItsBan(t *testing.T) {
+	sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Equal(t, "repeated-peer", <-sentinel.banned)
+
+	require.Eventually(t, func() bool {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+		select {
+		case pid := <-sentinel.banned:
+			return pid == "repeated-peer"
+		default:
+			return false
+		}
+	}, time.Second, time.Millisecond)
+}
