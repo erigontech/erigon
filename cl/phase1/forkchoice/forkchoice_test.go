@@ -454,6 +454,32 @@ func runEmbeddedPtcVoteBlock(
 	return store, anchorRoot, child
 }
 
+func gloasTestConfig() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 0
+	cfg.InitializeForkSchedule()
+	return cfg
+}
+
+func newGloasPayloadTestStore(t *testing.T) *ForkChoiceStore {
+	t.Helper()
+	cfg := gloasTestConfig()
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchor.SetSlot(1))
+	// The production cache tracks which beacon roots still reference an execution hash after eviction.
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, nil, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	return store
+}
+
 func prepareEmbeddedPtcVoteBlock(
 	t *testing.T,
 	configuredPtcSize uint64,
@@ -463,17 +489,8 @@ func prepareEmbeddedPtcVoteBlock(
 	beforeBlock func(*ForkChoiceStore, common.Hash),
 ) (*ForkChoiceStore, common.Hash, *cltypes.SignedBeaconBlock) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasTestConfig()
 	cfg.PtcSize = configuredPtcSize
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
-	cfg.CapellaForkEpoch = 0
-	cfg.DenebForkEpoch = 0
-	cfg.ElectraForkEpoch = 0
-	cfg.FuluForkEpoch = 0
-	cfg.GloasForkEpoch = 0
-	cfg.InitializeForkSchedule()
-
 	anchor := state.New(&cfg)
 	anchor.SetVersion(clparams.GloasVersion)
 	require.NoError(t, anchor.SetSlot(1))

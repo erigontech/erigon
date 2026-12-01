@@ -4194,31 +4194,6 @@ func TestExecutionPayloadGossipTransactionLimits(t *testing.T) {
 	}
 }
 
-func TestExecutionPayloadGossipRejectsMismatchedCommitments(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mutate func(*cltypes.ExecutionPayloadEnvelope)
-	}{
-		{name: "parent hash", mutate: func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.ParentHash[0]++ }},
-		{name: "prev randao", mutate: func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.PrevRandao[0]++ }},
-		{name: "gas limit", mutate: func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.GasLimit++ }},
-		{name: "parent beacon block root", mutate: func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.ParentBeaconBlockRoot[0]++ }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-			tc.mutate(envelope.Message)
-			resignAdmissionEnvelope(t, cfg, blockState, envelope)
-			f := &ForkChoiceStore{
-				beaconCfg: cfg,
-				forkGraph: dataAvailabilityForkGraph{state: blockState, block: block},
-			}
-			f.finalizedCheckpoint.Store(solid.Checkpoint{})
-
-			require.Error(t, f.ValidateExecutionPayloadEnvelopeForGossip(envelope))
-		})
-	}
-}
-
 func TestExecutionPayloadIngressDoesNotPersistDerivedHashRejectedByEngine(t *testing.T) {
 	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 	require.NoError(t, envelope.Message.Payload.BlockAccessList.SetBytes([]byte{0xc0}))

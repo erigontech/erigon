@@ -1184,7 +1184,7 @@ func TestGloasBlockOptimismFollowsExecutionParent(t *testing.T) {
 	parentRoot, childRoot := common.Hash{1}, common.Hash{2}
 	siblingRoot, otherRoot := common.Hash{3}, common.Hash{4}
 	parentHash, childHash := common.Hash{11}, common.Hash{12}
-	f, _, _ := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+	f := newGloasPayloadTestStore(t)
 	f.verifiedExecutionPayloadHashes.Resize(1)
 	g := newOptimisticTestGraph(f)
 	parent := &cltypes.Eth1Block{BlockHash: parentHash}
@@ -1313,7 +1313,7 @@ func TestGloasInvalidationAfterParentBlockPruned(t *testing.T) {
 		{"evict after invalidation", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _, _ := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			f := newGloasPayloadTestStore(t)
 			f.anchorExecutionPayloadBid = nil
 			g := newOptimisticTestGraph(f)
 			validHash := common.Hash{10}
@@ -1388,7 +1388,7 @@ func TestGloasPayloadOnInvalidatedParentIsInvalidated(t *testing.T) {
 func TestGloasInvalidatedFullStaysExcludedAfterCacheEviction(t *testing.T) {
 	for _, firstVerdict := range []bool{true, false} {
 		t.Run(fmt.Sprintf("invalid_first_%t", firstVerdict), func(t *testing.T) {
-			f, _, _ := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			f := newGloasPayloadTestStore(t)
 			g := newOptimisticTestGraph(f)
 			g.unavailablePayload = new(common.Hash)
 			f.forkGraph = g
@@ -1474,7 +1474,7 @@ func TestGloasInvalidPayloadInvalidatesTrackedDescendants(t *testing.T) {
 func TestGloasInvalidationFollowsPayloadsAcrossBids(t *testing.T) {
 	root, child, sibling := common.Hash{1}, common.Hash{2}, common.Hash{3}
 	hash, childHash, validHash := common.Hash{11}, common.Hash{12}, common.Hash{10}
-	f, _, _ := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+	f := newGloasPayloadTestStore(t)
 	f.anchorExecutionPayloadBid = nil
 	f.verifiedExecutionPayloadHashes.Resize(1)
 	rejected := make(map[common.Hash]bool)
