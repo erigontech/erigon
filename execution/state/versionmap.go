@@ -184,7 +184,8 @@ func putCell[T any](vm *VersionMap, cells *cellStore[T], addr accounts.Address, 
 			panic(fmt.Errorf("versionMap: Done->Estimate downgrade addr=%x path=%s txIdx=%d inc %d->%d", addr, path, txIdx, have, incarnation))
 		}
 	}
-	cell := &WriteCell[T]{Value: value, valStatus: valStatus, accSource: AccountFromBase}
+	cell := cells.newCell()
+	cell.Value, cell.valStatus, cell.accSource = value, valStatus, AccountFromBase
 	cell.setState(incarnation, flag)
 	cells.Set(txIdx, cell)
 	return cell
@@ -1893,7 +1894,8 @@ func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr
 			// readers bound to it stay valid), update only status/source and apply the flag.
 			// Publish a fresh cell rather than mutate the live one so a lock-free reader never
 			// observes a torn payload.
-			nc := &WriteCell[T]{Value: ci.Value, valStatus: vw.valStatus, accSource: AccountFromBase}
+			nc := cells.newCell()
+			nc.Value, nc.valStatus, nc.accSource = ci.Value, vw.valStatus, AccountFromBase
 			nc.state.Store(ci.state.Load())
 			nc.setFlagUnlessDone(flag)
 			cells.Set(vw.Version.TxIndex, nc)
@@ -2293,7 +2295,8 @@ func (vm *VersionMap) clearLifecycleCell(e *AccountEntry, txIdx int, clear func(
 		*stamped = true
 	}
 	// Publish a fresh cell rather than mutate the live one so a lock-free reader never tears.
-	nc := &WriteCell[accountValues]{Value: v, valStatus: c.valStatus, accSource: c.accSource}
+	nc := e.AccountValues.newCell()
+	nc.Value, nc.valStatus, nc.accSource = v, c.valStatus, c.accSource
 	nc.state.Store(c.state.Load())
 	e.AccountValues.Set(txIdx, nc)
 	return true
@@ -2448,7 +2451,8 @@ func resetCell[T any](vm *VersionMap, cells *cellStore[T], v Version, seed T, eq
 	if !eq(c.Value, seed) {
 		inc = v.Incarnation
 	}
-	nc := &WriteCell[T]{Value: seed, valStatus: ValueChanged}
+	nc := cells.newCell()
+	nc.Value, nc.valStatus = seed, ValueChanged
 	nc.setState(inc, FlagDone)
 	cells.Set(v.TxIndex, nc)
 }
@@ -2472,7 +2476,8 @@ func resetBalance(vm *VersionMap, cells *cellStore[uint256.Int], v Version, seed
 	if !eqUint256(c.Value, seed) || c.valStatus != status {
 		inc = v.Incarnation
 	}
-	nc := &WriteCell[uint256.Int]{Value: seed, valStatus: status}
+	nc := cells.newCell()
+	nc.Value, nc.valStatus = seed, status
 	nc.setState(inc, FlagDone)
 	cells.Set(v.TxIndex, nc)
 }

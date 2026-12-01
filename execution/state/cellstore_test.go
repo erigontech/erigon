@@ -106,6 +106,30 @@ func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 	require.Equal(t, cellLinearMax, s.Len())
 }
 
+// With WriteCells pooled, a full write cycle — draw a cell from the store, fill it, append —
+// allocates nothing after warmup: reset harvests the block's cells into the free-list, newCell
+// draws them back, and the append stays in place.
+func TestCellStoreWriteCellPooledZeroAlloc(t *testing.T) {
+	var s cellStore[int]
+	for i := range cellLinearMax {
+		c := s.newCell()
+		c.Value = i
+		s.Set(i, c)
+	}
+	s.reset()
+
+	allocs := testing.AllocsPerRun(50, func() {
+		s.reset()
+		for i := range cellLinearMax {
+			c := s.newCell()
+			c.Value = i
+			s.Set(i, c)
+		}
+	})
+	require.Zero(t, allocs, "pooled cells plus in-place append must not allocate")
+	require.Equal(t, cellLinearMax, s.Len())
+}
+
 // A lock-free reader scanning the store while a writer appends and promotes must never
 // race or tear. Run under -race.
 func TestCellStoreLockFreeReadUnderWrite(t *testing.T) {

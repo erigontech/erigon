@@ -64,6 +64,27 @@ func (s *cellSnap[T]) length() int {
 
 type cellStore[T any] struct {
 	pub atomic.Pointer[cellSnap[T]]
+	// free recycles WriteCells across blocks: reset harvests a block's live cells into it and
+	// newCell draws from it. Touched only by the single writer (under the account write lock) and
+	// at the block seam, so it needs no synchronisation. It travels with the pooled AccountEntry.
+	free []*WriteCell[T]
+}
+
+// newCell returns a WriteCell for a fresh write — recycled from the free-list when one is
+// available, else allocated. It is zeroed, so a caller sets only the fields it needs. Caller
+// holds the account write lock.
+func (s *cellStore[T]) newCell() *WriteCell[T] {
+	n := len(s.free)
+	if n == 0 {
+		return &WriteCell[T]{}
+	}
+	c := s.free[n-1]
+	s.free[n-1] = nil
+	s.free = s.free[:n-1]
+	c.state.Store(0)
+	var zero T
+	c.Value, c.valStatus, c.accSource = zero, 0, 0
+	return c
 }
 
 // linearFloor returns the position of the highest key <= pivot in a sorted slice, or -1.
@@ -304,6 +325,14 @@ func (s *cellStore[T]) reset() {
 	if cur.tree != nil {
 		s.pub.Store(nil)
 		return
+	}
+	// Harvest the live cells into the free-list for reuse and nil the backing slots so the dead
+	// cells no longer pin memory. Safe: the write side was recycled before this (freeIfDone
+	// recycles the write-sets, clearing every VersionedWrite.cell, before RecycleVersionMap).
+	n := int(cur.n.Load())
+	for i := range n {
+		s.free = append(s.free, cur.cells[i])
+		cur.cells[i] = nil
 	}
 	cur.n.Store(0)
 }
