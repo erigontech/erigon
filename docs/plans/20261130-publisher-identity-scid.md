@@ -748,9 +748,17 @@ which do not exist in this model, and it currently doubles as the
 "does this peer advertise anything" gate — a job the SCID does better, since
 it also says *who* is advertising.
 
-Manifest gains `identity_log_hash` beside the existing `authority_ucan_hash`,
-and absorbs the Content UCAN hash from the ENR. All three are sidecar torrents
-fetched by the mechanism that already exists.
+Manifest gains `identity_log_hash` beside the existing `authority_ucan_hash`.
+Both are sidecar torrents fetched by the mechanism that already exists.
+
+The Content UCAN hash cannot move into the manifest, and does not need to go
+anywhere: the Content UCAN is minted **over** the manifest bytes, so its hash
+inside them would be circular. It leaves the wire instead. On the live path
+§13.2 already retires it — an authenticated identity vouches for what it
+serves. Off the live path the fetcher holds the bytes, and the sidecar is
+name-derivable from the generation beside it
+(`chain.v2.<enr-fp>.<genID>.ucan`), which is how it was always meant to be
+found.
 
 ### 13.4 The sequence
 

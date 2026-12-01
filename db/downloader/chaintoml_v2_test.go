@@ -1186,3 +1186,21 @@ func TestRoundTrip_TypedBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, original.Blocks, parsed.Blocks)
 }
+
+// ParseV2 decodes through a struct declared separately from ChainTomlV2, so a
+// field added to one and not the other is dropped in silence. Every hash the
+// consumer needs to fetch a sidecar travels this way.
+func TestParseV2_KeepsTheSidecarHashes(t *testing.T) {
+	m := &ChainTomlV2{
+		Version:           2,
+		AuthorityUCANHash: "aa",
+		IdentityLogHash:   "bb",
+	}
+	raw, err := MarshalV2(m)
+	require.NoError(t, err)
+
+	back, err := ParseV2(raw)
+	require.NoError(t, err)
+	require.Equal(t, "aa", back.AuthorityUCANHash)
+	require.Equal(t, "bb", back.IdentityLogHash)
+}
