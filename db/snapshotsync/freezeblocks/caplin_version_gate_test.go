@@ -56,7 +56,7 @@ func TestCaplinSnapshotOpenRejectsUnsupportedVersions(t *testing.T) {
 				t.Run(typ.Name()+"/"+ver.String()+"/"+opener.name, func(t *testing.T) {
 					dirs := datadir.New(t.TempDir())
 					name := typ.FileName(ver, 0, 2)
-					writeCaplinSegment(t, dirs, typ, 0, 2, ver, true, func(uint64) []byte { return []byte{1} })
+					writeCaplinSegmentVersion(t, dirs, typ, 0, 2, ver, true, func(uint64) []byte { return []byte{1} })
 					s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 					t.Cleanup(s.Close)
 
@@ -75,7 +75,7 @@ func TestCaplinSnapshotOpenAcceptsSupportedVersions(t *testing.T) {
 			t.Run(typ.Name()+"/"+ver.String(), func(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
 				name := typ.FileName(ver, 0, 2)
-				writeCaplinSegment(t, dirs, typ, 0, 2, ver, true, func(uint64) []byte { return []byte{1} })
+				writeCaplinSegmentVersion(t, dirs, typ, 0, 2, ver, true, func(uint64) []byte { return []byte{1} })
 				s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 				t.Cleanup(s.Close)
 				require.NoError(t, s.OpenFolder())
@@ -101,10 +101,10 @@ func TestOpenFolderPanicsOnUnsupportedAfterBrokenSegment(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
 	broken := typ.FileName(version.V1_1, 0, 2)
-	writeCaplinSegment(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
+	writeCaplinSegmentVersion(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, broken), []byte("corrupt"), 0o644))
 	unsupported := typ.FileName(version.V2_0, 2, 4)
-	writeCaplinSegment(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+	writeCaplinSegmentVersion(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 
 	s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(s.Close)
@@ -127,10 +127,10 @@ func TestOpenListReportsUnsupportedVersionBeforeIndexError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			typ := snaptype.BeaconBlocks
-			writeCaplinSegment(t, dirs, typ, 0, 2, typ.Versions().Current, true, func(uint64) []byte { return []byte{1} })
+			writeCaplinSegmentVersion(t, dirs, typ, 0, 2, typ.Versions().Current, true, func(uint64) []byte { return []byte{1} })
 			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, typ.IdxFileName(typ.Versions().Current, 0, 2)), []byte("corrupt"), 0o644))
 			unsupported := typ.FileName(version.V2_0, 2, 4)
-			writeCaplinSegment(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+			writeCaplinSegmentVersion(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 
 			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 			t.Cleanup(s.Close)
@@ -155,7 +155,7 @@ func TestOpenListIgnoresUnsupportedNamesWithoutSegment(t *testing.T) {
 			t.Run(fmt.Sprint(tc.name, "/", optimistic), func(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
 				if tc.writeSegment {
-					writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+					writeCaplinSegmentVersion(t, dirs, snaptype.BeaconBlocks, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 				}
 				s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 				t.Cleanup(s.Close)
@@ -173,7 +173,7 @@ func TestOpenListIgnoresUnsupportedNamesWithoutSegment(t *testing.T) {
 func TestOpenListPanicsWhenMajorOnlyNameBackedByV2Segment(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
-	writeCaplinSegment(t, dirs, typ, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+	writeCaplinSegmentVersion(t, dirs, typ, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 	name := "v2-000000000-000000002-beaconblocks.seg"
 	s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(s.Close)
@@ -205,11 +205,11 @@ func TestOpenListReportsUnsupportedIndexAfterBrokenSegment(t *testing.T) {
 			typ := snaptype.BeaconBlocks
 			supported := typ.FileName(version.V1_1, 0, 2)
 			if tc.corrupt {
-				writeCaplinSegment(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
+				writeCaplinSegmentVersion(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, supported), []byte("corrupt"), 0o644))
 			}
 			unsupported := typ.FileName(version.V2_0, 2, 4)
-			writeCaplinSegment(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+			writeCaplinSegmentVersion(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 			unsupportedIndex := typ.IdxFileName(version.V2_0, 2, 4)
 
 			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
@@ -224,7 +224,7 @@ func TestOpenListUsesOpenedBeaconSegmentVersion(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
 	name := typ.FileName(typ.Versions().Current, 0, 2)
-	writeCaplinSegment(t, dirs, typ, 0, 2, typ.Versions().Current, true, func(uint64) []byte { return []byte{1} })
+	writeCaplinSegmentVersion(t, dirs, typ, 0, 2, typ.Versions().Current, true, func(uint64) []byte { return []byte{1} })
 	index := typ.IdxFileName(version.ZeroVersion, 0, 2)
 	require.NoError(t, os.Rename(filepath.Join(dirs.Snap, typ.IdxFileName(typ.Versions().Current, 0, 2)), filepath.Join(dirs.Snap, index)))
 
@@ -239,7 +239,7 @@ func TestOpenListKeepsBeaconIndexVersionBehavior(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
 	name := typ.FileName(version.V1_0, 0, 2)
-	writeCaplinSegment(t, dirs, typ, 0, 2, version.V1_0, true, func(uint64) []byte { return []byte{1} })
+	writeCaplinSegmentVersion(t, dirs, typ, 0, 2, version.V1_0, true, func(uint64) []byte { return []byte{1} })
 	index := typ.IdxFileName(version.V2_0, 0, 2)
 	require.NoError(t, os.Rename(filepath.Join(dirs.Snap, typ.IdxFileName(version.V1_0, 0, 2)), filepath.Join(dirs.Snap, index)))
 
@@ -254,7 +254,7 @@ func TestOpenListRejectsUnsupportedVersionWhenOptimistic(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
 	name := typ.FileName(version.V2_0, 0, 2)
-	writeCaplinSegment(t, dirs, typ, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+	writeCaplinSegmentVersion(t, dirs, typ, 0, 2, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 	s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(s.Close)
 	panicValue := recoverPanic(func() { _ = s.OpenList([]string{name}, true) })
@@ -266,7 +266,7 @@ func TestCaplinSnapshotOpenRejectsZeroVersionSegmentFile(t *testing.T) {
 		for _, opener := range caplinOpeners {
 			t.Run(typ.Name()+"/"+opener.name, func(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
-				writeCaplinSegment(t, dirs, typ, 0, 2, typ.Versions().Current, true, func(uint64) []byte { return []byte{1} })
+				writeCaplinSegmentVersion(t, dirs, typ, 0, 2, typ.Versions().Current, true, func(uint64) []byte { return []byte{1} })
 				name := snaptype.SegmentFileName(version.ZeroVersion, 0, 2, typ.Enum())
 				require.NoError(t, os.Rename(filepath.Join(dirs.Snap, typ.FileName(typ.Versions().Current, 0, 2)), filepath.Join(dirs.Snap, name)))
 				s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
@@ -308,9 +308,9 @@ func TestOpenListPanicsOnMajorOnlyNameAfterBrokenSegment(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			typ := snaptype.BeaconBlocks
 			broken := typ.FileName(version.V1_1, 0, 2)
-			writeCaplinSegment(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
+			writeCaplinSegmentVersion(t, dirs, typ, 0, 2, version.V1_1, true, func(uint64) []byte { return []byte{1} })
 			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, broken), []byte("corrupt"), 0o644))
-			writeCaplinSegment(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
+			writeCaplinSegmentVersion(t, dirs, typ, 2, 4, version.V2_0, true, func(uint64) []byte { return []byte{1} })
 			s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 			t.Cleanup(s.Close)
 
