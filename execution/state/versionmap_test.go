@@ -1784,7 +1784,7 @@ func TestVersionMapLatchesWhenTheEntryAlreadyExists(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 
 	// The entry is published, as a creator does, but the latch is not yet set.
-	lazyMap(&m.s).LoadOrStore(addr, &AccountEntry{})
+	lazyMap(&m.s).LoadOrStore(addr, newAccountEntry())
 	require.Nil(t, m.load(addr), "the latch is what load keys on")
 
 	m.WriteNonce(addr, Version{TxIndex: 0}, 7, true)
@@ -2674,7 +2674,7 @@ func TestWritesAlreadySeededRefusesASeedADroppedWritePutBack(t *testing.T) {
 	vm := NewVersionMap(seededSlotBAL(addr, slot))
 	vm.FlushWrites(storageWriteSet(addr, slot, 1, 9, ValueChanged), false)
 	vm.DropWrite(addr, StoragePath, slot, Version{TxIndex: 1, Incarnation: 2})
-	require.Equal(t, *uint256.NewInt(42), requireDoneCell(t, vm.load(addr).Storage[slot], 1, 2).Value)
+	require.Equal(t, *uint256.NewInt(42), requireDoneCell(t, mustLoadStorage(t, vm, addr, slot), 1, 2).Value)
 
 	require.False(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 3, 42, ValueChanged)))
 }
@@ -2717,7 +2717,7 @@ func TestDropWriteKeepsTheVersionOfASlotARunWroteEqually(t *testing.T) {
 	vm.FlushWrites(storageWriteSet(addr, slot, 1, 42, ValueCreated), false)
 
 	vm.DropWrite(addr, StoragePath, slot, Version{TxIndex: 1, Incarnation: 2})
-	requireDoneCell(t, vm.load(addr).Storage[slot], 1, 0)
+	requireDoneCell(t, mustLoadStorage(t, vm, addr, slot), 1, 0)
 }
 
 func TestWritesAlreadySeededKeepsTheSeedThroughValidation(t *testing.T) {

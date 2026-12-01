@@ -1389,6 +1389,15 @@ func flushCreateInTx3(t *testing.T, base StateReader, vm *VersionMap, x accounts
 	return create
 }
 
+func mustLoadStorage(t *testing.T, vm *VersionMap, addr accounts.Address, slot accounts.StorageKey) *cellStore[uint256.Int] {
+	t.Helper()
+	e := vm.load(addr)
+	require.NotNil(t, e)
+	cs, ok := e.Storage.Load(slot)
+	require.True(t, ok, "no storage cell store for slot")
+	return cs
+}
+
 func requireDoneCell[T any](t *testing.T, cells *cellStore[T], txIdx int, inc Incarnation) *WriteCell[T] {
 	t.Helper()
 	require.NotNil(t, cells)
