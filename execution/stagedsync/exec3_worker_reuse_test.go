@@ -119,6 +119,7 @@ func TestExecV3ReusedWorkersAfterAnInvalidBlock(t *testing.T) {
 	h.GasUsed++
 	r.block = valid.WithSeal(h)
 	require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
+	require.Nil(t, r.cfg.workers.parked.Load(), "an invalid block kept the executor")
 	workers := idleWorkers(r)
 	require.NotEmpty(t, workers)
 
@@ -147,6 +148,7 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, out.verdict, "a cancelled call gave a block verdict")
 	require.Positive(t, c.opens.Load(), "no pool worker ran before the cancel")
+	require.Nil(t, r.cfg.workers.parked.Load(), "a failed call kept the executor")
 	workers := idleWorkers(r)
 	require.NotEmpty(t, workers)
 

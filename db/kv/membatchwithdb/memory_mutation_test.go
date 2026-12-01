@@ -1474,38 +1474,75 @@ func TestHistoryDisabledFallsThrough(t *testing.T) {
 	}
 }
 
-func TestShareIntoIsolatesLaterWrites(t *testing.T) {
+func newShareOverlays(t *testing.T) (kv.TemporalRwTx, *membatchwithdb.MemoryMutation, *membatchwithdb.MemoryMutation) {
+	t.Helper()
 	_, tx := newTestTx(t)
 	src, err := membatchwithdb.NewMemoryBatch(tx)
 	require.NoError(t, err)
-	defer src.Close()
+	t.Cleanup(src.Close)
 	dst, err := membatchwithdb.NewMemoryBatch(tx)
 	require.NoError(t, err)
-	defer dst.Close()
+	t.Cleanup(dst.Close)
 	require.NoError(t, src.Put(kv.HeaderNumber, []byte("A"), []byte("a")))
-	require.NoError(t, src.ResetSequence(kv.EthTx, 7))
-
-	require.True(t, src.ShareInto(dst))
-	require.False(t, src.ShareInto(dst), "dst is no longer empty")
 	require.NoError(t, src.Put(kv.HeaderNumber, []byte("B"), []byte("b")))
-	require.NoError(t, dst.Put(kv.HeaderNumber, []byte("A"), []byte("dst")))
+	require.NoError(t, src.ResetSequence(kv.EthTx, 7))
+	return tx, src, dst
+}
 
-	v, err := dst.GetOne(kv.HeaderNumber, []byte("A"))
+func requireEntry(t *testing.T, tx kv.Getter, key string, want []byte) {
+	t.Helper()
+	v, err := tx.GetOne(kv.HeaderNumber, []byte(key))
 	require.NoError(t, err)
-	require.Equal(t, []byte("dst"), v)
-	v, err = dst.GetOne(kv.HeaderNumber, []byte("B"))
-	require.NoError(t, err)
-	require.Nil(t, v)
-	v, err = src.GetOne(kv.HeaderNumber, []byte("A"))
-	require.NoError(t, err)
-	require.Equal(t, []byte("a"), v)
+	require.Equal(t, want, v, "key %s", key)
+}
+
+func TestShareIntoGivesTheSourceEntriesAndSequences(t *testing.T) {
+	_, src, dst := newShareOverlays(t)
+	require.True(t, src.ShareInto(dst))
+	requireEntry(t, dst, "A", []byte("a"))
+	requireEntry(t, dst, "B", []byte("b"))
 	seq, err := dst.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), seq)
+}
 
-	other, err := membatchwithdb.NewMemoryBatch(tx)
-	require.NoError(t, err)
-	defer other.Close()
-	require.NoError(t, src.Delete(kv.HeaderNumber, []byte("B")))
-	require.False(t, src.ShareInto(other), "a source with deletions must use Flush")
+func TestShareIntoKeepsUnwindWritesOutOfTheSource(t *testing.T) {
+	_, src, dst := newShareOverlays(t)
+	require.True(t, src.ShareInto(dst))
+	require.NoError(t, dst.Delete(kv.HeaderNumber, []byte("A")))
+	require.NoError(t, dst.Put(kv.HeaderNumber, []byte("B"), []byte("unwound")))
+	requireEntry(t, dst, "A", nil)
+	requireEntry(t, src, "A", []byte("a"))
+	requireEntry(t, src, "B", []byte("b"))
+}
+
+func TestShareIntoKeepsLaterInsertsOutOfTheDestination(t *testing.T) {
+	_, src, dst := newShareOverlays(t)
+	require.True(t, src.ShareInto(dst))
+	require.NoError(t, src.Put(kv.HeaderNumber, []byte("A"), []byte("fork")))
+	require.NoError(t, src.Put(kv.HeaderNumber, []byte("C"), []byte("c")))
+	requireEntry(t, dst, "A", []byte("a"))
+	requireEntry(t, dst, "C", nil)
+}
+
+func TestShareIntoRefusesANonEmptyDestination(t *testing.T) {
+	_, src, dst := newShareOverlays(t)
+	require.NoError(t, dst.Put(kv.HeaderNumber, []byte("D"), []byte("d")))
+	require.False(t, src.ShareInto(dst))
+	requireEntry(t, dst, "D", []byte("d"))
+	requireEntry(t, dst, "A", nil)
+}
+
+func TestShareIntoFallsBackToFlushOnDeletions(t *testing.T) {
+	tx, src, dst := newShareOverlays(t)
+	require.NoError(t, tx.Put(kv.HeaderNumber, []byte("K"), []byte("db")))
+	require.NoError(t, src.Delete(kv.HeaderNumber, []byte("K")))
+	require.False(t, src.ShareInto(dst), "a source with deletions must use Flush")
+	require.NoError(t, src.Flush(t.Context(), dst))
+	requireEntry(t, dst, "K", nil)
+	requireEntry(t, dst, "A", []byte("a"))
+
+	_, src2, dst2 := newShareOverlays(t)
+	require.NoError(t, dst2.Delete(kv.HeaderNumber, []byte("E")))
+	require.False(t, src2.ShareInto(dst2), "a destination with deletions must use Flush")
 }
