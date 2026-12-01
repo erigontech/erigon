@@ -3,8 +3,6 @@ package enr
 import (
 	"testing"
 
-	"github.com/erigontech/erigon/execution/rlp"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,26 +46,4 @@ func TestManifestToleratesATrailingGap(t *testing.T) {
 	require.NoError(t, r.Load(&back))
 	assert.Equal(t, uint64(10), back.AuthoritativeBlocks)
 	assert.Equal(t, uint64(0), back.MinStep)
-}
-
-// The record is 300 bytes and the SCID entry now takes 38 of them. Dropping
-// the V1 info-hash and the content-UCAN hash is what pays for that, so the
-// saving is worth holding onto.
-func TestManifestIsSmallerThanTheEntryItReplaces(t *testing.T) {
-	manifest, err := rlp.EncodeToBytes(Manifest{
-		AuthoritativeBlocks: 1 << 40, KnownBlocks: 1 << 40, InfoHash: [20]byte{1},
-		DomainSteps: 1 << 20, MergeDepth: 64, MinStep: 4096,
-	})
-	require.NoError(t, err)
-
-	chainToml, err := rlp.EncodeToBytes(ChainToml{
-		AuthoritativeBlocks: 1 << 40, KnownBlocks: 1 << 40, InfoHash: [20]byte{1},
-		DomainSteps: 1 << 20, MergeDepth: 64,
-		ContentUCANHash: [20]byte{2}, V2InfoHash: [20]byte{3}, MinStep: 4096,
-	})
-	require.NoError(t, err)
-
-	saved := (len(chainToml) + len("chain-toml")) - (len(manifest) + len("manifest"))
-	require.GreaterOrEqual(t, saved, 38,
-		"the saving has to cover the scid entry it pays for")
 }

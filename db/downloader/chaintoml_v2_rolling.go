@@ -676,7 +676,7 @@ func (r *RollingV2Publisher) Publish(
 	ctx context.Context,
 	inv *snapshotinv.Inventory,
 	authoritativeBlocks uint64,
-	enrUpdater func(enr.ChainToml),
+	enrUpdater func(enr.Manifest),
 ) (metainfo.Hash, error) {
 	if inv == nil {
 		return metainfo.Hash{}, fmt.Errorf("RollingV2Publisher.Publish: nil inventory")
@@ -840,11 +840,11 @@ func (r *RollingV2Publisher) Publish(
 	// was just written (don't seed unattested content) and aborts the
 	// publish for this generation; the caller logs at Warn and the node
 	// continues running.
-	// contentUCANHash is the info-hash of the Content UCAN torrent. It
-	// is stamped into the ENR (ChainToml.ContentUCANHash) so a consumer
-	// can fetch the Content UCAN by hash to run the verification chain.
-	// Stays zero when no content minter is wired.
-	var contentUCANHash metainfo.Hash
+	// The Content UCAN is for a consumer holding these bytes with no live
+	// identity vouching for them — a webseed, a stranger in the swarm, an
+	// archive. On the live path the peer is authenticated as its identity,
+	// so nothing fetches this by hash and none is advertised; it is found
+	// by name beside the generation it attests.
 	if r.contentMinter != nil {
 		cucanName := ChainV2ContentUCANFileName(enrFP, genID)
 		cucanPath := filepath.Join(r.snapDir, cucanName)
@@ -882,13 +882,11 @@ func (r *RollingV2Publisher) Publish(
 			_ = dir.RemoveFile(cucanPath)
 			return metainfo.Hash{}, fmt.Errorf("build %s.torrent: %w", cucanName, berr)
 		}
-		cucanSpec, lerr := r.torrentFS.LoadByName(cucanName + ".torrent")
-		if lerr != nil {
+		if _, lerr := r.torrentFS.LoadByName(cucanName + ".torrent"); lerr != nil {
 			_ = dir.RemoveFile(path)
 			_ = dir.RemoveFile(cucanPath)
 			return metainfo.Hash{}, fmt.Errorf("load %s.torrent: %w", cucanName, lerr)
 		}
-		contentUCANHash = cucanSpec.InfoHash
 		if r.downloader != nil {
 			if aerr := r.downloader.AddNewSeedableFile(ctx, cucanName); aerr != nil {
 				_ = dir.RemoveFile(path)
@@ -914,17 +912,12 @@ func (r *RollingV2Publisher) Publish(
 
 	if enrUpdater != nil {
 		domainSteps, mergeDepth, minStep := ComputeENRFields(manifest)
-		// V2InfoHash mirrors InfoHash so v2-capable consumers can prefer
-		// the typed manifest. InfoHash stays populated for back-compat
-		// with consumers that only know the legacy field.
-		enrUpdater(enr.ChainToml{
+		enrUpdater(enr.Manifest{
 			AuthoritativeBlocks: authoritativeBlocks,
 			KnownBlocks:         authoritativeBlocks,
 			InfoHash:            spec.InfoHash,
 			DomainSteps:         domainSteps,
 			MergeDepth:          mergeDepth,
-			ContentUCANHash:     contentUCANHash,
-			V2InfoHash:          spec.InfoHash,
 			MinStep:             minStep,
 		})
 	}

@@ -154,7 +154,7 @@ func TestP2P_Swarm_CompleteArchive(t *testing.T) {
 	for _, s := range seeders {
 		v2 := s.PublishV2Manifest()
 		_, btPort := s.LocalTorrentAddr()
-		s.SetDevP2PENREntry(enr.ChainToml{
+		s.SetDevP2PENREntry(enr.Manifest{
 			InfoHash:    v2,
 			DomainSteps: 512,
 			MergeDepth:  512,

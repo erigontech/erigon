@@ -129,7 +129,7 @@ type Downloader struct {
 
 	// enrUpdater is an optional callback to advertise chain.toml info-hash via discv5 ENR.
 	// Set via SetENRUpdater after P2P is available.
-	enrUpdater func(enr.ChainToml)
+	enrUpdater func(enr.Manifest)
 
 	// inventory is an optional reference to the storage component's
 	// inventory. When set, PublishLocalChainToml also emits the V2
@@ -144,14 +144,14 @@ type Downloader struct {
 	// inside PublishChainToml doesn't leave the ENR pointing at V1.
 	lastV2InfoHash [20]byte
 
-	// lastEmittedENRChainToml caches the exact enr.ChainToml struct
+	// lastEmittedENRManifest caches the exact enr.Manifest struct
 	// most recently passed to enrUpdater by a successful V2 publish.
 	// The defensive re-assert path in publishLocalChainTomlInner uses
 	// this to re-emit verbatim rather than reconstructing a bare
 	// struct that would drop ContentUCANHash, DomainSteps, and
 	// MergeDepth — exactly what caused the leg-M 2026-08-10 UCAN gate
 	// failure (peer ENR carries no Content UCAN hash).
-	lastEmittedENRChainToml enr.ChainToml
+	lastEmittedENRManifest enr.Manifest
 
 	// lastServableCount is the torrent count the last advertisement was
 	// built from; growth past it means there is more to say.
@@ -697,21 +697,21 @@ func (d *Downloader) snapDir() string { return d.cfg.Dirs.Snap }
 // SetENRUpdater sets the callback used to advertise chain.toml info-hash via discv5 ENR.
 // Should be called after P2P servers are available. The stored updater
 // is a shim that caches the last-emitted ChainToml struct in
-// d.lastEmittedENRChainToml before invoking the caller's fn — the
+// d.lastEmittedENRManifest before invoking the caller's fn — the
 // defensive re-assert path in publishLocalChainTomlInner reads that
 // cache to re-emit verbatim rather than reconstructing a bare struct
 // that would drop ContentUCANHash / DomainSteps / MergeDepth.
 
-func (d *Downloader) SetENRUpdater(fn func(enr.ChainToml)) {
+func (d *Downloader) SetENRUpdater(fn func(enr.Manifest)) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if fn == nil {
 		d.enrUpdater = nil
 		return
 	}
-	d.enrUpdater = func(ct enr.ChainToml) {
+	d.enrUpdater = func(ct enr.Manifest) {
 		d.lock.Lock()
-		d.lastEmittedENRChainToml = ct
+		d.lastEmittedENRManifest = ct
 		d.lock.Unlock()
 		fn(ct)
 	}

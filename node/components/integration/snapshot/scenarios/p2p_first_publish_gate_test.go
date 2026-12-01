@@ -83,7 +83,7 @@ func TestP2P_FirstPublishGate(t *testing.T) {
 	require.NotEqual(t, [20]byte{}, v2Hash)
 
 	_, btPort := seeder.LocalTorrentAddr()
-	seeder.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2Hash, DomainSteps: 64, MergeDepth: 64})
+	seeder.SetDevP2PENREntry(enr.Manifest{InfoHash: v2Hash, DomainSteps: 64, MergeDepth: 64})
 	seeder.SetDevP2PENREntry(enr.BT(btPort))
 
 	gated.AddSeederPeer(seeder)

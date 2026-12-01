@@ -26,17 +26,14 @@
 package manifest_exchange
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -496,7 +493,7 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 	}
 	peerID := e.Peer.ID().String()
 
-	var ct enr.ChainToml
+	var ct enr.Manifest
 	if err := e.Peer.Record().Load(&ct); err != nil {
 		if p.log != nil {
 			p.log.Debug("[manifest_exchange] onPeerConnected: no chain-toml in ENR", "peer", peerID[:16], "err", err)
@@ -563,7 +560,7 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 
 	go func() {
 		defer p.fetchWG.Done()
-		p.fetchAndPublish(ctx, peerID, ct.InfoHash, ct.ContentUCANHash, claimedSCID, peerIP, uint16(btPort), peerPub)
+		p.fetchAndPublish(ctx, peerID, ct.InfoHash, claimedSCID, peerIP, uint16(btPort), peerPub)
 	}()
 }
 
@@ -602,7 +599,7 @@ func (p *Provider) onPeerDisconnected(e sentry.PeerDisconnected) {
 // publish PeerManifestReceived on success. Failures are warn-logged
 // and the peer is added to the in-memory blacklist for
 // trust.BlacklistDuration.
-func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash, contentUCANHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
+func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
 	defer p.clearInflight(peerID)
 
 	p.mu.Lock()
@@ -675,7 +672,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	switch {
 	case cfg != nil:
 		var ok bool
-		issuer, ok = p.gateOnUCAN(ctx, peerID, data, manifest, contentUCANHash, peerIP, peerPort, peerPub, cfg, state, now, logger)
+		issuer, ok = p.gateOnUCAN(ctx, peerID, manifest, peerIP, peerPort, peerPub, cfg, state, now, logger)
 		if !ok {
 			return
 		}
@@ -767,9 +764,7 @@ func writePeerManifestCache(cacheDir, peerID string, data []byte) error {
 func (p *Provider) gateOnUCAN(
 	ctx context.Context,
 	peerID string,
-	manifestBytes []byte,
 	manifest *downloader.ChainTomlV2,
-	contentUCANHash [20]byte,
 	peerIP net.IP,
 	peerPort uint16,
 	peerPub *ecdsa.PublicKey,
@@ -794,44 +789,8 @@ func (p *Provider) gateOnUCAN(
 	if peerPub == nil {
 		return reject("peer has no pubkey", "peer", peerID)
 	}
-	if contentUCANHash == ([20]byte{}) {
-		return reject("peer ENR carries no Content UCAN hash", "peer", peerID)
-	}
 
-	// 1-2. Fetch + decode + signature.
-	cuBytes, err := cfg.Fetcher.FetchPeerContentUCAN(ctx, peerID, contentUCANHash, peerIP, peerPort)
-	if err != nil {
-		return reject("fetch Content UCAN", "peer", peerID, "err", err)
-	}
-	cu, err := snapshotauth.Decode(cuBytes)
-	if err != nil {
-		return reject("decode Content UCAN", "peer", peerID, "err", err)
-	}
-	if err := cu.VerifySignature(); err != nil {
-		return reject("Content UCAN signature", "peer", peerID, "err", err)
-	}
-
-	// 3. Self-issued by this peer.
-	if !bytes.Equal(cu.Issuer, compressedFromECDSA(peerPub)) {
-		return reject("Content UCAN not issued by this peer", "peer", peerID)
-	}
-
-	// 4. Attests THESE manifest bytes.
-	sum := sha256.Sum256(manifestBytes)
-	wantCap := snapshotauth.ContentHashCapability(hex.EncodeToString(sum[:]))
-	if !containsCapability(cu.Capabilities, wantCap) {
-		return reject("Content UCAN does not attest this manifest", "peer", peerID)
-	}
-
-	// 5. Content UCAN time window.
-	if !delegationTimeValid(cu, now) {
-		return reject("Content UCAN outside its validity window", "peer", peerID)
-	}
-
-	// 6. Resolve + bind the Authority UCAN.
-	if len(cu.ParentHash) == 0 {
-		return reject("Content UCAN has no Authority parent", "peer", peerID)
-	}
+	// 1. The manifest names the Authority UCAN that vouches for it.
 	if manifest.AuthorityUCANHash == "" {
 		return reject("manifest carries no AuthorityUCANHash", "peer", peerID)
 	}
@@ -845,20 +804,16 @@ func (p *Provider) gateOnUCAN(
 	if err != nil {
 		return reject("fetch Authority UCAN", "peer", peerID, "err", err)
 	}
-	if !bytes.Equal(snapshotauth.HashOf(authBytes), cu.ParentHash) {
-		return reject("Authority UCAN does not match the Content UCAN's ParentHash", "peer", peerID)
-	}
 
 	// 7. Authority UCAN traces to a configured trust root.
-	res, err := cfg.Verifier.Verify(authBytes, cu.Issuer, cfg.RequiredCapabilities, now, nil)
+	res, err := cfg.Verifier.Verify(authBytes, compressedFromECDSA(peerPub), cfg.RequiredCapabilities, now, nil)
 	if err != nil {
 		return reject("Authority UCAN verification", "peer", peerID, "err", err)
 	}
 
-	// Trusted. Cache until the earlier of the two UCANs' expiries.
 	identity := voterIdentity(res)
-	state.markVerified(peerID, earliestExpiry(cu.Expires, res.Leaf.Expires), identity)
-	logger.Debug("[manifest_exchange] UCAN gate: peer trusted (two-UCAN chain)",
+	state.markVerified(peerID, expiryOf(res.Leaf.Expires), identity)
+	logger.Debug("[manifest_exchange] UCAN gate: peer trusted",
 		"peer", peerID, "root", res.MatchedRoot.SCID)
 	return identity, true
 }
@@ -875,42 +830,16 @@ func voterIdentity(res *snapshotauth.VerifyResult) []byte {
 	return res.Chain[0].Audience
 }
 
-// containsCapability reports whether caps includes want.
-func containsCapability(caps []string, want string) bool {
-	return slices.Contains(caps, want)
-}
-
-// delegationTimeValid reports whether now is within d's
-// [NotBefore, Expires] window. Zero NotBefore means effective
-// immediately; zero Expires means indefinite.
-func delegationTimeValid(d *snapshotauth.Delegation, now time.Time) bool {
-	unix := now.Unix()
-	if d.NotBefore != 0 && unix < d.NotBefore {
-		return false
-	}
-	if d.Expires != 0 && unix > d.Expires {
-		return false
-	}
-	return true
-}
-
 // earliestExpiry returns the earlier of two unix-second expiry
 // timestamps as a time.Time, treating 0 as "indefinite". When both are
 // indefinite the result is the zero time — markVerified reads that as
 // never-expires.
-func earliestExpiry(a, b int64) time.Time {
-	switch {
-	case a == 0 && b == 0:
+// expiryOf reads a UCAN's expiry; zero means it does not expire.
+func expiryOf(unix int64) time.Time {
+	if unix == 0 {
 		return time.Time{}
-	case a == 0:
-		return time.Unix(b, 0)
-	case b == 0:
-		return time.Unix(a, 0)
-	case a < b:
-		return time.Unix(a, 0)
-	default:
-		return time.Unix(b, 0)
 	}
+	return time.Unix(unix, 0)
 }
 
 // compressedFromECDSA returns the 33-byte compressed encoding of an

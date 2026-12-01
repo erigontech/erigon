@@ -111,9 +111,9 @@ func TestPublishChainTomlV2Roundtrip(t *testing.T) {
 	torrentFS := NewAtomicTorrentFS(snapDir)
 	inv := seedInventory(t)
 
-	var capturedENR enr.ChainToml
+	var capturedENR enr.Manifest
 	var enrCalls int
-	enrUpdater := func(ct enr.ChainToml) {
+	enrUpdater := func(ct enr.Manifest) {
 		capturedENR = ct
 		enrCalls++
 	}

@@ -651,7 +651,7 @@ func (d *Downloader) acquireChainToml(ctx context.Context, networkName string, n
 	// Count chain-toml entries and log details for debugging
 	var withChainToml int
 	for _, node := range allNodes {
-		var ct enr.ChainToml
+		var ct enr.Manifest
 		if err := node.Record().Load(&ct); err == nil {
 			withChainToml++
 			d.logger.Debug("[chaintoml] found chain-toml entry", "node", node.ID().TerminalString(), "authoritativeTx", ct.AuthoritativeBlocks, "knownTx", ct.KnownBlocks)

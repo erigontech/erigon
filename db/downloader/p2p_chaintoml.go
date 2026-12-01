@@ -81,7 +81,7 @@ func (r *ResolvingPeerNodeSource) AllNodes() []*enode.Node {
 
 // ChainTomlPeer pairs a chain-toml ENR entry with the node that advertised it.
 type ChainTomlPeer struct {
-	ChainToml enr.ChainToml
+	ChainToml enr.Manifest
 	Node      *enode.Node
 }
 
@@ -97,7 +97,7 @@ func DiscoverChainToml(nodes NodeSource) *ChainTomlPeer {
 	var best *ChainTomlPeer
 
 	for _, node := range nodes.AllNodes() {
-		var ct enr.ChainToml
+		var ct enr.Manifest
 		if err := node.Record().Load(&ct); err != nil {
 			continue // peer doesn't have chain-toml entry
 		}
@@ -120,11 +120,11 @@ func DiscoverChainToml(nodes NodeSource) *ChainTomlPeer {
 
 // DiscoverAllChainToml collects all "chain-toml" ENR entries from known peers.
 // Useful for future statistical trust (quorum agreement).
-func DiscoverAllChainToml(nodes NodeSource) []enr.ChainToml {
-	var results []enr.ChainToml
+func DiscoverAllChainToml(nodes NodeSource) []enr.Manifest {
+	var results []enr.Manifest
 
 	for _, node := range nodes.AllNodes() {
-		var ct enr.ChainToml
+		var ct enr.Manifest
 		if err := node.Record().Load(&ct); err != nil {
 			continue
 		}

@@ -124,7 +124,7 @@ func TestP2P_TwoNode_ChainTomlV2Exchange(t *testing.T) {
 	// ENR via real sentry LocalNode. Any peer connecting afterwards
 	// sees these in the handshake.
 	_, btPort := seeder.LocalTorrentAddr()
-	seeder.SetDevP2PENREntry(enr.ChainToml{
+	seeder.SetDevP2PENREntry(enr.Manifest{
 		AuthoritativeBlocks: 0,
 		KnownBlocks:         0,
 		InfoHash:            v2Hash,

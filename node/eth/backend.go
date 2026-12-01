@@ -1305,7 +1305,7 @@ func New(
 	// downloaded chain.toml.torrent in AddTorrentsFromDisk (see #20615).
 	if backend.components.Downloader.Downloader != nil && len(backend.sentryProvider.Servers) > 0 && backend.config.Snapshot.P2PManifest {
 		dl := backend.components.Downloader.Downloader
-		dl.SetENRUpdater(func(ct enr.ChainToml) {
+		dl.SetENRUpdater(func(ct enr.Manifest) {
 			// Resolve the torrent port at update time rather than capture-time:
 			// the torrent client may not be listening yet when the updater
 			// closure is built. Only set the "bt" ENR key if we have a valid

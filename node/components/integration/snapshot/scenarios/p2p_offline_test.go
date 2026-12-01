@@ -93,7 +93,7 @@ func TestP2P_OnePeerOffline_SurvivorCompletes(t *testing.T) {
 	// BT port. Leecher will reach A's and B's BT addresses separately
 	// even though the manifest is the same.
 	_, btPortA := seederA.LocalTorrentAddr()
-	seederA.SetDevP2PENREntry(enr.ChainToml{
+	seederA.SetDevP2PENREntry(enr.Manifest{
 		InfoHash:    v2HashA,
 		DomainSteps: toStep,
 		MergeDepth:  toStep,
@@ -101,7 +101,7 @@ func TestP2P_OnePeerOffline_SurvivorCompletes(t *testing.T) {
 	seederA.SetDevP2PENREntry(enr.BT(btPortA))
 
 	_, btPortB := seederB.LocalTorrentAddr()
-	seederB.SetDevP2PENREntry(enr.ChainToml{
+	seederB.SetDevP2PENREntry(enr.Manifest{
 		InfoHash:    v2HashB,
 		DomainSteps: toStep,
 		MergeDepth:  toStep,

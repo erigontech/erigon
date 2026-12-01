@@ -30,8 +30,8 @@ func TestTorrentPeerManager_AddAndRemove(t *testing.T) {
 	key2, _ := crypto.GenerateKey()
 
 	peerWithBT := makeNodeWithBT(t, key1, []byte{127, 0, 0, 1},
-		&enr.ChainToml{KnownBlocks: 100}, enr.BT(42069))
-	peerWithoutBT := makeTestNode(t, key2, &enr.ChainToml{KnownBlocks: 50})
+		&enr.Manifest{KnownBlocks: 100}, enr.BT(42069))
+	peerWithoutBT := makeTestNode(t, key2, &enr.Manifest{KnownBlocks: 50})
 
 	source := &mockNodeSource{nodes: []*enode.Node{peerWithBT, peerWithoutBT}}
 
@@ -79,7 +79,7 @@ func TestTorrentPeerManager_LateSetSelfIPUpgradesAddrs(t *testing.T) {
 	peerIP := []byte{198, 51, 100, 7} // a non-loopback IP
 	key, _ := crypto.GenerateKey()
 	peer := makeNodeWithBT(t, key, peerIP,
-		&enr.ChainToml{KnownBlocks: 100}, enr.BT(42069))
+		&enr.Manifest{KnownBlocks: 100}, enr.BT(42069))
 	source := &mockNodeSource{nodes: []*enode.Node{peer}}
 
 	m := NewTorrentPeerManager(client, func() NodeSource { return source }, log.New())

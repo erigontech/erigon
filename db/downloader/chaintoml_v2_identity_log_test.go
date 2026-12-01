@@ -65,7 +65,7 @@ func TestRollingV2Publisher_StampsTheIdentityLogHash(t *testing.T) {
 		return []byte(`[{"versionId":"one"}]`), nil
 	})
 
-	_, err := pub.Publish(context.Background(), rollingTestInventory(t, 0x70), 12345, func(enr.ChainToml) {})
+	_, err := pub.Publish(context.Background(), rollingTestInventory(t, 0x70), 12345, func(enr.Manifest) {})
 	require.NoError(t, err)
 
 	m := publishedManifest(t, snapDir)
@@ -90,7 +90,7 @@ func TestRollingV2Publisher_NoIdentityLogLeavesTheFieldEmpty(t *testing.T) {
 	require.NoError(t, err)
 	pub.SetENRFingerprint(testENRFP)
 
-	_, err = pub.Publish(context.Background(), rollingTestInventory(t, 0x70), 12345, func(enr.ChainToml) {})
+	_, err = pub.Publish(context.Background(), rollingTestInventory(t, 0x70), 12345, func(enr.Manifest) {})
 	require.NoError(t, err)
 	require.Empty(t, publishedManifest(t, snapDir).IdentityLogHash)
 }
@@ -105,11 +105,11 @@ func TestRollingV2Publisher_UnchangedLogKeepsItsInfoHash(t *testing.T) {
 	})
 	inv := rollingTestInventory(t, 0x70)
 
-	_, err := pub.Publish(context.Background(), inv, 12345, func(enr.ChainToml) {})
+	_, err := pub.Publish(context.Background(), inv, 12345, func(enr.Manifest) {})
 	require.NoError(t, err)
 	first := publishedManifest(t, snapDir).IdentityLogHash
 
-	_, err = pub.Publish(context.Background(), inv, 12346, func(enr.ChainToml) {})
+	_, err = pub.Publish(context.Background(), inv, 12346, func(enr.Manifest) {})
 	require.NoError(t, err)
 	require.Equal(t, first, publishedManifest(t, snapDir).IdentityLogHash)
 }
@@ -120,12 +120,12 @@ func TestRollingV2Publisher_AGrownLogGetsANewInfoHash(t *testing.T) {
 	pub := publisherWithLog(t, snapDir, func() ([]byte, error) { return []byte(entries), nil })
 	inv := rollingTestInventory(t, 0x70)
 
-	_, err := pub.Publish(context.Background(), inv, 12345, func(enr.ChainToml) {})
+	_, err := pub.Publish(context.Background(), inv, 12345, func(enr.Manifest) {})
 	require.NoError(t, err)
 	first := publishedManifest(t, snapDir).IdentityLogHash
 
 	entries = `[{"versionId":"one"},{"versionId":"two"}]`
-	_, err = pub.Publish(context.Background(), inv, 12346, func(enr.ChainToml) {})
+	_, err = pub.Publish(context.Background(), inv, 12346, func(enr.Manifest) {})
 	require.NoError(t, err)
 	require.NotEqual(t, first, publishedManifest(t, snapDir).IdentityLogHash)
 }

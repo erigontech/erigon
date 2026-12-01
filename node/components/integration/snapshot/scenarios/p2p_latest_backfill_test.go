@@ -137,7 +137,7 @@ func TestP2P_LatestDownloadBackfill(t *testing.T) {
 
 	v2 := seeder.PublishV2Manifest()
 	_, btPort := seeder.LocalTorrentAddr()
-	seeder.SetDevP2PENREntry(enr.ChainToml{
+	seeder.SetDevP2PENREntry(enr.Manifest{
 		InfoHash:    v2,
 		DomainSteps: 768,
 		MergeDepth:  768,

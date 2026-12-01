@@ -134,7 +134,7 @@ func describe(label string, n *enode.Node) {
 		n.IPAddr(), mustEndpointTCP(n), mustEndpointUDP(n),
 		n.Record().Size())
 
-	var ct enr.ChainToml
+	var ct enr.Manifest
 	if err := n.Record().Load(&ct); err != nil {
 		fmt.Printf("%s: chain-toml entry: NOT PRESENT (%v)\n", label, err)
 	} else {

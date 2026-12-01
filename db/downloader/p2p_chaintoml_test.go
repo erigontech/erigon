@@ -21,7 +21,7 @@ func (m *mockNodeSource) AllNodes() []*enode.Node {
 	return m.nodes
 }
 
-func makeTestNode(t *testing.T, key *ecdsa.PrivateKey, ct *enr.ChainToml) *enode.Node {
+func makeTestNode(t *testing.T, key *ecdsa.PrivateKey, ct *enr.Manifest) *enode.Node {
 	t.Helper()
 	var r enr.Record
 	if ct != nil {
@@ -50,7 +50,7 @@ func TestDiscoverChainToml_NoPeersWithEntry(t *testing.T) {
 
 func TestDiscoverChainToml_SinglePeer(t *testing.T) {
 	key, _ := crypto.GenerateKey()
-	ct := &enr.ChainToml{
+	ct := &enr.Manifest{
 		KnownBlocks: 100,
 		InfoHash:    [20]byte{1, 2, 3},
 	}
@@ -71,9 +71,9 @@ func TestDiscoverChainToml_PicksHighestKnownBlocks(t *testing.T) {
 
 	src := &mockNodeSource{
 		nodes: []*enode.Node{
-			makeTestNode(t, key1, &enr.ChainToml{KnownBlocks: 50, InfoHash: [20]byte{1}}),
-			makeTestNode(t, key2, &enr.ChainToml{KnownBlocks: 200, InfoHash: [20]byte{2}}),
-			makeTestNode(t, key3, &enr.ChainToml{KnownBlocks: 100, InfoHash: [20]byte{3}}),
+			makeTestNode(t, key1, &enr.Manifest{KnownBlocks: 50, InfoHash: [20]byte{1}}),
+			makeTestNode(t, key2, &enr.Manifest{KnownBlocks: 200, InfoHash: [20]byte{2}}),
+			makeTestNode(t, key3, &enr.Manifest{KnownBlocks: 100, InfoHash: [20]byte{3}}),
 		},
 	}
 
@@ -91,7 +91,7 @@ func TestDiscoverChainToml_MixedPeers(t *testing.T) {
 	src := &mockNodeSource{
 		nodes: []*enode.Node{
 			makeTestNode(t, key1, nil), // no chain-toml
-			makeTestNode(t, key2, &enr.ChainToml{KnownBlocks: 42, InfoHash: [20]byte{0xab}}),
+			makeTestNode(t, key2, &enr.Manifest{KnownBlocks: 42, InfoHash: [20]byte{0xab}}),
 			makeTestNode(t, key3, nil), // no chain-toml
 		},
 	}
@@ -103,7 +103,7 @@ func TestDiscoverChainToml_MixedPeers(t *testing.T) {
 
 func TestDiscoverChainToml_ReturnsNode(t *testing.T) {
 	key, _ := crypto.GenerateKey()
-	ct := &enr.ChainToml{KnownBlocks: 42, InfoHash: [20]byte{0xab}}
+	ct := &enr.Manifest{KnownBlocks: 42, InfoHash: [20]byte{0xab}}
 	node := makeTestNode(t, key, ct)
 	src := &mockNodeSource{nodes: []*enode.Node{node}}
 
@@ -115,7 +115,7 @@ func TestDiscoverChainToml_ReturnsNode(t *testing.T) {
 func TestDiscoverChainToml_WithBTPort(t *testing.T) {
 	key, _ := crypto.GenerateKey()
 	var r enr.Record
-	r.Set(enr.ChainToml{KnownBlocks: 100, InfoHash: [20]byte{1}})
+	r.Set(enr.Manifest{KnownBlocks: 100, InfoHash: [20]byte{1}})
 	r.Set(enr.BT(42069))
 	require.NoError(t, enode.SignV4(&r, key))
 	node, err := enode.New(enode.ValidSchemes, &r)
@@ -138,9 +138,9 @@ func TestDiscoverAllChainToml(t *testing.T) {
 
 	src := &mockNodeSource{
 		nodes: []*enode.Node{
-			makeTestNode(t, key1, &enr.ChainToml{KnownBlocks: 10}),
+			makeTestNode(t, key1, &enr.Manifest{KnownBlocks: 10}),
 			makeTestNode(t, key2, nil), // no entry
-			makeTestNode(t, key3, &enr.ChainToml{KnownBlocks: 20}),
+			makeTestNode(t, key3, &enr.Manifest{KnownBlocks: 20}),
 		},
 	}
 

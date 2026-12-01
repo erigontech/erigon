@@ -48,7 +48,7 @@ type AutoPublishOpts struct {
 	// ENRUpdater is called with the new V2 info-hash after each
 	// publish. Pass nil to skip ENR updates (useful in tests that
 	// drive the ENR another way).
-	ENRUpdater func(enr.ChainToml)
+	ENRUpdater func(enr.Manifest)
 
 	// AuthoritativeBlocks passes through to the rolling publisher.
 	// Zero is fine when not exercising block-coverage advertisement.

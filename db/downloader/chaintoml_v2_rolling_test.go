@@ -409,8 +409,8 @@ func TestRollingV2Publisher_ENRUpdaterFires(t *testing.T) {
 	inv := rollingTestInventory(t, 0x60)
 
 	var calls int
-	var lastCT enr.ChainToml
-	enrUpdater := func(ct enr.ChainToml) {
+	var lastCT enr.Manifest
+	enrUpdater := func(ct enr.Manifest) {
 		calls++
 		lastCT = ct
 	}
@@ -420,19 +420,18 @@ func TestRollingV2Publisher_ENRUpdaterFires(t *testing.T) {
 	require.Equal(t, [20]byte(hash), lastCT.InfoHash)
 	require.Equal(t, uint64(12345), lastCT.AuthoritativeBlocks)
 	require.Equal(t, uint64(12345), lastCT.KnownBlocks)
-	require.Equal(t, [20]byte{}, lastCT.ContentUCANHash,
-		"no content minter wired → ENR carries no Content UCAN hash")
 
 	// Nil updater: tolerated.
 	_, err = pub.Publish(context.Background(), inv, 0, nil)
 	require.NoError(t, err)
 }
 
-// TestRollingV2Publisher_ENRUpdaterStampsContentUCANHash confirms that
-// when a content minter IS wired, Publish builds the Content UCAN
-// torrent and stamps its non-zero info-hash into the ENR — the
-// counterpart to ENRUpdaterFires, which only covers the no-minter case.
-func TestRollingV2Publisher_ENRUpdaterStampsContentUCANHash(t *testing.T) {
+// The Content UCAN is still minted, written and seeded — it is what attests
+// these bytes to a consumer holding them with no live identity vouching: a
+// webseed, a stranger in the swarm, an archive. It is no longer advertised.
+// The record has no room, and on the live path the peer is authenticated as
+// its identity, so the sidecar is found by name beside the generation.
+func TestRollingV2Publisher_MintsTheContentUCANWithoutAdvertisingIt(t *testing.T) {
 	snapDir := t.TempDir()
 	pub, err := NewRollingV2Publisher(snapDir, NewAtomicTorrentFS(snapDir), nil)
 	require.NoError(t, err)
@@ -446,15 +445,18 @@ func TestRollingV2Publisher_ENRUpdaterStampsContentUCANHash(t *testing.T) {
 
 	inv := rollingTestInventory(t, 0x70)
 
-	var lastCT enr.ChainToml
-	hash, err := pub.Publish(context.Background(), inv, 12345, func(ct enr.ChainToml) {
+	var lastCT enr.Manifest
+	hash, err := pub.Publish(context.Background(), inv, 12345, func(ct enr.Manifest) {
 		lastCT = ct
 	})
 	require.NoError(t, err)
-	require.Equal(t, [20]byte(hash), lastCT.InfoHash)
-	require.NotEqual(t, [20]byte{}, lastCT.ContentUCANHash,
-		"content minter wired → ENR carries the Content UCAN info-hash")
+	require.Equal(t, [20]byte(hash), lastCT.InfoHash, "the record points at the manifest and nothing else")
 	require.NotEmpty(t, mintedOver, "minter receives the manifest TOML bytes")
+
+	genID, ok := pub.LatestGenID()
+	require.True(t, ok)
+	require.FileExists(t, filepath.Join(snapDir, ChainV2ContentUCANFileName(testENRFP, genID)),
+		"the attestation is still written beside the generation it attests")
 }
 
 // TestParseChainTomlV2FileName covers the predicate's accept / reject

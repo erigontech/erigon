@@ -234,7 +234,7 @@ func TestP2P_Swarm_StaggeredEntry(t *testing.T) {
 		// Initial publish + ENR set (auto-publisher takes over from here).
 		v2 := node.PublishV2Manifest()
 		_, btPort := node.LocalTorrentAddr()
-		node.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2})
+		node.SetDevP2PENREntry(enr.Manifest{InfoHash: v2})
 		node.SetDevP2PENREntry(enr.BT(btPort))
 		// Auto-publish is reliable now thanks to the rolling V2
 		// publisher: previous N chain.v2.<seq>.toml generations stay
@@ -254,7 +254,7 @@ func TestP2P_Swarm_StaggeredEntry(t *testing.T) {
 			ev := connectionEvent{when: time.Since(testStart), fromIdx: -1}
 			if e.Peer != nil {
 				ev.peerID = e.Peer.ID().String()
-				var ct enr.ChainToml
+				var ct enr.Manifest
 				if err := e.Peer.Record().Load(&ct); err == nil && ct.InfoHash != [20]byte{} {
 					ev.hasV2 = true
 				}

@@ -84,7 +84,7 @@ func TestP2P_SoakChurn(t *testing.T) {
 
 		v2 := s.PublishV2Manifest()
 		_, btPort := s.LocalTorrentAddr()
-		s.SetDevP2PENREntry(enr.ChainToml{
+		s.SetDevP2PENREntry(enr.Manifest{
 			InfoHash:    v2,
 			DomainSteps: toStep,
 			MergeDepth:  toStep,

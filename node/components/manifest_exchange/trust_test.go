@@ -70,9 +70,6 @@ func (m *mockSidecarFetcher) FetchPeerUCAN(_ context.Context, _ string, infoHash
 	return bytes, nil
 }
 
-// FetchPeerContentUCAN resolves from the same registry as FetchPeerUCAN
-// — both are "fetch bytes by info-hash"; the test registers the
-// Authority and Content UCANs under distinct fake hashes.
 func (m *mockSidecarFetcher) FetchPeerIdentityLog(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -80,17 +77,6 @@ func (m *mockSidecarFetcher) FetchPeerIdentityLog(_ context.Context, _ string, i
 	bytes, ok := m.sources[infoHash]
 	if !ok {
 		return nil, fmt.Errorf("identity log hash %x not registered", infoHash)
-	}
-	return bytes, nil
-}
-
-func (m *mockSidecarFetcher) FetchPeerContentUCAN(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.calls++
-	bytes, ok := m.sources[infoHash]
-	if !ok {
-		return nil, fmt.Errorf("Content UCAN hash %x not registered", infoHash)
 	}
 	return bytes, nil
 }
@@ -137,7 +123,7 @@ func (h *trustHarness) issueDelegation(t *testing.T, audienceKey *ecdsa.PrivateK
 }
 
 // makeSignedPeer constructs an enode.Node signed by peerKey.
-func makeSignedPeer(t *testing.T, peerKey *ecdsa.PrivateKey, ct enr.ChainToml) *enode.Node {
+func makeSignedPeer(t *testing.T, peerKey *ecdsa.PrivateKey, ct enr.Manifest) *enode.Node {
 	t.Helper()
 	var r enr.Record
 	r.Set(ct)
@@ -254,37 +240,21 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig)) *trustEnv {
 	return &trustEnv{env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir}
 }
 
-// seedPair builds a full two-UCAN generation for peerKey: an Authority
-// UCAN (root→peer, granting caps), a V2 manifest that references it,
-// and a Content UCAN minted over the V2 bytes and parented to the
-// Authority UCAN. All three are registered with the mock fetchers
-// under deterministic fake hashes — the test exercises the gate logic,
-// not real torrent infohash computation. Returns the V2 info-hash and
-// the Content UCAN info-hash to wire into the peer's ENR chain-toml
-// entry (InfoHash and ContentUCANHash respectively).
-func (te *trustEnv) seedPair(t *testing.T, peerKey *ecdsa.PrivateKey, caps []string) (v2Hash, contentUCANHash [20]byte) {
+// seedAuthority builds a generation for peerKey: an Authority UCAN from the
+// trust root, and a V2 manifest naming it by info-hash. Returns the manifest
+// hash, which is what the peer's record advertises.
+func (te *trustEnv) seedAuthority(t *testing.T, peerKey *ecdsa.PrivateKey, caps []string) (v2Hash [20]byte) {
 	t.Helper()
 	tag := fmt.Sprintf("%x", peerKey.PublicKey.X.Bytes()[:4])
 
-	// Authority UCAN: the trust root delegates to the peer.
 	authBytes := te.harness.issueDelegation(t, peerKey, caps)
 	authHash := fakeHash("auth-" + tag)
 	te.ucanFetcher.register(authHash, authBytes)
 
-	// V2 manifest referencing the Authority UCAN by info-hash.
 	v2Path := writeV2WithAuthorityUCANHash(t, te.dir, "v2-"+tag+".toml", hex.EncodeToString(authHash[:]))
-	v2Bytes, err := os.ReadFile(v2Path)
-	require.NoError(t, err)
 	v2Hash = fakeHash("v2-" + tag)
 	te.fetcher.register(v2Hash, v2Path)
-
-	// Content UCAN: the peer self-issues it, attesting the V2 bytes,
-	// parented to the Authority UCAN.
-	cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, peerKey, authBytes, time.Now())
-	require.NoError(t, err)
-	contentUCANHash = fakeHash("content-" + tag)
-	te.ucanFetcher.register(contentUCANHash, cuBytes)
-	return v2Hash, contentUCANHash
+	return v2Hash
 }
 
 func TestUCANGate_NilTrustPreservesOldBehaviour(t *testing.T) {
@@ -295,24 +265,28 @@ func TestUCANGate_NilTrustPreservesOldBehaviour(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, t.TempDir(), makeInventory(t))
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{InfoHash: hash})
+	peer := makePeerNode(t, &enr.Manifest{InfoHash: hash})
 	e.sentry.PublishPeerConnected(peer)
 
 	waitFor(t, func() bool { return e.receivedCount() == 1 },
 		2*time.Second, "PeerManifestReceived published with no trust gate")
 }
 
+// The peer presents an Authority UCAN and nothing else. The manifest arrives
+// from a torrent named by the peer's own signed record, and devp2p proved the
+// peer holds that key, so a second self-issued attestation over the same
+// bytes adds nothing the live path does not already have.
 func TestUCANGate_ValidUCANIsAccepted(t *testing.T) {
 	te := newTrustEnv(t, nil)
 
 	peerKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	v2Hash, cuHash := te.seedPair(t, peerKey, []string{
+	v2Hash := te.seedAuthority(t, peerKey, []string{
 		string(snapshotauth.CapAdvertise),
 		string(snapshotauth.CapServe),
 	})
 
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 	te.sentry.PublishPeerConnected(peer)
 
 	waitFor(t, func() bool { return te.receivedCount() == 1 },
@@ -360,7 +334,7 @@ func TestUCANGate_InvalidUCANIsRejectedAndPeerBlacklisted(t *testing.T) {
 	cuHash := fakeHash("rogue-content")
 	te.ucanFetcher.register(cuHash, cuBytes)
 
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 	te.sentry.PublishPeerConnected(peer)
 	te.bus.WaitAsync()
 
@@ -397,7 +371,7 @@ func TestUCANGate_MissingAuthorityUCANHashRejects(t *testing.T) {
 	cuHash := fakeHash("no-auth-content")
 	te.ucanFetcher.register(cuHash, cuBytes)
 
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 	te.sentry.PublishPeerConnected(peer)
 	te.bus.WaitAsync()
 
@@ -405,39 +379,17 @@ func TestUCANGate_MissingAuthorityUCANHashRejects(t *testing.T) {
 		"manifest with no AuthorityUCANHash must be rejected when trust is configured")
 }
 
-// TestUCANGate_MissingContentUCANRejects pins that a peer whose ENR
-// carries no ContentUCANHash is rejected — the two-UCAN gate requires
-// the Content UCAN, fetched by that hash, as its first step.
-func TestUCANGate_MissingContentUCANRejects(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	v2Hash, _ := te.seedPair(t, peerKey, []string{
-		string(snapshotauth.CapAdvertise),
-		string(snapshotauth.CapServe),
-	})
-
-	// ENR carries the V2 info-hash but no ContentUCANHash.
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash})
-	te.sentry.PublishPeerConnected(peer)
-	te.bus.WaitAsync()
-
-	require.Equal(t, 0, te.receivedCount(),
-		"peer advertising no Content UCAN must be rejected when trust is configured")
-}
-
 func TestUCANGate_CachedTrustSkipsReverify(t *testing.T) {
 	te := newTrustEnv(t, nil)
 
 	peerKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	v2Hash, cuHash := te.seedPair(t, peerKey, []string{
+	v2Hash := te.seedAuthority(t, peerKey, []string{
 		string(snapshotauth.CapAdvertise),
 		string(snapshotauth.CapServe),
 	})
 
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 
 	te.sentry.PublishPeerConnected(peer)
 	waitFor(t, func() bool { return te.receivedCount() == 1 },
@@ -464,7 +416,7 @@ var gateCaps = []string{
 
 // seedAuthAndV2 registers an Authority UCAN (root→peer, granting caps)
 // and a V2 manifest that references it, returning the V2 info-hash plus
-// the Authority and V2 bytes. Unlike seedPair it does NOT mint a
+// the Authority and V2 bytes. Unlike seedAuthority it does NOT mint a
 // Content UCAN — the negative tests below each supply a deliberately
 // broken one.
 func (te *trustEnv) seedAuthAndV2(t *testing.T, peerKey *ecdsa.PrivateKey, caps []string, tag string) (v2Hash [20]byte, authBytes, v2Bytes []byte) {
@@ -487,41 +439,11 @@ func (te *trustEnv) connectWithContentUCAN(t *testing.T, peerKey *ecdsa.PrivateK
 	t.Helper()
 	cuHash := fakeHash("content-" + tag)
 	te.ucanFetcher.register(cuHash, cuBytes)
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 	te.sentry.PublishPeerConnected(peer)
 	te.bus.WaitAsync()
 }
 
-// TestUCANGate_ContentUCANBadSignatureRejects: a Content UCAN whose
-// signature does not verify against its embedded issuer must be
-// rejected.
-func TestUCANGate_ContentUCANBadSignatureRejects(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	v2Hash, authBytes, v2Bytes := te.seedAuthAndV2(t, peerKey, gateCaps, "badsig")
-
-	// Mint a valid Content UCAN, then corrupt its signature so it no
-	// longer verifies against the (still-correct) issuer pubkey.
-	cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, peerKey, authBytes, time.Now())
-	require.NoError(t, err)
-	cu, err := snapshotauth.Decode(cuBytes)
-	require.NoError(t, err)
-	cu.Signature[10] ^= 0xff
-	tampered, err := cu.Encode()
-	require.NoError(t, err)
-
-	te.connectWithContentUCAN(t, peerKey, v2Hash, tampered, "badsig")
-	require.Equal(t, 0, te.receivedCount(),
-		"Content UCAN with a bad signature must be rejected")
-}
-
-// TestUCANGate_ContentUCANNotSelfIssuedRejects: a Content UCAN issued
-// by a key other than the connecting peer — a replay of some other
-// operator's attestation — must be rejected even though its own
-// signature is valid.
 func TestUCANGate_ContentUCANNotSelfIssuedRejects(t *testing.T) {
 	te := newTrustEnv(t, nil)
 
@@ -541,29 +463,6 @@ func TestUCANGate_ContentUCANNotSelfIssuedRejects(t *testing.T) {
 		"Content UCAN not self-issued by the connecting peer must be rejected")
 }
 
-// TestUCANGate_ContentUCANWrongManifestRejects: a Content UCAN whose
-// content-hash capability attests a different manifest than the one
-// fetched must be rejected — the core anti-tamper check.
-func TestUCANGate_ContentUCANWrongManifestRejects(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	v2Hash, authBytes, _ := te.seedAuthAndV2(t, peerKey, gateCaps, "wrongman")
-
-	// Content UCAN minted over unrelated bytes — its chain.v2:hash:<H>
-	// capability will not match sha256(fetched manifest).
-	cuBytes, err := snapshotauth.MintContentUCAN([]byte("a different manifest"), peerKey, authBytes, time.Now())
-	require.NoError(t, err)
-
-	te.connectWithContentUCAN(t, peerKey, v2Hash, cuBytes, "wrongman")
-	require.Equal(t, 0, te.receivedCount(),
-		"Content UCAN attesting a different manifest must be rejected")
-}
-
-// TestUCANGate_ContentUCANOutsideValidityRejects: a Content UCAN that
-// is expired, or not yet valid, must be rejected.
 func TestUCANGate_ContentUCANOutsideValidityRejects(t *testing.T) {
 	for name, mintAt := range map[string]time.Time{
 		"expired":       time.Now().Add(-2 * snapshotauth.ContentUCANValidity),
@@ -586,31 +485,6 @@ func TestUCANGate_ContentUCANOutsideValidityRejects(t *testing.T) {
 	}
 }
 
-// TestUCANGate_AuthorityParentMismatchRejects: a Content UCAN parented
-// to a different Authority UCAN than the one the manifest's
-// AuthorityUCANHash resolves to must be rejected — the ParentHash bind
-// is what stops a valid Content UCAN being re-pointed at an unrelated
-// authority.
-func TestUCANGate_AuthorityParentMismatchRejects(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	// The manifest references Authority UCAN A (advertise+serve).
-	v2Hash, _, v2Bytes := te.seedAuthAndV2(t, peerKey, gateCaps, "parent")
-
-	// The Content UCAN is parented to a DIFFERENT Authority UCAN B
-	// (advertise-only → distinct bytes → distinct hash).
-	authBytesB := te.harness.issueDelegation(t, peerKey, []string{string(snapshotauth.CapAdvertise)})
-	cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, peerKey, authBytesB, time.Now())
-	require.NoError(t, err)
-
-	te.connectWithContentUCAN(t, peerKey, v2Hash, cuBytes, "parent")
-	require.Equal(t, 0, te.receivedCount(),
-		"Content UCAN parented to an Authority other than the manifest's must be rejected")
-}
-
 func TestUCANGate_ReverifyOnReconnectEvictsCache(t *testing.T) {
 	te := newTrustEnv(t, func(c *TrustConfig) {
 		c.ReverifyOnReconnect = true
@@ -618,12 +492,12 @@ func TestUCANGate_ReverifyOnReconnectEvictsCache(t *testing.T) {
 
 	peerKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	v2Hash, cuHash := te.seedPair(t, peerKey, []string{
+	v2Hash := te.seedAuthority(t, peerKey, []string{
 		string(snapshotauth.CapAdvertise),
 		string(snapshotauth.CapServe),
 	})
 
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 
 	te.sentry.PublishPeerConnected(peer)
 	waitFor(t, func() bool { return te.receivedCount() == 1 },
@@ -691,8 +565,8 @@ func TestUCANGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
 
 	peerKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	v2Hash, cuHash := te.seedPair(t, peerKey, gateCaps)
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash, ContentUCANHash: cuHash})
+	v2Hash := te.seedAuthority(t, peerKey, gateCaps)
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 
 	te.sentry.PublishPeerConnected(peer)
 	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "first publish")
@@ -738,7 +612,7 @@ func TestUnauthenticatedVoting_CountsThePeerAsItsOwnAuthority(t *testing.T) {
 	v2Hash := fakeHash("v2-unauth")
 	e.fetcher.register(v2Hash, v2Path)
 
-	peer := makeSignedPeer(t, peerKey, enr.ChainToml{InfoHash: v2Hash})
+	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
 	e.sentry.PublishPeerConnected(peer)
 	waitFor(t, func() bool { return e.receivedCount() == 1 }, 2*time.Second, "manifest published without a trust gate")
 

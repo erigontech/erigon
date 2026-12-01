@@ -31,8 +31,8 @@ func newTestLocalNode(t *testing.T) *enode.LocalNode {
 // "chain-toml" entry and the "bt" torrent port on the publisher's
 // LocalNode. torrentPort==0 skips the BT stamp (matches production's
 // validPort check).
-func backendENRUpdater(ln *enode.LocalNode, torrentPort uint16) func(enr.ChainToml) {
-	return func(ct enr.ChainToml) {
+func backendENRUpdater(ln *enode.LocalNode, torrentPort uint16) func(enr.Manifest) {
+	return func(ct enr.Manifest) {
 		ln.Set(ct)
 		if torrentPort > 0 {
 			ln.Set(enr.BT(torrentPort))
@@ -81,13 +81,12 @@ func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 		"consumer must see no chain-toml before publisher stamps its ENR")
 
 	// Publish: apply the backend.go closure.
-	ct := enr.ChainToml{
+	ct := enr.Manifest{
 		AuthoritativeBlocks: 3_290_000,
 		KnownBlocks:         3_290_000,
 		InfoHash:            [20]byte{0xaa, 0xbb, 0xcc},
 		DomainSteps:         288,
 		MergeDepth:          64,
-		V2InfoHash:          [20]byte{0xaa, 0xbb, 0xcd},
 		MinStep:             128,
 	}
 	backendENRUpdater(publisher, 42069)(ct)
@@ -102,7 +101,6 @@ func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 	assert.Equal(t, ct.InfoHash, got.ChainToml.InfoHash)
 	assert.Equal(t, ct.DomainSteps, got.ChainToml.DomainSteps)
 	assert.Equal(t, ct.MergeDepth, got.ChainToml.MergeDepth)
-	assert.Equal(t, ct.V2InfoHash, got.ChainToml.V2InfoHash)
 	assert.Equal(t, ct.MinStep, got.ChainToml.MinStep)
 
 	// The BT entry piggybacks on the same LocalNode.Node() record —
@@ -120,7 +118,7 @@ func TestChainTomlENRExchange_TwoLocalNodes_RoundTrip(t *testing.T) {
 func TestChainTomlENRExchange_RepublishBumpsSeq(t *testing.T) {
 	publisher := newTestLocalNode(t)
 
-	first := enr.ChainToml{
+	first := enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            [20]byte{0x01},
@@ -130,7 +128,7 @@ func TestChainTomlENRExchange_RepublishBumpsSeq(t *testing.T) {
 	staleSeq := staleCopy.Seq()
 
 	// Publisher advances — new chain-toml, later InfoHash.
-	second := enr.ChainToml{
+	second := enr.Manifest{
 		AuthoritativeBlocks: 200,
 		KnownBlocks:         200,
 		InfoHash:            [20]byte{0x02},
@@ -172,9 +170,9 @@ func TestChainTomlENRExchange_MultiplePublishers(t *testing.T) {
 	pubB := newTestLocalNode(t)
 	pubC := newTestLocalNode(t)
 
-	backendENRUpdater(pubA, 42069)(enr.ChainToml{KnownBlocks: 100, InfoHash: [20]byte{0xa1}})
-	backendENRUpdater(pubB, 42070)(enr.ChainToml{KnownBlocks: 300, InfoHash: [20]byte{0xb2}})
-	backendENRUpdater(pubC, 42071)(enr.ChainToml{KnownBlocks: 200, InfoHash: [20]byte{0xc3}})
+	backendENRUpdater(pubA, 42069)(enr.Manifest{KnownBlocks: 100, InfoHash: [20]byte{0xa1}})
+	backendENRUpdater(pubB, 42070)(enr.Manifest{KnownBlocks: 300, InfoHash: [20]byte{0xb2}})
+	backendENRUpdater(pubC, 42071)(enr.Manifest{KnownBlocks: 200, InfoHash: [20]byte{0xc3}})
 
 	src := &ResolvingPeerNodeSource{
 		PeersFn: func() []*enode.Node {
@@ -197,7 +195,7 @@ func TestChainTomlENRExchange_MultiplePublishers(t *testing.T) {
 // or the walk. Failure would surface as a race detector hit on -race.
 func TestChainTomlENRExchange_ResolvingSourceIsConcurrent(t *testing.T) {
 	publisher := newTestLocalNode(t)
-	backendENRUpdater(publisher, 42069)(enr.ChainToml{
+	backendENRUpdater(publisher, 42069)(enr.Manifest{
 		KnownBlocks: 1_000, InfoHash: [20]byte{0x77},
 	})
 

@@ -98,7 +98,7 @@ func seedUnmergedPeer(t *testing.T, node *harness.P2PNode) ([20]byte, map[string
 func setENR(t *testing.T, node *harness.P2PNode, v2Hash [20]byte, coverageSteps, mergeDepth uint64) {
 	t.Helper()
 	_, btPort := node.LocalTorrentAddr()
-	node.SetDevP2PENREntry(enr.ChainToml{
+	node.SetDevP2PENREntry(enr.Manifest{
 		AuthoritativeBlocks: 0,
 		KnownBlocks:         0,
 		InfoHash:            v2Hash,

@@ -102,7 +102,7 @@ func TestP2P_PublisherConsumer_RealStorage(t *testing.T) {
 	require.NotEqual(t, [20]byte{}, v2Hash)
 
 	_, btPort := publisher.LocalTorrentAddr()
-	publisher.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2Hash, DomainSteps: 2048, MergeDepth: 2048})
+	publisher.SetDevP2PENREntry(enr.Manifest{InfoHash: v2Hash, DomainSteps: 2048, MergeDepth: 2048})
 	publisher.SetDevP2PENREntry(enr.BT(btPort))
 
 	consumer.AddSeederPeer(publisher)
@@ -218,7 +218,7 @@ func TestP2P_PublisherConsumer_RealStorage_ProductionLayout(t *testing.T) {
 	require.NotEqual(t, [20]byte{}, v2Hash)
 
 	_, btPort := publisher.LocalTorrentAddr()
-	publisher.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2Hash, DomainSteps: 2048, MergeDepth: 2048})
+	publisher.SetDevP2PENREntry(enr.Manifest{InfoHash: v2Hash, DomainSteps: 2048, MergeDepth: 2048})
 	publisher.SetDevP2PENREntry(enr.BT(btPort))
 
 	consumer.AddSeederPeer(publisher)

@@ -98,9 +98,9 @@ func TestP2P_TwoNode_SameFork_BidirectionalConvergence(t *testing.T) {
 	// advertised infohash.
 	_, btPortA := nodeA.LocalTorrentAddr()
 	_, btPortB := nodeB.LocalTorrentAddr()
-	nodeA.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2HashA, V2InfoHash: v2HashA, DomainSteps: 2048, MergeDepth: 2048})
+	nodeA.SetDevP2PENREntry(enr.Manifest{InfoHash: v2HashA, DomainSteps: 2048, MergeDepth: 2048})
 	nodeA.SetDevP2PENREntry(enr.BT(btPortA))
-	nodeB.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2HashB, V2InfoHash: v2HashB, DomainSteps: 2048, MergeDepth: 2048})
+	nodeB.SetDevP2PENREntry(enr.Manifest{InfoHash: v2HashB, DomainSteps: 2048, MergeDepth: 2048})
 	nodeB.SetDevP2PENREntry(enr.BT(btPortB))
 
 	// Observers for the assertion budget: each side must see at least

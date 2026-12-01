@@ -147,7 +147,7 @@ func TestP2P_PublisherRestartResumesGenerations(t *testing.T) {
 	require.NoError(t, leecher.Bus.Subscribe(func(flow.PeerManifestReceived) { manifestCount++ }))
 
 	_, btPort := seeder.LocalTorrentAddr()
-	seeder.SetDevP2PENREntry(enr.ChainToml{
+	seeder.SetDevP2PENREntry(enr.Manifest{
 		InfoHash:    v2Hash,
 		DomainSteps: 512,
 		MergeDepth:  512,

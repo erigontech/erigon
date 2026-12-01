@@ -297,7 +297,7 @@ func TestP2P_Swarm_MidMergeJoiner(t *testing.T) {
 		// the late joiner, but matches the staggered-entry shape.
 		v2 := node.PublishV2Manifest()
 		_, btPort := node.LocalTorrentAddr()
-		node.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2})
+		node.SetDevP2PENREntry(enr.Manifest{InfoHash: v2})
 		node.SetDevP2PENREntry(enr.BT(btPort))
 		node.EnableAutoPublishV2(1 * time.Second)
 
@@ -655,7 +655,7 @@ func TestP2P_Swarm_MidMergeMany(t *testing.T) {
 
 		v2 := node.PublishV2Manifest()
 		_, btPort := node.LocalTorrentAddr()
-		node.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2})
+		node.SetDevP2PENREntry(enr.Manifest{InfoHash: v2})
 		node.SetDevP2PENREntry(enr.BT(btPort))
 		node.EnableAutoPublishV2(1 * time.Second)
 

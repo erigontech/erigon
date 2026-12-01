@@ -89,7 +89,7 @@ func PublishChainTomlV2(
 	inv *snapshotinv.Inventory,
 	authoritativeBlocks uint64,
 	enrFP string,
-	enrUpdater func(enr.ChainToml),
+	enrUpdater func(enr.Manifest),
 ) (metainfo.Hash, error) {
 	if inv == nil {
 		return metainfo.Hash{}, fmt.Errorf("PublishChainTomlV2: nil inventory")

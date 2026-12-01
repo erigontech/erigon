@@ -173,7 +173,7 @@ func TestP2P_Swarm_FullReplication(t *testing.T) {
 	for i, p := range peers {
 		v2 := p.PublishV2Manifest()
 		_, btPort := p.LocalTorrentAddr()
-		p.SetDevP2PENREntry(enr.ChainToml{InfoHash: v2})
+		p.SetDevP2PENREntry(enr.Manifest{InfoHash: v2})
 		p.SetDevP2PENREntry(enr.BT(btPort))
 		// Debug: per-section counts and seeded-vs-advertised sanity so we
 		// can spot a peer whose manifest didn't pick up its seeded slice.
@@ -210,7 +210,7 @@ func TestP2P_Swarm_FullReplication(t *testing.T) {
 			if e.Peer != nil {
 				peerID = e.Peer.ID().String()
 			}
-			var ct enr.ChainToml
+			var ct enr.Manifest
 			hasV2 := false
 			if e.Peer != nil {
 				if err := e.Peer.Record().Load(&ct); err == nil && ct.InfoHash != [20]byte{} {

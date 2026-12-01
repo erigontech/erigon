@@ -57,7 +57,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 	// Build a fake ENR for the seeder with chain-toml + bt entries.
 	seederKey, _ := crypto.GenerateKey()
 	seederNode := makeNodeWithBT(t, seederKey, net.IPv4(127, 0, 0, 1),
-		&enr.ChainToml{KnownBlocks: 100, InfoHash: [20]byte(infoHash)},
+		&enr.Manifest{KnownBlocks: 100, InfoHash: [20]byte(infoHash)},
 		enr.BT(uint16(seeder.LocalPort())))
 
 	// Simulate discovery: leecher finds the seeder's ENR.
@@ -102,7 +102,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 // a BT port, addTorrentPeerFromENR is a no-op (no panic, no peers added).
 func TestBTPeerDiscovery_NoBTPort(t *testing.T) {
 	key, _ := crypto.GenerateKey()
-	ct := &enr.ChainToml{KnownBlocks: 50, InfoHash: [20]byte{1}}
+	ct := &enr.Manifest{KnownBlocks: 50, InfoHash: [20]byte{1}}
 	node := makeTestNode(t, key, ct)
 
 	peer := &ChainTomlPeer{ChainToml: *ct, Node: node}
@@ -147,7 +147,7 @@ func buildTestMetainfo(t *testing.T, dir, filename string) metainfo.MetaInfo {
 	return mi
 }
 
-func makeNodeWithBT(t *testing.T, key *ecdsa.PrivateKey, ip net.IP, ct *enr.ChainToml, bt enr.BT) *enode.Node {
+func makeNodeWithBT(t *testing.T, key *ecdsa.PrivateKey, ip net.IP, ct *enr.Manifest, bt enr.BT) *enode.Node {
 	t.Helper()
 	var r enr.Record
 	if ct != nil {

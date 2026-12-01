@@ -26,14 +26,11 @@ import (
 )
 
 // SidecarFetcher fetches the sidecars the consumer's gate needs: the
-// Authority UCAN (by the V2 manifest's AuthorityUCANHash), the
-// per-generation Content UCAN (by the peer ENR's ContentUCANHash) and
-// the peer's identity log (by the manifest's IdentityLogHash).
-// Production wires downloader.Provider, which satisfies all three;
-// tests substitute a stub.
+// Authority UCAN, which says what the publisher may do, and the identity log,
+// which says who it is — both named by hashes in the manifest. Production
+// wires downloader.Provider; tests substitute a stub.
 type SidecarFetcher interface {
 	FetchPeerUCAN(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
-	FetchPeerContentUCAN(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
 	FetchPeerIdentityLog(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
 }
 

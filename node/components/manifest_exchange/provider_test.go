@@ -119,7 +119,7 @@ func newTestBus() event.EventBus { return event.NewEventBus(nil) }
 
 // makePeerNode builds an enode.Node whose ENR carries the given
 // chain-toml entry. If ct is nil, no chain-toml entry is added.
-func makePeerNode(t *testing.T, ct *enr.ChainToml) *enode.Node {
+func makePeerNode(t *testing.T, ct *enr.Manifest) *enode.Node {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -250,7 +250,7 @@ func TestOnPeerConnectedFetchesAndPublishes(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -294,7 +294,7 @@ func TestOnPeerConnectedNoENRIsNoop(t *testing.T) {
 func TestOnPeerConnectedZeroInfoHashIsNoop(t *testing.T) {
 	e := newEnv(t)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		// InfoHash intentionally zero
@@ -315,7 +315,7 @@ func TestOnPeerConnectedDownloadFailure(t *testing.T) {
 
 	// Register a hash so the peer advertises a non-zero InfoHash.
 	hash := [20]byte{0x99, 0x88, 0x77}
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -393,7 +393,7 @@ func TestConcurrentPeerConnectedDoesntDoubleFetch(t *testing.T) {
 	// the naive back-to-back publish pattern.
 	gate := e.fetcher.setGate()
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -460,7 +460,7 @@ func TestCanonicalValidatorFilters(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -495,7 +495,7 @@ func TestCanonicalValidatorRejectsFullyFiltered(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -526,7 +526,7 @@ func TestForkPostCutValidator_RejectsPreCutEntries(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -557,7 +557,7 @@ func TestForkPostCutValidator_AllowsCleanPostCutManifest(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -582,7 +582,7 @@ func TestForkPostCutValidator_NotInstalledIsBackCompat(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,
@@ -603,7 +603,7 @@ func TestCacheDirWritesPeerManifest(t *testing.T) {
 	seedPath, hash := seedPeerManifest(t, seedDir, inv)
 	e.fetcher.register(hash, seedPath)
 
-	peer := makePeerNode(t, &enr.ChainToml{
+	peer := makePeerNode(t, &enr.Manifest{
 		AuthoritativeBlocks: 100,
 		KnownBlocks:         100,
 		InfoHash:            hash,

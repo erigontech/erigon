@@ -236,7 +236,7 @@ func (n *P2PNode) EnableAutoPublishV2(debounce time.Duration) {
 		Inventory: n.Inventory,
 		Debounce:  debounce,
 		Publisher: n.v2Publisher,
-		ENRUpdater: func(ct enr.ChainToml) {
+		ENRUpdater: func(ct enr.Manifest) {
 			n.SetDevP2PENREntry(ct)
 		},
 	}))
@@ -257,7 +257,7 @@ func (n *P2PNode) EnableGatedAutoPublishV2(debounce time.Duration) {
 		Debounce:         debounce,
 		Publisher:        n.ensureV2Publisher(),
 		GateFirstPublish: true,
-		ENRUpdater: func(ct enr.ChainToml) {
+		ENRUpdater: func(ct enr.Manifest) {
 			n.SetDevP2PENREntry(ct)
 		},
 	}))
