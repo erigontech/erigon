@@ -19,6 +19,7 @@ package cache
 import (
 	"encoding/binary"
 	"math"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 
@@ -133,7 +134,13 @@ func newOtter[V any](maxWeight int64, weigh func(uint64, V) int64, onDeletion fu
 	})
 }
 
-func (b *ByteLRU[V]) Get(key uint64) (V, bool) { return b.c.GetIfPresent(key) }
+func (b *ByteLRU[V]) Get(key uint64) (V, bool) {
+	if stubSCQuiet && rand.Uint32()&15 != 0 {
+		e, ok := b.c.GetEntryQuietly(key)
+		return e.Value, ok
+	}
+	return b.c.GetIfPresent(key)
+}
 
 // Add reports that the value could be offered, not that it is resident: a
 // W-TinyLFU rejection also returns true. False means it was too big for the

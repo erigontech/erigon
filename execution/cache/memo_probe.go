@@ -87,3 +87,6 @@ func (s *stateMemo) dropAll() {
 
 // Probe only (STUB_SC_NOCOUNT=true): skip the shared hit/miss counters on the read path.
 var stubSCNoCount = dbg.EnvBool("STUB_SC_NOCOUNT", false)
+
+// Probe only (STUB_SC_QUIET=true): 15 of 16 ByteLRU hits skip otter's read bookkeeping (clock, stats, read buffer).
+var stubSCQuiet = dbg.EnvBool("STUB_SC_QUIET", false)
