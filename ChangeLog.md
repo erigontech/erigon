@@ -16,7 +16,7 @@ consensus layer. From that slot, Caplin's default gas-limit target for block pro
   use `GET` before the fork (#26490) — by @domiwei
 - **Builder bids and payloads.** Caplin updates Gloas bid gossip and payload validation for
   `consensus-specs` v1.7.0-beta.5. It checks gossiped payload envelopes against the signed bid and
-  drops votes for branches that depend on a rejected execution payload (#26951) — by @yperbasis
+  drops votes for branches that depend on a rejected execution payload (#27152) — by @yperbasis
 - **Historical payloads.** Caplin can rebuild older canonical Gloas payload envelopes from retained
   data and serve them to peers and Beacon API clients after finalization (#25437) — by @domiwei
 
