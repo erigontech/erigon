@@ -1421,10 +1421,11 @@ func (ibs *IntraBlockState) writeCodeCells(addr accounts.Address, code accounts.
 }
 
 // journalCodeChange journals a code change and calls the tracing hooks.
-func (ibs *IntraBlockState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
-	entry := ibs.journal.codeChange(addr, prevCode, prevHash, wasCommited)
-	if prev, ok := ibs.writes.GetCode(addr); ok {
-		entry.aux = uint64(prev.CodeReason)
+func (ibs *IntraBlockState) journalCodeChange(addr accounts.Address, prev, code accounts.Code, reason tracing.CodeChangeReason) {
+	write, hadWrite := ibs.writes.GetCode(addr)
+	entry := ibs.journal.codeChange(addr, prev.Bytes, prev.Hash, !hadWrite)
+	if hadWrite {
+		entry.aux = uint64(write.CodeReason)
 	}
 	if tracker, ok := ibs.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
@@ -1435,9 +1436,9 @@ func (ibs *IntraBlockState) journalCodeChange(addr accounts.Address, prevHash ac
 		}
 	}
 	if ibs.tracingHooks != nil && ibs.tracingHooks.OnCodeChangeV2 != nil {
-		ibs.tracingHooks.OnCodeChangeV2(addr, prevHash, prevCode, code.Hash, code.Bytes, reason)
+		ibs.tracingHooks.OnCodeChangeV2(addr, prev.Hash, prev.Bytes, code.Hash, code.Bytes, reason)
 	} else if ibs.tracingHooks != nil && ibs.tracingHooks.OnCodeChange != nil {
-		ibs.tracingHooks.OnCodeChange(addr, prevHash, prevCode, code.Hash, code.Bytes)
+		ibs.tracingHooks.OnCodeChange(addr, prev.Hash, prev.Bytes, code.Hash, code.Bytes)
 	}
 }
 
@@ -1465,7 +1466,7 @@ func (ibs *IntraBlockState) setCreatedCode(addr accounts.Address, code accounts.
 	if prev.Hash == code.Hash && bytes.Equal(prev.Bytes, code.Bytes) {
 		return nil
 	}
-	ibs.journalCodeChange(addr, prev.Hash, prev.Bytes, code, !hadCode, reason)
+	ibs.journalCodeChange(addr, prev, code, reason)
 	ibs.writeCodeCells(addr, code, code.Hash == prev.Hash, reason)
 	return nil
 }
@@ -1516,10 +1517,8 @@ func (ibs *IntraBlockState) writeCode(addr accounts.Address, code accounts.Code,
 	if seed.Hash == code.Hash && bytes.Equal(seed.Bytes, code.Bytes) {
 		return nil
 	}
-	// Pass seed.Hash (the actual previous code's hash), not baseCodeHash (the
-	// CodeHashPath cell, which can lag this tx's own Code write), so a revert restores
-	// exactly what the materialized path restored.
-	ibs.journalCodeChange(addr, seed.Hash, seed.Bytes, code, !ibs.hasWrite(addr, CodePath, accounts.NilKey), reason)
+	// The code hash cell can lag a code write in this transaction. Revert to the code seen by the write.
+	ibs.journalCodeChange(addr, seed, code, reason)
 	// Skip when the new code matches either the value seen by this SetCode call
 	// (revert to in-tx base) or the pre-tx original (cumulative net-zero, e.g. an
 	// EIP-7702 delegate-then-reset in the same tx). The net-zero case is disabled

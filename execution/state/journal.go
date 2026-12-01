@@ -364,17 +364,11 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 		return nil
 
 	case kindCode:
-		prevcode, prevhash := []byte(nil), accounts.EmptyCodeHash
+		prev := accounts.EmptyCode
 		if je.extra != nil {
-			prevcode, prevhash = je.extra.prevcode, je.extra.prevhash
+			prev = accounts.Code{Hash: je.extra.prevhash, Bytes: je.extra.prevcode}
 		}
-		if je.committed() {
-			s.writes.DelCodeHash(je.account)
-			s.writes.DelCode(je.account)
-			s.writes.DelCodeSize(je.account)
-		} else {
-			s.writeCodeCells(je.account, accounts.Code{Hash: prevhash, Bytes: prevcode}, false, tracing.CodeChangeReason(je.aux))
-		}
+		s.writeCodeCells(je.account, prev, je.committed(), tracing.CodeChangeReason(je.aux))
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()
 		}

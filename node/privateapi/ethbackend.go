@@ -619,15 +619,8 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 		}
 		return &remoteproto.FrameValidationReply{}, nil
 	}
-	dependencies := make([]*typesproto.H160, len(result.Dependencies))
-	for i := range result.Dependencies {
-		dependencies[i] = gointerfaces.ConvertAddressToH160(result.Dependencies[i])
-	}
+	toH160 := func(addr common.Address) *typesproto.H160 { return gointerfaces.ConvertAddressToH160(addr) }
 	creationNonces := make([]*remoteproto.FrameCreationNonce, len(result.CreationNonces))
-	proxies := make([]*typesproto.H160, len(result.ProxyDependencies))
-	for i, addr := range result.ProxyDependencies {
-		proxies[i] = gointerfaces.ConvertAddressToH160(addr)
-	}
 	for i, dependency := range result.CreationNonces {
 		creationNonces[i] = &remoteproto.FrameCreationNonce{
 			Address: gointerfaces.ConvertAddressToH160(dependency.Address), MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
@@ -636,8 +629,9 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	return &remoteproto.FrameValidationReply{
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
-		Paymaster: result.Paymaster, Deadline: result.Deadline, Dependencies: dependencies, CreationNonces: creationNonces,
-		ProxyDependencies: proxies,
+		Paymaster: result.Paymaster, Deadline: result.Deadline, CreationNonces: creationNonces,
+		Dependencies:      common.SliceMap(result.Dependencies, toH160),
+		ProxyDependencies: common.SliceMap(result.ProxyDependencies, toH160),
 	}, nil
 }
 

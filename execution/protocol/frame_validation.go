@@ -271,7 +271,6 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		v.fail(err)
 		return
 	}
-	directSender := top && sender
 	if delegated, ok := types.ParseDelegation(code.Bytes); ok {
 		if !top || !sender {
 			v.fail(errors.New("delegated validation target"))
@@ -279,20 +278,21 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		}
 		v.dependencies[delegated.Value()] = struct{}{}
 		address = delegated
-		directSender = false
 		code, err = ibs.ResolveCode(delegated, false)
 		if err != nil {
 			v.fail(err)
 			return
 		}
+		if _, nested := types.ParseDelegation(code.Bytes); nested {
+			return
+		}
+	} else if top && sender {
+		return
 	}
 	if code.IsEmpty() {
 		if !sender && !(top && ctx.Transaction.Frames[ctx.Index].Mode == types.FrameVerify) {
 			v.fail(errors.New("validation target has no code"))
 		}
-		return
-	}
-	if _, delegated := types.ParseDelegation(code.Bytes); delegated || directSender {
 		return
 	}
 	kind, known := v.codeKinds[code.Hash]
