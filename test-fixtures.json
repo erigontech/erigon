@@ -27,6 +27,11 @@
     "sha256": "67762986572372a08d3b182535aa760433c86e174e14e0bbd756f350dd19398c",
     "size": 967886924
   },
+  "ssz_specs": {
+    "url": "https://github.com/ethereum/ssz-specs/releases/download/v0.2.0/ssz-test-vectors-v0.2.0.tar.gz",
+    "sha256": "a4431f19f99b6f153517cc53c96a0aba6e0713255e7283f795452b13ca91a776",
+    "size": 208950
+  },
   "legacy_cancun": {
     "url": "https://github.com/ethereum/legacytests/archive/1f581b8ccdc4c63acf5f2c5c1b155c690c32a8eb.tar.gz",
     "sha256": "ed16742e585db5ac4196bdf552ee126a68b777128e3e811bab179b36206dee35",
