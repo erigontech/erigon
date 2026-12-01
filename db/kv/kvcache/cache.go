@@ -58,17 +58,42 @@ type CacheView interface {
 	GetCode(k []byte) ([]byte, error)
 }
 
-// Coherent selects a cache root by the state version of the caller's database
-// transaction. Cache misses read from that transaction. Callers must treat
-// returned values as read-only and use them only while the transaction is open.
-// A nil account entry records a deletion.
+// Coherent works on top of Database Transaction and pair Coherent+ReadTransaction must
+// provide "Serializable Isolation Level" semantic: all data form consistent db view at moment
+// when read transaction started, read data are immutable until end of read transaction, reader can't see newer updates
 //
-// Only OnNewBlock can carry entries forward from the preceding canonical version.
-// An incomplete batch starts with empty caches. Only the latest version updates
-// the eviction lists.
+// Every time a new state change comes, we do the following:
+// - Check whether the batch is incomplete. If it is, we invalidate the cache for this state version,
+// because we missed some changes and cannot consider its cached entries coherent anymore.
+// - For a new state version, clone the preceding cache if it is canonical and the batch is complete
+// (the two caches share entries until they change). Apply state updates to the cache for this state version.
+// - Close the ready channel for this state version if it is still open, waking up the read-only transactions waiting on it.
 //
-// If a view opens before its batch arrives, it can wait up to NewBlockWait for
-// that version to be ready. After a timeout it can still read from its transaction.
+// On the other hand, whenever we open a cache view, we do the following:
+// - Read the current state version from the underlying db transaction
+// - Use the state version as the identifier
+// - Look for the identifier in the cache. If the identifier is found, use the corresponding
+// cache in conjunction with this read-only transaction (it will be consistent with it). If the identifier is
+// not found, create a root for it. If the state update has not arrived yet, we may wait on its ready channel
+// for up to NewBlockWait. On timeout, cache misses still read from the transaction.
+//
+
+// Element.V == nil on an account entry - marks an absent account in db
+
+// Coherent
+// High-level guarantees:
+// - Keys/Values returned by cache are valid/immutable until end of db transaction
+// - CacheView is always coherent with given db transaction
+//
+// Rules of setting view.isCanonical:
+//   - method View can't clone the parent cache - because parent view is not coherent with current kv.Tx
+//   - only OnNewBlock method may clone the parent cache and apply StateChanges to create coherent view of kv.Tx
+//   - the parent cache can't be cloned if parent.isCanonical=false
+//   - only OnNewBlock method can set view.isCanonical=true
+//
+// Rules of filling cache.stateEvict:
+//   - changes in the latest View SHOULD reflect in stateEvict
+//   - changes in other Views SHOULD NOT reflect in stateEvict
 type Coherent struct {
 	codeEvictLen         metrics.Gauge
 	codeKeys             metrics.Gauge
