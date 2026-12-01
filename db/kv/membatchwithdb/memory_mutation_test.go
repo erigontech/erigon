@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1545,4 +1546,24 @@ func TestShareIntoFallsBackToFlushOnDeletions(t *testing.T) {
 	_, src2, dst2 := newShareOverlays(t)
 	require.NoError(t, dst2.Delete(kv.HeaderNumber, []byte("E")))
 	require.False(t, src2.ShareInto(dst2), "a destination with deletions must use Flush")
+}
+
+func TestShareIntoBothWaysDoesNotDeadlock(t *testing.T) {
+	_, a, b := newShareOverlays(t)
+	require.NoError(t, b.Put(kv.HeaderNumber, []byte("D"), []byte("d")))
+	var wg sync.WaitGroup
+	for _, pair := range [][2]*membatchwithdb.MemoryMutation{{a, b}, {b, a}} {
+		wg.Go(func() {
+			for range 10_000 {
+				pair[0].ShareInto(pair[1])
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("reciprocal ShareInto calls deadlocked")
+	}
 }

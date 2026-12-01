@@ -894,10 +894,7 @@ func (si *memStoreSliceIter) Close() {}
 
 // shareInto fills an empty dst with s's tables; both trees copy shared nodes on their next write.
 func (s *memStore) shareInto(dst *memStore) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	dst.mu.Lock()
-	defer dst.mu.Unlock()
+	defer lockPair(&s.mu, &dst.mu)()
 	if len(dst.tables) != 0 || len(dst.sequences) != 0 {
 		return false
 	}
@@ -908,4 +905,17 @@ func (s *memStore) shareInto(dst *memStore) bool {
 	}
 	maps.Copy(dst.sequences, s.sequences)
 	return true
+}
+
+// lockPair locks a and b in address order, so calls over one pair in either direction cannot deadlock.
+func lockPair(a, b *sync.RWMutex) (unlock func()) {
+	if uintptr(unsafe.Pointer(a)) > uintptr(unsafe.Pointer(b)) {
+		a, b = b, a
+	}
+	a.Lock()
+	b.Lock()
+	return func() {
+		b.Unlock()
+		a.Unlock()
+	}
 }

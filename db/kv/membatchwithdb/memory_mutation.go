@@ -1503,10 +1503,7 @@ func (m *MemoryMutation) ShareInto(dst *MemoryMutation) bool {
 	if !ok || !ok2 || m.mu == dst.mu || dst.overlay != nil {
 		return false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	dst.mu.Lock()
-	defer dst.mu.Unlock()
+	defer lockPair(m.mu, dst.mu)()
 	if len(m.deletionTables()) != 0 || len(dst.deletionTables()) != 0 {
 		return false
 	}
