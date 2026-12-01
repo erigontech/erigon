@@ -908,7 +908,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 func (pe *parallelExecutor) LogExecution() {
 	pe.progress.LogExecution(pe.rs.StateV3, pe)
-	pe.doms.PrintCacheStats()
+	if pe.logger.Enabled(context.Background(), execLogLvl(pe.isForkValidation, log.LvlDebug)) {
+		pe.doms.PrintCacheStats()
+	}
 	pe.logDomainMetrics("domain reads")
 }
 
@@ -918,9 +920,9 @@ func (pe *parallelExecutor) logDomainMetrics(msg string) {
 			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
 		}
 	}
-	if pe.logger.Enabled(context.Background(), log.LvlDebug) {
+	if lvl := execLogLvl(pe.isForkValidation, log.LvlDebug); pe.logger.Enabled(context.Background(), lvl) {
 		for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
-			pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
+			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
 		}
 	}
 }
