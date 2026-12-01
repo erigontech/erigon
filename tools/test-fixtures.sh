@@ -107,9 +107,10 @@ ensure_tarball() {
 # acquire_lock NAME DIR: take the lock DIR that runs hold while they extract one key. The owner
 # registers as DIR/<pid>, so a waiter can tell that the owner died (even by SIGKILL) and clear the
 # lock. Only the waiter that removes the dead owner's entry clears the lock, so a waiter with an
-# old view cannot remove the lock of a newer owner. An empty lock is cleared after a grace period,
-# which lets a new owner register. Liveness is checked with kill -0: the cache must not be shared
-# between users or containers, and a reused pid makes a waiter wait for up to an hour.
+# old view cannot remove the lock of a newer owner. An empty lock is never removed, because its
+# owner may not have registered yet; a waiter that sees it for too long fails and names the lock.
+# Liveness is checked with kill -0: the cache must not be shared between users or containers, and
+# a reused pid makes a waiter wait for up to an hour.
 acquire_lock() {
 	local name=$1 dir=$2 owner live=0 idle=0
 	until mkdir "$dir" 2>/dev/null && mkdir "$dir/$$" 2>/dev/null; do
@@ -122,8 +123,6 @@ acquire_lock() {
 			idle=$((idle + 1))
 			if [[ -n "$owner" ]]; then
 				rmdir "$dir/$owner" 2>/dev/null && rmdir "$dir" 2>/dev/null || true
-			elif (( idle > 20 )); then
-				rmdir "$dir" 2>/dev/null || true
 			fi
 		fi
 		if (( live > 7200 || idle > 40 )); then
