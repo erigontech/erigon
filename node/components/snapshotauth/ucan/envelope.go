@@ -1,0 +1,127 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+// Package ucan carries the UCAN 1.0 envelope.
+//
+// It exists beside the v2 delegation in the parent package only until
+// verification and the proof bundle are done, at which point the two become
+// one and this is the only envelope. Two envelopes is scaffolding for a
+// single cutover, never a second mechanism to maintain.
+package ucan
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/fxamacker/cbor/v2"
+)
+
+// DelegationTag names what the envelope holds. A reader has to know that
+// before it interprets anything inside.
+const DelegationTag = "ucan/dlg@1.0.0"
+
+// DIDPrefix is what an issuer or audience must start with. UCAN 1.0 addresses
+// identities, and a bare key is not one — accepting a key here would
+// reintroduce exactly what the identity model removes, that rotating a key
+// makes a stranger of the holder.
+const DIDPrefix = "did:"
+
+// Delegation is a UCAN 1.0 delegation payload.
+//
+// Issuer and Audience are DIDs. Subject names what the authority is over;
+// our capabilities name no chain, so one identity pins across every chain
+// and a single delegation is valid on all of them.
+type Delegation struct {
+	Issuer    string         `cbor:"iss"`
+	Audience  string         `cbor:"aud"`
+	Subject   string         `cbor:"sub"`
+	Command   string         `cbor:"cmd"`
+	Policy    []any          `cbor:"pol"`
+	Nonce     []byte         `cbor:"nonce"`
+	NotBefore *int64         `cbor:"nbf,omitempty"`
+	Expires   *int64         `cbor:"exp"`
+	Meta      map[string]any `cbor:"meta,omitempty"`
+}
+
+// Encode renders the signed envelope: [signature, {h, <tag>: payload}].
+func Encode(d *Delegation, signature []byte) ([]byte, error) {
+	if err := d.validate(); err != nil {
+		return nil, err
+	}
+	enc, err := deterministic()
+	if err != nil {
+		return nil, err
+	}
+	return enc.Marshal([]any{
+		signature,
+		map[string]any{
+			"h":           varsigHeader,
+			DelegationTag: d,
+		},
+	})
+}
+
+// Decode reads an envelope back. It does not check the signature: that needs
+// the issuer's authorities at the moment of issuance, which only a resolver
+// can answer.
+func Decode(raw []byte) (*Delegation, []byte, error) {
+	var outer []cbor.RawMessage
+	if err := cbor.Unmarshal(raw, &outer); err != nil {
+		return nil, nil, fmt.Errorf("ucan envelope: %w", err)
+	}
+	if len(outer) != 2 {
+		return nil, nil, fmt.Errorf("ucan envelope: %d elements, want 2", len(outer))
+	}
+	var signature []byte
+	if err := cbor.Unmarshal(outer[0], &signature); err != nil {
+		return nil, nil, fmt.Errorf("ucan envelope signature: %w", err)
+	}
+	var body map[string]cbor.RawMessage
+	if err := cbor.Unmarshal(outer[1], &body); err != nil {
+		return nil, nil, fmt.Errorf("ucan envelope body: %w", err)
+	}
+	payload, ok := body[DelegationTag]
+	if !ok {
+		return nil, nil, fmt.Errorf("ucan envelope: not a %s", DelegationTag)
+	}
+	var d Delegation
+	if err := cbor.Unmarshal(payload, &d); err != nil {
+		return nil, nil, fmt.Errorf("ucan delegation: %w", err)
+	}
+	if err := d.validate(); err != nil {
+		return nil, nil, err
+	}
+	return &d, signature, nil
+}
+
+func (d *Delegation) validate() error {
+	for name, value := range map[string]string{"iss": d.Issuer, "aud": d.Audience} {
+		if !strings.HasPrefix(value, DIDPrefix) {
+			return fmt.Errorf("ucan delegation: %s %q is not a %s identity", name, value, DIDPrefix)
+		}
+	}
+	if d.Command == "" {
+		return fmt.Errorf("ucan delegation: cmd names no command")
+	}
+	return nil
+}
+
+// deterministic is the encoding the signature is taken over, so two renderings
+// of one delegation have to be the same bytes. Canonical ordering sorts map
+// keys by length then bytewise, which is what DAG-CBOR asks for.
+func deterministic() (cbor.EncMode, error) {
+	return cbor.CanonicalEncOptions().EncMode()
+}
