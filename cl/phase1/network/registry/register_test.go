@@ -18,6 +18,7 @@ package registry
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,9 +26,31 @@ import (
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 )
+
+func TestHeadSlotReadyOrStall(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	var currentSlot atomic.Uint64
+	currentSlot.Store(9)
+	clock.EXPECT().GetCurrentSlot().DoAndReturn(currentSlot.Load).AnyTimes()
+
+	forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+	forkChoice.HighestSeenVal = 0
+	forkChoice.StallObservedVal = true
+	condition := withHeadSlotReadyOrStall(forkChoice, clock, func() uint64 { return 0 })
+
+	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
+	forkChoice.StallObservedVal = false
+	require.False(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
+	currentSlot.Store(8)
+	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
+}
 
 // PTC votes are due at one point in the slot, so a single peer can forward the
 // whole committee's votes in one burst.

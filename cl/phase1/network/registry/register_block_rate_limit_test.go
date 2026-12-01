@@ -134,7 +134,7 @@ func TestBeaconBlockAfterIgnoredBlocksFromThePeerIsProcessed(t *testing.T) {
 	executionPayloadBidService.EXPECT().Names().Return(nil)
 
 	RegisterGossipServices(
-		gm, forkchoice_mock.NewForkChoiceStorageMock(t), clock, &beaconConfig, func() uint64 { return 0 }, blockService,
+		gm, forkchoice_mock.NewForkChoiceStorageMock(t), func() uint64 { return 0 }, clock, &beaconConfig, func() uint64 { return 0 }, blockService,
 		attesterSlashingService, blobService, dataColumnSidecarService, syncCommitteeMessagesService,
 		syncContributionService, aggregateAndProofService, attestationService, voluntaryExitService,
 		blsToExecutionChangeService, proposerSlashingService, executionPayloadService,

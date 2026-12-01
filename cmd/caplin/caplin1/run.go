@@ -527,6 +527,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	registry.RegisterGossipServices(
 		gossipManager,
 		forkChoice,
+		syncedDataManager.HeadSlot,
 		ethClock,
 		beaconConfig,
 		syncedDataManager.ActiveValidatorCount,

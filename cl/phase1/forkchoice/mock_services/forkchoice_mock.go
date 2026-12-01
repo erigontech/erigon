@@ -66,6 +66,7 @@ type ForkChoiceStorageMock struct {
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
 	ViewCurrentStateAtBlockRootFn         func(common.Hash, func(*state.CachingBeaconState) error) error
 	HighestSeenVal                        uint64
+	StallObservedVal                      bool
 	// HighestImportedDescendantVal is the slot of the highest imported descendant of any root,
 	// unless HasImportedDescendantAfterFn is set.
 	HighestImportedDescendantVal uint64
@@ -382,6 +383,10 @@ func (f *ForkChoiceStorageMock) HighestSeen() uint64 {
 	return f.HighestSeenVal
 }
 
+func (f *ForkChoiceStorageMock) StallObserved(uint64) bool {
+	return f.StallObservedVal
+}
+
 func (f *ForkChoiceStorageMock) HasImportedDescendantAfter(root common.Hash, slot uint64) bool {
 	if f.HasImportedDescendantAfterFn != nil {
 		return f.HasImportedDescendantAfterFn(root, slot)
@@ -686,6 +691,14 @@ func (f *ForkChoiceStorageMock) OnTick(timeMs uint64) {
 		return
 	}
 	panic("implement me")
+}
+
+func (f *ForkChoiceStorageMock) MarkStallObserved(uint64) {
+	f.StallObservedVal = true
+}
+
+func (f *ForkChoiceStorageMock) ClearStallObserved() {
+	f.StallObservedVal = false
 }
 
 func (f *ForkChoiceStorageMock) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {

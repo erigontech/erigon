@@ -19,6 +19,7 @@ import (
 func RegisterGossipServices(
 	gm *gossip.GossipManager,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
+	publishedHeadSlot func() uint64,
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	activeValidatorCount func() uint64,
@@ -40,6 +41,7 @@ func RegisterGossipServices(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 ) {
 	waitReady := withHeadSlotReady(forkChoiceReader, ethClock)
+	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, publishedHeadSlot)
 
 	var subscribed, expired int
 	add := func(s, e int) {
@@ -51,14 +53,14 @@ func RegisterGossipServices(
 	// No per-peer limiter: ignored blocks also use tokens, so a peer can use up any burst before it relays the real block.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, withRateLimiterByPeer(8, 16)))
-	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
+	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, waitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
 	add(gossip.RegisterGossipService(gm, blobService, withEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
@@ -75,8 +77,21 @@ func RegisterGossipServices(
 
 func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return forkChoiceReader.HighestSeen()+8 >= ethClock.GetCurrentSlot()
+		return headSlotReady(forkChoiceReader.HighestSeen(), ethClock.GetCurrentSlot())
 	}
+}
+
+func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadSlot func() uint64) gossip.ConditionFunc {
+	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
+		currentSlot := ethClock.GetCurrentSlot()
+		stallObserved := forkChoiceReader.StallObserved(currentSlot)
+		highestSeen := forkChoiceReader.HighestSeen()
+		return headSlotReady(highestSeen, currentSlot) || publishedHeadSlot() >= highestSeen && stallObserved
+	}
+}
+
+func headSlotReady(highestSeen, currentSlot uint64) bool {
+	return highestSeen+8 >= currentSlot
 }
 
 // withBeginVersion returns a condition that checks if the current version is greater than or equal to the begin version

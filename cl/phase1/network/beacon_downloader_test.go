@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -62,6 +63,52 @@ func linkBeaconBlocks(t *testing.T, blocks ...*cltypes.SignedBeaconBlock) {
 		root, err := blocks[i-1].Block.HashSSZ()
 		require.NoError(t, err)
 		blocks[i].Block.ParentRoot = root
+	}
+}
+
+func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		response    []*cltypes.SignedBeaconBlock
+		err         error
+		highestSeen uint64
+		wantCalls   []bool
+	}{
+		{name: "empty success", response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
+		{name: "overlap block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, wantCalls: []bool{true}},
+		{name: "newer block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, wantCalls: []bool{false}},
+		{name: "re-entry below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []bool{true}},
+		{name: "request error", err: errors.New("request failed"), wantCalls: []bool{}},
+		{name: "no peers", err: errors.Join(errors.New("wrapped"), peers.ErrNoPeers), wantCalls: []bool{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := []bool{}
+				requestedStart := uint64(0)
+				requestedCount := uint64(0)
+				downloader := &ForwardBeaconDownloader{
+					beaconCfg: &clparams.MainnetBeaconConfig,
+					requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+						requestedStart = start
+						requestedCount = count
+						return test.response, "peer", test.err
+					},
+				}
+				downloader.SetCurrentSlotSampler(func() uint64 { return 20 })
+				downloader.SetHighestProcessedSlot(10)
+				if test.highestSeen > 0 {
+					downloader.SetHighestSeenSampler(func() uint64 { return test.highestSeen })
+				}
+				downloader.SetEmptyRangeObserver(func(stall bool) {
+					calls = append(calls, stall)
+				})
+
+				downloader.RequestMore(t.Context())
+				require.Equal(t, uint64(8), requestedStart)
+				require.Equal(t, uint64(13), requestedCount)
+				require.Equal(t, test.wantCalls, calls)
+			})
+		})
 	}
 }
 
@@ -91,8 +138,8 @@ func TestForwardBeaconDownloaderEmptyGloasScanCrossesForkBoundary(t *testing.T) 
 	request := <-requests
 	require.Equal(t, cltypes.BeaconBlocksByRangeRequest{StartSlot: 99, Count: 33}, request)
 	require.Eventually(t, func() bool {
-		start, pending := downloader.nextRequestStart(false)
-		return pending && start == 132
+		start, lookahead := downloader.nextRequestStart(false)
+		return lookahead != nil && start == 132
 	}, time.Second, 10*time.Millisecond)
 	cancel()
 	<-done
@@ -1327,8 +1374,8 @@ func TestForwardBeaconDownloaderP2PEmptyActiveSlotRemainsRequestable(t *testing.
 	})
 
 	downloader.RequestMore(firstCtx)
-	start, pending := downloader.nextRequestStart(false)
-	require.True(t, pending)
+	start, lookahead := downloader.nextRequestStart(false)
+	require.NotNil(t, lookahead)
 	require.Equal(t, frontier+2, start)
 	require.NotEmpty(t, requestedStarts)
 	for len(requestedStarts) > 0 {
@@ -1384,8 +1431,8 @@ func TestForwardBeaconDownloaderHTTPEmptyActiveSlotRemainsRequestable(t *testing
 
 	downloader.RequestMore(t.Context())
 	require.Equal(t, frontier+2, <-requestedSlots)
-	start, pending := downloader.nextRequestStart(false)
-	require.True(t, pending)
+	start, lookahead := downloader.nextRequestStart(false)
+	require.NotNil(t, lookahead)
 	require.Equal(t, frontier+2, start)
 
 	serveSuccessor.Store(true)
@@ -1442,8 +1489,8 @@ func TestForwardBeaconDownloaderRetriesCompletedGloasGapAfterEmptyResponse(t *te
 	})
 
 	downloader.RequestMore(firstCtx)
-	start, pending := downloader.nextRequestStart(false)
-	require.True(t, pending)
+	start, lookahead := downloader.nextRequestStart(false)
+	require.NotNil(t, lookahead)
 	require.Equal(t, frontier+6, start)
 
 	serveSuccessor.Store(true)
@@ -2266,14 +2313,14 @@ func TestForwardBeaconDownloaderHTTPEmptyWaitsForOverlappingGloasP2PResponse(t *
 	}()
 	<-p2pStarted
 	<-httpComplete
-	start, pending := downloader.nextRequestStart(false)
-	require.True(t, pending)
+	start, lookahead := downloader.nextRequestStart(false)
+	require.NotNil(t, lookahead)
 	require.Equal(t, uint64(102), start)
 
 	close(releaseP2P)
 	<-done
-	start, pending = downloader.nextRequestStart(false)
-	require.True(t, pending)
+	start, lookahead = downloader.nextRequestStart(false)
+	require.NotNil(t, lookahead)
 	require.Equal(t, uint64(104), start)
 	require.Equal(t, uint64(101), downloader.GetHighestProcessedSlot())
 }
@@ -2342,8 +2389,8 @@ func TestForwardBeaconDownloaderHTTPResponseWinsBeforeOverlappingGloasP2PRespons
 	})
 
 	downloader.RequestMore(t.Context())
-	start, pending := downloader.nextRequestStart(false)
-	require.True(t, pending)
+	start, lookahead := downloader.nextRequestStart(false)
+	require.NotNil(t, lookahead)
 	require.Equal(t, uint64(144), start)
 	require.Equal(t, uint64(101), downloader.GetHighestProcessedSlot())
 }
@@ -2425,8 +2472,8 @@ func TestForwardBeaconDownloaderAdvancesPendingGloasScanAfterOverlappingError(t 
 	require.Equal(t, uint64(100), downloader.GetHighestProcessedSlot())
 	close(releaseError)
 	require.Eventually(t, func() bool {
-		start, pending := downloader.nextRequestStart(false)
-		return pending && start == 135
+		start, lookahead := downloader.nextRequestStart(false)
+		return lookahead != nil && start == 135
 	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, uint64(100), downloader.GetHighestProcessedSlot())
 	cancel()
@@ -2461,4 +2508,38 @@ func (*switchableProbeSentinel) RewardPeer(context.Context, *sentinelproto.Peer,
 
 func (*emptyThenBlockSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func TestStallSignalPendingGloasOldReply(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		response  []*cltypes.SignedBeaconBlock
+		wantCalls []bool
+	}{
+		{name: "old reply", response: []*cltypes.SignedBeaconBlock{makeGloasBlock(64, common.Hash{}, common.Hash{})}, wantCalls: []bool{}},
+		{name: "empty reply", response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+				d.SetHighestProcessedSlot(64)
+				d.SetCurrentSlotSampler(func() uint64 { return 70 })
+				d.SetHighestSeenSampler(func() uint64 { return 65 })
+				d.gloasLookahead = makeGloasBlock(65, common.Hash{1}, common.Hash{})
+				d.gloasNextUnscanned = 66
+				calls := []bool{}
+				d.SetEmptyRangeObserver(func(stall bool) {
+					calls = append(calls, stall)
+				})
+				d.requestBlocksByRange = func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					if start != 66 || count != 5 {
+						t.Errorf("unexpected range start=%d count=%d", start, count)
+					}
+					return test.response, "peer", nil
+				}
+				d.RequestMore(t.Context())
+				require.Equal(t, test.wantCalls, calls)
+			})
+		})
+	}
 }
