@@ -605,6 +605,73 @@ func TestGetCodeReflectsAccountChanges(t *testing.T) {
 	}
 }
 
+// An incomplete batch can hold an earlier code change of an account next to its final record.
+func TestLatestBatchCacheCodeFollowsFinalAccountRecord(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	addr := common.Address{19: 1}
+	recorded, final := []byte{0x60, 1}, []byte{0x60, 2}
+	record := func(code []byte) []byte {
+		account := accounts.NewAccount()
+		account.CodeHash = accounts.NewCode(code).Hash
+		return accounts.SerialiseV3(&account)
+	}
+	require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		d, err := execctx.NewSharedDomains(ctx, tx, log.New())
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		if err := d.DomainPut(kv.AccountsDomain, tx, addr[:], record(final), 0, nil); err != nil {
+			return err
+		}
+		if err := d.DomainPut(kv.CodeDomain, tx, addr[:], final, 0, nil); err != nil {
+			return err
+		}
+		return d.Flush(ctx, tx)
+	}))
+	cache := NewLatestBatchCache()
+	address := gointerfaces.ConvertAddressToH160(addr)
+	cache.OnNewBlock(&remoteproto.StateChangeBatch{StateChangesIncomplete: true, ChangeBatch: []*remoteproto.StateChange{
+		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT_CODE, Data: record(recorded), Code: recorded}}},
+		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: record(final)}}},
+	}})
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		view, err := cache.View(ctx, tx)
+		require.NoError(t, err)
+		account, err := view.Get(addr[:])
+		require.NoError(t, err)
+		require.Equal(t, record(final), account)
+		code, err := view.GetCode(addr[:])
+		require.NoError(t, err)
+		require.Equal(t, final, code)
+
+		// A later announcement may arrive while this caller still holds its view.
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{
+			Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_REMOVE}},
+		}}})
+		code, err = view.GetCode(addr[:])
+		require.NoError(t, err)
+		require.Equal(t, final, code)
+		next, err := cache.View(ctx, tx)
+		require.NoError(t, err)
+		code, err = next.GetCode(addr[:])
+		require.NoError(t, err)
+		require.Empty(t, code)
+
+		// The snapshot has the earlier code and the announcement has only the new account.
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{StateChangesIncomplete: true, ChangeBatch: []*remoteproto.StateChange{{
+			Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: record(recorded)}},
+		}}})
+		next, err = cache.View(ctx, tx)
+		require.NoError(t, err)
+		code, err = next.GetCode(addr[:])
+		require.Error(t, err)
+		require.Empty(t, code)
+		return nil
+	}))
+}
+
 func TestCode(t *testing.T) {
 	require, ctx := require.New(t), t.Context()
 	c := New(DefaultCoherentConfig)

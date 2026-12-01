@@ -19,22 +19,25 @@ package kvcache
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
 // LatestBatchCache serves account records and bytecode from the latest batch,
 // even when the caller's database snapshot predates the announcement. Other
-// reads use the caller's snapshot. Each batch replaces the previous one.
+// reads use the caller's snapshot. Each view keeps the batch it opened with.
 type LatestBatchCache struct {
 	mu       sync.RWMutex
 	accounts map[common.Address][]byte // address → latest serialised account
-	code     map[common.Address][]byte
+	code     map[common.Hash][]byte    // bytecode announced in the batch, by its hash
 }
 
 var (
@@ -44,7 +47,13 @@ var (
 
 func NewLatestBatchCache() *LatestBatchCache { return &LatestBatchCache{} }
 func (c *LatestBatchCache) View(_ context.Context, tx kv.TemporalTx) (CacheView, error) {
-	return &LatestBatchView{cache: c, tx: tx}, nil
+	return c.view(tx), nil
+}
+
+func (c *LatestBatchCache) view(tx kv.TemporalTx) *LatestBatchView {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return &LatestBatchView{accounts: c.accounts, code: c.code, tx: tx}
 }
 
 func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
@@ -62,16 +71,14 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 				continue
 			}
 			addr := gointerfaces.ConvertH160toAddress(account.Address)
-			switch account.Action {
-			case remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE, remoteproto.Action_REMOVE:
+			if (account.Action == remoteproto.Action_UPSERT_CODE || account.Action == remoteproto.Action_CODE) && len(account.Code) > 0 {
 				if c.code == nil {
-					c.code = make(map[common.Address][]byte)
+					c.code = make(map[common.Hash][]byte)
 				}
-				var code []byte
-				if account.Action != remoteproto.Action_REMOVE {
-					code = bytes.Clone(account.Code)
+				hash := crypto.Keccak256Hash(account.Code)
+				if _, ok := c.code[hash]; !ok {
+					c.code[hash] = bytes.Clone(account.Code)
 				}
-				c.code[addr] = code
 			}
 			var data []byte
 			switch account.Action {
@@ -97,32 +104,11 @@ func (c *LatestBatchCache) Len() int {
 }
 
 func (c *LatestBatchCache) Get(k []byte, tx kv.TemporalTx) ([]byte, error) {
-	// Check the in-memory account cache first (populated by OnNewBlock).
-	if len(k) == 20 {
-		c.mu.RLock()
-		if v, ok := c.accounts[common.BytesToAddress(k)]; ok {
-			c.mu.RUnlock()
-			return bytes.Clone(v), nil
-		}
-		c.mu.RUnlock()
-		v, _, err := tx.GetLatest(kv.AccountsDomain, k, kv.GetLatestOptions{})
-		return v, err
-	}
-	v, _, err := tx.GetLatest(kv.StorageDomain, k, kv.GetLatestOptions{})
-	return v, err
+	return c.view(tx).Get(k)
 }
 
 func (c *LatestBatchCache) GetCode(k []byte, tx kv.TemporalTx) ([]byte, error) {
-	if len(k) == length.Addr {
-		c.mu.RLock()
-		code, ok := c.code[common.Address(k)]
-		c.mu.RUnlock()
-		if ok {
-			return bytes.Clone(code), nil
-		}
-	}
-	v, _, err := tx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
-	return v, err
+	return c.view(tx).GetCode(k)
 }
 
 func (c *LatestBatchCache) ValidateCurrentRoot(_ context.Context, _ kv.TemporalTx) (*CacheValidationResult, error) {
@@ -130,14 +116,48 @@ func (c *LatestBatchCache) ValidateCurrentRoot(_ context.Context, _ kv.TemporalT
 }
 
 type LatestBatchView struct {
-	cache *LatestBatchCache
-	tx    kv.TemporalTx
+	accounts map[common.Address][]byte
+	code     map[common.Hash][]byte
+	tx       kv.TemporalTx
 }
 
-func (c *LatestBatchView) Get(k []byte) ([]byte, error) { return c.cache.Get(k, c.tx) }
+func (c *LatestBatchView) Get(k []byte) ([]byte, error) {
+	domain := kv.StorageDomain
+	if len(k) == length.Addr {
+		if v, ok := c.accounts[common.Address(k)]; ok {
+			return bytes.Clone(v), nil
+		}
+		domain = kv.AccountsDomain
+	}
+	v, _, err := c.tx.GetLatest(domain, k, kv.GetLatestOptions{})
+	return v, err
+}
 
 // The cache holds latest-state only, so historical reads always fall through.
 func (c *LatestBatchView) GetAsOf(key []byte, ts uint64) (v []byte, ok bool, err error) {
 	return nil, false, nil
 }
-func (c *LatestBatchView) GetCode(k []byte) ([]byte, error) { return c.cache.GetCode(k, c.tx) }
+
+func (c *LatestBatchView) GetCode(k []byte) ([]byte, error) {
+	var hash []byte
+	if len(k) == length.Addr {
+		if record, ok := c.accounts[common.Address(k)]; ok {
+			// Incomplete batches can announce earlier bytecode and only the final account record.
+			hash = accounts.DeserialiseV3CodeHash(record)
+			if hash == nil {
+				return nil, nil
+			}
+			if code, ok := c.code[common.Hash(hash)]; ok {
+				return bytes.Clone(code), nil
+			}
+		}
+	}
+	code, _, err := c.tx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if hash != nil && crypto.Keccak256Hash(code) != common.Hash(hash) {
+		return nil, fmt.Errorf("code at %x does not match account code hash %x", k, hash)
+	}
+	return code, nil
+}
