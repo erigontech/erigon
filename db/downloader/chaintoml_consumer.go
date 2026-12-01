@@ -244,7 +244,7 @@ func DownloadChainTomlByInfoHash(ctx context.Context, client *torrent.Client, in
 		return nil, fmt.Errorf("chain.toml torrent is multi-file (%d files), expected single file", len(info.Files))
 	}
 	if !isAcceptedChainTomlName(info.Name) {
-		return nil, fmt.Errorf("chain.toml torrent names %q, expected %q or chain.v2.<enr-fp>.<genID>.toml", info.Name, ChainTomlFileName)
+		return nil, fmt.Errorf("manifest torrent names %q, expected chain.v2.<enr-fp>.<genID>.toml", info.Name)
 	}
 
 	t.DownloadAll()
@@ -267,14 +267,10 @@ func DownloadChainTomlByInfoHash(ctx context.Context, client *torrent.Client, in
 	return data, nil
 }
 
-// isAcceptedChainTomlName reports whether a torrent's info.Name matches
-// one of the chain.toml artefact shapes the consumer accepts. Kept as
-// a pure function so name-match logic is unit-testable without
-// standing up a torrent client.
+// isAcceptedChainTomlName reports whether a torrent's info.Name is a manifest
+// generation. Kept as a pure function so name-match logic is unit-testable
+// without standing up a torrent client.
 func isAcceptedChainTomlName(name string) bool {
-	if name == ChainTomlFileName {
-		return true
-	}
 	return chainTomlV2NameRE.MatchString(name)
 }
 
@@ -495,11 +491,11 @@ func entryWithinLocalTip(name string, localTip uint64) bool {
 // disappeared between the previous registry and the new merged set
 // (publisher-republish-after-merge case). Caller is responsible for
 // dropping torrent-adds for the retired names.
-func ApplyDiscoveredChainToml(networkName string, discoveredToml []byte, snapDir string, bootstrapFromPreverified bool) (int, RetiredClassification, error) {
+func ApplyDiscoveredChainToml(networkName string, discoveredToml []byte, snapDir string, bootstrapFromPreverified bool) (map[string]string, int, RetiredClassification, error) {
 	var retired RetiredClassification
 	discovered, err := parseChainTomlAuto(discoveredToml)
 	if err != nil {
-		return 0, retired, err
+		return nil, 0, retired, err
 	}
 
 	current := make(map[string]string)
@@ -571,17 +567,11 @@ func ApplyDiscoveredChainToml(networkName string, discoveredToml []byte, snapDir
 
 	if newCount == 0 && bootstrapFromPreverified && len(retired.MergedOut) == 0 && len(retired.Removed) == 0 {
 		// Bootstrap mode preserves the optimisation — nothing changed.
-		return 0, retired, nil
+		return merged, 0, retired, nil
 	}
 
-	mergedToml := BuildTomlFromMap(merged)
-	snapcfg.SetToml(networkName, mergedToml, false)
-
-	if err := SaveChainToml(snapDir, mergedToml); err != nil {
-		return newCount, retired, fmt.Errorf("saving merged chain.toml: %w", err)
-	}
-
-	return newCount, retired, nil
+	snapcfg.SetToml(networkName, BuildTomlFromMap(merged), false)
+	return merged, newCount, retired, nil
 }
 
 // chainTomlDiscoveryLoop is the background loop that discovers chain.toml from P2P peers.
@@ -709,7 +699,7 @@ func (d *Downloader) acquireChainToml(ctx context.Context, networkName string, n
 		return
 	}
 
-	newCount, retired, err := ApplyDiscoveredChainToml(networkName, tomlBytes, d.snapDir(), d.cfg.BootstrapFromPreverified)
+	_, newCount, retired, err := ApplyDiscoveredChainToml(networkName, tomlBytes, d.snapDir(), d.cfg.BootstrapFromPreverified)
 	if err != nil {
 		d.logger.Warn("[chaintoml] failed to apply chain.toml", "err", err)
 		return

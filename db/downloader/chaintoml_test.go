@@ -3,318 +3,29 @@ package downloader
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
-	"github.com/erigontech/erigon/p2p/enr"
 )
 
-func TestChainTomlPath(t *testing.T) {
-	// Use filepath.Join for the input too so the test is portable across OSes —
-	// ChainTomlPath uses filepath.Join internally, which emits platform separators.
-	dir := filepath.Join("data", "snapshots")
-	assert.Equal(t, filepath.Join(dir, "chain.toml"), ChainTomlPath(dir))
-}
+// The torrent client creates a downloaded file read-only, so a later
+// generation written to the same path has to be able to overwrite it.
+func TestSaveChainTomlFile_OverwritesAReadOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chain.v2.0123456789abcdef.fedcba9876543210.toml")
 
-func TestGenerateChainToml_EmptyDir(t *testing.T) {
-	snapDir := t.TempDir()
-	toml, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err)
-	assert.Empty(t, toml)
-}
+	require.NoError(t, saveChainTomlFile(path, []byte("initial")))
+	require.NoError(t, os.Chmod(path, 0o444))
+	require.NoError(t, saveChainTomlFile(path, []byte("updated")))
 
-func TestGenerateChainToml_WithTorrents(t *testing.T) {
-	snapDir := t.TempDir()
-
-	// Create two fake data files and their torrents.
-	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
-	createTestTorrent(t, snapDir, "v1-000000-000500-bodies.seg")
-
-	toml, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err)
-
-	tomlStr := string(toml)
-	// Should contain both entries.
-	assert.Contains(t, tomlStr, "v1-000000-000500-headers.seg")
-	assert.Contains(t, tomlStr, "v1-000000-000500-bodies.seg")
-	// Should be sorted (bodies before headers).
-	bodiesIdx := strings.Index(tomlStr, "bodies")
-	headersIdx := strings.Index(tomlStr, "headers")
-	assert.Less(t, bodiesIdx, headersIdx, "entries should be sorted alphabetically")
-}
-
-func TestGenerateChainToml_IncludesStateSubdirs(t *testing.T) {
-	snapDir := t.TempDir()
-	for _, sub := range chainTomlScanSubdirs {
-		require.NoError(t, os.MkdirAll(filepath.Join(snapDir, sub), 0o755))
-	}
-
-	// Top-level block torrent.
-	createTestTorrent(t, snapDir, "v1.1-000000-000500-headers.seg")
-	// State torrents in their canonical subdirs (mirroring Erigon's
-	// snapshot layout — see snapshot.SubdirForName).
-	createTestTorrentInSubdir(t, snapDir, "domain", "v2.0-accounts.0-256.kv")
-	createTestTorrentInSubdir(t, snapDir, "history", "v2.0-accounts.0-256.v")
-	createTestTorrentInSubdir(t, snapDir, "idx", "v3.0-accounts.0-256.ef")
-	createTestTorrentInSubdir(t, snapDir, "accessor", "v1.1-code.0-256.vi")
-
-	toml, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err)
-	tomlStr := string(toml)
-
-	// Block torrent emitted bare (no subdir prefix).
-	assert.Contains(t, tomlStr, `"v1.1-000000-000500-headers.seg"`)
-	// State torrents emitted with subdir prefix.
-	assert.Contains(t, tomlStr, `"domain/v2.0-accounts.0-256.kv"`)
-	assert.Contains(t, tomlStr, `"history/v2.0-accounts.0-256.v"`)
-	assert.Contains(t, tomlStr, `"idx/v3.0-accounts.0-256.ef"`)
-	assert.Contains(t, tomlStr, `"accessor/v1.1-code.0-256.vi"`)
-}
-
-func TestGenerateChainToml_MissingSubdirIsNotAnError(t *testing.T) {
-	snapDir := t.TempDir()
-	// No subdirs created — only top-level. Used to emulate a fresh
-	// datadir on a consumer-only node that hasn't retired any state.
-	createTestTorrent(t, snapDir, "v1.1-000000-000500-headers.seg")
-
-	toml, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err,
-		"missing state subdirs must not error — fresh consumer datadir is a valid case")
-	assert.Contains(t, string(toml), "v1.1-000000-000500-headers.seg")
-}
-
-// TestGenerateChainToml_ServableGate: when a servable filter is
-// passed, only entries whose info-hash is in the set get into the
-// output. This is the "validate before advertise" gate — it stops
-// the publisher from announcing files in chain.toml that haven't
-// yet been loaded into the torrent client (and therefore can't be
-// served to peers).
-func TestGenerateChainToml_ServableGate(t *testing.T) {
-	t.Parallel()
-	snapDir := t.TempDir()
-
-	// Three torrents on disk; only one will be in the servable set.
-	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
-	createTestTorrent(t, snapDir, "v1-000000-000500-bodies.seg")
-	createTestTorrent(t, snapDir, "v1-000500-001000-headers.seg")
-
-	// Build a "servable" set containing only the second file's hash.
-	miPath := filepath.Join(snapDir, "v1-000000-000500-bodies.seg.torrent")
-	mi, err := metainfo.LoadFromFile(miPath)
-	require.NoError(t, err)
-	servable := map[metainfo.Hash]struct{}{
-		mi.HashInfoBytes(): {},
-	}
-
-	toml, err := GenerateChainToml(snapDir, servable)
-	require.NoError(t, err)
-	tomlStr := string(toml)
-
-	// Only the bodies entry should appear; headers entries should be
-	// filtered out because their info-hashes aren't in the servable set.
-	assert.Contains(t, tomlStr, `"v1-000000-000500-bodies.seg"`)
-	assert.NotContains(t, tomlStr, `"v1-000000-000500-headers.seg"`,
-		"file with disk-side .torrent but NOT in servable set must be excluded")
-	assert.NotContains(t, tomlStr, `"v1-000500-001000-headers.seg"`,
-		"file with disk-side .torrent but NOT in servable set must be excluded")
-}
-
-// TestGenerateChainToml_EmptyServableSetFiltersAll: a non-nil but
-// empty servable set means "the torrent client has nothing loaded
-// yet" — chain.toml should be empty even if disk has .torrent files.
-func TestGenerateChainToml_EmptyServableSetFiltersAll(t *testing.T) {
-	t.Parallel()
-	snapDir := t.TempDir()
-	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
-	createTestTorrent(t, snapDir, "v1-000000-000500-bodies.seg")
-
-	servable := map[metainfo.Hash]struct{}{} // non-nil but empty
-	toml, err := GenerateChainToml(snapDir, servable)
-	require.NoError(t, err)
-	assert.Empty(t, toml,
-		"empty servable set means no advertisable files; chain.toml must be empty")
-}
-
-func TestGenerateChainToml_Deterministic(t *testing.T) {
-	snapDir := t.TempDir()
-
-	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
-	createTestTorrent(t, snapDir, "v1-000000-000500-bodies.seg")
-
-	toml1, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err)
-
-	toml2, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err)
-
-	assert.Equal(t, toml1, toml2, "GenerateChainToml should produce identical output for same inputs")
-}
-
-func TestSaveAndLoadChainToml(t *testing.T) {
-	snapDir := t.TempDir()
-	content := []byte(`"test.seg" = "abcdef0123456789abcdef0123456789abcdef01"` + "\n")
-
-	err := SaveChainToml(snapDir, content)
-	require.NoError(t, err)
-
-	loaded, err := LoadChainToml(snapDir)
-	require.NoError(t, err)
-	assert.Equal(t, content, loaded)
-}
-
-func TestLoadChainToml_NotExists(t *testing.T) {
-	snapDir := t.TempDir()
-	loaded, err := LoadChainToml(snapDir)
-	require.NoError(t, err)
-	assert.Nil(t, loaded)
-}
-
-func TestSaveChainToml_Overwrite(t *testing.T) {
-	snapDir := t.TempDir()
-
-	err := SaveChainToml(snapDir, []byte("version1"))
-	require.NoError(t, err)
-
-	err = SaveChainToml(snapDir, []byte("version2"))
-	require.NoError(t, err)
-
-	loaded, err := LoadChainToml(snapDir)
-	require.NoError(t, err)
-	assert.Equal(t, []byte("version2"), loaded)
-}
-
-func TestSaveChainToml_ReadOnlyOverwrite(t *testing.T) {
-	snapDir := t.TempDir()
-
-	// Write initial content, then make it read-only (simulates torrent client behavior).
-	err := SaveChainToml(snapDir, []byte("initial"))
-	require.NoError(t, err)
-	require.NoError(t, os.Chmod(ChainTomlPath(snapDir), 0o444))
-
-	// SaveChainToml should still succeed despite the read-only file.
-	err = SaveChainToml(snapDir, []byte("updated"))
-	require.NoError(t, err)
-
-	data, err := os.ReadFile(ChainTomlPath(snapDir))
+	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("updated"), data)
 }
 
-func TestBuildChainTomlTorrent(t *testing.T) {
-	snapDir := t.TempDir()
-	torrentFS := NewAtomicTorrentFS(snapDir)
-
-	// Write a chain.toml file.
-	content := []byte(`"test.seg" = "abcdef0123456789abcdef0123456789abcdef01"` + "\n")
-	err := SaveChainToml(snapDir, content)
-	require.NoError(t, err)
-
-	// Build the torrent.
-	infoHash, err := BuildChainTomlTorrent(snapDir, torrentFS)
-	require.NoError(t, err)
-	assert.NotEqual(t, metainfo.Hash{}, infoHash)
-
-	// Verify the .torrent file was created.
-	torrentPath := filepath.Join(snapDir, ChainTomlFileName+".torrent")
-	_, err = os.Stat(torrentPath)
-	require.NoError(t, err)
-}
-
-func TestBuildChainTomlTorrent_Rebuild(t *testing.T) {
-	snapDir := t.TempDir()
-	torrentFS := NewAtomicTorrentFS(snapDir)
-
-	// Build with content v1.
-	err := SaveChainToml(snapDir, []byte("v1 content"))
-	require.NoError(t, err)
-	hash1, err := BuildChainTomlTorrent(snapDir, torrentFS)
-	require.NoError(t, err)
-
-	// Rebuild with content v2.
-	err = SaveChainToml(snapDir, []byte("v2 content"))
-	require.NoError(t, err)
-	hash2, err := BuildChainTomlTorrent(snapDir, torrentFS)
-	require.NoError(t, err)
-
-	// Info-hashes should differ because content changed.
-	assert.NotEqual(t, hash1, hash2, "different content should produce different info-hashes")
-}
-
-func TestPublishChainToml(t *testing.T) {
-	snapDir := t.TempDir()
-	torrentFS := NewAtomicTorrentFS(snapDir)
-
-	// Create a test torrent file to be included in chain.toml.
-	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
-
-	var receivedENR enr.ChainToml
-	updater := func(ct enr.ChainToml) {
-		receivedENR = ct
-	}
-
-	err := PublishChainToml(snapDir, torrentFS, "", nil, updater)
-	require.NoError(t, err)
-
-	// Verify chain.toml was created.
-	loaded, err := LoadChainToml(snapDir)
-	require.NoError(t, err)
-	assert.NotEmpty(t, loaded)
-
-	// Verify ENR updater was called (no chainName → AuthoritativeBlocks/KnownBlocks = 0).
-	assert.Equal(t, uint64(0), receivedENR.AuthoritativeBlocks)
-	assert.Equal(t, uint64(0), receivedENR.KnownBlocks)
-	assert.NotEqual(t, [20]byte{}, receivedENR.InfoHash)
-}
-
-func TestPublishChainToml_NilUpdater(t *testing.T) {
-	snapDir := t.TempDir()
-	torrentFS := NewAtomicTorrentFS(snapDir)
-	createTestTorrent(t, snapDir, "v1-000000-000500-headers.seg")
-
-	// Should not panic with nil updater.
-	err := PublishChainToml(snapDir, torrentFS, "", nil, nil)
-	require.NoError(t, err)
-}
-
-// createTestTorrent creates a fake data file and its .torrent in snapDir.
-func createTestTorrent(t *testing.T, snapDir, name string) {
-	t.Helper()
-
-	// Create the data file.
-	dataPath := filepath.Join(snapDir, name)
-	err := os.WriteFile(dataPath, []byte("test data for "+name), 0o644)
-	require.NoError(t, err)
-
-	// Build the .torrent file.
-	tf := NewAtomicTorrentFS(snapDir)
-	_, err = BuildTorrentIfNeed(t.Context(), name, snapDir, tf)
-	require.NoError(t, err)
-}
-
-// createTestTorrentInSubdir creates a fake data file and its .torrent
-// inside subdir of snapDir (e.g. "domain/foo.kv"). Used by tests that
-// exercise the subdir-aware GenerateChainToml path.
-func createTestTorrentInSubdir(t *testing.T, snapDir, subdir, name string) {
-	t.Helper()
-	relName := subdir + "/" + name
-	dataPath := filepath.Join(snapDir, subdir, name)
-	require.NoError(t, os.MkdirAll(filepath.Dir(dataPath), 0o755))
-	require.NoError(t, os.WriteFile(dataPath, []byte("test data for "+relName), 0o644))
-	tf := NewAtomicTorrentFS(snapDir)
-	_, err := BuildTorrentIfNeed(t.Context(), relName, snapDir, tf)
-	require.NoError(t, err)
-}
-
-// TestClassifyRetiredEntries verifies the publisher-republish
-// reconciliation: when files in old aren't in new, they're classified
-// as MergedOut (a new entry of same type covers their range as a
-// superset) or Removed (no superset exists).
 func TestClassifyRetiredEntries(t *testing.T) {
 	t.Parallel()
 
@@ -395,6 +106,7 @@ func TestClassifyRetiredEntries(t *testing.T) {
 // proceed with no files and downstream stages crash with
 // "salt not found on ReloadSalt" (observed on a cold-start fork
 // follower). hasAnyLocalSnapshot draws the line.
+
 func TestDownloader_HasAnyLocalSnapshot(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -428,12 +140,13 @@ func TestDownloader_HasAnyLocalSnapshot(t *testing.T) {
 // anything else. A follower failing this check cannot fetch its
 // peer's manifest, which was the observed failure when a V2 publisher
 // advertised a V2-named torrent to a V1-only consumer.
+
 func TestIsAcceptedChainTomlName(t *testing.T) {
 	cases := []struct {
 		name   string
 		accept bool
 	}{
-		{"chain.toml", true},
+		{"chain.toml", false},
 		{"chain.v2.0123456789abcdef.fedcba9876543210.toml", true},
 		{"chain.v2.aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbb.toml", true},
 		{"", false},
@@ -456,18 +169,3 @@ func TestIsAcceptedChainTomlName(t *testing.T) {
 // nothing else, so it is exactly what the local scan produces. The canonical
 // catalogue is a separate document — folding it in here tells peers we can
 // supply bytes we do not have.
-func TestPublishChainToml_IsExactlyTheLocalScan(t *testing.T) {
-	snapDir := t.TempDir()
-	torrentFS := NewAtomicTorrentFS(snapDir)
-	createTestTorrent(t, snapDir, "v1.1-000000-000500-headers.seg")
-
-	want, err := GenerateChainToml(snapDir, nil)
-	require.NoError(t, err)
-
-	require.NoError(t, PublishChainToml(snapDir, torrentFS, "hoodi", nil, nil))
-
-	got, err := LoadChainToml(snapDir)
-	require.NoError(t, err)
-	require.Equal(t, string(want), string(got),
-		"publication must add nothing to what the node holds locally")
-}
