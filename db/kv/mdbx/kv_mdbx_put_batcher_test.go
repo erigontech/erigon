@@ -60,15 +60,15 @@ func newPutBatcher(t *testing.T, c kv.RwCursor) kv.PutBatcher {
 
 func TestPutBatcher_SameAsPut(t *testing.T) {
 	const pairs = 2500 // more than two batches
-	pair := func(i int) (k, v []byte) {
-		return binary.BigEndian.AppendUint64(nil, uint64(i%700)), binary.BigEndian.AppendUint64(nil, uint64(i*31%pairs))
-	}
 
 	directTx, direct := openBatcherCursor(t, batcherTestTable)
 	batchedTx, batched := openBatcherCursor(t, batcherTestTable)
 	batcher := newPutBatcher(t, batched)
+	// One buffer for every key and one for every value: the batcher must copy the pairs that it holds.
+	k, v := make([]byte, 8), make([]byte, 8)
 	for i := range pairs {
-		k, v := pair(i)
+		binary.BigEndian.PutUint64(k, uint64(i%700))
+		binary.BigEndian.PutUint64(v, uint64(i*31%pairs))
 		require.NoError(t, direct.Put(k, v))
 		require.NoError(t, batcher.Put(k, v))
 	}
@@ -91,6 +91,20 @@ func TestPutBatcher_BigValuesFlushEarly(t *testing.T) {
 		require.NoError(t, batcher.Put([]byte{byte(i)}, big))
 	}
 	require.NotEmpty(t, dumpBatcherTable(t, tx, kv.Sequence), "a batch is bounded by bytes too, not only by pairs")
+}
+
+func TestPutBatcher_ReusableAfterFailedFlush(t *testing.T) {
+	tx, c := openBatcherCursor(t, kv.Sequence)
+	batcher := newPutBatcher(t, c)
+	tooLongKey := make([]byte, 100<<10)
+	require.NoError(t, batcher.Put([]byte("a"), []byte("1")))
+	require.NoError(t, batcher.Put(tooLongKey, []byte("2")))
+	require.NoError(t, batcher.Put([]byte("c"), []byte("3")))
+	require.Error(t, batcher.Flush())
+
+	require.NoError(t, batcher.Put([]byte("d"), []byte("4")))
+	require.NoError(t, batcher.Flush())
+	require.Equal(t, [][2]string{{"a", "1"}, {"d", "4"}}, dumpBatcherTable(t, tx, kv.Sequence))
 }
 
 func stepValue(step uint64, payload string) []byte {
