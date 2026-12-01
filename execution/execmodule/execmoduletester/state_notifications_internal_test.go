@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -53,7 +54,7 @@ func newAccountDeletionTester(t *testing.T) (*ExecModuleTester, func(types.Trans
 	return m, sign, uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
 }
 
-func requireSingleAccountChange(t *testing.T, batch *remoteproto.StateChangeBatch, address common.Address) *remoteproto.AccountChange {
+func requireAccountChanges(t *testing.T, batch *remoteproto.StateChangeBatch, address common.Address, actions ...remoteproto.Action) []*remoteproto.AccountChange {
 	t.Helper()
 	require.Len(t, batch.ChangeBatch, 1)
 	var changes []*remoteproto.AccountChange
@@ -62,8 +63,11 @@ func requireSingleAccountChange(t *testing.T, batch *remoteproto.StateChangeBatc
 			changes = append(changes, change)
 		}
 	}
-	require.Len(t, changes, 1, "changes for %s", address)
-	return changes[0]
+	require.Len(t, changes, len(actions), "changes for %s", address)
+	for i, action := range actions {
+		require.Equal(t, action, changes[i].Action, "change %d for %s is %s, want %s", i, address, changes[i].Action, action)
+	}
+	return changes
 }
 
 func TestForkchoiceReportsContractCreation(t *testing.T) {
@@ -82,8 +86,7 @@ func TestForkchoiceReportsContractCreation(t *testing.T) {
 	waitForHead := subscribeStateChangeHeads(t, m)
 	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), blocks.Blocks))
 	m.ExecModule.WaitIdle(t.Context())
-	change := requireSingleAccountChange(t, waitForHead(blocks.TopBlock.Hash()), types.CreateAddress(m.Address, 0))
-	require.Equal(t, remoteproto.Action_UPSERT_CODE, change.Action)
+	change := requireAccountChanges(t, waitForHead(blocks.TopBlock.Hash()), types.CreateAddress(m.Address, 0), remoteproto.Action_UPSERT_CODE)[0]
 	require.Equal(t, runtimeCode, change.Code)
 	require.Len(t, change.StorageChanges, 1)
 	storage := change.StorageChanges[0]
@@ -109,11 +112,66 @@ func TestForkchoiceReportsAccountDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 	m.ExecModule.WaitIdle(t.Context())
-	change := requireSingleAccountChange(t, waitForHead(blocks.TopBlock.Hash()), address)
-	require.Equal(t, remoteproto.Action_REMOVE, change.Action)
+	change := requireAccountChanges(t, waitForHead(blocks.TopBlock.Hash()), address, remoteproto.Action_REMOVE)[0]
 	require.Empty(t, change.Data)
 	require.Empty(t, change.Code)
 	require.Empty(t, change.StorageChanges)
+}
+
+func TestForkchoiceReportsSameBlockContractRecreation(t *testing.T) {
+	m := New(t, WithChainConfig(chain.TestChainOsakaConfig))
+	const slot, value = 1, 7
+	runtimeCode := []byte{byte(vm.CALLER), byte(vm.STOP)}
+	// CREATE2 hashes the init code into the address. Varying the endowment lets
+	// the same constructor self-destruct on the first call and install code on the second.
+	destroyOnZeroValue := func(deployAt uint64) *program.Program {
+		return program.New().Op(vm.CALLVALUE).Push(deployAt).Op(vm.JUMPI).
+			Sstore(3, 99).Op(vm.CALLER, vm.SELFDESTRUCT)
+	}
+	_, deployAt := destroyOnZeroValue(0).Jumpdest()
+	constructor, _ := destroyOnZeroValue(deployAt).Jumpdest()
+	initCode := constructor.Sstore(slot, value).ReturnData(runtimeCode).Bytes()
+	factory := types.CreateAddress(m.Address, 0)
+	address := types.CreateAddress2(factory, [32]byte{}, accounts.NewCode(initCode).Hash)
+	factoryCode := program.New().Mstore(initCode, 0).Push(0).Push(len(initCode)).Push(0).
+		Op(vm.CALLVALUE, vm.CREATE2, vm.ISZERO).AssertEq(0).Bytes()
+
+	gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
+	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	blocks, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+		if i == 0 {
+			deploy := types.NewContractCreation(0, uint256.NewInt(0), 500_000, gasPrice, program.New().ReturnViaCodeCopy(factoryCode).Bytes())
+			b.AddTx(types.MustSignNewTx(m.Key, signer, deploy))
+			prefund := types.NewTransaction(1, address, uint256.NewInt(1), 21_000, gasPrice, nil)
+			b.AddTx(types.MustSignNewTx(m.Key, signer, prefund))
+			return
+		}
+		for _, endowment := range []uint64{0, 1} {
+			tx := types.NewTransaction(b.TxNonce(m.Address), factory, uint256.NewInt(endowment), 500_000, gasPrice, nil)
+			b.AddTx(types.MustSignNewTx(m.Key, signer, tx))
+		}
+	})
+	require.NoError(t, err)
+	for _, receipts := range blocks.Receipts {
+		for _, receipt := range receipts {
+			require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
+		}
+	}
+
+	waitForHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), blocks.Blocks))
+	m.ExecModule.WaitIdle(t.Context())
+	changes := requireAccountChanges(t, waitForHead(blocks.TopBlock.Hash()), address, remoteproto.Action_REMOVE, remoteproto.Action_UPSERT_CODE)
+	removed, recreated := changes[0], changes[1]
+	require.Empty(t, removed.Data)
+	require.Empty(t, removed.Code)
+	require.Empty(t, removed.StorageChanges)
+	require.NotEmpty(t, recreated.Data)
+	require.Equal(t, runtimeCode, recreated.Code)
+	require.Len(t, recreated.StorageChanges, 1)
+	storage := recreated.StorageChanges[0]
+	require.Equal(t, [32]byte{31: slot}, gointerfaces.ConvertH256ToHash(storage.Location))
+	require.Equal(t, []byte{value}, storage.Data)
 }
 
 func TestEthExistAfterConstructorSelfDestruct(t *testing.T) {
