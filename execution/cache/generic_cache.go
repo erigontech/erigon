@@ -135,7 +135,9 @@ func (c *GenericCache[T]) GetWithTxNum(key []byte) (T, uint64, bool) {
 	coh := c.coh.Snapshot()
 	e, ok := c.data.Get(h)
 	if !ok || e.key != string(key) {
-		c.misses.Add(1)
+		if !stubSCNoCount {
+			c.misses.Add(1)
+		}
 		var zero T
 		return zero, 0, false
 	}
@@ -150,11 +152,15 @@ func (c *GenericCache[T]) GetWithTxNum(key []byte) (T, uint64, bool) {
 	if coh.IsStale(e.txNum, e.epoch) {
 		c.dropStale(h, key)
 		c.staleEvicted.Add(1)
-		c.misses.Add(1)
+		if !stubSCNoCount {
+			c.misses.Add(1)
+		}
 		var zero T
 		return zero, 0, false
 	}
-	c.hits.Add(1)
+	if !stubSCNoCount {
+		c.hits.Add(1)
+	}
 	return e.val, e.txNum, true
 }
 

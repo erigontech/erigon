@@ -84,3 +84,6 @@ func (s *stateMemo) dropAll() {
 		s[i].drop()
 	}
 }
+
+// Probe only (STUB_SC_NOCOUNT=true): skip the shared hit/miss counters on the read path.
+var stubSCNoCount = dbg.EnvBool("STUB_SC_NOCOUNT", false)

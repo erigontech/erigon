@@ -293,35 +293,49 @@ func (c *CodeCache) GetWithTxNum(addr []byte) ([]byte, uint64, bool) {
 	coh := c.coh.Snapshot()
 	vID, ok := c.addrToHash.Get(addrSlot(k))
 	if !ok || vID.addr != k {
-		c.addrMisses.Add(1)
+		if !stubSCNoCount {
+			c.addrMisses.Add(1)
+		}
 		return nil, 0, false
 	}
 	if coh.IsStale(vID.txNum, vID.epoch) {
 		dropSlotIf(c.addrToHash, &c.addrBindMu, addrSlot(k), func(cur versionedAddressID) bool {
 			return cur.addr == k && c.coh.IsStale(cur.txNum, cur.epoch)
 		})
-		c.addrMisses.Add(1)
+		if !stubSCNoCount {
+			c.addrMisses.Add(1)
+		}
 		return nil, 0, false
 	}
-	c.addrHits.Add(1)
+	if !stubSCNoCount {
+		c.addrHits.Add(1)
+	}
 
 	ce, ok := c.codeHashToCode.Get(vID.addrID)
 	if !ok || len(ce.code) == 0 {
-		c.codeMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeMisses.Add(1)
+		}
 		return nil, 0, false
 	}
 	if coh.IsStale(ce.txNum, ce.epoch) {
 		c.codeHashToCode.Remove(vID.addrID) // OnEvict decrements codeHashCodeSize
-		c.codeMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeMisses.Add(1)
+		}
 		return nil, 0, false
 	}
 	// Reject a 64-bit maphash collision: the stored code belongs to a different
 	// contract than addr's.
 	if ce.keyHash != vID.codeHash {
-		c.codeMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeMisses.Add(1)
+		}
 		return nil, 0, false
 	}
-	c.codeHits.Add(1)
+	if !stubSCNoCount {
+		c.codeHits.Add(1)
+	}
 	// The addr→code binding is what an unwind re-binds; vID.txNum bounds it.
 	return ce.code, vID.txNum, true
 }
@@ -438,21 +452,29 @@ func (c *CodeCache) GetByCodeHash(codeHash []byte) ([]byte, bool) {
 	coh := c.coh.Snapshot()
 	ce, ok := c.codeHashToCode.Get(h)
 	if !ok || len(ce.code) == 0 {
-		c.codeHashMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeHashMisses.Add(1)
+		}
 		return nil, false
 	}
 	// Reject a 64-bit maphash collision: a different codeHash collapsed to the
 	// same bucket would otherwise serve the wrong contract's code.
 	if ce.keyHash != hash32(codeHash) {
-		c.codeHashMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeHashMisses.Add(1)
+		}
 		return nil, false
 	}
 	if coh.IsStale(ce.txNum, ce.epoch) {
 		c.codeHashToCode.Remove(h) // OnEvict decrements codeHashCodeSize
-		c.codeHashMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeHashMisses.Add(1)
+		}
 		return nil, false
 	}
-	c.codeHashHits.Add(1)
+	if !stubSCNoCount {
+		c.codeHashHits.Add(1)
+	}
 	return ce.code, true
 }
 
@@ -520,20 +542,28 @@ func (c *CodeCache) GetCodeSizeByCodeHash(codeHash []byte) (int, bool) {
 	coh := c.coh.Snapshot()
 	e, ok := c.codeSizeByCodeHash.Get(h)
 	if !ok {
-		c.codeSizeMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeSizeMisses.Add(1)
+		}
 		return 0, false
 	}
 	// Reject a 64-bit maphash collision (see GetByCodeHash).
 	if e.keyHash != hash32(codeHash) {
-		c.codeSizeMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeSizeMisses.Add(1)
+		}
 		return 0, false
 	}
 	if coh.IsStale(e.txNum, e.epoch) {
 		c.codeSizeByCodeHash.Remove(h) // OnEvict decrements codeSizeEntries
-		c.codeSizeMisses.Add(1)
+		if !stubSCNoCount {
+			c.codeSizeMisses.Add(1)
+		}
 		return 0, false
 	}
-	c.codeSizeHits.Add(1)
+	if !stubSCNoCount {
+		c.codeSizeHits.Add(1)
+	}
 	return e.size, true
 }
 
