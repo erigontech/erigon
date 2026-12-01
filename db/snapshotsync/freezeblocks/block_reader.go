@@ -1406,8 +1406,8 @@ func (r *BlockReader) txnByHash(txnHash common.Hash, view *blocksnapshots.View, 
 		if err != nil {
 			return 0, 0, false, err
 		}
-		if !ok {
-			return 0, 0, false, fmt.Errorf("txnByHash: no bodies file has txNum %d of %s", txNum, sn.Src().FileName())
+		if !ok { // the view has no bodies for the txn's block
+			return 0, 0, false, nil
 		}
 		return blockNum, txNum, true, nil
 	}
@@ -1762,11 +1762,7 @@ func (r *BlockReader) BlockForTxNum(ctx context.Context, tx kv.Tx, txnNum uint64
 }
 
 func TxBlockIndexFromBlockReader(r dbservices.FullBlockReader) rawdbv3.TxBlockIndex {
-	cache := NewBlockTxNumLookupCache(20)
-	if br, ok := r.(*BlockReader); ok && br.txNumCache != nil {
-		cache = br.txNumCache
-	}
-	return &txBlockIndexWithBlockReader{r: r, cache: cache}
+	return &txBlockIndexWithBlockReader{r: r}
 }
 
 // bodiesMaxTxNum returns the last txNum of a block in bodies.
@@ -1787,8 +1783,7 @@ func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
 }
 
 type txBlockIndexWithBlockReader struct {
-	r     dbservices.FullBlockReader
-	cache *BlockTxNumLookupCache
+	r dbservices.FullBlockReader
 }
 
 func (t *txBlockIndexWithBlockReader) MaxTxNum(ctx context.Context, tx kv.Tx, c kv.Cursor, blockNum uint64) (maxTxNum uint64, ok bool, err error) {
@@ -1835,7 +1830,7 @@ func (t *txBlockIndexWithBlockReader) BlockNumber(ctx context.Context, tx kv.Tx,
 	if !isBlockReader {
 		return t.r.BlockForTxNum(ctx, tx, txNum)
 	}
-	blockNum, ok, err = blockNumInBodies(br.view(tx).Bodies(), t.cache, txNum)
+	blockNum, ok, err = blockNumInBodies(br.view(tx).Bodies(), br.txNumCache, txNum)
 	if err != nil || ok {
 		return blockNum, ok, err
 	}

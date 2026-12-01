@@ -65,25 +65,23 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 	for g, pos := d.MakeGetter(), uint64(0); g.HasNext(); pos, _ = g.Skip() {
 		offsets = append(offsets, pos)
 	}
-	for _, idxName := range []string{snaptype2.Indexes.TxnHash.Name} {
-		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
-			KeyCount:   len(txns),
-			BucketSize: 10,
-			TmpDir:     dir,
-			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, idxName)),
-			LeafSize:   8,
-			Enums:      true,
-			BaseDataID: baseTxnID,
-		}, logger)
-		require.NoError(t, err)
-		idx.DisableFsync()
-		for i, txn := range txns {
-			hash := txn.Hash()
-			require.NoError(t, idx.AddKey(hash[:], offsets[i]))
-		}
-		require.NoError(t, idx.Build(t.Context()))
-		idx.Close()
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount:   len(txns),
+		BucketSize: 10,
+		TmpDir:     dir,
+		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash.Name)),
+		LeafSize:   8,
+		Enums:      true,
+		BaseDataID: baseTxnID,
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	idx.DisableFsync()
+	for i, txn := range txns {
+		hash := txn.Hash()
+		require.NoError(t, idx.AddKey(hash[:], offsets[i]))
 	}
+	require.NoError(t, idx.Build(t.Context()))
 }
 
 // createTestBodySegment writes a bodies file for blocks [from, to) whose txns start at baseTxnID:
@@ -273,4 +271,32 @@ func TestTxnLookupInFilesWithOtherBodiesRanges(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Alignment can leave a transactions file visible with no visible bodies file for its blocks: the
+// files then do not have the txn's block, as for any other read of those blocks.
+func TestTxnLookupInFilesWithoutVisibleBodies(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *types.LatestSignerForChainID(nil), key)
+	require.NoError(t, err)
+	ver := version.V1_0
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	createTestSegmentFile(t, 1000, 2000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestTxnSegment(t, 1000, 2000, dirs.Snap, ver, 0, []types.Transaction{txn}, logger)
+	createTestBodySegment(t, 1000, 3000, dirs.Snap, ver, 0, map[uint64]uint32{1000: 1}, logger)
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NotEmpty(t, blockReader.view(tx).Segments(snaptype2.Transactions))
+	require.Empty(t, blockReader.view(tx).Bodies())
+
+	_, _, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
+	require.NoError(t, err)
+	require.False(t, ok)
 }
