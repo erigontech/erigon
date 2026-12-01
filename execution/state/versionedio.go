@@ -141,33 +141,39 @@ func (s *ReadSet) entries() int {
 	return n
 }
 
-// readSetFreeList backs the executor's read-set component. A block holds one
-// read-set per transaction in its task slots until the block is applied, so a
-// sync.Pool — drained every GC — would lose that whole batch and reallocate it
-// (and its kept per-path maps) on the next block. A bounded channel is not drained
-// by GC, so the read-sets, and the per-path map buckets they carry, are reused
-// across block boundaries. Overflow beyond the bound is dropped to GC.
-var readSetFreeList = make(chan *ReadSet, 512)
+// The executor holds one read-set per transaction in its task slots until the block is applied.
+// A read-set keeps a per-path map set and a spare-slot-map free-list, so GC draining a plain
+// sync.Pool rebuilds those; a plain channel free-list pins its high-water forever. As with the
+// version map: a small hot set survives GC for the low-concurrency reuse gap, and overflow spills
+// to a sync.Pool whose GC reclamation amortizes bursts (many RPC/exec instances) across time.
+var (
+	readSetHot  = make(chan *ReadSet, readSetHotCap)
+	readSetPool = sync.Pool{New: func() any { return &ReadSet{} }}
+)
 
-// AcquireReadSet borrows a cleared read-set from the free-list, or a fresh one.
+const readSetHotCap = 64
+
+// AcquireReadSet borrows a cleared read-set from the hot set, else the sync.Pool.
 func AcquireReadSet() *ReadSet {
 	select {
-	case rs := <-readSetFreeList:
+	case rs := <-readSetHot:
 		return rs
 	default:
-		return &ReadSet{}
+		return readSetPool.Get().(*ReadSet)
 	}
 }
 
-// RecycleReadSet returns a read-set to the free-list once the executor is done with it.
+// RecycleReadSet returns a read-set once the executor is done with it: to the hot set, else the
+// sync.Pool where GC can reclaim it.
 func RecycleReadSet(rs *ReadSet) {
 	if rs == nil {
 		return
 	}
 	rs.clearForReuse()
 	select {
-	case readSetFreeList <- rs:
+	case readSetHot <- rs:
 	default:
+		readSetPool.Put(rs)
 	}
 }
 

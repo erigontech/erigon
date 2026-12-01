@@ -552,12 +552,31 @@ func NewVersionMap(changes types.BlockAccessList) *VersionMap {
 	return vm
 }
 
-var versionMapPool = sync.Pool{New: func() any { return &VersionMap{} }}
+// A version map carries a whole per-block reuse chain (its AccountEntry free-list, each entry's
+// Storage map and cell/backing pools), so a plain sync.Pool — which GC drains — rebuilds all of it
+// every GC cycle, while a plain channel free-list pins its high-water forever (a slow leak).
+//
+// So: a small bounded hot set kept across GC covers the common low-concurrency case (a handful of
+// parked maps is a fixed, bounded cost, not a growing leak), and anything beyond it spills to a
+// sync.Pool whose GC reclamation amortizes bursts across time instead of pinning them permanently.
+var (
+	versionMapHot  = make(chan *VersionMap, versionMapHotCap)
+	versionMapPool = sync.Pool{New: func() any { return &VersionMap{} }}
+)
 
-// AcquireVersionMap borrows a version map from the pool, reset to the empty state
-// NewVersionMap produces for changes.
+// versionMapHotCap should cover the version maps in flight at once (one per block the coordinator
+// holds between apply and commit); keep it small so the pinned hot set stays a bounded cost.
+const versionMapHotCap = 4
+
+// AcquireVersionMap borrows a version map, reset to the empty state NewVersionMap produces for
+// changes — from the hot set first, else the sync.Pool.
 func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
-	vm := versionMapPool.Get().(*VersionMap)
+	var vm *VersionMap
+	select {
+	case vm = <-versionMapHot:
+	default:
+		vm = versionMapPool.Get().(*VersionMap)
+	}
 	if vm.entryFreeList == nil {
 		vm.entryFreeList = make(chan *AccountEntry, entryFreeListCap)
 	}
@@ -565,15 +584,19 @@ func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
 	return vm
 }
 
-// RecycleVersionMap returns a version map to the pool once no reader references it
-// (the block is both applied and committed), clearing it so it holds no state while
-// parked.
+// RecycleVersionMap returns a version map once no reader references it (the block is both applied
+// and committed), clearing it so it holds no state while parked. It refills the hot set, else goes
+// to the sync.Pool where GC can reclaim it.
 func RecycleVersionMap(vm *VersionMap) {
 	if vm == nil {
 		return
 	}
 	vm.Reset(nil)
-	versionMapPool.Put(vm)
+	select {
+	case versionMapHot <- vm:
+	default:
+		versionMapPool.Put(vm)
+	}
 }
 
 // Reset returns vm to the empty state NewVersionMap produces for changes, reusing
