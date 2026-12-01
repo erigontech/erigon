@@ -111,18 +111,18 @@
 ### Task 5: Proposer duties gate before dispatch
 **Files:**
 - Modify: `cl/beacon/handler/duties_proposer.go`, `duties_proposer_test.go`
-- [ ] red tests, gate closed, E = H+3: Fulu head -> 503 (today 200); cross-fork H+3 (extend the test at :563) -> 503 (today 200)
-- [ ] check the gate in the served-head path before `prepareProposerDutiesForTarget` dispatch, for E > H+2
-- [ ] gate open: Fulu expected from `ProposerIndexFromLookahead` of an independently advanced copy
-- [ ] tests and lint
+- [x] red tests, gate closed, E = H+3: Fulu head -> 503 (today 200); cross-fork H+3 (extend the test at :563) -> 503 (today 200)
+- [x] check the gate in the served-head path before `prepareProposerDutiesForTarget` dispatch, for E > H+2
+- [x] gate open: Fulu expected from `ProposerIndexFromLookahead` of an independently advanced copy
+- [x] tests and lint
 
 ### Task 6: Pre-Fulu proposer duties through a stall
 **Files:**
 - Modify: `cl/beacon/handler/duties_proposer.go`, `duties_proposer_test.go`
-- [ ] red test: Bellatrix head in H, clock in H+3, gate open -> 200 with proposers of an independently advanced copy (today 503)
-- [ ] take the copy-and-advance branch instead of the 503 at :180 when the gate is open
-- [ ] update `TestGetDutiesProposerFutureEpochBounds` rows that pin the old 503 with an open gate
-- [ ] tests and lint
+- [x] red test: Bellatrix head in H, clock in H+3, gate open -> 200 with proposers of an independently advanced copy (today 503)
+- [x] take the copy-and-advance branch instead of the 503 at :180 when the gate is open
+- [x] update `TestGetDutiesProposerFutureEpochBounds` rows that pin the old 503 with an open gate
+- [x] tests and lint
 
 ### Task 7: Attester duties through a stall
 **Files:**
