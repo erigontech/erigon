@@ -398,12 +398,96 @@ func lazyMap[K comparable, V any](p *atomic.Pointer[xsync.Map[K, V]]) *xsync.Map
 	if m := p.Load(); m != nil {
 		return m
 	}
-	m := xsync.NewMap[K, V]()
+	// Grow-only: a pooled version map keeps its table across blocks (clearMap empties it
+	// without shrinking), so after warmup it settles at the working-set size and the per-block
+	// churn of re-growing from a freshly reallocated min table disappears.
+	m := xsync.NewMap[K, V](xsync.WithGrowOnly())
 	if !p.CompareAndSwap(nil, m) {
 		return p.Load()
 	}
 	return m
 }
+
+// clearMap empties m while keeping its bucket table, so a pooled map reuses the buffer it
+// already grew instead of reallocating a fresh min table (xsync Clear always allocates one).
+// WithGrowOnly keeps the Delete calls from shrinking the table, so RangeRelaxed's bucket walk
+// stays valid as entries are removed. Called at the block seam, with no concurrent access.
+func clearMap[K comparable, V any](m *xsync.Map[K, V]) {
+	m.RangeRelaxed(func(k K, _ V) bool {
+		m.Delete(k)
+		return true
+	})
+}
+
+// mapReclaimFactor is how far past the tracked percentile size a pooled map may grow before the
+// block seam reclaims it (Clear) instead of reusing it. A rough guard against long-term memory
+// growth on a long-running process — we don't know the right cap a priori, so the tracker
+// discovers it from observed per-block sizes.
+const mapReclaimFactor = 4
+
+// sizePctlUp/sizePctlDown set the percentile the trackers settle at: a frugal estimate drifts to
+// where the up and down pulls balance, i.e. F(est) = up/(up+down). 3:1 targets p75, so the cap
+// clears the table only on the roughly top quartile of blocks (p50 — 1:1 — would churn on half).
+const (
+	sizePctlUp   = 3
+	sizePctlDown = 1
+)
+
+// percentileTracker is a frugal streaming estimate of a percentile of a size stream: one compare
+// and an asymmetric unit step per sample, no history buffer, so it is cheap to update every
+// block. It lazy-inits to the first sample to start near typical load; an outlier moves it by at
+// most one step, so a limit derived from it stays anchored to typical load rather than the spike.
+type percentileTracker struct {
+	est  atomic.Int64
+	init atomic.Bool
+}
+
+func (t *percentileTracker) observe(sample int) int64 {
+	if t.init.CompareAndSwap(false, true) {
+		t.est.Store(int64(sample))
+		return int64(sample)
+	}
+	for {
+		old := t.est.Load()
+		nw := old
+		switch {
+		case int64(sample) > old:
+			nw = old + sizePctlUp
+		case int64(sample) < old:
+			nw = old - sizePctlDown
+		}
+		if nw < 1 {
+			nw = 1
+		}
+		if nw == old || t.est.CompareAndSwap(old, nw) {
+			return nw
+		}
+	}
+}
+
+// recycleMap empties m for reuse at the block seam, but when this block drove it past
+// mapReclaimFactor times the tracked percentile size it clears instead — reallocating a fresh min
+// table so one outlier block cannot pin an oversized table in the pool. A size of zero is not fed
+// to the tracker (most account storage maps are empty, which would drag it to nothing).
+func recycleMap[K comparable, V any](m *xsync.Map[K, V], t *percentileTracker) {
+	size := m.Size()
+	if size == 0 {
+		clearMap(m)
+		return
+	}
+	if int64(size) > mapReclaimFactor*t.observe(size) {
+		m.Clear()
+		return
+	}
+	clearMap(m)
+}
+
+var (
+	accountSizePctl percentileTracker
+	originAcctPctl  percentileTracker
+	originStorPctl  percentileTracker
+	storageSizePctl percentileTracker
+)
 
 type originStorageKey struct {
 	addr accounts.Address
@@ -495,20 +579,30 @@ func RecycleVersionMap(vm *VersionMap) {
 // its maps so a pooled version map can serve the next block.
 func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	if m := vm.s.Load(); m != nil {
+		size := m.Size()
+		reclaim := size > 0 && int64(size) > mapReclaimFactor*accountSizePctl.observe(size)
 		if vm.entryFreeList != nil {
-			m.Range(func(_ accounts.Address, e *AccountEntry) bool {
+			m.RangeRelaxed(func(addr accounts.Address, e *AccountEntry) bool {
 				resetEntry(e)
 				vm.releaseEntry(e)
+				if !reclaim {
+					m.Delete(addr)
+				}
 				return true
 			})
 		}
-		m.Clear()
+		switch {
+		case reclaim:
+			m.Clear()
+		case vm.entryFreeList == nil:
+			clearMap(m)
+		}
 	}
 	if m := vm.originAccounts.Load(); m != nil {
-		m.Clear()
+		recycleMap(m, &originAcctPctl)
 	}
 	if m := vm.originStorage.Load(); m != nil {
-		m.Clear()
+		recycleMap(m, &originStorPctl)
 	}
 	vm.nonEmpty.Store(false)
 	vm.sealed.Store(0)
@@ -828,7 +922,7 @@ func (vm *VersionMap) WriteStorage(addr accounts.Address, key accounts.StorageKe
 // newAccountEntry builds an entry with its concurrent Storage map ready. Storage is an
 // xsync.Map so a lock-free reader may probe a slot while a writer adds another.
 func newAccountEntry() *AccountEntry {
-	return &AccountEntry{Storage: xsync.NewMap[accounts.StorageKey, *cellStore[uint256.Int]]()}
+	return &AccountEntry{Storage: xsync.NewMap[accounts.StorageKey, *cellStore[uint256.Int]](xsync.WithGrowOnly())}
 }
 
 // storageSlot returns the cell store for addr's slot key, creating it on first write.
@@ -896,7 +990,7 @@ func resetEntry(e *AccountEntry) {
 	e.Code.reset()
 	e.CodeHash.reset()
 	e.CodeSize.reset()
-	e.Storage.Clear()
+	recycleMap(e.Storage, &storageSizePctl)
 	e.destructed.Store(false)
 }
 
