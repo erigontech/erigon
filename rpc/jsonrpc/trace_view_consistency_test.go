@@ -127,7 +127,7 @@ func TestTraceCallUsesCommittedState(t *testing.T) {
 		From: &bankAddress,
 		To:   &contractAddress,
 		Data: &input,
-	}, []string{TraceTypeTrace}, &latest, nil)
+	}, []string{TraceTypeTrace}, &latest, nil, nil)
 	require.NoError(t, err)
 
 	expected := make(hexutil.Bytes, 32)
@@ -165,7 +165,7 @@ func TestTraceCallUsesCommittedHeader(t *testing.T) {
 	result, err := api.Call(m.Ctx, TraceCallParam{
 		From: &m.Address,
 		To:   &contractAddress,
-	}, []string{TraceTypeTrace}, &requestedBlock, traceConfig)
+	}, []string{TraceTypeTrace}, &requestedBlock, traceConfig, nil)
 	require.NoError(t, err)
 
 	expected := make(hexutil.Bytes, 32)
@@ -182,12 +182,12 @@ func TestAdHocTracesRejectNonCanonicalBlockHash(t *testing.T) {
 	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
 
 	t.Run("trace_call", func(t *testing.T) {
-		_, err := traceAPI.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &selector, nil)
+		_, err := traceAPI.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &selector, nil, nil)
 		require.ErrorContains(t, err, "is not currently canonical")
 	})
 
 	t.Run("trace_callMany", func(t *testing.T) {
-		_, err := traceAPI.CallMany(m.Ctx, json.RawMessage("[]"), &selector, nil)
+		_, err := traceAPI.CallMany(m.Ctx, json.RawMessage("[]"), &selector, nil, nil)
 		require.ErrorContains(t, err, "is not currently canonical")
 	})
 

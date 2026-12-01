@@ -1144,8 +1144,8 @@ func (e *EngineServer) HandleNewPayload(
 	headerNumber := header.Number.Uint64()
 	headerHash := block.Hash()
 
-	if e.logger.Enabled(ctx, log.LvlInfo) {
-		e.logger.Info(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
+	if e.logger.Enabled(ctx, log.LvlDebug) {
+		e.logger.Debug(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
 	}
 
 	if headerNumber == 0 {
