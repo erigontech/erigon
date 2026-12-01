@@ -606,6 +606,17 @@ func TestForkChoiceChainBellatrix(t *testing.T) {
 	require.Equal(t, common.Hash(bsRoot), common.HexToHash("0x58a3f366bcefe6c30fb3a6506bed726f9a51bb272c77a8a3ed88c34435d44cb7"))
 }
 
+func TestOnBlockRejectedBlockDoesNotAdvanceHighestSeen(t *testing.T) {
+	blocks, pre, _ := tests.GetPhase0Random()
+	block := blocks[0]
+	block.Block.StateRoot = common.Hash{1}
+	store := newBellatrixForkChoiceStore(t, pre, nil)
+	store.OnTick((pre.GenesisTime() + block.Block.Slot*pre.BeaconConfig().SecondsPerSlot) * 1000)
+	require.Error(t, store.OnBlock(t.Context(), block, false, true, false))
+	require.Equal(t, store.AnchorSlot(), store.HighestSeen())
+	require.Equal(t, store.AnchorRoot(), store.HighestSeenRoot())
+}
+
 func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 	blocks, anchorState, _ := tests.GetBellatrixRandom()
 	roots := make([]common.Hash, 3)
