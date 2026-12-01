@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -112,8 +113,7 @@ func TestPrepareTxnsBlobKZGShortCircuit(t *testing.T) {
 		slots.Append(&s0, a0[:], false)
 		slots.Append(&s1, a1[:], false)
 
-		reasons, err := prepareTxnReasons(ctx, pool, slots, []remoteSource{peer, peer})
-		require.NoError(t, err)
+		reasons := prepareTxnReasons(t, pool, slots, []remoteSource{peer, peer})
 		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons,
 			"txn[1] should not have been verified")
 	})
@@ -126,8 +126,7 @@ func TestPrepareTxnsBlobKZGShortCircuit(t *testing.T) {
 		slots.Append(&s0, a0[:], false)
 		slots.Append(&s1, a1[:], false)
 
-		reasons, err := prepareTxnReasons(ctx, pool, slots, nil)
-		require.NoError(t, err)
+		reasons := prepareTxnReasons(t, pool, slots, nil)
 		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons,
 			"txn[1] should not have been verified")
 	})
@@ -140,8 +139,7 @@ func TestPrepareTxnsBlobKZGShortCircuit(t *testing.T) {
 		slots.Append(&s0, a0[:], true)
 		slots.Append(&s1, a1[:], true)
 
-		reasons, err := prepareTxnReasons(ctx, pool, slots, nil)
-		require.NoError(t, err)
+		reasons := prepareTxnReasons(t, pool, slots, nil)
 		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.UnmatchedBlobTxExt}, reasons)
 	})
 }
@@ -347,19 +345,13 @@ func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 		bad := makeBlobSlot(0x90, true)
 		var slots TxnSlots
 		slots.Append(&bad, a0[:], false)
-		coreDb, cache := pool.chainDB()
-		coreTx, err := coreDb.BeginTemporalRo(ctx)
-		require.NoError(t, err)
-		defer coreTx.Rollback()
-		cacheView, err := cache.View(ctx, coreTx)
-		require.NoError(t, err)
-
-		pool.lock.Lock()
-		defer pool.lock.Unlock()
-		require.NoError(t, pool.senders.registerNewSenders(&slots, pool.logger))
 		batch := newAdmissionBatch(slots, nil)
-		// The invalid proof makes verification in the locked pass observable.
-		require.NoError(t, pool.validateTxns(&batch, cacheView))
+		// Bypass preparation with a bad proof. If the locked pass verifies this
+		// type-3 sidecar, it will record UnmatchedBlobTxExt for this input.
+		err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+			return pool.validateTxns(&batch, view)
+		})
+		require.NoError(t, err)
 		assert.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
 	})
 

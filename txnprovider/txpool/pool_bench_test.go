@@ -177,21 +177,22 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 func BenchmarkNonceRetryPrepare(b *testing.B) {
 	for _, tc := range []struct {
 		name, fork      string
-		nonce           uint64
+		txnNonce        uint64
+		senderNonce     uint64
 		cached          bool
 		ordinarySenders uint8
 	}{
-		{"fresh_blob_cancun", "Cancun", 0, false, 0},
-		{"distant_cancun", "Cancun", 1000, true, 0},
-		{"eligible_cancun", "Cancun", 1000, true, 0},
-		{"mixed_distant_cancun", "Cancun", 1000, true, 1},
-		{"mixed_128_senders_cancun", "Cancun", 1000, true, 128},
-		{"fresh_blob_osaka", "Osaka", 0, false, 0},
-		{"distant_osaka", "Osaka", 1000, true, 0},
-		{"eligible_osaka", "Osaka", 1000, true, 0},
+		{name: "fresh_blob_cancun", fork: "Cancun"},
+		{name: "distant_cancun", fork: "Cancun", txnNonce: 1000, cached: true},
+		{name: "eligible_cancun", fork: "Cancun", txnNonce: 1000, senderNonce: 1000, cached: true},
+		{name: "mixed_distant_cancun", fork: "Cancun", txnNonce: 1000, cached: true, ordinarySenders: 1},
+		{name: "mixed_128_senders_cancun", fork: "Cancun", txnNonce: 1000, cached: true, ordinarySenders: 128},
+		{name: "fresh_blob_osaka", fork: "Osaka"},
+		{name: "distant_osaka", fork: "Osaka", txnNonce: 1000, cached: true},
+		{name: "eligible_osaka", fork: "Osaka", txnNonce: 1000, senderNonce: 1000, cached: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			pool, slot := nonceRetryBlob(b, tc.fork, tc.nonce)
+			pool, slot := nonceRetryBlob(b, tc.fork, tc.txnNonce)
 			sender := common.Address{1}
 			var txns TxnSlots
 			txns.Append(slot, sender[:], false)
@@ -200,14 +201,12 @@ func BenchmarkNonceRetryPrepare(b *testing.B) {
 				require.NoError(b, err)
 				require.Equal(b, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 			}
-			if tc.name == "eligible_cancun" || tc.name == "eligible_osaka" {
-				nonceRetrySender(b, pool, tc.nonce)
+			if tc.senderNonce != 0 {
+				nonceRetrySender(b, pool, tc.senderNonce)
 			}
 			for i := range tc.ordinarySenders {
 				ordinarySender := common.Address{i + 1}
-				ordinary := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
-				ordinary.IDHash[0] = i + 1
-				txns.Append(ordinary, ordinarySender[:], false)
+				txns.Append(newTestTxnSlot(0, 0, 300_000, 300_000, 100_000), ordinarySender[:], false)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -219,6 +220,27 @@ func TestSyncCommitteeSubscriptionRejectsInvalidIndices(t *testing.T) {
 				{ValidatorIndex: 1, SyncCommitteeIndicies: []string{"0"}, UntilEpoch: 1_000_000},
 				{ValidatorIndex: 2, SyncCommitteeIndicies: []string{index}, UntilEpoch: 1_000_000},
 			}))
+			require.Empty(t, validatorParams.GetValidators())
+		})
+	}
+}
+
+func TestBeaconCommitteeSubscriptionRejectsMissingFields(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{name: "empty element", body: `[{}]`},
+		{name: "missing is_aggregator", body: `[{"validator_index":"1","committee_index":"0","committees_at_slot":"1","slot":"1"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+			handler.committeeSub = mock_services.NewMockCommitteeSubscribe(gomock.NewController(t))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+				"/eth/v1/validator/beacon_committee_subscriptions", strings.NewReader(tc.body))
+
+			handler.mux.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "missing a required field")
 			require.Empty(t, validatorParams.GetValidators())
 		})
 	}

@@ -1225,6 +1225,45 @@ func TestFramePoolUnavailableWithNewSenderConflict(t *testing.T) {
 	}
 }
 
+func TestFramePoolRetryClearsEarlierSimulationFailure(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	blocker := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	var pooled TxnSlots
+	pooled.Append(blocker, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, pooled)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	otherSender := common.Address{2}
+	first := framePoolSlot(t, otherSender, 1, 2, uint256.Int{1})
+	blocked := framePoolSlot(t, sender, 1, 2, uint256.Int{2})
+	var batch TxnSlots
+	batch.Append(first, otherSender[:], true)
+	batch.Append(blocked, sender[:], true)
+
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.calls = nil
+	backend.onValidate = func() {
+		if len(backend.calls) != 0 {
+			backend.err = nil
+			return
+		}
+		backend.err = errors.New("validation temporarily unavailable")
+		// A sender conflict that clears during simulation can trigger a batch retry at the same head.
+		pool.lock.Lock()
+		defer pool.lock.Unlock()
+		mt := pool.byHash[string(blocker.IDHash[:])]
+		pool.removeFromSubPool(mt, "test")
+		pool.discardLocked(mt, txpoolcfg.PendingPoolOverflow)
+	}
+
+	reasons, err = pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Contains(t, pool.byHash, string(first.IDHash[:]))
+	require.Contains(t, pool.byHash, string(blocked.IDHash[:]))
+}
+
 func TestFramePoolConsumedNonceBeforeSenderConflict(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
