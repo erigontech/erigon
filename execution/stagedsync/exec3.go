@@ -171,6 +171,7 @@ func ExecV3(ctx context.Context,
 			cfg.readAheader.CancelWarmup()
 		}
 	}()
+	ev3T0 := time.Now()
 	isForkValidation := syncMode == stages.ModeForkValidation
 	isApplyingBlocks := syncMode == stages.ModeApplyingBlocks
 	hooks := cfg.vmConfig.Tracer
@@ -265,6 +266,9 @@ func ExecV3(ctx context.Context,
 	}()
 
 	var lastHeader *types.Header
+	if logNpPhases {
+		logger.Info("[np-split] ev3", "entryUs", ev3T0.UnixMicro(), "toExec", time.Since(ev3T0))
+	}
 	lastHeader, applyTx, execErr = pe.exec(ctx, startBlockNum, offsetFromBlockBeginning, maxBlockNum, blockLimit,
 		initialTxNum, inputTxNum, initialCycle, applyTx, stepsInDb, accumulator, readAhead, logEvery)
 
@@ -569,6 +573,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			return chaosErr
 		}
 
+		ebT0 := time.Now()
 		// Open a thread-local roTx for block metadata and StepsInFiles.
 		// Must NOT use the stageloop's rwTx — it's thread-bound.
 		execRoTx, err := te.cfg.db.BeginTemporalRo(ctx)
@@ -607,12 +612,15 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			lastFrozenTxNum = uint64((lastFrozenStep+1)*kv.Step(te.doms.StepSize())) - 1
 		}
 
+		ebT1 := time.Now()
 		for {
 			var b *types.Block
 			var dbBAL types.BlockAccessList
 			var blockNum uint64
 			var more bool
+			ebN0 := time.Now()
 			b, dbBAL, blockNum, more, err = src.next(ctx)
+			ebN1 := time.Now()
 			if err != nil {
 				return err
 			}
@@ -695,6 +703,9 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				case <-ctx.Done():
 					return ctx.Err()
 				}
+			}
+			if logNpPhases {
+				te.logger.Info("[np-split] eb", "startUs", ebT0.UnixMicro(), "roTxSteps", ebT1.Sub(ebT0), "next", ebN1.Sub(ebN0), "tasks", time.Since(ebN1), "sentUs", time.Now().UnixMicro())
 			}
 			select {
 			case te.execRequests <- &execRequest{
