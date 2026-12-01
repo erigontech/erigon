@@ -82,6 +82,7 @@ const (
 	pendingEnvelopeLookupRetryInterval = 5 * time.Second
 	maxPendingEnvelopes                = 1024
 	maxPendingEnvelopesPerSigner       = 4
+	maxPendingEnvelopeBytesPerSigner   = clparams.MaxPayloadSize
 	maxPendingEnvelopeBytes            = 4 * clparams.MaxChunkSize
 	maxBackgroundImportBytes           = maxPendingEnvelopeBytes
 	// Bounds the context-aware waits of one import, such as the payload-validation admission and the
@@ -107,7 +108,7 @@ type executionPayloadService struct {
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
 	pendingMu             sync.Mutex
-	pendingBySigner       map[envelopeSigner]int
+	pendingBySigner       map[envelopeSigner]signerPending
 	pendingLookupRetryAt  sync.Map
 	backgroundImportBytes *semaphore.Weighted
 	now                   func() time.Time
@@ -137,7 +138,7 @@ func NewExecutionPayloadService(
 		gossipManager:         gossipManager,
 		seenEnvelopesCache:    seenEnvelopesCache,
 		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
-		pendingBySigner:       make(map[envelopeSigner]int),
+		pendingBySigner:       make(map[envelopeSigner]signerPending),
 		now:                   time.Now,
 	}
 	s.pending = s.newPendingQueue(ctx)
@@ -488,7 +489,7 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
-	if s.signerPendingFull(signer) {
+	if s.signerPendingFull(signer, uint64(envelope.EncodingSizeSSZ())) {
 		return false, fmt.Errorf("%w: too many pending envelopes from signer %+v", ErrIgnore, signer)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
@@ -527,10 +528,21 @@ func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.Execut
 	return signer, pk, domain, err
 }
 
-func (s *executionPayloadService) signerPendingFull(signer envelopeSigner) bool {
+// signerPending is the load one signer puts on the pending queue. The byte limit keeps the
+// global byte budget from being filled by a few signers.
+type signerPending struct {
+	entries int
+	bytes   uint64
+}
+
+func (p signerPending) full(addBytes uint64) bool {
+	return p.entries >= maxPendingEnvelopesPerSigner || addBytes > maxPendingEnvelopeBytesPerSigner || p.bytes > maxPendingEnvelopeBytesPerSigner-addBytes
+}
+
+func (s *executionPayloadService) signerPendingFull(signer envelopeSigner, addBytes uint64) bool {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	return s.pendingBySigner[signer] >= maxPendingEnvelopesPerSigner
+	return s.pendingBySigner[signer].full(addBytes)
 }
 
 func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, holdPreparation bool) (bool, error) {
@@ -553,7 +565,7 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 	if _, loaded := s.pending.jobs.Load(key); loaded {
 		return false, nil
 	}
-	if signer != nil && s.pendingBySigner[*signer] >= maxPendingEnvelopesPerSigner {
+	if signer != nil && s.pendingBySigner[*signer].full(ownedBytes64) {
 		return false, fmt.Errorf("pending envelope capacity of signer %+v reached", *signer)
 	}
 	currentBytes := s.pendingBytes.Load()
@@ -565,7 +577,8 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 	}
 	s.pendingBytes.Store(currentBytes + ownedBytes64)
 	if signer != nil {
-		s.pendingBySigner[*signer]++
+		pending := s.pendingBySigner[*signer]
+		s.pendingBySigner[*signer] = signerPending{entries: pending.entries + 1, bytes: pending.bytes + ownedBytes64}
 	}
 	job := &pendingEnvelopeJob{
 		signer:     signer,
@@ -605,10 +618,11 @@ func (s *executionPayloadService) releasePendingEnvelopeAccounting(job *pendingE
 		s.pendingBytes.Store(currentBytes - job.ownedBytes)
 	}
 	if job.signer != nil {
-		if s.pendingBySigner[*job.signer] <= 1 {
+		pending := s.pendingBySigner[*job.signer]
+		if pending.entries <= 1 {
 			delete(s.pendingBySigner, *job.signer)
 		} else {
-			s.pendingBySigner[*job.signer]--
+			s.pendingBySigner[*job.signer] = signerPending{entries: pending.entries - 1, bytes: pending.bytes - min(pending.bytes, job.ownedBytes)}
 		}
 	}
 }

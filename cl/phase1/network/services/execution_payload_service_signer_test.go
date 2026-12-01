@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2026 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -128,7 +128,21 @@ func signTestEnvelope(t testing.TB, signed *cltypes.SignedExecutionPayloadEnvelo
 
 func newSignedBuilderEnvelope(t testing.TB, slot uint64, blockRoot common.Hash, builderIndex int) *cltypes.SignedExecutionPayloadEnvelope {
 	t.Helper()
-	return signTestEnvelope(t, newTestSignedEnvelope(slot, blockRoot, uint64(builderIndex)), testEnvelopeKey("builder", builderIndex))
+	signed := newTestSignedEnvelope(slot, blockRoot, uint64(builderIndex))
+	if builderIndex >= testEnvelopeBuilders {
+		signEnvelope(signed, testEnvelopeKey("builder", builderIndex))
+	}
+	return signed
+}
+
+func newSignedBuilderEnvelopeOfSize(t testing.TB, blockRoot common.Hash, builderIndex, size int) *cltypes.SignedExecutionPayloadEnvelope {
+	t.Helper()
+	signed := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, uint64(builderIndex))
+	padding := size - signed.EncodingSizeSSZ()
+	require.GreaterOrEqual(t, padding, 0)
+	require.NoError(t, signed.Message.Payload.BlockAccessList.SetBytes(make([]byte, padding)))
+	require.Equal(t, size, signed.EncodingSizeSSZ())
+	return signTestEnvelope(t, signed, testEnvelopeKey("builder", builderIndex))
 }
 
 func newSignedSelfBuildEnvelope(t testing.TB, slot uint64, blockRoot common.Hash, signer int) *cltypes.SignedExecutionPayloadEnvelope {
@@ -162,16 +176,6 @@ func TestExecutionPayloadServiceIgnoresUnknownBlockEnvelopeWithBadSignature(t *t
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Zero(t, impl.pending.count.Load())
 	require.Zero(t, impl.pendingBytes.Load())
-}
-
-func TestExecutionPayloadServiceQueuesUnknownBlockEnvelopeSignedByRegisteredBuilder(t *testing.T) {
-	service, _ := setupExecutionPayloadService(t)
-	impl := service.(*executionPayloadService)
-
-	err := service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelope(t, testEnvelopeSlot, common.Hash{1}, 1))
-
-	require.ErrorIs(t, err, ErrIgnore)
-	require.Equal(t, int32(1), impl.pending.count.Load())
 }
 
 func TestExecutionPayloadServiceSelfBuildUnknownBlockEnvelopeMustBeSignedBySlotProposer(t *testing.T) {
@@ -294,4 +298,111 @@ func TestExecutionPayloadServiceFutureSlotClockDisparityBoundary(t *testing.T) {
 			require.Equal(t, tc.queued, impl.pending.count.Load())
 		})
 	}
+}
+
+func TestExecutionPayloadServiceBoundsPendingEnvelopeBytesPerSigner(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	limit := int(clparams.MaxPayloadSize)
+	small := newTestSignedEnvelope(testEnvelopeSlot, common.Hash{}, 1).EncodingSizeSSZ()
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(0), 1, limit-small)), ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(1), 1, 2*small)), ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(2), 1, small)), ErrIgnore)
+	require.Equal(t, int32(2), impl.pending.count.Load())
+	require.Equal(t, uint64(limit), impl.pendingBytes.Load())
+}
+
+func TestExecutionPayloadServiceReleasesSignerByteBudgetWhenPendingEnvelopeExpires(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	half := int(clparams.MaxPayloadSize) / 2
+	for i := range 2 {
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(i), 1, half)), ErrIgnore)
+	}
+	require.Equal(t, int32(2), impl.pending.count.Load())
+	impl.pending.jobs.Range(func(_, v any) bool {
+		v.(*pendingJob[*pendingEnvelopeJob]).creationTime = time.Now().Add(-pendingEnvelopeExpiry - time.Second)
+		return false
+	})
+	impl.pending.processPending(t.Context())
+	require.Equal(t, int32(1), impl.pending.count.Load())
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(2), 1, half)), ErrIgnore)
+
+	require.Equal(t, int32(2), impl.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceChecksSignerByteLimitBeforeSignature(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	limit := int(clparams.MaxPayloadSize)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(0), 1, limit)), ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+	badSignature := newSignedBuilderEnvelopeOfSize(t, distinctRoot(1), 1, 1000)
+	signEnvelope(badSignature, testEnvelopeKey("builder", 2))
+
+	err := service.ProcessMessage(t.Context(), nil, badSignature)
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "too many pending envelopes")
+}
+
+func TestExecutionPayloadServicePendingByteBudgetNeedsManySigners(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	limit := int(clparams.MaxPayloadSize)
+	signers := int((maxPendingEnvelopeBytes + uint64(limit) - 1) / uint64(limit))
+
+	for builder := 1; builder < signers; builder++ {
+		for i := range 2 {
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(i), builder, limit)), ErrIgnore)
+		}
+	}
+	require.Equal(t, int32(signers-1), impl.pending.count.Load())
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedBuilderEnvelopeOfSize(t, distinctRoot(0), signers, limit)), ErrIgnore)
+	require.Equal(t, int32(signers), impl.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceQueuePendingEnvelopeEnforcesSignerLimits(t *testing.T) {
+	queue := func(impl *executionPayloadService, i, size int) (bool, error) {
+		signed := newSignedBuilderEnvelopeOfSize(t, distinctRoot(i), 1, size)
+		key, err := newPendingEnvelopeKey(signed.Message.BeaconBlockRoot, signed)
+		require.NoError(t, err)
+		signer := envelopeSigner{index: 1}
+		return impl.queuePendingEnvelopeWithKey(key, signed, time.Now(), false, &signer)
+	}
+	small := newTestSignedEnvelope(testEnvelopeSlot, common.Hash{}, 1).EncodingSizeSSZ()
+
+	t.Run("entry cap", func(t *testing.T) {
+		service, _ := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		for i := range maxPendingEnvelopesPerSigner {
+			queued, err := queue(impl, i, small)
+			require.NoError(t, err)
+			require.True(t, queued)
+		}
+
+		queued, err := queue(impl, maxPendingEnvelopesPerSigner, small)
+
+		require.Error(t, err)
+		require.False(t, queued)
+	})
+	t.Run("byte limit", func(t *testing.T) {
+		service, _ := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		queued, err := queue(impl, 0, int(clparams.MaxPayloadSize))
+		require.NoError(t, err)
+		require.True(t, queued)
+
+		queued, err = queue(impl, 1, small)
+
+		require.Error(t, err)
+		require.False(t, queued)
+	})
 }

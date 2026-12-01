@@ -1906,21 +1906,21 @@ func TestExecutionPayloadServicePendingQueueOwnsBoundedBytes(t *testing.T) {
 		return nil
 	}
 
-	largeTransaction := make([]byte, int(clparams.MaxChunkSize)-1024)
-	for i := range 5 {
+	largeTransaction := make([]byte, int(clparams.MaxPayloadSize)-1024)
+	for i := range 7 {
 		root := common.Hash{byte(i + 1)}
 		envelope := newTestSignedEnvelope(100, root, uint64(i+1))
 		envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{largeTransaction})
 		signEnvelope(envelope, testEnvelopeKey("builder", i+1))
 		err := service.ProcessMessage(t.Context(), nil, envelope)
 		require.ErrorIs(t, err, ErrIgnore)
-		if i == 4 {
+		if i == 6 {
 			require.ErrorContains(t, err, "capacity reached")
 		}
 	}
 
 	impl := service.(*executionPayloadService)
-	require.Equal(t, int32(4), impl.pending.count.Load())
+	require.Equal(t, int32(6), impl.pending.count.Load())
 	require.Zero(t, forkchoiceAdmissions.Load())
 }
 
