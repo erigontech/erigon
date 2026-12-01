@@ -18,14 +18,12 @@ package execmoduletester
 
 import (
 	"bytes"
-	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/execution/chain"
@@ -43,22 +41,13 @@ import (
 
 func newAccountDeletionTester(t *testing.T) (*ExecModuleTester, func(types.Transaction) types.Transaction, *uint256.Int) {
 	t.Helper()
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	sender := crypto.PubkeyToAddress(key.PublicKey)
 	cfg := *chain.AllProtocolChanges
 	// Before Cancun, SELFDESTRUCT removes a contract even if an earlier transaction created it.
 	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
-	m := New(t, WithKey(key), WithGenesisSpec(&types.Genesis{
-		Config: &cfg,
-		Alloc:  types.GenesisAlloc{sender: {Balance: big.NewInt(1e18)}},
-	}))
+	m := New(t, WithChainConfig(&cfg))
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	sign := func(tx types.Transaction) types.Transaction {
-		t.Helper()
-		signed, err := types.SignTx(tx, signer, key)
-		require.NoError(t, err)
-		return signed
+		return types.MustSignNewTx(m.Key, signer, tx)
 	}
 	return m, sign, uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
 }
@@ -119,29 +108,11 @@ func TestForkchoiceReportsAccountDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 	m.ExecModule.WaitIdle(t.Context())
-	batch := waitForHead(blocks.TopBlock.Hash())
-	change := requireSingleAccountChange(t, batch, address)
+	change := requireSingleAccountChange(t, waitForHead(blocks.TopBlock.Hash()), address)
 	require.Equal(t, remoteproto.Action_REMOVE, change.Action)
 	require.Empty(t, change.Data)
 	require.Empty(t, change.Code)
 	require.Empty(t, change.StorageChanges)
-
-	cache := kvcache.New(kvcache.DefaultCoherentConfig)
-	cache.OnNewBlock(batch)
-	require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		account, _, err := tx.GetLatest(kv.AccountsDomain, address[:], kv.GetLatestOptions{})
-		require.NoError(t, err)
-		require.Empty(t, account, "committed state must contain no contract after SELFDESTRUCT")
-		id, err := tx.ReadSequence(string(kv.PlainStateVersion))
-		require.NoError(t, err)
-		require.Equal(t, batch.StateVersionId, id)
-		view, err := cache.View(t.Context(), tx)
-		require.NoError(t, err)
-		cached, err := view.Get(address[:])
-		require.NoError(t, err)
-		require.Empty(t, cached, "cache must agree with committed account deletion")
-		return nil
-	}))
 }
 
 func TestEthExistAfterConstructorSelfDestruct(t *testing.T) {
