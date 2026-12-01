@@ -1804,7 +1804,7 @@ type txnAdmission struct {
 	frame            frameValidationResult
 	sender           common.Address
 	reason           txpoolcfg.DiscardReason
-	fixedReason      txpoolcfg.DiscardReason // preparation failure or sender penalty that survives admission retries
+	fixedReason      txpoolcfg.DiscardReason // sidecar failure, skipped proof check, or charged sender penalty kept across retries
 	local            bool
 	needsPreparation bool // authorization recovery or sidecar verification still pending
 }
@@ -2050,8 +2050,11 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		} else if a.txn.HasBlobs() {
 			// Frame simulation receives only the transaction body. The pool verifies
 			// the frame's sidecar here under the lock.
-			if reason := p.validateBlobTxnAndSidecar(a.txn, a.local, cells); reason != txpoolcfg.Success {
+			if reason := p.validateBlobTxn(a.txn, a.local); reason != txpoolcfg.Success {
 				a.reason = reason
+			} else if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
+				a.reason = reason
+				a.fixedReason = reason
 			}
 		}
 		return nil

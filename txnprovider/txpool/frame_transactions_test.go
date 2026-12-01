@@ -1377,6 +1377,67 @@ func TestAdmissionPreparesDeferredBlobAndSetCodeAfterStateChange(t *testing.T) {
 	}
 }
 
+func TestFrameSidecarRejectionAcrossPreparationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		firstBlobLimit   uint64
+		retryBlobLimit   uint64
+		advanceHead      bool
+		expireSimulation bool
+	}{
+		{name: "pool fills after proof failure", firstBlobLimit: 1, retryBlobLimit: 0},
+		{name: "pool gains space for verification", firstBlobLimit: 0, retryBlobLimit: 1},
+		{name: "new head before deadline", firstBlobLimit: 1, retryBlobLimit: 1, advanceHead: true},
+		{name: "simulation expires at new head", firstBlobLimit: 1, retryBlobLimit: 1, advanceHead: true, expireSimulation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, pool, sender := keyedFramePoolEnv(t)
+				frameSender := common.Address{2}
+				body := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+				frame := framePoolSlotWithBlob(t, body)
+				frame.BlobBundles[0].Blob[31] ^= 1 // The proof still covers the original blob.
+				pool.cfg.TotalBlobPoolLimit = tc.firstBlobLimit
+
+				// SetCode becomes eligible at admission, so its signer recovery runs
+				// between the two locked passes over the frame.
+				setCode := remoteSetCodeTxn(t, 0, 1)
+				gas := setCode.GetGas()
+				pool.blockGasLimit.Store(gas - 1)
+				onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+				setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
+					pool.cfg.TotalBlobPoolLimit = tc.retryBlobLimit
+					if tc.advanceHead {
+						require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+					}
+					if tc.expireSimulation {
+						time.Sleep(frameValidationTimeout)
+						synctest.Wait()
+					}
+				}}
+
+				var txns TxnSlots
+				txns.Append(frame, frameSender[:], true)
+				txns.Append(setCode, sender[:], true)
+				otherSender := common.Address{3}
+				otherFrame := framePoolSlot(t, otherSender, 1, 2, uint256.Int{1})
+				txns.Append(otherFrame, otherSender[:], true)
+				reasons, err := pool.AddLocalTxns(ctx, txns)
+				require.NoError(t, err)
+				otherReason := txpoolcfg.Success
+				wantCalls := []common.Hash{frame.IDHash, otherFrame.IDHash}
+				if tc.expireSimulation {
+					otherReason = txpoolcfg.FrameValidationUnavailable
+				} else if tc.advanceHead {
+					wantCalls = append(wantCalls, otherFrame.IDHash)
+				}
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.Success, otherReason}, reasons)
+				require.ElementsMatch(t, wantCalls, pool.ethBackend.(*frameValidationBackend).calls)
+			})
+		})
+	}
+}
+
 func TestFramePoolStaleBatchPreservesPrecheckRejection(t *testing.T) {
 	_, pool, sender := keyedFramePoolEnv(t)
 	invalid := framePoolSlot(t, sender, 3, 2, uint256.Int{1})
