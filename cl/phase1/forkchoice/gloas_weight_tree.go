@@ -141,14 +141,14 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 			t.updateMissingRootVotes(current)
 		}
 
-		parentBlock, hasParentBlock := t.f.forkGraph.GetBlock(current)
+		parentBid := t.f.executionPayloadBid(current)
 		liveCount := 0
 		for _, child := range t.f.children(current) {
 			if _, hasHeader := t.f.forkGraph.GetHeader(child); !hasHeader {
 				continue
 			}
 			block, hasBlock := t.f.forkGraph.GetBlock(child)
-			if !hasBlock || block == nil {
+			if !hasBlock || block == nil || t.f.invalidPreGloasBlock(child, block.Version()) {
 				continue
 			}
 			if liveCount < len(node.children) {
@@ -164,11 +164,7 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 				t.nodes[child] = childNode
 				t.updateMissingRootVotes(child)
 			}
-			if !hasParentBlock || parentBlock == nil {
-				childNode.parentPayloadStatus = cltypes.PayloadStatusEmpty
-			} else {
-				childNode.parentPayloadStatus = ParentPayloadStatusFromBids(parentBlock, block.Block)
-			}
+			childNode.parentPayloadStatus = parentPayloadStatusFromBid(parentBid, block.Block)
 			t.stack = append(t.stack, child)
 		}
 		node.children = node.children[:liveCount]
@@ -349,6 +345,13 @@ func (t *gloasWeightTree) recompute(root common.Hash) {
 			case cltypes.PayloadStatusFull:
 				node.fullWeight += childNode.pendingWeight
 			}
+		}
+		if node.fullWeight > 0 && t.f != nil && t.f.forkGraph != nil &&
+			(t.f.IsEnvelopeRejected(item.root) || t.f.forkGraph.IsBlockInvalid(item.root) || t.f.payloadExecutionHashInvalidated(item.root)) {
+			// Ancestors inherit pendingWeight. Clearing fullWeight alone would still
+			// count votes for the invalid FULL branch at every ancestor.
+			node.pendingWeight -= node.fullWeight
+			node.fullWeight = 0
 		}
 	}
 }

@@ -43,6 +43,7 @@ import (
 )
 
 type ForkChoiceStorageMock struct {
+	HeadLate                              bool
 	PreparationImports                    forkchoice.PayloadPreparationImports
 	ProposerLookaheadVal                  solid.Uint64VectorSSZ
 	AttestationDataFn                     func(common.Hash, uint64) (solid.AttestationData, bool)
@@ -62,6 +63,7 @@ type ForkChoiceStorageMock struct {
 	BlockProcessingVal                    bool
 	GetHeadNodeFn                         func() (forkchoice.ForkChoiceNode, uint64, error)
 	TryGetHeadNodeFn                      func() (forkchoice.ForkChoiceNode, bool)
+	IsNodeOptimisticFn                    func(forkchoice.ForkChoiceNode) bool
 	GetStateAtBlockRootFn                 func(common.Hash) (*state.CachingBeaconState, error)
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
 	ViewCurrentStateAtBlockRootFn         func(common.Hash, func(*state.CachingBeaconState) error) error
@@ -99,6 +101,7 @@ type ForkChoiceStorageMock struct {
 	envelopesMu                                        sync.RWMutex
 	executionPayloadMu                                 sync.RWMutex
 	HasEnvelopeFunc                                    func(common.Hash) bool
+	IsEnvelopeRejectedFunc                             func(common.Hash) bool
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
 	VerifiedPayloads                                   map[common.Hash]bool
@@ -727,6 +730,8 @@ func (f *ForkChoiceStorageMock) HasBlockChildAtOrAfter(blockRoot common.Hash, sl
 	return false
 }
 
+func (f *ForkChoiceStorageMock) IsHeadLate(common.Hash) bool { return f.HeadLate }
+
 func (f *ForkChoiceStorageMock) HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool {
 	for root, header := range f.Headers {
 		if root != exceptRoot && header != nil && header.Slot == slot && header.ProposerIndex == proposerIndex {
@@ -815,6 +820,10 @@ func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 	defer f.envelopesMu.RUnlock()
 	_, ok := f.Envelopes[blockRoot]
 	return ok
+}
+
+func (f *ForkChoiceStorageMock) IsEnvelopeRejected(blockRoot common.Hash) bool {
+	return f.IsEnvelopeRejectedFunc != nil && f.IsEnvelopeRejectedFunc(blockRoot)
 }
 
 func (f *ForkChoiceStorageMock) ExecutionPayloadReceivedBefore(blockRoot common.Hash, deadline time.Time) bool {
@@ -936,8 +945,23 @@ func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
 	return f.IsRootOptimisticVal
 }
 
+func (f *ForkChoiceStorageMock) IsNodeOptimistic(node forkchoice.ForkChoiceNode) bool {
+	if f.IsNodeOptimisticFn != nil {
+		return f.IsNodeOptimisticFn(node)
+	}
+	return f.IsRootOptimistic(node.Root)
+}
+
 func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
 	return false
+}
+
+func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {
+	head, _, err := f.GetHeadNode()
+	if err != nil || head.Root != root {
+		return false, false
+	}
+	return f.IsNodeOptimistic(head), true
 }
 
 func (f *ForkChoiceStorageMock) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {

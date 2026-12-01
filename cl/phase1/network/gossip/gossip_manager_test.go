@@ -883,11 +883,11 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSubscribes
 	s.NotNil(remaining.sub)
 }
 
-func newScoredGossipManagerForTest(
+func NewScoredGossipManagerForTest(
 	t *testing.T,
 	ctrl *gomock.Controller,
 	clock eth_clock.EthereumClock,
-	secondsPerSlot uint64,
+	cfg *clparams.BeaconChainConfig,
 ) *GossipManager {
 	t.Helper()
 	h, err := libp2p.New(libp2p.NoListenAddrs)
@@ -909,13 +909,26 @@ func newScoredGossipManagerForTest(
 	p2pManager.EXPECT().Pubsub().Return(ps).AnyTimes()
 	p2pManager.EXPECT().Host().Return(h).AnyTimes()
 	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
+	networkCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	gm := NewGossipManager(
-		t.Context(), p2pManager,
-		&clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: secondsPerSlot},
-		&clparams.NetworkConfig{}, clock, false, 0, datasize.MB, datasize.MB, false,
+		t.Context(), p2pManager, cfg, &networkCfg, clock, false, 0, datasize.MB, datasize.MB, false,
 	)
 	t.Cleanup(func() { require.NoError(t, gm.Close()) })
 	return gm
+}
+
+func (g *GossipManager) TopicReceiverForTest(t *testing.T, name string) func(peer.ID, []byte) pubsub.ValidationResult {
+	t.Helper()
+	digest, err := g.ethClock.CurrentForkDigest()
+	require.NoError(t, err)
+	topic := composeTopic(digest, name)
+	sub := g.subscriptions.Get(topic)
+	require.NotNil(t, sub, "topic %s must be registered", name)
+	return func(from peer.ID, ssz []byte) pubsub.ValidationResult {
+		msg := createMockMessage(topic, utils.CompressSnappy(ssz))
+		msg.ReceivedFrom = from
+		return sub.validator(t.Context(), from, msg)
+	}
 }
 
 func TestGossipManagerSubscribesProposerPreferencesOneEpochEarly(t *testing.T) {
@@ -940,7 +953,7 @@ func TestGossipManagerSubscribesProposerPreferencesOneEpochEarly(t *testing.T) {
 		}
 		return oldDigest, nil
 	}).AnyTimes()
-	gm := newScoredGossipManagerForTest(t, ctrl, clock, 12)
+	gm := NewScoredGossipManagerForTest(t, ctrl, clock, &clparams.MainnetBeaconConfig)
 
 	service := &mockService{namesFunc: func() []string {
 		return []string{gossipnames.TopicNameProposerPreferences, gossipnames.TopicNameBeaconBlock}
@@ -985,7 +998,7 @@ func TestRegisterGossipServiceSubscribesProposerPreferencesForNextEpochImmediate
 			return bpoDigest, nil
 		}
 	}).AnyTimes()
-	gm := newScoredGossipManagerForTest(t, ctrl, clock, 12)
+	gm := NewScoredGossipManagerForTest(t, ctrl, clock, &clparams.MainnetBeaconConfig)
 
 	service := &mockService{namesFunc: func() []string {
 		return []string{gossipnames.TopicNameProposerPreferences}
