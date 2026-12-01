@@ -271,7 +271,7 @@ func TestBlockBuilderWindowTakesPreparedPayloadEarly(t *testing.T) {
 		unpreparedAt        time.Duration
 		unpreparedPollUntil time.Duration
 	}{
-		{clparams.ElectraVersion, 2 * time.Second, 899_750 * time.Microsecond, 2_999_250 * time.Microsecond, 1233 * time.Millisecond, 1333 * time.Millisecond},
+		{clparams.ElectraVersion, 2 * time.Second, 900 * time.Millisecond, 3 * time.Second, 4*time.Second/3 - 100*time.Millisecond, 4 * time.Second / 3},
 		{clparams.GloasVersion, 1500 * time.Millisecond, 650 * time.Millisecond, 2250 * time.Millisecond, 900 * time.Millisecond, time.Second},
 	} {
 		t.Run(test.version.String(), func(t *testing.T) {
@@ -312,9 +312,9 @@ func TestBlockBuilderWindowUsesPartialWarmup(t *testing.T) {
 	}{
 		// Work before production moves the first poll earlier by the same time, once that is earlier
 		// than the unprepared collection point.
-		{"pre-gloas advances the first poll", clparams.ElectraVersion, 1800 * time.Millisecond, 1_099_250 * time.Microsecond, 2_999_250 * time.Microsecond},
+		{"pre-gloas advances the first poll", clparams.ElectraVersion, 1800 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second},
 		// A shorter warmup is first polled at the unprepared collection point, like an unprepared payload.
-		{"pre-gloas polls no later than unprepared", clparams.ElectraVersion, time.Second, 1233 * time.Millisecond, 2_999_250 * time.Microsecond},
+		{"pre-gloas polls no later than unprepared", clparams.ElectraVersion, time.Second, 4*time.Second/3 - 100*time.Millisecond, 3 * time.Second},
 		{"gloas polls no later than unprepared", clparams.GloasVersion, 500 * time.Millisecond, 900 * time.Millisecond, 2250 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -361,7 +361,7 @@ func TestMaximumPreparedAdvancePreservesRecentBuildTime(t *testing.T) {
 		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
 	}
 
-	require.Equal(t, 1_999_500*time.Microsecond, maximumPreparedAdvance(cfg, clparams.ElectraVersion))
+	require.Equal(t, 2*time.Second, maximumPreparedAdvance(cfg, clparams.ElectraVersion))
 	require.Equal(t, 1500*time.Millisecond, maximumPreparedAdvance(cfg, clparams.GloasVersion))
 }
 
@@ -3770,7 +3770,7 @@ func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 		pollUntil time.Duration
 	}{
 		{"pre-gloas minimum build time ends after the unprepared collection point", clparams.ElectraVersion, time.Second, 1400 * time.Millisecond, 1500 * time.Millisecond},
-		{"pre-gloas capped at the prepared collection point", clparams.ElectraVersion, 2700 * time.Millisecond, 2_899_250 * time.Microsecond, 2_999_250 * time.Microsecond},
+		{"pre-gloas capped at the prepared collection point", clparams.ElectraVersion, 2700 * time.Millisecond, 2900 * time.Millisecond, 3 * time.Second},
 		{"gloas after the unprepared collection point", clparams.GloasVersion, 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
 		{"gloas capped at the prepared collection point", clparams.GloasVersion, 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
 	} {
