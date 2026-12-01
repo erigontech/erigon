@@ -45,7 +45,7 @@ func TestSwarmLogResolver_OneHonestAnswerBeatsTheTruncators(t *testing.T) {
 			answering(full),
 			answering(genesisOnly),
 		}
-	}, NewLogRatchet())
+	})
 
 	entries, err := resolve(g.SCID)
 	require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestSwarmLogResolver_IgnoresAnAnswerThatDoesNotVerify(t *testing.T) {
 
 	resolve := SwarmLogResolver(func() []PeerLog {
 		return []PeerLog{answering(forged), answering(full)}
-	}, NewLogRatchet())
+	})
 
 	entries, err := resolve(g.SCID)
 	require.NoError(t, err)
@@ -76,7 +76,7 @@ func TestSwarmLogResolver_IgnoresAnotherIdentitysLog(t *testing.T) {
 
 	resolve := SwarmLogResolver(func() []PeerLog {
 		return []PeerLog{answering([]map[string]any{other.Doc})}
-	}, NewLogRatchet())
+	})
 
 	_, err := resolve(g.SCID)
 	require.Error(t, err)
@@ -87,7 +87,7 @@ func TestSwarmLogResolver_ErrorsWhenNobodyHoldsIt(t *testing.T) {
 
 	resolve := SwarmLogResolver(func() []PeerLog {
 		return []PeerLog{silent(), silent()}
-	}, NewLogRatchet())
+	})
 
 	_, err := resolve(g.SCID)
 	require.ErrorContains(t, err, g.SCID)
@@ -104,9 +104,9 @@ func TestSwarmLogResolver_RefusesWhenTheWholeSwarmRegressed(t *testing.T) {
 	ratchet := NewLogRatchet()
 	require.NoError(t, ratchet.Accept(g.SCID, full))
 
-	resolve := SwarmLogResolver(func() []PeerLog {
+	resolve := Ratcheted(SwarmLogResolver(func() []PeerLog {
 		return []PeerLog{answering(genesisOnly), answering(genesisOnly)}
-	}, ratchet)
+	}), ratchet)
 
 	_, err := resolve(g.SCID)
 	require.ErrorContains(t, err, "shorter")
@@ -118,7 +118,7 @@ func TestSwarmLogResolver_AdvancesTheRatchet(t *testing.T) {
 	full := extend(t, g, []map[string]any{g.Doc}, next, next, rotatedAt)
 
 	ratchet := NewLogRatchet()
-	resolve := SwarmLogResolver(func() []PeerLog { return []PeerLog{answering(full)} }, ratchet)
+	resolve := Ratcheted(SwarmLogResolver(func() []PeerLog { return []PeerLog{answering(full)} }), ratchet)
 
 	_, err := resolve(g.SCID)
 	require.NoError(t, err)

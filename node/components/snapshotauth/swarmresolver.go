@@ -35,9 +35,10 @@ type PeerLog func(scidID string) ([]map[string]any, error)
 // honest peer therefore defeats any number of liars — the opposite of asking
 // which identity is the root, which no swarm can settle.
 //
-// The ratchet is consulted last, so a swarm that has collectively gone
-// backwards produces a refusal rather than a regression.
-func SwarmLogResolver(peers func() []PeerLog, ratchet *LogRatchet) LogResolver {
+// It answers only how far a log has run. Guarding against a swarm that has
+// collectively gone backwards is Ratcheted's job, which guards every source
+// alike.
+func SwarmLogResolver(peers func() []PeerLog) LogResolver {
 	return func(scidID string) ([]map[string]any, error) {
 		var best []map[string]any
 		for _, ask := range peers() {
@@ -56,9 +57,6 @@ func SwarmLogResolver(peers func() []PeerLog, ratchet *LogRatchet) LogResolver {
 		}
 		if len(best) == 0 {
 			return nil, fmt.Errorf("resolve %s: no peer holds a log for it", scidID)
-		}
-		if err := ratchet.Accept(scidID, best); err != nil {
-			return nil, err
 		}
 		return best, nil
 	}
