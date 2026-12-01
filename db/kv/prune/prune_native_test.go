@@ -27,28 +27,25 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	mdbx2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/prune"
 )
 
 // nativeTestKeys is more than one native batch, so every test crosses a batch boundary.
 const nativeTestKeys = 5000
 
-type dupsPruner interface {
-	PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error)
-}
-
-type keysPruner interface {
-	PruneKeysBelow(hi, maxKeys uint64) (deleted uint64, done bool, err error)
-}
-
 // goLoopOnly hides the native prune methods of a cursor, so the prune takes its Go loop.
 type goLoopOnly struct{ kv.RwCursorDupSort }
 
 // nativeSpy counts the native prune calls and runs afterCall after each of them.
 type nativeSpy struct {
-	kv.RwCursorDupSort
+	*mdbx2.MdbxDupSortCursor
 	calls     int
 	afterCall func()
+}
+
+func newNativeSpy(c kv.RwCursorDupSort, afterCall func()) *nativeSpy {
+	return &nativeSpy{MdbxDupSortCursor: c.(*mdbx2.MdbxDupSortCursor), afterCall: afterCall}
 }
 
 func (c *nativeSpy) called() {
@@ -60,12 +57,28 @@ func (c *nativeSpy) called() {
 
 func (c *nativeSpy) PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error) {
 	defer c.called()
-	return c.RwCursorDupSort.(dupsPruner).PruneDups(numOffset, invert, lo, hi, maxKeys)
+	return c.MdbxDupSortCursor.PruneDups(numOffset, invert, lo, hi, maxKeys)
 }
 
 func (c *nativeSpy) PruneKeysBelow(hi, maxKeys uint64) (uint64, bool, error) {
 	defer c.called()
-	return c.RwCursorDupSort.(keysPruner).PruneKeysBelow(hi, maxKeys)
+	return c.MdbxDupSortCursor.PruneKeysBelow(hi, maxKeys)
+}
+
+// openFilledTable returns a write tx on a new DB, where fill wrote the test
+// table, and a cursor on that table.
+func openFilledTable(t *testing.T, fill func(t *testing.T, tx kv.RwTx)) (kv.RwTx, kv.RwCursorDupSort) {
+	t.Helper()
+	db := openTestDupSortDB(t)
+	t.Cleanup(db.Close)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+	fill(t, tx)
+	c, err := tx.RwCursorDupSort(testDupSortTable)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	return tx, c
 }
 
 func dumpDupSortTable(tb testing.TB, tx kv.Tx) (rows [][2]string) {
@@ -80,14 +93,16 @@ func dumpDupSortTable(tb testing.TB, tx kv.Tx) (rows [][2]string) {
 	return rows
 }
 
-// valuesModes are the storage modes that keep the pruning number inside the value.
-var valuesModes = []struct {
+// valuesMode is a storage mode that keeps the pruning number inside the value.
+type valuesMode struct {
 	name         string
 	mode         prune.StorageMode
 	stepSize     uint64
-	txFrom, txTo uint64 // both select the numbers 1..4
+	txFrom, txTo uint64 // selects the numbers 1..4
 	encode       func(num uint64) []byte
-}{
+}
+
+var valuesModes = []valuesMode{
 	{"PrefixVal", prune.PrefixValStorageMode, 1, 1, 5, func(num uint64) []byte {
 		return append(binary.BigEndian.AppendUint64(nil, num), "payload"...)
 	}},
@@ -99,167 +114,124 @@ var valuesModes = []struct {
 	}},
 }
 
-// fillValuesTable writes keys of four kinds: all values in the prune range,
-// some in it, none in it, and values on both sides of it.
-func fillValuesTable(tb testing.TB, tx kv.RwTx, encode func(num uint64) []byte) {
-	tb.Helper()
-	kinds := [][]uint64{{1, 2}, {2, 9}, {8, 9}, {0, 3, 9}}
+// fill writes keys of four kinds: all values in the prune range, some in it,
+// none in it, and values on both sides of it. The numbers 0, 1, 4 and 5 sit on
+// the two bounds of the range.
+func (m valuesMode) fill(t *testing.T, tx kv.RwTx) {
+	t.Helper()
+	kinds := [][]uint64{{1, 4}, {4, 5}, {5, 9}, {0, 1, 5}}
 	for i := range uint64(nativeTestKeys) {
 		for _, num := range kinds[i%4] {
-			require.NoError(tb, tx.Put(testDupSortTable, userKey(i), encode(num)))
+			require.NoError(t, tx.Put(testDupSortTable, userKey(i), m.encode(num)))
 		}
 	}
+}
+
+func (m valuesMode) prune(ctx context.Context, t *testing.T, cursor kv.PseudoDupSortRwCursor, prev *prune.Stat) *prune.Stat {
+	t.Helper()
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+	stat, err := prune.TableScanningPrune(
+		ctx, "test", "dup",
+		m.txFrom, m.txTo, m.stepSize, logEvery, log.New(),
+		nil, cursor, prev, m.mode,
+	)
+	require.NoError(t, err)
+	return stat
 }
 
 func TestDupSortPrune_NativeLoopMatchesGoLoop(t *testing.T) {
 	for _, tc := range valuesModes {
 		t.Run(tc.name, func(t *testing.T) {
-			logEvery := time.NewTicker(time.Hour)
-			defer logEvery.Stop()
+			nativeTx, nativeCursor := openFilledTable(t, tc.fill)
+			spy := newNativeSpy(nativeCursor, nil)
+			nativeStat := tc.prune(t.Context(), t, spy, &prune.Stat{})
 
-			pruneWith := func(wrap func(kv.RwCursorDupSort) kv.PseudoDupSortRwCursor) (*prune.Stat, [][2]string) {
-				db := openTestDupSortDB(t)
-				defer db.Close()
-				tx, err := db.BeginRw(t.Context())
-				require.NoError(t, err)
-				defer tx.Rollback()
-				fillValuesTable(t, tx, tc.encode)
-
-				raw, err := tx.RwCursorDupSort(testDupSortTable)
-				require.NoError(t, err)
-				defer raw.Close()
-				stat, err := prune.TableScanningPrune(
-					t.Context(), "test", "dup",
-					tc.txFrom, tc.txTo, tc.stepSize, logEvery, log.New(),
-					nil, wrap(raw), &prune.Stat{}, tc.mode,
-				)
-				require.NoError(t, err)
-				return stat, dumpDupSortTable(t, tx)
-			}
-
-			var spy *nativeSpy
-			nativeStat, nativeRows := pruneWith(func(c kv.RwCursorDupSort) kv.PseudoDupSortRwCursor {
-				spy = &nativeSpy{RwCursorDupSort: c}
-				return spy
-			})
-			goStat, goRows := pruneWith(func(c kv.RwCursorDupSort) kv.PseudoDupSortRwCursor {
-				return &goLoopOnly{c}
-			})
+			goTx, goCursor := openFilledTable(t, tc.fill)
+			goStat := tc.prune(t.Context(), t, &goLoopOnly{goCursor}, &prune.Stat{})
 
 			require.GreaterOrEqual(t, spy.calls, 2, "the native loop must run, in more than one batch")
 			require.Equal(t, prune.Done, nativeStat.ValueProgress)
 			require.EqualValues(t, nativeTestKeys, nativeStat.ScanCountKeys)
 			require.EqualValues(t, nativeTestKeys, nativeStat.PruneCountValues)
 			require.Equal(t, goStat, nativeStat)
-			require.Equal(t, goRows, nativeRows)
+			require.Equal(t, dumpDupSortTable(t, goTx), dumpDupSortTable(t, nativeTx))
 		})
 	}
 }
 
 func TestDupSortPrune_NativeLoopResumesAfterCancel(t *testing.T) {
-	tc := valuesModes[2]
-	logEvery := time.NewTicker(time.Hour)
-	defer logEvery.Stop()
+	for _, tc := range valuesModes {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cursor := openFilledTable(t, tc.fill)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	db := openTestDupSortDB(t)
-	defer db.Close()
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	fillValuesTable(t, tx, tc.encode)
+			stat := tc.prune(ctx, t, newNativeSpy(cursor, cancel), &prune.Stat{})
+			require.Equal(t, prune.InProgress, stat.ValueProgress)
+			require.Less(t, stat.ScanCountKeys, uint64(nativeTestKeys))
+			require.Equal(t, userKey(stat.ScanCountKeys), stat.LastPrunedValue, "resume at the first key that was not scanned")
 
-	raw, err := tx.RwCursorDupSort(testDupSortTable)
-	require.NoError(t, err)
-	defer raw.Close()
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	stat, err := prune.TableScanningPrune(
-		ctx, "test", "dup",
-		tc.txFrom, tc.txTo, tc.stepSize, logEvery, log.New(),
-		nil, &nativeSpy{RwCursorDupSort: raw, afterCall: cancel}, &prune.Stat{}, tc.mode,
-	)
-	require.NoError(t, err)
-	require.Equal(t, prune.InProgress, stat.ValueProgress)
-	require.Less(t, stat.ScanCountKeys, uint64(nativeTestKeys))
-	require.Equal(t, userKey(stat.ScanCountKeys), stat.LastPrunedValue, "resume at the first key that was not scanned")
-
-	stat.TxFrom, stat.TxTo = tc.txFrom, tc.txTo
-	resumed, err := prune.TableScanningPrune(
-		t.Context(), "test", "dup",
-		tc.txFrom, tc.txTo, tc.stepSize, logEvery, log.New(),
-		nil, raw, stat, tc.mode,
-	)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, resumed.ValueProgress)
-	require.EqualValues(t, nativeTestKeys, stat.ScanCountKeys+resumed.ScanCountKeys)
-	require.EqualValues(t, nativeTestKeys, stat.PruneCountValues+resumed.PruneCountValues)
+			stat.TxFrom, stat.TxTo = tc.txFrom, tc.txTo
+			resumed := tc.prune(t.Context(), t, cursor, stat)
+			require.Equal(t, prune.Done, resumed.ValueProgress)
+			require.EqualValues(t, nativeTestKeys, stat.ScanCountKeys+resumed.ScanCountKeys)
+			require.EqualValues(t, nativeTestKeys, stat.PruneCountValues+resumed.PruneCountValues)
+		})
+	}
 }
 
 func TestKeysPrune_NativeLoopMatchesGoLoop(t *testing.T) {
 	const txFrom, txTo = 100, 4800
-	logEvery := time.NewTicker(time.Hour)
-	defer logEvery.Stop()
-
-	pruneWith := func(ctx context.Context, tx kv.RwTx, prev *prune.Stat, wrap func(kv.RwCursorDupSort) kv.RwCursorDupSort) *prune.Stat {
-		raw, err := tx.RwCursorDupSort(testDupSortTable)
-		require.NoError(t, err)
-		defer raw.Close()
-		stat, err := prune.TableScanningPrune(
-			ctx, "test", "keys",
-			txFrom, txTo, 1, logEvery, log.New(),
-			wrap(raw), nil, prev, prune.DefaultStorageMode,
-		)
-		require.NoError(t, err)
-		return stat
-	}
-	newFilledTx := func() kv.RwTx {
-		db := openTestDupSortDB(t)
-		t.Cleanup(db.Close)
-		tx, err := db.BeginRw(t.Context())
-		require.NoError(t, err)
-		t.Cleanup(tx.Rollback)
+	fill := func(t *testing.T, tx kv.RwTx) {
+		t.Helper()
 		for txNum := range uint64(nativeTestKeys) {
 			for _, v := range []string{"v1", "v2"} {
 				require.NoError(t, tx.Put(testDupSortTable, binary.BigEndian.AppendUint64(nil, txNum), []byte(v)))
 			}
 		}
-		return tx
+	}
+	pruneKeys := func(ctx context.Context, t *testing.T, cursor kv.RwCursorDupSort, prev *prune.Stat) *prune.Stat {
+		t.Helper()
+		logEvery := time.NewTicker(time.Hour)
+		defer logEvery.Stop()
+		stat, err := prune.TableScanningPrune(
+			ctx, "test", "keys",
+			txFrom, txTo, 1, logEvery, log.New(),
+			cursor, nil, prev, prune.DefaultStorageMode,
+		)
+		require.NoError(t, err)
+		return stat
 	}
 
-	goTx := newFilledTx()
-	goStat := pruneWith(t.Context(), goTx, &prune.Stat{}, func(c kv.RwCursorDupSort) kv.RwCursorDupSort {
-		return &goLoopOnly{c}
-	})
+	goTx, goCursor := openFilledTable(t, fill)
+	goStat := pruneKeys(t.Context(), t, &goLoopOnly{goCursor}, &prune.Stat{})
 	require.EqualValues(t, txTo-txFrom, goStat.PruneCountTx)
+	goRows := dumpDupSortTable(t, goTx)
 
 	t.Run("whole range", func(t *testing.T) {
-		tx := newFilledTx()
-		var spy *nativeSpy
-		stat := pruneWith(t.Context(), tx, &prune.Stat{}, func(c kv.RwCursorDupSort) kv.RwCursorDupSort {
-			spy = &nativeSpy{RwCursorDupSort: c}
-			return spy
-		})
+		tx, cursor := openFilledTable(t, fill)
+		spy := newNativeSpy(cursor, nil)
+		stat := pruneKeys(t.Context(), t, spy, &prune.Stat{})
 		require.GreaterOrEqual(t, spy.calls, 2, "the native loop must run, in more than one batch")
 		require.Equal(t, goStat, stat)
-		require.Equal(t, dumpDupSortTable(t, goTx), dumpDupSortTable(t, tx))
+		require.Equal(t, goRows, dumpDupSortTable(t, tx))
 	})
 
 	t.Run("cancel and resume", func(t *testing.T) {
-		tx := newFilledTx()
+		tx, cursor := openFilledTable(t, fill)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		stat := pruneWith(ctx, tx, &prune.Stat{}, func(c kv.RwCursorDupSort) kv.RwCursorDupSort {
-			return &nativeSpy{RwCursorDupSort: c, afterCall: cancel}
-		})
+
+		stat := pruneKeys(ctx, t, newNativeSpy(cursor, cancel), &prune.Stat{})
 		require.Equal(t, prune.InProgress, stat.KeyProgress)
 		require.Less(t, stat.PruneCountTx, uint64(txTo-txFrom))
 		require.Equal(t, binary.BigEndian.AppendUint64(nil, txFrom+stat.PruneCountTx), stat.LastPrunedKey, "resume at the first key that was not deleted")
 
 		stat.TxFrom, stat.TxTo = txFrom, txTo
-		resumed := pruneWith(t.Context(), tx, stat, func(c kv.RwCursorDupSort) kv.RwCursorDupSort { return c })
+		resumed := pruneKeys(t.Context(), t, cursor, stat)
 		require.Equal(t, prune.Done, resumed.KeyProgress)
 		require.EqualValues(t, txTo-txFrom, stat.PruneCountTx+resumed.PruneCountTx)
-		require.Equal(t, dumpDupSortTable(t, goTx), dumpDupSortTable(t, tx))
+		require.Equal(t, goRows, dumpDupSortTable(t, tx))
 	})
 }
