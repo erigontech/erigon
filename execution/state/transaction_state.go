@@ -192,8 +192,7 @@ type TransactionState struct {
 	sdProbe      map[accounts.Address]sdProbeEntry
 	sdProbeEpoch uint64
 
-	noConflictDetection bool
-	codeByHash          CodeByHash
+	codeByHash CodeByHash
 
 	revisions revisions
 
@@ -250,12 +249,9 @@ func NewVersionedBlock(stateReader StateReader) *TransactionState {
 	return New(stateReader)
 }
 
-// NewVersionedCall is NewVersionedBlock for a single call, with cross-tx conflict
-// detection off.
+// NewVersionedCall is NewVersionedBlock for a single call.
 func NewVersionedCall(stateReader StateReader) *TransactionState {
-	ts := NewVersionedBlock(stateReader)
-	ts.SetNoConflictDetection()
-	return ts
+	return NewVersionedBlock(stateReader)
 }
 
 func (ts *TransactionState) ReadDuration() time.Duration {
@@ -349,7 +345,6 @@ func (ts *TransactionState) resetFields() {
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
 	clear(ts.transientStorage)
-	ts.noConflictDetection = false
 	ts.codeByHash = nil
 	clear(ts.committedBase)
 	// Read side: rebind to a fresh read-set and relinquish the old reference. The old set
@@ -395,7 +390,6 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	ts.setVersionMap(NewVersionMap(nil))
 	ts.ensureReads()
 	// A pooled state is reset to (0, 0); resetForPool cleared its probe cache.
-	ts.SetNoConflictDetection()
 	return ts
 }
 
@@ -413,7 +407,7 @@ func ReleasePooled(ts *TransactionState) {
 }
 
 // AcquireExec returns a pooled state constructed for one transaction's execution on the
-// parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
+// parallel path, bound to the block's shared
 // store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
 // extracted.
@@ -489,12 +483,6 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	ts.blockNum, ts.version = 0, 0
 	return true
 }
-
-// SetNoConflictDetection marks an execution that neither ValidateVersion checks
-// nor a block access list is built from, such as eth_call. CreateAccount's
-// balance read serves both, so skipping it needs both to be absent. Reset
-// clears it.
-func (ts *TransactionState) SetNoConflictDetection() { ts.noConflictDetection = true }
 
 func (ts *TransactionState) SetCodeByHash(c CodeByHash) { ts.codeByHash = c }
 
@@ -1907,22 +1895,20 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 	balSource, balVersion := StorageRead, UnknownVersion
 	var preTxBalance uint256.Int
 	balWiped := false
-	if !ts.noConflictDetection {
-		if bal, res, ok := ts.blockState.ReadBalance(addr, ts.txIndex); ok && res.resolved() {
-			balSource = MapRead
-			balVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
-			preTxBalance = bal
-			// A burning destruct at or above the cell wipes the balance. As on the read
-			// path, the zero depends on the destruct, not on the wiped cell.
-			if destructed, sdRes, ok := ts.blockState.ReadSelfDestruct(addr, ts.txIndex); ok && sdRes.resolved() && destructed &&
-				sdRes.DepIdx() >= res.DepIdx() && res.ValStatus() == ValueDeleted {
-				preTxBalance.Clear()
-				balWiped = true
-				ts.reads.SetSelfDestruct(addr, VersionedRead[bool]{
-					ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}},
-					Val:        true,
-				})
-			}
+	if bal, res, ok := ts.blockState.ReadBalance(addr, ts.txIndex); ok && res.resolved() {
+		balSource = MapRead
+		balVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
+		preTxBalance = bal
+		// A burning destruct at or above the cell wipes the balance. As on the read
+		// path, the zero depends on the destruct, not on the wiped cell.
+		if destructed, sdRes, ok := ts.blockState.ReadSelfDestruct(addr, ts.txIndex); ok && sdRes.resolved() && destructed &&
+			sdRes.DepIdx() >= res.DepIdx() && res.ValStatus() == ValueDeleted {
+			preTxBalance.Clear()
+			balWiped = true
+			ts.reads.SetSelfDestruct(addr, VersionedRead[bool]{
+				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}},
+				Val:        true,
+			})
 		}
 	}
 	// Carry the live balance over the create (the EVM preserves funds sent to a
@@ -1981,13 +1967,11 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 	// absent), since later reads, also after a revert, are served from it. An earlier
 	// internal read is promoted to give the balance write a block-access-list baseline.
 	ts.MarkAddressAccess(addr, true)
-	if !ts.noConflictDetection {
-		if vr, seen := ts.reads.GetBalance(addr); !seen && !balWiped {
-			ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader{Source: balSource, Version: balVersion}, preTxBalance})
-		} else if seen && vr.internal {
-			vr.internal = false
-			ts.reads.SetBalance(addr, vr)
-		}
+	if vr, seen := ts.reads.GetBalance(addr); !seen && !balWiped {
+		ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader{Source: balSource, Version: balVersion}, preTxBalance})
+	} else if seen && vr.internal {
+		vr.internal = false
+		ts.reads.SetBalance(addr, vr)
 	}
 	ts.recordWriteBalance(addr, writeBalance)
 	if !hadPrevious || prevSelfdestructed {

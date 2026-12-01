@@ -516,7 +516,6 @@ func MakePreStateInto(rules *chain.Rules, sd *execctx.SharedDomains, tx kv.Tempo
 	}
 	// The pre-state is in sd now: the caller's run reads it through r on a state of its own.
 	run := state.New(r).WithTxContext(blockNr, 0)
-	run.SetNoConflictDetection()
 	return run, nil
 }
 

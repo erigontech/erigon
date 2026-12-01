@@ -10,12 +10,12 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// benchmarkCreateAccount measures the per-create cost of createAccount in the
-// call/trace configuration (a private version map), with conflict detection
-// either skipped (noConflict=true, today's call paths) or run (noConflict=false,
-// what deleting the flag would make calls do). The delta is exactly the synthetic
-// read-set work the flag gates.
-func benchmarkCreateAccount(b *testing.B, noConflict bool) {
+// BenchmarkCreateAccount measures the per-create cost of createAccount in the call/trace
+// configuration (a private version map). The read-set is recycled at each tx boundary so the
+// benchmark measures the pooled steady state the executor runs in (the coordinator recycles a
+// tx's read-set at apply); without that, Reset re-acquires a fresh read-set from an empty pool
+// and the per-path maps grow from zero every batch, measuring map-growth-from-empty instead.
+func BenchmarkCreateAccount(b *testing.B) {
 	const batch = 256
 	ts, vm := newNoMaterializeTS(NewNoopReader())
 	defer ts.Close()
@@ -29,19 +29,14 @@ func benchmarkCreateAccount(b *testing.B, noConflict bool) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if i%batch == 0 {
+			RecycleReadSet(ts.Reads())
 			startNoMaterializeTx(ts, vm, 0)
-			if noConflict {
-				ts.SetNoConflictDetection()
-			}
 		}
 		if err := ts.CreateAccount(addrs[i%batch], true); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
-
-func BenchmarkCreateAccountNoConflictDetection(b *testing.B)   { benchmarkCreateAccount(b, true) }
-func BenchmarkCreateAccountWithConflictDetection(b *testing.B) { benchmarkCreateAccount(b, false) }
 
 // BenchmarkExecCycleIO mimics the parallel executor's per-transaction IO cycle:
 // acquire a pooled run-state over a shared block store, do a handful of

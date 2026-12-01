@@ -420,7 +420,6 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		if err != nil {
 			return nil, err
 		}
-		genEnv.ts.SetNoConflictDetection()
 	}
 
 	// In the commitment branch the earlier transactions ran on their own states, so

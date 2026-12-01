@@ -65,24 +65,14 @@ func TestCreateStampsIncarnationOnRecord(t *testing.T) {
 	require.Equal(t, uint64(1), vw.Val.account.Incarnation, "record carries the authoritative incarnation, not NewAccount's 0")
 }
 
-// CreateAccount records its balance read only for conflict detection; Reset
-// turns detection back on.
-func TestNoConflictDetectionCreateAccountRecordsNoConflictReads(t *testing.T) {
+// CreateAccount records its pre-tx balance read so cross-tx creation clashes are detectable.
+func TestCreateAccountRecordsBalanceRead(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	ts, vm := newNoMaterializeTS(NewNoopReader())
 	defer ts.Close()
-	balanceRead := func() bool {
-		reads := ts.Reads()
-		_, balance := reads.GetBalance(addr)
-		return balance
-	}
-
-	startNoMaterializeTx(ts, vm, 0)
-	ts.SetNoConflictDetection()
-	require.NoError(t, ts.CreateAccount(addr, true))
-	require.False(t, balanceRead(), "no conflict detection records no balance read")
 
 	startNoMaterializeTx(ts, vm, 0)
 	require.NoError(t, ts.CreateAccount(addr, true))
-	require.True(t, balanceRead(), "after Reset the balance read is recorded again")
+	_, balance := ts.Reads().GetBalance(addr)
+	require.True(t, balance, "createAccount records the pre-tx balance read for conflict detection")
 }

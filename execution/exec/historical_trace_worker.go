@@ -393,7 +393,6 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 					reader := state.NewHistoryReaderV3(tx, outputTxNum)
 					ts := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
 					defer ts.Close()
-					ts.SetNoConflictDetection()
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, txTask.Engine, false /* constCall */, vm.Config{})
 					}

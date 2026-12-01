@@ -208,7 +208,6 @@ func (b *SimulatedBackend) stateByBlockNumber(db kv.TemporalTx, blockNumber *uin
 // newCallState puts a one-shot read or call on the versioned state, like the RPC call sites.
 func newCallState(r state.StateReader) *state.TransactionState {
 	s := state.New(r)
-	s.SetNoConflictDetection()
 	return s
 }
 

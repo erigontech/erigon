@@ -229,7 +229,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			return nil, err
 		}
 		cur := state.AcquireExec(reader, bs, blockNum, idx)
-		cur.SetNoConflictDetection()
 		txCtx = protocol.NewEVMTxContext(msg)
 		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 		storeEVM(evm)
@@ -273,7 +272,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			txIndex++
 			jsonResult, rerr := func() (map[string]any, error) {
 				defer state.ReleaseExec(cur)
-				cur.SetNoConflictDetection()
 				if txn.Gas == nil || *txn.Gas == 0 {
 					gas := hexutil.Uint64(gasBudget)
 					txn.Gas = &gas

@@ -257,7 +257,6 @@ func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	key := accounts.InternKey(common.HexToHash("0x11"))
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
-	ts.SetNoConflictDetection()
 	ts.WithTxContext(0, 0)
 	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(7)))
 	ts.AddLog(&types.Log{Address: addr.Value()})
@@ -292,7 +291,6 @@ func TestFinalizeCallTxRemovesTouchedEmptyAccount(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0202"))
 	ts := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 	defer ts.Close()
-	ts.SetNoConflictDetection()
 	ts.WithTxContext(1, 0)
 	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
@@ -312,7 +310,6 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0203"))
 	ts := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 	defer ts.Close()
-	ts.SetNoConflictDetection()
 	rules := &chain.Rules{IsSpuriousDragon: true}
 
 	ts.WithTxContext(1, 0)

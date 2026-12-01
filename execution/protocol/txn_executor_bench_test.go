@@ -55,7 +55,6 @@ func BenchmarkSysCallContract(b *testing.B) {
 	newTS := func(b *testing.B) *state.TransactionState {
 		b.Helper()
 		ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-		ts.SetNoConflictDetection()
 		require.NoError(b, ts.CreateAccount(contract, false))
 		require.NoError(b, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 		return ts

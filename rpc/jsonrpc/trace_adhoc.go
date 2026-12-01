@@ -1649,7 +1649,6 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		}
 
 		cur := state.AcquireExec(cachedReader, state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
-		cur.SetNoConflictDetection()
 		if tracer != nil {
 			cur.SetHooks(tracer.Hooks)
 		}
@@ -1789,7 +1788,6 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 	}
 
 	cur := state.AcquireExec(ts.StateReader(), state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
-	cur.SetNoConflictDetection()
 	txCtx := protocol.NewEVMTxContext(msg)
 	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vmConfig)
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())

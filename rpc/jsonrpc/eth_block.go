@@ -172,7 +172,6 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	bs, reader := ts.BlockState(), ts.StateReader()
 	for i, txn := range txs {
 		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, i)
-		cur.SetNoConflictDetection()
 		msg, err := txn.AsMessage(*signer, header.BaseFee, rules)
 		if err != nil {
 			state.ReleaseExec(cur)

@@ -1413,7 +1413,6 @@ func newSharedCodeReplay(t *testing.T) (*TransactionState, *countingCodeReader, 
 	acc.CodeHash = accounts.InternCodeHash(codeHash)
 	reader := &countingCodeReader{codeReader: codeReader{addr: addr, account: &acc, code: code}}
 	ts := NewWithVersionMap(reader, NewVersionMap(nil))
-	ts.SetNoConflictDetection()
 	ts.SetCodeByHash(codeStoreMap{codeHash: code})
 	ts.WithTxContext(100, 0)
 	return ts, reader, addr, code
