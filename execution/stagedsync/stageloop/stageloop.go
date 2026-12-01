@@ -311,6 +311,8 @@ func cleanupProgressIfNeeded(batch kv.RwTx, header *types.Header) error {
 
 var ErrStateStepHasMoreWork = errors.New("state step has more work")
 
+var npSsLog = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
+
 func StateStep(chainReader rules.ChainReader, engine rules.Engine, sd *execctx.SharedDomains, tx kv.TemporalRwTx, stateSync *stagedsync.Sync, unwindPoint uint64, headersChain []*types.Header, bodiesChain []*types.Body) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -329,18 +331,25 @@ func StateStep(chainReader rules.ChainReader, engine rules.Engine, sd *execctx.S
 		}
 	}
 	lastNum := headersChain[len(headersChain)-1].Number.Uint64()
+	ssT0 := time.Now()
 	if err := rawdb.TruncateCanonicalChain(tx, lastNum+1); err != nil {
 		return err
 	}
+	ssTr := time.Now()
 	// Once we unwound we can start constructing the chain (assumption: len(headersChain) == len(bodiesChain))
 	for i := range headersChain {
 		currentHeader := headersChain[i]
 		currentBody := bodiesChain[i]
+		ssA0 := time.Now()
 		if err := addAndVerifyBlockStep(tx, engine, chainReader, currentHeader, currentBody); err != nil {
 			return err
 		}
+		ssA1 := time.Now()
 		// Run state sync
 		hasMore, err := stateSync.RunNoInterrupt(sd, tx)
+		if npSsLog {
+			log.Info("[np-split] ss", "startUs", ssT0.UnixMicro(), "trunc", ssTr.Sub(ssT0), "addVerify", ssA1.Sub(ssA0), "run", time.Since(ssA1))
+		}
 		if err != nil {
 			// Don't lose the original error, like cancellation or common.ErrStopped.
 			return errors.Join(err, cleanupProgressIfNeeded(tx, currentHeader))

@@ -185,9 +185,18 @@ type HasDiff interface {
 // caller-owned suspension lasting until validation stops reading staged state;
 // an acquisition error aborts validation before the unwind. With revalidate, a
 // payload that passed validation before is executed again, so sd holds its state.
+var npFvLog = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
+
 func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, header *types.Header, body *types.Body, revalidate bool, ensureReadAheadSuspended func() error, logger log.Logger) (status engine_types.EngineStatus, latestValidHash common.Hash, validationError error, criticalError error) {
+	fvT0 := time.Now()
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
+	fvT1 := time.Now()
+	defer func() {
+		if npFvLog {
+			logger.Info("[np-split] fv", "enterUs", fvT0.UnixMicro(), "lock", fvT1.Sub(fvT0), "total", time.Since(fvT0))
+		}
+	}()
 	if fv.executor == nil {
 		status = engine_types.AcceptedStatus
 		return
@@ -346,7 +355,11 @@ func (fv *ForkValidator) validateAndStorePayload(sd *execctx.SharedDomains, tx k
 	}
 	validation := time.Since(start)
 	fv.timingsCache.Add(hash, BlockTimings{validation, 0})
+	vspM0 := time.Now()
 	fv.recordBlockMetrics(sd, header, body, hash, &beforeIO, len(headersChain), validation, fv.executor.lastValidationExecStageTiming())
+	if npFvLog {
+		log.Info("[np-split] vsp", "startUs", start.UnixMicro(), "validation", validation, "metrics", time.Since(vspM0))
+	}
 
 	latestValidHash = hash
 	fv.extendingForkHeadHash = hash
