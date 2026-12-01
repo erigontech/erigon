@@ -1473,3 +1473,39 @@ func TestHistoryDisabledFallsThrough(t *testing.T) {
 		})
 	}
 }
+
+func TestShareIntoIsolatesLaterWrites(t *testing.T) {
+	_, tx := newTestTx(t)
+	src, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer src.Close()
+	dst, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer dst.Close()
+	require.NoError(t, src.Put(kv.HeaderNumber, []byte("A"), []byte("a")))
+	require.NoError(t, src.ResetSequence(kv.EthTx, 7))
+
+	require.True(t, src.ShareInto(dst))
+	require.False(t, src.ShareInto(dst), "dst is no longer empty")
+	require.NoError(t, src.Put(kv.HeaderNumber, []byte("B"), []byte("b")))
+	require.NoError(t, dst.Put(kv.HeaderNumber, []byte("A"), []byte("dst")))
+
+	v, err := dst.GetOne(kv.HeaderNumber, []byte("A"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("dst"), v)
+	v, err = dst.GetOne(kv.HeaderNumber, []byte("B"))
+	require.NoError(t, err)
+	require.Nil(t, v)
+	v, err = src.GetOne(kv.HeaderNumber, []byte("A"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("a"), v)
+	seq, err := dst.ReadSequence(kv.EthTx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), seq)
+
+	other, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer other.Close()
+	require.NoError(t, src.Delete(kv.HeaderNumber, []byte("B")))
+	require.False(t, src.ShareInto(other), "a source with deletions must use Flush")
+}

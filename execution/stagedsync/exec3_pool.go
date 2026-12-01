@@ -65,6 +65,14 @@ type taskPool struct {
 	cond   *sync.Cond
 	queue  taskHeap
 	closed bool
+
+	// persistent pools outlive the executor run: busy counts tasks in step,
+	// idle signals busy==0, wks are the pool goroutines' workers.
+	persistent bool
+	busy       int
+	idle       *sync.Cond
+	wks        []*poolWorker
+	wg         sync.WaitGroup
 }
 
 // Test hooks; nil in production.
@@ -76,6 +84,16 @@ var (
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 	p := &taskPool{pe: pe}
 	p.cond = sync.NewCond(&p.mu)
+	if pe.persist != nil {
+		p.persistent = true
+		p.idle = sync.NewCond(&p.mu)
+		for _, w := range base {
+			wk := &poolWorker{w: w}
+			p.wks = append(p.wks, wk)
+			p.wg.Go(func() { p.workerLoop(wk) })
+		}
+		return p
+	}
 	context.AfterFunc(pe.workersCtx, func() {
 		p.mu.Lock()
 		p.closed = true
@@ -107,7 +125,56 @@ func (p *taskPool) pop() *poolTask {
 	if p.closed {
 		return nil
 	}
+	if p.persistent {
+		p.busy++
+	}
 	return heap.Pop(&p.queue).(*poolTask)
+}
+
+func (p *taskPool) done() {
+	p.mu.Lock()
+	p.busy--
+	if p.busy == 0 {
+		p.idle.Broadcast()
+	}
+	p.mu.Unlock()
+}
+
+// bind points an idle persistent pool at the next executor run.
+func (p *taskPool) bind(pe *parallelExecutor) {
+	p.mu.Lock()
+	p.pe = pe
+	p.mu.Unlock()
+}
+
+// release ends a run on a persistent pool: drops queued tasks, waits for the
+// running ones (the run's ctx is cancelled), then frees the run's txs and state.
+func (p *taskPool) release() {
+	p.mu.Lock()
+	for {
+		clear(p.queue)
+		p.queue = p.queue[:0]
+		if p.busy == 0 {
+			break
+		}
+		p.idle.Wait()
+	}
+	p.mu.Unlock()
+	for _, wk := range p.wks {
+		if wk.tx != nil {
+			wk.tx.Rollback()
+			wk.tx = nil
+		}
+		wk.w.Park()
+	}
+}
+
+func (p *taskPool) shutdown() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.cond.Broadcast()
+	p.wg.Wait()
 }
 
 func (p *taskPool) workerLoop(wk *poolWorker) {
@@ -119,6 +186,9 @@ func (p *taskPool) workerLoop(wk *poolWorker) {
 	for pt := p.pop(); pt != nil; pt = p.pop() {
 		pt.step(p, wk)
 		wk.w.PublishReadMetrics()
+		if p.persistent {
+			p.done()
+		}
 	}
 }
 

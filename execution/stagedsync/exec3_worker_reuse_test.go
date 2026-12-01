@@ -45,8 +45,16 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 	return r.verify(tx, doms, ws, fx.Outputs)
 }
 
+// idleWorkers returns the workers no call runs on: the parked executor's, or the idle set.
 func idleWorkers(r *ephemeralReplay) []*exec.WorkerContext {
-	if ws := r.cfg.workers.Load(); ws != nil {
+	if ps := r.cfg.workers.parked.Load(); ps != nil {
+		ws := make([]*exec.WorkerContext, len(ps.pool.wks))
+		for i, wk := range ps.pool.wks {
+			ws[i] = wk.w
+		}
+		return ws
+	}
+	if ws := r.cfg.workers.idle.Load(); ws != nil {
 		return slices.Clone(*ws)
 	}
 	return nil
@@ -152,7 +160,7 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	pe, _ := newResumeTestExec(t, newResumeTestDB(t), chain.AllProtocolChanges)
 	pe.workerCount = 1
-	pe.cfg.workers = new(atomic.Pointer[[]*exec.WorkerContext])
+	pe.cfg.workers = new(ExecWorkers)
 	worker := exec.NewWorkerContext(t.Context(), true, nil, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
 	putWorkers(pe.cfg.workers, []*exec.WorkerContext{worker})
 	t.Cleanup(func() { closeWorkers(takeWorkers(pe.cfg.workers, 1)) })
@@ -164,7 +172,7 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	finish(nil)
 
-	idle := pe.cfg.workers.Load()
+	idle := pe.cfg.workers.idle.Load()
 	require.NotNil(t, idle, "a startup failure took the worker out of the cache")
 	require.Len(t, *idle, 1)
 	require.Same(t, worker, (*idle)[0])
@@ -172,9 +180,9 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 
 func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 	r, fx := newReuseReplay(t)
-	shared := new(atomic.Pointer[[]*exec.WorkerContext])
+	shared := new(ExecWorkers)
 	other := r.cfg
-	other.workers = new(atomic.Pointer[[]*exec.WorkerContext])
+	other.workers = new(ExecWorkers)
 	r.cfg = r.cfg.ShareWorkers(shared)
 	other = other.ShareWorkers(shared)
 
@@ -191,7 +199,7 @@ func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 
 func TestWorkerCacheNeverGivesOneWorkerToTwoCalls(t *testing.T) {
 	const n = 2
-	cache := new(atomic.Pointer[[]*exec.WorkerContext])
+	cache := new(ExecWorkers)
 	var inUse sync.Map
 	var wg sync.WaitGroup
 	for range 8 {

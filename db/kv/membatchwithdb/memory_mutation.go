@@ -1493,3 +1493,22 @@ func (td temporaldb) ViewTemporal(ctx context.Context, f func(tx kv.TemporalTx) 
 }
 
 func (td temporaldb) Path() string { return "<mem>" }
+
+// ShareInto gives an empty dst this overlay's entries as copy-on-write btree copies, so later writes to
+// either side do not reach the other. It reports false and changes nothing when either side has deletions,
+// dst is not empty or dst is a read view: the caller then uses Flush.
+func (m *MemoryMutation) ShareInto(dst *MemoryMutation) bool {
+	src, ok := m.memTx.(*memStore)
+	to, ok2 := dst.memTx.(*memStore)
+	if !ok || !ok2 || m.mu == dst.mu || dst.overlay != nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	if len(m.deletionTables()) != 0 || len(dst.deletionTables()) != 0 {
+		return false
+	}
+	return src.shareInto(to)
+}

@@ -29,7 +29,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -845,7 +844,7 @@ func New(
 	}
 
 	// One worker set for every config that runs ExecV3 over chainDB, blockReader and engine.
-	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
+	execWorkers := stagedsync.NewExecWorkers()
 	backend.syncStages = stageloop.NewDefaultStages(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient,
 		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.syncUnwindOrder = stagedsync.DefaultUnwindOrder
@@ -886,6 +885,7 @@ func New(
 		config.FcuBackgroundPrune,
 		false, /* onlySnapDownloadOnStart */
 		backend.readAheader,
+		execWorkers,
 		backend.stopNode,
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
 	)

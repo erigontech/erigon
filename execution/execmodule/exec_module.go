@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stageloop"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -254,6 +255,7 @@ type ExecModule struct {
 	// stateCache is a cache for state data (accounts, storage, code)
 	stateCache    *cache.StateCache
 	readAheader   *exec.BlockReadAheader
+	execWorkers   *stagedsync.ExecWorkers
 	mempoolWarmup *mempoolWarmup
 
 	stateTransitionObserver StateTransitionObserver
@@ -293,6 +295,7 @@ func NewExecModule(
 	fcuBackgroundPrune bool,
 	onlySnapDownloadOnStart bool,
 	readAheader *exec.BlockReadAheader,
+	execWorkers *stagedsync.ExecWorkers,
 	stopNode func() error,
 	opts ...ExecModuleOption,
 ) *ExecModule {
@@ -322,6 +325,7 @@ func NewExecModule(
 		onlySnapDownloadOnStart: onlySnapDownloadOnStart,
 		stateCache:              domainCache,
 		readAheader:             readAheader,
+		execWorkers:             execWorkers,
 		stopNode:                stopNode,
 	}
 	for _, opt := range opts {
@@ -373,9 +377,10 @@ func newDomainStateCache(budget datasize.ByteSize) *cache.StateCache {
 	return cache.NewDefaultStateCache()
 }
 
-// Close releases the domain state cache's reservation in the shared memory
-// envelope.
+// Close stops the idle executor and releases the domain state cache's reservation in the
+// shared memory envelope.
 func (e *ExecModule) Close() {
+	e.execWorkers.Close()
 	if e.stateCache != nil {
 		e.stateCache.Close()
 	}
@@ -692,7 +697,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	// Do NOT UpdateTxn on e.currentContext.BlockOverlay() here — that would
 	// reassign its backing db to our soon-to-be-rolled-back roTx and leave
 	// e.currentContext in an inconsistent state for UpdateForkChoice.
-	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
+	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil && !e.currentContext.BlockOverlay().ShareInto(doms.BlockOverlay()) {
 		if err := e.currentContext.BlockOverlay().Flush(ctx, tx); err != nil {
 			doms.Close()
 			return ValidationResult{}, fmt.Errorf("ValidateChain: flush overlay to validation tx: %w", err)
