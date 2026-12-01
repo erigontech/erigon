@@ -978,6 +978,78 @@ func TestFramePoolResimulatesRemovedDuplicate(t *testing.T) {
 	require.Contains(t, backend.calls[1:], common.Hash(frame.IDHash))
 }
 
+func TestFramePoolBatchReplacements(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		replacementType           byte
+		feePerGas                 uint64
+		wantReplacement, wantNext txpoolcfg.DiscardReason
+	}{
+		{"ordinary replacement frees the sender slot", DynamicFeeTxnType, 4, txpoolcfg.Success, txpoolcfg.Success},
+		{"underpriced ordinary replacement leaves the sender slot occupied", DynamicFeeTxnType, 2, txpoolcfg.NotReplaced, txpoolcfg.InvalidFrame},
+		{"frame replacement displaces the original hash", FrameTxnType, 4, txpoolcfg.Success, txpoolcfg.NotReplaced},
+		{"underpriced frame leaves the original hash pooled", FrameTxnType, 2, txpoolcfg.NotReplaced, txpoolcfg.DuplicateHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, sender := keyedFramePoolEnv(t)
+			backend := pool.ethBackend.(*frameValidationBackend)
+			original := framePoolSlot(t, sender, 1, 2)
+			var seed TxnSlots
+			seed.Append(original, sender[:], true)
+			reasons, err := pool.AddLocalTxns(ctx, seed)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+			var replacement, next *TxnSlot
+			var wantCalls []common.Hash
+			if tc.replacementType == FrameTxnType {
+				replacement = framePoolSlot(t, sender, 2, tc.feePerGas)
+				next = framePoolSlotFromTransaction(t, original.Txn.(*types.FrameTransaction)) // same hash, separate slot
+				wantCalls = append(wantCalls, common.Hash(replacement.IDHash))
+			} else {
+				replacement = encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, tc.feePerGas, 21_000))
+				next = framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+			}
+			wantCalls = append(wantCalls, common.Hash(next.IDHash))
+
+			// Give each simulation a different payer so a reservation kept from the wrong input is visible.
+			firstBatchPayer := common.Address{2}
+			backend.calls = nil
+			backend.payer = firstBatchPayer
+			backend.onValidate = func() {
+				if len(backend.calls) != 0 {
+					backend.payer = common.Address{3}
+				}
+			}
+			var batch TxnSlots
+			batch.Append(replacement, sender[:], true)
+			batch.Append(next, sender[:], true)
+			reasons, err = pool.AddLocalTxns(ctx, batch)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.wantReplacement, tc.wantNext}, reasons)
+			require.Equal(t, wantCalls, backend.calls)
+
+			wantFrame, wantPayer := original, sender
+			wantCount := 1
+			if tc.wantNext == txpoolcfg.Success {
+				require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
+				wantFrame, wantPayer, wantCount = next, firstBatchPayer, 2
+			} else if tc.wantReplacement == txpoolcfg.Success {
+				wantFrame, wantPayer = replacement, firstBatchPayer
+			}
+			require.Len(t, pool.byHash, wantCount)
+			entry := pool.byHash[string(wantFrame.IDHash[:])]
+			require.NotNil(t, entry)
+			require.Same(t, wantFrame, entry.TxnSlot)
+			require.NotNil(t, wantFrame.frameValidation)
+			require.Equal(t, wantPayer, wantFrame.frameValidation.Payer)
+			require.Equal(t, map[common.Address]frameReservation{
+				wantPayer: {cost: *frameMaxFee(wantFrame)},
+			}, pool.frameReservations)
+		})
+	}
+}
+
 func TestFramePoolDuplicateAfterPossibleSenderPenalty(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
