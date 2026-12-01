@@ -874,6 +874,7 @@ func New(
 		// landed second, under a name whose agreed bytes are the other.
 		if dl := backend.components.Downloader.Downloader; dl != nil && allSnapshots != nil {
 			allSnapshots.SetExpectedByDownload(dl.ComingByName)
+			logger.Info("[snapshot-flow] index builds will defer to files the downloader manages")
 		}
 
 		// The node's own identity. Nothing verifies against it yet: trust
