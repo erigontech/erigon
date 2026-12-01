@@ -808,13 +808,14 @@ func TestGetRandaoHistoricalEpochBoundary(t *testing.T) {
 	}
 }
 
-func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) {
+func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) *httptest.ResponseRecorder {
 	t.Helper()
 
 	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", stateID, epoch)
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, want, rec.Code, "GET %s", path)
+	require.Equal(t, want, rec.Code, "GET %s: %s", path, rec.Body.String())
+	return rec
 }
 
 func TestGetCommitteesHeadSeedBounds(t *testing.T) {
@@ -910,14 +911,7 @@ func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = post.Slot() + 1
 	epoch := post.Slot()/h.beaconChainCfg.SlotsPerEpoch - 1
-	request := func(stateID string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", stateID, epoch)
-		h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-		return rec
-	}
-	canonical := request(fmt.Sprint(post.Slot()))
-	require.Equal(t, http.StatusOK, canonical.Code, canonical.Body.String())
+	requireCommitteeStatus(t, h, fmt.Sprint(post.Slot()), epoch, http.StatusOK)
 
 	side := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
 		Slot:       post.Slot(),
@@ -928,8 +922,7 @@ func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, side, false)
 	}))
-	rec := request(side.Header.Root.Hex())
-	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	rec := requireCommitteeStatus(t, h, side.Header.Root.Hex(), epoch, http.StatusNotFound)
 	require.Contains(t, rec.Body.String(), "state not found")
 }
 
