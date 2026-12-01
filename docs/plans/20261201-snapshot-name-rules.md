@@ -21,15 +21,33 @@ archive and a hoodi minimal datadir:
 
 Bare at the top level, prefixed below it. No exceptions found.
 
+## There are two naming domains, and a bridge
+
+A pass over every name conversion found that the codebase does not use
+one spelling. It uses two, deliberately:
+
+| domain | spelling | where it is set |
+|---|---|---|
+| inventory, lifecycle, set | **bare basename** | `provider.go` `addBootstrapFile`, `set.go` `memberKey` |
+| downloader, torrent, disk | **path relative to the snapshots root** | the `.torrent` metadata |
+
+The inventory normalises to a basename on purpose — two producers
+reach it by different routes and have to converge on one key. The
+comment at `provider.go:505` says so.
+
+So the bridge between the domains is `RelPathForName` going out to the
+downloader and `filepath.Base` coming back. **The bridge is the thing
+that has to be right**, and it is the thing caplin breaks.
+
 ## Rules
 
-1. **The relative path is the name.** Not the leaf, not the absolute
-   path. Anything keyed by file name keys by the path relative to the
-   snapshots root, because that is what a torrent carries and what
-   registration passes.
-2. **Normalise toward that spelling, never away from it.** Taking a
-   basename to "simplify" a key loses the directory and silently
-   misses every file below the root.
+1. **Know which domain you are in before you key anything.** An
+   inventory name is a basename; a downloader or disk name is a
+   relative path. A lookup that crosses domains without converting
+   misses silently, and a miss looks exactly like "no such file".
+2. **Convert at the boundary, explicitly.** `RelPathForName` going
+   out, `filepath.Base` coming back. Never compare a name from one
+   domain against a key from the other.
 3. **A name→directory mapping cannot switch on the suffix alone.**
    `.seg` and `.idx` have two homes, top level and `caplin/`. A
    suffix switch necessarily answers one of them wrongly.
@@ -42,6 +60,9 @@ Bare at the top level, prefixed below it. No exceptions found.
    wrong answer gets written down as a finding.
 
 ## The open defect this found
+
+Because the bridge runs through `SubdirForName`, any file it cannot
+place breaks the conversion in both directions.
 
 `SubdirForName` switches on suffix and has no caplin case, so for
 `caplin/<name>.seg` and `caplin/<name>.idx` it returns `""` and
