@@ -215,11 +215,10 @@ type BlocksFreezing struct {
 	// behaviour matrix. Active only when P2PManifest is true.
 	BootstrapFromPreverified bool
 
-	// DelegationPath is the operator-configured path to the snapshotauth
-	// UCAN delegation this node attests its V2 manifests with
-	// (--snapshot.delegation). Empty → snapshotauth.LoadOrGenerateDelegation
-	// falls back to <datadir>/snapshot.ucan and self-signs a bootstrap
-	// delegation on first run.
+	// DelegationPath is the operator-configured path to the proof bundle
+	// this node publishes its V2 manifests under (--snapshot.delegation).
+	// Empty means the node mints a bundle vouching for itself, which
+	// reaches no trust root but its own.
 	DelegationPath string
 
 	// IdentityBackupDir is where the node keeps a second copy of its own

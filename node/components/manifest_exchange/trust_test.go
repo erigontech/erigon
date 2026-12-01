@@ -29,19 +29,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mr-tron/base58"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/node/components/sentry"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
-// mockSidecarFetcher returns canned UCAN bytes by infohash. Same shape as
+// mockSidecarFetcher returns canned sidecar bytes by infohash. Same shape as
 // mockFetcher (manifest side); they share none of their state.
 type mockSidecarFetcher struct {
 	mu      sync.Mutex
@@ -53,9 +57,9 @@ func newMockSidecarFetcher() *mockSidecarFetcher {
 	return &mockSidecarFetcher{sources: make(map[[20]byte][]byte)}
 }
 
-func (m *mockSidecarFetcher) register(hash [20]byte, ucanBytes []byte) {
+func (m *mockSidecarFetcher) register(hash [20]byte, raw []byte) {
 	m.mu.Lock()
-	m.sources[hash] = ucanBytes
+	m.sources[hash] = raw
 	m.mu.Unlock()
 }
 
@@ -63,22 +67,22 @@ func (m *mockSidecarFetcher) FetchPeerUCAN(_ context.Context, _ string, infoHash
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
-	bytes, ok := m.sources[infoHash]
+	raw, ok := m.sources[infoHash]
 	if !ok {
-		return nil, fmt.Errorf("UCAN hash %x not registered", infoHash)
+		return nil, fmt.Errorf("bundle hash %x not registered", infoHash)
 	}
-	return bytes, nil
+	return raw, nil
 }
 
 func (m *mockSidecarFetcher) FetchPeerIdentityLog(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
-	bytes, ok := m.sources[infoHash]
+	raw, ok := m.sources[infoHash]
 	if !ok {
 		return nil, fmt.Errorf("identity log hash %x not registered", infoHash)
 	}
-	return bytes, nil
+	return raw, nil
 }
 
 func (m *mockSidecarFetcher) callCount() int {
@@ -89,44 +93,115 @@ func (m *mockSidecarFetcher) callCount() int {
 
 var _ SidecarFetcher = (*mockSidecarFetcher)(nil)
 
-// trustHarness owns the keys + verifier for trust-gated tests.
+// trustHarness owns the trust root: the identity a peer's chain has to reach,
+// and the key that identity currently signs with.
 type trustHarness struct {
-	rootKey  *ecdsa.PrivateKey
+	genesis  *scid.Genesis
+	key      *ecdsa.PrivateKey
 	verifier *snapshotauth.Verifier
 }
 
 func newTrustHarness(t *testing.T) *trustHarness {
 	t.Helper()
-	rk, err := crypto.GenerateKey()
+	g, key := mintChainIdentity(t)
+	roots, err := snapshotauth.ParseTrustRoots(g.DID)
 	require.NoError(t, err)
-	root, err := snapshotauth.TrustRootForKey(compressedPub(&rk.PublicKey))
+	resolved, err := snapshotauth.ResolveTrustRoots(roots,
+		func(string) ([]map[string]any, error) { return []map[string]any{g.Doc}, nil })
 	require.NoError(t, err)
-	resolved, err := snapshotauth.ResolveTrustRoots([]snapshotauth.TrustRoot{root}, nil)
-	require.NoError(t, err)
-	v := snapshotauth.NewVerifier(resolved)
-	return &trustHarness{rootKey: rk, verifier: v}
+	return &trustHarness{genesis: g, key: key, verifier: snapshotauth.NewVerifier(resolved)}
 }
 
-// issueDelegation returns CBOR bytes of a root-issued delegation to
-// audienceKey. Indefinite expiry; depth 1.
-func (h *trustHarness) issueDelegation(t *testing.T, audienceKey *ecdsa.PrivateKey, caps []string) []byte {
+func mintChainIdentity(t *testing.T) (*scid.Genesis, *ecdsa.PrivateKey) {
 	t.Helper()
-	d, err := snapshotauth.New(
-		&h.rootKey.PublicKey, &audienceKey.PublicKey,
-		caps, time.Time{}, time.Time{}, 1, nil,
-	)
+	cur, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	require.NoError(t, d.Sign(h.rootKey))
-	enc, err := d.Encode()
+	next, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	return enc
+	g, err := scid.NewChainGenesis(scid.GenesisParams{
+		Chain:         scid.ChainRef{Name: "hoodi", GenesisHash: common.HexToHash("0xbe1a")},
+		UpdateKeys:    [][]byte{crypto.CompressPubkey(&cur.PublicKey)},
+		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&next.PublicKey))},
+		Time:          time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+	return g, cur
+}
+
+// peerIdentity is a peer as the gate sees it: an identity whose log binds the
+// devp2p key it connects with.
+type peerIdentity struct {
+	key      *ecdsa.PrivateKey
+	genesis  *scid.Genesis
+	logBytes []byte
+}
+
+func newPeerIdentity(t *testing.T) *peerIdentity {
+	t.Helper()
+	peerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	authority, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	successor, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	g, err := scid.NewNodeGenesis(scid.NodeParams{
+		UpdateKeys:    [][]byte{crypto.CompressPubkey(&authority.PublicKey)},
+		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&successor.PublicKey))},
+		NodeKeys:      [][]byte{crypto.CompressPubkey(&peerKey.PublicKey)},
+		Time:          time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+	raw, err := scid.MarshalLog([]map[string]any{g.Doc})
+	require.NoError(t, err)
+	return &peerIdentity{key: peerKey, genesis: g, logBytes: raw}
+}
+
+func (p *peerIdentity) enrSCID(t *testing.T) enr.SCID {
+	t.Helper()
+	raw, err := base58.Decode(p.genesis.SCID)
+	require.NoError(t, err)
+	require.Len(t, raw, 32)
+	var out enr.SCID
+	copy(out[:], raw)
+	return out
+}
+
+// grantTo seals one hop: the harness's root delegates command to audience.
+func (h *trustHarness) grantTo(t *testing.T, audienceDID, command string) []byte {
+	t.Helper()
+	exp := time.Now().Add(24 * time.Hour).Unix()
+	raw, err := ucan.Seal(t.Context(), &ucan.Delegation{
+		Issuer:   h.genesis.DID,
+		Audience: audienceDID,
+		Subject:  h.genesis.DID,
+		Command:  command,
+		Nonce:    []byte(command + audienceDID),
+		Expires:  &exp,
+	}, scid.LocalSigner(h.key))
+	require.NoError(t, err)
+	return raw
+}
+
+// bundleFor builds what a peer publishes alongside its manifest: the chain
+// from the root to it, and the log that chain's audience is checked against.
+func (h *trustHarness) bundleFor(t *testing.T, peer *peerIdentity, command string) []byte {
+	t.Helper()
+	raw, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
+		Delegations: [][]byte{h.grantTo(t, peer.genesis.DID, command)},
+		Logs:        [][]byte{peer.logBytes},
+	})
+	require.NoError(t, err)
+	return raw
 }
 
 // makeSignedPeer constructs an enode.Node signed by peerKey.
-func makeSignedPeer(t *testing.T, peerKey *ecdsa.PrivateKey, ct enr.Manifest) *enode.Node {
+func makeSignedPeer(t *testing.T, peerKey *ecdsa.PrivateKey, ct enr.Manifest, entries ...enr.Entry) *enode.Node {
 	t.Helper()
 	var r enr.Record
 	r.Set(ct)
+	for _, e := range entries {
+		r.Set(e)
+	}
 	require.NoError(t, enode.SignV4(&r, peerKey))
 	n, err := enode.New(enode.ValidSchemes, &r)
 	require.NoError(t, err)
@@ -137,15 +212,15 @@ func compressedPub(p *ecdsa.PublicKey) []byte {
 	return elliptic.MarshalCompressed(p.Curve, p.X, p.Y)
 }
 
-// writeV2WithAuthorityUCANHash writes a V2 manifest TOML carrying the given
-// AuthorityUCANHash into dir and returns the path. dir is supplied by the caller
-// so its lifetime is controlled (avoids cleanup-vs-fetch races at test
-// teardown). The manifest body is the standard makeInventory shape.
-func writeV2WithAuthorityUCANHash(t *testing.T, dir string, name string, ucanHashHex string) string {
+// writeV2Manifest writes a V2 manifest TOML naming its sidecars into dir and
+// returns the path. dir is supplied by the caller so its lifetime is
+// controlled (avoids cleanup-vs-fetch races at test teardown).
+func writeV2Manifest(t *testing.T, dir, name, bundleHashHex, logHashHex string) string {
 	t.Helper()
 	v2 := downloader.ChainTomlV2{
 		Version:           2,
-		AuthorityUCANHash: ucanHashHex,
+		AuthorityUCANHash: bundleHashHex,
+		IdentityLogHash:   logHashHex,
 		Domains: map[string]*downloader.DomainManifest{
 			"accounts": {
 				Coverage: [2]uint64{0, 2048},
@@ -172,7 +247,7 @@ func writeV2WithAuthorityUCANHash(t *testing.T, dir string, name string, ucanHas
 }
 
 // fakeHash builds a deterministic 20-byte hash from a label so tests
-// can wire (V2 hash, UCAN hash) by name.
+// can wire sidecars by name.
 func fakeHash(label string) [20]byte {
 	var h [20]byte
 	copy(h[:], label)
@@ -208,12 +283,9 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig)) *trustEnv {
 
 	p := &Provider{}
 	cfg := &TrustConfig{
-		Verifier: harness.verifier,
-		Fetcher:  ucanFetcher,
-		RequiredCapabilities: []string{
-			string(snapshotauth.CapAdvertise),
-			string(snapshotauth.CapServe),
-		},
+		Verifier:        harness.verifier,
+		Fetcher:         ucanFetcher,
+		RequiredCommand: snapshotauth.CommandAdvertise,
 	}
 	if cfgMutate != nil {
 		cfgMutate(cfg)
@@ -240,24 +312,48 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig)) *trustEnv {
 	return &trustEnv{env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir}
 }
 
-// seedAuthority builds a generation for peerKey: an Authority UCAN from the
-// trust root, and a V2 manifest naming it by info-hash. Returns the manifest
-// hash, which is what the peer's record advertises.
-func (te *trustEnv) seedAuthority(t *testing.T, peerKey *ecdsa.PrivateKey, caps []string) (v2Hash [20]byte) {
+// seed registers everything a peer publishes — its proof bundle, its identity
+// log, and the manifest naming both — and returns the manifest's info-hash.
+func (te *trustEnv) seed(t *testing.T, peer *peerIdentity, tag string, bundle []byte) (v2Hash [20]byte) {
 	t.Helper()
-	tag := fmt.Sprintf("%x", peerKey.PublicKey.X.Bytes()[:4])
+	bundleHash := fakeHash("bundle-" + tag)
+	te.ucanFetcher.register(bundleHash, bundle)
 
-	authBytes := te.harness.issueDelegation(t, peerKey, caps)
-	authHash := fakeHash("auth-" + tag)
-	te.ucanFetcher.register(authHash, authBytes)
+	logHash := fakeHash("log-" + tag)
+	te.fetcher.registerLog(logHash, peer.logBytes)
 
-	v2Path := writeV2WithAuthorityUCANHash(t, te.dir, "v2-"+tag+".toml", hex.EncodeToString(authHash[:]))
+	v2Path := writeV2Manifest(t, te.dir, "v2-"+tag+".toml",
+		hex.EncodeToString(bundleHash[:]), hex.EncodeToString(logHash[:]))
 	v2Hash = fakeHash("v2-" + tag)
 	te.fetcher.register(v2Hash, v2Path)
 	return v2Hash
 }
 
-func TestUCANGate_NilTrustPreservesOldBehaviour(t *testing.T) {
+// settled waits for a peer's pipeline goroutine to finish. Without it a test
+// that asserts nothing was published is only asking before the answer exists.
+func (te *trustEnv) settled(t *testing.T, node *enode.Node) {
+	t.Helper()
+	te.bus.WaitAsync()
+	id := node.ID().String()
+	waitFor(t, func() bool {
+		te.p.mu.Lock()
+		defer te.p.mu.Unlock()
+		_, busy := te.p.inflight[id]
+		return !busy
+	}, 2*time.Second, "peer pipeline finished")
+	te.bus.WaitAsync()
+}
+
+// connect fires a PeerConnected for a record claiming the peer's identity.
+func (te *trustEnv) connect(t *testing.T, peer *peerIdentity, v2Hash [20]byte) *enode.Node {
+	t.Helper()
+	claim := peer.enrSCID(t)
+	node := makeSignedPeer(t, peer.key, enr.Manifest{InfoHash: v2Hash}, claim)
+	te.sentry.PublishPeerConnected(node)
+	return node
+}
+
+func TestTrustGate_NilTrustPreservesOldBehaviour(t *testing.T) {
 	// Without SetTrust, the manifest_exchange Provider behaves as
 	// before. (Standard env from provider_test.go.)
 	e := newEnv(t)
@@ -272,285 +368,158 @@ func TestUCANGate_NilTrustPreservesOldBehaviour(t *testing.T) {
 		2*time.Second, "PeerManifestReceived published with no trust gate")
 }
 
-// The peer presents an Authority UCAN and nothing else. The manifest arrives
-// from a torrent named by the peer's own signed record, and devp2p proved the
-// peer holds that key, so a second self-issued attestation over the same
-// bytes adds nothing the live path does not already have.
-func TestUCANGate_ValidUCANIsAccepted(t *testing.T) {
+// The peer publishes a chain from the configured root to its own identity,
+// and the log that identity is proved by. Nothing has to be fetched from the
+// root for the consumer to decide.
+func TestTrustGate_ValidBundleIsAccepted(t *testing.T) {
 	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "ok", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
 
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	v2Hash := te.seedAuthority(t, peerKey, []string{
-		string(snapshotauth.CapAdvertise),
-		string(snapshotauth.CapServe),
-	})
-
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
-	te.sentry.PublishPeerConnected(peer)
-
+	te.connect(t, peer, v2Hash)
 	waitFor(t, func() bool { return te.receivedCount() == 1 },
-		2*time.Second, "valid UCAN admits PeerManifestReceived")
+		2*time.Second, "a chain reaching the configured root admits PeerManifestReceived")
 }
 
-func TestUCANGate_InvalidUCANIsRejectedAndPeerBlacklisted(t *testing.T) {
+// A bundle is addressed to an identity. A peer that claims none offers no
+// audience to match, and an advertisement nobody can be held to is not one.
+func TestTrustGate_PeerClaimingNoIdentityIsRejected(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "noclaim", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	node := makeSignedPeer(t, peer.key, enr.Manifest{InfoHash: v2Hash})
+	te.sentry.PublishPeerConnected(node)
+	te.settled(t, node)
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a peer under trust must say which identity its grant was issued to")
+}
+
+// A grant issued to someone else is not this peer's to present, however well
+// it verifies. Without the audience check a bundle would be bearer paper.
+func TestTrustGate_BundleAddressedToAnotherIdentityIsRejected(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	other := newPeerIdentity(t)
+
+	stolen, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
+		Delegations: [][]byte{te.harness.grantTo(t, other.genesis.DID, snapshotauth.CommandSnapshot)},
+		Logs:        [][]byte{peer.logBytes, other.logBytes},
+	})
+	require.NoError(t, err)
+
+	v2Hash := te.seed(t, peer, "stolen", stolen)
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a grant issued to another identity must not admit this peer")
+}
+
+// Commands are paths: a grant of /snapshot/serve does not confer
+// /snapshot/advertise, which is what the gate asks for.
+func TestTrustGate_BundleGrantingAnotherCommandIsRejected(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "wrongcmd", te.harness.bundleFor(t, peer, snapshotauth.CommandServe))
+
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a grant that does not cover the required command must be rejected")
+}
+
+func TestTrustGate_BundleUnderAnotherRootIsRejectedAndPeerBlacklisted(t *testing.T) {
 	te := newTrustEnv(t, func(c *TrustConfig) {
 		c.BlacklistDuration = 50 * time.Millisecond
 	})
+	rogue := newTrustHarness(t)
+	peer := newPeerIdentity(t)
 
-	// Issue a delegation under an UNTRUSTED root key. Signature
-	// verifies but the chain has no matching trust root.
-	rogueRoot, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	// Authority UCAN under an UNTRUSTED root — signature verifies but
-	// the chain has no matching trust root. depthCap 1 so it is a
-	// well-formed (if untrusted) authority.
-	bogusAuth, err := snapshotauth.New(
-		&rogueRoot.PublicKey, &peerKey.PublicKey,
-		[]string{string(snapshotauth.CapAdvertise), string(snapshotauth.CapServe)},
-		time.Time{}, time.Time{}, 1, nil,
-	)
-	require.NoError(t, err)
-	require.NoError(t, bogusAuth.Sign(rogueRoot))
-	authBytes, err := bogusAuth.Encode()
-	require.NoError(t, err)
-	authHash := fakeHash("rogue-auth")
-	te.ucanFetcher.register(authHash, authBytes)
-
-	v2Path := writeV2WithAuthorityUCANHash(t, te.dir, "rogue.toml", hex.EncodeToString(authHash[:]))
-	v2Bytes, err := os.ReadFile(v2Path)
-	require.NoError(t, err)
-	v2Hash := fakeHash("rogue-v2")
-	te.fetcher.register(v2Hash, v2Path)
-
-	// The Content UCAN is well-formed — the peer self-issues it and it
-	// attests the V2 bytes. The rejection must come from the Authority
-	// UCAN's untrusted root, not from the Content UCAN.
-	cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, peerKey, authBytes, time.Now())
-	require.NoError(t, err)
-	cuHash := fakeHash("rogue-content")
-	te.ucanFetcher.register(cuHash, cuBytes)
-
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
-	te.sentry.PublishPeerConnected(peer)
-	te.bus.WaitAsync()
-
-	require.Equal(t, 0, te.receivedCount(),
-		"untrusted UCAN must not produce PeerManifestReceived")
-
-	// Peer is now blacklisted. A second connect must NOT trigger a
-	// fresh UCAN fetch.
-	callsBefore := te.ucanFetcher.callCount()
-	te.sentry.PublishPeerConnected(peer)
-	te.bus.WaitAsync()
-	require.Equal(t, callsBefore, te.ucanFetcher.callCount(),
-		"blacklisted peer must not re-trigger UCAN fetch")
-}
-
-func TestUCANGate_MissingAuthorityUCANHashRejects(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	// V2 manifest has NO AuthorityUCANHash field. The Content UCAN is
-	// well-formed — the rejection must come from the missing
-	// AuthorityUCANHash, reached only after the Content UCAN passes.
-	v2Path := writeV2WithAuthorityUCANHash(t, te.dir, "no-auth.toml", "")
-	v2Bytes, err := os.ReadFile(v2Path)
-	require.NoError(t, err)
-	v2Hash := fakeHash("no-auth-v2")
-	te.fetcher.register(v2Hash, v2Path)
-
-	authBytes := te.harness.issueDelegation(t, peerKey, []string{string(snapshotauth.CapAdvertise)})
-	cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, peerKey, authBytes, time.Now())
-	require.NoError(t, err)
-	cuHash := fakeHash("no-auth-content")
-	te.ucanFetcher.register(cuHash, cuBytes)
-
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
-	te.sentry.PublishPeerConnected(peer)
-	te.bus.WaitAsync()
-
-	require.Equal(t, 0, te.receivedCount(),
-		"manifest with no AuthorityUCANHash must be rejected when trust is configured")
-}
-
-func TestUCANGate_CachedTrustSkipsReverify(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	v2Hash := te.seedAuthority(t, peerKey, []string{
-		string(snapshotauth.CapAdvertise),
-		string(snapshotauth.CapServe),
+	bundle, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
+		Delegations: [][]byte{rogue.grantTo(t, peer.genesis.DID, snapshotauth.CommandSnapshot)},
+		Logs:        [][]byte{peer.logBytes, logBytesOf(t, rogue.genesis)},
 	})
+	require.NoError(t, err)
 
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
+	v2Hash := te.seed(t, peer, "rogue", bundle)
+	node := te.connect(t, peer, v2Hash)
+	te.settled(t, node)
 
-	te.sentry.PublishPeerConnected(peer)
-	waitFor(t, func() bool { return te.receivedCount() == 1 },
-		2*time.Second, "first publish")
+	require.Equal(t, 0, te.receivedCount(),
+		"a chain reaching no configured root must not produce PeerManifestReceived")
+
+	callsBefore := te.ucanFetcher.callCount()
+	te.sentry.PublishPeerConnected(node)
+	te.settled(t, node)
+	require.Equal(t, callsBefore, te.ucanFetcher.callCount(),
+		"blacklisted peer must not re-trigger a bundle fetch")
+}
+
+func logBytesOf(t *testing.T, g *scid.Genesis) []byte {
+	t.Helper()
+	raw, err := scid.MarshalLog([]map[string]any{g.Doc})
+	require.NoError(t, err)
+	return raw
+}
+
+func TestTrustGate_MissingBundleHashRejects(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+
+	logHash := fakeHash("log-nobundle")
+	te.fetcher.registerLog(logHash, peer.logBytes)
+	v2Path := writeV2Manifest(t, te.dir, "no-bundle.toml", "", hex.EncodeToString(logHash[:]))
+	v2Hash := fakeHash("v2-nobundle")
+	te.fetcher.register(v2Hash, v2Path)
+
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a manifest naming no proof bundle must be rejected when trust is configured")
+}
+
+func TestTrustGate_CachedTrustSkipsReverify(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "cached", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	node := te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "first publish")
 	firstCalls := te.ucanFetcher.callCount()
 
-	// Disconnect, then reconnect. With ReverifyOnReconnect=false (the
-	// default), trust cache survives — UCAN is NOT re-fetched.
-	te.sentry.PublishPeerDisconnected(peer.ID().String())
+	te.sentry.PublishPeerDisconnected(node.ID().String())
 	te.bus.WaitAsync()
-	te.sentry.PublishPeerConnected(peer)
+	te.sentry.PublishPeerConnected(node)
 	waitFor(t, func() bool { return te.receivedCount() == 2 },
 		2*time.Second, "reconnect publishes again")
 	require.Equal(t, firstCalls, te.ucanFetcher.callCount(),
-		"cached trust must short-circuit UCAN re-fetch")
+		"cached trust must short-circuit the bundle re-fetch")
 }
 
-// gateCaps is the standard advertise+serve capability set the trust
-// gate's RequiredCapabilities expects.
-var gateCaps = []string{
-	string(snapshotauth.CapAdvertise),
-	string(snapshotauth.CapServe),
-}
+func TestTrustGate_ReverifyOnReconnectEvictsCache(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig) { c.ReverifyOnReconnect = true })
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "reverify", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
 
-// seedAuthAndV2 registers an Authority UCAN (root→peer, granting caps)
-// and a V2 manifest that references it, returning the V2 info-hash plus
-// the Authority and V2 bytes. Unlike seedAuthority it does NOT mint a
-// Content UCAN — the negative tests below each supply a deliberately
-// broken one.
-func (te *trustEnv) seedAuthAndV2(t *testing.T, peerKey *ecdsa.PrivateKey, caps []string, tag string) (v2Hash [20]byte, authBytes, v2Bytes []byte) {
-	t.Helper()
-	authBytes = te.harness.issueDelegation(t, peerKey, caps)
-	authHash := fakeHash("auth-" + tag)
-	te.ucanFetcher.register(authHash, authBytes)
-
-	v2Path := writeV2WithAuthorityUCANHash(t, te.dir, "v2-"+tag+".toml", hex.EncodeToString(authHash[:]))
-	v2Bytes, err := os.ReadFile(v2Path)
-	require.NoError(t, err)
-	v2Hash = fakeHash("v2-" + tag)
-	te.fetcher.register(v2Hash, v2Path)
-	return v2Hash, authBytes, v2Bytes
-}
-
-// connectWithContentUCAN registers cuBytes as the peer's Content UCAN
-// and fires a PeerConnected for an ENR carrying both info-hashes.
-func (te *trustEnv) connectWithContentUCAN(t *testing.T, peerKey *ecdsa.PrivateKey, v2Hash [20]byte, cuBytes []byte, tag string) {
-	t.Helper()
-	cuHash := fakeHash("content-" + tag)
-	te.ucanFetcher.register(cuHash, cuBytes)
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
-	te.sentry.PublishPeerConnected(peer)
-	te.bus.WaitAsync()
-}
-
-func TestUCANGate_ContentUCANNotSelfIssuedRejects(t *testing.T) {
-	te := newTrustEnv(t, nil)
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	otherOperator, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	v2Hash, authBytes, v2Bytes := te.seedAuthAndV2(t, peerKey, gateCaps, "notself")
-
-	// Minted (and validly self-signed) by otherOperator, not the peer.
-	cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, otherOperator, authBytes, time.Now())
-	require.NoError(t, err)
-
-	te.connectWithContentUCAN(t, peerKey, v2Hash, cuBytes, "notself")
-	require.Equal(t, 0, te.receivedCount(),
-		"Content UCAN not self-issued by the connecting peer must be rejected")
-}
-
-func TestUCANGate_ContentUCANOutsideValidityRejects(t *testing.T) {
-	for name, mintAt := range map[string]time.Time{
-		"expired":       time.Now().Add(-2 * snapshotauth.ContentUCANValidity),
-		"not yet valid": time.Now().Add(2 * snapshotauth.ContentUCANValidity),
-	} {
-		t.Run(name, func(t *testing.T) {
-			te := newTrustEnv(t, nil)
-
-			peerKey, err := crypto.GenerateKey()
-			require.NoError(t, err)
-			v2Hash, authBytes, v2Bytes := te.seedAuthAndV2(t, peerKey, gateCaps, "time-"+name)
-
-			cuBytes, err := snapshotauth.MintContentUCAN(v2Bytes, peerKey, authBytes, mintAt)
-			require.NoError(t, err)
-
-			te.connectWithContentUCAN(t, peerKey, v2Hash, cuBytes, "time-"+name)
-			require.Equal(t, 0, te.receivedCount(),
-				"Content UCAN outside its validity window must be rejected")
-		})
-	}
-}
-
-func TestUCANGate_ReverifyOnReconnectEvictsCache(t *testing.T) {
-	te := newTrustEnv(t, func(c *TrustConfig) {
-		c.ReverifyOnReconnect = true
-	})
-
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	v2Hash := te.seedAuthority(t, peerKey, []string{
-		string(snapshotauth.CapAdvertise),
-		string(snapshotauth.CapServe),
-	})
-
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
-
-	te.sentry.PublishPeerConnected(peer)
-	waitFor(t, func() bool { return te.receivedCount() == 1 },
-		2*time.Second, "first publish")
+	node := te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "first publish")
 	firstCalls := te.ucanFetcher.callCount()
 
-	te.sentry.PublishPeerDisconnected(peer.ID().String())
+	te.sentry.PublishPeerDisconnected(node.ID().String())
 	te.bus.WaitAsync()
-	te.sentry.PublishPeerConnected(peer)
+	te.sentry.PublishPeerConnected(node)
 	waitFor(t, func() bool { return te.receivedCount() == 2 },
 		2*time.Second, "reconnect publishes again")
 
 	require.Greater(t, te.ucanFetcher.callCount(), firstCalls,
-		"ReverifyOnReconnect=true must re-fetch the UCAN after disconnect")
+		"ReverifyOnReconnect=true must re-fetch the bundle after disconnect")
 }
 
-// The quorum floor counts authorities, so the identity a vote is counted
-// under is the principal the trust root delegated to — not each node key
-// below it. An operator running several nodes is one voter; otherwise the
-// floor buys nothing.
-func TestVoterIdentity_IsTheRootDelegatedPrincipal(t *testing.T) {
-	operator := []byte{0x02, 0x0f, 0x0e}
-	nodeA := []byte{0x03, 0x0a, 0x0a}
-	nodeB := []byte{0x03, 0x0b, 0x0b}
-	root := []byte{0x02, 0x01, 0x01}
-
-	// root → operator → nodeA, and the same operator → nodeB.
-	chainA := &snapshotauth.VerifyResult{Chain: []*snapshotauth.Delegation{
-		{Issuer: root, Audience: operator},
-		{Issuer: operator, Audience: nodeA},
-	}}
-	chainB := &snapshotauth.VerifyResult{Chain: []*snapshotauth.Delegation{
-		{Issuer: root, Audience: operator},
-		{Issuer: operator, Audience: nodeB},
-	}}
-	require.Equal(t, operator, voterIdentity(chainA))
-	require.Equal(t, voterIdentity(chainA), voterIdentity(chainB),
-		"two nodes under one operator are one voter")
-
-	// A root that delegates straight to a node makes that node the authority.
-	direct := &snapshotauth.VerifyResult{Chain: []*snapshotauth.Delegation{
-		{Issuer: root, Audience: nodeA},
-	}}
-	require.Equal(t, nodeA, voterIdentity(direct))
-
-	require.Nil(t, voterIdentity(nil))
-	require.Nil(t, voterIdentity(&snapshotauth.VerifyResult{}))
-}
-
-// The vote is counted under the verified credential, so a reconnect that
-// short-circuits re-verification must still carry the identity. Losing it
-// on a cache hit silently drops the peer's vote.
-func TestUCANGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
+// The vote is counted under the principal the root named, so a reconnect that
+// short-circuits re-verification must still carry it. Losing it on a cache
+// hit silently drops the peer's vote.
+func TestTrustGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
 	var (
 		mu      sync.Mutex
 		issuers [][]byte
@@ -563,25 +532,21 @@ func TestUCANGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
 		return adv
 	})
 
-	peerKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	v2Hash := te.seedAuthority(t, peerKey, gateCaps)
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "voter", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+	node := te.connect(t, peer, v2Hash)
 
-	te.sentry.PublishPeerConnected(peer)
 	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "first publish")
-
-	te.sentry.PublishPeerDisconnected(peer.ID().String())
+	te.sentry.PublishPeerDisconnected(node.ID().String())
 	te.bus.WaitAsync()
-	te.sentry.PublishPeerConnected(peer)
+	te.sentry.PublishPeerConnected(node)
 	waitFor(t, func() bool { return te.receivedCount() == 2 }, 2*time.Second, "reconnect publishes again")
 
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, issuers, 2)
-	require.NotEmpty(t, issuers[0], "first pass carries the verified identity")
 	require.Equal(t, issuers[0], issuers[1], "the cached pass votes under the same identity")
-	require.Equal(t, compressedPub(&peerKey.PublicKey), issuers[0],
+	require.Equal(t, []byte(peer.genesis.DID), issuers[0],
 		"the root delegated straight to this peer, so it is the authority")
 }
 
@@ -608,7 +573,7 @@ func TestUnauthenticatedVoting_CountsThePeerAsItsOwnAuthority(t *testing.T) {
 	peerKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	dir := t.TempDir()
-	v2Path := writeV2WithAuthorityUCANHash(t, dir, "v2-unauth.toml", "")
+	v2Path := writeV2Manifest(t, dir, "v2-unauth.toml", "", "")
 	v2Hash := fakeHash("v2-unauth")
 	e.fetcher.register(v2Hash, v2Path)
 

@@ -192,12 +192,12 @@ type Downloader struct {
 	// swaps them in by rename. Nil leaves the stale file in place.
 	replacementHandler ReplacementHandler
 
-	// delegationSource is the producer-side Authority UCAN source.
-	// Same cycle-avoidance rationale as manifestSigner. Production
-	// wires a closure returning snapshotauth.LoadOrGenerateDelegation's
-	// bytes; tests/harness leave it nil (V2-only publication, manifests
-	// carry no AuthorityUCANHash). RollingV2Publisher.Publish writes the
-	// paired UCAN sidecar and stamps the manifest's AuthorityUCANHash.
+	// delegationSource is the producer-side proof-bundle source. Same
+	// cycle-avoidance rationale as manifestSigner. Production wires a
+	// closure over snapshotauth.BundleSource; tests/harness leave it nil
+	// (V2-only publication, manifests carry no AuthorityUCANHash).
+	// RollingV2Publisher.Publish writes the paired sidecar and stamps the
+	// manifest's AuthorityUCANHash.
 	delegationSource DelegationSource
 
 	// identityLogSource is the producer-side SCID log source, stamped
@@ -769,11 +769,11 @@ func (d *Downloader) SetOnManifestDiscoveryComplete(fn func()) {
 	d.onManifestDiscoveryComplete = fn
 }
 
-// SetDelegationSource installs the producer-side Authority UCAN source
-// used by RollingV2Publisher.Publish to pair each generation with the
-// operator's delegation attestation. Wired at node startup from
-// snapshotauth.LoadOrGenerateDelegation. Pass nil to disable (default;
-// V2-only publication, manifests carry no AuthorityUCANHash).
+// SetDelegationSource installs the producer-side proof-bundle source used
+// by RollingV2Publisher.Publish to pair each generation with the chain a
+// consumer walks to a trust root. Wired at node startup from
+// snapshotauth.BundleSource. Pass nil to disable (default; V2-only
+// publication, manifests carry no AuthorityUCANHash).
 // ReplacementHandler is asked to replace the named file with the bytes the
 // given info-hash names, by staging and verifying them and swapping them in
 // by rename. It is called off the downloader's lock and must not block.

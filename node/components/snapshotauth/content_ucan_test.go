@@ -25,6 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// bootstrapDepthCap is the depth caveat a self-signed v2 delegation carries.
+const bootstrapDepthCap uint16 = 16
+
 func TestMintContentUCAN(t *testing.T) {
 	t.Parallel()
 	operatorKey := newKey(t)
@@ -33,7 +36,7 @@ func TestMintContentUCAN(t *testing.T) {
 	authority, err := New(
 		&operatorKey.PublicKey, &operatorKey.PublicKey,
 		[]string{string(CapAdvertise), string(CapServe), string(CapDelegate)},
-		time.Time{}, time.Time{}, BootstrapDepthCap, nil,
+		time.Time{}, time.Time{}, bootstrapDepthCap, nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, authority.Sign(operatorKey))
@@ -77,7 +80,7 @@ func TestMintContentUCAN_HashBindsToContent(t *testing.T) {
 	authority, err := New(
 		&operatorKey.PublicKey, &operatorKey.PublicKey,
 		[]string{string(CapAdvertise)},
-		time.Time{}, time.Time{}, BootstrapDepthCap, nil,
+		time.Time{}, time.Time{}, bootstrapDepthCap, nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, authority.Sign(operatorKey))
@@ -116,7 +119,7 @@ func TestContentUCAN_CapabilityRejectsManifestSubstitution(t *testing.T) {
 	authority, err := New(
 		&operatorKey.PublicKey, &operatorKey.PublicKey,
 		[]string{string(CapAdvertise)},
-		time.Time{}, time.Time{}, BootstrapDepthCap, nil,
+		time.Time{}, time.Time{}, bootstrapDepthCap, nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, authority.Sign(operatorKey))
@@ -162,7 +165,7 @@ func TestContentUCAN_ParentHashBindsAuthority(t *testing.T) {
 	authority1, err := New(
 		&operatorKey.PublicKey, &operatorKey.PublicKey,
 		[]string{string(CapAdvertise)},
-		time.Unix(1_700_000_000, 0), time.Unix(1_800_000_000, 0), BootstrapDepthCap, nil,
+		time.Unix(1_700_000_000, 0), time.Unix(1_800_000_000, 0), bootstrapDepthCap, nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, authority1.Sign(operatorKey))
@@ -172,7 +175,7 @@ func TestContentUCAN_ParentHashBindsAuthority(t *testing.T) {
 	authority2, err := New(
 		&operatorKey.PublicKey, &operatorKey.PublicKey,
 		[]string{string(CapAdvertise)},
-		time.Unix(1_700_000_001, 0), time.Unix(1_800_000_001, 0), BootstrapDepthCap, nil,
+		time.Unix(1_700_000_001, 0), time.Unix(1_800_000_001, 0), bootstrapDepthCap, nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, authority2.Sign(operatorKey))

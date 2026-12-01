@@ -52,12 +52,22 @@ type TrustConfig struct {
 	// TrustConfig is non-nil. Production: downloader.Provider.
 	Fetcher SidecarFetcher
 
-	// RequiredCapabilities is the set of capabilities a peer's leaf
-	// delegation must grant for the verifier to accept. For the
-	// snapshot consumer path this is typically [snapshot:advertise,
-	// snapshot:serve] — the advertiser-side authorisation. Empty
+	// RequiredCommand is the authority a peer's chain must confer for its
+	// advertisement to count. Commands are paths, so a chain granting
+	// /snapshot covers /snapshot/advertise and never /snapshotting. Empty
 	// rejects every peer; callers always populate this.
-	RequiredCapabilities []string
+	RequiredCommand string
+
+	// Revocations holds the revocations this node has accepted. A chain
+	// whose link has been revoked by its own issuer is refused even though
+	// it still verifies. Nil means nothing has been revoked.
+	Revocations *snapshotauth.RevocationStore
+
+	// Ratchet refuses a log that goes backwards, whichever bundle carried
+	// it. Without one, a peer replaying an older copy of an issuer's log
+	// can present a delegation that issuer has since rotated away from.
+	// Nil leaves carried logs unguarded.
+	Ratchet *snapshotauth.LogRatchet
 
 	// ReverifyOnReconnect, when true, evicts a peer's cached trust on
 	// every disconnect so the next reconnect re-verifies the UCAN.

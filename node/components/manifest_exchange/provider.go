@@ -37,6 +37,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mr-tron/base58"
+
 	dirutil "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/downloader"
@@ -44,6 +46,8 @@ import (
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/components/sentry"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/p2p/enr"
 )
@@ -249,8 +253,8 @@ func (p *Provider) SetTrust(cfg *TrustConfig) error {
 		if cfg.Fetcher == nil {
 			return fmt.Errorf("manifest_exchange.SetTrust: TrustConfig.Fetcher required")
 		}
-		if len(cfg.RequiredCapabilities) == 0 {
-			return fmt.Errorf("manifest_exchange.SetTrust: TrustConfig.RequiredCapabilities is empty (would reject every peer)")
+		if cfg.RequiredCommand == "" {
+			return fmt.Errorf("manifest_exchange.SetTrust: TrustConfig.RequiredCommand is empty (would reject every peer)")
 		}
 		p.trust = cfg
 		p.trustState = newTrustState()
@@ -592,12 +596,11 @@ func (p *Provider) onPeerDisconnected(e sentry.PeerDisconnected) {
 // peer-connects can proceed in parallel without serialising on the
 // bus handler.
 //
-// When TrustConfig is set, the pipeline gains the two-UCAN
-// verification step between parse and publish (gateOnUCAN): fetch the
-// Content UCAN by the ENR's ContentUCANHash and the Authority UCAN by
-// the manifest's AuthorityUCANHash, run the full chain, and only
-// publish PeerManifestReceived on success. Failures are warn-logged
-// and the peer is added to the in-memory blacklist for
+// When TrustConfig is set, the pipeline gains a verification step
+// between parse and publish (gateOnBundle): fetch the proof bundle the
+// manifest names, walk it to a configured trust root, and only publish
+// PeerManifestReceived on success. Failures are warn-logged and the
+// peer is added to the in-memory blacklist for
 // trust.BlacklistDuration.
 func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
 	defer p.clearInflight(peerID)
@@ -672,7 +675,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash 
 	switch {
 	case cfg != nil:
 		var ok bool
-		issuer, ok = p.gateOnUCAN(ctx, peerID, manifest, peerIP, peerPort, peerPub, cfg, state, now, logger)
+		issuer, ok = p.gateOnBundle(ctx, peerID, claimed, manifest, peerIP, peerPort, peerPub, cfg, state, now, logger)
 		if !ok {
 			return
 		}
@@ -733,37 +736,22 @@ func writePeerManifestCache(cacheDir, peerID string, data []byte) error {
 	return nil
 }
 
-// gateOnUCAN runs the consumer's two-UCAN verification chain for a
-// peer (docs/plans/20260520-chaintoml-ucan-flow-spec.md). Returns true
-// iff the peer is trusted — a cache hit, or a fresh pass of the full
-// chain — in which case fetchAndPublish proceeds to the orchestrator
-// publication.
+// gateOnBundle decides whether a peer's advertisement counts, by walking the
+// proof bundle it publishes alongside its manifest.
 //
-// On any failure the peer is blacklisted for cfg.BlacklistDuration and
-// the function returns false. Success caches the verified-until time,
-// bounded by the earlier of the two UCANs' expiries, so the next
-// reconnect short-circuits (unless ReverifyOnReconnect cleared it).
+// The bundle is addressed to the peer's identity, so a peer that claims none
+// is refused here: there is no audience to match a delegation against, and an
+// advertisement nobody can be held to is not an advertisement. The identity
+// itself was settled before this ran, against the peer's devp2p key.
 //
-// The chain:
-//  1. Fetch the Content UCAN by contentUCANHash (from the peer's ENR).
-//  2. Decode it; verify its signature against its own issuer.
-//  3. It must be self-issued by this peer (issuer == peer pubkey) — a
-//     peer cannot present another operator's Content UCAN.
-//  4. It must carry the capability chain.v2:hash:<sha256(manifest)> —
-//     i.e. it attests THESE manifest bytes, not some other manifest.
-//  5. Its NotBefore/Expires window must cover now.
-//  6. Fetch the Authority UCAN by manifest.AuthorityUCANHash and bind
-//     it: sha256(authority CBOR) must equal the Content UCAN's
-//     ParentHash, so the Content UCAN names this exact Authority UCAN.
-//  7. Verifier.Verify traces the Authority UCAN to a configured trust
-//     root, with audience == the Content UCAN's issuer (the Authority
-//     UCAN must delegate to the key that self-issued the Content UCAN)
-//     and the required capabilities. A nil parent resolver supports a
-//     root or single-link Authority UCAN; a multi-hop re-delegation
-//     fails closed.
-func (p *Provider) gateOnUCAN(
+// Returns the principal the advertisement votes under, which is the one the
+// trust root named — not the peer. On any failure the peer is blacklisted for
+// cfg.BlacklistDuration. Success caches the verdict until the chain's
+// earliest expiry, so a reconnect short-circuits.
+func (p *Provider) gateOnBundle(
 	ctx context.Context,
 	peerID string,
+	claimed enr.SCID,
 	manifest *downloader.ChainTomlV2,
 	peerIP net.IP,
 	peerPort uint16,
@@ -774,14 +762,12 @@ func (p *Provider) gateOnUCAN(
 	logger log.Logger,
 ) ([]byte, bool) {
 	if identity, ok := state.trusted(peerID, nowFn()); ok {
-		// Cache hit — chain previously verified, still in its validity
-		// window. Skip the re-fetch + re-verify.
 		return identity, true
 	}
 
 	now := nowFn()
 	reject := func(msg string, args ...any) ([]byte, bool) {
-		logger.Warn("[manifest_exchange] UCAN gate: "+msg, args...)
+		logger.Warn("[manifest_exchange] trust gate: "+msg, args...)
 		state.markBlacklisted(peerID, now.Add(cfg.blacklistDuration()))
 		return nil, false
 	}
@@ -789,57 +775,64 @@ func (p *Provider) gateOnUCAN(
 	if peerPub == nil {
 		return reject("peer has no pubkey", "peer", peerID)
 	}
+	if claimed == (enr.SCID{}) {
+		return reject("peer claims no identity, and a grant is addressed to one", "peer", peerID)
+	}
+	audience := scid.DIDPrefix + base58.Encode(claimed[:])
 
-	// 1. The manifest names the Authority UCAN that vouches for it.
 	if manifest.AuthorityUCANHash == "" {
-		return reject("manifest carries no AuthorityUCANHash", "peer", peerID)
+		return reject("manifest names no proof bundle", "peer", peerID)
 	}
-	authHashBytes, err := hex.DecodeString(manifest.AuthorityUCANHash)
-	if err != nil || len(authHashBytes) != 20 {
-		return reject("malformed AuthorityUCANHash", "peer", peerID, "authority_ucan_hash", manifest.AuthorityUCANHash)
+	bundleHashBytes, err := hex.DecodeString(manifest.AuthorityUCANHash)
+	if err != nil || len(bundleHashBytes) != 20 {
+		return reject("malformed bundle hash", "peer", peerID, "bundle_hash", manifest.AuthorityUCANHash)
 	}
-	var authHash [20]byte
-	copy(authHash[:], authHashBytes)
-	authBytes, err := cfg.Fetcher.FetchPeerUCAN(ctx, peerID, authHash, peerIP, peerPort)
+	var bundleHash [20]byte
+	copy(bundleHash[:], bundleHashBytes)
+	raw, err := cfg.Fetcher.FetchPeerUCAN(ctx, peerID, bundleHash, peerIP, peerPort)
 	if err != nil {
-		return reject("fetch Authority UCAN", "peer", peerID, "err", err)
+		return reject("fetch proof bundle", "peer", peerID, "err", err)
+	}
+	bundle, err := snapshotauth.ParseBundle(raw)
+	if err != nil {
+		return reject("parse proof bundle", "peer", peerID, "err", err)
 	}
 
-	// 7. Authority UCAN traces to a configured trust root.
-	res, err := cfg.Verifier.Verify(authBytes, compressedFromECDSA(peerPub), cfg.RequiredCapabilities, now, nil)
+	resolve, err := bundle.Resolver(cfg.Verifier.RootLogs())
 	if err != nil {
-		return reject("Authority UCAN verification", "peer", peerID, "err", err)
+		return reject("proof bundle logs", "peer", peerID, "err", err)
+	}
+	if cfg.Ratchet != nil {
+		resolve = snapshotauth.Ratcheted(resolve, cfg.Ratchet)
 	}
 
-	identity := voterIdentity(res)
-	state.markVerified(peerID, expiryOf(res.Leaf.Expires), identity)
-	logger.Debug("[manifest_exchange] UCAN gate: peer trusted",
-		"peer", peerID, "root", res.MatchedRoot.SCID)
+	accepted, err := snapshotauth.AcceptBundle(bundle.Delegations, cfg.Verifier.RootDIDs(),
+		audience, cfg.RequiredCommand, now, resolve, cfg.Revocations)
+	if err != nil {
+		return reject("proof bundle verification", "peer", peerID, "err", err)
+	}
+
+	identity := []byte(accepted.Voter)
+	state.markVerified(peerID, chainExpiry(accepted.Chain), identity)
+	logger.Debug("[manifest_exchange] trust gate: peer trusted",
+		"peer", peerID, "root", accepted.Root, "voter", accepted.Voter)
 	return identity, true
 }
 
-// voterIdentity is the principal a vote counts under: the one the trust root
-// delegated to. Every node below it in the chain shares it, so an operator
-// running several nodes is one voter and cannot satisfy the quorum floor
-// alone. A root that delegates straight to a node makes that node the
-// authority, which is the root's choice to make.
-func voterIdentity(res *snapshotauth.VerifyResult) []byte {
-	if res == nil || len(res.Chain) == 0 {
-		return nil
+// chainExpiry is when the weakest link in a chain runs out, which is when the
+// whole chain does. The zero time means no link expires.
+func chainExpiry(chain []*ucan.Delegation) time.Time {
+	var earliest time.Time
+	for _, d := range chain {
+		if d.Expires == nil {
+			continue
+		}
+		at := time.Unix(*d.Expires, 0)
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest = at
+		}
 	}
-	return res.Chain[0].Audience
-}
-
-// earliestExpiry returns the earlier of two unix-second expiry
-// timestamps as a time.Time, treating 0 as "indefinite". When both are
-// indefinite the result is the zero time — markVerified reads that as
-// never-expires.
-// expiryOf reads a UCAN's expiry; zero means it does not expire.
-func expiryOf(unix int64) time.Time {
-	if unix == 0 {
-		return time.Time{}
-	}
-	return time.Unix(unix, 0)
+	return earliest
 }
 
 // compressedFromECDSA returns the 33-byte compressed encoding of an

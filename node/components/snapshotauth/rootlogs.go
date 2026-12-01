@@ -16,7 +16,11 @@
 
 package snapshotauth
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+)
 
 // RootLogs resolves the logs of the roots this verifier was configured with,
 // and nothing else.
@@ -36,10 +40,14 @@ func (v *Verifier) RootLogs() LogResolver {
 }
 
 // RootDIDs names the identities this verifier accepts a chain to reach.
+//
+// A chain names its root by the identity's own identifier, so that is what is
+// returned — not the spelling in the config file, which for a bare key is the
+// key itself and names no identity a delegation could ever issue from.
 func (v *Verifier) RootDIDs() []string {
 	dids := make([]string, len(v.roots))
 	for i, r := range v.roots {
-		dids[i] = r.DID
+		dids[i] = scid.DIDPrefix + r.SCID
 	}
 	return dids
 }

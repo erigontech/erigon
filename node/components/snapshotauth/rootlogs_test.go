@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 // A root is resolved once, from a source the operator chose. The gate must
@@ -92,4 +94,28 @@ func TestFirstOf_ReportsTheLastFailureWhenNoneAnswer(t *testing.T) {
 		func(string) ([]map[string]any, error) { return nil, fmt.Errorf("second said no") },
 	)("whoever")
 	require.ErrorContains(t, err, "second said no")
+}
+
+// A chain names its root the way a delegation can: by the identity's own
+// identifier. A bare key configured as a root is a real identity, so what it
+// is named here is that identity, never the spelling in the config file.
+func TestRootDIDs_NamesTheIdentityNotTheSpelling(t *testing.T) {
+	hexPub, _ := compressedPubkeyHex(t)
+	roots, err := ParseTrustRoots(hexPub)
+	require.NoError(t, err)
+	resolved, err := ResolveTrustRoots(roots, nil)
+	require.NoError(t, err)
+
+	dids := NewVerifier(resolved).RootDIDs()
+	require.Equal(t, []string{scid.DIDPrefix + resolved[0].SCID}, dids)
+}
+
+func TestRootDIDs_NamesASCIDRoot(t *testing.T) {
+	g, _, _ := mintLog(t)
+	roots, err := ParseTrustRoots(g.DID)
+	require.NoError(t, err)
+	resolved, err := ResolveTrustRoots(roots, logOf(g.Doc))
+	require.NoError(t, err)
+
+	require.Equal(t, []string{g.DID}, NewVerifier(resolved).RootDIDs())
 }

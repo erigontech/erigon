@@ -64,12 +64,10 @@ type AutoPublishOpts struct {
 	Publisher *dl.RollingV2Publisher
 
 	// DelegationSource, when non-nil, is wired onto the publisher so
-	// every Publish() writes the Authority UCAN sidecar
+	// every Publish() writes the proof-bundle sidecar
 	// (chain.ucan.authority.<fp>.<rev>.bin) and stamps the V2 manifest's
-	// AuthorityUCANHash. Production callers populate
-	// this with snapshotauth.LoadOrGenerateDelegation(...) result —
-	// see node/components/snapshotauth.LoadOrGenerateDelegation for
-	// the JWT-style default-path resolution model.
+	// AuthorityUCANHash. Production callers populate it from
+	// snapshotauth.BundleSource.
 	//
 	// Nil leaves the publisher in V2-only mode; manifests carry no
 	// AuthorityUCANHash and consumers running with TrustConfig will reject this

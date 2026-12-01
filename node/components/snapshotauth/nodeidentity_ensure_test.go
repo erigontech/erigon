@@ -19,6 +19,7 @@ package snapshotauth
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mr-tron/base58"
 	"github.com/stretchr/testify/require"
@@ -34,12 +35,12 @@ func TestEnsureNodeIdentity_StableAcrossRestarts(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	first, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
+	first, _, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
 	require.NoError(t, err)
 	require.NotNil(t, first)
 	require.Equal(t, scid.DIDPrefix+first.SCID, first.DID)
 
-	second, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
+	second, _, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
 	require.NoError(t, err)
 	require.Equal(t, first.SCID, second.SCID)
 }
@@ -51,7 +52,7 @@ func TestEnsureNodeIdentity_BindsTheNodeKey(t *testing.T) {
 	require.NoError(t, err)
 	pub := crypto.CompressPubkey(&key.PublicKey)
 
-	id, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
+	id, _, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
 	require.NoError(t, err)
 
 	require.Equal(t, [][]byte{pub}, scid.BindingOf(id.State),
@@ -66,13 +67,13 @@ func TestEnsureNodeIdentity_SurvivesADatadirWipe(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	first, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
+	first, _, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
 	require.NoError(t, err)
 
 	require.NoError(t, dir.RemoveAll(filepath.Join(datadir, DefaultNodeIdentityFileName)))
 	require.NoError(t, dir.RemoveAll(filepath.Join(datadir, DefaultAuthoritySeedFileName)))
 
-	restored, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
+	restored, _, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
 	require.NoError(t, err)
 	require.Equal(t, first.SCID, restored.SCID)
 }
@@ -83,13 +84,13 @@ func TestEnsureNodeIdentity_NoBackupConfigured(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	id, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", key, log.Root())
+	id, _, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", key, log.Root())
 	require.NoError(t, err)
 	require.NotEmpty(t, id.SCID)
 }
 
 func TestEnsureNodeIdentity_NoNodeKeyMeansNoIdentity(t *testing.T) {
-	id, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", nil, log.Root())
+	id, _, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", nil, log.Root())
 	require.NoError(t, err)
 	require.Nil(t, id, "nothing to bind, so there is no node identity to mint")
 }
@@ -97,7 +98,7 @@ func TestEnsureNodeIdentity_NoNodeKeyMeansNoIdentity(t *testing.T) {
 func TestENRLocator_RendersTheIdentity(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	id, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", key, log.Root())
+	id, _, err := EnsureNodeIdentity(t.Context(), t.TempDir(), "", key, log.Root())
 	require.NoError(t, err)
 
 	got, ok := ENRLocator(id)
@@ -113,4 +114,24 @@ func TestENRLocator_RendersTheIdentity(t *testing.T) {
 func TestENRLocator_NoIdentityAdvertisesNothing(t *testing.T) {
 	_, ok := ENRLocator(nil)
 	require.False(t, ok)
+}
+
+// A node signs its grants with the key its own log names as its authority,
+// so what it signs with is what a verifier will check against.
+func TestEnsureNodeIdentity_YieldsTheSignerItsLogNames(t *testing.T) {
+	datadir, backup := t.TempDir(), t.TempDir()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+
+	id, signer, err := EnsureNodeIdentity(t.Context(), datadir, backup, key, log.Root())
+	require.NoError(t, err)
+	require.NotNil(t, signer)
+	require.Contains(t, id.State.AuthoritiesAt(time.Now()), signer.PublicKey())
+
+	raw, err := MintSelfAuthority(t.Context(), id.DID, signer, CommandAdvertise, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	_, err = VerifyChain([][]byte{raw}, ChainClaim{
+		Root: id.DID, Audience: id.DID, Command: CommandAdvertise, At: time.Now(),
+	}, logOf(id.Log...), nil)
+	require.NoError(t, err)
 }

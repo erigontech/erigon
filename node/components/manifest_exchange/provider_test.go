@@ -52,6 +52,7 @@ import (
 type mockFetcher struct {
 	mu       sync.Mutex
 	sources  map[[20]byte]string
+	logs     map[[20]byte][]byte
 	err      error
 	calls    int
 	gate     chan struct{}
@@ -59,7 +60,7 @@ type mockFetcher struct {
 }
 
 func newMockFetcher() *mockFetcher {
-	return &mockFetcher{sources: make(map[[20]byte]string)}
+	return &mockFetcher{sources: make(map[[20]byte]string), logs: make(map[[20]byte][]byte)}
 }
 
 func (m *mockFetcher) register(hash [20]byte, srcPath string) {
@@ -72,6 +73,24 @@ func (m *mockFetcher) register(hash [20]byte, srcPath string) {
 // call. The caller closes the returned channel to release the fetch.
 // Subsequent fetch calls proceed without blocking. Only meaningful
 // before any fetch call has landed.
+// registerLog serves an identity log over the same route the manifest
+// travels, which is where the peer-identity check looks for it.
+func (m *mockFetcher) registerLog(hash [20]byte, raw []byte) {
+	m.mu.Lock()
+	m.logs[hash] = raw
+	m.mu.Unlock()
+}
+
+func (m *mockFetcher) FetchPeerIdentityLog(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, ok := m.logs[infoHash]
+	if !ok {
+		return nil, fmt.Errorf("identity log %x not registered", infoHash)
+	}
+	return raw, nil
+}
+
 func (m *mockFetcher) setGate() chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()

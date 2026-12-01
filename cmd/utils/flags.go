@@ -392,7 +392,7 @@ var (
 
 	SnapshotDelegationPath = cli.StringFlag{
 		Name:  "snapshot.delegation",
-		Usage: "Path to the snapshotauth UCAN delegation this node attaches to its V2 manifests. Defaults to <datadir>/snapshot.ucan; auto-generated as a self-signed bootstrap on first run when the file is absent. Use 'erigon snapshots delegate' to issue a non-bootstrap delegation rooted in an external authority.",
+		Usage: "Path to the proof bundle this node publishes its V2 manifests under: the delegations joining a trust root to this node's identity, and the issuer logs they are checked against. Without one the node mints a bundle vouching for itself, which reaches no trust root but its own.",
 		Value: "",
 	}
 

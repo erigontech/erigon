@@ -849,25 +849,6 @@ func New(
 			return nil
 		})
 
-		// Wire the producer-side two-UCAN authentication
-		// (docs/plans/20260520-chaintoml-ucan-flow-spec.md). The
-		// Authority UCAN — loaded from --snapshot.delegation, the
-		// default <datadir>/snapshot.ucan, or a self-signed bootstrap
-		// generated on first run — roots this node's publish authority
-		// and is paired with every V2 generation. The Content UCAN is
-		// minted per generation: a self-issued attestation binding
-		// chain.v2:hash:<sha256(toml)> to the operator's secp256k1 key
-		// (the same key the ENR is keyed with), parented to the
-		// Authority UCAN. Together they replace the interim .sig
-		// sidecar; consumers running with TrustConfig verify the chain
-		// to a configured trust root. Empty delegation bytes →
-		// V2-only publication (no AuthorityUCANHash, no Content UCAN).
-		delegationBytes, derr := snapshotauth.LoadOrGenerateDelegation(
-			config.Snapshot.DelegationPath, dirs.DataDir, stack.Config().P2P.PrivateKey, logger)
-		if derr != nil {
-			return nil, fmt.Errorf("loading snapshot delegation: %w", derr)
-		}
-
 		// Index building decides what is missing from the disk, which
 		// cannot see that a canonical copy is in flight. Without this
 		// the build races the download and the node keeps whichever
@@ -877,10 +858,11 @@ func New(
 			logger.Info("[snapshot-flow] index builds will defer to files the downloader manages")
 		}
 
-		// The node's own identity. Nothing verifies against it yet: trust
-		// roots still name keys, and moving them to SCIDs needs a resolver
-		// that can fetch a log.
-		nodeIdentity, ierr := snapshotauth.EnsureNodeIdentity(ctx, dirs.DataDir,
+		// The node's own identity, and the proof bundle it publishes under.
+		// The bundle is what a consumer walks to a trust root: either the one
+		// an operator granted this node at --snapshot.delegation, or one the
+		// node mints for itself, which reaches no root but its own.
+		nodeIdentity, identitySigner, ierr := snapshotauth.EnsureNodeIdentity(ctx, dirs.DataDir,
 			config.Snapshot.IdentityBackupDir, stack.Config().P2P.PrivateKey, logger)
 		if ierr != nil {
 			return nil, fmt.Errorf("snapshot node identity: %w", ierr)
@@ -895,13 +877,24 @@ func New(
 				return logBytes, nil
 			})
 		}
-		if len(delegationBytes) > 0 {
+		if nodeIdentity != nil && (identitySigner != nil || config.Snapshot.DelegationPath != "") &&
+			backend.components.Downloader.Downloader != nil {
+			bundles := &snapshotauth.BundleSource{
+				Path:     config.Snapshot.DelegationPath,
+				Identity: nodeIdentity,
+				Signer:   identitySigner,
+				Command:  snapshotauth.CommandAdvertise,
+			}
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
-				return delegationBytes, nil
+				return bundles.Bundle(ctx, time.Now())
 			})
 			if signKey := stack.Config().P2P.PrivateKey; signKey != nil {
 				backend.components.Downloader.Downloader.SetContentUCANMinter(func(tomlBytes []byte) ([]byte, error) {
-					return snapshotauth.MintContentUCAN(tomlBytes, signKey, delegationBytes, time.Now())
+					bundleBytes, berr := bundles.Bundle(ctx, time.Now())
+					if berr != nil {
+						return nil, berr
+					}
+					return snapshotauth.MintContentUCAN(tomlBytes, signKey, bundleBytes, time.Now())
 				})
 			}
 		}
@@ -1250,10 +1243,20 @@ func New(
 				if rerr != nil {
 					return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
 				}
+				// A peer's bundle carries the logs its own chain is checked
+				// against, so a replayed older copy would present a
+				// delegation its issuer has since rotated away from. The
+				// ratchet outlives the process because so does the rotation.
+				ratchet, raterr := snapshotauth.LoadLogRatchet(
+					filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"))
+				if raterr != nil {
+					return nil, raterr
+				}
 				if serr := mx.SetTrust(&manifestexchange.TrustConfig{
-					Verifier:             snapshotauth.NewVerifier(resolved),
-					Fetcher:              backend.components.Downloader,
-					RequiredCapabilities: []string{string(snapshotauth.CapAdvertise), string(snapshotauth.CapServe)},
+					Verifier:        snapshotauth.NewVerifier(resolved),
+					Fetcher:         backend.components.Downloader,
+					RequiredCommand: snapshotauth.CommandAdvertise,
+					Ratchet:         ratchet,
 				}); serr != nil {
 					return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
 				}
