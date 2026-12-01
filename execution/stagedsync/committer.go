@@ -614,7 +614,7 @@ func (cc *commitmentCalculator) forgetBlock(n uint64) {
 // execution. Idempotent (computedAhead guard).
 func (cc *commitmentCalculator) maybeComputeAhead(ctx context.Context, n uint64) {
 	pb, ok := cc.pending[n]
-	if !ok || pb.failed || pb.mode != calcModeBALDriven || cc.computedAhead[n] {
+	if !ok || pb.failed || pb.mode != calcModeBALDriven || cc.computedAhead[n] || cc.computeErr != nil {
 		return
 	}
 	// Cap compute-ahead at the batch's coalesce block so commitment cannot outrun
@@ -832,6 +832,9 @@ func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockRe
 // fail publishes a calculator error. It does NOT cancel execution: the apply
 // loop is the sole cancellation authority.
 func (cc *commitmentCalculator) fail(ctx context.Context, br *blockResult, err error) {
+	if cc.computeErr == nil && !errors.Is(err, ErrWrongTrieRoot) {
+		cc.computeErr = err
+	}
 	if cc.logger != nil {
 		cc.logger.Error("["+cc.logPrefix+"] commitmentCalculator: reporting failure", "block", br.BlockNum, "err", err)
 	}
@@ -971,10 +974,8 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 		if mismatch {
 			cc.doms.GetCommitmentContext().ResetPendingUpdates()
 		} else if ferr := flushOwn(); ferr != nil {
-			cc.publish(ctx, commitmentResult{
-				blockNum: t.blockNum, txNum: t.lastTxNum,
-				err: fmt.Errorf("commitmentCalculator: %sflush failed: %w", m.label, ferr),
-			})
+			cc.computeErr = fmt.Errorf("commitmentCalculator: %sflush failed: %w", m.label, ferr)
+			cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 			return
 		}
 	}

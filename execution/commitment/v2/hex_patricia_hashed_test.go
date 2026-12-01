@@ -1928,8 +1928,11 @@ func TestHexPatriciaHashed_ProcessCancelledMidWalkLeavesTrieReusable(t *testing.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	hph := NewHexPatriciaHashed(length.Addr, &cancelAfterAccountsContext{MockState: ms, left: 20, cancel: cancel}, commitment.DefaultTrieConfig())
+	root, touched, checked, present := hph.root, hph.rootTouched, hph.rootChecked, hph.rootPresent
 	_, err := hph.Process(ctx, touchAll(), "", nil, commitment.WarmupConfig{})
 	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, root, hph.root)
+	require.Equal(t, []bool{touched, checked, present}, []bool{hph.rootTouched, hph.rootChecked, hph.rootPresent})
 
 	require.NotPanics(t, func() { _, err = hph.EncodeCurrentState(nil) }, "an interrupted round left the trie positioned inside its walk")
 	require.NoError(t, err)

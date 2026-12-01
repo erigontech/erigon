@@ -1979,3 +1979,56 @@ func computeAfterAFailedCompute(t *testing.T) {
 	require.NotErrorIs(t, second.err, ErrWrongTrieRoot, "a block after a failed compute was checked against a trie that lost the failed block's updates")
 	require.ErrorIs(t, second.err, context.Canceled)
 }
+
+func TestComputeAhead_FailureStopsLaterRootChecks(t *testing.T) {
+	defer func(p bool) { dbg.BALDrivenCommitment = p }(dbg.BALDrivenCommitment)
+	defer func(p bool) { dbg.IgnoreBAL = p }(dbg.IgnoreBAL)
+	dbg.BALDrivenCommitment = true
+	dbg.IgnoreBAL = false
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			ctx := context.Background()
+			db, tx, doms := setupStepTest(t)
+
+			in := make(chan applyResult, 64)
+			out := make(chan commitmentResult, 64)
+			cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+			require.NoError(t, err)
+			defer cc.Stop()
+			cc.hasFirstBlock = true
+			cc.firstBlockNum = 2
+
+			rnd := rand.New(rand.NewSource(42))
+			var bList types.BlockAccessList
+			for txNum := uint64(11); txNum <= 15; txNum++ {
+				addrBytes := make([]byte, length.Addr)
+				rnd.Read(addrBytes)
+				bal := *uint256.NewInt(txNum * 1000)
+				acc := accounts.Account{Nonce: txNum, Balance: bal, CodeHash: accounts.EmptyCodeHash}
+				require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrBytes, accounts.SerialiseV3(&acc), txNum, nil))
+				bList = append(bList, types.AccountChanges{
+					Address:        [20]byte(addrBytes),
+					BalanceChanges: []*types.BalanceChange{{Index: uint32(txNum - 11), Value: bal}},
+					NonceChanges:   []*types.NonceChange{{Index: uint32(txNum - 11), Value: txNum}},
+				})
+			}
+
+			failCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			cc.handleBlockRequest(failCtx, &blockRequest{blockNum: 2, firstTxNum: 11, lastTxNum: 15, stateRoot: common.Hash{0x22}, bal: bList})
+			pb, ok := cc.pending[2]
+			require.True(t, ok && pb.failed, "block 2 compute-ahead must fail")
+			for len(out) > 0 {
+				<-out
+			}
+
+			cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: common.Hash{0x02}, StateRoot: common.Hash{0x22}, lastTxNum: 15})
+			cc.handleMessage(ctx, &blockResult{BlockNum: 3, BlockHash: common.Hash{0x03}, StateRoot: common.Hash{0x33}, lastTxNum: 15})
+			require.Len(t, out, 1, "block 3 must report a result")
+			third := <-out
+			require.NotErrorIs(t, third.err, ErrWrongTrieRoot, "block 3 was checked against a trie without block 2")
+			require.ErrorIs(t, third.err, context.Canceled)
+		})
+	}
+}

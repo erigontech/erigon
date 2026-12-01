@@ -2888,9 +2888,6 @@ func (hph *HexPatriciaHashed) SetLeaveDeferredForCaller(leave bool) {
 	hph.branchEncoder.callerOwnsDeferred = leave
 }
 
-// Reset allows HexPatriciaHashed instance to be reused for the new commitment calculation.
-// The aggregator-scope BranchCache is intentionally not cleared here;
-// SharedDomains.Unwind handles correctness via txN-tagged eviction.
 func (hph *HexPatriciaHashed) roundRestorer() func() {
 	root, touched := hph.root, hph.rootTouched
 	checked, present := hph.rootChecked, hph.rootPresent
@@ -2902,6 +2899,9 @@ func (hph *HexPatriciaHashed) roundRestorer() func() {
 	}
 }
 
+// Reset allows HexPatriciaHashed instance to be reused for the new commitment calculation.
+// The aggregator-scope BranchCache is intentionally not cleared here;
+// SharedDomains.Unwind handles correctness via txN-tagged eviction.
 func (hph *HexPatriciaHashed) Reset() {
 	hph.root.reset()
 	hph.rootTouched = false
