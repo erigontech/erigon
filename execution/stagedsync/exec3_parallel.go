@@ -400,8 +400,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	pe.consumers.register("commitResults", commitResults)
 	pe.maxBlockNum = maxBlockNum
 
+	eiRun0 := time.Now()
 	executorContext, executorCancel, err := pe.run(ctx)
 	defer executorCancel(nil)
+	eiRun1 := time.Now()
 
 	if err != nil {
 		return nil, rwTx, err
@@ -454,7 +456,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	calculator.endSentinel = pe.persist != nil
 	calculator.Start(ctx)
 	defer calculator.Stop()
+	eiCalc := time.Now()
 
+	if logNpPhases {
+		pe.logger.Info("[np-split] ei", "runUs", eiRun0.UnixMicro(), "run", eiRun1.Sub(eiRun0), "toCalc", eiCalc.Sub(eiRun1))
+	}
 	if err := pe.executeBlocks(executorContext, startBlockNum, maxBlockNum, blockLimit, initialTxNum, restoredTxNum, readAhead, initialCycle, pe.consumers, blockRequests); err != nil {
 		return nil, rwTx, err
 	}
@@ -1095,8 +1101,12 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		var blockResult *blockResult
 		select {
 		case exec := <-pendingCh:
+			elR := time.Now()
 			if err := pe.processRequest(exec, applyTx); err != nil {
 				return err
+			}
+			if logNpPhases {
+				pe.logger.Info("[np-split] el", "recvUs", elR.UnixMicro(), "proc", time.Since(elR))
 			}
 			continue
 		case <-ctx.Done():
