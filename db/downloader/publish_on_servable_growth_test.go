@@ -22,6 +22,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // Only files the torrent client can serve are advertised, and a node that
@@ -33,19 +35,27 @@ import (
 func TestPublishesWhenTheServableSetGrows(t *testing.T) {
 	test := newDownloaderTest(t)
 	d := test.downloader
+	d.SetSelfENRFingerprint(testENRFP)
+
+	const base = "v2.0-accounts.0-1.kv"
+	inv := snapshotinv.NewInventory()
+	d.SetInventory(inv)
 
 	// Nothing servable yet: nothing to say, and nothing should be claimed.
 	d.republishOnServableGrowth()
+	require.Empty(t, listV2Generations(t, d.snapDir()))
 
-	const base = "v2.0-accounts.0-1.kv"
 	path := filepath.Join(test.dirs.SnapDomain, base)
 	require.NoError(t, os.WriteFile(path, []byte("bootstrapped payload"), 0o644))
 	require.NoError(t, d.AddNewSeedableFile(t.Context(), "domain/"+base))
 	require.NotEmpty(t, d.torrentClient.Torrents(), "the file is now servable")
+	addDomainFile(t, inv, snapshotinv.DomainAccounts, 0, 1, base, d.torrentClient.Torrents()[0].InfoHash())
 
 	d.republishOnServableGrowth()
 
-	got, err := LoadChainToml(d.snapDir())
+	gens := listV2Generations(t, d.snapDir())
+	require.Len(t, gens, 1)
+	got, err := os.ReadFile(filepath.Join(d.snapDir(), ChainTomlV2FileName(testENRFP, gens[0])))
 	require.NoError(t, err)
 	require.Contains(t, string(got), base,
 		"a set that became servable must be advertised without waiting for a local build")

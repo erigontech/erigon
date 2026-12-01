@@ -939,108 +939,21 @@ func (d *Downloader) PublishLocalChainToml() error {
 // state-changes that happened during a previous pass.
 func (d *Downloader) publishLocalChainTomlInner() error {
 	d.lock.RLock()
-	updater := d.enrUpdater
 	inv := d.inventory
 	d.lock.RUnlock()
-
-	// Capture before-state so we can log a positive "regenerated"
-	// signal with delta. Without this, every regeneration looks the
-	// same in logs whether it changed bytes or not — which makes
-	// confirming the bridge subscriber actually grew the manifest
-	// during multi-day tests guesswork. Read errors are fine here:
-	// nil oldBytes means the file didn't exist, len = 0.
-	oldBytes, _ := LoadChainToml(d.snapDir())
-
-	// Build the validation gate: only files the torrent client is
-	// actually ready to serve get advertised. Disk-walk gives us
-	// names; this gives us "we can serve it." Architectural rule:
-	// validate before advertise.
-	servable := make(map[metainfo.Hash]struct{})
-	for _, t := range d.torrentClient.Torrents() {
-		servable[t.InfoHash()] = struct{}{}
+	if inv == nil {
+		return nil
 	}
-
-	// In V2-enabled mode (inv != nil) only the V2 path writes the ENR's
-	// chain-toml entry — pass nil so PublishChainToml does not point peers
-	// at the V1 info-hash. Otherwise a restart's first publish (V1
-	// byte-stable on disk) would set V1 in the ENR and no later regeneration
-	// would overwrite it until the V2 manifest's content actually changed.
-	publishUpdater := updater
-	if inv != nil {
-		publishUpdater = nil
-	}
-	if err := PublishChainToml(d.snapDir(), d.torrentFS, d.cfg.ChainName, servable, publishUpdater); err != nil {
-		return err
-	}
-
-	newBytes, _ := LoadChainToml(d.snapDir())
-	contentChanged := !bytes.Equal(oldBytes, newBytes)
-	if contentChanged {
-		oldLines := bytes.Count(oldBytes, []byte("\n"))
-		newLines := bytes.Count(newBytes, []byte("\n"))
-		d.logger.Info("[chaintoml] regenerated",
-			"entries", newLines,
-			"delta-entries", newLines-oldLines,
-			"bytes", len(newBytes),
-			"delta-bytes", len(newBytes)-len(oldBytes))
-	}
-
-	// Seed the chain.toml torrent so other nodes can download it by info-hash.
-	if err := d.seedChainTomlTorrent(); err != nil {
-		d.logger.Debug("[chaintoml] could not seed chain.toml torrent", "err", err)
-	}
-
-	// V2 sidecar: emit a new generation only when V1 content actually
-	// changed (RollingV2Publisher.Publish writes a fresh
-	// chain.v2.<seq>.toml every call — firing on every no-op
-	// PublishLocalChainToml churns ENR seq and degrades discv5
-	// propagation).
-	if inv != nil {
-		d.lock.RLock()
-		lastV2 := d.lastV2InfoHash
-		d.lock.RUnlock()
-		if shouldEmitV2Generation(contentChanged, lastV2) {
-			if err := d.PublishLocalChainTomlV2(inv); err != nil {
-				d.logger.Warn("[chaintoml] V2 publish failed", "err", err)
-			}
-		} else if updater != nil {
-			// Defensive re-assert so the ENR keeps pointing at the last V2
-			// info-hash. Normally a no-op, since PublishChainToml above
-			// runs with a nil updater in V2 mode. Re-emit the exact
-			// last-emitted struct so ContentUCANHash + DomainSteps +
-			// MergeDepth carry through — a bare reconstruction here
-			// dropped CU (and other fields), which broke the consumer
-			// UCAN gate under load (leg-M 2026-08-10).
-			d.lock.RLock()
-			lastCT := d.lastEmittedENRChainToml
-			d.lock.RUnlock()
-			if lastCT.InfoHash == ([20]byte{}) {
-				// No V2 publish has completed yet — fall back to the
-				// legacy behaviour (which is still incomplete but at
-				// least sets the info-hash).
-				lastCT = enr.ChainToml{
-					AuthoritativeBlocks: authoritativeBlocksFromCfg(d.cfg.ChainName),
-					KnownBlocks:         authoritativeBlocksFromCfg(d.cfg.ChainName),
-					InfoHash:            lastV2,
-					V2InfoHash:          lastV2,
-				}
-			}
-			updater(lastCT)
-		}
+	// Nothing decides whether to emit. A generation is named by a hash of
+	// its own content, so republishing an unchanged set rewrites the same
+	// file at the same info-hash and re-asserts an ENR entry LocalNode
+	// already holds, which it drops.
+	if err := d.PublishLocalChainTomlV2(inv); err != nil {
+		d.logger.Warn("[chaintoml] publish failed", "err", err)
 	}
 	return nil
 }
 
-// shouldEmitV2Generation reports whether publishLocalChainTomlInner
-// should emit a fresh chain.v2.<seq>.toml generation.
-//
-// True when the V1 manifest content changed (the normal case), OR when
-// no V2 manifest has been published yet (lastV2InfoHash is the zero
-// value). The second clause is load-bearing: the first publish after
-// the first-publish gate opens regenerates a byte-identical V1 manifest
-// on a restart — the same files on disk produce identical output — so
-// gating the first V2 publish on V1 contentChanged alone would never
-// produce an initial chain.v2.<seq>.toml.
 // servableCount is how many files the torrent client can currently serve, and
 // so how many the next advertisement can carry.
 func (d *Downloader) servableCount() int {
@@ -1070,20 +983,6 @@ func (d *Downloader) republishOnServableGrowth() {
 	if err := d.PublishLocalChainToml(); err != nil {
 		d.logger.Debug("[chaintoml] publish after servable set grew", "servable", servable, "err", err)
 	}
-}
-
-func shouldEmitV2Generation(v1ContentChanged bool, lastV2InfoHash [20]byte) bool {
-	return v1ContentChanged || lastV2InfoHash == ([20]byte{})
-}
-
-// authoritativeBlocksFromCfg returns the chain config's ExpectBlocks
-// for use in the ENR ChainToml entry. Returns 0 when the chain isn't
-// known.
-func authoritativeBlocksFromCfg(chainName string) uint64 {
-	if cfg, known := snapcfg.KnownCfg(chainName); known {
-		return cfg.ExpectBlocks
-	}
-	return 0
 }
 
 // SetInventory wires the storage component's inventory so that every
@@ -1261,23 +1160,6 @@ func (d *Downloader) localInventoryFileCount(inv *storagesnapshot.Inventory) int
 	count(inv.SaltFiles())
 	count(inv.CaplinFiles())
 	return n
-}
-
-// seedChainTomlTorrent adds the chain.toml torrent to the client for seeding.
-func (d *Downloader) seedChainTomlTorrent() error {
-	spec, err := d.torrentFS.LoadByName(ChainTomlFileName)
-	if err != nil {
-		return fmt.Errorf("loading chain.toml torrent: %w", err)
-	}
-	t, _, err := d.torrentClient.AddTorrentSpec(spec)
-	if err != nil {
-		return fmt.Errorf("adding chain.toml torrent: %w", err)
-	}
-	// Verify we have the data and can seed it.
-	if !t.Complete().Bool() {
-		t.DownloadAll()
-	}
-	return nil
 }
 
 // SetNodeSourceFn sets a lazy resolver for the P2P node source.

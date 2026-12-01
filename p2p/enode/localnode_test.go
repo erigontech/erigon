@@ -91,6 +91,30 @@ func TestLocalNodeSeqPersist(t *testing.T) {
 	}
 }
 
+// Re-asserting an entry the record already holds must not bump the sequence
+// number. Publishers re-advertise an unchanged set on every pass, and discv5
+// propagation degrades when a record churns, so the dedupe is what lets the
+// publish path be unconditional instead of guarded by a change detector.
+func TestLocalNodeSetIsIdempotent(t *testing.T) {
+	tmpDir := t.TempDir()
+	logger := log.New()
+	ln, db := newLocalNodeForTesting(tmpDir, logger)
+	defer db.Close()
+
+	ln.Set(enr.WithEntry("x", uint(1)))
+	settled := ln.Node().Seq()
+
+	ln.Set(enr.WithEntry("x", uint(1)))
+	if s := ln.Node().Seq(); s != settled {
+		t.Fatalf("re-setting an identical entry bumped seq to %d, want %d", s, settled)
+	}
+
+	ln.Set(enr.WithEntry("x", uint(2)))
+	if s := ln.Node().Seq(); s != settled+1 {
+		t.Fatalf("a changed entry must bump seq: got %d, want %d", s, settled+1)
+	}
+}
+
 // This test checks behavior of the endpoint predictor.
 func TestLocalNodeEndpoint(t *testing.T) {
 	var (
