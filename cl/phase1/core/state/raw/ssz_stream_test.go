@@ -325,3 +325,48 @@ func TestDecodeCanonicalSSZFromRejectsMalformedNestedFields(t *testing.T) {
 		})
 	}
 }
+
+func decodeCanonical(buf []byte, version clparams.StateVersion) error {
+	return New(&clparams.MainnetBeaconConfig).DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(version))
+}
+
+func TestDecodeCanonicalSSZFromRejectsShiftedExtraDataOffset(t *testing.T) {
+	const extraDataOffsetAt = 32 + 20 + 32 + 32 + 256 + 32 + 4*8
+	for version := clparams.BellatrixVersion; version < clparams.GloasVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			state := newTestState(version)
+			state.latestExecutionPayloadHeader.Extra.SetBytes(bytes.Repeat([]byte{0xab}, 32))
+			valid, err := state.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, decodeCanonical(valid, version))
+			buf := spliceDynamicField(t, state, state.latestExecutionPayloadHeader, func(header []byte) []byte {
+				offset := binary.LittleEndian.Uint32(header[extraDataOffsetAt:])
+				binary.LittleEndian.PutUint32(header[extraDataOffsetAt:], offset-1)
+				return header
+			})
+
+			require.ErrorIs(t, decodeCanonical(buf, version), errNotCanonical)
+		})
+	}
+}
+
+func TestDecodeCanonicalSSZFromRejectsAttestationOffsetsThatCancelOut(t *testing.T) {
+	state := newTestState(clparams.Phase0Version)
+	for _, bits := range [][]byte{{0x05, 0x01}, {0x07, 0x01}} {
+		state.AddPreviousEpochAttestation(&solid.PendingAttestation{
+			AggregationBits: solid.BitlistFromBytes(bits, 2048),
+			Data:            &solid.AttestationData{},
+		})
+	}
+	valid, err := state.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, decodeCanonical(valid, clparams.Phase0Version))
+	buf := spliceDynamicField(t, state, state.previousEpochAttestations, func(list []byte) []byte {
+		first, second := binary.LittleEndian.Uint32(list), binary.LittleEndian.Uint32(list[4:])
+		binary.LittleEndian.PutUint32(list[first:], binary.LittleEndian.Uint32(list[first:])-1)
+		binary.LittleEndian.PutUint32(list[second:], binary.LittleEndian.Uint32(list[second:])+1)
+		return list
+	})
+
+	require.ErrorIs(t, decodeCanonical(buf, clparams.Phase0Version), errNotCanonical)
+}

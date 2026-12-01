@@ -17,7 +17,9 @@
 package raw
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -135,7 +137,8 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 }
 
 // unmarshalSSZFrom decodes exactly length bytes of canonical SSZ from r.
-// Offsets must be tight and every dynamic field must consume and decode to exactly its span.
+// Offsets must be tight, every dynamic field must consume and decode to exactly its span,
+// and every field must encode back to the bytes it was decoded from.
 func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -156,6 +159,7 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 	}
 
 	position := 0
+	var scratch, encoded []byte
 	var offsets []int
 	var dynamic []ssz2.SizedObjectSSZ
 	for i, element := range schema {
@@ -169,6 +173,9 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 			if obj.Static() {
 				size := obj.EncodingSizeSSZ()
 				if err = obj.DecodeSSZ(fixed[position:position+size], version); err != nil {
+					return fmt.Errorf("static element %d: %w", i, err)
+				}
+				if err = checkReencodes(obj, fixed[position:position+size], &encoded); err != nil {
 					return fmt.Errorf("static element %d: %w", i, err)
 				}
 				position += size
@@ -190,7 +197,6 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 		return ssz.ErrBadOffset
 	}
 
-	var scratch []byte
 	for i, obj := range dynamic {
 		end := length
 		if i+1 < len(dynamic) {
@@ -218,6 +224,27 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 		if field.N != 0 {
 			return fmt.Errorf("dynamic element %d/%T left %d of %d bytes unread", i, obj, field.N, span)
 		}
+		if err = checkReencodes(obj, scratch, &encoded); err != nil {
+			return fmt.Errorf("dynamic element %d/%T: %w", i, obj, err)
+		}
+	}
+	return nil
+}
+
+var errNotCanonical = errors.New("field does not re-encode to its bytes")
+
+// checkReencodes rejects buf unless obj, just decoded from it, encodes back to the same bytes.
+// Nested decoders are lenient about offsets and limits, so this is what makes nested fields canonical.
+func checkReencodes(obj ssz2.SizedObjectSSZ, buf []byte, encoded *[]byte) (err error) {
+	switch obj.(type) {
+	case *solid.ValidatorSet, solid.Uint64ListSSZ:
+		return nil // both keep the bytes they decode, and they are the largest fields
+	}
+	if *encoded, err = encodeSSZ(obj, (*encoded)[:0]); err != nil {
+		return err
+	}
+	if !bytes.Equal(*encoded, buf) {
+		return errNotCanonical
 	}
 	return nil
 }
