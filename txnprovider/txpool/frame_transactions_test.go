@@ -1019,6 +1019,28 @@ func TestFramePoolDuplicateAfterPossibleSenderPenalty(t *testing.T) {
 	}
 }
 
+func TestFramePoolAdmitsDifferentNonceKeyAfterSetCodePenalty(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	pool.cfg.AccountSlots = 1
+	pooled := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	var seed TxnSlots
+	seed.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
+	seed.Append(pooled, sender[:], false)
+	reasons, err := pool.AddLocalTxns(ctx, seed)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	candidate := framePoolSlot(t, sender, 1, 2, uint256.Int{2})
+	var batch TxnSlots
+	batch.Append(remoteSetCodeTxn(t, 1, 1), sender[:], false)
+	batch.Append(candidate, sender[:], true)
+	reasons, err = pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
+	require.NotContains(t, pool.byHash, string(pooled.IDHash[:]))
+	require.Contains(t, pool.byHash, string(candidate.IDHash[:]))
+}
+
 func TestFramePoolMissingDuplicateAtInsertion(t *testing.T) {
 	_, pool, sender := keyedFramePoolEnv(t)
 	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
