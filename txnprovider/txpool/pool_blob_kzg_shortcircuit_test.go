@@ -316,8 +316,7 @@ func TestBlobProofFailureAndPeerSkipSurvivePreparationRetry(t *testing.T) {
 	// A peer's bad proof skips its later inputs. Put the deferred blob first
 	// so raising the gas limit still triggers a retry.
 	deferred.Txn.(*types.BlobTx).GasLimit = bad.GetGas() + 1
-	pool.blockGasLimit.Store(bad.GetGas())
-	onAdmissionView(pool, func() { pool.blockGasLimit.Store(deferred.GetGas()) })
+	raiseGasLimitAtAdmission(pool, deferred.GetGas())
 
 	var batch TxnSlots
 	for i, txn := range []*TxnSlot{&deferred, &bad, &skipped} {

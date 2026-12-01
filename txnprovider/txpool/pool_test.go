@@ -3837,6 +3837,12 @@ func onAdmissionView(pool *TxPool, f func()) {
 	pool._stateCache = cache
 }
 
+// Keep the transaction above the block gas limit during preparation and let it fit at admission.
+func raiseGasLimitAtAdmission(pool *TxPool, gas uint64) {
+	pool.blockGasLimit.Store(gas - 1)
+	onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+}
+
 func TestRemoteSpammerKeepsLocalTransactions(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -3934,9 +3940,7 @@ func TestRemoteSetCodeKeepsSpammerAfterEviction(t *testing.T) {
 			setCode := remoteSetCodeTxn(t, 3, 1)
 			if stage == "admission recheck" {
 				// The gas limit rejects this input before the precheck reaches the sender limit.
-				gas := setCode.GetGas()
-				pool.blockGasLimit.Store(gas - 1)
-				onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+				raiseGasLimitAtAdmission(pool, setCode.GetGas())
 			}
 			reasons = submitRemoteTxns(t, pool, sender, setCode)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
@@ -3996,9 +4000,7 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 				submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest))
 
 			ordinary, setCode := newTestSenderTxnSlot(t, sender, 3), remoteSetCodeTxn(t, 4, 1)
-			gas := setCode.GetGas()
-			pool.blockGasLimit.Store(gas - 1)
-			onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+			raiseGasLimitAtAdmission(pool, setCode.GetGas())
 			readErr := errors.New("state read interrupted")
 			setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
 				if interruption == "state recovery" {
@@ -4058,8 +4060,7 @@ func TestPreparationRetryRechecksEarlierGasLimitRejection(t *testing.T) {
 
 	// The first admission pass rejects the ordinary input and schedules SetCode
 	// recovery. Both inputs fit when admission reopens the state view.
-	pool.blockGasLimit.Store(gas - 1)
-	onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+	raiseGasLimitAtAdmission(pool, gas)
 	setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
 		pool.blockGasLimit.Store(gas + 1)
 	}}
