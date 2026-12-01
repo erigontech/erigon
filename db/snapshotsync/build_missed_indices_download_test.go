@@ -19,6 +19,7 @@ package snapshotsync
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -84,5 +85,34 @@ func TestBuildMissedIndices_NoDownloaderStillBuilds(t *testing.T) {
 	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
 	require.NoError(t, err)
 	require.True(t, built)
+	require.FileExists(t, idxPath)
+}
+
+// Waiting for a download that never produces a file is a stall, not
+// patience: the publisher sat on block 0 with seventy completions and
+// no index on disk. Past the bound the node builds rather than wait on
+// something that may never arrive.
+func TestBuildMissedIndices_BuildsOnceTheWaitHasGoneOnTooLong(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+
+	s, idxPath := openUnindexedSegment(t, dirs, logger)
+	s.SetExpectedByDownload(func(string) bool { return true })
+
+	now := time.Unix(1764600000, 0).UTC()
+	s.SetIndexWaitClock(func() time.Time { return now })
+
+	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
+	require.NoError(t, err)
+	require.False(t, built, "still within the bound, so still waiting")
+	require.NoFileExists(t, idxPath)
+
+	now = now.Add(IndexWaitBound + time.Second)
+	built, err = s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
+	require.NoError(t, err)
+	require.True(t, built, "the download has had long enough")
 	require.FileExists(t, idxPath)
 }

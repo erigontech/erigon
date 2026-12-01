@@ -592,6 +592,12 @@ type BaseRoSnapshots struct {
 	// A view with no downloader behind it knows of nothing in flight.
 	expectedByDownload atomic.Pointer[func(name string) bool]
 
+	// indexWait bounds how long a build defers to a download. Waiting
+	// on one that never produces a file is a stall, not patience.
+	indexWaitMu    sync.Mutex
+	indexWaitSince map[string]time.Time
+	indexWaitNow   atomic.Pointer[func() time.Time]
+
 	types []snaptype.Type //immutable
 	enums []snaptype.Enum //immutable
 
@@ -2124,6 +2130,45 @@ func (s *BaseRoSnapshots) SetExpectedByDownload(fn func(name string) bool) {
 	s.expectedByDownload.Store(&fn)
 }
 
+// IndexWaitBound is how long an index build defers to a download that has not
+// produced the file. Past it the node builds rather than wait on something
+// that may never arrive.
+const IndexWaitBound = 10 * time.Minute
+
+// SetIndexWaitClock overrides the clock the wait bound is measured against.
+func (s *BaseRoSnapshots) SetIndexWaitClock(fn func() time.Time) {
+	if fn == nil {
+		s.indexWaitNow.Store(nil)
+		return
+	}
+	s.indexWaitNow.Store(&fn)
+}
+
+func (s *BaseRoSnapshots) indexWaitClock() time.Time {
+	if fn := s.indexWaitNow.Load(); fn != nil {
+		return (*fn)()
+	}
+	return time.Now()
+}
+
+// waitedTooLong records when this name was first deferred and reports whether
+// it has been waiting past the bound. A download that resolves stops being
+// asked about, so the entry simply goes stale.
+func (s *BaseRoSnapshots) waitedTooLong(name string) bool {
+	now := s.indexWaitClock()
+	s.indexWaitMu.Lock()
+	defer s.indexWaitMu.Unlock()
+	if s.indexWaitSince == nil {
+		s.indexWaitSince = map[string]time.Time{}
+	}
+	first, seen := s.indexWaitSince[name]
+	if !seen {
+		s.indexWaitSince[name] = now
+		return false
+	}
+	return now.Sub(first) > IndexWaitBound
+}
+
 // comingByDownload reports the first of these names already on its way.
 func (s *BaseRoSnapshots) comingByDownload(names []string) (string, bool) {
 	fn := s.expectedByDownload.Load()
@@ -2230,10 +2275,14 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 				// Missing on disk is not the same as needed. A file the
 				// downloader has been asked for is in flight, not absent.
 				if coming, ok := s.comingByDownload(idxNames); ok {
-					logger.Debug(fmt.Sprintf("[%s] index is already coming, not building it", logPrefix),
+					if !s.waitedTooLong(coming) {
+						logger.Debug(fmt.Sprintf("[%s] index is already coming, not building it", logPrefix),
+							"seg", info.Name(), "index", coming)
+						s.ReleaseRange(t, from, to)
+						continue
+					}
+					logger.Warn(fmt.Sprintf("[%s] index has been coming for longer than %s; building it", logPrefix, IndexWaitBound),
 						"seg", info.Name(), "index", coming)
-					s.ReleaseRange(t, from, to)
-					continue
 				}
 
 				onDisk, _ := indexFileOnDisk(dir, idxNames)
