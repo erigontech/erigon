@@ -2701,7 +2701,7 @@ func TestWritesAlreadySeededRefusesABalanceADroppedWritePutBack(t *testing.T) {
 			vm := NewVersionMap(types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(42)}}}})
 			vm.FlushWrites(balance(1, tc.val, tc.status), false)
 			vm.DropWrite(addr, BalancePath, accounts.NilKey, Version{TxIndex: 1, Incarnation: 2})
-			require.Equal(t, *uint256.NewInt(42), requireDoneCell(t, vm.load(addr).Balance, 1, 2).Value)
+			require.Equal(t, *uint256.NewInt(42), requireDoneCell(t, &vm.load(addr).Balance, 1, 2).Value)
 
 			require.False(t, vm.WritesAlreadySeeded(addr, balance(3, 42, ValueChanged)))
 		})

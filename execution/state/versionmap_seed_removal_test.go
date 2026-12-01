@@ -22,7 +22,6 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
@@ -387,7 +386,7 @@ func TestSeedEmptyRemovals_DrainThenRefund(t *testing.T) {
 	acc, ok, _ = vm.View(2, reader).GetAccount(recreated)
 	require.True(t, ok, "re-created at index 2: present at block end")
 	require.Equal(t, uint64(1), acc.Nonce)
-	requireZeroBalanceSeed(t, vm.load(recreated).Balance, 2-1)
+	requireZeroBalanceSeed(t, &vm.load(recreated).Balance, 2-1)
 }
 
 func TestSeedEmptyRemovalsRevivalIndexes(t *testing.T) {
@@ -429,7 +428,7 @@ func TestSeedEmptyRemovalsRevivalIndexes(t *testing.T) {
 	vm := NewVersionMap(bal)
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, &emptyReader{}))
 
-	balances := vm.load(addr).Balance
+	balances := &vm.load(addr).Balance
 	require.Equal(t, 7, balances.Len())
 	for _, index := range []int{0, 6, 11} {
 		cell := requireDoneCell(t, balances, index-1, 0)
@@ -441,7 +440,7 @@ func TestSeedEmptyRemovalsRevivalIndexes(t *testing.T) {
 	shared := requireDoneCell(t, balances, 9-1, 0)
 	require.Equal(t, *uint256.NewInt(5), shared.Value)
 
-	otherBalances := vm.load(other).Balance
+	otherBalances := &vm.load(other).Balance
 	require.Equal(t, ValueChanged, requireDoneCell(t, otherBalances, 2-1, 0).valStatus, "nonzero nonce keeps the account alive")
 	require.Equal(t, ValueDeleted, requireDoneCell(t, otherBalances, 6-1, 0).valStatus)
 	requireZeroBalanceSeed(t, otherBalances, 7-1)
@@ -469,7 +468,7 @@ func TestSeedEmptyRemovalsRevivalByOneField(t *testing.T) {
 			t.Parallel()
 			changes.BalanceChanges = []*types.BalanceChange{{Index: 1}}
 			vm, addr := seedRemovalsForFundedAccount(t, changes)
-			balances := vm.load(addr).Balance
+			balances := &vm.load(addr).Balance
 			require.Equal(t, ValueDeleted, requireDoneCell(t, balances, 0, 0).valStatus)
 			requireZeroBalanceSeed(t, balances, 1)
 		})
@@ -487,7 +486,7 @@ func TestSeedEmptyRemovalsWriteAtRemovalIndex(t *testing.T) {
 			},
 		}},
 	})
-	balances := vm.load(addr).Balance
+	balances := &vm.load(addr).Balance
 	require.Equal(t, 3, balances.Len())
 	require.Equal(t, ValueDeleted, requireDoneCell(t, balances, 0, 0).valStatus)
 	require.Equal(t, ValueDeleted, requireDoneCell(t, balances, 2, 0).valStatus)
@@ -504,7 +503,7 @@ func TestSeedEmptyRemovalsFinalStorageWrite(t *testing.T) {
 		}},
 	})
 	require.Equal(t, map[derivedRemovalKey]struct{}{{addr, 0}: {}, {addr, 1}: {}}, vm.derivedRemovals)
-	balances := vm.load(addr).Balance
+	balances := &vm.load(addr).Balance
 	require.Equal(t, ValueDeleted, requireDoneCell(t, balances, 0, 0).valStatus)
 	require.Equal(t, ValueDeleted, requireDoneCell(t, balances, 1, 0).valStatus)
 }
@@ -996,7 +995,7 @@ func TestDropWritePutsBackADerivedRemoval(t *testing.T) {
 			vm.FlushWrites(run, false)
 
 			vm.DropWrite(x, BalancePath, accounts.NilKey, Version{TxIndex: tc.txIdx, Incarnation: 2})
-			c := requireDoneCell(t, vm.load(x).Balance, tc.txIdx, 2)
+			c := requireDoneCell(t, &vm.load(x).Balance, tc.txIdx, 2)
 			require.True(t, c.Value.IsZero())
 			require.Equal(t, ValueDeleted, c.valStatus)
 		})
@@ -1019,7 +1018,7 @@ func TestDropWritePutsBackTheStatusOfASeededBalance(t *testing.T) {
 	vm.FlushWrites(run, false)
 
 	vm.DropWrite(x, BalancePath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 2})
-	c := requireDoneCell(t, vm.load(x).Balance, 0, 2)
+	c := requireDoneCell(t, &vm.load(x).Balance, 0, 2)
 	require.True(t, c.Value.IsZero())
 	require.Equal(t, ValueChanged, c.valStatus)
 }
@@ -1146,7 +1145,7 @@ func TestDropWritePutsBackTheListedBalanceNextToADerivedRemoval(t *testing.T) {
 			vm.FlushWrites(run, false)
 
 			vm.DropWrite(tc.addr, BalancePath, accounts.NilKey, Version{TxIndex: tc.txIdx, Incarnation: 2})
-			c := requireDoneCell(t, vm.load(tc.addr).Balance, tc.txIdx, 2)
+			c := requireDoneCell(t, &vm.load(tc.addr).Balance, tc.txIdx, 2)
 			require.Equal(t, *uint256.NewInt(tc.want), c.Value)
 			require.Equal(t, ValueChanged, c.valStatus)
 		})
@@ -1390,7 +1389,7 @@ func flushCreateInTx3(t *testing.T, base StateReader, vm *VersionMap, x accounts
 	return create
 }
 
-func requireDoneCell[T any](t *testing.T, cells *btree.Map[int, *WriteCell[T]], txIdx int, inc Incarnation) *WriteCell[T] {
+func requireDoneCell[T any](t *testing.T, cells *cellStore[T], txIdx int, inc Incarnation) *WriteCell[T] {
 	t.Helper()
 	require.NotNil(t, cells)
 	c, ok := cells.Get(txIdx)
@@ -1400,7 +1399,7 @@ func requireDoneCell[T any](t *testing.T, cells *btree.Map[int, *WriteCell[T]], 
 	return c
 }
 
-func requireZeroBalanceSeed(t *testing.T, cells *btree.Map[int, *WriteCell[uint256.Int]], txIdx int) {
+func requireZeroBalanceSeed(t *testing.T, cells *cellStore[uint256.Int], txIdx int) {
 	t.Helper()
 	cell := requireDoneCell(t, cells, txIdx, 0)
 	require.Equal(t, ValueChanged, cell.valStatus)

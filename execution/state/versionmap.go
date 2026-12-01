@@ -11,7 +11,6 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/puzpuzpuz/xsync/v4"
-	"github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/types"
@@ -155,13 +154,13 @@ type accountValues struct {
 // compile-time error. Every operation is (Path,Key)-scoped; the entry is never treated
 // as a transactional whole.
 type AccountEntry struct {
-	AccountValues *btree.Map[int, *WriteCell[accountValues]]
-	Balance       *btree.Map[int, *WriteCell[uint256.Int]]
-	Nonce         *btree.Map[int, *WriteCell[uint64]]
-	Code          *btree.Map[int, *WriteCell[accounts.Code]]
-	CodeHash      *btree.Map[int, *WriteCell[accounts.CodeHash]]
-	CodeSize      *btree.Map[int, *WriteCell[int]]
-	Storage       map[accounts.StorageKey]*btree.Map[int, *WriteCell[uint256.Int]]
+	AccountValues cellStore[accountValues]
+	Balance       cellStore[uint256.Int]
+	Nonce         cellStore[uint64]
+	Code          cellStore[accounts.Code]
+	CodeHash      cellStore[accounts.CodeHash]
+	CodeSize      cellStore[int]
+	Storage       map[accounts.StorageKey]*cellStore[uint256.Int]
 	// mu guards this account's cell maps. Held RLock for reads (readFloor and
 	// the per-path scans) and Lock for writes (putCell / Delete).
 	// Marks take Lock once a SelfDestruct cell was true or the map carries write
@@ -170,12 +169,9 @@ type AccountEntry struct {
 	destructed atomic.Bool
 }
 
-// putCell sets/updates a typed cell at txIdx; caller holds e.mu.Lock(). Returns the (possibly new) map to assign back and the cell.
-func putCell[T any](vm *VersionMap, cells *btree.Map[int, *WriteCell[T]], addr accounts.Address, path AccountPath, txIdx int, incarnation Incarnation, flag statusFlag, value T, valStatus valueStatus) (*btree.Map[int, *WriteCell[T]], *WriteCell[T]) {
+// putCell sets/updates a typed cell at txIdx; caller holds e.mu.Lock(). Returns the cell.
+func putCell[T any](vm *VersionMap, cells *cellStore[T], addr accounts.Address, path AccountPath, txIdx int, incarnation Incarnation, flag statusFlag, value T, valStatus valueStatus) *WriteCell[T] {
 	vm.assertUnsealed(txIdx, addr, path, accounts.NilKey)
-	if cells == nil {
-		cells = &btree.Map[int, *WriteCell[T]]{}
-	}
 	if ci, ok := cells.Get(txIdx); ok {
 		have, haveFlag := ci.loadState()
 		if have > incarnation {
@@ -189,18 +185,18 @@ func putCell[T any](vm *VersionMap, cells *btree.Map[int, *WriteCell[T]], addr a
 		ci.Value = value
 		ci.valStatus = valStatus
 		ci.accSource = AccountFromBase
-		return cells, ci
+		return ci
 	}
 	cell := &WriteCell[T]{Value: value, valStatus: valStatus, accSource: AccountFromBase}
 	cell.setState(incarnation, flag)
 	cells.Set(txIdx, cell)
-	return cells, cell
+	return cell
 }
 
 // markCellFlag sets the flag on an existing typed cell, panicking with msg if none is
 // present at txIdx. When incarnation >= 0 the cell must be at that incarnation — a newer
 // one means the flip targets a stale version, so panic rather than mark the wrong one.
-func markCellFlag[T any](cells *btree.Map[int, *WriteCell[T]], addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int, incarnation Incarnation, flag statusFlag) {
+func markCellFlag[T any](cells *cellStore[T], addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int, incarnation Incarnation, flag statusFlag) {
 	var ci *WriteCell[T]
 	if cells != nil {
 		ci, _ = cells.Get(txIdx)
@@ -234,7 +230,7 @@ func missingCellMsg(what string, addr accounts.Address, path AccountPath, key ac
 // write: the cell must already hold value at incarnation (published speculatively when
 // the tx's result arrived). A missing cell, newer incarnation, or changed value is a
 // one-value-per-version violation and panics. This is the commit-boundary enforcement point.
-func markCellComplete[T any](cells *btree.Map[int, *WriteCell[T]], addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int, incarnation Incarnation, value T) {
+func markCellComplete[T any](cells *cellStore[T], addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int, incarnation Incarnation, value T) {
 	if cells == nil {
 		panic(missingCellMsg("markComplete", addr, path, key, txIdx))
 	}
@@ -370,7 +366,7 @@ func (vm *VersionMap) mutEnd(txIdx int) {
 // turn a verdict Valid -> Invalid even when the promoting tx wrote only storage. On an
 // entry without lifecycle cells a promotion can only move a verdict Invalid -> Valid.
 func hasLifecycleCells(e *AccountEntry) bool {
-	if e.AccountValues == nil {
+	if e.AccountValues.Len() == 0 {
 		return false
 	}
 	found := false
@@ -575,22 +571,22 @@ func (vm *VersionMap) hasNoCells(addr accounts.Address, path AccountPath) bool {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if hasLifecycleCells(e) || e.AccountValues != nil && e.AccountValues.Len() > 0 {
+	if hasLifecycleCells(e) || e.AccountValues.Len() > 0 {
 		return false
 	}
 	switch path {
 	case StoragePath:
 		return len(e.Storage) == 0
 	case BalancePath:
-		return e.Balance == nil || e.Balance.Len() == 0
+		return e.Balance.Len() == 0
 	case NoncePath:
-		return e.Nonce == nil || e.Nonce.Len() == 0
+		return e.Nonce.Len() == 0
 	case CodePath:
-		return e.Code == nil || e.Code.Len() == 0
+		return e.Code.Len() == 0
 	case CodeHashPath:
-		return e.CodeHash == nil || e.CodeHash.Len() == 0
+		return e.CodeHash.Len() == 0
 	case CodeSizePath:
-		return e.CodeSize == nil || e.CodeSize.Len() == 0
+		return e.CodeSize.Len() == 0
 	case ValuesPath, SelfDestructPath, CreateContractPath:
 		return true
 	}
@@ -678,7 +674,7 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 				)
 			}
 			vm.WriteBalance(addr, Version{TxIndex: int(balanceChange.Index) - 1}, balanceChange.Value, true)
-			seed(e.Balance, int(balanceChange.Index)-1)
+			seed(&e.Balance, int(balanceChange.Index)-1)
 		}
 		for _, nonceChange := range accountChanges.NonceChanges {
 			if dbg.TraceBALFeed {
@@ -691,7 +687,7 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 				)
 			}
 			vm.WriteNonce(addr, Version{TxIndex: int(nonceChange.Index) - 1}, nonceChange.Value, true)
-			seed(e.Nonce, int(nonceChange.Index)-1)
+			seed(&e.Nonce, int(nonceChange.Index)-1)
 		}
 		for _, codeChange := range accountChanges.CodeChanges {
 			// Seed the whole code trio together: a CodePath cell without its
@@ -701,14 +697,14 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 			vm.WriteCode(addr, v, code, true)
 			vm.WriteCodeHash(addr, v, code.Hash, true)
 			vm.WriteCodeSize(addr, v, code.Len(), true)
-			seed(e.Code, v.TxIndex)
-			seed(e.CodeHash, v.TxIndex)
-			seed(e.CodeSize, v.TxIndex)
+			seed(&e.Code, v.TxIndex)
+			seed(&e.CodeHash, v.TxIndex)
+			seed(&e.CodeSize, v.TxIndex)
 		}
 	}
 }
 
-func seed[T any](cells *btree.Map[int, *WriteCell[T]], txIdx int) {
+func seed[T any](cells *cellStore[T], txIdx int) {
 	c, _ := cells.Get(txIdx)
 	c.state.Or(seededCell)
 }
@@ -725,13 +721,11 @@ func (vm *VersionMap) WriteAccountValues(addr accounts.Address, v Version, value
 	// Preserve any selfDestruct/createContract facts already on the cell: a same-tx
 	// metamorphic recreate writes the record over a destruct marker at the same version.
 	av := accountValues{account: value}
-	if e.AccountValues != nil {
-		if c, ok := e.AccountValues.Get(v.TxIndex); ok {
-			av = c.Value
-			av.account = value
-		}
+	if c, ok := e.AccountValues.Get(v.TxIndex); ok {
+		av = c.Value
+		av.account = value
 	}
-	e.AccountValues, _ = putCell(vm, e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
+	putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
 }
 
 // WriteAddressExists stamps a ValuesPath cell that records only that the account
@@ -744,8 +738,7 @@ func (vm *VersionMap) WriteAddressExists(addr accounts.Address, v Version, value
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var cell *WriteCell[accountValues]
-	e.AccountValues, cell = putCell(vm, e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(true), accountValues{account: value}, ValueChanged)
+	cell := putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(true), accountValues{account: value}, ValueChanged)
 	cell.accSource = AccountFromBAL
 }
 
@@ -756,13 +749,11 @@ func (vm *VersionMap) WriteSelfDestruct(addr accounts.Address, v Version, value 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	av := accountValues{selfDestruct: value}
-	if e.AccountValues != nil {
-		if c, ok := e.AccountValues.Get(v.TxIndex); ok {
-			av = c.Value
-			av.selfDestruct = value
-		}
+	if c, ok := e.AccountValues.Get(v.TxIndex); ok {
+		av = c.Value
+		av.selfDestruct = value
 	}
-	e.AccountValues, _ = putCell(vm, e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
+	putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
 	if value {
 		e.destructed.Store(true)
 	}
@@ -774,7 +765,7 @@ func (vm *VersionMap) WriteBalance(addr accounts.Address, v Version, value uint2
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.Balance, _ = putCell(vm, e.Balance, addr, BalancePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+	putCell(vm, &e.Balance, addr, BalancePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
 }
 
 func (vm *VersionMap) WriteNonce(addr accounts.Address, v Version, value uint64, complete bool) {
@@ -783,7 +774,7 @@ func (vm *VersionMap) WriteNonce(addr accounts.Address, v Version, value uint64,
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.Nonce, _ = putCell(vm, e.Nonce, addr, NoncePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+	putCell(vm, &e.Nonce, addr, NoncePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
 }
 
 func (vm *VersionMap) WriteCode(addr accounts.Address, v Version, value accounts.Code, complete bool) {
@@ -792,7 +783,7 @@ func (vm *VersionMap) WriteCode(addr accounts.Address, v Version, value accounts
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.Code, _ = putCell(vm, e.Code, addr, CodePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+	putCell(vm, &e.Code, addr, CodePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
 }
 
 func (vm *VersionMap) WriteCodeHash(addr accounts.Address, v Version, value accounts.CodeHash, complete bool) {
@@ -801,7 +792,7 @@ func (vm *VersionMap) WriteCodeHash(addr accounts.Address, v Version, value acco
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.CodeHash, _ = putCell(vm, e.CodeHash, addr, CodeHashPath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+	putCell(vm, &e.CodeHash, addr, CodeHashPath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
 }
 
 func (vm *VersionMap) WriteCodeSize(addr accounts.Address, v Version, value int, complete bool) {
@@ -810,7 +801,7 @@ func (vm *VersionMap) WriteCodeSize(addr accounts.Address, v Version, value int,
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.CodeSize, _ = putCell(vm, e.CodeSize, addr, CodeSizePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+	putCell(vm, &e.CodeSize, addr, CodeSizePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
 }
 
 func (vm *VersionMap) WriteCreateContract(addr accounts.Address, v Version, value bool, complete bool) {
@@ -820,13 +811,11 @@ func (vm *VersionMap) WriteCreateContract(addr accounts.Address, v Version, valu
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	av := accountValues{createContract: value}
-	if e.AccountValues != nil {
-		if c, ok := e.AccountValues.Get(v.TxIndex); ok {
-			av = c.Value
-			av.createContract = value
-		}
+	if c, ok := e.AccountValues.Get(v.TxIndex); ok {
+		av = c.Value
+		av.createContract = value
 	}
-	e.AccountValues, _ = putCell(vm, e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
+	putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
 }
 
 func (vm *VersionMap) WriteStorage(addr accounts.Address, key accounts.StorageKey, v Version, value uint256.Int, complete bool) {
@@ -835,10 +824,21 @@ func (vm *VersionMap) WriteStorage(addr accounts.Address, key accounts.StorageKe
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	putCell(vm, e.storageSlot(key), addr, StoragePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+}
+
+// storageSlot returns the cell store for addr's slot key, creating it (and the Storage map)
+// on first write. Caller holds e.mu.Lock().
+func (e *AccountEntry) storageSlot(key accounts.StorageKey) *cellStore[uint256.Int] {
 	if e.Storage == nil {
-		e.Storage = map[accounts.StorageKey]*btree.Map[int, *WriteCell[uint256.Int]]{}
+		e.Storage = map[accounts.StorageKey]*cellStore[uint256.Int]{}
 	}
-	e.Storage[key], _ = putCell(vm, e.Storage[key], addr, StoragePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
+	cs := e.Storage[key]
+	if cs == nil {
+		cs = &cellStore[uint256.Int]{}
+		e.Storage[key] = cs
+	}
+	return cs
 }
 
 // entryOrCreate returns the AccountEntry for addr, creating it if absent. The returned
@@ -890,12 +890,12 @@ func (vm *VersionMap) releaseEntry(e *AccountEntry) {
 // Its cell btrees are dropped (GC); the Storage map is kept cleared for reuse. The
 // entry's mutex is unlocked at the recycle point, so it is reused as-is.
 func resetEntry(e *AccountEntry) {
-	e.AccountValues = nil
-	e.Balance = nil
-	e.Nonce = nil
-	e.Code = nil
-	e.CodeHash = nil
-	e.CodeSize = nil
+	e.AccountValues.reset()
+	e.Balance.reset()
+	e.Nonce.reset()
+	e.Code.reset()
+	e.CodeHash.reset()
+	e.CodeSize.reset()
 	clear(e.Storage)
 	e.destructed.Store(false)
 }
@@ -913,7 +913,7 @@ func flagFor(complete bool) statusFlag {
 // readFloor is the floor read shared by every typed ReadX: it descends sel(e)'s btree
 // for the highest write strictly below txIdx and returns its value plus the depIdx and
 // (for a Done/Validated floor) incarnation. sel returns nil when the path is unset.
-func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *btree.Map[int, *WriteCell[T]]) (val T, res ReadResult, ok bool) {
+func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *cellStore[T]) (val T, res ReadResult, ok bool) {
 	res.depIdx = UnknownDep
 	res.incarnation = -1
 	if vm == nil {
@@ -959,7 +959,7 @@ func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func
 
 // floorCell returns the highest write strictly below txIdx and its index, or
 // (UnknownDep, nil) when none. Caller must hold the address entry's read lock.
-func floorCell[T any](cells *btree.Map[int, *WriteCell[T]], txIdx int) (int, *WriteCell[T]) {
+func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 	if cells == nil {
 		return UnknownDep, nil
 	}
@@ -1006,7 +1006,7 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 	f.wasDeleted = destructed
 	f.absent = absent
 
-	if k, c := floorCell(e.Balance, txIdx); c != nil {
+	if k, c := floorCell(&e.Balance, txIdx); c != nil {
 		switch {
 		case !destructed || k > destroyedAt:
 			f.balance, f.hasBalance, f.balanceDeleted = c.Value, true, c.valStatus == ValueDeleted
@@ -1029,17 +1029,17 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 	// revival that only credited balance (Revived) restores the committed base, so a
 	// stale lower cell and the base both fall through (hasX stays false). No destruct
 	// (Live) is a plain cell-over-base read.
-	if k, c := floorCell(e.Nonce, txIdx); c != nil && (!destructed || k > destroyedAt) {
+	if k, c := floorCell(&e.Nonce, txIdx); c != nil && (!destructed || k > destroyedAt) {
 		f.nonce, f.hasNonce = c.Value, true
 	} else if absent {
 		f.nonce, f.hasNonce = 0, true
 	}
-	if k, c := floorCell(e.CodeHash, txIdx); c != nil && (!destructed || k > destroyedAt) {
+	if k, c := floorCell(&e.CodeHash, txIdx); c != nil && (!destructed || k > destroyedAt) {
 		f.codeHash, f.hasCodeHash = c.Value, true
 	} else if absent {
 		f.codeHash, f.hasCodeHash = accounts.EmptyCodeHash, true
 	}
-	if k, c := floorCell(e.AccountValues, txIdx); c != nil {
+	if k, c := floorCell(&e.AccountValues, txIdx); c != nil {
 		f.address, f.hasAddress, f.addressFromBAL = c.Value.account, true, c.accSource == AccountFromBAL
 		// Incarnation is carried on the account record, not a separate cell. A real record
 		// (not a BAL existence marker, whose fields are meaningless) at or above the destruct
@@ -1094,7 +1094,7 @@ type lifecycleVerdict struct {
 // computed under the SAME RLock. A storage/code read that needs the wipe verdict
 // (post-SELFDESTRUCT staleness) takes one lock instead of two. A never-written
 // account (no entry) reports LifecycleLive without locking.
-func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *btree.Map[int, *WriteCell[T]]) (val T, res ReadResult, ok bool, life lifecycleVerdict) {
+func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *cellStore[T]) (val T, res ReadResult, ok bool, life lifecycleVerdict) {
 	res.depIdx = UnknownDep
 	res.incarnation = -1
 	life.state = LifecycleLive
@@ -1109,7 +1109,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(e, txIdx, false)
-	if e.AccountValues != nil {
+	if e.AccountValues.Len() > 0 {
 		e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
 			if !v.Value.createContract {
 				return true
@@ -1155,7 +1155,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 
 // ReadStorageLife is ReadStorage folded with the lifecycle verdict (one RLock).
 func (vm *VersionMap) ReadStorageLife(addr accounts.Address, key accounts.StorageKey, txIdx int) (uint256.Int, ReadResult, bool, lifecycleVerdict) {
-	val, res, ok, life := readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[uint256.Int]] {
+	val, res, ok, life := readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] {
 		if e.Storage == nil {
 			return nil
 		}
@@ -1172,17 +1172,17 @@ func (vm *VersionMap) ReadStorageLife(addr accounts.Address, key accounts.Storag
 
 // ReadNonceLife is ReadNonce folded with the lifecycle verdict (one RLock).
 func (vm *VersionMap) ReadNonceLife(addr accounts.Address, txIdx int) (uint64, ReadResult, bool, lifecycleVerdict) {
-	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[uint64]] { return e.Nonce })
+	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint64] { return &e.Nonce })
 }
 
 // ReadCodeLife is ReadCode folded with the lifecycle verdict (one RLock).
 func (vm *VersionMap) ReadCodeLife(addr accounts.Address, txIdx int) (accounts.Code, ReadResult, bool, lifecycleVerdict) {
-	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[accounts.Code]] { return e.Code })
+	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[accounts.Code] { return &e.Code })
 }
 
 // ReadCodeSizeLife is ReadCodeSize folded with the lifecycle verdict (one RLock).
 func (vm *VersionMap) ReadCodeSizeLife(addr accounts.Address, txIdx int) (int, ReadResult, bool, lifecycleVerdict) {
-	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[int]] { return e.CodeSize })
+	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[int] { return &e.CodeSize })
 }
 
 func (vm *VersionMap) ReadAccountValues(addr accounts.Address, txIdx int) (*accounts.Account, ReadResult, bool) {
@@ -1217,7 +1217,7 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.AccountValues == nil {
+	if e.AccountValues.Len() == 0 {
 		return val, res, false
 	}
 	fk := UnknownDep
@@ -1255,35 +1255,35 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 }
 
 func (vm *VersionMap) ReadSelfDestruct(addr accounts.Address, txIdx int) (bool, ReadResult, bool) {
-	val, res, ok := readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[accountValues]] { return e.AccountValues })
+	val, res, ok := readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[accountValues] { return &e.AccountValues })
 	return val.selfDestruct, res, ok
 }
 
 func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int, ReadResult, bool) {
-	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[uint256.Int]] { return e.Balance })
+	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] { return &e.Balance })
 }
 
 func (vm *VersionMap) ReadNonce(addr accounts.Address, txIdx int) (uint64, ReadResult, bool) {
-	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[uint64]] { return e.Nonce })
+	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint64] { return &e.Nonce })
 }
 
 func (vm *VersionMap) ReadCode(addr accounts.Address, txIdx int) (accounts.Code, ReadResult, bool) {
-	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[accounts.Code]] { return e.Code })
+	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[accounts.Code] { return &e.Code })
 }
 
 func (vm *VersionMap) ReadCodeHash(addr accounts.Address, txIdx int) (accounts.CodeHash, ReadResult, bool) {
-	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[accounts.CodeHash]] { return e.CodeHash })
+	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[accounts.CodeHash] { return &e.CodeHash })
 }
 
 // ReadCodeHashLife is ReadCodeHash folded with the lifecycle verdict (one RLock), so a
 // stale code-hash cell below an in-block destruct is recognised as wiped even when a later
 // revival record hides the destruct from the latest-only ReadSelfDestruct floor.
 func (vm *VersionMap) ReadCodeHashLife(addr accounts.Address, txIdx int) (accounts.CodeHash, ReadResult, bool, lifecycleVerdict) {
-	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[accounts.CodeHash]] { return e.CodeHash })
+	return readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[accounts.CodeHash] { return &e.CodeHash })
 }
 
 func (vm *VersionMap) ReadCodeSize(addr accounts.Address, txIdx int) (int, ReadResult, bool) {
-	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[int]] { return e.CodeSize })
+	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[int] { return &e.CodeSize })
 }
 
 // ReadCreateContract reports whether addr was created at or below txIdx. createContract is
@@ -1301,7 +1301,7 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.AccountValues == nil {
+	if e.AccountValues.Len() == 0 {
 		return false, res, false
 	}
 	fk := UnknownDep
@@ -1333,7 +1333,7 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 }
 
 func (vm *VersionMap) ReadStorage(addr accounts.Address, key accounts.StorageKey, txIdx int) (uint256.Int, ReadResult, bool) {
-	val, res, ok := readFloor(vm, addr, txIdx, func(e *AccountEntry) *btree.Map[int, *WriteCell[uint256.Int]] {
+	val, res, ok := readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] {
 		if e.Storage == nil {
 			return nil
 		}
@@ -1394,35 +1394,35 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	fk := UnknownDep
 	switch path {
 	case ValuesPath:
-		if e.AccountValues != nil {
+		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, _ *WriteCell[accountValues]) bool { fk = k; return false })
 		}
 	case SelfDestructPath:
-		if e.AccountValues != nil {
+		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, _ *WriteCell[accountValues]) bool { fk = k; return false })
 		}
 	case BalancePath:
-		if e.Balance != nil {
+		if e.Balance.Len() > 0 {
 			e.Balance.Descend(txIdxLimit, func(k int, _ *WriteCell[uint256.Int]) bool { fk = k; return false })
 		}
 	case NoncePath:
-		if e.Nonce != nil {
+		if e.Nonce.Len() > 0 {
 			e.Nonce.Descend(txIdxLimit, func(k int, _ *WriteCell[uint64]) bool { fk = k; return false })
 		}
 	case CodePath:
-		if e.Code != nil {
+		if e.Code.Len() > 0 {
 			e.Code.Descend(txIdxLimit, func(k int, _ *WriteCell[accounts.Code]) bool { fk = k; return false })
 		}
 	case CodeHashPath:
-		if e.CodeHash != nil {
+		if e.CodeHash.Len() > 0 {
 			e.CodeHash.Descend(txIdxLimit, func(k int, _ *WriteCell[accounts.CodeHash]) bool { fk = k; return false })
 		}
 	case CodeSizePath:
-		if e.CodeSize != nil {
+		if e.CodeSize.Len() > 0 {
 			e.CodeSize.Descend(txIdxLimit, func(k int, _ *WriteCell[int]) bool { fk = k; return false })
 		}
 	case CreateContractPath:
-		if e.AccountValues != nil {
+		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
 				if !v.Value.createContract {
 					return true
@@ -1490,7 +1490,7 @@ func (vm *VersionMap) accountLifecycleAt(addr accounts.Address, txIdx int, resol
 // entry; the caller must hold e.mu.RLock. Lets a floor read fold the lifecycle
 // check into its own lock instead of taking e.mu a second time.
 func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly bool) (state AccountLifecycleState, canonicalVer Version, destroyedAt int, wipeInc Incarnation) {
-	if e.AccountValues == nil {
+	if e.AccountValues.Len() == 0 {
 		return LifecycleLive, Version{}, 0, 0
 	}
 
@@ -1528,18 +1528,18 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 	}
 
 	revivalLimit := txIdx - 1
-	if hi, ok := highestBelowRecord(e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
+	if hi, ok := highestBelowRecord(&e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
 		if c, _ := e.AccountValues.Get(hi); hi > destroyedAt || c.accSource != AccountFromBAL {
 			return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 		}
 	}
-	if hi, ok := highestBelow(e.Balance, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(&e.Balance, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
-	if hi, ok := highestBelow(e.Nonce, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(&e.Nonce, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
-	if hi, ok := highestBelow(e.CodeHash, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(&e.CodeHash, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
 	return LifecycleAbsent, canonicalVer, destroyedAt, wipeInc
@@ -1547,7 +1547,7 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 
 // highestBelow returns the largest TxIndex ≤ limit present in cells, if any. The
 // caller must hold the owning AccountEntry's lock.
-func highestBelow[T any](cells *btree.Map[int, *WriteCell[T]], limit int, resolvedOnly bool) (int, bool) {
+func highestBelow[T any](cells *cellStore[T], limit int, resolvedOnly bool) (int, bool) {
 	if cells == nil {
 		return 0, false
 	}
@@ -1568,7 +1568,7 @@ func highestBelow[T any](cells *btree.Map[int, *WriteCell[T]], limit int, resolv
 // highestBelowRecord is highestBelow restricted to ValuesPath cells that hold an actual
 // account record (account != nil). A destruct marker (account == nil) is skipped, so a
 // revival check is not fooled by the destruct's own marker cell.
-func highestBelowRecord(cells *btree.Map[int, *WriteCell[accountValues]], limit int, resolvedOnly bool) (int, bool) {
+func highestBelowRecord(cells *cellStore[accountValues], limit int, resolvedOnly bool) (int, bool) {
 	if cells == nil {
 		return 0, false
 	}
@@ -1619,7 +1619,7 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.AccountValues == nil {
+	if e.AccountValues.Len() == 0 {
 		return Version{}, false
 	}
 	var ver Version
@@ -1643,7 +1643,7 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 // one is published before the round that retracts it, and the reconstruction
 // readers consume it there without recording a read.
 func findDoneSelfDestructLocked(e *AccountEntry, lo, hi int, target bool) (Version, bool) {
-	if e.AccountValues == nil || hi <= lo {
+	if e.AccountValues.Len() == 0 || hi <= lo {
 		return Version{}, false
 	}
 	var ver Version
@@ -1685,7 +1685,7 @@ func (vm *VersionMap) AccountLifecycleWithDestructDep(addr accounts.Address, txI
 	if state == LifecycleAbsent {
 		return state, UnknownDep
 	}
-	fk, fv := floorCell(e.AccountValues, txIdx)
+	fk, fv := floorCell(&e.AccountValues, txIdx)
 	// A settled destruct that a live verdict did not count was still in flight when the verdict ran.
 	if fv != nil && (!fv.settled() || state == LifecycleLive && fv.Value.selfDestruct) {
 		return state, fk
@@ -1732,23 +1732,22 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 // flushCell keeps the cell's incarnation when a re-execution flushes an equal value at
 // the same txIndex, so readers bound to it stay valid. A reincarnated account always
 // re-versions: across a removal an equal value does not mean an unchanged state.
-func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *btree.Map[int, *WriteCell[T]], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) *btree.Map[int, *WriteCell[T]] {
-	if !destructed && cells != nil {
+func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) {
+	if !destructed {
 		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) {
 			ci.setFlagUnlessDone(flag)
 			ci.valStatus = vw.valStatus
 			ci.accSource = AccountFromBase
 			vw.bind(e, ci)
-			return cells
+			return
 		}
 	}
-	cells, cell := putCell(vm, cells, addr, path, vw.Version.TxIndex, vw.Version.Incarnation, flag, vw.Val, vw.valStatus)
+	cell := putCell(vm, cells, addr, path, vw.Version.TxIndex, vw.Version.Incarnation, flag, vw.Val, vw.valStatus)
 	vw.bind(e, cell)
-	return cells
 }
 
 // doneDestruct reports whether cells hold a Done destruct at txIdx.
-func doneDestruct(cells *btree.Map[int, *WriteCell[accountValues]], txIdx int) bool {
+func doneDestruct(cells *cellStore[accountValues], txIdx int) bool {
 	if cells == nil {
 		return false
 	}
@@ -1760,7 +1759,7 @@ func doneDestruct(cells *btree.Map[int, *WriteCell[accountValues]], txIdx int) b
 // its no-bump branch and the in-place flag/valStatus update would itself be a no-op — and binds
 // vw to that cell. Caller holds the entry's read lock. Mirrors flushCell so skipping the flush
 // is behavior-identical to performing it.
-func noOpBind[T any](e *AccountEntry, cells *btree.Map[int, *WriteCell[T]], vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool) bool {
+func noOpBind[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool) bool {
 	if cells == nil {
 		return false
 	}
@@ -1790,27 +1789,27 @@ func flushAllNoOp(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag
 	if vw, ok := writes.accountValues[addr]; ok && (vw.Val.selfDestruct || vw.Val.createContract) {
 		return false
 	}
-	if vw, ok := writes.code[addr]; ok && !noOpBind(e, e.Code, vw, flag, eqCode) {
+	if vw, ok := writes.code[addr]; ok && !noOpBind(e, &e.Code, vw, flag, eqCode) {
 		return false
 	}
-	if vw, ok := writes.codeSize[addr]; ok && !noOpBind(e, e.CodeSize, vw, flag, eqInt) {
+	if vw, ok := writes.codeSize[addr]; ok && !noOpBind(e, &e.CodeSize, vw, flag, eqInt) {
 		return false
 	}
-	if vw, ok := writes.accountValues[addr]; ok && !noOpBind(e, e.AccountValues, vw, flag, eqAccountValues) {
+	if vw, ok := writes.accountValues[addr]; ok && !noOpBind(e, &e.AccountValues, vw, flag, eqAccountValues) {
 		return false
 	}
-	if vw, ok := writes.balance[addr]; ok && !noOpBind(e, e.Balance, vw, flag, eqUint256) {
+	if vw, ok := writes.balance[addr]; ok && !noOpBind(e, &e.Balance, vw, flag, eqUint256) {
 		return false
 	}
-	if vw, ok := writes.nonce[addr]; ok && !noOpBind(e, e.Nonce, vw, flag, eqUint64) {
+	if vw, ok := writes.nonce[addr]; ok && !noOpBind(e, &e.Nonce, vw, flag, eqUint64) {
 		return false
 	}
-	if vw, ok := writes.codeHash[addr]; ok && !noOpBind(e, e.CodeHash, vw, flag, eqCodeHash) {
+	if vw, ok := writes.codeHash[addr]; ok && !noOpBind(e, &e.CodeHash, vw, flag, eqCodeHash) {
 		return false
 	}
 	if inner, ok := writes.storage[addr]; ok {
 		for key, vw := range inner {
-			var cells *btree.Map[int, *WriteCell[uint256.Int]]
+			var cells *cellStore[uint256.Int]
 			if e.Storage != nil {
 				cells = e.Storage[key]
 			}
@@ -1877,36 +1876,33 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 		destructed := false
 		if vw, ok := writes.accountValues[addr]; ok {
 			if vw.Val.selfDestruct {
-				reseeded := vm.HasBAL && doneDestruct(e.AccountValues, vw.Version.TxIndex)
+				reseeded := vm.HasBAL && doneDestruct(&e.AccountValues, vw.Version.TxIndex)
 				destructed = !reseeded
 			} else {
 				state, _, _, _ := accountLifecycleLocked(e, vw.Version.TxIndex, false)
 				destructed = state != LifecycleLive
 			}
-			e.AccountValues = flushCell(vm, e, e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed)
+			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed)
 			if vw.Val.selfDestruct {
 				e.destructed.Store(true)
 			}
 		}
 		if vw, ok := writes.balance[addr]; ok {
-			e.Balance = flushCell(vm, e, e.Balance, addr, BalancePath, vw, flag, eqUint256, destructed)
+			flushCell(vm, e, &e.Balance, addr, BalancePath, vw, flag, eqUint256, destructed)
 		}
 		if vw, ok := writes.nonce[addr]; ok {
-			e.Nonce = flushCell(vm, e, e.Nonce, addr, NoncePath, vw, flag, eqUint64, destructed)
+			flushCell(vm, e, &e.Nonce, addr, NoncePath, vw, flag, eqUint64, destructed)
 		}
 		if vw, ok := writes.code[addr]; ok {
-			e.Code = flushCell(vm, e, e.Code, addr, CodePath, vw, flag, eqCode, destructed)
+			flushCell(vm, e, &e.Code, addr, CodePath, vw, flag, eqCode, destructed)
 		}
 		if vw, ok := writes.codeHash[addr]; ok {
-			e.CodeHash = flushCell(vm, e, e.CodeHash, addr, CodeHashPath, vw, flag, eqCodeHash, destructed)
+			flushCell(vm, e, &e.CodeHash, addr, CodeHashPath, vw, flag, eqCodeHash, destructed)
 		}
 		if vw, ok := writes.codeSize[addr]; ok {
-			e.CodeSize = flushCell(vm, e, e.CodeSize, addr, CodeSizePath, vw, flag, eqInt, destructed)
+			flushCell(vm, e, &e.CodeSize, addr, CodeSizePath, vw, flag, eqInt, destructed)
 		}
 		if inner, ok := writes.storage[addr]; ok {
-			if e.Storage == nil {
-				e.Storage = map[accounts.StorageKey]*btree.Map[int, *WriteCell[uint256.Int]]{}
-			}
 			for key, vw := range inner {
 				// On a BAL block a net-zero write is omitted from the BAL and folded away by
 				// StorageChanges, so it is never materialized here (nor sealed below). The slot
@@ -1925,7 +1921,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 					}
 					continue
 				}
-				e.Storage[key] = flushCell(vm, e, e.Storage[key], addr, StoragePath, vw, flag, eqUint256, destructed)
+				flushCell(vm, e, e.storageSlot(key), addr, StoragePath, vw, flag, eqUint256, destructed)
 			}
 		}
 	})
@@ -2063,22 +2059,22 @@ func (vm *VersionMap) markAccountLocked(addr accounts.Address, writes *WriteSet,
 		defer vm.mutEnd(wtx)
 	}
 	if vw, ok := writes.accountValues[addr]; ok {
-		markLocked(e.AccountValues, addr, ValuesPath, accounts.NilKey, vw, flag)
+		markLocked(&e.AccountValues, addr, ValuesPath, accounts.NilKey, vw, flag)
 	}
 	if vw, ok := writes.balance[addr]; ok {
-		markLocked(e.Balance, addr, BalancePath, accounts.NilKey, vw, flag)
+		markLocked(&e.Balance, addr, BalancePath, accounts.NilKey, vw, flag)
 	}
 	if vw, ok := writes.nonce[addr]; ok {
-		markLocked(e.Nonce, addr, NoncePath, accounts.NilKey, vw, flag)
+		markLocked(&e.Nonce, addr, NoncePath, accounts.NilKey, vw, flag)
 	}
 	if vw, ok := writes.code[addr]; ok {
-		markLocked(e.Code, addr, CodePath, accounts.NilKey, vw, flag)
+		markLocked(&e.Code, addr, CodePath, accounts.NilKey, vw, flag)
 	}
 	if vw, ok := writes.codeHash[addr]; ok {
-		markLocked(e.CodeHash, addr, CodeHashPath, accounts.NilKey, vw, flag)
+		markLocked(&e.CodeHash, addr, CodeHashPath, accounts.NilKey, vw, flag)
 	}
 	if vw, ok := writes.codeSize[addr]; ok {
-		markLocked(e.CodeSize, addr, CodeSizePath, accounts.NilKey, vw, flag)
+		markLocked(&e.CodeSize, addr, CodeSizePath, accounts.NilKey, vw, flag)
 	}
 	if inner, ok := writes.storage[addr]; ok {
 		for key, vw := range inner {
@@ -2090,7 +2086,7 @@ func (vm *VersionMap) markAccountLocked(addr accounts.Address, writes *WriteSet,
 	}
 }
 
-func markLocked[T any](cells *btree.Map[int, *WriteCell[T]], addr accounts.Address, path AccountPath, key accounts.StorageKey, vw *VersionedWrite[T], flag statusFlag) {
+func markLocked[T any](cells *cellStore[T], addr accounts.Address, path AccountPath, key accounts.StorageKey, vw *VersionedWrite[T], flag statusFlag) {
 	if flag == FlagDone {
 		markCellComplete(cells, addr, path, key, vw.Version.TxIndex, vw.Version.Incarnation, vw.Val)
 		return
@@ -2098,7 +2094,7 @@ func markLocked[T any](cells *btree.Map[int, *WriteCell[T]], addr accounts.Addre
 	markCellFlag(cells, addr, path, key, vw.Version.TxIndex, vw.Version.Incarnation, flag)
 }
 
-func deleteCell[T any](vm *VersionMap, m *btree.Map[int, *WriteCell[T]], txIdx int, stamped *bool) {
+func deleteCell[T any](vm *VersionMap, m *cellStore[T], txIdx int, stamped *bool) {
 	c, ok := m.Get(txIdx)
 	if !ok {
 		return
@@ -2122,7 +2118,7 @@ func (vm *VersionMap) endDeleteStamp(txIdx int, stamped *bool) {
 // cell is left a bare marker (no record and no remaining lifecycle fact) the whole cell
 // is deleted; otherwise the fact is cleared in place. Reports whether a cell was present.
 func (vm *VersionMap) clearLifecycleCell(e *AccountEntry, txIdx int, clear func(*accountValues), stamped *bool) bool {
-	if e.AccountValues == nil {
+	if e.AccountValues.Len() == 0 {
 		return false
 	}
 	c, ok := e.AccountValues.Get(txIdx)
@@ -2132,7 +2128,7 @@ func (vm *VersionMap) clearLifecycleCell(e *AccountEntry, txIdx int, clear func(
 	v := c.Value
 	clear(&v)
 	if v.account == nil && !v.selfDestruct && !v.createContract {
-		deleteCell(vm, e.AccountValues, txIdx, stamped)
+		deleteCell(vm, &e.AccountValues, txIdx, stamped)
 		return true
 	}
 	if !*stamped {
@@ -2159,36 +2155,36 @@ func (vm *VersionMap) Delete(addr accounts.Address, path AccountPath, key accoun
 	var hasField bool
 	switch path {
 	case ValuesPath:
-		if e.AccountValues != nil {
+		if e.AccountValues.Len() > 0 {
 			hasField = true
-			deleteCell(vm, e.AccountValues, txIdx, &stamped)
+			deleteCell(vm, &e.AccountValues, txIdx, &stamped)
 		}
 	case SelfDestructPath:
 		hasField = vm.clearLifecycleCell(e, txIdx, func(av *accountValues) { av.selfDestruct = false }, &stamped)
 	case BalancePath:
-		if e.Balance != nil {
+		if e.Balance.Len() > 0 {
 			hasField = true
-			deleteCell(vm, e.Balance, txIdx, &stamped)
+			deleteCell(vm, &e.Balance, txIdx, &stamped)
 		}
 	case NoncePath:
-		if e.Nonce != nil {
+		if e.Nonce.Len() > 0 {
 			hasField = true
-			deleteCell(vm, e.Nonce, txIdx, &stamped)
+			deleteCell(vm, &e.Nonce, txIdx, &stamped)
 		}
 	case CodePath:
-		if e.Code != nil {
+		if e.Code.Len() > 0 {
 			hasField = true
-			deleteCell(vm, e.Code, txIdx, &stamped)
+			deleteCell(vm, &e.Code, txIdx, &stamped)
 		}
 	case CodeHashPath:
-		if e.CodeHash != nil {
+		if e.CodeHash.Len() > 0 {
 			hasField = true
-			deleteCell(vm, e.CodeHash, txIdx, &stamped)
+			deleteCell(vm, &e.CodeHash, txIdx, &stamped)
 		}
 	case CodeSizePath:
-		if e.CodeSize != nil {
+		if e.CodeSize.Len() > 0 {
 			hasField = true
-			deleteCell(vm, e.CodeSize, txIdx, &stamped)
+			deleteCell(vm, &e.CodeSize, txIdx, &stamped)
 		}
 	case CreateContractPath:
 		hasField = vm.clearLifecycleCell(e, txIdx, func(av *accountValues) { av.createContract = false }, &stamped)
@@ -2232,20 +2228,20 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 	switch path {
 	case BalancePath:
 		if _, ok := vm.derivedRemovals[derivedRemovalKey{addr, v.TxIndex}]; ok {
-			resetBalance(vm, e.Balance, v, uint256.Int{}, ValueDeleted, &stamped)
+			resetBalance(vm, &e.Balance, v, uint256.Int{}, ValueDeleted, &stamped)
 			break
 		}
 		c, ok := balChangeAt(ac.BalanceChanges, func(c *types.BalanceChange) uint32 { return c.Index }, v.TxIndex)
 		if !ok {
 			return false
 		}
-		resetBalance(vm, e.Balance, v, c.Value, ValueChanged, &stamped)
+		resetBalance(vm, &e.Balance, v, c.Value, ValueChanged, &stamped)
 	case NoncePath:
 		c, ok := balChangeAt(ac.NonceChanges, func(c *types.NonceChange) uint32 { return c.Index }, v.TxIndex)
 		if !ok {
 			return false
 		}
-		resetCell(vm, e.Nonce, v, c.Value, eqUint64, &stamped)
+		resetCell(vm, &e.Nonce, v, c.Value, eqUint64, &stamped)
 	case CodePath, CodeHashPath, CodeSizePath:
 		c, ok := balChangeAt(ac.CodeChanges, func(c *types.CodeChange) uint32 { return c.Index }, v.TxIndex)
 		if !ok {
@@ -2254,11 +2250,11 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 		code := accounts.NewCode(c.Bytecode)
 		switch path {
 		case CodePath:
-			resetCell(vm, e.Code, v, code, eqCode, &stamped)
+			resetCell(vm, &e.Code, v, code, eqCode, &stamped)
 		case CodeHashPath:
-			resetCell(vm, e.CodeHash, v, code.Hash, eqCodeHash, &stamped)
+			resetCell(vm, &e.CodeHash, v, code.Hash, eqCodeHash, &stamped)
 		default:
-			resetCell(vm, e.CodeSize, v, code.Len(), eqInt, &stamped)
+			resetCell(vm, &e.CodeSize, v, code.Len(), eqInt, &stamped)
 		}
 	case StoragePath:
 		seed, ok := vm.seededStorage(addr, key, v.TxIndex)
@@ -2275,7 +2271,7 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 // resetCell sets the cell at v.TxIndex back to seed as Done. Before the seal, a Done cell already
 // holds the seed. As in flushCell, a changed value takes v's incarnation, so that a reader of the
 // earlier value is invalid.
-func resetCell[T any](vm *VersionMap, cells *btree.Map[int, *WriteCell[T]], v Version, seed T, eq func(a, b T) bool, stamped *bool) {
+func resetCell[T any](vm *VersionMap, cells *cellStore[T], v Version, seed T, eq func(a, b T) bool, stamped *bool) {
 	if cells == nil {
 		return
 	}
@@ -2298,7 +2294,7 @@ func resetCell[T any](vm *VersionMap, cells *btree.Map[int, *WriteCell[T]], v Ve
 // resetBalance is resetCell for a balance seeded with status. Readers take a deleted balance as a
 // removed account, so the status counts as a change too: a flush of an equal value keeps the cell
 // Done but rewrites its status.
-func resetBalance(vm *VersionMap, cells *btree.Map[int, *WriteCell[uint256.Int]], v Version, seed uint256.Int, status valueStatus, stamped *bool) {
+func resetBalance(vm *VersionMap, cells *cellStore[uint256.Int], v Version, seed uint256.Int, status valueStatus, stamped *bool) {
 	if cells == nil {
 		return
 	}
@@ -2755,6 +2751,13 @@ type WriteCell[T any] struct {
 // status mark keeps it, so a set bit means every reader of the cell saw the seed.
 const seededCell uint32 = 1 << 24
 
+// supersededCell marks a cell a higher-incarnation write replaced at the same txIdx. The replaced
+// cell is orphaned — readers holding an earlier published snapshot keep seeing it — so mark()
+// rejects a stale mark against it, the check an in-place incarnation bump used to carry.
+const supersededCell uint32 = 1 << 25
+
+func (c *WriteCell[T]) superseded() bool { return c.state.Load()&supersededCell != 0 }
+
 func packCellState(inc Incarnation, flag statusFlag) uint32 {
 	return uint32(uint16(inc))<<8 | uint32(flag)
 }
@@ -2812,6 +2815,12 @@ func (c *WriteCell[T]) mark(want Incarnation, flag statusFlag) (Incarnation, mar
 		inc, f := unpackCellState(old)
 		if f == flagDeleted {
 			return inc, markDeleted
+		}
+		// A superseded cell was orphaned by a higher-incarnation write at the same txIdx; a
+		// marker still holding this stale cell must be rejected, the check an in-place
+		// incarnation bump used to carry.
+		if old&supersededCell != 0 {
+			return inc, markStale
 		}
 		if want >= 0 && inc > want {
 			return inc, markStale

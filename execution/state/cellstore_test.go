@@ -1,0 +1,112 @@
+// Copyright 2024 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package state
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func cell(inc Incarnation, v int) *WriteCell[int] {
+	c := &WriteCell[int]{Value: v}
+	c.setState(inc, FlagDone)
+	return c
+}
+
+func TestCellStoreBasic(t *testing.T) {
+	var s cellStore[int]
+	require.Equal(t, 0, s.Len())
+	_, ok := s.Get(5)
+	require.False(t, ok)
+
+	for i := range 5 {
+		s.Set(i, cell(0, i*10))
+	}
+	require.Equal(t, 5, s.Len())
+	c, ok := s.Get(3)
+	require.True(t, ok)
+	require.Equal(t, 30, c.Value)
+
+	var floor *WriteCell[int]
+	s.Descend(3, func(_ int, v *WriteCell[int]) bool { floor = v; return false })
+	require.Equal(t, 30, floor.Value)
+	s.Descend(100, func(_ int, v *WriteCell[int]) bool { floor = v; return false })
+	require.Equal(t, 40, floor.Value)
+	floor = nil
+	s.Descend(-1, func(_ int, v *WriteCell[int]) bool { floor = v; return false })
+	require.Nil(t, floor, "floor below the lowest key yields nothing")
+
+	// A higher-incarnation replace at an existing txIdx supersedes the old cell.
+	old, _ := s.Get(3)
+	s.Set(3, cell(1, 999))
+	require.True(t, old.superseded())
+	c, _ = s.Get(3)
+	require.Equal(t, 999, c.Value)
+
+	// Middle insert keeps order.
+	s.Delete(1)
+	s.Set(1, cell(0, 11))
+	got := []int{}
+	s.Descend(1<<30, func(_ int, v *WriteCell[int]) bool { got = append(got, v.Value); return true })
+	require.Equal(t, []int{40, 999, 20, 11, 0}, got, "descending by txIdx 4,3,2,1,0")
+
+	s.reset()
+	require.Equal(t, 0, s.Len())
+	s.Set(0, cell(0, 7))
+	require.Equal(t, 1, s.Len())
+}
+
+func TestCellStorePromotesPastBackstop(t *testing.T) {
+	var s cellStore[int]
+	for i := range cellLinearMax + 10 {
+		s.Set(i, cell(0, i))
+	}
+	require.Equal(t, cellLinearMax+10, s.Len())
+	c, ok := s.Get(cellLinearMax + 5)
+	require.True(t, ok)
+	require.Equal(t, cellLinearMax+5, c.Value)
+}
+
+// A lock-free reader scanning the store while a writer appends and promotes must never
+// race or tear. Run under -race.
+func TestCellStoreLockFreeReadUnderWrite(t *testing.T) {
+	var s cellStore[int]
+	s.Set(0, cell(0, 0))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i < cellLinearMax*2; i++ {
+			s.Set(i, cell(0, i))
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			return
+		default:
+			var last int
+			s.Descend(1<<30, func(_ int, v *WriteCell[int]) bool { last = v.Value; return false })
+			_ = last
+			if c, ok := s.Get(0); ok {
+				_ = c.Value
+			}
+		}
+	}
+}
