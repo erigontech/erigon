@@ -83,7 +83,7 @@ var (
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 	p := &taskPool{pe: pe, base: base}
 	p.cond = sync.NewCond(&p.mu)
-	if pe.keepPool {
+	if pe.persist != nil {
 		p.persistent = true
 		p.idle = sync.NewCond(&p.mu)
 		for _, w := range base {

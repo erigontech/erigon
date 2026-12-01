@@ -23,7 +23,7 @@ func TestExecWorkersCloseCancelsAndJoinsRuns(t *testing.T) {
 			<-ctx.Done()
 			time.Sleep(time.Second)
 			close(ended)
-			end(nil, true)
+			end(true)
 		}()
 		w.Close()
 		select {

@@ -264,10 +264,9 @@ func ExecV3(ctx context.Context,
 		pe.LogComplete(stepsInDb)
 	}()
 
-	var endRun func(*taskPool, bool)
-	if ctx, pe.pool, endRun = cfg.workers.begin(ctx, poolSizeFor(pe.workerCount)); endRun != nil {
-		pe.keepPool = true
-		defer func() { endRun(pe.pool, execErr == nil && out.verdict == nil) }()
+	var endRun func(bool)
+	if ctx, pe.persist, endRun = cfg.workers.begin(ctx, poolSizeFor(pe.workerCount)); endRun != nil {
+		defer func() { endRun(execErr == nil && out.verdict == nil) }()
 	}
 
 	var lastHeader *types.Header
@@ -367,6 +366,7 @@ type txExecutor struct {
 	committedGas          atomic.Int64
 
 	execLoopGroup *commonerrors.Group
+	persist       *persistState
 
 	execRequests chan *execRequest
 	execCount    atomic.Int64
@@ -567,7 +567,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 		// execLoop owns the apply/commit channels, but blockRequests is closed
 		// by its sole sender (this goroutine) — closing it from execLoop would
 		// race this send select and panic on "send on closed channel".
-		if blockRequests != nil {
+		if blockRequests != nil && te.persist == nil {
 			defer close(blockRequests)
 		}
 

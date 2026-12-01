@@ -48,7 +48,10 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 func parkedPool(r *ephemeralReplay) *taskPool {
 	r.cfg.workers.mu.Lock()
 	defer r.cfg.workers.mu.Unlock()
-	return r.cfg.workers.parked
+	if ps := r.cfg.workers.parked; ps != nil {
+		return ps.pool
+	}
+	return nil
 }
 
 // idleWorkers returns the workers no call runs on: the parked pool's, or the idle set.

@@ -17,7 +17,7 @@ type ExecWorkers struct {
 
 	mu     sync.Mutex
 	closed bool
-	parked *taskPool
+	parked *persistState
 	runs   sync.WaitGroup
 }
 
@@ -34,7 +34,7 @@ func (w *ExecWorkers) Close() {
 	}
 	w.mu.Lock()
 	w.closed = true
-	pool := w.parked
+	ps := w.parked
 	w.parked = nil
 	ws := w.idle.Swap(nil)
 	w.mu.Unlock()
@@ -42,17 +42,17 @@ func (w *ExecWorkers) Close() {
 		w.cancel()
 	}
 	w.runs.Wait()
-	if pool != nil {
-		w.discard(pool)
+	if ps != nil {
+		w.discard(ps)
 	}
 	if ws != nil {
 		closeWorkers(*ws)
 	}
 }
 
-// begin checks out the parked pool for a run, or nil when the run must build it. A nil end
-// means the run keeps no pool: w keeps none or is closed. Close cancels the returned ctx.
-func (w *ExecWorkers) begin(ctx context.Context, poolSize int) (context.Context, *taskPool, func(pool *taskPool, clean bool)) {
+// begin checks out the parked state for a run, or a new one whose pool the run builds. A nil
+// end means the run keeps nothing: w keeps no pool or is closed. Close cancels the returned ctx.
+func (w *ExecWorkers) begin(ctx context.Context, poolSize int) (context.Context, *persistState, func(clean bool)) {
 	if w == nil || !w.keepPool {
 		return ctx, nil, nil
 	}
@@ -62,38 +62,91 @@ func (w *ExecWorkers) begin(ctx context.Context, poolSize int) (context.Context,
 		return ctx, nil, nil
 	}
 	w.runs.Add(1)
-	pool := w.parked
+	ps := w.parked
 	w.parked = nil
 	w.mu.Unlock()
-	if pool != nil && len(pool.base) != poolSize {
-		w.discard(pool)
-		pool = nil
+	if ps != nil && ps.pool != nil && len(ps.pool.base) != poolSize {
+		w.discard(ps)
+		ps = nil
+	}
+	if ps == nil {
+		ps = newPersistState(poolSize)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(w.ctx, cancel)
-	return ctx, pool, func(pool *taskPool, clean bool) {
+	return ctx, ps, func(clean bool) {
 		defer w.runs.Done()
 		stop()
 		cancel()
-		if pool == nil {
-			return
-		}
 		if clean {
+			ps.drain()
 			w.mu.Lock()
 			if !w.closed && w.parked == nil {
-				w.parked, pool = pool, nil
+				w.parked, ps = ps, nil
 			}
 			w.mu.Unlock()
 		}
-		if pool != nil {
-			w.discard(pool)
+		if ps != nil {
+			w.discard(ps)
 		}
 	}
 }
 
-func (w *ExecWorkers) discard(pool *taskPool) {
-	pool.shutdown()
-	putWorkers(w, pool.base)
+func (w *ExecWorkers) discard(ps *persistState) {
+	if ps.pool != nil {
+		ps.pool.shutdown()
+		putWorkers(w, ps.pool.base)
+	}
+}
+
+// persistState is what one ExecV3 call hands to the next: the task pool and the result channels.
+type persistState struct {
+	pool          *taskPool
+	applyResults  chan applyResult
+	commitResults chan applyResult
+	rootResults   chan commitmentResult
+	blockRequests chan *blockRequest
+	execRequests  chan *execRequest
+	results       chan *exec.TxResult
+}
+
+func newPersistState(poolSize int) *persistState {
+	return &persistState{
+		applyResults:  make(chan applyResult, 16_384),
+		commitResults: make(chan applyResult, 16_384),
+		rootResults:   make(chan commitmentResult, 64),
+		blockRequests: make(chan *blockRequest, 2_048),
+		execRequests:  make(chan *execRequest, 128),
+		results:       make(chan *exec.TxResult, poolSize*8),
+	}
+}
+
+// drain empties the channels of a run whose producers have all exited.
+func (ps *persistState) drain() {
+	drainNow(ps.applyResults)
+	drainNow(ps.commitResults)
+	drainNow(ps.rootResults)
+	drainNow(ps.blockRequests)
+	drainNow(ps.execRequests)
+	drainNow(ps.results)
+}
+
+func drainNow[T any](ch chan T) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+// streamEnd replaces close on a reused result channel.
+type streamEnd struct{}
+
+func isStreamEnd(r applyResult) bool {
+	_, ok := r.(streamEnd)
+	return ok
 }
 
 // poolSizeFor is one worker beyond the configured count, except for a count of one
