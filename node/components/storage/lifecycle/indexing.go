@@ -73,9 +73,10 @@ func BuildOnIndexing(builder IndexBuilder, inv *snapshot.Inventory, snapDir stri
 	return func(ctx context.Context, e *snapshot.FileEntry) error {
 		// A dependency the inventory knows about but does not have is
 		// one somebody advertises, so a canonical copy is on its way.
-		// Building it here races that download, and whichever lands
-		// second wins — either way the node ends up holding a file
-		// under a name whose agreed bytes are something else.
+		// This only covers dependencies the inventory carries; the
+		// builder sweeps every segment regardless of what it is handed,
+		// so what actually keeps a build off an in-flight file is the
+		// download check inside the sweep itself.
 		if waiting, ok := depsExpected(inv, e.Dependencies); ok {
 			// Logged because a download that never resolves leaves this
 			// file here indefinitely, and a silent wait looks exactly
