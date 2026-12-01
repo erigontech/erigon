@@ -1065,6 +1065,12 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
 		return errStepNotReady
 	}
+	ac := a.BeginFilesRo()
+	defer ac.Close()
+	domains, err := ac.prepareBuildStep(ctx, db, step)
+	if err != nil {
+		return err
+	}
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceBuildStarted, FilesDone: filesDone})
 
 	var (
@@ -1078,30 +1084,8 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 	g, workerCtx := errgroup.WithContext(ctx)
 	g.SetLimit(a.workers.getCollateAndBuild())
 
-	ac := a.BeginFilesRo()
-	defer ac.Close()
-	for id, d := range a.d {
-		if !d.Enabled {
-			continue
-		}
-
-		firstStepNotInFiles := ac.d[id].FirstStepNotInFiles()
-		if step < firstStepNotInFiles {
-			continue
-		}
-
+	for _, d := range domains {
 		g.Go(func() error {
-			canBuild, err := d.prepareSnapshotStep(workerCtx, db, firstStepNotInFiles, step)
-			if err != nil {
-				return fmt.Errorf("checking %s snapshot start: %w", d.Name, err)
-			}
-			if !canBuild {
-				a.deferredDomainWarnings[id].Do(func() {
-					a.logger.Warn("[snapshots] domain snapshot deferred", "domain", d.Name,
-						"filesEndStep", firstStepNotInFiles, "buildStep", step, "action", "finish backfilling the domain through this step")
-				})
-				return nil
-			}
 			var collation Collation
 			if err := db.View(workerCtx, func(tx kv.Tx) (err error) {
 				collation, err = d.collate(workerCtx, step, txFrom, txTo, tx)
@@ -1838,6 +1822,8 @@ type aggregatorVisible struct {
 	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
+	unalignedDomain [kv.DomainLen]bool // A build needs the alignment that produced these file ends.
+
 	refcnt  atomic.Int32       // live readers
 	retired retiredFiles       // mappings detached when the next generation was published
 	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
@@ -1921,6 +1907,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	}
 	next.minimaxTxNum = next.stateMinimaxTxNum()
 	next.visibleEnd, next.filesEnd = toTxNum, dirtyEnd
+	next.unalignedDomain = a.unalignedDomain
 
 	if a.visibilityLoweringForbidden.Load() {
 		prev := a.visible.Load()

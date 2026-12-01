@@ -296,6 +296,64 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 	}
 }
 
+func TestSnapshotBuildWaitsForAlignedReceipts(t *testing.T) {
+	const stepSize = uint64(10)
+	const end = 2 * stepSize
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			agg.EnableDomain(domain)
+			entry := snapshotTestEntry{key: 0, txNum: 11}
+			at := agg.BeginFilesRo()
+			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[domain], entry))
+			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.AccountsDomain],
+				snapshotTestEntry{1, 11}, snapshotTestEntry{2, end}))
+			at.Close()
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				return RecordReceiptExecution(tx, domain, 0, end)
+			}))
+			require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
+			files := agg.BeginFilesRo()
+			require.Equal(t, stepSize, files.TxNumsInFiles(domain))
+			files.Close()
+
+			build := func(buildDB kv.RwDB) {
+				t.Helper()
+				done, started := agg.buildFilesInBackground(buildDB, end, false, collateAll)
+				require.True(t, started)
+				<-done
+			}
+			// Backfill starts after the builder's first read and remains paused on the retry.
+			racingDB := backfillBeforeSnapshotReservation{RwDB: db, backfill: func() error {
+				return db.Update(ctx, func(tx kv.RwTx) error {
+					return saveReceiptBackfillProgress(tx, domain, 15, end)
+				})
+			}}
+			for _, buildDB := range []kv.RwDB{racingDB, db} {
+				build(buildDB)
+				// Visibility alone cannot tell us whether the builder wrote a hidden file.
+				require.NoFileExists(t, agg.d[kv.AccountsDomain].kvNewFilePath(1, 2))
+			}
+			// A blocked receipt cache must also leave the regular receipt writer open.
+			at = agg.BeginFilesRo()
+			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{1, end - 1}))
+			at.Close()
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				_, err := AdvanceReceiptBackfill(tx, domain, 15, end)
+				return err
+			}))
+			build(db)
+			files = agg.BeginFilesRo()
+			require.Equal(t, end, files.TxNumsInFiles(domain))
+			require.Equal(t, end, files.TxNumsInFiles(kv.AccountsDomain))
+			files.Close()
+			testAggregatorPrune(t, db, agg)
+			requireSnapshotTestValues(t, db, agg, domain, entry)
+		})
+	}
+}
+
 func TestLateFirstSnapshotProtectsAgainstStaleWriter(t *testing.T) {
 	const stepSize = uint64(10)
 	ctx := t.Context()
@@ -424,12 +482,12 @@ func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 	at := agg.BeginFilesRo()
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{1, 24}, snapshotTestEntry{1, 29}))
-	at.Close()
 
 	// A crash can leave the MDBX reservation durable before the first file exists.
-	ready, err := agg.d[kv.ReceiptDomain].prepareSnapshotStep(ctx, db, 0, 2)
+	domains, err := at.prepareBuildStep(ctx, db, 2)
 	require.NoError(t, err)
-	require.True(t, ready)
+	require.Contains(t, domains, agg.d[kv.ReceiptDomain])
+	at.Close()
 	dirs := agg.Dirs()
 	agg.Close()
 	reopened := NewTest(dirs).StepSize(stepSize).MustOpen(ctx)
@@ -479,13 +537,13 @@ func TestSnapshotStartMovesToEarlierCommittedBatch(t *testing.T) {
 			return writeSnapshotTestValues(ctx, db, storage, snapshotTestEntry{2, 11})
 		},
 	}
-	ready, err := storage.d.prepareSnapshotStep(ctx, racingDB, 0, 2)
+	domains, err := at.prepareBuildStep(ctx, racingDB, 2)
 	require.NoError(t, err)
-	require.False(t, ready)
+	require.NotContains(t, domains, storage.d)
 	requireSnapshotTestValues(t, db, agg, kv.StorageDomain, snapshotTestEntry{2, 11})
-	ready, err = storage.d.prepareSnapshotStep(ctx, db, 0, 1)
+	domains, err = at.prepareBuildStep(ctx, db, 1)
 	require.NoError(t, err)
-	require.True(t, ready)
+	require.Contains(t, domains, storage.d)
 
 	// Resetting the source tables also releases a reservation left before file creation.
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {

@@ -136,63 +136,106 @@ func legacySnapshotStart(tx kv.Tx, name kv.Domain, table string, largeValues boo
 	}
 }
 
-// Reserve before collation so a writer either commits in time to be included or
-// sees the reservation at flush. The files themselves are built outside the lock.
-func (d *Domain) prepareSnapshotStep(ctx context.Context, db kv.RoDB, next, step kv.Step) (bool, error) {
+// A ready domain returns a reservation if the builder still needs to record it in MDBX.
+func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step kv.Step) (bool, *snapshotStart, error) {
 	receipt := isReceiptDomain(d.Name)
 	if next != 0 && (step != next || !receipt) {
-		return step == next, nil
+		return step == next, nil, nil
 	}
-	var start snapshotStart
+	s, found, err := readSnapshotStart(tx, d.ValuesTable)
+	if err != nil {
+		return false, nil, err
+	}
+	end := (step + 1).ToTxNum(d.stepSize)
 	var ready, reserved bool
-	check := func(tx kv.Tx) error {
-		s, found, err := readSnapshotStart(tx, d.ValuesTable)
-		if err != nil {
-			return err
-		}
-		switch {
-		case next != 0:
-			start = s
-			ready, reserved = true, s.frozenEnd >= (step+1).ToTxNum(d.stepSize)
-		case step == 0:
-			// An explicit backfill can start at zero until a late start is reserved.
-			ready = s.frozenEnd == 0 || s.firstTxNum < d.stepSize
-			reserved = found && s.firstTxNum == 0 && (!receipt || s.frozenEnd >= d.stepSize)
-			start = snapshotStart{frozenEnd: s.frozenEnd}
-		default:
-			if !found {
-				var first kv.Step
-				first, err = legacySnapshotStart(tx, d.Name, d.ValuesTable, d.LargeValues)
-				if err != nil || first == kv.NoStepBound {
-					ready = false
-					return err
-				}
-				s.firstTxNum = first.ToTxNum(d.stepSize)
+	switch {
+	case next != 0:
+		ready, reserved = true, s.frozenEnd >= end
+	case step == 0:
+		// An explicit backfill can start at zero until a late start is reserved.
+		ready = s.frozenEnd == 0 || s.firstTxNum < d.stepSize
+		reserved = found && s.firstTxNum == 0 && (!receipt || s.frozenEnd >= end)
+		s.firstTxNum = 0
+	default:
+		if !found {
+			first, err := legacySnapshotStart(tx, d.Name, d.ValuesTable, d.LargeValues)
+			if err != nil || first == kv.NoStepBound {
+				return false, nil, err
 			}
-			start = s
-			ready = kv.Step(s.firstTxNum/d.stepSize) == step
-			reserved = s.frozenEnd >= (step + 1).ToTxNum(d.stepSize)
+			s.firstTxNum = first.ToTxNum(d.stepSize)
 		}
-		if ready && !reserved && receipt {
-			ready, err = d.receiptStepComplete(tx, step)
-		}
-		return err
+		ready = kv.Step(s.firstTxNum/d.stepSize) == step
+		reserved = s.frozenEnd >= end
 	}
-	if err := db.View(ctx, check); err != nil || !ready || reserved {
-		return ready, err
+	if !ready || reserved {
+		return ready, nil, nil
 	}
-	writer, ok := db.(kv.RwDB)
-	if !ok || writer.ReadOnly() {
-		return step == 0 && !receipt, nil
+	if receipt {
+		if ready, err := d.receiptStepComplete(tx, step); err != nil || !ready {
+			return false, nil, err
+		}
 	}
-	err := writer.Update(ctx, func(tx kv.RwTx) error {
-		if err := check(tx); err != nil || !ready || reserved {
-			return err
+	if step != 0 || receipt {
+		s.frozenEnd = end
+	}
+	return true, &s, nil
+}
+
+// An aligned receipt domain with a published prefix holds the shared visible end there until its next step is ready.
+// Check the whole step before collation. Fileless and unaligned domains can wait independently.
+func (at *AggregatorRoTx) prepareBuildStep(ctx context.Context, db kv.RoDB, step kv.Step) ([]*Domain, error) {
+	writer, _ := db.(kv.RwDB)
+	writable := writer != nil && !writer.ReadOnly()
+	domains := make([]*Domain, 0, len(at.d))
+	var needsWrite bool
+	check := func(tx kv.Tx, rw kv.RwTx) error {
+		domains = domains[:0]
+		for id, dt := range at.d {
+			if dt == nil || !dt.d.Enabled {
+				continue
+			}
+			d := dt.d
+			next := dt.FirstStepNotInFiles()
+			if step < next {
+				continue
+			}
+			ready, reservation, err := d.checkSnapshotStep(tx, next, step)
+			if err != nil {
+				return fmt.Errorf("checking %s snapshot start: %w", d.Name, err)
+			}
+			if reservation != nil && !writable {
+				ready = step == 0 && !isReceiptDomain(d.Name)
+			}
+			if !ready {
+				at.a.deferredDomainWarnings[id].Do(func() {
+					at.a.logger.Warn("[snapshots] domain snapshot deferred", "domain", d.Name,
+						"filesEndStep", next, "buildStep", step, "action", "finish backfilling the domain through this step")
+				})
+				if next != 0 && isReceiptDomain(d.Name) && !at.visible.unalignedDomain[id] {
+					return errStepNotReady
+				}
+				continue
+			}
+			domains = append(domains, d)
+			if reservation != nil && writable {
+				if rw == nil {
+					needsWrite = true
+				} else if err := reservation.save(rw, d.ValuesTable); err != nil {
+					return fmt.Errorf("reserving %s snapshot step: %w", d.Name, err)
+				}
+			}
 		}
-		if step != 0 || receipt {
-			start.frozenEnd = (step + 1).ToTxNum(d.stepSize)
+		return nil
+	}
+	if err := db.View(ctx, func(tx kv.Tx) error { return check(tx, nil) }); err != nil {
+		return nil, err
+	}
+	// Recheck under the writer lock. Earlier backfill writes are included, and later
+	// writers see the reservations at flush. A blocked step reserves nothing.
+	if needsWrite {
+		if err := writer.Update(ctx, func(tx kv.RwTx) error { return check(tx, tx) }); err != nil {
+			return nil, err
 		}
-		return start.save(tx, d.ValuesTable)
-	})
-	return ready, err
+	}
+	return domains, nil
 }
