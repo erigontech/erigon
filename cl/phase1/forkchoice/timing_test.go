@@ -538,6 +538,27 @@ func TestTickAcrossSlotsRunsEverySlotStartBeforeItSendsEvents(t *testing.T) {
 	}, time.Second, time.Millisecond, "the epoch start must run while the event of an earlier slot is stuck")
 }
 
+// Moving the spec-test time back drops the slot starts that the worker has not taken yet; running them later would
+// reset the proposer boost and promote checkpoints for slots after the new time.
+func TestSetTimeForSpecTestDropsUntakenDeferredSlotStarts(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	slot := epochStart - 2
+	f.OnTick(slotStartTimeMs(f, slot))
+	f.mu.Lock()
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, slot+1, slot+5, true
+	f.mu.Unlock()
+
+	f.SetTimeForSpecTest(slotStartTimeMs(f, slot))
+	f.runDeferredSlotStarts()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, slot, f.proposerBoostResetSlot)
+	require.Equal(t, f.computeEpochAtSlot(slot), f.checkpointPromotionEpoch)
+}
+
 // TryGetHeadNode leaves a deferred slot start to the worker: an epoch-start promotion can wait for checkpointStatesMu.
 func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
 	f, _ := importParent(t, nil)

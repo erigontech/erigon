@@ -98,6 +98,13 @@ func (d *deferredSlotStarts) take(stopWorker bool) (from, through uint64, ok boo
 	return d.from, d.through, true
 }
 
+// drop discards the deferred slot starts that no holder of f.mu has taken yet.
+func (d *deferredSlotStarts) drop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pending = false
+}
+
 // deferSlotStarts adds the slots from..through to the deferred work and starts the worker if none runs.
 func (f *ForkChoiceStore) deferSlotStarts(from, through uint64) {
 	d := &f.deferredSlotStarts
@@ -198,6 +205,7 @@ func (f *ForkChoiceStore) SetTimeForSpecTest(timeMs uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.timeMs.Store(timeMs)
+	f.deferredSlotStarts.drop()
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.proposerBoostRoot.Store(common.Hash{})
