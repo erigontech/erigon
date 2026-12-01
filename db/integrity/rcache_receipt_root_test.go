@@ -102,6 +102,10 @@ func newReceiptsChain(t *testing.T, blocks []types.Receipts, skip map[uint64]boo
 	}
 	require.NoError(t, doms.Flush(ctx, tx))
 	doms.Close()
+	if len(skip) == 0 {
+		require.NoError(t, state.RecordReceiptExecution(tx, kv.ReceiptDomain, 0, txNum))
+		require.NoError(t, state.RecordReceiptExecution(tx, kv.RCacheDomain, 0, txNum))
+	}
 	require.NoError(t, tx.Commit())
 	return db, br
 }

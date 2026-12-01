@@ -326,9 +326,10 @@ func TestSnapshotBuildWaitsForAlignedReceipts(t *testing.T) {
 
 			build := func(buildDB kv.RwDB) {
 				t.Helper()
-				done, started := agg.buildFilesInBackground(buildDB, end, false, collateAll)
+				_, started := agg.buildFilesInBackground(buildDB, end, false, collateAll)
 				require.True(t, started)
-				<-done
+				// The completion channel can close before the worker clears the build flag.
+				agg.background.Wait()
 			}
 			// Backfill starts after the builder's first read and remains paused on the retry.
 			racingDB := backfillBeforeSnapshotReservation{RwDB: db, backfill: func() error {
