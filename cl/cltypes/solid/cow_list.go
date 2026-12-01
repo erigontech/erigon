@@ -108,7 +108,6 @@ func progressiveCowLayout(elemSize, limit int) cowLayout {
 // share.
 type cowList struct {
 	layout cowLayout
-	leafFn func(elem, out []byte)
 	c      int
 	l      int
 
@@ -123,9 +122,8 @@ type cowList struct {
 	topValid   atomic.Bool
 }
 
-func (l *cowList) init(elemSize, c int, leafFn func(elem, out []byte)) {
+func (l *cowList) init(elemSize, c int) {
 	l.layout = binaryCowLayout(elemSize, c)
-	l.leafFn = leafFn
 	l.c = c
 	l.owner.Store(new(cowOwner))
 }
@@ -145,20 +143,20 @@ func (l *cowList) elem(e int) []byte {
 	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(l.chunks[ci].dataBase()), off*size)), size)
 }
 
-func chunkLeafFn(ch *cowChunk, elemSize int, leafFn func(elem, out []byte)) func(int, []byte) {
+func chunkLeafFn(ch *cowChunk, elemSize int) func(int, []byte) {
 	return func(idx int, out []byte) {
-		leafFn(ch.data[idx*elemSize:(idx+1)*elemSize], out)
+		validatorLeaf(ch.data[idx*elemSize:(idx+1)*elemSize], out)
 	}
 }
 
-func (c *cowChunk) clone(owner *cowOwner, elemSize int, leafFn func(elem, out []byte)) *cowChunk {
+func (c *cowChunk) clone(owner *cowOwner, elemSize int) *cowChunk {
 	n := &cowChunk{owner: owner, data: slices.Clone(c.data)}
 	c.hashMu.Lock()
 	defer c.hashMu.Unlock()
 	if c.tree != nil {
 		n.tree = new(merkle_tree.MerkleTree)
 		c.tree.CopyInto(n.tree)
-		n.tree.SetComputeLeafFn(chunkLeafFn(n, elemSize, leafFn))
+		n.tree.SetComputeLeafFn(chunkLeafFn(n, elemSize))
 	}
 	return n
 }
@@ -172,7 +170,7 @@ func (l *cowList) privateChunk(ci int) *cowChunk {
 	defer l.cloneMu.Unlock()
 	ch = l.chunks[ci].Load()
 	if owner := l.owner.Load(); ch.owner != owner {
-		ch = ch.clone(owner, l.layout.elemSize, l.leafFn)
+		ch = ch.clone(owner, l.layout.elemSize)
 		l.chunks[ci].Store(ch)
 	}
 	return ch
@@ -342,7 +340,7 @@ func (l *cowList) shareChunks(ref *cowList) int {
 	// Each private chunk gets its own bytes: one of them would otherwise keep the whole decode slab alive.
 	for ci := range l.chunks {
 		if ch := l.chunks[ci].Load(); ci >= len(ref.chunks) || ch != ref.chunks[ci].Load() {
-			l.chunks[ci].Store(ch.clone(owner, l.layout.elemSize, l.leafFn))
+			l.chunks[ci].Store(ch.clone(owner, l.layout.elemSize))
 		}
 	}
 	return shared
@@ -359,13 +357,13 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 	case l.layout.progressive() && ci == 0:
 		l.fillHead(ch)
 	case l.layout.h == 0:
-		l.leafFn(ch.data[:size], ch.root[:])
+		validatorLeaf(ch.data[:size], ch.root[:])
 	default:
 		if ch.tree == nil {
 			per := l.layout.chunkLeaves()
 			limit := uint64(per)
 			ch.tree = new(merkle_tree.MerkleTree)
-			ch.tree.Initialize(min(per, l.l+l.layout.shift-ci*per), l.layout.h, chunkLeafFn(ch, size, l.leafFn), &limit)
+			ch.tree.Initialize(min(per, l.l+l.layout.shift-ci*per), l.layout.h, chunkLeafFn(ch, size), &limit)
 		}
 		ch.root = ch.tree.ComputeRoot()
 	}
@@ -378,7 +376,7 @@ func (l *cowList) fillHead(ch *cowChunk) {
 	var leaves [progressiveHeadLeaves * 32]byte
 	for i := range n {
 		off := (progressiveChunkShift + i) * size
-		l.leafFn(ch.data[off:off+size], leaves[i*32:(i+1)*32])
+		validatorLeaf(ch.data[off:off+size], leaves[i*32:(i+1)*32])
 	}
 	ch.head = new([progressiveHeadSegs][32]byte)
 	start, capacity := 0, 1

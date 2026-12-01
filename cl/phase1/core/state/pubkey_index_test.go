@@ -368,3 +368,46 @@ func assertNoPubkeyIndexLookups(t *testing.T, beaconState *CachingBeaconState, u
 		require.False(t, ok)
 	}
 }
+
+func TestPubkeyIndexFromBaseWithDuplicateKeysMatchesFreshIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		base, validators []uint64
+	}{
+		{"duplicate beyond the limit", []uint64{1, 2, 3, 2}, []uint64{1, 2, 3}},
+		{"duplicate inside the limit", []uint64{1, 2, 3, 2, 4}, []uint64{1, 2, 3, 2}},
+		{"duplicates inside and beyond the limit", []uint64{1, 2, 1, 3, 2}, []uint64{1, 2, 1}},
+		{"both copies beyond the limit", []uint64{1, 2, 3, 3}, []uint64{1, 2}},
+		{"duplicate in the delta", []uint64{1, 2}, []uint64{1, 2, 1}},
+		{"duplicate base at full length", []uint64{1, 2, 1}, []uint64{1, 2, 1, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			validators := validatorSet(tc.validators...)
+			want := newPubkeyIndex(validators)
+
+			got := pubkeyIndexFromBase(newPubkeyIndex(validatorSet(tc.base...)), validators)
+
+			for index := range uint64(6) {
+				key := activeValidatorWithIndex(index).PublicKey()
+				wantIndex, wantOK := want.get(key)
+				gotIndex, gotOK := got.get(key)
+				require.Equal(t, wantOK, gotOK, "validator %d", index)
+				require.Equal(t, wantIndex, gotIndex, "validator %d", index)
+			}
+		})
+	}
+}
+
+func TestInitBeaconStateSharingWithDuplicateKeyBeyondTheLimitMatchesDecodeSSZ(t *testing.T) {
+	decoded := stateWithValidators(t, 1, 2, 3)
+	ref := stateWithValidators(t, 1, 2, 3, 2)
+	encoded, err := decoded.EncodeSSZ(nil)
+	require.NoError(t, err)
+	plain := decodePlain(t, decoded.BeaconConfig(), encoded, decoded.Version())
+	shared := decodeRaw(t, decoded.BeaconConfig(), encoded, decoded.Version())
+
+	_, err = shared.InitBeaconStateSharing(viewOf(ref))
+
+	require.NoError(t, err)
+	requireSameLookups(t, plain, shared, ref)
+}

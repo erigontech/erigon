@@ -23,6 +23,13 @@ import (
 // pubkeyIndexBase is immutable after construction and shared by a state and its copies.
 type pubkeyIndexBase struct {
 	entries map[[48]byte]uint64
+	length  int
+}
+
+// truncatable reports whether lookups limited to [0, limit) match an index of the first limit validators.
+// A duplicate key keeps its last index, which a shorter registry may not see.
+func (b *pubkeyIndexBase) truncatable(limit int) bool {
+	return limit >= b.length || len(b.entries) == b.length
 }
 
 // pubkeyIndex answers from delta first, then from base entries below limit.
@@ -39,14 +46,14 @@ func newPubkeyIndex(validators *solid.ValidatorSet) pubkeyIndex {
 	for index, validator := range validators.All(0, length) {
 		entries[validator.PublicKey()] = uint64(index)
 	}
-	return pubkeyIndex{base: &pubkeyIndexBase{entries: entries}, limit: length}
+	return pubkeyIndex{base: &pubkeyIndexBase{entries: entries, length: length}, limit: length}
 }
 
 func pubkeyIndexFromBase(src pubkeyIndex, validators *solid.ValidatorSet) pubkeyIndex {
-	if src.base == nil {
+	from := min(src.limit, validators.Length())
+	if src.base == nil || !src.base.truncatable(from) {
 		return newPubkeyIndex(validators)
 	}
-	from := min(src.limit, validators.Length())
 	copied := pubkeyIndex{base: src.base, limit: from}
 	if deltaLength := validators.Length() - from; deltaLength > 0 {
 		copied.delta = make(map[[48]byte]uint64, deltaLength)

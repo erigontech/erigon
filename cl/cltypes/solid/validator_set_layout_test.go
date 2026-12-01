@@ -155,3 +155,26 @@ func TestValidatorSetCopyClearsTruncatedTopTrees(t *testing.T) {
 		require.Nil(t, tree, "stale top tree %d", len(top)+i)
 	}
 }
+
+func TestValidatorSetCopyIntoZeroValueHashes(t *testing.T) {
+	rng := rand.New(rand.NewSource(31))
+	for _, progressive := range []bool{false, true} {
+		for _, sourceHashed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("progressive=%v/sourceHashed=%v", progressive, sourceHashed), func(t *testing.T) {
+				source := liveSetOf(randomValidators(rng, 700), progressive)
+				if sourceHashed {
+					source.check(t, "source before copy")
+				}
+				dst := &liveSet{set: &ValidatorSet{}}
+
+				source.copyInto(dst)
+
+				dst.check(t, "zero-value destination")
+				dst.applyRandomSetter(rng)
+				dst.appendRandom(rng)
+				dst.check(t, "zero-value destination mutated")
+				source.check(t, "source after destination mutated")
+			})
+		}
+	}
+}

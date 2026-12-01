@@ -187,3 +187,42 @@ func TestMerkleTreeBaseLevelRequiresLimit(t *testing.T) {
 	require.Panics(t, func() { tree.SetBaseLevel(5) })
 	require.NotPanics(t, func() { tree.SetBaseLevel(0) })
 }
+
+func TestMerkleTreeReinitializeHashesLikeFresh(t *testing.T) {
+	leaves := make([]byte, 3*length.Hash)
+	for i := range leaves {
+		leaves[i] = byte(i)
+	}
+	leaf := func(idx int, out []byte) { copy(out, leaves[idx*length.Hash:(idx+1)*length.Hash]) }
+	used := func() *merkle_tree.MerkleTree {
+		limit := uint64(4)
+		mt := new(merkle_tree.MerkleTree)
+		mt.Initialize(3, 6, leaf, &limit)
+		mt.SetBaseLevel(3)
+		mt.ComputeRoot()
+		return mt
+	}
+	limit := uint64(8)
+	for _, tc := range []struct {
+		name   string
+		leaves int
+		limit  *uint64
+	}{
+		{"empty with limit", 0, &limit},
+		{"leaves with limit", 3, &limit},
+		{"leaves without limit", 3, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fresh merkle_tree.MerkleTree
+			fresh.Initialize(tc.leaves, 6, leaf, tc.limit)
+			reused := used()
+
+			reused.Initialize(tc.leaves, 6, leaf, tc.limit)
+
+			require.Equal(t, fresh.ComputeRoot(), reused.ComputeRoot())
+		})
+	}
+	var empty merkle_tree.MerkleTree
+	empty.Initialize(0, 6, leaf, &limit)
+	require.Equal(t, common.Hash(merkle_tree.ZeroHashes[3]), empty.ComputeRoot())
+}

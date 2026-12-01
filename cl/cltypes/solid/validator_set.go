@@ -58,7 +58,7 @@ var errValidatorLayout = errors.New("validator set hashed with the wrong layout"
 
 func NewValidatorSet(c int) *ValidatorSet {
 	v := &ValidatorSet{}
-	v.list.init(ValidatorSize, c, validatorLeaf)
+	v.list.init(ValidatorSize, c)
 	return v
 }
 

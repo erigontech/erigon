@@ -43,6 +43,8 @@ func (m *MerkleTree) Initialize(leavesCount, maxTreeCacheDepth int, computeLeaf 
 	firstLayerSize := ((leavesCount + 1) / 2) * length.Hash
 	capacity := (firstLayerSize / 2) * 3
 	m.layers[0] = make([]byte, firstLayerSize, capacity)
+	m.baseLevel = 0
+	m.limit = nil
 	if limitOptional != nil {
 		m.limit = new(uint64)
 		*m.limit = *limitOptional
