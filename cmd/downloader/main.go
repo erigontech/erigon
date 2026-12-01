@@ -422,10 +422,7 @@ var manifestCmd = &cobra.Command{
 	Example: "go run ./cmd/downloader manifest --datadir <your_datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		debug.SetupCobra(cmd, "downloader")
-		if err := manifest(); err != nil {
-			log.Error(err.Error())
-		}
-		return nil
+		return manifest()
 	},
 }
 
@@ -491,37 +488,39 @@ var torrentClean = &cobra.Command{
 	Short:   "RemoveFile all .torrent files from datadir directory",
 	Example: "go run ./cmd/downloader torrent_clean --datadir=<datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		dirs := datadir.New(cobraFlagValues.datadir)
+		return cleanTorrentFiles(datadir.New(cobraFlagValues.datadir), logger)
+	},
+}
 
-		logger.Info("[snapshots.webseed] processing local file etags")
-		removedTorrents := 0
-		walker := func(path string, de fs.DirEntry, err error) error {
-			if err != nil || de.IsDir() {
-				if err != nil {
-					logger.Warn("[snapshots.torrent] walk and cleanup", "err", err, "path", path)
-				}
-				return nil //nolint
-			}
-
-			if !strings.HasSuffix(de.Name(), ".torrent") || strings.HasPrefix(de.Name(), ".") {
-				return nil
-			}
-			err = dir.RemoveFile(filepath.Join(dirs.Snap, path))
-			if err != nil {
-				logger.Warn("[snapshots.torrent] remove", "err", err, "path", path)
-				return err
-			}
-			removedTorrents++
-			return nil
-		}
-
-		sfs := os.DirFS(dirs.Snap)
-		if err := fs.WalkDir(sfs, ".", walker); err != nil {
+func cleanTorrentFiles(dirs datadir.Dirs, logger log.Logger) error {
+	logger.Info("[snapshots.webseed] processing local file etags")
+	removedTorrents := 0
+	walker := func(path string, de fs.DirEntry, err error) error {
+		if err != nil || de.IsDir() {
 			return err
 		}
-		logger.Info("[snapshots.torrent] cleanup finished", "count", removedTorrents)
+		if path == filepath.Base(dirs.SnapDomain) && de.Type().IsRegular() {
+			return fmt.Errorf("%s is not a directory", dirs.SnapDomain)
+		}
+
+		if !strings.HasSuffix(de.Name(), ".torrent") || strings.HasPrefix(de.Name(), ".") {
+			return nil
+		}
+		err = dir.RemoveFile(filepath.Join(dirs.Snap, path))
+		if err != nil {
+			logger.Warn("[snapshots.torrent] remove", "err", err, "path", path)
+			return err
+		}
+		removedTorrents++
 		return nil
-	},
+	}
+
+	sfs := os.DirFS(dirs.Snap)
+	if err := fs.WalkDir(sfs, ".", walker); err != nil {
+		return err
+	}
+	logger.Info("[snapshots.torrent] cleanup finished", "count", removedTorrents)
+	return nil
 }
 
 var torrentMagnet = &cobra.Command{

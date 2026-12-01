@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -40,16 +41,45 @@ func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
 }
 
 func TestRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	clearCommitmentV3Env(t)
 	t.Setenv("ERIGON_COMMITMENT_V3", "0")
 	require.NotNil(t, rootCmd.PersistentPreRunE)
 	require.ErrorContains(t, rootCmd.PersistentPreRunE(rootCmd, nil), "accepted values are true or false")
 }
 
-func TestDownloaderCommitmentTrieSelection(t *testing.T) {
+func clearCommitmentV3Env(t *testing.T) {
+	t.Helper()
 	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
+}
+
+func TestCommandsRejectRegularFileAtSnapDomain(t *testing.T) {
+	clearCommitmentV3Env(t)
+	for _, command := range []string{"manifest", "torrent_clean"} {
+		t.Run(command, func(t *testing.T) {
+			dirs := datadir.Open(t.TempDir())
+			require.NoError(t, os.Mkdir(dirs.Snap, 0o755))
+			require.NoError(t, os.WriteFile(dirs.SnapDomain, nil, 0o644))
+			args := []string{command, "--datadir", dirs.DataDir, "--log.dir.disable"}
+			if command == "manifest" {
+				args = append(args, "--chain", "mainnet")
+			}
+			rootCmd.SetArgs(args)
+			require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapDomain))
+		})
+	}
+}
+
+func TestCleanTorrentFilesReturnsWalkError(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.Open(t.TempDir())
+	require.ErrorIs(t, cleanTorrentFiles(dirs, log.New()), os.ErrNotExist)
+}
+
+func TestDownloaderCommitmentTrieSelection(t *testing.T) {
+	clearCommitmentV3Env(t)
 	t.Run("root selects legacy trie", func(t *testing.T) {
 		t.Cleanup(statecfg.SetCommitmentV3(true))
 		dirs := datadir.New(t.TempDir())
