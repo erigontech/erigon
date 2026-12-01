@@ -19,6 +19,7 @@ package cache
 import (
 	"encoding/binary"
 	"math"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 
@@ -133,7 +134,15 @@ func newOtter[V any](maxWeight int64, weigh func(uint64, V) int64, onDeletion fu
 	})
 }
 
-func (b *ByteLRU[V]) Get(key uint64) (V, bool) { return b.c.GetIfPresent(key) }
+// Get records only 1 in 16 hits in otter's read policy: the per-hit bookkeeping
+// (clock, stats, read buffer) dominates a hit, and sampled frequency is enough for admission.
+func (b *ByteLRU[V]) Get(key uint64) (V, bool) {
+	if rand.Uint32()&15 != 0 {
+		e, ok := b.c.GetEntryQuietly(key)
+		return e.Value, ok
+	}
+	return b.c.GetIfPresent(key)
+}
 
 // Add reports that the value could be offered, not that it is resident: a
 // W-TinyLFU rejection also returns true. False means it was too big for the
