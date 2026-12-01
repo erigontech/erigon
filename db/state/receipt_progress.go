@@ -17,7 +17,6 @@
 package state
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -123,38 +122,10 @@ func (d *Domain) receiptStepComplete(tx kv.Tx, step kv.Step) (bool, error) {
 		// execution must cover the rest, including any gap before this step.
 		first = next
 	}
-	from, end, hasLiveRange, err := readSnapshotRange(tx, receiptExecutionKey[d.Name])
-	if err != nil {
-		return false, err
-	}
-	if from <= first && last < end {
-		return true, nil
-	}
-	if found {
-		return false, nil
-	}
-	// Older databases have no producer checkpoint. An empty domain can
-	// publish an empty file. Otherwise use its own history to establish
-	// how far receipt production reached.
-	cursor, err := tx.Cursor(d.Hist.IiCfg.KeysTable)
-	if err != nil {
-		return false, err
-	}
-	defer cursor.Close()
-	k, _, err := cursor.Seek(binary.BigEndian.AppendUint64(nil, last))
-	if err != nil {
-		return false, err
-	}
-	if k == nil {
-		v, err := kv.FirstKey(tx, d.ValuesTable)
-		return v == nil, err
-	}
-	if len(k) != 8 {
-		return false, fmt.Errorf("invalid transaction number in %s: %x", d.Hist.IiCfg.KeysTable, k)
-	}
-	// A receipt from a newer execution range says nothing about the gap
-	// between the old producer and the start of that range.
-	return !hasLiveRange || binary.BigEndian.Uint64(k) < from, nil
+	// Legacy receipt history can contain gaps between backfill and live execution.
+	// Keep the step writable until a producer has recorded coverage through its end.
+	from, end, recorded, err := readSnapshotRange(tx, receiptExecutionKey[d.Name])
+	return recorded && from <= first && last < end, err
 }
 
 func unwindReceiptBackfill(tx kv.RwTx, domain kv.Domain, end uint64) error {

@@ -125,6 +125,19 @@ integration stage_exec
 integration commitment rebuild
 ```
 
+## Resume receipt backfill after an upgrade
+
+If snapshot building is waiting for receipts, run the backfill using the datadir's historical state.
+
+```sh
+integration stage_custom_trace --datadir=/path/to/datadir --domain=receipt
+```
+
+Use `--domain=receipt,rcache` if the datadir also stores the receipt cache.
+On databases that predate receipt checkpoints and snapshot reservations, replay starts
+at the end of each domain's published files, or at transaction 0 if it has none.
+Each batch saves its checkpoint with the receipts. Run the same command to resume after an interruption.
+
 ## How to re-generate optional Domain/Index
 
 ```sh

@@ -41,6 +41,9 @@ func TestCommitmentReadableAfterFailedMergeRetry(t *testing.T) {
 			db, agg := testDbAndAggregatorv3(t, stepSize)
 			agg.ForTestReferencesInCommitmentBranches(kv.CommitmentDomain, true)
 			writeStepsKeys(t, db, agg, mkAddrs(0x10, 16), 0, 3)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return state.RecordReceiptExecution(tx, kv.ReceiptDomain, 0, 2*stepSize)
+			}))
 			require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, collateAll, false))
 			agg.WaitForFiles()
 
