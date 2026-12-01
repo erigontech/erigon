@@ -70,6 +70,7 @@ type StateCache struct {
 	// (including the content-addressed ones), leaving canonical publication as
 	// the only writer — an A/B lever and an operational kill switch.
 	disableFills bool
+	hot          hotMap
 }
 
 // NewStateCache creates a new StateCache with the specified byte capacities.
@@ -144,7 +145,16 @@ func (c *StateCache) getWithTxNum(domain kv.Domain, key []byte) ([]byte, uint64,
 	if cache == nil {
 		return nil, 0, false
 	}
-	return cache.GetWithTxNum(key)
+	hd := &c.hot.domains[domain]
+	if v, t, ok := hd.get(key); ok {
+		return v, t, true
+	}
+	gen := c.hot.gen.Load()
+	v, t, ok := cache.GetWithTxNum(key)
+	if ok {
+		hd.add(&c.hot.gen, gen, key, v, t)
+	}
+	return v, t, ok
 }
 
 // GetCodeByHash retrieves code bytes by their Ethereum codeHash (keccak256),
@@ -427,6 +437,8 @@ func (c *StateCache) noteApplied(domain kv.Domain, txNum uint64) {
 // survives: clearing drops entries, it does not rewind canonical state, and a
 // zeroed frontier would let a still-live older ReadView refill pre-apply data.
 func (c *StateCache) clear() {
+	c.hot.invalidate()
+	defer c.hot.invalidate()
 	c.applierMu.Lock()
 	defer c.applierMu.Unlock()
 	c.admissionMu.Lock()
@@ -453,6 +465,8 @@ func (c *StateCache) resetForStateVersionLocked() {
 // Close releases every sub-cache's slot in the shared memory envelope so later
 // caches size against real concurrency. Idempotent.
 func (c *StateCache) Close() {
+	c.hot.invalidate()
+	defer c.hot.invalidate()
 	for _, cache := range c.caches {
 		if cache != nil {
 			cache.Close()
@@ -466,6 +480,8 @@ func (c *StateCache) Close() {
 // and drops stale entries lazily on read. This is the sole cache-invalidation
 // path on unwind — the executor never touches the cache during forward execution.
 func (c *StateCache) unwind(unwindToTxNum uint64) {
+	c.hot.invalidate()
+	defer c.hot.invalidate()
 	c.applierMu.Lock()
 	defer c.applierMu.Unlock()
 	c.admissionMu.Lock()
@@ -539,6 +555,8 @@ func (c *StateCache) finishPublication(committedStateVersion uint64) {
 func (c *StateCache) publish(sourceStateVersion, committedStateVersion, unwindToTxNum uint64,
 	hasUnwind bool, updates []StateUpdate,
 ) {
+	c.hot.invalidate()
+	defer c.hot.invalidate()
 	c.applierMu.Lock()
 	defer c.applierMu.Unlock()
 	if !c.beginPublication(sourceStateVersion, committedStateVersion, unwindToTxNum, hasUnwind) {
