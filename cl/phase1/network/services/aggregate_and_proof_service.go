@@ -253,6 +253,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		attestingIndices []uint64
 		seenIndex        seenAggregateIndex
 	)
+	currentSlot := a.ethClock.GetCurrentSlot()
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
@@ -261,7 +262,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		// [IGNORE] the epoch of aggregate.data.slot is either the current or previous epoch
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), a.ethClock.GetCurrentSlot(), a.beaconCfg.SlotsPerEpoch)
+		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, a.beaconCfg.SlotsPerEpoch, a.forkchoiceStore.StallObserved(currentSlot))
 		if epoch < prevEpoch || epoch > currEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
 		}

@@ -963,15 +963,17 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhe
 	thirdEpochAtt := *att
 	thirdEpochAtt.Data = &thirdEpochAttData
 
+	t.mockForkChoice.Ancestors[thirdEpochSlot] = forkchoice.ForkChoiceNode{Root: thirdEpochAttData.Target.Root}
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(&thirdEpochAtt, gomock.Any()).Return(nil).Times(1)
 	t.ethClock.EXPECT().GetEpochAtSlot(thirdEpochSlot).Return(thirdEpoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(thirdEpochSlot).Times(1)
 	t.mockForkChoice.HighestSeenVal = mockSlot
+	t.mockForkChoice.StallObservedVal = true
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		Attestation:      &thirdEpochAtt,
 		ImmediateProcess: true,
 	})
-	t.Require().Error(err)
-	t.Require().Contains(err.Error(), "too far from attestation epoch")
+	t.Require().NoError(err)
 
 	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)

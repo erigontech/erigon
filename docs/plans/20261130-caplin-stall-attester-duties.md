@@ -97,11 +97,11 @@
 **Files:**
 - Modify: `cl/phase1/network/services/attestation_service.go`, `aggregate_and_proof_service.go`
 - Modify: `attestation_service_test.go`, `aggregate_and_proof_service_test.go`
-- [ ] write first, see each red on the old code: attestation for H+3 in a stall (Electra and Fulu, wire bytes, real fork-choice store) accepted with the committee of the advanced head; aggregate for H+3 accepted
-- [ ] closed-gate regressions (pass on the old code, must stay green): `HighestSeen > headSlot`; no stall signal; E past the horizon; same slot refused with a warm and a cold checkpoint cache
-- [ ] implement the range change (no clock window: #26754 owns it)
-- [ ] update `TestAttestationProcessMessageAllowsSecondEpochWhenNoLaterBlockSeen` (H+3 assert at :941), keep its H+2 checks; keep the two closed-gate tests at :1333 and :1362; update `TestAggregateAndProofRejectsBeyondNextEpochDespiteForkchoiceHavingSeenIt` only if its gate is open
-- [ ] tests and lint
+- [x] write first, see each red on the old code: attestation for H+3 in a stall (Electra and Fulu, wire bytes, real fork-choice store) accepted with the committee of the advanced head; aggregate for H+3 accepted
+- [x] closed-gate regressions (pass on the old code, must stay green): `HighestSeen > headSlot`; no stall signal; E past the horizon; same slot refused with a warm and a cold checkpoint cache
+- [x] implement the range change (no clock window: #26754 owns it)
+- [x] update `TestAttestationProcessMessageAllowsSecondEpochWhenNoLaterBlockSeen` (H+3 assert at :941), keep its H+2 checks; keep the two closed-gate tests at :1333 and :1362; update `TestAggregateAndProofRejectsBeyondNextEpochDespiteForkchoiceHavingSeenIt` only if its gate is open
+- [x] tests and lint
 
 ### Task 4: PR A gate
 - [ ] after rebasing on #26754 (or once it merges): test that an aggregate for H+3 with the clock in H+5 is ignored

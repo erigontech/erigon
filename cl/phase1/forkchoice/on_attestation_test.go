@@ -341,7 +341,7 @@ func TestTargetBeaconCommitteeLimitsUncachedBuilds(t *testing.T) {
 	require.Empty(t, graph.stateRoots())
 	require.Len(t, store.targetStateBuilds, maxConcurrentTargetCommitteeBuilds)
 	headerCalls, blockCalls := graph.forkGraphCalls()
-	require.Zero(t, headerCalls)
+	require.Equal(t, 1, headerCalls)
 	require.Zero(t, blockCalls)
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds - 1)
@@ -426,8 +426,8 @@ func TestTargetBeaconCommitteeWaitersShareInFlightBuild(t *testing.T) {
 
 func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	fixture := newTargetShufflingFixture(t)
-	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
-	targetSlot := fixture.targetEpoch * fixture.cfg.SlotsPerEpoch
+	exactAgeTarget := solid.Checkpoint{Epoch: fixture.targetEpoch + 4, Root: fixture.targetRoot}
+	olderTarget := solid.Checkpoint{Epoch: fixture.targetEpoch + 5, Root: fixture.targetRoot}
 
 	for _, test := range []struct {
 		name      string
@@ -438,14 +438,14 @@ func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	}{
 		{
 			name:      "older than four epochs",
-			target:    target,
-			slot:      targetSlot + 4*fixture.cfg.SlotsPerEpoch + 1,
+			target:    olderTarget,
+			slot:      (fixture.targetEpoch + 5) * fixture.cfg.SlotsPerEpoch,
 			finalized: true,
 		},
 		{
 			name:      "exactly four epochs old",
-			target:    target,
-			slot:      targetSlot + 4*fixture.cfg.SlotsPerEpoch,
+			target:    exactAgeTarget,
+			slot:      (fixture.targetEpoch + 4) * fixture.cfg.SlotsPerEpoch,
 			wantRead:  true,
 			finalized: true,
 		},

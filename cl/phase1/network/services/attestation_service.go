@@ -48,18 +48,19 @@ var (
 	computeCommitteeCountPerSlot = subnets.ComputeCommitteeCountPerSlot
 )
 
-func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, currentSlot, slotsPerEpoch uint64) (uint64, uint64) {
+func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, currentSlot, slotsPerEpoch uint64, stallObserved bool) (uint64, uint64) {
 	headEpoch := state.Epoch(headState)
 	currEpoch := headEpoch
-	if currentSlot < highestSeenSlot {
-		currentSlot = highestSeenSlot
-	}
-	if currentSlot/slotsPerEpoch > headEpoch {
+	clockEpoch := max(currentSlot, highestSeenSlot) / slotsPerEpoch
+	if clockEpoch > headEpoch {
 		currEpoch = headEpoch + 1
 	}
 	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been seen.
-	if currentSlot/slotsPerEpoch > headEpoch+1 && highestSeenSlot <= headState.Slot() {
+	if clockEpoch > headEpoch+1 && highestSeenSlot <= headState.Slot() {
 		currEpoch = headEpoch + 2
+		if stallObserved {
+			currEpoch = min(clockEpoch, forkchoice.StallHorizonEpoch(headState.Slot(), headState.BeaconConfig()))
+		}
 	}
 	return state.PreviousEpoch(headState), currEpoch
 }
@@ -318,7 +319,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, s.beaconCfg.SlotsPerEpoch)
+		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, s.beaconCfg.SlotsPerEpoch, s.forkchoiceStore.StallObserved(currentSlot))
 		if attEpoch < prevEpoch || attEpoch > currEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
 				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)
