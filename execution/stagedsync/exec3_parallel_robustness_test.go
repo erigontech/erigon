@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -246,7 +245,7 @@ func TestBlockValidatorWaitNil(t *testing.T) {
 // leaving the robustness sweeps green.
 func TestParallelExecutorWaitHarvestsExecLoopError(t *testing.T) {
 	pe := &parallelExecutor{}
-	g, _ := commonerrors.NewGroup(context.Background())
+	g, _ := newExecGroup(context.Background())
 	release := make(chan struct{})
 	sentinel := errors.New("exec loop failure")
 	g.Go(func() error {
@@ -267,7 +266,7 @@ func TestParallelExecutorWaitHarvestsExecLoopError(t *testing.T) {
 // A sibling's cancellation recorded first must not hide another member's real error.
 func TestParallelExecutorWaitKeepsRealErrorBehindCancel(t *testing.T) {
 	pe := &parallelExecutor{}
-	g, ctx := commonerrors.NewGroup(context.Background())
+	g, ctx := newExecGroup(context.Background())
 	sentinel := errors.New("apply loop failure")
 	g.Go(func() error { return context.Canceled })
 	g.Go(func() error {

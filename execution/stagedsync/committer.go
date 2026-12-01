@@ -313,7 +313,9 @@ func newCommitmentCalculator(
 }
 
 func (cc *commitmentCalculator) Start(ctx context.Context) {
-	cc.wg.Go(func() {
+	cc.wg.Add(1)
+	spawnIn(ctx, func() {
+		defer cc.wg.Done()
 		cc.loop(ctx)
 	})
 }

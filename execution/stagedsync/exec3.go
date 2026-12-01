@@ -360,7 +360,7 @@ type txExecutor struct {
 	lastCommittedTxNum    atomic.Uint64
 	committedGas          atomic.Int64
 
-	execLoopGroup *commonerrors.Group
+	execLoopGroup *execGroup
 	persist       *persistState
 
 	execRequests chan *execRequest
@@ -625,7 +625,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			case readAhead <- blockNum:
 			default:
 			}
-			go warmTxsHashes(b, te.cfg.chainConfig.ChainID)
+			spawnIn(ctx, func() { warmTxsHashes(b, te.cfg.chainConfig.ChainID) })
 
 			txs := b.Transactions()
 			header := b.HeaderNoCopy()

@@ -19,7 +19,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
-	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/consensuschain"
@@ -322,6 +321,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	pe.chaosFaults = chaos_monkey.FaultsFromContext(ctx)
 
 	if pe.cfg.workers != nil && pe.cfg.workers.keepExecutor {
+		ctx = withExecWorkers(ctx, pe.cfg.workers)
 		ps := takePersistState(&pe.cfg, poolSizeFor(pe.workerCount))
 		pe.persist = ps
 		defer func() {
@@ -802,7 +802,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 						// Spawn per-block validation concurrently; joined via Wait() below
 						// after the other per-result work has run alongside it.
-						blockValidatorWaiter = newBlockValidator(pe.cfg.engine, applyResult.BlockGasUsed, applyResult.BlobGasUsed, checkReceipts, checkBloom, applyResult.Receipts,
+						blockValidatorWaiter = newBlockValidator(executorContext, pe.cfg.engine, applyResult.BlockGasUsed, applyResult.BlobGasUsed, checkReceipts, checkBloom, applyResult.Receipts,
 							lastHeader, txs, pe.cfg.chainConfig, pe.logger)
 					}
 
@@ -811,10 +811,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					var balErr error
 					balDone := make(chan struct{})
 					h, txIO, blockBAL := lastHeader, applyResult.TxIO, applyResult.BAL
-					go func() {
+					spawnIn(executorContext, func() {
 						defer close(balDone)
 						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
-					}()
+					})
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
 					// keep accumulator access single-threaded. StartChange must precede
@@ -1674,7 +1674,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	// when they halt via cancelWorkers rather than a worker sharing the controller's
 	// context — the exit path calls cancelWorkers so workers can't outlive it.
 	execLoopCtx, execLoopCtxCancel := context.WithCancelCause(ctx)
-	pe.execLoopGroup, execLoopCtx = commonerrors.NewGroup(execLoopCtx)
+	pe.execLoopGroup, execLoopCtx = newExecGroup(execLoopCtx)
 	pe.cancelExecLoop = execLoopCtxCancel
 
 	workersCtx, cancelWorkers := context.WithCancel(execLoopCtx)
