@@ -2670,6 +2670,9 @@ func WriteView(io TxIO, txIndex int) WriteSetView {
 }
 
 func (b *BlockAccessListBuilder) AddRemaining(io TxIO) {
+	if io == nil {
+		return
+	}
 	for txIndex := b.next; txIndex <= io.Len()-1; txIndex++ {
 		b.Add(txIndex, io.ReadSet(txIndex), WriteView(io, txIndex))
 	}

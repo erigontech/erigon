@@ -752,9 +752,9 @@ func (s *simulator) simulateBlock(
 	// phase's writes reach the next through the version map and the state writer.
 	bs := state.NewBlockState(nil)
 
-	var balIO *state.VersionedIO
+	var balBuilder *state.BlockAccessListBuilder
 	if balMode {
-		balIO = &state.VersionedIO{}
+		balBuilder = state.NewBlockAccessListBuilder()
 	}
 	recordPhase := func(cur *state.TransactionState) error {
 		// The finalized writes carry the EIP-161 removals, so the next call reads them from the version map.
@@ -763,7 +763,7 @@ func (s *simulator) simulateBlock(
 			return err
 		}
 		if balMode {
-			cur.MergeTxIOInto(balIO, writes)
+			balBuilder.Add(balBuilder.Next(), *cur.Reads(), writes)
 		}
 		cur.FlushWritesToVersionMap(writes)
 		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
@@ -865,7 +865,7 @@ func (s *simulator) simulateBlock(
 	}
 	if balMode {
 		// FinalizeAndAssemble copied the header, so the hash must go on the block's own header.
-		balHash := balIO.AsBlockAccessList().Hash()
+		balHash := balBuilder.Build().Hash()
 		block.HeaderNoCopy().BlockAccessListHash = &balHash
 	}
 

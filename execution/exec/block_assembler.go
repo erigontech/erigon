@@ -114,8 +114,8 @@ func (mb *AssembledBlock) TxnsRlpSize(withAdditional ...types.Transaction) int {
 type BlockAssembler struct {
 	*AssembledBlock
 	cfg        AssemblerCfg
-	balIO      *state.VersionedIO // nil when the block carries no access list
-	writeSets  []*state.WriteSet  // per-phase writes, applied by the builder in order
+	balBuilder *state.BlockAccessListBuilder // nil when the block carries no access list
+	writeSets  []*state.WriteSet             // per-phase writes, applied by the builder in order
 	blockRules *chain.Rules
 	gasUsed    protocol.GasUsed // EIP-8037: cumulative per-dimension gas across AddTransactions calls
 }
@@ -125,7 +125,7 @@ func (ba *BlockAssembler) CumulativeGasUsed() protocol.GasUsed { return ba.gasUs
 func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler {
 	ba := &BlockAssembler{AssembledBlock: block, cfg: cfg}
 	if ba.HasBAL() {
-		ba.balIO = &state.VersionedIO{}
+		ba.balBuilder = state.NewBlockAccessListBuilder()
 	}
 	blockContext := protocol.NewEVMBlockContext(
 		block.Header, protocol.GetHashFn(block.Header, nil), cfg.Engine, accounts.NilAddress, cfg.ChainConfig,
@@ -146,8 +146,11 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 // recordPhase keeps a finished phase's writes for the builder and, for a block with an access list, its I/O.
 func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
-	if ba.balIO != nil {
-		ts.MergeTxIOInto(ba.balIO, writes)
+	if ba.balBuilder != nil {
+		// The builder attributes each change by the write's own version, so phases
+		// are sequenced contiguously via Next() — a skipped pre-block init (some
+		// test paths) or rejected tx advances no index.
+		ba.balBuilder.Add(ba.balBuilder.Next(), *ts.Reads(), writes)
 	}
 }
 
@@ -393,7 +396,7 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 	// visible there or the commit reuses the stale pre-finalize value.
 	cur.FlushWritesToVersionMap(writes)
 	if ba.HasBAL() {
-		ba.BlockAccessList = ba.balIO.AsBlockAccessList()
+		ba.BlockAccessList = ba.balBuilder.Build()
 		// Only embed the BAL hash in the header for Amsterdam+ chains.
 		// For pre-Amsterdam chains with ExperimentalBAL, the BAL is computed
 		// and validated but NOT included in the block header, because the
