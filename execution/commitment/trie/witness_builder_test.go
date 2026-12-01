@@ -76,3 +76,39 @@ func TestBlockWitnessAccount(t *testing.T) {
 		t.Errorf("received account is not equal to the initial one")
 	}
 }
+
+func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
+	const accountKey = 0xab
+	for name, slots := range map[string][]byte{"leaf root": {0x10}, "branch root": {0x10, 0x20}} {
+		t.Run(name, func(t *testing.T) {
+			state := newEmpty()
+			account := accounts.NewAccount()
+			state.UpdateAccount([]byte{accountKey}, &account)
+			for i, slot := range slots {
+				state.Update([]byte{accountKey, slot}, []byte{byte(i + 1)})
+			}
+			wantStateRoot := state.Hash()
+			wantAccount, _ := state.GetAccount([]byte{accountKey})
+
+			witness, err := state.ExtractWitness(false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rebuilt, err := BuildTrieFromWitness(witness, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			gotAccount, ok := rebuilt.GetAccount([]byte{accountKey})
+			if !ok || gotAccount == nil {
+				t.Fatal("missing account in rebuilt trie")
+			}
+			if gotAccount.Root != wantAccount.Root {
+				t.Errorf("storage root = %x, want %x", gotAccount.Root, wantAccount.Root)
+			}
+			if got := rebuilt.Hash(); got != wantStateRoot {
+				t.Errorf("state root = %x, want %x", got, wantStateRoot)
+			}
+		})
+	}
+}
