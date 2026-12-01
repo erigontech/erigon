@@ -470,6 +470,23 @@ func (s *DirtySegment) closeAndRemoveFiles() {
 	}
 }
 
+// indexFileOnDisk reports the path of the first of these index files that
+// exists, whatever version it carries. It asks the filesystem, not a cached
+// listing: the question is what is really there.
+func indexFileOnDisk(dir string, names []string) (string, bool) {
+	for _, fileName := range names {
+		mask, err := version.ReplaceVersionWithMask(fileName)
+		if err != nil {
+			continue
+		}
+		fPath, _, ok, err := version.FindFilesWithVersionsByPattern(filepath.Join(dir, mask))
+		if err == nil && ok {
+			return fPath, true
+		}
+	}
+	return "", false
+}
+
 func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []string) (err error) {
 	if len(s.Type().IdxFileNames(s.from, s.to)) == 0 {
 		return nil
@@ -2172,8 +2189,14 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 
 				info := segment.FileInfo(dir)
 				idxNames := t.Type().IdxFileNames(from, to)
+				// onDisk is the fact that decides whether this is a real
+				// build or an overwrite of bytes someone else's hash
+				// already describes. Nothing logged it before, and
+				// without it the two are indistinguishable after the
+				// fact.
+				onDisk, _ := indexFileOnDisk(dir, idxNames)
 				logger.Info(fmt.Sprintf("[%s] building index locally", logPrefix),
-					"seg", info.Name(), "indexes", strings.Join(idxNames, ","))
+					"seg", info.Name(), "indexes", strings.Join(idxNames, ","), "onDisk", onDisk)
 				s.markProducing(idxNames)
 
 				newIdxBuilt = true
