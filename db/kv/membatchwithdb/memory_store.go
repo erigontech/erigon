@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"maps"
 	"sort"
 	"sync"
 	"unsafe"
@@ -890,3 +891,21 @@ func (si *memStoreSliceIter) Next() ([]byte, []byte, error) {
 }
 
 func (si *memStoreSliceIter) Close() {}
+
+// shareInto fills an empty dst with s's tables; both trees copy shared nodes on their next write.
+func (s *memStore) shareInto(dst *memStore) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	if len(dst.tables) != 0 || len(dst.sequences) != 0 {
+		return false
+	}
+	for name, t := range s.tables {
+		if t.tree.Len() > 0 {
+			dst.tables[name] = &memTable{tree: t.tree.Copy(), dupSort: t.dupSort}
+		}
+	}
+	maps.Copy(dst.sequences, s.sequences)
+	return true
+}

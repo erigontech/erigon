@@ -123,6 +123,8 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
 		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+	workers := NewExecWorkers()
+	cfg = cfg.ShareWorkers(workers)
 	// The witness carries a flat post-state, no commitment trie: run exec-only.
 	cfg.discardCommitment = true
 
@@ -138,7 +140,10 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 			maxBlockNum:  num,
 		},
 	}
-	return r, func() { engine.Close() }
+	return r, func() {
+		workers.Close()
+		engine.Close()
+	}
 }
 
 // newDomains builds a fresh witness-backed SharedDomains for one run. Not part
