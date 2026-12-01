@@ -127,11 +127,11 @@
 ### Task 7: Attester duties through a stall
 **Files:**
 - Modify: `cl/beacon/handler/duties_attester.go`, `duties_attester_lookahead_test.go`
-- [ ] red test with a real fork-choice store: head in H, clock in H+3, gate open, duties for H+3 -> 200 with committees of an independently advanced copy, pre-Fulu and Fulu (today 503)
-- [ ] read head identity and gate inside the view, release it, then fill from `TargetBeaconCommittee({E, headRoot}, slot, idx, nil)` outside the view; errors -> 503
-- [ ] tests: gate closed -> 503; E past the horizon -> 503 with warm and cold cache; empty validator list follows the same gate; dependent_root is the head root; a concurrent head publication during the request does not deadlock (`-race`, timeout)
-- [ ] update `TestGetAttesterDutiesHeadSeedBounds` rows `clock_2_request_3`, `beyond_old_head_cap`
-- [ ] tests and lint
+- [x] red test with a real fork-choice store: head in H, clock in H+3, gate open, duties for H+3 -> 200 with committees of an independently advanced copy, pre-Fulu and Fulu (today 503)
+- [x] read head identity and gate inside the view, release it, then fill from `TargetBeaconCommittee({E, headRoot}, slot, idx, nil)` outside the view; errors -> 503
+- [x] tests: gate closed -> 503; E past the horizon -> 503 with warm and cold cache; empty validator list follows the same gate; dependent_root is the head root; a concurrent head publication during the request does not deadlock (`-race`, timeout)
+- [x] update `TestGetAttesterDutiesHeadSeedBounds` rows `clock_2_request_3`, `beyond_old_head_cap`
+- [x] tests and lint
 
 ### Task 8: Subnet from the target committee count
 **Files:**

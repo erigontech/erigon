@@ -25,6 +25,7 @@ import (
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
@@ -157,13 +158,17 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	expectedSlot := epoch * a.beaconChainCfg.SlotsPerEpoch
 	lowestAvailableSlot := a.forkchoiceStore.LowestAvailableSlot()
 	var dependentRoot common.Hash
-	var optimistic, useHistory bool
+	var servedHeadRoot common.Hash
+	var optimistic, useHistory, stallAdvance bool
+	var publicKeys map[uint64]common.Bytes48
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		headEpoch := state.Epoch(s)
-		if epoch > headEpoch+s.BeaconConfig().MinSeedLookahead+1 {
+		stallAdvance = epoch > headEpoch+s.BeaconConfig().MinSeedLookahead+1
+		if stallAdvance && !a.stallAdvanceAllowed(headSlot) {
 			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("attestation duties for epoch %d are not available while the head is in epoch %d", epoch, headEpoch))
 		}
+		servedHeadRoot = headRoot
 		optimistic = a.forkchoiceStore.IsRootOptimistic(headRoot)
 		useHistory = epoch < headEpoch && expectedSlot < lowestAvailableSlot
 		if useHistory {
@@ -176,6 +181,20 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		}
 		dependentRoot = root
 		if len(idxSet) == 0 {
+			return nil
+		}
+		if stallAdvance {
+			publicKeys = make(map[uint64]common.Bytes48, len(idxSet))
+			for idx := range idxSet {
+				if idx < 0 || idx >= s.ValidatorLength() {
+					continue
+				}
+				publicKey, err := s.ValidatorPublicKey(idx)
+				if err != nil {
+					return err
+				}
+				publicKeys[uint64(idx)] = publicKey
+			}
 			return nil
 		}
 		// get active validator indicies
@@ -211,6 +230,36 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if stallAdvance {
+		for currSlot := expectedSlot; currSlot < (epoch+1)*a.beaconChainCfg.SlotsPerEpoch; currSlot++ {
+			for committeeIndex := uint64(0); ; committeeIndex++ {
+				idxs, count, err := a.forkchoiceStore.TargetBeaconCommittee(
+					solid.Checkpoint{Epoch: epoch, Root: servedHeadRoot}, currSlot, committeeIndex, nil,
+				)
+				if err != nil {
+					return nil, beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err)
+				}
+				for position, validatorIndex := range idxs {
+					publicKey, ok := publicKeys[uint64(validatorIndex)]
+					if !ok {
+						continue
+					}
+					resp = append(resp, attesterDutyResponse{
+						Pubkey:                  publicKey,
+						ValidatorIndex:          uint64(validatorIndex),
+						CommitteeIndex:          committeeIndex,
+						CommitteeLength:         uint64(len(idxs)),
+						ValidatorCommitteeIndex: uint64(position),
+						CommitteesAtSlot:        count,
+						Slot:                    currSlot,
+					})
+				}
+				if committeeIndex+1 >= count {
+					break
+				}
+			}
+		}
 	}
 	if !useHistory {
 		return newBeaconResponse(resp).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
