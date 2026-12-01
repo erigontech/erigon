@@ -165,3 +165,38 @@ func TestFilterUpdateDoesNotWaitOnServerWithoutAcks(t *testing.T) {
 		srv.release <- struct{}{} // the fake server still holds the request
 	})
 }
+
+// stalledServer stops reading filter requests until resume is closed.
+type stalledServer struct {
+	gatedAckServer
+	resume chan struct{}
+}
+
+func (s stalledServer) SubscribeLogs(st grpc.BidiStreamingServer[remoteproto.LogsFilterRequest, remoteproto.SubscribeLogsReply]) error {
+	<-s.resume
+	for {
+		if _, err := st.Recv(); err != nil {
+			return err
+		}
+	}
+}
+
+func TestFilterUpdateEndsTheStreamWhenTheServerStopsReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := stalledServer{gatedAckServer: newGatedAckServer(), resume: make(chan struct{})}
+		defer close(srv.resume)
+		var requestor atomic.Value
+		streamErr := make(chan error, 1)
+		go func() {
+			streamErr <- NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(t.Context(), ignoreLogs, &requestor)
+		}()
+		synctest.Wait()
+		send := requestor.Load().(logsSend)
+		var err error
+		for err == nil {
+			err = send(&remoteproto.LogsFilterRequest{})
+		}
+		require.ErrorContains(t, err, "not sent within")
+		require.ErrorContains(t, <-streamErr, "not sent within", "the stream must end so the filters reconnect")
+	})
+}
