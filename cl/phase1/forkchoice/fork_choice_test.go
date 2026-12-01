@@ -617,6 +617,8 @@ func TestOnBlockWithoutFullValidationRejectsBadSlashingSignature(t *testing.T) {
 	err := store.OnBlock(t.Context(), block, false, false, false)
 	require.Error(t, err, "OnBlock imported a new block with an invalid proposer-slashing signature")
 	require.ErrorContains(t, err, "signature")
+	require.Equal(t, store.AnchorSlot(), store.HighestSeen())
+	require.Equal(t, store.AnchorRoot(), store.HighestSeenRoot())
 }
 
 // A VALID forkchoice update for an optimistic head means the EL validated the head and its ancestors.
