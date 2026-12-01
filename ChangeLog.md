@@ -87,12 +87,12 @@ on Sepolia as soon as you upgrade Caplin to 3.8.3.
   response, it bans peers that send more items than requested or an item above the size limit for
   its type (#27080) — by @AskAlexSharov, @Prudentdev-xyz, @lystopad. @tcp-raw reported the
   response-size issue
-- **Sync contributions.** Caplin accepts and relays a gossip sync committee contribution only after
-  its signatures are verified, and ignores another contribution of the same aggregator, slot and
-  subcommittee. The Beacon API answers `400` for a contribution that is missing or has aggregation
-  bits of the wrong length. Every peer has its own attestation gossip budget, and the per-peer
-  `beacon_block` limiter that could drop valid blocks is removed (pending backport #27102) — by
-  @lystopad. @DicksonWu654 reported the sync contribution signature issue
+- **Sync committee contributions and gossip.** Caplin checks each contribution's signatures before
+  accepting it for relay. It ignores further contributions from the same aggregator for the same
+  slot and subcommittee. The Beacon API returns `400` if a contribution is missing or its aggregation
+  bits have the wrong length. A slow event subscriber no longer stalls contribution validation.
+  Each peer has its own attestation gossip budget. Caplin removes the per-peer block gossip limit
+  that could drop valid blocks (#27102) — by @lystopad. @DicksonWu654 reported the signature issue
 - **Gloas gossip.** A block with an invalid proposer signature no longer marks its root as invalid,
   and payload envelopes and payload attestations for a block that failed validation are rejected
   (#25657) — by @domiwei
