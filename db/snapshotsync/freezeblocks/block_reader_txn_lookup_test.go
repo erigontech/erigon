@@ -91,7 +91,7 @@ func TestTxnLookupInFiles(t *testing.T) {
 		m.DB, 1, log.LvlInfo, log.New(), m.BlockReader, &snCfg, nil))
 	toBlockIdx, err := filepath.Glob(filepath.Join(m.Dirs.Snap, "*transactions-to-block.idx"))
 	require.NoError(t, err)
-	require.Empty(t, toBlockIdx)
+	require.NotEmpty(t, toBlockIdx)
 	require.NoError(t, m.BlockSnapshots.OpenFolder())
 
 	rwTx, err := m.DB.BeginRw(m.Ctx)

@@ -76,6 +76,21 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 	require.NoError(t, err)
 	err = idx.Build(t.Context())
 	require.NoError(t, err)
+	if name == snaptype2.Transactions.Enum() {
+		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+			KeyCount:   1,
+			BucketSize: 10,
+			TmpDir:     dir,
+			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name)),
+			LeafSize:   8,
+		}, logger)
+		require.NoError(t, err)
+		err = idx.AddKey([]byte{1}, 0)
+		require.NoError(t, err)
+		err = idx.Build(t.Context())
+		require.NoError(t, err)
+		defer idx.Close()
+	}
 }
 
 func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
@@ -1013,19 +1028,21 @@ func TestRemoveOverlaps(t *testing.T) {
 
 	list, err = snaptype.IdxFiles(s.Dir())
 	require.NoError(err)
-	require.Len(list, 45)
+	require.Len(list, 60)
 
 	// corner case: small header.seg was removed, but header.idx left as garbage. such garbage must be cleaned.
 	require.NoError(dir2.RemoveFile(filepath.Join(s.Dir(), list[15].Name())))
 
 	require.NoError(s.OpenSegments(snaptype2.BlockSnapshotTypes, true))
 	require.NoError(s.RemoveOverlaps(func(delFiles []string) error {
-		require.Len(delFiles, 59)
+		require.Len(delFiles, 69)
 		mustSeeFile(delFiles, "000000-000010-bodies.seg")
 		mustSeeFile(delFiles, "000000-000010-bodies.idx")
 		mustSeeFile(delFiles, "000000-000010-headers.seg")
 		mustSeeFile(delFiles, "000000-000010-transactions.seg")
 		mustSeeFile(delFiles, "000000-000010-transactions.seg")
+		mustSeeFile(delFiles, "000000-000010-transactions-to-block.idx")
+		mustSeeFile(delFiles, "000170-000180-transactions-to-block.idx")
 		require.False(filepath.IsAbs(delFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
 		return nil
 	}))
@@ -1044,7 +1061,7 @@ func TestRemoveOverlaps(t *testing.T) {
 
 	list, err = snaptype.IdxFiles(s.Dir())
 	require.NoError(err)
-	require.Len(list, 15)
+	require.Len(list, 20)
 }
 
 func TestRemoveOverlaps_CrossingTypeString(t *testing.T) {
@@ -1069,7 +1086,7 @@ func TestRemoveOverlaps_CrossingTypeString(t *testing.T) {
 
 	list, err = snaptype.IdxFiles(s.Dir())
 	require.NoError(err)
-	require.Equal(3, len(list))
+	require.Equal(4, len(list))
 
 	require.NoError(s.OpenSegments(snaptype2.BlockSnapshotTypes, true))
 	require.NoError(s.RemoveOverlaps(func(delList []string) error {
@@ -1083,7 +1100,54 @@ func TestRemoveOverlaps_CrossingTypeString(t *testing.T) {
 
 	list, err = snaptype.IdxFiles(s.Dir())
 	require.NoError(err)
-	require.Equal(3, len(list))
+	require.Equal(4, len(list))
+}
+
+func TestRemoveOverlapsKeepsSecondIdxTheSurvivorResolvesTo(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	from, to := uint64(0), uint64(500_000)
+
+	createTestSegmentFile(t, from, to, snaptype2.Enums.Transactions, dir, version.V1_0, logger)
+	createTestSegmentOnlyFile(t, from, to, snaptype2.Enums.Transactions, dir, version.V1_1, logger)
+	newIdx := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, from, to, snaptype2.Enums.Transactions.String()))
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount:   1,
+		BucketSize: 10,
+		TmpDir:     dir,
+		IndexFile:  newIdx,
+		LeafSize:   8,
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	idx.DisableFsync()
+	require.NoError(t, idx.AddKey([]byte{1}, 0))
+	require.NoError(t, idx.Build(t.Context()))
+
+	oldSeg := filepath.Join(dir, snaptype.SegmentFileName(version.V1_0, from, to, snaptype2.Enums.Transactions))
+	oldIdx := filepath.Join(dir, snaptype.IdxFileName(version.V1_0, from, to, snaptype2.Enums.Transactions.String()))
+	oldToBlock := filepath.Join(dir, snaptype.IdxFileName(version.V1_0, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Transactions}, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.NoError(t, s.RemoveOverlaps(nil))
+
+	require.NoFileExists(t, oldSeg)
+	require.NoFileExists(t, oldIdx, "superseded by the v1.1 index and held by no segment")
+	require.FileExists(t, newIdx, "the retired segment resolved its first slot to the survivor's index")
+	require.FileExists(t, oldToBlock, "the only match for the survivor's second slot")
+
+	var survivor *DirtySegment
+	s.WalkDirtySegments(snaptype2.Enums.Transactions, func(seg *DirtySegment) bool {
+		survivor = seg
+		return false
+	})
+	require.NotNil(t, survivor)
+	require.Equal(t, version.V1_1, survivor.Version())
+	require.True(t, survivor.IsIndexed())
+	require.Equal(t, oldToBlock, survivor.Index(snaptype2.Indexes.TxnHash2BlockNum).FilePath())
 }
 
 func TestRemoveOverlapsLeavesAnotherCollectionsIdxAlone(t *testing.T) {
@@ -1267,15 +1331,20 @@ func TestParseCompressedFileName(t *testing.T) {
 		"v1.0-accounts.24-28.ef":              &fstest.MapFile{},
 		"salt-blocks.txt":                     &fstest.MapFile{},
 
-		"preverified.toml":                                        &fstest.MapFile{},
-		"idx/v1-tracesto.40-44.ef":                                &fstest.MapFile{},
-		"v1.0-021700-021800-bodies.seg.torrent":                   &fstest.MapFile{},
-		"caplin/v1.0-021150-021200-BlockRoot.seg":                 &fstest.MapFile{},
-		"v1.0-accounts.0-128.bt.torrent":                          &fstest.MapFile{},
-		"v1.0-accounts.24-28.ef.torrent":                          &fstest.MapFile{},
-		"v1.0-accounts.24-28.ef.torrent.tmp.tmp.tmp":              &fstest.MapFile{},
-		"v1.0-070200-070300-bodies.seg.torrent4014494284":         &fstest.MapFile{},
-		"caplin/v1.1-013050-013100-ValidatorEffectiveBalance.seg": &fstest.MapFile{},
+		"v1.0-022695-022696-transactions-to-block.idx": &fstest.MapFile{},
+		"v1-022695-022696-transactions-to-block.idx":   &fstest.MapFile{},
+
+		"preverified.toml":                                                 &fstest.MapFile{},
+		"idx/v1-tracesto.40-44.ef":                                         &fstest.MapFile{},
+		"v1.0-021700-021800-bodies.seg.torrent":                            &fstest.MapFile{},
+		"caplin/v1.0-021150-021200-BlockRoot.seg":                          &fstest.MapFile{},
+		"v1.0-accounts.0-128.bt.torrent":                                   &fstest.MapFile{},
+		"v1.0-022695-022696-transactions-to-block.idx.torrent":             &fstest.MapFile{},
+		"v1.0-022695-022696-transactions-to-block.idx.tmp.tmp.torrent.tmp": &fstest.MapFile{},
+		"v1.0-accounts.24-28.ef.torrent":                                   &fstest.MapFile{},
+		"v1.0-accounts.24-28.ef.torrent.tmp.tmp.tmp":                       &fstest.MapFile{},
+		"v1.0-070200-070300-bodies.seg.torrent4014494284":                  &fstest.MapFile{},
+		"caplin/v1.1-013050-013100-ValidatorEffectiveBalance.seg":          &fstest.MapFile{},
 	}
 	stat := func(name string) string {
 		s, err := fs.Stat(name)
@@ -1330,6 +1399,34 @@ func TestParseCompressedFileName(t *testing.T) {
 	require.Equal("ValidatorEffectiveBalance", f.TypeString)
 	require.Equal("ValidatorEffectiveBalance", f.CaplinTypeString)
 	require.NotNil(f.Type)
+
+	f, e3, ok = snaptype.ParseFileName("", stat("v1.0-022695-022696-transactions-to-block.idx"))
+	require.True(ok)
+	require.False(e3)
+	require.Equal(f.TypeString, snaptype2.Indexes.TxnHash2BlockNum.Name)
+	require.Equal(22695000, int(f.From))
+	require.Equal(22696000, int(f.To))
+
+	f, e3, ok = snaptype.ParseFileName("", stat("v1.0-022695-022696-transactions-to-block.idx.torrent"))
+	require.True(ok)
+	require.False(e3)
+	require.Equal(f.TypeString, snaptype2.Indexes.TxnHash2BlockNum.Name)
+	require.Equal(22695000, int(f.From))
+	require.Equal(22696000, int(f.To))
+
+	f, e3, ok = snaptype.ParseFileName("", stat("v1.0-022695-022696-transactions-to-block.idx.tmp.tmp.torrent.tmp"))
+	require.True(ok)
+	require.False(e3)
+	require.Equal(f.TypeString, snaptype2.Indexes.TxnHash2BlockNum.Name)
+	require.Equal(22695000, int(f.From))
+	require.Equal(22696000, int(f.To))
+
+	f, e3, ok = snaptype.ParseFileName("", stat("v1-022695-022696-transactions-to-block.idx"))
+	require.True(ok)
+	require.False(e3)
+	require.Equal(f.TypeString, snaptype2.Indexes.TxnHash2BlockNum.Name)
+	require.Equal(22695000, int(f.From))
+	require.Equal(22696000, int(f.To))
 
 	f, e3, ok = snaptype.ParseFileName("", stat("v1.0-000001-000002-bodies.seg"))
 	require.True(ok)
@@ -1642,6 +1739,22 @@ func createTestIdxFile(t *testing.T, from, to uint64, name snaptype.Enum, dir st
 	require.NoError(t, err)
 	err = idx.Build(t.Context())
 	require.NoError(t, err)
+	if name == snaptype2.Transactions.Enum() {
+		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+			KeyCount:   1,
+			BucketSize: 10,
+			TmpDir:     dir,
+			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name)),
+			LeafSize:   8,
+		}, logger)
+		require.NoError(t, err)
+		defer idx.Close()
+		idx.DisableFsync()
+		err = idx.AddKey([]byte{1}, 0)
+		require.NoError(t, err)
+		err = idx.Build(t.Context())
+		require.NoError(t, err)
+	}
 }
 
 // Unindexed covering segment must not hide indexed subsegments. Once the covering
@@ -2090,6 +2203,7 @@ func TestMergeFailsWhenAReusedOutputIsMissingFromDisk(t *testing.T) {
 	}{
 		{"segment", snaptype2.Headers, -1, false},
 		{"index", snaptype2.Headers, 0, false},
+		{"second transactions index", snaptype2.Transactions, 1, false},
 		{"removed while the merge builds", snaptype2.Transactions, -1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2484,7 +2598,7 @@ func TestMergeSkippedTypeKeepsItsFilesAndStops(t *testing.T) {
 			for _, f := range append(merged, deleted...) {
 				require.Contains(t, filepath.Base(f), "transactions", f)
 			}
-			require.Len(t, deleted, 2*10) // 10 small transaction files: seg + idx
+			require.Len(t, deleted, 3*10) // 10 small transaction files: seg + 2 idx
 			for _, typ := range []snaptype.Type{snaptype2.Headers, snaptype2.Bodies} {
 				if hidden { // with doIndex=false a built output is unindexed, so alignment hides every type
 					require.Equal(t, []Range{NewRange(0, 200_000)}, visibleRanges(s, typ), typ.Name())

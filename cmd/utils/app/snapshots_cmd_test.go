@@ -1160,6 +1160,9 @@ func duWriteSegmentWord(t *testing.T, dir string, from, to uint64, typ snaptype.
 	require.NoError(t, c.AddWord(word))
 	require.NoError(t, c.Compress())
 	idxNames := []string{typ.String()}
+	if typ == snaptype2.Transactions.Enum() {
+		idxNames = append(idxNames, snaptype2.Indexes.TxnHash2BlockNum.Name)
+	}
 	for _, name := range idxNames {
 		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
 			KeyCount:   1,
@@ -1674,7 +1677,8 @@ func touchBlockSnap(t *testing.T, dirs datadir.Dirs, name string) string {
 }
 
 // Test_DeleteBlockSnaps covers the happy path end-to-end: only the latest
-// range is removed (incl. .torrent / partial .torrent<suffix> companions), older ranges and their torrents survive,
+// range is removed (incl. transactions-to-block.idx and .torrent / partial
+// .torrent<suffix> companions), older ranges and their torrents survive,
 // and .tmp artifacts in dirs.Snap are swept regardless.
 func Test_DeleteBlockSnaps(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
@@ -1684,6 +1688,7 @@ func Test_DeleteBlockSnaps(t *testing.T) {
 		"v1.0-000000-000500-headers.seg.torrent", // companion of an older range — must survive
 		"v1.0-000000-000500-bodies.seg",
 		"v1.0-000000-000500-transactions.seg",
+		"v1.0-000000-000500-transactions-to-block.idx",
 	}
 	rm := []string{
 		"v1.0-000500-001000-headers.seg",
@@ -1692,6 +1697,7 @@ func Test_DeleteBlockSnaps(t *testing.T) {
 		"v1.0-000500-001000-bodies.seg",
 		"v1.0-000500-001000-transactions.seg",
 		"v1.0-000500-001000-transactions.idx",
+		"v1.0-000500-001000-transactions-to-block.idx",
 		"v1.1-headers.0-500.seg.123456.tmp",     // unconditional sweep
 		"v1.0-000500-001000-bodies.seg.999.tmp", // unconditional sweep
 	}
@@ -1721,7 +1727,7 @@ func Test_DeleteBlockSnaps_DryRun(t *testing.T) {
 	files := []string{
 		"v1.0-000000-000500-headers.seg",
 		"v1.0-000500-001000-headers.seg",
-		"v1.0-000500-001000-transactions.idx",
+		"v1.0-000500-001000-transactions-to-block.idx",
 		"v1.0-000500-001000-headers.seg.torrent.bolt",
 		"v1.1-headers.0-500.seg.123456.tmp",
 	}

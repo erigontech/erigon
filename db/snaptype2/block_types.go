@@ -79,11 +79,13 @@ var Enums = struct {
 var Indexes = struct {
 	HeaderHash,
 	BodyHash,
-	TxnHash snaptype.Index
+	TxnHash,
+	TxnHash2BlockNum snaptype.Index
 }{
-	HeaderHash: snaptype.Index{Name: statecfg.HeadersIdx, Version: statecfg.Schema.HeadersBlock.FileVersion.AccessorIdx},
-	BodyHash:   snaptype.Index{Name: statecfg.BodiesIdx, Version: statecfg.Schema.BodiesBlock.FileVersion.AccessorIdx},
-	TxnHash:    snaptype.Index{Name: statecfg.TransactionsIdx, Version: statecfg.Schema.TransactionsBlock.FileVersion.AccessorIdx},
+	HeaderHash:       snaptype.Index{Name: statecfg.HeadersIdx, Version: statecfg.Schema.HeadersBlock.FileVersion.AccessorIdx},
+	BodyHash:         snaptype.Index{Name: statecfg.BodiesIdx, Version: statecfg.Schema.BodiesBlock.FileVersion.AccessorIdx},
+	TxnHash:          snaptype.Index{Name: statecfg.TransactionsIdx, Version: statecfg.Schema.TransactionsBlock.FileVersion.AccessorIdx},
+	TxnHash2BlockNum: snaptype.Index{Name: statecfg.TransactionsToBlockIdx, Version: statecfg.Schema.TxnHash2BlockNumBlock.FileVersion.AccessorIdx, Offset: 1},
 }
 
 var (
@@ -173,7 +175,7 @@ var (
 		statecfg.Transactions,
 		statecfg.Schema.TransactionsBlock.FileVersion.DataSeg,
 		nil,
-		[]snaptype.Index{Indexes.TxnHash},
+		[]snaptype.Index{Indexes.TxnHash, Indexes.TxnHash2BlockNum},
 		snaptype.IndexBuilderFunc(
 			func(ctx context.Context, sn snaptype.FileInfo, salt uint32, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) (err error) {
 				defer func() {
@@ -181,6 +183,7 @@ var (
 						err = fmt.Errorf("index panic: at=%s, %v, %s", sn.Name(), rec, dbg.Stack())
 					}
 				}()
+				firstBlockNum := sn.From
 				bodiesPathPattern, err := version.ReplaceVersionWithMask(sn.As(Bodies).Path)
 				if err != nil {
 					return fmt.Errorf("can't replace path with mask %s for indexing in bodies: %w", sn.As(Bodies).Path, err)
@@ -242,15 +245,40 @@ var (
 				}
 				defer txnHashIdx.Close()
 
+				txnHash2BlockNumIdx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+					KeyCount:   d.Count(),
+					Enums:      false,
+					BucketSize: recsplit.DefaultBucketSize,
+					LeafSize:   recsplit.DefaultLeafSize,
+					TmpDir:     tmpDir,
+					IndexFile: filepath.Join(sn.Dir(),
+						sn.Type.IdxFileName(Indexes.TxnHash2BlockNum.Version.Current,
+							sn.From, sn.To, Indexes.TxnHash2BlockNum)),
+					BaseDataID: firstBlockNum,
+				}, logger)
+				if err != nil {
+					return err
+				}
+				defer txnHash2BlockNumIdx.Close()
 				txnHashIdx.LogLvl(log.LvlDebug)
+				txnHash2BlockNumIdx.LogLvl(log.LvlDebug)
 
-				word := make([]byte, 0, 4096)
+				bodyBuf, word := make([]byte, 0, 4096), make([]byte, 0, 4096)
+
 				defer d.MadvSequential().DisableReadAhead()
+				defer bodiesSegment.MadvSequential().DisableReadAhead()
 
 				for {
 					txnHashIdx.SetProgress(p)
-					g := d.MakeGetter()
+					g, bodyGetter := d.MakeGetter(), bodiesSegment.MakeGetter()
 					var ti, offset, nextPos uint64
+					blockNum := firstBlockNum
+					body := &types.BodyOnlyTxn{}
+
+					bodyBuf, _ = bodyGetter.Next(bodyBuf[:0])
+					if err := body.DecodeRLPBytes(bodyBuf); err != nil {
+						return err
+					}
 
 					for g.HasNext() {
 						word, nextPos = g.Next(word[:0])
@@ -258,6 +286,20 @@ var (
 						case <-ctx.Done():
 							return ctx.Err()
 						default:
+						}
+
+						// TODO review this code, test pass with lhs+1 <= baseTxnID.U64()+ti
+						for body.BaseTxnID.LastSystemTx(body.TxCount) < baseTxnID.U64()+ti { // skip empty blocks; ti here is not transaction index in one block, but total transaction index counter
+							if !bodyGetter.HasNext() {
+								return errors.New("not enough bodies")
+							}
+
+							bodyBuf, _ = bodyGetter.Next(bodyBuf[:0])
+							if err := body.DecodeRLPBytes(bodyBuf); err != nil {
+								return err
+							}
+
+							blockNum++
 						}
 
 						firstTxByteAndlengthOfAddress := 21
@@ -268,12 +310,15 @@ var (
 						} else {
 							txn, err := types.DecodeTransaction(word[firstTxByteAndlengthOfAddress:])
 							if err != nil {
-								return fmt.Errorf("ParseTransaction: %w, i: %d", err, ti)
+								return fmt.Errorf("ParseTransaction: %w, blockNum: %d, i: %d", err, blockNum, ti)
 							}
 							txnHash = txn.Hash()
 						}
 
 						if err := txnHashIdx.AddKey(txnHash[:], offset); err != nil {
+							return err
+						}
+						if err := txnHash2BlockNumIdx.AddKey(txnHash[:], blockNum); err != nil {
 							return err
 						}
 
@@ -291,9 +336,25 @@ var (
 							if resetErr := txnHashIdx.ResetNextSalt(); resetErr != nil {
 								return resetErr
 							}
+							if resetErr := txnHash2BlockNumIdx.ResetNextSalt(); resetErr != nil {
+								return resetErr
+							}
 							continue
 						}
 						return fmt.Errorf("txnHashIdx: %w", err)
+					}
+					if err := txnHash2BlockNumIdx.Build(ctx); err != nil {
+						if errors.Is(err, recsplit.ErrCollision) {
+							logger.Warn("Building recsplit. Collision happened. It's ok. Restarting with another salt...", "err", err)
+							if resetErr := txnHashIdx.ResetNextSalt(); resetErr != nil {
+								return resetErr
+							}
+							if resetErr := txnHash2BlockNumIdx.ResetNextSalt(); resetErr != nil {
+								return resetErr
+							}
+							continue
+						}
+						return fmt.Errorf("txnHash2BlockNumIdx: %w", err)
 					}
 
 					return nil

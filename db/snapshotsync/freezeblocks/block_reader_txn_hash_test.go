@@ -67,23 +67,25 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 	for g, pos := d.MakeGetter(), uint64(0); g.HasNext(); pos, _ = g.Skip() {
 		offsets = append(offsets, pos)
 	}
-	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
-		KeyCount:   len(txns),
-		BucketSize: 10,
-		TmpDir:     dir,
-		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash.Name)),
-		LeafSize:   8,
-		Enums:      true,
-		BaseDataID: baseTxnID,
-	}, logger)
-	require.NoError(t, err)
-	defer idx.Close()
-	idx.DisableFsync()
-	for i, txn := range txns {
-		hash := txn.Hash()
-		require.NoError(t, idx.AddKey(hash[:], offsets[i]))
+	for _, idxName := range []string{snaptype2.Indexes.TxnHash.Name, snaptype2.Indexes.TxnHash2BlockNum.Name} {
+		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+			KeyCount:   len(txns),
+			BucketSize: 10,
+			TmpDir:     dir,
+			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, idxName)),
+			LeafSize:   8,
+			Enums:      true,
+			BaseDataID: baseTxnID,
+		}, logger)
+		require.NoError(t, err)
+		idx.DisableFsync()
+		for i, txn := range txns {
+			hash := txn.Hash()
+			require.NoError(t, idx.AddKey(hash[:], offsets[i]))
+		}
+		require.NoError(t, idx.Build(t.Context()))
+		idx.Close()
 	}
-	require.NoError(t, idx.Build(t.Context()))
 }
 
 // createTestBodySegment writes a bodies file for blocks [from, to) whose txns start at baseTxnID:
