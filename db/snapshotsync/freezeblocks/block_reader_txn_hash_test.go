@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -96,8 +97,8 @@ func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snapty
 	c.DisableFsync()
 	blocks := to - from
 	for blockNum := from; blockNum < to; blockNum++ {
-		body, err := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCounts[blockNum]})
-		require.NoError(t, err)
+		body, encodeErr := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCounts[blockNum]})
+		require.NoError(t, encodeErr)
 		require.NoError(t, c.AddWord(body))
 		baseTxnID += uint64(txCounts[blockNum])
 	}
@@ -328,23 +329,24 @@ func TestTxnLookupInFilesConcurrentAtCacheEdges(t *testing.T) {
 	require.NoError(t, snapshots.OpenFolder())
 	blockReader := NewBlockReader(snapshots)
 	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			tx, err := db.BeginTemporalRo(t.Context())
-			require.NoError(t, err)
+			if !assert.NoError(t, err) {
+				return
+			}
 			defer tx.Rollback()
-			for rep := 0; rep < 20; rep++ {
+			for range 20 {
 				for i, txn := range txns {
 					blockNum, txNum, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
-					require.NoError(t, err)
-					require.True(t, ok)
-					require.Equal(t, uint64(i), txNum)
-					require.Equal(t, blocks[i], blockNum, "txn %d", i)
+					if !assert.NoError(t, err) || !assert.True(t, ok) {
+						return
+					}
+					assert.Equal(t, uint64(i), txNum)
+					assert.Equal(t, blocks[i], blockNum, "txn %d", i)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

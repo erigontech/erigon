@@ -73,8 +73,8 @@ func TestTxnLookupInFiles(t *testing.T) {
 				break
 			}
 			for _, txn := range block.Transactions() {
-				blockNum, txNum, err := rawdb.ReadTxLookupEntry(tx, txn.Hash())
-				require.NoError(t, err)
+				blockNum, txNum, lookupErr := rawdb.ReadTxLookupEntry(tx, txn.Hash())
+				require.NoError(t, lookupErr)
 				require.NotNil(t, blockNum)
 				require.Equal(t, block.NumberU64(), *blockNum)
 				want[txn.Hash()] = location{*blockNum, *txNum}
@@ -104,8 +104,8 @@ func TestTxnLookupInFiles(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 	for hash, loc := range want {
-		blockNum, txNum, ok, err := m.BlockReader.TxnLookup(m.Ctx, tx, hash)
-		require.NoError(t, err)
+		blockNum, txNum, ok, lookupErr := m.BlockReader.TxnLookup(m.Ctx, tx, hash)
+		require.NoError(t, lookupErr)
 		require.True(t, ok, "txn %x", hash)
 		require.Equal(t, loc, location{blockNum, txNum}, "txn %x", hash)
 	}
