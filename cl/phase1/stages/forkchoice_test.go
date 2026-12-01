@@ -18,8 +18,8 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
-	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -1047,7 +1047,7 @@ func TestUpdateCanonicalChainReportsAReorgWhenTheEventCannotBeBuilt(t *testing.T
 
 			require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
 				faultyTx := failingStateRootReadTx{RwTx: tx, root: failingRoot, err: errors.New("state root read failed")}
-				forkSlot, reorged, err := updateCanonicalChainInTheDatabase(faultyTx, f.headSlot, f.headRoot, f.cfg)
+				forkSlot, reorged, err := updateCanonicalChainInTheDatabase(faultyTx, f.headSlot, forkchoice.ForkChoiceNode{Root: f.headRoot}, f.cfg)
 				require.NoError(t, err)
 				require.True(t, reorged)
 				require.Equal(t, f.forkSlot, forkSlot)
@@ -1328,7 +1328,7 @@ func drainReorgEvent(t *testing.T, tx kv.RwTx, headSlot uint64, headRoot common.
 		beaconCfg: &clparams.MainnetBeaconConfig,
 	}
 
-	_, _, err := updateCanonicalChainInTheDatabase(tx, headSlot, headRoot, cfg)
+	_, _, err := updateCanonicalChainInTheDatabase(tx, headSlot, forkchoice.ForkChoiceNode{Root: headRoot}, cfg)
 	require.NoError(t, err)
 
 	for {

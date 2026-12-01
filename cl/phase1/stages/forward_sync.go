@@ -23,7 +23,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/protocol/misc"
 )
 
 // ErrForwardSyncStale is returned when forward sync makes no progress for an extended period.
@@ -443,7 +442,8 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 	if cfg.forkChoice.IsEnvelopeRejected(anchorRoot) {
 		return fmt.Errorf("%w: anchor envelope previously rejected", forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	}
-	if cfg.forkChoice.IsBlockInvalid(anchorRoot) {
+	status, _ := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(anchorRoot)
+	if status == execution_client.PayloadStatusInvalidated || cfg.forkChoice.IsBlockInvalid(anchorRoot) {
 		return fmt.Errorf("%w: anchor execution payload previously invalidated", forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	}
 	anchorHeader, ok := cfg.forkChoice.GetHeader(anchorRoot)
@@ -520,10 +520,9 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 		return fmt.Errorf("invalid anchor envelope: %w", err)
 	}
 
-	// Use StoreAnchorEnvelope instead of OnExecutionPayload because the checkpoint
-	// sync state already incorporates the envelope's effects.
-	// We only need to persist the envelope to disk so forward sync can resolve parent
-	// execution payloads for subsequent blocks.
+	// Ordinary envelope import needs the block body. Checking the envelope against the
+	// checkpoint state's bid lets us store it for children that build on the anchor
+	// payload, even when the EL has yet to validate it.
 	if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
 		return fmt.Errorf("failed to store anchor envelope: %w", err)
 	}
@@ -538,7 +537,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 
 func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) error {
 	if !canValidateGloasPayloads(cfg) {
-		return nil // StoreAnchorEnvelope recorded NotValidated
+		return nil
 	}
 	status, err := validateAnchorPayloadWithEL(ctx, cfg, bid, env)
 	if errors.Is(err, forkchoice.ErrPayloadValidationInterrupted) {
@@ -547,13 +546,11 @@ func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anc
 	if err != nil {
 		log.Warn("[Caplin] Anchor envelope EL validation failed", "anchorRoot", anchorRoot, "status", status, "err", err)
 	}
-	status, recorded := cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(
-		anchorRoot,
-		env.Message.Payload.BlockHash,
-		status,
-		env.Message.Payload.GasLimit,
-	)
+	status, recorded := cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, status, err)
 	if !recorded {
+		if cfg.forkChoice.IsEnvelopeRejected(anchorRoot) {
+			return fmt.Errorf("anchor envelope rejected: %w", errors.Join(forkchoice.ErrInvalidExecutionPayloadEnvelope, err))
+		}
 		return nil
 	}
 	if status == execution_client.PayloadStatusInvalidated {
@@ -562,49 +559,18 @@ func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anc
 	return nil
 }
 
-type anchorEnvelopeValidation uint8
-
-const (
-	anchorEnvelopeUnauthenticated anchorEnvelopeValidation = iota
-	anchorEnvelopePendingExecution
-	anchorEnvelopeBlobMismatch
-	anchorEnvelopeInvalidPayload
-)
-
 func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconState, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
-	result, err := validateAnchorEnvelope(cfg.beaconCfg, anchorState, anchorRoot, bid, env)
-	switch result {
-	case anchorEnvelopeBlobMismatch:
-		cfg.forkChoice.RejectEnvelope(anchorRoot)
-	case anchorEnvelopeInvalidPayload:
-		cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(
-			anchorRoot,
-			env.Message.Payload.BlockHash,
-			execution_client.PayloadStatusInvalidated,
-			env.Message.Payload.GasLimit,
-		)
-	case anchorEnvelopeUnauthenticated, anchorEnvelopePendingExecution:
+	if err := cltypes.ValidateGloasEnvelopeAgainstBid(cfg.beaconCfg, anchorRoot, bid, env); err != nil {
 		return false, err
-	default:
-		panic("unexpected anchor envelope validation result")
 	}
-	return true, fmt.Errorf("%w: anchor payload validation failed: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
-}
-
-func validateAnchorEnvelope(beaconCfg *clparams.BeaconChainConfig, anchorState *state.CachingBeaconState, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) (anchorEnvelopeValidation, error) {
-	if err := cltypes.ValidateGloasEnvelopeAgainstBid(beaconCfg, anchorRoot, bid, env); err != nil {
-		return anchorEnvelopeUnauthenticated, err
-	}
-	if err := verifyAnchorEnvelopeSignature(beaconCfg, anchorState, env, bid.Slot); err != nil {
-		return anchorEnvelopeUnauthenticated, err
+	if err := verifyAnchorEnvelopeSignature(cfg.beaconCfg, anchorState, env, bid.Slot); err != nil {
+		return false, err
 	}
 	if err := forkchoice.ValidatePayloadBlobHashes(env.Message.Payload, bid.VersionedHashes()); err != nil {
-		if errors.Is(err, misc.ErrMismatchBlobHashes) {
-			return anchorEnvelopeBlobMismatch, err
-		}
-		return anchorEnvelopeInvalidPayload, err
+		cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, execution_client.PayloadStatusInvalidated, err)
+		return true, fmt.Errorf("%w: anchor payload validation failed: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
-	return anchorEnvelopePendingExecution, nil
+	return false, nil
 }
 
 func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchorState *state.CachingBeaconState, env *cltypes.SignedExecutionPayloadEnvelope, slot uint64) error {

@@ -32,10 +32,9 @@ func (g *queuedPruneForkGraph) WithRetainedBlock(root common.Hash, fn func(func(
 	return true
 }
 
-func TestMarkPayloadStatusAndGasLimitIfRetained(t *testing.T) {
+func TestRecordGloasPayloadResultCachesGasLimitForRetainedBlock(t *testing.T) {
 	root := common.HexToHash("0x1234")
-	executionHash := common.HexToHash("0xabcd")
-	gasLimit := uint64(36_000_000)
+	payload := &cltypes.Eth1Block{BlockHash: common.HexToHash("0xabcd"), GasLimit: 36_000_000}
 
 	for _, test := range []struct {
 		name     string
@@ -52,21 +51,16 @@ func TestMarkPayloadStatusAndGasLimitIfRetained(t *testing.T) {
 				executionPayloadGasLimit: cache,
 			}
 
-			status, retained := f.MarkPayloadStatusAndGasLimitIfRetained(
-				root,
-				executionHash,
-				execution_client.PayloadStatusNotValidated,
-				gasLimit,
-			)
+			status, retained := f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
 
 			require.Equal(t, test.retained, retained)
 			if test.retained {
 				require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusNotValidated), status)
-				got, ok := f.GetExecutionPayloadGasLimit(executionHash)
+				got, ok := f.GetExecutionPayloadGasLimit(payload.BlockHash)
 				require.True(t, ok)
-				require.Equal(t, gasLimit, got)
+				require.Equal(t, payload.GasLimit, got)
 			} else {
-				_, ok := f.GetExecutionPayloadGasLimit(executionHash)
+				_, ok := f.GetExecutionPayloadGasLimit(payload.BlockHash)
 				require.False(t, ok)
 			}
 		})
@@ -92,7 +86,7 @@ func TestInvalidPayloadStatusDoesNotNestRetainedBlockGuard(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		f.MarkPayloadStatusAndGasLimitIfRetained(primaryRoot, executionHash, execution_client.PayloadStatusInvalidated, 36_000_000)
+		f.RecordGloasPayloadResult(primaryRoot, &cltypes.Eth1Block{BlockHash: executionHash}, execution_client.PayloadStatusInvalidated, nil)
 	}()
 
 	<-graph.outerEntered
@@ -109,9 +103,10 @@ func TestStalePayloadRetryAfterPruneIsDropped(t *testing.T) {
 	retained := false
 	accepted := map[common.Hash]bool{}
 	f := &ForkChoiceStore{forkGraph: payloadVoteForkGraph{hasEnvelope: true, retained: &retained, acceptedPayloads: accepted}}
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
+	payload := &cltypes.Eth1Block{BlockHash: common.HexToHash("0xabcd"), GasLimit: 36_000_000}
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root, Payload: payload}}
 
-	_, applied := f.MarkPayloadStatusAndGasLimitIfRetained(root, common.HexToHash("0xabcd"), execution_client.PayloadStatusNotValidated, 36_000_000)
+	_, applied := f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
 	require.False(t, applied)
 	require.Empty(t, accepted)
 	f.RequeuePendingELPayload(PendingELPayload{Block: &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 1}}, Envelope: envelope})
