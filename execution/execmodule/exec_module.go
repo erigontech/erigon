@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -692,7 +693,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	// Do NOT UpdateTxn on e.currentContext.BlockOverlay() here — that would
 	// reassign its backing db to our soon-to-be-rolled-back roTx and leave
 	// e.currentContext in an inconsistent state for UpdateForkChoice.
-	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
+	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil && !e.shareOverlay(doms) {
 		if err := e.currentContext.BlockOverlay().Flush(ctx, tx); err != nil {
 			doms.Close()
 			return ValidationResult{}, fmt.Errorf("ValidateChain: flush overlay to validation tx: %w", err)
@@ -1123,4 +1124,25 @@ func (e *ExecModule) HasBlock(ctx context.Context, blockHash *common.Hash, _ *ui
 		return false, err
 	}
 	return has, nil
+}
+
+// persistView shares the InsertBlocks overlay into the validation overlay instead of copying it (stub, measurement only).
+var persistView = dbg.EnvBool("PERSIST_EXEC", false)
+
+var shareHits, shareMisses atomic.Uint64
+
+func (e *ExecModule) shareOverlay(doms *execctx.SharedDomains) bool {
+	if !persistView {
+		return false
+	}
+	ok := e.currentContext.BlockOverlay().ShareInto(doms.BlockOverlay())
+	if ok {
+		shareHits.Add(1)
+	} else {
+		shareMisses.Add(1)
+	}
+	if n := shareHits.Load() + shareMisses.Load(); n%500 == 1 {
+		e.logger.Info("[persist-view] overlay share", "hits", shareHits.Load(), "misses", shareMisses.Load())
+	}
+	return ok
 }
