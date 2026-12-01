@@ -305,19 +305,22 @@ func TestBlockBuilderWindowUsesPartialWarmup(t *testing.T) {
 
 	for _, test := range []struct {
 		name      string
+		version   clparams.StateVersion
 		warmup    time.Duration
 		firstPoll time.Duration
+		pollUntil time.Duration
 	}{
 		// Work before production moves the first poll earlier by the same time, once that is earlier
 		// than the unprepared collection point.
-		{"advances the first poll", 1800 * time.Millisecond, 1_099_250 * time.Microsecond},
+		{"pre-gloas advances the first poll", clparams.ElectraVersion, 1800 * time.Millisecond, 1_099_250 * time.Microsecond, 2_999_250 * time.Microsecond},
 		// A shorter warmup is first polled at the unprepared collection point, like an unprepared payload.
-		{"polls no later than unprepared", time.Second, 1233 * time.Millisecond},
+		{"pre-gloas polls no later than unprepared", clparams.ElectraVersion, time.Second, 1233 * time.Millisecond, 2_999_250 * time.Microsecond},
+		{"gloas polls no later than unprepared", clparams.GloasVersion, 500 * time.Millisecond, 900 * time.Millisecond, 2250 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, test.warmup)
+			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, test.version, test.warmup)
 			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
-			require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
 		})
 	}
 }
@@ -3766,7 +3769,7 @@ func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 		firstPoll time.Duration
 		pollUntil time.Duration
 	}{
-		{"pre-gloas after the unprepared collection point", clparams.ElectraVersion, time.Second, 1400 * time.Millisecond, 1500 * time.Millisecond},
+		{"pre-gloas minimum build time ends after the unprepared collection point", clparams.ElectraVersion, time.Second, 1400 * time.Millisecond, 1500 * time.Millisecond},
 		{"pre-gloas capped at the prepared collection point", clparams.ElectraVersion, 2700 * time.Millisecond, 2_899_250 * time.Microsecond, 2_999_250 * time.Microsecond},
 		{"gloas after the unprepared collection point", clparams.GloasVersion, 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
 		{"gloas capped at the prepared collection point", clparams.GloasVersion, 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
@@ -3777,19 +3780,4 @@ func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
 		})
 	}
-}
-
-func TestBlockBuilderWindowShortGloasWarmupPollsNoLaterThanUnprepared(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.GloasVersion, 500*time.Millisecond)
-
-	require.Equal(t, slotStart.Add(900*time.Millisecond), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2250*time.Millisecond), window.pollUntil)
 }

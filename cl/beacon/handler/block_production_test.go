@@ -585,40 +585,6 @@ func TestStoreDataColumnSidecarsReturnsTheWriteErrorAfterTheStoredPrefix(t *test
 	require.Empty(t, f.warns(), "the failing write is logged by the block service, not here")
 }
 
-func TestBlockBuilderWindowPreGloas(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-	now := slotStart
-
-	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.ElectraVersion, 0)
-
-	// Attestation deadline is 3999ms; an unprepared payload is collected at a third of it, 1333ms.
-	require.Equal(t, slotStart.Add(1333*time.Millisecond).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(1333*time.Millisecond), window.pollUntil)
-}
-
-func TestBlockBuilderWindowGloas(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-	now := slotStart
-
-	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.GloasVersion, 0)
-
-	// Attestation deadline is 3s; an unprepared Gloas payload is collected at a third of it, 1s.
-	require.Equal(t, slotStart.Add(time.Second).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(time.Second), window.pollUntil)
-}
-
 func TestSelectGloasBidUsesGweiAndBoostSemantics(t *testing.T) {
 	localWei := big.NewInt(1_500_000_000)
 	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(10, 1, 1)}

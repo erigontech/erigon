@@ -115,6 +115,8 @@ const (
 // produced block still reaches attesters in time to earn the proposer boost.
 const payloadPublicationDivisor = 4
 
+// An unprepared payload is collected by attestationDeadline/unpreparedPayloadCollectionDivisor, which
+// leaves two thirds of the attestation window for block processing, signing, and gossip.
 const unpreparedPayloadCollectionDivisor = 3
 
 const minimumPayloadBuildTime = 500 * time.Millisecond
@@ -374,12 +376,6 @@ func preparedGrabOffset(due time.Duration) time.Duration {
 	return due - payloadPublicationMargin(due)
 }
 
-// The unprepared collection target leaves two thirds of the attestation window for block
-// processing, signing, and gossip.
-func unpreparedGrabOffset(due time.Duration) time.Duration {
-	return due / unpreparedPayloadCollectionDivisor
-}
-
 func payloadPublicationMargin(due time.Duration) time.Duration {
 	return due / payloadPublicationDivisor
 }
@@ -394,13 +390,14 @@ func maximumPreparedAdvance(cfg *clparams.BeaconChainConfig, stateVersion clpara
 
 // computeBlockBuilderWindow returns when to first poll for the assembled payload and when to stop,
 // reserving a publication margin before the attestation deadline. Work completed before production
-// advances the first poll by the same duration, up to the prepared collection point.
+// moves the first poll that much before the prepared collection point, up to the advance cap, when that is
+// earlier than the unprepared first poll.
 func computeBlockBuilderWindow(now, slotStart time.Time, cfg *clparams.BeaconChainConfig, stateVersion clparams.StateVersion, warmup time.Duration) blockBuilderWindow {
 	due := attestationDue(cfg, stateVersion)
 	preparedBy := slotStart.Add(preparedGrabOffset(due))
 	// A builder started after the unprepared collection point still gets a minimum build time, but
 	// is never collected later than the prepared collection point.
-	grabBy := slotStart.Add(unpreparedGrabOffset(due))
+	grabBy := slotStart.Add(due / unpreparedPayloadCollectionDivisor)
 	if lateGrab := now.Add(minimumPayloadBuildTime); lateGrab.After(grabBy) {
 		grabBy = lateGrab
 		if grabBy.After(preparedBy) {
@@ -1917,7 +1914,6 @@ func (a *ApiHandler) produceBeaconBody(
 		attrs := a.payloadBuildAttributes(
 			baseState, blockRoot, targetSlot, feeRecipient, withdrawals, &slotNumber, targetGasLimit, stateVersion,
 		)
-		builderStartedAt := time.Now()
 		idBytes, err := a.engine.ForkChoiceUpdate(
 			ctx,
 			finalizedHash,
@@ -1935,6 +1931,9 @@ func (a *ApiHandler) produceBeaconBody(
 			executionErr = errors.New("produceBeaconBody: forkchoice update returned no payload ID (EL may be syncing)")
 			return
 		}
+		// The builder starts building once the forkchoice update returns, so a slow update must not
+		// use up its build time.
+		builderStartedAt := time.Now()
 		slotStart := a.ethClock.GetSlotTime(targetSlot)
 		warmup, preparedHead, preparedIDMismatch := a.preparedPayload.warmupAndMismatch(targetSlot, idBytes, builderStartedAt)
 		if preparedIDMismatch {
