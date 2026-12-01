@@ -1,3 +1,62 @@
+# Erigon v3.8.3 — Watery Whiskers — TBD
+
+### Glamsterdam on Hoodi
+
+**Upgrade Hoodi nodes to Erigon 3.8.3 before 15 December 2026 at 19:12:24 UTC.** If you use an
+external consensus client, upgrade it to a release that supports the same Hoodi activation.
+
+At epoch `143616` (slot `4595712`, timestamp `1797361944`), Amsterdam enables block-level access
+lists on the execution layer and Gloas introduces enshrined proposer-builder separation on the
+consensus layer. From that slot, Caplin's default gas-limit target for block proposals is
+**200 million** (#26968) — by @yperbasis.
+[Hoodi network schedule](https://github.com/eth-clients/hoodi/pull/35)
+
+- **Validator clients.** From the first Gloas slot, Caplin requires
+  `POST /eth/v4/validator/blocks/{slot}` for block production. Upgrade validator clients that still
+  use `GET` before the fork (#26490) — by @domiwei
+- **Builder bids and payloads.** Caplin updates Gloas bid gossip and payload validation for
+  `consensus-specs` v1.7.0-beta.5. It checks gossiped payload envelopes against the signed bid and
+  drops votes for branches that depend on a rejected execution payload (#26951) — by @yperbasis
+- **Historical payloads.** Caplin can rebuild older canonical Gloas payload envelopes from retained
+  data and serve them to peers and Beacon API clients after finalization (#25437) — by @domiwei
+
+### Important fixes and improvements
+
+- **Chain head after a reorg.** The Engine API now honors a request to switch back to the previous
+  head while an earlier head update is being committed. Repeated fork-choice updates can return
+  `SYNCING` while execution is busy (#26441) — by @yperbasis
+- **Validator votes.** Caplin now verifies gossiped aggregate votes on nodes without validators.
+  This uses more CPU on those nodes and keeps their head from briefly returning to an orphaned block
+  after a reorg. The head-root endpoint waits for an in-progress block import so sync committee
+  signers can vote for the current block (#26713, #26787) — by @domiwei, @lystopad
+- **Gossip performance.** Caplin sends blocks and attestations ahead of queued blob and data column
+  sidecars. On a mainnet node subscribed to all gossip topics, batched signature verification used
+  0.17 CPU cores, down from 1.31 (#26569, #26406) — by @domiwei, @lystopad
+- **Parallel execution.** Erigon avoids retries caused by many senders transferring ETH to the same
+  recipient in one block (#25040) — by @AskAlexSharov
+- **Node stability.** Fixes crashes when merging overlapping block snapshots, when reading block
+  data during rejected-payload cleanup, and when the peer broadcast queue fills during a block-range
+  announcement (#26801, #26444, #26025) — by @AskAlexSharov, @yperbasis, @Prudentdev-xyz
+- **Trace RPC.** `trace_call` and `trace_callMany` now apply address-keyed state overrides passed
+  directly as their fourth and third arguments, respectively. Earlier versions silently ignored this
+  form (#26785) — by @lupin012
+- **Peer traffic.** Caplin checks peer request sizes and limits both the size and number of items in
+  a response. The transaction pool caps EIP-7702 authorization checks per incoming batch
+  (#27080, #26777) — by @AskAlexSharov, @lystopad, @yperbasis. @tcp-raw reported the response-size
+  issue.
+
+### Chain-specific changes
+
+- **Chiado.** Caplin uses the Gnosis limit of six pending partial withdrawals per sweep, fixing a
+  mismatch in expected withdrawals (#26002) — by @AskAlexSharov
+- **RIP-7560 chains.** On chains with `AllowAA` enabled, the corrected trie encoding changes the
+  receipts root for blocks containing type-5 receipts. Operators of these chains should coordinate
+  the upgrade (#27139) — by @yperbasis
+
+[Full Changelog](https://github.com/erigontech/erigon/compare/v3.8.2...v3.8.3)
+
+---
+
 # Erigon v3.8.2 — Watery Whiskers — 2026-11-19
 
 Erigon 3.8.2 fixes valid blocks rejected by parallel execution and commitment, speeds up block
