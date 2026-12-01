@@ -192,7 +192,7 @@ downloader torrent_cat /path/to.torrent
 
 downloader torrent_magnet /path/to.torrent
 
-downloader torrent_clean --datadir <datadir> # remote all .torrent files in datadir
+downloader torrent_clean --datadir <datadir> # remove .torrent files under snapshots except names starting with a dot
 ```
 
 ## Remote manifest verify

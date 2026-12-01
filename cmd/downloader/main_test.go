@@ -18,6 +18,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -62,6 +63,39 @@ func TestManifestReturnsSnapshotReadError(t *testing.T) {
 	require.NoError(t, os.WriteFile(dirs.SnapIdx, nil, 0o644))
 	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
 	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapIdx))
+}
+
+func TestManifestWithMetrics(t *testing.T) {
+	clearCommitmentV3Env(t)
+	if dataDir := os.Getenv("DOWNLOADER_TEST_METRICS_DATADIR"); dataDir != "" {
+		rootCmd.SetArgs([]string{"manifest", "--datadir", dataDir, "--chain", "mainnet", "--metrics", "--metrics.addr", "127.0.0.1", "--metrics.port", "0", "--log.dir.disable"})
+		require.NoError(t, rootCmd.ExecuteContext(t.Context()))
+		return
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestManifestWithMetrics$")
+	cmd.Env = append(os.Environ(), "DOWNLOADER_TEST_METRICS_DATADIR="+t.TempDir())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+}
+
+func TestTorrentCleanRemovesSnapshotTorrents(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.New(t.TempDir())
+	rootTorrent := filepath.Join(dirs.Snap, "a.torrent")
+	domainTorrent := filepath.Join(dirs.SnapDomain, "b.torrent")
+	hiddenTorrent := filepath.Join(dirs.SnapDomain, ".c.torrent")
+	domainFile := filepath.Join(dirs.SnapDomain, "d.kv")
+	for _, path := range []string{rootTorrent, domainTorrent, hiddenTorrent, domainFile} {
+		require.NoError(t, os.WriteFile(path, nil, 0o644))
+	}
+
+	rootCmd.SetArgs([]string{"torrent_clean", "--datadir", dirs.DataDir, "--log.dir.disable"})
+	require.NoError(t, rootCmd.ExecuteContext(t.Context()))
+	require.NoFileExists(t, rootTorrent)
+	require.NoFileExists(t, domainTorrent)
+	require.FileExists(t, hiddenTorrent)
+	require.FileExists(t, domainFile)
 }
 
 func TestCleanTorrentFilesReturnsWalkError(t *testing.T) {

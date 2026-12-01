@@ -421,7 +421,6 @@ var manifestCmd = &cobra.Command{
 	Use:     "manifest",
 	Example: "go run ./cmd/downloader manifest --datadir <your_datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		debug.SetupCobra(cmd, "downloader")
 		return manifest()
 	},
 }
@@ -485,7 +484,7 @@ var torrentCat = &cobra.Command{
 
 var torrentClean = &cobra.Command{
 	Use:     "torrent_clean",
-	Short:   "RemoveFile all .torrent files from datadir directory",
+	Short:   "Remove .torrent files under snapshots except names starting with a dot",
 	Example: "go run ./cmd/downloader torrent_clean --datadir=<datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return cleanTorrentFiles(datadir.New(cobraFlagValues.datadir), logger)
