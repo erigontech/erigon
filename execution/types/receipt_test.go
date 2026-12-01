@@ -578,8 +578,8 @@ func TestAccountAbstractionReceiptStaysUnencoded(t *testing.T) {
 	Receipts{r}.EncodeIndex(0, &buf)
 	require.Empty(t, buf.Bytes())
 
-	// The empty-leaf root main derives for the same receipt.
-	require.Equal(t, common.HexToHash("0x01d05430bbe453102aa0430967e6389b1083ce3e3c04b5653034be32d99e00b6"), DeriveSha(Receipts{r}))
+	// The root is Keccak-256 of 0xc482208080, the leaf RLP for index zero and an empty value.
+	require.Equal(t, common.HexToHash("0x1e03594df303045ca22e7d8f7ff4504ea2a9e1168864bf7b16ec37b79d9e2671"), DeriveSha(Receipts{r}))
 
 	stored, err := rlp.EncodeToBytes((*ReceiptForStorage)(r))
 	require.NoError(t, err)

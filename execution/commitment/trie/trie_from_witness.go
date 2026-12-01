@@ -17,23 +17,21 @@ func BuildTrieFromWitness(witness *Witness, trace bool) (*Trie, error) {
 			if trace {
 				fmt.Printf("LEAF ")
 			}
-			keyHex := op.Key
-			val := op.Value
-			if err := hb.leaf(len(op.Key), keyHex, rlp.RlpSerializableBytes(val)); err != nil {
+			if err := hb.leaf(op.Key, rlp.RlpSerializableBytes(op.Value), true); err != nil {
 				return nil, err
 			}
 		case *OperatorExtension:
 			if trace {
 				fmt.Printf("EXTENSION ")
 			}
-			if err := hb.extension(op.Key); err != nil {
+			if err := hb.extension(op.Key, true); err != nil {
 				return nil, err
 			}
 		case *OperatorBranch:
 			if trace {
 				fmt.Printf("BRANCH ")
 			}
-			if err := hb.branch(uint16(op.Mask)); err != nil {
+			if err := hb.branch(uint16(op.Mask), true); err != nil {
 				return nil, err
 			}
 		case *OperatorHash:
