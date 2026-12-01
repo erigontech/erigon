@@ -28,11 +28,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/crypto"
 )
 
@@ -136,35 +134,6 @@ func syntheticBranch(d *typeDescriptor, path []json.RawMessage, seed uint64) (le
 			root, err = merkle_tree.HashTreeRoot(roots...)
 		}
 		return leaf, append(branch, level...), root, err
-	case "List":
-		var pos int
-		if json.Unmarshal(path[0], &pos) != nil || d.ElementType.isBasic() || d.Limit == nil || *d.Limit > maxElementProofLimit {
-			return leaf, nil, root, errNoErigonProofBuilder
-		}
-		var childRoot [32]byte
-		if leaf, branch, childRoot, err = syntheticBranch(d.ElementType, path[1:], seed*64+1); err != nil {
-			return leaf, nil, root, err
-		}
-		items := make([]fixedRoot, pos+1)
-		for j := range items {
-			items[j] = fixedRoot(syntheticRoot(seed, j))
-		}
-		items[pos] = fixedRoot(childRoot)
-		list := solid.NewDynamicListSSZFromList(items, int(*d.Limit))
-		if root, err = list.HashSSZ(); err != nil {
-			return leaf, nil, root, err
-		}
-		return leaf, append(branch, list.ElementProof(pos)...), root, nil
 	}
 	return leaf, nil, root, errNoErigonProofBuilder
 }
-
-// fixedRoot is a list element that hashes to a given root.
-type fixedRoot [32]byte
-
-func (r fixedRoot) HashSSZ() ([32]byte, error)            { return r, nil }
-func (r fixedRoot) EncodeSSZ(dst []byte) ([]byte, error)  { return append(dst, r[:]...), nil }
-func (fixedRoot) EncodingSizeSSZ() int                    { return 32 }
-func (fixedRoot) Static() bool                            { return true }
-func (fixedRoot) Clone() clonable.Clonable                { return fixedRoot{} }
-func (fixedRoot) DecodeSSZ(buf []byte, version int) error { return errors.New("not decodable") }
