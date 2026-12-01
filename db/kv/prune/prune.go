@@ -195,7 +195,7 @@ type StartPos struct {
 // calls per key. A native loop cannot sleep between keys, so a throttled prune
 // takes the Go loops.
 type nativeDupsPruner interface {
-	PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error)
+	PruneDups(invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error)
 	Current() ([]byte, []byte, error)
 }
 
@@ -209,23 +209,20 @@ type nativeKeysPruner interface {
 const nativePruneBatch = 4096
 
 // valueNum tells how the values of a table carry the number that decides
-// pruning: a big-endian uint64 at offset, bit-inverted when invert is set. The
-// txNum of a value is that number times scale.
+// pruning: they start with a big-endian uint64, bit-inverted when invert is
+// set. The txNum of a value is that number times scale.
 type valueNum struct {
-	offset uint
 	invert bool
 	scale  uint64
 }
 
 // valueNumOf describes what the txNumGetter of TableScanningPrune reads from a
 // value. It returns nil when a native loop cannot do the same: the mode keeps
-// the number in the key, or the step size is 0.
+// the number in the key or not at the start of the value, or the step size is 0.
 func valueNumOf(mode StorageMode, stepSize uint64) *valueNum {
 	switch mode {
 	case PrefixValStorageMode, DefaultStorageMode:
 		return &valueNum{scale: 1}
-	case ValueOffset8StorageMode:
-		return &valueNum{offset: 8, scale: 1}
 	case StepValueStorageMode:
 		if stepSize == 0 {
 			return nil
@@ -267,7 +264,7 @@ func pruneKeysNative(ctx context.Context, cursor nativeKeysPruner, txTo uint64, 
 func pruneDupsNative(ctx context.Context, cursor nativeDupsPruner, num valueNum, txFrom, txTo uint64, stat *Stat, logProgress func()) ([]byte, error) {
 	lo, hi := ceilDiv(txFrom, num.scale), ceilDiv(txTo, num.scale)
 	for ctx.Err() == nil {
-		r, err := cursor.PruneDups(num.offset, num.invert, lo, hi, nativePruneBatch)
+		r, err := cursor.PruneDups(num.invert, lo, hi, nativePruneBatch)
 		if err != nil {
 			return nil, err
 		}

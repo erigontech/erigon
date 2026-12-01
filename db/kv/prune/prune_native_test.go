@@ -55,9 +55,9 @@ func (c *nativeSpy) called() {
 	}
 }
 
-func (c *nativeSpy) PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error) {
+func (c *nativeSpy) PruneDups(invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error) {
 	defer c.called()
-	return c.MdbxDupSortCursor.PruneDups(numOffset, invert, lo, hi, maxKeys)
+	return c.MdbxDupSortCursor.PruneDups(invert, lo, hi, maxKeys)
 }
 
 func (c *nativeSpy) PruneKeysBelow(hi, maxKeys uint64) (uint64, bool, error) {
@@ -102,12 +102,10 @@ type valuesMode struct {
 	encode       func(num uint64) []byte
 }
 
+// valuesModes are the modes that the native loop serves.
 var valuesModes = []valuesMode{
 	{"PrefixVal", prune.PrefixValStorageMode, 1, 1, 5, func(num uint64) []byte {
 		return append(binary.BigEndian.AppendUint64(nil, num), "payload"...)
-	}},
-	{"ValueOffset8", prune.ValueOffset8StorageMode, 1, 1, 5, func(num uint64) []byte {
-		return append(binary.BigEndian.AppendUint64([]byte("8 bytes "), num), "payload"...)
 	}},
 	{"StepValue", prune.StepValueStorageMode, 16, 10, 70, func(num uint64) []byte {
 		return encodeStepVal(num, []byte("payload"))
@@ -179,6 +177,23 @@ func TestDupSortPrune_NativeLoopResumesAfterCancel(t *testing.T) {
 			require.EqualValues(t, nativeTestKeys, stat.PruneCountValues+resumed.PruneCountValues)
 		})
 	}
+}
+
+// The native loop reads the number at the start of the value. A mode that keeps
+// it at another place takes the Go loop.
+func TestDupSortPrune_ValueOffset8TakesTheGoLoop(t *testing.T) {
+	mode := valuesMode{"ValueOffset8", prune.ValueOffset8StorageMode, 1, 1, 5, func(num uint64) []byte {
+		return append(binary.BigEndian.AppendUint64([]byte("8 bytes "), num), "payload"...)
+	}}
+	tx, cursor := openFilledTable(t, mode.fill)
+	spy := newNativeSpy(cursor, nil)
+	stat := mode.prune(t.Context(), t, spy, &prune.Stat{})
+
+	require.Zero(t, spy.calls)
+	require.Equal(t, prune.Done, stat.ValueProgress)
+	// Every four keys hold nine values, and four of these are in the range.
+	require.EqualValues(t, nativeTestKeys, stat.PruneCountValues)
+	require.Len(t, dumpDupSortTable(t, tx), nativeTestKeys/4*5)
 }
 
 func TestKeysPrune_NativeLoopMatchesGoLoop(t *testing.T) {
