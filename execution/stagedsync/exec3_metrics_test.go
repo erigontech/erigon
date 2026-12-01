@@ -2,6 +2,7 @@ package stagedsync
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -20,11 +21,11 @@ func TestProgressLogCompleteBuildsNoFieldsWhenInfoIsFiltered(t *testing.T) {
 	require.Zero(t, allocs)
 }
 
-func TestProgressLogCompleteIsDebugDuringForkValidation(t *testing.T) {
+func TestProgressLogCompleteIsTraceDuringForkValidation(t *testing.T) {
 	for _, tc := range []struct {
 		isForkValidation bool
 		want             log.Lvl
-	}{{true, log.LvlDebug}, {false, log.LvlInfo}} {
+	}{{true, log.LvlTrace}, {false, log.LvlInfo}} {
 		rec := &levelRecorder{}
 		logger := log.New()
 		logger.SetHandler(rec)
@@ -35,4 +36,21 @@ func TestProgressLogCompleteIsDebugDuringForkValidation(t *testing.T) {
 
 		require.Equal(t, []log.Lvl{tc.want}, rec.levels, "isForkValidation=%v", tc.isForkValidation)
 	}
+}
+
+func TestProgressLogLeavesOutZeroDiagnostics(t *testing.T) {
+	rec := &msgRecorder{}
+	logger := log.New()
+	logger.SetHandler(rec)
+	p := NewProgress(0, 0, 0, "test", logger)
+	extra := []any{"abort", "0", "tdur", time.Duration(0), "rd", "0,a=0,s=0,c=0", "invalid", "13", "buf", "0B/512.0MB"}
+
+	p.log("executed", " parallel", &txExecutor{}, nil, time.Second, 0, 0, 0, 0, 0, 0, 0, extra)
+
+	require.Len(t, rec.records, 1)
+	var keys []any
+	for i := 0; i < len(rec.records[0].Ctx); i += 2 {
+		keys = append(keys, rec.records[0].Ctx[i])
+	}
+	require.Equal(t, []any{"blk", "blks", "blk/s", "txs", "tx/s", "gas/s", "invalid", "buf", "alloc", "sys", "isForkValidation", "isApplyingBlocks"}, keys)
 }

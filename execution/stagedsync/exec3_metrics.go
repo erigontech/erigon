@@ -3,6 +3,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -795,8 +796,11 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"gas/s", common.PrettyCounter(gasSec),
 	}...)
 
-	if len(extraVals) > 0 {
-		vals = append(vals, extraVals...)
+	for i := 0; i+1 < len(extraVals); i += 2 {
+		// a diagnostic is zero when its text has no non-zero digit, e.g. "0s(0.00%),a=0s,s=0s,c=0s"
+		if extraVals[i] == "buf" || strings.ContainsAny(fmt.Sprint(extraVals[i+1]), "123456789") {
+			vals = append(vals, extraVals[i], extraVals[i+1])
+		}
 	}
 
 	if stepsInDb > 0 {
