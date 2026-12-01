@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 )
 
@@ -39,23 +38,9 @@ func VerifyDelegation(raw []byte, at time.Time, resolve LogResolver) (*ucan.Dele
 	if err != nil {
 		return nil, err
 	}
-	issuer, ok := scid.ParseDID(d.Issuer)
-	if !ok {
-		return nil, fmt.Errorf("delegation: issuer %s is not an identity this node can resolve", d.Issuer)
-	}
-	if resolve == nil {
-		return nil, fmt.Errorf("delegation from %s: no log resolver supplied", d.Issuer)
-	}
-	entries, err := resolve(issuer)
-	if err != nil {
-		return nil, fmt.Errorf("delegation from %s: resolve log: %w", d.Issuer, err)
-	}
-	state, err := scid.VerifyLog(entries)
+	state, err := resolveIdentity(d.Issuer, resolve)
 	if err != nil {
 		return nil, fmt.Errorf("delegation from %s: %w", d.Issuer, err)
-	}
-	if state.SCID != issuer {
-		return nil, fmt.Errorf("delegation from %s: resolved log does not identify it (got %s)", d.Issuer, state.SCID)
 	}
 	return ucan.Verify(raw, state.AuthoritiesAt(at), at)
 }

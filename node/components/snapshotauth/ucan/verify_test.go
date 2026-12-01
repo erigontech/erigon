@@ -137,11 +137,11 @@ func TestVerify_RefusesANonCanonicalEnvelope(t *testing.T) {
 	_, err = Verify(raw, [][]byte{pub}, issuedAt)
 	require.NoError(t, err)
 
-	_, err = Verify(withReorderedBody(t, raw), [][]byte{pub}, issuedAt)
+	_, err = Verify(withReorderedBody(t, raw, DelegationTag), [][]byte{pub}, issuedAt)
 	require.Error(t, err)
 }
 
-func withReorderedBody(t *testing.T, raw []byte) []byte {
+func withReorderedBody(t *testing.T, raw []byte, tag string) []byte {
 	t.Helper()
 	var outer []cbor.RawMessage
 	require.NoError(t, cbor.Unmarshal(raw, &outer))
@@ -150,14 +150,14 @@ func withReorderedBody(t *testing.T, raw []byte) []byte {
 
 	enc, err := deterministic()
 	require.NoError(t, err)
-	tagKey, err := enc.Marshal(DelegationTag)
+	tagKey, err := enc.Marshal(tag)
 	require.NoError(t, err)
 	headerKey, err := enc.Marshal("h")
 	require.NoError(t, err)
 
 	swapped := []byte{0xa2}
 	swapped = append(swapped, tagKey...)
-	swapped = append(swapped, body[DelegationTag]...)
+	swapped = append(swapped, body[tag]...)
 	swapped = append(swapped, headerKey...)
 	swapped = append(swapped, body["h"]...)
 
