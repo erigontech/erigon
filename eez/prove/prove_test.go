@@ -176,8 +176,12 @@ func plain(in []hexutil.Bytes) [][]byte {
 }
 
 func (f *fixture) window() *Window {
+	var hashes []common.Hash
+	for n := f.From; n <= f.To; n++ {
+		hashes = append(hashes, f.hashes[n][0])
+	}
 	return &Window{
-		RollupID: f.RollupID, Batch: f.batch, Anchor: f.anchor, From: f.From, To: f.To,
+		RollupID: f.RollupID, Batch: f.batch, Anchor: f.anchor, From: f.From, To: f.To, Hashes: hashes,
 		Block: func(_ context.Context, n uint64) (*types.Block, *Witness, error) {
 			return f.blocks[n], f.wit[n], nil
 		},
@@ -299,6 +303,11 @@ func (p *prover) ProveStream(s provepb.Prover_ProveStreamServer) error {
 			}
 		}
 		if err := s.Send(r); err != nil {
+			// The client ended the stream while requests sent ahead were
+			// answered.
+			p.mu.Lock()
+			p.aborted++
+			p.mu.Unlock()
 			return err
 		}
 		if done {
@@ -626,7 +635,7 @@ func TestProveWaitsForEachReply(t *testing.T) {
 	defer func(d time.Duration) { exchange = d }(exchange)
 	exchange = 200 * time.Millisecond
 	p := &prover{answer: f.proves, reply: func(i int, _ *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
-		if i == 2 {
+		if i >= 2 {
 			return nil, nil
 		}
 		return r, nil
@@ -688,6 +697,7 @@ func TestProveRefusesABrokenWindow(t *testing.T) {
 				w.Anchor = c.anchor
 			}
 			w.To -= c.short
+			w.Hashes = w.Hashes[:len(w.Hashes)-int(c.short)]
 			_, err := dial(t, serve(t, p), f).Prove(t.Context(), w)
 			require.Error(t, err)
 			if c.is != nil {
@@ -705,6 +715,8 @@ func TestProveRefusesABrokenWindow(t *testing.T) {
 	}
 }
 
+// TestProveByRetries: a retry after a transient refusal finalizes again on
+// the session the first attempt filled, sending no block again.
 func TestProveByRetries(t *testing.T) {
 	f := anchor402(t)
 	p := &prover{answer: func(call int) (*provepb.Proof, *provepb.Rejected, error) {
@@ -718,9 +730,11 @@ func TestProveByRetries(t *testing.T) {
 	require.Equal(t, f.proof, sig)
 	calls, frames := p.last()
 	require.Equal(t, 2, calls)
-	require.Len(t, frames, 2+int(f.To-f.From+1), "a retry sends the whole window again")
-	require.NotNil(t, frames[0].GetBegin(), "a retry begins a new session")
-	require.Empty(t, frames[0].SessionId)
+	require.Equal(t, 1, p.streams, "the rejection left the stream bound")
+	blocks := int(f.To - f.From + 1)
+	require.Len(t, frames, 3+blocks)
+	require.NotNil(t, frames[1+blocks].GetFinalize())
+	require.NotNil(t, frames[2+blocks].GetFinalize(), "the retry sends no block again")
 }
 
 // TestProveTakesAnEndAsAnOutage: a stream ending with no status before

@@ -15,7 +15,7 @@
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
 // Package prove asks a prover to attest a settlement window over
-// prove.v1.Prover/ProveStream, as a baseline session.
+// prove.v1.Prover/ProveStream, on a session it keeps across proofs.
 //
 // proto/prove.proto is copied unchanged from eez-association/eez-rollup0 at
 // 4e80655 (crates/eez-control-rpc/proto/prove.proto), MIT licensed; provepb
@@ -29,12 +29,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand/v2"
 	"net"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -88,6 +89,8 @@ type Window struct {
 	// Anchor is block From-1, the parent the batch settles from.
 	Anchor   *types.Header
 	From, To uint64
+	// Hashes are the hashes of blocks From..To.
+	Hashes []common.Hash
 	// L1Parent and Time are, for a live batch, the parent's hash and the
 	// timestamp of the L1 block it lands in, the terminal block's.
 	L1Parent common.Hash
@@ -99,12 +102,31 @@ type Window struct {
 	VKey common.Hash
 }
 
-// Client asks a prover for the attestation of a window.
+// Client asks a prover for the attestation of a window, on a session it
+// keeps across proofs while the prover retains it.
 type Client struct {
 	conn     *grpc.ClientConn
 	prover   provepb.ProverClient
 	attester common.Address
 	vkey     common.Hash
+	// Logger takes the session's events; nil leaves them to the root
+	// logger.
+	Logger log.Logger
+
+	// life is the streams' parent context, which Close ends.
+	life context.Context
+	stop context.CancelFunc
+	// lock serializes the requests of the session; a channel, so that a
+	// wait for it ends with the waiter's context.
+	lock     chan struct{}
+	priority priority
+	// endedAt is when the client last ended a stream.
+	endedAt atomic.Int64
+	// Guarded by lock. lockstep is set once the prover refused requests
+	// sent ahead.
+	sess     *retained
+	request  uint64
+	lockstep bool
 }
 
 // Dial returns a client of the prover at url, http://host:port or
@@ -129,7 +151,8 @@ func Dial(rawURL string, attester common.Address, vkey common.Hash) (*Client, er
 	if err != nil {
 		return nil, fmt.Errorf("prover %s: %w", target, err)
 	}
-	return &Client{conn: conn, prover: provepb.NewProverClient(conn), attester: attester, vkey: vkey}, nil
+	life, stop := context.WithCancel(context.Background())
+	return &Client{conn: conn, prover: provepb.NewProverClient(conn), attester: attester, vkey: vkey, life: life, stop: stop, lock: make(chan struct{}, 1)}, nil
 }
 
 // Target returns the host:port of a prover's URL, http://host:port or
@@ -152,18 +175,48 @@ func Target(rawURL string) (string, bool, error) {
 	return "", false, fmt.Errorf("prover url %s://%s: want http or https", u.Scheme, u.Host)
 }
 
-// Close releases the connection.
-func (c *Client) Close() error { return c.conn.Close() }
+// Close gives up the session and releases the connection.
+func (c *Client) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if c.acquire(ctx) == nil {
+		c.discard()
+		c.release()
+	}
+	c.stop()
+	return c.conn.Close()
+}
+
+func (c *Client) acquire(ctx context.Context) error {
+	select {
+	case c.lock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) release() { <-c.lock }
+
+func (c *Client) log() log.Logger {
+	if c.Logger != nil {
+		return c.Logger
+	}
+	return log.Root()
+}
 
 // Prove returns the attester's 65-byte signature over the public inputs hash
-// of w's batch, from one session: Begin at the anchor, each block validated
-// in turn, then Finalize over the window.
+// of w's batch, from the client's session: the blocks of w the session does
+// not hold yet, then Finalize over the window.
 func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if w.From == 0 || w.To < w.From {
 		return nil, fmt.Errorf("window %d..%d", w.From, w.To)
 	}
 	if w.Anchor == nil || w.Anchor.Number.Uint64() != w.From-1 {
 		return nil, fmt.Errorf("window %d..%d without block %d as its anchor", w.From, w.To, w.From-1)
+	}
+	if uint64(len(w.Hashes)) != w.To-w.From+1 {
+		return nil, fmt.Errorf("window %d..%d with %d block hashes", w.From, w.To, len(w.Hashes))
 	}
 	custom, err := protocol.SettlementCustomData(w.Batch.BlockNumber, w.Time, w.L1Parent)
 	if err != nil {
@@ -188,33 +241,13 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.conn.ResetConnectBackoff()
-	// Ending ctx aborts the stream, so the prover never takes a partial window.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stream, err := c.prover.ProveStream(ctx)
-	if err != nil {
-		return nil, err
+	start := time.Now()
+	defer c.priority.enter()()
+	if err := c.acquire(ctx); err != nil {
+		return nil, ended(ctx)
 	}
-	s := &session{ctx: ctx, stream: stream, cancel: cancel}
-	parent, root := w.Anchor.Hash(), w.Anchor.Root
-	if err := s.begin(w.RollupID, w.From-1, parent, root); err != nil {
-		return nil, err
-	}
-	for n := w.From; n <= w.To; n++ {
-		chunk, root, err := blockChunk(ctx, w, n, parent)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, status.FromContextError(ctx.Err()).Err()
-			}
-			return nil, fmt.Errorf("window block %d: %w", n, err)
-		}
-		if err := s.block(chunk, root); err != nil {
-			return nil, err
-		}
-		parent = common.BytesToHash(chunk.Hash)
-	}
-	proof, err := s.finalize(&provepb.Finalize{FromBlock: w.From, ToBlock: w.To, TerminalHash: parent[:], Settlement: settlement})
+	proof, sent, err := c.proveOnSession(ctx, w, settlement)
+	c.release()
 	if err != nil {
 		return nil, err
 	}
@@ -225,119 +258,14 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if got != want {
 		return nil, fmt.Errorf("%w: signed %x, the batch's public inputs hash is %x", ErrAttestation, got, want)
 	}
+	c.log().Info("[eez] prover attested the window", "event", "eez.prover_client.attested", "from", w.From, "to", w.To, "sent", sent, "elapsed", time.Since(start))
 	return proof.Proof, nil
 }
 
-// session is one stream's binding to the prover, request by request.
-type session struct {
-	// ctx is the request's, which cancel ends; the stream's own ends with
-	// the stream.
-	ctx     context.Context
-	stream  grpc.BidiStreamingClient[provepb.ClientFrame, provepb.ServerFrame]
-	cancel  context.CancelFunc
-	id      []byte
-	epoch   uint64
-	request uint64
-}
-
-// begin binds the session to its anchor.
-func (s *session) begin(rollupID, number uint64, hash, root common.Hash) error {
-	r, err := s.exchange(&provepb.ClientFrame{Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{RollupId: rollupID, AnchorNumber: number, AnchorHash: hash[:], AnchorStateRoot: root[:]}}})
-	if err != nil {
-		return err
-	}
-	ready := r.GetReady()
-	switch {
-	case ready == nil:
-		return fmt.Errorf("%w: Begin answered by %T", ErrReply, r.GetKind())
-	case len(r.SessionId) != 32 || r.Epoch == 0:
-		return fmt.Errorf("%w: session of %d-byte ID, epoch %d", ErrReply, len(r.SessionId), r.Epoch)
-	case ready.ValidatedThrough != number || !bytes.Equal(ready.ValidatedHash, hash[:]):
-		return fmt.Errorf("%w: ready at %d %x, not the anchor %d %x", ErrReply, ready.ValidatedThrough, ready.ValidatedHash, number, hash)
-	}
-	s.id, s.epoch = r.SessionId, r.Epoch
-	return nil
-}
-
-// block has the prover validate b, which leaves state root root.
-func (s *session) block(b *provepb.BlockWitness, root common.Hash) error {
-	r, err := s.exchange(&provepb.ClientFrame{Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: b}}})
-	if err != nil {
-		return err
-	}
-	v := r.GetValidated()
-	switch {
-	case v == nil:
-		return fmt.Errorf("%w: block %d answered by %T", ErrReply, b.Number, r.GetKind())
-	case v.Number != b.Number || !bytes.Equal(v.Hash, b.Hash) || !bytes.Equal(v.PostStateRoot, root[:]):
-		return fmt.Errorf("%w: block %d %x of root %x validated as %d %x of root %x", ErrReply, b.Number, b.Hash, root, v.Number, v.Hash, v.PostStateRoot)
-	}
-	return nil
-}
-
-// finalize asks for the proof of f's range.
-func (s *session) finalize(f *provepb.Finalize) (*provepb.Proof, error) {
-	r, err := s.exchange(&provepb.ClientFrame{Kind: &provepb.ClientFrame_Finalize{Finalize: f}})
-	if err != nil {
-		return nil, err
-	}
-	if r.GetProof() == nil {
-		return nil, fmt.Errorf("%w: Finalize answered by %T", ErrReply, r.GetKind())
-	}
-	return r.GetProof(), nil
-}
-
-// exchange sends f as the session's next request and returns its reply; a
-// rejection is returned as its status.
-func (s *session) exchange(f *provepb.ClientFrame) (*provepb.ServerFrame, error) {
-	s.request++
-	f.SessionId, f.RequestId, f.Epoch = s.id, s.request, s.epoch
-	t := time.AfterFunc(exchange, s.cancel)
-	r, err := s.send(f)
-	// A timer that fired has cancelled the stream, whatever came back.
-	if !t.Stop() {
-		return nil, status.Errorf(codes.DeadlineExceeded, "no reply to request %d within %v", f.RequestId, exchange)
-	}
-	if err != nil {
-		return nil, err
-	}
-	// A rejection the prover cannot bind to the session carries none.
-	unbound := r.GetRejected() != nil && len(r.SessionId) == 0 && r.Epoch == 0
-	switch {
-	case r.RequestId != f.RequestId:
-		return nil, fmt.Errorf("%w: reply to request %d, not %d", ErrReply, r.RequestId, f.RequestId)
-	case s.id != nil && !unbound && (!bytes.Equal(r.SessionId, s.id) || r.Epoch != s.epoch):
-		return nil, fmt.Errorf("%w: reply of session %x epoch %d, not %x epoch %d", ErrReply, r.SessionId, r.Epoch, s.id, s.epoch)
-	}
-	if rej := r.GetRejected(); rej != nil {
-		return nil, rejection(rej)
-	}
-	return r, nil
-}
-
-func (s *session) send(f *provepb.ClientFrame) (*provepb.ServerFrame, error) {
-	if err := s.stream.Send(f); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	// After io.EOF from Send, Recv returns the status that ended the stream.
-	r, err := s.stream.Recv()
-	switch {
-	case errors.Is(err, io.EOF):
-		return nil, status.Errorf(codes.Unavailable, "stream ended before the reply to request %d", f.RequestId)
-	case err != nil:
-		err = received(err, s.stream.Trailer())
-		// A status received while the request still ran is the prover's.
-		if s.ctx.Err() == nil {
-			err = sentByProver(err)
-		}
-		return nil, err
-	}
-	return r, nil
-}
-
-// rejection is the status of a rejected request. A session the prover no
-// longer holds is lost like a dropped stream: a new session can begin.
-func rejection(r *provepb.Rejected) error {
+// rejection is the status of a rejected request, a Finalize when finalize,
+// whose refusal alone may name an effect. A session the prover no longer
+// holds is lost like a dropped stream: a new session can begin.
+func rejection(r *provepb.Rejected, finalize bool) error {
 	code := codes.Code(r.Code)
 	if code == codes.OK {
 		code = codes.Unknown
@@ -346,7 +274,7 @@ func rejection(r *provepb.Rejected) error {
 		return status.Errorf(codes.Aborted, "session lost: %s", r.Message)
 	}
 	s := status.New(code, r.Message)
-	if code == codes.FailedPrecondition && len(r.Details) > 0 {
+	if finalize && code == codes.FailedPrecondition && len(r.Details) > 0 {
 		if named, ok := named([]string{string(r.Details)}); ok {
 			return &RefusedError{Refused: named, Status: s}
 		}
@@ -354,18 +282,25 @@ func rejection(r *provepb.Rejected) error {
 	return sentByProver(s.Err())
 }
 
-// blockChunk is window block n, the child of parent, with its state root.
-func blockChunk(ctx context.Context, w *Window, n uint64, parent common.Hash) (*provepb.BlockWitness, common.Hash, error) {
+// windowBlock is window block n, the child of parent, with its state root.
+func windowBlock(ctx context.Context, w *Window, n uint64, parent common.Hash) (*provepb.BlockWitness, common.Hash, error) {
 	block, wit, err := w.Block(ctx, n)
 	switch {
 	case err != nil:
 		return nil, common.Hash{}, err
 	case block == nil || block.NumberU64() != n:
 		return nil, common.Hash{}, errors.New("not the block of that height")
-	case wit == nil:
-		return nil, common.Hash{}, errors.New("no witness")
 	case block.ParentHash() != parent:
 		return nil, common.Hash{}, fmt.Errorf("parent %x, not the previous block %x", block.ParentHash(), parent)
+	}
+	return blockWitness(block, wit)
+}
+
+// blockWitness is block with its witness, as a Block request carries it, and
+// its state root.
+func blockWitness(block *types.Block, wit *Witness) (*provepb.BlockWitness, common.Hash, error) {
+	if wit == nil {
+		return nil, common.Hash{}, errors.New("no witness")
 	}
 	enc, err := rlp.EncodeToBytes(block)
 	if err != nil {
@@ -373,7 +308,7 @@ func blockChunk(ctx context.Context, w *Window, n uint64, parent common.Hash) (*
 	}
 	hash, parentHash := block.Hash(), block.ParentHash()
 	return &provepb.BlockWitness{
-		Number:     n,
+		Number:     block.NumberU64(),
 		Hash:       hash[:],
 		ParentHash: parentHash[:],
 		Rlp:        enc,
@@ -594,9 +529,10 @@ func Refusal(err error) (Refused, bool) {
 }
 
 // received returns err, the failure of a request, with the code the prover
-// sent: a RefusedError when it is FAILED_PRECONDITION and trailer's details
-// name one effect.
-func received(err error, trailer metadata.MD) error {
+// sent: a RefusedError when the request is a Finalize, the code
+// FAILED_PRECONDITION and trailer's details name one effect, as a
+// rejection's details name one only for a Finalize.
+func received(err error, trailer metadata.MD, finalize bool) error {
 	s, ok := status.FromError(err)
 	if !ok {
 		return err
@@ -605,7 +541,7 @@ func received(err error, trailer metadata.MD) error {
 		s = status.New(code, s.Message())
 		err = s.Err()
 	}
-	if s.Code() != codes.FailedPrecondition {
+	if !finalize || s.Code() != codes.FailedPrecondition {
 		return err
 	}
 	r, ok := named(trailer.Get(detailsTrailer))

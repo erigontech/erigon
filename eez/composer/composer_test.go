@@ -171,8 +171,14 @@ func (p *testProver) ProveBy(ctx context.Context, w *prove.Window, start time.Ti
 	if w.Anchor == nil || w.Anchor.Number.Uint64()+1 != w.From {
 		return nil, errors.New("window without its anchor")
 	}
+	if uint64(len(w.Hashes)) != w.To-w.From+1 {
+		return nil, errors.New("window without its hashes")
+	}
 	for n := w.From; n <= w.To; n++ {
 		b, wit, err := w.Block(ctx, n)
+		if err == nil && b.Hash() != w.Hashes[n-w.From] {
+			err = fmt.Errorf("block %d is not the window's", n)
+		}
 		if err != nil {
 			got.witnessErr = err
 			break
@@ -2531,4 +2537,54 @@ func TestComposerAttributesReplacedSettlements(t *testing.T) {
 	require.Equal(t, 1, strings.Count(out, "event=eez.composer.batch.confirmed to=12 "), out)
 	require.Equal(t, 1, strings.Count(out, "event=eez.composer.batch.external.unexpected to=10 "), out)
 	require.Equal(t, 2, strings.Count(out, "event=eez.composer.batch.external.unexpected to=12 "), out)
+}
+
+// prevalidator records the blocks offered to it.
+type prevalidator struct {
+	testProver
+	mu      sync.Mutex
+	offered []offered
+}
+
+type offered struct {
+	number, anchor uint64
+	block          *types.Block
+	witnessed      bool
+}
+
+func (p *prevalidator) Prevalidate(ctx context.Context, _, number uint64, load func(ctx context.Context) (*types.Header, *types.Block, *prove.Witness, error)) {
+	anchor, b, wit, err := load(ctx)
+	o := offered{number: number, block: b, witnessed: err == nil && wit != nil && len(wit.State) == 1}
+	if anchor != nil {
+		o.anchor = anchor.Number.Uint64()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.offered = append(p.offered, o)
+}
+
+// TestComposerPrevalidates: a block the node recorded is offered with its
+// witness, a session beginning at the settled cursor; one settled, or
+// replaced since it was recorded, is not.
+func TestComposerPrevalidates(t *testing.T) {
+	chain := newTestChain(t, 8)
+	h := newHarness(t, chain, 8, nil)
+	p := &prevalidator{}
+	h.c.prover = p
+	h.cursor.Store(4)
+	replaced := types.CopyHeader(chain.header(7))
+	replaced.Extra = []byte{1}
+	for _, header := range []*types.Header{chain.header(6), chain.header(3), replaced} {
+		h.c.Prevalidate(header)
+		h.c.wg.Wait()
+	}
+	h.c.Close()
+	h.c.Prevalidate(chain.header(8))
+	h.c.wg.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Len(t, p.offered, 3, "none after Close")
+	require.Equal(t, offered{number: 6, anchor: 4, block: chain.blocks[6], witnessed: true}, p.offered[0])
+	require.Nil(t, p.offered[1].block, "settled")
+	require.Nil(t, p.offered[2].block, "replaced")
 }

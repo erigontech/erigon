@@ -110,6 +110,13 @@ func TestCapture(t *testing.T) {
 	defer st.Close()
 	var finalized uint64
 	capture := witness.NewCapture(jsonrpc.NewHeadWitnesses(m.DB, m.BlockReader, m.Engine), st, func() uint64 { return finalized })
+	// Each block is taken once its witness is kept.
+	var kept []uint64
+	capture.OnRecorded(func(h *types.Header) {
+		if raw, err := st.Get(context.Background(), h.Number.Uint64(), h.Hash()); err == nil && raw != nil {
+			kept = append(kept, h.Number.Uint64())
+		}
+	})
 	p := &pool{}
 	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
 	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing, Witnesses: capture}, f, p, log.New())
@@ -143,6 +150,7 @@ func TestCapture(t *testing.T) {
 		return v
 	}
 	require.Equal(t, []common.Hash{common.BigToHash(big.NewInt(7)), {}, common.BigToHash(big.NewInt(3))}, []common.Hash{slot(1), slot(2), slot(3)})
+	require.Equal(t, []uint64{1, 2, 3, 4}, kept)
 	for n := uint64(1); n <= uint64(len(blocks)); n++ {
 		block, err := chain.BlockByNumber(t.Context(), n)
 		require.NoError(t, err)

@@ -367,6 +367,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 		}
+		client.Logger = logger
 		prover.Members = append(prover.Members, &prove.Member{ProofSystem: a.ProofSystem, Attester: a.Address, Client: client})
 		proofSystems = append(proofSystems, a.ProofSystem)
 	}
@@ -738,6 +739,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 				return nil, err
 			}
 			comp = c
+			capture.OnRecorded(c.Prevalidate)
 			if pool != nil {
 				held = pool.Holds
 			}

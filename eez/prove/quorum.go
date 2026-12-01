@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 // DefaultGrace is how long a quorum keeps collecting once it has enough
@@ -47,6 +49,9 @@ var ErrQuorumUnreachable = errors.New("attesters cannot reach the manager's thre
 type Member struct {
 	ProofSystem, Attester common.Address
 	Client                *Client
+	// prevalidating is set while a block is sent to the member ahead of
+	// its proof.
+	prevalidating atomic.Bool
 }
 
 // Attestation is a member's proof of a batch.
@@ -207,6 +212,47 @@ func (e *QuorumError) Error() string {
 }
 
 // skipped logs m, left out of a batch for reason.
+// Prevalidate offers block number to each member's session ahead of its
+// proof, one block in flight per member at most: a member still busy with
+// an earlier one skips it, and its proof backfills it. load reads the
+// block, its witness and the anchor a session begins at, once, for the
+// members idle; a nil block skips the offer.
+func (q *Quorum) Prevalidate(ctx context.Context, rollupID, number uint64, load func(ctx context.Context) (*types.Header, *types.Block, *Witness, error)) {
+	var idle []*Member
+	for _, m := range q.Members {
+		if m.prevalidating.CompareAndSwap(false, true) {
+			idle = append(idle, m)
+		} else if q.Logger != nil {
+			q.Logger.Debug("[eez] attester busy prevalidating, its proof backfills the block", "event", "eez.composer.attestation.prevalidate_busy",
+				"proofSystem", m.ProofSystem, "number", number)
+		}
+	}
+	if len(idle) == 0 {
+		return
+	}
+	anchor, b, wit, err := load(ctx)
+	if err != nil || b == nil {
+		if err != nil && q.Logger != nil {
+			q.Logger.Debug("[eez] block not prevalidated, its proof sends it", "event", "eez.composer.attestation.prevalidate_unread", "number", number, "err", err)
+		}
+		for _, m := range idle {
+			m.prevalidating.Store(false)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	for _, m := range idle {
+		wg.Go(func() {
+			defer m.prevalidating.Store(false)
+			if _, err := m.Client.Prevalidate(ctx, rollupID, anchor, b, wit); err != nil && ctx.Err() == nil && q.Logger != nil {
+				q.Logger.Warn("[eez] attester prevalidation failed, its proof backfills the block", "event", "eez.composer.attestation.prevalidate_failed",
+					"proofSystem", m.ProofSystem, "number", number, "anchor", anchor.Number.Uint64(), "err", err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func (q *Quorum) skipped(m *Member, reason string, kv ...any) {
 	if q.Logger == nil {
 		return

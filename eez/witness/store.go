@@ -125,12 +125,18 @@ type Capture struct {
 	store   *Store
 	// finalized returns the finalized block.
 	finalized func() uint64
+	// recorded takes each block whose witness the capture keeps.
+	recorded func(*types.Header)
 }
 
 // NewCapture returns a capture building with builder into store.
 func NewCapture(builder *jsonrpc.HeadWitnesses, store *Store, finalized func() uint64) *Capture {
 	return &Capture{builder: builder, store: store, finalized: finalized}
 }
+
+// OnRecorded has f take each block whose witness the capture keeps, once it
+// keeps it; f must not block. It is set before the capture records.
+func (c *Capture) OnRecorded(f func(*types.Header)) { c.recorded = f }
 
 // Pin snapshots the head's state for the witness of its child.
 func (c *Capture) Pin(ctx context.Context) (interface{ Close() }, error) {
@@ -156,5 +162,11 @@ func (c *Capture) Record(ctx context.Context, pin interface{ Close() }, h *types
 	if err := c.store.Prune(ctx, c.finalized()); err != nil {
 		return err
 	}
-	return c.store.Put(ctx, h.Number.Uint64(), h.Hash(), w)
+	if err := c.store.Put(ctx, h.Number.Uint64(), h.Hash(), w); err != nil {
+		return err
+	}
+	if c.recorded != nil {
+		c.recorded(h)
+	}
+	return nil
 }
