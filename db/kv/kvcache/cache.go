@@ -671,56 +671,6 @@ func (e *Element) Size() int { return len(e.K) + len(e.V) }
 
 func Less(a, b *Element) bool { return bytes.Compare(a.K, b.K) < 0 }
 
-type ThreadSafeEvictionList struct {
-	l    *List
-	lock sync.Mutex
-}
-
-func (l *ThreadSafeEvictionList) Init() {
-	l.lock.Lock()
-	l.l.Init()
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) PushFront(e *Element) {
-	l.lock.Lock()
-	l.l.PushFront(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) MoveToFront(e *Element) {
-	l.lock.Lock()
-	l.l.MoveToFront(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) Remove(e *Element) {
-	l.lock.Lock()
-	l.l.Remove(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) Oldest() *Element {
-	l.lock.Lock()
-	e := l.l.Back()
-	l.lock.Unlock()
-	return e
-}
-
-func (l *ThreadSafeEvictionList) Len() int {
-	l.lock.Lock()
-	length := l.l.Len()
-	l.lock.Unlock()
-	return length
-}
-
-func (l *ThreadSafeEvictionList) Size() int {
-	l.lock.Lock()
-	size := l.l.Size()
-	l.lock.Unlock()
-	return size
-}
-
 // ========= copypaste of List implementation from stdlib ========
 
 // Next returns the next list element or nil.
@@ -755,9 +705,6 @@ func (l *List) Init() *List {
 	l.size = 0
 	return l
 }
-
-// New returns an initialized list.
-func NewList() *List { return new(List).Init() }
 
 // Len returns the number of elements of list l.
 // The complexity is O(1).
