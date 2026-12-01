@@ -82,6 +82,30 @@ func TestCellStorePromotesPastBackstop(t *testing.T) {
 	require.Equal(t, cellLinearMax+5, c.Value)
 }
 
+// After the backing has grown, reset keeps it (length 0, capacity retained) and re-appending the
+// same number of cells allocates nothing: an in-place append writes the slot and releases the
+// length without a new snap or a new backing. The cells are pre-built so only the store's own
+// allocation is measured.
+func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
+	var s cellStore[int]
+	cells := make([]*WriteCell[int], cellLinearMax)
+	for i := range cells {
+		cells[i] = cell(0, i)
+	}
+	for i := range cells {
+		s.Set(i, cells[i]) // warm the backing to capacity
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		s.reset()
+		for i := range cells {
+			s.Set(i, cells[i])
+		}
+	})
+	require.Zero(t, allocs, "re-appending within retained capacity must not allocate")
+	require.Equal(t, cellLinearMax, s.Len())
+}
+
 // A lock-free reader scanning the store while a writer appends and promotes must never
 // race or tear. Run under -race.
 func TestCellStoreLockFreeReadUnderWrite(t *testing.T) {

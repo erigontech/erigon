@@ -23,21 +23,32 @@ import (
 	"github.com/tidwall/btree"
 )
 
-// cellLinearMax is the per-path version count up to which a cellStore keeps its cells in a
-// flat sorted slice. A flat slice is the fastest representation for the floor-read hot path at
-// every realistic size (contiguous binary search beats btree pointer-chasing, and a plain
-// atomic load beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so
-// production — where a per-block path holds only a handful of versions — stays on it,
-// lock-free. The threshold only keeps a pathologically long path O(log n) by promoting it to a
-// copy-on-write btree; that never fires in production. Tunable (CELL_LINEAR_MAX).
+// cellLinearMax is the per-path version count up to which a cellStore keeps its cells in a flat
+// sorted slice. A flat slice is the fastest representation for the floor-read hot path at every
+// realistic size (contiguous binary search beats btree pointer-chasing, and a plain atomic load
+// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so production — where a
+// per-block path holds only a handful of versions — stays on it, lock-free. The threshold only
+// keeps a pathologically long path O(log n) by promoting it to a btree; that never fires in
+// production. Tunable (CELL_LINEAR_MAX).
 var cellLinearMax = dbg.EnvInt("CELL_LINEAR_MAX", 256)
 
-// cellSnap is an immutable published snapshot of one account path's cells, ordered by TxIndex
-// ascending. Exactly one representation is set: the flat slice (idx/cells) below cellLinearMax,
-// or the btree above it. Readers load it atomically and scan with no lock.
+const cellInitCap = 4
+
+// cellSnap is the published state of one account path's cells, ordered by TxIndex ascending. It
+// is the cellStore's only representation — the store is just an atomic pointer to it. idx/cells
+// are a shared backing array sized to capacity; n is the live length, so the live cells are
+// idx[:n]/cells[:n]. Above cellLinearMax a btree replaces the flat slice. Readers load the snap
+// and then its length with no lock.
+//
+// The common mutation, appending a higher-txIdx cell, extends the snap in place: it writes the
+// next backing slot and then releases n (n.Store). A reader that has not yet observed the new n
+// cannot read the slot — it is invisible until the length moves — so the append needs no copy and
+// no new snap. Every other mutation (grow past capacity, middle insert, same-txIdx replace,
+// delete, promote) publishes a fresh snap, leaving the one older readers hold untouched.
 type cellSnap[T any] struct {
 	idx   []int
 	cells []*WriteCell[T]
+	n     atomic.Int64
 	tree  *btree.Map[int, *WriteCell[T]]
 }
 
@@ -48,24 +59,11 @@ func (s *cellSnap[T]) length() int {
 	if s.tree != nil {
 		return s.tree.Len()
 	}
-	return len(s.idx)
+	return int(s.n.Load())
 }
 
-// cellStore is one account path's multi-version cell store, replacing the bare btree.Map the
-// version map kept per path. Writers hold the account's write lock and mutate private state,
-// then publish an immutable snapshot; readers load the snapshot and scan it with no lock. The
-// method set mirrors the btree.Map subset the version map used, so its call sites are unchanged.
-//
-// Growth is in place: a new highest-txIdx cell is appended into the backing slice, which the
-// published snapshot shares (copy-on-write). An old reader holds a shorter snapshot and never
-// scans the appended index, so the append is not visible to it and never a torn read; a realloc
-// leaves the old backing intact for old readers. Only a mutation of a position an old snapshot
-// still scans — a middle insert (shift) or a same-txIdx replace — copies to a fresh slice.
 type cellStore[T any] struct {
-	idx   []int
-	cells []*WriteCell[T]
-	tree  *btree.Map[int, *WriteCell[T]]
-	pub   atomic.Pointer[cellSnap[T]]
+	pub atomic.Pointer[cellSnap[T]]
 }
 
 // linearFloor returns the position of the highest key <= pivot in a sorted slice, or -1.
@@ -106,7 +104,8 @@ func (s *cellStore[T]) Get(txIdx int) (*WriteCell[T], bool) {
 	if snap.tree != nil {
 		return snap.tree.Get(txIdx)
 	}
-	if i, ok := linearAt(snap.idx, txIdx); ok {
+	n := int(snap.n.Load())
+	if i, ok := linearAt(snap.idx[:n], txIdx); ok {
 		return snap.cells[i], true
 	}
 	return nil, false
@@ -123,7 +122,8 @@ func (s *cellStore[T]) Scan(iter func(k int, v *WriteCell[T]) bool) {
 		snap.tree.Scan(iter)
 		return
 	}
-	for i := range snap.idx {
+	n := int(snap.n.Load())
+	for i := range n {
 		if !iter(snap.idx[i], snap.cells[i]) {
 			return
 		}
@@ -141,7 +141,8 @@ func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool
 		snap.tree.Descend(pivot, iter)
 		return
 	}
-	for i := linearFloor(snap.idx, pivot); i >= 0; i-- {
+	n := int(snap.n.Load())
+	for i := linearFloor(snap.idx[:n], pivot); i >= 0; i-- {
 		if !iter(snap.idx[i], snap.cells[i]) {
 			return
 		}
@@ -149,97 +150,160 @@ func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool
 }
 
 // Set inserts or replaces the cell at txIdx. Caller holds the account write lock. When a
-// higher-incarnation cell replaces one at the same txIdx the old cell is orphaned (readers
-// holding an earlier snapshot keep seeing it), so it is marked superseded — the signal mark()
-// uses to still reject a stale mark the old in-place incarnation bump used to catch.
+// higher-incarnation cell replaces one at the same txIdx the old cell is orphaned (readers holding
+// an earlier snapshot keep seeing it), so it is marked superseded — the signal mark() uses to
+// still reject a stale mark the old in-place incarnation bump used to catch.
 func (s *cellStore[T]) Set(txIdx int, c *WriteCell[T]) {
-	if s.tree != nil {
-		if old, ok := s.tree.Get(txIdx); ok && c.loadInc() > old.loadInc() {
+	cur := s.pub.Load()
+	if cur != nil && cur.tree != nil {
+		if old, ok := cur.tree.Get(txIdx); ok && c.loadInc() > old.loadInc() {
 			old.state.Or(supersededCell)
 		}
-		s.tree.Set(txIdx, c)
-		s.pub.Store(&cellSnap[T]{tree: s.tree.Copy()})
+		nt := cur.tree.Copy()
+		nt.Set(txIdx, c)
+		s.pub.Store(&cellSnap[T]{tree: nt})
 		return
 	}
-	i, found := linearAt(s.idx, txIdx)
+
+	var idx []int
+	var cells []*WriteCell[T]
+	n := 0
+	if cur != nil {
+		idx, cells, n = cur.idx, cur.cells, int(cur.n.Load())
+	}
+
+	i, found := linearAt(idx[:n], txIdx)
 	if found {
-		if c.loadInc() > s.cells[i].loadInc() {
-			s.cells[i].state.Or(supersededCell)
+		// Replace a live position: readers scan index i, so copy rather than mutate in place.
+		if c.loadInc() > cells[i].loadInc() {
+			cells[i].state.Or(supersededCell)
 		}
-		cells := make([]*WriteCell[T], len(s.cells))
-		copy(cells, s.cells)
-		cells[i] = c
-		s.cells = cells
-		s.pub.Store(&cellSnap[T]{idx: s.idx, cells: cells})
+		ncells := make([]*WriteCell[T], len(cells))
+		copy(ncells, cells)
+		ncells[i] = c
+		s.publish(idx, ncells, n)
 		return
 	}
-	n := len(s.idx)
+
 	if i == n {
-		// Append in place: a shorter published snapshot never scans index n, so growing the
-		// shared backing (or reallocating, which keeps the old backing for old readers) is safe.
-		s.idx = append(s.idx, txIdx)
-		s.cells = append(s.cells, c)
 		if n+1 > cellLinearMax {
-			s.promote(s.idx, s.cells)
+			s.promoteAppend(idx[:n], cells[:n], txIdx, c)
 			return
 		}
-		s.pub.Store(&cellSnap[T]{idx: s.idx, cells: s.cells})
+		if cur != nil && n < len(idx) {
+			// Append in place: write the slot, then release n. The new cell is invisible to a
+			// reader until it observes the moved length, and no reader scans a slot past n, so no
+			// copy and no new snap are needed.
+			idx[n] = txIdx
+			cells[n] = c
+			cur.n.Store(int64(n + 1))
+			return
+		}
+		// Grow the backing (or allocate the first one), copying the live prefix.
+		ncap := growCap(len(idx), n+1)
+		nidx := make([]int, ncap)
+		ncells := make([]*WriteCell[T], ncap)
+		copy(nidx, idx[:n])
+		copy(ncells, cells[:n])
+		nidx[n] = txIdx
+		ncells[n] = c
+		s.publish(nidx, ncells, n+1)
 		return
 	}
-	idx := make([]int, n+1)
-	cells := make([]*WriteCell[T], n+1)
-	copy(idx, s.idx[:i])
-	copy(cells, s.cells[:i])
-	idx[i], cells[i] = txIdx, c
-	copy(idx[i+1:], s.idx[i:])
-	copy(cells[i+1:], s.cells[i:])
+
+	// Middle insert: shift the live tail up, into a fresh backing.
 	if n+1 > cellLinearMax {
-		s.promote(idx, cells)
+		nidx := make([]int, n+1)
+		ncells := make([]*WriteCell[T], n+1)
+		copy(nidx, idx[:i])
+		copy(ncells, cells[:i])
+		nidx[i], ncells[i] = txIdx, c
+		copy(nidx[i+1:], idx[i:n])
+		copy(ncells[i+1:], cells[i:n])
+		s.promote(nidx, ncells)
 		return
 	}
-	s.idx, s.cells = idx, cells
-	s.pub.Store(&cellSnap[T]{idx: idx, cells: cells})
+	ncap := growCap(len(idx), n+1)
+	nidx := make([]int, ncap)
+	ncells := make([]*WriteCell[T], ncap)
+	copy(nidx, idx[:i])
+	copy(ncells, cells[:i])
+	nidx[i], ncells[i] = txIdx, c
+	copy(nidx[i+1:], idx[i:n])
+	copy(ncells[i+1:], cells[i:n])
+	s.publish(nidx, ncells, n+1)
 }
 
-// promote moves the store from the flat slice to a btree once the path grows past cellLinearMax,
-// and publishes an isolated snapshot. Caller holds the write lock. Never fires in production.
+// publish stores a fresh linear snap over backing idx/cells with live length n.
+func (s *cellStore[T]) publish(idx []int, cells []*WriteCell[T], n int) {
+	ns := &cellSnap[T]{idx: idx, cells: cells}
+	ns.n.Store(int64(n))
+	s.pub.Store(ns)
+}
+
+// growCap doubles the backing capacity (from a small floor), clamped to need and cellLinearMax.
+func growCap(old, need int) int {
+	return max(min(max(old*2, cellInitCap), cellLinearMax), need)
+}
+
+// promote moves the store from the flat slice to a btree once the path grows past cellLinearMax.
+// Caller holds the write lock. Never fires in production.
 func (s *cellStore[T]) promote(idx []int, cells []*WriteCell[T]) {
-	s.tree = &btree.Map[int, *WriteCell[T]]{}
+	tree := &btree.Map[int, *WriteCell[T]]{}
 	for i := range idx {
-		s.tree.Set(idx[i], cells[i])
+		tree.Set(idx[i], cells[i])
 	}
-	s.idx, s.cells = nil, nil
-	s.pub.Store(&cellSnap[T]{tree: s.tree.Copy()})
+	s.pub.Store(&cellSnap[T]{tree: tree})
+}
+
+// promoteAppend promotes with one extra highest cell appended. Never fires in production.
+func (s *cellStore[T]) promoteAppend(idx []int, cells []*WriteCell[T], txIdx int, c *WriteCell[T]) {
+	nidx := make([]int, len(idx)+1)
+	ncells := make([]*WriteCell[T], len(cells)+1)
+	copy(nidx, idx)
+	copy(ncells, cells)
+	nidx[len(idx)], ncells[len(cells)] = txIdx, c
+	s.promote(nidx, ncells)
 }
 
 // Delete removes the cell at txIdx if present. Caller holds the account write lock.
 func (s *cellStore[T]) Delete(txIdx int) {
-	if s.tree != nil {
-		s.tree.Delete(txIdx)
-		s.pub.Store(&cellSnap[T]{tree: s.tree.Copy()})
+	cur := s.pub.Load()
+	if cur == nil {
 		return
 	}
-	i, found := linearAt(s.idx, txIdx)
+	if cur.tree != nil {
+		nt := cur.tree.Copy()
+		nt.Delete(txIdx)
+		s.pub.Store(&cellSnap[T]{tree: nt})
+		return
+	}
+	n := int(cur.n.Load())
+	i, found := linearAt(cur.idx[:n], txIdx)
 	if !found {
 		return
 	}
-	n := len(s.idx)
-	idx := make([]int, n-1)
-	cells := make([]*WriteCell[T], n-1)
-	copy(idx, s.idx[:i])
-	copy(cells, s.cells[:i])
-	copy(idx[i:], s.idx[i+1:])
-	copy(cells[i:], s.cells[i+1:])
-	s.idx, s.cells = idx, cells
-	s.pub.Store(&cellSnap[T]{idx: idx, cells: cells})
+	nidx := make([]int, n-1)
+	ncells := make([]*WriteCell[T], n-1)
+	copy(nidx, cur.idx[:i])
+	copy(ncells, cur.cells[:i])
+	copy(nidx[i:], cur.idx[i+1:n])
+	copy(ncells[i:], cur.cells[i+1:n])
+	s.publish(nidx, ncells, n-1)
 }
 
 // reset returns the store to empty so its AccountEntry can back a different address next block.
-// The flat backing is kept (len 0, capacity reused); the btree and published snapshot are
-// dropped. Called at block end (both applied and committed), so no reader holds the snapshot.
+// The flat backing is kept (length 0, capacity reused); a btree snapshot is dropped. Called at
+// block end (both applied and committed), so no reader holds the snapshot and setting the live
+// length to zero in place is safe.
 func (s *cellStore[T]) reset() {
-	s.idx = s.idx[:0]
-	s.cells = s.cells[:0]
-	s.tree = nil
-	s.pub.Store(nil)
+	cur := s.pub.Load()
+	if cur == nil {
+		return
+	}
+	if cur.tree != nil {
+		s.pub.Store(nil)
+		return
+	}
+	cur.n.Store(0)
 }
