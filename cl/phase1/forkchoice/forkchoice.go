@@ -1294,7 +1294,7 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
 	gasLimit *uint64,
-	location payloadLocation,
+	location payloadSource,
 ) (execution_client.PayloadStatus, bool) {
 	if f.IsEnvelopeRejected(blockRoot) {
 		return execution_client.PayloadStatusNone, false
@@ -1393,7 +1393,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
 	isRetained func(common.Hash) bool,
-	location payloadLocation,
+	location payloadSource,
 ) execution_client.PayloadStatus {
 	if f.IsEnvelopeRejected(blockRoot) {
 		return execution_client.PayloadStatusNone
@@ -1498,9 +1498,9 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	return effective
 }
 
-func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location payloadLocation) {
+func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location payloadSource) {
 	f.forkGraph.ClearPayloadAccepted(root)
-	if location == payloadInEnvelope {
+	if location != payloadInBeaconBlock {
 		f.forkGraph.MarkPayloadUnavailable(root)
 	} else {
 		f.forkGraph.MarkPayloadAvailable(root)

@@ -1220,7 +1220,7 @@ type optimisticTestGraph struct {
 
 func newOptimisticTestGraph(f *ForkChoiceStore) optimisticTestGraph {
 	g := optimisticTestGraph{
-		payloadVoteForkGraph: payloadVoteForkGraph{hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool)},
+		payloadVoteForkGraph: payloadVoteForkGraph{hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool), rejectedEnvelopes: make(map[common.Hash]bool)},
 		cfg:                  f.beaconCfg,
 		blocks:               make(map[common.Hash]*cltypes.SignedBeaconBlock),
 	}
@@ -1432,19 +1432,42 @@ func TestGloasInvalidatedFullStaysExcludedAfterCacheEviction(t *testing.T) {
 }
 
 func TestGloasInvalidPayloadInvalidatesTrackedDescendants(t *testing.T) {
-	root, childRoot, grandchildRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
-	f := newPayloadVoteTestStore(t, root, true, false)
-	parent := &cltypes.Eth1Block{BlockHash: common.Hash{11}}
-	child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
-	grandchild := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash}
-	f.RecordGloasPayloadResult(root, parent, execution_client.PayloadStatusNotValidated, nil)
-	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusNotValidated, nil)
-	f.RecordGloasPayloadResult(grandchildRoot, grandchild, execution_client.PayloadStatusNotValidated, nil)
-	f.RecordGloasPayloadResult(root, parent, execution_client.PayloadStatusInvalidated, nil)
-	for _, hash := range []common.Hash{child.BlockHash, grandchild.BlockHash} {
-		require.True(t, f.executionHashMarkedInvalid(hash))
-		_, optimistic := f.optimisticPayloads.Load(hash)
-		require.False(t, optimistic)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"invalid payload", nil},
+		{"null latestValidHash on recheck", execution_client.ErrInvalidEnvelope},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, childRoot, grandchildRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			f := newPayloadVoteTestStore(t, root, true, false)
+			g := newOptimisticTestGraph(f)
+			parent := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: common.Hash{10}}
+			child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+			grandchild := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash}
+			g.addBlock(root, parent)
+			g.addBlock(childRoot, child).Block.ParentRoot = root
+			g.addBlock(grandchildRoot, grandchild).Block.ParentRoot = childRoot
+			f.RecordGloasPayloadResult(root, parent, execution_client.PayloadStatusNotValidated, nil)
+			f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusNotValidated, nil)
+			f.RecordGloasPayloadResult(grandchildRoot, grandchild, execution_client.PayloadStatusNotValidated, nil)
+			require.True(t, f.IsNodeOptimistic(ForkChoiceNode{Root: childRoot, PayloadStatus: cltypes.PayloadStatusEmpty}))
+
+			f.RecordGloasPayloadResult(root, parent, execution_client.PayloadStatusInvalidated, tc.err)
+
+			for _, r := range []common.Hash{root, childRoot, grandchildRoot} {
+				status, found := f.GetRecentExecutionPayloadStatusByRoot(r)
+				require.True(t, found)
+				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+				require.False(t, f.IsNodeOptimistic(ForkChoiceNode{Root: r, PayloadStatus: cltypes.PayloadStatusFull}))
+			}
+			require.False(t, f.IsNodeOptimistic(ForkChoiceNode{Root: childRoot, PayloadStatus: cltypes.PayloadStatusEmpty}))
+			require.True(t, f.cutOffByInvalidation(childRoot))
+			emptyChildRoot := common.Hash{4}
+			g.addBlock(emptyChildRoot, &cltypes.Eth1Block{ParentHash: parent.ParentHash}).Block.ParentRoot = root
+			require.False(t, f.cutOffByInvalidation(emptyChildRoot), "a child can still build on the parent's EMPTY variant")
+		})
 	}
 }
 

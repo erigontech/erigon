@@ -234,7 +234,11 @@ func (s *storedParentPayloadTestStore) GetBlock(common.Hash) (*cltypes.SignedBea
 	return s.block, s.block != nil
 }
 
-func (s *storedParentPayloadTestStore) RecordGloasPayloadResult(_ common.Hash, payload *cltypes.Eth1Block, status execution_client.PayloadStatus, _ error) (execution_client.PayloadStatus, bool) {
+func (s *storedParentPayloadTestStore) RecordGloasPayloadResult(root common.Hash, payload *cltypes.Eth1Block, status execution_client.PayloadStatus, _ error) (execution_client.PayloadStatus, bool) {
+	return s.RestoreGloasPayloadStatus(root, payload, status)
+}
+
+func (s *storedParentPayloadTestStore) RestoreGloasPayloadStatus(_ common.Hash, payload *cltypes.Eth1Block, status execution_client.PayloadStatus) (execution_client.PayloadStatus, bool) {
 	s.marked = status
 	s.markedGas = payload.GasLimit
 	return status, s.markRetained

@@ -1637,20 +1637,50 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 	key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 	require.NoError(t, err)
 	signAnchorEnvelope(t, st, key, env, bid.Slot)
-	engine := &testExecutionEngine{newPayloadFn: func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-		return execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope
-	}}
-	store := newAnchorForkChoiceStore(t, cfg, st, engine)
-	require.NoError(t, store.StoreAnchorEnvelope(root, env))
-	stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: engine, gloasPayloadValidator: store}
+	for _, tc := range []struct {
+		name           string
+		priorStatus    execution_client.PayloadStatus
+		priorErr       error
+		rejectEnvelope bool
+	}{
+		{name: "first EL verdict", rejectEnvelope: true},
+		{name: "retry after EL error", priorErr: errors.New("EL unavailable"), rejectEnvelope: true},
+		{name: "retry after optimistic EL verdict", priorStatus: execution_client.PayloadStatusNotValidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &testExecutionEngine{}
+			store := newAnchorForkChoiceStore(t, cfg, st, engine)
+			require.NoError(t, store.StoreAnchorEnvelope(root, env))
+			stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: engine, gloasPayloadValidator: store}
+			if tc.priorStatus != execution_client.PayloadStatusNone || tc.priorErr != nil {
+				engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+					return tc.priorStatus, tc.priorErr
+				}
+				require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg))
+			}
+			require.NoError(t, ensureStoredParentPayloadAccepted(t.Context(), stageCfg, store, root, env))
+			calls := engine.newPayloadCalls
+			engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+				return execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope
+			}
 
-	err = ensureAnchorEnvelopeOnce(t.Context(), stageCfg)
-	require.True(t, store.IsEnvelopeRejected(root))
-	require.False(t, store.IsBlockInvalid(root))
-	require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
-	require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
-	require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
-	require.Equal(t, 1, engine.newPayloadCalls)
+			err := ensureAnchorEnvelopeOnce(t.Context(), stageCfg)
+			require.Error(t, err)
+			require.Equal(t, tc.rejectEnvelope, store.IsEnvelopeRejected(root))
+			require.False(t, store.IsBlockInvalid(root))
+			status, found := store.GetRecentExecutionPayloadStatus(env.Message.Payload.BlockHash)
+			require.True(t, found)
+			if tc.rejectEnvelope {
+				require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+				require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+				require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+			} else {
+				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+			}
+			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.Equal(t, calls+1, engine.newPayloadCalls)
+		})
+	}
 }
 
 func TestValidateAnchorPayloadWithAnyExecutionClient(t *testing.T) {

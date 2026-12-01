@@ -33,8 +33,7 @@ const (
 	PayloadStatusValidated
 )
 
-// ErrInvalidEnvelope rejects only the Gloas envelope. Another bid may still use the same
-// execution hash. The Engine API signals this with INVALID and a null latestValidHash.
+// ErrInvalidEnvelope signals a Gloas INVALID verdict with a null latestValidHash.
 // The direct client also uses it for an invalid fork choice, even if the module returns a hash.
 var ErrInvalidEnvelope = errors.New("execution engine rejected the envelope without a latest valid hash")
 

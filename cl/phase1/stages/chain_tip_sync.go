@@ -1111,6 +1111,7 @@ type gloasPayloadRetryResultStore interface {
 
 type storedParentPayloadStore interface {
 	gloasPayloadRetryResultStore
+	RestoreGloasPayloadStatus(common.Hash, *cltypes.Eth1Block, execution_client.PayloadStatus) (execution_client.PayloadStatus, bool)
 	HasEnvelope(common.Hash) bool
 	GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool)
 	GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool)
@@ -1181,7 +1182,7 @@ func ensureStoredParentPayloadAccepted(
 	if status, ok := store.GetRecentExecutionPayloadStatusByRoot(root); ok {
 		switch status {
 		case execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusValidated:
-			return acceptedParentPayloadStatus(store.RecordGloasPayloadResult(root, envelope.Message.Payload, status, nil))
+			return acceptedParentPayloadStatus(store.RestoreGloasPayloadStatus(root, envelope.Message.Payload, status))
 		case execution_client.PayloadStatusInvalidated:
 			return errors.New("parent payload invalid")
 		}
@@ -1190,7 +1191,7 @@ func ensureStoredParentPayloadAccepted(
 		return errors.New("parent envelope not stored")
 	}
 	if !canValidateGloasPayloads(cfg) {
-		return acceptedParentPayloadStatus(store.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusNotValidated, nil))
+		return acceptedParentPayloadStatus(store.RestoreGloasPayloadStatus(root, envelope.Message.Payload, execution_client.PayloadStatusNotValidated))
 	}
 	block, ok := store.GetBlock(root)
 	if !ok || block == nil || block.Block == nil {

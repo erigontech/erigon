@@ -5106,6 +5106,42 @@ func TestCachedValidatedStatusSurvivesPersistenceFailureRetry(t *testing.T) {
 	}
 }
 
+func TestGloasEnvelopeRejectionAfterOptimisticELVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		persistErr error
+		verdictErr error
+	}{
+		{"null latestValidHash before persistence", errors.New("disk full"), execution_client.ErrInvalidEnvelope},
+		{"blob hashes disagree after persistence", nil, misc.ErrMismatchBlobHashes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, st, block, envelope := validAdmissionCancellationFixture(t)
+			root, payload := envelope.Message.BeaconBlockRoot, envelope.Message.Payload
+			f := newPayloadVoteTestStore(t, root, false, false)
+			f.beaconCfg = cfg
+			graph := dataAvailabilityForkGraph{state: st, block: block}
+			f.forkGraph = &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: graph}
+			if tc.persistErr != nil {
+				f.forkGraph = &failOnceEnvelopeForkGraph{persistingEnvelopeForkGraph: persistingEnvelopeForkGraph{dataAvailabilityForkGraph: graph}, err: tc.persistErr}
+			}
+			var err error
+			f.pendingEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+			require.NoError(t, err)
+			f.finalizedCheckpoint.Store(solid.Checkpoint{})
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)
+			f.engine = engine
+			require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), tc.persistErr)
+			require.Equal(t, tc.persistErr == nil, f.HasEnvelope(root))
+
+			f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, tc.verdictErr)
+			require.True(t, f.IsEnvelopeRejected(root))
+			require.False(t, f.executionHashMarkedInvalid(payload.BlockHash))
+		})
+	}
+}
+
 func TestCachedTerminalHashProjectsToSiblingRoot(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -5240,10 +5276,12 @@ func TestSiblingInvalidationRevokesVerifiedExecutionHash(t *testing.T) {
 
 func TestLocalSelfBuildPreservesTerminalInvalidationAcrossYield(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status execution_client.PayloadStatus
+		name            string
+		status          execution_client.PayloadStatus
+		invalidateFirst bool
 	}{
-		{name: "cached invalidation dominates stale accepted result", status: execution_client.PayloadStatusNotValidated},
+		{name: "cached invalidation dominates stale accepted result", status: execution_client.PayloadStatusNotValidated, invalidateFirst: true},
+		{name: "optimistic result survives concurrent persistence", status: execution_client.PayloadStatusNotValidated},
 		{name: "invalid result dominates concurrent persistence", status: execution_client.PayloadStatusInvalidated},
 		{name: "validated result survives concurrent persistence", status: execution_client.PayloadStatusValidated},
 	} {
@@ -5290,7 +5328,7 @@ func TestLocalSelfBuildPreservesTerminalInvalidationAcrossYield(t *testing.T) {
 				done <- f.ApplyLocalSelfBuildEnvelope(context.Background(), envelope)
 			}()
 			<-engineStarted
-			if tc.status == execution_client.PayloadStatusNotValidated {
+			if tc.invalidateFirst {
 				f.RecordGloasPayloadResult(envelope.Message.BeaconBlockRoot, envelope.Message.Payload, execution_client.PayloadStatusInvalidated, nil)
 			} else {
 				require.NoError(t, f.OnExecutionPayload(context.Background(), envelope, false, false))
@@ -5298,6 +5336,13 @@ func TestLocalSelfBuildPreservesTerminalInvalidationAcrossYield(t *testing.T) {
 			close(releaseEngine)
 
 			err = <-done
+			if tc.status == execution_client.PayloadStatusNotValidated && !tc.invalidateFirst {
+				require.NoError(t, err)
+				status, recorded := f.RecordGloasPayloadResult(envelope.Message.BeaconBlockRoot, envelope.Message.Payload, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+				require.True(t, recorded)
+				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+				return
+			}
 			if tc.status == execution_client.PayloadStatusValidated {
 				require.NoError(t, err)
 				require.True(t, f.IsPayloadVerified(envelope.Message.BeaconBlockRoot))
