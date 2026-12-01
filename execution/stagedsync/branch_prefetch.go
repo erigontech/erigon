@@ -84,7 +84,11 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetc
 	}
 	ctx = kv.WithNonBlockingAcquire(ctx)
 	for range branchPrefetchWorkers {
-		p.wg.Go(func() { p.run(ctx, db) })
+		p.wg.Add(1)
+		spawn(func() {
+			defer p.wg.Done()
+			p.run(ctx, db)
+		})
 	}
 	return p
 }

@@ -20,9 +20,9 @@ func newBlockValidator(engine rules.Engine, blockGasUsed, blobGasUsed uint64, ch
 	chainConfig *chain.Config, logger log.Logger,
 ) *blockValidator {
 	bv := &blockValidator{done: make(chan error, 1)}
-	go func() {
+	spawn(func() {
 		bv.done <- validateBlockPostExecution(engine, chainConfig, header, blockGasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
-	}()
+	})
 	return bv
 }
 

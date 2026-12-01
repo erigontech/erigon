@@ -288,7 +288,7 @@ func ExecV3(ctx context.Context,
 	}
 
 	execErr = execV3Finalize(ctx, cfg, doms, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
-		lastHeader, shouldReportToTxPool, logPrefix, logger)
+		lastHeader, shouldReportToTxPool, logPrefix, logger, pe.knownFrozenStep)
 	return finalizeExecV3Outcome(out, execErr)
 }
 
@@ -304,13 +304,15 @@ func finalizeExecV3Outcome(out execV3Outcome, err error) (execV3Outcome, error) 
 // tx-pool block-progress notification. It never unwinds — that is the caller's job.
 func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.SharedDomains,
 	firstBlockNum, lastCommittedTxNum, lastCommittedBlockNum uint64, lastHeader *types.Header,
-	shouldReportToTxPool bool, logPrefix string, logger log.Logger,
+	shouldReportToTxPool bool, logPrefix string, logger log.Logger, knownFrozenStep *kv.Step,
 ) error {
 	lastCommittedStep := kv.Step(lastCommittedTxNum / doms.StepSize())
 	// applyTx may be stale after parallel execution (the underlying mdbx tx
 	// was invalidated by Flush/CommitAndBegin). Use a fresh roTx for the check.
 	var lastFrozenStep kv.Step
-	if stepCheckTx, stepErr := cfg.db.BeginTemporalRo(ctx); stepErr == nil {
+	if knownFrozenStep != nil {
+		lastFrozenStep = *knownFrozenStep
+	} else if stepCheckTx, stepErr := cfg.db.BeginTemporalRo(ctx); stepErr == nil {
 		lastFrozenStep = kv.Step(stepCheckTx.StepsInFiles(kv.CommitmentDomain))
 		stepCheckTx.Rollback()
 	}
@@ -360,7 +362,10 @@ type txExecutor struct {
 	lastCommittedTxNum    atomic.Uint64
 	committedGas          atomic.Int64
 
-	execLoopGroup *commonerrors.Group
+	execLoopGroup execGroupRunner
+	persist       *persistState
+	// knownFrozenStep is the commitment step in files seen by executeBlocks (persist mode only).
+	knownFrozenStep *kv.Step
 
 	execRequests chan *execRequest
 	execCount    atomic.Int64
@@ -561,7 +566,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 		// execLoop owns the apply/commit channels, but blockRequests is closed
 		// by its sole sender (this goroutine) — closing it from execLoop would
 		// race this send select and panic on "send on closed channel".
-		if blockRequests != nil {
+		if blockRequests != nil && te.persist == nil {
 			defer close(blockRequests)
 		}
 
@@ -601,6 +606,9 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				acctStep, storStep, codeStep, cmtStep)
 		}
 		lastFrozenStep := cmtStep
+		if te.persist != nil {
+			te.knownFrozenStep = &cmtStep
+		}
 
 		var lastFrozenTxNum uint64
 		if lastFrozenStep > 0 {
@@ -624,7 +632,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			case readAhead <- blockNum:
 			default:
 			}
-			go warmTxsHashes(b, te.cfg.chainConfig.ChainID)
+			spawn(func() { warmTxsHashes(b, te.cfg.chainConfig.ChainID) })
 
 			txs := b.Transactions()
 			header := b.HeaderNoCopy()

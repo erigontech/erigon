@@ -20,7 +20,8 @@ type resultSink struct {
 // publish, sendControl and close all run on the exec-loop goroutine, so a send
 // after close or a double close cannot happen and needs no recover.
 type resultStream struct {
-	sinks []*resultSink
+	sinks       []*resultSink
+	endSentinel bool
 }
 
 func newResultStream() *resultStream { return &resultStream{} }
@@ -77,7 +78,11 @@ func (s *resultStream) close() (closedOrder []string) {
 		if sink.ch == nil {
 			continue
 		}
-		close(sink.ch)
+		if s.endSentinel {
+			sink.ch <- streamEnd{}
+		} else {
+			close(sink.ch)
+		}
 		closedOrder = append(closedOrder, sink.name)
 	}
 	return
