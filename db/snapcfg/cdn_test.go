@@ -86,3 +86,18 @@ func TestSnapshotGitBranchFollowsCommitmentVariant(t *testing.T) {
 	snapshotGitBranchEnv = "main"
 	require.Equal(t, "main", snapshotGitBranch(), "SNAPS_GIT_BRANCH must win over the commitment variant")
 }
+
+func TestHasPreverifiedOverride(t *testing.T) {
+	prev := snapshotGitBranchEnv
+	t.Cleanup(func() { snapshotGitBranchEnv = prev })
+	snapshotGitBranchEnv = ""
+	t.Setenv(RemotePreverifiedEnvKey, "")
+	require.False(t, HasPreverifiedOverride())
+
+	snapshotGitBranchEnv = "main"
+	require.True(t, HasPreverifiedOverride(), "SNAPS_GIT_BRANCH replaces the published list")
+
+	snapshotGitBranchEnv = ""
+	t.Setenv(RemotePreverifiedEnvKey, "/tmp/preverified.toml")
+	require.True(t, HasPreverifiedOverride(), "ERIGON_REMOTE_PREVERIFIED replaces the published list")
+}

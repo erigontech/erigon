@@ -27,6 +27,8 @@
 - execution, rpc: add EIP-7906 transaction assertions (`ASSERT`, `TXTRACE`, and `EVENTDATACOPY`) at the Bogota devnet-2 spec level. Activation requires EIP-8253's state cleanup (#26280) to be in effect (#25602).
 - execution: implement EIP-8253 at Bogota activation, setting the nonce of configured zero-nonce storage accounts to one. Mainnet and bloatnet use the published 28-account Mainnet list; other chains supply their own `zeroNonceStorageAccounts` list. For an existing custom-chain datadir, add the list to the genesis configuration and run `erigon init` again with the updated file before activation; upgrading the binary alone does not update the stored custom configuration (#26443).
 - execution: implement EIP-4758 SENDALL at the Bogota devnet-2 spec level. Opcode `0xff` transfers the account balance and halts without deleting code, storage, or nonce, including contracts created in the same transaction (#26458).
+- execution: implement EIP-8151 at the Bogota devnet-2 spec level. ECRECOVER charges for the recovered signer's account access and returns empty output if its code is neither empty nor an EIP-7702 delegation indicator (#26473).
+- tracing: prestate traces include the recovered ECRECOVER signer. JavaScript tracers can receive paid precompile account reads through the optional `accountRead(addr, db, ctx)` callback (#26473).
 - engine: the authenticated Engine port supports cleartext HTTP/2 (h2c) with prior knowledge alongside HTTP/1.1. JWT authentication applies to both protocols (#21729) — by @yperbasis
 - caplin: add `--caplin.blobs-archive-from-slot` to bound the blob archive; it implies `--caplin.blobs-archive` and cannot be combined with `--caplin.snapgen` (#25879) — by @awskii
 - caplin: add `--caplin.blobs-backfill-endpoint`, which makes the blob backfill fetch blobs from beacon API endpoints before peers and verify them before they are stored; repeat it for fallback endpoints. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, slots older than that need an archive-capable endpoint. `--caplin.blobs-backfill-endpoint-workers` sets how many KZG proofs, one CPU each, the backfill computes at a time for fetched blobs whose proof the endpoint left out (default: a quarter of the CPUs the process may use, which follows a container's CPU limit, at least 1); each worker uses about one CPU core, so set it to the cores the node can spare (#26408) — by @lystopad
@@ -61,8 +63,11 @@
 
 ### Security
 
-- caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed, and `Status` and `MetaData` with trailing bytes are rejected (#27014) — by @lystopad
+- caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed. `MetaData` with trailing bytes, and `Status` with surplus bytes in the snappy frame that ends it, are rejected (#27014) — by @lystopad
 - caplin: each req/resp response chunk is checked against the largest size of the requested item before it is decompressed, and a peer that sends a longer chunk is banned (#27012) — by @lystopad. Reported by @tcp-raw
+- caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
+- caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
+- caplin: the per-peer limiter on the `beacon_block` gossip topic is removed. It could ignore a block after gossipsub marked it as seen, so copies from other peers were dropped as duplicates (#27020) — by @DicksonWu654, @lystopad
 
 ---
 

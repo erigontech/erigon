@@ -468,6 +468,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 
 	defer UpdateForkChoiceDuration(time.Now())
+	warmup := e.prepareMempoolWarmup()
 	var restoreStateChanges func()
 	// Roll back only uncommitted changes; earlier catch-up commits still need delivery.
 	checkpointStateChanges := func() {
@@ -654,10 +655,14 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}
 			restoreStateChanges = nil
 		}
+		if !belowFinality && result.Status == ExecutionStatusSuccess {
+			warmup(fcuHeader)
+		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
 		return nil
 	}
 
+	e.resetMempoolWarmup()
 	UpdateForkChoiceArrivalDelay(fcuHeader.Time)
 	metrics.UpdateBlockConsumerPreExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
 	defer metrics.UpdateBlockConsumerPostExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
@@ -984,7 +989,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			// the RAM now and keep the outer defer out of the next FCU's way.
 			teardownOverlay()
 			handOffSemaphore(func() error {
-				return e.runPostForkchoice(initialCycle)
+				if err := e.runPostForkchoice(initialCycle); err != nil {
+					return err
+				}
+				warmup(fcuHeader)
+				return nil
 			})
 		} else {
 			pruneTimings, _, err := e.runForkchoicePrune(initialCycle)
@@ -992,6 +1001,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
 			commitTimings = append(commitTimings, pruneTimings...)
+			warmup(fcuHeader)
 		}
 
 		e.logTimings("Timings: Forkchoice", commitTimings)
@@ -1172,7 +1182,7 @@ func (e *ExecModule) logHeadUpdated(blockHash common.Hash, fcuHeader *types.Head
 	alloc, sys := dbg.MemUsage()
 	blockTimings := e.forkValidator.GetTimings(blockHash)
 
-	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64()}
+	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64(), "gas", fcuHeader.GasUsed}
 	if txnum != 0 {
 		logArgs = append(logArgs, "txnum", txnum)
 	}

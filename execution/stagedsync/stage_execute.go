@@ -570,8 +570,8 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 
-	if logger.Enabled(ctx, log.LvlInfo) {
-		logger.Info(fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
+	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation); logger.Enabled(ctx, lvl) {
+		logger.Log(lvl, fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
 	}
 
 	// Discard any pending deferred commitment updates from the previous

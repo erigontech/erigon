@@ -677,6 +677,11 @@ func fetchSnapshotFile(ctx context.Context, url string, cloudflare bool) ([]byte
 	return res, nil
 }
 
+// HasPreverifiedOverride reports whether SNAPS_GIT_BRANCH or ERIGON_REMOTE_PREVERIFIED replaces the published snapshot list.
+func HasPreverifiedOverride() bool {
+	return snapshotGitBranchEnv != "" || os.Getenv(RemotePreverifiedEnvKey) != ""
+}
+
 // LoadRemotePreverified fetches and loads snapshot hashes for a single chain.
 //
 // forceChainTomlURL, when non-empty, replaces the default R2/GitHub fetch with
@@ -707,15 +712,16 @@ func LoadRemotePreverified(ctx context.Context, chainName string, forceChainToml
 	default:
 		log.Info("Loading remote snapshot hashes", "chain", chainName)
 
+		branch := snapshotGitBranch()
 		var err error
-		hashes, err = FetchChainToml(ctx, R2, snapshotGitBranch(), chainName)
+		hashes, err = FetchChainToml(ctx, R2, branch, chainName)
 		if err == nil {
 			_, err = fromToml(hashes) // a CDN error page can come back with HTTP 200
 		}
 		if err != nil {
 			log.Root().Warn("Failed to load snapshot hashes from R2; falling back to GitHub", "chain", chainName, "err", err)
 
-			hashes, err = FetchChainToml(ctx, Github, snapshotGitBranch(), chainName)
+			hashes, err = FetchChainToml(ctx, Github, branch, chainName)
 			if err != nil {
 				return err
 			}
