@@ -414,7 +414,12 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 				retiredBody := func(blockNum uint64, _ common.Hash) (*types.BodyForStorage, error) {
 					return blockReader.CanonicalBodyForStorage(ctx, tx, blockNum)
 				}
-				if err := rawdb.AppendCanonicalTxNums(tx, blockReader.FrozenBlocks()+1, retiredBody); err != nil {
+				// FrozenBlocks() is the segment-id max, which the loop above
+				// warns can sit either side of the frozen bodies it just
+				// indexed. So this start is derived from the chain rather
+				// than from a truncation, and has to tolerate the index tip
+				// already being past it.
+				if err := rawdb.AppendCanonicalTxNumsFromTip(tx, blockReader.FrozenBlocks()+1, retiredBody); err != nil {
 					return err
 				}
 			} else {
