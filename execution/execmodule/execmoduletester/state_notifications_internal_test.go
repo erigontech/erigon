@@ -32,8 +32,13 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/jsonrpc"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 func newAccountDeletionTester(t *testing.T) (*ExecModuleTester, func(types.Transaction) types.Transaction, *uint256.Int) {
@@ -106,6 +111,58 @@ func TestForkchoiceReportsAccountDeletion(t *testing.T) {
 		require.Empty(t, cached, "cache must agree with committed account deletion")
 		return nil
 	}))
+}
+
+func TestEthExistAfterConstructorSelfDestruct(t *testing.T) {
+	for name, cache := range map[string]kvcache.Cache{
+		"latest_batch": kvcache.NewLatestBatchCache(),
+		"coherent":     kvcache.New(kvcache.DefaultCoherentConfig),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			m := New(t, WithChainConfig(chain.TestChainOsakaConfig))
+			address := types.CreateAddress(m.Address, 1)
+			gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
+			signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
+			// EIP-6780 still deletes a contract that self-destructs in its constructor,
+			// even when the address already held funds before deployment.
+			constructor := program.New().Op(vm.CALLER, vm.SELFDESTRUCT).Bytes()
+			txs := []types.Transaction{
+				types.NewTransaction(0, address, uint256.NewInt(1), 21_000, gasPrice, nil),
+				types.NewContractCreation(1, uint256.NewInt(0), 100_000, gasPrice, constructor),
+			}
+			blocks, err := m.GenerateChain(len(txs), func(i int, b *blockgen.BlockGen) {
+				b.AddTx(types.MustSignNewTx(m.Key, signer, txs[i]))
+			})
+			require.NoError(t, err)
+
+			base := jsonrpc.NewBaseApi(nil, cache, m.BlockReader, m.Engine, nil)
+			api := jsonrpc.NewEthAPI(base, m.DB, nil, nil, nil, &rpccfg.EthApiConfig{}, m.Log)
+			server := rpc.NewServer(1, false, false, false, m.Log, 0)
+			t.Cleanup(server.Stop)
+			require.NoError(t, server.RegisterName("eth", api))
+			client := rpc.DialInProc(server, m.Log)
+			t.Cleanup(client.Close)
+
+			waitForHead := subscribeStateChangeHeads(t, m)
+			for i, block := range blocks.Blocks {
+				require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
+				m.ExecModule.WaitIdle(ctx)
+				cache.OnNewBlock(waitForHead(block.Hash()))
+
+				var dbExists bool
+				require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+					account, _, err := tx.GetLatest(kv.AccountsDomain, address[:], kv.GetLatestOptions{})
+					dbExists = len(account) != 0
+					return err
+				}))
+				require.Equal(t, i == 0, dbExists, "committed account existence at block %d", block.NumberU64())
+				var exists bool
+				require.NoError(t, client.CallContext(ctx, &exists, "eth_exist", address, "latest"))
+				require.Equal(t, dbExists, exists, "eth_exist at block %d", block.NumberU64())
+			}
+		})
+	}
 }
 
 func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
