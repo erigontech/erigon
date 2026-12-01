@@ -2010,6 +2010,42 @@ func TestStartBlockSeedsRemovalsOnce(t *testing.T) {
 	require.Equal(t, state.LifecycleLive, lc, "a restart must not seed again")
 }
 
+func TestStartBlockSeedsAdoptedCodeForLaterTransactions(t *testing.T) {
+	source, deposit, first, second := common.Address{1}, common.Address{2}, common.Address{3}, common.Address{4}
+	preBlock := accounts.NewCode([]byte{0x60, 1})
+	inBlock := accounts.NewCode([]byte{0x60, 2})
+	account := accounts.NewAccount()
+	account.CodeHash = preBlock.Hash
+	db := newResumeTestDB(t)
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		if err := putter.DomainPut(kv.AccountsDomain, source[:], accounts.SerialiseV3(&account), 0, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.CodeDomain, source[:], preBlock.Bytes, 0, nil)
+	})
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, db, config)
+	pe.applyTx = roTx
+	list := types.BlockAccessList{
+		{Address: source},
+		{Address: deposit, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: inBlock.Bytes}}},
+		{Address: first, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: preBlock.Hash}}},
+		{Address: second, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: inBlock.Hash}}},
+	}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	init := &exec.TxTask{Header: header, Config: config, TxIndex: -1, TxNum: 1}
+	block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+	block.tasks = []*execTask{{Task: init}}
+	require.NoError(t, pe.startBlock(block))
+
+	// The later transaction can read both adoptions before any worker executes the writes.
+	for addr, want := range map[common.Address]accounts.Code{first: preBlock, second: inBlock} {
+		got, _, ok := block.versionMap.ReadCode(accounts.InternAddress(addr), 2)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
+}
+
 func TestStartBlockFailsOnSeedBaseReadError(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xd7a4"))
 	av := addr.Value()

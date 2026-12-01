@@ -1379,17 +1379,24 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
 		first := be.tasks[0]
 		v := first.Version()
+		// The block's initialization task has index -1.
+		blockStartTxNum := v.TxNum - uint64(v.TxIndex+1)
 		if first.IsHistoric() || v.TxIndex >= 0 {
 			// Seeding needs the state before the block, even when execution resumes partway through it.
-			// The block's initialization task has index -1.
-			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), v.TxNum-uint64(v.TxIndex+1))
+			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
 		if err := be.versionMap.SeedAdoptedCode(base); err != nil {
-			if errors.Is(err, types.ErrInvalidBlockAccessList) {
-				return fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err)
+			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
+				return err
 			}
-			return err
+			if v.TxIndex >= 0 {
+				// Without prefix history the reader can miss a source that changed code before the resume point.
+				if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
+					return fmt.Errorf("block %d resumed mid-block: cannot resolve its adopted code: %w", be.blockNum, err)
+				}
+			}
+			return fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err)
 		}
 		if err := be.versionMap.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),

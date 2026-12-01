@@ -83,13 +83,11 @@ const (
 	fromBlockStart resumePoint = -1
 	afterBlockInit resumePoint = 0
 	afterTx0       resumePoint = 1
+	afterTx1       resumePoint = 2
 	beforeBlockEnd resumePoint = 3
 )
 
-// resumeBALFixture is a three-transaction Amsterdam block over a tiny genesis.
-// The block-start system call writes storage, tx0 stores the target's balance,
-// tx1 tops the target up and tx2 stores the balance again, so every resumed
-// prefix writes storage and the suffix changes a slot the prefix wrote.
+// resumeBALFixture checkpoints the state after a prefix of a three-transaction block.
 type resumeBALFixture struct {
 	config  *chain.Config
 	engine  rules.Engine
@@ -203,8 +201,13 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 			}
 			return domains.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil)
 		}
+		genesisCode := make(map[accounts.CodeHash][]byte)
 		for addr, ga := range fx.alloc {
-			if err := putAccount(addr, allocAccount(ga), ga.Code, resumeBALGenesisTxNum); err != nil {
+			acc := allocAccount(ga)
+			if len(ga.Code) > 0 {
+				genesisCode[acc.CodeHash] = ga.Code
+			}
+			if err := putAccount(addr, acc, ga.Code, resumeBALGenesisTxNum); err != nil {
 				return err
 			}
 		}
@@ -237,11 +240,17 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 							changed = true
 						}
 					}
+					var code []byte
 					for _, cc := range changes.CodeChanges {
-						require.NotEqual(t, index, cc.Index, "the prefix must not change code")
+						if cc.Index == index {
+							code = genesisCode[cc.CodeHash]
+							require.NotEmpty(t, code, "the fixture adopts code from genesis")
+							acc.CodeHash = cc.CodeHash
+							changed = true
+						}
 					}
 					if changed {
-						if err := putAccount(changes.Address, acc, nil, txNum); err != nil {
+						if err := putAccount(changes.Address, acc, code, txNum); err != nil {
 							return err
 						}
 					}
