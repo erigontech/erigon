@@ -3127,3 +3127,32 @@ func keyedFramePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) 
 	pool.ethBackend = &frameValidationBackend{payer: sender, balance: 1_000_000, valid: true}
 	return ctx, pool, sender
 }
+
+// A sender that adopts regular code loses its signed transaction and keeps its frame transaction.
+func TestFramePoolSenderAdoptsRegularCode(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	ordinary := newTestTxnSlot(1, 0, 1, 2, 21_000)
+	ordinary.IDHash[0] = 2
+	var txns TxnSlots
+	txns.Append(ordinary, sender[:], true)
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	adopted := accounts.NewCode([]byte{0})
+	change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+	account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(common.Ether), CodeHash: adopted.Hash}
+	announced := change.ChangeBatch[0].Changes[0]
+	announced.Action = remoteproto.Action_UPSERT_CODE
+	announced.Data = accounts.SerialiseV3(&account)
+	announced.Code = adopted.Bytes
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+
+	require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))
+	reason, ok := pool.discardReasonsLRU.Get(string(ordinary.IDHash[:]))
+	require.True(t, ok)
+	require.Equal(t, txpoolcfg.InvalidSender, reason)
+	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+}

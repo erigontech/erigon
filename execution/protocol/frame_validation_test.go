@@ -75,7 +75,6 @@ func TestFrameValidationKeyedNonceDependency(t *testing.T) {
 func TestFrameValidationPolicy(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string][]byte{
-		"code adoption":   program.New().Push0().Op(vm.SETCODEFROM, vm.POP).Bytes(),
 		"timestamp":       program.New().Op(vm.TIMESTAMP, vm.POP).Bytes(),
 		"gas observation": program.New().Op(vm.GAS, vm.POP).Bytes(),
 		"empty helper":    program.New().DelegateCall(uint256.NewInt(1_000), common.HexToAddress("0x2000"), 0, 0, 0, 0).Op(vm.POP).Bytes(),
@@ -375,4 +374,28 @@ func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
 	require.Equal(t, []FrameCreationNonce{{Address: factory, MinNonce: math.MaxUint64, MaxNonce: math.MaxUint64}}, result.CreationNonces)
+}
+
+// The validation policy rejects the attempt even if the opcode itself would fail.
+func TestFrameValidationRejectsSetCodeFromAttempt(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	code := program.New().Push0().Op(vm.SETCODEFROM, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "opcode SETCODEFROM is not allowed in frame validation")
+}
+
+func TestFrameValidationDelegateIsProxyDependency(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ibs := evm.IntraBlockState()
+	delegate := common.HexToAddress("0x2000")
+	code := program.New().Push(3).Push0().Push0().Op(vm.APPROVE, vm.DELEGATECALL).Bytes()
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(delegate), code, tracing.CodeChangeUnspecified))
+	delegation := types.AddressToDelegation(accounts.InternAddress(delegate))
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), delegation, tracing.CodeChangeAuthorization))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, []common.Address{delegate}, result.ProxyDependencies)
 }

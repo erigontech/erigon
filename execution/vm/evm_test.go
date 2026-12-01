@@ -350,3 +350,28 @@ func TestSetCodeFromNewAuthority(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, adopted.Hash, got)
 }
+
+func TestCreateReportsAdoptedCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	source := accounts.InternAddress(common.Address{19: 0x20})
+	creator := accounts.InternAddress(common.Address{19: 0x21})
+	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
+	require.NoError(t, ibs.SetCode(source, adopted, tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetNonce(source, 1, tracing.NonceChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
+	// The initcode adopts the source code, then returns one different byte.
+	initcode := []byte{
+		byte(PUSH1), source.Value()[19], byte(SETCODEFROM), byte(POP),
+		byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
+		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
+	}
+	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, adopted, ret)
+	code, err := ibs.GetCode(created)
+	require.NoError(t, err)
+	require.Equal(t, adopted, code)
+}
