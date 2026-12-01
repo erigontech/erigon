@@ -70,6 +70,7 @@ type StateCache struct {
 	// (including the content-addressed ones), leaving canonical publication as
 	// the only writer — an A/B lever and an operational kill switch.
 	disableFills bool
+	memo         stateMemo
 }
 
 // NewStateCache creates a new StateCache with the specified byte capacities.
@@ -143,6 +144,16 @@ func (c *StateCache) getWithTxNum(domain kv.Domain, key []byte) ([]byte, uint64,
 	cache := c.caches[domain]
 	if cache == nil {
 		return nil, 0, false
+	}
+	if stubSCMemo {
+		if v, t, ok := c.memo[domain].get(key); ok {
+			return v, t, true
+		}
+		v, t, ok := cache.GetWithTxNum(key)
+		if ok {
+			c.memo[domain].add(key, v, t)
+		}
+		return v, t, ok
 	}
 	return cache.GetWithTxNum(key)
 }
@@ -231,6 +242,7 @@ func (c *StateCache) seedAddrCodeHash(addr []byte, h [32]byte, txNum, visibleEnd
 }
 
 func (c *StateCache) deleteAddrCodeHash(addr []byte) {
+	c.memo.dropAll()
 	cc, ok := c.caches[kv.CodeDomain].(*CodeCache)
 	if !ok {
 		return
@@ -310,6 +322,7 @@ func (c *StateCache) fillCodeWithHashIfFresh(key, value, codeHash []byte, readTx
 // deleteKey removes the data for the given domain and key. The authoritative
 // publication path advances the fill-admission frontier before calling it.
 func (c *StateCache) deleteKey(domain kv.Domain, key []byte) {
+	c.memo.dropAll()
 	cache := c.caches[domain]
 	if cache == nil {
 		return
@@ -375,6 +388,7 @@ func accountCodeHashes(updates []StateUpdate) map[codeUpdateKey][]byte {
 }
 
 func (c *StateCache) applyPrepared(update preparedStateUpdate) {
+	c.memo.dropAll()
 	cache := c.caches[update.domain]
 	if cache == nil {
 		return
@@ -435,6 +449,7 @@ func (c *StateCache) clear() {
 }
 
 func (c *StateCache) clearLocked() {
+	c.memo.dropAll()
 	for _, cache := range c.caches {
 		if cache != nil {
 			cache.Clear()
@@ -443,6 +458,7 @@ func (c *StateCache) clearLocked() {
 }
 
 func (c *StateCache) resetForStateVersionLocked() {
+	c.memo.dropAll()
 	// Clearing entries is not enough: views bound to the previous state could
 	// otherwise refill them after continuity was lost.
 	c.readViewEpoch.Add(1)
@@ -474,6 +490,7 @@ func (c *StateCache) unwind(unwindToTxNum uint64) {
 }
 
 func (c *StateCache) unwindLocked(unwindToTxNum uint64) {
+	c.memo.dropAll()
 	c.readViewEpoch.Add(1)
 	for _, cache := range c.caches {
 		if cache != nil {
