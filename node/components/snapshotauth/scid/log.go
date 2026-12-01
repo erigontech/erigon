@@ -294,6 +294,13 @@ func withoutProof(entry map[string]any) map[string]any {
 	return out
 }
 
+// VersionIDOf reads an entry's identifier. It is the digest the entry was
+// signed over, so two logs that agree at a position agree on everything
+// before it.
+func VersionIDOf(doc map[string]any) (string, error) {
+	return versionIDOf(doc)
+}
+
 func versionIDOf(doc map[string]any) (string, error) {
 	v, ok := doc["versionId"].(string)
 	if !ok || v == "" {
