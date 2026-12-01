@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -315,7 +316,7 @@ func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTe
 	require.NoError(t, syncedDataManager.OnHeadState(state))
 	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(uint64) bool { return !tc.slotEnded.Load() }).AnyTimes()
 	pool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).Times(stored)
-	// Feed.Send blocks, so the channel holds more events than any test sends.
+	// The channel holds more events than any test sends, so the test subscriber never misses one.
 	tc.events = make(chan *beaconevents.EventStream, 64)
 	t.Cleanup(s.emitters.Operation().Subscribe(tc.events).Unsubscribe)
 	msg.ImmediateVerification = false
@@ -414,6 +415,24 @@ func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *test
 	message.Contribution.AggregationBits = append(message.Contribution.AggregationBits, 0)
 	padded.Message = &message
 	require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, &SignedContributionAndProofForGossip{SignedContributionAndProof: &padded, ImmediateVerification: true}), errContributionBitsLength)
+	tc.requireEvents(t, 1)
+}
+
+// The contribution event goes to Beacon API subscribers before the gossip validator returns, so a subscriber that
+// does not read must not hold the validation back.
+func TestSyncContributionGossipIsNotBlockedByAStalledEventSubscriber(t *testing.T) {
+	tc := setupGossipContributionTest(t, 1)
+	stalled := make(chan *beaconevents.EventStream)
+	t.Cleanup(tc.s.emitters.Operation().Subscribe(stalled).Unsubscribe)
+
+	done := make(chan error, 1)
+	go func() { done <- tc.s.ProcessMessage(t.Context(), nil, tc.msg) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("a stalled event subscriber blocked the gossip validation")
+	}
 	tc.requireEvents(t, 1)
 }
 
