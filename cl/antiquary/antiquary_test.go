@@ -675,7 +675,7 @@ func TestBeaconStatesCollector_CollectActiveIndices(t *testing.T) {
 	c := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
 	defer c.close()
 
-	indices := []uint64{0, 1, 5, 10, 100, 999}
+	indices := []uint32{0, 1, 5, 10, 100, 999}
 	epoch := uint64(7)
 	require.NoError(t, c.collectActiveIndices(epoch, indices))
 
@@ -692,9 +692,9 @@ func TestBeaconStatesCollector_CollectActiveIndices(t *testing.T) {
 	require.NotEmpty(t, val)
 
 	// Decode back
-	decoded, err := base_encoding.ReadRabbits(indices[:0], bytes.NewReader(val))
+	decoded, err := base_encoding.ReadRabbits(nil, bytes.NewReader(val))
 	require.NoError(t, err)
-	require.Equal(t, indices, decoded)
+	require.Equal(t, []uint64{0, 1, 5, 10, 100, 999}, decoded)
 }
 
 func TestBeaconStatesCollector_FlushMultipleCollections(t *testing.T) {
@@ -1017,4 +1017,19 @@ func TestBlobRetirementGapIsReported(t *testing.T) {
 
 	a.reportBlobRetirementGap(10_000, 12_345, time.Unix(1_000, 0).Add(blobRetirementGapLogInterval))
 	require.Equal(t, 2, strings.Count(buf.String(), "gapSlot="))
+}
+
+func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&buf, log.LogfmtFormat()))
+	a := &Antiquary{logger: logger}
+
+	start := time.Unix(1_000, 0)
+	a.reportCanonicalHeadCap(9_998, 10_000, start)
+	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute-time.Second))
+	require.Equal(t, 1, strings.Count(buf.String(), "canonicalHead="), "the log is rate limited to once per 10 minutes")
+
+	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute))
+	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
 }

@@ -1170,14 +1170,15 @@ func (imp *impl) processAttestationPostAltair(
 			if err != nil {
 				return nil, err
 			}
-			attesters := []uint64{}
-			for i, attester := range committee {
+			hasAttester := false
+			for i := range committee {
 				if attestation.AggregationBits.GetBitAt(committeeOffset + i) {
-					attesters = append(attesters, attester)
+					hasAttester = true
+					break
 				}
 			}
 			// assert len(committee_attesters) > 0
-			if len(attesters) == 0 {
+			if !hasAttester {
 				return nil, errors.New("processAttestationPostAltair: no attesters in committee")
 			}
 			committeeOffset += len(committee)

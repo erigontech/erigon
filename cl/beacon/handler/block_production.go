@@ -1792,6 +1792,9 @@ func (a *ApiHandler) getBuilderPayload(
 			return nil, nil, err
 		}
 	}
+	if err := header.VerifySignature(a.beaconChainCfg, baseState.Version()); err != nil {
+		return nil, nil, err
+	}
 
 	return header, blockValue, nil
 }
@@ -2890,7 +2893,7 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.NewDecoder(bytes.NewReader(body)).Decode(block)
+		err = json.Unmarshal(body, block)
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -2994,14 +2997,39 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil {
-		return nil, err
+	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
+	// 1 MiB, and a body over the limit is never joined.
+	body := io.LimitReader(r.Body, limit+1)
+	size := 512
+	var chunks [][]byte
+	var n int64
+	c := make([]byte, 0, size)
+	for {
+		k, err := body.Read(c[len(c):cap(c)])
+		c = c[:len(c)+k]
+		n += int64(k)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(c) == cap(c) {
+			chunks = append(chunks, c)
+			size = min(size+size/2, 1<<20)
+			c = make([]byte, 0, size)
+		}
 	}
-	if int64(len(b)) > limit {
+	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	return b, nil
+	if len(c) > 0 || len(chunks) == 0 {
+		chunks = append(chunks, c)
+	}
+	if len(chunks) == 1 {
+		return chunks[0], nil
+	}
+	return bytes.Join(chunks, nil), nil
 }
 
 func (a *ApiHandler) broadcastBlockWithIntegrationWait(ctx context.Context, blk *cltypes.SignedBeaconBlock, validation BlockPublishingValidation, waitForIntegration bool) error {
