@@ -9,7 +9,7 @@ replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsu
 require (
 	github.com/erigontech/evmone_precompiles v0.26.0
 	github.com/erigontech/fastkeccak v1.1.0
-	github.com/erigontech/mdbx-go v0.44.2-0.20261201122423-9c9097a3c24d
+	github.com/erigontech/mdbx-go v0.44.2-0.20261201132943-c1f43c8b6cac
 	github.com/erigontech/secp256k1 v1.4.1
 )
 
