@@ -250,3 +250,19 @@ func benchmarkConcurrentCopyHash(b *testing.B, progressive bool, goroutines, dir
 		}
 	}
 }
+
+func BenchmarkValidatorSetAppendBuild(b *testing.B) {
+	encoded := benchRegistryBytes()
+	for _, layout := range benchLayouts {
+		b.Run(layout.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				validators := NewValidatorSet(benchRegistryLimit)
+				validators.SetProgressiveHashing(layout.progressive)
+				for i := range benchRegistrySize {
+					validators.Append(encoded[i*ValidatorSize : (i+1)*ValidatorSize])
+				}
+			}
+		})
+	}
+}

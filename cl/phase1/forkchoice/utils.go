@@ -412,14 +412,8 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 		}
 	}
 	mixes := baseState.RandaoMixes()
-	// TODO: make this copy smarter when validators is a smarter struct
-	validators := make([]solid.ValidatorView, baseState.ValidatorLength())
-	baseState.ForEachValidator(func(v solid.ValidatorView, idx, total int) bool {
-		validators[idx] = v
-		return true
-	})
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
-	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, validators,
+	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
 		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), state.Epoch(baseState.BeaconState), checkpoint)
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil

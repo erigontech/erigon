@@ -192,22 +192,11 @@ func (l *cowList) write(e int) []byte {
 	return ch.data[off*size : (off+1)*size]
 }
 
-func (l *cowList) growSlots() {
-	n := len(l.chunks)
-	if n < cap(l.chunks) {
-		l.chunks = l.chunks[:n+1]
-		return
-	}
-	grown := newSlots(n + 1)
-	copy(grown, l.chunks)
-	l.chunks = grown
-}
-
 func (l *cowList) append(elem []byte) {
 	ci, off := l.locate(l.l)
 	var ch *cowChunk
 	if ci == len(l.chunks) {
-		l.growSlots()
+		l.chunks = append(l.chunks, cowSlot{})
 		ch = &cowChunk{owner: l.owner.Load(), data: make([]byte, l.layout.chunkLeaves()*l.layout.elemSize)}
 		l.chunks[ci].Store(ch)
 	} else {

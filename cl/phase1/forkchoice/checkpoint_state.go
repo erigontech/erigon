@@ -75,18 +75,18 @@ func readFromBitset(bitset []byte, i int) bool {
 	return (bitset[sliceIndex] & (1 << uint(bitIndex))) > 0
 }
 
-func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegistry public_keys_registry.PublicKeyRegistry, validatorSet []solid.ValidatorView, randaoMixes solid.HashVectorSSZ,
+func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegistry public_keys_registry.PublicKeyRegistry, validators *solid.ValidatorSet, randaoMixes solid.HashVectorSSZ,
 	genesisValidatorsRoot common.Hash, fork *cltypes.Fork, unslashedActiveBalance, epoch uint64, checkpoint solid.Checkpoint,
 ) *checkpointState {
-	balances := make([]uint64, len(validatorSet))
+	balances := make([]uint64, validators.Length())
 
-	bitsetSize := (len(validatorSet) + 7) / 8
+	bitsetSize := (validators.Length() + 7) / 8
 	actives := make([]byte, bitsetSize)
 	slasheds := make([]byte, bitsetSize)
-	for i := range validatorSet {
-		balances[i] = validatorSet[i].EffectiveBalance()
-		writeToBitset(actives, i, validatorSet[i].Active(epoch))
-		writeToBitset(slasheds, i, validatorSet[i].Slashed())
+	for i, validator := range validators.All(0, validators.Length()) {
+		balances[i] = validator.EffectiveBalance()
+		writeToBitset(actives, i, validator.Active(epoch))
+		writeToBitset(slasheds, i, validator.Slashed())
 	}
 
 	mixes := solid.NewHashVector(randaoMixesLength)
@@ -102,7 +102,7 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 		unslashedActiveBalance: unslashedActiveBalance,
 		slasheds:               slasheds,
 		actives:                actives,
-		validatorSetSize:       len(validatorSet),
+		validatorSetSize:       validators.Length(),
 		checkpoint:             checkpoint,
 		epoch:                  epoch,
 		publicKeysRegistry:     publicKeysRegistry,

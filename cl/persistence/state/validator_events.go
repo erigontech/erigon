@@ -146,8 +146,8 @@ func ReplayEvents(onAddValidator func(validatorIndex uint64, validator solid.Val
 		case addValidator:
 			validatorIndex := binary.BigEndian.Uint64(buf)
 			buf = buf[8:]
-			validator := solid.Validator(buf[:121]).View()
-			buf = buf[121:]
+			validator := solid.Validator(buf[:solid.ValidatorSize]).View()
+			buf = buf[solid.ValidatorSize:]
 			if err := onAddValidator(validatorIndex, validator); err != nil {
 				return err
 			}
