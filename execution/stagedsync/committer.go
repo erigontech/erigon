@@ -164,6 +164,8 @@ type commitmentCalculator struct {
 	// hasComputed disambiguates lastComputedBlock=0 (see forcePerBlockCompute).
 	hasComputed bool
 
+	computeErr error
+
 	// in receives the same applyResult stream as the apply loop, plus
 	// commitComputeRequest messages.
 	in chan applyResult
@@ -925,6 +927,18 @@ func (cc *commitmentCalculator) finishPrefetch() {
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
 	cc.finishPrefetch()
+	if cc.computeErr != nil {
+		if m.midBlock {
+			cc.clearFoldedKeys()
+		} else {
+			cc.clearTouched()
+		}
+		cc.publish(ctx, commitmentResult{
+			blockNum: t.blockNum, txNum: t.lastTxNum,
+			err: fmt.Errorf("commitmentCalculator: %scompute skipped after a failed compute: %w", m.label, cc.computeErr),
+		})
+		return
+	}
 	// The version map is the ledger: exec's writes already encode every EIP-161 /
 	// self-destruct removal, so emitTouched folds the block's touched keys straight
 	// from the view with no EIP knowledge. In a cross-block batch the touched union
@@ -940,19 +954,15 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 		cc.clearTouched()
 	}
 	if emitErr != nil {
-		cc.publish(ctx, commitmentResult{
-			blockNum: t.blockNum, txNum: t.lastTxNum,
-			err: fmt.Errorf("commitmentCalculator: %sbase read failed: %w", m.label, emitErr),
-		})
+		cc.computeErr = fmt.Errorf("commitmentCalculator: %sbase read failed: %w", m.label, emitErr)
+		cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 		return
 	}
 
 	rh, flushOwn, err := cc.computeRootFromUpdates(ctx, t, cc.handOffUpdates(), cc.asOfReader)
 	if err != nil {
-		cc.publish(ctx, commitmentResult{
-			blockNum: t.blockNum, txNum: t.lastTxNum,
-			err: fmt.Errorf("commitmentCalculator: %scompute failed: %w", m.label, err),
-		})
+		cc.computeErr = fmt.Errorf("commitmentCalculator: %scompute failed: %w", m.label, err)
+		cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 		return
 	}
 
