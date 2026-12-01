@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -109,6 +110,26 @@ func TestColdJustifiedStateReplayedOnce(t *testing.T) {
 	}
 }
 
+func TestAttesterSlashingRejectsInvalidSignatureOnSyncedHead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		corrupt func(*cltypes.AttesterSlashing)
+	}{
+		{"first attestation", func(s *cltypes.AttesterSlashing) { s.Attestation_1.Data.BeaconBlockRoot = common.Hash{3} }},
+		{"second attestation", func(s *cltypes.AttesterSlashing) { s.Attestation_2.Data.BeaconBlockRoot = common.Hash{3} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			tc.corrupt(slashing)
+			require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
+
+			require.EqualError(t, store.OnAttesterSlashing(slashing, false), "invalid aggregate signature")
+			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+			require.False(t, store.isUnequivocating(1))
+		})
+	}
+}
+
 func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -117,7 +138,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 	}{
 		{"fork domain", func(_ *testing.T, s *state.CachingBeaconState) {
 			s.SetFork(&cltypes.Fork{CurrentVersion: common.Bytes4{1}})
-		}, ErrIgnore.Error()},
+		}, "invalid aggregate signature"},
 		{"validator key", func(t *testing.T, s *state.CachingBeaconState) {
 			key, err := bls.GenerateKey()
 			require.NoError(t, err)
@@ -125,7 +146,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.NoError(t, err)
 			validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 			s.SetValidatorAtIndex(1, validator)
-		}, ErrIgnore.Error()},
+		}, "invalid aggregate signature"},
 		{"not slashable", func(t *testing.T, s *state.CachingBeaconState) {
 			require.NoError(t, s.SetValidatorSlashed(1, true))
 		}, "no slashable validators in intersection"},
@@ -135,8 +156,9 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
-			inputs, err := store.prepareAttesterSlashing(slashing, intersection, false)
+			inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false)
 			require.NoError(t, err)
+			require.False(t, done)
 			require.NotNil(t, inputs)
 			require.NoError(t, inputs.verify(slashing))
 
@@ -146,6 +168,23 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 		})
 	}
+}
+
+func TestAttesterSlashingTakesMutexBeforeStoreLock(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
+	store.mu.Lock()
+	result := make(chan error, 1)
+	go func() { result <- store.OnAttesterSlashing(slashing, false) }()
+	require.Eventually(t, func() bool {
+		if store.attesterSlashingMu.TryLock() {
+			store.attesterSlashingMu.Unlock()
+			return false
+		}
+		return true
+	}, time.Second, time.Millisecond)
+	store.mu.Unlock()
+	require.NoError(t, <-result)
 }
 
 func TestAttesterSlashingConcurrentSubmissionsStoreOnce(t *testing.T) {

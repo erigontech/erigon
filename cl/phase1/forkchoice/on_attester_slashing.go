@@ -50,8 +50,10 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		return ErrIgnore
 	}
 	defer f.drainQueuedWork()
-	inputs, err := f.prepareAttesterSlashing(attesterSlashing, intersection, test)
-	if err != nil || inputs == nil {
+	f.attesterSlashingMu.Lock()
+	defer f.attesterSlashingMu.Unlock()
+	inputs, done, err := f.prepareAttesterSlashing(attesterSlashing, intersection, test)
+	if err != nil || done {
 		return err
 	}
 	if err := inputs.verify(attesterSlashing); err != nil {
@@ -60,11 +62,12 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 	return f.finishAttesterSlashing(attesterSlashing, intersection, inputs)
 }
 
-func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test bool) (*slashingSigningInputs, error) {
+// prepareAttesterSlashing either processes the slashing under the lock and returns done,
+// or returns the signing inputs to verify after the lock is released.
+func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test bool) (pending *slashingSigningInputs, done bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	var pending *slashingSigningInputs
 	prepare := func(s *state.CachingBeaconState, syncing bool) error {
 		inputs, err := f.attesterSlashingInputs(s, slashing, intersection)
 		if err != nil {
@@ -79,22 +82,24 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 				return err
 			}
 		}
+		done = true
 		return f.onProcessAttesterSlashing(s, slashing, intersection)
 	}
 
 	if f.syncedDataManager.Syncing() {
-		// A second lookup may replay the justified state while holding the write lock.
+		// Verify under the lock: another justified-state lookup after unlocking could replay the state again.
 		s, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		return nil, prepare(s, true)
+		err = prepare(s, true)
+		return nil, done, err
 	}
 
-	err := f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
+	err = f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
 		return prepare(s, false)
 	})
-	return pending, err
+	return pending, done, err
 }
 
 func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, verified *slashingSigningInputs) error {
@@ -107,7 +112,9 @@ func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlash
 			return err
 		}
 		if !inputs.equal(verified) {
-			return ErrIgnore
+			if err := inputs.verify(slashing); err != nil {
+				return err
+			}
 		}
 		return f.onProcessAttesterSlashing(s, slashing, intersection)
 	})
