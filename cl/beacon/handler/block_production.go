@@ -1231,7 +1231,8 @@ func (a *ApiHandler) produceBlock(
 	// wait for both tasks to finish
 	wg.Wait()
 
-	if localErr != nil && (stateVersion.Before(clparams.GloasVersion) || beaconBody == nil) {
+	relayBidUsable := builderHeader != nil && builderErr == nil && boostFactor > 0 && a.builderRelayEnabled() && stateVersion.Before(clparams.GloasVersion)
+	if localErr != nil && (beaconBody == nil || (stateVersion.Before(clparams.GloasVersion) && !relayBidUsable)) {
 		return nil, localErr
 	}
 	if localErr != nil {
@@ -1320,7 +1321,10 @@ func (a *ApiHandler) produceBlock(
 	// determine whether to use local execution node or builder
 	// if exec_node_payload_value >= builder_boost_factor * (builder_payload_value // 100), then return a full (unblinded) block containing the execution node payload.
 	// otherwise, return a blinded block containing the builder payload header.
-	useLocalExec := preferLocalExecutionValue(localExecValue, builderValue, boostFactor)
+	useLocalExec := localErr == nil && preferLocalExecutionValue(localExecValue, builderValue, boostFactor)
+	if localErr != nil {
+		log.Warn("BlockProduction: no local payload, using the relay bid", "slot", targetSlot, "err", localErr)
+	}
 	log.Info("Check mev bid", "useLocalExec", useLocalExec, "execValue", localExecValue, "builderValue", builderValue, "boostFactor", boostFactor, "targetSlot", targetSlot)
 
 	if useLocalExec {
@@ -1330,7 +1334,7 @@ func (a *ApiHandler) produceBlock(
 		block.ExecutionValue = localExecValue
 	} else {
 		// prepare blinded block
-		blindedBody, err := beaconBody.Blinded()
+		blindedBody, err := beaconBody.BlindedWithHeader(builderHeader.Data.Message.Header)
 		if err != nil {
 			return nil, err
 		}
@@ -1344,7 +1348,6 @@ func (a *ApiHandler) produceBlock(
 		}
 		// setup blinded block
 		block.BlindedBeaconBody = blindedBody.
-			SetHeader(builderHeader.Data.Message.Header).
 			SetBlobKzgCommitments(cpyCommitments).
 			SetExecutionRequests(builderHeader.Data.Message.ExecutionRequests)
 		block.ExecutionValue = builderValue
@@ -2186,10 +2189,8 @@ func (a *ApiHandler) produceBeaconBody(
 		log.Debug("BlockProduction: aggregatePayloadAttestations took", "duration", time.Since(start), "selectedPAs", beaconBody.PayloadAttestations.Len())
 	}
 	if executionErr != nil {
-		if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-			return beaconBody, nil, executionErr
-		}
-		return nil, nil, executionErr
+		// The consensus part of the body is still valid, so a builder payload can complete it.
+		return beaconBody, nil, executionErr
 	}
 	if executionPayload == nil {
 		return nil, nil, errors.New("failed to produce execution payload")

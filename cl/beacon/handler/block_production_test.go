@@ -1473,6 +1473,50 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
 }
 
+func relayHeaderForTest(t *testing.T, header **builder.ExecutionHeader, value string, corrupt bool) func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash) {
+	return func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
+		h := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
+		h.Data.Message.Value = value
+		signBuilderHeaderForTest(t, postState, h)
+		if corrupt {
+			h.Data.Signature[0] ^= 0x01
+		}
+		*header = h
+		builderClient := relayClient(ctrl)
+		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(h, nil)
+		handler.builderClient = builderClient
+	}
+}
+
+// Before Gloas, a valid relay bid makes the block when the local payload cannot be collected.
+func TestProductionUsesTheRelayBidWhenTheLocalPayloadIsBusy(t *testing.T) {
+	var header *builder.ExecutionHeader
+	block, err := produceBlockWithBuilderAndLocalResult(t, 100, chainreader.ErrExecutionBusy, relayHeaderForTest(t, &header, "1000000", false))
+
+	require.NoError(t, err)
+	require.True(t, block.IsBlinded())
+	require.Equal(t, header.Data.Message.Header, block.BlindedBeaconBody.ExecutionPayload)
+	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
+}
+
+func TestProductionFailsWhenTheLocalPayloadIsBusyAndNoRelayBidCanBeUsed(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		boostFactor uint64
+		corrupt     bool
+	}{
+		// A builder boost factor of 0 asks for the local payload only.
+		{"boost factor 0", 0, false},
+		{"invalid bid signature", 100, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var header *builder.ExecutionHeader
+			_, err := produceBlockWithBuilderAndLocalResult(t, test.boostFactor, chainreader.ErrExecutionBusy, relayHeaderForTest(t, &header, "1000000", test.corrupt))
+			require.ErrorIs(t, err, chainreader.ErrExecutionBusy)
+		})
+	}
+}
+
 func requireProductionUsesLocalPayload(
 	t *testing.T,
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
@@ -1488,6 +1532,20 @@ func produceBlockWithBuilderForTest(
 	t *testing.T,
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) *cltypes.BlindOrExecutionBeaconBlock {
+	t.Helper()
+	block, err := produceBlockWithBuilderAndLocalResult(t, 1, nil, configureBuilder)
+	require.NoError(t, err)
+	return block
+}
+
+// produceBlockWithBuilderAndLocalResult produces a block whose local payload collection fails with localErr, or
+// succeeds with a value of 7 wei when localErr is nil.
+func produceBlockWithBuilderAndLocalResult(
+	t *testing.T,
+	boostFactor uint64,
+	localErr error,
+	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
+) (*cltypes.BlindOrExecutionBeaconBlock, error) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	_, _, _, _, postState, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
@@ -1511,23 +1569,28 @@ func produceBlockWithBuilderForTest(
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(payloadID, nil)
-	engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
-		Return(
-			payload,
-			&engine_types.BlobsBundle{},
-			nil,
-			big.NewInt(7),
-			nil,
-		)
+	if localErr != nil {
+		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
+			Return(nil, nil, nil, nil, localErr).MinTimes(1)
+	} else {
+		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
+			Return(
+				payload,
+				&engine_types.BlobsBundle{},
+				nil,
+				big.NewInt(7),
+				nil,
+			)
+	}
 	handler.engine = engine
 
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetSlotTime(targetSlot).Return(time.Now().Add(-10 * time.Second))
 	handler.ethClock = clock
 
-	block, err := handler.produceBlock(
+	return handler.produceBlock(
 		t.Context(),
-		1,
+		boostFactor,
 		baseBlockSlot,
 		common.Hash{0x41},
 		postState,
@@ -1535,9 +1598,6 @@ func produceBlockWithBuilderForTest(
 		common.Bytes96{},
 		common.Hash{},
 	)
-
-	require.NoError(t, err)
-	return block
 }
 
 func validBuilderHeaderForTest(
@@ -4195,11 +4255,20 @@ func TestProduceBeaconBodyRejectsInvalidFuluCellProofLength(t *testing.T) {
 			t.Run(fmt.Sprintf("%s proof length %d", proofIndex.name, proofLength), func(t *testing.T) {
 				body, err := produceFuluBodyWithProofLength(t, proofIndex.index, proofLength)
 
-				require.Nil(t, body)
+				requireRejectedPayloadNotInBody(t, body)
 				require.ErrorContains(t, err, "invalid proof length")
 			})
 		}
 	}
+}
+
+// requireRejectedPayloadNotInBody checks that a failed collection returns the consensus part of the body without
+// the payload it rejected: the body keeps its empty placeholder, which has neither withdrawals nor transactions.
+func requireRejectedPayloadNotInBody(t *testing.T, body *cltypes.BeaconBody) {
+	t.Helper()
+	require.NotNil(t, body)
+	require.Nil(t, body.ExecutionPayload.Withdrawals)
+	require.Nil(t, body.ExecutionPayload.Transactions)
 }
 
 func TestProduceBeaconBodyAcceptsExactFuluCellProofLength(t *testing.T) {
@@ -4218,7 +4287,7 @@ func TestProduceBeaconBodyPreservesPreFuluValidationOrder(t *testing.T) {
 
 	body, err := produceBodyWithBundle(t, clparams.ElectraVersion, bundle)
 
-	require.Nil(t, body)
+	requireRejectedPayloadNotInBody(t, body)
 	require.ErrorContains(t, err, "invalid commitment length")
 }
 
@@ -4318,7 +4387,7 @@ func TestProduceBeaconBodyRejectsMissingBlobsBundleAtDeneb(t *testing.T) {
 		common.Bytes96{0xc0}, common.Hash{},
 	)
 
-	require.Nil(t, body)
+	requireRejectedPayloadNotInBody(t, body)
 	require.ErrorIs(t, err, execution_client.ErrInvalidGetPayloadResponse)
 	require.ErrorContains(t, err, "missing blobs bundle")
 }
@@ -4366,7 +4435,7 @@ func TestCacheExecutionBodyUsesBlockHash(t *testing.T) {
 func TestProduceBeaconBodyRejectsMissingWithdrawalsAtCapella(t *testing.T) {
 	body, reader, err := produceBodyWithNilWithdrawals(t, clparams.CapellaVersion)
 
-	require.Nil(t, body)
+	requireRejectedPayloadNotInBody(t, body)
 	require.ErrorIs(t, err, execution_client.ErrInvalidGetPayloadResponse)
 	require.ErrorContains(t, err, "missing withdrawals")
 	require.Empty(t, reader.CachedBodies)
