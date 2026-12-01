@@ -33,7 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/metrics"
 )
 
-var logcostDir = dbg.EnvBool("LOGCOST_DIR", true)
+var logcostDir = dbg.EnvBool("LOGCOST_DIR", false)
 
 // Determine the log dir path based on the given urfave context
 func LogDirPath(ctx *cli.Command) string {
