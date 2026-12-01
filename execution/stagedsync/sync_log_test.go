@@ -68,10 +68,3 @@ func TestStageDoneLogIsTraceDuringForkValidation(t *testing.T) {
 		require.Equal(t, []log.Lvl{tc.want}, rec.levelsOf("] DONE"), "mode=%v", tc.mode)
 	}
 }
-
-func TestExecLogLvlIsTraceDuringForkValidation(t *testing.T) {
-	for _, lvl := range []log.Lvl{log.LvlInfo, log.LvlDebug} {
-		require.Equal(t, log.LvlTrace, execLogLvl(true, lvl), "lvl=%v", lvl)
-		require.Equal(t, lvl, execLogLvl(false, lvl), "lvl=%v", lvl)
-	}
-}

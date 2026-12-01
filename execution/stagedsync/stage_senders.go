@@ -180,7 +180,7 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 	if err := s.Update(tx, to); err != nil {
 		return err
 	}
-	logger.Log(execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlDebug), fmt.Sprintf("[%s] Recovery done", logPrefix), "from", startFrom, "to", to, "blocks", to-startFrom+1, "took", time.Since(recoveryStart))
+	log.Debug(fmt.Sprintf("[%s] Recovery done", logPrefix), "from", startFrom, "to", to, "blocks", to-startFrom+1, "took", time.Since(recoveryStart))
 	return nil
 }
 
