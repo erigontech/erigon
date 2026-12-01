@@ -1261,10 +1261,10 @@ func TestMemoryMutationSeekBothExactCustomDupSort(t *testing.T) {
 			tx := mdbxtest.BeginRw(t, db)
 			key, deleted, kept := []byte("key"), []byte("deleted"), []byte("kept")
 			require.NoError(t, tx.Put(table, key, deleted))
-			require.NoError(t, tx.Put(table, key, kept))
 			batch, err := membatchwithdb.NewMemoryBatch(nil)
 			require.NoError(t, err)
 			defer batch.Close()
+			require.NoError(t, batch.Put(table, key, kept))
 			if operation == "Delete" {
 				require.NoError(t, batch.Delete(table, key))
 			} else {
