@@ -360,7 +360,13 @@ func WriteOverloadedResponse(w http.ResponseWriter) {
 }
 
 // ServeHTTP serves JSON-RPC requests over HTTP.
+var npHTTPLog = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if npHTTPLog && r.Method == http.MethodPost {
+		npT0 := time.Now()
+		defer func() { log.Info("[np-split] http", "atUs", npT0.UnixMicro(), "total", time.Since(npT0)) }()
+	}
 	// Permit dumb empty requests for remote health-checks (AWS)
 	if r.Method == http.MethodGet && r.ContentLength == 0 && r.URL.RawQuery == "" {
 		w.WriteHeader(http.StatusOK)
