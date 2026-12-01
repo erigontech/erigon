@@ -29,8 +29,8 @@
         "source": "manual"
       },
       "full": {
-        "bytes": 188576948516,
-        "display": "188.58 GB",
+        "bytes": 247038954417,
+        "display": "247.04 GB",
         "measured_at": "2026-12-01",
         "source": "ci"
       },
@@ -69,8 +69,8 @@
         "source": "manual"
       },
       "full": {
-        "bytes": 516940545807,
-        "display": "516.94 GB",
+        "bytes": 674690524074,
+        "display": "674.69 GB",
         "measured_at": "2026-12-01",
         "source": "ci"
       },
