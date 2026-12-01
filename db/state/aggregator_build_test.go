@@ -93,9 +93,8 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, stepSize)
-			tdb := asTemporalRoDB(db)
 			agg.d[tc.domain].Enabled = false
-			require.NoError(t, agg.buildFiles(ctx, tdb, 0, unboundedFinalityCtx, nil))
+			require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
 			agg.EnableDomain(tc.domain)
 			require.Equal(t, stepSize, agg.EndTxNumMinimax())
 
@@ -112,7 +111,7 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 			}
 
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
-			done, started := agg.buildFilesInBackground(tdb, buildEnd, false, unboundedFinalityCtx)
+			done, started := agg.buildFilesInBackground(db, buildEnd, false, collateAll)
 			require.True(t, started)
 			<-done
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
@@ -144,15 +143,14 @@ func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, stepSize)
-			tdb := asTemporalRoDB(db)
 			// Receipts being backfilled may lag the state snapshots used for replay.
 			defer agg.Unalign(kv.ReceiptDomain)()
 			if tc.partial {
-				require.NoError(t, agg.buildFiles(ctx, tdb, 0, unboundedFinalityCtx, nil))
+				require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
 			}
 			agg.d[kv.ReceiptDomain].Enabled = false
 			for step := range kv.Step(2) {
-				require.NoError(t, agg.buildFiles(ctx, tdb, step, unboundedFinalityCtx, nil))
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
 			}
 			agg.EnableDomain(kv.ReceiptDomain)
 			require.Equal(t, 2*stepSize, agg.EndTxNumMinimax())
@@ -182,9 +180,9 @@ func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 			}
 
 			if tc.explicitBuild {
-				require.NoError(t, agg.BuildFiles2(ctx, tdb, 2, 3, unboundedFinalityCtx, false))
+				require.NoError(t, agg.BuildFiles2(ctx, db, 2, 3, collateAll, false))
 			} else {
-				_, started := agg.buildFilesInBackground(tdb, 3*stepSize, false, unboundedFinalityCtx)
+				_, started := agg.buildFilesInBackground(db, 3*stepSize, false, collateAll)
 				require.True(t, started)
 			}
 			if !tc.partial {
@@ -211,7 +209,7 @@ func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 				return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 3*stepSize, 3*stepSize)
 			}))
-			require.NoError(t, agg.BuildFiles2(ctx, tdb, next, 3, unboundedFinalityCtx, false))
+			require.NoError(t, agg.BuildFiles2(ctx, db, next, 3, collateAll, false))
 			agg.background.Wait()
 			testAggregatorPrune(t, db, agg)
 			requireSnapshotTestValues(t, db, agg, kv.ReceiptDomain, entry)
@@ -236,7 +234,6 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, size)
-			tdb := asTemporalRoDB(db)
 			defer agg.Unalign(kv.ReceiptDomain)()
 			start := tc.step.ToTxNum(size)
 			end := start + size
@@ -248,7 +245,7 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 				} else {
 					agg.d[kv.ReceiptDomain].Enabled = false
 				}
-				require.NoError(t, agg.buildFiles(ctx, tdb, 0, unboundedFinalityCtx, nil))
+				require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
 				agg.EnableDomain(kv.ReceiptDomain)
 			}
 			at := agg.BeginFilesRo()
@@ -268,7 +265,7 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 					write <- writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], second)
 				}
 			})
-			done, started := agg.buildFilesInBackground(tdb, end, false, unboundedFinalityCtx)
+			done, started := agg.buildFilesInBackground(db, end, false, collateAll)
 			require.True(t, started)
 			<-done
 			require.Len(t, write, 1, "builder must reach publication")
@@ -287,7 +284,7 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 				return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, end, end)
 			}))
-			require.NoError(t, agg.buildFiles(ctx, tdb, tc.step, unboundedFinalityCtx, nil))
+			require.NoError(t, agg.buildFiles(ctx, db, tc.step, collateAll, nil))
 			require.Len(t, write, 1)
 			require.ErrorContains(t, <-write, "snapshot already covers")
 			testAggregatorPrune(t, db, agg)
@@ -307,7 +304,7 @@ func TestLateFirstSnapshotProtectsAgainstStaleWriter(t *testing.T) {
 	before := agg.BeginFilesRo()
 	defer before.Close()
 	require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[kv.ReceiptDomain], snapshotTestEntry{1, 24}, snapshotTestEntry{1, 29}))
-	require.NoError(t, agg.buildFiles(ctx, asTemporalRoDB(db), 2, unboundedFinalityCtx, nil))
+	require.NoError(t, agg.buildFiles(ctx, db, 2, collateAll, nil))
 	files := agg.BeginFilesRo()
 	require.Equal(t, 3*stepSize, files.TxNumsInFiles(kv.ReceiptDomain))
 	files.Close()
@@ -325,7 +322,6 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	const size = uint64(10)
 	ctx := t.Context()
 	db, agg := testDbAndAggregatorv3(t, size)
-	tdb := asTemporalRoDB(db)
 	at := agg.BeginFilesRo()
 	first, resumed, live := snapshotTestEntry{1, 11}, snapshotTestEntry{2, 15}, snapshotTestEntry{3, 80}
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], first))
@@ -343,7 +339,7 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	reopened := NewTest(dirs).StepSize(size).MustOpen(ctx)
 	t.Cleanup(reopened.Close)
 	require.NoError(t, reopened.OpenFolder(db))
-	require.NoError(t, reopened.buildFiles(ctx, tdb, 1, unboundedFinalityCtx, nil))
+	require.NoError(t, reopened.buildFiles(ctx, db, 1, collateAll, nil))
 	at = reopened.BeginFilesRo()
 	defer at.Close()
 	require.Zero(t, at.TxNumsInFiles(kv.ReceiptDomain))
@@ -356,7 +352,7 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 20, 81)
 	}))
-	require.NoError(t, reopened.buildFiles(ctx, tdb, 1, unboundedFinalityCtx, nil))
+	require.NoError(t, reopened.buildFiles(ctx, db, 1, collateAll, nil))
 	testAggregatorPrune(t, db, reopened)
 	requireSnapshotTestValues(t, db, reopened, kv.ReceiptDomain, first, resumed, live)
 	files := reopened.BeginFilesRo()
@@ -426,13 +422,12 @@ func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 	const stepSize = uint64(10)
 	ctx := t.Context()
 	db, agg := testDbAndAggregatorv3(t, stepSize)
-	tdb := asTemporalRoDB(db)
 	at := agg.BeginFilesRo()
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{1, 24}, snapshotTestEntry{1, 29}))
 	at.Close()
 
 	// A crash can leave the MDBX reservation durable before the first file exists.
-	ready, err := agg.d[kv.ReceiptDomain].prepareSnapshotStep(ctx, tdb, 0, 2)
+	ready, err := agg.d[kv.ReceiptDomain].prepareSnapshotStep(ctx, db, 0, 2)
 	require.NoError(t, err)
 	require.True(t, ready)
 	dirs := agg.Dirs()
@@ -441,13 +436,13 @@ func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 	t.Cleanup(reopened.Close)
 	require.NoError(t, reopened.OpenFolder(db))
 
-	require.NoError(t, reopened.buildFiles(ctx, tdb, 0, unboundedFinalityCtx, nil))
+	require.NoError(t, reopened.buildFiles(ctx, db, 0, collateAll, nil))
 	at = reopened.BeginFilesRo()
 	require.Zero(t, at.TxNumsInFiles(kv.ReceiptDomain), "the reserved domain must keep its original start")
 	err = writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{2, 1})
 	require.ErrorContains(t, err, "snapshot already covers")
 	at.Close()
-	require.NoError(t, reopened.BuildFiles2(ctx, tdb, 1, 3, unboundedFinalityCtx, false))
+	require.NoError(t, reopened.BuildFiles2(ctx, db, 1, 3, collateAll, false))
 	reopened.background.Wait()
 	at = reopened.BeginFilesRo()
 	require.Equal(t, 3*stepSize, at.TxNumsInFiles(kv.ReceiptDomain))
@@ -456,7 +451,7 @@ func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 }
 
 type backfillBeforeSnapshotReservation struct {
-	temporalRoDBStub
+	kv.RwDB
 	backfill func() error
 }
 
@@ -479,7 +474,7 @@ func TestSnapshotStartMovesToEarlierCommittedBatch(t *testing.T) {
 	// Step 2 is eligible in the initial read. Commit an earlier batch immediately
 	// before the builder gets the MDBX writer lock to reserve it.
 	racingDB := backfillBeforeSnapshotReservation{
-		temporalRoDBStub: temporalRoDBStub{RwDB: db},
+		RwDB: db,
 		backfill: func() error {
 			return writeSnapshotTestValues(ctx, db, storage, snapshotTestEntry{2, 11})
 		},
@@ -488,8 +483,7 @@ func TestSnapshotStartMovesToEarlierCommittedBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready)
 	requireSnapshotTestValues(t, db, agg, kv.StorageDomain, snapshotTestEntry{2, 11})
-	tdb := asTemporalRoDB(db)
-	ready, err = storage.d.prepareSnapshotStep(ctx, tdb, 0, 1)
+	ready, err = storage.d.prepareSnapshotStep(ctx, db, 0, 1)
 	require.NoError(t, err)
 	require.True(t, ready)
 

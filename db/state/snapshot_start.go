@@ -138,7 +138,7 @@ func legacySnapshotStart(tx kv.Tx, name kv.Domain, table string, largeValues boo
 
 // Reserve before collation so a writer either commits in time to be included or
 // sees the reservation at flush. The files themselves are built outside the lock.
-func (d *Domain) prepareSnapshotStep(ctx context.Context, db kv.TemporalRoDB, next, step kv.Step) (bool, error) {
+func (d *Domain) prepareSnapshotStep(ctx context.Context, db kv.RoDB, next, step kv.Step) (bool, error) {
 	receipt := isReceiptDomain(d.Name)
 	if next != 0 && (step != next || !receipt) {
 		return step == next, nil

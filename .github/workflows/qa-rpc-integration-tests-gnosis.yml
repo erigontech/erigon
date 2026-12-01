@@ -97,8 +97,7 @@ jobs:
           make clean
 
       - name: Build Erigon RPCDaemon and integration
-        run: |
-          make rpcdaemon integration
+        run: .github/workflows/scripts/build_rpc_binaries.sh
         working-directory: ${{ github.workspace }}
 
       - name: Pause the Erigon instance dedicated to db maintenance

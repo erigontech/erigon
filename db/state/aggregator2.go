@@ -10,12 +10,17 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 // AggOpts is an Aggregator builder and contains only runtime-changeable configs (which may vary between Erigon nodes)
@@ -53,7 +58,7 @@ func NewTest(dirs datadir.Dirs) AggOpts { //nolint:gocritic
 func (opts AggOpts) Open(ctx context.Context) (*Aggregator, error) { //nolint:gocritic
 	// TODO: rename `OpenFolder` to `ReopenFolder`
 	if opts.sanityOldNaming {
-		if err := CheckRestoreResetDone(opts.dirs); err != nil {
+		if err := CheckExecResetDone(opts.dirs); err != nil {
 			return nil, err
 		}
 		if err := CheckSnapshotsCompatibility(opts.dirs); err != nil {
@@ -228,25 +233,112 @@ func (w *workersCfg) unlockEditing() {
 	w.pending = nil
 }
 
-func CheckSnapshotsCompatibility(d datadir.Dirs) error {
-	for _, dirPath := range d.VersionedDirs() {
-		if dirPath == d.SnapDomain || dirPath == d.SnapHistory {
-			err := forEachCommitmentDataFile(dirPath, func(name string, major uint64) error {
-				if statecfg.Schema.CommitmentDomain.CommitmentV3Records && major < 3 {
-					return fmt.Errorf("commitment file %s is legacy (v%d) but commitment v3 is enabled; with ERIGON_COMMITMENT_V3 unset, "+
-						"convert the datadir with `integration commitment convert --v3`, "+
-						"or roll back an interrupted conversion with `integration commitment convert --restore`; "+rebuildV3Advice, name, major)
-				}
-				if !statecfg.ExperimentalCommitmentV3 && major >= 3 {
-					return fmt.Errorf("commitment file %s requires commitment v3; run erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true), "+
-						"or roll back an interrupted conversion with `integration commitment convert --restore`", name)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
+func CheckMixedCommitmentFiles(d datadir.Dirs) error {
+	domainLegacy, domainV3, err := commitmentFileNames(d.SnapDomain)
+	if err != nil {
+		return err
+	}
+	historyLegacy, historyV3, err := commitmentFileNames(d.SnapHistory)
+	if err != nil {
+		return err
+	}
+	switch {
+	case domainLegacy != "" && domainV3 != "":
+		return mixedCommitmentError(domainLegacy, domainV3, statecfg.MixedCommitmentAdvice)
+	case historyLegacy != "" && historyV3 != "":
+		return mixedCommitmentError(historyLegacy, historyV3, statecfg.MixedCommitmentAdvice)
+	case domainLegacy != "" && historyV3 != "":
+		return mixedCommitmentError(domainLegacy, historyV3, "finish the conversion with `integration commitment convert --v3 --no-history`, or "+statecfg.MixedCommitmentAdvice)
+	case domainV3 != "" && historyLegacy != "":
+		return mixedCommitmentError(historyLegacy, domainV3, statecfg.MixedCommitmentAdvice)
+	}
+	return nil
+}
+
+// CommitmentV3OfDatadir opens chaindata itself when db is nil.
+func CommitmentV3OfDatadir(ctx context.Context, d datadir.Dirs, logger log.Logger, db kv.RoDB) (v3, found bool, err error) {
+	if v3, found, err = CommitmentV3OfFiles(d); err != nil || found {
+		return v3, found, err
+	}
+	if db != nil {
+		return commitmentV3OfDB(ctx, db)
+	}
+	return commitmentV3OfChaindata(ctx, d.Chaindata, logger)
+}
+
+func commitmentV3OfChaindata(ctx context.Context, path string, logger log.Logger) (v3, found bool, err error) {
+	exists, err := dir.FileExist(filepath.Join(path, "mdbx.dat"))
+	if err != nil || !exists {
+		return false, false, err
+	}
+	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+			return kv.TableCfg{kv.TblCommitmentVals: {Flags: kv.DupSort, IsDeprecated: true}}
+		}).Open(ctx)
+	if err != nil {
+		return false, false, fmt.Errorf("opening chaindata to read its commitment state: %w", err)
+	}
+	defer db.Close()
+	return commitmentV3OfDB(ctx, db)
+}
+
+func commitmentV3OfDB(ctx context.Context, db kv.RoDB) (v3, found bool, err error) {
+	err = db.View(ctx, func(tx kv.Tx) (err error) {
+		exists, err := tx.(kv.BucketMigrator).ExistsTable(kv.TblCommitmentVals)
+		if err != nil || !exists {
+			return err
 		}
+		if v3, err = tx.Has(kv.TblCommitmentVals, commitment.KeyCommitmentV3State); err != nil || v3 {
+			found = v3
+			return err
+		}
+		found, err = tx.Has(kv.TblCommitmentVals, commitment.KeyCommitmentState)
+		return err
+	})
+	return v3, found, err
+}
+
+func CommitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {
+	for _, dirPath := range []string{d.SnapDomain, d.SnapHistory} {
+		legacyName, v3Name, err := commitmentFileNames(dirPath)
+		if err != nil {
+			return false, false, err
+		}
+		if v3Name != "" {
+			return true, true, nil
+		}
+		found = found || legacyName != ""
+	}
+	return false, found, nil
+}
+
+func CheckSnapshotsCompatibility(d datadir.Dirs) error {
+	if err := CheckMixedCommitmentFiles(d); err != nil {
+		return err
+	}
+	for _, dirPath := range []string{d.SnapDomain, d.SnapHistory} {
+		err := forEachCommitmentDataFile(dirPath, func(name string, major uint64) error {
+			if statecfg.Schema.CommitmentDomain.CommitmentV3Records && major < 3 {
+				return fmt.Errorf("commitment file %s is legacy (v%d) but commitment v3 is enabled; "+
+					"convert the datadir with `integration commitment convert --v3`, "+
+					"or roll back an interrupted conversion with `integration commitment convert --restore`; "+rebuildV3Advice+
+					"; to keep the legacy commitment trie, run erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false)", name, major)
+			}
+			if !statecfg.ExperimentalCommitmentV3 && major >= 3 {
+				return fmt.Errorf("commitment file %s requires commitment v3; run erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true), "+
+					"or roll back an interrupted conversion with `integration commitment convert --restore`", name)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return CheckSnapshotFileVersions(d)
+}
+
+func CheckSnapshotFileVersions(d datadir.Dirs) error {
+	for _, dirPath := range d.VersionedDirs() {
 		err := filepath.WalkDir(dirPath, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				if os.IsNotExist(err) { // skip magically disappeared files
@@ -290,6 +382,5 @@ func CheckSnapshotsCompatibility(d datadir.Dirs) error {
 			return err
 		}
 	}
-
 	return nil
 }
