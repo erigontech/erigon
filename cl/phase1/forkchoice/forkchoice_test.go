@@ -2922,6 +2922,10 @@ func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
 				optimistic, ok := store.SelectedHeadOptimism(root)
 				return ok && optimistic
 			}), "the debug response must use the published FULL head while import holds the lock")
+			require.False(t, readOptimismDuringImport(t, store, func() bool {
+				_, matched := store.SelectedNodeOptimism(head)
+				return matched
+			}), "a cleared selection must stay unmatched while block import holds the lock")
 			store.RecordGloasPayloadResult(root, payload, tc.status, nil)
 			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, readOptimismDuringImport(t, store, store.IsHeadOptimistic), "an invalidated FULL head cannot be reported as verified")
 			require.False(t, store.IsHeadOptimistic(), "fork choice now selects a node with a validated execution head")

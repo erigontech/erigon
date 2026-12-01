@@ -1696,7 +1696,11 @@ func (f *ForkChoiceStore) SelectedNodeOptimism(node ForkChoiceNode) (optimistic,
 	if f.computeEpochAtSlot(f.Slot()) < f.beaconCfg.GloasForkEpoch {
 		return f.IsRootOptimistic(node.Root), true
 	}
-	// A verdict can clear or replace the selection during the payload lookup.
+	// A payload verdict can clear the selection even when the head stays the same.
+	// Try to refresh it before reading optimism so a verdict during the lookup can still invalidate the match.
+	if f.selectedHead.Load() == nil {
+		f.TryGetHeadNode()
+	}
 	optimistic = f.IsNodeOptimistic(node)
 	head := f.selectedHead.Load()
 	if head == nil || head.ForkChoiceNode != node {

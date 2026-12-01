@@ -530,9 +530,11 @@ func TestChainReorgReportsSelectedVariantOptimism(t *testing.T) {
 		name             string
 		invalidateParent bool
 		changeVariant    bool
+		unrelatedVerdict bool
 		wantOptimistic   bool
 	}{
 		{name: "verified head"},
+		{name: "verified head after unrelated payload verdict", unrelatedVerdict: true},
 		{name: "invalidation fallback", invalidateParent: true, wantOptimistic: true},
 		{name: "different variant at the same root", changeVariant: true, wantOptimistic: true},
 	} {
@@ -543,6 +545,9 @@ func TestChainReorgReportsSelectedVariantOptimism(t *testing.T) {
 			require.Equal(t, forkchoice.ForkChoiceNode{Root: f.headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
 			if tc.changeVariant {
 				head.PayloadStatus = cltypes.PayloadStatusFull
+			}
+			if tc.unrelatedVerdict {
+				f.cfg.forkChoice.MarkPayloadVerified(common.Hash{0x77}, common.Hash{0x78})
 			}
 			tx := mdbxtest.BeginRw(t, mdbxtest.NewTestDB(t, dbcfg.ChainDB))
 			writeTestBlockIndices(t, tx, head.Root, common.Hash{}, common.Hash{1}, slot, true)
