@@ -2154,6 +2154,16 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 					s.ReleaseRange(t, from, to)
 					continue
 				}
+				// Opening an index needs its segment open, so when the
+				// segment is closed the adopt check above reported
+				// nothing without having been able to look. Building now
+				// would write over an index that is on disk and fine.
+				// Leave it to a later sweep, once the segment opens.
+				if segment.Decompressor == nil {
+					s.ReleaseRange(t, from, to)
+					continue
+				}
+
 				info := segment.FileInfo(dir)
 				idxNames := t.Type().IdxFileNames(from, to)
 				logger.Info(fmt.Sprintf("[%s] building index locally", logPrefix),

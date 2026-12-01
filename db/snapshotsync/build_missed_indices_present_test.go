@@ -151,3 +151,38 @@ func TestBuildMissedIndices_RebuildsAnIndexThatDoesNotOpen(t *testing.T) {
 		"an index that does not open must be replaced by a real one")
 	require.True(t, built)
 }
+
+// The guard that adopts an index on disk works by opening it, and opening an
+// index needs its segment open. With the segment closed the guard reports
+// nothing without having been able to look, and an index that is on disk and
+// perfectly good is rebuilt over. Bytes a hash already describes must survive
+// a moment when nothing could read them.
+func TestBuildMissedIndices_DoesNotBuildWhileTheSegmentIsClosed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+
+	s, idxPath := openUnindexedSegment(t, dirs, logger)
+	writeIndexWithKeys(t, idxPath, dirs.Tmp, 2, logger)
+	before := sha256File(t, idxPath)
+
+	s.dirtyLock.Lock()
+	for _, t2 := range s.enums {
+		s.dirty[t2].Walk(func(segs []*DirtySegment) bool {
+			for _, seg := range segs {
+				seg.closeSeg()
+			}
+			return true
+		})
+	}
+	s.dirtyLock.Unlock()
+
+	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
+	require.NoError(t, err)
+
+	require.Equal(t, before, sha256File(t, idxPath),
+		"an index was rebuilt while nothing could read it; if it was canonical, this node now disagrees with everyone else about a name")
+	require.False(t, built, "a segment that cannot be read cannot be judged to be missing its index")
+}
