@@ -141,6 +141,7 @@ type ForkChoiceStorageReader interface {
 	ValidateOnAttestation(attestation *solid.Attestation) error
 	IsRootOptimistic(root common.Hash) bool
 	IsNodeOptimistic(node ForkChoiceNode) bool
+	SelectedHeadOptimism(root common.Hash) (optimistic, ok bool)
 	IsHeadOptimistic() bool
 	GetPeerDas() das.PeerDas
 	// GetRecentExecutionPayloadStatus looks up an execution hash in the bounded status cache.

@@ -63,6 +63,7 @@ type ForkChoiceStorageMock struct {
 	BlockProcessingVal                    bool
 	GetHeadNodeFn                         func() (forkchoice.ForkChoiceNode, uint64, error)
 	TryGetHeadNodeFn                      func() (forkchoice.ForkChoiceNode, bool)
+	IsNodeOptimisticFn                    func(forkchoice.ForkChoiceNode) bool
 	GetStateAtBlockRootFn                 func(common.Hash) (*state.CachingBeaconState, error)
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
 	ViewCurrentStateAtBlockRootFn         func(common.Hash, func(*state.CachingBeaconState) error) error
@@ -945,11 +946,22 @@ func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
 }
 
 func (f *ForkChoiceStorageMock) IsNodeOptimistic(node forkchoice.ForkChoiceNode) bool {
+	if f.IsNodeOptimisticFn != nil {
+		return f.IsNodeOptimisticFn(node)
+	}
 	return f.IsRootOptimistic(node.Root)
 }
 
 func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
 	return false
+}
+
+func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {
+	head, _, err := f.GetHeadNode()
+	if err != nil || head.Root != root {
+		return false, false
+	}
+	return f.IsNodeOptimistic(head), true
 }
 
 func (f *ForkChoiceStorageMock) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {

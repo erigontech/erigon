@@ -1666,10 +1666,29 @@ func (f *ForkChoiceStore) IsHeadOptimistic() bool {
 	}
 
 	head := f.selectedHead.Load()
+	if head == nil && epoch < f.beaconCfg.GloasForkEpoch {
+		return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
+	}
+	_, optimistic := f.publishedHeadOptimism(head)
+	return optimistic
+}
+
+// SelectedHeadOptimism reports whether the head at root is optimistic. Before Gloas
+// the root identifies the payload. In Gloas the variant also matters, so ok is false
+// when no published selection matches root.
+func (f *ForkChoiceStore) SelectedHeadOptimism(root common.Hash) (optimistic, ok bool) {
+	if f.computeEpochAtSlot(f.Slot()) < f.beaconCfg.GloasForkEpoch {
+		return f.IsRootOptimistic(root), true
+	}
+	head, optimistic := f.publishedHeadOptimism(f.selectedHead.Load())
+	if head == nil || head.Root != root {
+		return false, false
+	}
+	return optimistic, true
+}
+
+func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*publishedHead, bool) {
 	if head == nil {
-		if epoch < f.beaconCfg.GloasForkEpoch {
-			return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
-		}
 		// A Gloas execution head depends on its payload variant. If fork choice is busy,
 		// use the last published variant. Report optimism if it was cut off, lost its
 		// FULL payload, or no head has been published yet.
@@ -1678,14 +1697,14 @@ func (f *ForkChoiceStore) IsHeadOptimistic() bool {
 		if head == nil {
 			head = f.lastPublishedHead.Load()
 			if head == nil || f.cutOffByInvalidation(head.Root) {
-				return true
+				return head, true
 			}
 			if head.PayloadStatus == cltypes.PayloadStatusFull && !f.isPayloadAvailable(head.Root) {
-				return true
+				return head, true
 			}
 		}
 	}
-	return head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
+	return head, head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
 }
 
 func (f *ForkChoiceStore) DumpBeaconStateOnDisk(bs *state.CachingBeaconState) error {

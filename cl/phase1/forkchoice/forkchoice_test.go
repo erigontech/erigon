@@ -2588,8 +2588,11 @@ func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated,
 		&execution_client.InvalidPayloadError{LatestValidHash: latestValid})
 	require.True(t, f.IsBlockInvalid(parentRoot))
-	require.True(t, headOptimisticDuringImport(t, f), "the last published EMPTY head builds on the invalid parent")
+	require.True(t, readOptimismDuringImport(t, f, f.IsHeadOptimistic), "the last published EMPTY head builds on the invalid parent")
 	requireEmptyHead(justified, true)
+	optimistic, matched := f.SelectedHeadOptimism(justified)
+	require.True(t, matched)
+	require.True(t, optimistic, "Gloas fork choice fell back to a pre-Gloas checkpoint")
 	require.Zero(t, f.gloasWeightTree.GetAttestationScore(ancestor), "votes below the invalid block cannot count for its ancestors")
 
 	// A skipped fork slot can leave a pre-Gloas block as the first Gloas checkpoint.
@@ -2803,13 +2806,13 @@ func TestHasImportedDescendantAfterCountsBothVariantsAfterAPayloadDecisionChange
 	require.True(t, store.HasImportedDescendantAfter(anchorRoot, 0), "the FULL head is ruled out, so its EMPTY child counts")
 }
 
-// Duty requests read the published head even while block import holds the store lock.
-func headOptimisticDuringImport(t *testing.T, store *ForkChoiceStore) bool {
+// API requests must be able to read the published head while block import holds the store lock.
+func readOptimismDuringImport(t *testing.T, store *ForkChoiceStore, read func() bool) bool {
 	t.Helper()
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	result := make(chan bool, 1)
-	go func() { result <- store.IsHeadOptimistic() }()
+	go func() { result <- read() }()
 	select {
 	case optimistic := <-result:
 		return optimistic
@@ -2822,7 +2825,12 @@ func headOptimisticDuringImport(t *testing.T, store *ForkChoiceStore) bool {
 func TestGloasHeadOptimisticBeforeFirstPublication(t *testing.T) {
 	store, _ := newHeadSnapshotTestStore()
 	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
-	require.True(t, headOptimisticDuringImport(t, store))
+	require.True(t, readOptimismDuringImport(t, store, store.IsHeadOptimistic))
+	root := store.JustifiedCheckpoint().Root
+	require.False(t, readOptimismDuringImport(t, store, func() bool {
+		_, ok := store.SelectedHeadOptimism(root)
+		return ok
+	}))
 }
 
 func TestPreGloasHeadOptimismUsesSyncedHead(t *testing.T) {
@@ -2839,8 +2847,14 @@ func TestPreGloasHeadOptimismUsesSyncedHead(t *testing.T) {
 	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(state.New(store.beaconCfg), root))
 	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
 	require.True(t, store.IsHeadOptimistic())
+	optimistic, ok := store.SelectedHeadOptimism(root)
+	require.True(t, ok)
+	require.True(t, optimistic)
 	store.optimisticStore.ValidateChain(root)
 	require.False(t, store.IsHeadOptimistic())
+	optimistic, ok = store.SelectedHeadOptimism(root)
+	require.True(t, ok)
+	require.False(t, optimistic)
 }
 
 func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
@@ -2874,9 +2888,13 @@ func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
 
 			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusValidated, nil)
 			require.False(t, store.IsRootOptimistic(root))
-			require.True(t, headOptimisticDuringImport(t, store), "the FULL head's own payload still has no VALID verdict")
+			require.True(t, readOptimismDuringImport(t, store, store.IsHeadOptimistic), "the FULL head's own payload still has no VALID verdict")
+			require.True(t, readOptimismDuringImport(t, store, func() bool {
+				optimistic, ok := store.SelectedHeadOptimism(root)
+				return ok && optimistic
+			}), "the debug response must use the published FULL head while import holds the lock")
 			store.RecordGloasPayloadResult(root, payload, tc.status, nil)
-			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, headOptimisticDuringImport(t, store), "an invalidated FULL head cannot be reported as verified")
+			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, readOptimismDuringImport(t, store, store.IsHeadOptimistic), "an invalidated FULL head cannot be reported as verified")
 			require.False(t, store.IsHeadOptimistic(), "fork choice now selects a node with a validated execution head")
 		})
 	}
@@ -2887,6 +2905,8 @@ func TestGetHeadPublishesTheSelectedNode(t *testing.T) {
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
 	require.Equal(t, head, store.selectedHead.Load().ForkChoiceNode)
+	_, matches := store.SelectedHeadOptimism(common.Hash{0xff})
+	require.False(t, matches, "another root cannot use the published variant")
 }
 
 // The case behind the stuck head: a child imported on the FULL variant of a parent whose payload
