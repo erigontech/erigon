@@ -67,6 +67,7 @@ type frameValidationBackend struct {
 	balance        uint64
 	paymaster      bool
 	valid          bool
+	rejection      remoteproto.FrameValidationReply_RejectionReason
 	err            error
 	calls          []common.Hash
 	deadlines      []time.Time
@@ -104,13 +105,14 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		}
 	}
 	return &remoteproto.FrameValidationReply{
-		Valid:          b.valid,
-		Payer:          gointerfaces.ConvertAddressToH160(b.payer),
-		PayerBalance:   gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
-		Paymaster:      b.paymaster,
-		Deadline:       expiry,
-		Dependencies:   dependencies,
-		CreationNonces: b.creationNonces,
+		Valid:           b.valid,
+		RejectionReason: b.rejection,
+		Payer:           gointerfaces.ConvertAddressToH160(b.payer),
+		PayerBalance:    gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
+		Paymaster:       b.paymaster,
+		Deadline:        expiry,
+		Dependencies:    dependencies,
+		CreationNonces:  b.creationNonces,
 	}, nil
 }
 
@@ -950,6 +952,41 @@ func TestFramePoolDuplicateCannotInvalidateParkedFrame(t *testing.T) {
 	require.NoError(t, pool.revalidateFrames(ctx, []*metaTxn{mt}, pool.stateGeneration, pool.stateBlockHash))
 	require.Same(t, mt, pool.byHash[string(frame.IDHash[:])])
 	require.Equal(t, PendingSubPool, mt.currentSubPool)
+}
+
+func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.balance = common.Ether
+	pool.pendingBlobFee.Store(1)
+	tx := framePoolSlot(t, sender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	tx.Fees.MaxFee.AddUint64(&tx.Fees.MaxFee, params.GasPerBlob)
+	frame := framePoolSlotWithBlob(t, tx)
+
+	// The remote copy reaches the worker after the local submission has been admitted and parked.
+	remoteCopy := *frame
+	submitRemoteTxns(t, pool, sender, &remoteCopy)
+	require.Len(t, pool.remoteFrames.ready, 1)
+	var local TxnSlots
+	local.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, local)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	pool.lock.Lock()
+	mt := pool.byHash[string(frame.IDHash[:])]
+	pool.parkFrameLocked(mt, "test revalidation")
+	pool.lock.Unlock()
+	backend.valid, backend.rejection = false, remoteproto.FrameValidationReply_NONCE_TOO_LOW
+	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+	require.Len(t, backend.calls, 2, "the remote blob copy must be simulated")
+
+	backend.valid, backend.rejection = true, remoteproto.FrameValidationReply_UNSPECIFIED
+	require.NoError(t, pool.revalidateFrames(ctx, []*metaTxn{mt}, pool.stateGeneration, pool.stateBlockHash))
+	require.Len(t, backend.calls, 3, "the parked frame must get its own simulation")
+	require.Same(t, mt, pool.byHash[string(frame.IDHash[:])])
+	require.Equal(t, PendingSubPool, mt.currentSubPool)
+	require.Equal(t, tx.Fees.MaxFee, pool.frameReservations[sender].cost)
 }
 
 func TestFramePoolResimulatesRemovedDuplicate(t *testing.T) {
@@ -2860,6 +2897,41 @@ func TestFramePoolParkedCapacityWithOrdinaryOrphan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFramePoolRevalidationIgnoresReplacedEntry(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	frame := framePoolSlot(t, sender, 1, 2)
+	var frames TxnSlots
+	frames.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, frames)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	pool.lock.Lock()
+	mt := pool.byHash[string(frame.IDHash[:])]
+	pool.parkFrameLocked(mt, "test revalidation")
+	pool.lock.Unlock()
+	ordinary := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 4, 21_000))
+	backend.onValidate = func() {
+		backend.onValidate = nil
+		var replacement TxnSlots
+		replacement.Append(ordinary, sender[:], true)
+		replacementReasons, addErr := pool.AddLocalTxns(ctx, replacement)
+		require.NoError(t, addErr)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, replacementReasons)
+	}
+	backend.valid = false
+	require.NoError(t, pool.revalidateFrames(ctx, []*metaTxn{mt}, pool.stateGeneration, pool.stateBlockHash))
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+	require.Contains(t, pool.byHash, string(ordinary.IDHash[:]))
+
+	backend.valid, backend.calls = true, nil
+	reasons, err = pool.AddLocalTxns(ctx, frames)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NotReplaced}, reasons)
+	require.Equal(t, []common.Hash{common.Hash(frame.IDHash)}, backend.calls)
 }
 
 func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
