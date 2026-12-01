@@ -2623,46 +2623,61 @@ func TestPostExecutionPayloadEnvelopePublishesAfterTheClientGaveUp(t *testing.T)
 	}
 }
 
-// An interrupted validation parks the envelope without persisting it, so the client's re-POST
-// must be processed again instead of being refused as already seen.
-func TestPostExecutionPayloadEnvelopeAcceptsARepostAfterAnInterruptedValidation(t *testing.T) {
-	for _, path := range []string{
-		"/eth/v1/beacon/execution_payload_envelope",
-		"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=gossip",
-		"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus",
+// The envelope can be broadcast while import is pending. Marking it as seen at that
+// point would reject a retry after the EL recovers.
+func TestPostExecutionPayloadEnvelopePublishesAndAllowsRetryWithoutELVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"interrupted", fmt.Errorf("%w: %w", forkchoice.ErrPayloadValidationInterrupted, context.DeadlineExceeded)},
+		{"no status", fmt.Errorf("%w: %w", forkchoice.ErrIgnore, forkchoice.ErrNewPayloadNoStatus)},
 	} {
-		t.Run(path, func(t *testing.T) {
-			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
-			gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).AnyTimes()
-			handler.gossipManager = gossipManager
-			handler.sentinel = &nonNilSentinelClient{}
-			validationErr := fmt.Errorf("%w: %w", forkchoice.ErrPayloadValidationInterrupted, context.DeadlineExceeded)
-			fcu.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
-				return validationErr
-			}
-			root := common.Hash{1}
-			fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}}
-			envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
-			envelope.Message.BeaconBlockRoot = root
-			body, err := json.Marshal(envelope)
-			require.NoError(t, err)
-			post := func() *httptest.ResponseRecorder {
-				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(body))
-				request.Header.Set("Content-Type", "application/json")
-				request.Header.Set("Eth-Consensus-Version", "gloas")
-				request.Header.Set("Eth-Blob-Data-Included", "false")
-				recorder := httptest.NewRecorder()
-				handler.ServeHTTP(recorder, request)
-				return recorder
-			}
+		for _, path := range []string{
+			"/eth/v1/beacon/execution_payload_envelope",
+			"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=gossip",
+			"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus",
+			"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus_and_equivocation",
+		} {
+			t.Run(tc.name+" "+path, func(t *testing.T) {
+				_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+				gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+				var publishes int
+				gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).
+					DoAndReturn(func(context.Context, string, []byte) error {
+						publishes++
+						return nil
+					}).AnyTimes()
+				handler.gossipManager = gossipManager
+				handler.sentinel = &nonNilSentinelClient{}
+				root := common.Hash{1}
+				fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}}
+				envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
+				envelope.Message.BeaconBlockRoot = root
+				body, err := json.Marshal(envelope)
+				require.NoError(t, err)
+				post := func() *httptest.ResponseRecorder {
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(body))
+					request.Header.Set("Content-Type", "application/json")
+					request.Header.Set("Eth-Consensus-Version", "gloas")
+					request.Header.Set("Eth-Blob-Data-Included", "false")
+					recorder := httptest.NewRecorder()
+					handler.ServeHTTP(recorder, request)
+					return recorder
+				}
 
-			first := post()
-			require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
-			validationErr = nil
-			second := post()
-			require.Equal(t, http.StatusOK, second.Code, second.Body.String())
-		})
+				fcu.OnExecutionPayloadErr = tc.err
+				first := post()
+				require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
+				require.Equal(t, 1, publishes)
+				require.False(t, fcu.HasEnvelope(root))
+
+				fcu.OnExecutionPayloadErr = nil
+				second := post()
+				require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+				require.True(t, fcu.HasEnvelope(root))
+			})
+		}
 	}
 }
 

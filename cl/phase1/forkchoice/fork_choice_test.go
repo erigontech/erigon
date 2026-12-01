@@ -666,11 +666,12 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 			require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, root))
 		}
 	})
-	// A VALID NewPayload marks only its own block, so a validated head can sit above a NotValidated parent.
 	t.Run("validated head above an optimistic parent", func(t *testing.T) {
-		store, _ := newStore(t, execution_client.PayloadStatusValidated, execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusValidated)
+		store, _ := newStore(t, optimisticHead...)
+		headHash := blocks[2].Block.Body.ExecutionPayload.BlockHash
+		store.MarkPayloadVerified(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, roots[1]))
-		store.OnHeadPayloadValidated(roots[2], blocks[2].Block.Body.ExecutionPayload.BlockHash)
+		store.OnHeadPayloadValidated(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[1]))
 	})
 	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so nothing is promoted.
@@ -690,7 +691,10 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 		require.NoError(t, err)
 		fork := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), blocks[1].Version())
 		require.NoError(t, fork.DecodeSSZ(enc, int(blocks[1].Version())))
-		fork.Block.Body.Graffiti[0] ^= 0xff
+		payload := fork.Block.Body.ExecutionPayload
+		payload.FeeRecipient[0] ^= 0xff
+		payload.BlockHash, err = payload.ComputeBlockHash(&fork.Block.ParentRoot, common.Hash{}, nil)
+		require.NoError(t, err)
 		forkRoot, err := fork.Block.HashSSZ()
 		require.NoError(t, err)
 		require.NoError(t, store.OnBlock(t.Context(), fork, true, false, false))
