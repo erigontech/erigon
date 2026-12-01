@@ -2583,30 +2583,34 @@ func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 		}
 	}
 	latestValid := common.Hash{10}
-	parentRoot, childRoot := common.Hash{2}, common.Hash{3}
-	parent := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
-	child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+	grandparentRoot, parentRoot, childRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	grandparent := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
+	parent := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: grandparent.BlockHash}
+	child := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: parent.BlockHash}
 	addBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: latestValid})
-	addBlock(parentRoot, justified, 63, parent)
+	addBlock(grandparentRoot, justified, 62, grandparent)
+	addBlock(parentRoot, grandparentRoot, 63, parent)
 	addBlock(childRoot, parentRoot, 65, child)
+	f.trackOptimisticPayloadLocked(grandparentRoot, grandparent, payloadInBeaconBlock)
 	f.trackOptimisticPayloadLocked(parentRoot, parent, payloadInBeaconBlock)
 	f.setLatestMessage(0, LatestMessage{Slot: 65, Root: childRoot})
 	ancestor := ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}
-	requireEmptyHead := func(root common.Hash, wantOptimistic bool) {
+	requireEmptyHead := func(t *testing.T, root common.Hash, wantOptimistic bool) {
 		t.Helper()
 		head, _, err := f.GetHeadNode()
 		require.NoError(t, err)
 		require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
 		require.Equal(t, wantOptimistic, f.IsHeadOptimistic())
 	}
-	requireEmptyHead(childRoot, true)
+	requireEmptyHead(t, childRoot, true)
 	require.EqualValues(t, 32, f.gloasWeightTree.GetAttestationScore(ancestor))
 
 	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated,
 		&execution_client.InvalidPayloadError{LatestValidHash: latestValid})
+	require.True(t, f.IsBlockInvalid(grandparentRoot))
 	require.True(t, f.IsBlockInvalid(parentRoot))
 	require.True(t, readOptimismDuringImport(t, f, f.IsHeadOptimistic), "the last published EMPTY head builds on the invalid parent")
-	requireEmptyHead(justified, true)
+	requireEmptyHead(t, justified, true)
 	optimistic, matched := f.SelectedHeadOptimism(justified)
 	require.True(t, matched)
 	require.True(t, optimistic, "Gloas fork choice fell back to a pre-Gloas checkpoint")
@@ -2619,20 +2623,35 @@ func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 	require.Empty(t, nodes)
 	require.True(t, fallbackOptimistic)
 
-	f.unrealizedJustifications.Store(childRoot, solid.Checkpoint{})
-	nodes, _, fallbackOptimistic = f.getFilteredNodeTree(v.justified, f.Slot())
-	require.Empty(t, nodes)
-	require.False(t, fallbackOptimistic, "the invalid branch also fails the checkpoint rules")
+	f.unrealizedJustifications.Store(parentRoot, solid.Checkpoint{})
+	for _, tc := range []struct {
+		name              string
+		grandparentSource solid.Checkpoint
+		leafSource        solid.Checkpoint
+		wantOptimistic    bool
+	}{
+		{name: "only leaf matches justified checkpoint", leafSource: v.justified, wantOptimistic: true},
+		{name: "only grandparent matches justified checkpoint", grandparentSource: v.justified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.unrealizedJustifications.Store(grandparentRoot, tc.grandparentSource)
+			f.unrealizedJustifications.Store(childRoot, tc.leafSource)
+			f.invalidateCachedHead()
+			nodes, _, _ := f.getFilteredNodeTree(v.justified, f.Slot())
+			require.Empty(t, nodes)
+			requireEmptyHead(t, justified, tc.wantOptimistic)
+		})
+	}
 
 	// The parent becomes a candidate when every child is cut off and its own checkpoint agrees.
 	f.unrealizedJustifications.Store(justified, v.justified)
 	f.invalidateCachedHead()
-	requireEmptyHead(justified, false)
+	requireEmptyHead(t, justified, false)
 
 	sibling := common.Hash{4}
-	addBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: latestValid})
+	addBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{14}, ParentHash: latestValid})
 	f.invalidateCachedHead()
-	requireEmptyHead(sibling, false)
+	requireEmptyHead(t, sibling, false)
 }
 
 func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
