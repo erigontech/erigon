@@ -65,8 +65,8 @@ func growthStepFor(size int64) datasize.ByteSize {
 	return min(4*datasize.GB, max(1*datasize.MB, datasize.ByteSize(size)/64))
 }
 
-// openPair opens src and creates dst with src's page size and map size and with
-// growthStep.
+// openPair opens src and creates dst with src's map size, growthStep, and
+// targetPageSize or else src's page size.
 // exclusive makes mdbx refuse a src another process still has open. A nil tables
 // takes the set from src's file instead of the label's schema.
 func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, tables kv.TableCfg, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
