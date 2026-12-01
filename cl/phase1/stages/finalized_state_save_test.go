@@ -17,10 +17,12 @@
 package stages
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -362,4 +364,37 @@ func TestSaveFinalizedStateReadsFinalizedRootOnce(t *testing.T) {
 	require.Equal(t, 2, fc.reads)
 	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 	require.Equal(t, root2, savedRoot)
+}
+
+// A finalized-state save that keeps failing (a full disk, say) must not make the stage graph re-run
+// DownloadHistoricalBlocks in a tight loop: the stage waits before it returns the error.
+func TestSaveFinalizedStateOrWaitWaitsAfterWriteError(t *testing.T) {
+	_, st, _ := tests.GetPhase0Random()
+	beaconCfg := &clparams.MainnetBeaconConfig
+	finalizedRoot := common.Hash{0xfa}
+	fc := mock_services.NewForkChoiceStorageMock(t)
+	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3, Root: finalizedRoot}
+	fc.StateAtBlockRootVal[finalizedRoot] = st
+	dirs := datadir.New(t.TempDir())
+	var savedRoot common.Hash
+
+	require.NoError(t, dir.RemoveAll(dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(dirs.CaplinLatest, nil, 0o644))
+
+	start := time.Now()
+	require.Error(t, saveFinalizedStateOrWait(t.Context(), fc, beaconCfg, dirs, 0, &savedRoot))
+	require.GreaterOrEqual(t, time.Since(start), finalizedStateSaveRetryDelay, "a failed finalized-state save must wait before the stage is retried")
+
+	// A canceled context cuts the wait short.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start = time.Now()
+	require.Error(t, saveFinalizedStateOrWait(ctx, fc, beaconCfg, dirs, 0, &savedRoot))
+	require.Less(t, time.Since(start), finalizedStateSaveRetryDelay)
+
+	// A save that works does not wait.
+	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
+	start = time.Now()
+	require.NoError(t, saveFinalizedStateOrWait(t.Context(), fc, beaconCfg, dirs, 0, &savedRoot))
+	require.Less(t, time.Since(start), finalizedStateSaveRetryDelay)
 }

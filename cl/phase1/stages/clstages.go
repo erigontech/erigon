@@ -388,7 +388,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					return ChainTipSync
 				},
 				ActionFunc: func(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
-					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
+					if err := saveFinalizedStateOrWait(ctx, cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
 						return err
 					}
 					// We only download historical blocks once
