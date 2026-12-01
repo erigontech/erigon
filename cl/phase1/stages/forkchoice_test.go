@@ -477,6 +477,90 @@ func TestHeadEventBeforeStateCopyMatchesCopiedStateEvent(t *testing.T) {
 	}
 }
 
+func newGloasEventHeadFixture(t *testing.T, invalidateParent bool) lockOrderFixture {
+	t.Helper()
+	parentHash := common.Hash{0x41}
+	f := newLockOrderFixtureWithConfig(t, 0, nil, parentHash, true, nil)
+	// In the next epoch fork choice can use the anchor's stored unrealized justification.
+	nextEpoch := f.headState.GenesisTime() + f.cfg.beaconCfg.SlotsPerEpoch*f.cfg.beaconCfg.SecondsPerSlot
+	f.cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(nextEpoch))
+	if invalidateParent {
+		f.cfg.forkChoice.MarkPayloadInvalid(common.Hash{0x42}, parentHash)
+	}
+	return f
+}
+
+func TestHeadEventsReportInvalidationFallbackAsOptimistic(t *testing.T) {
+	f := newGloasEventHeadFixture(t, true)
+	store := f.cfg.forkChoice
+	head, slot, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, forkchoice.ForkChoiceNode{Root: f.headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+	require.True(t, store.IsHeadOptimistic())
+	require.False(t, store.IsNodeOptimistic(head))
+
+	for _, tt := range []struct {
+		name       string
+		beforeCopy bool
+	}{
+		{name: "before state copy", beforeCopy: true},
+		{name: "after state copy"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			emitter := beaconevents.NewEventEmitter()
+			events := make(chan *beaconevents.EventStream, 2)
+			sub := emitter.State().Subscribe(events)
+			defer sub.Unsubscribe()
+			if tt.beforeCopy {
+				require.True(t, emitHeadEventBeforeStateCopy(f.cfg.beaconCfg, store, emitter, slot, head.Root))
+			} else {
+				require.NoError(t, emitHeadEvent(f.cfg.beaconCfg, store, emitter, slot, head.Root, f.headState))
+			}
+			legacy := receiveStateEvent(t, events).Data.(*beaconevents.HeadData)
+			v2 := receiveStateEvent(t, events).Data.(*beaconevents.HeadV2Data).Data
+			require.Equal(t, "empty", v2.PayloadStatus)
+			require.True(t, legacy.ExecutionOptimistic, "head")
+			require.True(t, v2.ExecutionOptimistic, "head_v2")
+		})
+	}
+}
+
+func TestChainReorgReportsSelectedVariantOptimism(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		invalidateParent bool
+		changeVariant    bool
+		wantOptimistic   bool
+	}{
+		{name: "verified head"},
+		{name: "invalidation fallback", invalidateParent: true, wantOptimistic: true},
+		{name: "different variant at the same root", changeVariant: true, wantOptimistic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGloasEventHeadFixture(t, tc.invalidateParent)
+			head, slot, err := f.cfg.forkChoice.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, forkchoice.ForkChoiceNode{Root: f.headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+			if tc.changeVariant {
+				head.PayloadStatus = cltypes.PayloadStatusFull
+			}
+			tx := mdbxtest.BeginRw(t, mdbxtest.NewTestDB(t, dbcfg.ChainDB))
+			writeTestBlockIndices(t, tx, head.Root, common.Hash{}, common.Hash{1}, slot, true)
+			writeTestBlockIndices(t, tx, common.Hash{2}, head.Root, common.Hash{3}, slot+1, true)
+			events := make(chan *beaconevents.EventStream, 1)
+			sub := f.cfg.emitter.State().Subscribe(events)
+			defer sub.Unsubscribe()
+
+			_, reorged, err := updateCanonicalChainInTheDatabase(tx, slot, head, f.cfg)
+			require.NoError(t, err)
+			require.True(t, reorged)
+			reorg := receiveStateEvent(t, events).Data.(*beaconevents.ChainReorgData)
+			require.Equal(t, head.Root, reorg.NewHeadBlock)
+			require.Equal(t, tc.wantOptimistic, reorg.ExecutionOptimistic)
+		})
+	}
+}
+
 func TestPostForkchoiceOperationsFallsBackToCopiedState(t *testing.T) {
 	for _, test := range []struct {
 		name              string
@@ -1587,35 +1671,39 @@ type invalidatingEventHeadStore struct {
 	*mock_services.ForkChoiceStorageMock
 	reads           int
 	invalidateAfter int
+	changeSelection bool
+	selected        forkchoice.ForkChoiceNode
 }
 
-func (s *invalidatingEventHeadStore) readHead() (forkchoice.ForkChoiceNode, uint64, error) {
+func (s *invalidatingEventHeadStore) GetHeadNode() (forkchoice.ForkChoiceNode, uint64, error) {
 	s.reads++
 	s.HeadPayloadStatusVal = cltypes.PayloadStatusFull
 	head := forkchoice.ForkChoiceNode{Root: s.HeadVal, PayloadStatus: s.HeadPayloadStatusVal}
+	s.selected = head
 	// Invalidation after a head read must not change the status returned with that root.
 	if s.reads == s.invalidateAfter {
 		s.HeadPayloadStatusVal = cltypes.PayloadStatusPending
+		if s.changeSelection {
+			s.selected.PayloadStatus = cltypes.PayloadStatusEmpty
+		}
 	}
 	return head, s.HeadSlotVal, nil
 }
 
-func (s *invalidatingEventHeadStore) GetHead(*state.CachingBeaconState) (common.Hash, uint64, error) {
-	head, slot, err := s.readHead()
-	return head.Root, slot, err
-}
-
-func (s *invalidatingEventHeadStore) GetHeadNode() (forkchoice.ForkChoiceNode, uint64, error) {
-	return s.readHead()
+func (s *invalidatingEventHeadStore) SelectedNodeOptimism(node forkchoice.ForkChoiceNode) (bool, bool) {
+	return false, node == s.selected
 }
 
 func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
 	for _, test := range []struct {
 		name            string
 		invalidateAfter int
+		changeSelection bool
 	}{
 		{name: "initial snapshot", invalidateAfter: 1},
 		{name: "publication recheck", invalidateAfter: 2},
+		{name: "variant changed during initial snapshot", invalidateAfter: 1, changeSelection: true},
+		{name: "variant changed during publication recheck", invalidateAfter: 2, changeSelection: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			beaconCfg := clparams.MainnetBeaconConfig
@@ -1635,6 +1723,7 @@ func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
 					HeadVal: common.Hash{2}, HeadSlotVal: 1,
 				},
 				invalidateAfter: test.invalidateAfter,
+				changeSelection: test.changeSelection,
 			}
 			emitter := beaconevents.NewEventEmitter()
 			events := make(chan *beaconevents.EventStream, 2)
@@ -1642,6 +1731,10 @@ func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
 			defer subscription.Unsubscribe()
 			require.NoError(t, emitHeadEvent(&beaconCfg, store, emitter, store.HeadSlotVal, store.HeadVal, headState))
 
+			if test.changeSelection {
+				require.Empty(t, events)
+				return
+			}
 			require.Equal(t, 2, store.reads)
 			require.Len(t, events, 2, "cache invalidation must not drop a matching FULL head event")
 			require.Equal(t, beaconevents.StateHead, (<-events).Event)
@@ -1705,8 +1798,8 @@ func TestEmitHeadEventsDropsStaleSnapshot(t *testing.T) {
 	defer sub.Unsubscribe()
 	headRoot := common.Hash{1}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, &beaconevents.HeadV2Data{}, 10, headRoot, common.Hash{2}, func() (common.Hash, uint64, string, bool, error) {
-		return common.Hash{3}, 11, "pending", false, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, &beaconevents.HeadV2Data{}, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
+		return &eventHead{common.Hash{3}, 11, "pending", false}, nil
 	})
 	require.NoError(t, err)
 	require.False(t, emitted)
@@ -1721,8 +1814,8 @@ func TestEmitHeadEventsDropsStalePayloadStatus(t *testing.T) {
 	headRoot := common.Hash{1}
 	headEvent := &beaconevents.HeadV2Data{Data: beaconevents.HeadV2Content{PayloadStatus: "pending"}}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (common.Hash, uint64, string, bool, error) {
-		return headRoot, 10, "full", false, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
+		return &eventHead{headRoot, 10, "full", false}, nil
 	})
 	require.NoError(t, err)
 	require.False(t, emitted)
@@ -1740,13 +1833,13 @@ func TestEmitHeadEventsDoesNotHoldHeadEventLockWhileLegacySubscriberBlocks(t *te
 	validated := make(chan struct{})
 	emitDone := make(chan error, 1)
 	go func() {
-		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (common.Hash, uint64, string, bool, error) {
+		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
 			select {
 			case <-validated:
 			default:
 				close(validated)
 			}
-			return headRoot, 10, "pending", false, nil
+			return &eventHead{headRoot, 10, "pending", false}, nil
 		})
 		emitDone <- err
 	}()
@@ -1790,14 +1883,14 @@ func TestEmitHeadEventsKeepsPairOrderedAgainstConcurrentUpdate(t *testing.T) {
 	var updated atomic.Bool
 	emitDone := make(chan error, 1)
 	go func() {
-		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{3}, func() (common.Hash, uint64, string, bool, error) {
+		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{3}, func() (*eventHead, error) {
 			if validationCalls.Add(1) == 1 {
 				close(validated)
 			}
 			if updated.Load() {
-				return newHeadRoot, 11, "full", false, nil
+				return &eventHead{newHeadRoot, 11, "full", false}, nil
 			}
-			return headRoot, 10, "pending", false, nil
+			return &eventHead{headRoot, 10, "pending", false}, nil
 		})
 		emitDone <- err
 	}()
@@ -1844,8 +1937,8 @@ func TestEmitHeadEventsPreservesLegacyHeadFields(t *testing.T) {
 		ExecutionOptimistic:       true,
 	}}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (common.Hash, uint64, string, bool, error) {
-		return headRoot, 10, "pending", true, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
+		return &eventHead{headRoot, 10, "pending", true}, nil
 	})
 	require.NoError(t, err)
 	require.True(t, emitted)
@@ -1864,8 +1957,8 @@ func TestEmitHeadEventsPreGloasEmitsHeadV2AsFull(t *testing.T) {
 	headRoot := common.Hash{1}
 	headEvent := &beaconevents.HeadV2Data{Data: beaconevents.HeadV2Content{PayloadStatus: "full"}}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (common.Hash, uint64, string, bool, error) {
-		return headRoot, 10, "full", false, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
+		return &eventHead{headRoot, 10, "full", false}, nil
 	})
 	require.NoError(t, err)
 	require.True(t, emitted)

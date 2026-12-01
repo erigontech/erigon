@@ -964,6 +964,14 @@ func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bo
 	return f.IsNodeOptimistic(head), true
 }
 
+func (f *ForkChoiceStorageMock) SelectedNodeOptimism(node forkchoice.ForkChoiceNode) (bool, bool) {
+	head, _, err := f.GetHeadNode()
+	if err != nil || head != node {
+		return false, false
+	}
+	return f.IsNodeOptimistic(node), true
+}
+
 func (f *ForkChoiceStorageMock) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {
 	v, ok := f.PendingConsolidationsVal[blockRoot]
 	return v, ok

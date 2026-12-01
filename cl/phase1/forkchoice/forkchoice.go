@@ -1512,10 +1512,11 @@ func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location paylo
 
 // reachableFromSelectedHead reports whether get_head could reach child from root when root is
 // the selected head: a child on the other payload variant counts only while that variant is not
-// a candidate, that is, an unavailable FULL. Without a published head every child counts.
+// a candidate, that is, an unavailable FULL. A fallback selects no branch, so children
+// on either variant count, just as they do before the first head is published.
 func (f *ForkChoiceStore) reachableFromSelectedHead(root, child common.Hash) bool {
 	head := f.selectedHead.Load()
-	if head == nil || head.Root != root || (head.PayloadStatus != cltypes.PayloadStatusEmpty && head.PayloadStatus != cltypes.PayloadStatusFull) {
+	if head == nil || head.fallback || head.Root != root || (head.PayloadStatus != cltypes.PayloadStatusEmpty && head.PayloadStatus != cltypes.PayloadStatusFull) {
 		return true
 	}
 	block, ok := f.forkGraph.GetBlock(child)
@@ -1687,6 +1688,21 @@ func (f *ForkChoiceStore) SelectedHeadOptimism(root common.Hash) (optimistic, ok
 		return false, false
 	}
 	return optimistic, true
+}
+
+// SelectedNodeOptimism reports optimism for a specific head. Before Gloas the root
+// identifies its payload. In Gloas both the root and the variant must still be selected.
+func (f *ForkChoiceStore) SelectedNodeOptimism(node ForkChoiceNode) (optimistic, ok bool) {
+	if f.computeEpochAtSlot(f.Slot()) < f.beaconCfg.GloasForkEpoch {
+		return f.IsRootOptimistic(node.Root), true
+	}
+	// A verdict can clear or replace the selection during the payload lookup.
+	optimistic = f.IsNodeOptimistic(node)
+	head := f.selectedHead.Load()
+	if head == nil || head.ForkChoiceNode != node {
+		return false, false
+	}
+	return head.optimisticFallback || optimistic, true
 }
 
 func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*publishedHead, bool) {

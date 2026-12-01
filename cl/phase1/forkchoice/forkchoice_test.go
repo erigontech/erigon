@@ -2610,6 +2610,9 @@ func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 	optimistic, matched := f.SelectedHeadOptimism(justified)
 	require.True(t, matched)
 	require.True(t, optimistic, "Gloas fork choice fell back to a pre-Gloas checkpoint")
+	optimistic, matched = f.SelectedNodeOptimism(ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusEmpty})
+	require.True(t, matched)
+	require.True(t, optimistic)
 	require.Zero(t, f.gloasWeightTree.GetAttestationScore(ancestor), "votes below the invalid block cannot count for its ancestors")
 
 	// A skipped fork slot can leave a pre-Gloas block as the first Gloas checkpoint.
@@ -2673,6 +2676,9 @@ func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
 			head, _, err := f.GetHeadNode()
 			require.NoError(t, err)
 			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+			optimistic, matched := f.SelectedNodeOptimism(head)
+			require.True(t, matched)
+			require.Equal(t, tc.wantOptimistic, optimistic)
 
 			healthyChild := common.Hash{3}
 			v.add(healthyChild, root, 66, false, true)
@@ -2867,6 +2873,9 @@ func TestPreGloasHeadOptimismUsesSyncedHead(t *testing.T) {
 	optimistic, ok := store.SelectedHeadOptimism(root)
 	require.True(t, ok)
 	require.True(t, optimistic)
+	optimistic, ok = store.SelectedNodeOptimism(ForkChoiceNode{Root: root})
+	require.True(t, ok, "a pre-Gloas root identifies its payload before a head is published")
+	require.True(t, optimistic)
 	store.optimisticStore.ValidateChain(root)
 	require.False(t, store.IsHeadOptimistic())
 	optimistic, ok = store.SelectedHeadOptimism(root)
@@ -2902,6 +2911,9 @@ func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}, head)
 			require.True(t, store.IsHeadOptimistic())
+			optimistic, matched := store.SelectedNodeOptimism(head)
+			require.True(t, matched)
+			require.True(t, optimistic)
 
 			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusValidated, nil)
 			require.False(t, store.IsRootOptimistic(root))
@@ -2915,6 +2927,16 @@ func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
 			require.False(t, store.IsHeadOptimistic(), "fork choice now selects a node with a validated execution head")
 		})
 	}
+}
+
+func TestSelectedNodeOptimismDropsSelectionClearedDuringLookup(t *testing.T) {
+	store, graph := newHeadSnapshotTestStore()
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	graph.onGetBlock = func() { store.selectedHead.Store(nil) }
+
+	_, matched := store.SelectedNodeOptimism(head)
+	require.False(t, matched)
 }
 
 func TestGetHeadPublishesTheSelectedNode(t *testing.T) {

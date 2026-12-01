@@ -226,10 +226,9 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 		if oldHeadSlot > currentSlot {
 			reorgDepth = oldHeadSlot - currentSlot
 		}
-		executionOptimistic := false
-		if cfg.forkChoice != nil {
-			executionOptimistic = cfg.forkChoice.IsNodeOptimistic(head)
-		}
+		// The event records a canonical chain change even if fork choice has moved on.
+		// In that case the execution status of the recorded head is uncertain.
+		executionOptimistic, matched := cfg.forkChoice.SelectedNodeOptimism(head)
 		reorgEvent := &beaconevents.ChainReorgData{
 			Slot:                headSlot,
 			Depth:               reorgDepth,
@@ -238,7 +237,7 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 			OldHeadState:        oldStateRoot,
 			NewHeadState:        newStateRoot,
 			Epoch:               headSlot / cfg.beaconCfg.SlotsPerEpoch,
-			ExecutionOptimistic: executionOptimistic,
+			ExecutionOptimistic: !matched || executionOptimistic,
 		}
 		cfg.emitter.State().SendChainReorg(reorgEvent)
 	}
@@ -246,22 +245,29 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 	return currentSlot, reorged, nil
 }
 
-func currentHeadSnapshot(store forkchoice.ForkChoiceStorageReader, isGloas bool) func() (common.Hash, uint64, string, bool, error) {
-	return func() (common.Hash, uint64, string, bool, error) {
-		head, slot, err := store.GetHeadNode()
-		return head.Root, slot, headPayloadStatus(head, isGloas), store.IsNodeOptimistic(head), err
-	}
+type eventHead struct {
+	root          common.Hash
+	slot          uint64
+	payloadStatus string
+	optimistic    bool
 }
 
-func headEventSnapshot(store forkchoice.ForkChoiceStorageReader, headSlot uint64, headRoot common.Hash) (forkchoice.ForkChoiceNode, bool, bool, error) {
-	head, slot, err := store.GetHeadNode()
-	if err != nil {
-		return head, false, false, fmt.Errorf("failed to revalidate head event: %w", err)
+func (h *eventHead) matches(root common.Hash, slot uint64) bool {
+	return h != nil && h.root == root && h.slot == slot
+}
+
+func currentHeadSnapshot(store forkchoice.ForkChoiceStorageReader, isGloas bool) func() (*eventHead, error) {
+	return func() (*eventHead, error) {
+		head, slot, err := store.GetHeadNode()
+		if err != nil {
+			return nil, fmt.Errorf("failed to revalidate head event: %w", err)
+		}
+		optimistic, matched := store.SelectedNodeOptimism(head)
+		if !matched {
+			return nil, nil
+		}
+		return &eventHead{root: head.Root, slot: slot, payloadStatus: headPayloadStatus(head, isGloas), optimistic: optimistic}, nil
 	}
-	if head.Root != headRoot || slot != headSlot {
-		return head, false, false, nil
-	}
-	return head, true, store.IsNodeOptimistic(head), nil
 }
 
 func headPayloadStatus(head forkchoice.ForkChoiceNode, isGloas bool) string {
@@ -280,33 +286,35 @@ func emitHeadEvent(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkC
 			return fmt.Errorf("failed to hash ssz: %w", err)
 		}
 	}
-	head, current, executionOptimistic, err := headEventSnapshot(store, headSlot, headRoot)
-	if err != nil || !current {
+	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
+	getHead := currentHeadSnapshot(store, isGloas)
+	head, err := getHead()
+	if err != nil || !head.matches(headRoot, headSlot) {
 		return err
 	}
-	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
 	headEvent, err := beaconevents.BuildHeadV2Data(
 		beaconCfg,
 		headState,
 		headSlot,
 		headRoot,
 		stateRoot,
-		headPayloadStatus(head, isGloas),
-		executionOptimistic,
+		head.payloadStatus,
+		head.optimistic,
 	)
 	if err != nil {
 		return err
 	}
-	_, err = emitHeadEventsIfCurrent(emitter, headEvent, headSlot, headRoot, stateRoot, currentHeadSnapshot(store, isGloas))
+	_, err = emitHeadEventsIfCurrent(emitter, headEvent, headSlot, headRoot, stateRoot, getHead)
 	return err
 }
 
 func emitHeadEventBeforeStateCopy(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, emitter *beaconevents.EventEmitter, headSlot uint64, headRoot common.Hash) bool {
-	head, current, executionOptimistic, err := headEventSnapshot(store, headSlot, headRoot)
-	if err != nil || !current {
+	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
+	getHead := currentHeadSnapshot(store, isGloas)
+	head, err := getHead()
+	if err != nil || !head.matches(headRoot, headSlot) {
 		return false
 	}
-	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
 	var headEvent *beaconevents.HeadV2Data
 	var stateRoot common.Hash
 	err = store.ViewCurrentStateAtBlockRoot(headRoot, func(headState *state.CachingBeaconState) error {
@@ -314,25 +322,25 @@ func emitHeadEventBeforeStateCopy(beaconCfg *clparams.BeaconChainConfig, store f
 		if stateRoot == (common.Hash{}) {
 			return nil
 		}
-		headEvent, err = beaconevents.BuildHeadV2Data(beaconCfg, headState, headSlot, headRoot, stateRoot, headPayloadStatus(head, isGloas), executionOptimistic)
+		headEvent, err = beaconevents.BuildHeadV2Data(beaconCfg, headState, headSlot, headRoot, stateRoot, head.payloadStatus, head.optimistic)
 		return err
 	})
 	if err != nil || headEvent == nil {
 		return false
 	}
-	emitted, _ := emitHeadEventsIfCurrent(emitter, headEvent, headSlot, headRoot, stateRoot, currentHeadSnapshot(store, isGloas))
+	emitted, _ := emitHeadEventsIfCurrent(emitter, headEvent, headSlot, headRoot, stateRoot, getHead)
 	return emitted
 }
 
-func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beaconevents.HeadV2Data, headSlot uint64, headRoot, stateRoot common.Hash, getHead func() (common.Hash, uint64, string, bool, error)) (bool, error) {
+func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beaconevents.HeadV2Data, headSlot uint64, headRoot, stateRoot common.Hash, getHead func() (*eventHead, error)) (bool, error) {
 	var validationErr error
 	current := func() bool {
-		currentRoot, currentSlot, payloadStatus, executionOptimistic, err := getHead()
+		head, err := getHead()
 		if err != nil {
-			validationErr = fmt.Errorf("failed to revalidate head event: %w", err)
+			validationErr = err
 			return false
 		}
-		return currentRoot == headRoot && currentSlot == headSlot && executionOptimistic == headEvent.Data.ExecutionOptimistic && payloadStatus == headEvent.Data.PayloadStatus
+		return head.matches(headRoot, headSlot) && head.optimistic == headEvent.Data.ExecutionOptimistic && head.payloadStatus == headEvent.Data.PayloadStatus
 	}
 	emitted := emitter.EmitHeadEventsIfCurrent(&beaconevents.HeadData{
 		Slot:                      headSlot,

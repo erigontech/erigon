@@ -36,6 +36,7 @@ type auxiliaryStateView func(synced_data.ViewHeadStateFn) error
 
 type publishedHead struct {
 	ForkChoiceNode
+	fallback           bool
 	optimisticFallback bool
 }
 
@@ -319,16 +320,12 @@ func (f *ForkChoiceStore) computeHeadGloas(justifiedCheckpoint solid.Checkpoint,
 		if !hasHeader {
 			return ForkChoiceNode{}, 0, errors.New("no slot for head is stored")
 		}
-		// Return the justified root as EMPTY. Publish it as PENDING so descendant
-		// queries can still follow children on either payload variant.
 		f.fallbackHead = &publishedHead{
-			ForkChoiceNode:     ForkChoiceNode{Root: justifiedCheckpoint.Root, PayloadStatus: cltypes.PayloadStatusPending},
+			ForkChoiceNode:     ForkChoiceNode{Root: justifiedCheckpoint.Root, PayloadStatus: cltypes.PayloadStatusEmpty},
+			fallback:           true,
 			optimisticFallback: optimisticFallback,
 		}
-		return ForkChoiceNode{
-			Root:          justifiedCheckpoint.Root,
-			PayloadStatus: cltypes.PayloadStatusEmpty,
-		}, header.Slot, nil
+		return f.fallbackHead.ForkChoiceNode, header.Slot, nil
 	}
 
 	// Start from justified checkpoint with PENDING status
