@@ -112,7 +112,7 @@ func (s *ethService) GetTransactionByBlockHashAndIndex(ctx context.Context, hash
 	if err != nil {
 		return nil, err
 	}
-	return ethapi.NewRPCTransaction(tx, hash, h.Time, h.Number, uint64(index), nil), nil
+	return ethapi.NewRPCTransaction(tx, hash, h.Time, h.Number, uint64(index), nil, nil, 0), nil
 }
 
 func (s *ethService) GetCode(ctx context.Context, addr common.Address, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {

@@ -62,15 +62,15 @@ var registerOnce sync.Once
 func Register() {
 	registerOnce.Do(func() {
 		ethapi.RegisterTxRenderer(protocol.SystemTxType, func(_ types.Transaction, r *ethapi.RPCTransaction) {
-			r.GasPrice = hexutil.U256{}
+			r.GasPrice = new(hexutil.U256)
 			r.MaxFeePerGas, r.MaxPriorityFeePerGas, r.YParity, r.Accesses = nil, nil, nil, nil
 		})
 		ethapi.RegisterTxRenderer(protocol.NativeTxType, func(_ types.Transaction, r *ethapi.RPCTransaction) {
-			r.GasPrice = hexutil.U256{}
+			r.GasPrice = new(hexutil.U256)
 			r.MaxFeePerGas, r.MaxPriorityFeePerGas = nil, nil
 		})
 		ethapi.RegisterTxRenderer(protocol.HistoryTxType, func(_ types.Transaction, r *ethapi.RPCTransaction) {
-			r.GasPrice = hexutil.U256{}
+			r.GasPrice = new(hexutil.U256)
 			r.MaxFeePerGas, r.MaxPriorityFeePerGas, r.Accesses = nil, nil, nil
 		})
 	})

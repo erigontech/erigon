@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -141,11 +140,7 @@ func (s *Source) entry(f func() error) error {
 
 // finalize ends the current transaction.
 func (s *Source) finalize() error {
-	if err := s.ibs.FinalizeTx(s.rules, state.NewNoopWriter()); err != nil {
-		return err
-	}
-	s.index++
-	return nil
+	return endTx(s.ibs, s.rules)
 }
 
 // Execute runs c, a call from a rollup to a contract of this chain, as the

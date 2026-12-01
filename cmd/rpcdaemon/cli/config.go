@@ -198,6 +198,9 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	}
 
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return err
+		}
 		err := cfg.StateCache.CacheSize.UnmarshalText([]byte(stateCacheStr))
 		if err != nil {
 			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
@@ -336,6 +339,21 @@ func EmbeddedServices(ctx context.Context,
 	return
 }
 
+func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+	// using salt files as proxy for empty directory or not
+	ok, err := dbstate.CheckSaltFilesExist(dirs)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return dbstate.ErrCannotStartWithoutSaltFiles
+	}
+	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
+		return err
+	}
+	return dbstate.CheckSnapshotsCompatibility(dirs)
+}
+
 // RemoteServices - use when RPCDaemon run as independent process. Still it can use --datadir flag to enable
 // `cfg.WithDatadir` (mode when it on 1 machine with Erigon)
 func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger, rootCancel context.CancelFunc) (
@@ -388,13 +406,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		//    at first start RpcDaemon may start earlier than Erigon
 		//    Accede mode will check db existence (may wait with retries). It's ok to fail in this case - some supervisor will restart us.
 
-		// using salt files as proxy for empty directory or not
-		ok, err := dbstate.CheckSaltFilesExist(cfg.Dirs)
-		if err != nil {
+		if err := checkDatadirCompatibility(ctx, cfg.Dirs, logger); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
-		}
-		if !ok {
-			return nil, nil, nil, nil, nil, nil, nil, ff, dbstate.ErrCannotStartWithoutSaltFiles
 		}
 
 		logger.Warn("Opening chain db", "path", cfg.Dirs.Chaindata)
@@ -426,10 +439,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 		blockReader = freezeblocks.NewBlockReader(allSnapshots)
 		txNumsReader := blockReader.TxnumReader()
-
-		if err := dbstate.CheckSnapshotsCompatibility(cfg.Dirs); err != nil {
-			return nil, nil, nil, nil, nil, nil, nil, nil, err
-		}
 
 		erigonDBSettings, err := dbstate.ResolveErigonDBSettings(cfg.Dirs, logger, false)
 		if err != nil {
@@ -485,20 +494,9 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		wg := errgroup.Group{}
 		wg.SetLimit(1)
 		onNewSnapshot = func() {
-			wg.Go(func() (err error) {
+			wg.Go(func() error {
 				// don't block events processing by network communication
-				logger.Info("on new snapshots triggered...")
-				if err := allSnapshots.OpenFolder(); err != nil {
-					logger.Error("[snapshots] reopen", "err", err)
-				} else {
-					allSnapshots.LogStat("reopen")
-				}
-
-				if err = temporalDB.OpenStateSnapshots(ctx); err != nil {
-					logger.Error("[snapshots] reopen", "err", err)
-				} else {
-					logSnapshotStats()
-				}
+				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB, logSnapshotStats, logger, rootCancel)
 				return nil
 			})
 		}
@@ -603,6 +601,26 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 	ff = rpchelper.New(ctx, cfg.RpcFiltersConfig, eth, txPool, mining, onNewSnapshot, logger, nil)
 	return db, eth, txPool, mining, stateCache, blockReader, engine, ff, err
+}
+
+func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger, stop context.CancelFunc) {
+	logger.Info("on new snapshots triggered...")
+	if err := blocks.OpenFolder(); err != nil {
+		logger.Error("[snapshots] reopen", "err", err)
+	} else {
+		blocks.LogStat("reopen")
+	}
+
+	if err := dbstate.CheckSnapshotsCompatibility(dirs); err != nil {
+		logger.Error("[snapshots] new state files are incompatible with this rpcdaemon; stopping", "err", err)
+		stop()
+		return
+	}
+	if err := state.OpenStateSnapshots(ctx); err != nil {
+		logger.Error("[snapshots] reopen", "err", err)
+	} else {
+		logStats()
+	}
 }
 
 func StartRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {

@@ -17,6 +17,7 @@
 package stateless
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/receipts"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -109,26 +111,18 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	}
 	ibs := state.New(ws)
 	defer ibs.Close()
-	// Witness misses execution may swallow: Merge.Initialize only logs a
-	// failed history storage call, a caller frame absorbs a failed BLOCKHASH.
-	checkStateReadOrIncompleteError := func() error {
-		if err := ibs.StateReadError(); err != nil {
-			return err
-		}
-		return headers.incompleteErr
-	}
 
 	logger := log.Root()
 	evm := protocol.CreateEVM(chainConfig, headers.blockHash, engine, accounts.InternAddress(header.Coinbase), ibs, header, vm.Config{})
 	chainRules := evm.ChainRules()
-	sysCall := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, ibs, header, engine, constCall, vm.Config{})
-	}
-	if err := engine.Initialize(chainConfig, headers, header, ibs, sysCall, logger, nil); err != nil {
+	ibs.SetTxContext(block.NumberU64(), -1)
+	if err := protocol.InitializeBlockExecutionWithHash(engine, headers, header, chainConfig, ibs, logger, nil, headers.blockHash); err != nil {
 		return nil, fmt.Errorf("block %d: initialize: %w", block.NumberU64(), err)
 	}
-	if err := ibs.FinalizeTx(chainRules, ws); err != nil {
-		return nil, err
+	// EndTx returns the read a phase swallowed: Merge.Initialize only logs a
+	// failed history storage call.
+	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
+		return nil, fmt.Errorf("block %d: initialize: %w", block.NumberU64(), err)
 	}
 
 	res := &Result{}
@@ -139,8 +133,11 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 		if err := protocol.CheckTxGas(engine, chainRules.IsAmsterdam, txn, gp); err != nil {
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
-		receipt, err := protocol.ApplyTransactionWithEVMPostProcessed(chainConfig, engine, gp, ibs, ws, header, txn, &gasUsed, vm.Config{}, evm,
+		receipt, err := protocol.ApplyTransactionWithEVMPostProcessed(chainConfig, engine, gp, ibs, header, txn, &gasUsed, vm.Config{}, evm,
 			protocol.TxPostProcess(engine, chainConfig, ibs, block.Transactions(), i))
+		if err == nil {
+			err = receipts.EndTx(ibs, chainRules, ws)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
@@ -153,8 +150,9 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 			res.TxStateRoots = append(res.TxStateRoots, root)
 		}
 	}
-	// A witness gap is reported as such, not as a mismatch it caused.
-	if err := checkStateReadOrIncompleteError(); err != nil {
+	// A BLOCKHASH the witness headers miss, which a caller frame absorbs, is
+	// reported as such, not as a mismatch it caused.
+	if err := headers.incompleteErr; err != nil {
 		return nil, fmt.Errorf("block %d: %w", block.NumberU64(), err)
 	}
 	if err := engine.ValidateBlockPostExecution(chainConfig, header, gasUsed.BlockGasUsed(), gasUsed.Blob, true, true,
@@ -163,18 +161,20 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	}
 
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		return sysCall(contract, data, ibs, header, false)
+		return protocol.SysCallContract(contract, data, chainConfig, ibs, header, engine, false, vm.Config{}, headers.blockHash)
 	}
+	ibs.SetTxContext(block.NumberU64(), len(block.Transactions()))
 	_, err = engine.Finalize(chainConfig, types.CopyHeader(header), ibs, block.Uncles(), res.Receipts, block.Withdrawals(),
 		nil, syscall, false, logger)
-	if err := checkStateReadOrIncompleteError(); err != nil {
+	// A witness miss is reported before the error it caused.
+	if err := cmp.Or(ibs.StateReadError(), headers.incompleteErr); err != nil {
 		return nil, fmt.Errorf("block %d: %w", block.NumberU64(), err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("block %d: finalize: %w", block.NumberU64(), err)
 	}
-	if err := ibs.CommitBlock(chainRules, ws); err != nil {
-		return nil, err
+	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
+		return nil, fmt.Errorf("block %d: finalize: %w", block.NumberU64(), err)
 	}
 	if res.StateRoot, err = ws.flush(); err != nil {
 		return nil, err

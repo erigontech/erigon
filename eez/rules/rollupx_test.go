@@ -23,7 +23,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
@@ -89,7 +88,7 @@ func TestRollupXBlockStartBurn(t *testing.T) {
 func TestRollupXVerifyHeader(t *testing.T) {
 	cfg, _, header := block1(t, networks.Chiado699069)
 	e, reader := newTestEngine(t, cfg)
-	genesis, _, err := genesiswrite.GenesisToBlock(networks.Chiado699069.Genesis, datadir.New(t.TempDir()), log.New())
+	genesis, _, err := genesiswrite.GenesisToBlock(networks.Chiado699069.Genesis)
 	require.NoError(t, err)
 	reader.headers[genesis.Hash()] = genesis.Header()
 

@@ -80,7 +80,7 @@ func TestJSON(t *testing.T) {
 
 func TestRPCTransaction(t *testing.T) {
 	tx := mustNew(t, protocol.SystemTx{ChainID: 1, Nonce: 2, To: protocol.EEZL2Address, Value: *uint256.NewInt(3), Input: []byte{1}})
-	fields := jsonFields(t, ethapi.NewRPCTransaction(tx, common.Hash{1}, 10, 5, 0, uint256.NewInt(100)))
+	fields := jsonFields(t, ethapi.NewRPCTransaction(tx, common.Hash{1}, 10, 5, 0, uint256.NewInt(100), nil, 0))
 
 	require.Equal(t, "0x76", fields["type"])
 	require.Equal(t, tx.Hash().Hex(), fields["hash"])

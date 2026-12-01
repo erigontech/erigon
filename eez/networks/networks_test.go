@@ -25,8 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/protocol"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -38,7 +36,7 @@ import (
 // testing/kurtosis/l2-genesis-profile.json; the genesis hash was recomputed
 // outside Erigon from the header fields reth derives for this genesis.
 func TestDevnetGenesis(t *testing.T) {
-	block, ibs, err := genesiswrite.GenesisToBlock(Devnet.Genesis, datadir.New(t.TempDir()), log.New())
+	block, ibs, err := genesiswrite.GenesisToBlock(Devnet.Genesis)
 	require.NoError(t, err)
 	require.Equal(t, common.HexToHash("0xb015fd4359695a92c09e587870e1c04920dcf308d4e6649259de5596c77de75e"), block.Root())
 	require.Equal(t, Devnet.GenesisStateRoot, block.Root())
@@ -89,7 +87,7 @@ func TestDevnetRegistered(t *testing.T) {
 func TestRollupXGenesis(t *testing.T) {
 	for _, spec := range []chainspec.Spec{Chiado699169, Chiado916969, Chiado699069, Chiado906969, Mainnet} {
 		t.Run(spec.Name, func(t *testing.T) {
-			block, ibs, err := genesiswrite.GenesisToBlock(spec.Genesis, datadir.New(t.TempDir()), log.New())
+			block, ibs, err := genesiswrite.GenesisToBlock(spec.Genesis)
 			require.NoError(t, err)
 			require.Equal(t, spec.GenesisHash, block.Hash())
 			require.Equal(t, spec.GenesisStateRoot, block.Root())

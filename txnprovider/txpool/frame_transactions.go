@@ -82,13 +82,6 @@ type frameValidationResult struct {
 	senderConflict bool
 }
 
-// frameValidationBatch keeps simulation results tied to the state they used.
-// They may only be applied under the pool lock while that generation still matches.
-type frameValidationBatch struct {
-	generation uint64
-	results    map[*TxnSlot]frameValidationResult
-}
-
 // frameRevalidationBatch ties parked entries to the pool's state view while
 // their backend validation runs outside the pool lock.
 type frameRevalidationBatch struct {
@@ -181,14 +174,22 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 	if err := frame.Validate(); err != nil {
 		return txpoolcfg.InvalidFrame
 	}
-	if frame.GetFeeCap().Lt(frame.GetTipCap()) {
-		return txpoolcfg.TipAboveFeeCap
-	}
-	if !isLocal && frame.GetFeeCap().LtUint64(p.cfg.MinFeeCap) {
-		return txpoolcfg.UnderPriced
-	}
 	_, _, limits, err := frame.GasLimits()
-	if err != nil || limits.Execution > p.blockGasLimit.Load() || limits.State > p.blockGasLimit.Load() {
+	if err != nil {
+		return txpoolcfg.GasLimitTooHigh
+	}
+	if !isLocal {
+		// A frame pays for blobs and execution from the same signed fee budget.
+		minFee, blobFee := uint256.NewInt(p.cfg.MinFeeCap), uint256.NewInt(p.pendingBlobFee.Load())
+		_, blobCost, err := frame.Fees.RequiredCost(limits.Total(), frame.GetBlobGas(), minFee, blobFee)
+		if err != nil {
+			if frame.Fees.MaxFee.Lt(&blobCost) {
+				return txpoolcfg.FeeTooLow
+			}
+			return txpoolcfg.UnderPriced
+		}
+	}
+	if limits.Execution > p.blockGasLimit.Load() || limits.State > p.blockGasLimit.Load() {
 		return txpoolcfg.GasLimitTooHigh
 	}
 	return txpoolcfg.Success
@@ -197,36 +198,36 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 // prepareFrames checks pool policy under the lock, then simulates against the
 // captured head without holding the lock. applyFrameValidation checks the state
 // generation under the lock before these results can be used for admission.
-func (p *TxPool) prepareFrames(ctx context.Context, txns TxnSlots) frameValidationBatch {
-	batch, stateBlockHash := p.precheckFrames(txns)
-	for _, txn := range txns.Txns {
-		if result, ok := batch.results[txn]; ok && result.reason == txpoolcfg.Success {
-			result = p.simulateFrameResult(ctx, txn, batch.generation, stateBlockHash)
-			batch.results[txn] = result
-			if result.headChanged && p.waitForStateChange(ctx, batch.generation) {
+func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission) uint64 {
+	generation, stateBlockHash := p.precheckFrames(txns)
+	for i := range txns {
+		a := &txns[i]
+		if a.txn.TxType() == FrameTxnType && a.frame.reason == txpoolcfg.Success {
+			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
+			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
 				break
 			}
 		}
 	}
-	return batch
+	return generation
 }
 
-func (p *TxPool) precheckFrames(txns TxnSlots) (frameValidationBatch, common.Hash) {
+func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	batch := frameValidationBatch{generation: p.stateGeneration, results: make(map[*TxnSlot]frameValidationResult)}
-	for i, txn := range txns.Txns {
-		if txn.TxType() != FrameTxnType {
+	for i := range txns {
+		a := &txns[i]
+		if a.txn.TxType() != FrameTxnType {
 			continue
 		}
-		if rejection, ok := p.frameRejections.Get(string(txn.IDHash[:])); ok && rejection.applies(p, batch.generation) {
-			batch.results[txn] = rejection.validationResult()
+		if rejection, ok := p.frameRejections.Get(string(a.txn.IDHash[:])); ok && rejection.applies(p, p.stateGeneration) {
+			a.frame = rejection.validationResult()
 			continue
 		}
-		senderID, _ := p.senders.getID(txns.Senders.AddressAt(i))
-		batch.results[txn] = p.precheckFrame(txn, txns.IsLocal[i], senderID)
+		senderID, _ := p.senders.getID(a.sender)
+		a.frame = p.precheckFrame(a.txn, a.local, senderID)
 	}
-	return batch, p.stateBlockHash
+	return p.stateGeneration, p.stateBlockHash
 }
 
 // precheckFrame requires the pool lock.
@@ -242,32 +243,31 @@ func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, senderID uint64) fram
 // Head publication can precede pool updates. Waiting on the generation also
 // covers recovery and same-height reorgs without polling the backend.
 func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool {
-	return p.waitForCondition(ctx, func() bool { return generation != p.stateGeneration })
+	return p.waitForCondition(ctx, nil, func() bool {
+		p.lock.Lock()
+		defer p.lock.Unlock()
+		return generation != p.stateGeneration
+	})
 }
 
 // applyFrameValidation requires the pool lock. Stale batches and cleared sender
 // conflicts are retried while time remains. After the deadline, current prechecks
 // preserve specific rejections; frames needing simulation receive a retryable rejection.
 // Simulation results for the current state generation remain usable after the deadline.
-func (p *TxPool) applyFrameValidation(ctx context.Context, txns TxnSlots, batch frameValidationBatch, precheckReasons []txpoolcfg.DiscardReason, stateCache kvcache.CacheView) ([]txpoolcfg.DiscardReason, error) {
-	if len(batch.results) == 0 {
-		return precheckReasons, nil
-	}
-	stale := batch.generation != p.stateGeneration
+func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
+	stale := generation != p.stateGeneration
 	if stale && ctx.Err() == nil {
-		return nil, errFrameStateChanged
+		return errFrameStateChanged
 	}
-	reasons := slices.Clone(precheckReasons)
-	if reasons == nil {
-		reasons = make([]txpoolcfg.DiscardReason, len(txns.Txns))
-	}
-	for i, txn := range txns.Txns {
-		result, ok := batch.results[txn]
-		if !ok {
+	for i := range txns {
+		a := &txns[i]
+		txn := a.txn
+		if txn.TxType() != FrameTxnType {
 			continue
 		}
+		result := a.frame
 		if stale {
-			result = p.precheckFrame(txn, txns.IsLocal[i], txn.SenderID)
+			result = p.precheckFrame(txn, a.local, txn.SenderID)
 			if result.reason == txpoolcfg.Success {
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
@@ -277,7 +277,7 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns TxnSlots, batch 
 			// cached conflicts. Use the same state view as the rest of admission.
 			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if txn.Nonce < senderNonce {
 				result.reason = txpoolcfg.NonceTooLow
@@ -287,24 +287,20 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns TxnSlots, batch 
 		// Pool membership can change without advancing the state generation.
 		if result.senderConflict && result.reason == txpoolcfg.InvalidFrame && p.checkFrameSender(txn, txn.SenderID) == txpoolcfg.Success {
 			if ctx.Err() == nil {
-				return nil, errFrameStateChanged
+				return errFrameStateChanged
 			}
 			result.reason = txpoolcfg.FrameValidationUnavailable
 		}
 		if result.reason == txpoolcfg.Success {
-			// A pooled slot's validation must match its active reservation.
-			// Revalidation updates both together; duplicate admission must preserve them.
-			if pooled := p.byHash[string(txn.IDHash[:])]; pooled == nil || pooled.TxnSlot != txn {
-				txn.frameValidation = result.validation
-			}
+			a.reason = txpoolcfg.NotSet
 			continue
 		}
-		reasons[i] = result.reason
+		a.reason = result.reason
 		if result.reason == txpoolcfg.FrameValidationUnavailable {
 			p.discardReasonsLRU.Add(string(txn.IDHash[:]), result.reason)
 		}
 	}
-	return reasons, nil
+	return nil
 }
 
 func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash) frameValidationResult {
@@ -372,13 +368,14 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		return frameValidationResult{reason: reason}, nil
 	}
 	if reply.Payer.GetHi() == nil ||
-		reply.MaxCost.GetHi() == nil || reply.MaxCost.GetLo() == nil ||
 		reply.PayerBalance.GetHi() == nil || reply.PayerBalance.GetLo() == nil {
 		return frameValidationResult{}, errors.New("invalid frame validation reply")
 	}
 	v := &protocol.FrameValidation{
-		Payer: gointerfaces.ConvertH160toAddress(reply.Payer), Paymaster: reply.Paymaster, Deadline: reply.Deadline,
-		MaxCost: *gointerfaces.ConvertH256ToUint256Int(reply.MaxCost), PayerBalance: *gointerfaces.ConvertH256ToUint256Int(reply.PayerBalance),
+		Payer:        gointerfaces.ConvertH160toAddress(reply.Payer),
+		PayerBalance: *gointerfaces.ConvertH256ToUint256Int(reply.PayerBalance),
+		Paymaster:    reply.Paymaster,
+		Deadline:     reply.Deadline,
 	}
 	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
 	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress, v.Payer)
@@ -434,16 +431,20 @@ func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.Dis
 		}
 		return txpoolcfg.NotSet
 	}
-	return p.checkFrameReservation(v, found)
+	return p.checkFrameReservation(txn, v, found)
+}
+
+func frameMaxFee(txn *TxnSlot) *uint256.Int {
+	return &txn.Txn.(*types.FrameTransaction).Fees.MaxFee
 }
 
 // checkFrameReservation requires the pool lock. Replacements and revalidation
 // reuse the previous reservation, so only their net change counts against balance.
-func (p *TxPool) checkFrameReservation(v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
+func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	reserved := p.frameReservations[v.Payer]
 	if previous != nil {
 		if old := previous.TxnSlot.frameValidation; old != nil && old.Payer == v.Payer {
-			reserved.cost.Sub(&reserved.cost, &old.MaxCost)
+			reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
 			if old.Paymaster {
 				reserved.paymasters--
 			}
@@ -455,7 +456,7 @@ func (p *TxPool) checkFrameReservation(v *protocol.FrameValidation, previous *me
 		return txpoolcfg.InvalidFrame
 	}
 	var total uint256.Int
-	if _, overflow := total.AddOverflow(&reserved.cost, &v.MaxCost); overflow || total.Gt(&v.PayerBalance) {
+	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&v.PayerBalance) {
 		return txpoolcfg.InsufficientFunds
 	}
 	// Ordinary transactions spend the same balance. Include their pooled costs,
@@ -517,7 +518,8 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 	}
 }
 
-func (p *TxPool) reserveFrame(v *protocol.FrameValidation) {
+func (p *TxPool) reserveFrame(txn *TxnSlot) {
+	v := txn.frameValidation
 	if v == nil {
 		return
 	}
@@ -525,7 +527,7 @@ func (p *TxPool) reserveFrame(v *protocol.FrameValidation) {
 		p.frameReservations = make(map[common.Address]frameReservation)
 	}
 	r := p.frameReservations[v.Payer]
-	r.cost.Add(&r.cost, &v.MaxCost)
+	r.cost.Add(&r.cost, frameMaxFee(txn))
 	if v.Paymaster {
 		r.paymasters++
 	}
@@ -533,12 +535,13 @@ func (p *TxPool) reserveFrame(v *protocol.FrameValidation) {
 	p.frameAccountsToRefresh[v.Payer] = struct{}{}
 }
 
-func (p *TxPool) releaseFrame(v *protocol.FrameValidation) {
+func (p *TxPool) releaseFrame(txn *TxnSlot) {
+	v := txn.frameValidation
 	if v == nil {
 		return
 	}
 	r := p.frameReservations[v.Payer]
-	r.cost.Sub(&r.cost, &v.MaxCost)
+	r.cost.Sub(&r.cost, frameMaxFee(txn))
 	if v.Paymaster {
 		r.paymasters--
 	}
@@ -762,14 +765,15 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 			p.lock.Unlock()
 			continue
 		}
-		previous, validation := mt.TxnSlot.frameValidation, result.validation
-		if validation != nil && p.checkFrameReservation(validation, mt) == txpoolcfg.NotSet {
-			p.releaseFrame(previous)
+		validation := result.validation
+		if validation != nil && p.checkFrameReservation(mt.TxnSlot, validation, mt) == txpoolcfg.NotSet {
+			p.releaseFrame(mt.TxnSlot)
 			mt.TxnSlot.frameValidation = validation
-			p.reserveFrame(validation)
+			p.reserveFrame(mt.TxnSlot)
 			p.queued.Add(mt, "frame revalidated", p.logger)
 			frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
-			if frame.UsesLegacyNonce() {
+			// Blob fees change the sender's fee classification even when another account pays.
+			if frame.UsesLegacyNonce() || frame.GetBlobGas() != 0 {
 				p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
 			}
 		} else {

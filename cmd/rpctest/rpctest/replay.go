@@ -19,6 +19,7 @@ package rpctest
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/valyala/fastjson"
@@ -47,7 +48,12 @@ func Replay(erigonURL string, recordFile string) error {
 		if errVal := res.Result.Get("error"); errVal != nil {
 			return fmt.Errorf("error getting replay for %s: %d %s", request, errVal.GetInt("code"), errVal.GetStringBytes("message"))
 		}
-		s.Scan() // Advance to the expected response
+		if !s.Scan() {
+			if err := s.Err(); err != nil {
+				return fmt.Errorf("read expected response: %w", err)
+			}
+			return io.ErrUnexpectedEOF
+		}
 		expectedResult, err1 := fastjson.ParseBytes(s.Bytes())
 		if err1 != nil {
 			return fmt.Errorf("could not parse expected result %s: %w", request, err1)
@@ -58,8 +64,12 @@ func Replay(erigonURL string, recordFile string) error {
 			fmt.Printf("\n\nG response=================================\n%s\n", s.Bytes())
 			return fmt.Errorf("different results for %s:\n %w", request, err)
 		}
-		s.Scan()
-		s.Scan() // Skip the extra new line between response and the next request
+		if !s.Scan() {
+			return s.Err()
+		}
+		if !s.Scan() {
+			return s.Err()
+		}
 	}
-	return nil
+	return s.Err()
 }

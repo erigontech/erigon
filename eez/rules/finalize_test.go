@@ -24,7 +24,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/execution/chain"
@@ -63,7 +62,7 @@ func block1(t *testing.T, spec chainspec.Spec) (*chain.Config, *state.IntraBlock
 		}
 	}
 
-	genesisBlock, _, err := genesiswrite.GenesisToBlock(g, datadir.New(t.TempDir()), log.New())
+	genesisBlock, _, err := genesiswrite.GenesisToBlock(g)
 	require.NoError(t, err)
 	genesis := genesisBlock.Header()
 	require.Equal(t, spec.GenesisHash, genesis.Hash())
@@ -88,7 +87,7 @@ func block1(t *testing.T, spec chainspec.Spec) (*chain.Config, *state.IntraBlock
 
 func syscalls(cfg *chain.Config, e *Engine, header *types.Header, ibs *state.IntraBlockState) (rules.SysCallCustom, rules.SystemCall) {
 	custom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, cfg, ibs, header, e, constCall, vm.Config{})
+		return protocol.SysCallContract(contract, data, cfg, ibs, header, e, constCall, vm.Config{}, nil)
 	}
 	plain := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return custom(contract, data, ibs, header, false)

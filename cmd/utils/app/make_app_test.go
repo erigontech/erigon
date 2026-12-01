@@ -84,3 +84,24 @@ func TestMakeApp_RegistersEEZForSubcommands(t *testing.T) {
 	require.False(t, run("import"))
 	require.True(t, run("import", "--eez.enabled"))
 }
+
+func TestMakeApp_RejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	ran := false
+	app := MakeApp("erigon", func(ctx context.Context, cmd *cli.Command) error {
+		return nil
+	}, nil)
+	app.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	app.Commands = []*cli.Command{
+		{
+			Name: "ls",
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				ran = true
+				return nil
+			},
+		},
+	}
+	err := app.Run(context.Background(), []string{"erigon", "ls"})
+	require.ErrorContains(t, err, "accepted values are true or false")
+	require.False(t, ran)
+}

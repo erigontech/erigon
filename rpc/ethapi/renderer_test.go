@@ -38,7 +38,7 @@ func (tx taggedTx) Unwrap() types.Transaction { return tx }
 
 func renderedKeys(t *testing.T, txn types.Transaction) map[string]any {
 	t.Helper()
-	b, err := json.Marshal(NewRPCTransaction(txn, common.Hash{1}, 0, 1, 0, uint256.NewInt(1)))
+	b, err := json.Marshal(NewRPCTransaction(txn, common.Hash{1}, 0, 1, 0, uint256.NewInt(1), nil, 0))
 	require.NoError(t, err)
 	var fields map[string]any
 	require.NoError(t, json.Unmarshal(b, &fields))

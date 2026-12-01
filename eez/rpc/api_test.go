@@ -56,7 +56,7 @@ func TestRender(t *testing.T) {
 	eez.Register()
 	tx, err := systemtx.New(protocol.SystemTx{ChainID: 6290, Nonce: 2, To: protocol.EEZL2Address, Value: *uint256.NewInt(3), Input: []byte{1}})
 	require.NoError(t, err)
-	b, err := json.Marshal(ethapi.NewRPCTransaction(tx, common.Hash{1}, 10, 5, 0, uint256.NewInt(7)))
+	b, err := json.Marshal(ethapi.NewRPCTransaction(tx, common.Hash{1}, 10, 5, 0, uint256.NewInt(7), nil, 0))
 	require.NoError(t, err)
 	var fields map[string]any
 	require.NoError(t, json.Unmarshal(b, &fields))
@@ -79,7 +79,7 @@ func TestRender(t *testing.T) {
 
 func renderedKeys(t *testing.T, tx types.Transaction) (map[string]any, []string) {
 	t.Helper()
-	b, err := json.Marshal(ethapi.NewRPCTransaction(tx, common.Hash{1}, 10, 5, 0, uint256.NewInt(7)))
+	b, err := json.Marshal(ethapi.NewRPCTransaction(tx, common.Hash{1}, 10, 5, 0, uint256.NewInt(7), nil, 0))
 	require.NoError(t, err)
 	var fields map[string]any
 	require.NoError(t, json.Unmarshal(b, &fields))

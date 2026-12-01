@@ -92,7 +92,6 @@ type Source struct {
 	manager   accounts.Address
 	rollup    uint64
 	rules     *chain.Rules
-	index     int
 	// origin, gasPrice and gasLimit are the posting's sender, price and gas
 	// limit, zero for none; spent is the target gas of its entries so far.
 	origin          accounts.Address
@@ -110,7 +109,9 @@ func NewSource(config *chain.Config, header *types.Header, reader state.StateRea
 	r := &reads{StateReader: reader}
 	blockCtx := core.NewEVMBlockContext(header, blockHash, nil, accounts.InternAddress(header.Coinbase), config)
 	rules := blockCtx.Rules(config)
-	return &Source{config: config, header: header, ibs: state.New(r), reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules, origin: accounts.ZeroAddress}
+	ibs := state.New(r)
+	ibs.SetTxContext(header.Number.Uint64(), 0)
+	return &Source{config: config, header: header, ibs: ibs, reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules, origin: accounts.ZeroAddress}
 }
 
 // proxyAt returns the manager's record of addr, ok when addr is a
@@ -202,7 +203,6 @@ func (s *Source) Run(ctx context.Context, tx types.Transaction, dispatch Dispatc
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.ibs.SetTxContext(s.header.Number.Uint64(), s.index)
 		evm.Reset(core.NewEVMTxContext(msg), s.ibs)
 		// A cancelled EVM stops as if at a STOP: the context, not the result,
 		// tells a cut-short run.

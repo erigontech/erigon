@@ -59,10 +59,10 @@ func rejectPendingNumber(blockNr rpc.BlockNumber) error {
 }
 
 func rejectPending(blockNrOrHash rpc.BlockNumberOrHash) error {
-	if blockNrOrHash.BlockNumber == nil {
-		return nil
+	if blockNrOrHash.IsPending() {
+		return errPendingNotSupported
 	}
-	return rejectPendingNumber(*blockNrOrHash.BlockNumber)
+	return nil
 }
 
 // TraceBlockByNumber implements debug_traceBlockByNumber. Returns Geth style block traces.
@@ -85,7 +85,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	defer tx.Rollback()
 
-	blockNumber, hash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return err
 	}
@@ -122,11 +122,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		return err
 	}
 	engine := api.engine()
-
-	err = rpchelper.CheckBlockExecuted(tx, blockNumber)
-	if err != nil {
-		return err
-	}
 
 	ibs, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
 	if err != nil {
@@ -360,12 +355,12 @@ type traceCallState struct {
 func prepareTraceCallState[I int | hexutil.Uint](ctx context.Context, api *DebugAPIImpl, tx kv.TemporalTx, block rpc.BlockNumberOrHash, txIndex *I) (traceCallState, error) {
 	return readWithStableTxView(ctx, tx, func() (traceCallState, error) {
 		var result traceCallState
-		blockNumber, hash, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, block, tx, canonicalViewReader{api._blockReader})
+		blockNumber, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, block, tx, canonicalViewReader{api._blockReader})
 		if err != nil {
+			if _, ok := errors.AsType[*rpchelper.BlockNotExecutedError](err); ok {
+				return result, err
+			}
 			return result, fmt.Errorf("get block number: %w", err)
-		}
-		if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
-			return result, err
 		}
 		var minTxNum uint64
 		var index int

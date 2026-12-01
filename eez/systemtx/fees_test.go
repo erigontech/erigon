@@ -24,7 +24,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -93,7 +92,12 @@ func (e *feeEnv) run(t *testing.T, tx types.Transaction) (gasUsed uint64, failed
 	t.Helper()
 	res, err := e.apply(t, tx, 30_000_000)
 	require.NoError(t, err)
-	require.NoError(t, e.ibs.FinalizeTx(e.evm.ChainRules(), state.NewNoopWriter()))
+	writes, err := e.ibs.FinalizedWrites(e.evm.ChainRules())
+	require.NoError(t, err)
+	e.ibs.FlushWritesToVersionMap(writes)
+	e.ibs.EndTransaction()
+	e.ibs.ResetIO()
+	e.ibs.SetTxContext(e.ibs.BlockNumber(), e.ibs.TxnIndex()+1)
 	return res.ReceiptGasUsed, res.Failed()
 }
 

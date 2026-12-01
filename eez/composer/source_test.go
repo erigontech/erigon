@@ -346,6 +346,32 @@ func TestSourceMovesTheValue(t *testing.T) {
 	require.Zero(t, calls[1].Value.Uint64(), "nothing left for the second")
 }
 
+// TestSourceRefundsEachRunItsOwn: a refund one run earns is not the next
+// run's, which pays what it pays alone.
+func TestSourceRefundsEachRunItsOwn(t *testing.T) {
+	clearer := common.HexToAddress("0xc0000000000000000000000000000000000000ff")
+	// cost returns what a forwarder call costs the sender, after a run that
+	// clears a slot when clearFirst.
+	cost := func(clearFirst bool) uint64 {
+		f := newSourceFixture(t)
+		f.state.deploy(clearer, slices.Concat([]byte{0x5f, 0x5f, 0x55}, callTo(proxy), []byte{0x00}))
+		f.state.set(clearer, common.Hash{}, common.Hash{31: 1})
+		if clearFirst {
+			_, err := f.src.Run(t.Context(), f.tx(t, 0, clearer, 0, nil), (&echo{}).dispatch, nil)
+			require.NoError(t, err)
+		}
+		sender := accounts.InternAddress(f.sender)
+		before, err := f.src.ibs.GetBalance(sender)
+		require.NoError(t, err)
+		_, err = f.src.Run(t.Context(), f.tx(t, f.nonce(t), forwarder, 0, nil), (&echo{}).dispatch, nil)
+		require.NoError(t, err)
+		after, err := f.src.ibs.GetBalance(sender)
+		require.NoError(t, err)
+		return new(uint256.Int).Sub(&before, &after).Uint64()
+	}
+	require.Equal(t, cost(false), cost(true))
+}
+
 // TestSourceStopsOnCancellation: a run whose context ends, before or while
 // it executes, fails with the context's error and keeps nothing: the
 // transaction may compose later.

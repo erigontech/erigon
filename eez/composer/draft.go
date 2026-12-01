@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/receipts"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -82,21 +83,28 @@ func NewDraft(config *chain.Config, engine rules.Engine, header *types.Header, p
 	blockCtx := core.NewEVMBlockContext(d.header, d.blockHash, engine, accounts.InternAddress(d.header.Coinbase), config)
 	d.chainRules = blockCtx.Rules(config)
 	d.gp = new(core.GasPool).AddGas(header.GasLimit).AddBlobGas(config.GetMaxBlobGasPerBlock(header.Time))
-	sysCall := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
-		return core.SysCallContract(contract, data, config, ibs, header, engine, constCall, vm.Config{})
-	}
-	err := engine.Initialize(config, pre.Headers, d.header, d.ibs, sysCall, log.Root(), nil)
+	d.ibs.SetTxContext(d.header.Number.Uint64(), -1)
+	err := core.InitializeBlockExecutionWithHash(engine, pre.Headers, d.header, config, d.ibs, log.Root(), nil, d.blockHash)
 	// A system call that failed to read is not reported by the engine.
 	if err = errors.Join(r.failed(), err); err != nil {
 		return nil, fmt.Errorf("open block %d: %w", header.Number.Uint64(), err)
 	}
-	if err := d.ibs.FinalizeTx(d.rules(), state.NewNoopWriter()); err != nil {
+	if err := endTx(d.ibs, d.chainRules); err != nil {
 		return nil, err
 	}
 	return d, nil
 }
 
-func (d *Draft) rules() *chain.Rules { return d.chainRules }
+// endTx ends the transaction ibs ran, publishing its writes to the version
+// map, and moves ibs to the next transaction, which reads them.
+func endTx(ibs *state.IntraBlockState, rules *chain.Rules) error {
+	ibs.EndTransaction()
+	if err := receipts.EndTx(ibs, rules, nil); err != nil {
+		return err
+	}
+	ibs.SetTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
+	return nil
+}
 
 // Apply executes tx at the end of the draft, observed by tracer when set.
 // A transaction the block cannot hold fails Apply and leaves the draft as
@@ -105,7 +113,6 @@ func (d *Draft) rules() *chain.Rules { return d.chainRules }
 // unusable.
 func (d *Draft) Apply(tx types.Transaction, tracer *tracing.Hooks) (*types.Receipt, error) {
 	i := len(d.txs)
-	d.ibs.SetTxContext(d.header.Number.Uint64(), i)
 	evm := core.CreateEVM(d.config, d.blockHash, d.engine, accounts.InternAddress(d.header.Coinbase), d.ibs, d.header, vm.Config{Tracer: tracer})
 	if d.ctx != nil {
 		if err := d.ctx.Err(); err != nil {
@@ -114,7 +121,7 @@ func (d *Draft) Apply(tx types.Transaction, tracer *tracing.Hooks) (*types.Recei
 		defer context.AfterFunc(d.ctx, evm.Cancel)()
 	}
 	txs := append(slices.Clone(d.txs), tx)
-	receipt, err := core.ApplyTransactionWithEVMPostProcessed(d.config, d.engine, d.gp, d.ibs, state.NewNoopWriter(), d.header, tx, &d.gasUsed,
+	receipt, err := core.ApplyTransactionWithEVMPostProcessed(d.config, d.engine, d.gp, d.ibs, d.header, tx, &d.gasUsed,
 		vm.Config{Tracer: tracer}, evm, core.TxPostProcess(d.engine, d.config, d.ibs, txs, i))
 	// A cancelled EVM stops as if at a STOP: the context tells a cut-short run.
 	if d.ctx != nil && d.ctx.Err() != nil {
@@ -124,6 +131,10 @@ func (d *Draft) Apply(tx types.Transaction, tracer *tracing.Hooks) (*types.Recei
 		return nil, failed
 	}
 	if err != nil {
+		d.ibs.ResetIO()
+		return nil, err
+	}
+	if err := endTx(d.ibs, d.chainRules); err != nil {
 		return nil, err
 	}
 	d.txs, d.receipts = txs, append(d.receipts, receipt)
@@ -147,12 +158,13 @@ func (d *Draft) Fork() (*Draft, error) {
 }
 
 // simulation returns a simulation of the draft's chain on the draft's
-// state, whose proxies manager registers; rollup is the chain's rollup id. A
-// run it keeps writes into the draft.
+// state, whose proxies manager registers; rollup is the chain's rollup id.
+// Its runs probe the draft and must be refused: a run it kept would take the
+// index of the draft's next transaction.
 func (d *Draft) simulation(manager common.Address, rollup uint64) *Source {
 	return &Source{
 		config: d.config, header: d.header, ibs: d.ibs, reads: d.reads, blockHash: d.blockHash,
-		manager: accounts.InternAddress(manager), rollup: rollup, rules: d.chainRules, index: len(d.txs),
+		manager: accounts.InternAddress(manager), rollup: rollup, rules: d.chainRules,
 	}
 }
 
