@@ -1451,8 +1451,8 @@ func TestFrameSidecarRejectionAcrossPreparationRetry(t *testing.T) {
 				frame.BlobBundles[0].Blob[31] ^= 1 // The proof still covers the original blob.
 				pool.cfg.TotalBlobPoolLimit = tc.firstBlobLimit
 
-				// SetCode becomes eligible at admission, so its signer recovery runs
-				// between the two locked passes over the frame.
+				// SetCode becomes eligible at admission. Change the pool state during
+				// signer recovery, after the frame's first check and before the retry.
 				setCode := remoteSetCodeTxn(t, 0, 1)
 				raiseGasLimitAtAdmission(pool, setCode.GetGas())
 				setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {

@@ -3830,7 +3830,8 @@ func submitRemoteTxns(t *testing.T, pool *TxPool, sender common.Address, txns ..
 	return reasons
 }
 
-// Preparation opens the first state view. Run f as admission opens the next one.
+// With SetCode or type-3 blob inputs, preparation opens the first state view.
+// Run f when admission opens the next view, before it takes the lock to validate.
 func onAdmissionView(pool *TxPool, f func()) {
 	cache := &stateViewProbe{Cache: pool._stateCache}
 	cache.onView = func() { cache.onView = f }
@@ -4170,8 +4171,9 @@ func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {
 		newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
 	require.Len(t, pool.byHash, 3)
 
-	// The SetCode input needs another pass. The final input removes a predecessor,
-	// so the local blob must fail the nonce-gap check before its sidecar is read.
+	// The local SetCode input forces a preparation retry. The remote SetCode
+	// input's penalty removes a predecessor, so the blob must fail the nonce-gap
+	// check before its sidecar is read.
 	blob.BlobBundles = nil
 	setCode := remoteSetCodeTxn(t, 0, 1)
 	pool.blockGasLimit.Store(setCode.GetGas() - 1)

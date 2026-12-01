@@ -1811,13 +1811,13 @@ type txnAdmission struct {
 	reason           txpoolcfg.DiscardReason
 	fixedReason      txpoolcfg.DiscardReason // sidecar failure or skipped proof check kept across retries
 	local            bool
-	needsPreparation bool // authorization recovery or sidecar verification still pending
+	needsPreparation bool // SetCode signer recovery or type-3 sidecar verification is still pending
 }
 
 type admissionBatch struct {
 	txns             []txnAdmission
 	hasFrames        bool
-	needsPreparation bool // at least one SetCode or blob input needs a precheck
+	needsPreparation bool // set at construction if any input needs the initial locked precheck
 	cellsByHash      blobCells
 }
 
@@ -1859,10 +1859,10 @@ func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 	return reasons
 }
 
-// prepareTxns prechecks SetCode and type-3 blob transactions under the pool lock,
-// then recovers authorization signers and verifies type-3 sidecars outside it.
-// Admission keeps proof failures and rechecks state-dependent decisions against
-// a fresh view before applying sender penalties and inserting transactions.
+// prepareTxns prechecks SetCode and type-3 blob inputs under the pool lock and
+// prepares the eligible inputs outside it. Admission keeps proof failures and
+// rechecks state-dependent decisions against a fresh view before applying
+// sender penalties and inserting transactions.
 func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remoteSource) (admissionBatch, error) {
 	if err := txns.Valid(); err != nil {
 		return admissionBatch{}, err
@@ -1935,7 +1935,8 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 		// depends on them, wait until admission has considered all penalties.
 		senderSlots = 0
 	}
-	// Each remaining pooled entry or other batch input can advance the nonce by at most one.
+	// Each remaining pooled entry can fill at most one position in the sender's
+	// nonce chain. Count every other batch input as a possible predecessor too.
 	predecessors := senderSlots + uint64(len(batch.txns)) - 1
 	gap := txn.Nonce - nonce
 	if gap > p.cfg.MaxNonceGap && gap-p.cfg.MaxNonceGap > predecessors {
@@ -1944,14 +1945,16 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 	return nil
 }
 
-// Each candidate's static preparation runs at most once, outside the pool lock.
+// SetCode signer recovery and type-3 sidecar verification run outside the pool
+// lock at most once per input. Each preparation retry finishes or skips that work
+// for at least one more input.
 func (p *TxPool) prepareCandidates(batch *admissionBatch) {
 	var offenders kzgOffenders
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		if !a.needsPreparation {
-			// Admission opens a fresh state view after preparation. Only a fixed
-			// rejection can carry over from the previous validation pass.
+			// Restore any fixed rejection. Admission recomputes state-dependent
+			// reasons against the fresh view it opens after preparation.
 			a.reason = a.fixedReason
 		} else if a.reason == txpoolcfg.NotSet {
 			a.needsPreparation = false
@@ -2004,9 +2007,10 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		if view.precheckOnly {
 			// Collect the other eligible inputs for the same preparation pass.
-			// A pending remote proof can still cause later peer inputs to be skipped.
 			continue
 		}
+		// A deferred input's Spammer result is provisional. If the peer's earlier
+		// proof failed, skip this input without planning a sender penalty.
 		pendingPenalty := a.needsPreparation && a.reason == txpoolcfg.Spammer
 		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && !a.local && offenders.skip(a.source) {
 			a.reason = txpoolcfg.SkippedAfterKZGFailure
@@ -2014,8 +2018,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		if a.reason == txpoolcfg.NotSet {
 			if a.needsPreparation {
-				// A later penalty can remove a local blob's nonce predecessors.
-				// Decide whether that retry needs a proof after planning the penalties.
+				// For a local blob previously rejected as NonceTooDistant, keep
+				// planning penalties. A later penalty can remove a predecessor
+				// the blob needs and make proof verification unnecessary.
 				needsPreparation = true
 				view.precheckOnly = !a.local || !p.isBlobNonceRetry(a, batch)
 				continue
@@ -2060,13 +2065,14 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
-			// Frame simulation receives only the body. Under the lock, recheck pool
-			// limits on every pass and verify the sidecar for this input.
+			// Frame simulation receives only the body, so admission checks the sidecar
+			// under the lock. Recheck blob limits on every pass because pool usage can change.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
 			} else if !a.frame.sidecarVerified {
 				// Osaka changes the proof format and Amsterdam starts collecting cells.
-				// A retry can reuse the result once both are active at the start of verification.
+				// If both are active when verification starts, later passes that keep
+				// this input's simulation result can reuse its successful sidecar check.
 				canReuse := p.isOsaka() && p.isAmsterdam()
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
@@ -2091,9 +2097,9 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 	return nil
 }
 
-// A locked admission pass sees the slots earlier penalties would free. Keep
-// their entries in the pool until all preparation and validation have finished.
-// An interrupted pass can leave the same inputs in the remote queue.
+// A locked admission pass counts the slots earlier sender penalties would free.
+// Each retry plans the penalties again. Only the pass ready for insertion removes
+// entries, since interrupted preparation can leave the same remote inputs queued.
 type admissionView struct {
 	state        kvcache.CacheView
 	bySender     map[uint64]senderPenalty

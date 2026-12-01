@@ -251,11 +251,11 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 	})
 }
 
-// applyFrameValidation requires the pool lock. Frames that still need validation
-// retry on a stale generation or a cleared sender conflict while time remains.
-// After the deadline, current prechecks preserve specific rejections and frames
-// needing simulation receive a retryable rejection.
-// Simulation results for the current state generation remain usable after the deadline.
+// applyFrameValidation requires the pool lock. A fixed sidecar rejection survives
+// a head change. Other frames retry on a stale generation or a cleared sender
+// conflict while time remains. After the deadline, keep a current simulation result
+// or a specific precheck rejection. A frame that still needs simulation receives
+// the retryable FrameValidationUnavailable reason.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
 	for i := range txns {
