@@ -173,6 +173,11 @@ type ForkChoiceStore struct {
 	localValidators    *validator_params.ValidatorParams
 
 	checkpointStateBuilds singleflight.Group
+	// checkpointBaseStates recycles the throwaway beacon state copyCurrentStateLocked makes as the
+	// copy destination for a checkpoint build. CopyInto overwrites the destination and the built
+	// checkpoint state keeps only extracted copies, so the ~120MB validator buffer is reused
+	// instead of reallocated on every build. Bounded; overflow is left to GC.
+	checkpointBaseStates  chan *state.CachingBeaconState
 	targetStateBuildsMu   sync.Mutex
 	targetStateBuilds     map[solid.Checkpoint]*targetStateBuild
 
@@ -490,6 +495,7 @@ func NewForkChoiceStore(
 		engine:                         engine,
 		operationsPool:                 operationsPool,
 		beaconCfg:                      anchorState.BeaconConfig(),
+		checkpointBaseStates:           make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
 		preverifiedSizes:               preverifiedSizes,
 		finalityCheckpoints:            finalityCheckpoints,
 		totalActiveBalances:            totalActiveBalances,
