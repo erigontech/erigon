@@ -481,20 +481,9 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		wg := errgroup.Group{}
 		wg.SetLimit(1)
 		onNewSnapshot = func() {
-			wg.Go(func() (err error) {
+			wg.Go(func() error {
 				// don't block events processing by network communication
-				logger.Info("on new snapshots triggered...")
-				if err := allSnapshots.OpenFolder(); err != nil {
-					logger.Error("[snapshots] reopen", "err", err)
-				} else {
-					allSnapshots.LogStat("reopen")
-				}
-
-				if err = temporalDB.OpenStateSnapshots(ctx); err != nil {
-					logger.Error("[snapshots] reopen", "err", err)
-				} else {
-					logSnapshotStats()
-				}
+				reopenSnapshots(ctx, allSnapshots, temporalDB, logSnapshotStats, logger)
 				return nil
 			})
 		}
@@ -593,6 +582,21 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 	ff = rpchelper.New(ctx, cfg.RpcFiltersConfig, eth, txPool, mining, onNewSnapshot, logger, nil)
 	return db, eth, txPool, mining, stateCache, blockReader, engine, ff, err
+}
+
+func reopenSnapshots(ctx context.Context, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger) {
+	logger.Info("on new snapshots triggered...")
+	if err := blocks.OpenFolder(); err != nil {
+		logger.Error("[snapshots] reopen", "err", err)
+	} else {
+		blocks.LogStat("reopen")
+	}
+
+	if err := state.OpenStateSnapshots(ctx); err != nil {
+		logger.Error("[snapshots] reopen", "err", err)
+	} else {
+		logStats()
+	}
 }
 
 func StartRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {
