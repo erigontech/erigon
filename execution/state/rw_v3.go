@@ -601,9 +601,9 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 		return nil
 	}
 
-	latest := make(map[accounts.Address]*accounts.Account, len(blockWrites))
+	finalAccounts := make(map[accounts.Address]*accounts.Account, len(blockWrites))
 	account := func(addr accounts.Address) (*accounts.Account, error) {
-		if acc, ok := latest[addr]; ok {
+		if acc, ok := finalAccounts[addr]; ok {
 			return acc, nil
 		}
 		address := addr.Value()
@@ -612,25 +612,25 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			return nil, err
 		}
 		if len(v) == 0 {
-			latest[addr] = nil
+			finalAccounts[addr] = nil
 			return nil, nil
 		}
 		acc := accounts.NewAccount()
 		if err := accounts.DeserialiseV3(&acc, v); err != nil {
 			return nil, err
 		}
-		latest[addr] = &acc
+		finalAccounts[addr] = &acc
 		return &acc, nil
 	}
 
 	// Balance and nonce writes for an address all read the same end-of-block
 	// account. One update is enough until a removal replaces it.
-	changed := make(map[accounts.Address]struct{}, len(blockWrites))
+	reportedAccounts := make(map[accounts.Address]struct{}, len(blockWrites))
 	changeAccount := func(addr accounts.Address) error {
-		if _, ok := changed[addr]; ok {
+		if _, ok := reportedAccounts[addr]; ok {
 			return nil
 		}
-		changed[addr] = struct{}{}
+		reportedAccounts[addr] = struct{}{}
 		acc, err := account(addr)
 		if err != nil {
 			return err
@@ -695,7 +695,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			// removal to discard its old storage. DeleteAccount also replaces any
 			// earlier account update, so record the final account again if it exists.
 			accumulator.DeleteAccount(addr.Value())
-			delete(changed, addr)
+			delete(reportedAccounts, addr)
 			if err := changeAccount(addr); err != nil {
 				return err
 			}

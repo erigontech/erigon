@@ -202,59 +202,71 @@ func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
 					require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
 				}
 			}
-			waitForHead := subscribeStateChangeHeads(t, m)
+
+			type headState struct {
+				block          *types.Block
+				accountExists  bool
+				storagePresent bool
+			}
 			cache := kvcache.New(kvcache.DefaultCoherentConfig)
-			var previousVersion uint64
-			selectHead := func(block *types.Block, storagePresent bool) {
+			assertCachedState := func(want headState) {
 				t.Helper()
-				result, err := m.UpdateForkChoice(t.Context(), block.Header())
-				require.NoError(t, err)
-				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
-				m.ExecModule.WaitIdle(t.Context())
-				batch := waitForHead(block.Hash())
-				if previousVersion != 0 {
-					require.Equal(t, previousVersion+1, batch.StateVersionId, "cache generations must stay connected")
-				}
-				previousVersion = batch.StateVersionId
-				cache.OnNewBlock(batch)
+				headNum := want.block.NumberU64()
 				require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
 					view, err := cache.View(t.Context(), tx)
 					require.NoError(t, err)
 					account, _, err := tx.GetLatest(kv.AccountsDomain, address[:], kv.GetLatestOptions{})
 					require.NoError(t, err)
-					if block.NumberU64() == 2 && !sameBlockRefund {
-						require.Empty(t, account)
-					} else {
-						require.NotEmpty(t, account)
-					}
+					require.Equal(t, want.accountExists, len(account) != 0, "account existence at head %d", headNum)
 					cachedAccount, err := view.Get(address[:])
 					require.NoError(t, err)
-					require.True(t, bytes.Equal(account, cachedAccount), "account: stored %x cached %x", account, cachedAccount)
+					require.True(t, bytes.Equal(account, cachedAccount), "head %d account: stored %x cached %x", headNum, account, cachedAccount)
 					for slot := range 2 {
 						location := common.Hash{31: byte(slot)}
 						storageKey := dbutils.GenerateStoragePlainKey(address, location)
 						stored, _, err := tx.GetLatest(kv.StorageDomain, storageKey, kv.GetLatestOptions{})
 						require.NoError(t, err)
-						if storagePresent {
+						if want.storagePresent {
 							require.Equal(t, []byte{byte(slot + 1)}, stored)
 						} else {
 							require.Empty(t, stored)
 						}
 						cached, err := view.Get(storageKey)
 						require.NoError(t, err)
-						require.True(t, bytes.Equal(stored, cached), "head %d slot %d: stored %x cached %x", block.NumberU64(), slot, stored, cached)
+						require.True(t, bytes.Equal(stored, cached), "head %d slot %d: stored %x cached %x", headNum, slot, stored, cached)
 					}
 					return nil
 				}))
 			}
-			for i, block := range blocks.Blocks {
-				status, err := m.InsertBlocks(t.Context(), []*types.Block{block})
+
+			waitForHead := subscribeStateChangeHeads(t, m)
+			var previousVersion uint64
+			selectHead := func(head headState) {
+				t.Helper()
+				result, err := m.UpdateForkChoice(t.Context(), head.block.Header())
+				require.NoError(t, err)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+				m.ExecModule.WaitIdle(t.Context())
+				batch := waitForHead(head.block.Hash())
+				if previousVersion != 0 {
+					require.Equal(t, previousVersion+1, batch.StateVersionId, "cache generations must stay connected")
+				}
+				previousVersion = batch.StateVersionId
+				cache.OnNewBlock(batch)
+				assertCachedState(head)
+			}
+
+			deployment := headState{block: blocks.Blocks[0], accountExists: true, storagePresent: true}
+			deletion := headState{block: blocks.Blocks[1], accountExists: sameBlockRefund, storagePresent: false}
+			tip := headState{block: blocks.TopBlock, accountExists: true, storagePresent: false}
+			for _, head := range []headState{deployment, deletion, tip} {
+				status, err := m.InsertBlocks(t.Context(), []*types.Block{head.block})
 				require.NoError(t, err)
 				require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-				selectHead(block, i == 0)
+				selectHead(head)
 			}
-			selectHead(blocks.Blocks[0], true)
-			selectHead(blocks.TopBlock, false)
+			selectHead(deployment)
+			selectHead(tip)
 		})
 	}
 }

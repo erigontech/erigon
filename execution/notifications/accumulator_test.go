@@ -188,7 +188,7 @@ func TestAccumulatorDeleteAccount(t *testing.T) {
 func TestAccumulatorRecreateAccount(t *testing.T) {
 	for _, incarnation := range []uint64{0, 1} {
 		for _, first := range []Action{ActionUpsert, ActionCode, ActionStorage} {
-			t.Run(fmt.Sprintf("incarnation_%d/first_%d", incarnation, first), func(t *testing.T) {
+			t.Run(fmt.Sprintf("incarnation_%d/first_%s", incarnation, actionToProto(first)), func(t *testing.T) {
 				a := NewAccumulator()
 				address, slot := common.Address{1}, common.Hash{2}
 				a.StartChange(&types.Header{}, nil, false)
