@@ -814,3 +814,97 @@ to replace. They go together, against a soak boundary.
 Content addressing, the sidecar fetch, the torrent transport, and the file
 hashes in the manifest. None of this changes — what changes is who is asking
 and how cheaply they can decide not to.
+
+## 14. Resolving a root whose key never comes online
+
+A trust root must be able to stay cold — a key in a KMS or an air-gapped
+wallet, never on a node, never a peer, never asked anything. The log is what
+makes that possible: `scid = base58(sha256(genesis doc))` and every entry is
+authorised by the previous entry's `nextKeyHashes`, so the log certifies
+itself against the identifier and can be carried by anyone.
+
+### 14.1 Why the anchor is not enough on its own
+
+Self-certification defeats **substitution**: a different identity's log does
+not hash to the anchor. It does not defeat **truncation**. A prefix of a valid
+log is a valid log — every entry still checks against its predecessor — so a
+peer that serves the root's log with the last rotation withheld leaves a
+consumer believing a retired key is still the authority. A delegation signed
+by that stolen key then verifies.
+
+That defeats the one thing rotation exists for, and because the root is
+deliberately offline, the usual remedy — ask the authority for its HEAD — is
+unavailable by construction.
+
+### 14.2 Two questions, opposite properties
+
+| Question | Answer shape | Sybil |
+|---|---|---|
+| which identity is the root | majority opinion, nothing self-certifies | **prone** — the swarm cannot settle it |
+| how far has its log advanced | take the **maximum**, and it self-certifies | **immune** — one honest peer is enough |
+
+The second is the useful asymmetry. A liar can claim a longer log but cannot
+produce the entries; withholding is repaired by any other peer. So freshness
+is a question a swarm answers well, and identity is one it cannot answer at
+all.
+
+### 14.3 Three channels, each doing only its own job
+
+- **Anchor** — which root, plus a cold-start floor for how far its log had
+  advanced. Distributed as a constant: baked in for well-known chains (same
+  trust class as the genesis hash, and immutable by construction since
+  rotation moves keys and not the identity), or a signed DNS record for
+  chains the binary does not know about. Signed content at a DNS location,
+  not DNS as an authority.
+- **Swarm** — how current, ratcheted to the furthest any peer can prove.
+- **Datadir** — that ratchet persisted, so a node cannot be walked backwards
+  once it has seen further.
+
+None is sufficient alone: under eclipse the swarm offers nothing, which is
+when the floor earns its place; and a floor alone goes stale the first time
+the root rotates.
+
+### 14.4 The exchange
+
+A request/response between live chain nodes, because by this point there is a
+devp2p connection and the answer is wanted *before* deciding to fetch
+anything — which is what makes pre-fetch rejection (§13.4 step 2) real rather
+than aspirational.
+
+```
+GetIdentityLog(scid, afterVersionId)  ->  IdentityLog(entries[])
+```
+
+The response carries the **verifiable delta, not a claim**. Entries are small,
+so one round trip yields something that certifies itself; there is no second
+"now go fetch it" step for a liar to interfere with. An unknown SCID answers
+empty rather than erroring — not holding a log is not a fault.
+
+Bounded in entry count and bytes, and rate limited: an unauthenticated
+request that returns data is an amplification surface. `afterVersionId` makes
+repeat asks cheap and idempotent.
+
+### 14.5 Where it attaches
+
+`LogResolver` already anticipates this — "where the log comes from — disk, a
+peer, a web host — is the caller's concern" — so a swarm resolver is a third
+implementation beside `DirLogResolver`, not a new concept.
+
+`ResolveTrustRoots` already binds a resolved log back to the SCID that was
+asked for, so no peer can answer with another identity. What a peer can still
+do is answer **short**, so the fan-out and the choice of the longest verified
+chain belong inside the swarm resolver, where one honest answer can win.
+
+### 14.6 What the ratchet must refuse
+
+Length alone is the wrong test, because an authority that signs two different
+successors has forked its own log, and both forks are internally valid. The
+mark is therefore a position *and* an identifier, and a candidate log must
+**contain the mark it is replacing**:
+
+- shorter than the mark — truncation
+- same length, different entry at the mark — equivocation
+- longer, but the mark's position holds a different entry — a fork
+
+Each is refused loudly. Only a log that extends what was already accepted
+advances the mark.
