@@ -31,5 +31,6 @@ type OptimisticStore interface {
 	// blocks imported without newPayload.
 	ValidateChain(blockRoot common.Hash, parentOf ParentLookup)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
+	InvalidateSubtree(blockRoot common.Hash)
 	IsOptimistic(root common.Hash) bool
 }

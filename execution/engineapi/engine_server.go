@@ -376,6 +376,8 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return nil, errCaplinEnabled
 	}
 
+	defer e.chainRW.BeginPayload()()
+
 	e.engineLogSpamer.RecordRequest()
 	e.logger.Debug("[NewPayload] processing new request", "blockNum", req.BlockNumber.Uint64(), "blockHash", req.BlockHash, "parentHash", req.ParentHash)
 	if len(req.LogsBloom) != types.BloomByteLength {
@@ -1142,7 +1144,9 @@ func (e *EngineServer) HandleNewPayload(
 	headerNumber := header.Number.Uint64()
 	headerHash := block.Hash()
 
-	e.logger.Info(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
+	if e.logger.Enabled(ctx, log.LvlDebug) {
+		e.logger.Debug(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
+	}
 
 	if headerNumber == 0 {
 		return nil, errors.New("new payload cannot be used for genesis")
