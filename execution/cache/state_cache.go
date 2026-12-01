@@ -145,11 +145,11 @@ func (c *StateCache) getWithTxNum(domain kv.Domain, key []byte) ([]byte, uint64,
 	if cache == nil {
 		return nil, 0, false
 	}
-	hd := &c.hot.domains[domain]
+	gen := c.hot.gen.Load()
+	hd := c.hot.load(domain)
 	if v, t, ok := hd.get(key); ok {
 		return v, t, true
 	}
-	gen := c.hot.gen.Load()
 	v, t, ok := cache.GetWithTxNum(key)
 	if ok {
 		hd.add(&c.hot.gen, gen, key, v, t)
