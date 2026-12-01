@@ -58,6 +58,21 @@ type Delegation struct {
 
 // Encode renders the signed envelope: [signature, {h, <tag>: payload}].
 func Encode(d *Delegation, signature []byte) ([]byte, error) {
+	body, err := signingBytes(d)
+	if err != nil {
+		return nil, err
+	}
+	enc, err := deterministic()
+	if err != nil {
+		return nil, err
+	}
+	return enc.Marshal([]any{signature, cbor.RawMessage(body)})
+}
+
+// signingBytes renders what the signature is taken over: the body alone, with
+// the varsig header inside it, so the algorithm cannot be swapped without
+// invalidating the signature.
+func signingBytes(d *Delegation) ([]byte, error) {
 	if err := d.validate(); err != nil {
 		return nil, err
 	}
@@ -65,12 +80,9 @@ func Encode(d *Delegation, signature []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return enc.Marshal([]any{
-		signature,
-		map[string]any{
-			"h":           varsigHeader,
-			DelegationTag: d,
-		},
+	return enc.Marshal(map[string]any{
+		"h":           varsigHeader,
+		DelegationTag: d,
 	})
 }
 
@@ -78,33 +90,38 @@ func Encode(d *Delegation, signature []byte) ([]byte, error) {
 // the issuer's authorities at the moment of issuance, which only a resolver
 // can answer.
 func Decode(raw []byte) (*Delegation, []byte, error) {
+	d, signature, _, err := decodeEnvelope(raw)
+	return d, signature, err
+}
+
+func decodeEnvelope(raw []byte) (*Delegation, []byte, []byte, error) {
 	var outer []cbor.RawMessage
 	if err := cbor.Unmarshal(raw, &outer); err != nil {
-		return nil, nil, fmt.Errorf("ucan envelope: %w", err)
+		return nil, nil, nil, fmt.Errorf("ucan envelope: %w", err)
 	}
 	if len(outer) != 2 {
-		return nil, nil, fmt.Errorf("ucan envelope: %d elements, want 2", len(outer))
+		return nil, nil, nil, fmt.Errorf("ucan envelope: %d elements, want 2", len(outer))
 	}
 	var signature []byte
 	if err := cbor.Unmarshal(outer[0], &signature); err != nil {
-		return nil, nil, fmt.Errorf("ucan envelope signature: %w", err)
+		return nil, nil, nil, fmt.Errorf("ucan envelope signature: %w", err)
 	}
 	var body map[string]cbor.RawMessage
 	if err := cbor.Unmarshal(outer[1], &body); err != nil {
-		return nil, nil, fmt.Errorf("ucan envelope body: %w", err)
+		return nil, nil, nil, fmt.Errorf("ucan envelope body: %w", err)
 	}
 	payload, ok := body[DelegationTag]
 	if !ok {
-		return nil, nil, fmt.Errorf("ucan envelope: not a %s", DelegationTag)
+		return nil, nil, nil, fmt.Errorf("ucan envelope: not a %s", DelegationTag)
 	}
 	var d Delegation
 	if err := cbor.Unmarshal(payload, &d); err != nil {
-		return nil, nil, fmt.Errorf("ucan delegation: %w", err)
+		return nil, nil, nil, fmt.Errorf("ucan delegation: %w", err)
 	}
 	if err := d.validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return &d, signature, nil
+	return &d, signature, outer[1], nil
 }
 
 func (d *Delegation) validate() error {
