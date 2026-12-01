@@ -1815,10 +1815,10 @@ type txnAdmission struct {
 }
 
 type admissionBatch struct {
-	txns             []txnAdmission
-	hasFrames        bool
-	needsPreparation bool // set at construction if any input needs the initial locked precheck
-	cellsByHash      blobCells
+	txns                 []txnAdmission
+	hasFrames            bool
+	needsInitialPrecheck bool // set at construction if any input needs the initial locked precheck
+	cellsByHash          blobCells
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1836,7 +1836,7 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 		switch txn.TxType() {
 		case SetCodeTxnType, BlobTxnType:
 			a.needsPreparation = true
-			batch.needsPreparation = true
+			batch.needsInitialPrecheck = true
 		case FrameTxnType:
 			batch.hasFrames = true
 		}
@@ -1868,7 +1868,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return admissionBatch{}, err
 	}
 	batch := newAdmissionBatch(txns, sources)
-	if !batch.needsPreparation {
+	if !batch.needsInitialPrecheck {
 		return batch, nil
 	}
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, state kvcache.CacheView) error {
@@ -1908,7 +1908,7 @@ func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view 
 	return p.precheckBlobNonceGap(a, batch, view)
 }
 
-func (p *TxPool) isBlobNonceRetry(a *txnAdmission, batch *admissionBatch) bool {
+func (p *TxPool) shouldRecheckBlobNonceGap(a *txnAdmission, batch *admissionBatch) bool {
 	if a.reason != txpoolcfg.NotSet || a.txn.TxType() != BlobTxnType || batch.hasFrames || p.cfg.MaxNonceGap == 0 {
 		return false
 	}
@@ -1917,7 +1917,7 @@ func (p *TxPool) isBlobNonceRetry(a *txnAdmission, batch *admissionBatch) bool {
 }
 
 func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
-	if !p.isBlobNonceRetry(a, batch) {
+	if !p.shouldRecheckBlobNonceGap(a, batch) {
 		return nil
 	}
 	txn := a.txn
@@ -1997,7 +1997,7 @@ func (o *kzgOffenders) add(source remoteSource) {
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
 	view := admissionView{state: state}
 	var offenders kzgOffenders
-	var needsPreparation bool
+	var retryAfterPreparation bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		if a.needsPreparation {
@@ -2021,8 +2021,8 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 				// For a local blob previously rejected as NonceTooDistant, keep
 				// planning penalties. A later penalty can remove a predecessor
 				// the blob needs and make proof verification unnecessary.
-				needsPreparation = true
-				view.precheckOnly = !a.local || !p.isBlobNonceRetry(a, batch)
+				retryAfterPreparation = true
+				view.precheckOnly = !a.local || !p.shouldRecheckBlobNonceGap(a, batch)
 				continue
 			}
 			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
@@ -2038,18 +2038,18 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 	if (view.precheckOnly || len(view.evicted) > 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
 		// Even a later penalty can remove a predecessor needed by an earlier blob.
 		// When preparation interrupts this pass, some penalties are still undecided.
-		needsPreparation = false
+		retryAfterPreparation = false
 		for i := range batch.txns {
 			a := &batch.txns[i]
 			if err := p.precheckBlobNonceGap(a, batch, &view); err != nil {
 				return err
 			}
 			if a.needsPreparation && a.reason == txpoolcfg.NotSet {
-				needsPreparation = true
+				retryAfterPreparation = true
 			}
 		}
 	}
-	if needsPreparation {
+	if retryAfterPreparation {
 		return errPreparationRequired
 	}
 	for _, mt := range view.evicted {
@@ -2069,7 +2069,7 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 			// under the lock. Recheck blob limits on every pass because pool usage can change.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
-			} else if !a.frame.sidecarVerified {
+			} else if !a.frame.canReuseSidecarCheck {
 				// Osaka changes the proof format and Amsterdam starts collecting cells.
 				// If both are active when verification starts, later passes that keep
 				// this input's simulation result can reuse its successful sidecar check.
@@ -2079,7 +2079,7 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 					a.fixedReason = reason
 					return nil
 				}
-				a.frame.sidecarVerified = canReuse
+				a.frame.canReuseSidecarCheck = canReuse
 			}
 		}
 		return nil
