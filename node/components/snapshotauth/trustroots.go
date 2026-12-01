@@ -58,6 +58,12 @@ type TrustRoot struct {
 type ResolvedRoot struct {
 	TrustRoot
 	State *scid.State
+
+	// Entries is the log that was verified to produce State. A root is
+	// resolved once, from a source the operator chose; keeping its entries
+	// is what lets a chain naming the root be walked later without asking
+	// the network for something already settled.
+	Entries []map[string]any
 }
 
 // ParseTrustRoots parses the --snapshot.trust-roots specification (a
@@ -218,7 +224,7 @@ func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]ResolvedRoot, 
 		if len(state.Authorities) == 0 {
 			return nil, fmt.Errorf("trust root %s: log names no authority", r.DID)
 		}
-		out = append(out, ResolvedRoot{TrustRoot: r, State: state})
+		out = append(out, ResolvedRoot{TrustRoot: r, State: state, Entries: entries})
 	}
 	return out, nil
 }
