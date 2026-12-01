@@ -476,6 +476,53 @@ func TestReceiptBackfillProgressFollowsUnwind(t *testing.T) {
 	}))
 }
 
+func TestUnwindRespectsReceiptSnapshotReservation(t *testing.T) {
+	const stepSize = uint64(10)
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			agg.EnableDomain(domain)
+			at := agg.BeginFilesRo()
+			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[domain], snapshotTestEntry{1, 19}))
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 25, 30)
+			}))
+			domains, err := at.prepareBuildStep(ctx, db, 1)
+			require.NoError(t, err)
+			require.Contains(t, domains, agg.d[domain])
+			at.Close()
+
+			// Reopen after the reservation commits, before the builder creates the file.
+			dirs := agg.Dirs()
+			agg.Close()
+			reopened := NewTest(dirs).StepSize(stepSize).MustOpen(ctx)
+			t.Cleanup(reopened.Close)
+			reopened.EnableDomain(domain)
+			require.NoError(t, reopened.OpenFolder(db))
+			require.NoFileExists(t, reopened.d[domain].kvNewFilePath(1, 2))
+			at = reopened.BeginFilesRo()
+			defer at.Close()
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				diffs := new([kv.DomainLen][]kv.DomainEntryDiff)
+				require.ErrorContains(t, at.Unwind(ctx, tx, 15, diffs), domain.String()+" snapshot reservation ends at 20")
+				next, _, _, err := ReceiptBackfillProgress(tx, kv.ReceiptDomain)
+				require.NoError(t, err)
+				require.EqualValues(t, 25, next, "either reservation must protect regular receipt replay")
+				kept, err := at.HistoryRecordedInDB(domain, 19, 20, tx)
+				require.NoError(t, err)
+				require.True(t, kept, "the receipt at txNum 19 must remain in history")
+
+				require.NoError(t, at.Unwind(ctx, tx, 20, diffs))
+				next, _, _, err = ReceiptBackfillProgress(tx, kv.ReceiptDomain)
+				require.NoError(t, err)
+				require.EqualValues(t, 20, next)
+				return nil
+			}))
+		})
+	}
+}
+
 func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 	const stepSize = uint64(10)
 	ctx := t.Context()

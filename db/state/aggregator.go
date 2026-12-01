@@ -2954,6 +2954,18 @@ func (at *AggregatorRoTx) DebugTraceKey(ctx context.Context, domain kv.Domain, k
 }
 
 func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) error {
+	// A receipt step is frozen as soon as the builder reserves it, even before
+	// its file is visible. Check both reservations before unwinding any domain.
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		start, _, err := readSnapshotStart(tx, at.d[domain].d.ValuesTable)
+		if err != nil {
+			return err
+		}
+		if txNumUnwindTo < start.frozenEnd {
+			return fmt.Errorf("cannot unwind to txNum %d: %s snapshot reservation ends at %d", txNumUnwindTo, domain, start.frozenEnd)
+		}
+	}
+
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
 
