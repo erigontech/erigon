@@ -84,6 +84,7 @@ func BenchmarkProposerIndices2400k(b *testing.B) {
 			source := sharedBenchmarkState(b, version.version, benchmarkLargeValidatorCount)
 			epoch := Epoch(source) + 2
 			b.ReportAllocs()
+			b.ResetTimer()
 			for range b.N {
 				b.StopTimer()
 				s, err := source.Copy()
