@@ -19,6 +19,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
+	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/consensuschain"
@@ -88,7 +89,7 @@ When rwLoop has nothing to do - it does Prune, or flush of WAL to RwTx (agg.rota
 
 type parallelExecutor struct {
 	txExecutor
-	persistClean bool
+	keepPool bool
 	// verdict and exhausted carry the apply loop's typed outcome as data, out of a
 	// run whose executor stayed healthy. At most one is set, and neither is set when
 	// exec() returns an operational error: operational outranks verdict outranks
@@ -138,26 +139,18 @@ type parallelExecutor struct {
 	currentChangeSetHash common.Hash
 }
 
-// drainToClose empties the channels that have not ended until their producers end them.
+// drainToClose empties both channels until their producers close them.
 // mustDeliver ignores ctx, so after a non-clean exit the exec loop and the
 // calculator stay blocked on full channels and pe.wait() hangs without it.
 func drainToClose(applyResults <-chan applyResult, rootResults <-chan commitmentResult) {
 	var wg sync.WaitGroup
-	if applyResults != nil {
-		wg.Go(func() {
-			for r := range applyResults {
-				if isStreamEnd(r) {
-					return
-				}
-			}
-		})
-	}
+	wg.Go(func() {
+		for range applyResults {
+		}
+	})
 	if rootResults != nil {
 		wg.Go(func() {
-			for r := range rootResults {
-				if r.end {
-					return
-				}
+			for range rootResults {
 			}
 		})
 	}
@@ -320,19 +313,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// incarnation (the seal path) so induced failures are deterministic and traceable.
 	pe.chaosFaults = chaos_monkey.FaultsFromContext(ctx)
 
-	if pe.cfg.workers != nil && pe.cfg.workers.keepExecutor {
-		ctx = withExecWorkers(ctx, pe.cfg.workers)
-		ps := takePersistState(&pe.cfg, poolSizeFor(pe.workerCount))
-		pe.persist = ps
-		defer func() {
-			if pe.persistClean {
-				ps.park()
-			} else {
-				ps.discard()
-			}
-		}()
-	}
-
 	// Do NOT set pe.applyTx to the stageloop's rwTx — the rwTx is thread-bound
 	// and cannot be shared with the execLoop goroutine, which opens its own roTx.
 
@@ -340,13 +320,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// calculator. Both are fed by the fan-out in the execLoop's blockExecutor.
 	// Room for a whole 150M-gas block of transfers, so the exec loop does not stall
 	// on a consumer that folds each tx as it is published.
-	var applyResults, commitResults chan applyResult
-	if pe.persist != nil {
-		applyResults, commitResults = pe.persist.applyResults, pe.persist.commitResults
-	} else {
-		applyResults = make(chan applyResult, 16_384)
-		commitResults = make(chan applyResult, 16_384)
-	}
+	applyResults := make(chan applyResult, 16_384)
+	commitResults := make(chan applyResult, 16_384)
 	// Exec-only (DISCARD_COMMITMENT): nil the commit stream so no commitment work
 	// runs — fan-out and batch-commit trigger no-op on a nil channel, and the
 	// calculator exits immediately and closes rootResults.
@@ -357,20 +332,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// channel leaves the per-block send and calculator select arm inert.
 	var blockRequests chan *blockRequest
 	if dbg.BALDrivenCommitment {
-		if pe.persist != nil {
-			blockRequests = pe.persist.blockRequests
-		} else {
-			blockRequests = make(chan *blockRequest, 2_048)
-		}
+		blockRequests = make(chan *blockRequest, 2_048)
 	}
 
 	// rootResults receives per-block commitment roots from the calculator.
-	var rootResults chan commitmentResult
-	if pe.persist != nil {
-		rootResults = pe.persist.rootResults
-	} else {
-		rootResults = make(chan commitmentResult, 64)
-	}
+	rootResults := make(chan commitmentResult, 64)
 
 	if blockLimit > 0 && min(startBlockNum+blockLimit, maxBlockNum) > startBlockNum+16 || maxBlockNum > startBlockNum+16 {
 		lastBlock := maxBlockNum
@@ -408,7 +374,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// before apply). blockRequests is not registered — it is closed by its sole sender
 	// (the executeBlocks dispatch goroutine), not by execLoop.
 	pe.consumers = newResultStream()
-	pe.consumers.endSentinel = pe.persist != nil
 	pe.consumers.register("applyResults", applyResults)
 	pe.consumers.register("commitResults", commitResults)
 	pe.maxBlockNum = maxBlockNum
@@ -464,7 +429,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	calculator.endSentinel = pe.persist != nil
 	calculator.Start(ctx)
 	defer calculator.Stop()
 
@@ -604,20 +568,14 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		for {
 			select {
 			case applyResult, ok := <-applyResults:
-				if !ok || isStreamEnd(applyResult) {
+				if !ok {
 					// Exec loop closed the channel — batch complete. Drain calculator
 					// results, then exit. Skip the drain if rootResults already closed
-					// (ranging a nil channel hangs forever). An end marker is read once,
-					// so nil each ended stream: drainToClose must not wait for it again.
-					applyResults = nil
+					// (ranging a nil channel hangs forever).
 					if !rootResultsClosed {
 						for cr := range rootResults {
-							if cr.end {
-								break
-							}
 							processCommit(cr)
 						}
-						rootResults = nil
 					}
 					if lastBlockResult.BlockNum > 0 {
 						pe.txExecutor.lastCommittedBlockNum.Store(lastBlockResult.BlockNum)
@@ -802,7 +760,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 						// Spawn per-block validation concurrently; joined via Wait() below
 						// after the other per-result work has run alongside it.
-						blockValidatorWaiter = newBlockValidator(executorContext, pe.cfg.engine, applyResult.BlockGasUsed, applyResult.BlobGasUsed, checkReceipts, checkBloom, applyResult.Receipts,
+						blockValidatorWaiter = newBlockValidator(pe.cfg.engine, applyResult.BlockGasUsed, applyResult.BlobGasUsed, checkReceipts, checkBloom, applyResult.Receipts,
 							lastHeader, txs, pe.cfg.chainConfig, pe.logger)
 					}
 
@@ -811,10 +769,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					var balErr error
 					balDone := make(chan struct{})
 					h, txIO, blockBAL := lastHeader, applyResult.TxIO, applyResult.BAL
-					spawnIn(executorContext, func() {
+					go func() {
 						defer close(balDone)
 						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
-					})
+					}()
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
 					// keep accumulator access single-threaded. StartChange must precede
@@ -887,7 +845,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				}
 
 			case cr, ok := <-rootResults:
-				if !ok || cr.end {
+				if !ok {
 					// rootResults closed by the calculator on Stop. Do NOT return: the
 					// apply loop must keep draining applyResults until the exec loop
 					// closes it, else we race sendResult and drop the trailing
@@ -946,7 +904,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		}
 	}
 
-	pe.persistClean = execErr == nil && pe.verdict == nil
 	return lastHeader, rwTx, execErr
 }
 
@@ -1656,11 +1613,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	// execRequests holds one entry per decoded block. A large buffer lets the
 	// block-loader race far ahead of the apply loop, accumulating all decoded
 	// transaction objects in memory; 128 keeps workers busy without that.
-	if pe.persist != nil {
-		pe.execRequests = pe.persist.execRequests
-	} else {
-		pe.execRequests = make(chan *execRequest, 128)
-	}
+	pe.execRequests = make(chan *execRequest, 128)
 	// Clear stale blockExecutors from a previous batch — leftovers after a "batch
 	// full" exit would block the new batch's first block from being scheduled
 	// (processRequest only schedules when the map is empty).
@@ -1674,7 +1627,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	// when they halt via cancelWorkers rather than a worker sharing the controller's
 	// context — the exit path calls cancelWorkers so workers can't outlive it.
 	execLoopCtx, execLoopCtxCancel := context.WithCancelCause(ctx)
-	pe.execLoopGroup, execLoopCtx = newExecGroup(execLoopCtx)
+	pe.execLoopGroup, execLoopCtx = commonerrors.NewGroup(execLoopCtx)
 	pe.cancelExecLoop = execLoopCtxCancel
 
 	workersCtx, cancelWorkers := context.WithCancel(execLoopCtx)
@@ -1689,13 +1642,12 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return execLoopCtx, execLoopCtxCancel, chaosErr
 	}
 
-	if ps := pe.persist; ps != nil && ps.pool != nil {
-		pe.execWorkers = make([]*exec.WorkerContext, len(ps.pool.wks))
-		for i, wk := range ps.pool.wks {
-			pe.execWorkers[i] = wk.w
-			wk.w.Rebind(workersCtx, pe.taskExecMetrics)
-		}
-	} else if pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize); pe.execWorkers != nil {
+	if pe.keepPool && pe.pool != nil {
+		pe.execWorkers = pe.pool.base
+	} else {
+		pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize)
+	}
+	if pe.execWorkers != nil {
 		for _, w := range pe.execWorkers {
 			w.Rebind(workersCtx, pe.taskExecMetrics)
 		}
@@ -1706,25 +1658,20 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		}
 	}
 	workers := pe.execWorkers
-	if ps := pe.persist; ps != nil {
-		if ps.pool == nil {
-			ps.pool = newTaskPool(pe, workers)
-		} else {
-			ps.pool.bind(pe)
-		}
-		pe.pool = ps.pool
-		pe.stopWorkers = sync.OnceFunc(ps.pool.release)
-	} else {
+	switch {
+	case !pe.keepPool:
 		pe.stopWorkers = sync.OnceFunc(func() { putWorkers(pe.cfg.workers, workers) })
-		pe.pool = newTaskPool(pe, pe.execWorkers)
+		pe.pool = newTaskPool(pe, workers)
+	case pe.pool == nil:
+		pe.pool = newTaskPool(pe, workers)
+		pe.stopWorkers = sync.OnceFunc(pe.pool.release)
+	default:
+		pe.pool.bind(pe)
+		pe.stopWorkers = sync.OnceFunc(pe.pool.release)
 	}
 	pe.execLoopGroup.Go(func() error {
 		pe.resetWorkers(pe.rs)
-		if pe.persist != nil {
-			pe.results = pe.persist.results
-		} else {
-			pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
-		}
+		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
 		return pe.execLoop(execLoopCtx)
 	})
 
@@ -3832,14 +3779,17 @@ func takeWorkers(p *ExecWorkers, n int) []*exec.WorkerContext {
 // take, or closes them when p is nil, closed or already holds a set. A set is parked before
 // it is published, so a taker never gets a worker that is still bound to a run.
 func putWorkers(p *ExecWorkers, workers []*exec.WorkerContext) {
-	if p == nil || p.closed.Load() || p.idle.Load() != nil {
+	if p == nil || p.idle.Load() != nil {
 		closeWorkers(workers)
 		return
 	}
 	for _, w := range workers {
 		w.Park()
 	}
-	if !p.idle.CompareAndSwap(nil, &workers) {
+	p.mu.Lock()
+	published := !p.closed && p.idle.CompareAndSwap(nil, &workers)
+	p.mu.Unlock()
+	if !published {
 		closeWorkers(workers)
 	}
 }

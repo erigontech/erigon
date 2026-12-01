@@ -66,12 +66,11 @@ type taskPool struct {
 	queue  taskHeap
 	closed bool
 
-	// persistent pools outlive the executor run: busy counts tasks in step,
-	// idle signals busy==0, wks are the pool goroutines' workers.
 	persistent bool
+	base       []*exec.WorkerContext
+	wks        []*poolWorker
 	busy       int
 	idle       *sync.Cond
-	wks        []*poolWorker
 	wg         sync.WaitGroup
 }
 
@@ -82,9 +81,9 @@ var (
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
-	p := &taskPool{pe: pe}
+	p := &taskPool{pe: pe, base: base}
 	p.cond = sync.NewCond(&p.mu)
-	if pe.persist != nil {
+	if pe.keepPool {
 		p.persistent = true
 		p.idle = sync.NewCond(&p.mu)
 		for _, w := range base {
@@ -159,6 +158,7 @@ func (p *taskPool) release() {
 		}
 		p.idle.Wait()
 	}
+	p.pe = nil
 	p.mu.Unlock()
 	for _, wk := range p.wks {
 		if wk.tx != nil {

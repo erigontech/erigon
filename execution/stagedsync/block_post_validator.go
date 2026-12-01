@@ -1,7 +1,6 @@
 package stagedsync
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -16,14 +15,14 @@ type blockValidator struct {
 	done chan error // buffered(1); written once, then re-stuffed on each Wait
 }
 
-func newBlockValidator(ctx context.Context, engine rules.Engine, blockGasUsed, blobGasUsed uint64, checkReceipts, checkBloom bool, receipts types.Receipts,
+func newBlockValidator(engine rules.Engine, blockGasUsed, blobGasUsed uint64, checkReceipts, checkBloom bool, receipts types.Receipts,
 	header *types.Header, txns types.Transactions,
 	chainConfig *chain.Config, logger log.Logger,
 ) *blockValidator {
 	bv := &blockValidator{done: make(chan error, 1)}
-	spawnIn(ctx, func() {
+	go func() {
 		bv.done <- validateBlockPostExecution(engine, chainConfig, header, blockGasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
-	})
+	}()
 	return bv
 }
 

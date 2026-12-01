@@ -45,14 +45,16 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 	return r.verify(tx, doms, ws, fx.Outputs)
 }
 
-// idleWorkers returns the workers no call runs on: the parked executor's, or the idle set.
+func parkedPool(r *ephemeralReplay) *taskPool {
+	r.cfg.workers.mu.Lock()
+	defer r.cfg.workers.mu.Unlock()
+	return r.cfg.workers.parked
+}
+
+// idleWorkers returns the workers no call runs on: the parked pool's, or the idle set.
 func idleWorkers(r *ephemeralReplay) []*exec.WorkerContext {
-	if ps := r.cfg.workers.parked.Load(); ps != nil {
-		ws := make([]*exec.WorkerContext, len(ps.pool.wks))
-		for i, wk := range ps.pool.wks {
-			ws[i] = wk.w
-		}
-		return ws
+	if p := parkedPool(r); p != nil {
+		return slices.Clone(p.base)
 	}
 	if ws := r.cfg.workers.idle.Load(); ws != nil {
 		return slices.Clone(*ws)
@@ -119,7 +121,7 @@ func TestExecV3ReusedWorkersAfterAnInvalidBlock(t *testing.T) {
 	h.GasUsed++
 	r.block = valid.WithSeal(h)
 	require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
-	require.Nil(t, r.cfg.workers.parked.Load(), "an invalid block kept the executor")
+	require.Nil(t, parkedPool(r), "an invalid block kept the executor")
 	workers := idleWorkers(r)
 	require.NotEmpty(t, workers)
 
@@ -148,7 +150,7 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, out.verdict, "a cancelled call gave a block verdict")
 	require.Positive(t, c.opens.Load(), "no pool worker ran before the cancel")
-	require.Nil(t, r.cfg.workers.parked.Load(), "a failed call kept the executor")
+	require.Nil(t, parkedPool(r), "a failed call kept the executor")
 	workers := idleWorkers(r)
 	require.NotEmpty(t, workers)
 
@@ -243,4 +245,20 @@ func TestExecV3ReusesWorkersAcrossExecutionModes(t *testing.T) {
 	require.Nil(t, out.verdict)
 	require.NoError(t, r.verify(tx, doms, ws, fx.Outputs))
 	require.True(t, slices.Equal(workers, idleWorkers(r)), "the fork-validation call did not reuse the workers of the applying-blocks call")
+}
+
+func TestExecV3KeepsOnePoolUntilAPanic(t *testing.T) {
+	r, fx := newReuseReplay(t)
+	require.NoError(t, runOnParent(t, r, fx))
+	pool := parkedPool(r)
+	require.NotNil(t, pool)
+	require.True(t, pool.pe == nil, "the parked pool keeps the finished run's executor")
+
+	require.NoError(t, runOnParent(t, r, fx))
+	require.Same(t, pool, parkedPool(r), "a successful call replaced the parked pool")
+
+	poolOnRun = func(int) { panic("injected") }
+	t.Cleanup(func() { poolOnRun = nil })
+	require.ErrorContains(t, runOnParent(t, r, fx), "injected")
+	require.Nil(t, parkedPool(r), "a call with a worker panic kept the pool")
 }

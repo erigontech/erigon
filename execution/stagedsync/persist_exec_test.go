@@ -1,45 +1,41 @@
 package stagedsync
 
 import (
-	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/exec"
 )
 
-func TestExecWorkersReusesAnIdleGoroutine(t *testing.T) {
+func TestExecWorkersCloseCancelsAndJoinsRuns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := NewExecWorkers()
-		defer w.Close()
-		done := make(chan struct{})
-		w.spawn(func() { close(done) })
-		<-done
-		synctest.Wait()
-		require.Len(t, w.idleGo, 1)
-		done = make(chan struct{})
-		w.spawn(func() { close(done) })
-		<-done
-		synctest.Wait()
-		require.Len(t, w.idleGo, 1, "the second call started a new goroutine")
-	})
-}
-
-func TestExecWorkersCloseStopsIdleGoroutines(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w := NewExecWorkers()
-		var wg sync.WaitGroup
-		for range 3 {
-			wg.Add(1)
-			w.spawn(wg.Done)
-		}
-		wg.Wait()
-		synctest.Wait()
+		ctx, _, end := w.begin(t.Context(), 1)
+		require.NotNil(t, end)
+		ended := make(chan struct{})
+		go func() {
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			close(ended)
+			end(nil, true)
+		}()
 		w.Close()
-		ran := make(chan struct{})
-		w.spawn(func() { close(ran) })
-		<-ran
-		synctest.Wait()
-		require.Empty(t, w.idleGo, "a goroutine parked after Close")
+		select {
+		case <-ended:
+		default:
+			t.Fatal("Close returned before the run ended")
+		}
+
+		_, _, end = w.begin(t.Context(), 1)
+		require.Nil(t, end, "a closed set checked out a pool")
+		worker := exec.NewWorkerContext(t.Context(), false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New())
+		putWorkers(w, []*exec.WorkerContext{worker})
+		require.Nil(t, w.idle.Load(), "a closed set kept idle workers")
 	})
 }

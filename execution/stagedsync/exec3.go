@@ -264,6 +264,12 @@ func ExecV3(ctx context.Context,
 		pe.LogComplete(stepsInDb)
 	}()
 
+	var endRun func(*taskPool, bool)
+	if ctx, pe.pool, endRun = cfg.workers.begin(ctx, poolSizeFor(pe.workerCount)); endRun != nil {
+		pe.keepPool = true
+		defer func() { endRun(pe.pool, execErr == nil && out.verdict == nil) }()
+	}
+
 	var lastHeader *types.Header
 	lastHeader, applyTx, execErr = pe.exec(ctx, startBlockNum, offsetFromBlockBeginning, maxBlockNum, blockLimit,
 		initialTxNum, inputTxNum, initialCycle, applyTx, stepsInDb, accumulator, readAhead, logEvery)
@@ -360,8 +366,7 @@ type txExecutor struct {
 	lastCommittedTxNum    atomic.Uint64
 	committedGas          atomic.Int64
 
-	execLoopGroup *execGroup
-	persist       *persistState
+	execLoopGroup *commonerrors.Group
 
 	execRequests chan *execRequest
 	execCount    atomic.Int64
@@ -562,7 +567,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 		// execLoop owns the apply/commit channels, but blockRequests is closed
 		// by its sole sender (this goroutine) — closing it from execLoop would
 		// race this send select and panic on "send on closed channel".
-		if blockRequests != nil && te.persist == nil {
+		if blockRequests != nil {
 			defer close(blockRequests)
 		}
 
@@ -625,7 +630,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			case readAhead <- blockNum:
 			default:
 			}
-			spawnIn(ctx, func() { warmTxsHashes(b, te.cfg.chainConfig.ChainID) })
+			go warmTxsHashes(b, te.cfg.chainConfig.ChainID)
 
 			txs := b.Transactions()
 			header := b.HeaderNoCopy()
