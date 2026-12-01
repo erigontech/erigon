@@ -65,6 +65,10 @@ func TestOnBlockHighestSeenTracksAcceptedSegments(t *testing.T) {
 	require.NoError(t, store.OnBlock(t.Context(), second, false, true, false))
 	require.Equal(t, second.Block.Slot, store.HighestSeen())
 	require.Equal(t, mustRoot(t, second), store.HighestSeenRoot())
+
+	require.NoError(t, store.OnBlock(t.Context(), first, false, true, false))
+	assert.Equal(t, second.Block.Slot, store.HighestSeen())
+	assert.Equal(t, mustRoot(t, second), store.HighestSeenRoot())
 }
 
 func TestApplyBlockImportUsesCapturedStoreTime(t *testing.T) {
