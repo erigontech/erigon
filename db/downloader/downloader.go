@@ -2843,11 +2843,10 @@ func (d *Downloader) spawn(f func()) bool {
 func (d *Downloader) ComingByName(name string) bool {
 	d.lock.RLock()
 	defer d.lock.RUnlock()
-	// A torrent is keyed by its leaf name. The directory is implicit in
-	// where the .torrent sidecar sits, and the name inside the metadata
-	// is the relative leaf, so prefixing a subdirectory here would ask
-	// for a key nothing ever registered.
-	_, ok := d.torrentsByName[filepath.Base(filepath.ToSlash(name))]
+	// Keyed by the path relative to the snapshots root, which is what a
+	// torrent's own metadata name holds: bare for a top-level file,
+	// subdir-prefixed for one that lives in a subdirectory.
+	_, ok := d.torrentsByName[snapshotNameKey(name)]
 	return ok
 }
 
