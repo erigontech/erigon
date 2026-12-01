@@ -323,7 +323,7 @@ func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer,
 		defer close(r.done)
 		var next atomic.Int64
 		group, groupCtx := errgroup.WithContext(ctx)
-		for w := range min(max(1, secp256k1.NumOfContexts()/2), len(txns)) {
+		for w := range min(max(1, secp256k1.NumOfContexts()/3), len(txns)) {
 			cryptoContext := secp256k1.ContextForThread(w)
 			group.Go(func() error {
 				for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
