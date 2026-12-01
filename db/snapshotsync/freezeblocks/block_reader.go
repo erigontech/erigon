@@ -1767,28 +1767,37 @@ func TxBlockIndexFromBlockReader(r dbservices.FullBlockReader) rawdbv3.TxBlockIn
 	return &txBlockIndexWithBlockReader{r: r}
 }
 
-// bodiesMaxTxNum returns the last txNum of a block in bodies.
-func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
+// bodiesTxns returns the first txNum and the txn count of a block in bodies.
+func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (types.BaseTxnID, uint32, error) {
 	var g *seg.Getter
 	var buf []byte
-	return func(blockNum uint64) (uint64, error) {
+	return func(blockNum uint64) (types.BaseTxnID, uint32, error) {
 		index := bodies.Src().Index()
 		if index == nil {
-			return 0, fmt.Errorf("no index for bodies.seg(%d-%d)", bodies.From(), bodies.To())
+			return 0, 0, fmt.Errorf("no index for bodies.seg(%d-%d)", bodies.From(), bodies.To())
 		}
 		if g == nil {
 			g = bodies.Src().MakeGetter()
 		}
 		g.Reset(index.OrdinalLookup(blockNum - index.BaseDataID()))
 		if !g.HasNext() {
-			return 0, fmt.Errorf("empty block: %d in file bodies.seg(%d-%d)", blockNum, bodies.From(), bodies.To())
+			return 0, 0, fmt.Errorf("empty block: %d in file bodies.seg(%d-%d)", blockNum, bodies.From(), bodies.To())
 		}
 		buf, _ = g.Next(buf[:0])
 		baseTxnID, txCount, err := types.DecodeOnlyTxMetadataFromBody(buf)
 		if err != nil {
-			return 0, fmt.Errorf("block %d in file bodies.seg(%d-%d): %w", blockNum, bodies.From(), bodies.To(), err)
+			return 0, 0, fmt.Errorf("block %d in file bodies.seg(%d-%d): %w", blockNum, bodies.From(), bodies.To(), err)
 		}
-		return baseTxnID.U64() + uint64(txCount) - 1, nil
+		return baseTxnID, txCount, nil
+	}
+}
+
+// bodiesMaxTxNum returns the last txNum of a block in bodies.
+func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
+	txns := bodiesTxns(bodies)
+	return func(blockNum uint64) (uint64, error) {
+		baseTxnID, txCount, err := txns(blockNum)
+		return baseTxnID.U64() + uint64(txCount) - 1, err
 	}
 }
 
@@ -1847,7 +1856,7 @@ func (t *txBlockIndexWithBlockReader) BlockNumber(ctx context.Context, tx kv.Tx,
 	return rawdbv3.DefaultTxBlockIndexInstance.BlockNumber(ctx, tx, txNum)
 }
 
-// blockNumInBodies returns the block of txNum; ok is false when the bodies files end before txNum.
+// blockNumInBodies returns the block of txNum; ok is false when the bodies files do not cover txNum.
 func blockNumInBodies(bodies []*snapshotsync.VisibleSegment, cache *BlockTxNumLookupCache, txNum uint64) (blockNum uint64, ok bool, err error) {
 	i := sort.Search(len(bodies), func(i int) bool {
 		if err != nil {
@@ -1867,6 +1876,15 @@ func blockNumInBodies(bodies []*snapshotsync.VisibleSegment, cache *BlockTxNumLo
 	}
 	if blockNum >= seg.To() {
 		return 0, false, fmt.Errorf("blockNumInBodies: not found block: %d in file (%d-%d), searching for %d", blockNum, seg.From(), seg.To(), txNum)
+	}
+	if i == 0 && blockNum == seg.From() { // Find answers the first block for any txNum before it
+		baseTxnID, _, err := bodiesTxns(seg)(blockNum)
+		if err != nil {
+			return 0, false, err
+		}
+		if txNum < baseTxnID.U64() {
+			return 0, false, nil
+		}
 	}
 	return blockNum, true, nil
 }

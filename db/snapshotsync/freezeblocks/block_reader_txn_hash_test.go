@@ -348,3 +348,42 @@ func TestTxnLookupInFilesConcurrentAtCacheEdges(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// The visible bodies files can start after the transactions files: a txn before the first body is
+// not in the files, not in the first body's block.
+func TestTxnLookupInFilesBeforeFirstBody(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(nil)
+	sign := func(nonce uint64) types.Transaction {
+		txn, signErr := types.SignTx(types.NewTransaction(nonce, common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
+		require.NoError(t, signErr)
+		return txn
+	}
+	first, second := sign(0), sign(1) // txNum 0 in block 1000, txNum 1 in block 2000
+	ver := version.V1_0
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	createTestSegmentFile(t, 1000, 3000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestTxnSegment(t, 1000, 3000, dirs.Snap, ver, 0, []types.Transaction{first, second}, logger)
+	createTestBodySegment(t, 2000, 3000, dirs.Snap, ver, 1, map[uint64]uint32{2000: 1}, logger)
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.Len(t, blockReader.view(tx).Segments(snaptype2.Transactions), 1)
+	require.Len(t, blockReader.view(tx).Bodies(), 1)
+
+	_, _, ok, err := blockReader.TxnLookup(t.Context(), tx, first.Hash())
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	blockNum, txNum, ok, err := blockReader.TxnLookup(t.Context(), tx, second.Hash())
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, uint64(2000), blockNum)
+	require.Equal(t, uint64(1), txNum)
+}
