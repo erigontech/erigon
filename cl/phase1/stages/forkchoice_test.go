@@ -525,6 +525,33 @@ func TestHeadEventsReportInvalidationFallbackAsOptimistic(t *testing.T) {
 	}
 }
 
+func TestHeadEventsDropSnapshotWhenSameHeadBecomesOptimistic(t *testing.T) {
+	f := newGloasEventHeadFixture(t, false)
+	store := f.cfg.forkChoice
+	getHead := currentHeadSnapshot(store, true)
+	head, err := getHead()
+	require.NoError(t, err)
+	require.Equal(t, &eventHead{root: f.headRoot, slot: f.headState.Slot(), payloadStatus: "empty", optimistic: false}, head)
+	stateRoot := f.headState.PeekPreviousStateRoot()
+	event, err := beaconevents.BuildHeadV2Data(f.cfg.beaconCfg, f.headState, head.slot, head.root, stateRoot, head.payloadStatus, head.optimistic)
+	require.NoError(t, err)
+
+	events := make(chan *beaconevents.EventStream, 2)
+	sub := f.cfg.emitter.State().Subscribe(events)
+	defer sub.Unsubscribe()
+	store.MarkPayloadInvalid(common.Hash{0x42}, f.headState.GetLatestExecutionPayloadBid().ParentBlockHash)
+	emitted, err := emitHeadEventsIfCurrent(f.cfg.emitter, event, head.slot, head.root, stateRoot, getHead)
+	require.NoError(t, err)
+	require.False(t, emitted, "the verified snapshot is stale")
+	require.Empty(t, events)
+
+	require.NoError(t, emitHeadEvent(f.cfg.beaconCfg, store, f.cfg.emitter, head.slot, head.root, f.headState))
+	require.True(t, receiveStateEvent(t, events).Data.(*beaconevents.HeadData).ExecutionOptimistic)
+	want := *event
+	want.Data.ExecutionOptimistic = true
+	require.Equal(t, &want, receiveStateEvent(t, events).Data)
+}
+
 func TestChainReorgReportsSelectedVariantOptimism(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

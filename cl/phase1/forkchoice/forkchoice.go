@@ -1635,8 +1635,9 @@ func (f *ForkChoiceStore) GetCurrentParticipationIndicies(blockRoot common.Hash)
 	return f.forkGraph.GetCurrentParticipationIndicies(header.Slot / f.beaconCfg.SlotsPerEpoch)
 }
 
-// IsRootOptimistic treats a Gloas beacon block as PENDING. Use IsNodeOptimistic for
-// a specific payload variant, such as the FULL envelope or the selected head.
+// IsRootOptimistic treats a Gloas beacon block as PENDING. Use IsNodeOptimistic
+// for a specific payload variant. For the selected head, use SelectedNodeOptimism
+// to include optimism caused by an invalidation fallback.
 func (f *ForkChoiceStore) IsRootOptimistic(root common.Hash) bool {
 	return f.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
 }
