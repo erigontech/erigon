@@ -1200,17 +1200,17 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	// A repeated name resolves to the same DirtySegment twice and would schedule two
 	// concurrent OpenIdxIfNeed on it, which race on its index slice.
-	listed := make(map[string]struct{}, len(fileNames))
+	seen := make(map[string]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
 	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
+		if _, dup := seen[fName]; dup {
+			continue
+		}
+		seen[fName] = struct{}{}
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
-		if _, dup := listed[fName]; dup {
-			continue
-		}
-		listed[fName] = struct{}{}
 		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue
