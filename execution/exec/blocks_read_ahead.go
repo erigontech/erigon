@@ -323,7 +323,7 @@ func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer,
 		defer close(r.done)
 		var next atomic.Int64
 		group, groupCtx := errgroup.WithContext(ctx)
-		for w := range min(secp256k1.NumOfContexts(), len(txns)) {
+		for w := range min(sendersWorkers(), len(txns)) {
 			cryptoContext := secp256k1.ContextForThread(w)
 			group.Go(func() error {
 				for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
@@ -880,4 +880,13 @@ func blocksReadAheadFunc(ctx context.Context, tx kv.Tx, blockNum uint64, engine 
 	_, _ = stateReader.ReadAccountData(accounts.InternAddress(block.Coinbase()))
 
 	return nil
+}
+
+var sendersWorkersEnv = dbg.EnvInt("SENDERS_WORKERS", 0)
+
+func sendersWorkers() int {
+	if sendersWorkersEnv > 0 {
+		return min(sendersWorkersEnv, secp256k1.NumOfContexts())
+	}
+	return secp256k1.NumOfContexts()
 }

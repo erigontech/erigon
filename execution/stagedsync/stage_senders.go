@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/erigontech/erigon/common/dbg"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -222,7 +223,7 @@ func (b *sendersBatch) add(cfg SendersCfg, header *types.Header, hash common.Has
 		first:  len(b.txns),
 	}
 	if r, ok := cfg.readAheader.TakeSendersRecovery(hash); ok {
-		if cached && r.Len() == len(body.Transactions) {
+		if sendersSlotWait && cached && r.Len() == len(body.Transactions) {
 			cfg.readAheader.DetachSendersRecovery(exec.DetachedSenders{BlockNum: blk.number, BlockHash: hash, Signer: blk.signer, Txns: body.Transactions, Recovery: r})
 			return
 		}
@@ -320,3 +321,5 @@ func UnwindSendersStage(u *UnwindState, tx kv.RwTx, cfg SendersCfg) (err error) 
 	}
 	return nil
 }
+
+var sendersSlotWait = dbg.EnvBool("SENDERS_SLOTWAIT", false)
