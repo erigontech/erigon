@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -94,9 +95,9 @@ func TestForkchoiceReportsAccountDeletion(t *testing.T) {
 	m, sign, gasPrice := newAccountDeletionTester(t)
 	address := types.CreateAddress(m.Address, 0)
 	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-		// The constructor writes slot 0, then returns CALLER SELFDESTRUCT as runtime code.
-		init := common.FromHex("60016000556002601160003960026000f333ff")
-		b.AddTx(sign(types.NewContractCreation(0, uint256.NewInt(0), 300_000, gasPrice, init)))
+		runtimeCode := program.New().Op(vm.CALLER, vm.SELFDESTRUCT).Bytes()
+		constructor := program.New().Sstore(0, 1).ReturnData(runtimeCode).Bytes()
+		b.AddTx(sign(types.NewContractCreation(0, uint256.NewInt(0), 300_000, gasPrice, constructor)))
 		b.AddTx(sign(types.NewTransaction(1, address, uint256.NewInt(0), 100_000, gasPrice, nil)))
 	})
 	require.NoError(t, err)
@@ -180,9 +181,10 @@ func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
 			blocks, err := m.GenerateChain(3, func(i int, b *blockgen.BlockGen) {
 				switch i {
 				case 0:
-					// The constructor fills two slots; the runtime overwrites only slot 0 before SELFDESTRUCT.
-					init := common.FromHex("600160005560026001556007601660003960076000f3600360005533ff")
-					b.AddTx(sign(types.NewContractCreation(0, uint256.NewInt(0), 300_000, gasPrice, init)))
+					// Account removal must also evict slots the deleting transaction leaves untouched.
+					runtimeCode := program.New().Sstore(0, 3).Op(vm.CALLER, vm.SELFDESTRUCT).Bytes()
+					constructor := program.New().Sstore(0, 1).Sstore(1, 2).ReturnData(runtimeCode).Bytes()
+					b.AddTx(sign(types.NewContractCreation(0, uint256.NewInt(0), 300_000, gasPrice, constructor)))
 				case 1:
 					b.AddTx(sign(types.NewTransaction(1, address, uint256.NewInt(0), 100_000, gasPrice, nil)))
 					if sameBlockRefund {
@@ -230,7 +232,7 @@ func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
 					require.True(t, bytes.Equal(account, cachedAccount), "account: stored %x cached %x", account, cachedAccount)
 					for slot := range 2 {
 						location := common.Hash{31: byte(slot)}
-						storageKey := append(bytes.Clone(address[:]), location[:]...)
+						storageKey := dbutils.GenerateStoragePlainKey(address, location)
 						stored, _, err := tx.GetLatest(kv.StorageDomain, storageKey, kv.GetLatestOptions{})
 						require.NoError(t, err)
 						if storagePresent {

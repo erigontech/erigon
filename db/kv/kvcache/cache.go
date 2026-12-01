@@ -107,12 +107,12 @@ type Coherent struct {
 	hits                 metrics.Counter
 	codeHits             metrics.Counter
 	roots                map[uint64]*CoherentRoot
-	stateEvict           *ThreadSafeEvictionList
-	codeEvict            *ThreadSafeEvictionList
+	stateEvict           List
+	codeEvict            List
 	miss                 metrics.Counter
 	cfg                  CoherentConfig
 	latestStateVersionID uint64
-	lock                 sync.Mutex
+	lock                 sync.Mutex   // protects the cache trees and both eviction lists
 	waitExceededCount    atomic.Int32 // used as a circuit breaker to stop the cache waiting for new blocks
 }
 type CoherentRoot struct {
@@ -182,8 +182,6 @@ func New(cfg CoherentConfig) *Coherent {
 
 	return &Coherent{
 		roots:        map[uint64]*CoherentRoot{},
-		stateEvict:   &ThreadSafeEvictionList{l: NewList()},
-		codeEvict:    &ThreadSafeEvictionList{l: NewList()},
 		cfg:          cfg,
 		miss:         metrics.GetOrCreateCounter(fmt.Sprintf(`cache_total{result="miss",name=%q}`, cfg.MetricsLabel)),
 		hits:         metrics.GetOrCreateCounter(fmt.Sprintf(`cache_total{result="hit",name=%q}`, cfg.MetricsLabel)),
@@ -443,7 +441,7 @@ func (c *Coherent) evictStorage(address []byte, r *CoherentRoot) {
 }
 
 func (c *Coherent) removeOldest(r *CoherentRoot) {
-	e := c.stateEvict.Oldest()
+	e := c.stateEvict.Back()
 	if e != nil {
 		c.stateEvict.Remove(e)
 		r.cache.Delete(e)
@@ -451,7 +449,7 @@ func (c *Coherent) removeOldest(r *CoherentRoot) {
 }
 
 func (c *Coherent) removeOldestCode(r *CoherentRoot) {
-	e := c.codeEvict.Oldest()
+	e := c.codeEvict.Back()
 	if e != nil {
 		c.codeEvict.Remove(e)
 		r.codeCache.Delete(e)

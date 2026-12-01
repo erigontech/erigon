@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -780,14 +781,15 @@ func TestOnNewBlockRemoveInvalidatesStorage(t *testing.T) {
 	old := c.advanceRoot(1, false)
 	address := common.Address{0xaa}
 	neighbor := common.Address{0xaa, 19: 1}
+	maxSlot := new(uint256.Int).SetAllOne().Bytes32()
 	var keys [][]byte
 	for _, addr := range []common.Address{address, neighbor} {
 		keys = append(keys, bytes.Clone(addr[:]))
 		for slot := range 100 {
 			location := common.Hash{31: byte(slot)}
-			keys = append(keys, append(bytes.Clone(addr[:]), location[:]...))
+			keys = append(keys, dbutils.GenerateStoragePlainKey(addr, location))
 		}
-		keys = append(keys, append(bytes.Clone(addr[:]), bytes.Repeat([]byte{0xff}, 32)...))
+		keys = append(keys, dbutils.GenerateStoragePlainKey(addr, maxSlot))
 	}
 	for _, key := range keys {
 		c.add(key, []byte{1}, old, 1)
