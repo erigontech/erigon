@@ -55,6 +55,8 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -1495,7 +1497,7 @@ func testGetProofIgnoresNewerSharedBranchCache(t *testing.T, v3 bool) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	provider, ok := roTx.AggTx().(commitment.BranchCacheProvider)
+	provider, ok := roTx.AggTx().(branchcache.BranchCacheProvider)
 	require.True(t, ok)
 	branchCache := provider.BranchCache()
 	require.NotNil(t, branchCache)
@@ -1505,7 +1507,7 @@ func testGetProofIgnoresNewerSharedBranchCache(t *testing.T, v3 bool) {
 	rootKey := nibbles.HexToCompact(nil)
 	_, snapshotTxNum, err := rawdbv3.TxNums.Last(roTx)
 	require.NoError(t, err)
-	newerRootBranch := make(commitment.BranchData, 4)
+	newerRootBranch := make(branch.BranchData, 4)
 	branchCache.Put(rootKey, newerRootBranch, 0, snapshotTxNum+1)
 	cachedRootBranch, _, ok := branchCache.Get(rootKey)
 	require.True(t, ok)
@@ -1820,6 +1822,15 @@ func testGetProofRequestShapes(t *testing.T, v3 bool) {
 		var notFound rpc.BlockNotFoundErr
 		require.ErrorAs(t, err, &notFound)
 		require.Nil(t, proof)
+	})
+
+	t.Run("non-canonical hash", func(t *testing.T) {
+		side := writeNonCanonicalTestBlock(t, m)
+		for _, requireCanonical := range []bool{true, false} {
+			proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithHash(side.Hash(), requireCanonical)))
+			require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{}, "requireCanonical=%v", requireCanonical)
+			require.Nil(t, proof)
+		}
 	})
 
 	t.Run("too many keys", func(t *testing.T) {
@@ -3000,7 +3011,7 @@ func TestExecutionGasCapAmsterdam(t *testing.T) {
 	})
 	t.Run("trace_call", func(t *testing.T) {
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: gasCap})
-		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil)
+		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil, nil)
 		require.NoError(t, err)
 		requireGasLeft(t, res.Output)
 	})

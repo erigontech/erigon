@@ -469,39 +469,51 @@ func TestGasChangeV2Ecrecover(t *testing.T) {
 			continue
 		}
 		t.Run(test.Name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			recorder := &gasTraceRecorder{t: t}
 			config := chain.AllProtocolChanges.Copy()
 			config.BogotaTime = new(uint64)
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, config, Config{Tracer: recorder.hooks()})
 			input, expected := common.FromHex(test.Input), common.FromHex(test.Expected)
 			signer := accounts.InternAddress(common.BytesToAddress(expected))
 			precompile := accounts.InternAddress(common.HexToAddress("0x01"))
-			initial := mdgas.MdGas{Execution: 10_000, State: 50_000}
 			for _, tc := range []struct {
+				name    string
 				code    []byte
 				output  []byte
+				gas     uint64
 				gasUsed uint64
+				warm    bool
+				err     error
 			}{
-				{output: expected, gasUsed: 6100},
-				{code: []byte{byte(STOP)}, gasUsed: 3200},
-				{code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gasUsed: 3200},
+				{name: "base out of gas", gas: 2999, gasUsed: 2999, err: ErrOutOfGas},
+				{name: "empty after base", gas: 3000, gasUsed: 3000, err: ErrOutOfGas},
+				{name: "cold check out of gas", gas: 6099, gasUsed: 6099, err: ErrOutOfGas},
+				{name: "empty code", output: expected, gas: 10_000, gasUsed: 6100},
+				{name: "warm check out of gas", gas: 3199, gasUsed: 3199, warm: true, err: ErrOutOfGas},
+				{name: "rejected code", code: []byte{byte(STOP)}, gas: 10_000, gasUsed: 3200, warm: true},
+				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gas: 10_000, gasUsed: 3200, warm: true},
 			} {
-				require.NoError(t, ibs.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
-				recorder.changes = nil
-				output, remaining, used, err := evm.StaticCall(accounts.ZeroAddress, precompile, input, initial)
-				require.NoError(t, err)
-				require.Equal(t, tc.output, output)
-				require.Equal(t, mdgas.MdGas{Execution: initial.Execution - tc.gasUsed, State: initial.State}, remaining)
-				require.Equal(t, mdgas.MdGasUsage{Execution: tc.gasUsed}, used)
-				var tracedGas uint64
-				for _, change := range recorder.changes {
-					if change.reason == tracing.GasChangeCallPrecompiledContract {
-						tracedGas += change.old.Execution - change.new.Execution
+				t.Run(tc.name, func(t *testing.T) {
+					ibs := state.New(state.NewNoopReader())
+					defer ibs.Close()
+					require.NoError(t, ibs.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
+					if tc.warm {
+						ibs.AddAddressToAccessList(signer)
 					}
-				}
-				require.Equal(t, tc.gasUsed, tracedGas)
+					recorder := &gasTraceRecorder{t: t}
+					evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, config, Config{Tracer: recorder.hooks()})
+					initial := mdgas.MdGas{Execution: tc.gas, State: 50_000}
+					output, remaining, used, err := evm.StaticCall(accounts.ZeroAddress, precompile, input, initial)
+					require.ErrorIs(t, err, tc.err)
+					require.Equal(t, tc.output, output)
+					require.Equal(t, mdgas.MdGas{Execution: initial.Execution - tc.gasUsed, State: initial.State}, remaining)
+					require.Equal(t, mdgas.MdGasUsage{Execution: tc.gasUsed}, used)
+					var tracedGas uint64
+					for _, change := range recorder.changes {
+						if change.reason == tracing.GasChangeCallPrecompiledContract || change.reason == tracing.GasChangeCallFailedExecution {
+							tracedGas += change.old.Execution - change.new.Execution
+						}
+					}
+					require.Equal(t, tc.gasUsed, tracedGas)
+				})
 			}
 		})
 	}
