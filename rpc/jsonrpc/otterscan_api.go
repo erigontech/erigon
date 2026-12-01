@@ -180,6 +180,8 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	defer ibs.Close()
 	ibs.SetNoConflictDetection()
+	// The message is never finalized.
+	ibs.SetNoOrigins()
 	api.shareCodeByHash(ibs)
 
 	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, int(txIndex))
