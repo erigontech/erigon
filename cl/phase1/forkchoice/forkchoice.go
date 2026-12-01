@@ -177,9 +177,9 @@ type ForkChoiceStore struct {
 	// copy destination for a checkpoint build. CopyInto overwrites the destination and the built
 	// checkpoint state keeps only extracted copies, so the ~120MB validator buffer is reused
 	// instead of reallocated on every build. Bounded; overflow is left to GC.
-	checkpointBaseStates  chan *state.CachingBeaconState
-	targetStateBuildsMu   sync.Mutex
-	targetStateBuilds     map[solid.Checkpoint]*targetStateBuild
+	checkpointBaseStates chan *state.CachingBeaconState
+	targetStateBuildsMu  sync.Mutex
+	targetStateBuilds    map[solid.Checkpoint]*targetStateBuild
 
 	latestMessages    *latestMessagesStore
 	voteTally         voteTally
@@ -951,6 +951,29 @@ func (f *ForkChoiceStore) GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse 
 		return replayed, nil
 	}
 	return replayed.Copy()
+}
+
+// GetPooledStateAtBlockRoot returns an exclusively-owned state for blockRoot, drawing its copy
+// destination from the checkpoint base-state pool so the ~120MB buffer is reused instead of
+// reallocated. The returned state is only for callers that release it with ReleaseOwnedState once
+// done and retain nothing from it beyond their own scope — a caller that keeps the state (or hands
+// it to something that does) must use GetStateAtBlockRoot instead.
+func (f *ForkChoiceStore) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
+	reuse := f.acquireBaseState()
+	st, err := f.GetOwnedStateAtBlockRoot(blockRoot, reuse)
+	if st != reuse {
+		f.releaseBaseState(reuse)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// ReleaseOwnedState returns an exclusively-owned state obtained from GetPooledStateAtBlockRoot (or
+// GetOwnedStateAtBlockRoot) to the checkpoint base-state pool for reuse.
+func (f *ForkChoiceStore) ReleaseOwnedState(st *state.CachingBeaconState) {
+	f.releaseBaseState(st)
 }
 
 func (f *ForkChoiceStore) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {

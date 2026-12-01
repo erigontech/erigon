@@ -422,6 +422,12 @@ func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash, 
 	return f.GetStateAtBlockRoot(blockRoot)
 }
 
+func (f *ForkChoiceStorageMock) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
+	return f.GetStateAtBlockRoot(blockRoot)
+}
+
+func (f *ForkChoiceStorageMock) ReleaseOwnedState(_ *state.CachingBeaconState) {}
+
 func (f *ForkChoiceStorageMock) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {
 	if f.ViewStateAtBlockRootFn != nil {
 		return f.ViewStateAtBlockRootFn(blockRoot, fn)
