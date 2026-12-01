@@ -649,7 +649,7 @@ func (c *CodeCache) PrintStatsAndReset() {
 	addrUsagePct := float64(addrSizeB) / float64(c.addrCapacityB) * 100
 	codeUsagePct := float64(codeSizeB) / float64(max(c.codeCapacityB, 1)) * 100
 
-	log.Debug(
+	log.Trace(
 		"CodeCache stats",
 		"addr_hits", addrHits,
 		"addr_misses", addrMisses,
