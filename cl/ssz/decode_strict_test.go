@@ -74,6 +74,17 @@ func TestUnmarshalSSZChecksOffsetTableBeforeBodies(t *testing.T) {
 	)
 }
 
+// A table with an order fault and an offset past the end reports the order fault, as ssz-specs does.
+func TestUnmarshalSSZChecksOrderBeforePastEnd(t *testing.T) {
+	malformed := []byte{12, 0, 0, 0, 24, 0, 0, 0, 16, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1}
+
+	require.ErrorIs(
+		t,
+		ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(1), solid.NewByteListSSZ(4), solid.NewByteListSSZ(4)),
+		commonssz.ErrOffsetOrder,
+	)
+}
+
 func TestUnmarshalSSZStrictRejectsTrailingBytes(t *testing.T) {
 	var x uint64
 	buf := make([]byte, 9)

@@ -146,15 +146,15 @@ func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32
 	}
 	// Equal consecutive offsets are valid because variable-size elements may
 	// have empty encodings.
-	for i, offset := range offsets {
-		if int(offset) > len(buf) {
-			return nil, ErrOffsetPastEnd
-		}
-		if i > 0 && offset < offsets[i-1] {
+	for i := 1; i < len(offsets); i++ {
+		if offsets[i] < offsets[i-1] {
 			return nil, ErrOffsetOrder
 		}
 	}
-	// Decode each element from its validated offset range.
+	// Once the offsets are in order, only the last one can be past the end.
+	if len(offsets) != 0 && offsets[len(offsets)-1] > uint32(len(buf)) {
+		return nil, ErrOffsetPastEnd
+	}
 	for i := range objs {
 		endOffset := uint32(len(buf))
 		if i != len(objs)-1 {

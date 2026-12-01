@@ -108,13 +108,14 @@ func unmarshalSSZ(buf []byte, version int, strict bool, schema ...any) (err erro
 		return ssz.ErrFirstOffset
 	}
 	// The whole offset table is checked before any variable-size field is decoded.
-	for i, offset := range offsets {
-		if offset > len(buf) {
-			return ssz.ErrOffsetPastEnd
-		}
-		if i > 0 && offset < offsets[i-1] {
+	for i := 1; i < len(offsets); i++ {
+		if offsets[i] < offsets[i-1] {
 			return ssz.ErrOffsetOrder
 		}
+	}
+	// Once the offsets are in order, only the last one can be past the end.
+	if len(offsets) != 0 && offsets[len(offsets)-1] > len(buf) {
+		return ssz.ErrOffsetPastEnd
 	}
 
 	// Consecutive offsets delimit each variable-size field; the final field
