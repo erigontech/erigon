@@ -57,15 +57,15 @@ func main() {
 			logger.Error(err.Error())
 			return nil
 		}
-		if cause := context.Cause(ctx); errors.Is(cause, errStopped) {
-			cmd.SilenceUsage = true
-			return cause
-		}
 		return nil
 	}
 
 	if err := cmd.ExecuteContext(rootCtx); err != nil {
 		fmt.Printf("ExecuteContext: %v\n", err)
+		os.Exit(1)
+	}
+	if cause := context.Cause(ctx); errors.Is(cause, errStopped) {
+		fmt.Println(cause)
 		os.Exit(1)
 	}
 }
