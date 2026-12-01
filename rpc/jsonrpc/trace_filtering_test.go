@@ -1013,12 +1013,13 @@ func TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride(t *testing.T) {
 	// Non-empty calldata: if TIMESTAMP < 1000 then SSTORE(0, 1); else STOP.
 	// Empty calldata: return SLOAD(0). Mined blocks use small timestamps so the
 	// store fires on insert; an override of 12355 skips it.
-	// pc 14 = store path, pc 21 = read path.
+	// LT compares the top stack item with the next, so push 1000 first, then
+	// TIMESTAMP, yielding TIMESTAMP < 1000. pc 14 = store path, pc 21 = read path.
 	code := []byte{
 		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
 		byte(vm.PUSH1), 21, byte(vm.JUMPI),
-		byte(vm.TIMESTAMP),
 		byte(vm.PUSH2), 0x03, 0xe8, // 1000
+		byte(vm.TIMESTAMP),
 		byte(vm.LT),
 		byte(vm.PUSH1), 14, byte(vm.JUMPI),
 		byte(vm.STOP),
