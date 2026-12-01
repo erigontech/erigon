@@ -52,7 +52,7 @@ func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint6
 	}
 	recordCodeAccess(ibs, source, tracer)
 	scope.adoption, scope.writeAdoption = accounts.Code{}, false
-	code, err := ibs.GetCodeWithHash(source)
+	code, err := ibs.ResolveCode(source, false)
 	if err != nil || code.IsEmpty() || code.Bytes[0] == 0xef || ibs.ContractCreatedInTx(source) {
 		return cost, err
 	}

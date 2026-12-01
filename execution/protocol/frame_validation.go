@@ -266,7 +266,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	ctx := v.evm.FrameContext
 	sender := address.Value() == ctx.Transaction.SenderAddress
 	ibs := v.evm.IntraBlockState()
-	code, err := ibs.GetCodeWithHash(address)
+	code, err := ibs.ResolveCode(address, false)
 	if err != nil {
 		v.fail(err)
 		return
@@ -280,7 +280,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		v.dependencies[delegated.Value()] = struct{}{}
 		address = delegated
 		directSender = false
-		code, err = ibs.GetCodeWithHash(delegated)
+		code, err = ibs.ResolveCode(delegated, false)
 		if err != nil {
 			v.fail(err)
 			return

@@ -743,7 +743,7 @@ func (ibs *IntraBlockState) TxnIndex() int {
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetCode(addr accounts.Address) ([]byte, error) {
-	code, err := ibs.GetCodeWithHash(addr)
+	code, err := ibs.getCode(addr)
 	return code.Bytes, err
 }
 
@@ -768,7 +768,7 @@ func (ibs *IntraBlockState) ReadCodeSegmentTo(addr accounts.Address, from uint64
 	return err
 }
 
-func (ibs *IntraBlockState) GetCodeWithHash(addr accounts.Address) (accounts.Code, error) {
+func (ibs *IntraBlockState) getCode(addr accounts.Address) (accounts.Code, error) {
 	code, source, _, err := readCode(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -788,7 +788,7 @@ func (ibs *IntraBlockState) GetCodeWithHash(addr accounts.Address) (accounts.Cod
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetCodeSize(addr accounts.Address) (int, error) {
 	if ibs.codeAccess != nil {
-		code, err := ibs.GetCodeWithHash(addr)
+		code, err := ibs.getCode(addr)
 		return code.Len(), err
 	}
 	size, source, _, err := readCodeSize(ibs, addr)
@@ -870,10 +870,10 @@ func (ibs *IntraBlockState) GetCommittedCodeHash(addr accounts.Address) (account
 func (ibs *IntraBlockState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
 	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
 	// visible rather than stale delegation code from the version map.
-	code, err := ibs.GetCodeWithHash(addr)
+	code, err := ibs.getCode(addr)
 	if followDelegation {
 		if delegation, ok := types.ParseDelegation(code.Bytes); ok {
-			return ibs.GetCodeWithHash(delegation)
+			return ibs.getCode(delegation)
 		}
 	}
 	if err != nil {
@@ -1610,7 +1610,7 @@ func (ibs *IntraBlockState) SetStorage(addr accounts.Address, storage Storage) e
 	}
 	// An incarnation cell wipes storage and code for later transactions: a slot
 	// or code without a newer cell reads as empty, so the code is written again.
-	code, err := ibs.GetCodeWithHash(addr)
+	code, err := ibs.getCode(addr)
 	if err != nil {
 		return err
 	}
