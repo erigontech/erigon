@@ -1170,8 +1170,7 @@ AllowPruneSteps:
 }
 
 // DeleteBlockSnapshots removes the latest (highest-From) block snapshot range
-// from dirs.Snap. It walks .seg / .idx files, parses them with snaptype.ParseFileName
-// (which already understands composite type strings like "transactions-to-block"),
+// from dirs.Snap. It walks .seg / .idx files, parses them with snaptype.ParseFileName,
 // then deletes the matching primary files, any companion .torrent / .torrent<suffix>
 // partials, and unconditionally sweeps .tmp artifacts in dirs.Snap.
 func DeleteBlockSnapshots(args DeleteBlockSnapshotsArgs) error {
@@ -2136,9 +2135,6 @@ func checkIfBlockSnapshotsPublishable(snapDir string) error {
 			"seg": snaptype2.Bodies.Versions(),
 			"idx": snaptype2.Bodies.Indexes()[0].Version,
 		},
-		"transactions-to-block": {
-			"idx": snaptype2.Transactions.Indexes()[1].Version,
-		},
 	}
 	// Check block sanity
 	if err := filepath.WalkDir(snapDir, func(path string, info fs.DirEntry, err error) error {
@@ -2181,11 +2177,6 @@ func checkIfBlockSnapshotsPublishable(snapDir string) error {
 			if err := checkIdx(strings.Replace(seg.Name, ".seg", ".idx", 1), verMap[snapType]["idx"].MinSupported); err != nil {
 				return err
 			}
-			if snapType == "transactions" {
-				if err := checkIdx(strings.Replace(seg.Name, "transactions.seg", "transactions-to-block.idx", 1), verMap["transactions-to-block"]["idx"].MinSupported); err != nil {
-					return err
-				}
-			}
 		}
 
 		maxTo = max(maxTo, res.To)
@@ -2210,9 +2201,6 @@ func checkIfBlockSnapshotsPublishable(snapDir string) error {
 	}
 	if err := doBlockSnapshotsRangeCheck(snapDir, ".idx", "transactions"); err != nil {
 		return fmt.Errorf("failed to check transactions idx: %w", err)
-	}
-	if err := doBlockSnapshotsRangeCheck(snapDir, ".idx", "transactions-to-block"); err != nil {
-		return fmt.Errorf("failed to check transactions-to-block idx: %w", err)
 	}
 	if sum != maxTo {
 		return fmt.Errorf("sum %d != maxTo %d", sum, maxTo)

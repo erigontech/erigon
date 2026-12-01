@@ -159,24 +159,6 @@ func setupWorkingStateMockDatadir(t *testing.T) datadir.Dirs {
 	createMockFile(t, dirs.Snap, "v2.0-000520-000521-transactions.idx.torrent")
 	createMockFile(t, dirs.Snap, "v2.0-000521-000522-transactions.idx")
 	createMockFile(t, dirs.Snap, "v2.0-000521-000522-transactions.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000000-000100-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000000-000100-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000100-000200-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000100-000200-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000200-000300-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000200-000300-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000300-000400-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000300-000400-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000400-000500-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000400-000500-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000500-000510-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000500-000510-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000510-000520-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000510-000520-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000520-000521-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000520-000521-transactions-to-block.idx.torrent")
-	createMockFile(t, dirs.Snap, "v2.0-000521-000522-transactions-to-block.idx")
-	createMockFile(t, dirs.Snap, "v2.0-000521-000522-transactions-to-block.idx.torrent")
 
 	// snapshots/domain/
 	createMockFile(t, dirs.SnapDomain, "v1.1-accounts.0-128.bt")
@@ -933,11 +915,9 @@ func Test_CheckIfBlockSnapshotsPublishable_LastRangeCompanions(t *testing.T) {
 		{name: "missing bodies seg", remove: "v1.1-000520-000521-bodies.seg", wantError: "missing file"},
 		{name: "missing headers idx", remove: "v2.0-000520-000521-headers.idx", wantError: "index file"},
 		{name: "missing transactions idx", remove: "v2.0-000520-000521-transactions.idx", wantError: "index file"},
-		{name: "missing transactions-to-block idx", remove: "v2.0-000520-000521-transactions-to-block.idx", wantError: "index file"},
 		{name: "unsupported bodies seg", remove: "v1.1-000520-000521-bodies.seg", add: "v0.1-000520-000521-bodies.seg", wantError: "expected version"},
 		{name: "unsupported headers seg", remove: "v1.1-000520-000521-headers.seg", add: "v0.1-000520-000521-headers.seg", wantError: "expected version"},
 		{name: "unsupported headers idx", remove: "v2.0-000520-000521-headers.idx", add: "v0.1-000520-000521-headers.idx", wantError: "less than supported"},
-		{name: "unsupported transactions-to-block idx", remove: "v2.0-000520-000521-transactions-to-block.idx", add: "v0.1-000520-000521-transactions-to-block.idx", wantError: "less than supported"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -954,7 +934,7 @@ func Test_CheckIfBlockSnapshotsPublishable_LastRangeCompanions(t *testing.T) {
 
 func Test_CheckIfBlockSnapshotsPublishable_LegacyIdxVersion(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"headers.idx", "transactions.idx", "transactions-to-block.idx"} {
+	for _, name := range []string{"headers.idx", "transactions.idx"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dirs := setupWorkingStateMockDatadir(t)

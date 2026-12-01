@@ -297,11 +297,6 @@ func (p Preverified) typed(types []snaptype.Type) ([]PreverifiedItem, typeFilter
 		//typeName, _ := strings.CutSuffix(parts[2], filepath.Ext(parts[2]))
 		typeName := name[lastSep+1 : dot]
 		include := false
-		idxIndex := 0
-		if strings.Contains(name, "transactions-to-block") { // transactions-to-block should just be "transactions" type
-			idxIndex = 1
-			typeName = "transactions"
-		}
 		parsed, _, parsedOK := snaptype.ParseFileName("", p.Name)
 		switch _, registered := snaptype.ParseEnum(typeName); {
 		case parsedOK && parsed.Type != nil && strings.HasSuffix(p.Name, "-"+parsed.TypeString+parsed.Ext) && spellsRegisteredName(parsed.Type, parsed.TypeString):
@@ -322,10 +317,10 @@ func (p Preverified) typed(types []snaptype.Type) ([]PreverifiedItem, typeFilter
 				var versions ver.Versions
 				if strings.HasSuffix(p.Name, "idx") {
 					indexes := typ.Indexes()
-					if idxIndex >= len(indexes) {
+					if len(indexes) == 0 {
 						break
 					}
-					versions = indexes[idxIndex].Version
+					versions = indexes[0].Version
 				} else {
 					versions = typ.Versions()
 				}

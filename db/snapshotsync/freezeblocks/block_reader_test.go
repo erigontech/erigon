@@ -79,21 +79,6 @@ func createTestSegmentFile(t testing.TB, from, to uint64, name snaptype.Enum, di
 	require.NoError(t, err)
 	err = idx.Build(t.Context())
 	require.NoError(t, err)
-	if name == snaptype2.Transactions.Enum() {
-		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
-			KeyCount:   1,
-			BucketSize: 10,
-			TmpDir:     dir,
-			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name)),
-			LeafSize:   8,
-		}, logger)
-		require.NoError(t, err)
-		err = idx.AddKey([]byte{1}, 0)
-		require.NoError(t, err)
-		err = idx.Build(t.Context())
-		require.NoError(t, err)
-		defer idx.Close()
-	}
 }
 
 func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {

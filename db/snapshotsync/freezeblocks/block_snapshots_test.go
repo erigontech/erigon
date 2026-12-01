@@ -251,11 +251,10 @@ func TestRetireMergedTransactionFilesBelow(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, retired)
 
-	// The seeder is told about the [0, mergeLimit) tx segment: its .seg + both indexes.
+	// The seeder is told about the [0, mergeLimit) tx segment: its .seg + its index.
 	require.ElementsMatch(t, []string{
 		snaptype.SegmentFileName(ver, 0, testMergeLimit, snaptype2.Transactions.Enum()),
 		snaptype.IdxFileName(ver, 0, testMergeLimit, snaptype2.Transactions.Enum().String()),
-		snaptype.IdxFileName(ver, 0, testMergeLimit, snaptype2.Indexes.TxnHash2BlockNum.Name),
 	}, deleted)
 
 	// Gone from the live set...

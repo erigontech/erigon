@@ -65,7 +65,7 @@ func BenchmarkTxnLookupInFiles(b *testing.B) {
 		require.NoError(b, err)
 	}
 	createTestSegmentFile(b, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
-	createTestSegmentFile(b, 1, 1000, snaptype2.Enums.Bodies, dirs.Snap, ver, logger)
+	createTestBodySegment(b, 1, 1000, dirs.Snap, ver, uint32(len(txns)), logger)
 	createTestTxnSegment(b, 1, 1000, dirs.Snap, ver, txns, logger)
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()

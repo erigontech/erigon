@@ -1674,8 +1674,7 @@ func (s *BaseRoSnapshots) RemoveOwnTmpFiles() error {
 // collection. A name that does not parse is attributed to nobody and is left alone.
 //
 // Match on the resolved Type, not TypeString: TypeString is the raw name segment from the
-// filename, which for an index .tmp is the index's own name (e.g. "transactions-to-block"),
-// not its owning type's name (e.g. "transactions") — those two only coincide for segment files.
+// filename, which for an index .tmp is the index's own name, not always its owning type's name.
 func (s *BaseRoSnapshots) ownsTmpFile(path string) bool {
 	fileInfo, _, ok := snaptype.ParseFileName(s.dir, filepath.Base(path))
 	if !ok || fileInfo.Type == nil {

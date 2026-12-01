@@ -18,6 +18,7 @@ package freezeblocks
 
 import (
 	"bytes"
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -63,7 +65,7 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 	for g, pos := d.MakeGetter(), uint64(0); g.HasNext(); pos, _ = g.Skip() {
 		offsets = append(offsets, pos)
 	}
-	for _, idxName := range []string{snaptype2.Indexes.TxnHash.Name, snaptype2.Indexes.TxnHash2BlockNum.Name} {
+	for _, idxName := range []string{snaptype2.Indexes.TxnHash.Name} {
 		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
 			KeyCount:   len(txns),
 			BucketSize: 10,
@@ -81,6 +83,48 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 		require.NoError(t, idx.Build(t.Context()))
 		idx.Close()
 	}
+}
+
+// createTestBodySegment writes a bodies file whose first block holds txns 0..txCount-1;
+// every later block holds only its two system txns.
+func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, txCount uint32, logger log.Logger) {
+	t.Helper()
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Bodies))
+	c, err := seg.NewCompressor(t.Context(), "test", segPath, dir, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	blocks := to - from
+	baseTxnID, count := uint64(0), txCount
+	for range blocks {
+		body, err := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: count})
+		require.NoError(t, err)
+		require.NoError(t, c.AddWord(body))
+		baseTxnID, count = baseTxnID+uint64(count), 2
+	}
+	require.NoError(t, c.Compress())
+
+	d, err := seg.NewDecompressor(segPath)
+	require.NoError(t, err)
+	defer d.Close()
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount:   int(blocks),
+		BucketSize: 10,
+		TmpDir:     dir,
+		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.BodyHash.Name)),
+		LeafSize:   8,
+		Enums:      true,
+		BaseDataID: from,
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	idx.DisableFsync()
+	num := make([]byte, binary.MaxVarintLen64)
+	for i, g, pos := uint64(0), d.MakeGetter(), uint64(0); g.HasNext(); i++ {
+		require.NoError(t, idx.AddKey(num[:binary.PutUvarint(num, i)], pos))
+		pos, _ = g.Skip()
+	}
+	require.NoError(t, idx.Build(t.Context()))
 }
 
 // A transaction larger than the pooled buffer must not cost an allocation of its
@@ -154,7 +198,7 @@ func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 		Authorizations: make([]types.Authorization, 8),
 	})
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
-	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Bodies, dirs.Snap, ver, logger)
+	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 2, logger)
 	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, []types.Transaction{legacy, setCode}, logger)
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()
