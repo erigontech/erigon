@@ -55,13 +55,13 @@ func clearCommitmentV3Env(t *testing.T) {
 	}
 }
 
-func TestManifestReturnsSnapDomainReadError(t *testing.T) {
+func TestManifestReturnsSnapshotReadError(t *testing.T) {
 	clearCommitmentV3Env(t)
 	dirs := datadir.Open(t.TempDir())
 	require.NoError(t, os.Mkdir(dirs.Snap, 0o755))
-	require.NoError(t, os.WriteFile(dirs.SnapDomain, nil, 0o644))
+	require.NoError(t, os.WriteFile(dirs.SnapIdx, nil, 0o644))
 	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
-	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapDomain))
+	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapIdx))
 }
 
 func TestCleanTorrentFilesReturnsWalkError(t *testing.T) {
