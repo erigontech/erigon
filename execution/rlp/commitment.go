@@ -162,7 +162,7 @@ type RlpSerializable interface {
 type RlpSerializableBytes []byte
 
 func (b RlpSerializableBytes) ToDoubleRLP(w io.Writer, prefixBuf []byte) error {
-	return encodeBytesAsRlpToWriter(b, w, generateByteArrayLenDouble, prefixBuf)
+	return encodeBytesAsRlpToWriter(b, w, prefixBuf)
 }
 
 func (b RlpSerializableBytes) RawBytes() []byte {
@@ -190,10 +190,10 @@ func (b RlpEncodedBytes) DoubleRLPLen() int {
 	return StringLen(b)
 }
 
-func encodeBytesAsRlpToWriter(source []byte, w io.Writer, prefixGenFunc func([]byte, int, int) int, prefixBuf []byte) error {
+func encodeBytesAsRlpToWriter(source []byte, w io.Writer, prefixBuf []byte) error {
 	// > 1 byte, write a prefix or prefixes first
 	if len(source) > 1 || (len(source) == 1 && source[0] >= SingleByteThreshold) {
-		prefixLen := prefixGenFunc(prefixBuf, 0, len(source))
+		prefixLen := generateByteArrayLenDouble(prefixBuf, 0, len(source))
 
 		if _, err := w.Write(prefixBuf[:prefixLen]); err != nil {
 			return err

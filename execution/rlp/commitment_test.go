@@ -81,27 +81,19 @@ func displayOf(bytes []byte) []byte {
 	return bytes[:20]
 }
 
-func TestEncodedSingleByteTrieValueLength(t *testing.T) {
-	for _, b := range []byte{0, 0x7f, 0x80, 0x99, 0xff} {
-		value := RlpEncodedBytes{b}
-		encoded, err := EncodeToBytes([]byte(value))
-		if err != nil || value.DoubleRLPLen() != len(encoded) {
-			t.Fatalf("length of encoded trie value %x: got %d, want %d, err %v", b, value.DoubleRLPLen(), len(encoded), err)
+func TestEncodedTrieValue(t *testing.T) {
+	for _, value := range []RlpEncodedBytes{{}, {0x00}, {0x7f}, {0x80}, {0x99}, {0xff}} {
+		want, err := EncodeToBytes([]byte(value))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-}
-
-func TestEmptyEncodedTrieValue(t *testing.T) {
-	value := RlpEncodedBytes{}
-	var encoded bytes.Buffer
-	var prefix [8]byte
-	if err := value.ToDoubleRLP(&encoded, prefix[:]); err != nil {
-		t.Fatal(err)
-	}
-	if got := encoded.Bytes(); !bytes.Equal(got, []byte{0x80}) {
-		t.Errorf("empty value encoded as %x, want 80", got)
-	}
-	if got := value.DoubleRLPLen(); got != 1 {
-		t.Errorf("encoded length = %d, want 1", got)
+		var got bytes.Buffer
+		var prefix [8]byte
+		if err := value.ToDoubleRLP(&got, prefix[:]); err != nil {
+			t.Fatal(err)
+		}
+		if length := value.DoubleRLPLen(); length != len(want) || !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("value %x encoded as %x (length %d), want %x (length %d)", value, got.Bytes(), length, want, len(want))
+		}
 	}
 }
