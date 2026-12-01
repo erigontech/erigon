@@ -499,10 +499,6 @@ func cleanTorrentFiles(dirs datadir.Dirs, logger log.Logger) error {
 		if err != nil || de.IsDir() {
 			return err
 		}
-		if path == filepath.Base(dirs.SnapDomain) && de.Type().IsRegular() {
-			return fmt.Errorf("%s is not a directory", dirs.SnapDomain)
-		}
-
 		if !strings.HasSuffix(de.Name(), ".torrent") || strings.HasPrefix(de.Name(), ".") {
 			return nil
 		}

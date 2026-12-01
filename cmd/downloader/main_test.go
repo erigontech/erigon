@@ -55,21 +55,13 @@ func clearCommitmentV3Env(t *testing.T) {
 	}
 }
 
-func TestCommandsRejectRegularFileAtSnapDomain(t *testing.T) {
+func TestManifestReturnsSnapDomainReadError(t *testing.T) {
 	clearCommitmentV3Env(t)
-	for _, command := range []string{"manifest", "torrent_clean"} {
-		t.Run(command, func(t *testing.T) {
-			dirs := datadir.Open(t.TempDir())
-			require.NoError(t, os.Mkdir(dirs.Snap, 0o755))
-			require.NoError(t, os.WriteFile(dirs.SnapDomain, nil, 0o644))
-			args := []string{command, "--datadir", dirs.DataDir, "--log.dir.disable"}
-			if command == "manifest" {
-				args = append(args, "--chain", "mainnet")
-			}
-			rootCmd.SetArgs(args)
-			require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapDomain))
-		})
-	}
+	dirs := datadir.Open(t.TempDir())
+	require.NoError(t, os.Mkdir(dirs.Snap, 0o755))
+	require.NoError(t, os.WriteFile(dirs.SnapDomain, nil, 0o644))
+	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
+	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapDomain))
 }
 
 func TestCleanTorrentFilesReturnsWalkError(t *testing.T) {
