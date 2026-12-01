@@ -1,0 +1,68 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package snapshotauth
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"time"
+
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
+)
+
+// Commands name what a delegation confers. They are paths, so authority
+// narrows along them: holding /snapshot confers /snapshot/advertise and
+// never /snapshotting.
+const (
+	CommandSnapshot  = "/snapshot"
+	CommandAdvertise = "/snapshot/advertise"
+	CommandServe     = "/snapshot/serve"
+)
+
+// MintSelfAuthority mints the credential a node with no operator behind it
+// publishes under: it vouches for itself.
+//
+// That is enough to publish and, by construction, never enough for anyone
+// else to trust — the chain begins and ends at the same identity, so it
+// reaches no trust root but its own.
+//
+// An expiry is required. A grant that never expires can never have its
+// revocation dropped, and short grants reissued are what this model prefers
+// to revocation.
+func MintSelfAuthority(ctx context.Context, identityDID string, signer scid.Signer, command string, expires time.Time) ([]byte, error) {
+	if _, ok := scid.ParseDID(identityDID); !ok {
+		return nil, fmt.Errorf("mint authority: %s is not an identity", identityDID)
+	}
+	if expires.IsZero() {
+		return nil, fmt.Errorf("mint authority: a grant without an expiry can never be retired")
+	}
+	nonce := make([]byte, 12)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("mint authority: %w", err)
+	}
+	exp := expires.Unix()
+	return ucan.Seal(ctx, &ucan.Delegation{
+		Issuer:   identityDID,
+		Audience: identityDID,
+		Subject:  identityDID,
+		Command:  command,
+		Nonce:    nonce,
+		Expires:  &exp,
+	}, signer)
+}
