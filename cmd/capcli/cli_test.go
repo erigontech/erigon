@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -876,4 +877,19 @@ func TestArchiveSanitizerRejectsInvalidStateRoots(t *testing.T) {
 			require.False(t, requests.Contains("/eth/v2/debug/beacon/states/1"))
 		})
 	}
+}
+
+func TestRetrieveHistoricalStateSelectsTheCommitmentTrieOfTheDatadir(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinIndexing, "beacon_indicies"), nil, 0o644))
+
+	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
+	require.Error(t, err)
+	require.False(t, statecfg.ExperimentalCommitmentV3, "retrieve-historical-state kept the v3 trie on a datadir with legacy commitment files, err: %v", err)
 }
