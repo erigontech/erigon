@@ -122,12 +122,19 @@ func TestPrestateTracerLegacySetCodeFrom(t *testing.T) {
 		require.Contains(t, pre, sender)
 		require.Equal(t, initialBalance.Hex(), pre[sender].Balance)
 	})
+	const source = 0x42
+	readSource := []byte{byte(vm.PUSH1), source, byte(vm.SETCODEFROM), byte(vm.STOP)}
+	address := accounts.InternAddress(common.Address{19: source})
+	t.Run("paid source read", func(t *testing.T) {
+		pre, result := trace(t, readSource, 100_000)
+		require.NoError(t, result.Err)
+		require.Contains(t, pre, address)
+	})
 	t.Run("unpaid source read", func(t *testing.T) {
-		const source = 0x42
 		const gasThroughPush = params.TxBaseEIP2780 + params.ColdAccountAccessEIP2780 + vm.GasFastestStep
-		pre, result := trace(t, []byte{byte(vm.PUSH1), source, byte(vm.SETCODEFROM), byte(vm.STOP)}, gasThroughPush)
+		pre, result := trace(t, readSource, gasThroughPush)
 		require.ErrorIs(t, result.Err, vm.ErrOutOfGas)
-		require.NotContains(t, pre, accounts.InternAddress(common.Address{19: source}))
+		require.NotContains(t, pre, address)
 	})
 }
 

@@ -67,10 +67,6 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 	c.code = nil
 	for _, change := range sc.ChangeBatch {
 		for _, account := range change.Changes {
-			if account.Action == remoteproto.Action_STORAGE {
-				continue
-			}
-			addr := gointerfaces.ConvertH160toAddress(account.Address)
 			if (account.Action == remoteproto.Action_UPSERT_CODE || account.Action == remoteproto.Action_CODE) && len(account.Code) > 0 {
 				if c.code == nil {
 					c.code = make(map[common.Hash][]byte)
@@ -92,7 +88,7 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 			if c.accounts == nil {
 				c.accounts = make(map[common.Address][]byte)
 			}
-			c.accounts[addr] = data
+			c.accounts[gointerfaces.ConvertH160toAddress(account.Address)] = data
 		}
 	}
 }

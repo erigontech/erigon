@@ -27,10 +27,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
-	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
-	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -59,43 +56,21 @@ func newAdoptionResumeFixture(t *testing.T) *resumeBALFixture {
 		Call(nil, source, 0, 0, 32, 0, 0).Op(vm.POP, vm.STOP).Bytes()
 
 	alloc := types.GenesisAlloc{
-		sender:                            {Balance: big.NewInt(1_000_000_000_000_000_000)},
-		adopter:                           {Balance: new(big.Int), Nonce: 1, Code: adopterCode},
-		source:                            {Balance: new(big.Int), Nonce: 1, Code: sourceCode},
-		other:                             {Balance: new(big.Int), Nonce: 1, Code: otherCode},
-		driver:                            {Balance: new(big.Int), Nonce: 1, Code: driverCode},
-		params.BeaconRootsAddress.Value(): {Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}},
+		sender:                               {Balance: big.NewInt(1_000_000_000_000_000_000)},
+		adopter:                              {Balance: new(big.Int), Nonce: 1, Code: adopterCode},
+		source:                               {Balance: new(big.Int), Nonce: 1, Code: sourceCode},
+		other:                                {Balance: new(big.Int), Nonce: 1, Code: otherCode},
+		driver:                               {Balance: new(big.Int), Nonce: 1, Code: driverCode},
+		params.HistoryStorageAddress.Value(): {Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}},
 	}
-	for _, contract := range []accounts.Address{
-		params.HistoryStorageAddress,
-		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
-		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
-	} {
-		alloc[contract.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}}
-	}
-	genesis, genesisState, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
-	require.NoError(t, err)
-	genesisState.Close()
-
-	engine := merge.New(ethash.NewFaker())
-	t.Cleanup(func() { engine.Close() })
-	fx := &resumeBALFixture{config: config, engine: engine, alloc: alloc, genesis: genesis, senders: []common.Address{sender, sender, sender}}
-
-	signer := types.LatestSignerForChainID(config.ChainID)
 	gasPrice := uint256.NewInt(1_000_000_000)
 	var sourceWord [32]byte
 	copy(sourceWord[12:], source[:])
-	var txs types.Transactions
-	for _, txn := range []*types.LegacyTx{
+	fx := buildResumeFixture(t, config, alloc, []*types.LegacyTx{
 		{CommonTx: types.CommonTx{Nonce: 0, To: &adopter, GasLimit: 1_000_000, Data: sourceWord[:]}, GasPrice: *gasPrice},
 		{CommonTx: types.CommonTx{Nonce: 1, To: &driver, GasLimit: 1_000_000}, GasPrice: *gasPrice},
 		{CommonTx: types.CommonTx{Nonce: 2, To: &adopter, GasLimit: 1_000_000, Data: sourceWord[:]}, GasPrice: *gasPrice},
-	} {
-		signed, err := types.SignTx(txn, *signer, senderIsCoinbaseKey.key)
-		require.NoError(t, err)
-		txs = append(txs, signed)
-	}
-	fx.block = fx.assembleBlock(t, txs, common.HexToAddress("0xc01b"))
+	})
 
 	sourceHash := accounts.NewCode(sourceCode).Hash
 	otherHash := accounts.NewCode(otherCode).Hash
