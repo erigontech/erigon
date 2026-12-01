@@ -1247,6 +1247,79 @@ func TestDomain_Delete(t *testing.T) {
 	}
 }
 
+// loopOnlyTx hides the batched writer of its DupSort cursors, so flushValues takes its seek-and-put loop.
+type loopOnlyTx struct {
+	kv.RwTx
+	seeks int
+}
+
+type loopOnlyCursor struct {
+	kv.RwCursorDupSort
+	tx *loopOnlyTx
+}
+
+func (tx *loopOnlyTx) RwCursorDupSort(table string) (kv.RwCursorDupSort, error) {
+	c, err := tx.RwTx.RwCursorDupSort(table)
+	return loopOnlyCursor{c, tx}, err
+}
+
+func (c loopOnlyCursor) SeekBothRange(k, v []byte) ([]byte, error) {
+	c.tx.seeks++
+	return c.RwCursorDupSort.SeekBothRange(k, v)
+}
+
+func TestDomain_FlushValuesBatchedSameAsLoop(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Two flushes of two steps each: the second flush replaces the values of step 1, by a delete
+	// for every third key, and adds step 2.
+	flushedValues := func(loop *loopOnlyTx) (rows [][2]string) {
+		db, d := testDbAndDomain(t)
+		tx, err := db.BeginRw(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		domainRoTx := d.beginForTests()
+		defer domainRoTx.Close()
+		flushTx := kv.RwTx(tx)
+		if loop != nil {
+			loop.RwTx = tx
+			flushTx = loop
+		}
+
+		for flush := range uint64(2) {
+			writer := domainRoTx.NewWriter(db)
+			for i := range uint64(300) {
+				k := binary.BigEndian.AppendUint64(nil, i)
+				v := bytes.Repeat([]byte{byte('a' + flush)}, int(1+(i+flush*5)%40))
+				for step := flush; step <= flush+1; step++ {
+					txNum := step*d.stepSize + i%d.stepSize
+					if flush == 1 && step == 1 && i%3 == 0 {
+						require.NoError(t, writer.DeleteWithPrev(k, txNum, nil))
+						continue
+					}
+					require.NoError(t, writer.PutWithPrev(k, v, txNum, nil))
+				}
+			}
+			err := writer.flushValues(ctx, flushTx)
+			writer.Close()
+			require.NoError(t, err)
+		}
+		require.NoError(t, tx.ForEach(d.ValuesTable, nil, func(k, v []byte) error {
+			rows = append(rows, [2]string{string(k), string(v)})
+			return nil
+		}))
+		return rows
+	}
+
+	batched := flushedValues(nil)
+	loop := &loopOnlyTx{}
+	looped := flushedValues(loop)
+	require.Equal(t, 4*300, loop.seeks, "the loop seeks once for every pair")
+	require.Len(t, looped, 3*300)
+	require.Equal(t, looped, batched)
+}
+
 func TestNewSegStreamReader(t *testing.T) {
 	logger := log.New()
 	keyCount := 1000

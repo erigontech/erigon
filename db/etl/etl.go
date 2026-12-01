@@ -80,9 +80,10 @@ type TransformArgs struct {
 	BufferSize      int
 	EmptyVals       bool // `v=nil` case: `false` means `Del(k)`, `true` means `Put(k, nil)`
 	// BatchPuts lets Load write its puts in batches, when the cursor of the
-	// table can. A pair then reaches the table later than the call that put it.
-	// The CurrentTableReader still sees every earlier pair; a load function
-	// that reads the table in another way must not set it.
+	// table can. A pair then reaches the table later than the call that put
+	// it, or not at all when Load fails first. The CurrentTableReader still
+	// sees every earlier pair; a load function that reads the table in another
+	// way must not set it.
 	BatchPuts bool
 }
 
