@@ -2709,6 +2709,12 @@ func (hph *HexPatriciaHashed) Process(ctx context.Context, updates *commitment.U
 	// that never applied it, and merging the two would put one prefix in the deferred
 	// set twice — two records with the same stale prev, one of them lost at apply.
 	hph.branchEncoder.ClearDeferred()
+	restore := hph.roundRestorer()
+	defer func() {
+		if err != nil {
+			restore()
+		}
+	}()
 	hph.metrics.Reset()
 	hph.metrics.AddRoundKeys(updatesCount)
 	roundStart := time.Now()
@@ -2885,6 +2891,17 @@ func (hph *HexPatriciaHashed) SetLeaveDeferredForCaller(leave bool) {
 // Reset allows HexPatriciaHashed instance to be reused for the new commitment calculation.
 // The aggregator-scope BranchCache is intentionally not cleared here;
 // SharedDomains.Unwind handles correctness via txN-tagged eviction.
+func (hph *HexPatriciaHashed) roundRestorer() func() {
+	root, touched := hph.root, hph.rootTouched
+	checked, present := hph.rootChecked, hph.rootPresent
+	return func() {
+		hph.branchEncoder.ClearDeferred()
+		hph.root, hph.rootTouched = root, touched
+		hph.rootChecked, hph.rootPresent = checked, present
+		hph.activeRows, hph.currentKeyLen = 0, 0
+	}
+}
+
 func (hph *HexPatriciaHashed) Reset() {
 	hph.root.reset()
 	hph.rootTouched = false

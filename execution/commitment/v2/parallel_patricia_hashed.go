@@ -262,14 +262,7 @@ func (p *ParallelPatriciaHashed) Process(
 		return rh, nil
 	}
 
-	savedRoot, savedTouched := p.template.root, p.template.rootTouched
-	savedChecked, savedPresent := p.template.rootChecked, p.template.rootPresent
-	restoreTemplate := func() {
-		p.template.branchEncoder.ClearDeferred()
-		p.template.root, p.template.rootTouched = savedRoot, savedTouched
-		p.template.rootChecked, p.template.rootPresent = savedChecked, savedPresent
-		p.template.activeRows, p.template.currentKeyLen = 0, 0
-	}
+	restoreTemplate := p.template.roundRestorer()
 	rh, mErr := p.processMounted(ctx, updates)
 	if mErr != nil {
 		restoreTemplate()
