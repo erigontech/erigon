@@ -625,9 +625,9 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 				}
 				ref := vm.adoptions[hash]
 				if ref == nil {
-					vm.adoptions[hash] = &balAdoption{first: codeChange.Index}
+					vm.adoptions[hash] = &balAdoption{firstAdoptionIndex: codeChange.Index}
 				} else {
-					ref.first = min(ref.first, codeChange.Index)
+					ref.firstAdoptionIndex = min(ref.firstAdoptionIndex, codeChange.Index)
 				}
 			}
 			vm.WriteCodeHash(addr, v, hash, true)
@@ -637,8 +637,8 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 }
 
 type balAdoption struct {
-	first uint32
-	code  accounts.Code
+	firstAdoptionIndex uint32
+	code               accounts.Code
 }
 
 func (vm *VersionMap) seedCodeBytes(addr accounts.Address, v Version, e *AddressEntry, code accounts.Code) {
@@ -668,7 +668,7 @@ func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
 				continue
 			}
 			code := accounts.NewCode(change.Bytecode)
-			if ref := vm.adoptions[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.first {
+			if ref := vm.adoptions[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.firstAdoptionIndex {
 				ref.code = code
 				missing--
 			}

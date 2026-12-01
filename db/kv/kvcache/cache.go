@@ -85,11 +85,11 @@ type CacheView interface {
 // - Keys/Values returned by cache are valid/immutable until end of db transaction
 // - CacheView is always coherent with given db transaction
 //
-// Rules of setting view.isCanonical:
-//   - method View can't clone the parent cache - because parent view is not coherent with current kv.Tx
+// Rules of setting root.isCanonical:
+//   - method View can't clone the parent cache - because the parent root is not coherent with current kv.Tx
 //   - only OnNewBlock method may clone the parent cache and apply StateChanges to create coherent view of kv.Tx
 //   - the parent cache can't be cloned if parent.isCanonical=false
-//   - only OnNewBlock method can set view.isCanonical=true
+//   - only OnNewBlock method can set root.isCanonical=true
 //
 // Rules of filling cache.stateEvict:
 //   - changes in the latest View SHOULD reflect in stateEvict
