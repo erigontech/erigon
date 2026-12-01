@@ -513,7 +513,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			b.ts.WithTxContext(b.header.Number.Uint64(), len(b.txs))
 			// Reset versioned I/O before finalize to capture system call I/O cleanly
 			ts.ResetIO()
-			ts.StartAccessRecording()
+			ts.StartAccessRecording(config.IsAmsterdam(b.header.Time))
 			// Finalize and seal the block
 			syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 				return protocol.SysCallContract(contract, data, config, ts, b.header, b.engine, false /* constCall */, vm.Config{})

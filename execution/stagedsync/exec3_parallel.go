@@ -3485,7 +3485,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			ts := state.NewWithVersionMap(reader, be.blockState.VersionMap).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
 			defer ts.Close()
 			ts.SetVersion(finalVersion.Incarnation)
-			ts.StartAccessRecording()
+			ts.StartAccessRecording(pe.cfg.chainConfig.IsAmsterdam(header.Time))
 
 			if tt := finalTask; tt != nil {
 				// Syscalls share the main ts so their writes land in

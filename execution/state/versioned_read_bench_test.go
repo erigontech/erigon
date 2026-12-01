@@ -93,7 +93,7 @@ func BenchmarkWarmExtCodeHashAbsent(b *testing.B) {
 	addr := accounts.InternAddress([20]byte{0xAB, 0x5E})
 	s := NewWithVersionMap(reader, NewVersionMap(nil))
 	s.txIndex = 1
-	s.StartAccessRecording()
+	s.StartAccessRecording(true)
 
 	const txOps = 150_000
 	snapshot := s.PushSnapshot()

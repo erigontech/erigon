@@ -2410,7 +2410,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 	// Reset transient storage at the beginning of transaction execution
 	clear(ts.transientStorage)
 	ts.reads.access = nil
-	ts.recordAccess = true
+	ts.recordAccess = rules.IsAmsterdam
 
 	// EIP-7928 records the EIP-3651 coinbase access even without a priority fee.
 	// The coinbase is the block's fee recipient, a real (non-revertable) access,
@@ -2478,13 +2478,14 @@ func (ts *TransactionState) MarkAddressAccess(addr accounts.Address, revertable 
 	}
 }
 
-// StartAccessRecording enables versioned access tracking until ResetIO.
-// Block finalization re-enables it (Prepare only runs for user txs) so that an
-// address touched but left absent — e.g. a zero-amount withdrawal recipient —
-// still reaches the BAL as an access-only entry: its reads are validation-only
-// and FinalizedWrites withholds its created-empty writes.
-func (ts *TransactionState) StartAccessRecording() {
-	ts.recordAccess = true
+// StartAccessRecording enables versioned access tracking until ResetIO when the active fork
+// builds a block access list (EIP-7928, Amsterdam); pre-BAL forks consume no access set, so
+// buildsBAL is false and nothing is recorded. Block finalization re-enables it (Prepare only
+// runs for user txs) so that an address touched but left absent — e.g. a zero-amount withdrawal
+// recipient — still reaches the BAL as an access-only entry: its reads are validation-only and
+// FinalizedWrites withholds its created-empty writes.
+func (ts *TransactionState) StartAccessRecording(buildsBAL bool) {
+	ts.recordAccess = buildsBAL
 }
 
 // StopAccessRecording disables versioned access tracking and drops the recorded

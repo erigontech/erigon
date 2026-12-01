@@ -358,7 +358,7 @@ func FinalizeBlockExecution(
 		return ret, err
 	}
 
-	ts.StartAccessRecording()
+	ts.StartAccessRecording(cc.IsAmsterdam(header.Time))
 
 	if isMining {
 		newBlock, retRequests, err = engine.FinalizeAndAssemble(cc, header, ts, txs, uncles, receipts, withdrawals, chainReader, syscall, nil, logger)

@@ -67,7 +67,7 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 		ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
 		t.Cleanup(ts.Close)
 		ts.WithTxContext(1, 5)
-		ts.StartAccessRecording()
+		ts.StartAccessRecording(true)
 		evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
 		scope := &CallContext{}
 		targetVal := target.Value()

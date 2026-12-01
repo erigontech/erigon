@@ -849,7 +849,7 @@ func (s *simulator) simulateBlock(
 	}
 	if balMode {
 		// Withdrawal recipients left absent still belong in the BAL as accessed.
-		endState.StartAccessRecording()
+		endState.StartAccessRecording(balMode)
 	}
 	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return systemCallCustom(contract, data, endState, header, false)

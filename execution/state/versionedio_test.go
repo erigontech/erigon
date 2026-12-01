@@ -163,7 +163,7 @@ func TestPrepareRecordsSystemCoinbaseInBlockAccessList(t *testing.T) {
 	ts := New(nil)
 	defer ts.Close()
 	ts.WithTxContext(1, 0)
-	ts.Prepare(&chain.Rules{IsShanghai: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
+	ts.Prepare(&chain.Rules{IsShanghai: true, IsAmsterdam: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
 
 	io := NewVersionedIO(1)
 	io.RecordReads(Version{TxIndex: 0}, *ts.Reads())

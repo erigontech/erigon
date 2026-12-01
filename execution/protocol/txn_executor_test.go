@@ -1707,7 +1707,7 @@ func TestNoBALSkipsAccessRecording(t *testing.T) {
 		for _, noBAL := range []bool{false, true} {
 			ts := state.New(state.NewNoopReader())
 			blockCtx := evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000, Coinbase: coinbase}
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true, NoBAL: noBAL})
+			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{NoBaseFee: true, NoBAL: noBAL})
 			require.NoError(t, apply(NewTxnExecutor(evm, newSimpleTransferMsg(sender, recipient, 21_000, false), new(GasPool).AddGas(30_000_000))))
 			require.Equal(t, !noBAL, ts.AccessedAddr(recipient), "%s NoBAL=%v", name, noBAL)
 			require.Equal(t, !noBAL, ts.AccessedAddr(coinbase), "%s NoBAL=%v: Prepare marks the coinbase", name, noBAL)
