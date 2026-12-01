@@ -1089,3 +1089,77 @@ func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
 		})
 	}
 }
+
+// A caller that waits for a same-root import releases f.mu after its NOT_VALIDATED verdict.
+// If the payload is resolved VALID in that window, the caller must not put the root back
+// into the optimistic store when it resumes: nothing would remove it again. Without a
+// recorded verdict the root has to stay optimistic, even if its tracking entry is gone.
+func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringWait func(store *ForkChoiceStore, payload *cltypes.Eth1Block)
+		optimistic bool
+	}{
+		{
+			name: "payload resolved VALID",
+			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
+				store.validateOptimisticPayloadChainLocked(payload)
+			},
+		},
+		{
+			// Pruning can drop the entry without a verdict, so its absence alone must not
+			// count as one.
+			name: "tracking entry dropped without a verdict",
+			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
+				store.optimisticPayloads.Delete(payload.BlockHash)
+			},
+			optimistic: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+			store, block := buildExAnteStorePendingLast(t, engine)
+			blockRoot, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			payload := block.Block.Body.ExecutionPayload
+
+			// Stand in for a same-root import that is still in flight.
+			settled := make(chan struct{})
+			store.mu.Lock()
+			if store.blockImportsInFlight == nil {
+				store.blockImportsInFlight = make(map[common.Hash]chan struct{})
+			}
+			store.blockImportsInFlight[blockRoot] = settled
+			store.mu.Unlock()
+
+			done := make(chan error, 1)
+			go func() { done <- store.OnBlock(context.Background(), block, true, true, false) }()
+			awaitSignal(t, elEntered, "NewPayload to start")
+			close(releaseEL)
+
+			// The caller tracks the payload under f.mu and keeps the lock until the same-root
+			// wait releases it, so holding f.mu with the payload tracked means it is waiting.
+			deadline := time.Now().Add(lockScopeTimeout)
+			for {
+				store.mu.Lock()
+				if _, tracked := store.optimisticPayloads.Load(payload.BlockHash); tracked {
+					break
+				}
+				store.mu.Unlock()
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for the caller to wait for the same-root import")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			tc.duringWait(store, payload)
+			delete(store.blockImportsInFlight, blockRoot)
+			close(settled)
+			store.mu.Unlock()
+
+			require.NoError(t, awaitOnBlock(t, done))
+			_, ok := store.forkGraph.GetHeader(blockRoot)
+			require.True(t, ok)
+			require.Equal(t, tc.optimistic, store.IsRootOptimistic(blockRoot))
+		})
+	}
+}

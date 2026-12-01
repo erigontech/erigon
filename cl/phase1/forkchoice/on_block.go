@@ -546,6 +546,12 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if status == fork_graph.Success || status == fork_graph.PreValidated {
 		switch elPayloadStatus {
 		case execution_client.PayloadStatusNotValidated:
+			// A same-root wait above releases f.mu, and the payload can get its verdict meanwhile.
+			// Skip only on a recorded VALID verdict: without one the block stays optimistic.
+			payloadHash := block.Block.Body.ExecutionPayload.BlockHash
+			if f.payloadValidatedLocked(blockRoot, payloadHash) && !f.payloadInvalidatedLocked(blockRoot, payloadHash) {
+				break
+			}
 			if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
 				return fmt.Errorf("failed to add block to optimistic store: %w", err)
 			}
