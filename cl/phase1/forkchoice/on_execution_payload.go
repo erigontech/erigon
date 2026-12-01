@@ -1067,6 +1067,19 @@ func (f *ForkChoiceStore) justifiedChainDownTo(slot uint64) map[common.Hash]stru
 	}
 }
 
+// rejectInvalidatedPayloadLocked rejects a pre-Gloas block whose payload is already known to be invalid.
+func (f *ForkChoiceStore) rejectInvalidatedPayloadLocked(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
+	executionBlockHash := block.Body.ExecutionPayload.BlockHash
+	if !f.payloadInvalidatedLocked(blockRoot, executionBlockHash) {
+		return nil
+	}
+	f.markPayloadStatusLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
+	if err := f.optimisticStore.InvalidateBlock(blockRoot, block); err != nil {
+		return fmt.Errorf("failed to remove block from optimistic store: %w", err)
+	}
+	return invalidBlockError(errors.New("block is invalid"))
+}
+
 func (f *ForkChoiceStore) payloadInvalidatedLocked(blockRoot, executionBlockHash common.Hash) bool {
 	return f.rootMarkedInvalid(blockRoot) || f.executionHashMarkedInvalid(executionBlockHash)
 }

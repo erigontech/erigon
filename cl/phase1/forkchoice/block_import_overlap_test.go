@@ -854,6 +854,72 @@ func TestBlockImportOverlapAbandonReleasesSameRootWaiter(t *testing.T) {
 	require.Len(t, drainBlockImportEvents(t, test.events), 1)
 }
 
+// A same-root waiter re-takes f.mu after its own optimistic verdict. An INVALID verdict
+// for its payload that arrived while it waited must reject it, not import it.
+func TestBlockImportOverlapWaiterRejectsPayloadInvalidatedWhileWaiting(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*cltypes.SignedBeaconBlock)
+	}{
+		{"same root", func(*cltypes.SignedBeaconBlock) {}},
+		{"same payload under another root", func(block *cltypes.SignedBeaconBlock) { block.Block.Body.Graffiti[0] ^= 0xff }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			statuses := []execution_client.PayloadStatus{
+				execution_client.PayloadStatusNotValidated,
+				execution_client.PayloadStatusNotValidated,
+				execution_client.PayloadStatusInvalidated,
+			}
+			var calls atomic.Int32
+			returned := make(chan struct{}, len(statuses))
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(len(statuses)).
+				DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+					defer func() { returned <- struct{}{} }()
+					status := statuses[calls.Add(1)-1]
+					if status == execution_client.PayloadStatusInvalidated {
+						return status, errors.New("invalid payload")
+					}
+					return status, nil
+				})
+			env, block, _ := newNonBoundaryOverlapTestStore(t, blocks, anchor, engine, false)
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			prepareEntered := make(chan struct{})
+			releasePrepare := make(chan struct{})
+			var prepareOnce sync.Once
+			env.store.blockImportPrepareHook = func() {
+				prepareOnce.Do(func() { close(prepareEntered) })
+				<-releasePrepare
+			}
+			ownerDone := make(chan error, 1)
+			go func() { ownerDone <- env.store.OnBlock(t.Context(), block, true, true, false) }()
+			awaitSignal(t, returned, "owner NewPayload")
+			awaitSignal(t, prepareEntered, "prepare")
+
+			checks := signalAdmissionChecks(env)
+			waiterDone := make(chan error, 1)
+			duplicate := cloneOverlapFixture(t, block)
+			go func() { waiterDone <- env.store.OnBlock(t.Context(), duplicate, true, true, false) }()
+			awaitSignal(t, checks, "waiter admission")
+			awaitSignal(t, checks, "waiter admission after payload validation")
+			awaitSignal(t, checks, "waiter post-payload admission")
+			assertOnBlockWaiting(t, env.store, waiterDone)
+
+			invalid := cloneOverlapFixture(t, block)
+			test.mutate(invalid)
+			require.ErrorIs(t, env.store.OnBlock(t.Context(), invalid, true, true, false), ErrBlockInvalid)
+			close(releasePrepare)
+			require.ErrorIs(t, awaitOnBlock(t, ownerDone), ErrBlockInvalid)
+			require.ErrorIs(t, awaitOnBlock(t, waiterDone), ErrBlockInvalid)
+			_, imported := env.graph.GetHeader(root)
+			require.False(t, imported)
+			require.True(t, env.graph.IsBlockInvalid(root))
+		})
+	}
+}
+
 func TestBlockImportOverlapWaiterInvalidatesCachedHead(t *testing.T) {
 	blocks, anchor, _ := tests.GetCapellaRandom()
 	block := cloneOverlapFixture(t, blocks[0])
