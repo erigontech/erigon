@@ -73,7 +73,7 @@ func TestMmapAdviceAcrossFilePhases(t *testing.T) {
 	keys := mkAddrs(0x10, 12)
 
 	writeStepsKeys(t, db, agg, keys, 0, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 32, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 32, collateAll, false))
 	require.Eventually(t, func() bool { return !agg.HasBackgroundFilesBuild2() }, time.Minute, 10*time.Millisecond)
 	requireAllRandom(t, snapDir, "build")
 	built := snapFiles(t, snapDir, ".kv")

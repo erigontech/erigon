@@ -33,8 +33,10 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
@@ -332,25 +334,251 @@ func TestChargesSenderAtValidationIncludesCreation(t *testing.T) {
 	require.True(t, task(1).ChargesSenderAtValidation(0))
 }
 
-type failingAccountWriter struct {
-	*state.NoopWriter
-	err error
+// failingAccountReader funds one address and, once armed, fails the base read of another,
+// standing in for a transient domain read failure for a specific account.
+type failingAccountReader struct {
+	state.StateReader
+	fundAddr accounts.Address
+	failAddr accounts.Address
+	armed    *bool
+	err      error
 }
 
-func (w failingAccountWriter) UpdateAccountData(accounts.Address, *accounts.Account, *accounts.Account) error {
-	return w.err
+func (r failingAccountReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	switch {
+	case addr == r.failAddr && *r.armed:
+		return nil, r.err
+	case addr == r.fundAddr:
+		acc := accounts.NewAccount()
+		acc.Balance = *uint256.NewInt(1_000_000_000_000_000_000)
+		return &acc, nil
+	}
+	return r.StateReader.ReadAccountData(addr)
 }
 
-// A failed write says nothing about the block, so it must stop the stage rather than crash the node or condemn the block.
+// A read failure while composing the write-set says nothing about the block, so it must
+// stop the stage operationally rather than crash the node or condemn the block.
 func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
-	want := errors.New("disk error")
+	for _, txIndex := range []int{0, -1} {
+		t.Run(fmt.Sprintf("txIndex=%d", txIndex), func(t *testing.T) {
+			want := errors.New("disk error")
+			config := chain.TestChainBerlinConfig
+			sender := accounts.InternAddress(common.HexToAddress("0xaa"))
+			to := common.HexToAddress("0xbb")
+			slotOwner := accounts.InternAddress(common.HexToAddress("0xdd"))
+			armed := false
+			reader := failingAccountReader{state.NewNoopReader(), sender, slotOwner, &armed, want}
+			versionMap := state.NewVersionMap(nil)
+			ibs := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, reader), versionMap)
+			defer ibs.Close()
+			ibs.SetTxContext(1, txIndex)
+
+			// A storage-only write carries no balance, nonce or code hash, so only
+			// FinalizedWrites reads the account, to decide EIP-161 removal; that base read fails.
+			require.NoError(t, ibs.SetState(slotOwner, accounts.InternKey(common.HexToHash("0x07")), *uint256.NewInt(9)))
+			require.NoError(t, ibs.StateReadError())
+			armed = true
+
+			engine := ethash.NewFaker()
+			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, Coinbase: common.HexToAddress("0xcc")}
+			getHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
+			blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.InternAddress(header.Coinbase), config)
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
+
+			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
+			txn.SetSender(sender)
+			task := &TxTask{TxNum: 1, TxIndex: txIndex, Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext}
+			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
+
+			require.ErrorIs(t, result.Err, want)
+			require.True(t, result.Operational)
+			require.Nil(t, result.TxOut)
+		})
+	}
+}
+
+func TestCreateReceiptBlobGasUsed(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	to := crypto.PubkeyToAddress(key.PublicKey)
+	config := chain.TestChainOsakaConfig
+	signer := types.MakeSigner(config, 1, 0)
+	newDynamic := func() types.DynamicFeeTransaction {
+		return types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{To: &to, GasLimit: 21_000},
+			ChainID:  *config.ChainID,
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(1),
+		}
+	}
+	newBlob := func(hashes ...common.Hash) types.Transaction {
+		return &types.BlobTx{DynamicFeeTransaction: newDynamic(), MaxFeePerBlobGas: *uint256.NewInt(1), BlobVersionedHashes: hashes}
+	}
+	dynamic := newDynamic()
+
+	tests := []struct {
+		name string
+		tx   types.Transaction
+	}{
+		{"blob-2", newBlob(common.Hash{1, 1}, common.Hash{1, 2})},
+		{"blob-1", newBlob(common.Hash{1, 1})},
+		{"dynamic-fee", &dynamic},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			signedTx, err := types.SignTx(tc.tx, *signer, key)
+			require.NoError(t, err)
+			result := &TxResult{
+				Task: &TxTask{
+					Header: &types.Header{Number: *uint256.NewInt(1)},
+					Txs:    types.Transactions{signedTx},
+					Config: config,
+				},
+			}
+			receipt, err := result.CreateReceipt(0, 21_000, 0)
+			require.NoError(t, err)
+			require.Equal(t, signedTx.GetBlobGas(), receipt.BlobGasUsed)
+			if signedTx.Type() == types.BlobTxType {
+				require.NotZero(t, receipt.BlobGasUsed)
+			}
+		})
+	}
+}
+
+func TestResetBlockStartHashReader(t *testing.T) {
+	cfg := chain.TestChainBerlinConfig
+	oldHash := common.HexToHash("0x1")
+	want := common.HexToHash("0x2")
+	evm := vm.NewEVM(evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return oldHash, nil }}, evmtypes.TxContext{}, nil, cfg, vm.Config{})
 	ibs := state.New(state.NewNoopReader())
 	defer ibs.Close()
-	require.NoError(t, ibs.AddBalance(accounts.InternAddress(common.HexToAddress("0xaa")), *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	task := &TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}
+	require.NoError(t, task.Reset(evm, ibs, nil))
+	got, err := evm.Context.GetHash(1)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
 
-	task := &TxTask{TxNum: 1, TxIndex: 0, Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
-	result := task.Execute(nil, nil, nil, ibs, failingAccountWriter{state.NewNoopWriter(), want}, chain.TestChainBerlinConfig, nil, datadir.Dirs{}, true)
+type historicalHashEngine struct {
+	rules.Engine
+	contract    accounts.Address
+	want        common.Hash
+	ignoreError bool
+}
 
-	require.ErrorIs(t, result.Err, want)
-	require.True(t, result.Operational)
+func (e *historicalHashEngine) check(syscall rules.SystemCall) error {
+	got, err := syscall(e.contract, nil)
+	if e.ignoreError {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if common.BytesToHash(got) != e.want {
+		return fmt.Errorf("wrong hash: %x", got)
+	}
+	return nil
+}
+
+func (e *historicalHashEngine) Initialize(cfg *chain.Config, reader rules.ChainHeaderReader, header *types.Header, ibs *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
+	return e.check(func(addr accounts.Address, data []byte) ([]byte, error) {
+		return syscall(addr, data, ibs, header, false)
+	})
+}
+
+func (e *historicalHashEngine) Finalize(cfg *chain.Config, header *types.Header, ibs *state.IntraBlockState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, reader rules.ChainReader, syscall rules.SystemCall, skip bool, logger log.Logger) (types.FlatRequests, error) {
+	return nil, e.check(syscall)
+}
+
+func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
+	logger := log.New()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	contract := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)}
+	ancestor := &types.Header{Number: *uint256.NewInt(1)}
+	parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
+	require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+		domains, err := execctx.NewSharedDomains(t.Context(), tx, logger)
+		if err != nil {
+			return err
+		}
+		defer domains.Close()
+		acc := accounts.NewAccount()
+		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+		putter := domains.AsPutDel(tx)
+		if err := putter.DomainPut(kv.CodeDomain, contract[:], code, 0, nil); err != nil {
+			return err
+		}
+		if err := putter.DomainPut(kv.AccountsDomain, contract[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeader(tx, parent); err != nil {
+			return err
+		}
+		return domains.Flush(t.Context(), tx)
+	}))
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	engine := &historicalHashEngine{Engine: ethash.NewFaker(), contract: accounts.InternAddress(contract), want: ancestor.Hash()}
+	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: engine}
+	header := &types.Header{Number: *uint256.NewInt(3), ParentHash: parent.Hash(), GasLimit: 10_000_000}
+	for _, tc := range []struct {
+		name      string
+		index     int
+		nilEngine bool
+		missing   bool
+	}{
+		{"initialize", -1, false, false},
+		{"finalize", 0, false, false},
+		{"finalize_nil_task_engine", 0, true, false},
+		{"initialize_missing_ancestor", -1, false, true},
+		{"finalize_missing_ancestor", 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine.ignoreError = tc.missing
+			taskHeader := types.CopyHeader(header)
+			if tc.missing {
+				taskHeader.ParentHash = common.Hash{1}
+			}
+			task := &TxTask{
+				TxNum: 1, TxIndex: tc.index, Header: taskHeader, Config: cfg.ChainConfig, Engine: engine,
+				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 3, GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, errors.New("producer reader used") }},
+			}
+			if tc.nilEngine {
+				task.Engine = nil
+				task.EvmBlockContext.GetHash = func(uint64) (common.Hash, error) { return ancestor.Hash(), nil }
+			}
+			if tc.index == -1 {
+				worker := NewHistoricalTraceWorker(t.Context(), nil, nil, nil, false, cfg, logger)
+				defer worker.ibs.Close()
+				worker.ResetTx(tx)
+				result := worker.RunTxTask(task)
+				if tc.missing {
+					require.ErrorContains(t, result.Err, "header 2")
+					return
+				}
+				require.NoError(t, result.Err)
+				return
+			}
+			result := &TxResult{Task: task}
+			queue := NewResultsQueue(1, 1)
+			_, err := queue.Drain(t.Context(), result)
+			require.NoError(t, err)
+			processor := &historicalResultProcessor{}
+			called := false
+			consumer := TraceConsumerFunc(func(*BlockResult, *TxResult, kv.TemporalTx) error { called = true; return nil })
+			require.NotPanics(t, func() { _, _, err = processor.processResults(consumer, cfg, queue, task.TxNum, tx, false, logger) })
+			if tc.missing {
+				require.ErrorContains(t, err, "header 2")
+				require.False(t, called)
+				require.False(t, processor.blockResult.Complete)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
+		})
+	}
 }
