@@ -14,7 +14,7 @@ import (
 
 // persistExec keeps the parallel executor's goroutines, task pool, workers and
 // result channels alive across ExecV3 calls (stub, measurement only).
-var persistExec = dbg.EnvBool("PERSIST_EXEC", false)
+var persistExec = dbg.EnvBool("PERSIST_EXEC", true)
 
 // parked holds idle goroutines; spawn hands f to one of them, or starts one.
 var parked = make(chan chan func(), 1024)

@@ -1127,7 +1127,7 @@ func (e *ExecModule) HasBlock(ctx context.Context, blockHash *common.Hash, _ *ui
 }
 
 // persistView shares the InsertBlocks overlay into the validation overlay instead of copying it (stub, measurement only).
-var persistView = dbg.EnvBool("PERSIST_EXEC", false)
+var persistView = dbg.EnvBool("PERSIST_EXEC", true)
 
 var shareHits, shareMisses atomic.Uint64
 
