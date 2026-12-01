@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	gossipnames "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
@@ -110,7 +111,11 @@ func peerN(i int) peer.ID { return peer.ID(fmt.Sprintf("peer-%d", i)) }
 
 // deferredCandidate builds a sidecar whose content depends on variant. Its KZG check passes only if valid.
 func deferredCandidate(index uint64, root common.Hash, variant int, valid bool) *cltypes.DataColumnSidecar {
-	sidecar := createMockGloasDataColumnSidecar(testSlot, index, root)
+	return deferredCandidateAt(testSlot, index, root, variant, valid)
+}
+
+func deferredCandidateAt(slot, index uint64, root common.Hash, variant int, valid bool) *cltypes.DataColumnSidecar {
+	sidecar := createMockGloasDataColumnSidecar(slot, index, root)
 	proof := &cltypes.KZGProof{}
 	proof[0] = byte(variant)
 	proof[1] = byte(variant >> 8)
@@ -123,9 +128,13 @@ func deferredCandidate(index uint64, root common.Hash, variant int, valid bool) 
 
 // setupDeferred prepares a Gloas service whose sidecars on even columns share subnet 0 and on odd columns subnet 1.
 func (t *dataColumnSidecarTestSuite) setupDeferred() (*dataColumnSidecarService, *verifierCounts, *[]storedColumn, *gossipmock.MockGossip) {
+	return t.setupDeferredAt(testSlot)
+}
+
+func (t *dataColumnSidecarTestSuite) setupDeferredAt(currentSlot uint64) (*dataColumnSidecarService, *verifierCounts, *[]storedColumn, *gossipmock.MockGossip) {
 	t.activateGloas()
 	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
-	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
 	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index % 2 }
 
 	counts := &verifierCounts{}
@@ -252,12 +261,14 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQuotaReleasedOnExpiry() {
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasPendingQuotaReleasedAfterProcessing() {
-	service, _, stored, _ := t.setupDeferred()
+	service, _, stored, gossip := t.setupDeferred()
 	delete(t.mockForkChoice.Blocks, testBlockRoot)
 	delete(t.mockForkChoice.Headers, testBlockRoot)
-	t.admit(service, peerN(1), deferredCandidate(0, testBlockRoot, 1, true))
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
 	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
@@ -306,6 +317,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredBudgetDoesNotStarveAnOlder
 	valid := deferredCandidate(0, testBlockRoot, 0, true)
 	t.admit(service, peerN(0), valid)
 	t.backdate(service, valid, time.Second)
+	t.expectRelay(gossip, valid, common.Bytes4{1, 2, 3, 4})
 
 	for i := 1; i < maxPendingGloasSidecars; i++ {
 		t.admit(service, peerN(i), deferredCandidate(1, testBlockRoot, i, false))
@@ -326,7 +338,9 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredBudgetReachesANewerCandida
 		t.admit(service, peerN(i), sidecar)
 		t.backdate(service, sidecar, time.Second)
 	}
-	t.admit(service, peerN(invalid), deferredCandidate(0, otherBlockRoot, invalid, true))
+	newer := deferredCandidate(0, otherBlockRoot, invalid, true)
+	t.admit(service, peerN(invalid), newer)
+	t.expectRelay(gossip, newer, common.Bytes4{1, 2, 3, 4})
 
 	for range maxPendingGloasSidecars / maxPendingGloasVerificationsPerPass {
 		service.pendingGloasSidecars.processPending(t.T().Context())
@@ -348,7 +362,9 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredBudgetIsNotSpentOnCommitme
 		t.admit(service, peerN(i), sidecar)
 		t.backdate(service, sidecar, time.Second)
 	}
-	t.admit(service, peerN(mismatched), deferredCandidate(0, otherBlockRoot, 0, true))
+	matching := deferredCandidate(0, otherBlockRoot, 0, true)
+	t.admit(service, peerN(mismatched), matching)
+	t.expectRelay(gossip, matching, common.Bytes4{1, 2, 3, 4})
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
@@ -370,7 +386,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredBansAPeerOncePerPass() {
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredBudgetIsNotSpentOnSeenOrVanishedCandidates() {
-	service, counts, stored, _ := t.setupDeferred()
+	service, counts, stored, gossip := t.setupDeferred()
 	t.importBlock(otherBlockRoot, createMockGloasBlock(testSlot))
 	t.importBlock(goneBlockRoot, createMockGloasBlock(testSlot))
 	service.forkChoice = &blockVanishesBetweenLookups{ForkChoiceStorage: t.mockForkChoice, root: goneBlockRoot}
@@ -385,7 +401,9 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredBudgetIsNotSpentOnSeenOrVa
 		t.admit(service, peerN(spoilers+i), vanishing)
 		t.backdate(service, vanishing, time.Second)
 	}
-	t.admit(service, peerN(2*spoilers), deferredCandidate(0, otherBlockRoot, 0, true))
+	reachable := deferredCandidate(0, otherBlockRoot, 0, true)
+	t.admit(service, peerN(2*spoilers), reachable)
+	t.expectRelay(gossip, reachable, common.Bytes4{1, 2, 3, 4})
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
@@ -400,7 +418,9 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredValidCandidateIsStoredAfte
 	invalid := deferredCandidate(0, testBlockRoot, 1, false)
 	t.admit(service, peerN(1), invalid)
 	t.backdate(service, invalid, time.Second)
-	t.admit(service, peerN(2), deferredCandidate(0, testBlockRoot, 2, true))
+	valid := deferredCandidate(0, testBlockRoot, 2, true)
+	t.admit(service, peerN(2), valid)
+	t.expectRelay(gossip, valid, common.Bytes4{1, 2, 3, 4})
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
@@ -483,7 +503,9 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredBanKeepsTheBadPeersOtherCa
 	invalid := deferredCandidate(0, testBlockRoot, 1, false)
 	t.admit(service, peerN(1), invalid)
 	t.backdate(service, invalid, time.Second)
-	t.admit(service, peerN(1), deferredCandidate(1, testBlockRoot, 2, true))
+	valid := deferredCandidate(1, testBlockRoot, 2, true)
+	t.admit(service, peerN(1), valid)
+	t.expectRelay(gossip, valid, common.Bytes4{1, 2, 3, 4})
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
@@ -518,4 +540,104 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredInvalidBlockBansTheForward
 	t.Empty(*stored)
 	t.Zero(service.pendingGloasSidecars.count.Load())
 	t.Empty(service.pendingQuota.used)
+}
+
+// expectRelay expects the one relay of sidecar on its subnet topic under the fork digest of its epoch.
+func (t *dataColumnSidecarTestSuite) expectRelay(gossip *gossipmock.MockGossip, sidecar *cltypes.DataColumnSidecar, digest common.Bytes4) {
+	encoded, err := sidecar.EncodeSSZ(nil)
+	t.Require().NoError(err)
+	t.mockEthClock.EXPECT().ComputeForkDigest(sidecar.Slot/testSlotsPerEpoch).Return(digest, nil)
+	gossip.EXPECT().PublishBackgroundToForkDigest(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnceItValidates() {
+	service, _, stored, gossip := t.setupDeferred()
+	delete(t.mockForkChoice.Blocks, testBlockRoot)
+	delete(t.mockForkChoice.Headers, testBlockRoot)
+	sidecar := deferredCandidate(1, testBlockRoot, 1, true)
+
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), ErrIgnore)
+	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Equal([]storedColumn{{testBlockRoot, 1}}, *stored)
+	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDigestOfItsOwnEpoch() {
+	service, _, _, gossip := t.setupDeferred()
+	delete(t.mockForkChoice.Blocks, testBlockRoot)
+	delete(t.mockForkChoice.Headers, testBlockRoot)
+	t.mockEthClock.EXPECT().GetCurrentEpoch().Return(testEpoch + 1).AnyTimes()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	t.expectRelay(gossip, sidecar, common.Bytes4{9, 9, 9, 9})
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDigestOfItsEpochAtTheEpochBoundary() {
+	lastSlotOfEpoch := (testEpoch+1)*testSlotsPerEpoch - 1
+	service, _, stored, gossip := t.setupDeferredAt((testEpoch + 2) * testSlotsPerEpoch)
+	for i, tc := range []struct {
+		name   string
+		slot   uint64
+		digest common.Bytes4
+	}{
+		{"last slot of epoch E", lastSlotOfEpoch, common.Bytes4{0xe0, 0, 0, 1}},
+		{"first slot of epoch E+1", lastSlotOfEpoch + 1, common.Bytes4{0xe1, 0, 0, 2}},
+		{"later slot of epoch E+1", lastSlotOfEpoch + 1 + 18, common.Bytes4{0xe1, 0, 0, 2}},
+	} {
+		t.Run(tc.name, func() {
+			root := common.Hash{0x50, byte(i)}
+			delete(t.mockForkChoice.Blocks, root)
+			delete(t.mockForkChoice.Headers, root)
+			sidecar := deferredCandidateAt(tc.slot, 1, root, i, true)
+			t.admit(service, peerN(i), sidecar)
+			t.importBlock(root, createMockGloasBlock(tc.slot))
+			t.expectRelay(gossip, sidecar, tc.digest)
+
+			service.pendingGloasSidecars.processPending(t.T().Context())
+
+			t.Equal(storedColumn{root, 1}, (*stored)[len(*stored)-1])
+		})
+	}
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsNotRelayedWhenInvalid() {
+	service, _, stored, gossip := t.setupDeferred()
+	gossip.EXPECT().BanPeer(peerN(1)).Times(1)
+	t.admit(service, peerN(1), deferredCandidate(0, testBlockRoot, 1, false))
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Empty(*stored)
+	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsNotRelayedWhenItsClaimIsLostDuringValidation() {
+	service, _, stored, _ := t.setupDeferred()
+	verifyDataColumnSidecarKZGProofsWithCommitments = func(sidecar *cltypes.DataColumnSidecar, _ *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
+		_, claimed := service.seenGloas.claim(gloasSeenKey(sidecar))
+		t.True(claimed)
+		return true
+	}
+	t.admit(service, peerN(1), deferredCandidate(0, testBlockRoot, 1, true))
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Empty(*stored)
+	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
+// expectRelayOnNewGossipMock gives the service a gossip mock that expects the one relay of sidecar.
+func (t *dataColumnSidecarTestSuite) expectRelayOnNewGossipMock(service *dataColumnSidecarService, sidecar *cltypes.DataColumnSidecar) {
+	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
+	service.gossipManager = gossipmock.NewMockGossip(t.gomockCtrl)
+	t.expectRelay(service.gossipManager.(*gossipmock.MockGossip), sidecar, common.Bytes4{1, 2, 3, 4})
 }
