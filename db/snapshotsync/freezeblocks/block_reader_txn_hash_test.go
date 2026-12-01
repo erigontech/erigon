@@ -42,7 +42,7 @@ import (
 
 // createTestTxnSegment writes a transactions file holding txns as txn ids 0..len(txns)-1,
 // stored as the block files store them: hash prefix byte, sender, binary encoding.
-func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, txns []types.Transaction, logger log.Logger) {
+func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txns []types.Transaction, logger log.Logger) {
 	t.Helper()
 	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Transactions))
 	compressCfg := seg.DefaultCfg
@@ -73,6 +73,7 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, idxName)),
 			LeafSize:   8,
 			Enums:      true,
+			BaseDataID: baseTxnID,
 		}, logger)
 		require.NoError(t, err)
 		idx.DisableFsync()
@@ -85,9 +86,9 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 	}
 }
 
-// createTestBodySegment writes a bodies file whose first block holds txns 0..txCount-1;
-// every later block holds only its two system txns.
-func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, txCount uint32, logger log.Logger) {
+// createTestBodySegment writes a bodies file for blocks [from, to) whose txns start at baseTxnID:
+// block b holds txCounts[b] txns, every other block none.
+func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txCounts map[uint64]uint32, logger log.Logger) {
 	t.Helper()
 	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Bodies))
 	c, err := seg.NewCompressor(t.Context(), "test", segPath, dir, seg.DefaultCfg, log.LvlDebug, logger)
@@ -95,12 +96,11 @@ func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snapty
 	defer c.Close()
 	c.DisableFsync()
 	blocks := to - from
-	baseTxnID, count := uint64(0), txCount
-	for range blocks {
-		body, err := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: count})
+	for blockNum := from; blockNum < to; blockNum++ {
+		body, err := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCounts[blockNum]})
 		require.NoError(t, err)
 		require.NoError(t, c.AddWord(body))
-		baseTxnID, count = baseTxnID+uint64(count), 2
+		baseTxnID += uint64(txCounts[blockNum])
 	}
 	require.NoError(t, c.Compress())
 
@@ -146,7 +146,7 @@ func TestTxnHashByIdxInBlockReusesGrownBuffer(t *testing.T) {
 	small, large := sign(0, nil), sign(1, make([]byte, 64*1024))
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Bodies, dirs.Snap, ver, logger)
-	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, []types.Transaction{small, large}, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, []types.Transaction{small, large}, logger)
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()
 	require.NoError(t, snapshots.OpenFolder())
@@ -198,8 +198,8 @@ func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 		Authorizations: make([]types.Authorization, 8),
 	})
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
-	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 2, logger)
-	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, []types.Transaction{legacy, setCode}, logger)
+	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 0, map[uint64]uint32{1: 2}, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, []types.Transaction{legacy, setCode}, logger)
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()
 	require.NoError(t, snapshots.OpenFolder())
@@ -218,4 +218,59 @@ func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 		})
 	}
 	require.Equal(t, allocs(legacy, 0), allocs(setCode, 1))
+}
+
+// The visible bodies files need not have the transactions files' ranges: a lookup finds the bodies file
+// by txNum.
+func TestTxnLookupInFilesWithOtherBodiesRanges(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(nil)
+	sign := func(nonce uint64) types.Transaction {
+		txn, signErr := types.SignTx(types.NewTransaction(nonce, common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
+		require.NoError(t, signErr)
+		return txn
+	}
+	first, second := sign(0), sign(1) // txNum 0 in block 1000, txNum 1 in block 2000
+	ver := version.V1_0
+
+	for _, tc := range []struct {
+		name string
+		make func(dir string, logger log.Logger)
+	}{
+		{"bodies file covers two transactions files", func(dir string, logger log.Logger) {
+			for _, r := range [][2]uint64{{1000, 2000}, {2000, 3000}} {
+				createTestSegmentFile(t, r[0], r[1], snaptype2.Enums.Headers, dir, ver, logger)
+			}
+			createTestTxnSegment(t, 1000, 2000, dir, ver, 0, []types.Transaction{first}, logger)
+			createTestTxnSegment(t, 2000, 3000, dir, ver, 1, []types.Transaction{second}, logger)
+			createTestBodySegment(t, 1000, 3000, dir, ver, 0, map[uint64]uint32{1000: 1, 2000: 1}, logger)
+		}},
+		{"transactions file covers two bodies files", func(dir string, logger log.Logger) {
+			createTestSegmentFile(t, 1000, 3000, snaptype2.Enums.Headers, dir, ver, logger)
+			createTestTxnSegment(t, 1000, 3000, dir, ver, 0, []types.Transaction{first, second}, logger)
+			createTestBodySegment(t, 1000, 2000, dir, ver, 0, map[uint64]uint32{1000: 1}, logger)
+			createTestBodySegment(t, 2000, 3000, dir, ver, 1, map[uint64]uint32{2000: 1}, logger)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			db := temporaltest.NewTestDB(t, dirs)
+			tc.make(dirs.Snap, log.New())
+			snapshots := db.(HasBlockFiles).DebugBlockFiles()
+			require.NoError(t, snapshots.OpenFolder())
+			blockReader := NewBlockReader(snapshots)
+			tx, err := db.BeginTemporalRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+
+			for txNum, txn := range []types.Transaction{first, second} {
+				blockNum, gotTxNum, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, uint64(txNum), gotTxNum)
+				require.Equal(t, uint64(1000*(txNum+1)), blockNum)
+			}
+		})
+	}
 }
