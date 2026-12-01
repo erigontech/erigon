@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -1371,7 +1372,8 @@ func txnRlpByID(txnID uint64, sn *snapshotsync.VisibleSegment, buf []byte) (send
 	return buf[1 : 1+20], buf[1+20:], buf
 }
 
-func (r *BlockReader) txnByHash(txnHash common.Hash, view *blocksnapshots.View, buf []byte) (uint64, uint64, bool, error) {
+func (r *BlockReader) txnByHash(txnHash common.Hash, view *blocksnapshots.View) (uint64, uint64, bool, error) {
+	var buf []byte
 	for _, sn := range slices.Backward(view.Segments(snaptype2.Transactions)) {
 		idxTxnHash := sn.Src().Index(snaptype2.Indexes.TxnHash)
 		if idxTxnHash == nil {
@@ -1535,7 +1537,7 @@ func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Getter, txnHash common.
 		return *blockNumPointer, *txNumPointer, true, nil
 	}
 
-	return r.txnByHash(txnHash, r.view(tx), nil)
+	return r.txnByHash(txnHash, r.view(tx))
 }
 
 func (r *BlockReader) FirstTxnNumNotInSnapshots(tx kv.Getter) uint64 {
@@ -1767,18 +1769,26 @@ func TxBlockIndexFromBlockReader(r dbservices.FullBlockReader) rawdbv3.TxBlockIn
 
 // bodiesMaxTxNum returns the last txNum of a block in bodies.
 func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
+	var g *seg.Getter
 	var buf []byte
 	return func(blockNum uint64) (uint64, error) {
-		var b *types.BodyOnlyTxn
-		var err error
-		b, buf, err = BodyForTxnFromSnapshot(blockNum, bodies, buf)
-		if err != nil {
-			return 0, err
+		index := bodies.Src().Index()
+		if index == nil {
+			return 0, fmt.Errorf("no index for bodies.seg(%d-%d)", bodies.From(), bodies.To())
 		}
-		if b == nil {
+		if g == nil {
+			g = bodies.Src().MakeGetter()
+		}
+		g.Reset(index.OrdinalLookup(blockNum - index.BaseDataID()))
+		if !g.HasNext() {
 			return 0, fmt.Errorf("empty block: %d in file bodies.seg(%d-%d)", blockNum, bodies.From(), bodies.To())
 		}
-		return b.BaseTxnID.U64() + uint64(b.TxCount) - 1, nil
+		buf, _ = g.Next(buf[:0])
+		baseTxnID, txCount, err := types.DecodeOnlyTxMetadataFromBody(buf)
+		if err != nil {
+			return 0, fmt.Errorf("block %d in file bodies.seg(%d-%d): %w", blockNum, bodies.From(), bodies.To(), err)
+		}
+		return baseTxnID.U64() + uint64(txCount) - 1, nil
 	}
 }
 

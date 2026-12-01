@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -299,4 +300,51 @@ func TestTxnLookupInFilesWithoutVisibleBodies(t *testing.T) {
 	_, _, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+// Concurrent lookups share the reader's txNum cache; the txns sit at the cache's interval edges
+// in a range whose length is not a multiple of the cadence.
+func TestTxnLookupInFilesConcurrentAtCacheEdges(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(nil)
+	var txns []types.Transaction
+	blocks := []uint64{1, 2, 21, 980, 981, 998, 999} // range [1,1000): 999 blocks, last is 999
+	counts := map[uint64]uint32{}
+	for i, b := range blocks {
+		txn, err := types.SignTx(types.NewTransaction(uint64(i), common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
+		require.NoError(t, err)
+		txns = append(txns, txn)
+		counts[b] = 1
+	}
+	ver := version.V1_0
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 0, counts, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, txns, logger)
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tx, err := db.BeginTemporalRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			for rep := 0; rep < 20; rep++ {
+				for i, txn := range txns {
+					blockNum, txNum, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
+					require.NoError(t, err)
+					require.True(t, ok)
+					require.Equal(t, uint64(i), txNum)
+					require.Equal(t, blocks[i], blockNum, "txn %d", i)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
