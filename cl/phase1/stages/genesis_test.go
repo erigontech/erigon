@@ -106,14 +106,14 @@ func TestDownloadHistoricalBlocksMarksAntiquaryBackfilledAtGenesis(t *testing.T)
 	require.NoError(t, err)
 	header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, canonicalRoot)
 	require.NoError(t, err)
-	require.NotNil(t, header, "the genesis block must be written before the backfills are marked")
+	require.NotNil(t, header, "the genesis block must be written before the antiquary is marked backfilled")
 
 	require.True(t, cfg.antiquary.Backfilled(), "a genesis start has nothing to download, so the antiquary must be marked backfilled")
 	require.True(t, cfg.hasDownloaded)
 }
 
 // If the genesis write fails, the stage must run again instead of being marked done,
-// otherwise the backfills are never marked until a restart.
+// otherwise the antiquary is never marked backfilled until a restart.
 func TestDownloadHistoricalBlocksRetriesAfterGenesisWriteFails(t *testing.T) {
 	cfg := newGenesisStartCfg(t)
 	cfg.indiciesDB = &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("update failed"), failures: 1}
@@ -125,4 +125,9 @@ func TestDownloadHistoricalBlocksRetriesAfterGenesisWriteFails(t *testing.T) {
 
 	require.Equal(t, DownloadHistoricalBlocks, MetaCatchingUp(Args{hasDownloaded: cfg.hasDownloaded}))
 	require.False(t, cfg.antiquary.Backfilled())
+
+	// The retry writes the genesis block and finishes the stage.
+	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.True(t, cfg.antiquary.Backfilled())
+	require.True(t, cfg.hasDownloaded)
 }
