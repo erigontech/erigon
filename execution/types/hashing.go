@@ -23,7 +23,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"slices"
 	"sync"
 
 	keccak "github.com/erigontech/fastkeccak"
@@ -181,10 +180,8 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 // TxnEncodings collects the stored encodings of a block's transactions, so their hashes are
 // computed in one batch instead of by a re-encode per Hash() call.
 type TxnEncodings struct {
-	buf    []byte
-	ends   []int
-	msgs   [][]byte
-	hashes [][32]byte
+	buf  []byte
+	msgs [][]byte // slices of buf; those added before buf grew point into its older arrays
 }
 
 // maxPooledTxnEncodings bounds the buffer a TxnEncodings keeps for reuse, so one block of huge
@@ -201,7 +198,8 @@ func (e *TxnEncodings) Release() {
 	if cap(e.buf) > maxPooledTxnEncodings {
 		return
 	}
-	e.buf, e.ends = e.buf[:0], e.ends[:0]
+	clear(e.msgs)
+	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
 	txnEncodingsPool.Put(e)
 }
 
@@ -211,25 +209,18 @@ func (e *TxnEncodings) Add(stored []byte) error {
 	if err != nil {
 		return err
 	}
+	start := len(e.buf)
 	e.buf = append(e.buf, binary...)
-	e.ends = append(e.ends, len(e.buf))
+	e.msgs = append(e.msgs, e.buf[start:])
 	return nil
 }
 
 // CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
-	msgs := slices.Grow(e.msgs[:0], len(e.ends))[:len(e.ends)]
-	start := 0
-	for i, end := range e.ends {
-		msgs[i], start = e.buf[start:end], end
-	}
-	hashes := slices.Grow(e.hashes[:0], len(msgs))[:len(msgs)]
-	e.msgs, e.hashes = msgs, hashes
-	keccak.SumMany256(msgs, hashes)
-	slab := make([]common.Hash, len(hashes))
+	hashes := make([][32]byte, len(e.msgs))
+	keccak.SumMany256(e.msgs, hashes)
 	for i, txn := range txs[:len(hashes)] {
-		slab[i] = hashes[i]
-		txn.setCachedHash(&slab[i])
+		txn.setCachedHash((*common.Hash)(&hashes[i]))
 	}
 }
 
