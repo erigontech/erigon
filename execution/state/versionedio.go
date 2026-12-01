@@ -141,21 +141,34 @@ func (s *ReadSet) entries() int {
 	return n
 }
 
-// readSetPool backs the executor's read-set component. A per-tx read-set is borrowed
-// here, escapes into the task result, and is returned once no reader references it, so
-// the read-set is reused across the executor lifecycle rather than reallocated per tx.
-var readSetPool = sync.Pool{New: func() any { return &ReadSet{} }}
+// readSetFreeList backs the executor's read-set component. A block holds one
+// read-set per transaction in its task slots until the block is applied, so a
+// sync.Pool — drained every GC — would lose that whole batch and reallocate it
+// (and its kept per-path maps) on the next block. A bounded channel is not drained
+// by GC, so the read-sets, and the per-path map buckets they carry, are reused
+// across block boundaries. Overflow beyond the bound is dropped to GC.
+var readSetFreeList = make(chan *ReadSet, 512)
 
-// AcquireReadSet borrows a cleared read-set from the pool.
-func AcquireReadSet() *ReadSet { return readSetPool.Get().(*ReadSet) }
+// AcquireReadSet borrows a cleared read-set from the free-list, or a fresh one.
+func AcquireReadSet() *ReadSet {
+	select {
+	case rs := <-readSetFreeList:
+		return rs
+	default:
+		return &ReadSet{}
+	}
+}
 
-// RecycleReadSet returns a read-set to the pool once the executor is done with it.
+// RecycleReadSet returns a read-set to the free-list once the executor is done with it.
 func RecycleReadSet(rs *ReadSet) {
 	if rs == nil {
 		return
 	}
 	rs.clearForReuse()
-	readSetPool.Put(rs)
+	select {
+	case readSetFreeList <- rs:
+	default:
+	}
 }
 
 // writeSetPool backs the executor's write-set component. FinalizedWrites detaches a

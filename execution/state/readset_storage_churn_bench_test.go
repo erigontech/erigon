@@ -18,6 +18,7 @@ package state
 
 import (
 	"encoding/binary"
+	"runtime"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -63,4 +64,39 @@ func BenchmarkReadSetStorageChurn(b *testing.B) {
 		rs.clearForReuse()
 	}
 	RecycleReadSet(rs)
+}
+
+// BenchmarkReadSetFreeListAcrossGC models a block holding one read-set per tx in
+// its slots until apply, with a GC between blocks. A sync.Pool would be drained by
+// the GC and reallocate the whole batch (and its per-path maps) each block; the
+// free-list reuses them, so steady-state allocations are ~zero.
+func BenchmarkReadSetFreeListAcrossGC(b *testing.B) {
+	const perBlock = 64
+	addrs := make([]accounts.Address, 8)
+	for i := range addrs {
+		var a [20]byte
+		a[0], a[1] = byte(i+1), byte(i>>8)
+		addrs[i] = accounts.InternAddress(a)
+	}
+	held := make([]*ReadSet, perBlock)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range held {
+			rs := AcquireReadSet()
+			for _, a := range addrs {
+				rs.SetBalance(a, VersionedRead[uint256.Int]{})
+				rs.SetNonce(a, VersionedRead[uint64]{})
+				rs.SetCodeHash(a, VersionedRead[accounts.CodeHash]{})
+			}
+			held[j] = rs
+		}
+		runtime.GC()
+		runtime.GC()
+		for j := range held {
+			RecycleReadSet(held[j])
+			held[j] = nil
+		}
+	}
 }
