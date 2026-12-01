@@ -80,9 +80,9 @@ func BenchmarkForkGraphStateFile2400k(b *testing.B) {
 		require.NoError(b, err)
 		return graph.(*forkGraphDisk)
 	}
-	root := common.Hash{0xbe}
 	b.Run("dump", func(b *testing.B) {
 		graph := newGraph(b)
+		root := graph.anchorRoot
 		b.ReportAllocs()
 		for b.Loop() {
 			graph.lastDumpedRoot = common.Hash{}
@@ -93,6 +93,7 @@ func BenchmarkForkGraphStateFile2400k(b *testing.B) {
 	})
 	b.Run("read", func(b *testing.B) {
 		graph := newGraph(b)
+		root := graph.anchorRoot
 		require.NoError(b, graph.DumpBeaconStateOnDisk(root, st, true))
 		b.ReportAllocs()
 		for b.Loop() {
@@ -104,6 +105,7 @@ func BenchmarkForkGraphStateFile2400k(b *testing.B) {
 	b.Run("retained", func(b *testing.B) {
 		for b.Loop() {
 			graphs := []*forkGraphDisk{newGraph(b)}
+			root := graphs[0].anchorRoot
 			require.NoError(b, graphs[0].DumpBeaconStateOnDisk(root, st, true))
 			read, err := graphs[0].readBeaconStateFromDisk(root)
 			require.NoError(b, err)
