@@ -1377,6 +1377,58 @@ func TestAdmissionPreparesDeferredBlobAndSetCodeAfterStateChange(t *testing.T) {
 	}
 }
 
+func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		retryLimit              uint64
+		wantFrame, wantBodyOnly txpoolcfg.DiscardReason
+	}{
+		{"pool has room", 1, txpoolcfg.NotSet, txpoolcfg.UnequalBlobTxExt},
+		{"pool fills before retry", 0, txpoolcfg.BlobPoolOverflow, txpoolcfg.BlobPoolOverflow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, sender := keyedFramePoolEnv(t)
+			frameSender := common.Address{2}
+			body := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+			frame := framePoolSlotWithBlob(t, body)
+			setCode := remoteSetCodeTxn(t, 0, 1)
+			var slots TxnSlots
+			slots.Append(frame, frameSender[:], true)
+			slots.Append(setCode, sender[:], true)
+			// A separate input with the same signed body must supply its own sidecar.
+			slots.Append(encodeRemoteTxn(t, &TxnSlot{Txn: frame.Txn}), frameSender[:], true)
+
+			// SetCode becomes eligible after the precheck and forces a second admission pass.
+			pool.blockGasLimit.Store(setCode.GetGas() - 1)
+			batch, err := pool.prepareTxns(ctx, slots, nil)
+			require.NoError(t, err)
+			pool.blockGasLimit.Store(setCode.GetGas())
+			generation := pool.prepareFrames(ctx, batch.txns)
+			validate := func() error {
+				return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+					if err := pool.applyFrameValidation(ctx, batch.txns, generation, view); err != nil {
+						return err
+					}
+					return pool.validateTxns(&batch, view)
+				})
+			}
+			require.ErrorIs(t, validate(), errPreparationRequired)
+			hash := frame.GetBlobHashes()[0]
+			verifiedCells := batch.cellsByHash[hash]
+			require.NotNil(t, verifiedCells)
+
+			pool.prepareCandidates(&batch)
+			pool.cfg.TotalBlobPoolLimit = tc.retryLimit
+			require.NoError(t, validate())
+			require.Equal(t, tc.wantFrame, batch.txns[0].reason)
+			require.Equal(t, tc.wantBodyOnly, batch.txns[2].reason)
+			if batch.cellsByHash[hash] != verifiedCells {
+				t.Fatal("the admission retry recomputed the frame's blob cells")
+			}
+		})
+	}
+}
+
 func TestFrameSidecarRejectionAcrossPreparationRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

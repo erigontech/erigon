@@ -2061,13 +2061,20 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
-			// Frame simulation receives only the transaction body. The pool verifies
-			// the frame's sidecar here under the lock.
+			// Frame simulation receives only the body. Under the lock, recheck pool
+			// limits on every pass and verify the sidecar for this input.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
-			} else if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
-				a.reason = reason
-				a.fixedReason = reason
+			} else if !a.frame.sidecarVerified {
+				// Osaka changes the proof format and Amsterdam starts collecting cells.
+				// A retry can reuse the result once both are active at the start of verification.
+				canReuse := p.isOsaka() && p.isAmsterdam()
+				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
+					a.reason = reason
+					a.fixedReason = reason
+					return nil
+				}
+				a.frame.sidecarVerified = canReuse
 			}
 		}
 		return nil
