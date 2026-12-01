@@ -167,7 +167,15 @@ func (u *BitList) EncodeSSZ(dst []byte) ([]byte, error) {
 // DecodeSSZ replaces the underlying byte slice of the BitList with a copy of the input byte slice.
 // It then updates the length of the BitList to match the length of the new byte slice.
 func (u *BitList) DecodeSSZ(dst []byte, _ int) error {
-	if len(dst) == 0 || dst[len(dst)-1] == 0 {
+	if len(dst) == 0 {
+		return ssz.ErrBitlistEmpty
+	}
+	if dst[len(dst)-1] == 0 {
+		for _, b := range dst {
+			if b != 0 {
+				return ssz.ErrBitlistTrailingZeros
+			}
+		}
 		return ssz.ErrBitlistNoDelimiter
 	}
 	bitLength := 8*(len(dst)-1) + bits.Len8(dst[len(dst)-1]) - 1

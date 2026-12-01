@@ -130,13 +130,14 @@ func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32
 		}
 		elementsNum = firstOffset / 4
 	} else if len(buf) >= 4 {
-		elementsNum = DecodeOffset(buf) / 4
+		firstOffset := DecodeOffset(buf)
+		if firstOffset > uint32(len(buf)) {
+			return nil, ErrOffsetPastEnd
+		}
+		elementsNum = firstOffset / 4
 	}
 	if uint64(elementsNum) > _max {
 		return nil, errors.Join(ErrTooBigList, fmt.Errorf("DecodeDynamicList: expected %d elements, got %d", _max, elementsNum))
-	}
-	if int(elementsNum) > len(buf)/4 {
-		return nil, ErrLowBufferSize
 	}
 	objs := make([]T, elementsNum)
 	// Read and validate the whole offset table before decoding any element.

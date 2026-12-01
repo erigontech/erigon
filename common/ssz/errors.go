@@ -29,9 +29,11 @@ var (
 	ErrBufferNotRounded = errors.New("ssz(DecodeSSZ): badly rounded operator")
 	ErrTooBigList       = errors.New("ssz(DecodeSSZ): list too big")
 
-	ErrInvalidBool        = errors.New("ssz(DecodeSSZ): boolean is neither 0 nor 1")
-	ErrBitvectorPadding   = errors.New("ssz(DecodeSSZ): bitvector sets a bit past its length")
-	ErrBitlistNoDelimiter = errors.New("ssz(DecodeSSZ): bitlist has no delimiter bit in its last byte")
+	ErrInvalidBool          = errors.New("ssz(DecodeSSZ): boolean is neither 0 nor 1")
+	ErrBitvectorPadding     = errors.New("ssz(DecodeSSZ): bitvector sets a bit past its length")
+	ErrBitlistEmpty         = errors.New("ssz(DecodeSSZ): bitlist is empty")
+	ErrBitlistNoDelimiter   = errors.New("ssz(DecodeSSZ): bitlist has no delimiter bit")
+	ErrBitlistTrailingZeros = errors.New("ssz(DecodeSSZ): bitlist has zero bytes after its delimiter")
 )
 
 // Each offset fault wraps ErrBadOffset.

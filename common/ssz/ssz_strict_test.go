@@ -99,7 +99,7 @@ func TestDecodeDynamicListRejectsTruncatedOffsetTableWithoutAllocating(t *testin
 	allocs := testing.AllocsPerRun(10, func() {
 		_, err = DecodeDynamicList[*strictListTestElement](encoded, 0, uint32(len(encoded)), 2, 0)
 	})
-	require.ErrorIs(t, err, ErrLowBufferSize)
+	require.ErrorIs(t, err, ErrOffsetPastEnd)
 	require.Zero(t, allocs)
 }
 
@@ -182,34 +182,18 @@ func (emptyBodyListTestElement) DecodeSSZ(buf []byte, _ int) error {
 	return nil
 }
 
+// Offsets [12, 32, 28]: the first body is refused by the element, the order fault comes later in the table.
 func TestDecodeDynamicListChecksOffsetTableBeforeBodies(t *testing.T) {
-	// 12 bytes offset table: 3 elements * 4 bytes
-	// First element: bytes 12..32 (20 bytes, non-empty → will fail decode)
-	// Second element: bytes 32..28 (order violation)
-	input := []byte{
-		12, 0, 0, 0, // offset[0] = 12
-		32, 0, 0, 0, // offset[1] = 32
-		28, 0, 0, 0, // offset[2] = 28 (< 32, order violation)
-		// 20 bytes of data for first element
-		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-	}
+	input := []byte{12, 0, 0, 0, 32, 0, 0, 0, 28, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
 	_, err := DecodeDynamicListStrict[emptyBodyListTestElement](input, 0, uint32(len(input)), 10, 0)
-	require.ErrorIs(t, err, ErrOffsetOrder, "should catch offset order before decoding first element")
+	require.ErrorIs(t, err, ErrOffsetOrder)
 }
 
+// Offsets [12, 14, 100] in 20 bytes: the first body is refused by the element, the last offset is past the end.
 func TestDecodeDynamicListChecksPastEndBeforeBodies(t *testing.T) {
-	// 3 elements: offsets [12, 14, 100] in a 20-byte buffer
-	// First element: bytes 12..14 (2 bytes, non-empty → would fail decode)
-	// Third offset is past end
-	input := []byte{
-		12, 0, 0, 0, // offset[0] = 12
-		14, 0, 0, 0, // offset[1] = 14
-		100, 0, 0, 0, // offset[2] = 100 (past end of 20-byte buffer)
-		// 8 bytes of data for first two elements
-		1, 2, 3, 4, 5, 6, 7, 8,
-	}
+	input := []byte{12, 0, 0, 0, 14, 0, 0, 0, 100, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}
 	_, err := DecodeDynamicListStrict[emptyBodyListTestElement](input, 0, uint32(len(input)), 10, 0)
-	require.ErrorIs(t, err, ErrOffsetPastEnd, "should catch offset past end before decoding first element")
+	require.ErrorIs(t, err, ErrOffsetPastEnd)
 }
 
 // A table with an order fault and an offset past the end reports the order fault, as ssz-specs does.
@@ -217,4 +201,11 @@ func TestDecodeDynamicListChecksOrderBeforePastEnd(t *testing.T) {
 	input := []byte{12, 0, 0, 0, 24, 0, 0, 0, 16, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}
 	_, err := DecodeDynamicListStrict[emptyBodyListTestElement](input, 0, uint32(len(input)), 10, 0)
 	require.ErrorIs(t, err, ErrOffsetOrder)
+}
+
+func TestDecodeDynamicListNonStrictFirstOffsetPastEnd(t *testing.T) {
+	input := make([]byte, 23)
+	input[0] = 24
+	_, err := DecodeDynamicList[emptyBodyListTestElement](input, 0, uint32(len(input)), 6, 0)
+	require.ErrorIs(t, err, ErrOffsetPastEnd)
 }
