@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   test-hive:
-    name: test-hive (${{ matrix.sim }}, ${{ matrix.sim-limit }}, ${{ matrix.commitment_mode }})
+    name: test-hive (${{ matrix.sim }}, ${{ matrix.sim-limit }})
     if: >-
       ${{ !github.event.pull_request.number
       || (!github.event.pull_request.draft
@@ -37,27 +37,21 @@ jobs:
           - sim: ethereum/engine
             sim-limit: exchange-capabilities|auth
             max-allowed-failures: 0
-            commitment_mode: parallel
           - sim: ethereum/engine
             sim-limit: withdrawals
             max-allowed-failures: 0
-            commitment_mode: parallel
           - sim: ethereum/engine
             sim-limit: cancun
             max-allowed-failures: 0
-            commitment_mode: parallel
           - sim: ethereum/engine
             sim-limit: api
             max-allowed-failures: 0
-            commitment_mode: parallel
           - sim: ethereum/rpc-compat
             sim-limit: ".*"
             max-allowed-failures: 0
-            commitment_mode: parallel
           - sim: devp2p
             sim-limit: eth|discv5
             max-allowed-failures: 0
-            commitment_mode: parallel
     steps:
       - name: Checkout Erigon
         uses: actions/checkout@v7
@@ -146,10 +140,6 @@ jobs:
       - name: Get dependencies and build hive
         env:
           EXECUTION_APIS_REF: ${{ steps.hive-version.outputs.execution_apis_ref }}
-          # Toggle statecfg.ExperimentalParallelCommitment inside the hive
-          # erigon container. We bake this as an ENV directive into the client
-          # Dockerfile so every erigon instance hive launches inherits it.
-          ERIGON_COMMITMENT_PARALLEL: ${{ matrix.commitment_mode == 'parallel' && 'true' || 'false' }}
         run: |
           cd hive
           retry() {
@@ -172,10 +162,6 @@ jobs:
             echo "ERROR: failed to repoint hive's erigon client Dockerfile at hive/erigon:cilocal"
             exit 1
           fi
-          # Inject ERIGON_COMMITMENT_PARALLEL into the runtime image so the
-          # erigon process inside hive picks it up. Append as the last layer
-          # so it doesn't invalidate earlier build caches.
-          echo "ENV ERIGON_COMMITMENT_PARALLEL=${ERIGON_COMMITMENT_PARALLEL}" >> clients/erigon/Dockerfile
           # Pin the execution-apis ref used by the rpc-compat simulator so that
           # upstream test additions don't break CI unexpectedly.
           # SECURITY: value comes from hive-versions.json which fork PRs can modify;
@@ -251,14 +237,12 @@ jobs:
       - name: Compute artifact name
         id: artifact-name
         env:
-          RAW_NAME: hive-workspace-log-${{ matrix.sim }}-${{ matrix.sim-limit }}-${{ matrix.commitment_mode }}
+          RAW_NAME: hive-workspace-log-${{ matrix.sim }}-${{ matrix.sim-limit }}
         run: echo "name=${RAW_NAME//[^A-Za-z0-9._-]/_}" >> "$GITHUB_OUTPUT"
 
       - name: Upload output log
         uses: actions/upload-artifact@v7
         with:
-          # commitment_mode in the artifact name keeps the two matrix entries from
-          # clobbering each other's logs on the same artifact key.
           name: ${{ steps.artifact-name.outputs.name }}
           path: hive/workspace/logs
         continue-on-error: true

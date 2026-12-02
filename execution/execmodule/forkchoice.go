@@ -459,6 +459,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 
 	defer UpdateForkChoiceDuration(time.Now())
+	warmup := e.prepareMempoolWarmup()
 	var restoreStateChanges func()
 	// Roll back only uncommitted changes; earlier catch-up commits still need delivery.
 	checkpointStateChanges := func() {
@@ -645,10 +646,14 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}
 			restoreStateChanges = nil
 		}
+		if !belowFinality && result.Status == ExecutionStatusSuccess {
+			warmup(fcuHeader)
+		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
 		return nil
 	}
 
+	e.resetMempoolWarmup()
 	UpdateForkChoiceArrivalDelay(fcuHeader.Time)
 	metrics.UpdateBlockConsumerPreExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
 	defer metrics.UpdateBlockConsumerPostExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
@@ -944,7 +949,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			// the RAM now and keep the outer defer out of the next FCU's way.
 			teardownOverlay()
 			handOffSemaphore(func() error {
-				return e.runPostForkchoice(initialCycle)
+				if err := e.runPostForkchoice(initialCycle); err != nil {
+					return err
+				}
+				warmup(fcuHeader)
+				return nil
 			})
 		} else {
 			pruneTimings, _, err := e.runForkchoicePrune(initialCycle)
@@ -952,6 +961,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
 			commitTimings = append(commitTimings, pruneTimings...)
+			warmup(fcuHeader)
 		}
 
 		e.logTimings("Timings: Forkchoice", commitTimings)
@@ -1103,7 +1113,7 @@ func (e *ExecModule) runForkchoicePrune(initialCycle bool) ([]any, <-chan struct
 	baseTimeout := time.Duration(e.config.SecondsPerSlot()*1000/3) * time.Millisecond
 	maxTimeout := time.Duration(e.config.SecondsPerSlot()*2000/3) * time.Millisecond
 	pruneTimeout := min(baseTimeout+time.Duration(e.db.MaxPrunableStepsBacklog()/100)*200*time.Millisecond, maxTimeout)
-	started, finished, err := e.db.CollateAndPrune(e.backgroundCtx, func(tx kv.TemporalRwTx) (kv.FinalityContext, error) {
+	started, finished, err := e.db.CollateAndPrune(e.backgroundCtx, func(tx kv.TemporalRwTx) (uint64, error) {
 		return e.pipelineExecutor.RunPrune(e.backgroundCtx, tx, initialCycle, pruneTimeout)
 	})
 	if err != nil {
@@ -1132,7 +1142,7 @@ func (e *ExecModule) logHeadUpdated(blockHash common.Hash, fcuHeader *types.Head
 	alloc, sys := dbg.MemUsage()
 	blockTimings := e.forkValidator.GetTimings(blockHash)
 
-	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64()}
+	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64(), "gas", fcuHeader.GasUsed}
 	if txnum != 0 {
 		logArgs = append(logArgs, "txnum", txnum)
 	}

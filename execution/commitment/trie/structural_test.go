@@ -48,8 +48,9 @@ func nibblizeKey(k []byte, term bool) []byte {
 }
 
 // retainAll and retainNone are the two constant retain decisions used below.
-func retainAll(_ []byte) bool  { return true }
-func retainNone(_ []byte) bool { return false }
+func retainAll(_ []byte) bool       { return true }
+func retainNone(_ []byte) bool      { return false }
+func retainRoot(prefix []byte) bool { return len(prefix) == 0 }
 
 // genStructStepsOver drives GenStructStep over consecutive (curr, succ) pairs of hexKeys,
 // attaching data(i) to the step whose curr is hexKeys[i], and finishing the last key against
@@ -182,6 +183,112 @@ func TestV2Resolution(t *testing.T) {
 	}
 }
 
+func TestRetainedEmbeddedNodes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keys [][]byte
+	}{
+		{"branch", [][]byte{{0x10}, {0x11}, {0x20}}},
+		{"branch root", [][]byte{{0x10}, {0x20}}},
+		{"extension", [][]byte{{0x10}, {0x11}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reference := newEmpty()
+			hexKeys := make([][]byte, len(tc.keys))
+			for i, key := range tc.keys {
+				reference.Update(key, key)
+				hexKeys[i] = nibblizeKey(key, true)
+			}
+
+			hb := NewHashBuilder(false)
+			genStructStepsOver(t, hb, retainRoot, nil, hexKeys, func(i int) GenStructStepData {
+				return &GenStructStepLeafData{Value: rlp.RlpSerializableBytes(tc.keys[i])}
+			}, nil)
+			wantRoot := reference.Hash()
+			require.Equal(t, wantRoot, hb.rootHash())
+
+			retained := NewInMemoryTrie(hb.root())
+			require.Equal(t, wantRoot, retained.Hash())
+
+			h := retained.getHasher()
+			defer returnHasherToPool(h)
+			var childRef [hashStackStride]byte
+			n, err := h.hashChild(retained.RootNode, childRef[:], 0, 0)
+			require.NoError(t, err)
+			require.Equal(t, hb.topHash(), childRef[:n])
+
+			for _, key := range tc.keys {
+				value, found := retained.Get(key)
+				require.True(t, found, "key %x", key)
+				require.Equal(t, key, value, "key %x", key)
+			}
+		})
+	}
+}
+
+func TestRetainedEmbeddedLeafValues(t *testing.T) {
+	leaves := []struct {
+		key   []byte
+		value rlp.RlpSerializable
+	}{
+		{[]byte{0x10, 0x00}, rlp.RlpSerializableBytes{0x99}},
+		{[]byte{0x10, 0x10}, rlp.RlpEncodedBytes{0x81, 0x99}},
+		{[]byte{0x20}, rlp.RlpEncodedBytes{0x82, 0x12, 0x34}},
+		{[]byte{0x21}, rlp.RlpSerializableBytes{0x12, 0x34}},
+	}
+	hexKeys := make([][]byte, len(leaves)+1)
+	for i, leaf := range leaves {
+		hexKeys[i] = nibblizeKey(leaf.key, true)
+	}
+	hb := NewHashBuilder(false)
+	var groups, hasTree, hasHash []uint16
+	var err error
+	for i, leaf := range leaves {
+		retain := retainNone
+		if i == len(leaves)-1 {
+			retain = retainRoot
+		}
+		data := &GenStructStepLeafData{Value: leaf.value}
+		groups, hasTree, hasHash, err = GenStructStep(retain, hexKeys[i], hexKeys[i+1], hb, nil, data, groups, hasTree, hasHash, false)
+		require.NoError(t, err)
+	}
+	retained := NewInMemoryTrie(hb.root())
+	for _, leaf := range leaves {
+		got, found := retained.Get(leaf.key)
+		require.True(t, found, "key %x", leaf.key)
+		require.Equal(t, leaf.value.RawBytes(), got, "%T at key %x", leaf.value, leaf.key)
+	}
+}
+
+func TestRetainedBranchWithHashedChild(t *testing.T) {
+	keys := [][]byte{{0x10}, {0x11}, {0x20}}
+	values := [][]byte{{0x99}, bytes.Repeat([]byte{0x01}, 40), {0x02}}
+	reference := newEmpty()
+	hexKeys := make([][]byte, len(keys))
+	for i, key := range keys {
+		reference.Update(key, values[i])
+		hexKeys[i] = nibblizeKey(key, true)
+	}
+	hb := NewHashBuilder(false)
+	genStructStepsOver(t, hb, retainRoot, nil, hexKeys, func(i int) GenStructStepData {
+		return &GenStructStepLeafData{Value: rlp.RlpSerializableBytes(values[i])}
+	}, nil)
+	wantRoot := reference.Hash()
+	require.Equal(t, wantRoot, hb.rootHash())
+
+	retained := NewInMemoryTrie(hb.root())
+	for _, key := range keys[:2] {
+		_, found := retained.Get(key)
+		require.False(t, found, "key %x is below a hash reference", key)
+	}
+	value, found := retained.Get(keys[2])
+	require.True(t, found)
+	require.Equal(t, values[2], value)
+
+	retained.Reset()
+	require.Equal(t, wantRoot, retained.Hash())
+}
+
 // In this test, we try to combine both accounts and their storage items in the single
 // hash builder by tricking the GenStructStep slightly.
 // For storage items, we will be using the keys which are concatenation of the contract address hash,
@@ -280,6 +387,38 @@ func TestEmbeddedStorage11(t *testing.T) {
 		return &GenStructStepLeafData{rlp.RlpSerializableBytes(keys[i].v)}
 	}, finalSucc)
 	require.NotEmpty(t, hb.rootHash())
+}
+
+func TestHashCollectorEmbeddedBranch(t *testing.T) {
+	hexKeys := [][]byte{{1, 0, 16}, {1, 1, 16}, {2, 0, 16}, {2, 1, 16}}
+	// A 31-byte branch is embedded. At 32 bytes its parent uses a hash reference.
+	values := []rlp.RlpSerializableBytes{{1}, bytes.Repeat([]byte{1}, 8), {1}, bytes.Repeat([]byte{1}, 9)}
+
+	var branchRoots [][]byte
+	var childMask uint16
+	var childHashes []byte
+	collect := func(prefix []byte, _, _, hasHash uint16, hashes, rootHash []byte) error {
+		if len(prefix) == 0 {
+			childMask = hasHash
+			childHashes = bytes.Clone(hashes)
+		} else {
+			branchRoots = append(branchRoots, bytes.Clone(rootHash))
+		}
+		return nil
+	}
+	genStructStepsOver(t, NewHashBuilder(false), retainNone, collect, hexKeys, func(i int) GenStructStepData {
+		return &GenStructStepLeafData{Value: values[i]}
+	}, nil)
+
+	require.Len(t, branchRoots, 2)
+	for i, root := range branchRoots {
+		branch := &FullNode{}
+		branch.Children[0] = NewShortNode([]byte{16}, ValueNode(values[2*i]))
+		branch.Children[1] = NewShortNode([]byte{16}, ValueNode(values[2*i+1]))
+		require.Equal(t, NewInMemoryTrie(branch).Root(), root)
+	}
+	require.Equal(t, uint16(1<<2), childMask)
+	require.Equal(t, branchRoots[1], childHashes)
 }
 
 func TestAccountsOnly(t *testing.T) {

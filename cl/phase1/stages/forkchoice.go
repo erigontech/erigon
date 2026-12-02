@@ -75,12 +75,13 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 		justifiedCheckpoint := cfg.forkChoice.JustifiedCheckpoint()
 		logger.Debug("Caplin is sending forkchoice")
 
-		if _, err := engine.ForkChoiceUpdate(
+		headValid, err := engine.ForkChoiceUpdateHead(
 			ctx,
 			cfg.forkChoice.GetFinalizedExecutionHash(finalizedCheckpoint.Root),
 			cfg.forkChoice.GetFinalizedExecutionHash(justifiedCheckpoint.Root),
-			executionHead, nil, headVersion,
-		); err != nil {
+			executionHead, headVersion,
+		)
+		if err != nil {
 			switch {
 			case errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout):
 				// A forkchoice update that ran out of time is not a rejection, and sync has no payload
@@ -92,6 +93,9 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 			default:
 				return fmt.Errorf("failed to run forkchoice: %w", err)
 			}
+		}
+		if headValid {
+			cfg.forkChoice.OnHeadPayloadValidated(headRoot, executionHead)
 		}
 	}
 	if recordExecutionHead {
@@ -114,7 +118,8 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 
 // updateCanonicalChainInTheDatabase marks the chain from headRoot back to a canonical
 // block or the trusted anchor as canonical, once the required block indices are available.
-func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, headRoot common.Hash, cfg *Cfg) (forkSlot uint64, reorged bool, err error) {
+func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkchoice.ForkChoiceNode, cfg *Cfg) (forkSlot uint64, reorged bool, err error) {
+	headRoot := head.Root
 	type canonicalEntry struct {
 		slot uint64
 		root common.Hash
@@ -223,7 +228,7 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, headRoot com
 		}
 		executionOptimistic := false
 		if cfg.forkChoice != nil {
-			executionOptimistic = cfg.forkChoice.IsRootOptimistic(headRoot)
+			executionOptimistic = cfg.forkChoice.IsNodeOptimistic(head)
 		}
 		reorgEvent := &beaconevents.ChainReorgData{
 			Slot:                headSlot,
@@ -244,7 +249,7 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, headRoot com
 func currentHeadSnapshot(store forkchoice.ForkChoiceStorageReader, isGloas bool) func() (common.Hash, uint64, string, bool, error) {
 	return func() (common.Hash, uint64, string, bool, error) {
 		head, slot, err := store.GetHeadNode()
-		return head.Root, slot, headPayloadStatus(head, isGloas), store.IsRootOptimistic(head.Root), err
+		return head.Root, slot, headPayloadStatus(head, isGloas), store.IsNodeOptimistic(head), err
 	}
 }
 
@@ -256,7 +261,7 @@ func headEventSnapshot(store forkchoice.ForkChoiceStorageReader, headSlot uint64
 	if head.Root != headRoot || slot != headSlot {
 		return head, false, false, nil
 	}
-	return head, true, store.IsRootOptimistic(headRoot), nil
+	return head, true, store.IsNodeOptimistic(head), nil
 }
 
 func headPayloadStatus(head forkchoice.ForkChoiceNode, isGloas bool) string {
@@ -608,7 +613,7 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback()
-	forkSlot, reorged, err := updateCanonicalChainInTheDatabase(tx, headSlot, headRoot, cfg)
+	forkSlot, reorged, err := updateCanonicalChainInTheDatabase(tx, headSlot, head, cfg)
 	if err != nil {
 		if errors.Is(err, errBlockIndicesPending) {
 			cfg.forkChoiceWaitingForIndices = true
@@ -696,7 +701,7 @@ type shuffleInput struct {
 	beaconConfig *clparams.BeaconChainConfig
 	epoch        uint64
 	blockRoot    common.Hash
-	indicies     []uint64
+	indicies     []uint32
 	mix          common.Hash
 }
 
@@ -713,14 +718,15 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 		return shuffleInput{}, false
 	}
 
+	stateRoot := b.StateRoots().Get(int(refSlot % beaconConfig.SlotsPerHistoricalRoot))
+
 	// Pre-cache active validators if not already cached
-	preCacheActiveValidatorsForEpoch(b, epoch, blockRootAtBegginingPrevEpoch)
+	preCacheActiveValidatorsForEpoch(b, epoch, blockRootAtBegginingPrevEpoch, stateRoot)
 
 	// Skip if the shuffled set is already pre-cached
 	if _, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok {
 		return shuffleInput{}, false
 	}
-	stateRoot := b.StateRoots().Get(int(refSlot % beaconConfig.SlotsPerHistoricalRoot))
 	if stateRoot != (common.Hash{}) {
 		if shuffledIndicies, ok := caches.LookaheadShuffledIndiciesCacheGlobal.Get(epoch, stateRoot); ok {
 			caches.ShuffledIndiciesCacheGlobal.Put(epoch, blockRootAtBegginingPrevEpoch, shuffledIndicies)
@@ -740,7 +746,7 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 }
 
 func preCacheShuffledSet(in shuffleInput) {
-	shuffledIndicies := make([]uint64, len(in.indicies))
+	shuffledIndicies := make([]uint32, len(in.indicies))
 	start := time.Now()
 	shuffledIndicies = shuffling.ComputeShuffledIndicies(in.beaconConfig, in.mix, shuffledIndicies, in.indicies, in.epoch*in.beaconConfig.SlotsPerEpoch)
 	shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
@@ -749,9 +755,15 @@ func preCacheShuffledSet(in shuffleInput) {
 	log.Info("[CL] pre-cached shuffled set", "epoch", in.epoch, "len", len(shuffledIndicies), "mix", in.mix)
 }
 
-func preCacheActiveValidatorsForEpoch(b *state.CachingBeaconState, epoch uint64, blockRoot common.Hash) {
+func preCacheActiveValidatorsForEpoch(b *state.CachingBeaconState, epoch uint64, blockRoot, stateRoot common.Hash) {
 	if indicies, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, blockRoot); ok && len(indicies) > 0 {
 		return
+	}
+	if stateRoot != (common.Hash{}) {
+		if indicies, ok := caches.LookaheadActiveValidatorsCacheGlobal.Get(epoch, stateRoot); ok && len(indicies) > 0 {
+			caches.ActiveValidatorsCacheGlobal.Put(epoch, blockRoot, indicies)
+			return
+		}
 	}
 
 	indicies := b.GetActiveValidatorsIndices(epoch)
