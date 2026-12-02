@@ -924,3 +924,45 @@ func TestABlockOpenedOnAValidatedParentCarriesOnlyItsOwnGas(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
 }
+
+// This node's sealed block lost with nothing open above it: the transactions of the next block are judged against the
+// chain's block it executes on, so those the lost block held are still valid.
+func TestARoundOnTheChainsBlockIsJudgedAgainstThatBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []execmoduletester.Option
+	}{
+		{"txn ids allocated", nil},
+		{"txn ids follow the parent", []execmoduletester.Option{execmoduletester.WithTxnIDsFollowParent()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			a := newOrphanHarnessFor(t, key, tc.opts...)
+			b := newOrphanHarnessFor(t, key, tc.opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			ownParams, ownIn := a.attrs(head, head.Time+2)
+			a.preExec(ownIn, 0, 1)
+			a.adopt(a.seal(ownParams, 2))
+
+			theirs, theirsIn := b.attrs(head, head.Time+4)
+			b.preExec(theirsIn)
+			chosen := b.sealBlock(theirs, 0)
+			b.adopt(chosen.Header())
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+			require.NoError(t, err)
+			a.adoptBlock(chosen)
+
+			next, nextIn := a.attrs(chosen.Header(), chosen.Time()+2)
+			a.preExec(nextIn, 0, 1, 2)
+			sealed := a.sealBlock(next, 3)
+			_, err = insertBlocks(b.ctx, b.m.ExecModule, []*types.Block{sealed})
+			require.NoError(t, err)
+			vr, err := validateChain(b.ctx, b.m.ExecModule, sealed)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+		})
+	}
+}

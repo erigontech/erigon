@@ -353,7 +353,7 @@ func (e *ExecModule) accumulateFlashblockLocked(ctx context.Context, inputs Flas
 	// the sender's frontier nonce is already sealed on the frontier (a DAG double-commit that straddled a block
 	// boundary) — drop it and REMEMBER it (seen) so a re-drain does not reconsider it. This is where the stale
 	// operator resolveBlock re-injection is removed, so it never reaches execution.
-	kept, keptHashes, droppedHashes, err := e.filterStreamLocked(ctx, newTxRLPs)
+	kept, keptHashes, droppedHashes, err := e.filterStreamLocked(ctx, inputs, newTxRLPs)
 	if err != nil {
 		e.flash.mu.Unlock()
 		return nil, common.Hash{}, ValidationResult{ValidationStatus: ExecutionStatusBusy}, err
@@ -610,11 +610,11 @@ func (e *ExecModule) reopenFlashblockLocked(ctx context.Context, inputs Flashblo
 // decided) candidates, and RECORDS every decided (sender,nonce) in seen so a re-drain is never reconsidered.
 // Caller holds e.flash.mu. Returns the survivors in order. Reuses filterCandidatesByNonce's sequencing via the
 // frontier state reader.
-func (e *ExecModule) filterStreamLocked(ctx context.Context, newTxRLPs [][]byte) ([][]byte, []common.Hash, []common.Hash, error) {
+func (e *ExecModule) filterStreamLocked(ctx context.Context, inputs FlashblockInputs, newTxRLPs [][]byte) ([][]byte, []common.Hash, []common.Hash, error) {
 	if len(newTxRLPs) == 0 {
 		return nil, nil, nil, nil
 	}
-	reader, closeReader, err := e.frontierStateReader(ctx)
+	reader, closeReader, err := e.frontierStateReader(ctx, inputs.Number, inputs.Parent)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -837,18 +837,18 @@ func (e *ExecModule) auditSealedBody(ctx context.Context, number uint64, txs typ
 // frontierStateReader opens a StateReader over the current frontier (the in-progress extending-fork SD when
 // present, else the canonical head) so the stream filter reads the SAME account nonces execution will see.
 // Returns the reader plus a cleanup that rolls back the borrowed tx.
-func (e *ExecModule) frontierStateReader(ctx context.Context) (state.StateReader, func(), error) {
+func (e *ExecModule) frontierStateReader(ctx context.Context, number uint64, parent common.Hash) (state.StateReader, func(), error) {
 	roTx, err := e.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, func() {}, err
 	}
-	// Read the SAME accumulated state execution will build on — the in-progress block's own SD — so the
-	// filter sees the nonces already applied on the frontier. Reading the lagging canonical DB here would
-	// make a valid next-nonce tx look like a future gap and be wrongly dropped.
-	var sd *execctx.SharedDomains
-	if _, _, activeSD := e.preExec.Active(); activeSD != nil {
-		sd = activeSD
-	} else {
+	// The state execution builds on: the open block's own, else its parent's live one, else the canonical state. Any
+	// other generation judges nonces against a block this one is not on.
+	_, activeNumber, sd := e.preExec.Active()
+	if sd == nil || activeNumber != number {
+		sd = e.preExec.ParentFor(number, parent)
+	}
+	if sd == nil {
 		sd = e.currentContext
 	}
 	if sd == nil {
