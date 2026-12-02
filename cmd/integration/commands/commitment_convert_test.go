@@ -110,7 +110,7 @@ func TestOpenDBSelectsV3CommitmentFromDatadir(t *testing.T) {
 	require.NoError(t, checkCommitmentTrieMatchesFiles())
 }
 
-func TestOpenDBRefusesLegacyChaindataStateWithoutCommitmentFiles(t *testing.T) {
+func TestOpenDBSelectsV3OnLegacyChaindataWithoutCommitmentFiles(t *testing.T) {
 	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
 	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
 	unsetCommitmentV3Env(t)

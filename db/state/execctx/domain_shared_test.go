@@ -2462,6 +2462,47 @@ func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
 	}
 }
 
+func TestCheckStateMatchesTrie(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		keys    [][]byte
+		v3      bool
+		wantErr string
+	}{
+		{"empty under v3", nil, true, ""},
+		{"empty under legacy", nil, false, ""},
+		{"v3 rejects legacy state", [][]byte{commitmentdb.KeyCommitmentState}, true, "holds legacy commitment"},
+		{"legacy rejects v3 state", [][]byte{commitment.KeyCommitmentV3State}, false, "commitment v3 records"},
+		{"v3 accepts v3 state", [][]byte{commitment.KeyCommitmentV3State}, true, ""},
+		{"legacy accepts legacy state", [][]byte{commitmentdb.KeyCommitmentState}, false, ""},
+		{"v3 accepts both states", [][]byte{commitmentdb.KeyCommitmentState, commitment.KeyCommitmentV3State}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(false))
+			ctx := t.Context()
+			db := newTestDb(t, 16)
+			rwTx, err := db.BeginTemporalRw(ctx)
+			require.NoError(t, err)
+			defer rwTx.Rollback()
+
+			sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+			require.NoError(t, err)
+			for _, key := range tc.keys {
+				require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, key, make([]byte, 32), 1, nil))
+			}
+			require.NoError(t, sd.Flush(ctx, rwTx))
+			sd.Close()
+
+			err = commitmentdb.CheckStateMatchesTrie(rwTx, tc.v3)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func TestTouchChangedKeysFromHistoryRestoresTheStoredRoot(t *testing.T) {
 	for _, v3 := range []bool{false, true} {
 		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {

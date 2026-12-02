@@ -86,6 +86,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/verify"
@@ -3490,6 +3491,11 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 		return err
 	}
 	defer clean()
+	if err := res.TemporalDB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		return commitmentdb.CheckStateMatchesTrie(tx, statecfg.ExperimentalCommitmentV3)
+	}); err != nil {
+		return err
+	}
 
 	//defer br.MadvNormal().DisableReadAhead()
 	//defer agg.MadvNormal().DisableReadAhead()
