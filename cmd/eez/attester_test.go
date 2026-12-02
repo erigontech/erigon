@@ -18,8 +18,16 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -35,6 +43,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/erigontech/erigon/common"
@@ -45,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/eez/l1/l1test"
 	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/networks"
+	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
 
@@ -242,5 +252,112 @@ func TestAttesterServes(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, self.Signal(syscall.SIGTERM))
 	}
+	require.NoError(t, <-done)
+}
+
+// pemCert writes to dir name.pem and name.key, a certificate for 127.0.0.1
+// signed by parent, itself when nil, and returns it.
+func pemCert(t *testing.T, dir, name string, parent *tls.Certificate) *tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	signer, signerKey := tmpl, any(key)
+	if parent == nil {
+		tmpl.IsCA, tmpl.BasicConstraintsValid, tmpl.KeyUsage = true, true, x509.KeyUsageCertSign
+	} else {
+		signer, signerKey = parent.Leaf, parent.PrivateKey
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signerKey)
+	require.NoError(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name+".pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name+".key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+func TestAttesterTransport(t *testing.T) {
+	dir := t.TempDir()
+	ca := pemCert(t, dir, "ca", nil)
+	pemCert(t, dir, "server", ca)
+	tlsArgs := []string{"--tls.cacert", filepath.Join(dir, "ca.pem"), "--tls.cert", filepath.Join(dir, "server.pem"), "--tls.key", filepath.Join(dir, "server.key")}
+	for name, c := range map[string]struct {
+		args []string
+		want string
+		tls  bool
+	}{
+		"plaintext on loopback":            {args: []string{"--listen", "127.0.0.1:50061"}},
+		"plaintext on localhost":           {args: []string{"--listen", "localhost:50061"}},
+		"TLS on loopback":                  {args: append([]string{"--listen", "127.0.0.1:50061"}, tlsArgs...), tls: true},
+		"mutual TLS on every address":      {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs...), tls: true},
+		"plaintext on every address":       {args: []string{"--listen", "0.0.0.0:50061"}, want: "required"},
+		"plaintext without a host":         {args: []string{"--listen", ":50061"}, want: "required"},
+		"no client authority off loopback": {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs[2:]...), want: "required"},
+		"a certificate without its key":    {args: []string{"--listen", "127.0.0.1:50061", "--tls.cert", filepath.Join(dir, "server.pem")}, want: "--tls"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var creds credentials.TransportCredentials
+			err := attesterApp(func(_ context.Context, cmd *cli.Command) error {
+				var err error
+				_, creds, err = transport(cmd)
+				return err
+			}).Run(t.Context(), attesterArgs(t, 0o600, append([]string{"--attester.address", devnetAttesterAddr}, c.args...)...))
+			if c.want != "" {
+				require.ErrorContains(t, err, c.want)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, c.tls, creds != nil)
+		})
+	}
+}
+
+// TestAttesterTLS: a prover requiring client certificates serves the
+// composer's client presenting one its authority signed, and no other.
+func TestAttesterTLS(t *testing.T) {
+	dir := t.TempDir()
+	ca := pemCert(t, dir, "ca", nil)
+	pemCert(t, dir, "server", ca)
+	pemCert(t, dir, "client", ca)
+	pemCert(t, dir, "stranger", pemCert(t, dir, "otherca", nil))
+	file := func(name string) string { return filepath.Join(dir, name) }
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr,
+		"--tls.cacert", file("ca.pem"), "--tls.cert", file("server.pem"), "--tls.key", file("server.key"))
+	done := make(chan error, 1)
+	go func() { done <- attesterApp(runAttester).Run(ctx, args) }()
+	ask := func(cert, key string) error {
+		config, err := prove.ClientTLS(file("ca.pem"), cert, key)
+		require.NoError(t, err)
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(config)))
+		require.NoError(t, err)
+		defer conn.Close()
+		s, err := provepb.NewProverClient(conn).ProveStream(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{RollupId: 2}}}); err != nil {
+			return err
+		}
+		_, err = s.Recv()
+		return err
+	}
+	require.Eventually(t, func() bool { return ask(file("client.pem"), file("client.key")) == nil }, 10*time.Second, 50*time.Millisecond)
+	require.Error(t, ask("", ""), "no client certificate")
+	require.Error(t, ask(file("stranger.pem"), file("stranger.key")), "a certificate of another authority")
+	cancel()
 	require.NoError(t, <-done)
 }

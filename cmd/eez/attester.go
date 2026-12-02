@@ -28,6 +28,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 )
 
 var attesterFlags = []cli.Flag{
@@ -53,6 +55,9 @@ var attesterFlags = []cli.Flag{
 	&cli.Uint64Flag{Name: "max.witnessitems", Usage: "Most witness items a session takes", Value: attester.DefaultLimits.WitnessItems},
 	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to send a frame or read a reply", Value: attester.DefaultLimits.Idle},
 	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
+	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
+	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
+	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client"},
 }
 
 // stopTimeout bounds the wait for open streams when the command stops.
@@ -85,11 +90,19 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cmd.String("listen"))
+	addr, creds, err := transport(cmd)
 	if err != nil {
 		return err
 	}
-	server := grpc.NewServer(svc.ServerOptions()...)
+	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr.String())
+	if err != nil {
+		return err
+	}
+	opts := svc.ServerOptions()
+	if creds != nil {
+		opts = append(opts, grpc.Creds(creds))
+	}
+	server := grpc.NewServer(opts...)
 	svc.Register(server)
 	go func() {
 		<-ctx.Done()
@@ -104,6 +117,25 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	return nil
+}
+
+// transport returns the address the prover listens on and its credentials,
+// nil for plaintext. Beyond loopback a route must be confidential and both
+// its ends authenticated (Rollup0 §6.2).
+func transport(cmd *cli.Command) (*net.TCPAddr, credentials.TransportCredentials, error) {
+	addr, err := net.ResolveTCPAddr("tcp", cmd.String("listen"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("--listen: %w", err)
+	}
+	ca, cert, key := cmd.String("tls.cacert"), cmd.String("tls.cert"), cmd.String("tls.key")
+	if !addr.IP.IsLoopback() && (ca == "" || cert == "" || key == "") {
+		return nil, nil, fmt.Errorf("--listen %s is not a loopback address: --tls.cert, --tls.key and --tls.cacert are required", addr)
+	}
+	creds, err := grpcutil.TLS(ca, cert, key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--tls: %w", err)
+	}
+	return addr, creds, nil
 }
 
 func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
