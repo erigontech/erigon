@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -829,6 +830,23 @@ func (sd *SharedDomains) GetDiffset(tx kv.RwTx, blockHash common.Hash, blockNumb
 		return sd.parent.GetDiffset(tx, blockHash, blockNumber)
 	}
 	return d, ok, err
+}
+
+// DiffsetHashes returns the hashes of the blocks at blockNumber that have a diffset,
+// from the same places GetDiffset reads.
+func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.Hash, error) {
+	hashes, err := changeset.ReadDiffSetHashes(tx, blockNumber)
+	if err != nil {
+		return nil, err
+	}
+	for s := sd; s != nil; s = s.parent {
+		for _, h := range s.mem.DiffsetHashes(blockNumber) {
+			if !slices.Contains(hashes, h) {
+				hashes = append(hashes, h)
+			}
+		}
+	}
+	return hashes, nil
 }
 
 // Unwind drops [txNumUnwindTo, ∞)

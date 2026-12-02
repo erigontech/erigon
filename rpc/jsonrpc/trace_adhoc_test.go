@@ -70,7 +70,7 @@ func TestEmptyQuery(t *testing.T) {
 	api := newTraceApiForTest(m)
 	// Call GetTransactionReceipt for transaction which is not in the database
 	latest := rpc.LatestBlockNumber
-	results, err := api.CallMany(context.Background(), json.RawMessage("[]"), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+	results, err := api.CallMany(context.Background(), json.RawMessage("[]"), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	if err != nil {
 		t.Errorf("calling CallMany: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestCoinbaseBalance(t *testing.T) {
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e","gas":"0x15f90","gasPrice":"0x4a817c800","value":"0x1"},["trace", "stateDiff"]],
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e","gas":"0x15f90","gasPrice":"0x4a817c800","value":"0x1"},["trace", "stateDiff"]]
 ]
-`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	if err != nil {
 		t.Errorf("calling CallMany: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestTraceCallChargesSenderForGas(t *testing.T) {
 	args.Gas = &gas
 	args.GasPrice = (*hexutil.U256)(uint256.NewInt(20_000_000_000))
 
-	result, err := api.Call(context.Background(), args, []string{TraceTypeStateDiff}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+	result, err := api.Call(context.Background(), args, []string{TraceTypeStateDiff}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	require.NoError(t, err)
 	requireSenderPaysGas(t, result.StateDiff, *args.From, args.Value.ToInt())
 }
@@ -158,7 +158,7 @@ func TestSwapBalance(t *testing.T) {
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x14627ea0e2B27b817DbfF94c3dA383bB73F8C30b","gas":"0x5208","gasPrice":"0x0","value":"0x2"},["trace", "stateDiff"]],
 	[{"from":"0x14627ea0e2B27b817DbfF94c3dA383bB73F8C30b","to":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x5208","gasPrice":"0x0","value":"0x1"},["trace", "stateDiff"]]
 ]
-`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	if err != nil {
 		t.Errorf("calling CallMany: %v", err)
 	}
@@ -238,11 +238,11 @@ func TestCallManyMixedTraceTypesKeepSequentialState(t *testing.T) {
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x14627ea0e2B27b817DbfF94c3dA383bB73F8C30b","gas":"0x5208","gasPrice":"0x0","value":"0x2"},[%s]],
 	[{"from":"0x14627ea0e2B27b817DbfF94c3dA383bB73F8C30b","to":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x5208","gasPrice":"0x0","value":"0x1"},["stateDiff"]]
 ]`
-	control, err := api.CallMany(context.Background(), json.RawMessage(fmt.Sprintf(swap, `"trace", "stateDiff"`)), parent, nil)
+	control, err := api.CallMany(context.Background(), json.RawMessage(fmt.Sprintf(swap, `"trace", "stateDiff"`)), parent, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, control, 2)
 
-	mixed, err := api.CallMany(context.Background(), json.RawMessage(fmt.Sprintf(swap, `"trace"`)), parent, nil)
+	mixed, err := api.CallMany(context.Background(), json.RawMessage(fmt.Sprintf(swap, `"trace"`)), parent, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, mixed, 2)
 
@@ -261,7 +261,7 @@ func TestCallManyTraceOnlyKeepsSequentialState(t *testing.T) {
 
 	// Init code deploys runtime code that returns 42.
 	const deploy = `[{"from":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x30000","gasPrice":"0x0","data":"0x600a600c600039600a6000f3602a60005260206000f3"},["trace"]]`
-	deployRes, err := api.CallMany(context.Background(), json.RawMessage("["+deploy+"]"), parent, nil)
+	deployRes, err := api.CallMany(context.Background(), json.RawMessage("["+deploy+"]"), parent, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, deployRes, 1)
 	created, ok := deployRes[0].Trace[0].Result.(*CreateTraceResult)
@@ -272,7 +272,7 @@ func TestCallManyTraceOnlyKeepsSequentialState(t *testing.T) {
 	%s,
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"%s","gas":"0x30000","gasPrice":"0x0"},["trace"]]
 ]`, deploy, created.Address)
-	results, err := api.CallMany(context.Background(), json.RawMessage(pair), parent, nil)
+	results, err := api.CallMany(context.Background(), json.RawMessage(pair), parent, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 	invoked, ok := results[1].Trace[0].Result.(*TraceResult)
@@ -296,7 +296,7 @@ func TestCallManyStateOverridesApplyToEveryCall(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(target): {Code: &returns42},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 3)
 	for i, result := range results {
@@ -317,7 +317,7 @@ func TestCallManyStateDiffBaselineIncludesStateOverrides(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(bankAddr): {Balance: &overriddenBalance},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 
@@ -354,7 +354,7 @@ func TestCallManyStorageOverrideAppliesToEveryCall(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(target): {State: &map[common.Hash]common.Hash{}},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 	for i, result := range results {
@@ -393,7 +393,7 @@ func TestCallManyStateOverrideGasDoesNotDependOnTraceType(t *testing.T) {
 			StateOverrides: &ethapi.StateOverrides{
 				accounts.InternAddress(target): {State: &map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x07")}},
 			},
-		})
+		}, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		return results[0].Output.String()
@@ -414,7 +414,7 @@ func TestCallManyMovedPrecompileAppliesToEveryCall(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(identity): {MovePrecompileTo: &moveTo},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 	for i, result := range results {
@@ -438,7 +438,7 @@ func TestCorrectStateDiff(t *testing.T) {
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x14627ea0e2B27b817DbfF94c3dA383bB73F8C30b","gas":"0x5208","gasPrice":"0x0","value":"0x2"},["trace", "stateDiff"]],
 	[{"from":"0x14627ea0e2B27b817DbfF94c3dA383bB73F8C30b","to":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x5208","gasPrice":"0x0","value":"0x1"},["trace", "stateDiff"]]
 ]
-`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	if err != nil {
 		t.Errorf("calling CallMany: %v", err)
 	}
@@ -716,11 +716,11 @@ func TestTraceCallUnknownBlockIsResourceNotFound(t *testing.T) {
 		"hash":   rpc.BlockNumberOrHashWithHash(common.Hash{0xff}, false),
 	} {
 		t.Run("trace_call by "+name, func(t *testing.T) {
-			_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &block, nil)
+			_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &block, nil, nil)
 			requireResourceNotFound(t, err, "block not found")
 		})
 		t.Run("trace_callMany by "+name, func(t *testing.T) {
-			_, err := api.CallMany(m.Ctx, calls, &block, nil)
+			_, err := api.CallMany(m.Ctx, calls, &block, nil, nil)
 			requireResourceNotFound(t, err, "block not found")
 		})
 	}
@@ -734,21 +734,21 @@ func TestTraceNonCanonicalHash(t *testing.T) {
 
 	required := rpc.BlockNumberOrHashWithHash(orphaned, true)
 	t.Run("trace_call requireCanonical", func(t *testing.T) {
-		_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &required, nil)
+		_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &required, nil, nil)
 		requireResourceNotFound(t, err, "is not currently canonical")
 	})
 	t.Run("trace_callMany requireCanonical", func(t *testing.T) {
-		_, err := api.CallMany(m.Ctx, calls, &required, nil)
+		_, err := api.CallMany(m.Ctx, calls, &required, nil, nil)
 		requireResourceNotFound(t, err, "is not currently canonical")
 	})
 
 	selected := rpc.BlockNumberOrHashWithHash(orphaned, false)
 	t.Run("trace_call", func(t *testing.T) {
-		_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &selected, nil)
+		_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &selected, nil, nil)
 		requireStateUnavailable(t, err)
 	})
 	t.Run("trace_callMany", func(t *testing.T) {
-		_, err := api.CallMany(m.Ctx, calls, &selected, nil)
+		_, err := api.CallMany(m.Ctx, calls, &selected, nil, nil)
 		requireStateUnavailable(t, err)
 	})
 	t.Run("trace_replayBlockTransactions", func(t *testing.T) {
@@ -787,11 +787,11 @@ func TestTraceUnavailableTagIsResourceNotFound(t *testing.T) {
 			requireResourceNotFound(t, err, "not available")
 		})
 		t.Run(tag.String()+" trace_call", func(t *testing.T) {
-			_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &block, nil)
+			_, err := api.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &block, nil, nil)
 			requireResourceNotFound(t, err, "not available")
 		})
 		t.Run(tag.String()+" trace_callMany", func(t *testing.T) {
-			_, err := api.CallMany(m.Ctx, calls, &block, nil)
+			_, err := api.CallMany(m.Ctx, calls, &block, nil, nil)
 			requireResourceNotFound(t, err, "not available")
 		})
 		for name, req := range map[string]TraceFilterRequest{"fromBlock": {FromBlock: &tag}, "toBlock": {ToBlock: &tag}} {
@@ -842,7 +842,7 @@ func TestParityTraceGasUsageAcrossRPCPaths(t *testing.T) {
 		callTrace, err := api.Call(m.Ctx, TraceCallParam{
 			From: call.From, To: call.To, Gas: call.Gas, GasPrice: call.GasPrice,
 			Nonce: call.Nonce, Data: call.Data,
-		}, []string{TraceTypeTrace}, &parent, callConfig)
+		}, []string{TraceTypeTrace}, &parent, callConfig, nil)
 		require.NoError(t, err)
 		require.Len(t, callTrace.Trace, 1)
 		require.Equal(t, result, callTrace.Trace[0].Result, "call %d", i)
@@ -860,7 +860,7 @@ func TestParityTraceGasUsageAcrossRPCPaths(t *testing.T) {
 			}
 			encoded, err := json.Marshal(manyCalls)
 			require.NoError(t, err)
-			manyTraces, err := api.CallMany(m.Ctx, encoded, &parent, nil)
+			manyTraces, err := api.CallMany(m.Ctx, encoded, &parent, nil, nil)
 			require.NoError(t, err)
 			require.Len(t, manyTraces, len(calls))
 			for i, trace := range blockTraces {
@@ -1005,11 +1005,11 @@ func TestUnknownTraceTypeIsInvalidParams(t *testing.T) {
 	unknown := []string{TraceTypeTrace, "bogus"}
 
 	t.Run("trace_call", func(t *testing.T) {
-		_, err := api.Call(ctx, TraceCallParam{}, unknown, &latest, nil)
+		_, err := api.Call(ctx, TraceCallParam{}, unknown, &latest, nil, nil)
 		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 	})
 	t.Run("trace_callMany", func(t *testing.T) {
-		_, err := api.CallMany(ctx, json.RawMessage(`[[{}, ["trace", "bogus"]]]`), &latest, nil)
+		_, err := api.CallMany(ctx, json.RawMessage(`[[{}, ["trace", "bogus"]]]`), &latest, nil, nil)
 		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 	})
 	t.Run("trace_replayBlockTransactions", func(t *testing.T) {
@@ -1341,7 +1341,7 @@ func TestTraceCallRejectsCustomTracer(t *testing.T) {
 
 	tracer := "callTracer"
 	latest := rpc.LatestBlockNumber
-	_, err := api.Call(context.Background(), TraceCallParam{}, []string{TraceTypeTrace}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{Tracer: &tracer})
+	_, err := api.Call(context.Background(), TraceCallParam{}, []string{TraceTypeTrace}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{Tracer: &tracer}, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "trace_*")
 	require.Contains(t, err.Error(), "debug_*")
@@ -1382,7 +1382,7 @@ func TestTraceCallBlockOverridesBaseFeeAffectsGasPrice(t *testing.T) {
 		BlockOverrides: &ethapi.BlockOverrides{
 			BaseFeePerGas: (*hexutil.U256)(uint256.NewInt(10)),
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 	// effective gas price = BaseFeePerGas(10) + MaxPriorityFeePerGas(2) = 12 = 0xc
 	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000000c", result.Output.String())
@@ -1405,7 +1405,7 @@ func TestTraceCallStateDiffBaselineIncludesStateOverrides(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(bankAddr): {Balance: &overriddenBalance},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	sender := result.StateDiff[accounts.InternAddress(bankAddr)]
@@ -1430,7 +1430,7 @@ func TestTraceCallStateDiffIgnoresOverriddenCode(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(recipient): {Code: &overriddenCode},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	recipientDiff := result.StateDiff[accounts.InternAddress(recipient)]
@@ -1458,7 +1458,7 @@ func TestTraceCallStateDiffStorageBaselineIncludesStateOverrides(t *testing.T) {
 				StateDiff: &map[common.Hash]common.Hash{slot: overriddenSlot},
 			},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	targetDiff := result.StateDiff[accounts.InternAddress(target)]
@@ -1487,7 +1487,7 @@ func TestTraceCallStateDiffOmitsUntouchedOverriddenAccount(t *testing.T) {
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(untouched): {Balance: &untouchedBalance},
 		},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.NotContains(t, result.StateDiff, accounts.InternAddress(untouched))
 }
@@ -1555,7 +1555,7 @@ func TestTraceCallVmTraceSubs(t *testing.T) {
 			overrides := ethapi.StateOverrides{accounts.InternAddress(target): {Code: &code, Nonce: &tc.nonce}}
 			maps.Copy(overrides, tc.extra)
 			result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target},
-				[]string{TraceTypeTrace, TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides})
+				[]string{TraceTypeTrace, TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 			require.NoError(t, err)
 			require.Len(t, result.Trace, 2)
 			require.Equal(t, tc.frame, result.Trace[1].Type)
@@ -1589,7 +1589,7 @@ func TestTraceCallVmTraceOperationMembers(t *testing.T) {
 		accounts.InternAddress(child):  {Code: &childCode},
 	}
 	result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target},
-		[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides})
+		[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 	require.NoError(t, err)
 	encoded, err := json.Marshal(result.VmTrace)
 	require.NoError(t, err)
@@ -1654,7 +1654,7 @@ func TestTraceCallRevertedFrames(t *testing.T) {
 				accounts.InternAddress(callee): {Code: &calleeCode},
 			}
 			result, err := api.Call(context.Background(), tc.args, []string{TraceTypeTrace}, nil,
-				&TraceCallConfig{StateOverrides: &overrides})
+				&TraceCallConfig{StateOverrides: &overrides}, nil)
 			require.NoError(t, err)
 			require.Len(t, result.Trace, tc.frame+1)
 			frame := result.Trace[tc.frame]
@@ -1763,7 +1763,7 @@ func TestTraceCallFailureLabels(t *testing.T) {
 			}
 			maps.Copy(overrides, tc.extra)
 			result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target, Gas: new(hexutil.Uint64(1_000_000))},
-				[]string{TraceTypeTrace}, nil, &TraceCallConfig{StateOverrides: &overrides})
+				[]string{TraceTypeTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 			require.NoError(t, err)
 			require.Len(t, result.Trace, 2)
 			require.Equal(t, tc.error, result.Trace[1].Error)
@@ -1940,7 +1940,7 @@ func TestTraceCallVmTraceExecutedOps(t *testing.T) {
 				overrides[accounts.InternAddress(child)] = ethapi.Account{Code: &childCode}
 			}
 			result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target},
-				[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides})
+				[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, vmTraceSteps(result.VmTrace))
 		})
@@ -1951,7 +1951,7 @@ func TestTraceCallVmTraceExecutedOps(t *testing.T) {
 		code := hexutil.Bytes{byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.JUMP)}
 		overrides := ethapi.StateOverrides{accounts.InternAddress(target): {Code: &code}}
 		result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target},
-			[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides})
+			[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 		require.NoError(t, err)
 		steps := vmTraceSteps(result.VmTrace)
 		require.Len(t, steps, 1023*4+2)
@@ -1978,7 +1978,7 @@ func TestTraceCallVmTraceImmediateOpsHalt(t *testing.T) {
 				code := hexutil.Bytes{byte(op), tc.immediate}
 				overrides := ethapi.StateOverrides{accounts.InternAddress(target): {Code: &code}}
 				result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target},
-					[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides})
+					[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 				require.NoError(t, err)
 				require.Equal(t, []string{"0 " + op.String() + " halted"}, vmTraceSteps(result.VmTrace))
 			})
@@ -2026,7 +2026,7 @@ func TestTraceCallInputField(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal([]byte(call), &args))
 
-			result, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, traceConfig)
+			result, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, traceConfig, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.output, result.Output.String())
 		})
@@ -2040,7 +2040,7 @@ func TestCallManyInputField(t *testing.T) {
 
 	// Init code deploys runtime code that returns 42.
 	const deploy = `[[{"from":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x30000","gasPrice":"0x0","input":"0x600a600c600039600a6000f3602a60005260206000f3"},["trace"]]]`
-	results, err := api.CallMany(context.Background(), json.RawMessage(deploy), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+	results, err := api.CallMany(context.Background(), json.RawMessage(deploy), &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	created, ok := results[0].Trace[0].Result.(*CreateTraceResult)
@@ -2311,7 +2311,7 @@ func TestCallManyBlockOverridesBaseFeeAffectsGasPrice(t *testing.T) {
 	calls := fmt.Sprintf(`[[{"from":%q,"to":%q,"gas":"0x186a0","maxFeePerGas":"0x77359400","maxPriorityFeePerGas":"0x2"},["trace"]]]`,
 		c.bankAddress.Hex(), contractAddr.Hex())
 
-	results, err := api.CallMany(context.Background(), json.RawMessage(calls), nil, (*TraceCallConfig)(traceConfigWithBaseFeeOverride(uint256.NewInt(10))))
+	results, err := api.CallMany(context.Background(), json.RawMessage(calls), nil, (*TraceCallConfig)(traceConfigWithBaseFeeOverride(uint256.NewInt(10))), nil)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	// effective gas price = BaseFeePerGas(10) + MaxPriorityFeePerGas(2) = 12 = 0xc
@@ -2389,7 +2389,7 @@ func TestCallManyBlockOverridesOtherFieldsAffectOpcodes(t *testing.T) {
 			calls := fmt.Sprintf(`[[{"from":%q,"to":%q},["trace"]]]`, c.bankAddress.Hex(), contractAddr.Hex())
 			results, err := api.CallMany(context.Background(), json.RawMessage(calls), nil, &TraceCallConfig{
 				BlockOverrides: tc.override,
-			})
+			}, nil)
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			require.Equal(t, hexutil.Bytes(tc.expected).String(), results[0].Output.String())
@@ -2574,7 +2574,7 @@ func TestTraceCallKeepsTraceEmptyWhenNotRequested(t *testing.T) {
 		{TraceTypeVmTrace, TraceTypeStateDiff},
 	} {
 		t.Run(strings.Join(traceTypes, "+"), func(t *testing.T) {
-			result, err := api.Call(context.Background(), traceCallValueTransfer(), traceTypes, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+			result, err := api.Call(context.Background(), traceCallValueTransfer(), traceTypes, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Empty(t, result.Trace)
@@ -2592,7 +2592,7 @@ func TestTraceCallPopulatesTraceWhenRequested(t *testing.T) {
 	api := newTraceApiForTest(m)
 	latest := rpc.LatestBlockNumber
 
-	result, err := api.Call(context.Background(), traceCallValueTransfer(), []string{TraceTypeTrace}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+	result, err := api.Call(context.Background(), traceCallValueTransfer(), []string{TraceTypeTrace}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotEmpty(t, result.Trace)
@@ -2605,7 +2605,7 @@ func TestTraceCallWithoutTraceTypes(t *testing.T) {
 	api := newTraceApiForTest(m)
 	latest := rpc.LatestBlockNumber
 
-	result, err := api.Call(context.Background(), traceCallValueTransfer(), []string{}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil)
+	result, err := api.Call(context.Background(), traceCallValueTransfer(), []string{}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Empty(t, result.Trace)
@@ -2637,14 +2637,14 @@ func TestTraceCallRejectsOtherChainID(t *testing.T) {
 		t.Run("trace_call/"+name, func(t *testing.T) {
 			var args TraceCallParam
 			require.NoError(t, json.Unmarshal([]byte(other), &args))
-			result, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, block, nil)
+			result, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, block, nil, nil)
 			requireRejected(t, err)
 			require.Nil(t, result)
 		})
 
 		t.Run("trace_callMany/"+name, func(t *testing.T) {
 			bundle := json.RawMessage("[[" + own + `,["trace"]],[` + other + `,["trace"]]]`)
-			result, err := api.CallMany(context.Background(), bundle, block, nil)
+			result, err := api.CallMany(context.Background(), bundle, block, nil, nil)
 			requireRejected(t, err)
 			require.ErrorContains(t, err, "call 1:")
 			require.Nil(t, result)
@@ -2672,9 +2672,85 @@ func TestTraceCallRejectsCustomTracerWithoutTraceType(t *testing.T) {
 	latest := rpc.LatestBlockNumber
 
 	tracer := "callTracer"
-	_, err := api.Call(context.Background(), traceCallValueTransfer(), []string{TraceTypeStateDiff}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{Tracer: &tracer})
+	_, err := api.Call(context.Background(), traceCallValueTransfer(), []string{TraceTypeStateDiff}, &rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{Tracer: &tracer}, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "does not support custom tracers")
+}
+
+func TestTraceCallManyRejectsCustomTracerWithoutTraceType(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	latest := rpc.LatestBlockNumber
+
+	tracer := "callTracer"
+	_, err := api.CallMany(context.Background(), json.RawMessage(`
+[
+	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e","value":"0x1"},["stateDiff"]]
+]
+`), &rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{Tracer: &tracer}, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "does not support custom tracers")
+}
+
+func TestReplayRejectsCustomTracerWithoutTraceType(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	var block *types.Block
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) (err error) {
+		block, err = m.BlockReader.BlockByNumber(m.Ctx, tx, 6)
+		return err
+	}))
+	tracer := "callTracer"
+	traceConfig := &config.TraceConfig{Tracer: &tracer}
+
+	t.Run("trace_replayTransaction", func(t *testing.T) {
+		_, err := api.ReplayTransaction(m.Ctx, block.Transactions()[5].Hash(), []string{TraceTypeStateDiff}, traceConfig)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not support custom tracers")
+	})
+	t.Run("trace_replayBlockTransactions", func(t *testing.T) {
+		_, err := api.ReplayBlockTransactions(m.Ctx, rpc.BlockNumberOrHashWithNumber(6), []string{TraceTypeStateDiff}, traceConfig)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "does not support custom tracers")
+	})
+}
+
+func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
+	preCancun := chain.TestChainOsakaConfig.Copy()
+	preCancun.CancunTime = nil
+	preCancun.PragueTime = nil
+	preCancun.OsakaTime = nil
+	m, _, bankAddr := fundedBankGenesis(t, preCancun)
+	api := newTraceApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	recipient := common.HexToAddress("0x3333333333333333333333333333333333333333")
+
+	requireInvalidParams := func(t *testing.T, err error) {
+		t.Helper()
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+		require.ErrorContains(t, err, types.ErrBlobTxnEmptyBlobs.Error())
+	}
+
+	t.Run("trace_call before Cancun", func(t *testing.T) {
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, BlobVersionedHashes: []common.Hash{}}, []string{TraceTypeTrace}, &latest, nil, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_callMany before Cancun", func(t *testing.T) {
+		calls := fmt.Sprintf(`[[{"from":%q,"to":%q,"blobVersionedHashes":[]},["trace"]]]`, bankAddr, recipient)
+		_, err := api.CallMany(m.Ctx, json.RawMessage(calls), &latest, nil, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_call with maxFeePerBlobGas and no blob hashes", func(t *testing.T) {
+		blobFeeCap := hexutil.U256(*uint256.NewInt(1))
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, MaxFeePerBlobGas: &blobFeeCap}, []string{TraceTypeTrace}, &latest, nil, nil)
+		requireInvalidParams(t, err)
+	})
+	t.Run("trace_call without to from Cancun on", func(t *testing.T) {
+		m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+		api := newTraceApiForTest(m)
+		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, BlobVersionedHashes: []common.Hash{}}, []string{TraceTypeTrace}, &latest, nil, nil)
+		requireInvalidParams(t, err)
+	})
 }
 
 func TestReplayTransactionInvalidType(t *testing.T) {
@@ -2711,7 +2787,7 @@ func TestCallManyHistoricalParentPinsStateBoundary(t *testing.T) {
 	[{"from":"0x71562b71999873db5b286df957af199ec94617f7","to":"0x0100000000000000000000000000000000000000","gas":"0x5208","gasPrice":"0x0","value":"0x1"},["stateDiff"]]
 ]`
 
-	results, err := api.CallMany(context.Background(), json.RawMessage(bundle), parent, nil)
+	results, err := api.CallMany(context.Background(), json.RawMessage(bundle), parent, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 
@@ -3060,7 +3136,7 @@ func TestTraceCallFields(t *testing.T) {
 		t.Helper()
 		var args TraceCallParam
 		require.NoError(t, json.Unmarshal([]byte(call), &args))
-		res, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil)
+		res, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil, nil)
 		require.NoError(t, err)
 		return res
 	}
@@ -3070,7 +3146,7 @@ func TestTraceCallFields(t *testing.T) {
 		for i, call := range calls {
 			items[i] = "[" + call + `,["trace"]]`
 		}
-		res, err := api.CallMany(context.Background(), json.RawMessage("["+strings.Join(items, ",")+"]"), nil, nil)
+		res, err := api.CallMany(context.Background(), json.RawMessage("["+strings.Join(items, ",")+"]"), nil, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, res, len(calls))
 		return res
@@ -3106,11 +3182,11 @@ func TestTraceCallFields(t *testing.T) {
 	t.Run("maxFeePerBlobGas without blobVersionedHashes", func(t *testing.T) {
 		var args TraceCallParam
 		require.NoError(t, json.Unmarshal([]byte(callObject(blobHashReader, `,"maxFeePerBlobGas":"0x77359400"`)), &args))
-		_, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil)
-		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
+		_, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil, nil)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 
-		_, err = api.CallMany(context.Background(), json.RawMessage(`[[`+callObject(blobHashReader, `,"maxFeePerBlobGas":"0x0"`)+`,["trace"]]]`), nil, nil)
-		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
+		_, err = api.CallMany(context.Background(), json.RawMessage(`[[`+callObject(blobHashReader, `,"maxFeePerBlobGas":"0x0"`)+`,["trace"]]]`), nil, nil, nil)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 	})
 
 	// As in eth_call, the nonce is not checked against the state, and the chain's own chainId
@@ -3379,7 +3455,7 @@ func TestTraceCallFeeEnvironmentMatchesEthCall(t *testing.T) {
 		t.Helper()
 		var args TraceCallParam
 		require.NoError(t, json.Unmarshal([]byte(call), &args))
-		return traceAPI.Call(context.Background(), args, []string{TraceTypeStateDiff}, nil, nil)
+		return traceAPI.Call(context.Background(), args, []string{TraceTypeStateDiff}, nil, nil, nil)
 	}
 	ethCall := func(t *testing.T, call string) (hexutil.Bytes, error) {
 		t.Helper()
@@ -3524,7 +3600,7 @@ func TestTraceCallPreLondonFeesMatchEthCall(t *testing.T) {
 
 	var traceArgs TraceCallParam
 	require.NoError(t, json.Unmarshal([]byte(call), &traceArgs))
-	_, err = c.traceAPI().Call(context.Background(), traceArgs, []string{TraceTypeStateDiff}, nil, nil)
+	_, err = c.traceAPI().Call(context.Background(), traceArgs, []string{TraceTypeStateDiff}, nil, nil, nil)
 	require.ErrorIs(t, err, types.ErrDynamicFeePreLondon)
 }
 
@@ -3542,7 +3618,7 @@ func TestTraceCallManyChargesEachCall(t *testing.T) {
 	callMany := func(t *testing.T, secondTraceType string) []*TraceCallResult {
 		t.Helper()
 		bundle := fmt.Sprintf(`[[%s,["stateDiff"]],[%s,[%q]],[%s,["stateDiff"]],[%s,["stateDiff"]]]`, free, priced, secondTraceType, priced, free)
-		results, err := api.CallMany(context.Background(), json.RawMessage(bundle), nil, nil)
+		results, err := api.CallMany(context.Background(), json.RawMessage(bundle), nil, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 4)
 		return results
@@ -3588,7 +3664,7 @@ func TestTraceCallManyChargesEachCall(t *testing.T) {
 
 	// A call priced below the base fee fails the bundle with eth_simulateV1's code.
 	belowBase := c.call(c.bankAddress, `,"gasPrice":"0x1"`)
-	rejected, err := api.CallMany(context.Background(), json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]]]`, free, belowBase)), nil, nil)
+	rejected, err := api.CallMany(context.Background(), json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]]]`, free, belowBase)), nil, nil, nil)
 	require.Nil(t, rejected)
 	requireErrorCode(t, err, rpc.ErrCodeBaseFeeTooLow)
 	require.ErrorIs(t, err, protocol.ErrFeeCapTooLow)
@@ -3606,7 +3682,7 @@ func TestTraceCallManyZeroesBlobBaseFeePerCall(t *testing.T) {
 	noBlobs := c.call(c.bankAddress, "")
 	pricedBlobs := c.call(c.bankAddress, fmt.Sprintf(`,"gasPrice":%q,"maxFeePerBlobGas":"0x3b9aca00",%s`, hexutil.EncodeBig(price), blobHash))
 	bundle := fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]],[%s,["trace"]]]`, unpricedBlobs, noBlobs, pricedBlobs)
-	results, err := c.traceAPI().CallMany(context.Background(), json.RawMessage(bundle), nil, nil)
+	results, err := c.traceAPI().CallMany(context.Background(), json.RawMessage(bundle), nil, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 3)
 
@@ -3615,7 +3691,7 @@ func TestTraceCallManyZeroesBlobBaseFeePerCall(t *testing.T) {
 	require.Positive(t, readFeeProbe(t, results[2].Output).blobBaseFee.Sign(), "priced blobs keep the block's BLOBBASEFEE")
 }
 
-func TestTraceCallStateOverrideForms(t *testing.T) {
+func TestTraceCallOverrideForms(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
 	server := rpc.NewServer(50, false, false, true, log.New(), 100)
 	require.NoError(t, server.RegisterName("trace", newTraceApiForTest(m)))
@@ -3624,36 +3700,67 @@ func TestTraceCallStateOverrideForms(t *testing.T) {
 
 	const target = "0x00000000000000000000000000000000cafe0001"
 	stateMap := map[string]any{target: map[string]any{"code": hexutil.Bytes(returningByte(42))}}
-	const wantOutput = "0x000000000000000000000000000000000000000000000000000000000000002a"
+	const want42 = "0x000000000000000000000000000000000000000000000000000000000000002a"
 	call := map[string]any{"from": bankAddr.Hex(), "to": target, "gas": "0x10000"}
+
+	const numberTarget = "0x00000000000000000000000000000000cafe0002"
+	returningNumber := runtimeReturningOpcode(byte(vm.NUMBER))
+	numberStateMap := map[string]any{numberTarget: map[string]any{"code": hexutil.Bytes(returningNumber)}}
+	blockOverrides := map[string]any{"number": "0x3e7"}
+	const wantNumber = "0x00000000000000000000000000000000000000000000000000000000000003e7"
+	numberCall := map[string]any{"from": bankAddr.Hex(), "to": numberTarget, "gas": "0x10000"}
+	// Without state overrides, the init code of a creation returns NUMBER as the call output.
+	numberCreate := map[string]any{"from": bankAddr.Hex(), "gas": "0x10000", "data": hexutil.Bytes(returningNumber)}
+
 	traceTypes := []string{TraceTypeTrace}
 
 	for _, tc := range []struct {
-		name      string
-		overrides any
+		name           string
+		call           any
+		overrides      any
+		blockOverrides any
+		want           string
 	}{
-		{name: "positional state map", overrides: stateMap},
-		{name: "configuration wrapper", overrides: map[string]any{"stateOverrides": stateMap}},
+		{name: "positional state map", call: call, overrides: stateMap, want: want42},
+		{name: "configuration wrapper", call: call, overrides: map[string]any{"stateOverrides": stateMap}, want: want42},
+		{name: "positional block overrides with positional state map", call: numberCall, overrides: numberStateMap, blockOverrides: blockOverrides, want: wantNumber},
+		{name: "positional block overrides with configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap}, blockOverrides: blockOverrides, want: wantNumber},
+		{name: "positional block overrides without state overrides", call: numberCreate, blockOverrides: blockOverrides, want: wantNumber},
+		{name: "block overrides in the configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap, "blockOverrides": blockOverrides}, want: wantNumber},
 	} {
 		t.Run("trace_call "+tc.name, func(t *testing.T) {
 			var result TraceCallResult
-			require.NoError(t, client.CallContext(t.Context(), &result, "trace_call", call, traceTypes, "latest", tc.overrides))
-			require.Equal(t, wantOutput, result.Output.String())
+			require.NoError(t, client.CallContext(t.Context(), &result, "trace_call", tc.call, traceTypes, "latest", tc.overrides, tc.blockOverrides))
+			require.Equal(t, tc.want, result.Output.String())
 		})
 		t.Run("trace_callMany "+tc.name, func(t *testing.T) {
 			var results []TraceCallResult
-			calls := []any{[]any{call, traceTypes}}
-			require.NoError(t, client.CallContext(t.Context(), &results, "trace_callMany", calls, "latest", tc.overrides))
+			calls := []any{[]any{tc.call, traceTypes}}
+			require.NoError(t, client.CallContext(t.Context(), &results, "trace_callMany", calls, "latest", tc.overrides, tc.blockOverrides))
 			require.Len(t, results, 1)
-			require.Equal(t, wantOutput, results[0].Output.String())
+			require.Equal(t, tc.want, results[0].Output.String())
 		})
 	}
 
-	t.Run("addresses mixed with configuration fields", func(t *testing.T) {
-		mixed := map[string]any{target: stateMap[target], "stateOverrides": stateMap}
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", mixed), -32602)
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", mixed), -32602)
-	})
+	for _, tc := range []struct {
+		name           string
+		overrides      any
+		blockOverrides any
+		wantErr        string
+	}{
+		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}, wantErr: "mixes account addresses"},
+		{name: "block overrides in both the wrapper and the positional parameter", overrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: blockOverrides, wantErr: "block overrides given both"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, err := range []error{
+				client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", tc.overrides, tc.blockOverrides),
+				client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", tc.overrides, tc.blockOverrides),
+			} {
+				requireErrorCode(t, err, -32602)
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {

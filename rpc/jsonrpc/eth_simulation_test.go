@@ -1199,6 +1199,50 @@ func TestSimulateV1IgnoresLoneBlobFeeCap(t *testing.T) {
 	}
 }
 
+func TestSimulateV1RejectsBlobHashesWithAuthorizationList(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	to := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	gas := hexutil.Uint64(100_000)
+	authorizations := []types.JsonAuthorization{testJsonAuthorization(to)}
+	blobHashes := []common.Hash{{0x01}}
+
+	for _, tc := range []struct {
+		name           string
+		authorizations []types.JsonAuthorization
+		blobHashes     []common.Hash
+		wantErr        bool
+	}{
+		{name: "authorization list", authorizations: authorizations},
+		{name: "blob hashes", blobHashes: blobHashes},
+		{name: "both lists", authorizations: authorizations, blobHashes: blobHashes, wantErr: true},
+		{name: "empty blob hashes and authorization list", authorizations: authorizations, blobHashes: []common.Hash{}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{{
+					From:                &bankAddr,
+					To:                  &to,
+					Gas:                 &gas,
+					AuthorizationList:   tc.authorizations,
+					BlobVersionedHashes: tc.blobHashes,
+				}}}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				require.Len(t, result, 1)
+				require.Len(t, result[0].Calls, 1)
+				require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(result[0].Calls[0].Status))
+				return
+			}
+			var rpcErr *rpc.CustomError
+			require.ErrorAs(t, err, &rpcErr)
+			assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.Code)
+			assert.Equal(t, "both blobVersionedHashes and authorizationList specified", rpcErr.Message)
+		})
+	}
+}
+
 // A base fee override must reach the BASEFEE opcode in non-validation mode too,
 // where the call carries no gas price of its own.
 func TestSimulateV1BaseFeeOverrideReachesEVM(t *testing.T) {
