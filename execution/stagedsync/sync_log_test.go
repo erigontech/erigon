@@ -1,34 +1,15 @@
 package stagedsync
 
 import (
-	"context"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
-
-type msgRecorder struct{ records []*log.Record }
-
-func (h *msgRecorder) Log(r *log.Record) error               { h.records = append(h.records, r); return nil }
-func (h *msgRecorder) Enabled(context.Context, log.Lvl) bool { return true }
-
-func (h *msgRecorder) levelsOf(msg string) []log.Lvl {
-	var lvls []log.Lvl
-	for _, r := range h.records {
-		if strings.Contains(r.Msg, msg) {
-			lvls = append(lvls, r.Lvl)
-		}
-	}
-	return lvls
-}
 
 var forkValidationLevels = []struct {
 	mode stages.Mode
@@ -37,7 +18,7 @@ var forkValidationLevels = []struct {
 
 func TestUnwindToLogIsTraceDuringForkValidation(t *testing.T) {
 	for _, tc := range forkValidationLevels {
-		rec := &msgRecorder{}
+		rec := &levelRecorder{}
 		logger := log.New()
 		logger.SetHandler(rec)
 		s := New(ethconfig.Defaults.Sync, nil, nil, nil, logger, tc.mode)
@@ -48,23 +29,37 @@ func TestUnwindToLogIsTraceDuringForkValidation(t *testing.T) {
 	}
 }
 
+func TestUnwindToCapturesNoStackWhenItsLevelIsFiltered(t *testing.T) {
+	logger := log.New()
+	logger.SetHandler(log.LvlFilterHandler(log.LvlDebug, log.DiscardHandler()))
+	s := New(ethconfig.Defaults.Sync, nil, nil, nil, logger, stages.ModeForkValidation)
+
+	allocs := testing.AllocsPerRun(10, func() { _ = s.UnwindTo(100, StagedUnwind, nil) })
+	require.LessOrEqual(t, allocs, 1.0)
+}
+
 func TestStageDoneLogIsTraceDuringForkValidation(t *testing.T) {
 	for _, tc := range forkValidationLevels {
-		rec := &msgRecorder{}
+		rec := &levelRecorder{}
 		logger := log.New()
 		logger.SetHandler(rec)
-		stage := &Stage{
-			ID: stages.Headers,
-			Forward: func(bool, *StageState, Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
-				return nil
-			},
-		}
-		s := New(ethconfig.Defaults.Sync, []*Stage{stage}, nil, nil, logger, tc.mode)
-		_, tx := temporaltest.NewTestTx(t)
+		s := New(ethconfig.Defaults.Sync, []*Stage{{ID: stages.Headers}}, nil, nil, logger, tc.mode)
 
-		_, err := s.Run(nil, tx, false, false)
-		require.NoError(t, err)
+		s.logRunStageDone(&StageState{ID: stages.Headers}, time.Now())
 
 		require.Equal(t, []log.Lvl{tc.want}, rec.levelsOf("] DONE"), "mode=%v", tc.mode)
+	}
+}
+
+func TestBranchPrefetchLogIsTraceDuringForkValidation(t *testing.T) {
+	for _, tc := range forkValidationLevels {
+		rec := &levelRecorder{}
+		logger := log.New()
+		logger.SetHandler(rec)
+		cc := &commitmentCalculator{logger: logger, done: make(chan struct{}), branchPrefetch: newPrefetchRecords(), isForkValidation: tc.mode == stages.ModeForkValidation}
+
+		cc.Stop()
+
+		require.Equal(t, []log.Lvl{tc.want}, rec.levelsOf("commitment branch prefetch"), "mode=%v", tc.mode)
 	}
 }

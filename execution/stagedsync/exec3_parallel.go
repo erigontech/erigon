@@ -428,6 +428,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
+	calculator.isForkValidation = pe.isForkValidation
 	calculator.Start(ctx)
 	defer calculator.Stop()
 
@@ -906,7 +907,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 func (pe *parallelExecutor) LogExecution() {
 	pe.progress.LogExecution(pe.rs.StateV3, pe)
-	pe.doms.PrintCacheStats()
+	pe.doms.PrintCacheStats(execLogLvl(pe.isForkValidation, log.LvlDebug))
 	pe.logDomainMetrics("domain reads")
 }
 

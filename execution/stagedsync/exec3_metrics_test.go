@@ -7,6 +7,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
 )
 
@@ -34,16 +38,16 @@ func TestProgressLogCompleteIsTraceDuringForkValidation(t *testing.T) {
 
 		p.LogComplete(state.NewStateV3(nil, false, logger), pe, 0)
 
-		require.Equal(t, []log.Lvl{tc.want}, rec.levels, "isForkValidation=%v", tc.isForkValidation)
+		require.Equal(t, []log.Lvl{tc.want}, rec.levelsOf(""), "isForkValidation=%v", tc.isForkValidation)
 	}
 }
 
 func TestProgressLogLeavesOutZeroDiagnostics(t *testing.T) {
-	rec := &msgRecorder{}
+	rec := &levelRecorder{}
 	logger := log.New()
 	logger.SetHandler(rec)
 	p := NewProgress(0, 0, 0, "test", logger)
-	extra := []any{"abort", "0", "tdur", time.Duration(0), "rd", "0,a=0,s=0,c=0", "invalid", "13", "buf", "0B/512.0MB"}
+	extra := []any{"abort", "0", "tdur", time.Duration(0), "rd", "0,a=0,s=0,c=0", "invalid", "13", "buf", "0B/0B"}
 
 	p.log("executed", " parallel", &txExecutor{}, nil, time.Second, 0, 0, 0, 0, 0, 0, 0, extra)
 
@@ -53,4 +57,31 @@ func TestProgressLogLeavesOutZeroDiagnostics(t *testing.T) {
 		keys = append(keys, rec.records[0].Ctx[i])
 	}
 	require.Equal(t, []any{"blk", "blks", "blk/s", "txs", "tx/s", "gas/s", "invalid", "buf", "alloc", "sys", "isForkValidation", "isApplyingBlocks"}, keys)
+}
+
+func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
+	_, tx := temporaltest.NewTestTx(t)
+	quiet := log.New()
+	quiet.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.DiscardHandler()))
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	for _, tc := range []struct {
+		isForkValidation bool
+		want             log.Lvl
+	}{{true, log.LvlTrace}, {false, log.LvlDebug}} {
+		rec := &levelRecorder{}
+		log.Root().SetHandler(rec)
+		doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
+		require.NoError(t, err)
+		defer doms.Close()
+		doms.BindStateCache(cache.NewDefaultStateCache())
+		pe := &parallelExecutor{txExecutor: txExecutor{
+			rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
+			progress: NewProgress(0, 0, 0, "test", quiet), isForkValidation: tc.isForkValidation,
+			taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
+		}}
+
+		pe.LogExecution()
+
+		require.Equal(t, []log.Lvl{tc.want, tc.want, tc.want}, rec.levelsOf(" stats"), "isForkValidation=%v", tc.isForkValidation)
+	}
 }
