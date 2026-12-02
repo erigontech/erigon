@@ -1899,7 +1899,7 @@ func TestShanghaiValidateTxn(t *testing.T) {
 			view, err := cache.View(ctx, tx)
 			asrt.NoError(err)
 			pool.blockGasLimit.Store(30_000_000)
-			reason, err := pool.validateOrdinaryTxn(txn, false, view, nil, pool.slotHolder(txn, nil), false)
+			reason, err := pool.validateOrdinaryTxn(txn, false, view, false)
 			asrt.NoError(err)
 
 			if reason != test.expected {
@@ -2039,7 +2039,7 @@ func TestSetCodeTxnValidationWithLargeAuthorizationValues(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	result, err := pool.validateOrdinaryTxn(txn, false, view, nil, pool.slotHolder(txn, nil), false)
+	result, err := pool.validateOrdinaryTxn(txn, false, view, false)
 	require.NoError(t, err)
 	assert.Equal(t, txpoolcfg.Success, result)
 }
@@ -2075,7 +2075,7 @@ func TestValidateTxReturnsSenderInfoError(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	reason, err := pool.validateOrdinaryTxn(txn, true, view, nil, pool.slotHolder(txn, nil), false)
+	reason, err := pool.validateOrdinaryTxn(txn, true, view, false)
 	require.Error(t, err)
 	require.Equal(t, txpoolcfg.ErrGetSenderInfo, reason)
 	require.ErrorContains(t, err, "validateTx: sender info")
@@ -4307,4 +4307,56 @@ func TestBlobNonceRetryNonceBounds(t *testing.T) {
 			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, reasons)
 		})
 	}
+}
+
+// An input that insertion rejects takes no slot from a later input of the same batch.
+func TestRemoteBatchInputRejectedAtInsertionTakesNoSlot(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.started.Store(true)
+	pool.cfg.AccountSlots = 1
+	bad := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	bad.IDHash[0] = 1
+	bad.AuthAndNonces = []AuthAndNonce{{authority: sender, nonce: 7}}
+	good := newTestSetCodeTxnSlot(1, 0, 1, 2, 100_000)
+	good.IDHash[0] = 2
+	good.AuthAndNonces = []AuthAndNonce{}
+	var slots TxnSlots
+	slots.Append(bad, sender[:], false)
+	slots.Append(good, sender[:], false)
+
+	pool.AddRemoteTxns(t.Context(), slots, nil, nil)
+	reasons, err := pool.processRemoteBatch(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.InvalidAuthorizationNonce, txpoolcfg.Success}, reasons)
+}
+
+// An earlier input that replaces the owner of an authority reservation frees it for a later input of the batch.
+func TestRemoteBatchInputUsesAuthorityFreedByEarlierInput(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	s1, s2 := common.Address{1}, common.Address{2}
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{}, 0, s1, s2), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.started.Store(true)
+
+	owner := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	owner.IDHash[0] = 1
+	owner.AuthAndNonces = []AuthAndNonce{{authority: s1, nonce: 0}}
+	var first TxnSlots
+	first.Append(owner, s2[:], false)
+	pool.AddRemoteTxns(ctx, first, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	bump := newTestSetCodeTxnSlot(0, 0, 10, 20, 100_000)
+	bump.IDHash[0] = 2
+	bump.AuthAndNonces = []AuthAndNonce{{authority: common.Address{3}, nonce: 0}}
+	plain := newTestTxnSlot(0, 0, 1, 2, 21_000)
+	plain.IDHash[0] = 3
+	var batch TxnSlots
+	batch.Append(bump, s2[:], false)
+	batch.Append(plain, s1[:], false)
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err = pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 }

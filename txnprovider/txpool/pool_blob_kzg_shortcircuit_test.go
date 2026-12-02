@@ -433,23 +433,37 @@ func TestRemoteBatchRejectedAtInsertionTakesNoBlobRoom(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow, txpoolcfg.Success}, reasons)
 }
 
-// The second txn has a bad proof: BlobSlotsOverflow, not UnmatchedBlobTxExt, shows it was cut before KZG.
-func TestPrepareTxnsCutsSenderBlobBatchBeforeKZG(t *testing.T) {
+// A penalty from the prepare pass holds in the validate pass: a later input must not refill an evicted nonce.
+func TestPreparePenaltyHoldsInValidatePass(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.AccountSlots = 4
 	sender := [20]byte{1}
-	var slots TxnSlots
-	for nonce := range uint64(2) {
-		s := makeBlobSlot(0xa0+byte(nonce), nonce == 1)
-		s.Nonce = nonce
-		s.Txn.(*types.BlobTx).Nonce = nonce
-		slots.Append(&s, sender[:], false)
+	var regular TxnSlots
+	for nonce := range uint64(4) {
+		txn := newTestTxnSlot(nonce, 0, 1, 2, 21_000)
+		txn.IDHash[0] = 0x50 + byte(nonce)
+		regular.Append(txn, sender[:], false)
 	}
-	pool.cfg.BlobSlots = uint64(len(slots.Txns[0].GetBlobHashes()))
+	pool.AddRemoteTxns(ctx, regular, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+	require.Equal(t, 4, pool.all.count(pool.senders.senderIDs[sender]))
 
-	reasons := prepareTxnReasons(t, pool, slots, nil)
-	assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NotSet, txpoolcfg.BlobSlotsOverflow}, reasons)
+	var batch TxnSlots
+	blob := makeBlobSlot(0xe0, false)
+	blob.Nonce = 4
+	blob.Txn.(*types.BlobTx).Nonce = 4
+	batch.Append(&blob, sender[:], false)
+	bump := newTestTxnSlot(3, 0, 10, 20, 21_000)
+	bump.IDHash[0] = 0xe1
+	batch.Append(bump, sender[:], false)
+
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer}, reasons)
 }
 
 func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
