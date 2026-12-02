@@ -127,20 +127,7 @@ func headSlotClock(cfg *clparams.BeaconChainConfig, syncedData *synced_data.Sync
 }
 
 func setupAggregateAndProofTest(t *testing.T) (AggregateAndProofService, *synced_data.SyncedDataManager, *mock_services.ForkChoiceStorageMock) {
-	ctx, cn := context.WithCancel(context.Background())
-	cn()
-	cfg := &clparams.MainnetBeaconConfig
-	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
-	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	p := pool.OperationsPool{}
-	p.AttestationsPool = pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")
-	verifierCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
-	go batchSignatureVerifier.Start()
-	clock := headSlotClock(cfg, syncedDataManager)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, aggregateTestNetworkConfig, p, true, batchSignatureVerifier)
-	return blockService, syncedDataManager, forkchoiceMock
+	return setupAggregateAndProofTestWithConfig(t, &clparams.MainnetBeaconConfig)
 }
 
 func TestAggregateAndProofServiceUnsynced(t *testing.T) {
