@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -38,11 +39,20 @@ import (
 )
 
 func TestCallTracerStateGas(t *testing.T) {
-	for _, name := range []string{"callTracer", "flatCallTracer"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		amsterdam bool
+	}{
+		{"callTracer", true},
+		{"flatCallTracer", true},
+		{"callTracer", false},
+		{"flatCallTracer", false},
+	} {
+		name := tc.name
+		t.Run(fmt.Sprintf("%s/amsterdam=%v", name, tc.amsterdam), func(t *testing.T) {
 			tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
 			require.NoError(t, err)
-			tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}},
+			tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: tc.amsterdam}},
 				types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
 			tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil,
 				mdgas.MdGas{Execution: 1000, State: 200}, uint256.Int{}, nil)
@@ -78,10 +88,13 @@ func TestCallTracerStateGas(t *testing.T) {
 			}
 			require.Len(t, frames, 4)
 			require.JSONEq(t, `"0x186a0"`, string(frames[0]["gas"]))
-			for i, want := range []string{`"0xc8"`, `"0x64"`, `"0x32"`} {
+			for i, want := range []string{`"0xc8"`, `"0x64"`, `"0x32"`, `"0x0"`} {
+				if !tc.amsterdam {
+					require.NotContains(t, frames[i], "stateGasReservoir")
+					continue
+				}
 				require.JSONEq(t, want, string(frames[i]["stateGasReservoir"]))
 			}
-			require.NotContains(t, frames[3], "stateGasReservoir")
 		})
 	}
 }
@@ -95,7 +108,7 @@ func TestFlatCallTracerTxnGasUsage(t *testing.T) {
 		mdgas.MdGas{Execution: 1000, State: 200}, uint256.Int{}, nil)
 	tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil,
 		mdgas.MdGas{Execution: 800, State: 200}, uint256.Int{}, nil)
-	tracer.EmitExit(1, nil, mdgas.MdGasUsage{Execution: 20, State: -30}, nil, false)
+	tracer.EmitExit(1, nil, mdgas.MdGasUsage{Execution: 20, State: 240, StateSpill: 40}, nil, false)
 	tracer.EmitExit(0, nil, mdgas.MdGasUsage{Execution: 100, State: 50}, nil, false)
 	tracer.EmitTxEnd(&types.Receipt{GasUsed: 37_000},
 		mdgas.TxnGasUsage{BlockExecutionGasUsed: 30_000, BlockStateGasUsed: 12_000, GasRefund: 5_000}, nil)
@@ -105,7 +118,7 @@ func TestFlatCallTracerTxnGasUsage(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &frames))
 	require.Len(t, frames, 2)
 	require.JSONEq(t, `{"gasUsed":"0x9088","regularGasUsed":"0x7530","stateGasUsed":"0x2ee0","gasRefund":"0x1388","output":"0x"}`, string(frames[0]["result"]))
-	require.JSONEq(t, `{"gasUsed":"0x14","stateGasUsed":"-0x1e","output":"0x"}`, string(frames[1]["result"]))
+	require.JSONEq(t, `{"gasUsed":"0x3c","output":"0x"}`, string(frames[1]["result"]))
 	for _, field := range []string{"regularGasUsed", "stateGasUsed", "gasRefund"} {
 		require.NotContains(t, frames[0], field)
 		require.NotContains(t, frames[1], field)
