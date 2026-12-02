@@ -507,6 +507,14 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState,
 		if err != nil {
 			return nil, nil, err
 		}
+		if len(account.Constructor) > 0 {
+			// An earlier constructor may have created this address: deploy over empty storage.
+			for key := range statedb.StorageWrites(address) {
+				if err := statedb.SetState(address, key, uint256.Int{}); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
 		var slotVal uint256.Int
 		for key, value := range account.Storage {
 			slotVal.SetBytes(value[:])
