@@ -123,6 +123,9 @@ jobs:
         run: |
           make clean
 
+      - name: Require GCC 14 or newer
+        uses: ./.github/actions/check-gcc
+
       - name: Build Erigon and integration
         run: |
           make erigon integration

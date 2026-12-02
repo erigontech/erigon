@@ -72,6 +72,9 @@ jobs:
         run: |
           make clean
 
+      - name: Require GCC 14 or newer
+        uses: ./.github/actions/check-gcc
+
       - name: Build Erigon RPCDaemon and integration
         run: |
           make rpcdaemon erigon integration
