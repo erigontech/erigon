@@ -666,7 +666,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxExecTxnPerBlock.Set(float64(executedDiffBlocks) / float64(executedDiffTxs))
 
 	var execVals []any
-	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation)) {
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
 		var wasted time.Duration
 		wastedByReason := make([]string, 0, rerunCauses)
 		for cause, reason := range rerunReasons {
@@ -731,7 +731,7 @@ func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, steps
 	}
 
 	var commitVals []any
-	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation)) {
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
 		rs.Domains().Metrics().RLock()
 		commitVals = []any{
 			"bdur", common.Round(commitedBlockDur, 0),
@@ -794,7 +794,7 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 	blk uint64, blks int64, txs uint64, txsSec uint64, gasSec uint64, uncommitedGas uint64, stepsInDb float64, extraVals []any,
 ) {
 	mxExecStepsInDB.Set(stepsInDb * 100)
-	lvl := execLogLvl(te.isForkValidation)
+	lvl := execLogLvl(te.isForkValidation, log.LvlInfo)
 	if !p.logger.Enabled(context.Background(), lvl) {
 		return
 	}
@@ -822,8 +822,10 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"gas/s", common.PrettyCounter(gasSec),
 	}...)
 
-	if len(extraVals) > 0 {
-		vals = append(vals, extraVals...)
+	for i := 0; i+1 < len(extraVals); i += 2 {
+		if extraVals[i] == "buf" || strings.ContainsAny(fmt.Sprint(extraVals[i+1]), "123456789") {
+			vals = append(vals, extraVals[i], extraVals[i+1])
+		}
 	}
 
 	if stepsInDb > 0 {
@@ -849,11 +851,11 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 	p.logger.Log(lvl, fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
 }
 
-// execLogLvl keeps the execution logs of fork validation (newPayload) at Debug. The
+// execLogLvl keeps the per-block log lines of fork validation (newPayload) at Trace. The
 // forkchoice head line stays at Info: it reports each new head, not every validated block.
-func execLogLvl(isForkValidation bool) log.Lvl {
+func execLogLvl(isForkValidation bool, lvl log.Lvl) log.Lvl {
 	if isForkValidation {
-		return log.LvlDebug
+		return log.LvlTrace
 	}
-	return log.LvlInfo
+	return lvl
 }

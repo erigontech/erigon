@@ -428,6 +428,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
+	calculator.isForkValidation = pe.isForkValidation
 	calculator.Start(ctx)
 	defer calculator.Stop()
 
@@ -457,8 +458,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				}
 			case err != nil && !(errors.Is(err, context.Canceled) || errors.Is(err, &ErrLoopExhausted{})):
 				pe.logger.Warn("["+pe.logPrefix+"] rw exit", "err", err, "stack", dbg.Stack())
-			default:
-				pe.logger.Debug("[" + pe.logPrefix + "] rw exit")
 			}
 			if rec != nil || err != nil {
 				pe.cancelExecLoop(&stopCause{kind: stopOperational, err: err})
@@ -909,19 +908,19 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 func (pe *parallelExecutor) LogExecution() {
 	pe.progress.LogExecution(pe.rs.StateV3, pe)
-	pe.doms.PrintCacheStats()
+	pe.doms.PrintCacheStats(execLogLvl(pe.isForkValidation, log.LvlDebug))
 	pe.logDomainMetrics("domain reads")
 }
 
 func (pe *parallelExecutor) logDomainMetrics(msg string) {
-	if lvl := execLogLvl(pe.isForkValidation); pe.logger.Enabled(context.Background(), lvl) {
+	if lvl := execLogLvl(pe.isForkValidation, log.LvlInfo); pe.logger.Enabled(context.Background(), lvl) {
 		if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
 			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
 		}
 	}
-	if pe.logger.Enabled(context.Background(), log.LvlDebug) {
+	if lvl := execLogLvl(pe.isForkValidation, log.LvlDebug); pe.logger.Enabled(context.Background(), lvl) {
 		for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
-			pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
+			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
 		}
 	}
 }
@@ -994,8 +993,6 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			}
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
-		} else {
-			pe.logger.Debug("[" + pe.logPrefix + "] exec loop exit")
 		}
 		// The errgroup cancels with err only after closeApplyChannels; publish it first
 		// so the apply loop does not read the leftover tx results as an invalid block.
