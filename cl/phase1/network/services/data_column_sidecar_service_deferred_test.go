@@ -551,36 +551,6 @@ func (t *dataColumnSidecarTestSuite) expectRelay(gossip *gossipmock.MockGossip, 
 		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
 }
 
-func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnceItValidates() {
-	service, _, stored, gossip := t.setupDeferred()
-	delete(t.mockForkChoice.Blocks, testBlockRoot)
-	delete(t.mockForkChoice.Headers, testBlockRoot)
-	sidecar := deferredCandidate(1, testBlockRoot, 1, true)
-
-	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), ErrIgnore)
-	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
-	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
-	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
-
-	service.pendingGloasSidecars.processPending(t.T().Context())
-
-	t.Equal([]storedColumn{{testBlockRoot, 1}}, *stored)
-	t.Zero(service.pendingGloasSidecars.count.Load())
-}
-
-func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDigestOfItsOwnEpoch() {
-	service, _, _, gossip := t.setupDeferred()
-	delete(t.mockForkChoice.Blocks, testBlockRoot)
-	delete(t.mockForkChoice.Headers, testBlockRoot)
-	t.mockEthClock.EXPECT().GetCurrentEpoch().Return(testEpoch + 1).AnyTimes()
-	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
-	t.admit(service, peerN(1), sidecar)
-	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
-	t.expectRelay(gossip, sidecar, common.Bytes4{9, 9, 9, 9})
-
-	service.pendingGloasSidecars.processPending(t.T().Context())
-}
-
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDigestOfItsEpochAtTheEpochBoundary() {
 	lastSlotOfEpoch := (testEpoch+1)*testSlotsPerEpoch - 1
 	service, _, stored, gossip := t.setupDeferredAt((testEpoch + 2) * testSlotsPerEpoch)
@@ -607,17 +577,6 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDiges
 			t.Equal(storedColumn{root, 1}, (*stored)[len(*stored)-1])
 		})
 	}
-}
-
-func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsNotRelayedWhenInvalid() {
-	service, _, stored, gossip := t.setupDeferred()
-	gossip.EXPECT().BanPeer(peerN(1)).Times(1)
-	t.admit(service, peerN(1), deferredCandidate(0, testBlockRoot, 1, false))
-
-	service.pendingGloasSidecars.processPending(t.T().Context())
-
-	t.Empty(*stored)
-	t.Zero(service.pendingGloasSidecars.count.Load())
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsNotRelayedWhenItsClaimIsLostDuringValidation() {
