@@ -127,6 +127,12 @@ func (f *callFrame) processOutput(output []byte, err error) {
 	}
 }
 
+// maxCallTraceBytes bounds the call input and output bytes the trace of one transaction keeps: every call frame clones
+// both, and many cheap calls can pass the same large memory area.
+const maxCallTraceBytes = 64 << 20
+
+var errCallTraceLimit = errors.New("callTracer: recorded call data exceeds the size limit")
+
 type callTracer struct {
 	callstack   []callFrame
 	config      callTracerConfig
@@ -135,6 +141,7 @@ type callTracer struct {
 	frameTx     *types.FrameTransaction
 	topDepth    int
 	depth       int
+	tracedBytes int                   // Call input and output bytes kept so far
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
 	reason      atomic.Pointer[error] // Reason for the interruption, populated by Stop
 	precompiles []bool                // keep track of whether scopes are for pre-compiles or not
@@ -216,6 +223,7 @@ func (t *callTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to ac
 		call.Gas = hexutil.Uint64(t.gasLimit)
 	}
 	t.callstack = append(t.callstack, call)
+	t.recordBytes(len(call.Input))
 }
 
 func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
@@ -247,10 +255,24 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	call := t.callstack[size-1]
 	t.callstack = t.callstack[:size-1]
 	size -= 1
+	// Skip if tracing was interrupted
+	if t.interrupt.Load() {
+		return
+	}
 
 	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
 	call.processOutput(output, err)
+	t.recordBytes(len(call.Output))
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
+}
+
+// recordBytes adds the retained call data to the running total and stops the tracer once it passes the limit, so no
+// further frame is kept and the trace cannot grow without bound.
+func (t *callTracer) recordBytes(n int) {
+	t.tracedBytes += n
+	if t.tracedBytes > maxCallTraceBytes {
+		t.Stop(errCallTraceLimit)
+	}
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
@@ -340,14 +362,10 @@ func (t *callTracer) GetResult() (json.RawMessage, error) {
 	if root == nil || err != nil {
 		return nil, err
 	}
-	res, err := json.Marshal(root)
-	if err != nil {
-		return nil, err
-	}
 	if p := t.reason.Load(); p != nil {
-		return res, *p
+		return nil, *p
 	}
-	return res, nil
+	return json.Marshal(root)
 }
 
 func (t *callTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {

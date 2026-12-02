@@ -221,6 +221,9 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 	if len(t.tracer.callstack) < 1 {
 		return nil, errors.New("invalid number of calls")
 	}
+	if p := t.tracer.reason.Load(); p != nil {
+		return nil, *p
+	}
 
 	flat, err := flatFromNested(&t.tracer.callstack[0], []int{}, t.config.ConvertParityErrors, t.ctx)
 	if err != nil {
@@ -230,14 +233,7 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 		flat[0].Result = newFlatCall(&t.tracer.callstack[0]).Result
 	}
 
-	res, err := json.Marshal(flat)
-	if err != nil {
-		return nil, err
-	}
-	if p := t.tracer.reason.Load(); p != nil {
-		return res, *p
-	}
-	return res, nil
+	return json.Marshal(flat)
 }
 
 // Stop terminates execution of the tracer at the first opportune moment.
