@@ -296,17 +296,43 @@ func TestGetBlockByNumberWithPendingTag(t *testing.T) {
 	assert.Equal(t, expectedNum, b.Number)
 }
 
-func TestGetBlockByNumber_WithFinalizedTag_NoFinalizedBlockInDb(t *testing.T) {
+// A safe or finalized tag that cannot be resolved to a block is answered as an
+// unknown block: the block getters return null, not an error.
+func TestBlockGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	ctx := context.Background()
+	// No forkchoice update has named a safe or finalized block yet.
+	tx, err := m.DB.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	rawdb.WriteForkchoiceSafe(tx, common.Hash{})
+	rawdb.WriteForkchoiceFinalized(tx, common.Hash{})
+	require.NoError(t, tx.Commit())
+
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	_, err := api.GetBlockByNumber(ctx, rpc.FinalizedBlockNumber, false)
-	if err != nil {
-		var customErr *rpc.CustomError
-		if assert.ErrorAs(t, err, &customErr) {
-			assert.Equal(t, rpchelper.UnknownBlockCode, customErr.Code)
-			assert.Contains(t, customErr.Message, "finalized")
-		}
+	for _, number := range []rpc.BlockNumber{rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+		t.Run(number.String(), func(t *testing.T) {
+			// The header getter answers null for the unresolved tag.
+			header, err := api.GetHeaderByNumber(ctx, number)
+			assert.NoError(t, err)
+			assert.Nil(t, header)
+
+			block, err := api.GetBlockByNumber(ctx, number, false)
+			assert.NoError(t, err)
+			assert.Nil(t, block)
+
+			receipts, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(number))
+			assert.NoError(t, err)
+			assert.Nil(t, receipts)
+
+			count, err := api.GetBlockTransactionCountByNumber(ctx, number)
+			assert.NoError(t, err)
+			assert.Nil(t, count)
+
+			txn, err := api.GetTransactionByBlockNumberAndIndex(ctx, number, 0)
+			assert.NoError(t, err)
+			assert.Nil(t, txn)
+		})
 	}
 }
 
@@ -338,20 +364,6 @@ func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) 
 	}
 	expectedHash := common.HexToHash("0x71b89b6ca7b65debfd2fbb01e4f07de7bba343e6617559fa81df19b605f84662")
 	assert.Equal(t, expectedHash, *block.Hash)
-}
-
-func TestGetBlockByNumber_WithSafeTag_NoSafeBlockInDb(t *testing.T) {
-	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	ctx := context.Background()
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	_, err := api.GetBlockByNumber(ctx, rpc.SafeBlockNumber, false)
-	if err != nil {
-		var customErr *rpc.CustomError
-		if assert.ErrorAs(t, err, &customErr) {
-			assert.Equal(t, rpchelper.UnknownBlockCode, customErr.Code)
-			assert.Contains(t, customErr.Message, "safe")
-		}
-	}
 }
 
 func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {

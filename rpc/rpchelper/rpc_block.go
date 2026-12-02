@@ -17,6 +17,7 @@
 package rpchelper
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/common"
@@ -33,6 +34,13 @@ func unknownBlockErr(requested string, latestBlock uint64) *rpc.CustomError {
 		Code:    UnknownBlockCode,
 		Message: fmt.Sprintf("block %q not available (head block: %d)", requested, latestBlock),
 	}
+}
+
+// IsUnresolvedTag reports whether err says that the safe or finalized tag cannot
+// be resolved to a block yet.
+func IsUnresolvedTag(err error) bool {
+	var customErr *rpc.CustomError
+	return errors.As(err, &customErr) && customErr.Code == UnknownBlockCode
 }
 
 func GetLatestBlockNumber(tx kv.Tx) (uint64, error) {

@@ -273,7 +273,7 @@ func (api *APIImpl) GetTransactionByBlockNumberAndIndex(ctx context.Context, blo
 	// https://www.quicknode.com/docs/ethereum/eth_getTransactionByBlockNumberAndIndex
 	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
 			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 		}
 		return nil, err

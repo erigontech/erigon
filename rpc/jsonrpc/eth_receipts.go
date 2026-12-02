@@ -606,7 +606,7 @@ func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.Block
 
 	blockNum, blockHash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, numberOrHash, tx, api._blockReader)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
 			return nil, nil // waiting for spec: not error, see Geth and https://github.com/erigontech/erigon/issues/1645
 		}
 		return nil, err

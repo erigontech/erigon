@@ -211,6 +211,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 }
 
 // GetBlockByNumber implements eth_getBlockByNumber. Returns information about a block given the block's number.
+// Per the specification, the result is null for a safe or finalized tag that cannot be resolved to a block.
 func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (*ethapi.RPCBlock, error) {
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
@@ -227,7 +228,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	} else {
 		blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
 		if err != nil {
-			if errors.As(err, &rpc.BlockNotFoundErr{}) {
+			if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 			}
 			return nil, err
@@ -292,9 +293,7 @@ func (api *APIImpl) GetHeaderByNumber(ctx context.Context, blockNumber rpc.Block
 
 	header, err := api.headerByNumber(ctx, blockNumber, tx)
 	if err != nil {
-		var unresolvedTag *rpc.CustomError
-		if errors.As(err, &rpc.BlockNotFoundErr{}) ||
-			(errors.As(err, &unresolvedTag) && unresolvedTag.Code == rpchelper.UnknownBlockCode) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -472,7 +471,7 @@ func (api *APIImpl) GetBlockTransactionCountByNumber(ctx context.Context, blockN
 
 	blockNum, blockHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
 			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 		}
 		return nil, err
