@@ -796,6 +796,10 @@ func (s *simulator) simulateBlock(
 	// Create a custom block context and apply any custom block overrides
 	blockCtx := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
+	// In non-validation mode the blob base fee is set to 0 if not overridden, as the base fee is.
+	if !s.validation && (bsc.BlockOverrides == nil || bsc.BlockOverrides.BlobBaseFee == nil) {
+		blockCtx.BlobBaseFee = uint256.Int{}
+	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
