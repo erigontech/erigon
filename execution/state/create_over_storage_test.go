@@ -17,12 +17,8 @@ import (
 // slot 5 before the block, and flushes its writes in flight.
 func createdOverStorage(t *testing.T) (accounts.Address, accounts.StorageKey, *storageReader, *VersionMap, *WriteSet) {
 	t.Helper()
-	x := accounts.InternAddress([20]byte{0x51})
-	k2, k5 := accounts.InternKey([32]byte{31: 2}), accounts.InternKey([32]byte{31: 5})
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(1)
-	acc.Incarnation = FirstContractIncarnation
-	reader := &storageReader{addr: x, account: &acc, storage: map[accounts.StorageKey]uint256.Int{k5: *uint256.NewInt(3)}}
+	x, _, k5, reader := slotsBeforeTheBlock()
+	k2 := accounts.InternKey([32]byte{31: 2})
 	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
@@ -96,12 +92,7 @@ func TestOldSlotReadDependsOnAnInFlightCreation(t *testing.T) {
 // slot's pre-block value as its origin.
 func TestCreatingTxReadsOldSlotAsZero(t *testing.T) {
 	t.Parallel()
-	x := accounts.InternAddress([20]byte{0x51})
-	k5 := accounts.InternKey([32]byte{31: 5})
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(1)
-	acc.Incarnation = FirstContractIncarnation
-	reader := &storageReader{addr: x, account: &acc, storage: map[accounts.StorageKey]uint256.Int{k5: *uint256.NewInt(3)}}
+	x, _, k5, reader := slotsBeforeTheBlock()
 	vm := NewVersionMap(nil)
 	vm.StoreOriginStorage(x, k5, *uint256.NewInt(3))
 
@@ -119,28 +110,26 @@ func TestCreatingTxReadsOldSlotAsZero(t *testing.T) {
 }
 
 // The creating tx reads an old slot as zero, which is not the slot's pre-block value, so the
-// read publishes no origin, also when the create frame is reverted. A read before the create
-// publishes the pre-block value. An earlier tx reads the pre-block value, and the creating tx's
-// reads stay valid once that tx publishes the origin.
+// read publishes no origin, also when the create frame is reverted, when the tx also writes
+// another slot and when it destroys the contract. A read before the create publishes the
+// pre-block value. An earlier tx reads the pre-block value, and the creating tx's reads stay
+// valid once that tx publishes the origin.
 func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name                string
-		readFirst, reverted bool
+		name                                       string
+		readFirst, reverted, writesOther, destroys bool
 	}{
-		{"the create stays", false, false},
-		{"the create frame is reverted", false, true},
-		{"the slot is read before the create", true, false},
+		{"the create stays", false, false, false, false},
+		{"the create frame is reverted", false, true, false, false},
+		{"the slot is read before the create", true, false, false, false},
+		{"the creating tx also writes another slot", false, false, true, false},
+		{"the creating tx destroys the contract", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			x := accounts.InternAddress([20]byte{0x51})
-			k5 := accounts.InternKey([32]byte{31: 5})
+			x, k1, k5, reader := slotsBeforeTheBlock()
 			preBlock := *uint256.NewInt(3)
-			acc := accounts.NewAccount()
-			acc.Balance = *uint256.NewInt(1)
-			acc.Incarnation = FirstContractIncarnation
-			reader := &storageReader{addr: x, account: &acc, storage: map[accounts.StorageKey]uint256.Int{k5: preBlock}}
 			vm := NewVersionMap(nil)
 
 			creating := NewWithVersionMap(reader, vm)
@@ -159,10 +148,17 @@ func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 			require.NoError(t, err)
 			if !tc.readFirst {
 				require.True(t, current.IsZero())
-				require.True(t, original.IsZero())
 			}
+			require.True(t, original.IsZero())
 			if tc.reverted {
 				creating.RevertToSnapshot(snapshot, nil)
+			}
+			if tc.writesOther {
+				require.NoError(t, creating.SetState(x, k1, *uint256.NewInt(1)))
+			}
+			if tc.destroys {
+				_, err := creating.Selfdestruct(x, false)
+				require.NoError(t, err)
 			}
 			vm.FlushWrites(finalizedWrites(t, creating, &chain.Rules{IsSpuriousDragon: true}), true)
 			origin, published := vm.LoadOriginStorage(x, k5)
@@ -213,14 +209,6 @@ func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
 				ibs.SetVersion(inc)
 				return ibs
 			}
-			rerun := func(prev, cur *WriteSet, v Version) {
-				for h := range prev.AllHeaders() {
-					if !cur.Has(h) {
-						vm.DropWrite(h.Address, h.Path, h.Key, v)
-					}
-				}
-				vm.FlushWrites(cur, false)
-			}
 			destroy := func(inc Incarnation) *WriteSet {
 				ibs := newTx(1, inc)
 				balance, err := ibs.GetBalance(x)
@@ -245,9 +233,14 @@ func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
 			vm.FlushWrites(credited, false)
 
 			destroyedAgain := destroy(1)
-			rerun(destroyed, destroyedAgain, Version{TxIndex: 1, Incarnation: 1})
+			reflush(vm, destroyed, destroyedAgain, Version{TxIndex: 1, Incarnation: 1})
 
 			create := newTx(3, 0)
+			nonce, err := create.GetNonce(x)
+			require.NoError(t, err)
+			codeHash, err := create.GetCodeHash(x)
+			require.NoError(t, err)
+			require.True(t, nonce == 0 && codeHash.IsEmpty(), "no create collision in tx 3's view")
 			require.NoError(t, create.CreateAccount(x, true))
 			require.NoError(t, create.SetNonce(x, 1, tracing.NonceChangeNewContract))
 			require.NoError(t, create.SetState(x, slot, *uint256.NewInt(5)))
@@ -256,17 +249,28 @@ func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
 
 			readerTx := 1
 			if keptAlive {
-				rerun(destroyedAgain, &WriteSet{}, Version{TxIndex: 1, Incarnation: 2})
+				reflush(vm, destroyedAgain, &WriteSet{}, Version{TxIndex: 1, Incarnation: 2})
 				onlyCredit := newTx(2, 1)
 				require.NoError(t, onlyCredit.AddBalance(x, *uint256.NewInt(20), tracing.BalanceChangeTransfer))
 				credits := finalizedWrites(t, onlyCredit, rules)
-				rerun(credited, credits, Version{TxIndex: 2, Incarnation: 1})
+				reflush(vm, credited, credits, Version{TxIndex: 2, Incarnation: 1})
 				vm.MarkWritesValidated(credits, nil)
 				readerTx = 4
 			}
 			v, err := newTx(readerTx, 0).GetState(x, slot)
 			require.NoError(t, err)
 			require.Equal(t, preBlock, v)
+
+			if keptAlive {
+				list := NewPrevBlockList()
+				list.PushHead(1, 10, vm)
+				next := NewWithVersionMap(PrevBlockBase(reader, list, 2), NewVersionMap(nil))
+				defer next.Close()
+				next.SetTxContext(2, 0)
+				v, err := next.GetState(x, slot)
+				require.NoError(t, err)
+				require.Equal(t, preBlock, v)
+			}
 		})
 	}
 }

@@ -27,10 +27,9 @@ const originIndex = -2
 // originStorageDirect reads a storage slot's pre-block origin value straight from the
 // state reader, no stateObject. A contract this tx created (own CreateContract cell)
 // has fresh storage, so a cold slot reads zero rather than a prior incarnation's value.
-// committed reports whether the value came from the state reader.
-func (ibs *TransactionState) originStorageDirect(addr accounts.Address, key accounts.StorageKey) (val uint256.Int, committed bool, err error) {
+func (ibs *TransactionState) originStorageDirect(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
 	if cc, ok := ibs.ownCreateContract(addr); ok && cc {
-		return uint256.Int{}, false, nil
+		return uint256.Int{}, nil
 	}
 	if dbg.TraceDomainIO || (dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value()))) {
 		ibs.stateReader.SetTrace(true, fmt.Sprintf("%d (%d.%d)", ibs.blockNum, ibs.txIndex, ibs.version))
@@ -47,12 +46,12 @@ func (ibs *TransactionState) originStorageDirect(addr accounts.Address, key acco
 	ibs.stateReader.SetTrace(false, "")
 	ibs.RecordStateReadError(err)
 	if err != nil {
-		return uint256.Int{}, false, err
+		return uint256.Int{}, err
 	}
 	if !ok {
 		res.Clear()
 	}
-	return res, true, nil
+	return res, nil
 }
 
 // originCodeDirect reads an account's pre-block origin code bytes straight from the
@@ -211,7 +210,6 @@ type readPathResult struct {
 	mapCodeHashVal       accounts.CodeHash
 	mapCodeSizeVal       int
 	mapStorageVal        uint256.Int
-	storageCommitted     bool // mapStorageVal came from the state reader
 
 	// hdr is the skeleton header the wrapper records (with its typed value) when recordVR is true.
 	hdr      ReadHeader
@@ -665,7 +663,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		var err error
 		switch path {
 		case StoragePath:
-			r.mapStorageVal, r.storageCommitted, err = s.originStorageDirect(addr, key)
+			r.mapStorageVal, err = s.originStorageDirect(addr, key)
 		case CodePath:
 			r.mapCodeVal, err = s.originCodeDirect(addr)
 		case CodeSizePath:
@@ -808,7 +806,7 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
-	if r.storageCommitted {
+	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
 		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
 	}
 	r.hdr.Version = Version{TxIndex: originIndex}
