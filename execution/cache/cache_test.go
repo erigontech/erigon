@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -257,7 +258,7 @@ func TestDomainCache_PrintStatsAndReset(t *testing.T) {
 	c.Get(makeAddr(2)) // miss
 
 	// Should not panic
-	c.PrintStatsAndReset("test")
+	c.PrintStatsAndReset("test", log.LvlDebug)
 
 	// Stats should be reset - next Get should count fresh
 	c.Get(makeAddr(1)) // hit after reset
@@ -266,7 +267,7 @@ func TestDomainCache_PrintStatsAndReset(t *testing.T) {
 func TestDomainCache_PrintStatsAndReset_NoOps(t *testing.T) {
 	c := closeOnCleanup(t, NewDomainCacheMode(64*datasize.KB, ModeEvictLRU))
 	// No operations - should handle zero total gracefully
-	c.PrintStatsAndReset("test")
+	c.PrintStatsAndReset("test", log.LvlDebug)
 }
 
 func TestDomainCache_ImplementsInterface(t *testing.T) {
@@ -457,13 +458,13 @@ func TestCodeCache_PrintStatsAndReset(t *testing.T) {
 	c.Get(makeAddr(2)) // miss
 
 	// Should not panic
-	c.PrintStatsAndReset()
+	c.PrintStatsAndReset(log.LvlDebug)
 }
 
 func TestCodeCache_PrintStatsAndReset_NoOps(t *testing.T) {
 	c := closeOnCleanup(t, NewCodeCache(1*datasize.MB, 1*datasize.MB))
 	// No operations - should handle zero total gracefully
-	c.PrintStatsAndReset()
+	c.PrintStatsAndReset(log.LvlDebug)
 }
 
 func TestCodeCache_GetMissingCode(t *testing.T) {

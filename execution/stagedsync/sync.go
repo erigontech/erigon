@@ -160,10 +160,12 @@ func (s *Sync) UnwindTo(unwindPoint uint64, reason UnwindReason, tx kv.Tx) error
 		}
 	}
 
-	if reason.Block != nil {
-		s.logger.Debug("UnwindTo", "block", unwindPoint, "block_hash", reason.Block.String(), "err", reason.Err(), "stack", dbg.Stack())
-	} else {
-		s.logger.Debug("UnwindTo", "block", unwindPoint, "err", reason.Err(), "stack", dbg.Stack())
+	if lvl := execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug); s.logger.Enabled(context.Background(), lvl) {
+		if reason.Block != nil {
+			s.logger.Log(lvl, "UnwindTo", "block", unwindPoint, "block_hash", reason.Block.String(), "err", reason.Err(), "stack", dbg.Stack())
+		} else {
+			s.logger.Log(lvl, "UnwindTo", "block", unwindPoint, "err", reason.Err(), "stack", dbg.Stack())
+		}
 	}
 
 	s.unwindPoint = &unwindPoint
@@ -516,7 +518,7 @@ func (s *Sync) logRunStageDone(stageState *StageState, start time.Time) {
 	if took > 60*time.Second {
 		s.logger.Info(fmt.Sprintf("[%s] DONE", logPrefix), "in", took, "block", stageState.BlockNumber)
 	} else {
-		s.logger.Debug(fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
+		s.logger.Log(execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug), fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
 	}
 	s.timings = append(s.timings, Timing{stage: stageState.ID, took: took})
 	s.metricsCache.stageRunDurationSummary(stageState.ID).Observe(took.Seconds())
