@@ -83,7 +83,8 @@ func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 		p.cond.Broadcast()
 	})
 	for _, w := range base {
-		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w}) })
+		pe.runWG.Add(1)
+		pe.kept.jobs <- func() { defer pe.runWG.Done(); p.workerLoop(&poolWorker{w: w}) }
 	}
 	return p
 }

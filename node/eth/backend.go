@@ -29,7 +29,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -143,7 +142,8 @@ type Ethereum struct {
 	genesisBlock *types.Block
 	genesisHash  common.Hash
 
-	execModule *execmodule.ExecModule
+	execModule  *execmodule.ExecModule
+	execWorkers *stagedsync.ExecWorkers
 
 	ethBackendRPC       *privateapi2.EthBackendServer
 	ethRpcClient        rpchelper.ApiBackend
@@ -845,7 +845,8 @@ func New(
 	}
 
 	// One worker set for every config that runs ExecV3 over chainDB, blockReader and engine.
-	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
+	execWorkers := new(stagedsync.ExecWorkers)
+	backend.execWorkers = execWorkers
 	backend.syncStages = stageloop.NewDefaultStages(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient,
 		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.syncUnwindOrder = stagedsync.DefaultUnwindOrder
@@ -1500,6 +1501,7 @@ func (s *Ethereum) Stop() error {
 	if s.execModule != nil {
 		s.execModule.Drain()
 	}
+	s.execWorkers.Close()
 
 	// Wait for any in-flight read-ahead warmup goroutines that hold DB read
 	// transactions. The read-aheader spawns fire-and-forget goroutines via

@@ -1409,7 +1409,7 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 					}
 					in <- newTestBlockResult(i, common.Hash{0x01}, i, false)
 					close(reqs)
-					close(in)
+					in <- streamEnd{}
 				}
 				if tc.afterStart {
 					cc.Start(ctx)
@@ -1419,10 +1419,13 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 					cc.Start(ctx)
 				}
 
-				// Range rather than Stop() first: out closes only after loop() returns,
+				// Read to the end rather than Stop() first: out ends only after loop() returns,
 				// and Stop()'s close(cc.done) would race an in-flight publish().
 				var results []commitmentResult
 				for res := range out {
+					if res.end {
+						break
+					}
 					results = append(results, res)
 				}
 				cc.Stop()

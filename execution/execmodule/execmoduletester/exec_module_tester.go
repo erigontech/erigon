@@ -24,7 +24,6 @@ import (
 	"math/big"
 	"os"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,11 +154,13 @@ type ExecModuleTester struct {
 	ReceiptsReader *receipts.Generator
 	posStagedSync  *stagedsync.Sync
 	bgComponentsEg errgroup.Group
+	execWorkers    *stagedsync.ExecWorkers
 }
 
 func (emt *ExecModuleTester) Close() {
 	emt.Cancel()
 	err := emt.bgComponentsEg.Wait()
+	emt.execWorkers.Close()
 	if emt.blockRetire != nil {
 		emt.blockRetire.Close()
 	}
@@ -845,7 +846,8 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 
 	cfg.Genesis = gspec
-	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
+	execWorkers := new(stagedsync.ExecWorkers)
+	mock.execWorkers = execWorkers
 	pipelineStages := stageloop.NewPipelineStages(mock.Ctx, db, &cfg, mock.sentriesClient, mock.Notifications, snapDownloader, mock.BlockReader, blockRetire, tracer, nil, readAheader, execWorkers)
 	mock.posStagedSync = stagedsync.New(cfg.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 

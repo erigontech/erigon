@@ -263,6 +263,8 @@ func ExecV3(ctx context.Context,
 	defer func() {
 		pe.LogComplete(stepsInDb)
 	}()
+	keep := false // stays false on an escaping panic
+	defer func() { cfg.workers.put(pe.kept, keep) }()
 
 	var lastHeader *types.Header
 	lastHeader, applyTx, execErr = pe.exec(ctx, startBlockNum, offsetFromBlockBeginning, maxBlockNum, blockLimit,
@@ -289,6 +291,7 @@ func ExecV3(ctx context.Context,
 
 	execErr = execV3Finalize(ctx, cfg, doms, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
 		lastHeader, shouldReportToTxPool, logPrefix, logger)
+	keep = execErr == nil
 	return finalizeExecV3Outcome(out, execErr)
 }
 
@@ -558,13 +561,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			}
 		}()
 
-		// execLoop owns the apply/commit channels, but blockRequests is closed
-		// by its sole sender (this goroutine) — closing it from execLoop would
-		// race this send select and panic on "send on closed channel".
-		if blockRequests != nil {
-			defer close(blockRequests)
-		}
-
 		if chaosErr := te.chaosFaults.PreExecutionError; te.enableChaosMonkey && chaosErr != nil {
 			return chaosErr
 		}
@@ -712,7 +708,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			}
 		}
 
-		// Channels closed by deferred close above.
 		return nil
 	})
 

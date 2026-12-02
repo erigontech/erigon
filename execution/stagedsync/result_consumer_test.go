@@ -86,8 +86,8 @@ func TestResultStream_PublishHonoursCtxDoneWhenFull(t *testing.T) {
 
 func TestResultStream_CloseOrderCommitBeforeApply(t *testing.T) {
 	t.Parallel()
-	apply := make(chan applyResult)
-	commit := make(chan applyResult)
+	apply := make(chan applyResult, 1)
+	commit := make(chan applyResult, 1)
 	s := newResultStream()
 	s.register("applyResults", apply)
 	s.register("commitResults", commit)
@@ -96,11 +96,11 @@ func TestResultStream_CloseOrderCommitBeforeApply(t *testing.T) {
 	if len(order) != 2 || order[0] != "commitResults" || order[1] != "applyResults" {
 		t.Fatalf("close order must be [commitResults, applyResults]; got %v", order)
 	}
-	if _, ok := <-commit; ok {
-		t.Error("commit channel not closed")
+	if <-commit != applyResult(streamEnd{}) {
+		t.Error("commit stream not ended")
 	}
-	if _, ok := <-apply; ok {
-		t.Error("apply channel not closed")
+	if <-apply != applyResult(streamEnd{}) {
+		t.Error("apply stream not ended")
 	}
 }
 

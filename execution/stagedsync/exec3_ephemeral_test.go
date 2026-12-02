@@ -138,7 +138,10 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 			maxBlockNum:  num,
 		},
 	}
-	return r, func() { engine.Close() }
+	return r, func() {
+		cfg.workers.Close()
+		engine.Close()
+	}
 }
 
 // newDomains builds a fresh witness-backed SharedDomains for one run. Not part

@@ -98,6 +98,7 @@ type parallelExecutor struct {
 	exhausted   *ErrLoopExhausted
 	execWorkers []*exec.WorkerContext
 	stopWorkers func()
+	kept        *execState
 	// prevBlocks lists the finished-but-not-yet-committed blocks' versionMaps. A
 	// worker executing block M reads blocks < M from this list in front of its raw
 	// sd read, so it sees earlier blocks' writes that apply has not yet committed
@@ -138,18 +139,26 @@ type parallelExecutor struct {
 	currentChangeSetHash common.Hash
 }
 
-// drainToClose empties both channels until their producers close them.
+// drainToClose empties the channels not yet ended until their producers end them.
 // mustDeliver ignores ctx, so after a non-clean exit the exec loop and the
 // calculator stay blocked on full channels and pe.wait() hangs without it.
 func drainToClose(applyResults <-chan applyResult, rootResults <-chan commitmentResult) {
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		for range applyResults {
-		}
-	})
+	if applyResults != nil {
+		wg.Go(func() {
+			for r := range applyResults {
+				if r == (streamEnd{}) {
+					return
+				}
+			}
+		})
+	}
 	if rootResults != nil {
 		wg.Go(func() {
-			for range rootResults {
+			for r := range rootResults {
+				if r.end {
+					return
+				}
 			}
 		})
 	}
@@ -319,8 +328,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// calculator. Both are fed by the fan-out in the execLoop's blockExecutor.
 	// Room for a whole 150M-gas block of transfers, so the exec loop does not stall
 	// on a consumer that folds each tx as it is published.
-	applyResults := make(chan applyResult, 16_384)
-	commitResults := make(chan applyResult, 16_384)
+	kept := pe.keptState()
+	applyResults, commitResults := kept.applyResults, kept.commitResults
 	// Exec-only (DISCARD_COMMITMENT): nil the commit stream so no commitment work
 	// runs — fan-out and batch-commit trigger no-op on a nil channel, and the
 	// calculator exits immediately and closes rootResults.
@@ -331,11 +340,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// channel leaves the per-block send and calculator select arm inert.
 	var blockRequests chan *blockRequest
 	if dbg.BALDrivenCommitment {
-		blockRequests = make(chan *blockRequest, 2_048)
+		blockRequests = kept.blockRequests
 	}
 
 	// rootResults receives per-block commitment roots from the calculator.
-	rootResults := make(chan commitmentResult, 64)
+	rootResults := kept.rootResults
 
 	if blockLimit > 0 && min(startBlockNum+blockLimit, maxBlockNum) > startBlockNum+16 || maxBlockNum > startBlockNum+16 {
 		lastBlock := maxBlockNum
@@ -567,14 +576,20 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		for {
 			select {
 			case applyResult, ok := <-applyResults:
-				if !ok {
+				if !ok || applyResult == (streamEnd{}) {
 					// Exec loop closed the channel — batch complete. Drain calculator
 					// results, then exit. Skip the drain if rootResults already closed
 					// (ranging a nil channel hangs forever).
+					// An end is read once: nil each ended stream so drainToClose does not wait for it.
+					applyResults = nil
 					if !rootResultsClosed {
 						for cr := range rootResults {
+							if cr.end {
+								break
+							}
 							processCommit(cr)
 						}
+						rootResults = nil
 					}
 					if lastBlockResult.BlockNum > 0 {
 						pe.txExecutor.lastCommittedBlockNum.Store(lastBlockResult.BlockNum)
@@ -844,7 +859,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				}
 
 			case cr, ok := <-rootResults:
-				if !ok {
+				if !ok || cr.end {
 					// rootResults closed by the calculator on Stop. Do NOT return: the
 					// apply loop must keep draining applyResults until the exec loop
 					// closes it, else we race sendResult and drop the trailing
@@ -1612,7 +1627,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	// execRequests holds one entry per decoded block. A large buffer lets the
 	// block-loader race far ahead of the apply loop, accumulating all decoded
 	// transaction objects in memory; 128 keeps workers busy without that.
-	pe.execRequests = make(chan *execRequest, 128)
+	pe.execRequests = pe.keptState().execRequests
 	// Clear stale blockExecutors from a previous batch — leftovers after a "batch
 	// full" exit would block the new batch's first block from being scheduled
 	// (processRequest only schedules when the map is empty).
@@ -1633,12 +1648,6 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	pe.cancelWorkers = cancelWorkers
 	pe.workersCtx = workersCtx
 
-	// The pool runs one worker beyond the configured count, except for a count
-	// of one (--exec.serial), which must run one transaction at a time.
-	poolSize := pe.workerCount + 1
-	if pe.workerCount <= 1 {
-		poolSize = 1
-	}
 	// Worker-pool startup fault: surface synchronously (before the apply loop waits on
 	// results) so it aborts the batch cleanly rather than deadlocking on unclosed
 	// channels. Deterministic — the fault is decided here, not in a speculative worker.
@@ -1646,23 +1655,28 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return execLoopCtx, execLoopCtxCancel, chaosErr
 	}
 
-	if pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize); pe.execWorkers != nil {
+	if pe.execWorkers = pe.kept.workers; pe.execWorkers != nil {
 		for _, w := range pe.execWorkers {
 			w.Rebind(workersCtx, pe.taskExecMetrics)
 		}
 	} else {
-		pe.execWorkers = make([]*exec.WorkerContext, poolSize)
+		pe.execWorkers = make([]*exec.WorkerContext, pe.poolSize())
 		for i := range pe.execWorkers {
 			pe.execWorkers[i] = exec.NewWorkerContext(workersCtx, true, pe.taskExecMetrics, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
 		}
+		pe.kept.workers = pe.execWorkers
 	}
 	workers := pe.execWorkers
-	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(pe.cfg.workers, workers) })
+	pe.stopWorkers = sync.OnceFunc(func() {
+		for _, w := range workers {
+			w.Park()
+		}
+	})
 
 	pe.pool = newTaskPool(pe, pe.execWorkers)
 	pe.execLoopGroup.Go(func() error {
 		pe.resetWorkers(pe.rs)
-		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
+		pe.results = pe.kept.results
 		return pe.execLoop(execLoopCtx)
 	})
 
@@ -3750,36 +3764,21 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.
 func traceAddr(a accounts.Address) bool { return !a.IsNil() && dbg.TraceAccount(a.Value()) }
 
-// takeWorkers hands out the idle workers in p when there are n of them, or nil: the
-// caller then builds its own. A nil p keeps no workers.
-func takeWorkers(p *atomic.Pointer[[]*exec.WorkerContext], n int) []*exec.WorkerContext {
-	if p == nil {
-		return nil
+// keptState checks the executor out of cfg.workers once per run; ExecV3 parks it again.
+func (pe *parallelExecutor) keptState() *execState {
+	if pe.kept == nil {
+		pe.kept = pe.cfg.workers.take(pe.poolSize())
 	}
-	ws := p.Swap(nil)
-	if ws != nil && len(*ws) == n {
-		return *ws
-	}
-	if ws != nil {
-		closeWorkers(*ws)
-	}
-	return nil
+	return pe.kept
 }
 
-// putWorkers parks workers that no task runs on and keeps them in p for the next
-// take, or closes them when p is nil or already holds a set. A set is parked before
-// it is published, so a taker never gets a worker that is still bound to a run.
-func putWorkers(p *atomic.Pointer[[]*exec.WorkerContext], workers []*exec.WorkerContext) {
-	if p == nil || p.Load() != nil {
-		closeWorkers(workers)
-		return
+// poolSize is one worker beyond the configured count, except for a count of one
+// (--exec.serial), which must run one transaction at a time.
+func (pe *parallelExecutor) poolSize() int {
+	if pe.workerCount <= 1 {
+		return 1
 	}
-	for _, w := range workers {
-		w.Park()
-	}
-	if !p.CompareAndSwap(nil, &workers) {
-		closeWorkers(workers)
-	}
+	return pe.workerCount + 1
 }
 
 func closeWorkers(workers []*exec.WorkerContext) {

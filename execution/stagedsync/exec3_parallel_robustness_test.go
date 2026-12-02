@@ -462,10 +462,13 @@ func TestApplyLoopDrainsBlockedProducerOnNonCleanExit(t *testing.T) {
 	}()
 	go func() {
 		defer close(calcDone)
-		for range commitResults {
+		for r := range commitResults {
+			if r == applyResult(streamEnd{}) {
+				break
+			}
 			rootResults <- commitmentResult{}
 		}
-		close(rootResults)
+		rootResults <- commitmentResult{end: true}
 	}()
 
 	drained := make(chan struct{})
@@ -644,8 +647,8 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 // dropping the helper and inlining a wrong order back into execLoop —
 // surfaces here.
 func TestApplyLoopChannelCloseOrder(t *testing.T) {
-	commit := make(chan applyResult)
-	apply := make(chan applyResult)
+	commit := make(chan applyResult, 1)
+	apply := make(chan applyResult, 1)
 	pe := &parallelExecutor{consumers: newResultStream()}
 	pe.consumers.register("applyResults", apply)
 	pe.consumers.register("commitResults", commit)
@@ -660,12 +663,11 @@ func TestApplyLoopChannelCloseOrder(t *testing.T) {
 		t.Fatalf("close order must be [commitResults, applyResults]; got %v", order)
 	}
 
-	// Sanity: both channels are actually closed (read returns ok=false).
-	if _, ok := <-commit; ok {
-		t.Error("commit channel not actually closed")
+	if <-commit != applyResult(streamEnd{}) {
+		t.Error("commit stream not ended")
 	}
-	if _, ok := <-apply; ok {
-		t.Error("apply channel not actually closed")
+	if <-apply != applyResult(streamEnd{}) {
+		t.Error("apply stream not ended")
 	}
 }
 

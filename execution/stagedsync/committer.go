@@ -35,6 +35,7 @@ type commitmentResult struct {
 	txNum     uint64
 	rootHash  []byte
 	err       error
+	end       bool
 }
 
 // commitComputeRequest tells the calculator to compute commitment now. It flows
@@ -338,7 +339,7 @@ func (cc *commitmentCalculator) Stop() {
 
 func (cc *commitmentCalculator) loop(ctx context.Context) {
 	pprof.SetGoroutineLabels(pprof.WithLabels(ctx, pprof.Labels("sub", "calculator")))
-	defer close(cc.out) // Signal apply loop that no more results will come.
+	defer func() { cc.out <- commitmentResult{end: true} }() // Signal apply loop that no more results will come.
 
 	// Exit ONLY when cc.in is closed (by the exec loop, which owns shutdown
 	// sequencing). Do NOT add ctx.Done/cc.done checks — exiting early leaves
@@ -351,7 +352,7 @@ func (cc *commitmentCalculator) loop(ctx context.Context) {
 	for in != nil {
 		select {
 		case result, ok := <-in:
-			if !ok {
+			if !ok || result == (streamEnd{}) {
 				in = nil
 				continue
 			}

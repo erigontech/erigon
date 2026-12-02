@@ -25,6 +25,9 @@ type resultStream struct {
 
 func newResultStream() *resultStream { return &resultStream{} }
 
+// streamEnd replaces close on a channel that the next run reuses.
+type streamEnd struct{}
+
 // register adds a consumer's channel to the fan-out. A nil channel registers a
 // disabled sink (skipped by publish/close/sendControl) so callers keep their
 // wiring when a consumer is switched off.
@@ -70,14 +73,14 @@ func (s *resultStream) sendControl(name string, r applyResult) {
 	}
 }
 
-// close closes every registered consumer's channel in reverse registration order
-// and returns the names closed, in order.
+// close ends every registered consumer's stream in reverse registration order
+// and returns the names ended, in order.
 func (s *resultStream) close() (closedOrder []string) {
 	for _, sink := range slices.Backward(s.sinks) {
 		if sink.ch == nil {
 			continue
 		}
-		close(sink.ch)
+		sink.ch <- streamEnd{}
 		closedOrder = append(closedOrder, sink.name)
 	}
 	return

@@ -3,7 +3,9 @@ package stagedsync
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,9 +47,24 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 	return r.verify(tx, doms, ws, fx.Outputs)
 }
 
+func parked(w *ExecWorkers) *execState {
+	if s := w.idle.Load(); s != closedExec {
+		return s
+	}
+	return nil
+}
+
 func idleWorkers(r *ephemeralReplay) []*exec.WorkerContext {
-	if ws := r.cfg.workers.Load(); ws != nil {
-		return slices.Clone(*ws)
+	if s := parked(r.cfg.workers); s != nil {
+		return slices.Clone(s.workers)
+	}
+	return nil
+}
+
+// keptJobs identifies the parked pool goroutines; nil when only the workers are parked.
+func keptJobs(r *ephemeralReplay) chan func() {
+	if s := parked(r.cfg.workers); s != nil {
+		return s.jobs
 	}
 	return nil
 }
@@ -111,6 +128,7 @@ func TestExecV3ReusedWorkersAfterAnInvalidBlock(t *testing.T) {
 	h.GasUsed++
 	r.block = valid.WithSeal(h)
 	require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
+	require.Nil(t, keptJobs(r), "an invalid block kept the pool and its channels")
 	workers := idleWorkers(r)
 	require.NotEmpty(t, workers)
 
@@ -139,6 +157,7 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, out.verdict, "a cancelled call gave a block verdict")
 	require.Positive(t, c.opens.Load(), "no pool worker ran before the cancel")
+	require.Nil(t, keptJobs(r), "a failed call kept the pool and its channels")
 	workers := idleWorkers(r)
 	require.NotEmpty(t, workers)
 
@@ -152,10 +171,10 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	pe, _ := newResumeTestExec(t, newResumeTestDB(t), chain.AllProtocolChanges)
 	pe.workerCount = 1
-	pe.cfg.workers = new(atomic.Pointer[[]*exec.WorkerContext])
+	pe.cfg.workers = new(ExecWorkers)
 	worker := exec.NewWorkerContext(t.Context(), true, nil, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
-	putWorkers(pe.cfg.workers, []*exec.WorkerContext{worker})
-	t.Cleanup(func() { closeWorkers(takeWorkers(pe.cfg.workers, 1)) })
+	pe.cfg.workers.put(&execState{workers: []*exec.WorkerContext{worker}}, true)
+	t.Cleanup(pe.cfg.workers.Close)
 
 	pe.enableChaosMonkey = true
 	failure := errors.New("worker startup failed")
@@ -163,18 +182,20 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	_, finish, err := pe.run(t.Context())
 	require.ErrorIs(t, err, failure)
 	finish(nil)
+	pe.cfg.workers.put(pe.kept, false)
 
-	idle := pe.cfg.workers.Load()
+	idle := parked(pe.cfg.workers)
 	require.NotNil(t, idle, "a startup failure took the worker out of the cache")
-	require.Len(t, *idle, 1)
-	require.Same(t, worker, (*idle)[0])
+	require.Len(t, idle.workers, 1)
+	require.Same(t, worker, idle.workers[0])
 }
 
 func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 	r, fx := newReuseReplay(t)
-	shared := new(atomic.Pointer[[]*exec.WorkerContext])
+	shared := new(ExecWorkers)
+	t.Cleanup(shared.Close)
 	other := r.cfg
-	other.workers = new(atomic.Pointer[[]*exec.WorkerContext])
+	other.workers = new(ExecWorkers)
 	r.cfg = r.cfg.ShareWorkers(shared)
 	other = other.ShareWorkers(shared)
 
@@ -191,18 +212,19 @@ func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 
 func TestWorkerCacheNeverGivesOneWorkerToTwoCalls(t *testing.T) {
 	const n = 2
-	cache := new(atomic.Pointer[[]*exec.WorkerContext])
+	cache := new(ExecWorkers)
 	var inUse sync.Map
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				workers := takeWorkers(cache, n)
-				if workers == nil {
+				s := cache.take(n)
+				if s.workers == nil {
 					for range n {
-						workers = append(workers, exec.NewWorkerContext(t.Context(), false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New()))
+						s.workers = append(s.workers, exec.NewWorkerContext(t.Context(), false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New()))
 					}
 				}
+				workers := s.workers
 				for _, w := range workers {
 					_, busy := inUse.LoadOrStore(w, struct{}{})
 					assert.False(t, busy, "one worker went to two calls at the same time")
@@ -210,12 +232,12 @@ func TestWorkerCacheNeverGivesOneWorkerToTwoCalls(t *testing.T) {
 				for _, w := range workers {
 					inUse.Delete(w)
 				}
-				putWorkers(cache, workers)
+				cache.put(s, true)
 			}
 		})
 	}
 	wg.Wait()
-	closeWorkers(takeWorkers(cache, n))
+	cache.Close()
 }
 
 func TestExecV3ReusesWorkersAcrossExecutionModes(t *testing.T) {
@@ -233,4 +255,76 @@ func TestExecV3ReusesWorkersAcrossExecutionModes(t *testing.T) {
 	require.Nil(t, out.verdict)
 	require.NoError(t, r.verify(tx, doms, ws, fx.Outputs))
 	require.True(t, slices.Equal(workers, idleWorkers(r)), "the fork-validation call did not reuse the workers of the applying-blocks call")
+}
+
+func TestExecV3KeepsOneExecutorAcrossCalls(t *testing.T) {
+	r, fx := newReuseReplay(t)
+	require.NoError(t, runOnParent(t, r, fx))
+	kept := parked(r.cfg.workers)
+	require.NotNil(t, kept.jobs)
+	results := kept.results
+
+	require.NoError(t, runOnParent(t, r, fx))
+	require.Same(t, kept, parked(r.cfg.workers), "a successful call did not park the executor it took")
+	require.Equal(t, results, kept.results, "a successful call replaced the result channels")
+}
+
+func TestExecWorkersPutDrainsLeftoverResults(t *testing.T) {
+	w := new(ExecWorkers)
+	t.Cleanup(w.Close)
+	s := w.take(1)
+	s.applyResults <- &blockResult{}
+	s.commitResults <- streamEnd{}
+	s.rootResults <- commitmentResult{}
+	s.blockRequests <- &blockRequest{}
+	s.execRequests <- &execRequest{}
+	s.results <- &exec.TxResult{}
+	w.put(s, true)
+
+	require.Same(t, s, parked(w))
+	for name, n := range map[string]int{"applyResults": len(s.applyResults), "commitResults": len(s.commitResults), "rootResults": len(s.rootResults),
+		"blockRequests": len(s.blockRequests), "execRequests": len(s.execRequests), "results": len(s.results)} {
+		require.Zero(t, n, "%s kept a result of the finished run", name)
+	}
+}
+
+func TestExecWorkersCloseStopsALatePut(t *testing.T) {
+	w := new(ExecWorkers)
+	s := w.take(1)
+	jobs := s.jobs
+	w.Close()
+	w.put(s, true)
+	require.Nil(t, parked(w), "a closed owner kept an executor")
+	_, open := <-jobs
+	require.False(t, open, "the late executor's goroutines still run")
+}
+
+// finalizePanicDB panics on the read tx that execV3Finalize opens on ExecV3's own goroutine.
+type finalizePanicDB struct {
+	kv.TemporalRwDB
+}
+
+func (d finalizePanicDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if strings.Contains(string(debug.Stack()), ".execV3Finalize(") {
+		panic("injected")
+	}
+	return d.TemporalRwDB.BeginTemporalRo(ctx)
+}
+
+func TestExecV3DropsThePoolWhenAPanicEscapes(t *testing.T) {
+	r, fx := newReuseReplay(t)
+	require.NoError(t, runOnParent(t, r, fx))
+	require.NotNil(t, keptJobs(r))
+
+	cfg := r.cfg
+	cfg.db = finalizePanicDB{TemporalRwDB: r.cfg.db}
+	tx, doms, _ := r.newDomains(t, fx)
+	defer tx.Rollback()
+	defer doms.Close()
+	src := &singleBlockSource{block: r.block, num: r.num, parent: r.parent}
+	require.PanicsWithValue(t, "injected", func() {
+		_, _ = ExecV3(r.ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "replay", r.rng, src, r.logger)
+	})
+	require.Nil(t, keptJobs(r), "a call that panicked kept the pool and its channels")
+	require.NotEmpty(t, idleWorkers(r))
 }

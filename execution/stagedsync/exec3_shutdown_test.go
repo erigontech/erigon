@@ -56,5 +56,6 @@ func TestParallelExecutorShutdownJoinsSchedulerBeforeWorkers(t *testing.T) {
 		synctest.Wait()
 		require.True(t, workersStopped)
 		require.ErrorIs(t, pe.wait(), failure)
+		pe.cfg.workers.put(pe.kept, false)
 	})
 }
