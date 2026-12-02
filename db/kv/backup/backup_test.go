@@ -288,7 +288,11 @@ func TestCompactDatadirPageSize(t *testing.T) {
 	writeTestDB(t, dirs.Chaindata, deleted)
 	writeTestDB(t, dirs.TxPool, deleted)
 	pageSize := filePageSize(t, dirs.Chaindata)
-	target := 2 * pageSize // the default page size follows the OS page size
+	// The default page size follows the OS page size, and mdbx allows at most 64 KB.
+	target := 2 * pageSize
+	if target > 64*1024 {
+		target = pageSize / 2
+	}
 
 	require.NoError(t, CompactDatadir(t.Context(), dirs, datasize.ByteSize(target), log.New()))
 
