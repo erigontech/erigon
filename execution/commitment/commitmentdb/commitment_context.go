@@ -1031,22 +1031,6 @@ func OtherTrieNames(v3 bool) (held, selected, selectHeld string) {
 	return held, selected, selectHeld
 }
 
-func otherTrieStateErr(tx kv.TemporalTx, v3 bool) error {
-	otherKey := commitment.KeyCommitmentV3State
-	if v3 {
-		otherKey = KeyCommitmentState
-	}
-	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
-	if err != nil {
-		return err
-	}
-	if len(other) == 0 {
-		return nil
-	}
-	held, selected, selectHeld := OtherTrieNames(v3)
-	return fmt.Errorf("the datadir holds %s state, but the %s trie is selected: %s", held, selected, selectHeld)
-}
-
 // SeekCommitment searches for last encoded state from DomainCommitted
 // and if state found, sets it up to current domain
 func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, tx kv.TemporalTx) (txNum, blockNum uint64, err error) {
@@ -1063,8 +1047,18 @@ func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, t
 		}
 		return txNum, blockNum, nil
 	}
-	if err := otherTrieStateErr(tx, sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3); err != nil {
+	v3 := sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3
+	otherKey := commitment.KeyCommitmentV3State
+	if v3 {
+		otherKey = KeyCommitmentState
+	}
+	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
+	if err != nil {
 		return 0, 0, err
+	}
+	if len(other) > 0 {
+		held, selected, selectHeld := OtherTrieNames(v3)
+		return 0, 0, fmt.Errorf("the datadir holds %s state, but the %s trie is selected: %s", held, selected, selectHeld)
 	}
 	// handle case when we have no commitment, but have executed blocks
 	bnBytes, err := tx.GetOne(kv.SyncStageProgress, []byte("Execution"))
