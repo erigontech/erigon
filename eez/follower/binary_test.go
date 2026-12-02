@@ -1092,8 +1092,9 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	require.NoError(t, os.WriteFile(l1GenesisFile, raw, 0o644))
 
 	l2 := networks.Devnet.Config.L2.(*config.L2Config)
-	// On the slot grid of the L1 genesis, at timestamp 0.
-	genesisTime := uint64(time.Now().Unix()) / l1BlockTime * l1BlockTime
+	// On the slot grid of the L1 genesis, at timestamp 0, two slots back:
+	// the first L1 blocks are built at once.
+	genesisTime := uint64(time.Now().Unix())/l1BlockTime*l1BlockTime - 2*l1BlockTime
 	dir, followerDir, signedDir := t.TempDir(), t.TempDir(), t.TempDir()
 	out, err := exec.CommandContext(t.Context(), bin, "init", "--datadir", dir, l1GenesisFile).CombinedOutput()
 	require.NoError(t, err, "%s", out)
@@ -1122,6 +1123,9 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 		"--eez.trustedpeers", enodeURL(signedNode, signedP2P))
 	s.waitFor("the L1's RPC", func() bool { return chainID(t.Context(), s.url) == l1ChainID })
 	s.waitFor("the EEZ chain's RPC", func() bool { return chainID(t.Context(), l2URL) == networks.Devnet.Config.ChainID.Uint64() })
+	f := start(t, bin, freePort(t), "--eez.enabled", "--chain=eez-devnet", "--datadir", followerDir, "--eez.l1.rpc", s.url,
+		"--eez.l1.poll=200ms", "--eez.sync.l1only=true", "--eez.sequencer.rpc", l2URL, "--http.api=eth,eez",
+		"--port", freePort(t), "--nat=none", "--nodiscover")
 
 	// L1 blocks on the slot grid of the EEZ genesis, each built once its
 	// time comes.
@@ -1150,13 +1154,12 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 		return call(t.Context(), l2URL, "eez_followerStatus", &status) == nil && status.L1Scanned >= 2
 	})
 
+	// The pool refuses transactions until it has read the chain's state.
 	tx := devnetTx(t, 0, 7, 0)
-	require.NoError(t, call(t.Context(), l2URL, "eth_sendRawTransaction", new(common.Hash), tx))
+	s.waitFor("the EEZ pool takes the transaction", func() bool {
+		return call(t.Context(), l2URL, "eth_sendRawTransaction", new(common.Hash), tx) == nil
+	})
 	receipt := s.included(l2URL, crypto.Keccak256Hash(tx))
-
-	f := start(t, bin, freePort(t), "--eez.enabled", "--chain=eez-devnet", "--datadir", followerDir, "--eez.l1.rpc", s.url,
-		"--eez.l1.poll=200ms", "--eez.sync.l1only=true", "--eez.sequencer.rpc", l2URL, "--http.api=eth,eez",
-		"--port", freePort(t), "--nat=none", "--nodiscover")
 	f.waitFor("the follower takes the sequencer's block", func() bool {
 		h, err := blockHash(t.Context(), f.url, receipt.BlockNumber.String())
 		return err == nil && h == receipt.BlockHash
