@@ -385,6 +385,7 @@ func TestTypedReportsMalformedStateRanges(t *testing.T) {
 		"caplin/v1.1-BlockRoot.0-18446744073709551616.idx",
 		"v1.1-BlockRoot.0-18446744073709551616.idx-backup",
 		"v1.1-beaconblocks.0-18446744073709551616.idx-backup",
+		"v1.1-transactions-to-block.0-18446744073709551616.idx",
 	} {
 		t.Run(name, func(t *testing.T) {
 			kept, drops := Preverified{Items: PreverifiedItems{{Name: name}}}.typed(snaptype.CaplinSnapshotTypes)
