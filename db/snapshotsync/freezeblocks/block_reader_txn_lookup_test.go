@@ -39,8 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// TestTxnLookupInFiles finds the block and txNum of a transaction that only the block files hold,
-// with only the transactions .idx built.
+// TestTxnLookupInFiles finds the block and txNum of a transaction that only the block files hold.
 func TestTxnLookupInFiles(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")

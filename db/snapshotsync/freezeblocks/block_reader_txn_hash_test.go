@@ -225,15 +225,8 @@ func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 // The visible bodies files need not have the transactions files' ranges: a lookup finds the bodies file
 // by txNum.
 func TestTxnLookupInFilesWithOtherBodiesRanges(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	signer := types.LatestSignerForChainID(nil)
-	sign := func(nonce uint64) types.Transaction {
-		txn, signErr := types.SignTx(types.NewTransaction(nonce, common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
-		require.NoError(t, signErr)
-		return txn
-	}
-	first, second := sign(0), sign(1) // txNum 0 in block 1000, txNum 1 in block 2000
+	txns := signTxns(t, 2)
+	first, second := txns[0], txns[1] // txNum 0 in block 1000, txNum 1 in block 2000
 	ver := version.V1_0
 
 	for _, tc := range []struct {
@@ -280,10 +273,7 @@ func TestTxnLookupInFilesWithOtherBodiesRanges(t *testing.T) {
 // Alignment can leave a transactions file visible with no visible bodies file for its blocks: the
 // files then do not have the txn's block, as for any other read of those blocks.
 func TestTxnLookupInFilesWithoutVisibleBodies(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *types.LatestSignerForChainID(nil), key)
-	require.NoError(t, err)
+	txn := signTxns(t, 1)[0]
 	ver := version.V1_0
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
@@ -308,16 +298,10 @@ func TestTxnLookupInFilesWithoutVisibleBodies(t *testing.T) {
 // Concurrent lookups share the reader's txNum cache; the txns sit at the cache's interval edges
 // in a range whose length is not a multiple of the cadence.
 func TestTxnLookupInFilesConcurrentAtCacheEdges(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	signer := types.LatestSignerForChainID(nil)
-	var txns []types.Transaction
 	blocks := []uint64{1, 2, 21, 980, 981, 998, 999} // range [1,1000): 999 blocks, last is 999
+	txns := signTxns(t, len(blocks))
 	counts := map[uint64]uint32{}
-	for i, b := range blocks {
-		txn, err := types.SignTx(types.NewTransaction(uint64(i), common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
-		require.NoError(t, err)
-		txns = append(txns, txn)
+	for _, b := range blocks {
 		counts[b] = 1
 	}
 	ver := version.V1_0
@@ -356,15 +340,8 @@ func TestTxnLookupInFilesConcurrentAtCacheEdges(t *testing.T) {
 // The visible bodies files can start after the transactions files: a txn before the first body is
 // not in the files, not in the first body's block.
 func TestTxnLookupInFilesBeforeFirstBody(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	signer := types.LatestSignerForChainID(nil)
-	sign := func(nonce uint64) types.Transaction {
-		txn, signErr := types.SignTx(types.NewTransaction(nonce, common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
-		require.NoError(t, signErr)
-		return txn
-	}
-	first, second := sign(0), sign(1) // txNum 0 in block 1000, txNum 1 in block 2000
+	txns := signTxns(t, 2)
+	first, second := txns[0], txns[1] // txNum 0 in block 1000, txNum 1 in block 2000
 	ver := version.V1_0
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
@@ -390,4 +367,18 @@ func TestTxnLookupInFilesBeforeFirstBody(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(2000), blockNum)
 	require.Equal(t, uint64(1), txNum)
+}
+
+// signTxns signs n legacy transactions with nonces 0..n-1.
+func signTxns(t *testing.T, n int) []types.Transaction {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(nil)
+	txns := make([]types.Transaction, n)
+	for i := range txns {
+		txns[i], err = types.SignTx(types.NewTransaction(uint64(i), common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
+		require.NoError(t, err)
+	}
+	return txns
 }
