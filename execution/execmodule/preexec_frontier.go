@@ -73,6 +73,7 @@ type preExecFrontier struct {
 type preExecGen struct {
 	sd       *execctx.SharedDomains
 	headHash common.Hash
+	parent   common.Hash
 	number   uint64
 	// sealed marks that the block's block-end has run and SealActive has re-keyed the generation to its
 	// sealed hash. ONLY a sealed generation may cross into validation space: an in-progress one has no
@@ -178,7 +179,7 @@ func (f *preExecFrontier) PinAll() func() {
 // Open records sd as the ACTIVE generation for the given block, pushing it onto the chain. The previous
 // active generation stays live beneath it as the read-through parent. Re-opening the SAME block number
 // REPLACES the active generation (a re-open after an abandon), closing the SD it displaces.
-func (f *preExecFrontier) Open(sd *execctx.SharedDomains, headHash common.Hash, number uint64) {
+func (f *preExecFrontier) Open(sd *execctx.SharedDomains, headHash common.Hash, number uint64, parent common.Hash) {
 	if sd == nil {
 		return
 	}
@@ -188,11 +189,11 @@ func (f *preExecFrontier) Open(sd *execctx.SharedDomains, headHash common.Hash, 
 		if old := f.gens[n-1]; old.sd != nil && old.sd != sd {
 			f.closeGen(old)
 		}
-		f.gens[n-1] = &preExecGen{sd: sd, headHash: headHash, number: number}
+		f.gens[n-1] = &preExecGen{sd: sd, headHash: headHash, number: number, parent: parent}
 		f.txHashes = nil
 		return
 	}
-	f.gens = append(f.gens, &preExecGen{sd: sd, headHash: headHash, number: number})
+	f.gens = append(f.gens, &preExecGen{sd: sd, headHash: headHash, number: number, parent: parent})
 	f.txHashes = nil
 }
 
@@ -236,6 +237,20 @@ func (f *preExecFrontier) ParentFor(number uint64, parent common.Hash) *execctx.
 		}
 	}
 	return nil
+}
+
+// AncestorAt returns the block at height at that (hash, number) was built on through live generations alone.
+func (f *preExecFrontier) AncestorAt(hash common.Hash, number, at uint64) (common.Hash, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for ; number > at; number-- {
+		g := f.findLocked(hash, number)
+		if g == nil {
+			return common.Hash{}, false
+		}
+		hash = g.parent
+	}
+	return hash, number == at
 }
 
 // Abandon closes and drops the ACTIVE generation, leaving its ancestors intact. Used to DISCARD a

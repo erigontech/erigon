@@ -1263,6 +1263,9 @@ func TestAForkChoiceToThisNodesBlockOnItsOrphanReplacesTheHead(t *testing.T) {
 			kept, keptIn := a.attrs(head, head.Time+2)
 			a.preExec(keptIn, nonces(0, tc.txs)...)
 			first := a.sealBlock(kept, tc.txs)
+			nextParams, nextIn := a.attrs(first.Header(), first.Time()+4)
+			a.preExec(nextIn, nonces(tc.txs, tc.txs)...)
+			next := a.sealBlock(nextParams, tc.txs)
 			again, againIn := a.attrs(head, head.Time+4)
 			_, err = a.m.ExecModule.AssembleBlock(a.ctx, again)
 			require.NoError(t, err)
@@ -1274,9 +1277,6 @@ func TestAForkChoiceToThisNodesBlockOnItsOrphanReplacesTheHead(t *testing.T) {
 			vr, err := validateChain(a.ctx, a.m.ExecModule, first)
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
-			nextParams, nextIn := a.attrs(first.Header(), first.Time()+4)
-			a.preExec(nextIn, nonces(tc.txs, tc.txs)...)
-			next := a.sealBlock(nextParams, tc.txs)
 			a.adoptBlock(next)
 
 			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first, next}))
@@ -1501,4 +1501,24 @@ func TestALateSiblingLeavesTheChainsTransactionsInPlace(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want.RawBody().Transactions, body.Transactions, "block %d", number)
 	}
+}
+
+// A live parent reads the rest of its state from the database, which must be at a block of its own chain.
+func TestARoundOnALiveParentIsRefusedOverItsSiblingsState(t *testing.T) {
+	h := newOrphanHarness(t)
+	head, err := h.m.ExecModule.CurrentHeader(h.ctx)
+	require.NoError(t, err)
+	kept, keptIn := h.attrs(head, head.Time+2)
+	h.preExec(keptIn, 0)
+	first := h.sealBlock(kept, 1)
+	_, nextIn := h.attrs(first.Header(), first.Time()+4)
+	h.preExec(nextIn, 1)
+	again, againIn := h.attrs(head, head.Time+4)
+	_, err = h.m.ExecModule.AssembleBlock(h.ctx, again)
+	require.NoError(t, err)
+	h.preExecTo(againIn, common.Address{0xee}, 0)
+	h.adoptBlock(h.sealBlock(again, 1))
+
+	_, _, _, err = h.m.ExecModule.PreExecuteFlashblock(h.ctx, nextIn, [][]byte{h.signTo(1, h.sender)})
+	require.ErrorIs(t, err, execmodule.ErrParentStateNotHeld)
 }

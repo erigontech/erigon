@@ -20,7 +20,7 @@ func makeTx(nonce uint64) types.Transaction {
 // (and hands it back to the caller), so a zero-value one is enough to exercise the bookkeeping.
 func openGen(f *preExecFrontier, number uint64, hash common.Hash) *execctx.SharedDomains {
 	sd := &execctx.SharedDomains{}
-	f.Open(sd, hash, number)
+	f.Open(sd, hash, number, common.Hash{})
 	return sd
 }
 

@@ -130,6 +130,9 @@ func (e *ExecModule) closePreExecutedLocked(ctx context.Context, blockHash commo
 	if header == nil || body == nil {
 		return ValidationResult{ValidationStatus: ExecutionStatusMissingSegment}, nil
 	}
+	if err := e.databaseHolds(roTx, blockNumber, header.ParentHash); err != nil {
+		return ValidationResult{}, err
+	}
 	flashUpdate := e.preExec.CheckUpdate(blockNumber, body.Transactions)
 	if !flashUpdate.IsUpdate || flashUpdate.SD == nil {
 		return ValidationResult{}, fmt.Errorf("pre-exec close: block %d %x is not the block in progress", blockNumber, blockHash)
@@ -284,6 +287,10 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 		}
 	}()
 
+	if err = e.databaseHolds(roTx, blockNumber, header.ParentHash); err != nil {
+		return ValidationResult{}, err
+	}
+
 	var doms *execctx.SharedDomains
 	var stagingBase *execctx.SharedDomains
 	var frontierExtension bool // set when this fresh block extends a LIVE frontier parent (parenting)
@@ -357,11 +364,6 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 		frontierParent := e.preExec.ParentFor(blockNumber, header.ParentHash)
 		parent := frontierParent
 		frontierExtension = frontierParent != nil
-		if frontierParent == nil {
-			if err = databaseHolds(roTx, blockNumber, header.ParentHash); err != nil {
-				return ValidationResult{}, err
-			}
-		}
 
 		// First round: fresh SD + overlay, exactly like ValidateChain opens one. The fresh SD starts
 		// with an empty flashblock receipt accumulator, so this block's seal derives the COMPUTED
@@ -587,7 +589,7 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 			if kerr := keepBlockChangeset(doms, blockNumber, lvh, nil); kerr != nil {
 				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, kerr)
 			}
-			e.preExec.Open(doms, lvh, blockNumber)
+			e.preExec.Open(doms, lvh, blockNumber, header.ParentHash)
 			e.preExec.SetActiveNotifications(notifications)
 			registered = true
 		}
@@ -653,8 +655,9 @@ func blockReceiptsSoFar(round, stagingBase *execctx.SharedDomains) types.Receipt
 	return round.FlashblockReceipts()
 }
 
-// databaseHolds reports whether tx's state is that of parent, the block below number.
-func databaseHolds(tx kv.Tx, number uint64, parent common.Hash) error {
+// databaseHolds reports whether tx's state is what block number on parent builds on: parent's own, or that of the block
+// parent's live generations build on.
+func (e *ExecModule) databaseHolds(tx kv.Tx, number uint64, parent common.Hash) error {
 	executedTo, err := stages.GetStageProgress(tx, stages.Execution)
 	if err != nil {
 		return err
@@ -663,7 +666,7 @@ func databaseHolds(tx kv.Tx, number uint64, parent common.Hash) error {
 	if err != nil {
 		return err
 	}
-	if executedTo+1 != number || hash != parent {
+	if base, ok := e.preExec.AncestorAt(parent, number-1, executedTo); !ok || base != hash {
 		return fmt.Errorf("%w: block %d on %x, database at %d %x", ErrParentStateNotHeld, number, parent[:4], executedTo, hash[:4])
 	}
 	return nil
