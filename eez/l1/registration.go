@@ -38,9 +38,11 @@ type Key struct {
 	Signer common.Address
 }
 
-// Registration is what a rollup's manager registers at an L1 block: the
-// number of proofs a batch needs, and the proof systems it accepts.
+// Registration is what L1 holds of a rollup at a block: the L2 block hash
+// the registry settled it at, the number of proofs its manager requires of
+// a batch, and the proof systems it accepts.
 type Registration struct {
+	Root      common.Hash
 	Threshold uint64
 	Keys      map[common.Address]Key
 }
@@ -48,8 +50,8 @@ type Registration struct {
 // registrationReads bounds the reads of a registration run at once.
 const registrationReads = 16
 
-// ReadRegistration reads, after blockHash, the registration of proofSystems
-// by the manager of rollupID: threshold(), each proof system's
+// ReadRegistration reads, after blockHash, the root of rollupID and the
+// registration of proofSystems by its manager: threshold(), each proof system's
 // verificationKey and, for one the manager keys, its signer(). A zero key
 // leaves a proof system out. Once the manager is known, the reads run
 // registrationReads at a time.
@@ -116,7 +118,7 @@ func ReadRegistration(ctx context.Context, sr StateReader, registry common.Addre
 	if err := g.Wait(); err != nil {
 		return Registration{}, err
 	}
-	reg := Registration{Threshold: threshold, Keys: map[common.Address]Key{}}
+	reg := Registration{Root: record.Root, Threshold: threshold, Keys: map[common.Address]Key{}}
 	for i, k := range keys {
 		if k.VKey != (common.Hash{}) {
 			reg.Keys[proofSystems[i]] = k
