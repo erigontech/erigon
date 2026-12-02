@@ -48,8 +48,7 @@ func RegisterGossipServices(
 	}
 
 	// register services
-	// A topic without a per-peer limiter is one where a peer can relay any number of distinct valid messages: ignored
-	// messages also use tokens, so a peer can use up any burst before it relays the real one.
+	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))

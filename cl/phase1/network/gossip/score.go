@@ -195,9 +195,9 @@ func (g *GossipManager) defaultPayloadAttestationTopicParams() *pubsub.TopicScor
 	}
 }
 
-// operationTopicParams returns scoring parameters for a topic of low-frequency operations, such as voluntary
-// exits, slashings and proposer preferences. Its invalid-message penalty graylists a peer that keeps sending
-// messages that fail validation.
+// operationTopicParams returns scoring parameters for an operation topic without mesh delivery requirements, such as
+// voluntary exits, slashings, proposer preferences and sync committee contributions. Its invalid-message penalty
+// graylists a peer that keeps sending messages that fail validation.
 func (g *GossipManager) operationTopicParams(weight float64) *pubsub.TopicScoreParams {
 	return &pubsub.TopicScoreParams{
 		TopicWeight:                     weight,
