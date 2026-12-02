@@ -18,6 +18,7 @@ package vm
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -122,20 +123,22 @@ func TestMemoryResizeCapacity(t *testing.T) {
 	}
 }
 
+func memoryCopyTestData(n int) []byte {
+	rng := rand.New(rand.NewPCG(1, 2))
+	data := make([]byte, n)
+	for i := range data {
+		data[i] = byte(rng.Uint32())
+	}
+	return data
+}
+
 // TestMemoryLargeCopies pins Set, SetFromData and Copy against plain copy for
 // lengths around memmoveChunk, including Copy overlaps in both directions.
 func TestMemoryLargeCopies(t *testing.T) {
 	t.Parallel()
-	pattern := func(n int) []byte {
-		b := make([]byte, n)
-		for i := range b {
-			b[i] = byte(i*7 + i>>8)
-		}
-		return b
-	}
-	for _, length := range []int{memmoveChunk - 1, memmoveChunk, memmoveChunk + 1, 2*memmoveChunk + 3, 3 * memmoveChunk} {
+	for _, length := range []int{memmoveChunk - 1, memmoveChunk, memmoveChunk + 1, memmoveThreshold - 1, memmoveThreshold, memmoveThreshold + 3, 3 * memmoveChunk} {
 		size := length + 2*memmoveChunk + 16
-		src := pattern(length + 5)
+		src := memoryCopyTestData(length + 5)
 
 		var m Memory
 		m.Resize(uint64(size))
@@ -155,12 +158,13 @@ func TestMemoryLargeCopies(t *testing.T) {
 			t.Fatalf("SetFromData %d bytes", length)
 		}
 
+		initial := memoryCopyTestData(size)
 		for _, shift := range []int{1, memmoveChunk + 5, -1, -(memmoveChunk + 5)} {
 			dst, from := memmoveChunk+8, memmoveChunk+8+shift
 			m.reset()
 			m.Resize(uint64(size))
-			copy(m.store, pattern(size))
-			want = pattern(size)
+			copy(m.store, initial)
+			want = bytes.Clone(initial)
 			copy(want[dst:dst+length], want[from:from+length])
 			m.Copy(uint64(dst), uint64(from), uint64(length))
 			if !bytes.Equal(m.store, want) {
@@ -170,22 +174,18 @@ func TestMemoryLargeCopies(t *testing.T) {
 	}
 }
 
-// TestMemorySetAliasedValue pins Set against plain copy when the value is
-// memory at a lower address that overlaps the destination.
 func TestMemorySetAliasedValue(t *testing.T) {
 	t.Parallel()
 	length := 2*memmoveChunk + 3
-	for _, shift := range []int{1, memmoveChunk + 1} {
-		var m Memory
-		m.Resize(uint64(length + shift))
-		for i := range m.store {
-			m.store[i] = byte(i*7 + i>>8)
-		}
-		want := bytes.Clone(m.store)
-		copy(want[shift:], want[:length])
-		m.Set(uint64(shift), uint64(length), m.store[:length])
-		if !bytes.Equal(m.store, want) {
-			t.Fatalf("Set %d bytes from %d bytes lower", length, shift)
+	for _, valueSize := range []int{32, length - 1, length, length + 1} {
+		for _, shift := range []int{1, memmoveChunk + 1} {
+			m := Memory{store: memoryCopyTestData(length + shift)}
+			want := bytes.Clone(m.store)
+			copy(want[shift:shift+length], want[:valueSize])
+			m.Set(uint64(shift), uint64(length), m.store[:valueSize])
+			if !bytes.Equal(m.store, want) {
+				t.Fatalf("Set %d bytes from %d bytes lower into a %d-byte window", valueSize, shift, length)
+			}
 		}
 	}
 }

@@ -55,8 +55,7 @@ func (m *Memory) Set(offset, size uint64, value []byte) {
 		if offset+size > uint64(len(m.store)) {
 			panic("invalid memory: store empty")
 		}
-		// Small copies go first: the compiler lays out the then-branch as the fall-through.
-		if size <= memmoveChunk {
+		if min(size, uint64(len(value))) < memmoveThreshold {
 			copy(m.store[offset:offset+size], value)
 			return
 		}
@@ -190,26 +189,36 @@ func (m *Memory) Copy(dst, src, len uint64) {
 	if len == 0 {
 		return
 	}
-	if len <= memmoveChunk {
+	if len < memmoveThreshold {
 		copy(m.store[dst:], m.store[src:src+len])
 		return
 	}
-	copyChunked(m.store[dst:dst+len], m.store[src:src+len])
+	copyChunked(m.store[dst:], m.store[src:src+len])
 }
 
-// shortcut: works around https://github.com/golang/go/issues/49058 (Go's amd64 memmove uses non-temporal stores from 1 MiB on AMD); drop when Go fixes it.
-const memmoveChunk = 512 * 1024
+// Keep each copy below Go's amd64 non-temporal store threshold.
+// https://github.com/golang/go/issues/49058
+const (
+	memmoveThreshold = 1024 * 1024
+	memmoveChunk     = memmoveThreshold / 2
+)
 
-// copyChunked is copy.
 func copyChunked(dst, src []byte) {
-	// Forward chunks would overwrite the source of an overlapping copy to a higher address.
-	if d, s := uintptr(unsafe.Pointer(unsafe.SliceData(dst))), uintptr(unsafe.Pointer(unsafe.SliceData(src))); d > s && d-s < uintptr(len(src)) {
-		copy(dst, src)
+	n := min(len(dst), len(src))
+	// Copy an overlapping range to a higher address from the end to preserve unread bytes.
+	if d, s := uintptr(unsafe.Pointer(unsafe.SliceData(dst))), uintptr(unsafe.Pointer(unsafe.SliceData(src))); d > s && d-s < uintptr(n) {
+		for n > memmoveChunk {
+			start := n - memmoveChunk
+			copy(dst[start:n], src[start:n])
+			n = start
+		}
+		copy(dst[:n], src[:n])
 		return
 	}
-	for min(len(dst), len(src)) > memmoveChunk {
+	for n > memmoveChunk {
 		copy(dst, src[:memmoveChunk])
 		dst, src = dst[memmoveChunk:], src[memmoveChunk:]
+		n -= memmoveChunk
 	}
 	copy(dst, src)
 }
