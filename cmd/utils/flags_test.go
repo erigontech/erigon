@@ -758,6 +758,19 @@ func TestSetCommitmentV3RejectsFlagEnvConflict(t *testing.T) {
 	}
 }
 
+func TestCommitmentV3EnvReadsThePrefixedNameWhenTheShortNameIsEmpty(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	t.Setenv("ERIGON_COMMITMENT_V3", "false")
+	v3, set, name, err := commitmentV3Env()
+	require.NoError(t, err)
+	require.True(t, set)
+	require.False(t, v3)
+	require.Equal(t, "ERIGON_COMMITMENT_V3", name)
+
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	require.ErrorContains(t, CheckCommitmentV3Env(), `ERIGON_COMMITMENT_V3="0" is invalid`)
+}
+
 func TestCheckCommitmentV3EnvNamesTheVariableRead(t *testing.T) {
 	t.Setenv("COMMITMENT_V3", "0")
 	require.ErrorContains(t, CheckCommitmentV3Env(), `COMMITMENT_V3="0" is invalid`)

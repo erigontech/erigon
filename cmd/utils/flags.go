@@ -2037,12 +2037,12 @@ func CheckCommitmentV3Env() error {
 
 func commitmentV3Env() (v3, set bool, name string, err error) {
 	name = "COMMITMENT_V3"
-	value, set := os.LookupEnv(name)
-	if !set {
+	value := os.Getenv(name)
+	if value == "" {
 		name = dbg.ErigonEnvPrefix + name
-		value, set = os.LookupEnv(name)
+		value = os.Getenv(name)
 	}
-	if !set || value == "" {
+	if value == "" {
 		return false, false, "", nil
 	}
 	switch {

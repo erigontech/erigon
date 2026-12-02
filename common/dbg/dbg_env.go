@@ -36,7 +36,7 @@ const ErigonEnvPrefix = "ERIGON_"
 //	User - can add/skip ERIGON_ prefix
 //	Developer - can add/skip ERIGON_ prefix
 func envLookup(envVarName string) (string, bool) {
-	if v, ok := os.LookupEnv(envVarName); ok {
+	if v := os.Getenv(envVarName); v != "" {
 		if strings.HasPrefix(envVarName, ErigonEnvPrefix) {
 			log.Warn("[env]", envVarName, v)
 		} else {
