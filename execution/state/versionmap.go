@@ -266,10 +266,10 @@ type VersionMap struct {
 	// Account lookup is lock-free. Each entry's RWMutex guards only its own cells.
 	s atomic.Pointer[xsync.Map[accounts.Address, *AddressEntry]]
 	// nonEmpty latches before the first entry is taken: nothing removes entries.
-	nonEmpty  atomic.Bool
-	HasBAL    bool // A non-empty block access list is available for seeding.
-	bal       types.BlockAccessList
-	adoptions map[accounts.CodeHash]*balAdoption
+	nonEmpty    atomic.Bool
+	HasBAL      bool // A non-empty block access list is available for seeding.
+	bal         types.BlockAccessList
+	adoptedCode map[accounts.CodeHash]*balAdoption
 	// derivedRemovals holds the account and tx of each removal that SeedEmptyRemovals derives from
 	// bal and the pre-block state, where it seeds a deleted balance. Seeding writes it before
 	// execution, and it is read-only after.
@@ -620,12 +620,12 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 				vm.seedCodeBytes(addr, v, e, code)
 				hash = code.Hash
 			} else {
-				if vm.adoptions == nil {
-					vm.adoptions = make(map[accounts.CodeHash]*balAdoption)
+				if vm.adoptedCode == nil {
+					vm.adoptedCode = make(map[accounts.CodeHash]*balAdoption)
 				}
-				ref := vm.adoptions[hash]
+				ref := vm.adoptedCode[hash]
 				if ref == nil {
-					vm.adoptions[hash] = &balAdoption{firstAdoptionIndex: codeChange.Index}
+					vm.adoptedCode[hash] = &balAdoption{firstAdoptionIndex: codeChange.Index}
 				} else {
 					ref.firstAdoptionIndex = min(ref.firstAdoptionIndex, codeChange.Index)
 				}
@@ -654,7 +654,7 @@ func (vm *VersionMap) seedCodeBytes(addr accounts.Address, v Version, e *Address
 // matching code in the pre-block state.
 func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
 	missing := 0
-	for _, ref := range vm.adoptions {
+	for _, ref := range vm.adoptedCode {
 		if ref.code.IsEmpty() {
 			missing++
 		}
@@ -676,7 +676,7 @@ inlineSources:
 			if !ok || read.DepIdx() != balIndex-1 {
 				return fmt.Errorf("missing inline code seed for %s at block access index %d", addr, balIndex)
 			}
-			if ref := vm.adoptions[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.firstAdoptionIndex {
+			if ref := vm.adoptedCode[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.firstAdoptionIndex {
 				ref.code = code
 				missing--
 				if missing == 0 {
@@ -697,7 +697,7 @@ inlineSources:
 		if acc == nil || acc.IsEmptyCodeHash() {
 			continue
 		}
-		if ref := vm.adoptions[acc.CodeHash]; ref != nil && ref.code.IsEmpty() {
+		if ref := vm.adoptedCode[acc.CodeHash]; ref != nil && ref.code.IsEmpty() {
 			raw, err := base.ReadAccountCode(addr)
 			if err != nil {
 				return err
@@ -718,7 +718,7 @@ inlineSources:
 		for _, change := range account.CodeChanges {
 			if !change.CodeHash.IsNil() {
 				addr := accounts.InternAddress(account.Address)
-				vm.seedCodeBytes(addr, Version{TxIndex: int(change.Index) - 1}, vm.load(addr), vm.adoptions[change.CodeHash].code)
+				vm.seedCodeBytes(addr, Version{TxIndex: int(change.Index) - 1}, vm.load(addr), vm.adoptedCode[change.CodeHash].code)
 			}
 		}
 	}
@@ -2093,7 +2093,7 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 		}
 		code := accounts.NewCode(c.Bytecode)
 		if !c.CodeHash.IsNil() {
-			code = vm.adoptions[c.CodeHash].code
+			code = vm.adoptedCode[c.CodeHash].code
 		}
 		switch path {
 		case CodePath:
