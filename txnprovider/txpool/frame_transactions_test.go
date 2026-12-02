@@ -909,8 +909,18 @@ func TestFramePoolRejectionCache(t *testing.T) {
 			add(txpoolcfg.Success)
 			require.Len(t, backend.calls, 2)
 			require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+			require.Len(t, pool.newPendingTxns, 1, "initial admission must announce the frame")
+			<-pool.newPendingTxns
+
 			add(txpoolcfg.DuplicateHash)
 			require.Len(t, backend.calls, 2, "a pooled frame without blobs needs no new simulation")
+			if local {
+				require.Len(t, pool.newPendingTxns, 1, "local resubmission must announce the frame again")
+				announced := <-pool.newPendingTxns
+				require.Equal(t, Hashes(frame.IDHash[:]), announced.Hashes())
+			} else {
+				require.Empty(t, pool.newPendingTxns)
+			}
 		})
 	}
 }
