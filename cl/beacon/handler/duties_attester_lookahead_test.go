@@ -54,6 +54,7 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 		code      int
 	}{
 		{"clock_0_request_0", 0, 0, validators, http.StatusOK},
+		{"clock_0_request_0_empty", 0, 0, `[]`, http.StatusBadRequest},
 		{"clock_0_request_1", 0, 1, validators, http.StatusOK},
 		{"clock_0_request_2", 0, 2, validators, http.StatusBadRequest},
 		{"clock_1_request_1", 1, 1, validators, http.StatusOK},
@@ -61,6 +62,7 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 		{"clock_1_request_3", 1, 3, validators, http.StatusBadRequest},
 		{"clock_2_request_2", 2, 2, validators, http.StatusOK},
 		{"clock_2_request_3", 2, 3, validators, http.StatusServiceUnavailable},
+		{"clock_2_request_3_empty", 2, 3, `[]`, http.StatusBadRequest},
 		{"clock_2_request_4", 2, 4, validators, http.StatusBadRequest},
 		{"beyond_old_head_cap", 32, 33, `["0"]`, http.StatusServiceUnavailable},
 	} {
@@ -74,35 +76,6 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			h.mux.ServeHTTP(recorder, req)
 			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
-		})
-	}
-}
-
-func TestGetAttesterDutiesRejectsEmptyIndices(t *testing.T) {
-	_, blocks, _, _, headState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
-	fcu.HeadVal = headRoot
-	fcu.HeadSlotVal = headState.Slot()
-	headEpoch := headState.Slot() / h.beaconChainCfg.SlotsPerEpoch
-
-	for _, tc := range []struct {
-		name      string
-		clockLead uint64
-		epochLead uint64
-	}{
-		{"within_seed_bound", 0, 0},
-		{"beyond_seed_bound", 2, 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			clockEpoch := headEpoch + tc.clockLead
-			setDutiesClockEpoch(h, clockEpoch)
-			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(headEpoch+tc.epochLead, 10)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`[]`))
-			req.Header.Set("Content-Type", "application/json")
-			recorder := httptest.NewRecorder()
-			h.mux.ServeHTTP(recorder, req)
-			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 		})
 	}
 }
