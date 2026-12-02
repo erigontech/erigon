@@ -94,10 +94,13 @@ func loadBenchFixtures(dir string, re *regexp.Regexp) ([]benchFixture, error) {
 	return list, err
 }
 
-var benchNameCut = regexp.MustCompile(`^.*::test_|fork_[A-Za-z]+-blockchain_test_engine_x-|-benchmark-gas-value_[0-9]+M|\]$`)
+var (
+	benchNameCut  = regexp.MustCompile(`^.*::test_|fork_[A-Za-z]+-|blockchain_test_engine_x-|-benchmark-gas-value_[0-9]+M|\]$`)
+	benchNameZero = regexp.MustCompile(`0x0{30,}`)
+)
 
 func benchShortName(name string) string {
-	return strings.ReplaceAll(benchNameCut.ReplaceAllString(name, ""), "[", "/")
+	return strings.ReplaceAll(benchNameZero.ReplaceAllString(benchNameCut.ReplaceAllString(name, ""), "0x"), "[", "/")
 }
 
 // npSplitCapture keeps the last [np-split]/[np-phase] record per tag, so a newPayload's stage split can be read
@@ -157,6 +160,7 @@ func npStages(r map[string]map[string]float64) map[string]float64 {
 	s := map[string]float64{
 		"setup_ms":    (vstart - np["entryUs"]) / 1e3,
 		"txroot_ms":   np["hash"],
+		"insert_ms":   r["hnp"]["insert"],
 		"sendwait_ms": (execStart-vstart)/1e3 - vc["view"] - vc["doms"] - vc["unwind"],
 		"exec_ms":     (trig["atUs"] - execStart) / 1e3,
 		"spine_ms":    ex["process"],
