@@ -235,7 +235,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
-		b, err = api.blockByNumber(ctx, rpc.BlockNumber(blockNum), tx)
+		b, err = api.readBlockByNumber(ctx, tx, blockNum, true)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -353,7 +353,7 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 		return nil, err
 	}
 
-	block, err := api.blockByHashWithSenders(ctx, tx, hash)
+	block, err := api.readBlockByHash(ctx, tx, hash, true)
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +405,7 @@ func blockAccessListPrunedHistoryError() *rpc.CustomError {
 }
 
 func (api *BaseAPI) blockAccessListBytes(ctx context.Context, tx kv.TemporalTx, numberOrHash rpc.BlockNumberOrHash) ([]byte, error) {
-	if numberOrHash.BlockNumber != nil && *numberOrHash.BlockNumber == rpc.PendingBlockNumber {
+	if numberOrHash.IsPending() {
 		return nil, errBlockAccessListNotFound
 	}
 	blockNum, blockHash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, numberOrHash, tx, api._blockReader)

@@ -508,18 +508,15 @@ func (s *blockResponseSentinel) BanPeerForInvalidData(_ context.Context, peer *s
 
 func excessChunksClient(t *testing.T) (*BeaconRpcP2P, *blockResponseSentinel) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
-	cfg.InitializeForkSchedule()
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
-	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
-	require.NoError(t, err)
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
+	client, digest := testClient(t, clparams.GloasVersion)
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(client.beaconConfig)}
 	var response bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
 	require.NoError(t, response.WriteByte(0))
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
 	sentinel := &blockResponseSentinel{response: response.Bytes()}
-	return &BeaconRpcP2P{ctx: t.Context(), sentinel: sentinel, beaconConfig: &cfg, ethClock: clock}, sentinel
+	client.sentinel = sentinel
+	return client, sentinel
 }
 
 func TestBlocksByRangeRejectsMoreChunksThanRequested(t *testing.T) {
@@ -533,7 +530,7 @@ func TestBlocksByRangeRejectsMoreChunksThanRequested(t *testing.T) {
 func TestBlobsRejectMoreChunksThanRequested(t *testing.T) {
 	client, sentinel := excessChunksClient(t)
 
-	_, pid, err := client.sendBlobsSidecar(t.Context(), "topic", nil, 0, 1)
+	_, pid, err := client.sendBlobsSidecar(t.Context(), "topic", nil, 1)
 	require.ErrorContains(t, err, "more chunks than requested")
 	require.Equal(t, pid, sentinel.bannedPeer, "blob callers do not ban, so the request must")
 }
@@ -576,6 +573,24 @@ func TestExecutionPayloadEnvelopesByRangeAllowsSpanAboveResponseLimit(t *testing
 	require.Equal(t, uint64(2), wireRequest.Count)
 }
 
+// With MAX_REQUEST_PAYLOADS above what one response can hold, a compliant response to a longer span could be over the
+// response cap, so the request asks for no more slots than the response can hold.
+func TestExecutionPayloadEnvelopesByRangeSpanStaysWithinTheLocalResponseLimit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InitializeForkSchedule()
+	require.Greater(t, cfg.MaxRequestPayloadsLimit(), uint64(httpreqresp.MaxResponseChunks))
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	sentinel := &blockResponseSentinel{}
+	client := &BeaconRpcP2P{ctx: t.Context(), sentinel: sentinel, beaconConfig: &cfg, ethClock: clock}
+	_, _, _ = client.SendExecutionPayloadEnvelopesByRangeReq(t.Context(), 1, cfg.MaxRequestPayloadsLimit())
+	require.Len(t, sentinel.requestData, 1)
+
+	wireRequest := &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}
+	require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(sentinel.requestData[0]), wireRequest, clparams.GloasVersion))
+	require.Equal(t, uint64(httpreqresp.MaxResponseChunks), wireRequest.Count)
+	require.Equal(t, []uint64{communication.MaxWireResponseBytes(int(clparams.MaxPayloadSize), httpreqresp.MaxResponseChunks)}, sentinel.maxResponseBytes)
+}
+
 func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxRequestPayloads = 1
@@ -597,6 +612,13 @@ func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T)
 	require.Len(t, envelopes, 1)
 	require.Equal(t, "malicious-peer", pid)
 	require.Equal(t, pid, sentinel.softBannedPeer)
+	require.Empty(t, sentinel.bannedPeer, "a span above the limit can hold more envelopes, so an honest peer may send them")
+
+	sentinel = &blockResponseSentinel{response: response.Bytes()}
+	client.sentinel = sentinel
+	_, _, err = client.SendExecutionPayloadEnvelopesByRangeReq(t.Context(), 1, 1)
+	require.ErrorContains(t, err, "more chunks than requested")
+	require.Equal(t, "malicious-peer", sentinel.bannedPeer, "a peer that sends more envelopes than the span holds is not honest")
 }
 
 func TestExecutionPayloadEnvelopesByRangeRejectsOnlyOverflowingRanges(t *testing.T) {
@@ -713,17 +735,19 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 			return client.SendExecutionPayloadEnvelopesByRootReq(context.Background(), [][32]byte{{1}})
 		},
 	} {
+		sentinel := &blockResponseSentinel{response: response.Bytes()}
 		client := &BeaconRpcP2P{
 			ctx:          context.Background(),
-			sentinel:     &blockResponseSentinel{response: response.Bytes()},
+			sentinel:     sentinel,
 			beaconConfig: &cfg,
 			ethClock:     clock,
 		}
 		envelopes, pid, err := request(client)
-		require.ErrorContains(t, err, "received message too big")
+		require.ErrorIs(t, err, errChunkTooLarge)
 		require.ErrorIs(t, err, ErrInvalidResponse)
 		require.Empty(t, envelopes)
 		require.Equal(t, "malicious-peer", pid)
+		require.Equal(t, pid, sentinel.bannedPeer, "the ban must not depend on the grace threshold or the caller")
 	}
 }
 
@@ -767,7 +791,7 @@ func TestParseResponseDataRejectsOversizedCompressedChunk(t *testing.T) {
 			chunks, pid, err := client.parseResponseData(t.Context(), &sentinelproto.ResponseData{
 				Data: response,
 				Peer: &sentinelproto.Peer{Pid: "malicious-peer"},
-			}, math.MaxUint64)
+			}, int(clparams.MaxPayloadSize), math.MaxUint64)
 			if tc.wantError {
 				require.ErrorContains(t, err, "read error")
 				require.ErrorIs(t, err, ErrInvalidResponse)
@@ -800,7 +824,7 @@ func TestParseResponseDataAcceptsMaxPayloadSize(t *testing.T) {
 	chunks, pid, err := client.parseResponseData(t.Context(), &sentinelproto.ResponseData{
 		Data: response.Bytes(),
 		Peer: &sentinelproto.Peer{Pid: "peer"},
-	}, math.MaxUint64)
+	}, int(clparams.MaxPayloadSize), math.MaxUint64)
 	require.NoError(t, err)
 	require.Len(t, chunks, 1)
 	require.Len(t, chunks[0].raw, int(clparams.MaxPayloadSize))
@@ -838,6 +862,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectExcessResponseChunks(t *testing.T
 		require.NotNil(t, envelopes[0].Message)
 		require.Equal(t, "malicious-peer", pid)
 		require.Equal(t, pid, sentinel.softBannedPeer)
+		require.Equal(t, pid, sentinel.bannedPeer)
 		require.Empty(t, sentinel.rewardedPeers, "a decoded prefix of an invalid answer earns no reward")
 	}
 }

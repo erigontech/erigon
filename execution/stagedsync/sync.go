@@ -160,10 +160,12 @@ func (s *Sync) UnwindTo(unwindPoint uint64, reason UnwindReason, tx kv.Tx) error
 		}
 	}
 
-	if reason.Block != nil {
-		s.logger.Debug("UnwindTo", "block", unwindPoint, "block_hash", reason.Block.String(), "err", reason.Err(), "stack", dbg.Stack())
-	} else {
-		s.logger.Debug("UnwindTo", "block", unwindPoint, "err", reason.Err(), "stack", dbg.Stack())
+	if lvl := execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug); s.logger.Enabled(context.Background(), lvl) {
+		if reason.Block != nil {
+			s.logger.Log(lvl, "UnwindTo", "block", unwindPoint, "block_hash", reason.Block.String(), "err", reason.Err(), "stack", dbg.Stack())
+		} else {
+			s.logger.Log(lvl, "UnwindTo", "block", unwindPoint, "err", reason.Err(), "stack", dbg.Stack())
+		}
 	}
 
 	s.unwindPoint = &unwindPoint
@@ -438,14 +440,14 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 }
 
 // RunPrune pruning for stages as per the defined pruning order, if enabled for that stage
-func (s *Sync) RunPrune(ctx context.Context, tx kv.RwTx, initialCycle bool, irreversibleBlock uint64, timeout time.Duration) error {
+func (s *Sync) RunPrune(ctx context.Context, tx kv.RwTx, initialCycle bool, retireToBlock uint64, timeout time.Duration) error {
 	defer func() { s.currentStage = 0 }()
 	s.timings = s.timings[:0]
 	for i := 0; i < len(s.pruningOrder); i++ {
 		if s.pruningOrder[i] == nil || s.pruningOrder[i].Disabled || s.pruningOrder[i].Prune == nil {
 			continue
 		}
-		if err := s.pruneStage(ctx, initialCycle, irreversibleBlock, s.pruningOrder[i], tx, timeout); err != nil {
+		if err := s.pruneStage(ctx, initialCycle, retireToBlock, s.pruningOrder[i], tx, timeout); err != nil {
 			return err
 		}
 	}
@@ -516,7 +518,7 @@ func (s *Sync) logRunStageDone(stageState *StageState, start time.Time) {
 	if took > 60*time.Second {
 		s.logger.Info(fmt.Sprintf("[%s] DONE", logPrefix), "in", took, "block", stageState.BlockNumber)
 	} else {
-		s.logger.Debug(fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
+		s.logger.Log(execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug), fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
 	}
 	s.timings = append(s.timings, Timing{stage: stageState.ID, took: took})
 	s.metricsCache.stageRunDurationSummary(stageState.ID).Observe(took.Seconds())
@@ -561,7 +563,7 @@ func (s *Sync) unwindStage(initialCycle bool, stage *Stage, sd *execctx.SharedDo
 }
 
 // Run the pruning function for the given stage
-func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, irreversibleBlock uint64, stage *Stage, tx kv.RwTx, timeout time.Duration) error {
+func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, retireToBlock uint64, stage *Stage, tx kv.RwTx, timeout time.Duration) error {
 	start := time.Now()
 
 	stageState, err := s.StageState(stage.ID, tx, initialCycle, false)
@@ -573,7 +575,7 @@ func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, irreversibleBl
 	if err != nil {
 		return err
 	}
-	pruneState.IrreversibleBlock = irreversibleBlock
+	pruneState.RetireToBlock = retireToBlock
 	if err := s.SetCurrentStage(stage.ID); err != nil {
 		return err
 	}

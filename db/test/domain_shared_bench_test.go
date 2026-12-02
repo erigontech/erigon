@@ -110,7 +110,7 @@ func Benchmark_SharedDomains_GetLatest(t *testing.B) {
 			err = domains.Flush(ctx, rwTx)
 			require.NoError(t, err)
 			if i/stepSize > 3 {
-				err = agg.BuildFiles(db, i-(2*stepSize), allIrreversible)
+				err = agg.BuildFiles(db, i-(2*stepSize), collateAll)
 				require.NoError(t, err)
 			}
 		}
@@ -365,7 +365,7 @@ func BenchmarkPruneSmallBatches(b *testing.B) {
 	domains.Close()
 
 	// Build snapshot files so there is data to prune
-	err = agg.BuildFiles(db, maxTx, allIrreversible)
+	err = agg.BuildFiles(db, maxTx, collateAll)
 	require.NoError(b, err)
 
 	b.ResetTimer()
@@ -413,6 +413,9 @@ func generateSharedDomainsUpdatesForBench(b *testing.B, domains *execctx.SharedD
 		key, existed := getKey()
 
 		r := rnd.IntN(101)
+		if (r <= 33 || r > 80) && len(key) > length.Addr {
+			key = key[:length.Addr]
+		}
 		switch {
 		case r <= 33:
 			acc := accounts3.Account{

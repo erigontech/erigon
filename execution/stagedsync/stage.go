@@ -83,7 +83,7 @@ func (s *StageState) LogPrefix() string {
 }
 
 func (s *StageState) SyncMode() stages.Mode {
-	if s == nil {
+	if s == nil || s.State == nil {
 		return stages.ModeUnknown
 	}
 	return s.State.mode
@@ -178,11 +178,11 @@ func (u *UnwindState) Done(db kv.Putter) error {
 }
 
 type PruneState struct {
-	ID                stages.SyncStage
-	ForwardProgress   uint64 // progress of stage forward move
-	PruneProgress     uint64 // progress of stage prune move. after sync cycle it become equal to ForwardProgress by Done() method
-	state             *Sync
-	IrreversibleBlock uint64 // the highest block the chain treats as final; see execfinality.IrreversibleBlock
+	ID              stages.SyncStage
+	ForwardProgress uint64 // progress of stage forward move
+	PruneProgress   uint64 // progress of stage prune move. after sync cycle it become equal to ForwardProgress by Done() method
+	state           *Sync
+	RetireToBlock   uint64 // the last block that files may hold; see execfinality.RetireToBlock
 
 	CurrentSyncCycle CurrentSyncCycleInfo
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -232,4 +233,50 @@ func createTestDiffSet(tb testing.TB, numAccounts, numStorage, numCode, numCommi
 	}
 
 	return diffSet
+}
+
+func TestReadDiffSetHashes(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.Root()), dirs.Chaindata).PageSize(ethconfig.DefaultChainDBPageSize).MustOpen()
+	t.Cleanup(db.Close)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	write := func(number uint64, hash common.Hash, keys int) {
+		require.NoError(t, changeset.WriteDiffSet(tx, number, hash, createTestDiffSet(t, keys, 0, 0, 0)))
+	}
+	multiChunk, oneChunk := common.Hash{0x01}, common.Hash{0xff}
+	write(4, common.Hash{0x04}, 1)
+	write(5, multiChunk, 500)
+	write(5, oneChunk, 1)
+	write(6, common.Hash{0x06}, 1)
+
+	hashes, err := changeset.ReadDiffSetHashes(tx, 5)
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{multiChunk, oneChunk}, hashes)
+
+	hashes, err = changeset.ReadDiffSetHashes(tx, 7)
+	require.NoError(t, err)
+	require.Empty(t, hashes)
+}
+
+func TestReadDiffSetHashesSkipsChunksWithoutCountKey(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.Root()), dirs.Chaindata).PageSize(ethconfig.DefaultChainDBPageSize).MustOpen()
+	t.Cleanup(db.Close)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	orphan, complete := common.Hash{0x01}, common.Hash{0xff}
+	for _, h := range []common.Hash{orphan, complete} {
+		require.NoError(t, changeset.WriteDiffSet(tx, 5, h, createTestDiffSet(t, 500, 0, 0, 0)))
+	}
+	countKey := append(binary.BigEndian.AppendUint64(nil, 5), orphan[:]...)
+	require.NoError(t, tx.Delete(kv.ChangeSets3, countKey))
+
+	hashes, err := changeset.ReadDiffSetHashes(tx, 5)
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{complete}, hashes)
 }
