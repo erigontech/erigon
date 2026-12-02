@@ -136,9 +136,7 @@ func framePoolSlotWithNonce(t *testing.T, sender common.Address, nonce, tip, fee
 
 func framePoolSlotFromTransaction(t *testing.T, tx *types.FrameTransaction) *TxnSlot {
 	t.Helper()
-	var data bytes.Buffer
-	require.NoError(t, tx.MarshalBinary(&data))
-	return &TxnSlot{Txn: tx, Nonce: tx.Nonce, Rlp: data.Bytes(), IDHash: tx.Hash(), Size: uint32(data.Len())}
+	return encodeRemoteTxn(t, &TxnSlot{Txn: tx, Nonce: tx.Nonce})
 }
 
 func requireLocalFrameResult(t *testing.T, ctx context.Context, pool *TxPool, frame *TxnSlot, want txpoolcfg.DiscardReason) {
@@ -2996,12 +2994,8 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)
 			backend := pool.ethBackend.(*frameValidationBackend)
 			frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
-			var txns TxnSlots
-			txns.Append(frame, sender[:], true)
-			reasons, err := pool.AddLocalTxns(ctx, txns)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-			_, err = pool.flushNoFsync(ctx)
+			requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.Success)
+			_, err := pool.flushNoFsync(ctx)
 			require.NoError(t, err)
 
 			switch failure {
@@ -3022,9 +3016,7 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 			backend.valid, backend.balance = true, 1_000_000
 			if failure == "invalid prefix" {
 				calls := len(backend.calls)
-				reasons, err = pool.AddLocalTxns(ctx, txns)
-				require.NoError(t, err)
-				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.InvalidFrame}, reasons)
+				requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.InvalidFrame)
 				require.Len(t, backend.calls, calls, "the revalidation rejection applies until the head changes")
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			}
@@ -3038,10 +3030,8 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 				return nil
 			}))
 
-			txns.Txns[0] = framePoolSlot(t, sender, 1, 2, uint256.Int{1})
-			reasons, err = pool.AddLocalTxns(ctx, txns)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+			resubmitted := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+			requireLocalFrameResult(t, ctx, pool, resubmitted, txpoolcfg.Success)
 			require.Contains(t, pool.byHash, string(frame.IDHash[:]))
 			require.Equal(t, frame.Txn.(*types.FrameTransaction).Fees.MaxFee, pool.frameReservations[sender].cost)
 		})

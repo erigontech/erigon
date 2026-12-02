@@ -85,8 +85,8 @@ func (p *TxPool) RejectFramePrefix(hash common.Hash) {
 
 type frameValidationResult struct {
 	validation  *protocol.FrameValidation
-	blocker     *metaTxn // the pooled entry that prevented simulation
-	reason      txpoolcfg.DiscardReason
+	blocker     *metaTxn                // the pooled entry that prevented simulation
+	reason      txpoolcfg.DiscardReason // NotSet means this stage found no rejection.
 	headChanged bool
 }
 
@@ -206,7 +206,7 @@ func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission) uint64 
 	generation, stateBlockHash := p.precheckFrames(txns)
 	for i := range txns {
 		a := &txns[i]
-		if a.txn.TxType() == FrameTxnType && a.frame.reason == txpoolcfg.Success {
+		if a.txn.TxType() == FrameTxnType && a.frame.reason == txpoolcfg.NotSet {
 			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash, true /* admission */)
 			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
 				break
@@ -258,7 +258,7 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 			a.frame = frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
 		} else {
 			a.frame = p.precheckFrame(a.txn, a.local, pooled)
-			if a.frame.reason == txpoolcfg.Success && pooled != nil && !sameHash {
+			if a.frame.reason == txpoolcfg.NotSet && pooled != nil && !sameHash {
 				frameMayReplace[pooled] = true
 			}
 		}
@@ -282,7 +282,7 @@ func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, pooled *metaTxn) fram
 	if reason := p.checkFrameSender(txn, pooled); reason != txpoolcfg.Success {
 		return frameValidationResult{reason: reason, blocker: pooled}
 	}
-	return frameValidationResult{reason: txpoolcfg.Success}
+	return frameValidationResult{}
 }
 
 // Head publication can precede pool updates. Waiting on the generation also
@@ -313,9 +313,9 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 		}
 		result := a.frame
 		if stale {
-			result = frameValidationResult{reason: p.validateFrame(txn, a.local)}
-			if result.reason == txpoolcfg.Success {
-				result.reason = txpoolcfg.FrameValidationUnavailable
+			result = frameValidationResult{reason: txpoolcfg.FrameValidationUnavailable}
+			if reason := p.validateFrame(txn, a.local); reason != txpoolcfg.Success {
+				result.reason = reason
 			}
 		}
 		if result.blocker != nil || result.reason == txpoolcfg.FrameValidationUnavailable {
@@ -338,10 +338,6 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 				return errFrameStateChanged
 			}
 			result.reason = txpoolcfg.FrameValidationUnavailable
-		}
-		if result.reason == txpoolcfg.Success {
-			a.reason = txpoolcfg.NotSet
-			continue
 		}
 		a.reason = result.reason
 	}
@@ -463,7 +459,7 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 	// Root storage references are derived locally from frame calldata. The RPC
 	// reply records the verifier address so code changes also trigger revalidation.
 	v.RecentRoots = protocol.FrameTransactionRecentRoots(txn.Txn.(*types.FrameTransaction))
-	return frameValidationResult{validation: v, reason: txpoolcfg.Success}, nil
+	return frameValidationResult{validation: v}, nil
 }
 
 // checkFrameSender requires the pool lock. A matching nonce and key set may replace the existing frame.
