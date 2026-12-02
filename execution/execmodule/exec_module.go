@@ -311,6 +311,8 @@ type ExecModule struct {
 	postExecuted   map[uint64]*types.Header
 	acceptedSealed map[common.Hash]uint64
 	bodies         recentBodies
+	// payloadAwaited is the last payload a fork choice waited for; pendingBlockMu guards it.
+	payloadAwaited uint64
 
 	// flash is the exec-owned in-progress flashblock body (see flashBodyState / PreExecuteFlashblock): the
 	// execution half maintains the filtered block body here so the driver only streams unfiltered txs.

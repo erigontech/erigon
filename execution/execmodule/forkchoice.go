@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/blockmetrics"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/metrics"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -160,6 +161,7 @@ func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, f
 		e.logger.Debug("[execmodule] fork choice checkpoint: head not readable", "head", headHash, "err", herr)
 	}
 	if herr == nil && head != nil {
+		e.awaitRequestedPayload(ctx, headHash)
 		if res, done, err := e.canonicaliseAcceptedBelow(ctx, head); err != nil || done {
 			return res, err
 		}
@@ -1327,6 +1329,33 @@ func (e *ExecModule) emitBlockMetrics(blockHash common.Hash, blockTimings BlockT
 	}
 	rec.Commit = blockTimings[BlockTimingsFlushExtendingFork] + persist
 	blockmetrics.Emit(e.logger, common.Deref(e.syncCfg.SlowBlockThreshold), rec)
+}
+
+// awaitRequestedPayload waits, up to a bound and once per request, for the seal of the last payload requested on another
+// block than head: its build reads its parent's state from the database, which the fork choice is about to move.
+func (e *ExecModule) awaitRequestedPayload(ctx context.Context, head common.Hash) {
+	if e.blockAssembler == nil {
+		return
+	}
+	e.pendingBlockMu.Lock()
+	var last *builder.Parameters
+	for id, params := range e.pendingBlock {
+		if id > e.payloadAwaited && (last == nil || id > last.PayloadId) {
+			last = params
+		}
+	}
+	if last == nil || last.ParentHash == head {
+		e.pendingBlockMu.Unlock()
+		return
+	}
+	e.payloadAwaited = last.PayloadId
+	e.pendingBlockMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, e.preExecSealWait())
+	defer cancel()
+	if err := e.blockAssembler.GetAssembledBlock(ctx, last); err != nil {
+		e.logger.Debug("[execmodule] fork choice moves the head under a requested payload", "payload", last.PayloadId,
+			"parent", last.ParentHash, "head", head, "err", err)
+	}
 }
 
 // yieldBuildBelow hands the fork choice the blocks from the height this node is still building up to head, when head

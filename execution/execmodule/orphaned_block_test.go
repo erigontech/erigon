@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -1589,4 +1590,47 @@ func TestABlockSealedDuringTheForkChoiceBelowItDoesNotGapTheChain(t *testing.T) 
 	ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, third.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+}
+
+// sealsAsked seals the requested block when its payload is waited for, as a driver that began sealing at the request, and
+// has no waiter for it after that.
+type sealsAsked struct {
+	noopAssembler
+	h      *orphanHarness
+	sealed bool
+}
+
+func (s *sealsAsked) GetAssembledBlock(ctx context.Context, params *builder.Parameters) error {
+	if s.sealed {
+		return errors.New("no waiter")
+	}
+	_, err := s.h.m.ExecModule.SealBlock(ctx, params, false)
+	s.sealed = err == nil
+	return err
+}
+
+// The head moves to a block that arrived late while a payload is being built on the one before: the payload is served.
+func TestAPayloadRequestedBeforeTheHeadMovedIsServed(t *testing.T) {
+	key := mustKey(t, chainFailingKeys[0])
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithPreExecSealWait(500*time.Millisecond))
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	parent, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+	params, in := b.attrs(parent, parent.Time+2)
+	b.preExecTo(in, common.Address{0xee}, 0)
+	late := b.sealBlock(params, 1)
+
+	a.m.ExecModule.SetBlockAssembler(&sealsAsked{h: a})
+	ask, askIn := a.attrs(parent, parent.Time+4)
+	asked, err := a.m.ExecModule.AssembleBlock(a.ctx, ask)
+	require.NoError(t, err)
+	a.preExec(askIn, 0)
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{late})
+	require.NoError(t, err)
+	a.adoptBlock(late)
+
+	got := a.getPayload(asked.PayloadID)
+	require.NotNil(t, got, "the payload is served")
+	require.Equal(t, parent.Hash(), got.ParentHash)
+	require.Equal(t, uint64(21_000), got.GasUsed)
 }

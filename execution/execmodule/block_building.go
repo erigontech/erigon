@@ -1057,12 +1057,22 @@ func (e *ExecModule) GetAssembledBlock(ctx context.Context, payloadID uint64) (A
 	// assemblePreconfirmed (zero re-execution; the marker carried these attrs so its checks match).
 	e.pendingBlockMu.Lock()
 	params, isBlock := e.pendingBlock[payloadID]
+	held := false
+	if isBlock {
+		// Sealed already, when a fork choice waited for it: the driver may have moved on from the block since.
+		br, ok := e.preconfirmedByParent[params.ParentHash]
+		held = ok && preconfirmAttrsMatch(br.Block.Header(), params)
+	}
 	e.pendingBlockMu.Unlock()
 	if isBlock {
 		// GetPayload just RETURNS the block the marker handler already sealed (SealBlock) — it does NOT
 		// seal. GetAssembledBlock drives the DAG so the marker commits (and the commits handler seals+stores);
 		// then the block is retrieved by its parent hash. The CL is riding behind the marker-driven close.
-		if err := e.blockAssembler.GetAssembledBlock(ctx, params); err != nil {
+		var err error
+		if !held {
+			err = e.blockAssembler.GetAssembledBlock(ctx, params)
+		}
+		if err != nil {
 			// Marker not committed in time (e.g. a quiet DAG at boot). Drop it and return no block — the CL
 			// skips this slot and retries on the NEXT slot with a fresh boundary; if the marker committed
 			// meanwhile, that retry's GetAssembledBlock adopts the already-sealed block. Not fatal.
