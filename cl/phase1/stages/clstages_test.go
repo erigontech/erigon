@@ -17,9 +17,11 @@
 package stages
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -30,43 +32,93 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
+type historyRetryErrorDB struct {
+	kv.RwDB
+	err    error
+	failed chan<- time.Time
+}
+
+func (d historyRetryErrorDB) BeginRw(context.Context) (kv.RwTx, error) {
+	select {
+	case d.failed <- time.Now():
+	default:
+	}
+	return nil, d.err
+}
+
 func TestDownloadHistoricalBlocksWaitsAfterDownloaderError(t *testing.T) {
 	beaconCfg := clparams.MainnetBeaconConfig
-	_, _, headState := tests.GetPhase0Random()
-	require.NotZero(t, headState.Slot())
-	cfg := &Cfg{
-		beaconCfg: &beaconCfg,
-		ethClock:  eth_clock.NewEthereumClock(0, common.Hash{}, &beaconCfg),
-		state:     headState,
-		dirs:      datadir.New(t.TempDir()),
+	beaconCfg.InitializeForkSchedule()
+	blocks, _, head := tests.GetPhase0Random()
+	block := blocks[len(blocks)-1]
+	headRoot, err := head.BlockRoot()
+	require.NoError(t, err)
+	blockRoot, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, headRoot, blockRoot)
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &beaconCfg)
+	digest, err := clock.ComputeForkDigest(block.Block.Slot / beaconCfg.SlotsPerEpoch)
+	require.NoError(t, err)
+	var response bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+
+	for _, cancelWait := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			wantErr := errors.New("history index write transaction unavailable")
+			failed := make(chan time.Time, 1)
+			sentinel := &forwardSyncTipSentinel{firstBlocks: response.Bytes()}
+			cfg := &Cfg{
+				state:      head,
+				beaconCfg:  &beaconCfg,
+				ethClock:   clock,
+				rpc:        rpc.NewBeaconRpcP2P(ctx, sentinel, &beaconCfg, clock),
+				indiciesDB: historyRetryErrorDB{err: wantErr, failed: failed},
+			}
+
+			action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+			done := make(chan error, 1)
+			go func() { done <- action(ctx, log.New(), cfg, Args{}) }()
+
+			var failedAt time.Time
+			select {
+			case failedAt = <-failed:
+			case earlyErr := <-done:
+				t.Fatalf("action returned before retry test reached the database: %v", earlyErr)
+			}
+
+			if cancelWait {
+				synctest.Wait()
+				select {
+				case earlyErr := <-done:
+					t.Fatalf("action returned before cancellation: %v", earlyErr)
+				default:
+				}
+				cancel()
+			}
+			err := <-done
+			require.ErrorIs(t, err, wantErr)
+			require.False(t, cfg.hasDownloaded)
+			if cancelWait {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, time.Since(failedAt))
+			} else {
+				require.Equal(t, time.Second, time.Since(failedAt))
+			}
+		})
 	}
-	wantErr := errors.New("history download failed")
-	original := spawnStageHistoryDownload
-	spawnStageHistoryDownload = func(StageHistoryReconstructionCfg, context.Context, log.Logger) error { return wantErr }
-	t.Cleanup(func() { spawnStageHistoryDownload = original })
-	action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
-
-	start := time.Now()
-	err := action(t.Context(), log.New(), cfg, Args{})
-	require.ErrorIs(t, err, wantErr)
-	require.GreaterOrEqual(t, time.Since(start), time.Second, "a failed history download must wait before the stage is retried")
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	start = time.Now()
-	err = action(ctx, log.New(), cfg, Args{})
-	require.ErrorIs(t, err, context.Canceled)
-	require.Less(t, time.Since(start), time.Second)
 }
 
 func TestProcessBlockPreservesStateRootForUnacceptedBlock(t *testing.T) {
