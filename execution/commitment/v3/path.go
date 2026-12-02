@@ -16,7 +16,11 @@
 
 package v3
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
+)
 
 func PackedLen(nibbleCount int) int {
 	if nibbleCount < 0 {
@@ -25,19 +29,10 @@ func PackedLen(nibbleCount int) int {
 	return (nibbleCount + 1) / 2
 }
 
-func PackPath(nibbles []byte, dst []byte) []byte {
-	packed := PackedLen(len(nibbles))
+func PackPath(nibs []byte, dst []byte) []byte {
+	packed := PackedLen(len(nibs))
 	dst = slices.Grow(dst[:0], packed)[:packed]
-	for i, nibble := range nibbles {
-		if nibble > 0x0f {
-			panic("nibble out of range")
-		}
-		if i&1 == 0 {
-			dst[i/2] = nibble << 4
-		} else {
-			dst[i/2] |= nibble
-		}
-	}
+	nibbles.Pack(nibs, dst)
 	return dst
 }
 
@@ -61,12 +56,9 @@ func PackedMatches(packed []byte, nibbles []byte) bool {
 
 func unpackPath(packed []byte, count int, dst []byte) []byte {
 	dst = slices.Grow(dst[:0], count)[:count]
-	for i := range dst {
-		if i&1 == 0 {
-			dst[i] = packed[i/2] >> 4
-		} else {
-			dst[i] = packed[i/2] & 0x0f
-		}
+	nibbles.Expand(packed[:count/2], dst)
+	if count&1 == 1 {
+		dst[count-1] = packed[count/2] >> 4
 	}
 	return dst
 }

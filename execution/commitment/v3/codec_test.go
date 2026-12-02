@@ -64,6 +64,13 @@ func TestPathCodec(t *testing.T) {
 		packed = PackPath([]byte{6, 7, 8, 9}, packed)
 		require.Equal(t, []byte{0x67, 0x89}, packed)
 	})
+	t.Run("PackPathRejectsNibbleOutOfRange", func(t *testing.T) {
+		for _, at := range []int{0, 7, 8, 16} {
+			path := make([]byte, 17)
+			path[at] = 0x10
+			require.Panics(t, func() { PackPath(path, nil) })
+		}
+	})
 	t.Run("E7/PackedPathSortOrder", func(t *testing.T) {
 		makeKey := func(path []byte) []byte {
 			key := []byte{0x40}
