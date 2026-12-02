@@ -280,6 +280,9 @@ func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *t
 	if err := pe.rs.ApplyStateWrites(ctx, rwTx, r.blockNum, r.txNum, r.writes); err != nil {
 		return fmt.Errorf("fold state block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 	}
+	if spdNoIdx {
+		return nil
+	}
 	if err := pe.rs.ApplyTxIndexes(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.logs, r.traceFroms, r.traceTos, r.isFinalize); err != nil {
 		return fmt.Errorf("fold index block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 	}
@@ -2730,6 +2733,7 @@ func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 var (
 	spdOCC   = dbg.EnvBool("SPD_OCC", false)
 	spdMerge = dbg.EnvBool("SPD_MERGE", false)
+	spdNoIdx = dbg.EnvBool("SPD_NOIDX", false) // apply loop skips the per-tx index writes
 )
 
 // dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
