@@ -18,10 +18,13 @@ package freezeblocks
 
 import (
 	"bytes"
+	"encoding/binary"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -35,12 +38,13 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
 // createTestTxnSegment writes a transactions file holding txns as txn ids 0..len(txns)-1,
 // stored as the block files store them: hash prefix byte, sender, binary encoding.
-func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, txns []types.Transaction, logger log.Logger) {
+func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txns []types.Transaction, logger log.Logger) {
 	t.Helper()
 	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Transactions))
 	compressCfg := seg.DefaultCfg
@@ -71,6 +75,7 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, idxName)),
 			LeafSize:   8,
 			Enums:      true,
+			BaseDataID: baseTxnID,
 		}, logger)
 		require.NoError(t, err)
 		idx.DisableFsync()
@@ -81,6 +86,47 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 		require.NoError(t, idx.Build(t.Context()))
 		idx.Close()
 	}
+}
+
+// createTestBodySegment writes a bodies file for blocks [from, to) whose txns start at baseTxnID:
+// block b holds txCounts[b] txns, every other block none.
+func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txCounts map[uint64]uint32, logger log.Logger) {
+	t.Helper()
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Bodies))
+	c, err := seg.NewCompressor(t.Context(), "test", segPath, dir, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	blocks := to - from
+	for blockNum := from; blockNum < to; blockNum++ {
+		body, encodeErr := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCounts[blockNum]})
+		require.NoError(t, encodeErr)
+		require.NoError(t, c.AddWord(body))
+		baseTxnID += uint64(txCounts[blockNum])
+	}
+	require.NoError(t, c.Compress())
+
+	d, err := seg.NewDecompressor(segPath)
+	require.NoError(t, err)
+	defer d.Close()
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount:   int(blocks),
+		BucketSize: 10,
+		TmpDir:     dir,
+		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.BodyHash.Name)),
+		LeafSize:   8,
+		Enums:      true,
+		BaseDataID: from,
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	idx.DisableFsync()
+	num := make([]byte, binary.MaxVarintLen64)
+	for i, g, pos := uint64(0), d.MakeGetter(), uint64(0); g.HasNext(); i++ {
+		require.NoError(t, idx.AddKey(num[:binary.PutUvarint(num, i)], pos))
+		pos, _ = g.Skip()
+	}
+	require.NoError(t, idx.Build(t.Context()))
 }
 
 // A transaction larger than the pooled buffer must not cost an allocation of its
@@ -102,7 +148,7 @@ func TestTxnHashByIdxInBlockReusesGrownBuffer(t *testing.T) {
 	small, large := sign(0, nil), sign(1, make([]byte, 64*1024))
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Bodies, dirs.Snap, ver, logger)
-	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, []types.Transaction{small, large}, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, []types.Transaction{small, large}, logger)
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()
 	require.NoError(t, snapshots.OpenFolder())
@@ -154,8 +200,8 @@ func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 		Authorizations: make([]types.Authorization, 8),
 	})
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
-	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Bodies, dirs.Snap, ver, logger)
-	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, []types.Transaction{legacy, setCode}, logger)
+	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 0, map[uint64]uint32{1: 2}, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, []types.Transaction{legacy, setCode}, logger)
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()
 	require.NoError(t, snapshots.OpenFolder())
@@ -174,4 +220,165 @@ func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 		})
 	}
 	require.Equal(t, allocs(legacy, 0), allocs(setCode, 1))
+}
+
+// The visible bodies files need not have the transactions files' ranges: a lookup finds the bodies file
+// by txNum.
+func TestTxnLookupInFilesWithOtherBodiesRanges(t *testing.T) {
+	txns := signTxns(t, 2)
+	first, second := txns[0], txns[1] // txNum 0 in block 1000, txNum 1 in block 2000
+	ver := version.V1_0
+
+	for _, tc := range []struct {
+		name string
+		make func(dir string, logger log.Logger)
+	}{
+		{"bodies file covers two transactions files", func(dir string, logger log.Logger) {
+			for _, r := range [][2]uint64{{1000, 2000}, {2000, 3000}} {
+				createTestSegmentFile(t, r[0], r[1], snaptype2.Enums.Headers, dir, ver, logger)
+			}
+			createTestTxnSegment(t, 1000, 2000, dir, ver, 0, []types.Transaction{first}, logger)
+			createTestTxnSegment(t, 2000, 3000, dir, ver, 1, []types.Transaction{second}, logger)
+			createTestBodySegment(t, 1000, 3000, dir, ver, 0, map[uint64]uint32{1000: 1, 2000: 1}, logger)
+		}},
+		{"transactions file covers two bodies files", func(dir string, logger log.Logger) {
+			createTestSegmentFile(t, 1000, 3000, snaptype2.Enums.Headers, dir, ver, logger)
+			createTestTxnSegment(t, 1000, 3000, dir, ver, 0, []types.Transaction{first, second}, logger)
+			createTestBodySegment(t, 1000, 2000, dir, ver, 0, map[uint64]uint32{1000: 1}, logger)
+			createTestBodySegment(t, 2000, 3000, dir, ver, 1, map[uint64]uint32{2000: 1}, logger)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			db := temporaltest.NewTestDB(t, dirs)
+			tc.make(dirs.Snap, log.New())
+			snapshots := db.(HasBlockFiles).DebugBlockFiles()
+			require.NoError(t, snapshots.OpenFolder())
+			blockReader := NewBlockReader(snapshots)
+			tx, err := db.BeginTemporalRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+
+			for txNum, txn := range []types.Transaction{first, second} {
+				blockNum, gotTxNum, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, uint64(txNum), gotTxNum)
+				require.Equal(t, uint64(1000*(txNum+1)), blockNum)
+			}
+		})
+	}
+}
+
+// Alignment can leave a transactions file visible with no visible bodies file for its blocks: the
+// files then do not have the txn's block, as for any other read of those blocks.
+func TestTxnLookupInFilesWithoutVisibleBodies(t *testing.T) {
+	txn := signTxns(t, 1)[0]
+	ver := version.V1_0
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	createTestSegmentFile(t, 1000, 2000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestTxnSegment(t, 1000, 2000, dirs.Snap, ver, 0, []types.Transaction{txn}, logger)
+	createTestBodySegment(t, 1000, 3000, dirs.Snap, ver, 0, map[uint64]uint32{1000: 1}, logger)
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NotEmpty(t, blockReader.view(tx).Segments(snaptype2.Transactions))
+	require.Empty(t, blockReader.view(tx).Bodies())
+
+	_, _, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+// Concurrent lookups share the reader's txNum cache; the txns sit at the cache's interval edges
+// in a range whose length is not a multiple of the cadence.
+func TestTxnLookupInFilesConcurrentAtCacheEdges(t *testing.T) {
+	blocks := []uint64{1, 2, 21, 980, 981, 998, 999} // range [1,1000): 999 blocks, last is 999
+	txns := signTxns(t, len(blocks))
+	counts := map[uint64]uint32{}
+	for _, b := range blocks {
+		counts[b] = 1
+	}
+	ver := version.V1_0
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 0, counts, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, txns, logger)
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			tx, err := db.BeginTemporalRo(t.Context())
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer tx.Rollback()
+			for range 20 {
+				for i, txn := range txns {
+					blockNum, txNum, ok, err := blockReader.TxnLookup(t.Context(), tx, txn.Hash())
+					if !assert.NoError(t, err) || !assert.True(t, ok) {
+						return
+					}
+					assert.Equal(t, uint64(i), txNum)
+					assert.Equal(t, blocks[i], blockNum, "txn %d", i)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// The visible bodies files can start after the transactions files: a txn before the first body is
+// not in the files, not in the first body's block.
+func TestTxnLookupInFilesBeforeFirstBody(t *testing.T) {
+	txns := signTxns(t, 2)
+	first, second := txns[0], txns[1] // txNum 0 in block 1000, txNum 1 in block 2000
+	ver := version.V1_0
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	createTestSegmentFile(t, 1000, 3000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestTxnSegment(t, 1000, 3000, dirs.Snap, ver, 0, []types.Transaction{first, second}, logger)
+	createTestBodySegment(t, 2000, 3000, dirs.Snap, ver, 1, map[uint64]uint32{2000: 1}, logger)
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.Len(t, blockReader.view(tx).Segments(snaptype2.Transactions), 1)
+	require.Len(t, blockReader.view(tx).Bodies(), 1)
+
+	_, _, ok, err := blockReader.TxnLookup(t.Context(), tx, first.Hash())
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	blockNum, txNum, ok, err := blockReader.TxnLookup(t.Context(), tx, second.Hash())
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, uint64(2000), blockNum)
+	require.Equal(t, uint64(1), txNum)
+}
+
+// signTxns signs n legacy transactions with nonces 0..n-1.
+func signTxns(t *testing.T, n int) []types.Transaction {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(nil)
+	txns := make([]types.Transaction, n)
+	for i := range txns {
+		txns[i], err = types.SignTx(types.NewTransaction(uint64(i), common.Address{1}, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil), *signer, key)
+		require.NoError(t, err)
+	}
+	return txns
 }

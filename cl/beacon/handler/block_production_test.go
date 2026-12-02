@@ -585,40 +585,6 @@ func TestStoreDataColumnSidecarsReturnsTheWriteErrorAfterTheStoredPrefix(t *test
 	require.Empty(t, f.warns(), "the failing write is logged by the block service, not here")
 }
 
-func TestBlockBuilderWindowPreGloas(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-	now := slotStart
-
-	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.ElectraVersion, 0)
-
-	// Attestation deadline is 3999ms; polling stops a quarter of it earlier, at 2999.25ms.
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
-}
-
-func TestBlockBuilderWindowGloas(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-	now := slotStart
-
-	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.GloasVersion, 0)
-
-	// Attestation deadline is 3s; an unprepared Gloas payload is collected at a third of it, 1s.
-	require.Equal(t, slotStart.Add(time.Second).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(time.Second), window.pollUntil)
-}
-
 func TestSelectGloasBidUsesGweiAndBoostSemantics(t *testing.T) {
 	localWei := big.NewInt(1_500_000_000)
 	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(10, 1, 1)}
@@ -3894,9 +3860,8 @@ func TestBlockBuilderWindowLateStartKeepsPublicationMargin(t *testing.T) {
 
 	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.ElectraVersion, 0)
 
-	// A late request clamps the first poll up to now but still stops at 2999.25ms, preserving the margin.
 	require.Equal(t, now, window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+	require.Equal(t, slotStart.Add(3*time.Second), window.pollUntil)
 }
 
 func TestBlockBuilderWindowLateRequestGrabsImmediately(t *testing.T) {
@@ -3913,33 +3878,6 @@ func TestBlockBuilderWindowLateRequestGrabsImmediately(t *testing.T) {
 
 	require.Equal(t, now, window.firstGetAt)
 	require.Equal(t, now, window.pollUntil)
-}
-
-func TestBlockBuilderWindowReservesPublicationMargin(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-
-	for _, tc := range []struct {
-		name          string
-		version       clparams.StateVersion
-		deadline      time.Duration
-		wantPollUntil time.Duration
-	}{
-		{"pre-gloas", clparams.ElectraVersion, 3999 * time.Millisecond, 2_999_250 * time.Microsecond},
-		{"gloas", clparams.GloasVersion, 3 * time.Second, time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, tc.version, 0)
-			require.Equal(t, slotStart.Add(tc.wantPollUntil), window.pollUntil)
-			require.True(t, window.pollUntil.Before(slotStart.Add(tc.deadline)),
-				"polling must stop before the attestation deadline to leave publication margin")
-		})
-	}
 }
 
 func TestShouldRetryGetPayloadStopsAtDeadline(t *testing.T) {

@@ -146,6 +146,7 @@ var (
 		{input: `0x10000000000000000000000000000000000000000000000000000000000000000`, wantErr: ErrTooBigHexString},
 		{input: `0x1zz01`, wantErr: ErrHexStringInvalid},
 		{input: `0xasdf`, wantErr: ErrHexStringInvalid},
+		{input: `0x1Ł`, wantErr: ErrHexStringInvalid},
 
 		// valid
 		{input: `0x0`, wantErr: nil},

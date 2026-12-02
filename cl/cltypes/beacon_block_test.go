@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/ssz"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -769,12 +770,12 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 		name    string
 		ptcSize uint64
 		bits    string
-		wantErr string
+		wantErr error
 	}{
 		{name: "configured width", ptcSize: 16, bits: "0x0000"},
-		{name: "short width", ptcSize: 16, bits: "0x00", wantErr: "invalid bitvector byte length"},
+		{name: "short width", ptcSize: 16, bits: "0x00", wantErr: ssz.ErrLowBufferSize},
 		{name: "non-byte-aligned width", ptcSize: 10, bits: "0x0003"},
-		{name: "non-byte-aligned unused bits", ptcSize: 10, bits: "0x0004", wantErr: "invalid bitvector unused bits"},
+		{name: "non-byte-aligned unused bits", ptcSize: 10, bits: "0x0004", wantErr: ssz.ErrBitvectorPadding},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
@@ -783,8 +784,8 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 			input := []byte(fmt.Sprintf(`{"message":{"body":{"payload_attestations":[{"aggregation_bits":%q,"data":{}}]}}}`, test.bits))
 
 			err := json.Unmarshal(input, block)
-			if test.wantErr != "" {
-				require.ErrorContains(t, err, test.wantErr)
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
 				return
 			}
 			require.NoError(t, err)
