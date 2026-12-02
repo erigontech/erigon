@@ -159,7 +159,7 @@ chmod 600 "$OUT/attester.key"
 ATTESTER_PID=$!
 attester_up() {
 	kill -0 "$ATTESTER_PID" 2> /dev/null || { tail -20 "$OUT/attester.log"; fail "eez attester exited"; }
-	grep -q 'event=eez.attester.listening' "$OUT/attester.log"
+	grep -q 'event=eez.proof_signer.listening' "$OUT/attester.log"
 }
 until_true 30 attester_up || fail "eez attester does not listen"
 
@@ -167,7 +167,7 @@ until_true 30 attester_up || fail "eez attester does not listen"
 signed_reference() {
 	kurtosis service logs -a "$ENCLAVE" eez-proof-signer 2> /dev/null | grep -c 'eez.proof_signer.window_signed' || true
 }
-signed_erigon() { grep -c 'event=eez.attester.window_signed' "$OUT/attester.log" || true; }
+signed_erigon() { grep -c 'event=eez.proof_signer.window_signed' "$OUT/attester.log" || true; }
 reference_before=$(signed_reference)
 
 log "erigon init: registry $registry from L1 block $deploy_block, rollup $rollup_id"

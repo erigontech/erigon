@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
@@ -56,6 +57,7 @@ var attesterFlags = []cli.Flag{
 	&cli.Uint64Flag{Name: "max.witnessitems", Usage: "Most witness items a session takes", Value: attester.DefaultLimits.WitnessItems},
 	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to send a frame or read a reply", Value: attester.DefaultLimits.Idle},
 	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
+	&cli.StringFlag{Name: "metrics", Usage: "host:port serving Prometheus metrics at /debug/metrics/prometheus; none when empty"},
 	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
 	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
 	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client"},
@@ -91,6 +93,9 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if addr := cmd.String("metrics"); addr != "" {
+		metrics.Setup(addr, cfg.Logger)
+	}
 	addr, creds, err := transport(cmd)
 	if err != nil {
 		return err
@@ -112,7 +117,7 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 		defer time.AfterFunc(stopTimeout, server.Stop).Stop()
 		server.GracefulStop()
 	}()
-	cfg.Logger.Info("[eez] attester listening", "event", "eez.attester.listening", "addr", lis.Addr(), "rollup", cfg.RollupID,
+	cfg.Logger.Info("[eez] attester listening", "event", "eez.proof_signer.listening", "addr", lis.Addr(), "rollup", cfg.RollupID,
 		"proofSystem", cfg.ProofSystem, "attester", cfg.Attester, "shadow", cfg.Shadow)
 	if err := server.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		return err

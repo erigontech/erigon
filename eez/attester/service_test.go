@@ -555,9 +555,12 @@ func TestUnsettledParentIsNotSigned(t *testing.T) {
 	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey)
 	require.NoError(t, err)
 	defer client.Close()
+	before, signed := rejections(codes.FailedPrecondition).GetValueUint64(), loadMetrics().signed.GetValueUint64()
 	_, err = client.Prove(t.Context(), w.proved(t))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	require.ErrorContains(t, err, "is not the settled block")
+	require.Equal(t, before+1, rejections(codes.FailedPrecondition).GetValueUint64())
+	require.Equal(t, signed, loadMetrics().signed.GetValueUint64())
 }
 
 // TestQuorumRoundTrip: two attesters, each for its proof system, attest one

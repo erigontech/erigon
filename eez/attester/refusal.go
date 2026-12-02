@@ -32,6 +32,8 @@ type refusal struct {
 	code   codes.Code
 	err    error
 	detail *provepb.ProveFailure
+	// gate names the settlement gate that refused, empty outside them.
+	gate string
 }
 
 func (r *refusal) Error() string { return fmt.Sprintf("%s: %v", r.code, r.err) }
@@ -39,6 +41,22 @@ func (r *refusal) Unwrap() error { return r.err }
 
 func refuse(code codes.Code, format string, args ...any) error {
 	return &refusal{code: code, err: fmt.Errorf(format, args...)}
+}
+
+// at names the gate that returned err, nil included.
+func at(gate string, err error) error {
+	if r := (*refusal)(nil); errors.As(err, &r) {
+		r.gate = gate
+	}
+	return err
+}
+
+// gateOf returns the gate that refused with err, if one did.
+func gateOf(err error) string {
+	if r := (*refusal)(nil); errors.As(err, &r) {
+		return r.gate
+	}
+	return ""
 }
 
 // codeOf returns the status code err answers with: INTERNAL for any error

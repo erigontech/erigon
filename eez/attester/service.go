@@ -94,9 +94,10 @@ type Service struct {
 	replayer replayer
 	l1       provenance
 	// signer is nil in shadow mode.
-	signer *signer
-	limits Limits
-	logger log.Logger
+	signer  *signer
+	limits  Limits
+	logger  log.Logger
+	metrics *attesterMetrics
 	// slot holds the one active session.
 	slot chan struct{}
 }
@@ -145,6 +146,7 @@ func New(cfg Config) (*Service, error) {
 		signer:   sg,
 		limits:   cfg.Limits,
 		logger:   logger,
+		metrics:  loadMetrics(),
 		slot:     make(chan struct{}, 1),
 	}, nil
 }
@@ -346,13 +348,17 @@ func (ss *session) block(ctx context.Context, f *provepb.ClientFrame, b *provepb
 	if uint64(len(ss.prefix))+1 > l.Blocks || ss.bytes+size > l.Bytes || ss.witnessItems+items > l.WitnessItems {
 		return ss.reject(f, true, refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems))
 	}
+	start := time.Now()
 	c, err := ss.svc.replayer.check(w, tipHash, tipRoot)
+	ss.svc.metrics.replay.ObserveDuration(start)
 	if err != nil {
 		return ss.reject(f, true, err)
 	}
 	if ctx.Err() != nil {
 		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "block %d: validation deadline", n))
 	}
+	ss.svc.metrics.validated.Inc()
+	ss.svc.logger.Debug("[eez] block validated", "event", "eez.proof_signer.block_validated", "number", n, "hash", c.block.Hash())
 	ss.prefix, ss.frames = append(ss.prefix, c), append(ss.frames, w)
 	ss.bytes, ss.witnessItems = ss.bytes+size, ss.witnessItems+items
 	return ss.validated(f, c)
@@ -375,7 +381,7 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	}
 	read, err := readInput(in)
 	if err != nil {
-		return ss.reject(f, true, err), false
+		return ss.reject(f, true, at("post_batch_calldata", err)), false
 	}
 	tip, _, _ := ss.tip()
 	switch {
@@ -390,6 +396,8 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "terminal %x, validated %x", fin.GetTerminalHash(), h)), false
 	}
+	start := time.Now()
+	defer func() { ss.svc.metrics.finalize.ObserveDuration(start) }()
 	s, hash, err := settle(&ss.svc.profile, window, ss.anchorHash, read)
 	if err != nil {
 		return ss.reject(f, true, err), false
@@ -399,17 +407,18 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "finalization deadline")), false
 	}
 	if err != nil {
-		return ss.reject(f, true, err), false
+		return ss.reject(f, true, at("l1_provenance", err)), false
 	}
 	if ss.svc.signer == nil {
-		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.attester.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
+		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 		return ss.reject(f, true, refuse(codes.Unimplemented, "the window is valid; a shadow attester signs none")), false
 	}
 	sig, err := ss.svc.signer.sign(hash)
 	if err != nil {
 		return ss.reject(f, true, refuse(codes.Internal, "signing: %w", err)), false
 	}
-	ss.svc.logger.Info("[eez] window signed", "event", "eez.attester.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
+	ss.svc.metrics.signed.Inc()
+	ss.svc.logger.Info("[eez] window signed", "event", "eez.proof_signer.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 	return ss.reply(f, &provepb.ServerFrame_Proof{Proof: &provepb.Proof{PublicInputsHash: hash[:], Proof: sig}}), true
 }
 
@@ -441,8 +450,25 @@ func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provep
 		out.SessionId, out.Epoch = ss.id, epoch
 		r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
 	}
-	ss.svc.logger.Debug("[eez] request refused", "event", "eez.attester.refused", "request", f.GetRequestId(), "code", codes.Code(r.Code), "err", err)
+	code := codes.Code(r.Code)
+	rejections(code).Inc()
+	ss.svc.logger.Warn("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "request", f.GetRequestId(), "phase", phase(f), "gate", gateOf(err), "code", code, "err", err)
 	return out
+}
+
+// phase names the operation f asks for.
+func phase(f *provepb.ClientFrame) string {
+	switch f.GetKind().(type) {
+	case *provepb.ClientFrame_Begin:
+		return "begin"
+	case *provepb.ClientFrame_Resume:
+		return "resume"
+	case *provepb.ClientFrame_Block:
+		return "block"
+	case *provepb.ClientFrame_Finalize:
+		return "finalize"
+	}
+	return "other"
 }
 
 func truncate(s string) string {

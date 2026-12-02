@@ -180,39 +180,39 @@ func (s *settlement) checkStateChain() error {
 func settle(p *profile, window []*checked, pre common.Hash, in *input) (*settlement, common.Hash, error) {
 	s, err := admit(p, window, pre, in)
 	if err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("post_batch_calldata", err)
 	}
 	if err := s.checkProfile(); err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("public_inputs", err)
 	}
 	if err := s.checkStateChain(); err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("state_update_chain", err)
 	}
 	cands, err := s.checkFraming()
 	if err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("block_inspection", err)
 	}
 	if err := s.checkBinding(cands); err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("effect_prefix", err)
 	}
 	inbound, err := s.checkInbound(cands)
 	if err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("inbound_effects", err)
 	}
 	outbound, err := s.checkOutbound(cands)
 	if err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("outbound_effects", err)
 	}
 	if err := s.checkDA(cands, outbound, inbound); err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("da_payload", err)
 	}
 	custom, err := protocol.SettlementCustomData(s.batch.BlockNumber, s.terminal().block.Time(), s.parent)
 	if err != nil {
-		return nil, common.Hash{}, refuse(codes.Internal, "custom data: %w", err)
+		return nil, common.Hash{}, at("public_inputs", refuse(codes.Internal, "custom data: %w", err))
 	}
 	hash, err := publicInputsHash(s.batch, p.rollupID, p.vkey, custom)
 	if err != nil {
-		return nil, common.Hash{}, refuse(codes.Internal, "public inputs: %w", err)
+		return nil, common.Hash{}, at("public_inputs", refuse(codes.Internal, "public inputs: %w", err))
 	}
 	return s, hash, nil
 }

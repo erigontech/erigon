@@ -69,7 +69,7 @@ func (r *request) admit() (*settlement, error) {
 func (r *request) settle() (*settlement, common.Hash, error) {
 	in, err := readInput(r.input)
 	if err != nil {
-		return nil, common.Hash{}, err
+		return nil, common.Hash{}, at("post_batch_calldata", err)
 	}
 	return settle(r.profile, r.window, r.pre, in)
 }
@@ -214,4 +214,30 @@ func TestSettleRecordedBatches(t *testing.T) {
 			require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
 		})
 	}
+}
+
+// TestRefusalNamesItsGate: a refusal carries the gate that made it, which
+// the rejection's log event names.
+func TestRefusalNamesItsGate(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	r := newRequest(t, w)
+	for gate, edit := range map[string]func(b *protocol.ProofSystemBatch){
+		"public_inputs":      func(b *protocol.ProofSystemBatch) { b.ProofSystems = []common.Address{{0xee}} },
+		"state_update_chain": func(b *protocol.ProofSystemBatch) { b.Entries[0].RollupUpdates[0].CurrentRoot = common.Hash{0xee} },
+		"effect_prefix": func(b *protocol.ProofSystemBatch) {
+			b.Entries[1].RollupUpdates[0].NewRoot, b.Entries[2].RollupUpdates[0].CurrentRoot = common.Hash{0xee}, common.Hash{0xee}
+		},
+		"da_payload": func(b *protocol.ProofSystemBatch) { b.CallData = b.CallData[:len(b.CallData)-1] },
+	} {
+		b := w.batch(t)
+		edit(b)
+		bad := r.withBatch(t, b)
+		_, _, err := bad.settle()
+		require.Error(t, err, gate)
+		require.Equal(t, gate, gateOf(err), "%v", err)
+	}
+	truncated := *r
+	truncated.input = &provepb.SettlementInput{AbiCalldata: w.PostBatch[:8]}
+	_, _, err := truncated.settle()
+	require.Equal(t, "post_batch_calldata", gateOf(err), "%v", err)
 }
