@@ -211,7 +211,7 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 
 	writes := collector.Writes()
 	require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, 1, writes))
-	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []state.WriteSetView{writes}))
+	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []*state.WriteSet{writes}))
 
 	changes := accumulator.Changes()
 	require.Len(t, changes, 1, "one StateChange batch expected")
@@ -230,7 +230,7 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 		"ChangeStorage must populate StorageChange.Data")
 }
 
-func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, seed accounts.Account, writes ...state.WriteSetView) *shards.Accumulator {
+func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, seed accounts.Account, writes ...*state.WriteSet) *shards.Accumulator {
 	t.Helper()
 
 	tx, domains := setup2CacheTest(t)
@@ -366,7 +366,7 @@ func BenchmarkNotifyAccumulator(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			tx, domains := setup2CacheTest(b)
 			rs := state.NewStateV3Buffered(state.NewStateV3(domains, false, log.New()))
-			writes := make([]state.WriteSetView, txs)
+			writes := make([]*state.WriteSet, txs)
 			for i := range writes {
 				ws := newWS()
 				for _, addr := range touched(i) {

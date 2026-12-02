@@ -374,7 +374,7 @@ func (s *latestReads) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptio
 	return s.TemporalTx.GetLatest(name, k, opts)
 }
 
-func storageFoldView(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) WriteSetView {
+func storageFoldView(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) *WriteSet {
 	vw.WriteHeader.Address, vw.WriteHeader.Key, vw.WriteHeader.Path = addr, key, StoragePath
 	ws := &WriteSet{}
 	ws.SetStorage(addr, key, vw)

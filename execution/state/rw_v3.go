@@ -79,7 +79,7 @@ func (rs *StateV3) SetTxNum(txNum uint64) {
 // block production. Writes carry complete account state, so no domain reads are
 // needed to reconstruct the serialised account. domains keeps the code bytes of
 // writes without a copy, so callers must not change them after the call.
-func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
+func ApplyWrites(writes *WriteSet, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
 	if writes != nil && !writes.IsEmpty() {
 		// One buffer for every storage key this call writes: consumers copy what they keep.
 		// Made on the first slot, since an array here escapes even when unused.
@@ -110,53 +110,37 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 			return d
 		}
-		if writes.hasPath(BalancePath) {
-			for a, vw := range writes.Balances() {
-				d := ensure(a)
-				d.balance = g.Some(vw.Val)
-				d.balanceDeleted = vw.Deletes()
-			}
+		for a, vw := range writes.Balances() {
+			d := ensure(a)
+			d.balance = g.Some(vw.Val)
+			d.balanceDeleted = vw.Deletes()
 		}
-		if writes.hasPath(NoncePath) {
-			for a, vw := range writes.Nonces() {
-				ensure(a).nonce = g.Some(vw.Val)
-			}
+		for a, vw := range writes.Nonces() {
+			ensure(a).nonce = g.Some(vw.Val)
 		}
-		if writes.hasPath(IncarnationPath) {
-			for a, vw := range writes.Incarnations() {
-				ensure(a).incarnation = g.Some(vw.Val)
-			}
+		for a, vw := range writes.Incarnations() {
+			ensure(a).incarnation = g.Some(vw.Val)
 		}
 		// CodeHashes before Codes: an explicit CodeHashPath write wins; a code
 		// write only supplies the hash when no explicit one was recorded.
-		if writes.hasPath(CodeHashPath) {
-			for a, vw := range writes.CodeHashes() {
-				ensure(a).codeHash = g.Some(vw.Val)
-			}
+		for a, vw := range writes.CodeHashes() {
+			ensure(a).codeHash = g.Some(vw.Val)
 		}
-		if writes.hasPath(CodePath) {
-			for a, vw := range writes.Codes() {
-				d := ensure(a)
-				d.code = vw.Val.Bytes
-				d.codeWritten = true
-			}
+		for a, vw := range writes.Codes() {
+			d := ensure(a)
+			d.code = vw.Val.Bytes
+			d.codeWritten = true
 		}
-		if writes.hasPath(SelfDestructPath) {
-			for a, vw := range writes.SelfDestructs() {
-				ensure(a).selfDestruct = vw.Val
-			}
+		for a, vw := range writes.SelfDestructs() {
+			ensure(a).selfDestruct = vw.Val
 		}
-		if writes.hasPath(CreateContractPath) {
-			for a, vw := range writes.CreateContracts() {
-				ensure(a).createContract = vw.Val
-			}
+		for a, vw := range writes.CreateContracts() {
+			ensure(a).createContract = vw.Val
 		}
-		if writes.hasPath(StoragePath) {
-			for a, byKey := range writes.StorageChanges() {
-				d := ensure(a)
-				for k, vw := range byKey {
-					d.storage = append(d.storage, foldedSlot{storageItem{k, vw.Val}, prevFromRecord(vw)})
-				}
+		for a, byKey := range writes.StorageChanges() {
+			d := ensure(a)
+			for k, vw := range byKey {
+				d.storage = append(d.storage, foldedSlot{storageItem{k, vw.Val}, prevFromRecord(vw)})
 			}
 		}
 
@@ -350,7 +334,7 @@ func (rs *StateV3) ApplyStateWrites(_ context.Context,
 	roTx kv.TemporalTx,
 	blockNum uint64,
 	txNum uint64,
-	writes WriteSetView,
+	writes *WriteSet,
 ) error {
 	if writes == nil || writes.IsEmpty() {
 		return nil
@@ -612,7 +596,7 @@ func (c *versionedWriteCollector) CreateContract(_ accounts.Address) error { ret
 // NotifyAccumulator sends a block's state changes to the accumulator. It reads every
 // account's latest state, so the block's writes must already be applied. StartChange
 // must be called on the accumulator first.
-func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []WriteSetView) error {
+func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []*WriteSet) error {
 	if accumulator == nil {
 		return nil
 	}
@@ -653,11 +637,6 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 	}
 
 	for _, writes := range blockWrites {
-		// Balance and nonce writes only name the account: range the keys, not the resolved values.
-		keys := writes
-		if v, ok := writes.(*versionMapWriteView); ok {
-			keys = v.keys
-		}
 		for addr, write := range writes.Codes() {
 			acc, err := account(addr)
 			if err != nil {
@@ -674,12 +653,13 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 				accumulator.ChangeStorage(addr.Value(), acc.Incarnation, key.Value(), write.Val.Bytes())
 			}
 		}
-		for addr := range keys.Balances() {
+		// Balance and nonce writes only name the account: range the keys, not the resolved values.
+		for addr := range writes.balance {
 			if err := changeAccount(addr); err != nil {
 				return err
 			}
 		}
-		for addr := range keys.Nonces() {
+		for addr := range writes.nonce {
 			if err := changeAccount(addr); err != nil {
 				return err
 			}
