@@ -17,6 +17,7 @@
 package state
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -135,25 +136,60 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 		{"truly empty", func(a *accounts.Account) {}, true},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			addr := getAddress(40)
-			account := accounts.NewAccount()
-			c.set(&account)
-			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-			ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+		for _, deferCredits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", c.name, deferCredits), func(t *testing.T) {
+				t.Parallel()
+				addr := getAddress(40)
+				account := accounts.NewAccount()
+				c.set(&account)
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+				if deferCredits {
+					ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
+				}
 
-			_, ok := ibs.emptyFromWarmReads(addr)
-			require.False(t, ok, "a first read has nothing recorded to answer from")
+				_, ok := ibs.emptyFromWarmReads(addr)
+				require.False(t, ok, "a first read has nothing recorded to answer from")
 
-			first, err := ibs.Empty(addr)
-			require.NoError(t, err)
-			require.Equal(t, c.empty, first)
+				first, err := ibs.Empty(addr)
+				require.NoError(t, err)
+				require.Equal(t, c.empty, first)
 
-			warm, ok := ibs.emptyFromWarmReads(addr)
-			require.True(t, ok)
-			require.Equal(t, c.empty, warm)
-		})
+				warm, ok := ibs.emptyFromWarmReads(addr)
+				require.True(t, ok)
+				require.Equal(t, c.empty, warm)
+			})
+		}
+	}
+}
+
+// EXTCODEHASH runs Empty, then GetCodeHash. A stored empty code hash of an existing
+// account must read as keccak256("") whatever its encoding and whether credits are deferred.
+func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
+	t.Parallel()
+	stored := map[string]accounts.CodeHash{"zero": accounts.ZeroCodeHash, "nil": accounts.NilCodeHash, "empty": accounts.EmptyCodeHash}
+	for name, codeHash := range stored {
+		for _, deferCredits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", name, deferCredits), func(t *testing.T) {
+				t.Parallel()
+				addr := getAddress(40)
+				account := accounts.NewAccount()
+				account.Balance = *uint256.NewInt(100)
+				account.CodeHash = codeHash
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+				if deferCredits {
+					ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
+				}
+
+				empty, err := ibs.Empty(addr)
+				require.NoError(t, err)
+				require.False(t, empty)
+				got, err := ibs.GetCodeHash(addr)
+				require.NoError(t, err)
+				require.Equal(t, accounts.EmptyCodeHash, got)
+			})
+		}
 	}
 }
 

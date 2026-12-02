@@ -1398,6 +1398,10 @@ func refreshCodeHash(s *IntraBlockState, addr accounts.Address, currentHash acco
 	case outcomeReturnEmpty:
 		return accounts.EmptyCodeHash, r.source, r.version, nil
 	case outcomeReturnDefault:
+		// currentHash is the stored hash of an existing account: normalize it as readCodeHash does.
+		if currentHash.IsEmpty() {
+			currentHash = accounts.EmptyCodeHash
+		}
 		if r.recordVR {
 			s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{r.hdr, currentHash})
 		}

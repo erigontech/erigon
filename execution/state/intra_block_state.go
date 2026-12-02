@@ -656,9 +656,10 @@ func (ibs *IntraBlockState) Empty(addr accounts.Address) (empty bool, err error)
 }
 
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
-// repeat Empty looks each one up once. ok is false when the full path must decide: addr
-// has an own write, a read is missing, or the account read found no account (a field cell
-// can exist with no account record, so a recorded balance does not prove existence).
+// repeat Empty looks each one up once. One recorded non-empty field decides. ok is false
+// when the full path must decide: addr has an own write, a read is missing and no recorded
+// field is non-empty, or the account read found no account (a field cell can exist with no
+// account record, so a recorded balance does not prove existence).
 func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
 	if !ibs.warmReadable(addr) {
 		return false, false
@@ -667,22 +668,22 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
-	balance, ok := ibs.reads.GetBalance(addr)
-	if !ok || !warmSource(balance.Source) {
-		return false, false
-	}
-	if !balance.Val.IsZero() {
+	balance, hasBalance := ibs.reads.GetBalance(addr)
+	hasBalance = hasBalance && warmSource(balance.Source)
+	if hasBalance && !balance.Val.IsZero() {
 		return false, true
 	}
-	nonce, ok := ibs.reads.GetNonce(addr)
-	if !ok || !warmSource(nonce.Source) {
-		return false, false
-	}
-	if nonce.Val != 0 {
+	nonce, hasNonce := ibs.reads.GetNonce(addr)
+	hasNonce = hasNonce && warmSource(nonce.Source)
+	if hasNonce && nonce.Val != 0 {
 		return false, true
 	}
-	codeHash, ok := ibs.reads.GetCodeHash(addr)
-	if !ok || !warmSource(codeHash.Source) {
+	codeHash, hasCodeHash := ibs.reads.GetCodeHash(addr)
+	hasCodeHash = hasCodeHash && warmSource(codeHash.Source)
+	if hasCodeHash && !codeHash.Val.IsEmpty() {
+		return false, true
+	}
+	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false
 	}
 	return codeHash.Val == accounts.EmptyCodeHash, true
@@ -739,8 +740,10 @@ func (ibs *IntraBlockState) GetBalance(addr accounts.Address) (uint256.Int, erro
 }
 
 func (ibs *IntraBlockState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
-	if err := ibs.materializeDeferredCredit(addr); err != nil {
-		return uint256.Int{}, false, err
+	if len(ibs.deferredCredits) != 0 {
+		if err := ibs.materializeDeferredCredit(addr); err != nil {
+			return uint256.Int{}, false, err
+		}
 	}
 	balance, source, _, err := readBalance(ibs, addr)
 
