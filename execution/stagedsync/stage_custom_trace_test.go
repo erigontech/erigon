@@ -123,7 +123,7 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	}
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, head))
 	const target = (head + 1) * 3
-	batch, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target)
+	batch, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target, dbstate.ReceiptReplayOffline)
 	require.NoError(t, err)
 	require.NoError(t, batch.Replace(ctx, target, target))
 	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(batch.Reader(tx)), 1, 21_000, 0, 4))
@@ -303,6 +303,28 @@ func TestCustomTraceResumesReceiptHistory(t *testing.T) {
 		require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length())))
 		freeze(t, m, (liveStart/stepSize+1)*stepSize)
 	})
+	t.Run("upgrade_with_empty_live_blocks", func(t *testing.T) {
+		ref, _, _ := legacyNode(t)
+		empty, err := ref.GenerateChainFrom(chain.Blocks[prefixBlocks-1], 4, nil)
+		require.NoError(t, err)
+		for _, block := range empty.Blocks {
+			require.Empty(t, block.Transactions())
+		}
+		require.NoError(t, ref.InsertChain(empty))
+		expected := readHistory(t, ref)
+
+		m, cfg, _ := legacyNode(t)
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.TblPruningValsProg) }))
+		require.NoError(t, m.InsertChain(empty))
+		require.NotEqual(t, expected, readHistory(t, m))
+
+		m.ExecModule.Start(ctx, nil, cfg)
+		end := uint64(len(expected) - 1)
+		freeze(t, m, end-end%stepSize)
+		m.ExecModule.Start(ctx, nil, cfg)
+		assertHistory(t, m, expected)
+	})
 	t.Run("upgrade_mid_step", func(t *testing.T) {
 		m, cfg, liveStart := legacyNode(t)
 		require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length())))
@@ -342,6 +364,45 @@ func TestCustomTraceResumesReceiptHistory(t *testing.T) {
 		}))
 	})
 	want := reference(t, 0)
+	t.Run("startup_resumes_manual_backfill", func(t *testing.T) {
+		m, cfg := newNode(t, stepSize)
+		require.NoError(t, m.InsertChain(chain))
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+		stop := errors.New("stop after first receipt checkpoint")
+		db := afterReceiptBackfillCommit{m.DB, m.DB.(dbstate.HasAgg), 1, func() error { return stop }}
+		require.ErrorIs(t, stagedsync.SpawnCustomTrace(config(m, db), ctx, m.Log), stop)
+
+		m.ExecModule.Start(ctx, nil, cfg)
+		assertCheckpoint(t, m, uint64(len(want)-1))
+		assertHistory(t, m, want)
+	})
+	t.Run("manual_backfill_resumes_startup", func(t *testing.T) {
+		m, cfg := newNode(t, stepSize)
+		require.NoError(t, m.InsertChain(chain))
+		expected := readHistory(t, m)
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.TblPruningValsProg) }))
+
+		interrupted := cfg
+		args := *cfg.ExecArgs
+		args.BlockReader = receiptReplayBlocks{args.BlockReader, func(b *types.Block) *types.Block {
+			if b.NumberU64() == 3 {
+				return nil
+			}
+			return b
+		}}
+		interrupted.ExecArgs = &args
+		require.ErrorContains(t, interrupted.RecoverReceiptHistory(ctx, m.Log), "nil block 3")
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			next, target, _, err := dbstate.ReceiptBackfillProgress(tx, kv.ReceiptDomain)
+			require.Positive(t, next)
+			require.Less(t, next, target)
+			return err
+		}))
+
+		require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+		assertHistory(t, m, expected)
+	})
 	for _, tc := range []struct {
 		name                  string
 		frozenEnd, gasAtStart uint64

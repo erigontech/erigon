@@ -409,8 +409,8 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	defer at.Close()
 	require.Zero(t, at.TxNumsInFiles(kv.ReceiptDomain))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		next, err := at.beginReceiptBackfill(tx, kv.ReceiptDomain, 81)
-		require.Equal(t, uint64(12), next)
+		p, err := at.beginReceiptBackfill(tx, kv.ReceiptDomain, 81, ReceiptReplayOffline)
+		require.Equal(t, uint64(12), p.next)
 		return err
 	}))
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], resumed))
@@ -448,16 +448,16 @@ func TestLegacyReceiptStepWaitsForBackfill(t *testing.T) {
 			recordSnapshotTestExecution(t, db, domain, 81, 90)
 			require.ErrorIs(t, agg.buildFiles(ctx, db, 1, collateAll, nil), errStepNotReady)
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				next, err := at.beginReceiptBackfill(tx, domain, 90)
+				p, err := at.beginReceiptBackfill(tx, domain, 90, ReceiptReplayOffline)
 				require.NoError(t, err)
-				require.Equal(t, stepSize, next, "replay starts at the end of the published file")
+				require.Equal(t, stepSize, p.next, "replay starts at the end of the published file")
 				return saveReceiptBackfillProgress(tx, domain, 12, 90)
 			}))
 
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				next, err := at.beginReceiptBackfill(tx, domain, 90)
+				p, err := at.beginReceiptBackfill(tx, domain, 90, ReceiptReplayOffline)
 				require.NoError(t, err)
-				require.EqualValues(t, 12, next, "replay resumes at the last committed batch")
+				require.EqualValues(t, 12, p.next, "replay resumes at the last committed batch")
 				w := at.d[domain].NewWriter(db)
 				defer w.Close()
 				require.NoError(t, w.PutWithPrev([]byte{0}, []byte("replayed receipt"), 15, []byte("receipt data")))
@@ -519,24 +519,50 @@ func TestReceiptExecutionMustCoverTheWholeStep(t *testing.T) {
 	}))
 }
 
+func TestReceiptBackfillRequiresModeForPendingCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, 10)
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		const domain = kv.ReceiptDomain
+		require.NoError(t, tx.Put(kv.TblPruningValsProg, receiptBackfillKey[domain], encodeRange(10, 30)))
+		for _, mode := range []ReceiptReplayMode{ReceiptReplayLive, ReceiptReplayOffline} {
+			_, err := at.beginReceiptBackfill(tx, domain, 30, mode)
+			require.ErrorContains(t, err, "stage_custom_trace --reset")
+		}
+		next, target, _, err := ReceiptBackfillProgress(tx, domain)
+		require.NoError(t, err)
+		require.EqualValues(t, 10, next)
+		require.EqualValues(t, 30, target)
+		require.NoError(t, ResetReceiptBackfill(tx, domain))
+		_, err = at.beginReceiptBackfill(tx, domain, 30, ReceiptReplayOffline)
+		return err
+	}))
+}
+
 func TestReceiptBackfillProgressFollowsUnwind(t *testing.T) {
 	ctx := t.Context()
 	db, agg := testDbAndAggregatorv3(t, 10)
 	at := agg.BeginFilesRo()
 	defer at.Close()
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		require.NoError(t, saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 35, 35))
-		require.NoError(t, saveReceiptBackfillProgress(tx, kv.RCacheDomain, 25, 35))
+		live := receiptCheckpoint{next: 25, target: 35, mode: ReceiptReplayLive}
+		require.NoError(t, live.save(tx, kv.ReceiptDomain))
+		require.NoError(t, saveReceiptBackfillProgress(tx, kv.RCacheDomain, 35, 35))
 		require.NoError(t, at.Unwind(ctx, tx, 20, new([kv.DomainLen][]kv.DomainEntryDiff)))
 		for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
 			next, target, found, err := ReceiptBackfillProgress(tx, domain)
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Equal(t, uint64(20), next)
-			if domain == kv.ReceiptDomain {
+			if domain == kv.RCacheDomain {
 				require.Equal(t, next, target, "a completed backfill can hand off to execution")
 			} else {
 				require.Greater(t, target, next, "an interrupted replay still owns its range")
+				p, err := at.beginReceiptBackfill(tx, domain, target, ReceiptReplayOffline)
+				require.NoError(t, err)
+				require.Equal(t, ReceiptReplayLive, p.mode)
 			}
 		}
 		return nil

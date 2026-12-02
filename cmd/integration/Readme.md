@@ -127,11 +127,15 @@ integration commitment rebuild
 
 ## Resume receipt backfill after an upgrade
 
-On startup, Erigon replays the gap between each receipt domain's published files or saved
-checkpoint and its first recorded live range. On the first startup after an upgrade, that
-range may be missing, so replay stops at the executed head. A large gap can delay the first
-fork choice after an upgrade. Each batch commits its receipts and checkpoint together.
-After an interruption, startup resumes from the last completed batch.
+On startup, Erigon replays missing receipt history from the published files or saved
+checkpoint. Where live execution has already run, replay stops once its receipt metadata
+agrees with the live history, or when it reaches the executed head. Empty blocks can
+carry a stale value past the gap. If there is no recorded live range, replay runs to
+the executed head. The first fork choice waits for this replay.
+
+Each batch commits its receipts and checkpoint together. Once the first batch commits,
+either startup or the backfill command can resume the job with the same treatment of
+system transactions.
 
 If the required blocks or historical state are unavailable, execution can continue.
 The affected snapshot step stays writable. Once the historical data is available,
@@ -143,7 +147,12 @@ integration stage_custom_trace --datadir=/path/to/datadir --domain=receipt
 
 Use `--domain=receipt,rcache` if the datadir also stores the receipt cache.
 For a domain with no files or checkpoint, replay starts at transaction 0. After an
-explicit `stage_custom_trace --reset`, run the backfill command to rebuild the cleared data.
+explicit reset, run the backfill command to rebuild the cleared data. Use the
+following command to reset an unfinished receipt checkpoint with no recorded mode.
+
+```sh
+integration stage_custom_trace --datadir=/path/to/datadir --reset --domain=receipt
+```
 
 ## How to re-generate optional Domain/Index
 

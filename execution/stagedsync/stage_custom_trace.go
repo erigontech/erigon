@@ -52,10 +52,8 @@ type CustomTraceCfg struct {
 	ExecArgs      *exec.ExecArgs
 	maxReorgDepth uint64
 
-	Produce Produce
-	// Offline backfill writes metadata at block boundaries. Live execution
-	// writes it only for real receipts, and startup preserves that layout.
-	writeSystemReceiptMetadata bool
+	Produce     Produce
+	receiptMode dbstate.ReceiptReplayMode
 }
 type Produce struct {
 	ReceiptDomain bool
@@ -152,6 +150,7 @@ func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) 
 // RecoverReceiptHistory bridges legacy receipt data to live execution before the
 // node accepts new blocks. Domains missing the same range share the block replay.
 func (cfg CustomTraceCfg) RecoverReceiptHistory(ctx context.Context, logger log.Logger) error {
+	cfg.receiptMode = dbstate.ReceiptReplayLive
 	domains := cfg.Produce.receiptDomains()
 	if len(domains) == 0 {
 		return nil
@@ -188,8 +187,9 @@ func (cfg CustomTraceCfg) RecoverReceiptHistory(ctx context.Context, logger log.
 	for r, names := range jobs {
 		cfg.Produce = NewProduce(names)
 		logger.Info("Replaying receipt history after upgrade", "domains", names, "fromTxNum", r.from, "endTxNum", r.end)
+		target := r.end
 		for {
-			batch, err := customTraceBatchProduce(ctx, cfg, 0, r.end, logger)
+			batch, err := customTraceBatchProduce(ctx, cfg, 0, target, logger)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -200,13 +200,13 @@ func (cfg CustomTraceCfg) RecoverReceiptHistory(ctx context.Context, logger log.
 			if batch.end == batch.target {
 				break
 			}
+			target = batch.target
 		}
 	}
 	return replayErr
 }
 
 func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
-	cfg.writeSystemReceiptMetadata = true
 	if cfg.Produce.RCacheDomain {
 		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
 			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
@@ -253,7 +253,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		if batch.end == batch.target {
 			break
 		}
-		target = min(target, batch.target)
+		target = batch.target
 		indexCursor = batch.end
 	}
 
@@ -331,7 +331,7 @@ func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.Tem
 	if rem := b.target % size; len(domains) > 0 && rem != 0 {
 		b.target += min(size-rem, executionEnd-b.target)
 	}
-	b.receipts, err = dbstate.BeginReceiptBackfill(tx, domains, b.target)
+	b.receipts, err = dbstate.BeginReceiptBackfill(tx, domains, b.target, cfg.receiptMode)
 	if err != nil {
 		return b, err
 	}
@@ -392,7 +392,7 @@ func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCurso
 	if err := cfg.customTraceBatch(ctx, tx, doms, b, logger); err != nil {
 		return b, err
 	}
-	return b, doms.Commit(ctx, tx, func(kv.RwTx) error {
+	err = doms.Commit(ctx, tx, func(kv.RwTx) error {
 		if err := b.receipts.Finish(ctx); err != nil {
 			return err
 		}
@@ -409,6 +409,8 @@ func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCurso
 		}
 		return nil
 	})
+	b.target = b.receipts.Target()
+	return b, err
 }
 
 func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uint64) error {
@@ -493,7 +495,7 @@ func (cfg CustomTraceCfg) customTraceBatch(ctx context.Context, tx kv.TemporalRw
 				putter = doms.AsPutDel(batch.receipts.Reader(readTx))
 			}
 			receipt := result.Receipt
-			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) && (receipt != nil || cfg.writeSystemReceiptMetadata) {
+			if batch.receipts.WritesMetadata(txTask.TxNum, receipt != nil) {
 				var logIndex uint32
 				var cumGasUsed uint64
 				if receipt != nil {

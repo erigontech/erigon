@@ -39,7 +39,7 @@ func TestReceiptBackfillAbortPreservesDataAndCheckpoints(t *testing.T) {
 	for i, domain := range domains {
 		tx, doms := temporaltest.NewTestTxSD(t, db)
 		end := uint64((i + 1) * 5)
-		batch, err := state.BeginReceiptBackfill(tx, []kv.Domain{domain}, end)
+		batch, err := state.BeginReceiptBackfill(tx, []kv.Domain{domain}, end, state.ReceiptReplayOffline)
 		require.NoError(t, err)
 		require.NoError(t, batch.Replace(ctx, end, end))
 		putter := doms.AsPutDel(batch.Reader(tx))
@@ -55,7 +55,7 @@ func TestReceiptBackfillAbortPreservesDataAndCheckpoints(t *testing.T) {
 	require.NoError(t, doms.Commit(ctx, tx))
 
 	tx, doms = temporaltest.NewTestTxSD(t, db)
-	batch, err := state.BeginReceiptBackfill(tx, domains, target)
+	batch, err := state.BeginReceiptBackfill(tx, domains, target, state.ReceiptReplayOffline)
 	require.NoError(t, err)
 	require.EqualValues(t, 5, batch.FirstTxNum())
 	require.Error(t, batch.Replace(ctx, 12, target), "an unfinished batch must end at a step boundary")
@@ -103,7 +103,7 @@ func TestReceiptBackfillPreservesSparseLiveValues(t *testing.T) {
 	require.NoError(t, doms.Commit(ctx, tx))
 
 	tx, doms = temporaltest.NewTestTxSD(t, db)
-	batch, err := state.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target)
+	batch, err := state.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target, state.ReceiptReplayOffline)
 	require.NoError(t, err)
 	require.NoError(t, batch.Replace(ctx, end, target))
 	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(batch.Reader(tx)), 1, 42, 262144, 3))
@@ -120,6 +120,40 @@ func TestReceiptBackfillPreservesSparseLiveValues(t *testing.T) {
 		require.NoError(t, err)
 		defer rows.Close()
 		require.False(t, rows.HasNext(), "an unchanged log index needs no history entry at the boundary")
+		return nil
+	}))
+}
+
+func TestLiveReceiptReplayStopsAtMatchingMetadata(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(5))
+	tx, doms := temporaltest.NewTestTxSD(t, db)
+	for _, n := range []uint64{3, 8} {
+		require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 0, 17, 0, n))
+	}
+	require.NoError(t, doms.Commit(ctx, tx))
+
+	const executionEnd = 20
+	replay := func(end, at, gas uint64) uint64 {
+		t.Helper()
+		tx, doms := temporaltest.NewTestTxSD(t, db)
+		b, err := state.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, end, state.ReceiptReplayLive)
+		require.NoError(t, err)
+		require.NoError(t, b.Replace(ctx, end, executionEnd))
+		require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(b.Reader(tx)), 0, gas, 0, at))
+		require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return b.Finish(ctx) }))
+		return b.Target()
+	}
+	// The second receipt happened to match the old value, so the live writer
+	// could omit its history row. Replay must still apply it after repairing the first.
+	require.EqualValues(t, 10, replay(5, 3, 42))
+	require.EqualValues(t, 10, replay(10, 8, 17))
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		for _, tc := range []struct{ at, gas uint64 }{{8, 42}, {9, 17}, {executionEnd, 17}} {
+			gas, err := rawtemporaldb.CumulativeGasUsedAsOf(tx, tc.at)
+			require.NoError(t, err)
+			require.Equal(t, tc.gas, gas, "before tx %d", tc.at)
+		}
 		return nil
 	}))
 }
