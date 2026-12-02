@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
@@ -53,6 +54,8 @@ type BlockReadAheader struct {
 	// cursors — disconnected from the cache layer the EVM actually reads.
 	// Mirrors reth's CachedReads / ExecutionCache "same hashmap" property.
 	stateCache *cache.StateCache
+
+	runaheadConfig *chain.Config
 }
 
 func NewBlockReadAheader() *BlockReadAheader {
@@ -484,8 +487,15 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
+	var ra errgroup.Group
+	if archRunahead {
+		ra.Go(func() error { return bra.runahead(ctx, db, header, body.Transactions) })
+	}
 	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
+	}
+	if err := ra.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+		log.Warn("[runahead] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
 }
 
