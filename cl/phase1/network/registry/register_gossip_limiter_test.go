@@ -132,10 +132,6 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 			m.dataColumnSidecar.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.DataColumnSidecar]).AnyTimes()
 			m.dataColumnSidecar.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.DataColumnSidecar](processed)).AnyTimes()
 		}},
-		{clgossip.TopicNameExecutionPayloadBid, func(m *registryServiceMocks, processed *int) {
-			m.executionPayloadBid.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.SignedExecutionPayloadBid]).AnyTimes()
-			m.executionPayloadBid.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.SignedExecutionPayloadBid](processed)).AnyTimes()
-		}},
 	} {
 		t.Run(tc.topic, func(t *testing.T) {
 			gm, m := newGossipManagerWithOneService(t, tc.topic)

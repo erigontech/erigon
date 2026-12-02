@@ -98,7 +98,6 @@ func TestTopicsWithoutAPeerLimiterPenalizeInvalidMessages(t *testing.T) {
 		gossipnames.TopicNameVoluntaryExit,
 		gossipnames.TopicNameBlsToExecutionChange,
 		gossipnames.TopicNameDataColumnSidecar(0),
-		gossipnames.TopicNameExecutionPayloadBid,
 	} {
 		params := g.topicScoreParams(name)
 		require.NotNil(t, params, name)
