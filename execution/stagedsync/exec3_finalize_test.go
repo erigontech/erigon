@@ -1929,6 +1929,12 @@ func TestCalcFees_StableCoinbaseRecord(t *testing.T) {
 			ws.SetCodeHash(cb, &state.VersionedWrite[accounts.CodeHash]{WriteHeader: state.WriteHeader{Address: cb, Path: state.CodeHashPath}, Val: accounts.InternCodeHash(common.Hash{0xc0})})
 		}, true},
 		{"burnt contract", londonTransferScenario, func(*state.WriteSet, accounts.Address) {}, true},
+		{"amsterdam without bal", func() *testFinalizeScenario {
+			s := simpleTransferScenario()
+			s.rules.IsLondon = true
+			s.rules.IsAmsterdam = true
+			return s
+		}, func(*state.WriteSet, accounts.Address) {}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

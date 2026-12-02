@@ -271,3 +271,65 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, empty)
 }
+
+// A value credit to an EOA that is not the coinbase cannot be deferred, so deferral must
+// not add reads of it: a larger read set costs every such credit and widens validation.
+func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(40)
+	amount := *uint256.NewInt(7)
+	steps := map[string]func(ibs *IntraBlockState) error{
+		"AddBalance": func(ibs *IntraBlockState) error {
+			return ibs.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
+		},
+		"Empty+AddBalance": func(ibs *IntraBlockState) error {
+			if _, err := ibs.Empty(addr); err != nil {
+				return err
+			}
+			return ibs.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
+		},
+		"Empty+ResolveCode+AddBalance": func(ibs *IntraBlockState) error {
+			if _, err := ibs.Empty(addr); err != nil {
+				return err
+			}
+			if _, err := ibs.ResolveCode(addr, true); err != nil {
+				return err
+			}
+			return ibs.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
+		},
+	}
+	readPaths := func(ibs *IntraBlockState) []AccountPath {
+		var paths []AccountPath
+		reads := ibs.Reads()
+		reads.ScanAddr(addr, func(path AccountPath, _ accounts.StorageKey, _ *ReadHeader) {
+			paths = append(paths, path)
+		})
+		return paths
+	}
+	for name, step := range steps {
+		for _, nonce := range []uint64{0, 3} {
+			t.Run(fmt.Sprintf("%s/nonce=%d", name, nonce), func(t *testing.T) {
+				t.Parallel()
+				run := func(deferCredits bool) []AccountPath {
+					account := accounts.NewAccount()
+					account.Balance = *uint256.NewInt(100)
+					account.Nonce = nonce
+					reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+					ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+					if deferCredits {
+						ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
+					}
+					require.NoError(t, step(ibs))
+					require.Nil(t, ibs.DeferredCredits())
+					balance, err := ibs.GetBalance(addr)
+					require.NoError(t, err)
+					require.Equal(t, *uint256.NewInt(107), balance)
+					return readPaths(ibs)
+				}
+				off := run(false)
+				on := run(true)
+				require.ElementsMatch(t, off, on, "reads of %x with deferral off vs on", addr)
+			})
+		}
+	}
+}

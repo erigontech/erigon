@@ -695,7 +695,7 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 // field) instead of reconstructing the whole account. The per-field refresh
 // reads apply the same self-destruct gate as the whole-account path.
 func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
-	if ibs.deferCredits {
+	if ibs.creditMayDefer(addr, account) {
 		codeHash, _, _, err := refreshCodeHash(ibs, addr, account.CodeHash)
 		if err != nil {
 			return false, err
@@ -1043,6 +1043,9 @@ func (ibs *IntraBlockState) tryDeferCredit(addr accounts.Address, amount uint256
 	if err != nil || base == nil {
 		return false, err
 	}
+	if !ibs.creditMayDefer(addr, base) {
+		return false, nil
+	}
 	hash, _, _, err := refreshCodeHash(ibs, addr, base.CodeHash)
 	if err != nil {
 		return false, err
@@ -1073,6 +1076,10 @@ func (ibs *IntraBlockState) tryDeferCredit(addr accounts.Address, amount uint256
 	return true, nil
 }
 
+func (ibs *IntraBlockState) creditMayDefer(addr accounts.Address, base *accounts.Account) bool {
+	return ibs.deferCredits && (!base.CodeHash.IsEmpty() || addr == ibs.deferredCoinbase)
+}
+
 func (ibs *IntraBlockState) EnableDeferredCredits(sender, coinbase accounts.Address) {
 	ibs.deferCredits = true
 	ibs.deferredSender = sender
@@ -1091,13 +1098,13 @@ func (ibs *IntraBlockState) materializeDeferredCredit(addr accounts.Address) err
 	if credit.IsZero() {
 		return nil
 	}
-	base, source, _, err := readBalance(ibs, addr)
+	ibs.journal.deferredCredit(addr, credit)
+	delete(ibs.deferredCredits, addr)
+	base, wasCommitted, err := ibs.getBalance(addr)
 	if err != nil {
 		return err
 	}
-	ibs.journal.deferredCredit(addr, credit)
-	delete(ibs.deferredCredits, addr)
-	return ibs.writeBalance(addr, &base, u256.Add(base, credit), source == StorageRead || source == MapRead, tracing.BalanceChangeTransfer)
+	return ibs.writeBalance(addr, &base, u256.Add(base, credit), wasCommitted, tracing.BalanceChangeTransfer)
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
