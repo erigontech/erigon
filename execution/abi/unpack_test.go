@@ -21,7 +21,9 @@ package abi
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"strconv"
@@ -931,6 +933,65 @@ func TestOOMMaliciousInput(t *testing.T) {
 		_, err = abi.Methods["method"].Outputs.UnpackValues(encb)
 		if err == nil {
 			t.Fatalf("Expected error on malicious input, test %d", i)
+		}
+	}
+}
+
+// TestUnpackIntegerOutOfRange checks that a word that does not hold a valid
+// value of the declared size is rejected instead of being truncated.
+func TestUnpackIntegerOutOfRange(t *testing.T) {
+	t.Parallel()
+	word := func(v *big.Int) []byte {
+		if v.Sign() < 0 {
+			v = new(big.Int).Add(v, new(big.Int).Lsh(big.NewInt(1), 256))
+		}
+		return common.LeftPadBytes(v.Bytes(), 32)
+	}
+	maxU64 := new(big.Int).SetUint64(math.MaxUint64)
+	maxU64Plus1 := new(big.Int).Add(maxU64, big.NewInt(1))
+	cases := []struct {
+		decodeType string
+		value      *big.Int
+		err        error
+		expect     any
+	}{
+		{"uint8", big.NewInt(math.MaxUint8 + 1), errBadUint8, nil},
+		{"uint8", big.NewInt(math.MaxUint8), nil, uint8(math.MaxUint8)},
+		{"uint16", big.NewInt(math.MaxUint16 + 1), errBadUint16, nil},
+		{"uint16", big.NewInt(math.MaxUint16), nil, uint16(math.MaxUint16)},
+		{"uint32", big.NewInt(math.MaxUint32 + 1), errBadUint32, nil},
+		{"uint32", big.NewInt(math.MaxUint32), nil, uint32(math.MaxUint32)},
+		{"uint64", maxU64Plus1, errBadUint64, nil},
+		{"uint64", maxU64, nil, uint64(math.MaxUint64)},
+		{"uint256", maxU64Plus1, nil, maxU64Plus1},
+		{"int8", big.NewInt(math.MaxInt8 + 1), errBadInt8, nil},
+		{"int8", big.NewInt(math.MinInt8 - 1), errBadInt8, nil},
+		{"int8", big.NewInt(math.MaxInt8), nil, int8(math.MaxInt8)},
+		{"int8", big.NewInt(math.MinInt8), nil, int8(math.MinInt8)},
+		{"int16", big.NewInt(math.MaxInt16 + 1), errBadInt16, nil},
+		{"int16", big.NewInt(math.MinInt16 - 1), errBadInt16, nil},
+		{"int16", big.NewInt(math.MinInt16), nil, int16(math.MinInt16)},
+		{"int32", big.NewInt(math.MaxInt32 + 1), errBadInt32, nil},
+		{"int32", big.NewInt(math.MinInt32 - 1), errBadInt32, nil},
+		{"int32", big.NewInt(math.MinInt32), nil, int32(math.MinInt32)},
+		{"int64", new(big.Int).Add(big.NewInt(math.MaxInt64), big.NewInt(1)), errBadInt64, nil},
+		{"int64", new(big.Int).Sub(big.NewInt(math.MinInt64), big.NewInt(1)), errBadInt64, nil},
+		{"int64", big.NewInt(math.MinInt64), nil, int64(math.MinInt64)},
+	}
+	for _, tc := range cases {
+		ty, err := NewType(tc.decodeType, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := Arguments{{Type: ty}}.Unpack(word(tc.value))
+		if !errors.Is(err, tc.err) {
+			t.Fatalf("%s %v: expected error %v, got %v", tc.decodeType, tc.value, tc.err, err)
+		}
+		if err != nil {
+			continue
+		}
+		if !reflect.DeepEqual(decoded[0], tc.expect) {
+			t.Fatalf("%s %v: expected %v, got %v", tc.decodeType, tc.value, tc.expect, decoded[0])
 		}
 	}
 }
