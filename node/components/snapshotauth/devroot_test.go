@@ -122,3 +122,27 @@ func TestDevGrantorFor(t *testing.T) {
 	require.Nil(t, DevGrantorFor("did:scid:vh:1:Whoever"))
 	require.Nil(t, DevGrantorFor("development"), "a root is matched whole, never by prefix")
 }
+
+// The spec the fork launchers pass: a node's own trust-root key for
+// authorising transitions, and dev for publishing under. One root cannot do
+// both — a transition is minted under the key, and a node's proof bundle is
+// rooted at its own identity, which nothing grants under a bare key's frozen
+// identity. Both must resolve, and dev must still be the grantor.
+func TestDevRoot_AlongsideABareKeyRoot(t *testing.T) {
+	hexPub, _ := compressedPubkeyHex(t)
+	spec := hexPub + "," + DevRootSpec
+
+	roots, err := ParseTrustRoots(spec)
+	require.NoError(t, err)
+	require.Len(t, roots, 2)
+
+	resolved, err := ResolveTrustRoots(roots, nil)
+	require.NoError(t, err, "both roots resolve with no resolver: each carries its own log")
+
+	dev, err := DevRoot()
+	require.NoError(t, err)
+	dids := NewVerifier(resolved).RootDIDs()
+	require.Contains(t, dids, scid.DIDPrefix+dev.SCID)
+
+	require.NotNil(t, DevGrantorFor(spec), "the node must still grant itself under dev")
+}

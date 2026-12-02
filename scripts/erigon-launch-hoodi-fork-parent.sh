@@ -17,6 +17,12 @@ CHECKPOINT_URL="${CHECKPOINT_URL:-https://checkpoint-sync.hoodi.ethpandaops.io}"
 # extra flags (which would collide with the datadir's persisted config).
 CHAIN="${CHAIN:-hoodi}"
 
+# Trust-root key for debug_setFork authority. The node roots at BOTH that
+# key's frozen identity and "dev": transitions are minted under the key, and
+# manifests are published under dev, because a node's proof bundle is rooted
+# at its own identity and nothing grants authority under the frozen identity a
+# bare key amounts to. One root cannot serve both.
+#
 # Trust-root key for debug_setFork UCAN authority. Auto-provisioned
 # per-datadir so the same key can mint transition UCANs across
 # sessions; deleting the datadir also invalidates the key.
@@ -36,7 +42,7 @@ exec "$BIN" \
   --chain="$CHAIN" --prune.mode=minimal \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.p2p-manifest \
-  --snapshot.trust-roots="$TRUST_ROOT_PUB" \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$TRUST_ROOT_PUB,dev}" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool \
   --http.port=19645 --authrpc.port=19651 --private.api.addr=127.0.0.1:11690 \

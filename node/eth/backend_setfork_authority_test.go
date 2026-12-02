@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/sha256"
 	"encoding/base64"
 	"testing"
 	"time"
@@ -150,4 +151,56 @@ func TestVerifyForkTransition_EmptyTargetChainRejected(t *testing.T) {
 	root := mustKey(t)
 	bundle := mintTransition(t, root, "hoodi-fork", transitionNow.Add(time.Hour))
 	require.Error(t, verifyForkTransition("  ", bundle, operatorRoots(t, root), transitionNow))
+}
+
+// A node roots at both its own trust-root key and dev (what the fork
+// launchers pass). A transition minted under the key must still be accepted
+// with dev alongside it — adding a root for publishing must not disturb the
+// one that authorises transitions.
+func TestVerifyForkTransition_AcceptedAlongsideTheDevRoot(t *testing.T) {
+	key := mustKey(t)
+	bundle := mintTransition(t, key, "hoodi-fork", transitionNow.Add(time.Hour))
+
+	devRoot, err := snapshotauth.DevRoot()
+	require.NoError(t, err)
+	roots := append(operatorRoots(t, key), devRoot)
+
+	require.NoError(t, verifyForkTransition("hoodi-fork", bundle, roots, transitionNow))
+}
+
+// Configuring dev is configuring a root whose key is published, and that cuts
+// both ways: a transition minted under the dev key moves the node. This is
+// what makes dev a test-swarm root and never a production one, and it is
+// pinned here so nobody adds it to a real node's roots by accident.
+func TestVerifyForkTransition_DevRootAuthorisesAnyoneHoldingItsKey(t *testing.T) {
+	key := mustKey(t)
+	devRoot, err := snapshotauth.DevRoot()
+	require.NoError(t, err)
+	roots := append(operatorRoots(t, key), devRoot)
+
+	// The dev key is sha256 of a published phrase; anyone can derive it.
+	secret := sha256.Sum256([]byte(snapshotauth.DevSecretPhrase))
+	devPriv, err := crypto.ToECDSA(secret[:])
+	require.NoError(t, err)
+	devLog, devSigner, err := snapshotauth.FrozenRoot(devPriv)
+	require.NoError(t, err)
+	raw, err := snapshotauth.MintForkTransition(context.Background(), devLog, devSigner,
+		"hoodi-fork", transitionNow.Add(time.Hour))
+	require.NoError(t, err)
+
+	require.NoError(t, verifyForkTransition("hoodi-fork",
+		base64.StdEncoding.EncodeToString(raw), roots, transitionNow),
+		"dev's key is published, so holding it is enough — that is the whole trade")
+}
+
+// A key nobody configured still cannot move the node, dev present or not.
+func TestVerifyForkTransition_UnconfiguredKeyRejectedWithDevPresent(t *testing.T) {
+	key := mustKey(t)
+	devRoot, err := snapshotauth.DevRoot()
+	require.NoError(t, err)
+	roots := append(operatorRoots(t, key), devRoot)
+
+	rogue := mustKey(t)
+	bundle := mintTransition(t, rogue, "hoodi-fork", transitionNow.Add(time.Hour))
+	require.Error(t, verifyForkTransition("hoodi-fork", bundle, roots, transitionNow))
 }
