@@ -55,7 +55,7 @@ func BenchmarkLogsAcrossTxs(b *testing.B) {
 					ibs.Reset()
 					ibs.SetTxContext(1, i)
 					snap := ibs.PushSnapshot()
-					for j := 0; j < k; j++ {
+					for j := range k {
 						ibs.AddLog(&logs[j%len(logs)])
 					}
 					if revert {
