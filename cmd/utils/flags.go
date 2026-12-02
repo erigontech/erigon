@@ -2036,12 +2036,7 @@ func CheckCommitmentV3Env() error {
 }
 
 func commitmentV3Env() (v3, set bool, name string, err error) {
-	name = "COMMITMENT_V3"
-	value := os.Getenv(name)
-	if value == "" {
-		name = dbg.ErigonEnvPrefix + name
-		value = os.Getenv(name)
-	}
+	value, name := dbg.EnvLookup("COMMITMENT_V3")
 	if value == "" {
 		return false, false, "", nil
 	}

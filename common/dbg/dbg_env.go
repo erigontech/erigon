@@ -31,11 +31,11 @@ import (
 
 const ErigonEnvPrefix = "ERIGON_"
 
-// envLookup - auto-add ERIGON_ prefix to any declared ENV variable
+// EnvLookup - auto-add ERIGON_ prefix to any declared ENV variable
 //
 //	User - can add/skip ERIGON_ prefix
 //	Developer - can add/skip ERIGON_ prefix
-func envLookup(envVarName string) (string, bool) {
+func EnvLookup(envVarName string) (value, name string) {
 	if v := os.Getenv(envVarName); v != "" {
 		if strings.HasPrefix(envVarName, ErigonEnvPrefix) {
 			log.Warn("[env]", envVarName, v)
@@ -43,31 +43,31 @@ func envLookup(envVarName string) (string, bool) {
 			log.Warn("[env] use ERIGON_ prefix for env", "var", envVarName)
 			log.Warn("[env]", envVarName, v)
 		}
-		return v, true
+		return v, envVarName
 	}
 	if v, ok := os.LookupEnv(ErigonEnvPrefix + envVarName); ok {
 		log.Warn("[env]", ErigonEnvPrefix+envVarName, v)
-		return v, true
+		return v, ErigonEnvPrefix + envVarName
 	}
-	return "", false
+	return "", ""
 }
 
 func EnvString(envVarName string, defaultVal string) string {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		return v
 	}
 	return defaultVal
 }
 
 func EnvStrings(envVarName string, sep string, defaultVal []string) []string {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		return strings.Split(v, sep)
 	}
 	return defaultVal
 }
 
 func EnvBool(envVarName string, defaultVal bool) bool {
-	v, _ := envLookup(envVarName)
+	v, _ := EnvLookup(envVarName)
 	if strings.EqualFold(v, "true") {
 		return true
 	}
@@ -78,35 +78,35 @@ func EnvBool(envVarName string, defaultVal bool) bool {
 }
 
 func EnvInt(envVarName string, defaultVal int) int {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		return int(MustParseInt(v))
 	}
 	return defaultVal
 }
 
 func EnvUint(envVarName string, defaultVal uint64) uint64 {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		return MustParseUint(v)
 	}
 	return defaultVal
 }
 
 func EnvInts(envVarName string, sep string, defaultVal []int64) []int64 {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		return MustParseInts(v, sep)
 	}
 	return defaultVal
 }
 
 func EnvUints(envVarName string, sep string, defaultVal []uint64) []uint64 {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		return MustParseUints(v, sep)
 	}
 	return defaultVal
 }
 
 func EnvDataSize(envVarName string, defaultVal datasize.ByteSize) datasize.ByteSize {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		val, err := datasize.ParseString(v)
 		if err != nil {
 			panic(err)
@@ -117,7 +117,7 @@ func EnvDataSize(envVarName string, defaultVal datasize.ByteSize) datasize.ByteS
 }
 
 func EnvDuration(envVarName string, defaultVal time.Duration) time.Duration {
-	if v, _ := envLookup(envVarName); v != "" {
+	if v, _ := EnvLookup(envVarName); v != "" {
 		val, err := time.ParseDuration(v)
 		if err != nil {
 			panic(err)
