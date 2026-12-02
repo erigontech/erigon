@@ -981,9 +981,9 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *
 	return deleted, retired
 }
 
-// cleanAfterMerge - sometime inverted_index may be already merged, but history not yet. and power-off happening.
-// in this case we need keep small files, but when history already merged to `frozen` state - then we can cleanup
-// all earlier small files, by mark tem as `canDelete=true`
+// cleanAfterMerge retires the history inputs covered by mergedHistory before the index pass, because the
+// index keeps every input whose history range is still dirty. An empty mergedHistory (endTxNum 0) retires
+// no history files, so the index keeps the inputs that history still needs.
 func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
 	if mergedHistory == nil || mergedHistory.endTxNum != 0 {
 		outs := ht.garbage(mergedHistory)

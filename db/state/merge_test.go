@@ -1187,6 +1187,7 @@ func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, progressed, "expected a values merge first")
 			source := agg.BeginFilesRo()
+			defer source.Close()
 			ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
 			require.True(t, ranges.domain[kv.AccountsDomain].history.index.needMerge, "expected an index merge")
 			if tc.joined {
