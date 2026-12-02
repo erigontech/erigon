@@ -404,6 +404,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
 		if compatErr := checkDbCompatibility(ctx, rawDB, cfg.Dirs); compatErr != nil {
+			rawDB.Close()
 			return nil, nil, nil, nil, nil, nil, nil, ff, compatErr
 		}
 

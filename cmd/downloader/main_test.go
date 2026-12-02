@@ -202,6 +202,26 @@ func TestTorrentCleanRefusesMissingSnapshotsDir(t *testing.T) {
 	require.NoDirExists(t, dirs.Snap)
 }
 
+func TestTorrentCleanRefusesSnapshotsFile(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.Open(t.TempDir())
+	require.NoError(t, os.WriteFile(dirs.Snap, nil, 0o644))
+	rootCmd.SetArgs([]string{"torrent_clean", "--datadir", dirs.DataDir, "--log.dir.disable"})
+	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), dirs.Snap)
+}
+
+func TestSubcommandsIgnoreInvalidChaindata(t *testing.T) {
+	clearCommitmentV3Env(t)
+	for _, args := range [][]string{{"torrent_clean"}, {"manifest", "--chain", "mainnet"}} {
+		t.Run(args[0], func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), make([]byte, 3*65536), 0o644))
+			rootCmd.SetArgs(append(args, "--datadir", dirs.DataDir, "--log.dir.disable"))
+			require.NoError(t, rootCmd.ExecuteContext(t.Context()))
+		})
+	}
+}
+
 func TestCleanTorrentFilesReturnsWalkError(t *testing.T) {
 	clearCommitmentV3Env(t)
 	dirs := datadir.Open(t.TempDir())

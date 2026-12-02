@@ -19,6 +19,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -96,19 +97,24 @@ func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 }
 
 func TestSegCommandsRefuseLegacyChaindataUnderV3(t *testing.T) {
-	for _, args := range [][]string{
-		{"verify-state"},
-		{"export-preimages"},
-		{"accessor", "--rebuild"},
+	for _, tc := range []struct {
+		args []string
+		file func(datadir.Dirs) string
+	}{
+		{[]string{"verify-state"}, func(d datadir.Dirs) string { return filepath.Join(d.SnapAccessors, "v2.0-accounts.0-1.vi") }},
+		{[]string{"export-preimages"}, func(d datadir.Dirs) string { return filepath.Join(d.SnapAccessors, "v2.0-accounts.0-1.vi") }},
+		{[]string{"accessor", "--rebuild"}, func(d datadir.Dirs) string { return filepath.Join(d.SnapAccessors, "v2.0-accounts.0-1.vi") }},
+		{[]string{"accessor"}, func(d datadir.Dirs) string { return filepath.Join(d.Snap, "v2.0-000000-000100-headers.idx") }},
+		{[]string{"squeeze", "--type=blocks"}, func(d datadir.Dirs) string { return filepath.Join(d.Snap, "v1.1-000000-000100-headers.seg") }},
 	} {
-		t.Run(args[0], func(t *testing.T) {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			dirs := legacyChaindataUnderV3(t, false)
-			accessor := filepath.Join(dirs.SnapAccessors, "v2.0-accounts.0-1.vi")
-			require.NoError(t, os.WriteFile(accessor, nil, 0o644))
+			file := tc.file(dirs)
+			require.NoError(t, os.WriteFile(file, nil, 0o644))
 			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
-			err := app.Run(t.Context(), append([]string{"erigon", "seg"}, append(args, "--log.dir.disable", "--datadir", dirs.DataDir)...))
+			err := app.Run(t.Context(), append([]string{"erigon", "seg"}, append(tc.args, "--log.dir.disable", "--datadir", dirs.DataDir)...))
 			require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state")
-			require.FileExists(t, accessor)
+			require.FileExists(t, file)
 		})
 	}
 }

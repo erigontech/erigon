@@ -2993,14 +2993,14 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 	}
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
+	if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 
 	if rebuild {
-		if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
-			return err
-		}
-		if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
-			return err
-		}
 		if err := removeAccessorsForRebuild(dirs, logger); err != nil {
 			return err
 		}
@@ -3119,8 +3119,23 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	err error,
 ) {
 	defer func() {
-		if err != nil && res.CaplinIndexDB != nil {
+		if err == nil {
+			return
+		}
+		if res.CaplinIndexDB != nil {
 			res.CaplinIndexDB.Close()
+		}
+		if res.Aggregator != nil {
+			res.Aggregator.Close()
+		}
+		if res.CaplinStateSnaps != nil {
+			res.CaplinStateSnaps.Close()
+		}
+		if res.CaplinSnaps != nil {
+			res.CaplinSnaps.Close()
+		}
+		if res.BlockSnaps != nil {
+			res.BlockSnaps.Close()
 		}
 	}()
 	if _, err = features.EnableSyncCfg(chainDB, ethconfig.Sync{}); err != nil {

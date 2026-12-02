@@ -223,6 +223,14 @@ func squeezeCode(ctx context.Context, dirs datadir.Dirs, logger log.Logger) erro
 }
 
 func squeezeBlocks(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+	db := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
+	defer db.Close()
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
+	if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+		return err
+	}
 	for _, f := range ls(dirs.Snap, ".seg") {
 		good := strings.Contains(f, snaptype2.Transactions.Name()) ||
 			strings.Contains(f, snaptype2.Headers.Name())
@@ -246,8 +254,6 @@ func squeezeBlocks(ctx context.Context, dirs datadir.Dirs, logger log.Logger) er
 		_ = dir.RemoveFile(strings.ReplaceAll(f, ".seg", ".idx.torrent"))
 	}
 
-	db := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
-	defer db.Close()
 	chainConfig := fromdb.ChainConfig(db)
 	cfg := ethconfig.NewSnapCfg(false, true, true, chainConfig.ChainName)
 
