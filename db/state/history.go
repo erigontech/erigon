@@ -484,7 +484,7 @@ func (w *historyBufferedWriter) flush(ctx context.Context, tx kv.RwTx, keep *kee
 		if w.largeValues && keep != nil {
 			load = keep.load
 		}
-		if err := w.historyVals.Load(tx, w.historyValsTable, load, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+		if err := w.historyVals.Load(tx, w.historyValsTable, load, etl.TransformArgs{Quit: ctx.Done(), BatchPuts: true}); err != nil {
 			return err
 		}
 	}
