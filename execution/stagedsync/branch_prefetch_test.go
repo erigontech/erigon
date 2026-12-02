@@ -293,10 +293,10 @@ func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	}
 	db := &blockingPrefetchDB{started: make(chan struct{}), release: make(chan struct{})}
 	p := newBranchPrefetcher(context.Background(), db)
-	for i := range 2 * branchPrefetchWorkers {
+	for i := range 2 * branchPrefetchWorkers() {
 		p.add(prefetchItem{account: common.Hash{byte(i)}})
 	}
-	for range branchPrefetchWorkers {
+	for range branchPrefetchWorkers() {
 		<-db.started
 	}
 	closed := make(chan struct{})
