@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"bytes"
+	"math"
 	"slices"
 
 	"github.com/google/btree"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -66,11 +68,10 @@ func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool) (victims 
 	}
 	need := used - (limit - count)
 	collect := func(mt *metaTxn) bool {
-		if mt == previous || slices.Contains(victims, mt) {
+		if mt.TxnSlot.SenderID == txn.SenderID || slices.Contains(victims, mt) {
 			return true
 		}
-		// A replacement earlier in this batch may have raised an inherited cap
-		// before the sender's ordering fields are refreshed.
+		// A predecessor may have left the pool since this cap was indexed.
 		if pays(mt.TxnSlot) && p.predecessorsMatch(mt.TxnSlot, pays) {
 			return true
 		}
@@ -90,6 +91,45 @@ func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool) (victims 
 		return nil, txpoolcfg.BlobPoolOverflow
 	}
 	return victims, txpoolcfg.Success
+}
+
+func (mt *metaTxn) chainFeeCaps(prevFee *uint256.Int, prevBlobFee, gasLimit, blobFee uint64) (*uint256.Int, uint64) {
+	var fee *uint256.Int
+	if frame, ok := mt.TxnSlot.Txn.(*types.FrameTransaction); ok {
+		fee = frame.Fees.ExecutionFeeCap(gasLimit, frame.GetBlobGas(), uint256.NewInt(blobFee))
+	} else {
+		fee = mt.TxnSlot.GetFeeCap()
+	}
+	if mt.keyedNonce {
+		return fee, blobFeeCap(mt.TxnSlot, math.MaxUint64)
+	}
+	if prevFee != nil && prevFee.Lt(fee) {
+		fee = prevFee
+	}
+	return fee, blobFeeCap(mt.TxnSlot, prevBlobFee)
+}
+
+func (p *TxPool) indexSenderBlobs(added *metaTxn) {
+	var feeCap *uint256.Int
+	blobCap, blobFee := uint64(math.MaxUint64), p.pendingBlobFee.Load()
+	remaining := p.all.blobCount(added.TxnSlot.SenderID)
+	if remaining == 0 {
+		return
+	}
+	p.all.ascend(added.TxnSlot.SenderID, func(mt *metaTxn) bool {
+		feeCap, blobCap = mt.chainFeeCaps(feeCap, blobCap, mt.TxnSlot.GetGas(), blobFee)
+		if mt.TxnSlot.HasBlobs() {
+			if mt == added {
+				mt.minFeeCap, mt.minBlobFeeCap = *feeCap, blobCap
+				p.blobTxnsByFeeCap.ReplaceOrInsert(mt)
+				p.blobTxnsByBlobFeeCap.ReplaceOrInsert(mt)
+			} else {
+				p.setChainFeeCaps(mt, feeCap, blobCap)
+			}
+			remaining -= uint64(len(mt.TxnSlot.GetBlobHashes()))
+		}
+		return remaining != 0
+	})
 }
 
 func (p *TxPool) predecessorsMatch(txn *TxnSlot, match func(*TxnSlot) bool) bool {
@@ -123,26 +163,50 @@ func (p *TxPool) setChainFeeCaps(mt *metaTxn, feeCap *uint256.Int, blobCap uint6
 	}
 }
 
-// A bid can displace other senders only if its whole nonce prefix can execute.
-// Earlier entries in this batch may not have received their sub-pool markers yet.
-func (p *TxPool) canDisplaceBlobs(mt, previous *metaTxn, view kvcache.CacheView) (bool, error) {
-	txn := mt.TxnSlot
-	if txn.TxType() == FrameTxnType && txn.frameValidation == nil {
-		return false, nil
-	}
-	if mt.keyedNonce {
-		return true, nil
-	}
-	if p.hasParkedLegacyFrame(txn.SenderID) && p.all.senderIDFrameTxn[txn.SenderID] != previous {
-		return false, nil
+// Only an executable nonce chain may displace another sender. Earlier entries
+// in the same batch may still be waiting for their sub-pool markers.
+func (p *TxPool) checkBlobSender(txn *TxnSlot, previous *metaTxn, displaces bool, view kvcache.CacheView) (txpoolcfg.DiscardReason, error) {
+	if displaces && txn.TxType() == FrameTxnType && txn.frameValidation == nil {
+		return txpoolcfg.BlobPoolOverflow, nil
 	}
 	nonce, balance, codeHash, err := p.senders.info(view, txn.SenderID)
 	if err != nil {
-		return false, err
+		return txpoolcfg.ErrGetSenderInfo, err
 	}
-	if !codeHash.IsEmpty() && nonce != txn.Nonce {
-		return false, nil
+	if txn.hasKeyedNonce() {
+		if displaces && !codeHash.IsEmpty() {
+			if _, hasAccountNonce := p.all.nonce(txn.SenderID); hasAccountNonce {
+				return txpoolcfg.DelegatedTxnLimit, nil
+			}
+		}
+		return txpoolcfg.NotSet, nil
 	}
+	if !p.blobChainFunded(txn, previous, balance) {
+		return txpoolcfg.InsufficientFunds, nil
+	}
+	if !displaces {
+		return txpoolcfg.NotSet, nil
+	}
+	if (!codeHash.IsEmpty() && nonce != txn.Nonce) ||
+		(p.hasParkedLegacyFrame(txn.SenderID) && p.all.senderIDFrameTxn[txn.SenderID] != previous) {
+		return txpoolcfg.BlobPoolOverflow, nil
+	}
+	baseFee, blobFee := p.pendingBaseFee.Load(), p.pendingBlobFee.Load()
+	valid := p.predecessorsMatch(txn, func(slot *TxnSlot) bool {
+		if slot.Nonce != nonce || (slot.TxType() == FrameTxnType && slot.frameValidation == nil) {
+			return false
+		}
+		limits, err := protocol.TransactionGasLimits(slot.Txn, p.isAmsterdam())
+		nonce++
+		return err == nil && max(limits.Execution, limits.State) <= p.blockGasLimit.Load() && coversTxnFees(slot, limits.Total(), baseFee, blobFee)
+	})
+	if !valid || nonce != txn.Nonce {
+		return txpoolcfg.BlobPoolOverflow, nil
+	}
+	return txpoolcfg.NotSet, nil
+}
+
+func (p *TxPool) blobChainFunded(txn *TxnSlot, previous *metaTxn, balance uint256.Int) bool {
 	sender := p.senders.senderID2Addr[txn.SenderID]
 	reserved := p.frameReservations[sender].cost
 	if previous != nil && previous.TxnSlot.frameValidation != nil && previous.TxnSlot.frameValidation.Payer == sender {
@@ -152,28 +216,16 @@ func (p *TxPool) canDisplaceBlobs(mt, previous *metaTxn, view kvcache.CacheView)
 		reserved.Add(&reserved, frameMaxFee(txn))
 	}
 	if balance.Lt(&reserved) {
-		return false, nil
+		return false
 	}
 	balance.Sub(&balance, &reserved)
-	baseFee, blobFee := p.pendingBaseFee.Load(), p.pendingBlobFee.Load()
-	valid := p.predecessorsMatch(txn, func(slot *TxnSlot) bool {
-		if slot.Nonce != nonce || !coversTxnFees(slot, slot.GetGas(), baseFee, blobFee) {
-			return false
-		}
-		if slot.TxType() == FrameTxnType && slot.frameValidation == nil {
-			return false
-		}
-		limits, err := protocol.TransactionGasLimits(slot.Txn, p.isAmsterdam())
-		if err != nil || max(limits.Execution, limits.State) > p.blockGasLimit.Load() {
-			return false
-		}
+	spend := func(slot *TxnSlot) bool {
 		cost := requiredBalance(slot)
 		if balance.Lt(cost) {
 			return false
 		}
 		balance.Sub(&balance, cost)
-		nonce++
 		return true
-	})
-	return valid && nonce == txn.Nonce && !balance.Lt(requiredBalance(txn)), nil
+	}
+	return spend(txn) && p.predecessorsMatch(txn, spend)
 }
