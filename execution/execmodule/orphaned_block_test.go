@@ -1112,3 +1112,84 @@ func TestTheForkChoiceJumpsPastTheValidatedBlock(t *testing.T) {
 		})
 	}
 }
+
+// This node's own block is head; the chain's block at that height and the next are validated and the fork choice names
+// only the second. The state it merges is the chain's, so the stages execute the blocks after it.
+func TestAForkChoiceOverTwoValidatedBlocksReplacesThisNodesHead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    []execmoduletester.Option
+		openOwn bool
+		ownTxs  int
+	}{
+		{"own block held transactions", nil, false, 2},
+		{"own block was empty", nil, false, 0},
+		{"own block held transactions, next open on it", nil, true, 2},
+		{"own block was empty, next open on it", nil, true, 0},
+		{"next open on it, parallel", []execmoduletester.Option{execmoduletester.WithExecWorkerCount(4)}, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			opts := append(tc.opts, execmoduletester.WithTxnIDsFollowParent())
+			a := newOrphanHarnessFor(t, key, append(opts, execmoduletester.WithPreExecSealWait(50*time.Millisecond))...)
+			b := newOrphanHarnessFor(t, key, opts...)
+			parent, err := b.m.ExecModule.CurrentHeader(b.ctx)
+			require.NoError(t, err)
+			genesis := parent
+			var chainBlocks []*types.Block
+			nonce := uint64(0)
+			for _, txs := range []int{0, 1, 3, 0, 2, 1} {
+				params, in := b.attrs(parent, parent.Time+4)
+				var nonces []uint64
+				for range txs {
+					nonces = append(nonces, nonce)
+					nonce++
+				}
+				b.preExec(in, nonces...)
+				block := b.sealBlock(params, txs)
+				b.adopt(block.Header())
+				chainBlocks = append(chainBlocks, block)
+				parent = block.Header()
+			}
+
+			ownParams, ownIn := a.attrs(genesis, genesis.Time+2)
+			var ownNonces []uint64
+			for n := range tc.ownTxs {
+				ownNonces = append(ownNonces, uint64(n))
+			}
+			a.preExec(ownIn, ownNonces...)
+			own := a.seal(ownParams, tc.ownTxs)
+			a.adopt(own)
+			if tc.openOwn {
+				_, nextIn := a.attrs(own, own.Time+2)
+				a.preExec(nextIn, uint64(tc.ownTxs))
+			}
+			validate := func(block *types.Block) {
+				t.Helper()
+				_, ierr := insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{block})
+				require.NoError(t, ierr)
+				vr, verr := validateChain(a.ctx, a.m.ExecModule, block)
+				require.NoError(t, verr)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+			}
+			choose := func(block *types.Block) {
+				t.Helper()
+				ur, ferr := forkChoiceTo(a.ctx, a.m.ExecModule, block.Header())
+				require.NoError(t, ferr)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+			}
+			validate(chainBlocks[0])
+			validate(chainBlocks[1])
+			choose(chainBlocks[1])
+			validate(chainBlocks[2])
+			choose(chainBlocks[2])
+			sealedOwn, _ := a.attrs(chainBlocks[2].Header(), chainBlocks[2].Time()+2)
+			a.seal(sealedOwn, 0)
+			validate(chainBlocks[3])
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, chainBlocks[4:])
+			require.NoError(t, err)
+			choose(chainBlocks[5])
+		})
+	}
+}
