@@ -222,7 +222,7 @@ var rootCmd = &cobra.Command{
 			logger.Info("Build info", "git_branch", version.GitBranch, "git_tag", version.GitTag, "git_commit", version.GitCommit)
 		}
 		if !cmd.HasParent() {
-			_, _, err := utils.SetCommitmentV3FromDatadir(cmd.Context(), datadir.Open(cobraFlagValues.datadir), log.Root(), nil)
+			_, _, _, err := utils.SetCommitmentV3FromFiles(datadir.Open(cobraFlagValues.datadir))
 			return err
 		}
 		return nil

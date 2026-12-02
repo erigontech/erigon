@@ -171,7 +171,7 @@ func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, rawDB); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		rawDB.Close()
 		return nil, err
 	}

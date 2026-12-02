@@ -333,7 +333,7 @@ func EmbeddedServices(ctx context.Context,
 	return
 }
 
-func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+func checkDatadirCompatibility(dirs datadir.Dirs) error {
 	// using salt files as proxy for empty directory or not
 	ok, err := dbstate.CheckSaltFilesExist(dirs)
 	if err != nil {
@@ -342,7 +342,7 @@ func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger lo
 	if !ok {
 		return dbstate.ErrCannotStartWithoutSaltFiles
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	return dbstate.CheckSnapshotsCompatibility(dirs)
@@ -393,7 +393,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		//    at first start RpcDaemon may start earlier than Erigon
 		//    Accede mode will check db existence (may wait with retries). It's ok to fail in this case - some supervisor will restart us.
 
-		if err := checkDatadirCompatibility(ctx, cfg.Dirs, logger); err != nil {
+		if err := checkDatadirCompatibility(cfg.Dirs); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
 

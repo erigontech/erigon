@@ -69,7 +69,7 @@ func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
 			}
 			statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
-			require.NoError(t, checkDatadirCompatibility(t.Context(), dirs, log.New()))
+			require.NoError(t, checkDatadirCompatibility(dirs))
 			require.Equal(t, tc.v3, statecfg.ExperimentalCommitmentV3)
 		})
 	}

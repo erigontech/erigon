@@ -191,7 +191,7 @@ func squeezeStorage(ctx context.Context, dirs datadir.Dirs, logger log.Logger) e
 func squeezeCode(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
 	db := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer db.Close()
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, db); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)
