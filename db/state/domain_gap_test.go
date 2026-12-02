@@ -195,3 +195,101 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 	require.NoError(t, unwound.checkFilesDBGap(tx),
 		"the files are on disk; a view that hides them is not a hole in the datadir")
 }
+
+// TestDomain_HistoryBehindDomainKeepsDomainFiles pins the mechanism behind the
+// cycle-2 leg-M soak failure. A deep unwind downloads history for a bounded
+// walk range, which can end below where the domain's own .kv files reach. The
+// guard against history files running AHEAD of the domain thresholded on the
+// minimum of the two, so history reaching less far closed the domain's newest
+// files instead — files that are on disk and correct. The following scan put
+// them back, so coverage flapped and anything that read it in between saw a
+// hole that was never there.
+func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
+	t.Parallel()
+	logger := log.New()
+	ctx := t.Context()
+
+	const aggStep = uint64(4)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	k := []byte("behind-key")
+	drt := d.beginForTests()
+	w := drt.NewWriter()
+	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
+	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
+	require.NoError(t, w.Flush(ctx, tx))
+	w.Close()
+	drt.Close()
+
+	require.NoError(t, d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(t, d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
+
+	// What an on-demand history download leaves behind: history covering the
+	// walk range only, while the domain's own files reach the current step.
+	behind := func(item *FilesItem) bool { return item.StartStep(aggStep) >= 1 }
+	d.History.dirtyFiles.CloseIf(behind)
+	d.History.InvertedIndex.dirtyFiles.CloseIf(behind)
+
+	require.Equal(t, 2*aggStep, d.dirtyFiles.EndTxNumMax(),
+		"precondition: the domain's own files cover both steps")
+	require.Less(t, d.History.dirtyFilesEndTxNumMinimax(), 2*aggStep,
+		"precondition: history must really reach less far, or this test proves nothing")
+
+	d.protectFromHistoryFilesAheadOfDomainFiles()
+
+	require.Equal(t, 2*aggStep, d.dirtyFiles.EndTxNumMax(),
+		"history reaching less far than the domain is normal on a pruned node; "+
+			"it must not close the domain's own files")
+}
+
+// TestDomain_HistoryBehindDomainIsNotAValuesGap covers the other half of the
+// same confusion. The check reads the domain VALUES table's prune mark, so the
+// coverage it must be measured against is the domain's own .kv files. History
+// is a separate entity with its own prune mark and is routinely sparser — an
+// unwind downloads only the range its walk needs — so folding it into the
+// measurement reports a hole in values the .kv files cover in full.
+func TestDomain_HistoryBehindDomainIsNotAValuesGap(t *testing.T) {
+	t.Parallel()
+	logger := log.New()
+	ctx := t.Context()
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	const aggStep = uint64(4)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	k := []byte("values-gap-key")
+	drt := d.beginForTests()
+	w := drt.NewWriter()
+	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
+	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
+	require.NoError(t, w.Flush(ctx, tx))
+	w.Close()
+	drt.Close()
+
+	require.NoError(t, d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(t, d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
+	drt = d.beginForTests()
+	_, err = drt.Prune(ctx, tx, 0, 0, 2*aggStep, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	drt.Close()
+
+	behind := func(item *FilesItem) bool { return item.StartStep(aggStep) >= 1 }
+	d.History.dirtyFiles.CloseIf(behind)
+	d.History.InvertedIndex.dirtyFiles.CloseIf(behind)
+	require.Less(t, d.History.dirtyFilesEndTxNumMinimax(), 2*aggStep,
+		"precondition: history must really reach less far, or this test proves nothing")
+
+	drt = d.beginForTests()
+	defer drt.Close()
+	require.NoError(t, drt.checkFilesDBGap(tx),
+		"every value the DB pruned is in a .kv file; sparser history is not a hole in them")
+}

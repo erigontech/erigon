@@ -444,12 +444,17 @@ func (d *Domain) openList(ctx context.Context, scanResult ScanDirsResult) (retir
 // dirtyFilesEndTxNumMinimax bridge that made them visible in the first
 // place. Non-v4 files at the same step still get closed — the crash-
 // recovery invariant is preserved for legitimately-ahead partial files.
+// The threshold is the domain's OWN coverage, never the minimum of it and
+// history's. History reaching less far is ordinary — a pruned node has less of
+// it, and an unwind downloads only the range its walk needs — so taking the
+// minimum would close the domain files above it, which are on disk and
+// correct.
 func (d *Domain) protectFromHistoryFilesAheadOfDomainFiles() {
-	e := d.dirtyFilesEndTxNumMinimax()
+	e := d.dirtyFiles.EndTxNumMax()
 	if e == 0 {
 		return
 	}
-	d.closeFilesAfterStep(kv.Step(e / d.stepSize))
+	d.closeHistoryFilesAfterStep(kv.Step(e / d.stepSize))
 }
 
 func (d *Domain) openFolder(ctx context.Context, r *ScanDirsResult) (retiredFiles, error) {
@@ -478,7 +483,22 @@ func (d *Domain) closeFilesAfterStep(lowerBound kv.Step) {
 	// is a function of the item's endTxN and the entity's stepSize (all
 	// three entities have the same stepSize on a Domain), nothing entity-
 	// specific left after IsRawTxN moved to *FilesItem.
-	closeAheadPred := func(item *FilesItem) bool {
+	closeAheadPred := d.closeAheadOfStepPred(lowerBound)
+	d.dirtyFiles.CloseIf(closeAheadPred)
+	d.History.dirtyFiles.CloseIf(closeAheadPred)
+	d.History.InvertedIndex.dirtyFiles.CloseIf(closeAheadPred)
+}
+
+// closeHistoryFilesAfterStep closes the history side alone, under the same
+// close-ahead-of-step rule.
+func (d *Domain) closeHistoryFilesAfterStep(lowerBound kv.Step) {
+	pred := d.closeAheadOfStepPred(lowerBound)
+	d.History.dirtyFiles.CloseIf(pred)
+	d.History.InvertedIndex.dirtyFiles.CloseIf(pred)
+}
+
+func (d *Domain) closeAheadOfStepPred(lowerBound kv.Step) func(*FilesItem) bool {
+	return func(item *FilesItem) bool {
 		if item.StartStep(d.stepSize) < lowerBound {
 			return false
 		}
@@ -490,9 +510,6 @@ func (d *Domain) closeFilesAfterStep(lowerBound kv.Step) {
 		}
 		return true
 	}
-	d.dirtyFiles.CloseIf(closeAheadPred)
-	d.History.dirtyFiles.CloseIf(closeAheadPred)
-	d.History.InvertedIndex.dirtyFiles.CloseIf(closeAheadPred)
 }
 
 func (d *Domain) scanDirtyFiles(fileNames []string) (garbageFiles []*FilesItem) {
@@ -2220,11 +2237,13 @@ func (dt *DomainRoTx) checkFilesDBGap(tx kv.Tx) error {
 	if err != nil {
 		return err
 	}
-	// On-disk coverage, not the visible set. A view can be deliberately
+	// On-disk coverage of the VALUES files, which is what the prune mark read
+	// above is about. Not the visible set: a view can be deliberately
 	// truncated — an unwind builds one whose ceiling is the unwind target —
-	// and the files it hides are still in the datadir. The question here is
-	// whether the data is THERE.
-	if filesEnd := dt.d.dirtyFilesEndTxNumMinimax(); prg.TxTo > filesEnd {
+	// and the files it hides are still in the datadir. Not the minimum with
+	// history either: history has its own prune mark and is routinely
+	// sparser. The question here is whether these values are THERE.
+	if filesEnd := dt.d.dirtyFiles.EndTxNumMax(); prg.TxTo > filesEnd {
 		return fmt.Errorf("gap between snapshot files and DB for domain %s: files end at txNum %d but the DB was pruned up to %d — [%d, %d) is in neither. Maybe you removed snapshot files (e.g. `snapshots rm-state --latest`) but forgot to run `integration stage_exec --reset` (or `integration stage_custom_trace --reset` for custom-trace domains)?",
 			dt.d.FilenameBase, filesEnd, prg.TxTo, filesEnd, prg.TxTo)
 	}

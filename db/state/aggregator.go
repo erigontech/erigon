@@ -3284,7 +3284,8 @@ type AggregatorRoTx struct {
 
 // CheckFilesDBGap detects a gap between the snapshot files and the DB. It can arise from
 // snapshot/DB management operations — e.g. `seg rm-state --latest` and then starting
-// erigon without `integration stage_exec --reset`. Meant to run once at startup.
+// erigon without `integration stage_exec --reset`. Each entity is measured against its
+// own files and its own prune mark, so the answer does not depend on when it is asked.
 func (at *AggregatorRoTx) CheckFilesDBGap(tx kv.Tx) error {
 	for _, dt := range at.d {
 		if dt == nil || !dt.d.Enabled {
