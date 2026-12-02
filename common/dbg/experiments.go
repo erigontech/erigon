@@ -28,6 +28,7 @@ import (
 	"runtime/pprof"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -46,6 +47,10 @@ var (
 	heapProfileFrequency        = EnvDuration("HEAP_PROFILE_FREQUENCY", 30*time.Second)
 
 	StagesOnlyBlocks = EnvBool("STAGES_ONLY_BLOCKS", false)
+	// BundleA cuts per-newPayload fixed cost: one roTx in validateChain, no repeated restoreTxNum, no extra finalize roTx.
+	BundleA = EnvBool("BUNDLEA", false)
+	// BundleAHits counts the parts of BundleA that ran: validateChain roTx, setup, finalize.
+	BundleAHits      [3]atomic.Uint64
 	MdbxLockInRam    = EnvBool("MDBX_LOCK_IN_RAM", false)
 	MdbxNoSync       = EnvBool("MDBX_NO_FSYNC", false)
 	MdbxNoSyncUnsafe = EnvBool("MDBX_NO_FSYNC_UNSAFE", false)

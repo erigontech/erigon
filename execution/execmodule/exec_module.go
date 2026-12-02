@@ -595,6 +595,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		progress, err := stages.GetStageProgress(tx, stages.Execution)
 		return progress >= blockNumber, err
 	}
+	var keptRoTx kv.TemporalTx
 	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
 		overlay := e.currentContext.BlockOverlay()
 		roTx, err := e.db.BeginTemporalRo(ctx)
@@ -602,6 +603,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 			return ValidationResult{}, err
 		}
 		defer roTx.Rollback()
+		if dbg.BundleA {
+			keptRoTx = roTx
+		}
 		overlay.UpdateTxn(roTx)
 		storedHeader, err := e.blockReader.Header(ctx, overlay, blockHash, blockNumber)
 		if err != nil {
@@ -658,11 +662,17 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	// which shares the overlay's mem layer. A plain BeginTemporalRwNosync
 	// would leave doms with no overlay and the parallel goroutine could not
 	// see uncommitted block headers/bodies.
-	roTx, err := e.db.BeginTemporalRo(ctx)
-	if err != nil {
-		return ValidationResult{}, err
+	roTx := keptRoTx
+	if roTx != nil {
+		dbg.BundleAHits[0].Add(1)
+		e.logger.Debug("[bundlea]", "validateChainRoTx", dbg.BundleAHits[0].Load(), "restoreTxNum", dbg.BundleAHits[1].Load(), "finalizeRoTx", dbg.BundleAHits[2].Load())
+	} else {
+		roTx, err = e.db.BeginTemporalRo(ctx)
+		if err != nil {
+			return ValidationResult{}, err
+		}
+		defer roTx.Rollback()
 	}
-	defer roTx.Rollback()
 	doms, err := execctx.NewSharedDomains(ctx, roTx, e.logger, execctx.WithLocalCacheUnwind())
 	if err != nil {
 		if doms != nil {
