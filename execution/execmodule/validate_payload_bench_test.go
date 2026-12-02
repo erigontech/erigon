@@ -57,6 +57,7 @@ const (
 	warmAccounts workload = "warm"
 	coldAccounts workload = "cold"
 	hotAccount   workload = "hot"
+	oneSender    workload = "onesender"
 )
 
 var stateSizes = []struct {
@@ -79,11 +80,20 @@ func BenchmarkValidatePayload(b *testing.B) {
 	if testing.Short() {
 		sizes = sizes[:1]
 	}
-	for _, w := range []workload{warmAccounts, coldAccounts, hotAccount} {
-		for _, size := range sizes {
-			b.Run(fmt.Sprintf("%s/%s", w, size.name), func(b *testing.B) {
-				benchmarkValidatePayload(b, w, size.n, size.blocks)
-			})
+	for _, bal := range []bool{false, true} {
+		for _, w := range []workload{warmAccounts, coldAccounts, hotAccount, oneSender} {
+			if bal && w == coldAccounts {
+				continue // under Amsterdam a transfer to an absent account reverts
+			}
+			name := string(w)
+			if bal {
+				name += "-bal"
+			}
+			for _, size := range sizes {
+				b.Run(fmt.Sprintf("%s/%s", name, size.name), func(b *testing.B) {
+					benchmarkValidatePayload(b, w, bal, size.n, size.blocks)
+				})
+			}
 		}
 	}
 }
@@ -94,7 +104,7 @@ func BenchmarkValidatePayload(b *testing.B) {
 // of the other points.
 const stateBudget = 0.1
 
-func benchmarkValidatePayload(b *testing.B, w workload, stateSize, blocksPerOp int) {
+func benchmarkValidatePayload(b *testing.B, w workload, bal bool, stateSize, blocksPerOp int) {
 	if used := float64(blocksPerOp*benchTxsPerBlock) / float64(stateSize); used > stateBudget {
 		b.Fatalf("%s consumes %.2f× the %d-account pre-state over %d blocks (budget %.2f); "+
 			"lower the blocks for this size or raise the state size", w, used, stateSize, blocksPerOp, stateBudget)
@@ -105,7 +115,9 @@ func benchmarkValidatePayload(b *testing.B, w workload, stateSize, blocksPerOp i
 
 	var totalGas uint64
 	var newPayload, fcu time.Duration
-	var validated int
+	var validated, txs int
+	var npAllocs, npBytes uint64
+	var before, after runtime.MemStats
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -113,7 +125,7 @@ func benchmarkValidatePayload(b *testing.B, w workload, stateSize, blocksPerOp i
 	for range b.N {
 		func() {
 			b.StopTimer()
-			m, blocks := benchFixture(b, w, stateSize, blocksPerOp, senders)
+			m, blocks := benchFixture(b, w, bal, stateSize, blocksPerOp, senders)
 			defer m.Close()
 			runtime.GC()
 			stopWindowProfile := startWindowProfile(b)
@@ -121,6 +133,7 @@ func benchmarkValidatePayload(b *testing.B, w workload, stateSize, blocksPerOp i
 			b.StartTimer()
 
 			for _, block := range blocks {
+				runtime.ReadMemStats(&before)
 				start := time.Now()
 				status, err := m.InsertBlocks(ctx, []*types.Block{block})
 				require.NoError(b, err)
@@ -130,6 +143,10 @@ func benchmarkValidatePayload(b *testing.B, w workload, stateSize, blocksPerOp i
 				require.NoError(b, err)
 				require.Equal(b, execmodule.ExecutionStatusSuccess, result.ValidationStatus)
 				newPayload += time.Since(start)
+				runtime.ReadMemStats(&after)
+				npAllocs += after.Mallocs - before.Mallocs
+				npBytes += after.TotalAlloc - before.TotalAlloc
+				txs += len(block.Transactions())
 
 				start = time.Now()
 				fcuResult, err := m.UpdateForkChoice(ctx, block.Header())
@@ -150,11 +167,14 @@ func benchmarkValidatePayload(b *testing.B, w workload, stateSize, blocksPerOp i
 	if secs := newPayload.Seconds(); secs > 0 {
 		b.ReportMetric((float64(totalGas)/1e6)/secs, "Mgas/s")
 	}
+	b.ReportMetric(float64(newPayload.Nanoseconds())/float64(txs), "np_ns/tx")
+	b.ReportMetric(float64(npAllocs)/float64(txs), "np_allocs/tx")
+	b.ReportMetric(float64(npBytes)/float64(txs), "np_B/tx")
 	b.ReportMetric(gogcPercent(), "gogc")
 	b.ReportMetric(float64(blocksPerOp*benchTxsPerBlock)/float64(stateSize), "txPerAccount")
 }
 
-func benchFixture(b *testing.B, w workload, stateSize, blocksPerOp int, senders []*ecdsa.PrivateKey) (*execmoduletester.ExecModuleTester, []*types.Block) {
+func benchFixture(b *testing.B, w workload, bal bool, stateSize, blocksPerOp int, senders []*ecdsa.PrivateKey) (*execmoduletester.ExecModuleTester, []*types.Block) {
 	alloc := make(types.GenesisAlloc, stateSize+benchTxsPerBlock)
 	senderBalance := new(big.Int).Exp(big.NewInt(10), big.NewInt(22), nil)
 	for _, key := range senders {
@@ -170,7 +190,7 @@ func benchFixture(b *testing.B, w workload, stateSize, blocksPerOp int, senders 
 	alloc[benchCoinbase] = types.GenesisAccount{Balance: senderBalance}
 
 	gspec := &types.Genesis{
-		Config:   benchChainConfig(),
+		Config:   benchChainConfig(bal),
 		GasLimit: benchGasLimit,
 		Alloc:    alloc,
 	}
@@ -188,7 +208,11 @@ func benchFixture(b *testing.B, w workload, stateSize, blocksPerOp int, senders 
 		gasPrice := bg.GetHeader().BaseFee
 		for i := range benchTxsPerBlock {
 			var to common.Address
+			sender, nonce := senders[i], uint64(blockIdx)
 			switch w {
+			case oneSender:
+				to = benchAddress("acct", uint64(blockIdx*benchTxsPerBlock+i))
+				sender, nonce = senders[0], uint64(blockIdx*benchTxsPerBlock+i)
 			case warmAccounts:
 				to = benchAddress("acct", uint64(blockIdx*benchTxsPerBlock+i))
 			case coldAccounts:
@@ -198,8 +222,8 @@ func benchFixture(b *testing.B, w workload, stateSize, blocksPerOp int, senders 
 				to = benchAddress("acct", 0)
 			}
 			txn, err := types.SignTx(
-				types.NewTransaction(uint64(blockIdx), to, uint256.NewInt(1), params.TxGas, gasPrice, nil),
-				signer, senders[i],
+				types.NewTransaction(nonce, to, uint256.NewInt(1), params.TxGas, gasPrice, nil),
+				signer, sender,
 			)
 			require.NoError(b, err)
 			bg.AddTx(txn)
@@ -207,7 +231,13 @@ func benchFixture(b *testing.B, w workload, stateSize, blocksPerOp int, senders 
 	})
 	require.NoError(b, err)
 	requireAllSucceeded(b, chainResult)
-	return m, chainResult.Blocks
+	// blockgen assembles mutable blocks, whose header hash is not cached; newPayload
+	// builds immutable ones.
+	blocks := make([]*types.Block, len(chainResult.Blocks))
+	for i, block := range chainResult.Blocks {
+		blocks[i] = block.WithSeal(block.HeaderNoCopy())
+	}
+	return m, blocks
 }
 
 func benchSenders(b *testing.B) []*ecdsa.PrivateKey {
@@ -242,12 +272,15 @@ func startWindowProfile(b *testing.B) func() {
 	}
 }
 
-// benchChainConfig is AllProtocolChanges without Amsterdam, which is where
-// mainnet is. Under Amsterdam a transfer to an account that does not exist
-// reverts and burns the whole gas limit, which would empty the cold arm.
-func benchChainConfig() *chain.Config {
+// benchChainConfig is AllProtocolChanges, without Amsterdam unless bal is set.
+// Without Amsterdam it is where mainnet is; under Amsterdam a transfer to an
+// account that does not exist reverts and burns the whole gas limit, which would
+// empty the cold arm.
+func benchChainConfig(bal bool) *chain.Config {
 	cfg := chain.AllProtocolChanges.Copy()
-	cfg.AmsterdamTime = nil
+	if !bal {
+		cfg.AmsterdamTime = nil
+	}
 	return cfg
 }
 
