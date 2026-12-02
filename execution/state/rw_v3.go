@@ -637,6 +637,9 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 	}
 
 	for _, writes := range blockWrites {
+		if writes == nil {
+			continue
+		}
 		for addr, write := range writes.Codes() {
 			acc, err := account(addr)
 			if err != nil {

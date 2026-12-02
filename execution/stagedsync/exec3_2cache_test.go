@@ -250,6 +250,13 @@ func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, see
 	return accumulator
 }
 
+// A block-end result with logs but no state writes reaches the accumulator as a nil write set.
+func TestNotifyAccumulatorSkipsNilWriteSet(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xacc1"))
+	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, accounts.Account{}, nil)
+	require.Empty(t, accumulator.Changes()[0].Changes)
+}
+
 func TestNotifyAccumulatorUsesFinalAccount(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xacc0"))
 	codeHash := accounts.NewCode([]byte{0x60, 0x01}).Hash
