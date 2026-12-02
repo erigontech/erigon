@@ -27,7 +27,7 @@ type versionMapWriteView struct {
 // include the tx's OWN write at txIdx (the reader convention at txIdx would yield
 // the pre-tx state; this publication view wants the tx's produced values).
 // stubWVKeyVal (probe only): balance and nonce publication takes the key-set value, no version-map read.
-var stubWVKeyVal = dbg.EnvBool("STUB_WV_KEYVAL", false)
+var stubWVKeyVal = dbg.EnvBool("STUB_WV_KEYVAL", true)
 
 func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) WriteSetView {
 	if keys == nil {
