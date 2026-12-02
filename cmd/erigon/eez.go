@@ -211,7 +211,8 @@ func allInOneTracer(cmd *cli.Command) (*tracers.Tracer, error) {
 // follower, which reads the L1 chain of l1Node and the blobs its consensus
 // layer stores in place, and its own --vmtrace tracer of cmd, and registers
 // it on l1Node, which then starts it after and stops it before the L1
-// services.
+// services. The debug namespace of nodeCfg's HTTP API serves the debug-only
+// eez methods.
 func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Dirs datadir.Dirs, nodeCfg *nodecfg.Config, ethCfg *ethconfig.Config, cfg *eez.Config, api *eezrpc.API, logger log.Logger, cmd *cli.Command) (halting, error) {
 	tracer, err := allInOneTracer(cmd)
 	if err != nil {
@@ -224,7 +225,8 @@ func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Dirs datadir.
 	var svc halting
 	reader, err := localL1(ctx, l1Node.Backend(), l1Dirs, logger)
 	if err == nil {
-		svc, err = startFollower(ctx, l2Node, l1Node, reader, caplinBlobs(l1Node.Backend()), cfg, api, nodeCfg.Dirs, nodeCfg.Dirs.DataDir, ethCfg.Sync.LoopBlockLimit, false, logger)
+		svc, err = startFollower(ctx, l2Node, l1Node, reader, caplinBlobs(l1Node.Backend()), cfg, api, nodeCfg.Dirs, nodeCfg.Dirs.DataDir, ethCfg.Sync.LoopBlockLimit,
+			slices.Contains(nodeCfg.Http.API, "debug"), logger)
 	}
 	if err != nil {
 		l2Node.Close()

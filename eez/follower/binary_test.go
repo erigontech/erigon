@@ -1075,7 +1075,8 @@ func TestSequencerBinaryHaltsOffTheL1Grid(t *testing.T) {
 // follower of the same L1 takes over the sequencer's RPC. Another, started
 // blocks later, follows the heads the sequencer signs and publishes on the
 // overlay, fetching the blocks it lacks from the EEZ chain's sentry on
-// --eez.port over eth/69.
+// --eez.port over eth/69. The EEZ chain's debug API serves the witnesses the
+// sequencer captures.
 func TestAllInOneSequencerBinary(t *testing.T) {
 	bin := os.Getenv("EEZ_ERIGON")
 	if bin == "" {
@@ -1200,4 +1201,14 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	require.Equal(t, "sequencer", status.HeadSource)
 	require.NotNil(t, status.OverlayPeers)
 	require.Positive(t, uint64(*status.OverlayPeers), "the follower of signed heads")
+	// With debug in --eez.http.api, the EEZ chain serves the witnesses its
+	// sequencer captures.
+	var w *struct {
+		State   []hexutil.Bytes `json:"state"`
+		Headers []hexutil.Bytes `json:"headers"`
+	}
+	require.NoError(t, call(t.Context(), l2URL, "eez_executionWitnessByNumber", &w, receipt.BlockNumber))
+	require.NotNil(t, w, "the transaction's block has a witness")
+	require.NotEmpty(t, w.State)
+	require.NotEmpty(t, w.Headers)
 }
