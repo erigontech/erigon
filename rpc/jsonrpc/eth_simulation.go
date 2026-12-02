@@ -790,6 +790,10 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
+	// In non-validation mode the blob base fee is set to 0 if not overridden, as the base fee is.
+	if !s.validation && (bsc.BlockOverrides == nil || bsc.BlockOverrides.BlobBaseFee == nil) {
+		blockCtx.BlobBaseFee = uint256.Int{}
+	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
