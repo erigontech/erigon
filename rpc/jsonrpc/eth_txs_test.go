@@ -19,6 +19,8 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -26,14 +28,23 @@ import (
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/rpchelper"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // A transaction in the pending block is in a block: it is priced at
@@ -137,4 +148,178 @@ func TestGetTransactionByIndexMatchesBlock(t *testing.T) {
 		}
 	})
 	require.NotZero(t, checked)
+}
+
+// eth_getTransactionBySenderAndNonce returns what eth_getTransactionByHash returns for the transaction that the sender
+// sent with that nonce, the pooled transaction while the nonce is not mined, and nil when no transaction of that sender
+// has the nonce: unused, consumed by an EIP-7702 authorization (sponsored, or the second nonce of a self-sponsored
+// one), or a contract's nonce consumed by its CREATE.
+func TestEthGetTransactionBySenderAndNonce(t *testing.T) {
+	senderKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	authorityKey, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
+	require.NoError(t, err)
+	otherKey, err := crypto.HexToECDSA("0b6a4f3a7b9a6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d")
+	require.NoError(t, err)
+	sender, authority, other := crypto.PubkeyToAddress(senderKey.PublicKey), crypto.PubkeyToAddress(authorityKey.PublicKey), crypto.PubkeyToAddress(otherKey.PublicKey)
+	to, delegate := common.HexToAddress("0x000000000000000000000000000000000000beef"), common.HexToAddress("0x000000000000000000000000000000000000cafe")
+	predeployed := common.HexToAddress("0x000000000000000000000000000000000000c0de") // nonce 1 from genesis
+
+	cfg := chain.TestChainOsakaConfig
+	m := execmoduletester.New(t, execmoduletester.WithTxPool(),
+		execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{
+			sender:      {Balance: big.NewInt(1_000_000_000_000_000_000)},
+			other:       {Balance: big.NewInt(1_000_000_000_000_000_000)},
+			authority:   {Balance: big.NewInt(1)}, // exists before its authorization, so history holds the nonce change
+			predeployed: {Nonce: 1, Code: []byte{0x00}},
+		}}),
+		execmoduletester.WithKey(senderKey))
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+	fee := func(nonce uint64, to *common.Address, data []byte) types.DynamicFeeTransaction {
+		return types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 500_000, To: to, Data: data},
+			ChainID:  *cfg.ChainID, TipCap: *uint256.NewInt(1_000_000_000), FeeCap: *uint256.NewInt(10_000_000_000),
+		}
+	}
+	sign := func(txn types.Transaction, key *ecdsa.PrivateKey) types.Transaction {
+		signed, err := types.SignTx(txn, *signer, key)
+		require.NoError(t, err)
+		return signed
+	}
+	sponsored, err := types.SignAuthorization(authorityKey, *cfg.ChainID, delegate, 0)
+	require.NoError(t, err)
+	self, err := types.SignAuthorization(senderKey, *cfg.ChainID, delegate, 4) // the tx below uses nonce 3
+	require.NoError(t, err)
+	createsInConstructor := []byte{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00} // CREATE(0, 0, 0) STOP
+	contract := types.CreateAddress(sender, 5)
+
+	var mined []common.Hash // the sender's, by nonce
+	var otherTxn common.Hash
+	c, err := m.GenerateChain(4, func(i int, b *blockgen.BlockGen) {
+		var txns []types.Transaction
+		switch i {
+		case 0:
+			txns = []types.Transaction{
+				sign(types.NewTransaction(0, to, uint256.NewInt(1), 21_000, uint256.NewInt(10_000_000_000), nil), senderKey),
+				sign(&types.DynamicFeeTransaction{CommonTx: types.CommonTx{Nonce: 1, GasLimit: 21_000, To: &to}, ChainID: *cfg.ChainID, TipCap: *uint256.NewInt(1), FeeCap: *uint256.NewInt(10_000_000_000)}, senderKey),
+			}
+		case 1:
+			first := sign(&types.SetCodeTransaction{DynamicFeeTransaction: fee(0, &to, nil), Authorizations: []types.Authorization{sponsored}}, otherKey)
+			b.AddTx(first)
+			otherTxn = first.Hash()
+			d := fee(2, &to, nil)
+			txns = []types.Transaction{sign(&d, senderKey)}
+		case 2:
+			txns = []types.Transaction{sign(&types.SetCodeTransaction{DynamicFeeTransaction: fee(3, &to, nil), Authorizations: []types.Authorization{self}}, senderKey)}
+		case 3:
+			d := fee(5, nil, createsInConstructor)
+			txns = []types.Transaction{sign(&d, senderKey)}
+		}
+		for _, txn := range txns {
+			b.AddTx(txn)
+			mined = append(mined, txn.Hash())
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(c))
+
+	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	txPool := txpoolproto.NewTxpoolClient(conn)
+	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, txPool, txpoolproto.NewMiningClient(conn), func() {}, m.Log, nil)
+	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m), m.DB, txPool, nil)
+
+	pendingTxn := fee(6, &to, nil)
+	pending := sign(&pendingTxn, senderKey)
+	var buf bytes.Buffer
+	require.NoError(t, pending.MarshalBinary(&buf))
+	reply, err := txPool.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{buf.Bytes()}})
+	require.NoError(t, err)
+	require.Equal(t, txpoolproto.ImportResult_SUCCESS, reply.Imported[0], "%v", reply.Errors)
+	pendingHash := pending.Hash()
+
+	// The nonces the cases below rely on: both authorizations and the inner CREATE took effect.
+	for addr, want := range map[common.Address]uint64{sender: 6, authority: 1, contract: 2, predeployed: 1} {
+		n, err := api.GetTransactionCount(ctx, addr, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, uint64(*n), "nonce of %x", addr)
+	}
+	byHash := func(h common.Hash) *ethapi.RPCTransaction {
+		got, err := api.GetTransactionByHash(ctx, h)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		return got
+	}
+	for _, tc := range []struct {
+		name  string
+		from  common.Address
+		nonce uint64
+		want  *common.Hash
+	}{
+		{"legacy", sender, 0, &mined[0]},
+		{"dynamic fee", sender, 1, &mined[1]},
+		{"second in its block", sender, 2, &mined[2]},
+		{"set code", sender, 3, &mined[3]},
+		{"self-sponsored authorization nonce", sender, 4, nil},
+		{"create", sender, 5, &mined[4]},
+		{"pending", sender, 6, &pendingHash},
+		{"above the pool", sender, 7, nil},
+		{"sponsored authorization nonce, in another sender's transaction with that nonce", authority, 0, nil},
+		{"genesis nonce", predeployed, 0, nil},
+		{"nonce consumed by CREATE", contract, 1, nil},
+		{"another sender's first", other, 0, &otherTxn},
+		{"no transactions", delegate, 0, nil},
+		{"no transactions, at a nonce another sender has pooled", delegate, 6, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := api.GetTransactionBySenderAndNonce(ctx, tc.from, hexutil.Uint64(tc.nonce))
+			require.NoError(t, err)
+			if tc.want == nil {
+				require.Nil(t, got)
+				return
+			}
+			require.Equal(t, byHash(*tc.want), got)
+		})
+	}
+
+	// Without a pool, or with one that predates the pool lookup, mined transactions are still served.
+	for name, pool := range map[string]txpoolproto.TxpoolServer{"disabled pool": &txpool.GrpcDisabled{}, "older pool": txpoolproto.UnimplementedTxpoolServer{}} {
+		t.Run(name, func(t *testing.T) {
+			api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m), m.DB, direct.NewTxPoolClient(pool), nil)
+			got, err := api.GetTransactionBySenderAndNonce(ctx, sender, 3)
+			require.NoError(t, err)
+			require.Equal(t, byHash(mined[3]), got)
+			got, err = api.GetTransactionBySenderAndNonce(ctx, sender, 6)
+			require.NoError(t, err)
+			require.Nil(t, got)
+		})
+	}
+
+	t.Run("nonce not used yet scans no history", func(t *testing.T) {
+		tx, err := m.DB.BeginTemporalRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		var scans int
+		counting := indexRangeCountingTx{historyFloorTx: historyFloorTx{TemporalTx: tx}, scans: &scans}
+		for _, nonce := range []uint64{6, 7} {
+			txn, _, _, err := api.txnBySenderAndNonce(ctx, counting, sender, nonce)
+			require.NoError(t, err)
+			require.Nil(t, txn)
+		}
+		require.Zero(t, scans)
+		txn, _, _, err := api.txnBySenderAndNonce(ctx, counting, sender, 5)
+		require.NoError(t, err)
+		require.Equal(t, mined[4], txn.Hash())
+		require.Equal(t, 1, scans)
+	})
+}
+
+// indexRangeCountingTx counts history index scans.
+type indexRangeCountingTx struct {
+	historyFloorTx
+	scans *int
+}
+
+func (tx indexRangeCountingTx) IndexRange(name kv.InvertedIdx, k []byte, fromTs, toTs int, asc order.By, limit int) (stream.U64, error) {
+	*tx.scans++
+	return tx.historyFloorTx.IndexRange(name, k, fromTs, toTs, asc, limit)
 }

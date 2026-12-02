@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/node/shards"
@@ -64,6 +65,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 const (
@@ -2930,4 +2932,46 @@ func TestAccountAtRejectsNonCanonicalHash(t *testing.T) {
 	require.EqualError(t, err, "block hash is not canonical")
 	var coded rpc.Error
 	require.NotErrorAs(t, err, &coded, "the error must keep the default JSON-RPC code")
+}
+
+// A block published to the overlay but not committed yet is missing from the history index, and the pool has already
+// dropped its transactions: they are still found.
+func TestGetTransactionBySenderAndNonceSeesOverlayBlock(t *testing.T) {
+	t.Parallel()
+	base, m, txn := newOverlayTransactionTestData(t)
+	api := newEthApiForTest(base, m.DB, direct.NewTxPoolClient(&txpool.GrpcDisabled{}), nil)
+
+	got, err := api.GetTransactionBySenderAndNonce(m.Ctx, m.Address, 0)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	for _, missing := range []struct {
+		sender common.Address
+		nonce  uint64
+	}{{m.Address, 1}, {common.HexToAddress("deadbeef"), 0}} {
+		none, err := api.GetTransactionBySenderAndNonce(m.Ctx, missing.sender, hexutil.Uint64(missing.nonce))
+		require.NoError(t, err)
+		require.Nil(t, none, "%x nonce %d", missing.sender, missing.nonce)
+	}
+	want, err := api.GetTransactionByHash(m.Ctx, txn.Hash())
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// A reorg published to the overlay replaces a committed block: the transaction in the replacing block is found, and a
+// frame transaction with nonce keys whose sequence equals the nonce is not taken for it.
+func TestGetTransactionBySenderAndNonceSeesOverlayReorg(t *testing.T) {
+	t.Parallel()
+	base, m, _ := newOverlayAheadTestAPI(t)
+	reorgHeader := writeOverlayReorgHeader(t, base, m)
+	keyed := &types.FrameTransaction{ChainID: *m.ChainConfig.ChainID, NonceKeys: []uint256.Int{*uint256.NewInt(1)}, SenderAddress: m.Address}
+	txn := signOverlayRaceTestTx(t, m, 0)
+	overlay := base.filters.LatestSD().BlockOverlay()
+	require.NoError(t, rawdb.WriteBody(overlay, reorgHeader.Hash(), reorgHeader.Number.Uint64(), &types.Body{Transactions: []types.Transaction{keyed, txn}}))
+	api := newEthApiForTest(base, m.DB, direct.NewTxPoolClient(&txpool.GrpcDisabled{}), nil)
+
+	got, err := api.GetTransactionBySenderAndNonce(m.Ctx, m.Address, 0)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, txn.Hash(), got.Hash)
+	require.Equal(t, reorgHeader.Hash(), *got.BlockHash)
 }

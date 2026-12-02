@@ -21,16 +21,17 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Txpool_Version_FullMethodName      = "/txpool.Txpool/Version"
-	Txpool_FindUnknown_FullMethodName  = "/txpool.Txpool/FindUnknown"
-	Txpool_Add_FullMethodName          = "/txpool.Txpool/Add"
-	Txpool_Transactions_FullMethodName = "/txpool.Txpool/Transactions"
-	Txpool_All_FullMethodName          = "/txpool.Txpool/All"
-	Txpool_Pending_FullMethodName      = "/txpool.Txpool/Pending"
-	Txpool_OnAdd_FullMethodName        = "/txpool.Txpool/OnAdd"
-	Txpool_Status_FullMethodName       = "/txpool.Txpool/Status"
-	Txpool_Nonce_FullMethodName        = "/txpool.Txpool/Nonce"
-	Txpool_GetBlobs_FullMethodName     = "/txpool.Txpool/GetBlobs"
+	Txpool_Version_FullMethodName                     = "/txpool.Txpool/Version"
+	Txpool_FindUnknown_FullMethodName                 = "/txpool.Txpool/FindUnknown"
+	Txpool_Add_FullMethodName                         = "/txpool.Txpool/Add"
+	Txpool_Transactions_FullMethodName                = "/txpool.Txpool/Transactions"
+	Txpool_All_FullMethodName                         = "/txpool.Txpool/All"
+	Txpool_Pending_FullMethodName                     = "/txpool.Txpool/Pending"
+	Txpool_OnAdd_FullMethodName                       = "/txpool.Txpool/OnAdd"
+	Txpool_Status_FullMethodName                      = "/txpool.Txpool/Status"
+	Txpool_Nonce_FullMethodName                       = "/txpool.Txpool/Nonce"
+	Txpool_GetBlobs_FullMethodName                    = "/txpool.Txpool/GetBlobs"
+	Txpool_TransactionBySenderAndNonce_FullMethodName = "/txpool.Txpool/TransactionBySenderAndNonce"
 )
 
 // TxpoolClient is the client API for Txpool service.
@@ -58,6 +59,8 @@ type TxpoolClient interface {
 	Nonce(ctx context.Context, in *NonceRequest, opts ...grpc.CallOption) (*NonceReply, error)
 	// returns the list of blobs and proofs for a given list of blob hashes
 	GetBlobs(ctx context.Context, in *GetBlobsRequest, opts ...grpc.CallOption) (*GetBlobsReply, error)
+	// returns the pool transaction of sender that uses the account nonce
+	TransactionBySenderAndNonce(ctx context.Context, in *TransactionBySenderAndNonceRequest, opts ...grpc.CallOption) (*TransactionBySenderAndNonceReply, error)
 }
 
 type txpoolClient struct {
@@ -177,6 +180,16 @@ func (c *txpoolClient) GetBlobs(ctx context.Context, in *GetBlobsRequest, opts .
 	return out, nil
 }
 
+func (c *txpoolClient) TransactionBySenderAndNonce(ctx context.Context, in *TransactionBySenderAndNonceRequest, opts ...grpc.CallOption) (*TransactionBySenderAndNonceReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TransactionBySenderAndNonceReply)
+	err := c.cc.Invoke(ctx, Txpool_TransactionBySenderAndNonce_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TxpoolServer is the server API for Txpool service.
 // All implementations must embed UnimplementedTxpoolServer
 // for forward compatibility.
@@ -202,6 +215,8 @@ type TxpoolServer interface {
 	Nonce(context.Context, *NonceRequest) (*NonceReply, error)
 	// returns the list of blobs and proofs for a given list of blob hashes
 	GetBlobs(context.Context, *GetBlobsRequest) (*GetBlobsReply, error)
+	// returns the pool transaction of sender that uses the account nonce
+	TransactionBySenderAndNonce(context.Context, *TransactionBySenderAndNonceRequest) (*TransactionBySenderAndNonceReply, error)
 	mustEmbedUnimplementedTxpoolServer()
 }
 
@@ -241,6 +256,9 @@ func (UnimplementedTxpoolServer) Nonce(context.Context, *NonceRequest) (*NonceRe
 }
 func (UnimplementedTxpoolServer) GetBlobs(context.Context, *GetBlobsRequest) (*GetBlobsReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlobs not implemented")
+}
+func (UnimplementedTxpoolServer) TransactionBySenderAndNonce(context.Context, *TransactionBySenderAndNonceRequest) (*TransactionBySenderAndNonceReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method TransactionBySenderAndNonce not implemented")
 }
 func (UnimplementedTxpoolServer) mustEmbedUnimplementedTxpoolServer() {}
 func (UnimplementedTxpoolServer) testEmbeddedByValue()                {}
@@ -436,6 +454,24 @@ func _Txpool_GetBlobs_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Txpool_TransactionBySenderAndNonce_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TransactionBySenderAndNonceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TxpoolServer).TransactionBySenderAndNonce(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Txpool_TransactionBySenderAndNonce_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TxpoolServer).TransactionBySenderAndNonce(ctx, req.(*TransactionBySenderAndNonceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Txpool_ServiceDesc is the grpc.ServiceDesc for Txpool service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -478,6 +514,10 @@ var Txpool_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBlobs",
 			Handler:    _Txpool_GetBlobs_Handler,
+		},
+		{
+			MethodName: "TransactionBySenderAndNonce",
+			Handler:    _Txpool_TransactionBySenderAndNonce_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

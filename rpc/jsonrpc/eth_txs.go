@@ -23,18 +23,23 @@ import (
 	"math"
 
 	"github.com/holiman/uint256"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/rpchelper"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // frameBlobBaseFee is used to format transactions. A stored invalid header can
@@ -99,37 +104,7 @@ func (api *APIImpl) GetTransactionByHash(ctx context.Context, txnHash common.Has
 		if err != nil {
 			return nil, err
 		}
-
-		header, err := api._blockReader.HeaderByNumber(ctx, tx, blockNum)
-		if err != nil {
-			return nil, err
-		}
-		if header == nil {
-			return nil, nil
-		}
-
-		blockHash := header.Hash()
-		blockTime := header.Time
-
-		// Add GasPrice for the DynamicFeeTransaction
-		var baseFee *uint256.Int
-		if chainConfig.IsLondon(blockNum) && blockHash != (common.Hash{}) {
-			baseFee = header.BaseFee
-		}
-
-		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txnIndex)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, nil
-		}
-
-		blobFee, gasUsed, err := api.canonicalFrameGasPriceInputs(ctx, tx, header, txn, txnIndex)
-		if err != nil {
-			return nil, err
-		}
-		return ethapi.NewRPCTransaction(txn, blockHash, blockTime, blockNum, uint64(txnIndex), baseFee, blobFee, gasUsed), nil
+		return api.rpcTransactionAt(ctx, tx, chainConfig, blockNum, txnIndex)
 	}
 
 	// No finalized transaction, try to retrieve it from the pool
@@ -153,6 +128,144 @@ func (api *APIImpl) GetTransactionByHash(ctx context.Context, txnHash common.Has
 
 	// Transaction unknown, return as such
 	return nil, nil
+}
+
+// rpcTransactionAt returns the transaction at txnIndex of block blockNum as eth_getTransactionByHash serves it, or nil
+// when the block or the transaction is not there.
+func (api *APIImpl) rpcTransactionAt(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, blockNum uint64, txnIndex int) (*ethapi.RPCTransaction, error) {
+	header, err := api._blockReader.HeaderByNumber(ctx, tx, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, nil
+	}
+
+	blockHash := header.Hash()
+	blockTime := header.Time
+
+	// Add GasPrice for the DynamicFeeTransaction
+	var baseFee *uint256.Int
+	if chainConfig.IsLondon(blockNum) && blockHash != (common.Hash{}) {
+		baseFee = header.BaseFee
+	}
+
+	txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txnIndex)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+
+	blobFee, gasUsed, err := api.canonicalFrameGasPriceInputs(ctx, tx, header, txn, txnIndex)
+	if err != nil {
+		return nil, err
+	}
+	return ethapi.NewRPCTransaction(txn, blockHash, blockTime, blockNum, uint64(txnIndex), baseFee, blobFee, gasUsed), nil
+}
+
+// GetTransactionBySenderAndNonce implements eth_getTransactionBySenderAndNonce: the transaction that sender sent with
+// nonce, from the pool first, so that one mined after the pool read is still found in history; nil when there is none.
+func (api *APIImpl) GetTransactionBySenderAndNonce(ctx context.Context, sender common.Address, nonce hexutil.Uint64) (*ethapi.RPCTransaction, error) {
+	reply, err := api.txPool.TransactionBySenderAndNonce(ctx, &txpoolproto.TransactionBySenderAndNonceRequest{
+		Sender: gointerfaces.ConvertAddressToH160(sender),
+		Nonce:  uint64(nonce),
+	})
+	// Mined transactions are still served without a pool, or by a pool that predates this call.
+	if err != nil && !grpcutil.ErrIs(err, txpool.ErrPoolDisabled) && status.Code(err) != codes.Unimplemented {
+		return nil, err
+	}
+	if rlpTx := reply.GetRlpTx(); len(rlpTx) > 0 {
+		txn, err := types.DecodeWrappedTransaction(rlpTx)
+		if err != nil {
+			return nil, err
+		}
+		return newRPCPendingTransaction(txn), nil
+	}
+
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	txn, blockNum, txnIndex, err := api.txnBySenderAndNonce(ctx, tx, sender, uint64(nonce))
+	if err != nil {
+		return nil, err
+	}
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if txn == nil {
+		var found bool
+		blockNum, txnIndex, found, err = api.txnInUncommittedBlocks(ctx, tx, chainConfig, sender, uint64(nonce))
+		if err != nil || !found {
+			return nil, err
+		}
+	}
+	return api.rpcTransactionAt(ctx, tx, chainConfig, blockNum, txnIndex)
+}
+
+// txnInUncommittedBlocks finds the transaction that sender sent with nonce in the blocks the overlay published but has
+// not committed yet. History reads committed state only, and the pool drops a transaction once its block is
+// published, before the commit.
+func (api *APIImpl) txnInUncommittedBlocks(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, sender common.Address, nonce uint64) (uint64, int, bool, error) {
+	overlay, ok := tx.(interface{ UnderlyingTx() kv.TemporalTx })
+	if !ok || overlay.UnderlyingTx() == nil {
+		return 0, 0, false, nil
+	}
+	committedTx := overlay.UnderlyingTx()
+	committed, err := rpchelper.GetLatestBlockNumber(committedTx)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	latest, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	// A reorg in the overlay replaces committed blocks too: start where both chains still agree.
+	start := min(committed, latest) + 1
+	for ; start > 1; start-- {
+		published, _, err := api._blockReader.CanonicalHash(ctx, tx, start-1)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		stored, _, err := api._blockReader.CanonicalHash(ctx, committedTx, start-1)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if published == stored {
+			break
+		}
+	}
+	for blockNum := start; blockNum <= latest; blockNum++ {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, false, err
+		}
+		block, err := api.blockByNumberWithSenders(ctx, tx, blockNum)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if block == nil {
+			continue
+		}
+		signer := types.MakeSigner(chainConfig, blockNum, block.Time())
+		for i, txn := range block.Transactions() {
+			// A frame transaction with nonce keys counts its own sequence, not the account nonce.
+			if frame, isFrame := txn.(*types.FrameTransaction); txn.GetNonce() != nonce || isFrame && !frame.UsesLegacyNonce() {
+				continue
+			}
+			from, err := txn.Sender(*signer)
+			if err != nil {
+				return 0, 0, false, err
+			}
+			if from.Value() == sender {
+				return blockNum, i, true, nil
+			}
+		}
+	}
+	return 0, 0, false, nil
 }
 
 // GetRawTransactionByHash returns the bytes of the transaction for the given hash.
