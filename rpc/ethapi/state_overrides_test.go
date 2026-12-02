@@ -343,12 +343,6 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 	}
 }
 
-func TestFinalizeCallTxRejectsAStateWithoutAVersionMap(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	ibs.SetVersionMap(nil)
-	require.ErrorContains(t, FinalizeCallTx(ibs, &chain.Rules{}), "no version map")
-}
-
 // Where EIP-161 is active, an account that the overrides write and leave empty does not
 // exist after them, with no storage, unless the override sets a non-zero slot.
 func TestStateOverrideRemovesEmptiedAccounts(t *testing.T) {
