@@ -347,8 +347,7 @@ func TestSnapshotBuildWaitsForAlignedReceipts(t *testing.T) {
 			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{1, end - 1}))
 			at.Close()
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				_, err := AdvanceReceiptBackfill(tx, domain, 15, end)
-				return err
+				return saveReceiptBackfillProgress(tx, domain, end, end)
 			}))
 			build(db)
 			files = agg.BeginFilesRo()
@@ -410,7 +409,7 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	defer at.Close()
 	require.Zero(t, at.TxNumsInFiles(kv.ReceiptDomain))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		next, err := at.BeginReceiptBackfill(tx, kv.ReceiptDomain, 81)
+		next, err := at.beginReceiptBackfill(tx, kv.ReceiptDomain, 81)
 		require.Equal(t, uint64(12), next)
 		return err
 	}))
@@ -449,23 +448,21 @@ func TestLegacyReceiptStepWaitsForBackfill(t *testing.T) {
 			recordSnapshotTestExecution(t, db, domain, 81, 90)
 			require.ErrorIs(t, agg.buildFiles(ctx, db, 1, collateAll, nil), errStepNotReady)
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				next, err := at.BeginReceiptBackfill(tx, domain, 90)
+				next, err := at.beginReceiptBackfill(tx, domain, 90)
 				require.NoError(t, err)
 				require.Equal(t, stepSize, next, "replay starts at the end of the published file")
-				_, err = AdvanceReceiptBackfill(tx, domain, next, 12)
-				return err
+				return saveReceiptBackfillProgress(tx, domain, 12, 90)
 			}))
 
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				next, err := at.BeginReceiptBackfill(tx, domain, 90)
+				next, err := at.beginReceiptBackfill(tx, domain, 90)
 				require.NoError(t, err)
 				require.EqualValues(t, 12, next, "replay resumes at the last committed batch")
 				w := at.d[domain].NewWriter(db)
 				defer w.Close()
 				require.NoError(t, w.PutWithPrev([]byte{0}, []byte("replayed receipt"), 15, []byte("receipt data")))
 				require.NoError(t, w.Flush(ctx, tx))
-				_, err = AdvanceReceiptBackfill(tx, domain, next, 20)
-				return err
+				return saveReceiptBackfillProgress(tx, domain, 20, 90)
 			}))
 			require.NoError(t, agg.buildFiles(ctx, db, 1, collateAll, nil))
 			files := agg.BeginFilesRo()

@@ -18,6 +18,7 @@ package stagedsync_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,8 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -113,12 +116,11 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	}
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, head))
 	const target = (head + 1) * 3
-	next, err := dbstate.AggTx(tx).BeginReceiptBackfill(tx, kv.ReceiptDomain, target)
+	batch, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target)
 	require.NoError(t, err)
-	_, err = dbstate.AdvanceReceiptBackfill(tx, kv.ReceiptDomain, next, target)
-	require.NoError(t, err)
-	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 1, 21_000, 0, 4))
-	require.NoError(t, doms.Commit(ctx, tx))
+	require.NoError(t, batch.Replace(ctx, target, target))
+	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(batch.Reader(tx)), 1, 21_000, 0, 4))
+	require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx) }))
 
 	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, log.New()))
 	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
@@ -130,6 +132,191 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 		require.Equal(t, []byte{1}, value)
 		return nil
 	}))
+}
+
+type afterReceiptBackfillCommit struct {
+	kv.TemporalRwDB
+	dbstate.HasAgg
+	after  kv.Step
+	atStep func() error
+}
+
+func (db afterReceiptBackfillCommit) BuildFiles2(ctx context.Context, from, to kv.Step, collateTo uint64, merge bool) error {
+	if to == db.after {
+		if err := db.atStep(); err != nil {
+			return err
+		}
+	}
+	return db.TemporalRwDB.BuildFiles2(ctx, from, to, collateTo, merge)
+}
+
+func TestCustomTraceResumesReceiptHistory(t *testing.T) {
+	saved := statecfg.Schema.RCacheDomain
+	statecfg.EnableHistoricalRCache()
+	t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })
+	seed, chain := rpcdaemontest.CreateTestExecModuleNoInsert(t)
+	ctx := t.Context()
+	const stepSize, prefixBlocks = 5, 7
+	config := func(m *execmoduletester.ExecModuleTester, db kv.TemporalRwDB) stagedsync.CustomTraceCfg {
+		return stagedsync.StageCustomTraceCfg([]string{"receipt", "rcache"}, db, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	}
+	newNode := func(t *testing.T, size uint64) (*execmoduletester.ExecModuleTester, stagedsync.CustomTraceCfg) {
+		t.Helper()
+		m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(seed.Cfg().Genesis), execmoduletester.WithStepSize(size))
+		m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).SetProduceMod(false)
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return kvcfg.PersistReceipts.ForceWrite(tx, true) }))
+		return m, config(m, m.DB)
+	}
+	freeze := func(t *testing.T, m *execmoduletester.ExecModuleTester, end uint64) {
+		t.Helper()
+		require.NoError(t, m.DB.BuildFiles2(ctx, 0, kv.Step(end/stepSize), end-1, false))
+		m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).WaitForFiles()
+		require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			for _, d := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+				require.Equal(t, end, tx.Debug().TxNumsInFiles(d))
+			}
+			return nil
+		}))
+	}
+	type receipt struct {
+		gas, blobGas uint64
+		logIndex     uint32
+		cached       []byte
+	}
+	readHistory := func(t *testing.T, m *execmoduletester.ExecModuleTester) []receipt {
+		t.Helper()
+		var history []receipt
+		require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			head, err := stages.GetStageProgress(tx, stages.Execution)
+			if err != nil {
+				return err
+			}
+			last, err := m.BlockReader.TxnumReader().Max(ctx, tx, head)
+			if err != nil {
+				return err
+			}
+			for n := uint64(0); n <= last+1; n++ {
+				gas, blobGas, logIndex, err := rawtemporaldb.ReceiptAsOf(tx, n)
+				if err != nil {
+					return err
+				}
+				cached, _, err := tx.GetAsOf(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, n)
+				if err != nil {
+					return err
+				}
+				history = append(history, receipt{gas, blobGas, logIndex, append([]byte(nil), cached...)})
+			}
+			return nil
+		}))
+		return history
+	}
+	reference := func(t *testing.T, frozenLiveEnd uint64) []receipt {
+		t.Helper()
+		size := uint64(stepSize)
+		if frozenLiveEnd == 0 {
+			size = 1024 // the reference replays the entire chain in one batch
+		}
+		m, cfg := newNode(t, size)
+		require.NoError(t, m.InsertChain(chain.Slice(0, prefixBlocks)))
+		if frozenLiveEnd != 0 {
+			freeze(t, m, frozenLiveEnd)
+		}
+		require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length())))
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+		require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+		return readHistory(t, m)
+	}
+	assertHistory := func(t *testing.T, m *execmoduletester.ExecModuleTester, want []receipt) {
+		t.Helper()
+		got := readHistory(t, m)
+		require.Len(t, got, len(want))
+		for n := range got {
+			require.Equal(t, want[n], got[n], "before transaction %d", n)
+		}
+	}
+	want := reference(t, 0)
+	for _, tc := range []struct {
+		name                  string
+		frozenEnd, gasAtStart uint64
+		liveFile              bool
+	}{
+		{name: "genesis"},
+		{name: "between_transfers", frozenEnd: 20, gasAtStart: 42_000},
+		{name: "block_start", frozenEnd: 5},
+		{name: "live_file", frozenEnd: 5, gasAtStart: 21_000, liveFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, cfg := newNode(t, stepSize)
+			require.NoError(t, m.InsertChain(chain.Slice(0, prefixBlocks)))
+			expected := want
+			if tc.liveFile {
+				expected = reference(t, tc.frozenEnd)
+			} else if tc.frozenEnd != 0 {
+				require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+				require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+			}
+			require.Equal(t, tc.gasAtStart, expected[tc.frozenEnd].gas)
+			if tc.frozenEnd != 0 {
+				freeze(t, m, tc.frozenEnd)
+			}
+			require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+			require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length())))
+			require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+			assertHistory(t, m, expected)
+		})
+	}
+
+	t.Run("saved_checkpoint", func(t *testing.T) {
+		m, cfg := newNode(t, stepSize)
+		require.NoError(t, m.InsertChain(chain.Slice(0, prefixBlocks)))
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+		require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			next, _, ok, err := dbstate.ReceiptBackfillProgress(tx, kv.ReceiptDomain)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.NotZero(t, next%stepSize)
+			return nil
+		}))
+
+		const pauseAt = 95
+		require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length()-1)))
+		live := readHistory(t, m)
+		stop := errors.New("pause after replay commit")
+		runWith := func(after kv.Step, f func() error) error {
+			db := afterReceiptBackfillCommit{m.DB, m.DB.(dbstate.HasAgg), after, f}
+			return stagedsync.SpawnCustomTrace(config(m, db), ctx, m.Log)
+		}
+		require.ErrorIs(t, runWith(pauseAt/stepSize, func() error { return stop }), stop)
+		history := readHistory(t, m)
+		require.Greater(t, len(history), pauseAt+1)
+		require.Equal(t, want[:pauseAt+1], history[:pauseAt+1], "history through the checkpoint")
+		require.Equal(t, live[pauseAt+1:], history[pauseAt+1:], "live history after the checkpoint")
+		// Advance the head during the retry. Only the step containing the
+		// original target can require extra transactions to replace it safely.
+		originalTarget := len(history) - 1
+		stopAt := (originalTarget + stepSize - 1) / stepSize * stepSize
+		require.NoError(t, runWith(pauseAt/stepSize+1, func() error {
+			require.NoError(t, m.InsertChain(chain.Slice(chain.Length()-1, chain.Length())))
+			live = readHistory(t, m)
+			return nil
+		}))
+		require.Greater(t, len(live), stopAt)
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+				next, target, _, err := dbstate.ReceiptBackfillProgress(tx, domain)
+				require.NoError(t, err)
+				require.EqualValues(t, stopAt, next)
+				require.Equal(t, next, target)
+			}
+			return nil
+		}))
+		history = readHistory(t, m)
+		require.Equal(t, want[:stopAt+1], history[:stopAt+1])
+		require.Equal(t, live[stopAt+1:], history[stopAt+1:])
+		require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+		assertHistory(t, m, want)
+	})
 }
 
 func TestCustomTraceInvalidProduceMode(t *testing.T) {

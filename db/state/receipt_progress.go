@@ -17,7 +17,6 @@
 package state
 
 import (
-	"fmt"
 	"math"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -56,9 +55,9 @@ func ResetReceiptBackfill(tx kv.Putter, domain kv.Domain) error {
 	return saveReceiptBackfillProgress(tx, domain, 0, math.MaxUint64)
 }
 
-// BeginReceiptBackfill resumes after the last replayed transaction or the frozen
+// beginReceiptBackfill resumes after the last replayed transaction or the frozen
 // range, whichever is further ahead. A reserved file may still be under construction.
-func (at *AggregatorRoTx) BeginReceiptBackfill(tx kv.RwTx, domain kv.Domain, target uint64) (uint64, error) {
+func (at *AggregatorRoTx) beginReceiptBackfill(tx kv.RwTx, domain kv.Domain, target uint64) (uint64, error) {
 	d := at.d[domain]
 	s, _, err := readSnapshotStart(tx, d.d.ValuesTable)
 	if err != nil {
@@ -70,19 +69,6 @@ func (at *AggregatorRoTx) BeginReceiptBackfill(tx kv.RwTx, domain kv.Domain, tar
 	}
 	next = max(next, s.frozenEnd, d.files.EndTxNum())
 	return next, saveReceiptBackfillProgress(tx, domain, next, target)
-}
-
-// AdvanceReceiptBackfill returns the first transaction this domain still needs.
-// The caller replays the batch and commits its receipts in this same transaction.
-func AdvanceReceiptBackfill(tx kv.RwTx, domain kv.Domain, from, end uint64) (uint64, error) {
-	next, target, found, err := ReceiptBackfillProgress(tx, domain)
-	if err != nil {
-		return 0, err
-	}
-	if !found || from > next {
-		return 0, fmt.Errorf("%s backfill starts at transaction %d, expected %d", domain, from, next)
-	}
-	return next, saveReceiptBackfillProgress(tx, domain, max(next, end), target)
 }
 
 // RecordReceiptExecution joins consecutive execution batches, including batches

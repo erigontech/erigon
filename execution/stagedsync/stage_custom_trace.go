@@ -164,66 +164,36 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	// re-executes from
 	defer unalignProduced(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce)()
 
-	// 1. Require stage_exec > 0: means don't need handle "half-block execution case here"
-	// 2. Require stage_exec > 0: means has enough state-history
-	var startBlock, endBlock, targetTxNum uint64
-	if err := cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) (err error) {
-		endBlock, err = stages.GetStageProgress(tx, stages.Execution)
-		if err != nil {
+	defer cfg.ExecArgs.BlockReader.Snapshots().(*blocksnapshots.RoSnapshots).MadvNormal().DisableReadAhead()
+	prune := func() error {
+		return cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+			_, err := tx.PruneSmallBatches(ctx, 10*time.Hour)
 			return err
-		}
-		if endBlock == 0 {
-			return errors.New("stage_exec progress is 0. please run `integration stage_exec --batchSize=1m` for couple minutes")
-		}
-
-		last, err := txNumsReader.Max(ctx, tx, endBlock)
-		if err != nil {
-			return err
-		}
-		targetTxNum = last + 1
-		fromTxNum := progressOfIndexes(tx, cfg.Produce)
-		for _, domain := range cfg.Produce.receiptDomains() {
-			next, err := dbstate.AggTx(tx).BeginReceiptBackfill(tx, domain, targetTxNum)
-			if err != nil {
-				return err
-			}
-			fromTxNum = min(fromTxNum, next)
-		}
-		if fromTxNum >= targetTxNum {
-			startBlock = endBlock + 1
-			return nil
-		}
-		var ok bool
-		startBlock, ok, err = txNumsReader.FindBlockNum(ctx, tx, fromTxNum)
-		if err != nil {
-			return fmt.Errorf("getting last executed block: %w", err)
-		}
-		if !ok {
-			return fmt.Errorf("no block contains the next backfill transaction %d", fromTxNum)
-		}
-		return nil
-	}); err != nil {
+		})
+	}
+	if err := prune(); err != nil {
 		return err
 	}
-
-	defer cfg.ExecArgs.BlockReader.Snapshots().(*blocksnapshots.RoSnapshots).MadvNormal().DisableReadAhead()
-	//defer tx.(dbstate.HasAggTx).AggTx().(*dbstate.AggregatorRoTx).MadvNormal().DisableReadAhead()
-
-	log.Info("SpawnCustomTrace", "startBlock", startBlock, "endBlock", endBlock)
-	if startBlock > endBlock {
-		// The last replay batch commits its checkpoint before publishing its files.
-		// A retry may still have whole steps to build after replay has finished.
-		if err := buildCustomTraceFiles(ctx, cfg, targetTxNum); err != nil {
+	target := uint64(math.MaxUint64)
+	for indexCursor := uint64(0); ; {
+		batch, err := customTraceBatchProduce(ctx, cfg, indexCursor, target, logger)
+		if err != nil {
 			return err
 		}
-	}
-	batchSize := uint64(50_000)
-	for startBlock <= endBlock {
-		to := min(endBlock+1, startBlock+batchSize)
-		if err := customTraceBatchProduce(ctx, cfg, startBlock, to, "custom_trace", logger); err != nil {
+		// Publication can still be pending when the last replay transaction already committed.
+		if err := buildCustomTraceFiles(ctx, cfg, batch.end); err != nil {
 			return err
 		}
-		startBlock = to
+		if batch.from < batch.end {
+			if err := prune(); err != nil {
+				return err
+			}
+		}
+		if batch.end == batch.target {
+			break
+		}
+		target = min(target, batch.target)
+		indexCursor = batch.end
 	}
 
 	logEvery := time.NewTicker(20 * time.Second)
@@ -269,55 +239,114 @@ Loop:
 	return nil
 }
 
-// stage_custom_trace input range is block based, and not txNum based.
-// it doesn't need to account for "half-block execution" case, because it
-// must have some stage_exec progress, which means it resumes from full blocks.
-// also, it appends/puts to db blockResults and not "txResult".
-func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, fromBlock, toBlock uint64, logPrefix string, logger log.Logger) error {
-	if err := cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-		if _, err := tx.PruneSmallBatches(ctx, 10*time.Hour); err != nil {
+type customTraceRange struct {
+	from, end, target  uint64 // transaction numbers, end and target exclusive
+	fromBlock, toBlock uint64 // whole blocks passed to map-reduce, toBlock exclusive
+	indexFrom          uint64
+	receipts           *dbstate.ReceiptBackfill
+}
+
+// Choose the range in the transaction that will replace it. In particular, only
+// the current execution tip can end the last batch inside a step.
+func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.TemporalRwTx, indexCursor, requestedEnd uint64) (b customTraceRange, err error) {
+	head, err := stages.GetStageProgress(tx, stages.Execution)
+	if err != nil {
+		return b, err
+	}
+	if head == 0 {
+		return b, errors.New("stage_exec progress is 0. please run `integration stage_exec --batchSize=1m` for couple minutes")
+	}
+	reader := cfg.ExecArgs.BlockReader.TxnumReader()
+	last, err := reader.Max(ctx, tx, head)
+	if err != nil {
+		return b, err
+	}
+	executionEnd := last + 1
+	b.target = min(requestedEnd, executionEnd)
+	domains := cfg.Produce.receiptDomains()
+	size := cfg.db.StepSize()
+	// Keep the original target if execution advances. Finish its partial step
+	// so replacing that step also accounts for any newer live receipts in it.
+	if rem := b.target % size; len(domains) > 0 && rem != 0 {
+		b.target += min(size-rem, executionEnd-b.target)
+	}
+	b.receipts, err = dbstate.BeginReceiptBackfill(tx, domains, b.target)
+	if err != nil {
+		return b, err
+	}
+	b.indexFrom = indexCursor
+	b.from = min(b.receipts.FirstTxNum(), max(indexCursor, progressOfIndexes(tx, cfg.Produce)))
+	if b.from >= b.target {
+		b.end = b.target
+		return b, nil
+	}
+	blockAt := func(n uint64) (uint64, error) {
+		block, ok, err := reader.FindBlockNum(ctx, tx, n)
+		if err == nil && !ok {
+			return 0, fmt.Errorf("no block contains backfill transaction %d", n)
+		}
+		return block, err
+	}
+	b.fromBlock, err = blockAt(b.from)
+	if err != nil {
+		return b, err
+	}
+	if b.receipts.FirstTxNum() < b.target {
+		b.end = b.from + min(size-b.from%size, b.target-b.from)
+	} else {
+		lastBlock := min(head, b.fromBlock+50_000-1)
+		last, err := reader.Max(ctx, tx, lastBlock)
+		if err != nil {
+			return b, err
+		}
+		b.end = min(last+1, b.target)
+	}
+	lastBlock, err := blockAt(b.end - 1)
+	if err != nil {
+		return b, err
+	}
+	b.toBlock = lastBlock + 1
+	return b, b.receipts.Replace(ctx, b.end, executionEnd)
+}
+
+func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCursor, requestedEnd uint64, logger log.Logger) (b customTraceRange, err error) {
+	tx, err := cfg.db.BeginTemporalRw(ctx)
+	if err != nil {
+		return b, err
+	}
+	defer tx.Rollback()
+	b, err = cfg.prepareCustomTraceRange(ctx, tx, indexCursor, requestedEnd)
+	if err != nil {
+		return b, err
+	}
+	if b.from == b.end {
+		return b, tx.Commit()
+	}
+
+	doms, err := newCustomTraceSharedDomains(ctx, cfg.db, tx, logger)
+	if err != nil {
+		return b, err
+	}
+	defer doms.Close()
+	if err := customTraceBatch(ctx, cfg.Produce, cfg.ExecArgs, tx, doms, b, logger); err != nil {
+		return b, err
+	}
+	return b, doms.Commit(ctx, tx, func(kv.RwTx) error {
+		if err := b.receipts.Finish(ctx); err != nil {
 			return err
+		}
+		if dbg.AssertEnabled && b.receipts.Contains(kv.ReceiptDomain, b.end-1) {
+			last, err := cfg.ExecArgs.BlockReader.TxnumReader().Max(ctx, tx, b.toBlock-1)
+			if err != nil {
+				return err
+			}
+			to := b.toBlock
+			if last >= b.end {
+				to-- // The next batch completes this block.
+			}
+			return integrity.ReceiptsNoDupsRangeTx(ctx, b.fromBlock, to, tx, cfg.ExecArgs.BlockReader, true)
 		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	var endTxNum uint64
-	{
-		tx, err := cfg.db.BeginTemporalRw(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-
-		doms, err := newCustomTraceSharedDomains(ctx, cfg.db, tx, logger)
-		if err != nil {
-			return err
-		}
-		defer doms.Close()
-
-		endTxNum, err = customTraceBatch(ctx, cfg.Produce, cfg.ExecArgs, tx, doms, fromBlock, toBlock, logPrefix, logger)
-		if err != nil {
-			return err
-		}
-
-		if err := doms.Commit(ctx, tx, func(tx kv.RwTx) error {
-			if cfg.Produce.ReceiptDomain {
-				return AssertReceipts(ctx, cfg.ExecArgs, cfg.db, fromBlock, toBlock)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-
-	}
-
-	if err := buildCustomTraceFiles(ctx, cfg, endTxNum); err != nil {
-		return err
-	}
-	return cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-		_, err := tx.PruneSmallBatches(ctx, 10*time.Hour)
-		return err
 	})
 }
 
@@ -343,7 +372,7 @@ func AssertReceipts(ctx context.Context, cfg *exec.ExecArgs, db kv.TemporalRoDB,
 	return integrity.ReceiptsNoDupsRange(ctx, fromBlock, toBlock, db, cfg.BlockReader, true)
 }
 
-func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, fromBlock, toBlock uint64, logPrefix string, logger log.Logger) (uint64, error) {
+func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, batch customTraceRange, logger log.Logger) error {
 	const logPeriod = 5 * time.Second
 	logEvery := time.NewTicker(logPeriod)
 	defer logEvery.Stop()
@@ -352,39 +381,26 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 	// The reduce side runs on a single goroutine, so one writer serves the whole batch.
 	var receipts rawtemporaldb.ReceiptWriter
 
-	txNumsReader := cfg.BlockReader.TxnumReader()
-	fromTxNum, err := txNumsReader.Min(ctx, tx, fromBlock)
-	if err != nil {
-		return 0, err
-	}
-	last, err := txNumsReader.Max(ctx, tx, toBlock-1)
-	if err != nil {
-		return 0, err
-	}
-	endTxNum := last + 1
-	var resume [kv.DomainLen]uint64
-	for _, domain := range produce.receiptDomains() {
-		resume[domain], err = dbstate.AdvanceReceiptBackfill(tx, domain, fromTxNum, endTxNum)
-		if err != nil {
-			return 0, err
-		}
-	}
-	prevTxNumLog := fromTxNum
-
-	if err := exec.CustomTraceMapReduce(ctx, fromBlock, toBlock, exec.TraceConsumerFunc(
-		func(blockResult *exec.BlockResult, result *exec.TxResult, tx kv.TemporalTx) error {
+	var putter kv.TemporalPutDel
+	var prevTxNumLog uint64
+	return exec.CustomTraceMapReduce(ctx, batch.fromBlock, batch.toBlock, exec.TraceConsumerFunc(
+		func(blockResult *exec.BlockResult, result *exec.TxResult, readTx kv.TemporalTx) error {
 			if result.Err != nil {
 				return result.Err
 			}
 
 			txTask := result.Task.(*exec.TxTask)
+			if txTask.TxNum >= batch.end {
+				return nil
+			}
 			if txTask.Tx() != nil {
 				cumulativeBlobGasUsedInBlock += txTask.Tx().GetBlobGas()
 			}
 
-			putter := doms.AsPutDel(tx)
-
-			if produce.ReceiptDomain && txTask.TxNum >= resume[kv.ReceiptDomain] {
+			if putter == nil {
+				putter = doms.AsPutDel(batch.receipts.Reader(readTx))
+			}
+			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) {
 				var logIndexAfterTx uint32
 				var cumGasUsed uint64
 
@@ -406,7 +422,7 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				cumulativeBlobGasUsedInBlock = 0
 			}
 
-			if produce.RCacheDomain && txTask.TxNum >= resume[kv.RCacheDomain] {
+			if batch.receipts.Contains(kv.RCacheDomain, txTask.TxNum) {
 				var receipt *types.Receipt
 				if !txTask.IsBlockEnd() {
 					receipt = result.Receipt
@@ -416,6 +432,9 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				}
 			}
 
+			if txTask.TxNum < batch.indexFrom {
+				return nil
+			}
 			if produce.LogAddr {
 				for _, lg := range result.Logs {
 					if err := doms.IndexAdd(kv.LogAddrIdx, lg.Address[:], txTask.TxNum); err != nil {
@@ -454,18 +473,14 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				if prevTxNumLog > 0 {
 					alloc, sys := dbg.MemUsage()
 					txsPerSec := (txTask.TxNum - prevTxNumLog) / uint64(logPeriod.Seconds())
-					log.Info(fmt.Sprintf("[%s] Scanned", logPrefix), "block", common.PrettyExact(txTask.BlockNumber()), "tx/s", common.PrettyCounter(txsPerSec), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
+					log.Info("[custom_trace] Scanned", "block", common.PrettyExact(txTask.BlockNumber()), "tx/s", common.PrettyCounter(txsPerSec), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 				}
 				prevTxNumLog = txTask.TxNum
 			default:
 			}
 			return nil
 		},
-	), tx, cfg, logger); err != nil {
-		return 0, err
-	}
-
-	return endTxNum, nil
+	), tx, cfg, logger)
 }
 
 func progressOfIndexes(tx kv.TemporalTx, produce Produce) uint64 {
