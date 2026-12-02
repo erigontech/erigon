@@ -2680,6 +2680,13 @@ func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
 			require.True(t, matched)
 			require.Equal(t, tc.wantOptimistic, optimistic)
 
+			f.unrealizedJustifications.Store(root, v.justified)
+			f.invalidateCachedHead()
+			viableHead, _, optimistic, err := f.GetHeadNodeWithOptimism()
+			require.NoError(t, err)
+			require.Equal(t, head, viableHead)
+			require.False(t, optimistic, "the same EMPTY node is now viable without a fallback")
+
 			healthyChild := common.Hash{3}
 			v.add(healthyChild, root, 66, false, true)
 			f.invalidateCachedHead()
@@ -2941,6 +2948,28 @@ func TestSelectedNodeOptimismDropsSelectionClearedDuringLookup(t *testing.T) {
 
 	_, matched := store.SelectedNodeOptimism(head)
 	require.False(t, matched)
+}
+
+func TestSelectedNodeOptimismKeepsVerifiedHeadAcrossCachedRead(t *testing.T) {
+	store, graph := newHeadSnapshotTestStore()
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
+	require.False(t, store.IsNodeOptimistic(head))
+
+	graph.onGetBlock = func() {
+		graph.onGetBlock = nil
+		cached, _, err := store.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, head, cached)
+		// Block import takes the lock after the cached read and before the selection is checked again.
+		require.True(t, store.mu.TryLock())
+		t.Cleanup(store.mu.Unlock)
+	}
+
+	isOptimistic, matched := store.SelectedNodeOptimism(head)
+	require.True(t, matched, "the cached read left the verified head selected")
+	require.False(t, isOptimistic)
 }
 
 func TestGetHeadNodeWithOptimismKeepsSelectionLockedDuringPayloadRead(t *testing.T) {

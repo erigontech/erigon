@@ -660,7 +660,13 @@ func (f *ForkChoiceStore) headCheckpointToWarmLocked(slot, storeTimeMs uint64) (
 func (f *ForkChoiceStore) publishSelectedHead(optimistic *bool) ForkChoiceNode {
 	head := f.fallbackHead
 	if head == nil {
-		head = &publishedHead{ForkChoiceNode: ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}}
+		node := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
+		// SelectedNodeOptimism compares pointers across a payload lookup. Reuse the
+		// pointer until the selection changes or a payload verdict clears it.
+		head = f.selectedHead.Load()
+		if head == nil || head.fallback || head.ForkChoiceNode != node {
+			head = &publishedHead{ForkChoiceNode: node}
+		}
 	}
 	if optimistic != nil {
 		*optimistic = f.isPublishedHeadOptimistic(head)
