@@ -1,6 +1,7 @@
 package stagedsync
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -68,20 +69,22 @@ func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
 		isForkValidation bool
 		want             log.Lvl
 	}{{true, log.LvlTrace}, {false, log.LvlDebug}} {
-		rec := &levelRecorder{}
-		log.Root().SetHandler(rec)
-		doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
-		require.NoError(t, err)
-		defer doms.Close()
-		doms.BindStateCache(cache.NewDefaultStateCache())
-		pe := &parallelExecutor{txExecutor: txExecutor{
-			rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
-			progress: NewProgress(0, 0, 0, "test", quiet), isForkValidation: tc.isForkValidation,
-			taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
-		}}
+		t.Run(fmt.Sprint("isForkValidation=", tc.isForkValidation), func(t *testing.T) {
+			rec := &levelRecorder{}
+			log.Root().SetHandler(rec)
+			doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
+			require.NoError(t, err)
+			defer doms.Close()
+			doms.BindStateCache(cache.NewDefaultStateCache())
+			pe := &parallelExecutor{txExecutor: txExecutor{
+				rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
+				progress: NewProgress(0, 0, 0, "test", quiet), isForkValidation: tc.isForkValidation,
+				taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
+			}}
 
-		pe.LogExecution()
+			pe.LogExecution()
 
-		require.Equal(t, []log.Lvl{tc.want, tc.want, tc.want}, rec.levelsOf(" stats"), "isForkValidation=%v", tc.isForkValidation)
+			require.Equal(t, []log.Lvl{tc.want, tc.want, tc.want}, rec.levelsOf(" stats"))
+		})
 	}
 }

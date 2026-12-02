@@ -530,28 +530,30 @@ func TestSendersRecoveryDoneIsTraceDuringForkValidation(t *testing.T) {
 		mode stages.Mode
 		want log.Lvl
 	}{{stages.ModeForkValidation, log.LvlTrace}, {stages.ModeApplyingBlocks, log.LvlDebug}} {
-		m := execmoduletester.New(t)
-		tx, err := m.DB.BeginRw(m.Ctx)
-		require.NoError(t, err)
-		defer tx.Rollback()
-		key, err := crypto.GenerateKey()
-		require.NoError(t, err)
-		writeSignedBlock(t, tx, &types.Header{Number: *common.Num1}, key)
-		records := make(chan *log.Record, 64)
-		logger := log.New()
-		logger.SetHandler(log.ChannelHandler(records))
-		stageSync := stagedsync.New(ethconfig.Defaults.Sync, []*stagedsync.Stage{{ID: stages.Senders}}, nil, nil, logger, tc.mode)
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			m := execmoduletester.New(t)
+			tx, err := m.DB.BeginRw(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			writeSignedBlock(t, tx, &types.Header{Number: *common.Num1}, key)
+			records := make(chan *log.Record, 64)
+			logger := log.New()
+			logger.SetHandler(log.ChannelHandler(records))
+			stageSync := stagedsync.New(ethconfig.Defaults.Sync, []*stagedsync.Stage{{ID: stages.Senders}}, nil, nil, logger, tc.mode)
 
-		cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, exec.NewBlockReadAheader())
-		require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{State: stageSync, ID: stages.Senders}, nil, tx, 1, m.Ctx, logger))
+			cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, exec.NewBlockReadAheader())
+			require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{State: stageSync, ID: stages.Senders}, nil, tx, 1, m.Ctx, logger))
 
-		close(records)
-		var lvls []log.Lvl
-		for r := range records {
-			if strings.Contains(r.Msg, "Recovery done") {
-				lvls = append(lvls, r.Lvl)
+			close(records)
+			var lvls []log.Lvl
+			for r := range records {
+				if strings.Contains(r.Msg, "Recovery done") {
+					lvls = append(lvls, r.Lvl)
+				}
 			}
-		}
-		require.Equal(t, []log.Lvl{tc.want}, lvls, "mode=%v", tc.mode)
+			require.Equal(t, []log.Lvl{tc.want}, lvls)
+		})
 	}
 }
