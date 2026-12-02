@@ -496,21 +496,6 @@ func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, bea
 	return nil
 }
 
-// finalizedStateSaveRetryDelay is how long the DownloadHistoricalBlocks stage waits before it runs again
-// after a failed finalized-state save.
-const finalizedStateSaveRetryDelay = time.Second
-
-// saveFinalizedStateOrWait saves the finalized state for the DownloadHistoricalBlocks stage. The stage graph
-// runs the stage again right after an error, so a save that keeps failing (for example a full disk) waits
-// first, instead of retrying in a tight loop. The wait ends early if ctx is canceled.
-func saveFinalizedStateOrWait(ctx context.Context, fc forkchoice.ForkChoiceStorageReader, beaconCfg *clparams.BeaconChainConfig, dirs datadir.Dirs, headSlot uint64, savedRoot *common.Hash) error {
-	err := saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, headSlot, savedRoot)
-	if err != nil {
-		_ = common.Sleep(ctx, finalizedStateSaveRetryDelay)
-	}
-	return err
-}
-
 // postForkchoiceOperations performs the post fork choice operations such as updating the head state, producing and caching attestation data,
 // these sets of operations can take as long as they need to run, as by-now we are already synced.
 func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot uint64, headRoot common.Hash) error {

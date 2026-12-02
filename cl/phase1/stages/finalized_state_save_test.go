@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/spf13/afero"
 )
@@ -368,33 +369,33 @@ func TestSaveFinalizedStateReadsFinalizedRootOnce(t *testing.T) {
 
 // A finalized-state save that keeps failing (a full disk, say) must not make the stage graph re-run
 // DownloadHistoricalBlocks in a tight loop: the stage waits before it returns the error.
-func TestSaveFinalizedStateOrWaitWaitsAfterWriteError(t *testing.T) {
+func TestDownloadHistoricalBlocksWaitsAfterSaveError(t *testing.T) {
 	_, st, _ := tests.GetPhase0Random()
 	beaconCfg := &clparams.MainnetBeaconConfig
-	finalizedRoot := common.Hash{0xfa}
-	fc := mock_services.NewForkChoiceStorageMock(t)
-	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3, Root: finalizedRoot}
-	fc.StateAtBlockRootVal[finalizedRoot] = st
-	dirs := datadir.New(t.TempDir())
-	var savedRoot common.Hash
-
-	require.NoError(t, dir.RemoveAll(dirs.CaplinLatest))
-	require.NoError(t, os.WriteFile(dirs.CaplinLatest, nil, 0o644))
+	headState, err := st.Copy()
+	require.NoError(t, err)
+	require.NoError(t, headState.SetSlot(0))
+	cfg := &Cfg{
+		beaconCfg:  beaconCfg,
+		state:      headState,
+		forkChoice: newAnchorForkChoiceStore(t, beaconCfg, st, nil),
+		dirs:       datadir.New(t.TempDir()),
+	}
+	require.NoError(t, dir.RemoveAll(cfg.dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(cfg.dirs.CaplinLatest, nil, 0o644))
+	action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
 
 	start := time.Now()
-	require.Error(t, saveFinalizedStateOrWait(t.Context(), fc, beaconCfg, dirs, 0, &savedRoot))
-	require.GreaterOrEqual(t, time.Since(start), finalizedStateSaveRetryDelay, "a failed finalized-state save must wait before the stage is retried")
+	err = action(t.Context(), log.New(), cfg, Args{})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.GreaterOrEqual(t, time.Since(start), time.Second, "a failed finalized-state save must wait before the stage is retried")
 
-	// A canceled context cuts the wait short.
+	// A canceled context cuts the wait short and is reported, so shutdown doesn't log it as a stage failure.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	start = time.Now()
-	require.Error(t, saveFinalizedStateOrWait(ctx, fc, beaconCfg, dirs, 0, &savedRoot))
-	require.Less(t, time.Since(start), finalizedStateSaveRetryDelay)
-
-	// A save that works does not wait.
-	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
-	start = time.Now()
-	require.NoError(t, saveFinalizedStateOrWait(t.Context(), fc, beaconCfg, dirs, 0, &savedRoot))
-	require.Less(t, time.Since(start), finalizedStateSaveRetryDelay)
+	err = action(ctx, log.New(), cfg, Args{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, time.Since(start), time.Second)
 }
