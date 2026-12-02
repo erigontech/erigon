@@ -157,9 +157,8 @@ func coldOps() []fastOp {
 		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1"})
 	}
 	for n := range 5 {
-		// A zero-length LOG reads no memory at any offset.
 		ops = append(ops, fastOp{name: fmt.Sprintf("LOG%d", n), gas: "0", pop: n + 2, memorySize: "memoryLog", dynamicGas: fmt.Sprintf("makeGasLog(%d)", n),
-			allocated: "(stack.back(1).IsZero() || callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1)))",
+			allocated: "callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1))",
 			extraGas:  "params.LogGas + params.LogTopicGas*uint64(op-LOG0) + params.LogDataGas*stack.back(1).Uint64()",
 			index:     "int(op-LOG0)", minStack: "int(op-LOG0)+2"})
 	}
@@ -318,10 +317,6 @@ func callsOutOfLine(s ast.Node) (found bool) {
 	ast.Inspect(s, func(n ast.Node) bool {
 		if c, ok := n.(*ast.CallExpr); ok {
 			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && (slices.Contains(outOfLine, sel.Sel.Name) || sel.Sel.Name == "Set" && isMemory(sel.X)) {
-				found = true
-			}
-			// append may grow the slice through runtime.growslice.
-			if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "append" {
 				found = true
 			}
 		}

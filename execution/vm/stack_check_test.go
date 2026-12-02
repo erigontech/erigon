@@ -546,14 +546,14 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	require.ErrorIs(t, err, errJumpTable)
 }
 
-// TestRunTakesLogFastPath fails when a LOG of allocated memory, or of none,
-// falls back to the jump table.
+// TestRunTakesLogFastPath fails when a LOG of allocated memory falls back to
+// the jump table.
 func TestRunTakesLogFastPath(t *testing.T) {
 	t.Parallel()
 	errJumpTable := errors.New("jump table LOG")
 	for _, code := range [][]byte{
 		{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 1, byte(PUSH1), 31, byte(PUSH1), 0, byte(LOG1)},
-		{byte(PUSH1), 0, byte(PUSH2), 0xff, 0xff, byte(LOG0)},
+		{byte(PUSH0), byte(PUSH0), byte(LOG0)},
 	} {
 		ibs := state.New(state.NewNoopReader())
 		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
