@@ -19,6 +19,7 @@ package service
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -36,6 +37,9 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
+
+// unsupportedBlocksByRangeProtocol is a protocol ID that the remote peer does not support.
+const unsupportedBlocksByRangeProtocol = communication.ProtocolPrefix + communication.BeaconBlocksByRangeTopic + "/9" + communication.EncodingProtocol
 
 // overCapRequest sends one request whose remote peer answers with response, and returns the banned peers, the remote
 // peer and the request error. The stub backend's MaxPeerCount is 1.
@@ -65,43 +69,63 @@ func overCapRequest(t *testing.T, requestTopic string, response []byte, maxRespo
 	return banned, remote.ID(), err
 }
 
+// errorResponse returns an error response whose length prefix says declaredLength and whose snappy frame holds
+// messageLength random bytes.
+func errorResponse(t *testing.T, declaredLength, messageLength int) []byte {
+	t.Helper()
+	var body bytes.Buffer
+	body.WriteByte(byte(httpreqresp.ResponseCodeServerError))
+	body.Write(binary.AppendUvarint(nil, uint64(declaredLength)))
+	w := snappy.NewBufferedWriter(&body)
+	message := make([]byte, messageLength)
+	_, _ = rand.Read(message)
+	_, err := w.Write(message)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return body.Bytes()
+}
+
 // The cap of a request bounds its valid responses, so a longer response bans the peer, below the peer limit and at
 // it, where a duplicate loss must not excuse it.
 func TestOverCapResponseBansThePeer(t *testing.T) {
 	const maxResponseBytes = 100
 	tooLong := append([]byte{byte(httpreqresp.ResponseCodeSuccess)}, make([]byte, 2*maxResponseBytes)...)
-	// A malformed error message (its length prefix says 10) whose random snappy frame is longer than the synthetic
-	// cap. A valid error message has at most 256 bytes and cannot reach a real cap.
-	var errorBody bytes.Buffer
-	errorBody.WriteByte(byte(httpreqresp.ResponseCodeServerError))
-	errorBody.WriteByte(10)
-	w := snappy.NewBufferedWriter(&errorBody)
-	message := make([]byte, 2*maxResponseBytes)
-	_, _ = rand.Read(message)
-	_, err := w.Write(message)
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
+	// An error response counts only against a cap that fits every valid error message. This one is malformed: its
+	// length prefix says 10, and its random snappy frame is longer than the cap.
+	errorCap := httpreqresp.MaxErrorResponseBytes
+	tooLongError := errorResponse(t, 10, int(2*errorCap))
 
 	topic := communication.BeaconBlocksByRangeProtocolV2
 	for name, tc := range map[string]struct {
-		topic    string
-		response []byte
-		active   int
+		topic            string
+		response         []byte
+		maxResponseBytes uint64
+		active           int
 	}{
-		"success below the peer limit":                    {topic: topic, response: tooLong},
-		"error below the peer limit":                      {topic: topic, response: errorBody.Bytes()},
-		"success at the peer limit with a duplicate loss": {topic: topic, response: tooLong, active: 1},
-		"request offering several protocols":              {topic: topic + "," + communication.BeaconBlocksByRangeProtocolV1, response: tooLong},
+		"success below the peer limit":                    {topic: topic, response: tooLong, maxResponseBytes: maxResponseBytes},
+		"error below the peer limit":                      {topic: topic, response: tooLongError, maxResponseBytes: errorCap},
+		"success at the peer limit with a duplicate loss": {topic: topic, response: tooLong, maxResponseBytes: maxResponseBytes, active: 1},
+		// The remote peer supports only the second protocol, and an unknown protocol would not ban.
+		"request offering several protocols": {topic: unsupportedBlocksByRangeProtocol + "," + topic, response: tooLong, maxResponseBytes: maxResponseBytes},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lost := &atomic.Bool{}
 			lost.Store(true)
-			banned, remote, err := overCapRequest(t, tc.topic, tc.response, maxResponseBytes, tc.active, lost)
+			banned, remote, err := overCapRequest(t, tc.topic, tc.response, tc.maxResponseBytes, tc.active, lost)
 			require.ErrorIs(t, err, httpreqresp.ErrResponseTooLarge)
 			require.Equal(t, []peer.ID{remote}, banned)
 			require.True(t, lost.Load(), "a ban does not use up the duplicate loss")
 		})
 	}
+}
+
+// A valid error message can be longer than a small caller budget, so such a budget does not bound valid error
+// responses and does not ban the peer.
+func TestValidErrorMessageOverASmallBudgetDoesNotBanThePeer(t *testing.T) {
+	const maxErrorMessage = 256
+	banned, _, err := overCapRequest(t, communication.BeaconBlocksByRangeProtocolV2, errorResponse(t, maxErrorMessage, maxErrorMessage), 100, 0, nil)
+	require.ErrorIs(t, err, httpreqresp.ErrResponseTooLarge)
+	require.Empty(t, banned)
 }
 
 // A multi-chunk request without a budget gets the single-object cap, which does not bound its valid responses, so

@@ -144,14 +144,7 @@ func NewSentinelServer(ctx context.Context, sentinel *sentinel.Sentinel, logger 
 // dropPeer disconnects pid and forgets it, so the same failing peer is not
 // picked again for the next request.
 func (s *SentinelServer) dropPeer(pid peer.ID) {
-	s.sentinel.Host().Peerstore().RemovePeer(pid)
-	s.closePeer(pid)
-}
-
-func (s *SentinelServer) closePeer(pid peer.ID) {
-	if err := s.sentinel.Host().Network().ClosePeer(pid); err != nil {
-		s.logger.Trace("[sentinel] failed to close peer", "peer", pid, "err", err)
-	}
+	s.sentinel.DropPeer(pid)
 }
 
 func (s *SentinelServer) BanPeer(ctx context.Context, p *sentinelproto.Peer) (*sentinelproto.EmptyMessage, error) {
@@ -233,6 +226,13 @@ func capBoundsValidResponses(negotiatedTopic string, maxResponseBytes uint64) bo
 	return false
 }
 
+// capBoundsValidErrorResponses reports whether the response cap bounds all valid responses and also fits every valid
+// error message, which can be longer than a small caller budget.
+func capBoundsValidErrorResponses(negotiatedTopic string, maxResponseBytes uint64) bool {
+	return capBoundsValidResponses(negotiatedTopic, maxResponseBytes) &&
+		httpreqresp.MaxResponseBodySize(negotiatedTopic, maxResponseBytes) >= httpreqresp.MaxErrorResponseBytes
+}
+
 func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sentinelproto.RequestData) (*sentinelproto.ResponseData, error) {
 	protocolID, _, _ := strings.Cut(req.Topic, ",")
 	requestType := strings.TrimSpace(protocolID)
@@ -308,7 +308,7 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			s.dropFailedRead(pid, err, capBoundsValidResponses(resp.Header.Get("REQRESP-TOPIC"), req.MaxResponseBytes))
+			s.dropFailedRead(pid, err, capBoundsValidErrorResponses(resp.Header.Get("REQRESP-TOPIC"), req.MaxResponseBytes))
 			return nil, err
 		}
 		peerErr := &PeerResponseError{
