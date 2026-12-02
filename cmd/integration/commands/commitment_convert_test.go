@@ -41,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state"
-	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	chaincfg "github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -130,14 +129,18 @@ func TestOpenDBSelectsV3OnLegacyChaindataWithoutCommitmentFiles(t *testing.T) {
 	openSnapshotOnce = sync.Once{}
 
 	opened, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, log.New())
-	require.NoError(t, err)
-	t.Cleanup(opened.Close)
+	if err == nil {
+		opened.Close()
+	}
 	require.True(t, statecfg.ExperimentalCommitmentV3, "commitment state in chaindata must not select the trie")
-	tx, err := opened.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	_, err = execctx.NewSharedDomains(t.Context(), tx, log.New())
-	require.ErrorContains(t, err, "commitment v3 is enabled, but the datadir holds legacy commitment")
+	require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: remove "+dirs.Chaindata+" to run with the commitment v3 trie, or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false)")
+
+	reset = true
+	t.Cleanup(func() { reset = false })
+	openSnapshotOnce = sync.Once{}
+	opened, err = openDB(t.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, log.New())
+	require.NoError(t, err, "stage_exec --reset must open the chaindata it clears")
+	opened.Close()
 }
 
 const commitmentRebuildGapPathEnv = "ERIGON_TEST_COMMITMENT_REBUILD_GAP_PATH"
@@ -548,7 +551,8 @@ func TestIntegrationOpensCommitmentFilesAtTheirVersions(t *testing.T) {
 		db.Close()
 		statecfg.SetCommitmentV3(true)
 
-		require.NoError(t, open(t, dirs))
+		require.ErrorContains(t, open(t, dirs), "holds legacy commitment state, but the commitment v3 trie is selected: remove "+dirs.Chaindata+" to run with the commitment v3 trie, or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false)")
+		require.NoError(t, state.MatchCommitmentSchemaToFiles(dirs))
 		require.ErrorContains(t, checkCommitmentTrieMatchesFiles(), "commitment v3 is enabled, but the datadir holds legacy commitment: convert it with `integration commitment convert --v3` first, or set ERIGON_COMMITMENT_V3=false to keep the legacy trie")
 	})
 
@@ -751,6 +755,8 @@ func TestResetExecClearsPendingExecReset(t *testing.T) {
 	require.NoError(t, commitmentRestore(t.Context(), log.New()))
 	require.ErrorContains(t, state.CheckExecResetDone(dirs), "stage_exec --reset")
 
+	reset = true
+	t.Cleanup(func() { reset = false })
 	openSnapshotOnce = sync.Once{}
 	opened, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, log.New())
 	require.NoError(t, err)

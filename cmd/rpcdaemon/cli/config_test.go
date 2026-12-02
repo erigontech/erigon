@@ -39,17 +39,45 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/rpc"
 )
+
+func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		v3      bool
+		key     []byte
+		wantErr string
+	}{
+		{"v3 on legacy state", true, commitment.KeyCommitmentState, "holds legacy commitment state, but the commitment v3 trie is selected"},
+		{"legacy on v3 state", false, commitment.KeyCommitmentV3State, "holds commitment v3 state, but the legacy commitment trie is selected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			dirs := datadir.New(t.TempDir())
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+			t.Cleanup(db.Close)
+			require.NoError(t, checkDbCompatibility(t.Context(), db, dirs))
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+			}))
+			require.ErrorContains(t, checkDbCompatibility(t.Context(), db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
+		})
+	}
+}
 
 func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "")

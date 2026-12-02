@@ -1022,29 +1022,29 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	return blockNum, txNum, bytes.Clone(state), nil
 }
 
-func CheckStateMatchesTrie(tx kv.TemporalTx, v3 bool) error {
-	key := KeyCommitmentState
-	if v3 {
-		key = commitment.KeyCommitmentV3State
+func OtherTrieStateError(holder, chaindata string, v3, selectOther bool) error {
+	held, selected, flag := "legacy commitment", "commitment v3", "--experimental.commitment-v3=false"
+	if !v3 {
+		held, selected, flag = "commitment v3", "legacy commitment", "--experimental.commitment-v3"
 	}
-	state, _, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
-	if err != nil || len(state) > 0 {
-		return err
+	msg := fmt.Sprintf("%s holds %s state, but the %s trie is selected: remove %s to run with the %s trie", holder, held, selected, chaindata, selected)
+	if selectOther {
+		msg += fmt.Sprintf(", or select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t)", held, flag, !v3)
 	}
-	return otherTrieStateErr(tx, v3)
+	return errors.New(msg)
 }
 
 func otherTrieStateErr(tx kv.TemporalTx, v3 bool) error {
-	otherKey, otherErr := commitment.KeyCommitmentV3State, "the datadir holds commitment v3 records: start erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true)"
+	otherKey := commitment.KeyCommitmentV3State
 	if v3 {
-		otherKey, otherErr = KeyCommitmentState, "commitment v3 is enabled, but the datadir holds legacy commitment: start erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false), or convert its legacy commitment files with `integration commitment convert --v3`"
+		otherKey = KeyCommitmentState
 	}
 	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
 	if err != nil {
 		return err
 	}
 	if len(other) > 0 {
-		return errors.New(otherErr)
+		return OtherTrieStateError("the datadir", "chaindata", v3, true)
 	}
 	return nil
 }

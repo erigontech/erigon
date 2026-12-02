@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/debug"
 	"github.com/erigontech/erigon/node/logging"
 )
@@ -174,6 +175,14 @@ func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger
 	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		rawDB.Close()
 		return nil, err
+	}
+	if !reset && !(commitmentRebuildOpen && !resume) {
+		chainDirs := dirs
+		chainDirs.Chaindata = chaindata
+		if err := dbstate.CheckChaindataTrie(ctx, rawDB, chainDirs); err != nil {
+			rawDB.Close()
+			return nil, err
+		}
 	}
 	if err := CheckSaltFilesExist(dirs); err != nil {
 		rawDB.Close()

@@ -86,7 +86,6 @@ import (
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/verify"
@@ -3156,7 +3155,10 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	blockWriter := blockio.NewBlockWriter()
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	res.Aggregator = openAgg(ctx, dirs, chainDB, logger, aggOpts...)
+	res.Aggregator, err = tryOpenAgg(ctx, dirs, chainDB, logger, aggOpts...)
+	if err != nil {
+		return
+	}
 	res.Aggregator.SetSnapshotBuildSema(blockSnapBuildSema)
 
 	res.TemporalDB, err = temporal.New(chainDB, res.Aggregator, res.BlockSnaps)
@@ -3491,11 +3493,6 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 		return err
 	}
 	defer clean()
-	if err := res.TemporalDB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		return commitmentdb.CheckStateMatchesTrie(tx, statecfg.ExperimentalCommitmentV3)
-	}); err != nil {
-		return err
-	}
 
 	//defer br.MadvNormal().DisableReadAhead()
 	//defer agg.MadvNormal().DisableReadAhead()
@@ -3733,6 +3730,10 @@ func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger 
 	}
 	agg, err := opts.Open(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+		agg.Close()
 		return nil, err
 	}
 	temporalDB, err := temporal.New(chainDB, agg, nil)

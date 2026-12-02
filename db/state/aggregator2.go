@@ -14,8 +14,11 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
 // AggOpts is an Aggregator builder and contains only runtime-changeable configs (which may vary between Erigon nodes)
@@ -248,6 +251,29 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 		return mixedCommitmentError(historyLegacy, domainV3, statecfg.MixedCommitmentAdvice)
 	}
 	return nil
+}
+
+func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
+	v3 := statecfg.ExperimentalCommitmentV3
+	otherKey := commitment.KeyCommitmentV3State
+	if v3 {
+		otherKey = commitment.KeyCommitmentState
+	}
+	var found bool
+	if err := db.View(ctx, func(tx kv.Tx) (err error) {
+		found, err = tx.Has(kv.TblCommitmentVals, otherKey)
+		return err
+	}); err != nil || !found {
+		return err
+	}
+	if err := CheckExecResetDone(d); err != nil {
+		return err
+	}
+	filesV3, filesFound, err := CommitmentV3OfFiles(d)
+	if err != nil {
+		return err
+	}
+	return commitmentdb.OtherTrieStateError("chaindata "+d.Chaindata, d.Chaindata, v3, !filesFound || filesV3 != v3)
 }
 
 func CommitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {

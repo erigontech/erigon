@@ -2431,20 +2431,15 @@ func decodeStoredState(t *testing.T, state []byte) (txNum, blockNum uint64, payl
 	return txNum, blockNum, bytes.Clone(state[16:])
 }
 
-func TestCheckStateMatchesTrie(t *testing.T) {
+func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		keys    [][]byte
-		v3      bool
+		key     []byte
+		openV3  bool
 		wantErr string
 	}{
-		{"empty under v3", nil, true, ""},
-		{"empty under legacy", nil, false, ""},
-		{"v3 rejects legacy state", [][]byte{commitmentdb.KeyCommitmentState}, true, "holds legacy commitment"},
-		{"legacy rejects v3 state", [][]byte{commitment.KeyCommitmentV3State}, false, "commitment v3 records"},
-		{"v3 accepts v3 state", [][]byte{commitment.KeyCommitmentV3State}, true, ""},
-		{"legacy accepts legacy state", [][]byte{commitmentdb.KeyCommitmentState}, false, ""},
-		{"v3 accepts both states", [][]byte{commitmentdb.KeyCommitmentState, commitment.KeyCommitmentV3State}, true, ""},
+		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "the datadir holds legacy commitment state, but the commitment v3 trie is selected: remove chaindata to run with the commitment v3 trie, or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false)"},
+		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "the datadir holds commitment v3 state, but the legacy commitment trie is selected: remove chaindata to run with the legacy commitment trie, or select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))
@@ -2456,20 +2451,11 @@ func TestCheckStateMatchesTrie(t *testing.T) {
 
 			sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
 			require.NoError(t, err)
-			for _, key := range tc.keys {
-				require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, key, make([]byte, 32), 1, nil))
-			}
+			require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, tc.key, make([]byte, 32), 1, nil))
 			require.NoError(t, sd.Flush(ctx, rwTx))
 			sd.Close()
 
-			err = commitmentdb.CheckStateMatchesTrie(rwTx, tc.v3)
-			if tc.wantErr == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorContains(t, err, tc.wantErr)
-
-			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			t.Cleanup(statecfg.SetCommitmentV3(tc.openV3))
 			_, err = execctx.NewSharedDomains(ctx, rwTx, log.New())
 			require.ErrorContains(t, err, tc.wantErr)
 		})
