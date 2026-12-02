@@ -356,12 +356,15 @@ func TestTypedReportsMalformedRangeByWholeTypeName(t *testing.T) {
 		{Name: "v1.1-beaconblocks.0-32.idx-backup", Hash: "registered-state-name-hyphenated-extension"},
 		{Name: "caplin/v1.1-future.0-18446744073709551616.idx-beaconblocks", Hash: "unknown-caplin-state-name-overflow"},
 		{Name: "v1.1-future.0-18446744073709551616.idx-beaconblocks", Hash: "unknown-state-name-overflow"},
+		{Name: "caplin/v1.1-future.0-32.idx-beaconblocks.seg", Hash: "unknown-caplin-state-name-with-extension"},
+		{Name: "caplin/v1.1-future.0-18446744073709551616.idx-beaconblocks.seg", Hash: "unknown-caplin-state-name-overflow-with-extension"},
+		{Name: "v1.1-future.0-18446744073709551616.idx-beaconblocks.seg", Hash: "unknown-state-name-overflow-with-extension"},
 		{Name: "v1.1-bad-000050-beaconblocks.seg-backup/", Hash: "unknown-trailing-slash"},
 		{Name: "v1.1-000000-000050-beaconblocks.seg-backup/", Hash: "unknown-trailing-slash-valid-range"},
 	}
 	kept, drops := Preverified{Items: items}.typed(snaptype.CaplinSnapshotTypes)
 	require.Empty(t, kept)
-	require.Equal(t, 10, drops.unreadable)
+	require.Equal(t, 13, drops.unreadable)
 	require.Equal(t, 6, drops.unparsable)
 	require.Equal(t, []string{
 		"v1.1-bad-000050-TRANSACTIONS-TO-BLOCK.idx",

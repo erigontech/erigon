@@ -169,10 +169,9 @@ func (d *typeFilterDrops) unregistered(name string, parsed snaptype.FileInfo) bo
 func registeredTypeToken(name, ext string) bool {
 	_, afterVersion, _ := strings.Cut(filepath.Base(name), "-")
 	afterVersion = strings.TrimSuffix(afterVersion, ext)
-	if stateType, _, ok := strings.Cut(afterVersion, "."); ok {
-		if _, registered := snaptype.ParseEnum(stateType); registered {
-			return true
-		}
+	if dot, dash := strings.IndexByte(afterVersion, '.'), strings.IndexByte(afterVersion, '-'); dot >= 0 && (dash < 0 || dot < dash) {
+		_, registered := snaptype.ParseEnum(afterVersion[:dot])
+		return registered
 	}
 	_, afterFrom, _ := strings.Cut(afterVersion, "-")
 	_, typeToken, _ := strings.Cut(afterFrom, "-")
