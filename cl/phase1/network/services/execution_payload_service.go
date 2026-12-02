@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -489,8 +490,8 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
-	if s.signerPendingFull(signer, uint64(envelope.EncodingSizeSSZ())) {
-		return false, fmt.Errorf("%w: too many pending envelopes from signer %+v", ErrIgnore, signer)
+	if err := s.signerPendingAdmit(signer, uint64(envelope.EncodingSizeSSZ())); err != nil {
+		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
 		return false, fmt.Errorf("%w: envelope for unknown block: %w", ErrIgnore, err)
@@ -516,13 +517,12 @@ func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.Execut
 			}
 			signer, pk = envelopeSigner{selfBuild: true, index: proposer}, validator.PublicKey()
 		} else {
-			builders := head.GetBuilders()
-			if builders == nil || envelope.BuilderIndex >= uint64(builders.Len()) {
-				return fmt.Errorf("builder index %d is not registered", envelope.BuilderIndex)
+			if !state.IsActiveBuilder(head, envelope.BuilderIndex) {
+				return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
 			}
-			signer, pk = envelopeSigner{index: envelope.BuilderIndex}, builders.Get(int(envelope.BuilderIndex)).Pubkey
+			signer, pk = envelopeSigner{index: envelope.BuilderIndex}, head.GetBuilders().Get(int(envelope.BuilderIndex)).Pubkey
 		}
-		domain, err = head.GetDomain(s.beaconCfg.DomainBeaconBuilder, state.GetEpochAtSlot(s.beaconCfg, slot))
+		domain, err = fork.ComputeDomainAtEpoch(s.beaconCfg, s.beaconCfg.DomainBeaconBuilder, state.GetEpochAtSlot(s.beaconCfg, slot), head.GenesisValidatorsRoot())
 		return err
 	})
 	return signer, pk, domain, err
@@ -535,14 +535,28 @@ type signerPending struct {
 	bytes   uint64
 }
 
-func (p signerPending) full(addBytes uint64) bool {
-	return p.entries >= maxPendingEnvelopesPerSigner || addBytes > maxPendingEnvelopeBytesPerSigner || p.bytes > maxPendingEnvelopeBytesPerSigner-addBytes
+var (
+	errSignerEntryCap  = errors.New("pending envelope entry cap of the signer reached")
+	errSignerByteLimit = errors.New("pending envelope byte limit of the signer reached")
+)
+
+func (p signerPending) admit(addBytes uint64) error {
+	if p.entries >= maxPendingEnvelopesPerSigner {
+		return errSignerEntryCap
+	}
+	if addBytes > maxPendingEnvelopeBytesPerSigner || p.bytes > maxPendingEnvelopeBytesPerSigner-addBytes {
+		return errSignerByteLimit
+	}
+	return nil
 }
 
-func (s *executionPayloadService) signerPendingFull(signer envelopeSigner, addBytes uint64) bool {
+func (s *executionPayloadService) signerPendingAdmit(signer envelopeSigner, addBytes uint64) error {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	return s.pendingBySigner[signer].full(addBytes)
+	if err := s.pendingBySigner[signer].admit(addBytes); err != nil {
+		return fmt.Errorf("%w: signer %+v", err, signer)
+	}
+	return nil
 }
 
 func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, holdPreparation bool) (bool, error) {
@@ -565,8 +579,10 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 	if _, loaded := s.pending.jobs.Load(key); loaded {
 		return false, nil
 	}
-	if signer != nil && s.pendingBySigner[*signer].full(ownedBytes64) {
-		return false, fmt.Errorf("pending envelope capacity of signer %+v reached", *signer)
+	if signer != nil {
+		if err := s.pendingBySigner[*signer].admit(ownedBytes64); err != nil {
+			return false, fmt.Errorf("%w: signer %+v", err, *signer)
+		}
 	}
 	currentBytes := s.pendingBytes.Load()
 	if ownedBytes64 > maxPendingEnvelopeBytes || currentBytes > maxPendingEnvelopeBytes-ownedBytes64 {
