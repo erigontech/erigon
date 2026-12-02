@@ -186,6 +186,8 @@ type IntraBlockState struct {
 	dep                 int
 	traceStart          time.Time
 	traceReads          []TraceRead
+	traceIO             bool
+	traceRun            TraceIO
 	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 

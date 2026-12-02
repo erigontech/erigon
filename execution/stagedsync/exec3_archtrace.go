@@ -21,6 +21,8 @@ var (
 	archTraceEvery  = uint64(dbg.EnvInt("ARCHTRACE_EVERY", 0))
 	// archWindow overrides the dispatch window (stub: ARCH_WINDOW=100000 dispatches the whole block at once).
 	archWindow = dbg.EnvInt("ARCH_WINDOW", 0)
+	// archTraceIO adds per-run and per-read wall, thread CPU and page faults (U and Q lines) on traced blocks.
+	archTraceIO = dbg.EnvBool("ARCHTRACE_IO", false)
 	archTraceBlocks = func() map[uint64]bool {
 		m := map[uint64]bool{}
 		for _, s := range dbg.EnvStrings("ARCHTRACE_BLOCKS", ",", nil) {
@@ -68,6 +70,9 @@ func (be *blockExecutor) archTx(tx int, txTask exec.Task, r *execResult, txVersi
 	})
 	fmt.Fprintf(b, "T %d %d %d %d %d %x %x\n", tx, txVersion.TxIndex, txVersion.Incarnation, r.TraceDur.Nanoseconds(),
 		r.ExecutionResult.ReceiptGasUsed, addrBytes(from), addrBytes(to))
+	if archTraceIO {
+		fmt.Fprintf(b, "U %d %d %d\n", r.TraceIO.CPU.Nanoseconds(), r.TraceIO.Maj, r.TraceIO.Min)
+	}
 	for _, rd := range r.TraceReads {
 		src, writer := "o", -1
 		if h, ok := hdrs[archKey{rd.Addr, rd.Key, rd.Path}]; ok {
@@ -79,6 +84,9 @@ func (be *blockExecutor) archTx(tx int, txTask exec.Task, r *execResult, txVersi
 			}
 		}
 		fmt.Fprintf(b, "R %d %d %d %s %d %x %x\n", rd.Off.Nanoseconds(), rd.Path, rd.Op, src, writer, addrBytes(rd.Addr), keyBytes(rd.Key))
+		if archTraceIO && rd.Op == state.TraceOpRead {
+			fmt.Fprintf(b, "Q %d %d %d %d\n", rd.IO.Wall.Nanoseconds(), rd.IO.CPU.Nanoseconds(), rd.IO.Maj, rd.IO.Min)
+		}
 	}
 	for h := range be.blockIO.WriteSet(txVersion.TxIndex).AllHeaders() {
 		fmt.Fprintf(b, "W %d %x %x\n", h.Path, addrBytes(h.Address), keyBytes(h.Key))

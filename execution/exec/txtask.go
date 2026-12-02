@@ -114,6 +114,7 @@ type TxResult struct {
 
 	TraceReads []state.TraceRead // probe only (ARCHTRACE_FILE)
 	TraceDur   time.Duration
+	TraceIO    state.TraceIO
 }
 
 func (r *TxResult) compare(other *TxResult) int {

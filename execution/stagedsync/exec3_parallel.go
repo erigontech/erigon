@@ -2424,11 +2424,11 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 		// The cancel must not reach this worker's next task, which may run without a Reset.
 		evm.Reset(evm.TxContext, evm.IntraBlockState())
 	}()
-	ibs.TraceBegin()
+	ibs.TraceBegin(archTraceIO && archTraceWanted(ev.execTask.Version().BlockNum))
 	result = ev.execTask.Execute(evm, engine, genesis, ibs,
 		chainConfig, chainReader, dirs, !ev.shouldDelayFeeCalc)
 	if state.ArchTraceOn && result != nil {
-		result.TraceReads, result.TraceDur = ibs.TraceEnd()
+		result.TraceReads, result.TraceDur, result.TraceIO = ibs.TraceEnd()
 	}
 
 	// Occupancy accounting: sum every incarnation's exec CPU (including aborts) so

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"runtime"
 	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -25,24 +26,56 @@ type TraceRead struct {
 	Off  time.Duration
 	Path AccountPath
 	Op   uint8
+	IO   TraceIO // own cost of the read; set on IO-traced runs only
 }
 
-func (ibs *IntraBlockState) TraceBegin() {
+// TraceIO is the wall, thread CPU and page faults of a span on one OS thread.
+type TraceIO struct {
+	Wall, CPU time.Duration
+	Maj, Min  int64
+}
+
+// TraceBegin starts the run's trace. With io the run is pinned to its OS thread, so per-thread CPU time and page faults
+// of the run and of each read are its own.
+func (ibs *IntraBlockState) TraceBegin(io bool) {
 	if !ArchTraceOn {
 		return
+	}
+	ibs.traceIO = io
+	if io {
+		runtime.LockOSThread()
+		ibs.traceRun = threadUsage()
 	}
 	ibs.traceStart = time.Now()
 	ibs.traceReads = ibs.traceReads[:0]
 }
 
-// TraceEnd returns a copy of the run's reads and the run's wall time.
-func (ibs *IntraBlockState) TraceEnd() ([]TraceRead, time.Duration) {
+// TraceEnd returns a copy of the run's reads, the run's wall time and, on IO-traced runs, its thread CPU and faults.
+func (ibs *IntraBlockState) TraceEnd() ([]TraceRead, time.Duration, TraceIO) {
 	if !ArchTraceOn || ibs.traceStart.IsZero() {
-		return nil, 0
+		return nil, 0, TraceIO{}
 	}
 	d := time.Since(ibs.traceStart)
 	ibs.traceStart = time.Time{}
-	return append([]TraceRead(nil), ibs.traceReads...), d
+	var run TraceIO
+	if ibs.traceIO {
+		run = threadUsage().sub(ibs.traceRun)
+		run.Wall = d
+		runtime.UnlockOSThread()
+		ibs.traceIO = false
+	}
+	return append([]TraceRead(nil), ibs.traceReads...), d, run
+}
+
+func (u TraceIO) sub(v TraceIO) TraceIO {
+	return TraceIO{CPU: u.CPU - v.CPU, Maj: u.Maj - v.Maj, Min: u.Min - v.Min}
+}
+
+// traceReadIO records the own cost of read i: started holds the thread usage at its start.
+func (ibs *IntraBlockState) traceReadIO(i int, start time.Time, started TraceIO) {
+	io := threadUsage().sub(started)
+	io.Wall = time.Since(start)
+	ibs.traceReads[i].IO = io
 }
 
 func (ibs *IntraBlockState) traceRead(addr accounts.Address, path AccountPath, key accounts.StorageKey, op uint8) {
