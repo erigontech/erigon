@@ -713,7 +713,7 @@ func RecipientCreditedAtValidation(from, to, coinbase accounts.Address, value ui
 
 // ArchCredit is a measurement stub (alex/credit_delta_stub_39_dbg): validation also credits a recipient absent at
 // block start and a precompile recipient, whose frame runs without the credit.
-var ArchCredit = dbg.EnvBool("ARCH_CREDIT", false)
+var ArchCredit = dbg.EnvBool("ARCH_CREDIT", true)
 
 // PrecompileCreditedAtValidation reports whether a value transfer to a precompile runs the precompile without the
 // credit and leaves the credit to validation. A precompile never reads a balance, so the credit commutes.
