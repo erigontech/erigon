@@ -1522,3 +1522,71 @@ func TestARoundOnALiveParentIsRefusedOverItsSiblingsState(t *testing.T) {
 	_, _, _, err = h.m.ExecModule.PreExecuteFlashblock(h.ctx, nextIn, [][]byte{h.signTo(1, h.sender)})
 	require.ErrorIs(t, err, execmodule.ErrParentStateNotHeld)
 }
+
+// Blocks this node sealed ahead of its head become canonical one by one; none of them is asked to hold the head's safe
+// and finalized blocks, which may be above it.
+func TestAForkChoiceOverSealedBlocksWithASafeBlockAmongThem(t *testing.T) {
+	h := newOrphanHarnessFor(t, mustKey(t, chainFailingKeys[0]), execmoduletester.WithTxnIDsFollowParent())
+	parent, err := h.m.ExecModule.CurrentHeader(h.ctx)
+	require.NoError(t, err)
+	var blocks []*types.Block
+	for n := range uint64(4) {
+		params, in := h.attrs(parent, parent.Time+2)
+		h.preExec(in, n)
+		block := h.sealBlock(params, 1)
+		blocks = append(blocks, block)
+		parent = block.Header()
+	}
+	for _, block := range blocks {
+		vr, err := validateChain(h.ctx, h.m.ExecModule, block)
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+	}
+
+	ur, err := retryBusy(h.ctx, func() (execmodule.ForkChoiceResult, bool, error) {
+		r, err := h.m.ExecModule.UpdateForkChoice(h.ctx, blocks[3].Hash(), blocks[2].Hash(), blocks[1].Hash())
+		return r, r.Status == execmodule.ExecutionStatusBusy, err
+	})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+}
+
+// A block this node seals while the fork choice makes an earlier one canonical is not taken for an indexed ancestor.
+func TestABlockSealedDuringTheForkChoiceBelowItDoesNotGapTheChain(t *testing.T) {
+	var sealNext func()
+	key := mustKey(t, chainFailingKeys[0])
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent(),
+		execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionCommitComplete && sealNext != nil {
+				seal := sealNext
+				sealNext = nil
+				seal()
+			}
+		}))
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	parent, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+	params, in := a.attrs(parent, parent.Time+2)
+	a.preExec(in, 0)
+	first := a.sealBlock(params, 1)
+	nextParams, nextIn := a.attrs(first.Header(), first.Time()+2)
+	a.preExec(nextIn, 1)
+
+	build := func(on *types.Header, nonce uint64) *types.Block {
+		params, in := b.attrs(on, on.Time+2)
+		b.preExec(in, nonce)
+		block := b.sealBlock(params, 1)
+		b.adoptBlock(block)
+		return block
+	}
+	require.Equal(t, first.Hash(), build(parent, 0).Hash())
+	second := build(first.Header(), 1)
+	third := build(second.Header(), 2)
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{first, second, third})
+	require.NoError(t, err)
+	sealNext = func() { _, _ = a.m.ExecModule.SealBlock(a.ctx, nextParams, false) }
+
+	ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, third.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+}

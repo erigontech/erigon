@@ -160,7 +160,7 @@ func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, f
 		e.logger.Debug("[execmodule] fork choice checkpoint: head not readable", "head", headHash, "err", herr)
 	}
 	if herr == nil && head != nil {
-		if res, done, err := e.canonicaliseAcceptedBelow(ctx, head, safeHash, finalizedHash); err != nil || done {
+		if res, done, err := e.canonicaliseAcceptedBelow(ctx, head); err != nil || done {
 			return res, err
 		}
 		if err := e.yieldBuildBelow(ctx, head); err != nil {
@@ -284,6 +284,8 @@ type canonicalEntry struct {
 	number uint64
 }
 
+var errLiveParentNotCanonical = errors.New("a pre-executed parent is not canonical yet")
+
 // unwindIfNeeded updates the canonical chain, unwinding state if needed.
 // finalisedBlockNum is the stored finalized height, not the one proposed by this request.
 // A non-nil result ends forkchoice processing; otherwise the unwind point is non-nil when state was unwound.
@@ -330,9 +332,21 @@ func (e *ExecModule) unwindIfNeeded(
 				return isCanonicalHash, nil
 			}
 			executed, err := stages.GetStageProgress(tx, stages.Execution)
-			return currentParentNumber > executed, err
+			if err != nil || currentParentNumber <= executed {
+				return false, err
+			}
+			indexed, _, err := rawdbv3.TxNums.Last(tx)
+			if err == nil && currentParentNumber > indexed {
+				err = errLiveParentNotCanonical
+			}
+			return true, err
 		}
+		// A block sealed since the checkpoints below the head were made: the caller retries, which makes it one.
+		retry := &ForkChoiceResult{Status: ExecutionStatusBusy}
 		mergePoint, err := isMergePoint()
+		if errors.Is(err, errLiveParentNotCanonical) {
+			return retry, nil, nil
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -366,7 +380,11 @@ func (e *ExecModule) unwindIfNeeded(
 			if err != nil {
 				return nil, nil, err
 			}
-			if mergePoint, err = isMergePoint(); err != nil {
+			mergePoint, err = isMergePoint()
+			if errors.Is(err, errLiveParentNotCanonical) {
+				return retry, nil, nil
+			}
+			if err != nil {
 				return nil, nil, err
 			}
 		}
@@ -1355,7 +1373,7 @@ func (e *ExecModule) yieldBuildBelow(ctx context.Context, head *types.Header) er
 // newPayload has not: its transactions and state live only in its pre-exec generation, which the fork choice merges
 // only when that block is the head, so the blocks above it cannot be executed until it is. done reports a result to
 // return as is.
-func (e *ExecModule) canonicaliseAcceptedBelow(ctx context.Context, head *types.Header, safeHash, finalizedHash common.Hash) (ForkChoiceResult, bool, error) {
+func (e *ExecModule) canonicaliseAcceptedBelow(ctx context.Context, head *types.Header) (ForkChoiceResult, bool, error) {
 	current, err := e.CurrentHeader(ctx)
 	if err != nil || current == nil {
 		return ForkChoiceResult{}, false, err
@@ -1384,7 +1402,8 @@ func (e *ExecModule) canonicaliseAcceptedBelow(ctx context.Context, head *types.
 	if busy, err := e.acceptSealed(ctx, accepted); busy || err != nil {
 		return ForkChoiceResult{Status: ExecutionStatusBusy}, true, err
 	}
-	res, err := e.UpdateForkChoice(ctx, accepted.Hash(), safeHash, finalizedHash)
+	// The head's safe and finalized blocks may be above this one; the fork choice to the head records them.
+	res, err := e.UpdateForkChoice(ctx, accepted.Hash(), common.Hash{}, common.Hash{})
 	if err != nil || res.Status != ExecutionStatusSuccess {
 		return res, true, err
 	}
