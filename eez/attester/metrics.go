@@ -26,7 +26,7 @@ import (
 )
 
 type attesterMetrics struct {
-	validated, signed metrics.Counter
+	validated, signed, banned metrics.Counter
 	// replay times each block's execution, finalize a settlement's gates,
 	// L1 reads and signature.
 	replay, finalize metrics.Summary
@@ -35,6 +35,7 @@ type attesterMetrics struct {
 var loadMetrics = sync.OnceValue(func() *attesterMetrics {
 	return &attesterMetrics{
 		validated: metrics.GetOrCreateCounter("eez_attester_blocks_validated_total"),
+		banned:    metrics.GetOrCreateCounter("eez_attester_clients_banned_total"),
 		signed:    metrics.GetOrCreateCounter("eez_attester_windows_signed_total"),
 		replay:    metrics.GetOrCreateSummary("eez_attester_block_seconds"),
 		finalize:  metrics.GetOrCreateSummary("eez_attester_finalize_seconds"),

@@ -80,9 +80,10 @@ type Config struct {
 	// a proof, and the manager need not register the proof system.
 	Shadow bool
 	// L1 shows the block the registry settled the rollup at.
-	L1     L1
-	Limits Limits
-	Logger log.Logger
+	L1        L1
+	Limits    Limits
+	Admission Admission
+	Logger    log.Logger
 }
 
 // Service serves prove.v1.Prover/ProveStream as a baseline prover: one
@@ -98,6 +99,7 @@ type Service struct {
 	limits  Limits
 	logger  log.Logger
 	metrics *attesterMetrics
+	clients *clients
 	// slot holds the one active session.
 	slot chan struct{}
 }
@@ -115,6 +117,8 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("attester: proof system and verification key must be nonzero")
 	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
 		return nil, errors.New("attester: every limit must be nonzero")
+	case cfg.Admission.Streams <= 0 || cfg.Admission.StreamRate <= 0 || cfg.Admission.Malformed <= 0 || cfg.Admission.Ban <= 0:
+		return nil, errors.New("attester: every admission limit must be positive")
 	}
 	var err error
 	// The gates recognize rollup0's system transactions and EEZL2 only:
@@ -147,6 +151,7 @@ func New(cfg Config) (*Service, error) {
 		limits:   cfg.Limits,
 		logger:   logger,
 		metrics:  loadMetrics(),
+		clients:  newClients(cfg.Admission),
 		slot:     make(chan struct{}, 1),
 	}, nil
 }
@@ -170,6 +175,14 @@ type received struct {
 // ProveStream runs one session: Begin, Blocks, then a Finalize whose Proof
 // ends the stream.
 func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
+	id := clientID(stream.Context())
+	leave, err := s.clients.admit(id, time.Now())
+	if err != nil {
+		rejections(status.Code(err)).Inc()
+		s.logger.Debug("[eez] stream refused", "event", "eez.proof_signer.stream_refused", "err", err)
+		return err
+	}
+	defer leave()
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	frames := make(chan received)
@@ -209,6 +222,11 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			cancelOp()
 			if err := s.send(stream, reply); err != nil {
 				return err
+			}
+			if reply.GetRejected().GetCode() == int32(codes.InvalidArgument) && s.clients.refused(id, time.Now()) {
+				s.metrics.banned.Inc()
+				s.logger.Warn("[eez] client banned for malformed requests", "event", "eez.proof_signer.client_banned", "for", s.clients.limits.Ban)
+				return status.Error(codes.PermissionDenied, "banned for malformed requests")
 			}
 			if done {
 				return nil

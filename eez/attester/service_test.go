@@ -54,7 +54,12 @@ import (
 // a client of it.
 func serve(t *testing.T, w *window, limits Limits) provepb.ProverClient {
 	t.Helper()
-	conn, err := grpc.NewClient(listen(t, w, limits), grpc.WithTransportCredentials(insecure.NewCredentials()),
+	return dialProver(t, listen(t, w, limits))
+}
+
+func dialProver(t *testing.T, addr string) provepb.ProverClient {
+	t.Helper()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1<<30)))
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
@@ -94,6 +99,7 @@ func (w *window) configAs(t *testing.T, key *ecdsa.PrivateKey, proofSystem commo
 		Attester:    attester,
 		L1:          w.l1(t, w.blocks[0].ParentHash(), map[common.Address]l1.Key{proofSystem: {VKey: vkey, Signer: attester}}),
 		Limits:      DefaultLimits,
+		Admission:   DefaultAdmission,
 		Logger:      log.New(),
 	}
 }
@@ -143,6 +149,7 @@ func TestRefusesOtherRuleSets(t *testing.T) {
 			Attester:    crypto.PubkeyToAddress(key.PublicKey),
 			L1:          struct{ L1 }{},
 			Limits:      DefaultLimits,
+			Admission:   DefaultAdmission,
 		})
 		if tc.ruleSet == config.Rollup0 {
 			require.NoError(t, err)
@@ -316,12 +323,13 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 	deaf, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, deaf.Send(begin))
-	_, err = deaf.Recv()
+	ready, err := deaf.Recv()
 	require.NoError(t, err)
-	// Each frame is answered by a rejection, until the replies fill the
-	// stream's flow-control window and the server's write quota.
+	// Each frame, unsupported but not malformed, is answered by a rejection,
+	// until the replies fill the stream's flow-control window and the
+	// server's write quota.
 	go func() {
-		for deaf.Send(&provepb.ClientFrame{RequestId: 2}) == nil {
+		for deaf.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Cancel{Cancel: &provepb.Cancel{}}}) == nil {
 		}
 	}()
 	require.Eventually(t, func() bool {

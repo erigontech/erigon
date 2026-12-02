@@ -57,6 +57,10 @@ var attesterFlags = []cli.Flag{
 	&cli.Uint64Flag{Name: "max.witnessitems", Usage: "Most witness items a session takes", Value: attester.DefaultLimits.WitnessItems},
 	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to send a frame or read a reply", Value: attester.DefaultLimits.Idle},
 	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
+	&cli.IntFlag{Name: "max.streams", Usage: "Most streams open at once", Value: attester.DefaultAdmission.Streams},
+	&cli.IntFlag{Name: "rate.streams", Usage: "Most streams a client opens per second", Value: attester.DefaultAdmission.StreamRate},
+	&cli.IntFlag{Name: "rate.malformed", Usage: "Most malformed requests a client sends per minute before it is banned", Value: attester.DefaultAdmission.Malformed},
+	&cli.DurationFlag{Name: "ban", Usage: "How long a client is banned", Value: attester.DefaultAdmission.Ban},
 	&cli.StringFlag{Name: "metrics", Usage: "host:port serving Prometheus metrics at /debug/metrics/prometheus; none when empty"},
 	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
 	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
@@ -197,6 +201,12 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 			WitnessItems: cmd.Uint64("max.witnessitems"),
 			Idle:         cmd.Duration("idle"),
 			Request:      cmd.Duration("timeout"),
+		},
+		Admission: attester.Admission{
+			Streams:    int(cmd.Int("max.streams")),
+			StreamRate: int(cmd.Int("rate.streams")),
+			Malformed:  int(cmd.Int("rate.malformed")),
+			Ban:        cmd.Duration("ban"),
 		},
 		Logger: log.Root(),
 	}
