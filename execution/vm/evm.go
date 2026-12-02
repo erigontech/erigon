@@ -46,11 +46,11 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 // runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
-		return RunPrecompiledContract(p, input, gas, tracer)
+		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
 	if buf == nil {
-		return RunPrecompiledContract(p, input, gas, tracer)
+		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	gasCost := p.RequiredGas(input)
 	if gas.Execution < gasCost {
@@ -913,7 +913,7 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
 
 func (evm *EVM) traceIO(typ OpCode, caller accounts.Address) bool {
 	isCreate := typ == CREATE || typ == CREATE2
-	return dbg.TraceTransactionIO && (isCreate || !dbg.TraceInstructions) && (evm.intraBlockState.Trace() || dbg.TraceAccount(caller.Handle()))
+	return dbg.TraceTransactionIO && (isCreate || !dbg.TraceInstructions) && (evm.intraBlockState.Trace() || dbg.TraceAccount(caller.Value()))
 }
 
 // Frame calls sit below a synthetic transaction root. Opcode depths

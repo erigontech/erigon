@@ -230,6 +230,99 @@ func TestCommitGenesisBlockWithOverrideKeepStoredChainConfig(t *testing.T) {
 	}
 }
 
+func TestCommitGenesisBlockZeroNonceStorageAccountChange(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		bogotaTime   uint64
+		wantConflict bool
+	}{
+		{name: "before activation", bogotaTime: 2},
+		{name: "at activation", bogotaTime: 1, wantConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := chain.AllProtocolChanges.Copy()
+			stored.BogotaTime = common.NewUint64(tc.bogotaTime)
+			stored.ZeroNonceStorageAccounts = []common.Address{{1}}
+			db := dbAtHeightOne(t, stored)
+			original := readStoredChainConfig(t, db)
+
+			next := stored.Copy()
+			next.ZeroNonceStorageAccounts = []common.Address{{2}}
+			_, err := commitConfig(t, db, next)
+			if tc.wantConflict {
+				var compatErr *chain.ConfigCompatError
+				require.ErrorAs(t, err, &compatErr)
+				require.Equal(t, "EIP-8253 account list", compatErr.WhatTime)
+				require.Zero(t, compatErr.RewindToTime)
+				require.Equal(t, original, readStoredChainConfig(t, db))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, next.ZeroNonceStorageAccounts, readStoredChainConfig(t, db).ZeroNonceStorageAccounts)
+			}
+		})
+	}
+}
+
+func TestCommitGenesisBlockZeroNonceStorageAccountChangeAfterGenesisActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		genesisTime, bogotaTime uint64
+	}{
+		{name: "zero timestamp"},
+		{name: "before genesis timestamp", genesisTime: 100, bogotaTime: 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := chain.AllProtocolChanges.Copy()
+			stored.BogotaTime = common.NewUint64(tc.bogotaTime)
+			stored.ZeroNonceStorageAccounts = []common.Address{{1}}
+			genesis := testGenesis(stored)
+			genesis.Timestamp = tc.genesisTime
+			db := dbWithGenesisAtHeightOne(t, genesis)
+
+			next := stored.Copy()
+			next.ZeroNonceStorageAccounts = []common.Address{{2}}
+			genesis.Config = next
+			_, err := commitGenesis(t, db, genesis, "")
+			require.NoError(t, err)
+			require.Equal(t, next.ZeroNonceStorageAccounts, readStoredChainConfig(t, db).ZeroNonceStorageAccounts)
+		})
+	}
+}
+
+func TestCommitGenesisBlockZeroNonceStorageAccountsWithoutHeadHeader(t *testing.T) {
+	a, b := common.Address{1}, common.Address{2}
+	for _, tc := range []struct {
+		name         string
+		bogotaTime   *uint64
+		stored, next []common.Address
+		wantError    bool
+	}{
+		{name: "changed", bogotaTime: common.NewUint64(1), stored: []common.Address{a}, next: []common.Address{b}, wantError: true},
+		{name: "reordered", bogotaTime: common.NewUint64(1), stored: []common.Address{a, b}, next: []common.Address{b, a}},
+		{name: "nil and empty", bogotaTime: common.NewUint64(1), next: []common.Address{}},
+		{name: "unscheduled", stored: []common.Address{a}, next: []common.Address{b}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := chain.AllProtocolChanges.Copy()
+			stored.BogotaTime = tc.bogotaTime
+			stored.ZeroNonceStorageAccounts = tc.stored
+			db := dbAtHeightOne(t, stored)
+			original := readStoredChainConfig(t, db)
+			dropHeadHeader(t, db)
+
+			next := stored.Copy()
+			next.ZeroNonceStorageAccounts = tc.next
+			_, err := commitConfig(t, db, next)
+			if tc.wantError {
+				require.ErrorContains(t, err, "head header")
+				require.Equal(t, original, readStoredChainConfig(t, db))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestCommitGenesisBlockRejectsChainIDChange(t *testing.T) {
 	genesis := &types.Genesis{
 		Config: &chain.Config{
@@ -330,8 +423,7 @@ func TestCommitGenesisBlockHeadHeaderOutsideTheDB(t *testing.T) {
 	require.Equal(t, uint64(1), *storedCfg.OsakaTime, "the stored schedule must be left alone")
 }
 
-// An unreadable head header is only fatal to a fork that moved: with the timestamp
-// schedule unchanged the head's time cannot change the answer, so the node still starts.
+// Unchanged timestamp-based rules do not need a readable head header.
 func TestCommitGenesisBlockHeadHeaderOutsideTheDBUnchangedSchedule(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -1153,6 +1245,54 @@ func TestGenesisConstructorReadsButDropsAllocStorage(t *testing.T) {
 			require.NoError(t, err)
 			ibs.Close()
 			require.Equal(t, common.HexToHash(tc.root), block.Root())
+		})
+	}
+}
+
+// An alloc entry with a constructor deploys over a fresh account, also when an earlier
+// constructor created that address and wrote its storage.
+func TestGenesisAllocConstructorReplacesEarlierStorage(t *testing.T) {
+	t.Parallel()
+	child := types.CreateAddress(allocA, 1)
+	require.Positive(t, bytes.Compare(child[:], allocA[:]), "the child must come after its creator in the alloc")
+	// PUSH6 initcode PUSH1 0 MSTORE, then CREATE(value 0, offset 26, size 6)
+	createChild := func(initcode []byte) []byte {
+		return append(append([]byte{0x65}, initcode...), 0x60, 0x00, 0x52, 0x60, 0x06, 0x60, 0x1a, 0x60, 0x00, 0xf0, 0x50)
+	}
+	// Returns the genesis root and the child's slots 0 and 1.
+	deploy := func(initcode, constructor []byte) (common.Hash, [2]uint64) {
+		alloc := types.GenesisAlloc{
+			allocA: {Balance: big.NewInt(5), Constructor: createChild(initcode)},
+			child:  {Constructor: constructor},
+		}
+		block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
+		require.NoError(t, err)
+		defer ibs.Close()
+		var slots [2]uint64
+		for i := range slots {
+			v, err := ibs.GetState(accounts.InternAddress(child), accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
+			require.NoError(t, err)
+			slots[i] = v.Uint64()
+		}
+		return block.Root(), slots
+	}
+	storesSlot0 := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}   // SSTORE(0, 1) STOP
+	storesNothing := []byte{0x60, 0x00, 0x60, 0x00, 0x55, 0x00} // SSTORE(0, 0) STOP
+	for name, tc := range map[string]struct {
+		constructor []byte
+		slots       [2]uint64
+	}{
+		"stops":                {[]byte{0x00}, [2]uint64{0, 0}},
+		"writes the same slot": {storesSlot0, [2]uint64{1, 0}},
+		"reads the slot":       {[]byte{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x01, 0x55, 0x00}, [2]uint64{0, 1}}, // SSTORE(1, SLOAD(0)+1) STOP
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want, wantSlots := deploy(storesNothing, tc.constructor)
+			got, gotSlots := deploy(storesSlot0, tc.constructor)
+			require.Equal(t, tc.slots, wantSlots)
+			require.Equal(t, tc.slots, gotSlots)
+			require.Equal(t, want, got)
 		})
 	}
 }
