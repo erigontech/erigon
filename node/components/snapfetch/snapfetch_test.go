@@ -18,6 +18,7 @@ package snapfetch_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"os"
@@ -28,25 +29,27 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	dl "github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/components/integration/snapshot/harness"
 	"github.com/erigontech/erigon/node/components/snapfetch"
+	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
-	"github.com/erigontech/erigon/p2p/enr"
 )
 
 func TestStartFetchesWhatAStaticPeerOffers(t *testing.T) {
 	publisher, offered := publish(t, "v1.0-accounts.0-2048.kv")
 	dirs := datadir.New(t.TempDir())
-	node := start(t, dirs, publisher, nil)
+	node := start(t, dirs, publisher)
 
 	awaitReady(t, node)
 	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
@@ -61,7 +64,7 @@ func TestStartFetchesWhatAStaticPeerOffers(t *testing.T) {
 func TestStartFetchesOnlyWhatIsWanted(t *testing.T) {
 	publisher, offered := publish(t, "v1.0-accounts.0-2048.kv", "v1.0-accounts.2048-4096.kv")
 	dirs := datadir.New(t.TempDir())
-	node := start(t, dirs, publisher, func(e *snapshot.FileEntry) bool { return e.FromStep >= 2048 })
+	node := start(t, dirs, publisher, func(c *snapfetch.Config) { c.Wanted = func(e *snapshot.FileEntry) bool { return e.FromStep >= 2048 } })
 
 	awaitReady(t, node)
 	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
@@ -72,6 +75,7 @@ func TestStartFetchesOnlyWhatIsWanted(t *testing.T) {
 
 func TestStartFetchesTheReceiptCacheAndLogIndexes(t *testing.T) {
 	publisher := harness.NewP2PNode(t, quiet())
+	publisher.PublishUnderIdentity()
 	files := []string{
 		"domain/v3.1-rcache.0-1.kv", "domain/v3.1-rcache.0-1.kvi", "history/v3.1-rcache.0-1.v",
 		"accessor/v3.1-rcache.0-1.vi", "idx/v3.1-rcache.0-1.ef", "accessor/v3.1-rcache.0-1.efi",
@@ -83,7 +87,7 @@ func TestStartFetchesTheReceiptCacheAndLogIndexes(t *testing.T) {
 	}
 	advertise(publisher)
 	dirs := datadir.New(t.TempDir())
-	node := start(t, dirs, publisher, nil)
+	node := start(t, dirs, publisher)
 
 	awaitReady(t, node)
 	for _, rel := range files {
@@ -109,12 +113,12 @@ func seedAt(t *testing.T, n *harness.P2PNode, rel string, content []byte) {
 func TestStartKnowsTheFilesItAlreadyHolds(t *testing.T) {
 	publisher, offered := publish(t, "v1.0-accounts.0-2048.kv")
 	dirs := datadir.New(t.TempDir())
-	first := start(t, dirs, publisher, nil)
+	first := start(t, dirs, publisher)
 	awaitReady(t, first)
 	first.Close()
 	publisher.Close()
 
-	again := start(t, dirs, nil, nil)
+	again := start(t, dirs, nil)
 	got := again.Inventory.LocalFiles(snapshot.DomainAccounts)
 	require.Len(t, got, 1, "a held file is known before any peer offers it")
 	require.Equal(t, offered[0].name, got[0].Name)
@@ -122,7 +126,7 @@ func TestStartKnowsTheFilesItAlreadyHolds(t *testing.T) {
 }
 
 func TestStartSpeaksTheNodesDefaultProtocols(t *testing.T) {
-	node := start(t, datadir.New(t.TempDir()), nil, nil)
+	node := start(t, datadir.New(t.TempDir()), nil)
 	versions := map[uint]bool{}
 	for _, srv := range node.Sentry.Servers {
 		for _, p := range srv.GetP2PServer().Protocols {
@@ -132,6 +136,75 @@ func TestStartSpeaksTheNodesDefaultProtocols(t *testing.T) {
 		}
 	}
 	require.ElementsMatch(t, nodecfg.DefaultConfig.P2P.ProtocolVersion, slices.Collect(maps.Keys(versions)))
+}
+
+func TestStartRequiresATrustRoot(t *testing.T) {
+	_, err := snapfetch.Start(t.Context(), config(t, datadir.New(t.TempDir()), nil, func(c *snapfetch.Config) { c.TrustRoots = "" }))
+	require.Error(t, err)
+}
+
+func TestStartRefusesAPublisherWithoutAnIdentity(t *testing.T) {
+	publisher := harness.NewP2PNode(t, quiet())
+	const name = "v1.0-accounts.0-2048.kv"
+	hash := publisher.SeedFile(name, []byte("unattested"), snapshot.DomainAccounts, 0, 2048)
+	publisher.PublishAndAdvertise()
+	dirs := datadir.New(t.TempDir())
+	pin(t, dirs, name, hash)
+	node := start(t, dirs, publisher)
+
+	requireNothingFetched(t, node)
+}
+
+func TestStartRefusesAPublisherRootedElsewhere(t *testing.T) {
+	publisher, offered := publish(t, "v1.0-accounts.0-2048.kv")
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	otherRoot := hex.EncodeToString(crypto.CompressPubkey(&key.PublicKey))
+	dirs := datadir.New(t.TempDir())
+	pin(t, dirs, offered[0].name, offered[0].hash)
+	node := start(t, dirs, publisher, func(c *snapfetch.Config) { c.TrustRoots = otherRoot })
+
+	requireNothingFetched(t, node)
+}
+
+func TestStartFetchesOnlyThePinnedFilesBelowQuorum(t *testing.T) {
+	publisher, offered := publish(t, "v1.0-accounts.0-2048.kv", "v1.0-accounts.2048-4096.kv")
+	dirs := datadir.New(t.TempDir())
+	pin(t, dirs, offered[0].name, offered[0].hash)
+	node := start(t, dirs, publisher, func(c *snapfetch.Config) { c.QuorumFloor = 2 })
+
+	awaitReady(t, node)
+	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
+	require.Len(t, got, 1, "one trusted publisher is below a quorum of two")
+	require.Equal(t, offered[0].name, got[0].Name)
+}
+
+// pin makes a file canonical from genesis, so that only the trust gate stands between it and a
+// node fetching it.
+func pin(t *testing.T, dirs datadir.Dirs, name string, hash [20]byte) {
+	t.Helper()
+	require.NoError(t, snapcfg.WritePinnedGenesis(dirs.Snap, snapcfg.PreverifiedItems{{Name: name, Hash: hex.EncodeToString(hash[:])}}))
+}
+
+// requireNothingFetched waits until the node holds a connection to its peer, gives the manifest
+// exchange time to run, and checks that nothing was taken from it.
+func requireNothingFetched(t *testing.T, node *snapfetch.Node) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, srv := range node.Sentry.Servers {
+			if srv.GetP2PServer().PeerCount() > 0 {
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 100*time.Millisecond)
+	time.Sleep(5 * time.Second)
+	select {
+	case <-node.InitialStateReady:
+		t.Fatal("an untrusted offer was taken")
+	default:
+	}
+	require.Empty(t, node.Inventory.LocalFiles(snapshot.DomainAccounts))
 }
 
 type offeredFile struct {
@@ -144,6 +217,7 @@ type offeredFile struct {
 func publish(t *testing.T, names ...string) (*harness.P2PNode, []offeredFile) {
 	t.Helper()
 	publisher := harness.NewP2PNode(t, quiet())
+	publisher.PublishUnderIdentity()
 	offered := make([]offeredFile, len(names))
 	for i, name := range names {
 		var from, to uint64
@@ -156,17 +230,26 @@ func publish(t *testing.T, names ...string) (*harness.P2PNode, []offeredFile) {
 	return publisher, offered
 }
 
-func advertise(publisher *harness.P2PNode) {
-	_, btPort := publisher.LocalTorrentAddr()
-	publisher.SetDevP2PENREntry(enr.Manifest{InfoHash: publisher.PublishV2Manifest(), DomainSteps: 2048, MergeDepth: 2048})
-	publisher.SetDevP2PENREntry(enr.BT(btPort))
+func advertise(publisher *harness.P2PNode) { publisher.PublishAndAdvertise() }
+
+// start runs a node trusting the development root with a quorum of one, over a ledger whose
+// genesis pins nothing unless the test pinned it first.
+func start(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, opts ...func(*snapfetch.Config)) *snapfetch.Node {
+	t.Helper()
+	node, err := snapfetch.Start(t.Context(), config(t, dirs, publisher, opts...))
+	require.NoError(t, err)
+	t.Cleanup(node.Close)
+	return node
 }
 
-func start(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, wanted func(*snapshot.FileEntry) bool) *snapfetch.Node {
+func config(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, opts ...func(*snapfetch.Config)) snapfetch.Config {
 	t.Helper()
 	spec, err := chainspec.ChainSpecByName(networkname.Test)
 	require.NoError(t, err)
-	node, err := snapfetch.Start(t.Context(), snapfetch.Config{
+	if _, err = os.Stat(filepath.Join(dirs.Snap, snapcfg.GenesisFileName)); os.IsNotExist(err) {
+		require.NoError(t, snapcfg.WritePinnedGenesis(dirs.Snap, nil))
+	}
+	cfg := snapfetch.Config{
 		Dirs:  dirs,
 		Chain: spec,
 		P2P: p2p.Config{
@@ -177,12 +260,14 @@ func start(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, wanted f
 			StaticNodes:     staticNodes(publisher),
 			ProtocolVersion: protocols(publisher),
 		},
-		Wanted: wanted,
-		Logger: quiet(),
-	})
-	require.NoError(t, err)
-	t.Cleanup(node.Close)
-	return node
+		TrustRoots:  snapshotauth.DevRootSpec,
+		QuorumFloor: 1,
+		Logger:      quiet(),
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	return cfg
 }
 
 // protocols is what the harness publisher speaks, or the default without one.

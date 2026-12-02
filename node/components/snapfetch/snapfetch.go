@@ -53,7 +53,14 @@ type Config struct {
 	P2P p2p.Config
 	// Wanted, when set, limits the files fetched to those it reports true for.
 	Wanted func(*snapshot.FileEntry) bool
-	Logger log.Logger
+	// TrustRoots names the roots a publisher's grant must chain to, as --snapshot.trust-roots
+	// does. Required: a node that verifies nothing takes any offer at face value.
+	TrustRoots string
+	// QuorumFloor overrides the chain's quorum floor when positive.
+	QuorumFloor int
+	// IdentityLogDir holds the logs of did:scid trust roots.
+	IdentityLogDir string
+	Logger         log.Logger
 }
 
 type Node struct {
@@ -67,7 +74,8 @@ type Node struct {
 	closers []func()
 }
 
-// Start runs a node that fetches every file its peers offer into cfg.Dirs. Close stops it.
+// Start runs a node that fetches into cfg.Dirs every file a publisher trusted under cfg.TrustRoots
+// offers and the ledger holds canonical. Close stops it.
 func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 	logger := cfg.Logger
 	if logger == nil {
@@ -106,6 +114,21 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		return nil, err
 	}
 	n.InitialStateReady = flow.InitialStateReadyChannel(n.Bus)
+	trust, err := manifest_exchange.TrustConfigFor(cfg.Chain.Name, cfg.TrustRoots, cfg.IdentityLogDir,
+		filepath.Join(cfg.Dirs.DataDir, "snapshot-logs.ratchet"), n.Downloader.Provider, cfg.Chain.Config.CutBlock)
+	if err != nil {
+		return nil, err
+	}
+	ledger, err := openLedger(cfg.Dirs, cfg.Chain.Name, cfg.QuorumFloor)
+	if err != nil {
+		return nil, err
+	}
+	n.closers = append(n.closers, func() {
+		if saveErr := saveLedger(cfg.Dirs, ledger); saveErr != nil {
+			logger.Warn("[snapfetch] the ledger was not saved", "err", saveErr)
+		}
+	})
+	orch.SetCanonicalOracle(ledger.IsCanonical)
 
 	sentry, unregister, err := StartSentry(ctx, SentryConfig{P2P: cfg.P2P, Chain: chain, Spec: cfg.Chain, NodesDir: cfg.Dirs.Nodes, Bus: n.Bus, Logger: logger})
 	if err != nil {
@@ -119,6 +142,11 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		return nil, err
 	}
 	mx := &manifest_exchange.Provider{}
+	err = mx.SetTrust(trust)
+	if err != nil {
+		return nil, err
+	}
+	mx.SetCanonicalValidator(manifest_exchange.CanonicalValidator(ledger, logger))
 	err = mx.BindBus(ctx, n.Bus, n.Downloader.Provider, logger)
 	if err != nil {
 		return nil, err
