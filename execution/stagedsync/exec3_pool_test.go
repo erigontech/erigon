@@ -191,7 +191,7 @@ func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	}
 	t.Cleanup(func() { poolOnRun = nil })
 	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
-	discardsBefore, wastedBefore := sumDiscardMetric(mxDiscardsTotal), sumDiscardMetric(mxDiscardSecondsTotal)
+	discardsBefore := sumDiscardMetric(mxDiscardsTotal)
 	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
 
 	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, poolTestTxs), "16", nil))
@@ -200,10 +200,8 @@ func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	require.Equal(t, float64(reruns.Load()), sumExecMetric(mxRepeatsTotal)-repeatsBefore, "exec_repeats_total must count every in-pool re-run")
 	require.Equal(t, float64(reruns.Load()), sumDiscardMetric(mxDiscardsTotal)-discardsBefore, "every re-run must have one discard reason")
 
-	wasted := sumDiscardMetric(mxDiscardSecondsTotal) - wastedBefore
-	require.Equal(t, reruns.Load() > 0, wasted > 0, "%d re-runs wasted %v s", reruns.Load(), wasted)
 	aborts := sumExecMetric(mxDiscardsTotal, "abort") - abortsBefore
-	t.Logf("runs=%d reruns=%d aborts=%v wasted=%vs", runs.Load(), reruns.Load(), aborts, wasted)
+	t.Logf("runs=%d reruns=%d aborts=%v", runs.Load(), reruns.Load(), aborts)
 	require.Positive(t, reruns.Load(), "the counter chain must re-run")
 	require.Positive(t, aborts, "the counter chain must abort on an unfinished write")
 }
@@ -221,6 +219,7 @@ func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	require.False(t, pt.parked, "the re-exec signal left the task parked")
 	require.Equal(t, 1, pe.pool.queue.Len(), "the re-exec signal did not queue the task on the pool")
 	require.Same(t, pt, pe.pool.pop())
+	require.Equal(t, int64(1), pe.reruns[rerunInvalid].Load(), "a requeued parked task counts one apply-loop rejection")
 
 	be.signalSelfLoopReexec(0, -1)
 	require.True(t, pt.pending, "a signal for a running task must latch")
@@ -318,7 +317,11 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 			require.Empty(t, be.wakeAt)
 			require.Empty(t, be.wakeValidated)
 		}
-		require.Equal(t, rerunInvalid, pt.rerunCause, "a re-run after a sent result is an apply-loop rejection")
+		wantInvalid := int64(0)
+		if pending {
+			wantInvalid = 1
+		}
+		require.Equal(t, wantInvalid, pe.reruns[rerunInvalid].Load(), "a re-exec signal counts one apply-loop rejection")
 	}
 }
 
@@ -474,7 +477,7 @@ func TestPoolDependencyVerdictWinsOverTheRunError(t *testing.T) {
 	pt.tv.version.Incarnation = 1
 	res := &exec.TxResult{Err: errors.New("frame execution cancelled"), Dep: 1}
 
-	require.False(t, pt.afterRun(pe.pool, res, false), "the task must wait for its writer")
+	require.False(t, pt.afterRun(pe.pool, res, false, 0), "the task must wait for its writer")
 	require.Equal(t, []*poolTask{pt}, be.wakeValidated[be.taskIndexOf(1)])
 	require.Empty(t, be.wakeAt, "a dependency verdict is not a predecessor wait")
 }
@@ -532,16 +535,14 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 func TestProgressFlushRerunsPublishesWhatTheLastTickMissed(t *testing.T) {
 	var te txExecutor
 	p := &Progress{}
-	discards, wasted := sumExecMetric(mxDiscardsTotal, "abort"), sumExecMetric(mxDiscardSecondsTotal, "abort")
+	discards := sumExecMetric(mxDiscardsTotal, "abort")
 	repeats, execs := sumExecMetric(mxRepeatsTotal), sumExecMetric(mxExecsTotal)
 
 	te.reruns[rerunAbort].Add(2)
-	te.wastedNs[rerunAbort].Add(int64(time.Millisecond))
 	te.execCount.Add(5)
 	p.FlushReruns(&te)
 	require.Equal(t, float64(5), sumExecMetric(mxExecsTotal)-execs, "exec_execs_total must count the runs after the last tick")
 	require.Equal(t, float64(2), sumExecMetric(mxDiscardsTotal, "abort")-discards)
-	require.InDelta(t, time.Millisecond.Seconds(), sumExecMetric(mxDiscardSecondsTotal, "abort")-wasted, 1e-9)
 
 	p.FlushReruns(&te)
 	require.Equal(t, float64(2), sumExecMetric(mxDiscardsTotal, "abort")-discards, "a second flush must not count the same re-runs again")

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
@@ -37,8 +38,6 @@ type poolTask struct {
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
 	reruns     int
-	lastRunNs  int64
-	rerunCause int
 
 	mu            sync.Mutex
 	parked        bool
@@ -232,7 +231,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 		case psRecheck:
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
-				pt.rerunCause = rerunPoolInvalid
+				p.pe.reruns[rerunPoolInvalid].Add(1)
 				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
@@ -249,10 +248,11 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 	}
 }
 
-// countRerun adds a re-run and the time of the run it replaces to the totals.
-func (pt *poolTask) countRerun(pe *parallelExecutor) {
-	pe.reruns[pt.rerunCause].Add(1)
-	pe.wastedNs[pt.rerunCause].Add(pt.lastRunNs)
+// voidRun counts a run its worker throws away and logs how long it ran.
+func (pt *poolTask) voidRun(p *taskPool, cause int, ran time.Duration) {
+	p.pe.reruns[cause].Add(1)
+	log.Debug("[exec] void run", "block", pt.be.blockNum, "tx", pt.tv.index, "inc", pt.tv.version.Incarnation,
+		"cause", rerunReasons[cause], "ran", ran)
 }
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
@@ -275,29 +275,25 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	if tv.version.Incarnation > 0 {
-		pt.countRerun(p.pe)
-	}
 	be.cntExec.Add(1)
 	p.pe.execCount.Add(1)
 	runStart := time.Now()
 	result := wk.w.RunTxTask(tv)
-	pt.lastRunNs = time.Since(runStart).Nanoseconds()
-	return pt.afterRun(p, result, finalExec)
+	return pt.afterRun(p, result, finalExec, time.Since(runStart))
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
-func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
+func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool, ran time.Duration) bool {
 	be, tv := pt.be, pt.tv
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.version.TxIndex && !result.Operational {
-		pt.rerunCause = rerunAbort
+		pt.voidRun(p, rerunAbort, ran)
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if txTask, ok := tv.Task.(*exec.TxTask); ok && txTask.ChargesSenderAtValidation(int(tv.version.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(txTask, result)) {
-		pt.rerunCause = rerunSender
+		pt.voidRun(p, rerunSender, ran)
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -305,7 +301,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			pt.send(p, result)
 			return false
 		}
-		pt.rerunCause = rerunError
+		pt.voidRun(p, rerunError, ran)
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.version, result, pt.prevWrites)
@@ -313,7 +309,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
-		pt.rerunCause = rerunPoolInvalid
+		pt.voidRun(p, rerunPoolInvalid, ran)
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
@@ -339,12 +335,12 @@ func (pt *poolTask) publish(p *taskPool) bool {
 	pt.send(p, pt.result)
 	pt.result = nil
 	pt.next = psReexec
-	pt.rerunCause = rerunInvalid
 	pt.mu.Lock()
 	if pt.pending {
 		pt.pending = false
 		target, _ := pt.rerunTarget(pt.pendingTarget)
 		pt.mu.Unlock()
+		p.pe.reruns[rerunInvalid].Add(1)
 		return pt.waitThen(target, psReexec)
 	}
 	pt.parked = true

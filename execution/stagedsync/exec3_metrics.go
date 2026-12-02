@@ -53,8 +53,6 @@ var (
 		"parallel-exec re-executions, by sync mode")
 	mxDiscardsTotal = metrics.GetOrCreateCounterVec("exec_discards_total", []string{"mode", "reason"},
 		"parallel-exec tasks thrown away, by sync mode and reason")
-	mxDiscardSecondsTotal = metrics.GetOrCreateCounterVec("exec_discard_seconds_total", []string{"mode", "reason"},
-		"parallel-exec run time thrown away, by sync mode and reason")
 
 	mxExecDomainReads             = metrics.NewGauge(`exec_domain_read_rate{domain="all"}`)
 	mxExecDomainReadDuration      = metrics.NewGauge(`exec_domain_read_dur{domain="all"}`)
@@ -458,7 +456,6 @@ type Progress struct {
 	prevBlockCount          int64
 	prevBlockDuration       time.Duration
 	prevReruns              [rerunCauses]int64
-	prevWastedNs            [rerunCauses]int64
 	prevReadCount           int64
 	prevAccountReadCount    int64
 	prevStorageReadCount    int64
@@ -484,22 +481,20 @@ func execModeOf(te *txExecutor) string {
 	return "other"
 }
 
-// publishReruns adds the runs, re-runs and wasted time accumulated since its last call to the counters.
-func (p *Progress) publishReruns(te *txExecutor, execMode string) (execs uint64, curReruns [rerunCauses]int, repeats int, curWasted [rerunCauses]time.Duration) {
+// publishReruns adds the runs and re-runs accumulated since its last call to the counters.
+func (p *Progress) publishReruns(te *txExecutor, execMode string) (execs uint64, curReruns [rerunCauses]int, repeats int) {
 	execCount := uint64(te.execCount.Load())
 	execs, p.prevExecCount = execCount-p.prevExecCount, execCount
 	mxExecsTotal.WithLabelValues(execMode).AddUint64(execs)
 	for cause, reason := range rerunReasons {
-		reruns, wastedNs := te.reruns[cause].Load(), te.wastedNs[cause].Load()
+		reruns := te.reruns[cause].Load()
 		curReruns[cause] = int(reruns - p.prevReruns[cause])
-		curWasted[cause] = time.Duration(wastedNs - p.prevWastedNs[cause])
-		p.prevReruns[cause], p.prevWastedNs[cause] = reruns, wastedNs
+		p.prevReruns[cause] = reruns
 		repeats += curReruns[cause]
 		mxDiscardsTotal.WithLabelValues(execMode, reason).AddInt(curReruns[cause])
-		mxDiscardSecondsTotal.WithLabelValues(execMode, reason).Add(curWasted[cause].Seconds())
 	}
 	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
-	return execs, curReruns, repeats, curWasted
+	return execs, curReruns, repeats
 }
 
 // FlushReruns publishes the re-run totals that accumulated after the last LogExecution.
@@ -601,7 +596,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	execMode := execModeOf(te)
 
-	execDiff, curReruns, repeats, curWasted := p.publishReruns(te, execMode)
+	execDiff, curReruns, repeats := p.publishReruns(te, execMode)
 
 	var repeatRatio float64
 
@@ -667,18 +662,11 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	var execVals []any
 	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
-		var wasted time.Duration
-		wastedByReason := make([]string, 0, rerunCauses)
-		for cause, reason := range rerunReasons {
-			wasted += curWasted[cause]
-			wastedByReason = append(wastedByReason, fmt.Sprintf("%s=%v", reason, common.Round(curWasted[cause], 0)))
-		}
 		execVals = []any{
 			"exec", common.PrettyCounter(execDiff),
 			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
 			"abort", common.PrettyCounter(curReruns[rerunAbort]),
 			"invalid", common.PrettyCounter(curReruns[rerunInvalid] + curReruns[rerunPoolInvalid]),
-			"wasted", fmt.Sprintf("%v(%s)", common.Round(wasted, 0), strings.Join(wastedByReason, ",")),
 			"tgas/s", common.PrettyCounter(curTaskGasPerSec),
 			"tcpus", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
 			"tdur", common.Round(avgTaskDur, 0).String(),

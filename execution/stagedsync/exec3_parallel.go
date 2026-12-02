@@ -3025,6 +3025,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		pt.parked = false
 		target, _ = pt.rerunTarget(target)
 		pt.mu.Unlock()
+		be.pool.pe.reruns[rerunInvalid].Add(1)
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
 			be.pool.push(pt)
 		}
