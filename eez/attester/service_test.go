@@ -520,6 +520,32 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "decoded before refusing")
 }
 
+// TestShadow: without a key, a window every gate passes is answered
+// UNIMPLEMENTED whatever the manager registers, and one a gate refuses as a
+// signing attester would.
+func TestShadow(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.Shadow = true
+	_, err := New(cfg)
+	require.ErrorContains(t, err, "no key")
+	attester := cfg.Attester
+	cfg.Key, cfg.Attester = nil, common.Address{}
+	cfg.L1 = w.l1(t, w.blocks[0].ParentHash(), nil)
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), attester, cfg.VKey)
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.Prove(t.Context(), w.proved(t))
+	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, "the window is valid")
+	win := w.proved(t)
+	b := *win.Batch
+	b.ProofSystems = []common.Address{{0xee}}
+	win.Batch = &b
+	_, err = client.Prove(t.Context(), win)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+}
+
 // TestUnsettledParentIsNotSigned: a window every gate passes gets no proof
 // while L1 settled the rollup elsewhere.
 func TestUnsettledParentIsNotSigned(t *testing.T) {

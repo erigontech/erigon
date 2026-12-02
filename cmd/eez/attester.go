@@ -48,8 +48,9 @@ var attesterFlags = []cli.Flag{
 	&eez.L1ChainIDFlag, &eez.RegistryFlag, &eez.RegistryDeployBlockFlag, &eez.RollupIDFlag, &eez.L1BlockTimeFlag, &eez.L2BlockTimeFlag,
 	&cli.StringFlag{Name: "proofsystem", Usage: "L1 address of the proof system the attestations are for", Required: true},
 	&cli.StringFlag{Name: "vkey", Usage: "The proof system's verification key in the rollup manager, 32 bytes hex", Required: true},
-	&cli.StringFlag{Name: "keyfile", Usage: "File holding the attester's private key, 64 hex characters, accessible to its owner only", Required: true},
-	&cli.StringFlag{Name: "attester.address", Usage: "Address of the attester key", Required: true},
+	&cli.StringFlag{Name: "keyfile", Usage: "File holding the attester's private key, 64 hex characters, accessible to its owner only; required but with --shadow"},
+	&cli.StringFlag{Name: "attester.address", Usage: "Address of the attester key; required but with --shadow"},
+	&cli.BoolFlag{Name: "shadow", Usage: "Validate and log the windows without a key, signing none"},
 	&cli.Uint64Flag{Name: "max.blocks", Usage: "Most blocks a session validates", Value: attester.DefaultLimits.Blocks},
 	&cli.Uint64Flag{Name: "max.bytes", Usage: "Most bytes of blocks and witnesses a session takes", Value: attester.DefaultLimits.Bytes},
 	&cli.Uint64Flag{Name: "max.witnessitems", Usage: "Most witness items a session takes", Value: attester.DefaultLimits.WitnessItems},
@@ -112,7 +113,7 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 		server.GracefulStop()
 	}()
 	cfg.Logger.Info("[eez] attester listening", "event", "eez.attester.listening", "addr", lis.Addr(), "rollup", cfg.RollupID,
-		"proofSystem", cfg.ProofSystem, "attester", cfg.Attester)
+		"proofSystem", cfg.ProofSystem, "attester", cfg.Attester, "shadow", cfg.Shadow)
 	if err := server.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		return err
 	}
@@ -175,26 +176,16 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	att, err := addr("attester.address")
-	if err != nil {
-		return nil, err
-	}
 	vkey, err := hexutil.Decode(cmd.String("vkey"))
 	if err != nil || len(vkey) != 32 {
 		return nil, fmt.Errorf("--vkey must be 32 bytes hex")
 	}
-	key, err := eez.LoadKey(cmd.String("keyfile"))
-	if err != nil {
-		// The error names the file, never its contents.
-		return nil, fmt.Errorf("--keyfile: %w", err)
-	}
-	return &attester.Config{
+	cfg := &attester.Config{
 		Chain:       genesis.Config,
 		RollupID:    section.RollupID,
 		ProofSystem: proofSystem,
 		VKey:        common.BytesToHash(vkey),
-		Key:         key,
-		Attester:    att,
+		Shadow:      cmd.Bool("shadow"),
 		Limits: attester.Limits{
 			Blocks:       cmd.Uint64("max.blocks"),
 			Bytes:        cmd.Uint64("max.bytes"),
@@ -203,5 +194,21 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 			Request:      cmd.Duration("timeout"),
 		},
 		Logger: log.Root(),
-	}, nil
+	}
+	if cfg.Shadow {
+		for _, name := range []string{"keyfile", "attester.address"} {
+			if cmd.String(name) != "" {
+				return nil, fmt.Errorf("--%s with --shadow, which signs nothing", name)
+			}
+		}
+		return cfg, nil
+	}
+	if cfg.Attester, err = addr("attester.address"); err != nil {
+		return nil, err
+	}
+	if cfg.Key, err = eez.LoadKey(cmd.String("keyfile")); err != nil {
+		// The error names the file, never its contents.
+		return nil, fmt.Errorf("--keyfile: %w", err)
+	}
+	return cfg, nil
 }

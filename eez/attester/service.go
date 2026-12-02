@@ -76,6 +76,9 @@ type Config struct {
 	VKey     common.Hash
 	Key      *ecdsa.PrivateKey
 	Attester common.Address
+	// Shadow validates and logs the windows without a key: no Finalize gets
+	// a proof, and the manager need not register the proof system.
+	Shadow bool
 	// L1 shows the block the registry settled the rollup at.
 	L1     L1
 	Limits Limits
@@ -90,9 +93,10 @@ type Service struct {
 	profile  profile
 	replayer replayer
 	l1       provenance
-	signer   *signer
-	limits   Limits
-	logger   log.Logger
+	// signer is nil in shadow mode.
+	signer *signer
+	limits Limits
+	logger log.Logger
 	// slot holds the one active session.
 	slot chan struct{}
 }
@@ -111,14 +115,19 @@ func New(cfg Config) (*Service, error) {
 	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
 		return nil, errors.New("attester: every limit must be nonzero")
 	}
+	var err error
 	// The gates recognize rollup0's system transactions and EEZL2 only:
 	// another rule set's effects could go unchecked.
 	section, ok := cfg.Chain.L2.(*config.L2Config)
 	if !ok || section.RuleSet() != config.Rollup0 {
 		return nil, errors.New("attester: only the rollup0 rule set is supported")
 	}
-	sg, err := newSigner(cfg.Key, cfg.Attester)
-	if err != nil {
+	var sg *signer
+	if cfg.Shadow {
+		if cfg.Key != nil || cfg.Attester != (common.Address{}) {
+			return nil, errors.New("attester: a shadow attester has no key and no address")
+		}
+	} else if sg, err = newSigner(cfg.Key, cfg.Attester); err != nil {
 		return nil, fmt.Errorf("attester: %w", err)
 	}
 	engine, err := eezrules.New(cfg.Chain)
@@ -385,12 +394,16 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	if err != nil {
 		return ss.reject(f, true, err), false
 	}
-	err = ss.svc.l1.check(ctx, s, ss.svc.signer.address)
+	err = ss.svc.l1.check(ctx, s, ss.svc.signer)
 	if ctx.Err() != nil {
 		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "finalization deadline")), false
 	}
 	if err != nil {
 		return ss.reject(f, true, err), false
+	}
+	if ss.svc.signer == nil {
+		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.attester.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
+		return ss.reject(f, true, refuse(codes.Unimplemented, "the window is valid; a shadow attester signs none")), false
 	}
 	sig, err := ss.svc.signer.sign(hash)
 	if err != nil {

@@ -51,14 +51,14 @@ type provenance struct {
 // must not sign a candidate whose parent is only an unsafe or proposed block
 // (Rollup0 §6.2). L1's state is read after the parent the posting context
 // names, and after the head for a timeless batch. The manager must key the
-// proof system with the configured key and attester, else the signature
-// counts for nothing.
-func (p *provenance) check(ctx context.Context, s *settlement, attester common.Address) error {
+// proof system with the configured key and sg's address, else the signature
+// counts for nothing; without sg, in shadow mode, the manager is not asked.
+func (p *provenance) check(ctx context.Context, s *settlement, sg *signer) error {
 	ctx, cancel := context.WithTimeout(ctx, provenanceWait)
 	defer cancel()
 	var last error
 	for {
-		behind, err := p.read(ctx, s, attester)
+		behind, err := p.read(ctx, s, sg)
 		if err == nil || !behind {
 			if ctx.Err() != nil && last != nil {
 				// The deadline cut this read off: the last whole one answers.
@@ -77,7 +77,7 @@ func (p *provenance) check(ctx context.Context, s *settlement, attester common.A
 
 // read checks s once; behind reports a failure this L1 node may clear by
 // catching up with the composer's.
-func (p *provenance) read(ctx context.Context, s *settlement, attester common.Address) (behind bool, err error) {
+func (p *provenance) read(ctx context.Context, s *settlement, sg *signer) (behind bool, err error) {
 	at := s.parent
 	if !s.live {
 		head, err := p.l1.Head(ctx)
@@ -87,7 +87,11 @@ func (p *provenance) read(ctx context.Context, s *settlement, attester common.Ad
 		at = head.Hash
 	}
 	ps := s.profile.proofSystem
-	reg, err := l1.ReadRegistration(ctx, p.l1, p.registry, s.profile.rollupID, []common.Address{ps}, at)
+	var asked []common.Address
+	if sg != nil {
+		asked = append(asked, ps)
+	}
+	reg, err := l1.ReadRegistration(ctx, p.l1, p.registry, s.profile.rollupID, asked, at)
 	switch {
 	case errors.Is(err, l1.ErrNotCanonical):
 		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
@@ -100,13 +104,16 @@ func (p *provenance) read(ctx context.Context, s *settlement, attester common.Ad
 	case reg.Root != s.pre:
 		return !s.live, refuse(codes.FailedPrecondition, "parent %x is not the settled block %x at L1 block %x", s.pre, reg.Root, at)
 	}
+	if sg == nil {
+		return false, nil
+	}
 	switch key, ok := reg.Keys[ps]; {
 	case !ok:
 		return false, refuse(codes.FailedPrecondition, "proof system %x is not registered on the manager", ps)
 	case key.VKey != s.profile.vkey:
 		return false, refuse(codes.FailedPrecondition, "the manager keys proof system %x with %x, not %x", ps, key.VKey, s.profile.vkey)
-	case key.Signer != attester:
-		return false, refuse(codes.FailedPrecondition, "proof system %x accepts %x, not %x", ps, key.Signer, attester)
+	case key.Signer != sg.address:
+		return false, refuse(codes.FailedPrecondition, "proof system %x accepts %x, not %x", ps, key.Signer, sg.address)
 	}
 	return false, nil
 }

@@ -139,8 +139,18 @@ func TestAttesterConfig(t *testing.T) {
 	require.ErrorContains(t, got, "--vkey must be 32 bytes")
 	run(attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"))
 	require.NoError(t, got, "the key is checked against the address when the service starts")
+	run(attesterArgs(t, 0o600))
+	require.ErrorContains(t, got, "--attester.address")
+	run(attesterArgs(t, 0o600, "--shadow"))
+	require.ErrorContains(t, got, "--keyfile with --shadow")
+	args := attesterArgs(t, 0o600, "--shadow")
+	i := slices.Index(args, "--keyfile")
+	run(slices.Delete(args, i, i+2))
+	require.NoError(t, got)
+	require.Nil(t, cfg.Key)
+	require.True(t, cfg.Shadow)
 
-	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
+	args = attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
 	chain := slices.Index(args, "--chain") + 1
 	path := args[chain]
 	raw, err := os.ReadFile(path)

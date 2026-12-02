@@ -40,6 +40,8 @@ func TestProvenance(t *testing.T) {
 	key, err := crypto.HexToECDSA(devnetAttesterKey)
 	require.NoError(t, err)
 	attester := crypto.PubkeyToAddress(key.PublicKey)
+	sg, err := newSigner(key, attester)
+	require.NoError(t, err)
 	other := common.Hash{0xee}
 	for name, c := range map[string]struct {
 		window string
@@ -146,7 +148,7 @@ func TestProvenance(t *testing.T) {
 					}()
 				}
 				start := time.Now()
-				err := p.check(t.Context(), s, attester)
+				err := p.check(t.Context(), s, sg)
 				require.GreaterOrEqual(t, time.Since(start), c.waited)
 				require.LessOrEqual(t, time.Since(start), provenanceWait)
 				if c.code == codes.OK {
