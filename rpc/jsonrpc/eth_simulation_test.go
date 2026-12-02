@@ -220,6 +220,18 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(11), Time: newUint64(60)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(72)}}},
 			err:           "block timestamps must be in order: 72 <= 72",
 		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(270)}}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
 	} {
 		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}}
 		res, err := sim.sanitizeSimulatedBlocks(tc.blocks)

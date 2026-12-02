@@ -375,7 +375,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t := prevTimestamp + timestampIncrement
+				t, err := nextTimestamp(prevTimestamp)
+				if err != nil {
+					return nil, err
+				}
 				b := SimulatedBlock{
 					BlockOverrides: &ethapi.BlockOverrides{
 						Number: (*hexutil.U256)(uint256.NewInt(n)),
@@ -390,7 +393,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		prevNumber = blockNumber
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
-			timestamp = prevTimestamp + timestampIncrement
+			var err error
+			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+				return nil, err
+			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
 		} else {
 			timestamp = block.BlockOverrides.Time.Uint64()
@@ -402,6 +408,13 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		sanitizedBlocks = append(sanitizedBlocks, block)
 	}
 	return sanitizedBlocks, nil
+}
+
+func nextTimestamp(prev uint64) (uint64, error) {
+	if prev > math.MaxUint64-timestampIncrement {
+		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
+	}
+	return prev + timestampIncrement, nil
 }
 
 // makeHeaders makes Header objects with preliminary fields based on simulated blocks. Not all header fields are filled here:
