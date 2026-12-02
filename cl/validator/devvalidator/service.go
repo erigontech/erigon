@@ -43,7 +43,16 @@ type Service struct {
 func NewService(beaconAPIURL string, seed string, validatorCount int,
 	cfg *clparams.BeaconChainConfig, logger log.Logger,
 ) (*Service, error) {
-	keys, err := LoadKeys(seed, validatorCount)
+	return NewServiceForRange(beaconAPIURL, seed, 0, validatorCount, cfg, logger)
+}
+
+// NewServiceForRange runs only the slice [offset, offset+count) of the set the
+// seed defines. Hosts sharing a fork's validator set must take disjoint
+// ranges, or each duty is signed more than once.
+func NewServiceForRange(beaconAPIURL string, seed string, offset, validatorCount int,
+	cfg *clparams.BeaconChainConfig, logger log.Logger,
+) (*Service, error) {
+	keys, err := LoadKeysRange(seed, offset, validatorCount)
 	if err != nil {
 		return nil, fmt.Errorf("load dev validator keys: %w", err)
 	}

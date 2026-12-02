@@ -1,6 +1,8 @@
 package devvalidator
 
 import (
+	"fmt"
+
 	"github.com/erigontech/erigon/cl/clparams/devgenesis"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
@@ -14,10 +16,27 @@ type ValidatorKey struct {
 	ValidatorIndex uint64 // set after resolving against beacon state
 }
 
-// LoadKeys derives deterministic BLS keys from a seed and prepares them
-// for signing. Validator indices are resolved later via the Beacon API.
+// LoadKeys derives the whole validator set from a seed and prepares it for
+// signing. Validator indices are resolved later via the Beacon API.
 func LoadKeys(seed string, count int) ([]*ValidatorKey, error) {
-	privKeys, err := devgenesis.DeriveKeys(seed, count)
+	return LoadKeysRange(seed, 0, count)
+}
+
+// LoadKeysRange derives the slice [offset, offset+count) of the set a seed
+// defines.
+//
+// A fork's validator set is named once in its spec and every node joining the
+// fork derives the same keys from it, so the slice a host runs has to be a
+// disjoint range of that shared set. Two hosts running the same range sign
+// every duty twice.
+func LoadKeysRange(seed string, offset, count int) ([]*ValidatorKey, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("validator key offset %d is negative", offset)
+	}
+	if count <= 0 {
+		return nil, fmt.Errorf("validator key count must be positive, got %d", count)
+	}
+	privKeys, err := devgenesis.DeriveKeyRange(seed, uint64(offset), count)
 	if err != nil {
 		return nil, err
 	}

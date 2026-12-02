@@ -114,8 +114,13 @@ var (
 	}
 	DevValidatorCountFlag = cli.IntFlag{
 		Name:  "dev-validator-count",
-		Usage: "Number of validators for PoS dev mode",
+		Usage: "Number of validators this host runs",
 		Value: 64,
+	}
+	DevValidatorOffsetFlag = cli.IntFlag{
+		Name: "dev-validator-offset",
+		Usage: "This host's first index into the validator set the seed defines. Hosts sharing one set " +
+			"(a fork names its set in chain.json) must take disjoint ranges, or every duty is signed twice.",
 	}
 	DevSlotTimeFlag = cli.IntFlag{
 		Name:  "dev.slot-time",
@@ -2094,9 +2099,21 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			// from that spec, not from flags, and an explicit flag still wins.
 			if spec.Config.CLValidatorCount > 0 && cfg.CaplinConfig.DevValidatorSeed == "" {
 				cfg.CaplinConfig.DevValidatorSeed = spec.Config.ForkValidatorSeed()
-				cfg.CaplinConfig.DevValidatorCount = spec.Config.CLValidatorCount
+				offset := ctx.Int(DevValidatorOffsetFlag.Name)
+				count := ctx.Int(DevValidatorCountFlag.Name)
+				if !ctx.IsSet(DevValidatorCountFlag.Name) {
+					count = spec.Config.CLValidatorCount - offset
+				}
+				if offset < 0 || count <= 0 || offset+count > spec.Config.CLValidatorCount {
+					Fatalf("--%s=%d --%s=%d is not a range within %s's %d genesis validators",
+						DevValidatorOffsetFlag.Name, offset, DevValidatorCountFlag.Name, count,
+						spec.Config.ChainName, spec.Config.CLValidatorCount)
+				}
+				cfg.CaplinConfig.DevValidatorOffset = offset
+				cfg.CaplinConfig.DevValidatorCount = count
 				log.Info("[fork] running the fork's own validators",
-					"chain", spec.Config.ChainName, "count", spec.Config.CLValidatorCount)
+					"chain", spec.Config.ChainName, "offset", offset, "count", count,
+					"of_set", spec.Config.CLValidatorCount)
 			}
 		}
 	}

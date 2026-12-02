@@ -32,16 +32,23 @@ func DeriveKey(seed string, index uint64) (*bls.PrivateKey, error) {
 }
 
 // DeriveKeys derives N deterministic BLS keypairs from a seed.
-func DeriveKeys(seed string, count int) ([]*bls.PrivateKey, error) {
+// DeriveKeyRange derives the keys at indices [offset, offset+count) of the set
+// a seed defines, so a set can be split across hosts without any of them
+// deriving a key another holds.
+func DeriveKeyRange(seed string, offset uint64, count int) ([]*bls.PrivateKey, error) {
 	keys := make([]*bls.PrivateKey, count)
 	for i := range count {
 		var err error
-		keys[i], err = DeriveKey(seed, uint64(i))
+		keys[i], err = DeriveKey(seed, offset+uint64(i))
 		if err != nil {
-			return nil, fmt.Errorf("derive key %d: %w", i, err)
+			return nil, fmt.Errorf("derive key %d: %w", offset+uint64(i), err)
 		}
 	}
 	return keys, nil
+}
+
+func DeriveKeys(seed string, count int) ([]*bls.PrivateKey, error) {
+	return DeriveKeyRange(seed, 0, count)
 }
 
 // DeriveSignerKey derives a deterministic secp256k1 private key from the seed.

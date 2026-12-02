@@ -187,6 +187,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.ChainFlag,
 	&utils.DevValidatorSeedFlag,
 	&utils.DevValidatorCountFlag,
+	&utils.DevValidatorOffsetFlag,
 	&utils.DevSlotTimeFlag,
 	&utils.VMEnableDebugFlag,
 	&utils.NetworkIdFlag,

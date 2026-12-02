@@ -79,7 +79,11 @@ type CaplinConfig struct {
 
 	// Dev validator (embedded VC for --chain=dev)
 	DevValidatorSeed  string // deterministic BLS key seed; empty = disabled
-	DevValidatorCount int    // number of validators (default 64)
+	DevValidatorCount int    // number of validators this host runs (default 64)
+	// DevValidatorOffset is this host's first index into the set the seed
+	// defines. Hosts sharing a set must take disjoint ranges, or every duty
+	// gets signed more than once.
+	DevValidatorOffset int
 
 	// Network stuff
 	CaplinDiscoveryAddr         string
