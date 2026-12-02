@@ -1009,6 +1009,9 @@ type WriteSet struct {
 	storage        map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int]
 
 	cells *vwArenas // nil until UseArena
+
+	vm    *VersionMap // see NewVersionMapWriteView
+	txIdx int
 }
 
 type vwArenas struct {
@@ -1196,31 +1199,6 @@ func (ws *WriteSet) IsEmpty() bool {
 	return len(ws.address) == 0 && len(ws.balance) == 0 && len(ws.nonce) == 0 &&
 		len(ws.incarnation) == 0 && len(ws.selfDestruct) == 0 && len(ws.createContract) == 0 &&
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
-}
-
-func (ws *WriteSet) hasPath(path AccountPath) bool {
-	if ws == nil {
-		return false
-	}
-	switch path {
-	case BalancePath:
-		return len(ws.balance) > 0
-	case NoncePath:
-		return len(ws.nonce) > 0
-	case IncarnationPath:
-		return len(ws.incarnation) > 0
-	case CodeHashPath:
-		return len(ws.codeHash) > 0
-	case CodePath:
-		return len(ws.code) > 0
-	case SelfDestructPath:
-		return len(ws.selfDestruct) > 0
-	case CreateContractPath:
-		return len(ws.createContract) > 0
-	case StoragePath:
-		return len(ws.storage) > 0
-	}
-	return true
 }
 
 // Has reports whether a write exists at h's (Address, Path, Key).
@@ -1515,6 +1493,9 @@ func (ws *WriteSet) GetAddress(addr accounts.Address) (*VersionedWrite[*accounts
 	if ws == nil {
 		return nil, false
 	}
+	if ws.vm != nil {
+		panic("WriteSet: a version-map view has no account value")
+	}
 	vw, ok := ws.address[addr]
 	return vw, ok
 }
@@ -1524,6 +1505,9 @@ func (ws *WriteSet) GetBalance(addr accounts.Address) (*VersionedWrite[uint256.I
 		return nil, false
 	}
 	vw, ok := ws.balance[addr]
+	if ok && ws.vm != nil {
+		return ws.balanceAt(addr, vw, &VersionedWrite[uint256.Int]{}), true
+	}
 	return vw, ok
 }
 
@@ -1532,6 +1516,9 @@ func (ws *WriteSet) GetNonce(addr accounts.Address) (*VersionedWrite[uint64], bo
 		return nil, false
 	}
 	vw, ok := ws.nonce[addr]
+	if ok && ws.vm != nil {
+		return ws.uint64At(addr, vw, &VersionedWrite[uint64]{}, NoncePath, versionedUpdateNonce), true
+	}
 	return vw, ok
 }
 
@@ -1540,6 +1527,9 @@ func (ws *WriteSet) GetIncarnation(addr accounts.Address) (*VersionedWrite[uint6
 		return nil, false
 	}
 	vw, ok := ws.incarnation[addr]
+	if ok && ws.vm != nil {
+		return ws.uint64At(addr, vw, &VersionedWrite[uint64]{}, IncarnationPath, versionedUpdateIncarnation), true
+	}
 	return vw, ok
 }
 
@@ -1548,6 +1538,9 @@ func (ws *WriteSet) GetSelfDestruct(addr accounts.Address) (*VersionedWrite[bool
 		return nil, false
 	}
 	vw, ok := ws.selfDestruct[addr]
+	if ok && ws.vm != nil {
+		return ws.selfDestructAt(addr, vw, &VersionedWrite[bool]{}), true
+	}
 	return vw, ok
 }
 
@@ -1564,6 +1557,9 @@ func (ws *WriteSet) GetCode(addr accounts.Address) (*VersionedWrite[accounts.Cod
 		return nil, false
 	}
 	vw, ok := ws.code[addr]
+	if ok && ws.vm != nil {
+		return ws.codeAt(addr, vw, &VersionedWrite[accounts.Code]{}), true
+	}
 	return vw, ok
 }
 
@@ -1572,12 +1568,18 @@ func (ws *WriteSet) GetCodeHash(addr accounts.Address) (*VersionedWrite[accounts
 		return nil, false
 	}
 	vw, ok := ws.codeHash[addr]
+	if ok && ws.vm != nil {
+		return ws.codeHashAt(addr, vw, &VersionedWrite[accounts.CodeHash]{}), true
+	}
 	return vw, ok
 }
 
 func (ws *WriteSet) GetCodeSize(addr accounts.Address) (*VersionedWrite[int], bool) {
 	if ws == nil {
 		return nil, false
+	}
+	if ws.vm != nil {
+		panic("WriteSet: a version-map view has no code size value")
 	}
 	vw, ok := ws.codeSize[addr]
 	return vw, ok
@@ -1592,6 +1594,9 @@ func (ws *WriteSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (
 		return nil, false
 	}
 	vw, ok := inner[key]
+	if ok && ws.vm != nil {
+		return &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key}, Val: vw.Val}, true
+	}
 	return vw, ok
 }
 
@@ -1670,74 +1675,6 @@ func (ws *WriteSet) addrs() map[accounts.Address]struct{} {
 		out[a] = struct{}{}
 	}
 	return out
-}
-
-// Per-path typed iterators over the write collections. Consumers that depend on
-// the self-destruct-vs-field priority iterate these in explicit order (e.g.
-// SelfDestructs before the reviving field writes) rather than relying on a flat
-// stream's element order.
-func (ws *WriteSet) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint256.Int](nil))
-	}
-	return maps.All(ws.balance)
-}
-
-func (ws *WriteSet) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint64](nil))
-	}
-	return maps.All(ws.nonce)
-}
-
-func (ws *WriteSet) Incarnations() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint64](nil))
-	}
-	return maps.All(ws.incarnation)
-}
-
-func (ws *WriteSet) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[bool](nil))
-	}
-	return maps.All(ws.selfDestruct)
-}
-
-func (ws *WriteSet) CreateContracts() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[bool](nil))
-	}
-	return maps.All(ws.createContract)
-}
-
-func (ws *WriteSet) Codes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.Code]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[accounts.Code](nil))
-	}
-	return maps.All(ws.code)
-}
-
-func (ws *WriteSet) CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.CodeHash]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[accounts.CodeHash](nil))
-	}
-	return maps.All(ws.codeHash)
-}
-
-// StorageChanges has nothing to filter: a plain WriteSet carries no version map
-// to compare a write against, so its writes are already the changed ones.
-func (ws *WriteSet) StorageChanges() iter.Seq2[accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]] {
-	return ws.Storages()
-}
-
-func (ws *WriteSet) AccountChanges() iter.Seq[accounts.Address] { return accountChangeAddrs(ws) }
-
-func (ws *WriteSet) Storages() iter.Seq2[accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int](nil))
-	}
-	return maps.All(ws.storage)
 }
 
 func eachWriteHeaderOf[T any](m map[accounts.Address]*VersionedWrite[T], yield func(WriteHeader) bool) bool {

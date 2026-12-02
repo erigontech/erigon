@@ -50,6 +50,31 @@ func TestVersionMapWriteView_ValuesFromMap(t *testing.T) {
 	}
 }
 
+func TestVersionMapWriteView_GettersReturnTheViewValues(t *testing.T) {
+	t.Parallel()
+
+	const txIdx = 4
+	addr := getAddress(1)
+	keys := &WriteSet{}
+	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
+	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
+	view := NewVersionMapWriteView(keys, vm, txIdx)
+
+	bal, ok := view.GetBalance(addr)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(250), bal.Val)
+	nonce, ok := view.GetNonce(addr)
+	require.True(t, ok)
+	require.Equal(t, uint64(9), nonce.Val)
+	raw, _ := keys.GetBalance(addr)
+	require.Equal(t, *uint256.NewInt(1), raw.Val, "the key-set keeps its own values")
+	require.Panics(t, func() { view.GetCodeSize(addr) }, "a view has no version-map value for code size")
+	require.Panics(t, func() { view.GetAddress(addr) }, "a view has no version-map value for the account")
+}
+
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
 // base-complete: when the versionMap has no cell for a key at txIdx (e.g. a
 // normalize-filled field, or the 7702 SetCode short-circuit whose codeHash/code
@@ -296,7 +321,7 @@ func TestWithoutVanished_CreatedEmptyTouch(t *testing.T) {
 // no allocation per yielded element.
 func TestVersionMapWriteView_IteratorsDoNotAllocatePerElement(t *testing.T) {
 	code := accounts.NewCode([]byte{0x60, 0x00})
-	viewOf := func(n int) WriteSetView {
+	viewOf := func(n int) *WriteSet {
 		keys := &WriteSet{}
 		for i := range n {
 			addr := getAddress(100 + i)
@@ -310,34 +335,64 @@ func TestVersionMapWriteView_IteratorsDoNotAllocatePerElement(t *testing.T) {
 		return NewVersionMapWriteView(keys, NewVersionMap(nil), 4)
 	}
 	small, large := viewOf(2), viewOf(16)
-	for name, rangeAll := range map[string]func(WriteSetView){
-		"Balances": func(v WriteSetView) {
+	for name, rangeAll := range map[string]func(*WriteSet){
+		"Balances": func(v *WriteSet) {
 			for range v.Balances() {
 			}
 		},
-		"Nonces": func(v WriteSetView) {
+		"Nonces": func(v *WriteSet) {
 			for range v.Nonces() {
 			}
 		},
-		"Incarnations": func(v WriteSetView) {
+		"Incarnations": func(v *WriteSet) {
 			for range v.Incarnations() {
 			}
 		},
-		"CodeHashes": func(v WriteSetView) {
+		"CodeHashes": func(v *WriteSet) {
 			for range v.CodeHashes() {
 			}
 		},
-		"Codes": func(v WriteSetView) {
+		"Codes": func(v *WriteSet) {
 			for range v.Codes() {
 			}
 		},
-		"SelfDestructs": func(v WriteSetView) {
+		"SelfDestructs": func(v *WriteSet) {
 			for range v.SelfDestructs() {
 			}
 		},
 	} {
 		perElement := (testing.AllocsPerRun(20, func() { rangeAll(large) }) - testing.AllocsPerRun(20, func() { rangeAll(small) })) / 14
 		assert.Less(t, perElement, 0.5, "%s allocates %v per yielded element", name, perElement)
+	}
+}
+
+// Consumers range every category of every tx's writes, so a category the tx did not
+// write must cost no allocation. This holds only while each iterator inlines.
+func TestWriteSetIteratorsOverEmptyCategoriesDoNotAllocate(t *testing.T) {
+	for name, ws := range map[string]*WriteSet{"raw": {}, "view": NewVersionMapWriteView(&WriteSet{}, NewVersionMap(nil), 0)} {
+		allocs := testing.AllocsPerRun(20, func() {
+			for range ws.Balances() {
+			}
+			for range ws.Nonces() {
+			}
+			for range ws.Incarnations() {
+			}
+			for range ws.CodeHashes() {
+			}
+			for range ws.Codes() {
+			}
+			for range ws.SelfDestructs() {
+			}
+			for range ws.CreateContracts() {
+			}
+			for range ws.Storages() {
+			}
+			for range ws.StorageChanges() {
+			}
+			for range ws.AccountChanges() {
+			}
+		})
+		assert.Zero(t, allocs, "%s: ranging empty categories costs %v allocations", name, allocs)
 	}
 }
 
