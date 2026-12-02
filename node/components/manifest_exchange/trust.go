@@ -63,6 +63,13 @@ type TrustConfig struct {
 	// it still verifies. Nil means nothing has been revoked.
 	Revocations *snapshotauth.RevocationStore
 
+	// CutBlock is the block this node's archive cuts at — zero on a root
+	// chain. Any identity vouching for a peer that names a parent is a chain
+	// in the tree, and must have been created at this same block: the archive
+	// range and the granted range are the same range, and a peer whose two
+	// disagree is publishing outside what it was ever granted.
+	CutBlock uint64
+
 	// Ratchet refuses a log that goes backwards, whichever bundle carried
 	// it. Without one, a peer replaying an older copy of an issuer's log
 	// can present a delegation that issuer has since rotated away from.

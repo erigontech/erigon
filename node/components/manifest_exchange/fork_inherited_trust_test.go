@@ -24,6 +24,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
@@ -179,4 +181,73 @@ func TestForkTrust_WholeForkVotesAsOnePrincipal(t *testing.T) {
 	require.Equal(t, []byte(fork.genesis.DID), issuers[0])
 	require.Equal(t, issuers[0], issuers[1],
 		"two publishers under one fork root are one voter in the parent's quorum")
+}
+
+// forkChainRoot is a fork's root identity: a chain genesis that records where
+// it left its parent, which is what places it in the tree.
+func forkChainRoot(t *testing.T, parentSCID string, at uint64) (*scid.Genesis, *ecdsa.PrivateKey) {
+	t.Helper()
+	cur, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	next, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	g, err := scid.NewChainGenesis(scid.GenesisParams{
+		Chain: scid.ChainRef{
+			Name:        "hoodi-fork",
+			GenesisHash: common.HexToHash("0xf0f0"),
+			ForkedFrom: &scid.ForkRef{
+				SCID: parentSCID, AtBlock: at, ParentHash: common.HexToHash("0xabcd"),
+			},
+		},
+		UpdateKeys:    [][]byte{crypto.CompressPubkey(&cur.PublicKey)},
+		NextKeyHashes: [][]byte{scid.KeyHash(crypto.CompressPubkey(&next.PublicKey))},
+		Time:          time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+	return g, cur
+}
+
+func forkBundle(t *testing.T, parent *trustHarness, fork *forkRoot, peer *peerIdentity) []byte {
+	t.Helper()
+	raw, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
+		Delegations: [][]byte{
+			parent.grantTo(t, fork.genesis.DID, snapshotauth.CommandSnapshot),
+			fork.grantTo(t, peer.genesis.DID, parent.genesis.DID, snapshotauth.CommandSnapshot),
+		},
+		Logs: [][]byte{peer.logBytes, logBytesOf(t, fork.genesis), logBytesOf(t, parent.genesis)},
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// The archive's range and the granted range are the same range. A fork whose
+// identity was created at one block cannot publish an archive that cuts at
+// another, even holding a grant its parent really issued.
+func TestForkTrust_CutMustMatchTheIdentitysEdge(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) { c.CutBlock = 900 })
+	parent := te.harness
+
+	g, key := forkChainRoot(t, parent.genesis.SCID, 1500)
+	fork := &forkRoot{genesis: g, key: key}
+	peer := newPeerIdentity(t)
+
+	v2Hash := te.seed(t, peer, "cutmismatch", forkBundle(t, parent, fork, peer))
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a fork created at 1500 may not serve an archive that cuts at 900")
+}
+
+func TestForkTrust_CutMatchingTheEdgeIsAccepted(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) { c.CutBlock = 900 })
+	parent := te.harness
+
+	g, key := forkChainRoot(t, parent.genesis.SCID, 900)
+	fork := &forkRoot{genesis: g, key: key}
+	peer := newPeerIdentity(t)
+
+	v2Hash := te.seed(t, peer, "cutmatch", forkBundle(t, parent, fork, peer))
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 },
+		2*time.Second, "the identity's edge and the archive's cut agree")
 }

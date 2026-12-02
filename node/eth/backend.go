@@ -1259,6 +1259,7 @@ func New(
 				Verifier:        snapshotauth.NewVerifier(resolved),
 				Fetcher:         backend.components.Downloader,
 				RequiredCommand: snapshotauth.CommandAdvertise,
+				CutBlock:        chainConfig.CutBlock,
 				Ratchet:         ratchet,
 			}); serr != nil {
 				return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)

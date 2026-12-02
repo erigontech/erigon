@@ -179,8 +179,12 @@ func VerifyChainGenesis(doc map[string]any) error {
 }
 
 // ChainRef reads back the chain this identity speaks for.
-func (g *Genesis) ChainRef() ChainRef {
-	state, _ := g.Doc["state"].(map[string]any)
+func (g *Genesis) ChainRef() ChainRef { return ChainRefOf(g.Doc) }
+
+// ChainRefOf reads the chain a genesis document speaks for, including the
+// edge that places it under its parent.
+func ChainRefOf(doc map[string]any) ChainRef {
+	state, _ := doc["state"].(map[string]any)
 	chain, _ := state["chain"].(map[string]any)
 	name, _ := chain["name"].(string)
 	gh, _ := chain["genesisHash"].(string)

@@ -800,6 +800,10 @@ func (p *Provider) gateOnBundle(
 		return reject("proof bundle verification", "peer", peerID, "err", err)
 	}
 
+	if err := snapshotauth.ChainCutAgrees(accepted.Chain, cfg.CutBlock, resolve); err != nil {
+		return reject("fork point", "peer", peerID, "err", err)
+	}
+
 	identity := []byte(accepted.Voter)
 	state.markVerified(peerID, chainExpiry(accepted.Chain), identity)
 	logger.Debug("[manifest_exchange] trust gate: peer trusted",
