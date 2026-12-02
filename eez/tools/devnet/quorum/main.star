@@ -1,7 +1,7 @@
 # The eez-rollup0 devnet's L1 and deployment, its manager requiring two ECDSA
-# proof systems, each attested by a reference eez-proof-signer, and a
-# reference follower. No composer runs in the enclave: the chain's first
-# composer runs on the host.
+# proof systems, the first attested by a reference eez-proof-signer, and a
+# reference follower. The chain's first composer and the second proof
+# system's attester run on the host.
 
 ethereum_package = import_module(
     "github.com/ethpandaops/ethereum-package/main.star@199620b24ac979c676010c5a68b2893c2bce4f1f"
@@ -12,9 +12,6 @@ FOLLOWER_RPC_PORT = 19688
 FOLLOWER_ENGINE_PORT = 19684
 FOLLOWER_P2P_PORT = 31640
 
-# Hardhat development account 3, for private networks only.
-SECOND_SIGNER_KEY = "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6"
-
 
 def run(plan, args):
     eez = args.get("eez", {})
@@ -24,7 +21,7 @@ def run(plan, args):
     chain_id = str(eth_args.get("network_params", {}).get("network_id", "7331"))
     deploy_image = eez.get("deploy_image", "eez-deploy:ci")
     poster_key = eez["poster_key"]
-    keys = [eez["proof_signer_key"], eez.get("second_proof_signer_key", SECOND_SIGNER_KEY)]
+    signer_key = eez["proof_signer_key"]
 
     deploy = plan.run_sh(
         description="deploy EEZ, one ECDSA proof system and the rollup manager; generate the L2 genesis",
@@ -32,7 +29,7 @@ def run(plan, args):
         env_vars={
             "EEZ_L1_RPC_URL": l1.rpc_http_url,
             "EEZ_L1_POSTER_KEY": poster_key,
-            "EEZ_PROOF_SIGNER_KEY": keys[0],
+            "EEZ_PROOF_SIGNER_KEY": signer_key,
             "EEZ_L2_RECOVERY_ADDRESS": eez["recovery_address"],
             "EEZ_DEPLOYMENTS_FILE": "/out/deployments.env",
             "EEZ_GENESIS_OUT": "/out/l2-genesis.json",
@@ -43,13 +40,13 @@ def run(plan, args):
     )
 
     script = plan.upload_files(src="add-proof-system.sh", name="eez-add-proof-system")
-    quorum = plan.run_sh(
+    plan.run_sh(
         description="add a second ECDSA proof system and set the threshold to 2",
         image=deploy_image,
         env_vars={
             "EEZ_L1_RPC_URL": l1.rpc_http_url,
             "EEZ_DEPLOY_KEY": poster_key,
-            "SIGNER_KEY": keys[1],
+            "SIGNER_KEY": eez["second_proof_signer_key"],
         },
         files={"/out": deploy.files_artifacts[0], "/scripts": script},
         run="bash /scripts/add-proof-system.sh",
@@ -57,38 +54,31 @@ def run(plan, args):
         wait="600s",
     )
 
-    for i, key in enumerate(keys):
-        files = {"/out": deploy.files_artifacts[0]}
-        overrides = ""
-        if i > 0:
-            files["/quorum"] = quorum.files_artifacts[0]
-            overrides = ". /quorum/quorum.env;"
-        plan.add_service(
-            name="eez-proof-signer-{}".format(i + 1),
-            config=ServiceConfig(
-                image=eez.get("proof_signer_image", "eez-proof-signer:ci"),
-                ports={
-                    "grpc": PortSpec(number=SIGNER_PORT, transport_protocol="TCP", wait="2m"),
-                },
-                files=files,
-                env_vars={
-                    "EEZ_PROOF_SIGNER_KEY": key,
-                    "RUST_LOG": eez.get("proof_signer_rust_log", "info"),
-                },
-                entrypoint=["/bin/sh", "-c"],
-                cmd=[
-                    " ".join(
-                        [
-                            "set -eu; set -a; . /out/deployments.env;",
-                            overrides,
-                            "set +a; exec eez-proof-signer",
-                            "--listen-addr=0.0.0.0:{}".format(SIGNER_PORT),
-                            "--chain-config=/out/l2-genesis.json",
-                        ]
-                    )
-                ],
-            ),
-        )
+    plan.add_service(
+        name="eez-proof-signer",
+        config=ServiceConfig(
+            image=eez.get("proof_signer_image", "eez-proof-signer:ci"),
+            ports={
+                "grpc": PortSpec(number=SIGNER_PORT, transport_protocol="TCP", wait="2m"),
+            },
+            files={"/out": deploy.files_artifacts[0]},
+            env_vars={
+                "EEZ_PROOF_SIGNER_KEY": signer_key,
+                "RUST_LOG": eez.get("proof_signer_rust_log", "info"),
+            },
+            entrypoint=["/bin/sh", "-c"],
+            cmd=[
+                " ".join(
+                    [
+                        "set -eu; set -a; . /out/deployments.env; set +a;",
+                        "exec eez-proof-signer",
+                        "--listen-addr=0.0.0.0:{}".format(SIGNER_PORT),
+                        "--chain-config=/out/l2-genesis.json",
+                    ]
+                )
+            ],
+        ),
+    )
 
     plan.add_service(
         name="eez-follower",
