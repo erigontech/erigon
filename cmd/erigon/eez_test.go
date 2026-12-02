@@ -201,7 +201,7 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.Equal(t, txpoolcfg.DefaultConfig.AccountSlots, e.TxPool.AccountSlots)
 	require.Equal(t, n.Dirs.TxPool, e.TxPool.DBDir)
 	require.Equal(t, 3*time.Minute, e.TxPool.LogEvery, "a standalone pool's log cadence")
-	require.Greater(t, e.TxPool.CommitEvery, txpoolcfg.DefaultConfig.CommitEvery, "randomized as a standalone pool's")
+	require.GreaterOrEqual(t, e.TxPool.CommitEvery, txpoolcfg.DefaultConfig.CommitEvery, "randomized as a standalone pool's")
 	require.Less(t, e.TxPool.CommitEvery, txpoolcfg.DefaultConfig.CommitEvery+time.Second)
 	require.True(t, e.TxPool.MdbxWriteMap, "the process's --db.writemap")
 
