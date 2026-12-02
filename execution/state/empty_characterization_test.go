@@ -179,7 +179,7 @@ func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
 				if deferCredits {
-					ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
+					ibs.EnableDeferredCredits(getAddress(41), addr)
 				}
 
 				empty, err := ibs.Empty(addr)
