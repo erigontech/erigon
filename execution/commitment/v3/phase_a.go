@@ -59,6 +59,7 @@ type accountEntry struct {
 type partitioner struct {
 	storage  []storageTask
 	accounts []accountEntry
+	entries  []storageEntry // backs every task's entries; keys arrive grouped by account
 }
 
 func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
@@ -81,8 +82,10 @@ func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
 	if err != nil {
 		return err
 	}
+	p.entries = append(p.entries, entry)
 	task := &p.storage[len(p.storage)-1]
-	task.entries = append(task.entries, entry)
+	end := len(p.entries)
+	task.entries = p.entries[end-len(task.entries)-1 : end : end]
 	return nil
 }
 

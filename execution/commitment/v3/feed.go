@@ -84,7 +84,7 @@ func partitionFeed(items []feedEntry, workers int) ([]storageTask, []accountEntr
 	parallelFor(256, workers, 1, func(b int) {
 		bucket := items[bounds[b]:bounds[b+1]]
 		slices.SortFunc(bucket, compareFeed)
-		p := &partitioner{}
+		p := &partitioner{entries: make([]storageEntry, 0, len(bucket))}
 		for i := range bucket {
 			if err := p.add(bucket[i].hashedKey, bucket[i].update); err != nil {
 				errs[b] = err
@@ -129,7 +129,7 @@ func partitionUpdates(ctx context.Context, updates *commitment.Updates, workers 
 		}
 	}
 
-	p := &partitioner{}
+	p := &partitioner{entries: make([]storageEntry, 0, len(items))}
 	for i := range items {
 		if err := p.add(items[i].hashedKey, items[i].update); err != nil {
 			return nil, nil, 0, err
