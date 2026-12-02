@@ -130,9 +130,29 @@ func mintChainIdentity(t *testing.T) (*scid.Genesis, *ecdsa.PrivateKey) {
 // peerIdentity is a peer as the gate sees it: an identity whose log binds the
 // devp2p key it connects with.
 type peerIdentity struct {
-	key      *ecdsa.PrivateKey
-	genesis  *scid.Genesis
-	logBytes []byte
+	key       *ecdsa.PrivateKey
+	authority *ecdsa.PrivateKey
+	genesis   *scid.Genesis
+	logBytes  []byte
+}
+
+// identity is the peer as its own producer sees it, for driving the real
+// BundleSource rather than a hand-built bundle.
+func (p *peerIdentity) identity() *snapshotauth.NodeIdentity {
+	return &snapshotauth.NodeIdentity{
+		SCID: p.genesis.SCID,
+		DID:  p.genesis.DID,
+		Log:  []map[string]any{p.genesis.Doc},
+	}
+}
+
+// anchor is what a consumer pins to trust this peer directly: its identity
+// and how far its log had run.
+func (p *peerIdentity) anchor(t *testing.T) string {
+	t.Helper()
+	spelling, err := snapshotauth.AnchorSpelling([]map[string]any{p.genesis.Doc})
+	require.NoError(t, err)
+	return spelling
 }
 
 func newPeerIdentity(t *testing.T) *peerIdentity {
@@ -152,7 +172,7 @@ func newPeerIdentity(t *testing.T) *peerIdentity {
 	require.NoError(t, err)
 	raw, err := scid.MarshalLog([]map[string]any{g.Doc})
 	require.NoError(t, err)
-	return &peerIdentity{key: peerKey, genesis: g, logBytes: raw}
+	return &peerIdentity{key: peerKey, authority: authority, genesis: g, logBytes: raw}
 }
 
 func (p *peerIdentity) enrSCID(t *testing.T) enr.SCID {
@@ -663,4 +683,58 @@ func TestTrustGate_ColdRootRefusesALogShortOfItsAnchor(t *testing.T) {
 
 	require.Equal(t, 0, te.receivedCount(),
 		"a carried log short of the anchor's floor is a truncation")
+}
+
+// The deployment with no operator in it: a node vouches for itself, and a
+// consumer that has decided to trust that node pins its anchor. The node's
+// log travels in its own bundle, so the consumer needs no copy of it and the
+// node never has to be asked for one.
+func TestTrustGate_PublisherPinnedByItsOwnAnchorIsAccepted(t *testing.T) {
+	peer := newPeerIdentity(t)
+
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) {
+		roots, err := snapshotauth.ParseTrustRoots(peer.anchor(t))
+		require.NoError(t, err)
+		resolved, err := snapshotauth.ResolveTrustRoots(roots, nil)
+		require.NoError(t, err)
+		ratchet := snapshotauth.NewLogRatchet()
+		require.NoError(t, snapshotauth.SeedFloors(ratchet, resolved))
+		c.Verifier = snapshotauth.NewVerifier(resolved)
+		c.Ratchet = ratchet
+	})
+
+	bundle, err := (&snapshotauth.BundleSource{
+		Identity: peer.identity(),
+		Signer:   scid.LocalSigner(peer.authority),
+		Command:  snapshotauth.CommandAdvertise,
+		Validity: time.Hour,
+	}).Bundle(t.Context(), time.Now())
+	require.NoError(t, err)
+
+	v2Hash := te.seed(t, peer, "selfpinned", bundle)
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 },
+		2*time.Second, "a node pinned by its own anchor is accepted on its own bundle")
+}
+
+// The same node, pinned by a consumer that trusts somebody else: a
+// self-signed credential reaches no root but its own, which is what makes it
+// harmless to publish one by default.
+func TestTrustGate_SelfVouchingPublisherReachesNoOtherRoot(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+
+	bundle, err := (&snapshotauth.BundleSource{
+		Identity: peer.identity(),
+		Signer:   scid.LocalSigner(peer.authority),
+		Command:  snapshotauth.CommandAdvertise,
+		Validity: time.Hour,
+	}).Bundle(t.Context(), time.Now())
+	require.NoError(t, err)
+
+	v2Hash := te.seed(t, peer, "selfstranger", bundle)
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"vouching for yourself proves nothing to someone who trusts another root")
 }
