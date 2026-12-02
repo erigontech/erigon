@@ -70,10 +70,11 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	accSource AccountSource
+	Source     ReadSource
+	Version    Version
+	internal   bool // conflict-detection only; excluded from the block access list
+	fromRecord bool // a field read the account record served, as the field had no cell
+	accSource  AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -1196,6 +1197,31 @@ func (ws *WriteSet) IsEmpty() bool {
 	return len(ws.address) == 0 && len(ws.balance) == 0 && len(ws.nonce) == 0 &&
 		len(ws.incarnation) == 0 && len(ws.selfDestruct) == 0 && len(ws.createContract) == 0 &&
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
+}
+
+func (ws *WriteSet) hasPath(path AccountPath) bool {
+	if ws == nil {
+		return false
+	}
+	switch path {
+	case BalancePath:
+		return len(ws.balance) > 0
+	case NoncePath:
+		return len(ws.nonce) > 0
+	case IncarnationPath:
+		return len(ws.incarnation) > 0
+	case CodeHashPath:
+		return len(ws.codeHash) > 0
+	case CodePath:
+		return len(ws.code) > 0
+	case SelfDestructPath:
+		return len(ws.selfDestruct) > 0
+	case CreateContractPath:
+		return len(ws.createContract) > 0
+	case StoragePath:
+		return len(ws.storage) > 0
+	}
+	return true
 }
 
 // Has reports whether a write exists at h's (Address, Path, Key).

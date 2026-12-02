@@ -273,6 +273,48 @@ func TestIsPrecompile(t *testing.T) {
 	}
 }
 
+func TestAccountRead(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		read: null,
+		accountRead: function(addr, db, ctx) {
+			this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from)};
+		},
+		fault: function() {},
+		result: function() { return this.read; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnAccountRead)
+	ibs := state.New(state.NewNoopReader())
+	t.Cleanup(ibs.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	from := accounts.InternAddress(common.HexToAddress("0x2000"))
+	require.NoError(t, ibs.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
+	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+	tracer.OnAccountRead(addr)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+}
+
+func TestAccountReadError(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		reads: 0,
+		accountRead: function() { this.reads++; throw new Error("read failed"); },
+		fault: function() {},
+		result: function() { return this.reads; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnAccountRead)
+	tracer.OnAccountRead(accounts.ZeroAddress)
+	tracer.OnAccountRead(accounts.ZeroAddress)
+	result, err := tracer.GetResult()
+	require.ErrorContains(t, err, "read failed")
+	require.ErrorContains(t, err, "tracer function 'accountRead'")
+	require.JSONEq(t, `1`, string(result))
+}
+
 func TestEnterExit(t *testing.T) {
 	// c := vm.NewJumpDestCache(16)
 	// test that either both or none of enter() and exit() are defined
@@ -504,6 +546,7 @@ func TestTracerInterfaceErrors(t *testing.T) {
 		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "1 at"},
 		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "boom"},
 		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "boom"},
+		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "boom"},
 		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "boom"},
 		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "boom"},
 		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "maximum call stack size"},
@@ -520,8 +563,9 @@ func TestTracerInterfaceErrors(t *testing.T) {
 		})
 	}
 
-	_, err := newJsTracer(`{result: function() {}, fault: function() {}}`, new(tracers.Context), nil)
+	tracer, err := newJsTracer(`{result: function() {}, fault: function() {}}`, new(tracers.Context), nil)
 	require.NoError(t, err)
+	require.Nil(t, tracer.OnAccountRead)
 }
 
 // A tracer walking the call tree recurses once per call frame, and EVM calls nest up to 1024 deep
