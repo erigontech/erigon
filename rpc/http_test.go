@@ -343,6 +343,35 @@ func TestOverloadedRequestGets503(t *testing.T) {
 	}
 }
 
+// batchOverloadService holds every Reject call until two are waiting, so both
+// parallel workers of a batch set the shared overload flag together.
+type batchOverloadService struct{ gate chan struct{} }
+
+func (s *batchOverloadService) Reject(context.Context) (string, error) {
+	s.gate <- struct{}{}
+	<-s.gate
+	return "", kv.ErrReadTxLimitExceeded
+}
+
+// TestParallelBatchOverloadFlag pins that two calls rejected by the DB gate in one
+// parallel batch share the request flag without a data race, so both answers carry
+// the overload error.
+func TestParallelBatchOverloadFlag(t *testing.T) {
+	srv := NewServer(50, false, false, false /* disableStreaming */, log.Root(), 100)
+	defer srv.Stop()
+	svc := &batchOverloadService{gate: make(chan struct{}, 2)}
+	require.NoError(t, srv.RegisterName("test", svc))
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"test_reject","params":[]},` +
+		`{"jsonrpc":"2.0","id":2,"method":"test_reject","params":[]}]`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	require.Equal(t, 2, strings.Count(rec.Body.String(), ErrMsgServerOverloaded), "body: %s", rec.Body.String())
+}
+
 // hangUpWriter accepts headers, then fails every body write, standing in for a
 // client that goes away mid-response.
 type hangUpWriter struct {

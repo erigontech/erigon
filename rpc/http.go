@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -332,18 +333,19 @@ func (t *httpServerConn) RemoteAddr() string {
 func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
 // httpOverloadedKey signals that the inner DB gate (kv.ErrReadTxLimitExceeded) rejected this request.
-// ServeHTTP injects the *bool; runMethod sets it so the correct HTTP 503 status is written before flush.
+// ServeHTTP injects the *atomic.Bool; runMethod sets it, possibly from a parallel batch worker, so the
+// correct HTTP 503 status is written before flush.
 type httpOverloadedKey struct{}
 
-func withOverloadedFlag(ctx context.Context) (context.Context, *bool) {
-	flag := new(bool)
+func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {
+	flag := new(atomic.Bool)
 	return context.WithValue(ctx, httpOverloadedKey{}, flag), flag
 }
 
 // SetOverloadedFlag marks the current HTTP request as DB-overloaded.
 func SetOverloadedFlag(ctx context.Context) {
-	if flag, _ := ctx.Value(httpOverloadedKey{}).(*bool); flag != nil {
-		*flag = true
+	if flag, _ := ctx.Value(httpOverloadedKey{}).(*atomic.Bool); flag != nil {
+		flag.Store(true)
 	}
 }
 
@@ -420,7 +422,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	errorMsg := s.serveSingleRequest(ctx, codec, stream)
 	if errorMsg != nil {
-		if *overloaded {
+		if overloaded.Load() {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
@@ -439,7 +441,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// If the inner DB gate rejected the request, the JSON-RPC error body is already
 		// buffered in the stream. Set 503 before flushing so the status is correct.
-		if *overloaded {
+		if overloaded.Load() {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
