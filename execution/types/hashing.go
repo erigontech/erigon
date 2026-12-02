@@ -23,6 +23,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"slices"
+	"sync"
+
+	keccak "github.com/erigontech/fastkeccak"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -172,6 +176,102 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	return crypto.Keccak256Hash(binary), nil
+}
+
+// TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
+// the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
+// the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;
+// without one, SumMany256 is a Sum256 loop, so each encoding is hashed when it is added, uncopied.
+type TxnEncodings struct {
+	batch  bool
+	buf    []byte
+	msgs   [][]byte   // the encodings not hashed yet: slices of buf, or of its older arrays if it grew
+	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
+}
+
+// txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above
+// the txns of almost every mainnet block (p99 366 KiB, 6 of the last 10,000 blocks above 512 KiB),
+// so a block is hashed in one call, and small enough to stay in L2. buf grows to at most this plus one txn.
+const txnEncodingsBatch = 512 << 10
+
+// maxPooledTxnEncodings bounds the buffer a TxnEncodings keeps for reuse, so one huge
+// transaction does not pin its memory.
+const maxPooledTxnEncodings = 4 << 20
+
+var txnEncodingsPool = sync.Pool{New: func() any { return new(TxnEncodings) }}
+
+// NewTxnEncodings returns an empty TxnEncodings for a block of up to n txns; Release hands its
+// buffers to the next one.
+func NewTxnEncodings(n int) *TxnEncodings {
+	return newTxnEncodings(n, keccak.SumManyLanes() > 1)
+}
+
+func newTxnEncodings(n int, batch bool) *TxnEncodings {
+	e := txnEncodingsPool.Get().(*TxnEncodings)
+	e.batch = batch
+	e.hashes = make([][32]byte, 0, n)
+	return e
+}
+
+// reset empties e for the next block. It is false when e keeps a buffer too large to reuse.
+func (e *TxnEncodings) reset() bool {
+	clear(e.msgs)
+	e.msgs, e.hashes = e.msgs[:0], nil
+	if cap(e.buf) > maxPooledTxnEncodings {
+		e.buf = nil
+		return false
+	}
+	e.buf = e.buf[:0]
+	return true
+}
+
+// Release ends the use of e.
+func (e *TxnEncodings) Release() {
+	if e.reset() {
+		txnEncodingsPool.Put(e)
+	}
+}
+
+// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
+// only its RLP string wrapper, if any, is removed, its fields are not checked again.
+func (e *TxnEncodings) Add(stored []byte) error {
+	binary := stored
+	if TypedTransactionMarshalledAsRlpString(stored) {
+		var err error
+		if binary, _, err = rlp.SplitString(stored); err != nil {
+			return err
+		}
+	}
+	if !e.batch {
+		e.hashes = append(e.hashes, keccak.Sum256(binary))
+		return nil
+	}
+	start := len(e.buf)
+	e.buf = append(e.buf, binary...)
+	e.msgs = append(e.msgs, e.buf[start:])
+	if len(e.buf) >= txnEncodingsBatch {
+		e.hashBatch()
+	}
+	return nil
+}
+
+// hashBatch hashes the encodings added since the last batch and empties buf.
+func (e *TxnEncodings) hashBatch() {
+	n := len(e.hashes)
+	e.hashes = slices.Grow(e.hashes, len(e.msgs))[:n+len(e.msgs)]
+	keccak.SumMany256(e.msgs, e.hashes[n:])
+	clear(e.msgs)
+	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
+}
+
+// CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
+func (e *TxnEncodings) CacheHashes(txs []Transaction) {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	for i, txn := range txs[:len(e.hashes)] {
+		txn.setCachedHash((*common.Hash)(&e.hashes[i]))
+	}
 }
 
 func RlpHash(x any) common.Hash {
