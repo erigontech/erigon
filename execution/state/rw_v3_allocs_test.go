@@ -356,8 +356,8 @@ func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
 		txNum++
 		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
 	})
-	// Measured 60 when every category is ranged and 15 when only the written ones are.
-	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
+	// Measured 4; one empty category whose iterator does not inline makes it 11.
+	require.Less(t, allocs, 8.0, "a balance and nonce write costs %v allocations", allocs)
 }
 
 // latestReads counts the reads of one domain ApplyWrites sends to the database.
