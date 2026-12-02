@@ -1337,9 +1337,11 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 	return nil
 }
 
-// OpenList opens exactly the named files, retiring whatever else the collection
-// still holds. Same shape as OpenFolder, but the caller supplies the list instead
-// of a directory scan. Existing unsupported Caplin segments panic in either mode.
+// OpenList opens the segment each named file belongs to (an index name selects its
+// segment) and retires whatever else the collection still holds. Same shape as
+// OpenFolder, but the caller supplies the list instead of a directory scan. A listed
+// Caplin file with an unsupported version panics in either mode when its segment is
+// on disk, unless a builder claims its range.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
