@@ -515,17 +515,15 @@ func (t *TxTask) Execute(evm *vm.EVM,
 	default:
 
 		result.Coinbase = evm.Context.Coinbase
-		if !calcFees && !rules.IsAmsterdam {
-			if sender, err := t.TxSender(); err == nil {
-				ibs.EnableDeferredCredits(sender, result.Coinbase)
-			}
-		}
 
 		// MA applytx
 		result.ExecutionResult, result.Err = func() (evmtypes.ExecutionResult, error) {
 			message, err := t.TxMessage()
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
+			}
+			if !calcFees && !rules.IsAmsterdam {
+				ibs.EnableDeferredCredits(message.From(), result.Coinbase)
 			}
 
 			// Apply the transaction to the current state (included in the env).
