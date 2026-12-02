@@ -409,6 +409,30 @@ func TestForkValidatorSuspendsReadAheadBeforeItsOwnUnwind(t *testing.T) {
 	require.ErrorIs(t, criticalErr, suspendErr)
 }
 
+func TestValidatePayloadClosesUnadoptedDomains(t *testing.T) {
+	canonicalHash := common.HexToHash("0x01")
+	forkHeader := &types.Header{ParentHash: canonicalHash, Number: *uint256.NewInt(2)}
+	payloadHeader := &types.Header{ParentHash: forkHeader.Hash(), Number: *uint256.NewInt(3)}
+	reader := sideForkReader{
+		canonicalHash: canonicalHash,
+		forkHeader:    forkHeader,
+		forkBody:      &types.Body{},
+	}
+	fv := newForkValidator(t.Context(), 10, &PipelineExecutor{}, reader, 16, nil)
+
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, sd := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, sd.InitBlockOverlay(tx))
+
+	suspendErr := errors.New("read-ahead suspension cancelled")
+	_, _, _, criticalErr := fv.ValidatePayload(t.Context(), sd, tx, payloadHeader, &types.Body{}, false, func() error {
+		return suspendErr
+	}, log.New())
+	require.ErrorIs(t, criticalErr, suspendErr)
+	require.Nil(t, sd.BlockOverlay(), "an unadopted validation must not leave its block overlay open")
+	require.Nil(t, sd.GetCommitmentCtx(), "an unadopted validation must not leave its domains open")
+}
+
 func TestForkValidatorBuildsBlockMetricsCacheOnlyWhenEnabled(t *testing.T) {
 	reader := sideForkReader{canonicalHash: common.HexToHash("0x01")}
 

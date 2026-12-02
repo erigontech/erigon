@@ -185,9 +185,16 @@ type HasDiff interface {
 // caller-owned suspension lasting until validation stops reading staged state;
 // an acquisition error aborts validation before the unwind. With revalidate, a
 // payload that passed validation before is executed again, so sd holds its state.
+// sd is taken over here: a payload that is not adopted leaves sd closed.
 func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, header *types.Header, body *types.Body, revalidate bool, ensureReadAheadSuspended func() error, logger log.Logger) (status engine_types.EngineStatus, latestValidHash common.Hash, validationError error, criticalError error) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
+	adopted := false
+	defer func() {
+		if !adopted && sd != nil {
+			sd.Close()
+		}
+	}()
 	if fv.executor == nil {
 		status = engine_types.AcceptedStatus
 		return
@@ -282,6 +289,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		fv.sharedDom.Close()
 	}
 	fv.sharedDom = sd
+	adopted = true
 	// Use the validation pipeline's own notifications object so that state
 	// changes accumulated by exec3 during ValidateBlock are visible here.
 	// Reset accumulator and receipts to match main's behaviour of creating
