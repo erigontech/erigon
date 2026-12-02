@@ -555,6 +555,12 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 	return nil
 }
 
+// WritesMergedAway reports whether a merge already took this SD's writes, so merging it again would persist nothing.
+func (sd *SharedDomains) WritesMergedAway() bool {
+	m, ok := sd.mem.(interface{ MergedAway() bool })
+	return ok && m.MergedAway()
+}
+
 // probedWrites is the optional probe surface on the mem batch. Declared here rather than imported so
 // execctx keeps no dependency on db/state (which already depends on execctx).
 type probedWrites interface {

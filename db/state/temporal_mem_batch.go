@@ -899,6 +899,9 @@ func (sd *TemporalMemBatch) ProbedWriteKeys() map[kv.Domain][][]byte {
 	return out
 }
 
+// MergedAway reports whether another batch took this one's writers, leaving it readable but with nothing to flush.
+func (sd *TemporalMemBatch) MergedAway() bool { return sd.mergedAway.Load() }
+
 // Merge folds other into sd; with closeOther false, other stays readable as a read-through parent and is closed by its owner.
 func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch, closeOther bool) error {
 	other, ok := o.(*TemporalMemBatch)

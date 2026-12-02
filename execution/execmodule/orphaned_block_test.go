@@ -1379,3 +1379,46 @@ func TestANewPayloadOfACommittedBlockDoesNotWaitForARound(t *testing.T) {
 		t.Fatal("newPayload waited for the round")
 	}
 }
+
+// The chain moves from this node's block to its replacement and back: the next builder's block on it executes on its state.
+func TestAnotherBuildersBlockOnABlockTheChainReturnedToIsValid(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    []execmoduletester.Option
+		headTxs int
+	}{
+		{"empty replacement", nil, 0},
+		{"replacement with a transaction", nil, 1},
+		{"empty replacement, parallel", []execmoduletester.Option{execmoduletester.WithExecWorkerCount(4)}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			opts := append(tc.opts, execmoduletester.WithTxnIDsFollowParent())
+			a := newOrphanHarnessFor(t, key, opts...)
+			b := newOrphanHarnessFor(t, key, opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			kept, keptIn := a.attrs(head, head.Time+2)
+			a.preExec(keptIn, 0, 1)
+			first := a.sealBlock(kept, 2)
+			again, againIn := a.attrs(head, head.Time+4)
+			_, err = a.m.ExecModule.AssembleBlock(a.ctx, again)
+			require.NoError(t, err)
+			a.preExecTo(againIn, common.Address{0xee}, []uint64{0}[:tc.headTxs]...)
+			replacement := a.sealBlock(again, tc.headTxs)
+			a.adoptBlock(first)
+			a.adoptBlock(replacement)
+			a.adoptBlock(first)
+
+			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first}))
+			params, in := b.attrs(first.Header(), first.Time()+4)
+			b.preExecTo(in, common.Address{0xee}, 2, 3)
+			next := b.sealBlock(params, 2)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{next})
+			require.NoError(t, err)
+			a.adoptBlock(next)
+		})
+	}
+}

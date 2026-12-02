@@ -442,7 +442,7 @@ func (fv *ForkValidator) ReadoptValidated(hash common.Hash, number uint64) bool 
 // close fv.sharedDom asks preExec.Owns first.
 func (fv *ForkValidator) adoptPreExecutedLocked(hash common.Hash, number uint64) bool {
 	sd, notifications := fv.preExec.Gen(hash, number)
-	if sd == nil {
+	if sd == nil || sd.WritesMergedAway() {
 		return false
 	}
 	if fv.sharedDom != nil && fv.sharedDom != sd && !fv.preExec.Owns(fv.sharedDom) {
