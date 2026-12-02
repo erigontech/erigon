@@ -605,6 +605,64 @@ func TestGetCodeReflectsAccountChanges(t *testing.T) {
 	}
 }
 
+func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
+	ctx := t.Context()
+	_, tx := temporaltest.NewTestTx(t)
+	domains, err := execctx.NewSharedDomains(ctx, tx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+
+	addr := common.Address{19: 1}
+	address := gointerfaces.ConvertAddressToH160(addr)
+	oldCode, newCode := []byte{0x60, 1}, []byte{0x60, 2}
+	record := func(nonce uint64, code []byte) []byte {
+		account := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(23), Incarnation: 1, CodeHash: accounts.NewCode(code).Hash}
+		return accounts.SerialiseV3(&account)
+	}
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addr[:], record(7, oldCode), 0, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, addr[:], oldCode, 0, nil))
+	require.NoError(t, domains.Flush(ctx, tx))
+
+	replace := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_CODE, Code: newCode}
+	clearCode := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_CODE}
+	update := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT, Data: record(8, oldCode)}
+	refreshed := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT, Data: record(8, newCode)}
+	remove := &remoteproto.AccountChange{Address: address, Action: remoteproto.Action_REMOVE}
+	for _, tc := range []struct {
+		name       string
+		changes    []*remoteproto.AccountChange
+		account    []byte
+		code       []byte
+		incomplete bool
+	}{
+		{"replace code", []*remoteproto.AccountChange{replace}, record(7, newCode), newCode, false},
+		{"clear code", []*remoteproto.AccountChange{clearCode}, record(7, nil), nil, false},
+		{"account then code", []*remoteproto.AccountChange{update, replace}, record(8, newCode), newCode, false},
+		{"code then account", []*remoteproto.AccountChange{replace, update}, record(8, oldCode), oldCode, false},
+		{"code then removal", []*remoteproto.AccountChange{replace, remove}, nil, nil, false},
+		{"removed account stays absent", []*remoteproto.AccountChange{remove, replace}, nil, nil, false},
+		{"incomplete batch without final account", []*remoteproto.AccountChange{replace}, record(7, oldCode), oldCode, true},
+		{"refreshed account uses announced code", []*remoteproto.AccountChange{replace, refreshed}, record(8, newCode), newCode, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := &remoteproto.StateChangeBatch{StateChangesIncomplete: tc.incomplete}
+			for _, change := range tc.changes {
+				batch.ChangeBatch = append(batch.ChangeBatch, &remoteproto.StateChange{Changes: []*remoteproto.AccountChange{change}})
+			}
+			cache := NewLatestBatchCache()
+			cache.OnNewBlock(batch)
+			view, err := cache.View(ctx, tx)
+			require.NoError(t, err)
+			code, err := view.GetCode(addr[:])
+			require.NoError(t, err)
+			require.Equal(t, tc.code, code)
+			account, err := view.Get(addr[:])
+			require.NoError(t, err)
+			require.Equal(t, tc.account, account)
+		})
+	}
+}
+
 // An incomplete batch can hold an earlier code change of an account next to its final record.
 func TestLatestBatchCacheCodeFollowsFinalAccountRecord(t *testing.T) {
 	ctx := t.Context()

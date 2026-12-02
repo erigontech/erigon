@@ -38,6 +38,8 @@ type LatestBatchCache struct {
 	mu       sync.RWMutex
 	accounts map[common.Address][]byte // address → latest serialised account
 	code     map[common.Hash][]byte    // bytecode announced in the batch, by its hash
+	// Code-only changes after the last full account record. A zero hash clears code.
+	codeOnly map[common.Address]common.Hash
 }
 
 var (
@@ -53,7 +55,7 @@ func (c *LatestBatchCache) View(_ context.Context, tx kv.TemporalTx) (CacheView,
 func (c *LatestBatchCache) view(tx kv.TemporalTx) *LatestBatchView {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return &LatestBatchView{accounts: c.accounts, code: c.code, tx: tx}
+	return &LatestBatchView{accounts: c.accounts, code: c.code, codeOnly: c.codeOnly, tx: tx}
 }
 
 func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
@@ -65,13 +67,15 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 	// By this point new database transactions should see the previous batch's commit.
 	c.accounts = nil
 	c.code = nil
+	c.codeOnly = nil
 	for _, change := range sc.ChangeBatch {
 		for _, account := range change.Changes {
+			var hash common.Hash
 			if (account.Action == remoteproto.Action_UPSERT_CODE || account.Action == remoteproto.Action_CODE) && len(account.Code) > 0 {
 				if c.code == nil {
 					c.code = make(map[common.Hash][]byte)
 				}
-				hash := crypto.Keccak256Hash(account.Code)
+				hash = crypto.Keccak256Hash(account.Code)
 				if _, ok := c.code[hash]; !ok {
 					c.code[hash] = bytes.Clone(account.Code)
 				}
@@ -80,6 +84,15 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 			switch account.Action {
 			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE:
 				data = bytes.Clone(account.Data)
+			case remoteproto.Action_CODE:
+				if sc.StateChangesIncomplete {
+					continue
+				}
+				if c.codeOnly == nil {
+					c.codeOnly = make(map[common.Address]common.Hash)
+				}
+				c.codeOnly[gointerfaces.ConvertH160toAddress(account.Address)] = hash
+				continue
 			case remoteproto.Action_REMOVE:
 				// Retain a nil entry: the database snapshot may still contain the deleted account.
 			default:
@@ -88,7 +101,9 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 			if c.accounts == nil {
 				c.accounts = make(map[common.Address][]byte)
 			}
-			c.accounts[gointerfaces.ConvertH160toAddress(account.Address)] = data
+			addr := gointerfaces.ConvertH160toAddress(account.Address)
+			c.accounts[addr] = data
+			delete(c.codeOnly, addr)
 		}
 	}
 }
@@ -114,14 +129,37 @@ func (c *LatestBatchCache) ValidateCurrentRoot(_ context.Context, _ kv.TemporalT
 type LatestBatchView struct {
 	accounts map[common.Address][]byte
 	code     map[common.Hash][]byte
+	codeOnly map[common.Address]common.Hash
 	tx       kv.TemporalTx
+}
+
+// A code-only change preserves the account's other fields and cannot create an account.
+func (c *LatestBatchView) accountBeforeCodeChange(k []byte) ([]byte, error) {
+	if record, ok := c.accounts[common.Address(k)]; ok {
+		return record, nil
+	}
+	record, _, err := c.tx.GetLatest(kv.AccountsDomain, k, kv.GetLatestOptions{})
+	return record, err
 }
 
 func (c *LatestBatchView) Get(k []byte) ([]byte, error) {
 	domain := kv.StorageDomain
 	if len(k) == length.Addr {
-		if v, ok := c.accounts[common.Address(k)]; ok {
-			return bytes.Clone(v), nil
+		addr := common.Address(k)
+		if hash, ok := c.codeOnly[addr]; ok {
+			record, err := c.accountBeforeCodeChange(k)
+			if err != nil || len(record) == 0 {
+				return nil, err
+			}
+			var account accounts.Account
+			if err := accounts.DeserialiseV3(&account, record); err != nil {
+				return nil, err
+			}
+			account.CodeHash = accounts.InternCodeHash(hash)
+			return accounts.SerialiseV3(&account), nil
+		}
+		if record, ok := c.accounts[addr]; ok {
+			return bytes.Clone(record), nil
 		}
 		domain = kv.AccountsDomain
 	}
@@ -137,7 +175,15 @@ func (c *LatestBatchView) GetAsOf(key []byte, ts uint64) (v []byte, ok bool, err
 func (c *LatestBatchView) GetCode(k []byte) ([]byte, error) {
 	var hash []byte
 	if len(k) == length.Addr {
-		if record, ok := c.accounts[common.Address(k)]; ok {
+		addr := common.Address(k)
+		if changedHash, ok := c.codeOnly[addr]; ok {
+			record, err := c.accountBeforeCodeChange(k)
+			if err != nil || len(record) == 0 {
+				return nil, err
+			}
+			return bytes.Clone(c.code[changedHash]), nil
+		}
+		if record, ok := c.accounts[addr]; ok {
 			// Incomplete batches can announce earlier bytecode and only the final account record.
 			hash = accounts.DeserialiseV3CodeHash(record)
 			if hash == nil {
