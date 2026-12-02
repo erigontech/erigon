@@ -732,7 +732,7 @@ jobs:
           fi
           bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockByNumber stress_test_eth_getBlockByNumber_gen_latest 1000:20,3000:20 eth_getBlockByNumber_gen
           status=$?
-          if [ -n "$PROF_PID" ]; then kill "$PROF_PID" 2>/dev/null; wait "$PROF_PID" 2>/dev/null; fi
+          if [ -n "$PROF_PID" ]; then kill "$PROF_PID" 2>/dev/null || true; wait "$PROF_PID" 2>/dev/null || true; fi
           exit $status
 
       - name: Sync clients before eth_subscribe_newHeads
@@ -896,7 +896,7 @@ jobs:
           fi
 
       - name: Upload Erigon logs
-        if: matrix.client == 'erigon' && steps.prepare_perf.outcome == 'success'
+        if: always() && matrix.client == 'erigon'
         uses: actions/upload-artifact@v7
         with:
           name: erigon-logs-${{ env.CHAIN }}
