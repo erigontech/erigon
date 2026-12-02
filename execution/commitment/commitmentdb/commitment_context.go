@@ -1022,13 +1022,14 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	return blockNum, txNum, bytes.Clone(state), nil
 }
 
-func OtherTrieNames(v3 bool) (held, selected, selectHeld string) {
+func OtherTrieMismatch(v3 bool) (mismatch, selected, selectHeld string) {
 	held, selected, flag := "legacy commitment", "commitment v3", "--experimental.commitment-v3=false"
 	if !v3 {
 		held, selected, flag = "commitment v3", "legacy commitment", "--experimental.commitment-v3"
 	}
+	mismatch = fmt.Sprintf("%s state, but the %s trie is selected", held, selected)
 	selectHeld = fmt.Sprintf("select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t, or COMMITMENT_V3=%t where it is set)", held, flag, !v3, !v3)
-	return held, selected, selectHeld
+	return mismatch, selected, selectHeld
 }
 
 // SeekCommitment searches for last encoded state from DomainCommitted
@@ -1057,8 +1058,8 @@ func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, t
 		return 0, 0, err
 	}
 	if len(other) > 0 {
-		held, selected, selectHeld := OtherTrieNames(v3)
-		return 0, 0, fmt.Errorf("the datadir holds %s state, but the %s trie is selected: %s", held, selected, selectHeld)
+		mismatch, _, selectHeld := OtherTrieMismatch(v3)
+		return 0, 0, fmt.Errorf("the datadir holds %s: %s", mismatch, selectHeld)
 	}
 	// handle case when we have no commitment, but have executed blocks
 	bnBytes, err := tx.GetOne(kv.SyncStageProgress, []byte("Execution"))

@@ -191,10 +191,7 @@ func squeezeStorage(ctx context.Context, dirs datadir.Dirs, logger log.Logger) e
 func squeezeCode(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
 	db := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer db.Close()
-	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
-		return err
-	}
-	if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+	if err := checkChaindataTrie(ctx, db, dirs); err != nil {
 		return err
 	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)
@@ -225,10 +222,7 @@ func squeezeCode(ctx context.Context, dirs datadir.Dirs, logger log.Logger) erro
 func squeezeBlocks(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
 	db := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer db.Close()
-	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
-		return err
-	}
-	if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+	if err := checkChaindataTrie(ctx, db, dirs); err != nil {
 		return err
 	}
 	for _, f := range ls(dirs.Snap, ".seg") {

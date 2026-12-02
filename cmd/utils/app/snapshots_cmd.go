@@ -2993,10 +2993,7 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 	}
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
-	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
-		return err
-	}
-	if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+	if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
 		return err
 	}
 
@@ -3067,7 +3064,7 @@ func lsDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error 
 	defer blockSnaps.Close()
 	blockSnaps.Ls()
 
-	if agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger); err == nil {
+	if agg, err := tryOpenAgg(ctx, dirs, chainDB, false, logger); err == nil {
 		defer agg.Close()
 		agg.LS()
 	} else {
@@ -3732,8 +3729,19 @@ func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
 		Accede(true) // integration tool: open db without creation and without blocking erigon
 }
 
-func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, checkTrie bool, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
+func checkChaindataTrie(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
 	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
+	return state.CheckChaindataTrie(ctx, db, dirs)
+}
+
+func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, checkTrie bool, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
+	if checkTrie {
+		if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+			return nil, err
+		}
+	} else if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return nil, err
 	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)
@@ -3747,12 +3755,6 @@ func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, checkTr
 	agg, err := opts.Open(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if checkTrie && chainDB != nil {
-		if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
-			agg.Close()
-			return nil, err
-		}
 	}
 	temporalDB, err := temporal.New(chainDB, agg, nil)
 	if err != nil {

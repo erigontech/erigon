@@ -17,6 +17,7 @@
 package app
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,6 +95,15 @@ func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 			require.ErrorContains(t, retireErr, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: remove "+dirs.Chaindata)
 		})
 	}
+}
+
+func TestSegLSOpensStateOfChaindataOfTheOtherTrie(t *testing.T) {
+	dirs := legacyChaindataUnderV3(t, false)
+	var out bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&out, log.LogfmtFormat()))
+	require.NoError(t, lsDatadir(t.Context(), dirs, logger))
+	require.NotContains(t, out.String(), "state aggregator unavailable")
 }
 
 func TestSegCommandsRefuseLegacyChaindataUnderV3(t *testing.T) {
