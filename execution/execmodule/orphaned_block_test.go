@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -1633,4 +1634,58 @@ func TestAPayloadRequestedBeforeTheHeadMovedIsServed(t *testing.T) {
 	require.NotNil(t, got, "the payload is served")
 	require.Equal(t, parent.Hash(), got.ParentHash)
 	require.Equal(t, uint64(21_000), got.GasUsed)
+}
+
+// Rounds run while newPayload unwinds to a sibling's parent: the unwind is validation's and leaves the open block alone.
+func TestRoundsAreLeftAloneByAValidationsUnwind(t *testing.T) {
+	key := mustKey(t, chainFailingKeys[0])
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent(), execmoduletester.WithPreExecSealWait(time.Millisecond))
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	genesis, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+	const siblings = 40
+	var sib []*types.Block
+	for n := range uint64(siblings) {
+		params, in := b.attrs(genesis, genesis.Time+4+2*n)
+		_, err = b.m.ExecModule.AssembleBlock(b.ctx, params)
+		require.NoError(t, err)
+		b.preExec(in)
+		sib = append(sib, b.sealBlock(params, 0))
+	}
+	params, in := a.attrs(genesis, genesis.Time+2)
+	a.preExec(in, 0)
+	a.adoptBlock(a.sealBlock(params, 1))
+	head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, sib)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		for _, block := range sib {
+			if vr, err := validateChain(a.ctx, a.m.ExecModule, block); err != nil || vr.ValidationStatus != execmodule.ExecutionStatusSuccess {
+				done <- fmt.Errorf("newPayload %x: %v %s %w", block.Hash(), vr.ValidationStatus, vr.ValidationError, err)
+				return
+			}
+		}
+		done <- nil
+	}()
+	next, nextIn := a.attrs(head, head.Time+2)
+	nonce := uint64(1)
+	for running := true; running; {
+		_, _, vr, err := a.m.ExecModule.PreExecuteFlashblock(a.ctx, nextIn, [][]byte{a.signTo(nonce, a.sender)})
+		require.NoError(t, err)
+		if vr.ValidationStatus == execmodule.ExecutionStatusBusy {
+			continue
+		}
+		require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+		nonce++
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			running = false
+		default:
+		}
+	}
+	a.sealBlock(next, int(nonce-1))
 }

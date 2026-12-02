@@ -608,7 +608,7 @@ func (e *ExecModule) unwindToCommonCanonical(sd *execctx.SharedDomains, tx kv.Te
 	if err := ensureReadAheadSuspended(); err != nil {
 		return fmt.Errorf("suspend read-ahead: %w", err)
 	}
-	return e.pipelineExecutor.UnwindForValidation(sd, tx, unwindPoint)
+	return e.forkValidator.Unwind(e.pipelineExecutor, sd, tx, unwindPoint)
 }
 
 const nextForkBanner = `

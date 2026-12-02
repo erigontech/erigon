@@ -521,6 +521,13 @@ func (fv *ForkValidator) ExecuteInto(ctx context.Context, sd *execctx.SharedDoma
 	return engine_types.ValidStatus, notifications, nil, nil
 }
 
+// Unwind runs a validation unwind on the pipeline rounds execute on, so never during a round.
+func (fv *ForkValidator) Unwind(pe *PipelineExecutor, sd *execctx.SharedDomains, tx kv.TemporalRwTx, unwindPoint uint64) error {
+	fv.lock.Lock()
+	defer fv.lock.Unlock()
+	return pe.UnwindForValidation(sd, tx, unwindPoint)
+}
+
 // MarkValid records a block hash as fully validated. The producer calls it once a block is SEALED (its
 // block-end has run), so a later newPayload of that hash short-circuits.
 func (fv *ForkValidator) MarkValid(hash common.Hash) {
