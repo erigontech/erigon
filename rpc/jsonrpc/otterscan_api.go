@@ -28,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -180,8 +179,6 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	defer ibs.Close()
 	ibs.SetNoConflictDetection()
-	// The message is never finalized.
-	ibs.SetNoOrigins()
 	api.shareCodeByHash(ibs)
 
 	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, int(txIndex))
@@ -203,7 +200,7 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	if tracer != nil && tracer.Hooks.OnTxStart != nil {
 		tracer.Hooks.OnTxStart(vmenv.GetVMContext(), txn, msg.From())
 	}
-	result, err := protocol.ApplyMessage(vmenv, msg, new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas()), true, false /* gasBailout */, engine)
+	result, err := transactions.ApplyCallMessage(vmenv, msg, engine)
 	if err != nil {
 		if tracer != nil {
 			tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
