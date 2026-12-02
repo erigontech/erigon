@@ -1231,8 +1231,12 @@ func (a *ApiHandler) produceBlock(
 	// wait for both tasks to finish
 	wg.Wait()
 
-	relayBidUsable := builderHeader != nil && builderErr == nil && boostFactor > 0 && a.builderRelayEnabled() && stateVersion.Before(clparams.GloasVersion)
-	if localErr != nil && (beaconBody == nil || (stateVersion.Before(clparams.GloasVersion) && !relayBidUsable)) {
+	relayBid := builderHeader != nil && builderErr == nil && a.builderRelayEnabled() && stateVersion.Before(clparams.GloasVersion)
+	// Only a busy execution module leaves the slot to the relay bid. Any other local failure, such as a syncing EL,
+	// says nothing about the head, and an optimistic node must not propose.
+	relayReplacesLocalPayload := relayBid && boostFactor > 0 && ctx.Err() == nil &&
+		classifyProductionError(localErr) == productionErrorBusy && !a.forkchoiceStore.IsRootOptimistic(baseBlockRoot)
+	if localErr != nil && (beaconBody == nil || (stateVersion.Before(clparams.GloasVersion) && !relayReplacesLocalPayload)) {
 		return nil, localErr
 	}
 	if localErr != nil {
@@ -1254,7 +1258,7 @@ func (a *ApiHandler) produceBlock(
 		ParentRoot:    baseBlockRoot,
 		Cfg:           a.beaconChainCfg,
 	}
-	if builderHeader == nil || !a.builderRelayEnabled() || builderErr != nil || stateVersion.AfterOrEqual(clparams.GloasVersion) {
+	if !relayBid {
 		// Gloas compares P2P and configured builder bids against the local value.
 		if stateVersion.AfterOrEqual(clparams.GloasVersion) {
 			selfBid := beaconBody.SignedExecutionPayloadBid.Message
@@ -2189,7 +2193,11 @@ func (a *ApiHandler) produceBeaconBody(
 		log.Debug("BlockProduction: aggregatePayloadAttestations took", "duration", time.Since(start), "selectedPAs", beaconBody.PayloadAttestations.Len())
 	}
 	if executionErr != nil {
-		// The consensus part of the body is still valid, so a builder payload can complete it.
+		// The consensus part of the body is still valid, so a builder payload can complete it. Drop what the rejected
+		// payload added.
+		empty := cltypes.NewBeaconBody(a.beaconChainCfg, stateVersion)
+		beaconBody.BlobKzgCommitments = empty.BlobKzgCommitments
+		beaconBody.ExecutionRequests = empty.ExecutionRequests
 		return beaconBody, nil, executionErr
 	}
 	if executionPayload == nil {
