@@ -611,6 +611,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		}
 		return nil, nil
 	}
+	if cmd.String(ChainFlag.Name) != "" {
+		return nil, fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerFlag.Name, ChainFlag.Name)
+	}
 	node := cmd.String(L1RPCFlag.Name)
 	if node == "" {
 		return nil, fmt.Errorf("%w: --%s posts through the L1 node of --%s", ErrConfig, ComposerFlag.Name, L1RPCFlag.Name)
@@ -733,13 +736,8 @@ func (c *Config) CheckNode() error {
 	if sources != 1 {
 		return fmt.Errorf("%w: the follower needs one L1 source, --%s, --%s or --%s", ErrConfig, L1RPCFlag.Name, L1KVFlag.Name, ChainFlag.Name)
 	}
-	if c.Sequencer != nil {
-		switch {
-		case c.SequencerRPC != "":
-			return fmt.Errorf("%w: --%s produces the chain --%s would follow", ErrConfig, SequencerFlag.Name, SequencerRPCFlag.Name)
-		case c.AllInOne():
-			return fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, SequencerFlag.Name, ChainFlag.Name)
-		}
+	if c.Sequencer != nil && c.SequencerRPC != "" {
+		return fmt.Errorf("%w: --%s produces the chain --%s would follow", ErrConfig, SequencerFlag.Name, SequencerRPCFlag.Name)
 	}
 	return nil
 }

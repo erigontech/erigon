@@ -182,14 +182,19 @@ func TestConfigFromCLI(t *testing.T) {
 		require.ErrorIs(t, err, ErrConfig, "%v", args)
 	}
 
+	// Beside its L1 too.
+	cfg, err = parse(t, "--eez.enabled", "--eez.chain=eez-devnet", "--eez.sequencer", "--eez.proof.time=5s")
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Sequencer)
+	require.NoError(t, cfg.CheckNode())
+
 	// init needs no L1 source; a running node needs exactly one, and a
-	// sequencer runs on its own node and follows no other.
+	// sequencer follows no other.
 	for _, args := range [][]string{
 		{"--eez.enabled"},
 		{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.l1.kv=l1:9090"},
 		{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.chain=eez-devnet"},
 		{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.sequencer.rpc=http://seq:8545"},
-		{"--eez.enabled", "--eez.chain=eez-devnet", "--eez.sequencer", "--eez.proof.time=5s"},
 	} {
 		cfg, err := parse(t, args...)
 		require.NoError(t, err, "%v", args)
@@ -520,7 +525,7 @@ func TestApplyGenesis(t *testing.T) {
 // with the key of --eez.poster.keyfile the attestations of the prover at
 // --eez.attesters, which the attester --eez.attester.address signs for the
 // proof system --eez.proofsystem. Each flag needs it, and it needs the
-// sequencer and an L1 node to post through.
+// sequencer and an L1 node to post through, on a node of its own.
 func TestComposerFlags(t *testing.T) {
 	dir := t.TempDir()
 	key, err := crypto.GenerateKey()
@@ -657,6 +662,7 @@ func TestComposerFlags(t *testing.T) {
 		"no attester":               {without("--eez.attester.address"), "--eez.attester.address"},
 		"no proof system":           {without("--eez.proofsystem"), "--eez.proofsystem"},
 		"no L1 node":                {append([]string{"--eez.enabled", "--eez.l1.kv=127.0.0.1:9090"}, without("--eez.enabled", "--eez.l1.rpc")...), "--eez.l1.rpc"},
+		"beside its L1":             {append(slices.Clone(composer), "--eez.chain=eez-devnet"), "--eez.composer runs on a node of its own, not beside its L1 (--eez.chain)"},
 		"bad attester":              {append(without("--eez.attester.address"), "--eez.attester.address=0x12"), "--eez.attester.address"},
 		"bad proof system":          {append(without("--eez.proofsystem"), "--eez.proofsystem=0x12"), "--eez.proofsystem"},
 		"bad prover":                {append(without("--eez.attesters"), "--eez.attesters=127.0.0.1:50061"), "--eez.attesters"},

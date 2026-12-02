@@ -30,6 +30,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/erigon/node"
+	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -66,6 +67,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
 // exitDiverged is the exit status of a follower that halted because its
@@ -127,9 +129,10 @@ func configureFollowerEth(cfg *ethconfig.Config, sequencer bool) {
 // allInOneConfigs returns the configuration of the EEZ chain cfg.Chain that
 // an all-in-one node runs beside the L1 chain of l1Node and l1Eth: the L1's
 // settings under eez.AllInOneDirs, with its own devp2p network
-// (configureAllInOneNetwork) and HTTP-RPC port, without private API, engine
-// API, consensus layer, head moves on request, txpool, downloader or MCP
-// server, and with none of the L1's chain-specific settings.
+// (configureAllInOneNetwork) and HTTP-RPC port, driven as a follower or a
+// sequencer (configureFollowerEth), whose txpool is a standalone pool with no
+// --txpool.* flag set, without private API, downloader or MCP server, and with
+// none of the L1's chain-specific settings.
 func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconfig.Config, cfg *eez.Config, logger log.Logger) (*nodecfg.Config, *ethconfig.Config, error) {
 	if slices.Contains(cfg.HTTPAPI, "testing") {
 		return nil, nil, errTestingAPI
@@ -167,16 +170,14 @@ func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconf
 	e.EthDiscoveryURLs = nil
 	e.BadBlockHash = common.Hash{}
 	e.Snapshot.ChainName = spec.Name
-	e.Snapshot.NoDownloader = true
 	e.Snapshot.DownloaderAddr = ""
 	e.Downloader = nil
 	e.ExternalSnapshotDownloaderAddr = ""
 	e.Whitelist = nil
 	e.OverrideOsakaTime, e.OverrideAmsterdamTime = nil, nil
-	e.InternalCL = false
-	e.NoEngineAPI = true
-	e.SetHeadRefusal = setHeadRefusal
-	e.TxPool.Disable = true
+	e.TxPool = utils.TxPoolBase(n.Dirs.TxPool, txpoolcfg.DefaultConfig.CommitEvery)
+	e.TxPool.MdbxWriteMap = l1Eth.TxPool.MdbxWriteMap
+	configureFollowerEth(&e, cfg.Sequencer != nil)
 	e.Shutter.Enabled = false
 	e.Ethstats, e.MCPAddress = "", ""
 	e.ExtraAPIs = nil
@@ -210,7 +211,8 @@ func allInOneTracer(cmd *cli.Command) (*tracers.Tracer, error) {
 // follower, which reads the L1 chain of l1Node and the blobs its consensus
 // layer stores in place, and its own --vmtrace tracer of cmd, and registers
 // it on l1Node, which then starts it after and stops it before the L1
-// services.
+// services. The debug namespace of nodeCfg's HTTP API serves the debug-only
+// eez methods.
 func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Dirs datadir.Dirs, nodeCfg *nodecfg.Config, ethCfg *ethconfig.Config, cfg *eez.Config, api *eezrpc.API, logger log.Logger, cmd *cli.Command) (halting, error) {
 	tracer, err := allInOneTracer(cmd)
 	if err != nil {
@@ -223,7 +225,8 @@ func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Dirs datadir.
 	var svc halting
 	reader, err := localL1(ctx, l1Node.Backend(), l1Dirs, logger)
 	if err == nil {
-		svc, err = startFollower(ctx, l2Node, l1Node, reader, caplinBlobs(l1Node.Backend()), cfg, api, nodeCfg.Dirs, nodeCfg.Dirs.DataDir, ethCfg.Sync.LoopBlockLimit, false, logger)
+		svc, err = startFollower(ctx, l2Node, l1Node, reader, caplinBlobs(l1Node.Backend()), cfg, api, nodeCfg.Dirs, nodeCfg.Dirs.DataDir, ethCfg.Sync.LoopBlockLimit,
+			slices.Contains(nodeCfg.Http.API, "debug"), logger)
 	}
 	if err != nil {
 		l2Node.Close()

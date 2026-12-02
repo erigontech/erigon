@@ -31,6 +31,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -53,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
+	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
 func datadirWith(t *testing.T, files ...string) datadir.Dirs {
@@ -370,6 +372,19 @@ func TestExecPerfFlags_OverrideDbg(t *testing.T) {
 		run("--exec.no-background-maintenance=true")
 		require.True(t, dbg.NoBackgroundMaintenance())
 	})
+}
+
+// TestTxPoolBase: a pool's settings before its flags, which setTxPool and the
+// all-in-one node's EEZ pool share.
+func TestTxPoolBase(t *testing.T) {
+	base := TxPoolBase("pool", 15*time.Second)
+	require.Equal(t, "pool", base.DBDir)
+	require.Equal(t, 3*time.Minute, base.LogEvery)
+	require.GreaterOrEqual(t, base.CommitEvery, 15*time.Second)
+	require.Less(t, base.CommitEvery, 16*time.Second)
+	want := txpoolcfg.DefaultConfig
+	want.DBDir, want.LogEvery, want.CommitEvery = base.DBDir, base.LogEvery, base.CommitEvery
+	require.Equal(t, want, base)
 }
 
 func TestNewP2PConfig_DiscoveryDefaults(t *testing.T) {
