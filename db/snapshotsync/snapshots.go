@@ -1337,11 +1337,11 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 	return nil
 }
 
-// OpenList opens the segment each named file belongs to (an index name selects its
-// segment) and retires whatever else the collection still holds. Same shape as
-// OpenFolder, but the caller supplies the list instead of a directory scan. A listed
-// Caplin file with an unsupported version panics in either mode when its segment is
-// on disk, unless a builder claims its range.
+// OpenList retires segments whose filenames are absent from fileNames, then opens
+// segments selected by the list. A recognized index name selects the segment of
+// the same type, range and version. A v0.0 index selects the current version.
+// Strict and optimistic modes both skip ranges held by builders and panic if the
+// version check finds an unsupported Caplin segment on disk.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
@@ -1869,10 +1869,10 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 	return true, nil
 }
 
-// RetireFilesAbove retires segments whose range ends beyond blockNum — the extra files
-// downloaded past a SnapshotDownloadToBlock target — handing their files (.seg + indexes) to
-// onDelete for the seeder. A hidden merged file reaching past blockNum is retired too, so a
-// reopen does not show it again. Unlink is deferred to the reader watermark.
+// RetireFilesAbove keeps all files when blockNum is zero. Otherwise it retires
+// visible segments and merged segments hidden for alignment if their exclusive
+// end exceeds blockNum. If supplied, onDelete receives their segment and index
+// paths before retirement. Pinned readers delay file removal.
 func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []string) error) error {
 	if s == nil {
 		return nil
