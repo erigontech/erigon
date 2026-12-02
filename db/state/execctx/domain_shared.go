@@ -1577,7 +1577,7 @@ func (sd *SharedDomains) getCodeSize(tx kv.TemporalTx, view cache.ReadView, addr
 	var codeHash, fillHash []byte
 	if sd.stateCache != nil {
 		if codeHash = sd.codeHashForAddr(tx, view, addr, txNum); len(codeHash) > 0 {
-			if !sd.uncommittedCodeInMem(addr) {
+			if true { // dbg: #25600 reverted
 				fillHash = codeHash
 			}
 			if size, ok := view.GetCodeSizeByHash(codeHash); ok {
@@ -1600,7 +1600,7 @@ func (sd *SharedDomains) getCodeSize(tx kv.TemporalTx, view cache.ReadView, addr
 		if !found || size == 0 {
 			return 0, false, nil
 		}
-		if len(fillHash) == len(common.Hash{}) && !sd.uncommittedCodeInMem(addr) {
+		if len(fillHash) == len(common.Hash{}) {
 			view.FillCodeSize(fillHash, size, txNum)
 		}
 		return size, true, nil
@@ -1674,7 +1674,7 @@ func (sd *SharedDomains) getCode(tx kv.TemporalTx, view cache.ReadView, addr []b
 	}
 
 	// Cold path: authoritative addr-keyed read (also populates the caches).
-	v, _, err := sd.getLatest(kv.CodeDomain, tx, addr, nil, time.Time{}, kv.NoStepBound, view, getLatestOptions{codeHash: codeHash, buf: buf, hashFromMem: sd.stateCache != nil && len(codeHash) > 0 && sd.uncommittedCodeInMem(addr)})
+	v, _, err := sd.getLatest(kv.CodeDomain, tx, addr, nil, time.Time{}, kv.NoStepBound, view, getLatestOptions{codeHash: codeHash, buf: buf, hashFromMem: false})
 	if err != nil {
 		return nil, false, err
 	}
