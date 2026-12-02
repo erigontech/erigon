@@ -19,7 +19,6 @@ package state
 import (
 	"fmt"
 	"slices"
-	"sync"
 	"unsafe"
 
 	"github.com/erigontech/erigon/common"
@@ -38,36 +37,17 @@ const (
 	maxLogsPerTxn     = int(params.MaxTxnGasLimit / params.LogGas)     // 44739
 	maxLogBytesPerTxn = int(params.MaxTxnGasLimit / params.LogDataGas) // 2MB
 
-	maxPooledLogBytes = maxLogBytesPerTxn
-
-	// One large log must not take the whole budget and starve the small entries
-	// real traffic is made of.
-	maxPooledLogDataCap = maxPooledLogBytes / 2
-
-	// Entries an arena keeps between resets: all a transaction can emit, so one
-	// that fills its budget and reverts allocates nothing the next time.
-	maxRetainedLogSlots = maxLogsPerTxn
-
-	// Closed arenas kept for the next IntraBlockState, which executors build per
-	// batch: one per worker of a 16-thread box. One smaller than a chunk is cheap
-	// to rebuild and not worth a place.
-	maxParkedLogArenas = 16
-	maxParkedLogBytes  = 64 << 20
-
-	maxLogChunkLen = 1024
-
-	logSize    = int(unsafe.Sizeof(types.Log{}))
-	logPtrSize = int(unsafe.Sizeof(&types.Log{}))
+	// What reset keeps for the next unit of work: room for a transaction that
+	// emits all the logs its gas buys. A run holding more is dropped whole.
+	maxKeptLogBytes = 16 << 20
+	logEntryBytes   = int(unsafe.Sizeof(types.Log{}) + unsafe.Sizeof(&types.Log{}))
 )
 
-// logArena owns a block's log entries and recycles them in place, so what it
-// holds follows the largest transaction rather than the widest block.
+// logArena owns a block's log entries and reuses them in place after reset or
+// truncate, so what it holds follows the largest transaction.
 type logArena struct {
-	entries      types.Logs  // the block so far, in order; past len, the released entries alloc reuses
-	free         []types.Log // entries not handed out yet
-	poolBytes    int         // Data the released entries hold
-	chunkBytes   int         // chunks taken so far, unused tails included
-	topicBytes   int         // Topics the entries hold
+	entries      types.Logs // the block so far, in order; past len, released entries alloc reuses
+	bufferBytes  int        // Topics and Data all entries hold, released ones included
 	indexInBlock uint
 }
 
@@ -75,31 +55,20 @@ type logArena struct {
 // byte; what it leaves unwritten is the previous transaction's. The arena owns
 // the entry; callers must copy it before retaining it across a reset or truncate.
 func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) *types.Log {
-	if cap(a.entries) == 0 {
-		idx := a.indexInBlock // set by ResumeLogIndexAt before the first log
-		*a = logPark.take()
-		a.indexInBlock = idx
-	}
-	logIdx := len(a.entries)
-	if logIdx == cap(a.entries) {
-		a.grow()
-	}
-	entries := a.entries[:logIdx+1]
-	a.entries = entries
-
-	lp := entries[logIdx]
+	n := len(a.entries)
+	a.entries = slices.Grow(a.entries, 1)[:n+1]
+	lp := a.entries[n]
 	if lp == nil {
-		lp = a.fresh(logIdx)
-		entries[logIdx] = lp
-	} else {
-		a.poolBytes -= cap(lp.Data)
+		lp = new(types.Log)
+		a.entries[n] = lp
 	}
 	topics := slices.Grow(lp.Topics[:0], numTopics)
-	a.topicBytes += (cap(topics) - cap(lp.Topics)) * length.Hash
+	data := slices.Grow(lp.Data[:0], dataSize)
+	a.bufferBytes += (cap(topics)-cap(lp.Topics))*length.Hash + cap(data) - cap(lp.Data)
 	*lp = types.Log{
 		Address: addr,
 		Topics:  topics[:numTopics],
-		Data:    slices.Grow(lp.Data[:0], dataSize)[:dataSize],
+		Data:    data[:dataSize],
 		TxIndex: hexutil.Uint(txIndex),
 		// Block-wide, not per-tx: receipts.DeriveFields reads Logs[0].Index to
 		// recover FirstLogIndexWithinBlock.
@@ -109,61 +78,26 @@ func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) 
 	return lp
 }
 
-// grow doubles the run but stops once at maxRetainedLogSlots, so a transaction
-// that fills its log budget leaves a run that reset keeps.
-func (a *logArena) grow() {
-	n := max(2*cap(a.entries), 1)
-	if cap(a.entries) < maxRetainedLogSlots {
-		n = min(n, maxRetainedLogSlots)
-	}
-	a.entries = append(make(types.Logs, 0, n), a.entries...)
-}
-
-// fresh takes a new entry from a chunk that doubles with the run, so an arena
-// that logs once costs one entry and a large one costs a few chunks.
-func (a *logArena) fresh(logIdx int) *types.Log {
-	if len(a.free) == 0 {
-		a.free = make([]types.Log, min(max(logIdx, 1), maxLogChunkLen))
-		a.chunkBytes += len(a.free) * logSize
-	}
-	lp := &a.free[0]
-	a.free = a.free[1:]
-	return lp
-}
-
-// put releases an entry, dropping the Data the budget may not hold.
-func (a *logArena) put(lp *types.Log) {
-	if cap(lp.Data) > maxPooledLogDataCap || a.poolBytes+cap(lp.Data) > maxPooledLogBytes {
-		lp.Data = nil
-	}
-	a.poolBytes += cap(lp.Data)
-}
-
-// reset takes back what was written: the entries stay in place for reuse and
-// the block goes empty. It walks only what the caller wrote, not the block's width.
+// reset takes back what was written and keeps it for reuse, unless it holds
+// more than maxKeptLogBytes.
 func (a *logArena) reset() {
-	if cap(a.entries) > maxRetainedLogSlots {
-		*a = logArena{} // an outlier keeps nothing
+	if a.keptBytes() > maxKeptLogBytes {
+		*a = logArena{}
 		return
 	}
 	a.indexInBlock = 0
-	for _, lp := range a.entries {
-		a.put(lp)
-	}
 	a.entries = a.entries[:0]
 }
 
-// truncate drops the entries past the first n, releasing them for reuse.
+// truncate releases the entries past the first n for reuse.
 func (a *logArena) truncate(n int) {
-	if n >= len(a.entries) {
-		return
+	if n < len(a.entries) {
+		a.indexInBlock -= uint(len(a.entries) - n)
+		a.entries = a.entries[:n]
 	}
-	for _, lp := range a.entries[n:] {
-		a.put(lp)
-		a.indexInBlock--
-	}
-	a.entries = a.entries[:n]
 }
+
+func (a *logArena) keptBytes() int { return cap(a.entries)*logEntryBytes + a.bufferBytes }
 
 // forTx returns the entries txIndex emitted, owned by the arena. They are held
 // in one run rather than grouped, and a transaction's own are the tail of it, so
@@ -184,49 +118,4 @@ func (a *logArena) forTx(txIndex int) types.Logs {
 	return entries[i:]
 }
 
-// release parks the arena's entries for the next one and empties it.
-func (a *logArena) release() {
-	a.reset()
-	logPark.put(a)
-	*a = logArena{}
-}
-
-// heldBytes counts what a reset arena keeps alive: its run, chunks, Topics and Data.
-func (a *logArena) heldBytes() int {
-	return cap(a.entries)*logPtrSize + a.chunkBytes + a.topicBytes + a.poolBytes
-}
-
-type logParking struct {
-	mu     sync.Mutex
-	arenas []logArena
-	bytes  int
-}
-
-var logPark logParking
-
-func (p *logParking) put(a *logArena) {
-	if cap(a.entries) < maxLogChunkLen {
-		return
-	}
-	bytes := a.heldBytes()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.arenas) < maxParkedLogArenas && p.bytes+bytes <= maxParkedLogBytes {
-		p.arenas = append(p.arenas, *a)
-		p.bytes += bytes
-	}
-}
-
-func (p *logParking) take() logArena {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	n := len(p.arenas) - 1
-	if n < 0 {
-		return logArena{}
-	}
-	arena := p.arenas[n]
-	p.arenas[n] = logArena{}
-	p.arenas = p.arenas[:n]
-	p.bytes -= arena.heldBytes()
-	return arena
-}
+func (a *logArena) release() { *a = logArena{} }

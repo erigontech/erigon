@@ -131,27 +131,6 @@ func TestAddLogKeepsCallerTxAndBlockHash(t *testing.T) {
 	require.Equal(t, common.HexToHash("0xad"), logs[0].BlockHash)
 }
 
-// A reverted entry is released for reuse, and Data past the per-entry cap does
-// not go with it.
-func TestRevertDropsOversizedLogData(t *testing.T) {
-	t.Parallel()
-
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-
-	snap := ibs.PushSnapshot()
-	ibs.AddLog(&types.Log{
-		Address: common.HexToAddress("0x1"),
-		Data:    make([]byte, maxPooledLogDataCap+1),
-	})
-	ibs.RevertToSnapshot(snap, nil)
-
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
-	lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, 1)
-	require.LessOrEqual(t, cap(lp.Data), maxPooledLogDataCap)
-}
-
 // Entries survive Reset for reuse, so retention belongs to the IntraBlockState
 // and not to one block: a burst of logs at a fresh tx index every block would
 // otherwise add a high-water mark per block.
@@ -159,7 +138,7 @@ func TestResetBoundsRetainedLogMemory(t *testing.T) {
 	t.Parallel()
 
 	const blocks, burst = 32, 1024
-	ibs := newWithOwnLogs()
+	ibs := New(nil)
 	for blockNum := range blocks {
 		ibs.SetTxContext(uint64(blockNum+1), blockNum)
 		for range burst {
@@ -170,7 +149,6 @@ func TestResetBoundsRetainedLogMemory(t *testing.T) {
 
 	require.Empty(t, ibs.logs.entries)
 	require.Len(t, releasedLogs(ibs), burst, "one block's burst, not one per block")
-	require.LessOrEqual(t, ibs.logs.poolBytes, maxPooledLogBytes)
 }
 
 // A transaction that fits the arena costs no entry the next time round.
@@ -195,9 +173,9 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 	}
 }
 
-// poolBytes is what the budget admits Data against, so it has to match the Data
-// the released entries actually hold, through emit, revert and reset.
-func TestLogPoolBytesMatchPooledData(t *testing.T) {
+// bufferBytes is what reset weighs against maxKeptLogBytes, so it has to match
+// the Topics and Data the entries actually hold, through emit, revert and reset.
+func TestLogBufferBytesMatchEntries(t *testing.T) {
 	t.Parallel()
 
 	ibs := New(nil)
@@ -208,6 +186,7 @@ func TestLogPoolBytesMatchPooledData(t *testing.T) {
 			for i := range txIndex%3 + 1 {
 				ibs.AddLog(&types.Log{
 					Address: common.HexToAddress("0x1"),
+					Topics:  make([]common.Hash, (txIndex+i)%5),
 					Data:    make([]byte, 32*(i+1)),
 				})
 			}
@@ -218,11 +197,9 @@ func TestLogPoolBytesMatchPooledData(t *testing.T) {
 
 			held := 0
 			for _, lp := range releasedLogs(ibs) {
-				held += cap(lp.Data)
+				held += cap(lp.Topics)*length.Hash + cap(lp.Data)
 			}
-			require.Equal(t, held, ibs.logs.poolBytes, "block %d tx %d", blockNum, txIndex)
-			require.LessOrEqual(t, ibs.logs.poolBytes, maxPooledLogBytes)
-			require.LessOrEqual(t, len(releasedLogs(ibs)), maxRetainedLogSlots)
+			require.Equal(t, held, ibs.logs.bufferBytes, "block %d tx %d", blockNum, txIndex)
 		}
 	}
 }
@@ -232,8 +209,8 @@ func TestLogPoolBytesMatchPooledData(t *testing.T) {
 func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 	t.Parallel()
 
-	const dataSize = maxPooledLogDataCap / 2
-	ibs := newWithOwnLogs()
+	const dataSize = maxLogBytesPerTxn / 4
+	ibs := New(nil)
 	ibs.SetTxContext(1, 0)
 	first := ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize)
 	firstData := &first.Data[0]
@@ -255,7 +232,7 @@ func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
 	t.Parallel()
 
 	const dataSize = maxLogBytesPerTxn / 2
-	ibs := newWithOwnLogs()
+	ibs := New(nil)
 	ibs.SetTxContext(1, 0)
 	first := [2]*byte{&ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0], &ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0]}
 	ibs.Reset()
@@ -268,41 +245,27 @@ func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
 	}
 }
 
-// Data past the per-entry cap is not kept: one buffer that size would take the
-// whole budget and leave nothing for the small entries.
-func TestLogPoolRejectsOversizedData(t *testing.T) {
+// A run holding more than maxKeptLogBytes, in entries or in buffers, is dropped
+// whole at reset, so one outlier does not pin its memory for every later
+// transaction.
+func TestResetDropsARunPastTheCap(t *testing.T) {
 	t.Parallel()
 
-	ibs := newWithOwnLogs()
-	ibs.SetTxContext(1, 0)
-	ibs.AllocLog(common.HexToAddress("0x1"), 0, maxPooledLogDataCap+1)
-	ibs.Reset()
-
-	require.Len(t, releasedLogs(ibs), 1, "the entry is small enough to keep")
-	require.Zero(t, ibs.logs.poolBytes, "its Data is not")
-	require.Nil(t, releasedLogs(ibs)[0].Data)
-}
-
-// A block wider than a transaction is an outlier: its arena keeps nothing.
-func TestResetDropsAnOutlierRun(t *testing.T) {
-	t.Parallel()
-
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	for range maxRetainedLogSlots + 1000 {
-		ibs.AllocLog(common.HexToAddress("0x1"), 1, 8)
+	for name, emit := range map[string]func(*IntraBlockState){
+		"entries": func(ibs *IntraBlockState) {
+			for range maxKeptLogBytes/logEntryBytes + 1 {
+				ibs.AllocLog(common.HexToAddress("0x1"), 0, 0)
+			}
+		},
+		"data": func(ibs *IntraBlockState) { ibs.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
+	} {
+		ibs := New(nil)
+		ibs.SetTxContext(1, 0)
+		emit(ibs)
+		ibs.Reset()
+		require.Zero(t, cap(ibs.logs.entries), name)
+		require.Zero(t, ibs.logs.bufferBytes, name)
 	}
-	ibs.Reset()
-	require.Zero(t, cap(ibs.logs.entries))
-	require.Zero(t, ibs.logs.heldBytes())
-}
-
-// newWithOwnLogs starts with an empty arena of its own rather than one a
-// parallel test parked.
-func newWithOwnLogs() *IntraBlockState {
-	ibs := New(nil)
-	ibs.logs.entries = make(types.Logs, 0, 1)
-	return ibs
 }
 
 // releasedLogs is what the arena keeps for reuse: the entries past the run.
@@ -511,28 +474,15 @@ func TestLogIndexIsBlockWide(t *testing.T) {
 	require.Equal(t, hexutil.Uint(0), ibs.GetRawLogs(0)[0].Index, "next block restarts at zero")
 }
 
-// A traced transaction resumes the block's log numbering on a new
-// IntraBlockState, with or without a closed arena to reuse. Not parallel: it
-// empties and fills the shared parking.
+// A traced transaction resumes the block's log numbering on a new IntraBlockState.
 func TestResumedLogIndexSurvivesTheFirstLog(t *testing.T) {
-	for _, parked := range []bool{false, true} {
-		for cap(logPark.take().entries) > 0 {
-		}
-		if parked {
-			closed := New(nil)
-			closed.SetTxContext(1, 0)
-			for range maxLogChunkLen {
-				closed.AllocLog(common.Address{0x01}, 0, 0)
-			}
-			closed.Close()
-		}
-		ibs := New(nil)
-		ibs.ResumeLogIndexAt(7)
-		ibs.SetTxContext(1, 3)
-		ibs.AddLog(&types.Log{Address: common.Address{0x01}})
-		require.Equal(t, hexutil.Uint(7), ibs.Logs()[0].Index, "parked arena: %v", parked)
-		ibs.Close()
-	}
+	t.Parallel()
+
+	ibs := New(nil)
+	ibs.ResumeLogIndexAt(7)
+	ibs.SetTxContext(1, 3)
+	ibs.AddLog(&types.Log{Address: common.Address{0x01}})
+	require.Equal(t, hexutil.Uint(7), ibs.Logs()[0].Index)
 }
 
 // Reading a transaction the run has moved past would answer empty, which a
@@ -566,19 +516,17 @@ func TestGetLogsOfPastTxPanicsWithoutAsserts(t *testing.T) {
 	require.Panics(t, func() { ibs.GetRawLogs(2) }, "tx 2 is older than the tail")
 }
 
-// Whatever the traffic looks like, one arena holds a bounded amount: one
-// transaction's entries and the Data budget. This is the invariant a shape-specific
-// leak breaks — logs kept per tx index, an array kept because one block was
-// wide, Data kept because one log was large.
+// Whatever the traffic looks like, one arena keeps at most maxKeptLogBytes
+// between resets.
 func TestArenaRetentionStaysBounded(t *testing.T) {
 	t.Parallel()
 
 	shapes := []struct{ txs, logsPerTx, dataSize int }{
-		{200, 3, 96},                        // ordinary
-		{1500, 1, 32},                       // wide: many tx indexes
-		{2, maxRetainedLogSlots + 1000, 8},  // deep: one transaction outgrows the run's array
-		{20, 2, maxPooledLogDataCap + 1000}, // Data past what the pool admits
-		{8, 40, maxPooledLogBytes / 32},     // Data that fits alone but not together
+		{200, 3, 96},                    // ordinary
+		{1500, 1, 32},                   // wide: many tx indexes
+		{2, maxLogsPerTxn + 1000, 8},    // deep: one transaction past its gas
+		{20, 2, maxLogBytesPerTxn},      // large Data
+		{8, 40, maxLogBytesPerTxn / 32}, // Data that adds up
 		{800, 2, 256},
 	}
 	ibs := New(nil)
@@ -590,22 +538,9 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 				ibs.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
 			}
 			ibs.Reset()
+			require.LessOrEqual(t, ibs.logs.keptBytes(), maxKeptLogBytes)
 		}
 	}
-
-	slotBytes := cap(ibs.logs.entries) * logPtrSize
-	require.LessOrEqual(t, slotBytes, maxRetainedLogSlots*logPtrSize, "the run's array")
-	released := releasedLogs(ibs)
-	require.LessOrEqual(t, len(released), maxRetainedLogSlots, "released entries")
-	require.LessOrEqual(t, ibs.logs.poolBytes, maxPooledLogBytes, "released Data")
-
-	held := slotBytes + ibs.logs.poolBytes
-	for _, lp := range released {
-		held += logSize + cap(lp.Topics)*length.Hash
-	}
-	require.LessOrEqual(t, held, maxRetainedLogSlots*(logPtrSize+logSize+2*length.Hash)+maxPooledLogBytes,
-		"an arena holds %dKB after mixed traffic", held/1024)
-	require.GreaterOrEqual(t, ibs.logs.heldBytes(), held, "the parking count covers what the arena holds")
 }
 
 func emitMaxLogs(ibs *IntraBlockState, txIndex int) {
@@ -620,29 +555,17 @@ func emitMaxLogs(ibs *IntraBlockState, txIndex int) {
 // allocate them again. Not parallel: it counts the process's allocations.
 func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
 	ibs := New(nil)
+	txIndex := 0
 	emitAndRevert := func() {
+		ibs.ResetLogs()
 		snap := ibs.PushSnapshot()
-		emitMaxLogs(ibs, 0)
+		emitMaxLogs(ibs, txIndex)
 		ibs.RevertToSnapshot(snap, nil)
-		ibs.Reset()
+		txIndex++
 	}
 	emitAndRevert()
-	require.Less(t, testing.AllocsPerRun(1, emitAndRevert), float64(maxLogsPerTxn/1000))
-}
-
-// Executors build a new IntraBlockState for every batch, so a closed one hands
-// its entries to the next. Not parallel: it counts the process's allocations.
-func TestClosedArenaHandsItsEntriesToTheNextOne(t *testing.T) {
-	first := New(nil)
-	emitMaxLogs(first, 0)
-	first.Close()
-
-	next := New(nil)
-	closeAndReopen := func() {
-		emitMaxLogs(next, 0)
-		next.logs.release() // what Close does to the logs, leaving next usable
-	}
-	require.Less(t, testing.AllocsPerRun(1, closeAndReopen), float64(maxLogsPerTxn/1000))
+	require.LessOrEqual(t, ibs.logs.keptBytes(), maxKeptLogBytes, "a full transaction fits the cap")
+	require.Zero(t, testing.AllocsPerRun(10, emitAndRevert))
 }
 
 // Released entries are reused in place with their old contents, so neither a
@@ -713,45 +636,4 @@ func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	require.Equal(t, []common.Hash{{0xaa}}, receipt[0].Topics)
 	require.Equal(t, hexutil.Bytes{1, 2, 3}, receipt[0].Data)
 	require.Equal(t, common.Hash{0xde}, receipt[0].TxHash)
-}
-
-func TestLogParkingStaysBounded(t *testing.T) {
-	t.Parallel()
-
-	var park logParking
-	park.put(&logArena{entries: make(types.Logs, 0, maxLogChunkLen-1)})
-	require.Empty(t, park.arenas, "a small arena is not parked")
-	for range maxParkedLogArenas + 4 {
-		park.put(&logArena{entries: make(types.Logs, 0, maxRetainedLogSlots)})
-	}
-	require.Len(t, park.arenas, maxParkedLogArenas)
-
-	taken := park.take()
-	require.Equal(t, maxRetainedLogSlots, cap(taken.entries))
-	require.Len(t, park.arenas, maxParkedLogArenas-1)
-}
-
-// The parked total is counted from what the arenas hold, so LOG4 entries with
-// their topics park fewer arenas than bare ones.
-func TestLogParkingCapsHeldBytes(t *testing.T) {
-	t.Parallel()
-
-	const minLog4ArenaBytes = maxLogsPerTxn * (logSize + 4*length.Hash)
-	var park logParking
-	for range maxParkedLogArenas {
-		ibs := New(nil)
-		ibs.SetTxContext(1, 0)
-		for range maxLogsPerTxn {
-			ibs.AllocLog(common.Address{0x01}, 4, 0)
-		}
-		ibs.logs.reset()
-		park.put(&ibs.logs)
-	}
-	require.LessOrEqual(t, park.bytes, maxParkedLogBytes)
-	require.LessOrEqual(t, len(park.arenas), maxParkedLogBytes/minLog4ArenaBytes)
-	require.NotEmpty(t, park.arenas)
-
-	taken := park.take()
-	require.Equal(t, maxRetainedLogSlots, cap(taken.entries))
-	require.LessOrEqual(t, park.bytes, maxParkedLogBytes-minLog4ArenaBytes, "take gives the bytes back")
 }
