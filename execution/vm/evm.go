@@ -777,11 +777,16 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	// If initcode leaves adopted code installed, report it as the deployed code.
 	// The discarded initcode output needs neither validation nor a code-deposit charge.
 	if err == nil && evm.chainRules.IsBogota {
-		deployed, readErr := evm.intraBlockState.GetCode(address)
+		hash, readErr := evm.intraBlockState.GetCodeHash(address)
+		if readErr == nil && !hash.IsEmpty() {
+			var deployed []byte
+			deployed, readErr = evm.intraBlockState.GetCode(address)
+			if readErr == nil {
+				return deployed, address, gasRemaining, gasUsed, nil
+			}
+		}
 		if readErr != nil {
 			err = fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, readErr)
-		} else if len(deployed) != 0 {
-			return deployed, address, gasRemaining, gasUsed, nil
 		}
 	}
 

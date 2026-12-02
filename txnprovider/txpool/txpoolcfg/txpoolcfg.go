@@ -42,7 +42,7 @@ type Config struct {
 
 	// QueuedDormancyDuration controls how long a sender's queued transactions can stay idle.
 	// Account or code change notifications and transactions restored after an unwind restart
-	// the timer. Resubmissions leave it running. The default is three hours.
+	// the timer. Submitting more transactions leaves it running. The default is three hours.
 	// Zero disables dormancy eviction.
 	QueuedDormancyDuration time.Duration
 
@@ -136,6 +136,7 @@ const (
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
+	FrameProxyLimit
 )
 
 func (r DiscardReason) String() string {
@@ -218,6 +219,8 @@ func (r DiscardReason) String() string {
 		return "EIP-7702 transaction with authority already reserved"
 	case InvalidFrame:
 		return "frame transaction failed validation"
+	case FrameProxyLimit:
+		return "frame proxy transaction limit reached"
 	case FrameValidationUnavailable:
 		return "frame transaction validation unavailable"
 	case FrameStateChanged:

@@ -55,7 +55,8 @@ type Cache interface {
 }
 type CacheView interface {
 	Get(k []byte) ([]byte, error)
-	GetCode(k []byte) ([]byte, error)
+	// GetCode reads the bytecode at a 20-byte account address.
+	GetCode(address []byte) ([]byte, error)
 }
 
 // Coherent works on top of Database Transaction and pair Coherent+ReadTransaction must
@@ -137,8 +138,8 @@ func (c *CoherentView) GetAsOf(key []byte, ts uint64) (v []byte, ok bool, err er
 	return nil, false, nil
 }
 
-func (c *CoherentView) GetCode(k []byte) ([]byte, error) {
-	return c.cache.GetCode(k, c.tx, c.stateVersionID)
+func (c *CoherentView) GetCode(address []byte) ([]byte, error) {
+	return c.cache.GetCode(address, c.tx, c.stateVersionID)
 }
 
 var (
@@ -399,50 +400,42 @@ func (c *Coherent) Get(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err err
 	return v, nil
 }
 
-// GetCode caches bytecode by hash. For an address lookup it takes the hash from
-// the account in this view and uses the address to read the database on a miss.
-func (c *Coherent) GetCode(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
-	cacheKey := k
-	if len(k) == length.Addr {
-		account, err := c.Get(k, tx, id)
-		if err != nil {
-			return nil, err
-		}
-		cacheKey = accounts.DeserialiseV3CodeHash(account)
-		if cacheKey == nil {
-			return nil, nil
-		}
+// GetCode uses the account's code hash to look up cached bytecode and its address to read the database.
+func (c *Coherent) GetCode(address []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
 	}
-	it, r, err := c.getFromCache(cacheKey, id, kv.CodeDomain)
+	account, err := c.Get(address, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	codeHash := accounts.DeserialiseV3CodeHash(account)
+	if codeHash == nil {
+		return nil, nil
+	}
+	it, r, err := c.getFromCache(codeHash, id, kv.CodeDomain)
 	if err != nil {
 		return nil, err
 	}
 
 	if it != nil {
-		//fmt.Printf("from cache:  %#x,%x\n", k, it.(*Element).V)
 		c.codeHits.Inc()
 		return it.V, nil
 	}
 	c.codeMiss.Inc()
 
-	v, _, err = tx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
-	if err != nil {
+	v, _, err = tx.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
+	if err != nil || len(v) == 0 {
 		return nil, err
 	}
-	if len(cacheKey) == length.Hash {
-		if len(v) == 0 {
-			return nil, nil
-		}
-		hash := crypto.Keccak256Hash(v)
-		if !bytes.Equal(hash[:], cacheKey) {
-			return nil, fmt.Errorf("code at %x does not match account code hash %x", k, cacheKey)
-		}
+	hash := crypto.Keccak256Hash(v)
+	if !bytes.Equal(hash[:], codeHash) {
+		return nil, fmt.Errorf("code at %x does not match account code hash %x", address, codeHash)
 	}
-	//fmt.Printf("from db: %#x,%x\n", k, v)
 
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	v = c.addCode(bytes.Clone(cacheKey), bytes.Clone(v), r, id).V
+	v = c.addCode(bytes.Clone(codeHash), bytes.Clone(v), r, id).V
 	return v, nil
 }
 
@@ -564,7 +557,7 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 			domain := domainOf(val.K)
 			var matches bool
-			if domain == kv.CodeDomain && len(val.K) == length.Hash {
+			if domain == kv.CodeDomain {
 				hash := crypto.Keccak256Hash(val.V)
 				matches = bytes.Equal(val.K, hash[:])
 			} else {

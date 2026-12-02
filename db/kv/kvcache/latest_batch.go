@@ -160,34 +160,35 @@ func (c *LatestBatchView) GetAsOf(key []byte, ts uint64) (v []byte, ok bool, err
 	return nil, false, nil
 }
 
-func (c *LatestBatchView) GetCode(k []byte) ([]byte, error) {
-	var hash []byte
-	if len(k) == length.Addr {
-		addr := common.Address(k)
-		if changedHash, ok := c.codeOnly[addr]; ok {
-			record, err := c.accountBeforeCodeChange(k)
-			if err != nil || len(record) == 0 {
-				return nil, err
-			}
-			return bytes.Clone(c.code[changedHash]), nil
+func (c *LatestBatchView) GetCode(address []byte) ([]byte, error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
+	}
+	addr := common.Address(address)
+	if changedHash, ok := c.codeOnly[addr]; ok {
+		record, err := c.accountBeforeCodeChange(address)
+		if err != nil || len(record) == 0 {
+			return nil, err
 		}
-		if record, ok := c.accounts[addr]; ok {
-			// Incomplete batches can announce earlier bytecode and only the final account record.
-			hash = accounts.DeserialiseV3CodeHash(record)
-			if hash == nil {
-				return nil, nil
-			}
-			if code, ok := c.code[common.Hash(hash)]; ok {
-				return bytes.Clone(code), nil
-			}
+		return bytes.Clone(c.code[changedHash]), nil
+	}
+	var hash []byte
+	if record, ok := c.accounts[addr]; ok {
+		// Incomplete batches can announce earlier bytecode and only the final account record.
+		hash = accounts.DeserialiseV3CodeHash(record)
+		if hash == nil {
+			return nil, nil
+		}
+		if code, ok := c.code[common.Hash(hash)]; ok {
+			return bytes.Clone(code), nil
 		}
 	}
-	code, _, err := c.tx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+	code, _, err := c.tx.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
 	if err != nil {
 		return nil, err
 	}
 	if hash != nil && crypto.Keccak256Hash(code) != common.Hash(hash) {
-		return nil, fmt.Errorf("code at %x does not match account code hash %x", k, hash)
+		return nil, fmt.Errorf("code at %x does not match account code hash %x", address, hash)
 	}
 	return code, nil
 }

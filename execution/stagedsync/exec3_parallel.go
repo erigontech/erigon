@@ -1273,8 +1273,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
-			v := t.Version()
-			executor.versionMap.SetBaseTxNum(v.TxNum - uint64(v.TxIndex) - 1)
+			executor.versionMap.SetBaseTxNum(t.Version().BlockStartTxNum())
 		}
 		executor.results = append(executor.results, nil)
 		executor.execFailed = append(executor.execFailed, 0)
@@ -1376,22 +1375,20 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
 		first := be.tasks[0]
 		v := first.Version()
-		// The block's initialization task has index -1.
-		blockStartTxNum := v.TxNum - uint64(v.TxIndex+1)
+		blockStartTxNum := v.BlockStartTxNum()
+		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
+			// Missing prefix history can make a pre-block read return the latest value.
+			if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
+				return fmt.Errorf("block %d resumed mid-block: cannot seed its block access list: %w", be.blockNum, err)
+			}
+		}
 		if first.IsHistoric() || v.TxIndex >= 0 {
-			// Seeding needs the state before the block, even when execution resumes partway through it.
 			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
 		if err := be.versionMap.SeedAdoptedCode(base); err != nil {
 			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
 				return err
-			}
-			if v.TxIndex >= 0 {
-				// Without prefix history the reader can miss a source that changed code before the resume point.
-				if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
-					return fmt.Errorf("block %d resumed mid-block: cannot resolve its adopted code: %w", be.blockNum, err)
-				}
 			}
 			return fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err)
 		}
@@ -3508,8 +3505,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
-			startTxIndex := be.tasks[0].Version().TxIndex
-			blockStartTxNum := be.tasks[0].Version().TxNum - uint64(startTxIndex) - 1
+			first := be.tasks[0].Version()
+			startTxIndex := first.TxIndex
+			blockStartTxNum := first.BlockStartTxNum()
 			receiptsComplete = startTxIndex == 0
 			if startTxIndex > 0 && len(txs) > 0 {
 				priorReceipts, err := pe.reconstructPriorReceipts(ctx, applyTx, header, txs, startTxIndex, blockStartTxNum+1)
@@ -3526,7 +3524,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
-				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, be.tasks[0].Version().TxNum)
+				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)
 				var block *types.Block
 				if err == nil {
 					block, _, err = pe.cfg.blockReader.BlockWithSenders(ctx, applyTx, be.blockHash, be.blockNum)

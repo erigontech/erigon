@@ -453,7 +453,7 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 	}
 	for _, proxy := range v.ProxyDependencies {
 		if p.frameProxyUsers[proxy] >= max(1, p.cfg.AccountSlots) && (old == nil || !slices.Contains(old.ProxyDependencies, proxy)) {
-			return txpoolcfg.InvalidFrame
+			return txpoolcfg.FrameProxyLimit
 		}
 	}
 	reserved := p.frameReservations[v.Payer]
@@ -537,9 +537,6 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 		return
 	}
 	for _, proxy := range v.ProxyDependencies {
-		if p.frameProxyUsers == nil {
-			p.frameProxyUsers = make(map[common.Address]uint64)
-		}
 		p.frameProxyUsers[proxy]++
 	}
 	if p.frameReservations == nil {

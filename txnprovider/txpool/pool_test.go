@@ -512,6 +512,58 @@ func TestBogotaSenderCodeUnavailable(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo}, reasons)
 }
 
+func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	for name, cache := range map[string]kvcache.Cache{"coherent": kvcache.New(kvcache.DefaultCoherentConfig), "latest batch": kvcache.NewLatestBatchCache()} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, _, db := newTestPool(t, config)
+			pool._stateCache = cache
+			sender, other := common.Address{1}, common.Address{2}
+			update := newBlockChangeForAccounts(common.Hash{1}, 0, sender, other)
+			require.NoError(t, pool.OnNewBlock(ctx, update, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			var pending TxnSlots
+			for i, addr := range []common.Address{sender, other} {
+				slot := newTestTxnSlot(0, 0, 1, uint64(i+2), 100_000)
+				slot.Txn.SetSender(accounts.InternAddress(addr))
+				pending.Append(encodeRemoteTxn(t, slot), addr[:], true)
+			}
+			reasons, err := pool.AddLocalTxns(ctx, pending)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+			for i, code := range []accounts.Code{testDelegation, accounts.NewCode([]byte{0})} {
+				version := uint64(i + 1)
+				update := newBlockChangeForAccounts(common.Hash{byte(version + 1)}, uint64(i), sender, other)
+				update.ChangeBatch[0].BlockHeight = version
+				update.StateChangesIncomplete = i == 1
+				changes := update.ChangeBatch[0].Changes
+				account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: code.Hash}
+				changes[0].Data = accounts.SerialiseV3(&account)
+				require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+					sd, err := execctx.NewSharedDomains(ctx, tx, log.New())
+					require.NoError(t, err)
+					defer sd.Close()
+					for _, change := range changes {
+						addr := gointerfaces.ConvertH160toAddress(change.Address)
+						require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, addr[:], change.Data, version, nil))
+					}
+					require.NoError(t, sd.DomainPut(kv.CodeDomain, tx, sender[:], code.Bytes, version, nil))
+					require.NoError(t, sd.Flush(ctx, tx))
+					update.StateVersionId, err = tx.ReadSequence(string(kv.PlainStateVersion))
+					return err
+				}))
+				require.NoError(t, pool.OnNewBlock(ctx, update, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+				if i == 0 {
+					require.Equal(t, 2, pool.pending.Len(), "delegation keeps the sender eligible")
+				} else {
+					require.Empty(t, pool.byHash, "adoption evicts the sender and the other account's nonce evicts its transaction")
+				}
+			}
+		})
+	}
+}
+
 func TestBogotaEvictsTransactionsFromAdoptedSender(t *testing.T) {
 	for _, action := range []remoteproto.Action{remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE} {
 		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsAdoptedSender(t, action) })

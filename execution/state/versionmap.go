@@ -2704,6 +2704,11 @@ type Version struct {
 
 var UnknownVersion = Version{TxIndex: UnknownDep, Incarnation: -1}
 
+// BlockStartTxNum is the global transaction number of this block's initialization task (index -1).
+func (v Version) BlockStartTxNum() uint64 {
+	return v.TxNum - uint64(v.TxIndex+1)
+}
+
 func (v Version) blockAccessIndex() uint32 {
 	return uint32(v.TxIndex + 1)
 }

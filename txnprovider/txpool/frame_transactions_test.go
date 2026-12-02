@@ -2964,12 +2964,14 @@ func TestFramePoolProxyLimit(t *testing.T) {
 		return reasons[0]
 	}
 	require.Equal(t, txpoolcfg.Success, add(sender, 1, 2))
-	require.Equal(t, txpoolcfg.InvalidFrame, add(common.Address{2}, 1, 2))
+	reason := add(common.Address{2}, 1, 2)
+	require.Equal(t, "frame proxy transaction limit reached", reason.String())
+	require.True(t, refetchableDiscard(reason))
 	require.Equal(t, txpoolcfg.Success, add(sender, 2, 4))
 	backend.proxies = nil
 	require.Equal(t, txpoolcfg.Success, add(sender, 4, 8))
 	backend.proxies = []*typesproto.H160{proxy}
-	require.Equal(t, txpoolcfg.Success, add(common.Address{2}, 2, 4))
+	require.Equal(t, txpoolcfg.Success, add(common.Address{2}, 1, 2))
 }
 
 func TestFramePoolPaymasterLimit(t *testing.T) {

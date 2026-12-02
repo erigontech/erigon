@@ -351,6 +351,21 @@ func TestSetCodeFromNewAuthority(t *testing.T) {
 	require.Equal(t, adopted.Hash, got)
 }
 
+func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
+	initcode := []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	ret, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, ret)
+	reads := ibs.Reads()
+	_, recorded := reads.GetCode(created)
+	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
+}
+
 func TestCreateReportsAdoptedCode(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)

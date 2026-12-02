@@ -601,6 +601,14 @@ func TestGetCodeReflectsAccountChanges(t *testing.T) {
 					return nil
 				}))
 			}
+			require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+				view, err := cache.View(t.Context(), tx)
+				require.NoError(t, err)
+				var hash common.Hash
+				_, err = view.GetCode(hash[:])
+				require.Error(t, err, "code lookups require an address")
+				return nil
+			}))
 		})
 	}
 }
@@ -793,6 +801,13 @@ func TestCode(t *testing.T) {
 		require.NoError(err)
 		require.Empty(check.CodeKeysOutOfSync)
 		require.Empty(check.StateKeysOutOfSync)
+
+		hash := account.CodeHash.Value()
+		c.addCode(hash[:], []byte{0xff}, c.roots[version], version)
+		check, err = c.ValidateCurrentRoot(ctx, tx)
+		require.NoError(err)
+		require.Equal([][]byte{hash[:]}, check.CodeKeysOutOfSync)
+		require.True(check.CacheCleared)
 		return nil
 	}))
 }
