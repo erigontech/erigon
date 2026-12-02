@@ -471,11 +471,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
 
-	// Update highestSeen early so aggregate/attestation acceptance uses the
-	// latest slot even if AddChainSegment returns PreValidated.
 	if block.Block.Slot > f.highestSeen.Load() {
-		f.highestSeen.Store(block.Block.Slot)
-		f.highestSeenRoot.Store(common.Hash(blockRoot))
 		collectOnBlockLatencyToUnixTime(f.ethClock, block.Block.Slot, currentSlotOnEntry)
 	}
 	startStateProcess := time.Now()
@@ -548,6 +544,13 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	}
+	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.
+	// A waiter can release f.mu after the arrival-latency check, so compare the slots again
+	// in case another import has already published a higher slot.
+	if (status == fork_graph.Success || status == fork_graph.PreValidated) && block.Block.Slot > f.highestSeen.Load() {
+		f.highestSeen.Store(block.Block.Slot)
+		f.highestSeenRoot.Store(blockRoot)
 	}
 	switch status {
 	case fork_graph.PreValidated:
