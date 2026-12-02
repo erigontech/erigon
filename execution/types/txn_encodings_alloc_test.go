@@ -58,33 +58,79 @@ func cacheHashes(t *testing.T, e *TxnEncodings, stored [][]byte, txs []Transacti
 	e.CacheHashes(txs)
 }
 
-// A block read with hashes reuses the collection buffers of earlier blocks: what is left per
-// block is one slice that holds the cached hashes of all its txns.
-func TestTxnEncodingsReuseBuffers(t *testing.T) {
-	stored, txs := storedTxns(t, 64, func(i int) int { return 50 + i*10 })
-	readBlock := func() {
-		e := NewTxnEncodings()
-		defer e.Release()
-		cacheHashes(t, e, stored, txs)
-	}
-	readBlock()
-	allocs := testing.AllocsPerRun(20, readBlock)
-	if !race.Enabled { // the race detector drops sync.Pool puts
-		require.LessOrEqual(t, allocs, float64(1), "one hash slice per block")
+// requireHashes checks the hashes e computed against the hash of each stored encoding.
+func requireHashes(t *testing.T, e *TxnEncodings, stored [][]byte) {
+	t.Helper()
+	require.Len(t, e.hashes, len(stored))
+	for i, s := range stored {
+		want, err := TransactionHashFromEncoding(s)
+		require.NoError(t, err)
+		require.Equal(t, want, common.Hash(e.hashes[i]), "txn %d", i)
 	}
 }
 
-// A released TxnEncodings keeps no reference to an encoding buffer other than its own, even
-// after a block of fewer, larger txns moved that buffer to a new array.
-func TestTxnEncodingsReleaseDropsEncodings(t *testing.T) {
-	e := new(TxnEncodings)
-	stored, txs := storedTxns(t, 10, func(int) int { return 100_000 })
-	cacheHashes(t, e, stored, txs)
-	e.Release()
-	stored, txs = storedTxns(t, 2, func(int) int { return 1_000_000 })
-	cacheHashes(t, e, stored, txs)
-	e.Release()
-	for i, m := range e.msgs[:cap(e.msgs)] {
-		require.True(t, m == nil, "msgs[%d] kept after Release", i)
+// forEachTxnHashPath runs f with the batch path, the one SumMany256 runs with a four-lane kernel,
+// and with the Sum256 path, whatever kernel this CPU has.
+func forEachTxnHashPath(t *testing.T, f func(t *testing.T, batch bool)) {
+	for _, batch := range []bool{true, false} {
+		t.Run(map[bool]string{true: "batch", false: "sum256"}[batch], func(t *testing.T) { f(t, batch) })
 	}
+}
+
+// A block read with hashes reuses the collection buffers of earlier blocks: what is left per
+// block is one slice that holds the cached hashes of all its txns.
+func TestTxnEncodingsReuseBuffers(t *testing.T) {
+	forEachTxnHashPath(t, func(t *testing.T, batch bool) {
+		stored, txs := storedTxns(t, 64, func(i int) int { return 50 + i*10 })
+		readBlock := func() {
+			e := newTxnEncodings(len(txs), batch)
+			defer e.Release()
+			cacheHashes(t, e, stored, txs)
+		}
+		readBlock()
+		allocs := testing.AllocsPerRun(20, readBlock)
+		if !race.Enabled { // the race detector drops sync.Pool puts
+			require.LessOrEqual(t, allocs, float64(1), "one hash slice per block")
+		}
+	})
+}
+
+// A block larger than the pool cap is hashed in batches: buf stays bounded, so the TxnEncodings
+// goes back to the pool and the next block reuses its buffer.
+func TestTxnEncodingsLargeBlockBoundedBuffer(t *testing.T) {
+	stored, txs := storedTxns(t, 48, func(int) int { return 96 << 10 }) // 4.6 MB, above maxPooledTxnEncodings
+	e := newTxnEncodings(len(txs), true)
+	cacheHashes(t, e, stored, txs)
+	requireHashes(t, e, stored)
+	require.LessOrEqual(t, cap(e.buf), 2*(txnEncodingsBatch+len(stored[0])))
+	require.True(t, e.reset(), "the buffer is small enough to keep")
+}
+
+// A reset TxnEncodings keeps no reference to an encoding buffer other than its own, even after
+// a block of fewer, larger txns moved that buffer to a new array. The test never hands e to the
+// pool: a second Release of the same e would put it there twice.
+func TestTxnEncodingsResetDropsEncodings(t *testing.T) {
+	e := newTxnEncodings(10, true)
+	stored, txs := storedTxns(t, 10, func(int) int { return 20_000 })
+	cacheHashes(t, e, stored, txs)
+	require.True(t, e.reset())
+	stored, txs = storedTxns(t, 2, func(int) int { return 120_000 }) // 240 KB: buf grows, no batch runs before the end
+	e.hashes = make([][32]byte, 0, len(txs))
+	cacheHashes(t, e, stored, txs)
+	requireHashes(t, e, stored)
+	require.True(t, e.reset())
+	for i, m := range e.msgs[:cap(e.msgs)] {
+		require.True(t, m == nil, "msgs[%d] kept after reset", i)
+	}
+}
+
+// Two TxnEncodings in use at once are never the same one.
+func TestTxnEncodingsPoolHandsOutDistinct(t *testing.T) {
+	for range 10 {
+		NewTxnEncodings(0).Release()
+	}
+	a, b := NewTxnEncodings(0), NewTxnEncodings(0)
+	defer a.Release()
+	defer b.Release()
+	require.NotSame(t, a, b)
 }

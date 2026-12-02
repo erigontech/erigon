@@ -1084,21 +1084,24 @@ func TestTxnEncodingsCacheHashes(t *testing.T) {
 		&BlobTx{DynamicFeeTransaction: dynFee(), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{0x01}}},
 		&SetCodeTransaction{DynamicFeeTransaction: dynFee(), Authorizations: []Authorization{{ChainID: u256.Num1, Address: to, Nonce: 2}}},
 	}
-	var encodings TxnEncodings
-	decoded := make([]Transaction, len(txns))
-	for i, txn := range txns {
-		stored, err := rlp.EncodeToBytes(txn)
-		require.NoError(t, err)
-		decoded[i], err = DecodeTransaction(stored)
-		require.NoError(t, err)
-		require.NoError(t, encodings.Add(stored))
-	}
-	encodings.CacheHashes(decoded)
-	for i, txn := range txns {
-		cached := decoded[i].(interface{ cachedHash() *common.Hash }).cachedHash()
-		require.NotNil(t, cached, "type %d", txn.Type())
-		require.Equal(t, txn.Hash(), *cached, "type %d", txn.Type())
-	}
+	forEachTxnHashPath(t, func(t *testing.T, batch bool) {
+		encodings := newTxnEncodings(len(txns), batch)
+		defer encodings.Release()
+		decoded := make([]Transaction, len(txns))
+		for i, txn := range txns {
+			stored, err := rlp.EncodeToBytes(txn)
+			require.NoError(t, err)
+			decoded[i], err = DecodeTransaction(stored)
+			require.NoError(t, err)
+			require.NoError(t, encodings.Add(stored))
+		}
+		encodings.CacheHashes(decoded)
+		for i, txn := range txns {
+			cached := decoded[i].(interface{ cachedHash() *common.Hash }).cachedHash()
+			require.NotNil(t, cached, "type %d", txn.Type())
+			require.Equal(t, txn.Hash(), *cached, "type %d", txn.Type())
+		}
+	})
 }
 
 // A stored record whose framing is not one transaction's is rejected, not handed out as one.

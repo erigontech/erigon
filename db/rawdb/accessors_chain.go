@@ -477,7 +477,7 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 	txs := make([]types.Transaction, amount)
 	var encodings *types.TxnEncodings
 	if txnHashes {
-		encodings = types.NewTxnEncodings()
+		encodings = types.NewTxnEncodings(int(amount))
 		defer encodings.Release()
 	}
 	i := uint32(0)

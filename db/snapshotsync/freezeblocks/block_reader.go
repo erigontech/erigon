@@ -1296,7 +1296,7 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 	senders = make([]common.Address, txCount)
 	var encodings *types.TxnEncodings
 	if txnHashes {
-		encodings = types.NewTxnEncodings()
+		encodings = types.NewTxnEncodings(int(txCount))
 		defer encodings.Release()
 	}
 	ok, err := frozenTxns(baseTxnID, txCount, txsSeg, buf, func(i uint32, sender, txRlp []byte) error {
