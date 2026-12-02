@@ -611,6 +611,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		}
 		return nil, nil
 	}
+	if cmd.String(ChainFlag.Name) != "" {
+		return nil, fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerFlag.Name, ChainFlag.Name)
+	}
 	node := cmd.String(L1RPCFlag.Name)
 	if node == "" {
 		return nil, fmt.Errorf("%w: --%s posts through the L1 node of --%s", ErrConfig, ComposerFlag.Name, L1RPCFlag.Name)
@@ -724,9 +727,6 @@ func InitGenesis(cmd *cli.Command, genesis *types.Genesis) error {
 // CheckNode reports what a running node lacks: its follower reads exactly
 // one L1 source, an L1 node or the L1 chain of the same process.
 func (c *Config) CheckNode() error {
-	if c.AllInOne() && c.Sequencer != nil && c.Sequencer.Composer != nil {
-		return fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerFlag.Name, ChainFlag.Name)
-	}
 	sources := 0
 	for _, s := range []string{c.L1RPC, c.L1KV, c.Chain} {
 		if s != "" {
