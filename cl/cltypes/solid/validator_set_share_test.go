@@ -262,7 +262,10 @@ func TestValidatorSetSharingSnapshotDoesNotWaitForHashing(t *testing.T) {
 	recv := decodedLiveSetOf(t, withReplaced(rng, vals, []int{1300}), false)
 	require.Equal(t, expectedShared(recv.set.list.layout, 3000, 3000, []int{1300}), recv.set.ShareChunks(snapshot))
 	require.True(t, recv.set.SamePubkeys(snapshot, 1300))
-	ref.applyRandomSetter(rng)
-	ref.check(t, "reference after sharing")
+	for i := 0; i < len(vals); i += 97 {
+		ref.set.SetEffectiveBalanceForValidatorAtIndex(i, uint64(i))
+		ref.model.mutate(i, func(v Validator) { v.SetEffectiveBalance(uint64(i)) })
+	}
+	ref.check(t, "reference after writing every shared chunk")
 	recv.check(t, "receiver after reference mutated")
 }
