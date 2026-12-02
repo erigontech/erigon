@@ -2,6 +2,7 @@ package services
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -104,6 +105,9 @@ func TestExecutionPayloadBidServiceIgnoresLayoutOfAnotherFork(t *testing.T) {
 			delete(fc.StateAtBlockRootVal, msg.Message.ParentBlockRoot)
 			fc.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{Slot: 94}
 			clock.EXPECT().GetCurrentSlot().Return(uint64(clockSlot)).AnyTimes()
+			service.now = func() time.Time {
+				return clock.GetSlotTime(clockSlot).Add(time.Duration(cfg.PayloadAttestationDueMs()) * time.Millisecond)
+			}
 
 			for _, err := range []error{
 				service.ProcessMessage(t.Context(), nil, msg),

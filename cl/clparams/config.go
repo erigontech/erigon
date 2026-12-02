@@ -1358,21 +1358,24 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch},
 		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch},
 	}
-	prevKey, prevEpoch := "", uint64(0)
+	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
 	for _, fork := range forkEpochs {
 		if _, ok := rawCfg[fork.key]; !ok {
 			*fork.epoch = math.MaxUint64
 		}
 		if *fork.epoch == math.MaxUint64 {
+			if unscheduledKey == "" {
+				unscheduledKey = fork.key
+			}
 			continue
+		}
+		if fork.epoch == &beaconCfg.HezeForkEpoch && unscheduledKey != "" {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("HEZE_FORK_EPOCH requires %s", unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
 		}
 		prevKey, prevEpoch = fork.key, *fork.epoch
-	}
-	if beaconCfg.HezeForkEpoch != math.MaxUint64 && beaconCfg.GloasForkEpoch == math.MaxUint64 {
-		return BeaconChainConfig{}, NetworkConfig{}, errors.New("HEZE_FORK_EPOCH requires GLOAS_FORK_EPOCH")
 	}
 
 	beaconCfg.InitializeForkSchedule()

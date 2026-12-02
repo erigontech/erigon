@@ -182,17 +182,18 @@ func TestBeaconBodyJSONInclusionListBitsFollowFork(t *testing.T) {
 
 func TestHezeBeaconBodyJSONRejectsRemovedFields(t *testing.T) {
 	eth1 := marshalBodyFields(t, clparams.GloasVersion)["eth1_data"]
-	for name, value := range map[string]any{
-		"eth1_data": eth1,
-		"deposits":  []any{},
-		"DEPOSITS":  []any{},
-		"Eth1_Data": eth1,
-	} {
-		fields := marshalBodyFields(t, clparams.HezeVersion)
-		fields[name] = value
-		require.Error(t, unmarshalBody(t, clparams.HezeVersion, fields), name)
+	for _, name := range []string{"eth1_data", "Eth1_Data", "deposits", "DEPOSITS"} {
+		for _, value := range []any{eth1, []any{}, nil} {
+			fields := marshalBodyFields(t, clparams.HezeVersion)
+			fields[name] = value
+			require.ErrorContains(t, unmarshalBody(t, clparams.HezeVersion, fields), "removed field", "%s=%v", name, value)
+		}
 	}
-	require.NoError(t, unmarshalBody(t, clparams.HezeVersion, marshalBodyFields(t, clparams.HezeVersion)))
+	valid, err := json.Marshal(marshalBodyFields(t, clparams.HezeVersion))
+	require.NoError(t, err)
+	duplicate := append([]byte(`{"deposits":[],"deposits":null,`), valid[1:]...)
+	require.ErrorContains(t, json.Unmarshal(duplicate, NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.HezeVersion)), "removed field")
+	require.NoError(t, json.Unmarshal(valid, NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.HezeVersion)))
 }
 
 func TestBeaconBodyEncodingSizeMatchesEncoding(t *testing.T) {

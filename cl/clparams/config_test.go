@@ -167,15 +167,20 @@ func TestCustomConfigRejectsUnsupportedInclusionListCommitteeSize(t *testing.T) 
 	}
 }
 
+const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+
 func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 	for name, tc := range map[string]struct {
 		yaml    string
 		wantErr bool
 	}{
-		"HezeBeforeGloas":     {yaml: "GLOAS_FORK_EPOCH: 10\nHEZE_FORK_EPOCH: 5\n", wantErr: true},
-		"HezeWithoutGloas":    {yaml: "HEZE_FORK_EPOCH: 5\n", wantErr: true},
-		"HezeAtGloas":         {yaml: "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 5\n"},
-		"HezeAfterGloas":      {yaml: "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n"},
+		"HezeBeforeGloas":     {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nHEZE_FORK_EPOCH: 5\n", wantErr: true},
+		"HezeWithoutGloas":    {yaml: forksThroughFulu + "HEZE_FORK_EPOCH: 5\n", wantErr: true},
+		"HezeWithoutFulu":     {yaml: "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
+		"HezeWithoutAltair":   {yaml: "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
+		"HezeAtGloas":         {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 5\n"},
+		"HezeAfterGloas":      {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n"},
+		"GloasWithoutFulu":    {yaml: "GLOAS_FORK_EPOCH: 5\n"},
 		"ElectraBeforeDeneb":  {yaml: "DENEB_FORK_EPOCH: 3\nELECTRA_FORK_EPOCH: 2\n", wantErr: true},
 		"AllForksUnscheduled": {yaml: "SECONDS_PER_SLOT: 12\n"},
 	} {

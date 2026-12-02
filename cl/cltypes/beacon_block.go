@@ -867,19 +867,22 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	isHeze := b.Version >= clparams.HezeVersion
-	emptyEth1Data, emptyDeposits := tmp.Eth1Data, tmp.Deposits
 	if isHeze {
-		tmp.Eth1Data, tmp.Deposits = nil, nil
+		// A presence check, because a null value would leave a typed field unchanged.
+		var removed struct {
+			Eth1Data json.RawMessage `json:"eth1_data"`
+			Deposits json.RawMessage `json:"deposits"`
+		}
+		if err := json.Unmarshal(buf, &removed); err != nil {
+			return err
+		}
+		if removed.Eth1Data != nil || removed.Deposits != nil {
+			return errors.New("heze beacon body contains removed field eth1_data or deposits")
+		}
 	}
 
 	if err := json.Unmarshal(buf, &tmp); err != nil {
 		return err
-	}
-	if isHeze {
-		if tmp.Eth1Data != nil || tmp.Deposits != nil {
-			return errors.New("heze beacon body contains removed field eth1_data or deposits")
-		}
-		tmp.Eth1Data, tmp.Deposits = emptyEth1Data, emptyDeposits
 	}
 	if err := rejectNullBodyFields("beacon body",
 		requiredBodyField{"eth1 data", !isHeze && tmp.Eth1Data == nil},
