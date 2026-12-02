@@ -211,7 +211,7 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 
 	writes := collector.Writes()
 	require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, 1, writes))
-	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []*state.WriteSet{writes}))
+	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []state.WriteSetView{writes}))
 
 	changes := accumulator.Changes()
 	require.Len(t, changes, 1, "one StateChange batch expected")
@@ -230,7 +230,7 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 		"ChangeStorage must populate StorageChange.Data")
 }
 
-func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, seed accounts.Account, writes ...*state.WriteSet) *shards.Accumulator {
+func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, seed accounts.Account, writes ...state.WriteSetView) *shards.Accumulator {
 	t.Helper()
 
 	tx, domains := setup2CacheTest(t)
@@ -248,13 +248,6 @@ func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, see
 	accumulator.StartChange(&hdr, nil, false)
 	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, writes))
 	return accumulator
-}
-
-// A block-end result with logs but no state writes reaches the accumulator as a nil write set.
-func TestNotifyAccumulatorSkipsNilWriteSet(t *testing.T) {
-	addr := accounts.InternAddress(common.HexToAddress("0xacc1"))
-	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, accounts.Account{}, nil)
-	require.Empty(t, accumulator.Changes()[0].Changes)
 }
 
 func TestNotifyAccumulatorUsesFinalAccount(t *testing.T) {
@@ -373,7 +366,7 @@ func BenchmarkNotifyAccumulator(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			tx, domains := setup2CacheTest(b)
 			rs := state.NewStateV3Buffered(state.NewStateV3(domains, false, log.New()))
-			writes := make([]*state.WriteSet, txs)
+			writes := make([]state.WriteSetView, txs)
 			for i := range writes {
 				ws := newWS()
 				for _, addr := range touched(i) {

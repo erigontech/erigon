@@ -32,7 +32,7 @@ func (cc *commitmentCalculator) emit(view *state.VersionMapView, updates *commit
 	return cc.emitTouched(view, updates)
 }
 
-func (cc *commitmentCalculator) prefetchWrites(writes *state.WriteSet) {
+func (cc *commitmentCalculator) prefetchWrites(writes state.WriteSetView) {
 	seen := map[accounts.Address][]byte{}
 	account := func(a accounts.Address) []byte {
 		hash, ok := seen[a]

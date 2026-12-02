@@ -62,9 +62,9 @@ func (view *VersionMapView) StorageUpdate(addr accounts.Address, key accounts.St
 // EmitTouchedAsOf feeds every key the write set touched into updates, reading each
 // key's final value as-of view — the read-as-of path the block committer uses, so a
 // trie driven from these updates computes the identical root.
-func EmitTouchedAsOf(ws *WriteSet, view *VersionMapView, updates *commitment.Updates) error {
+func EmitTouchedAsOf(ws WriteSetView, view *VersionMapView, updates *commitment.Updates) error {
 	seen := map[accounts.Address]struct{}{}
-	for addr := range ws.AccountChanges() {
+	for addr := range accountChangeAddrs(ws) {
 		if _, dup := seen[addr]; dup {
 			continue
 		}
