@@ -66,6 +66,9 @@ var ErrMissingChainSegment = errors.New("missing chain segment")
 // ErrPostExecuted refuses a pre-exec round for a block newPayload has already executed.
 var ErrPostExecuted = errors.New("block already executed by newPayload")
 
+// ErrParentStateNotHeld refuses a pre-exec round whose parent is neither pre-executed here nor what the database holds.
+var ErrParentStateNotHeld = errors.New("the state of the block's parent is not held")
+
 func makeErrMissingChainSegment(blockHash common.Hash) error {
 	return errors.Join(ErrMissingChainSegment, errors.New("block hash: "+blockHash.String()))
 }

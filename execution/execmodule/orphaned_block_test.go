@@ -1006,7 +1006,9 @@ func TestMovingToAnotherParentWaitsForARunningRound(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			_, number, live := h.m.ExecModule.ActivePreExecForTest()
 			release()
-			require.NoError(t, <-done)
+			if err := <-done; err != nil {
+				require.ErrorIs(t, err, execmodule.ErrParentStateNotHeld)
+			}
 			require.True(t, live && number == 2, "the open block's state outlives the round writing to it")
 		})
 	}
@@ -1295,4 +1297,56 @@ func TestAForkChoiceToThisNodesBlockOnItsOrphanReplacesTheHead(t *testing.T) {
 			require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
 		})
 	}
+}
+
+// This node's sealed block is validated, which lends its state to validation, and the fork choice executes another
+// branch through the stages: the state stays the frontier's to release.
+func TestAForkChoiceThroughTheStagesLeavesTheLentBlockToTheFrontier(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	parent, err := b.m.ExecModule.CurrentHeader(b.ctx)
+	require.NoError(t, err)
+	ownParams, ownIn := a.attrs(parent, parent.Time+2)
+	var chainBlocks []*types.Block
+	for n := range uint64(3) {
+		params, in := b.attrs(parent, parent.Time+4)
+		b.preExec(in, n)
+		block := b.sealBlock(params, 1)
+		b.adopt(block.Header())
+		chainBlocks = append(chainBlocks, block)
+		parent = block.Header()
+	}
+
+	a.preExec(ownIn, 0, 1)
+	own := a.sealBlock(ownParams, 2)
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, chainBlocks)
+	require.NoError(t, err)
+	vr, err := validateChain(a.ctx, a.m.ExecModule, own)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+	ur, err := forkChoiceTo(a.ctx, a.m.ExecModule, chainBlocks[1].Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, ur.Status, ur.ValidationError)
+	hash, number, live := a.m.ExecModule.ActivePreExecForTest()
+	require.True(t, number != 1 || live, "block %d %x is listed with its state closed", number, hash)
+	a.adoptBlock(chainBlocks[2])
+}
+
+// A round whose parent is neither pre-executed here nor the state the database holds has no state to run on: the
+// database is past the parent, or its commit has not landed.
+func TestARoundWhoseParentIsNotTheDatabasesHeadIsRefused(t *testing.T) {
+	h := newOrphanHarness(t)
+	genesis, err := h.m.ExecModule.CurrentHeader(h.ctx)
+	require.NoError(t, err)
+	params, in := h.attrs(genesis, genesis.Time+2)
+	h.preExec(in, 0)
+	h.adopt(h.seal(params, 1))
+
+	_, below := h.attrs(genesis, genesis.Time+4)
+	_, _, _, err = h.m.ExecModule.PreExecuteFlashblock(h.ctx, below, [][]byte{h.signTo(1, h.sender)})
+	require.ErrorIs(t, err, execmodule.ErrParentStateNotHeld)
+	_, _, _, err = h.m.ExecModule.PreExecuteFlashblock(h.ctx, below, nil)
+	require.ErrorIs(t, err, execmodule.ErrParentStateNotHeld, "an empty open has no state either")
 }

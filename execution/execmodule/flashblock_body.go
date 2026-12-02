@@ -843,6 +843,10 @@ func (e *ExecModule) frontierStateReader(ctx context.Context, number uint64, par
 		sd = e.preExec.ParentFor(number, parent)
 	}
 	if sd == nil {
+		if err := databaseHolds(roTx, number, parent); err != nil {
+			roTx.Rollback()
+			return nil, func() {}, err
+		}
 		return state.NewReaderV3(execctx.NewTemporalTxStateGetter(roTx)), func() { roTx.Rollback() }, nil
 	}
 	return state.NewReaderV3(sd.AsGetter(roTx)), func() { roTx.Rollback() }, nil

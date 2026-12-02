@@ -139,8 +139,8 @@ func (fv *ForkValidator) IsValidated(hash common.Hash) bool {
 }
 
 // NotifyCurrentHeight is to be called at the end of the stage cycle and represent the last processed block.
-// The head advancing invalidates a VALIDATION candidate fork built on the old head, so it is dropped here —
-// this no longer needs a frontier exemption, because the producer's run-ahead blocks are not in this slot.
+// The head advancing invalidates a VALIDATION candidate fork built on the old head, so it is dropped here; a generation
+// the frontier lent stays the frontier's.
 func (fv *ForkValidator) NotifyCurrentHeight(currentHeight uint64) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
@@ -149,7 +149,7 @@ func (fv *ForkValidator) NotifyCurrentHeight(currentHeight uint64) {
 	}
 	fv.currentHeight = currentHeight
 	// If the head changed, previous assumptions on head are incorrect now.
-	if fv.sharedDom != nil {
+	if fv.sharedDom != nil && !fv.preExec.Owns(fv.sharedDom) {
 		fv.sharedDom.Close()
 	}
 	fv.sharedDom = nil
