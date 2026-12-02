@@ -890,7 +890,7 @@ run:
 						continue run
 					}
 				case LOG0, LOG1, LOG2, LOG3, LOG4:
-					if sLen >= int(op-LOG0)+2 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1)) && gasLeft >= params.LogGas+params.LogTopicGas*uint64(op-LOG0)+params.LogDataGas*stack.back(1).Uint64() {
+					if sLen >= int(op-LOG0)+2 && callContext.Memory.allocatedLog(stack.peek(), stack.back(1)) && gasLeft >= params.LogGas+params.LogTopicGas*uint64(op-LOG0)+params.LogDataGas*stack.back(1).Uint64() {
 						gasLeft -= params.LogGas + params.LogTopicGas*uint64(op-LOG0) + params.LogDataGas*stack.back(1).Uint64()
 						if evm.readOnly {
 							res, err = nil, ErrWriteProtection

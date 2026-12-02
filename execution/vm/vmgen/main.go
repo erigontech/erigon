@@ -158,7 +158,7 @@ func coldOps() []fastOp {
 	}
 	for n := range 5 {
 		ops = append(ops, fastOp{name: fmt.Sprintf("LOG%d", n), gas: "0", pop: n + 2, memorySize: "memoryLog", dynamicGas: fmt.Sprintf("makeGasLog(%d)", n),
-			allocated: "callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1))",
+			allocated: "callContext.Memory.allocatedLog(stack.peek(), stack.back(1))",
 			extraGas:  "params.LogGas + params.LogTopicGas*uint64(op-LOG0) + params.LogDataGas*stack.back(1).Uint64()",
 			index:     "int(op-LOG0)", minStack: "int(op-LOG0)+2"})
 	}

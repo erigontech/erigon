@@ -186,3 +186,10 @@ func (m *Memory) Copy(dst, src, len uint64) {
 	}
 	copy(m.store[dst:], m.store[src:src+len])
 }
+
+// allocatedLog reports whether a LOG of length bytes at off reads only allocated memory.
+func (m *Memory) allocatedLog(off, length *uint256.Int) bool {
+	n := uint64(len(m.store))
+	return length[1]|length[2]|length[3] == 0 && length[0] <= n &&
+		(length[0] == 0 || off[1]|off[2]|off[3] == 0 && off[0] <= n-length[0])
+}
