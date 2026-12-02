@@ -2956,6 +2956,17 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 			}
 			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
+			publish := func(ws *state.WriteSet) {
+				be.versionMap.FlushWrites(ws, false)
+				if ownedWrites != nil {
+					ownedWrites.MergeFrom(ws)
+				} else {
+					ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(ws)
+				}
+				be.blockIO.RecordWrites(txVersion, ownedWrites)
+				be.markReadersDirty(tx, ws)
+				txResult.TxOut = ownedWrites
+			}
 			if chainTx, ok := txTask.(*exec.TxTask); ok && chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
 				senderWrites, charged, err := chargeSenderAtValidation(chainTx, txResult, txVersion, be.versionMap, *stateReader)
 				if err != nil {
@@ -2974,29 +2985,17 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					reads.SetNonce(sender, state.VersionedRead[uint64]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: charged.Nonce})
 				}
 				be.blockIO.RecordReads(txVersion, reads)
-				be.versionMap.FlushWrites(senderWrites, false)
-				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(senderWrites)
-				be.blockIO.RecordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, senderWrites)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
-				txResult.TxOut = ownedWrites
+				publish(senderWrites)
 			}
 			if len(txResult.DeferredCredits) > 0 {
 				credits, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.versionMap, *stateReader)
 				if err != nil {
 					return nil, err
 				}
-				be.versionMap.FlushWrites(credits, false)
-				if ownedWrites != nil {
-					ownedWrites.MergeFrom(credits)
-				} else {
-					ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(credits)
-				}
-				be.blockIO.RecordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, credits)
-				txResult.TxOut = ownedWrites
+				publish(credits)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.versionMap, *stateReader, txTask.Rules())
 			if err != nil {

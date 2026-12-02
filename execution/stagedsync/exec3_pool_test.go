@@ -26,7 +26,7 @@ import (
 
 const poolTestTxs = 64
 
-func loadPoolFixture(t testing.TB) *blockreplay.Fixture {
+func loadPoolFixture(t *testing.T) *blockreplay.Fixture {
 	t.Helper()
 	fx, err := blockreplay.Load("../blockreplay/testdata/block-25604144.gob")
 	require.NoError(t, err)
@@ -40,7 +40,7 @@ var counterAddr = common.HexToAddress("0x00000000000000000000000000000000000000d
 // counterChainFixture rewrites the committed mainnet block into n calls from
 // distinct senders to a contract that increments storage slot 0, so every tx
 // reads the value its predecessor writes. Each call costs counterTxGas.
-func counterChainFixture(t testing.TB, n int) *blockreplay.Fixture {
+func counterChainFixture(t *testing.T, n int) *blockreplay.Fixture {
 	t.Helper()
 	fx := loadPoolFixture(t)
 	orig, err := fx.Block()

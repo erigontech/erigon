@@ -1912,3 +1912,32 @@ func TestValidatedDeferredCreditDoesNotHoldStorage(t *testing.T) {
 	require.Equal(t, uint64(7), value.Uint64())
 	require.Equal(t, state.MVReadResultValidated, result.Status())
 }
+
+func TestCalcFees_StableCoinbaseRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		scenario   func() *testFinalizeScenario
+		txOut      func(ws *state.WriteSet, coinbase accounts.Address)
+		wantRecord bool
+	}{
+		{"stable", simpleTransferScenario, func(*state.WriteSet, accounts.Address) {}, false},
+		{"nonce write", simpleTransferScenario, func(ws *state.WriteSet, cb accounts.Address) {
+			ws.SetNonce(cb, &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: cb, Path: state.NoncePath}, Val: 2})
+		}, true},
+		{"code hash write", simpleTransferScenario, func(ws *state.WriteSet, cb accounts.Address) {
+			ws.SetCodeHash(cb, &state.VersionedWrite[accounts.CodeHash]{WriteHeader: state.WriteHeader{Address: cb, Path: state.CodeHashPath}, Val: accounts.InternCodeHash(common.Hash{0xc0})})
+		}, true},
+		{"burnt contract", londonTransferScenario, func(*state.WriteSet, accounts.Address) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := tc.scenario()
+			s.accts[s.coinbase] = fMakeAccount(0, 1)
+			tc.txOut(s.txOut, s.coinbase)
+			writes := s.runFinalizeTx(t, nil)
+			require.NotNil(t, findBalance(writes, s.coinbase))
+			require.Equal(t, tc.wantRecord, findAddress(writes, s.coinbase) != nil)
+		})
+	}
+}
