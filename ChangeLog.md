@@ -1,4 +1,4 @@
-# Erigon v3.8.3 — Watery Whiskers — TBD
+# Erigon v3.8.3 — Watery Whiskers — 2026-12-02
 
 Erigon 3.8.3 schedules Glamsterdam on Hoodi and fixes security issues in payload validation, the
 Engine API and peer traffic. We recommend this release for all users. Nodes can upgrade from 3.8.2
