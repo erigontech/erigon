@@ -820,6 +820,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		}
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 	}
+	if initialCycle {
+		// Every catch-up cycle is committed: a later failure must not bring back notifications sent below.
+		restoreRecentReceipts = nil
+	}
 
 	// if head hash was set then success otherwise no
 	headHash := rawdb.ReadHeadBlockHash(tx)
