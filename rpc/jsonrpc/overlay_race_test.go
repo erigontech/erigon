@@ -2957,6 +2957,17 @@ func TestGetTransactionBySenderAndNonceSeesOverlayBlock(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+// A pool that cannot answer does not hide a transaction of a block published to the overlay but not committed yet.
+func TestGetTransactionBySenderAndNonceSeesOverlayBlockWithUnavailablePool(t *testing.T) {
+	t.Parallel()
+	base, m, txn := newOverlayTransactionTestData(t)
+	api := newEthApiForTest(base, m.DB, direct.NewTxPoolClient(unavailablePool{}), nil)
+
+	got, err := api.GetTransactionBySenderAndNonce(m.Ctx, m.Address, 0)
+	require.NoError(t, err)
+	require.Equal(t, txn.Hash(), got.Hash)
+}
+
 // A reorg published to the overlay replaces a committed block: the transaction in the replacing block is found, and a
 // frame transaction with nonce keys whose sequence equals the nonce is not taken for it.
 func TestGetTransactionBySenderAndNonceSeesOverlayReorg(t *testing.T) {

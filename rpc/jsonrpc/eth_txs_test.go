@@ -25,6 +25,8 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -294,6 +296,16 @@ func TestEthGetTransactionBySenderAndNonce(t *testing.T) {
 		})
 	}
 
+	// A pool that cannot answer does not hide mined transactions; its error is returned when history has no answer either.
+	t.Run("unavailable pool", func(t *testing.T) {
+		api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m), m.DB, direct.NewTxPoolClient(unavailablePool{}), nil)
+		got, err := api.GetTransactionBySenderAndNonce(ctx, sender, 3)
+		require.NoError(t, err)
+		require.Equal(t, byHash(mined[3]), got)
+		_, err = api.GetTransactionBySenderAndNonce(ctx, sender, 6)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	})
+
 	t.Run("nonce not used yet scans no history", func(t *testing.T) {
 		tx, err := m.DB.BeginTemporalRo(ctx)
 		require.NoError(t, err)
@@ -311,6 +323,15 @@ func TestEthGetTransactionBySenderAndNonce(t *testing.T) {
 		require.Equal(t, mined[4], txn.Hash())
 		require.Equal(t, 1, scans)
 	})
+}
+
+// unavailablePool answers like a txpool the rpcdaemon lost its connection to.
+type unavailablePool struct {
+	txpoolproto.UnimplementedTxpoolServer
+}
+
+func (unavailablePool) TransactionBySenderAndNonce(context.Context, *txpoolproto.TransactionBySenderAndNonceRequest) (*txpoolproto.TransactionBySenderAndNonceReply, error) {
+	return nil, status.Error(codes.Unavailable, "pool down")
 }
 
 // indexRangeCountingTx counts history index scans.

@@ -167,14 +167,15 @@ func (api *APIImpl) rpcTransactionAt(ctx context.Context, tx kv.TemporalTx, chai
 
 // GetTransactionBySenderAndNonce implements eth_getTransactionBySenderAndNonce: the transaction that sender sent with
 // nonce, from the pool first, so that one mined after the pool read is still found in history; nil when there is none.
+// A pool error is returned only when history has no answer either, so mined transactions are served without the pool.
 func (api *APIImpl) GetTransactionBySenderAndNonce(ctx context.Context, sender common.Address, nonce hexutil.Uint64) (*ethapi.RPCTransaction, error) {
-	reply, err := api.txPool.TransactionBySenderAndNonce(ctx, &txpoolproto.TransactionBySenderAndNonceRequest{
+	reply, poolErr := api.txPool.TransactionBySenderAndNonce(ctx, &txpoolproto.TransactionBySenderAndNonceRequest{
 		Sender: gointerfaces.ConvertAddressToH160(sender),
 		Nonce:  uint64(nonce),
 	})
-	// Mined transactions are still served without a pool, or by a pool that predates this call.
-	if err != nil && !grpcutil.ErrIs(err, txpool.ErrPoolDisabled) && status.Code(err) != codes.Unimplemented {
-		return nil, err
+	// No pool, or one that predates this method, holds no pending transaction.
+	if grpcutil.ErrIs(poolErr, txpool.ErrPoolDisabled) || status.Code(poolErr) == codes.Unimplemented {
+		poolErr = nil
 	}
 	if rlpTx := reply.GetRlpTx(); len(rlpTx) > 0 {
 		txn, err := types.DecodeWrappedTransaction(rlpTx)
@@ -200,8 +201,11 @@ func (api *APIImpl) GetTransactionBySenderAndNonce(ctx context.Context, sender c
 	if txn == nil {
 		var found bool
 		blockNum, txnIndex, found, err = api.txnInUncommittedBlocks(ctx, tx, chainConfig, sender, uint64(nonce))
-		if err != nil || !found {
+		if err != nil {
 			return nil, err
+		}
+		if !found {
+			return nil, poolErr
 		}
 	}
 	return api.rpcTransactionAt(ctx, tx, chainConfig, blockNum, txnIndex)
@@ -211,11 +215,10 @@ func (api *APIImpl) GetTransactionBySenderAndNonce(ctx context.Context, sender c
 // not committed yet. History reads committed state only, and the pool drops a transaction once its block is
 // published, before the commit.
 func (api *APIImpl) txnInUncommittedBlocks(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, sender common.Address, nonce uint64) (uint64, int, bool, error) {
-	overlay, ok := tx.(interface{ UnderlyingTx() kv.TemporalTx })
-	if !ok || overlay.UnderlyingTx() == nil {
+	committedTx := kv.UnderlyingTx(tx)
+	if committedTx == nil {
 		return 0, 0, false, nil
 	}
-	committedTx := overlay.UnderlyingTx()
 	committed, err := rpchelper.GetLatestBlockNumber(committedTx)
 	if err != nil {
 		return 0, 0, false, err
