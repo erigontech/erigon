@@ -280,11 +280,23 @@ func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *t
 	if err := pe.rs.ApplyStateWrites(ctx, rwTx, r.blockNum, r.txNum, r.writes); err != nil {
 		return fmt.Errorf("fold state block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 	}
-	if spdNoIdx {
+	if spdNoIdx || spdIdxEnd {
 		return nil
 	}
 	if err := pe.rs.ApplyTxIndexes(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.logs, r.traceFroms, r.traceTos, r.isFinalize); err != nil {
 		return fmt.Errorf("fold index block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
+	}
+	return nil
+}
+
+// applyBlockIndexes writes the per-tx indexes of one block's folded txs in tx order.
+func (pe *parallelExecutor) applyBlockIndexes(rwTx kv.TemporalTx, rs []*txResult) error {
+	restoreCS := pe.bindBlockChangesetForFold(rs[0].blockNum, rs[0].blockHash)
+	defer restoreCS()
+	for _, r := range rs {
+		if err := pe.rs.ApplyTxIndexes(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.logs, r.traceFroms, r.traceTos, r.isFinalize); err != nil {
+			return fmt.Errorf("fold index block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
+		}
 	}
 	return nil
 }
@@ -510,6 +522,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		// Collect per-tx writes to notify the accumulator AFTER StartChange (which
 		// arrives with the blockResult, after all txResults).
 		var pendingAccumulatorWrites []state.WriteSetView
+		var pendingIndexes []*txResult
 		// balBuilder holds the current block's access list up to its last published tx.
 		var balBuilder *state.BlockAccessListBuilder
 		// foldErr is the first per-tx fold error of the current block, surfaced at
@@ -689,6 +702,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					if pe.accumulator != nil {
 						pendingAccumulatorWrites = append(pendingAccumulatorWrites, applyResult.writes)
 					}
+					if spdIdxEnd && !finalized && foldErr == nil {
+						pendingIndexes = append(pendingIndexes, applyResult)
+					}
 					blockApplyCount += writeCount
 					pe.rs.SetTrace(false)
 				case *blockResult:
@@ -706,6 +722,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					if applyResult.Err != nil {
 						appliedBlocks[applyResult.BlockNum] = struct{}{}
 						pendingAccumulatorWrites = pendingAccumulatorWrites[:0]
+						pendingIndexes = pendingIndexes[:0]
 						finalized = true
 						// An infrastructure failure aborts the batch retryably without a
 						// block verdict; a validity verdict goes through fail so it wins its
@@ -787,6 +804,17 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
 						npBalDur = time.Since(npBp)
 					}()
+
+					if len(pendingIndexes) > 0 {
+						idxErr := pe.applyBlockIndexes(rwTx, pendingIndexes)
+						clear(pendingIndexes)
+						pendingIndexes = pendingIndexes[:0]
+						if idxErr != nil {
+							<-balDone
+							failInfra(idxErr)
+							continue
+						}
+					}
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
 					// keep accumulator access single-threaded. StartChange must precede
@@ -2731,9 +2759,10 @@ func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 // [spine-diet probe] SPD_OCC: BAL blocks skip read validation, the reverse reader index, dirty marks and
 // dependent re-checks. SPD_MERGE: the BAL-block tip merges into the recorded write set in place.
 var (
-	spdOCC   = dbg.EnvBool("SPD_OCC", false)
-	spdMerge = dbg.EnvBool("SPD_MERGE", false)
-	spdNoIdx = dbg.EnvBool("SPD_NOIDX", false) // apply loop skips the per-tx index writes
+	spdOCC    = dbg.EnvBool("SPD_OCC", false)
+	spdMerge  = dbg.EnvBool("SPD_MERGE", false)
+	spdNoIdx  = dbg.EnvBool("SPD_NOIDX", false)  // apply loop skips the per-tx index writes
+	spdIdxEnd = dbg.EnvBool("SPD_IDXEND", false) // per-tx index writes run once per block, at block end
 )
 
 // dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
