@@ -2422,26 +2422,58 @@ func (s *Ethereum) ApplyPostSwapHooks(target *chain.Config) {
 	s.applyForkChainConfigPersist(target)
 	s.applyForkRPCCacheInvalidate()
 	s.applyForkTrimPostCutSiblings(target)
-	s.applyForkWriteCLConfig(target)
-	s.applyForkWriteGenesisSSZ(target)
+	s.applyForkWriteCLArtefacts(target)
 	s.applyForkWriteParentCut(target)
 }
 
-// applyForkWriteGenesisSSZ emits the fork's genesis.ssz sourced from
-// the parent chain's genesis. Companion to applyForkWriteCLConfig —
-// Caplin's IsDevnet/HaveInvalidDevnetParams gate refuses to start
-// with only a CustomConfigPath set, so a fork datadir needs both.
+// applyForkWriteCLArtefacts emits the fork's cl-config and genesis.ssz as one
+// pair. Caplin's IsDevnet/HaveInvalidDevnetParams gate refuses to start with
+// only one of them, and loads them together, so they are written together.
 // No-op for non-fork chains.
-func (s *Ethereum) applyForkWriteGenesisSSZ(target *chain.Config) {
+func (s *Ethereum) applyForkWriteCLArtefacts(target *chain.Config) {
 	if target.Parent == "" {
 		return
 	}
-	path, err := forkexport.WriteForkGenesisSSZ(s.config.Dirs.DataDir, target.Parent, target.ChainName, s.logger)
+	var anchor forkexport.ForkCutAnchor
+	if target.CLValidatorCount > 0 {
+		hash, cutTime, err := s.cutBlockAnchor(target.CutBlock)
+		if err != nil {
+			s.logger.Warn("[fork] emit CL artefacts skipped", "err", err, "cut_block", target.CutBlock)
+			return
+		}
+		anchor = forkexport.ForkCutAnchor{Hash: hash, Time: cutTime}
+	}
+	configPath, genesisPath, err := forkexport.WriteForkCLArtefacts(s.config.Dirs.DataDir, target, anchor, s.logger)
 	if err != nil {
-		s.logger.Warn("[fork] emit genesis.ssz skipped", "err", err)
+		s.logger.Warn("[fork] emit CL artefacts skipped", "err", err)
 		return
 	}
-	s.logger.Info("[fork] genesis.ssz written", "path", path)
+	s.logger.Info("[fork] CL artefacts written",
+		"cl_config", configPath, "genesis", genesisPath, "validators", target.CLValidatorCount)
+}
+
+// cutBlockAnchor reads the hash and timestamp of the canonical block the fork
+// continues from.
+func (s *Ethereum) cutBlockAnchor(cutBlock uint64) (common.Hash, uint64, error) {
+	var (
+		hash common.Hash
+		time uint64
+	)
+	if err := s.chainDB.View(context.Background(), func(tx kv.Tx) error {
+		canonicalHash, err := rawdb.ReadCanonicalHash(tx, cutBlock)
+		if err != nil {
+			return err
+		}
+		header := rawdb.ReadHeader(tx, canonicalHash, cutBlock)
+		if header == nil {
+			return fmt.Errorf("no header at block %d hash %x", cutBlock, canonicalHash)
+		}
+		hash, time = header.Hash(), header.Time
+		return nil
+	}); err != nil {
+		return common.Hash{}, 0, err
+	}
+	return hash, time, nil
 }
 
 // applyForkWriteParentCut emits the fork's parent-cut artefact
@@ -2517,31 +2549,6 @@ func (s *Ethereum) applyForkWriteParentCut(target *chain.Config) {
 	s.logger.Info("[fork] parent-cut written", "path", path)
 }
 
-// applyForkWriteCLConfig emits the fork's CL config artefact
-// (cl-config.<fork-name>.yaml) via the shared forkexport writer.
-// Same writer + same output filename as `snapshots fork-from`, so a
-// datadir prepared by either entry point boots identically under
-// --chain=<fork-name>. No-op for non-fork chains.
-func (s *Ethereum) applyForkWriteCLConfig(target *chain.Config) {
-	if target.Parent == "" {
-		return
-	}
-	path, err := forkexport.WriteForkCLConfig(s.config.Dirs.DataDir, target.Parent, target.ChainName, s.logger)
-	if err != nil {
-		s.logger.Warn("[fork] emit cl-config skipped", "err", err)
-		return
-	}
-	s.logger.Info("[fork] cl-config written", "path", path)
-}
-
-// applyForkTrimPostCutSiblings removes accessor/history/idx files
-// whose step range extends past the cut. Provider.Unwind's
-// regenerateBoundaryStepFiles handles domain/*.kv (regen straddlers,
-// remove entirely-past); this hook is the fork-transition counterpart
-// for the sibling files (accessor/*.vi, accessor/*.efi, history/*.v,
-// idx/*.ef). Without it, an in-process debug_setFork transitions
-// cleanly but the very next --chain=<fork-name> restart hits the
-// fork-datadir validator and aborts with straddle-file errors.
 func (s *Ethereum) applyForkTrimPostCutSiblings(target *chain.Config) {
 	if target.Parent == "" || target.CutBlock == 0 {
 		return

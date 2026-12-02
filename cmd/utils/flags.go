@@ -2089,6 +2089,15 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 				maybeSet(&cfg.CaplinConfig.CustomConfigPath, legacy, "cl-config.yaml")
 			}
 			maybeSet(&cfg.CaplinConfig.CustomGenesisStatePath, filepath.Join(nodeConfig.Dirs.DataDir, "genesis.ssz"), "genesis.ssz")
+			// A fork whose spec names validators runs them itself, signing with
+			// the keys its genesis was built from. Seed and count therefore come
+			// from that spec, not from flags, and an explicit flag still wins.
+			if spec.Config.CLValidatorCount > 0 && cfg.CaplinConfig.DevValidatorSeed == "" {
+				cfg.CaplinConfig.DevValidatorSeed = spec.Config.ForkValidatorSeed()
+				cfg.CaplinConfig.DevValidatorCount = spec.Config.CLValidatorCount
+				log.Info("[fork] running the fork's own validators",
+					"chain", spec.Config.ChainName, "count", spec.Config.CLValidatorCount)
+			}
 		}
 	}
 

@@ -294,3 +294,30 @@ func TestLoadForkChainSpec_ParentCycleErrors(t *testing.T) {
 	_, err := LoadForkChainSpec("sepolia-fork-cycle-a", datadir)
 	require.Error(t, err)
 }
+
+// A fork's genesis validators have to reach every node that joins it, so they
+// travel in the spec file. A field that does not survive the round trip
+// through chain.json would leave joiners deriving a different beacon genesis.
+func TestLoadForkChainSpec_CarriesTheForkValidatorSet(t *testing.T) {
+	datadir := writeChainJSON(t, &chain.Config{
+		ChainName:        "sepolia-fork-validators",
+		ChainID:          uint256.NewInt(900201),
+		Parent:           "sepolia",
+		CutBlock:         5_000_000,
+		CLValidatorSeed:  "sepolia-fork-validators-seed",
+		CLValidatorCount: 8,
+	})
+
+	spec, err := LoadForkChainSpec("sepolia-fork-validators", datadir)
+	require.NoError(t, err)
+	require.Equal(t, "sepolia-fork-validators-seed", spec.Config.CLValidatorSeed)
+	require.Equal(t, 8, spec.Config.CLValidatorCount)
+	require.Equal(t, "sepolia-fork-validators-seed", spec.Config.ForkValidatorSeed())
+}
+
+// The genesis builder and the signer must derive the same keys, so an unset
+// seed has to resolve to one answer both of them reach.
+func TestForkValidatorSeed_FallsBackToTheChainName(t *testing.T) {
+	cfg := &chain.Config{ChainName: "sepolia-fork-unseeded", CLValidatorCount: 4}
+	require.Equal(t, "sepolia-fork-unseeded", cfg.ForkValidatorSeed())
+}

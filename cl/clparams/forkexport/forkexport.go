@@ -68,6 +68,25 @@ func ForkCLConfigFilename(forkChainName string) string {
 // Returns the absolute path written on success. Logs at Info level
 // with the same "cl-config.yaml written" phrasing both entry points
 // used previously so log-grep operators aren't disrupted.
+// WriteForkCLConfigAt emits the CL config for a fork that runs a consensus
+// layer of its own: same file as WriteForkCLConfig, but with the fork schedule
+// flattened to the cut. It must be used for any fork whose genesis comes from
+// BuildForkGenesisSSZ, because Caplin loads the config and the genesis state
+// together and cannot reconcile a disagreement between them.
+func WriteForkCLConfigAt(datadir, parentChain, forkChainName string, cutBlockTime uint64, logger log.Logger) (string, error) {
+	if datadir == "" {
+		return "", fmt.Errorf("WriteForkCLConfigAt: empty datadir")
+	}
+	if forkChainName == "" {
+		return "", fmt.Errorf("WriteForkCLConfigAt: empty forkChainName")
+	}
+	cfg, err := ForkConfigAtCut(parentChain, forkChainName, cutBlockTime)
+	if err != nil {
+		return "", err
+	}
+	return writeCLConfigYAML(datadir, forkChainName, &cfg, logger)
+}
+
 func WriteForkCLConfig(datadir, parentChain, forkChainName string, logger log.Logger) (string, error) {
 	if datadir == "" {
 		return "", fmt.Errorf("WriteForkCLConfig: empty datadir")
@@ -84,17 +103,17 @@ func WriteForkCLConfig(datadir, parentChain, forkChainName string, logger log.Lo
 	}
 	cfg := *beaconCfg // copy so we don't mutate the package-level default
 	cfg.ConfigName = forkChainName
-	// Drop ForkVersionSchedule: yaml.v3 doesn't sort map keys, so
-	// two invocations serialize this field in random order and
-	// break byte-equal reproducibility. The field is DERIVED from
-	// per-fork ForkVersion/ForkEpoch fields at load time via
-	// configForkSchedule (cl/clparams/config.go:788) so dropping it
-	// is lossless — the loader rebuilds it. Byte-equal output for
-	// the same input is the invariant asserted by
-	// TestWriteForkCLConfig_TwoEntryPointsMatch.
-	cfg.ForkVersionSchedule = nil
+	return writeCLConfigYAML(datadir, forkChainName, &cfg, logger)
+}
 
-	body, err := yaml.Marshal(&cfg)
+func writeCLConfigYAML(datadir, forkChainName string, cfg *clparams.BeaconChainConfig, logger log.Logger) (string, error) {
+	// Drop ForkVersionSchedule: yaml.v3 doesn't sort map keys, so two
+	// invocations serialize it in random order and break byte-equal
+	// reproducibility. It is DERIVED from the per-fork ForkVersion/ForkEpoch
+	// fields at load time via configForkSchedule, so dropping it is lossless.
+	out := *cfg
+	out.ForkVersionSchedule = nil
+	body, err := yaml.Marshal(&out)
 	if err != nil {
 		return "", fmt.Errorf("marshal beacon config: %w", err)
 	}
@@ -103,10 +122,7 @@ func WriteForkCLConfig(datadir, parentChain, forkChainName string, logger log.Lo
 		return "", fmt.Errorf("write %s: %w", path, err)
 	}
 	if logger != nil {
-		logger.Info("cl-config yaml written",
-			"path", path,
-			"parent_config", beaconCfg.ConfigName,
-			"fork_config", cfg.ConfigName)
+		logger.Info("cl-config yaml written", "path", path, "fork_config", out.ConfigName)
 	}
 	return path, nil
 }

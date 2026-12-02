@@ -183,6 +183,25 @@ type Config struct {
 	// falls back to ChainID at spec-resolution time — matches the
 	// non-fork default. Only meaningful when Parent != "".
 	NetworkID uint64 `json:"networkID,omitempty"`
+
+	// CLValidatorSeed and CLValidatorCount name the fork's own genesis
+	// validators. Every node that joins the fork has to derive the identical
+	// beacon genesis from them, so they belong to the spec that travels with
+	// the fork rather than to any node's local flags. A zero count means the
+	// fork has no consensus layer of its own and stays pinned at CutBlock.
+	// Only meaningful when Parent != "".
+	CLValidatorSeed  string `json:"clValidatorSeed,omitempty"`
+	CLValidatorCount int    `json:"clValidatorCount,omitempty"`
+}
+
+// ForkValidatorSeed is the seed the fork's genesis validators derive from.
+// Both the genesis builder and the signer must use this one answer, or the
+// signer is absent from the state it attests to.
+func (c *Config) ForkValidatorSeed() string {
+	if c.CLValidatorSeed != "" {
+		return c.CLValidatorSeed
+	}
+	return c.ChainName
 }
 
 // IsEIPEnabled reports whether the given EIP is active at the given block time:

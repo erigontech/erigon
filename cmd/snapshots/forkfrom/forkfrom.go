@@ -113,6 +113,20 @@ var ForkNetworkIDFlag = cli.Uint64Flag{
 	Usage: "Fork's p2p network identity (distinct from ChainID, which stays = parent for EL replay protection). Zero uses ChainID (default; may collide with parent). Recommended: pick a value not in use by any known network — the fork's discv5 becomes separable from the parent's.",
 }
 
+var CLValidatorsFlag = cli.IntFlag{
+	Name: "cl-validators",
+	Usage: "Number of genesis validators to give the fork its own consensus layer. Zero (default) makes the fork " +
+		"inherit the parent's CL genesis, which leaves it on the parent's gossip topics with no validator of its " +
+		"own, so it cannot advance past the cut block. A non-zero count builds the fork a beacon genesis of its " +
+		"own, which is what separates it into a chain that can produce blocks.",
+}
+
+var CLValidatorSeedFlag = cli.StringFlag{
+	Name: "cl-validator-seed",
+	Usage: "Seed the fork's genesis validator keys derive from. Recorded in the fork's chain.json because every " +
+		"node joining the fork has to derive the identical beacon genesis from it. Empty uses the fork's chain name.",
+}
+
 var ValidParentTrustRootsFlag = cli.StringFlag{
 	Name: "valid-parent-trust-roots",
 	Usage: "Comma-separated list of parent-chain trust roots the fork is willing to accept the pre-cut state from. " +
@@ -163,6 +177,8 @@ past the cut block until paired with the CL setup (Phase 2c-CL).
 		&DryRunFlag,
 		&ValidParentTrustRootsFlag,
 		&ForkNetworkIDFlag,
+		&CLValidatorsFlag,
+		&CLValidatorSeedFlag,
 	},
 	Action: action,
 }
@@ -252,6 +268,13 @@ func action(cmdCtx context.Context, ctx *cli.Command) error {
 	if netID := ctx.Uint64(ForkNetworkIDFlag.Name); netID != 0 {
 		derived.NetworkID = netID
 	}
+	if n := ctx.Int(CLValidatorsFlag.Name); n != 0 {
+		if n < 0 {
+			return fmt.Errorf("--%s must not be negative", CLValidatorsFlag.Name)
+		}
+		derived.CLValidatorCount = n
+		derived.CLValidatorSeed = ctx.String(CLValidatorSeedFlag.Name)
+	}
 	trustRootsFlag := ctx.String(ValidParentTrustRootsFlag.Name)
 	if trustRootsFlag != "" {
 		roots, err := parseValidParentTrustRoots(trustRootsFlag)
@@ -323,18 +346,23 @@ func action(cmdCtx context.Context, ctx *cli.Command) error {
 	logger.Info("[fork-from] pinned canonical genesis v0",
 		"entries", len(genesisItems), "of_copied", len(plan.Copy))
 
-	// Emit cl-config.<fork-name>.yaml via the shared forkexport writer
-	// so this offline path and the in-process debug_setFork post-swap
-	// hook produce byte-identical output — asserted by
-	// TestWriteForkCLConfig_TwoEntryPointsMatch in cl/clparams/forkexport.
-	if _, err := forkexport.WriteForkCLConfig(newDatadir, cut.ParentChain, derived.ChainName, logger); err != nil {
-		logger.Warn("[fork-from] emit cl-config skipped", "err", err)
-	}
-	if _, err := forkexport.WriteForkGenesisSSZ(newDatadir, cut.ParentChain, derived.ChainName, logger); err != nil {
-		logger.Warn("[fork-from] emit genesis.ssz skipped", "err", err)
+	// Same writer as the in-process debug_setFork post-swap hook, so a datadir
+	// prepared by either entry point boots identically.
+	anchor := forkexport.ForkCutAnchor{Hash: cut.CutBlockHash, Time: cut.CutBlockTimestamp}
+	clConfigPath, genesisPath, err := forkexport.WriteForkCLArtefacts(newDatadir, derived, anchor, logger)
+	if err != nil {
+		logger.Warn("[fork-from] emit CL artefacts skipped", "err", err)
+	} else {
+		logger.Info("[fork-from] CL artefacts written",
+			"cl_config", clConfigPath, "genesis", genesisPath, "validators", derived.CLValidatorCount)
 	}
 
-	logger.Info("[fork-from] EL-side complete; pair with genesis.ssz + validator setup (Phase 2c-CL M4+) before starting erigon")
+	if derived.CLValidatorCount == 0 {
+		logger.Info("[fork-from] complete; the fork inherits the parent's CL genesis and so stays at the cut — " +
+			"pass --cl-validators to give it a consensus layer of its own")
+	} else {
+		logger.Info("[fork-from] complete; the fork runs its own consensus layer", "validators", derived.CLValidatorCount)
+	}
 	return nil
 }
 
