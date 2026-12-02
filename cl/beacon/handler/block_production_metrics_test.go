@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"math/big"
 	"testing"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/diagnostics/metrics"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
 
 func summaryCount(t *testing.T, s metrics.Summary) uint64 {
@@ -62,9 +65,14 @@ type capellaProduction struct {
 
 func newCapellaProduction(t *testing.T) *capellaProduction {
 	t.Helper()
-	_, blocks, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
+	return newCapellaProductionOn(t, engine)
+}
+
+func newCapellaProductionOn(t *testing.T, engine *execution_client.MockExecutionEngine) *capellaProduction {
+	t.Helper()
+	_, blocks, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
 	h.engine = engine
 	baseBlock := blocks[len(blocks)-1].Block
 	baseRoot, err := baseBlock.HashSSZ()
@@ -167,4 +175,32 @@ func TestProduceBeaconBodyForABidRequestRecordsNoProductionMetrics(t *testing.T)
 func TestPayloadPollFailureReason(t *testing.T) {
 	require.Equal(t, "busy", payloadPollFailureReason(chainreader.ErrExecutionBusy))
 	require.Equal(t, "other", payloadPollFailureReason(execution_client.ErrInvalidGetPayloadResponse))
+}
+
+// The minimum build time of an unprepared payload counts from the forkchoice update that starts the
+// builder: a slow update must not use it up.
+func TestUnpreparedPayloadBuildTimeStartsAfterTheForkchoiceUpdate(t *testing.T) {
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	p := newCapellaProductionOn(t, engine)
+	const updateTime = 400 * time.Millisecond
+	var updatedAt, collectedAt time.Time
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+			time.Sleep(updateTime)
+			updatedAt = time.Now()
+			return []byte{1}, nil
+		})
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.CapellaVersion).
+		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+			collectedAt = time.Now()
+			return p.payload, nil, nil, nil, nil
+		})
+	// The unprepared collection deadline passes while the forkchoice update runs.
+	due := attestationDue(p.h.beaconChainCfg, clparams.CapellaVersion)
+	start := time.Now().Add(-due / unpreparedPayloadCollectionDivisor).Add(updateTime / 2)
+	p.h.ethClock = slotStartClock{EthereumClock: p.h.ethClock, slot: p.targetSlot(), start: start}
+
+	require.NoError(t, p.produce(t.Context()))
+
+	require.GreaterOrEqual(t, collectedAt.Sub(updatedAt), minimumPayloadBuildTime-minPayloadPollingWindow)
 }
