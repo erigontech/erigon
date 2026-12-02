@@ -108,7 +108,7 @@ func doExportPreimages(ctx context.Context, cliCtx *cli.Command) error {
 	defer chainDB.Close()
 	chainConfig := fromdb.ChainConfig(chainDB)
 	cfg := ethconfig.NewSnapCfg(false, true, true, chainConfig.ChainName)
-	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
 	if err != nil {
 		return err
 	}
