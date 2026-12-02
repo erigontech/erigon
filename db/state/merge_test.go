@@ -1166,6 +1166,65 @@ func TestMergeFiles(t *testing.T) {
 	dc.Close()
 }
 
+func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	for _, tc := range []struct {
+		name   string
+		joined bool
+	}{
+		{"merged history and index", true},
+		{"merged index only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			for step := range kv.Step(2) {
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+			}
+			progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+			require.NoError(t, err)
+			require.True(t, progressed, "expected a values merge first")
+			source := agg.BeginFilesRo()
+			ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+			require.True(t, ranges.domain[kv.AccountsDomain].history.index.needMerge, "expected an index merge")
+			if tc.joined {
+				require.True(t, ranges.domain[kv.AccountsDomain].history.history.needMerge, "expected a history merge")
+			} else {
+				ranges.domain[kv.AccountsDomain].history.history = MergeRange{}
+			}
+			inputs, err := source.filesInRange(ranges)
+			require.NoError(t, err)
+			indexInputs := inputs.DomainInvertedIndexFiles(kv.AccountsDomain)
+			require.Len(t, indexInputs, 2, "one-step index inputs")
+			var inputPaths []string
+			for _, in := range indexInputs {
+				inputPaths = append(inputPaths, in.FilePaths(agg.dirs.Snap)...)
+			}
+			merged, err := source.mergeFiles(ctx, inputs, ranges)
+			require.NoError(t, err)
+			t.Cleanup(merged.Close)
+			source.Close()
+
+			agg.integrateMergedDirtyFiles(merged)
+
+			accounts := agg.d[kv.AccountsDomain]
+			if tc.joined {
+				require.Equal(t, 1, accounts.InvertedIndex.dirtyFiles.Len(), "the merged index replaced the one-step inputs")
+				for _, path := range inputPaths {
+					require.NoFileExistsf(t, filepath.Join(agg.dirs.Snap, path), "covered index input")
+				}
+				return
+			}
+			require.Equal(t, 3, accounts.InvertedIndex.dirtyFiles.Len(), "an unmerged history still needs the one-step index inputs")
+			for _, path := range inputPaths {
+				require.FileExistsf(t, filepath.Join(agg.dirs.Snap, path), "index input of an unmerged history")
+			}
+		})
+	}
+}
+
 func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 	t.Parallel()
 	const domain = kv.CodeDomain

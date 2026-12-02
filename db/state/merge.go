@@ -985,17 +985,16 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *
 // in this case we need keep small files, but when history already merged to `frozen` state - then we can cleanup
 // all earlier small files, by mark tem as `canDelete=true`
 func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
+	if mergedHistory == nil || mergedHistory.endTxNum != 0 {
+		outs := ht.garbage(mergedHistory)
+		for _, out := range outs { // collect file names before files descriptors closed
+			deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
+		}
+		retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
+	}
 	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIndex)
 	deleted = append(deleted, iNames...)
 	retired = append(retired, iRetired...)
-	if mergedHistory != nil && mergedHistory.endTxNum == 0 {
-		return deleted, retired
-	}
-	outs := ht.garbage(mergedHistory)
-	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
-	}
-	retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
 	return deleted, retired
 }
 
