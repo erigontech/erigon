@@ -411,6 +411,9 @@ func ReleasePooled(ibs *IntraBlockState) {
 // for every later one.
 const maxPooledEntries = 16 * 1024
 
+// Log memory a pooled state may keep: many pooled states can sit idle at once.
+const maxPooledLogBytes = 2 << 20
+
 // resetForPool clears everything one call left and reports whether ibs is
 // small enough to pool.
 func (ibs *IntraBlockState) resetForPool() bool {
@@ -419,6 +422,9 @@ func (ibs *IntraBlockState) resetForPool() bool {
 	ibs.Reset()
 	if !poolable {
 		return false
+	}
+	if ibs.logs.keptBytes() > maxPooledLogBytes {
+		ibs.logs.release()
 	}
 	// One call never hands its read set out, so the maps keep their capacity
 	// instead of the empty set Reset installs.
