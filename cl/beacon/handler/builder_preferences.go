@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -88,6 +89,10 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 			var rawEntry json.RawMessage
 			if err := decoder.Decode(&rawEntry); err != nil {
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+				return
+			}
+			if bytes.Equal(bytes.TrimSpace(rawEntry), []byte("null")) {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, nullElementError(i)).WriteTo(w)
 				return
 			}
 			entry := new(cltypes.BuilderPreferencesEntry)
