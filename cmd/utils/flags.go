@@ -1692,8 +1692,19 @@ func setGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
 	}
 }
 
-func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
+// TxPoolBase returns the configuration of a pool stored in dbDir before any
+// --txpool.* flag applies: the defaults, a 3-minute log cadence and
+// commitEvery randomized by up to a second.
+func TxPoolBase(dbDir string, commitEvery time.Duration) txpoolcfg.Config {
 	cfg := txpoolcfg.DefaultConfig
+	cfg.LogEvery = 3 * time.Minute
+	cfg.CommitEvery = common.RandomizeDuration(commitEvery)
+	cfg.DBDir = dbDir
+	return cfg
+}
+
+func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
+	cfg := TxPoolBase(dbDir, ctx.Duration(TxPoolCommitEveryFlag.Name))
 	if ctx.Bool(TxPoolDisableFlag.Name) {
 		cfg.Disable = true
 	}
@@ -1739,12 +1750,9 @@ func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
 	if ctx.IsSet(TxPoolGossipDisableFlag.Name) {
 		cfg.NoGossip = ctx.Bool(TxPoolGossipDisableFlag.Name)
 	}
-	cfg.LogEvery = 3 * time.Minute
-	cfg.CommitEvery = common.RandomizeDuration(ctx.Duration(TxPoolCommitEveryFlag.Name))
 	if ctx.IsSet(TxPoolQueuedDormancyFlag.Name) {
 		cfg.QueuedDormancyDuration = ctx.Duration(TxPoolQueuedDormancyFlag.Name)
 	}
-	cfg.DBDir = dbDir
 	fullCfg.TxPool = cfg
 }
 
