@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -31,6 +32,8 @@ var (
 	archRunaheadMinGas = uint64(dbg.EnvInt("ARCH_RUNAHEAD_MIN_GAS", 300_000))
 	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 4)
 	archRunaheadIO     = dbg.EnvInt("ARCH_RUNAHEAD_IO", 32)
+	// archRunaheadIdle stops a tx's run that queued no storage miss in this time: a compute-bound tx has nothing to prefetch.
+	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 1000)) * time.Microsecond
 )
 
 // runaheadGetter answers a storage read from the state cache or as absent, and queues the missed key for the
@@ -39,6 +42,7 @@ type runaheadGetter struct {
 	execctxapi.StateGetter
 	ctx    context.Context
 	misses chan<- []byte
+	queued atomic.Int64
 }
 
 func (g *runaheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -53,6 +57,7 @@ func (g *runaheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLate
 			return v, 0, nil
 		}
 	}
+	g.queued.Add(1)
 	select {
 	case g.misses <- common.Copy(key):
 	default:
@@ -141,7 +146,16 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 				gp.Reset(header.GasLimit, txn.GetBlobGas())
 				evm.Reset(protocol.NewEVMTxContext(msg), ibs)
 				stop := context.AfterFunc(gctx, evm.Cancel)
+				queued := getter.queued.Load()
+				var done atomic.Bool
+				idle := time.AfterFunc(archRunaheadIdle, func() {
+					if !done.Load() && getter.queued.Load() == queued {
+						evm.Cancel()
+					}
+				})
 				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, true, nil)
+				done.Store(true)
+				idle.Stop()
 				stop()
 				if errors.Is(applyErr, protocol.ErrExecPanic) {
 					return applyErr
