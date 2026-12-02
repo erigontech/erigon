@@ -126,8 +126,11 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 		return nil, nil, fmt.Errorf("failed to read previous state root: %w, root: %x", err, blockRoot)
 	}
 	var extra [1]byte
-	if _, err = io.ReadFull(sr, extra[:]); !errors.Is(err, io.EOF) {
-		return nil, nil, fmt.Errorf("corrupt beacon state file: bytes after the previous state root (%v), root: %x", err, blockRoot)
+	switch _, err = io.ReadFull(sr, extra[:]); {
+	case err == nil:
+		return nil, nil, fmt.Errorf("corrupt beacon state file: bytes after the previous state root, root: %x", blockRoot)
+	case !errors.Is(err, io.EOF):
+		return nil, nil, fmt.Errorf("failed to read past the previous state root: %w, root: %x", err, blockRoot)
 	}
 	return bs, &root, nil
 }
