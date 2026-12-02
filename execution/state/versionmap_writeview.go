@@ -5,6 +5,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -25,6 +26,9 @@ type versionMapWriteView struct {
 // WriteSetView whose values come from the map. Reads use floor at txIdx+1 so they
 // include the tx's OWN write at txIdx (the reader convention at txIdx would yield
 // the pre-tx state; this publication view wants the tx's produced values).
+// stubWVKeyVal (probe only): balance and nonce publication takes the key-set value, no version-map read.
+var stubWVKeyVal = dbg.EnvBool("STUB_WV_KEYVAL", false)
+
 func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) WriteSetView {
 	if keys == nil {
 		keys = &WriteSet{}
@@ -37,7 +41,8 @@ func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedW
 		var vw VersionedWrite[uint256.Int]
 		for addr, kw := range v.keys.balance {
 			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, valStatus: kw.valStatus}, Val: kw.Val}
-			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
+			if stubWVKeyVal {
+			} else if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
 				vw.Val, vw.valStatus = val, res.ValStatus()
 			}
 			if !yield(addr, &vw) {
@@ -51,7 +56,10 @@ func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWri
 	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
 		var vw VersionedWrite[uint64]
 		for addr, kw := range v.keys.nonce {
-			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
+			val, ok := kw.Val, stubWVKeyVal
+			if !ok {
+				val, ok = versionedUpdateNonce(v.vm, addr, v.txIdx+1)
+			}
 			if !ok {
 				val = kw.Val
 			}
