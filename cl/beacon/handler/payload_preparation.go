@@ -973,8 +973,8 @@ func withdrawalsStateForExecutionPayloadSource(
 	if payloadSource.parentExecutionRequests == nil {
 		return nil, nil
 	}
-	// Applying a FULL parent mutates Gloas withdrawal state. Other production inputs must keep
-	// reading the unmodified base state.
+	// Block processing applies the FULL parent itself, so the produced block is processed on the
+	// unmodified base state. Withdrawals, operations and attestations are checked against this copy.
 	withdrawalsState, err := baseState.Copy()
 	if err != nil {
 		return nil, fmt.Errorf("copy state for FULL parent payload: %w", err)
