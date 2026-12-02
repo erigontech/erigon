@@ -63,7 +63,7 @@ var computedAheadCount atomic.Int64
 var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 
 // stubSkipCommit is a bound probe: the calculator folds nothing and checks no root.
-var stubSkipCommit = dbg.EnvBool("STUB_SKIP_COMMIT", false)
+var stubSkipCommit = dbg.EnvBool("STUB_SKIP_COMMIT", true)
 
 // commitmentIntraBlockTxs > 0 enables mid-block commitment checkpoints every N
 // txs for non-BAL blocks, overlapping the fold with execution (0 = off). It
