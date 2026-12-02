@@ -22,10 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	"github.com/libp2p/go-libp2p/core/metrics"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -33,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
-	p2p_mock "github.com/erigontech/erigon/cl/p2p/mock_services"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -100,8 +97,8 @@ func newRegistryServiceMocks(ctrl *gomock.Controller) *registryServiceMocks {
 }
 
 // A message that the service ignores also uses up a per-peer limiter, and gossipsub keeps it seen, so a limiter
-// would let a peer suppress the real message: copies from other peers are dropped as duplicates. Topics where one
-// peer can relay any number of distinct valid messages must not have one.
+// would let a peer suppress the real message: copies from other peers are dropped as duplicates. On the topics
+// registered without a limiter, the real message must be processed after any number of ignored ones.
 func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 	for _, tc := range []struct {
 		topic  string
@@ -184,23 +181,7 @@ func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipM
 	))
 	require.NoError(t, err)
 
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(digest).Return(clparams.GloasVersion, nil).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(digest, nil).AnyTimes()
-
-	p2pManager := p2p_mock.NewMockP2PManager(ctrl)
-	p2pManager.EXPECT().Pubsub().Return(ps).AnyTimes()
-	// A nil host makes local publishes run the validator like a peer's message.
-	p2pManager.EXPECT().Host().Return(nil).AnyTimes()
-	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
-	p2pManager.EXPECT().MarkPeerUseful(gomock.Any()).AnyTimes()
-
-	gm := gossip.NewGossipManager(t.Context(), p2pManager, &beaconConfig, &networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
-	t.Cleanup(func() { require.NoError(t, gm.Close()) })
+	gm, _ := newTestGossipManager(t, ctrl, ps, clparams.GloasVersion, &beaconConfig, &networkConfig, digest)
 
 	m := newRegistryServiceMocks(ctrl)
 	names := func(served string) []string {

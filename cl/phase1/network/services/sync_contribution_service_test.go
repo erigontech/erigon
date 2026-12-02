@@ -430,8 +430,13 @@ func TestSyncContributionLocalProposerIsReadFromTheLookahead(t *testing.T) {
 	}
 	headState.SetProposerLookahead(lookahead)
 
-	s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, nil, true).(*syncContributionService)
-	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1003}), "a proposer of the current epoch")
-	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1040}), "a proposer of the next epoch")
-	require.False(t, s.isLocalValidatorProposer(headState, []uint64{7}))
+	isLocalProposer := func(attached uint64) bool {
+		params := validator_params.NewValidatorParams()
+		params.AddAttachedValidator(attached)
+		s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, params, true).(*syncContributionService)
+		return s.isLocalValidatorProposer(headState)
+	}
+	require.True(t, isLocalProposer(1003), "a proposer of the current epoch")
+	require.True(t, isLocalProposer(1040), "a proposer of the next epoch")
+	require.False(t, isLocalProposer(7))
 }

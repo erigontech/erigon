@@ -149,7 +149,9 @@ func syncCommitteeMessageCondition(limiter *tokenBucketRateLimiter) gossip.Condi
 
 // withRateLimiterByPeer limits each peer with a token bucket. Gossipsub marks a message as seen before it is
 // validated, so a message ignored here is also dropped when other peers relay it: the burst must cover all
-// honest messages that one peer can relay at once.
+// honest messages that one peer can relay at once. Messages that the service ignores use tokens too, so a peer
+// can use up any burst and then relay the real message first. Topics registered without a limiter rely on the
+// service's cheap IGNORE checks and the score penalty for a REJECT instead.
 func withRateLimiterByPeer(ratePerSecond float64, burst int) gossip.ConditionFunc {
 	limiter := newTokenBucketRateLimiter(ratePerSecond, burst)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
