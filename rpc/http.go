@@ -333,8 +333,7 @@ func (t *httpServerConn) RemoteAddr() string {
 func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
 // httpOverloadedKey signals that the inner DB gate (kv.ErrReadTxLimitExceeded) rejected this request.
-// ServeHTTP injects the *atomic.Bool; runMethod sets it, possibly from a parallel batch worker, so the
-// correct HTTP 503 status is written before flush.
+// ServeHTTP injects the *atomic.Bool; runMethod sets it so the correct HTTP 503 status is written before flush.
 type httpOverloadedKey struct{}
 
 func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {

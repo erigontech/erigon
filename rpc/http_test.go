@@ -343,23 +343,19 @@ func TestOverloadedRequestGets503(t *testing.T) {
 	}
 }
 
-// batchOverloadService holds every Reject call until two are waiting, so both
-// parallel workers of a batch set the shared overload flag together.
-type batchOverloadService struct{ gate chan struct{} }
+type batchOverloadService struct{ both sync.WaitGroup }
 
 func (s *batchOverloadService) Reject(context.Context) (string, error) {
-	s.gate <- struct{}{}
-	<-s.gate
+	s.both.Done()
+	s.both.Wait()
 	return "", kv.ErrReadTxLimitExceeded
 }
 
-// TestParallelBatchOverloadFlag pins that two calls rejected by the DB gate in one
-// parallel batch share the request flag without a data race, so both answers carry
-// the overload error.
 func TestParallelBatchOverloadFlag(t *testing.T) {
-	srv := NewServer(50, false, false, false /* disableStreaming */, log.Root(), 100)
+	srv := NewServer(50, false, false, false, log.Root(), 100)
 	defer srv.Stop()
-	svc := &batchOverloadService{gate: make(chan struct{}, 2)}
+	svc := &batchOverloadService{}
+	svc.both.Add(2)
 	require.NoError(t, srv.RegisterName("test", svc))
 
 	body := `[{"jsonrpc":"2.0","id":1,"method":"test_reject","params":[]},` +
