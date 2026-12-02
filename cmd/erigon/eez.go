@@ -30,6 +30,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/erigon/node"
+	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -129,9 +130,9 @@ func configureFollowerEth(cfg *ethconfig.Config, sequencer bool) {
 // an all-in-one node runs beside the L1 chain of l1Node and l1Eth: the L1's
 // settings under eez.AllInOneDirs, with its own devp2p network
 // (configureAllInOneNetwork) and HTTP-RPC port, driven as a follower or a
-// sequencer (configureFollowerEth), whose txpool takes Erigon's defaults, not
-// the L1's, without private API, downloader or MCP server, and with none of
-// the L1's chain-specific settings.
+// sequencer (configureFollowerEth), whose txpool is a standalone pool with no
+// --txpool.* flag set, without private API, downloader or MCP server, and with
+// none of the L1's chain-specific settings.
 func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconfig.Config, cfg *eez.Config, logger log.Logger) (*nodecfg.Config, *ethconfig.Config, error) {
 	if slices.Contains(cfg.HTTPAPI, "testing") {
 		return nil, nil, errTestingAPI
@@ -174,9 +175,8 @@ func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconf
 	e.ExternalSnapshotDownloaderAddr = ""
 	e.Whitelist = nil
 	e.OverrideOsakaTime, e.OverrideAmsterdamTime = nil, nil
-	e.TxPool = txpoolcfg.DefaultConfig
-	e.TxPool.DBDir = n.Dirs.TxPool
-	e.TxPool.LogEvery, e.TxPool.MdbxWriteMap = l1Eth.TxPool.LogEvery, l1Eth.TxPool.MdbxWriteMap
+	e.TxPool = utils.TxPoolBase(n.Dirs.TxPool, txpoolcfg.DefaultConfig.CommitEvery)
+	e.TxPool.MdbxWriteMap = l1Eth.TxPool.MdbxWriteMap
 	configureFollowerEth(&e, cfg.Sequencer != nil)
 	e.Shutter.Enabled = false
 	e.Ethstats, e.MCPAddress = "", ""

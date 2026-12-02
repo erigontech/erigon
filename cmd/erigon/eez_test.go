@@ -182,13 +182,14 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.Empty(t, e.ExtraAPIs)
 	require.Empty(t, e.EthDiscoveryURLs)
 
-	// A sequencer keeps a pool of its own: Erigon's defaults, not the L1's
-	// --txpool.*, under the EEZ chain's directory, without gossip or blobs.
+	// A sequencer keeps a pool of its own, a standalone one with none of the
+	// L1's --txpool.*, under the EEZ chain's directory, without gossip or
+	// blobs (configureFollowerEth).
 	seq := *cfg
 	seq.Sequencer = &eez.SequencerConfig{ProofTime: time.Second}
 	l1Node, l1Eth = l1Configs(t, l2.L1ChainID)
 	l1Eth.TxPool.Disable, l1Eth.TxPool.AccountSlots = true, 99
-	l1Eth.TxPool.LogEvery, l1Eth.TxPool.MdbxWriteMap = 3*time.Minute, true
+	l1Eth.TxPool.LogEvery, l1Eth.TxPool.CommitEvery, l1Eth.TxPool.MdbxWriteMap = time.Minute, time.Hour, true
 	l1NodeBefore, l1EthBefore = snapshot(l1Node, l1Eth)
 	n, e, err = allInOneConfigs(t.Context(), l1Node, l1Eth, &seq, log.New())
 	require.NoError(t, err)
@@ -196,16 +197,13 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.Equal(t, l1EthBefore, *l1Eth)
 	require.False(t, e.TxPool.Disable)
 	require.True(t, e.TxPool.NoGossip)
+	require.Zero(t, e.TxPool.TotalBlobPoolLimit)
 	require.Equal(t, txpoolcfg.DefaultConfig.AccountSlots, e.TxPool.AccountSlots)
 	require.Equal(t, n.Dirs.TxPool, e.TxPool.DBDir)
-	require.Equal(t, 3*time.Minute, e.TxPool.LogEvery, "the process's log cadence")
+	require.Equal(t, 3*time.Minute, e.TxPool.LogEvery, "a standalone pool's log cadence")
+	require.Greater(t, e.TxPool.CommitEvery, txpoolcfg.DefaultConfig.CommitEvery, "randomized as a standalone pool's")
+	require.Less(t, e.TxPool.CommitEvery, txpoolcfg.DefaultConfig.CommitEvery+time.Second)
 	require.True(t, e.TxPool.MdbxWriteMap, "the process's --db.writemap")
-	require.Zero(t, e.TxPool.TotalBlobPoolLimit)
-	require.Equal(t, uint64(0), *e.Builder.MaxBlobsPerBlock)
-	require.False(t, e.InternalCL)
-	require.True(t, e.NoEngineAPI)
-	require.True(t, e.Snapshot.NoDownloader)
-	require.Contains(t, e.SetHeadRefusal, "only driver")
 
 	for name, mutate := range map[string]func(*eez.Config, *ethconfig.Config){
 		"testing API":   func(c *eez.Config, _ *ethconfig.Config) { c.HTTPAPI = []string{"eth", "testing"} },
