@@ -243,3 +243,54 @@ func TestLoadForkChainSpec_UnknownNameStillReportsChainJSON(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "chain.json")
 }
+
+// A fork of a fork is the first non-degenerate case of the chain tree: a
+// roll-up's parent is itself a fork, not a root chain. The chain of parents
+// resolves from the specs the datadir holds, so a node given only the deepest
+// name still arrives at a genesis.
+func TestLoadForkChainSpec_ResolvesAForkOfAFork(t *testing.T) {
+	datadir := t.TempDir()
+	writeForkSpec(t, datadir, &chain.Config{
+		ChainName: "sepolia-fork-depth1",
+		ChainID:   uint256.NewInt(900101),
+		Parent:    "sepolia",
+		CutBlock:  5_000_000,
+	})
+	writeForkSpec(t, datadir, &chain.Config{
+		ChainName: "sepolia-fork-depth2",
+		ChainID:   uint256.NewInt(900102),
+		Parent:    "sepolia-fork-depth1",
+		CutBlock:  6_000_000,
+	})
+
+	spec, err := LoadForkChainSpec("sepolia-fork-depth2", datadir)
+	require.NoError(t, err)
+	require.Equal(t, "sepolia-fork-depth2", spec.Name)
+	require.Equal(t, uint64(6_000_000), spec.Config.CutBlock)
+
+	sepolia, err := ChainSpecByName("sepolia")
+	require.NoError(t, err)
+	require.Equal(t, sepolia.GenesisHash, spec.GenesisHash,
+		"genesis comes from the root of the tree, however deep the fork")
+}
+
+// Specs are files an operator writes, so a cycle in the parent chain is
+// reachable and has to stop rather than recurse.
+func TestLoadForkChainSpec_ParentCycleErrors(t *testing.T) {
+	datadir := t.TempDir()
+	writeForkSpec(t, datadir, &chain.Config{
+		ChainName: "sepolia-fork-cycle-a",
+		ChainID:   uint256.NewInt(900111),
+		Parent:    "sepolia-fork-cycle-b",
+		CutBlock:  1,
+	})
+	writeForkSpec(t, datadir, &chain.Config{
+		ChainName: "sepolia-fork-cycle-b",
+		ChainID:   uint256.NewInt(900112),
+		Parent:    "sepolia-fork-cycle-a",
+		CutBlock:  2,
+	})
+
+	_, err := LoadForkChainSpec("sepolia-fork-cycle-a", datadir)
+	require.Error(t, err)
+}

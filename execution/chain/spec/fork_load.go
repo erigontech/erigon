@@ -22,9 +22,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/erigontech/erigon/execution/chain"
 )
+
+// ForksDirName is where a datadir keeps the specs of forks other than the one
+// chain.json names. A datadir that can describe only one fork cannot be told
+// about a second, which is what a node makes when it forks the same parent
+// more than once.
+const ForksDirName = "forks"
 
 // LoadForkChainSpec constructs and registers a fork-chain's Spec by
 // reading `<datadir>/chain.json` (written by `snapshots fork-from`)
@@ -40,21 +48,39 @@ import (
 //   - chain.json ChainName mismatches the requested name → error.
 //   - chain.json has no Parent (i.e. it's a root chain but the
 //     operator declared it out of registry) → not our concern; error.
-//   - Parent chain not in the local registry → error (we can't
-//     inherit genesis from a chain we don't know).
+//   - Parent chain neither in the local registry nor filed in the
+//     datadir → error (we can't inherit genesis from a chain we
+//     don't know).
 //
 // On success the fork spec is registered so subsequent
 // ChainSpecByName calls succeed and NetworkNameByID picks it up.
 // Fork genesis + genesisHash inherit from the parent for
 // pre-CutBlock lookups; forward progression past CutBlock still
 // requires the CL artefacts (Phase 2c-CL).
-// ForksDirName is where a datadir keeps the specs of forks other than the one
-// chain.json names. A datadir that can describe only one fork cannot be told
-// about a second, which is what a node makes when it forks the same parent
-// more than once.
-const ForksDirName = "forks"
-
 func LoadForkChainSpec(chainName, datadir string) (Spec, error) {
+	return loadForkChainSpec(chainName, datadir, nil)
+}
+
+// resolveParent finds a parent's spec: the registry first, then the specs the
+// datadir holds, so a fork whose parent is itself a fork still reaches a root
+// chain. descendants are the names already being resolved below this one,
+// which is what makes a cycle in operator-written specs an error rather than a
+// recursion.
+func resolveParent(parent, datadir string, descendants []string) (Spec, error) {
+	spec, err := ChainSpecByName(parent)
+	if err == nil {
+		return spec, nil
+	}
+	if !errors.Is(err, ErrChainSpecUnknown) {
+		return Spec{}, err
+	}
+	if slices.Contains(descendants, parent) {
+		return Spec{}, fmt.Errorf("is its own descendant: %s", strings.Join(append(descendants, parent), " -> "))
+	}
+	return loadForkChainSpec(parent, datadir, descendants)
+}
+
+func loadForkChainSpec(chainName, datadir string, descendants []string) (Spec, error) {
 	if chainName == "" {
 		return Spec{}, errors.New("LoadForkChainSpec: empty chain name")
 	}
@@ -86,9 +112,9 @@ func LoadForkChainSpec(chainName, datadir string) (Spec, error) {
 	if cfg.ChainID == nil || cfg.ChainID.IsZero() {
 		return Spec{}, fmt.Errorf("chain.json has no ChainID")
 	}
-	parentSpec, err := ChainSpecByName(cfg.Parent)
+	parentSpec, err := resolveParent(cfg.Parent, datadir, append(descendants, chainName))
 	if err != nil {
-		return Spec{}, fmt.Errorf("parent chain %q not in registry: %w", cfg.Parent, err)
+		return Spec{}, fmt.Errorf("parent chain %q: %w", cfg.Parent, err)
 	}
 	networkID := cfg.NetworkID
 	if networkID == 0 {
