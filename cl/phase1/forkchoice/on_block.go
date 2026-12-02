@@ -305,7 +305,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	var overlap *blockImportOverlap
 	overlapResult := ""
 	overlapSettled := false
-	payloadSentToEL := false
 	if blockVersion < clparams.GloasVersion {
 		// Find the versioned hashes from blob commitments
 		var versionedHashes []common.Hash
@@ -344,7 +343,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
 				return err
 			}
-			payloadSentToEL = true
 			if block.Version() >= clparams.DenebVersion {
 				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block); err != nil {
 					return invalidKzgCommitmentsError(err)
@@ -528,7 +526,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			}
 			// The payload can have been ruled invalid during the wait, under another root
 			// or before this one was in the fork graph, so the verdict may not have reached it.
-			if payloadSentToEL {
+			if blockVersion < clparams.GloasVersion {
 				if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
 					return err
 				}

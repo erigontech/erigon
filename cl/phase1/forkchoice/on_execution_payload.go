@@ -930,10 +930,16 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		}
 	}
 	for hash, p := range unreferenced {
-		if p.roots == nil {
-			f.invalidatedExecutionPayloads.Delete(hash)
-		} else {
+		switch {
+		case p.roots != nil:
 			f.optimisticPayloads.Delete(hash)
+		case len(f.executionPayloadRoots[hash]) != 0:
+			// Drop the parent link but keep the verdict while a beacon root still carries the
+			// payload: an import of that root can be in flight, and the bounded status caches
+			// can evict it. Evicting the last root from verifiedExecutionPayloadHashes removes it.
+			f.invalidatedExecutionPayloads.Store(hash, nil)
+		default:
+			f.invalidatedExecutionPayloads.Delete(hash)
 		}
 	}
 }
