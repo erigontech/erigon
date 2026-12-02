@@ -770,7 +770,8 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	return imp.ApplyParentExecutionPayload(s, parentExecutionRequests)
 }
 
-// ProcessExecutionPayloadEnvelope processes the execution payload envelope for the Gloas fork.
+// ProcessExecutionPayloadEnvelope checks a Gloas envelope against the beacon state.
+// When execution validation is enabled, fork choice calls NewPayload after these checks pass.
 // [New in Gloas:EIP7732]
 func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil {
@@ -866,6 +867,10 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 		return fmt.Errorf("ProcessExecutionPayloadEnvelope: execution_requests root %v does not match committed bid execution_requests_root %v", requestsRoot, committedBid.ExecutionRequestsRoot)
 	}
 
+	return ValidatePayloadAgainstState(s, payload)
+}
+
+func ValidatePayloadAgainstState(s abstract.BeaconState, payload *cltypes.Eth1Block) error {
 	// Verify consistency of the parent hash with respect to the previous execution payload
 	if payload.ParentHash != s.GetLatestBlockHash() {
 		return errors.New("ProcessExecutionPayloadEnvelope: parent_hash mismatch with latest block hash")
@@ -895,8 +900,6 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 	if payloadWithdrawalsRoot != expectedWithdrawalsRoot {
 		return errors.New("ProcessExecutionPayloadEnvelope: withdrawals root mismatch with expected")
 	}
-
-	// NOTE: execution_engine.verify_and_notify_new_payload is handled outside state transition
 
 	return nil
 }
