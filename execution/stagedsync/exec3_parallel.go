@@ -2351,8 +2351,16 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	if err != nil {
 		return nil, nil, err
 	}
+	to, credit := validationCredit(msg, result.TxResult)
+	if c := result.Charge; c != nil && !vm.HasEntry(msg.From()) && (!credit || !vm.HasEntry(to)) {
+		return c.Writes, c.Sender, nil
+	}
+	return charge(msg, result.TxResult, version, vm, state.NewVersionedStateReader(version.TxIndex, state.ReadSet{}, vm, stateReader))
+}
+
+// charge computes the sender charge, and the recipient credit validation owes, from the accounts reader returns.
+func charge(msg *types.Message, result *exec.TxResult, version state.Version, vm *state.VersionMap, reader state.StateReader) (*state.WriteSet, *accounts.Account, error) {
 	sender := msg.From()
-	reader := state.NewVersionedStateReader(version.TxIndex, state.ReadSet{}, vm, stateReader)
 	acc, err := reader.ReadAccountData(sender)
 	if err != nil {
 		return nil, nil, err
@@ -2382,28 +2390,54 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 		WriteHeader: state.WriteHeader{Address: sender, Path: state.NoncePath, Version: version},
 		Val:         acc.Nonce + 1,
 	})
-	// A run that skipped the transfer frame left the recipient credit to validation.
-	if to := msg.To(); !to.IsNil() && to != sender && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
-		if _, credited := result.TxOut.GetBalance(to); !credited {
-			recipient, err := reader.ReadAccountData(to)
-			if err != nil {
-				return nil, nil, err
-			}
-			if recipient == nil || !recipient.CodeHash.IsEmpty() {
-				return nil, nil, nil
-			}
-			credit, overflow := u256.AddOverflow(recipient.Balance, *msg.Value())
-			if overflow {
-				return nil, nil, nil
-			}
-			state.SeedOrigin(vm, to, recipient)
-			ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
-				WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
-				Val:         credit,
-			})
+	if to, ok := validationCredit(msg, result); ok {
+		recipient, err := reader.ReadAccountData(to)
+		if err != nil {
+			return nil, nil, err
 		}
+		if recipient == nil || !recipient.CodeHash.IsEmpty() {
+			return nil, nil, nil
+		}
+		credit, overflow := u256.AddOverflow(recipient.Balance, *msg.Value())
+		if overflow {
+			return nil, nil, nil
+		}
+		state.SeedOrigin(vm, to, recipient)
+		ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
+			WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
+			Val:         credit,
+		})
 	}
 	return ws, acc, nil
+}
+
+// validationCredit returns the recipient of a value transfer whose run skipped the transfer frame,
+// leaving the credit to validation.
+func validationCredit(msg *types.Message, result *exec.TxResult) (accounts.Address, bool) {
+	to := msg.To()
+	if to.IsNil() || to == msg.From() || result.ExecutionResult.Err != nil || msg.Value().IsZero() {
+		return to, false
+	}
+	_, credited := result.TxOut.GetBalance(to)
+	return to, !credited
+}
+
+// chargeAtBlockStart computes the sender charge of a run that leaves it to validation from the
+// block-start accounts. Validation takes it while no tx of the block wrote those accounts.
+func (ev *taskVersion) chargeAtBlockStart(result *exec.TxResult, blockStart state.StateReader) *exec.Charge {
+	txTask, ok := ev.Task.(*exec.TxTask)
+	if !ok || txTask.IsHistoric() || !txTask.ChargesSenderAtValidation(int(ev.version.Incarnation)) {
+		return nil
+	}
+	msg, err := txTask.TxMessage()
+	if err != nil {
+		return nil
+	}
+	ws, sender, err := charge(msg, result, ev.version, ev.versionMap, blockStart)
+	if err != nil {
+		return nil
+	}
+	return &exec.Charge{Writes: ws, Sender: sender}
 }
 
 type taskVersion struct {
@@ -2463,6 +2497,7 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 	if result.Err != nil {
 		return result
 	}
+	result.Charge = ev.chargeAtBlockStart(result, ibs.StateReader())
 
 	if ev.profile {
 		end := time.Now()

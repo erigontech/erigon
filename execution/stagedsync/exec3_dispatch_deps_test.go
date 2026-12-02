@@ -257,6 +257,51 @@ func TestChargedValueTransferReadsRecipientOnlyAfterALowerTxTouchedIt(t *testing
 	require.False(t, s.be.execTasks.isBlocked(2))
 }
 
+// Validation takes the charge the run computed from block-start accounts while no tx of the block wrote them.
+func TestValidationTakesTheRunsBlockStartCharge(t *testing.T) {
+	sender := accounts.InternAddress(common.HexToAddress("0xa0"))
+	recipient := accounts.InternAddress(common.HexToAddress("0xd3"))
+	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
+	task := &exec.TxTask{
+		Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 10_000_000},
+		Config: chainSpec.Config,
+		Txs:    valueTransfers([]accounts.Address{sender}, []accounts.Address{recipient}),
+	}
+	msg, err := task.TxMessage()
+	require.NoError(t, err)
+	funded := accounts.NewAccount()
+	funded.Balance = *uint256.NewInt(1_000_000)
+	blockStart := newMapStateReader()
+	blockStart.accounts[sender] = &funded
+	blockStart.accounts[recipient] = new(accounts.NewAccount())
+	version := state.Version{TxIndex: 1}
+	runCharge := func() *exec.Charge {
+		ws, acc, err := charge(msg, &exec.TxResult{TxOut: &state.WriteSet{}}, version, state.NewVersionMap(nil), blockStart)
+		require.NoError(t, err)
+		require.NotNil(t, ws)
+		return &exec.Charge{Writes: ws, Sender: acc}
+	}
+
+	t.Run("untouched", func(t *testing.T) {
+		result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}, Charge: runCharge()}}
+		ws, charged, err := chargeSenderAtValidation(task, result, version, state.NewVersionMap(nil), newMapStateReader())
+		require.NoError(t, err)
+		require.NotNil(t, ws, "the base reader has no accounts, so the charge must be the run's")
+		require.Equal(t, funded.Balance, charged.Balance)
+		credit, ok := ws.GetBalance(recipient)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), credit.Val.Uint64())
+	})
+	t.Run("written_by_lower_tx", func(t *testing.T) {
+		vm := state.NewVersionMap(nil)
+		vm.WriteBalance(sender, state.Version{TxIndex: 0}, *uint256.NewInt(500_000), true)
+		result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}, Charge: runCharge()}}
+		_, charged, err := chargeSenderAtValidation(task, result, version, vm, blockStart)
+		require.NoError(t, err)
+		require.Equal(t, uint64(500_000), charged.Balance.Uint64())
+	})
+}
+
 // The run peeks at the recipient's code at block start; validation credits only a recipient that
 // still has no code after the lower txs, else the tx reruns with the code executed.
 func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {

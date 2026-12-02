@@ -529,6 +529,9 @@ func (vm *VersionMap) load(addr accounts.Address) *AddressEntry {
 	return e
 }
 
+// HasEntry reports whether the map holds an entry for addr. Entries are never removed.
+func (vm *VersionMap) HasEntry(addr accounts.Address) bool { return vm.load(addr) != nil }
+
 // StorageKeys returns every storage slot key recorded for addr.
 func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
 	e := vm.load(addr)

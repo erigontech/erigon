@@ -111,6 +111,17 @@ type TxResult struct {
 	// verdict (a blocker to wait for), not an execution error. UnknownDep (< 0)
 	// means every read was settled.
 	Dep int
+
+	// Charge is the sender charge that a run which leaves it to validation computed from
+	// block-start accounts; nil if the run computed none.
+	Charge *Charge
+}
+
+// Charge is a sender charge computed from block-start accounts: its writes, nil when those accounts
+// reject the tx, and the charged sender.
+type Charge struct {
+	Writes *state.WriteSet
+	Sender *accounts.Account
 }
 
 func (r *TxResult) compare(other *TxResult) int {
