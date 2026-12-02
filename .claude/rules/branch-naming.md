@@ -2,9 +2,9 @@
 
 ## Release branches
 
-- `release/3.7` — Stable 3.7.x
-- `release/3.8` — Stable 3.8.x (previous stable line — v3.8.2 is the Latest release)
-- `release/3.9` — Stable 3.9.x (current — freshly forked from `main`, no tagged release yet)
+- `release/3.7` — Stable 3.7.x (previous stable line)
+- `release/3.8` — Stable 3.8.x (current stable line — v3.8.2 is the Latest release)
+- `release/3.9` — Upcoming 3.9.x (freshly forked from `main`, no tagged release yet; becomes the current stable line when v3.9.0 ships)
 - `main` — Next feature release (3.10)
 
 The "current" marker goes stale: before choosing a backport base, verify against `gh release list --repo erigontech/erigon --limit 5` (the Latest tag) and the recent `[rX.Y]`-prefixed PR stream, and update this file if it disagrees.
@@ -34,7 +34,8 @@ Non-personal prefixes that show up for cross-cutting work:
 
 ## Choosing a base branch
 
-- Bug for current stable release → base on `release/3.9`
+- Bug for current stable release → base on `release/3.8`
+- Fix for the upcoming release → base on `release/3.9`
 - New feature → base on `main`
-- Backport / cherry-pick → branch off the target release branch, prefix the PR title with `[rX.Y]` (e.g. `[r3.9]`)
+- Backport / cherry-pick → branch off the target release branch, prefix the PR title with `[rX.Y]` (e.g. `[r3.8]`)
 - A bug present on several maintained release lines may need a backport per line — check each `release/X.Y` for the affected code before assuming one backport covers it
