@@ -232,7 +232,7 @@ func TestCompactInPlace(t *testing.T) {
 	require.NoError(t, os.Chmod(dataFile, 0o600))
 	before := dataFileStat(t, dbDir)
 
-	require.NoError(t, CompactInPlace(t.Context(), dbDir, dbcfg.ChainDB, log.New()))
+	require.NoError(t, CompactInPlace(t.Context(), dbDir, dbcfg.ChainDB, 0, log.New()))
 
 	after := dataFileStat(t, dbDir)
 	require.False(t, os.SameFile(before, after), "compaction must replace the original file")
@@ -268,6 +268,41 @@ func TestCompactInPlace(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, u64Key(uint64(deleted*testDups+j)), got)
 		}
+		return nil
+	}))
+}
+
+func filePageSize(t *testing.T, dbDir string) uint {
+	t.Helper()
+	db := openTestDB(dbDir)
+	defer db.Close()
+	st, err := db.(*mdbx.MdbxKV).Env().Stat()
+	require.NoError(t, err)
+	return st.PSize
+}
+
+// TestCompactDatadirPageSize: the page size applies to chaindata only, and the rows survive the change.
+func TestCompactDatadirPageSize(t *testing.T) {
+	const deleted = 18_000
+	dirs := datadir.New(t.TempDir())
+	writeTestDB(t, dirs.Chaindata, deleted)
+	writeTestDB(t, dirs.TxPool, deleted)
+	pageSize := filePageSize(t, dirs.Chaindata)
+	target := 2 * pageSize // the default page size follows the OS page size
+
+	require.NoError(t, CompactDatadir(t.Context(), dirs, datasize.ByteSize(target), log.New()))
+
+	require.Equal(t, target, filePageSize(t, dirs.Chaindata))
+	require.Equal(t, pageSize, filePageSize(t, dirs.TxPool))
+	db := openTestDB(dirs.Chaindata)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		n, err := tx.Count(testTable)
+		require.NoError(t, err)
+		require.Equal(t, uint64(testRows-deleted), n)
+		nd, err := tx.Count(dupTestTable)
+		require.NoError(t, err)
+		require.Equal(t, uint64((testRows-deleted)*testDups), nd)
 		return nil
 	}))
 }

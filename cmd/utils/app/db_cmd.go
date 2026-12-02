@@ -19,9 +19,11 @@ package app
 import (
 	"context"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/utils"
+	"github.com/erigontech/erigon/cmd/utils/flags"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/backup"
@@ -34,16 +36,20 @@ var dbCommand = cli.Command{
 	Commands: []*cli.Command{
 		{
 			Name:  "compact",
-			Usage: "Rewrite every mdbx db of --datadir without its free pages. Erigon must be stopped. WARNING: may take hours and needs free disk space for the biggest db",
+			Usage: "Rewrite every mdbx db of --datadir without its free pages. With --db.pagesize, chaindata is rewritten with that page size. Erigon must be stopped. WARNING: may take hours and needs free disk space for the biggest db",
 			Before: func(ctx context.Context, cliCtx *cli.Command) (context.Context, error) {
 				_, err := debug.SetupSimple(ctx, cliCtx, true /* rootLogger */)
 				return ctx, err
 			},
 			Action: func(ctx context.Context, cliCtx *cli.Command) error {
 				dirs := datadir.Open(cliCtx.String(utils.DataDirFlag.Name))
-				return backup.CompactDatadir(ctx, dirs, log.Root())
+				var pageSize datasize.ByteSize // 0 keeps the page size; the flag default would force its value
+				if cliCtx.IsSet(utils.DbPageSizeFlag.Name) {
+					pageSize = flags.DBPageSizeFlagUnmarshal(cliCtx, utils.DbPageSizeFlag.Name, utils.DbPageSizeFlag.Usage)
+				}
+				return backup.CompactDatadir(ctx, dirs, pageSize, log.Root())
 			},
-			Flags: joinFlags([]cli.Flag{&utils.DataDirFlag}),
+			Flags: joinFlags([]cli.Flag{&utils.DataDirFlag, &utils.DbPageSizeFlag}),
 		},
 	},
 }
