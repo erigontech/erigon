@@ -151,6 +151,43 @@ func TestParallelDeferredCreditSelfdestructMatchesSerial(t *testing.T) {
 	checkParallelHubCredit(t, hubCreditCase{code: code, beneficiary: &beneficiary})
 }
 
+func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T) {
+	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f002")
+	hubCode := append([]byte{0x34, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x73}, beneficiary[:]...)
+	hubCode = append(hubCode, 0xff)
+	const n, destructAt = 20, 10
+	alloc := types.GenesisAlloc{
+		parallelHub: {Balance: big.NewInt(100), Code: hubCode},
+		beneficiary: {Balance: big.NewInt(1), Nonce: 1},
+	}
+	keys, routers := addParallelSenders(t, alloc, n, func(i int) []byte {
+		value := byte(1)
+		if i == destructAt {
+			value = 0
+		}
+		code := append([]byte{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, value, 0x73}, parallelHub[:]...)
+		return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
+	})
+	m, _ := runParallelBlockWith(t, chain.TestChainBerlinConfig, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		reader := m.NewStateReader(tx)
+		hub, err := reader.ReadAccountData(accounts.InternAddress(parallelHub))
+		require.NoError(t, err)
+		require.NotNil(t, hub)
+		require.Equal(t, uint64(n-destructAt-1), hub.Balance.Uint64())
+		require.True(t, hub.CodeHash.IsEmpty())
+		heir, err := reader.ReadAccountData(accounts.InternAddress(beneficiary))
+		require.NoError(t, err)
+		require.NotNil(t, heir)
+		require.Equal(t, uint64(1+100+destructAt), heir.Balance.Uint64())
+		return nil
+	}))
+}
+
 func hubCreditCode() []byte {
 	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, parallelHub[:]...)
 	return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
@@ -186,7 +223,11 @@ func addSignedTx(t *testing.T, b *blockgen.BlockGen, signer *types.Signer, key *
 
 func runParallelBlock(t *testing.T, alloc types.GenesisAlloc, key *ecdsa.PrivateKey, addTxs func(*blockgen.BlockGen, *types.Signer)) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
-	config := chain.TestChainOsakaConfig
+	return runParallelBlockWith(t, chain.TestChainOsakaConfig, alloc, key, addTxs)
+}
+
+func runParallelBlockWith(t *testing.T, config *chain.Config, alloc types.GenesisAlloc, key *ecdsa.PrivateKey, addTxs func(*blockgen.BlockGen, *types.Signer)) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+	t.Helper()
 	m := execmoduletester.New(t, execmoduletester.WithKey(key), execmoduletester.WithExecWorkerCount(8), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
 	signer := types.LatestSignerForChainID(config.ChainID)
 	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { addTxs(b, signer) })

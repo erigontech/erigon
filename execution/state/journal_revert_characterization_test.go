@@ -426,6 +426,54 @@ func TestJournalRevert_DeferredCredit(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(100), got)
 }
 
+func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x57})
+	for _, tc := range []struct {
+		name    string
+		change  func(ibs *IntraBlockState) error
+		balance uint64
+	}{
+		{"SetBalance", func(ibs *IntraBlockState) error {
+			return ibs.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
+		}, 50},
+		{"SetNonce", func(ibs *IntraBlockState) error {
+			return ibs.SetNonce(addr, 2, tracing.NonceChangeUnspecified)
+		}, 107},
+		{"SetCode", func(ibs *IntraBlockState) error {
+			return ibs.SetCode(addr, []byte{0x01}, tracing.CodeChangeUnspecified)
+		}, 107},
+		{"CreateAccount", func(ibs *IntraBlockState) error {
+			return ibs.CreateAccount(addr, true)
+		}, 107},
+		{"Selfdestruct", func(ibs *IntraBlockState) error {
+			_, err := ibs.Selfdestruct(addr, false)
+			return err
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ibs := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+			ibs.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+			require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+			require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])
+			snap := ibs.PushSnapshot()
+
+			require.NoError(t, tc.change(ibs))
+			require.Nil(t, ibs.DeferredCredits(), "the change must turn the credit into a balance write")
+			if tc.name != "Selfdestruct" {
+				got, err := ibs.GetBalance(addr)
+				require.NoError(t, err)
+				require.Equal(t, *uint256.NewInt(tc.balance), got)
+			}
+
+			ibs.RevertToSnapshot(snap, nil)
+			require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr], "revert restores the pending credit")
+			require.False(t, ibs.hasWrite(addr, BalancePath, accounts.NilKey), "revert leaves no balance write")
+		})
+	}
+}
+
 // journalKindRevertCoverage maps every journal entry kind to the test that pins its
 // revert behaviour (or the reason it needs none). TestJournalRevertCoverageComplete
 // asserts the map covers every kind in [0, kindEnd) so a newly added kind cannot land
