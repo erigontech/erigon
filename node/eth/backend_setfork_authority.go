@@ -17,7 +17,6 @@
 package eth
 
 import (
-	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -40,13 +39,11 @@ func (s *Ethereum) verifyForkTransitionAuthority(targetChainName, authorityUCAN 
 	return verifyForkTransition(targetChainName, authorityUCAN, roots, time.Now())
 }
 
-// verifyForkTransition is the pure verification: Phase 1 constraints
-// are that the leaf UCAN must be root-signed (no delegation cascade),
-// self-issued (issuer == audience), carry fork:transition:<name>, and
-// pass signature + time-window against `roots`. An empty root set is
-// refused (there is deliberately no "any" opt-out: an operator who
-// left the snapshot side wide open shouldn't have an unauthenticated
-// fork-transition surface).
+// verifyForkTransition is the pure verification: the presented bundle must
+// reach one of the node's configured trust roots and confer the authority to
+// move onto this chain. An empty root set is refused — there is deliberately
+// no opt-out, because an operator who left the snapshot side open should not
+// thereby get an unauthenticated fork-transition surface.
 func verifyForkTransition(targetChainName, authorityUCAN string, roots []snapshotauth.TrustRoot, now time.Time) error {
 	if strings.TrimSpace(authorityUCAN) == "" {
 		return errors.New("authority_rejected: authority UCAN is required")
@@ -58,32 +55,15 @@ func verifyForkTransition(targetChainName, authorityUCAN string, roots []snapsho
 		return errors.New("authority_rejected: node has no snapshot trust roots configured; fork transitions require an operator-attested trust set")
 	}
 
-	leafCBOR, err := base64.StdEncoding.DecodeString(authorityUCAN)
+	bundle, err := base64.StdEncoding.DecodeString(authorityUCAN)
 	if err != nil {
 		return fmt.Errorf("authority_rejected: authority UCAN is not valid base64: %w", err)
 	}
-	leaf, err := snapshotauth.Decode(leafCBOR)
-	if err != nil {
-		return fmt.Errorf("authority_rejected: decode leaf: %w", err)
-	}
-	if len(leaf.ParentHash) != 0 {
-		return errors.New("authority_rejected: fork-transition UCAN must be root-signed (no delegation cascade in Phase 1)")
-	}
-	if !bytes.Equal(leaf.Issuer, leaf.Audience) {
-		return errors.New("authority_rejected: fork-transition UCAN must be self-issued (issuer == audience)")
-	}
-
-	requiredCap, err := snapshotauth.ForkTransitionCapability(targetChainName)
-	if err != nil {
-		return fmt.Errorf("authority_rejected: build required capability: %w", err)
-	}
-
 	resolved, err := snapshotauth.ResolveTrustRoots(roots, nil)
 	if err != nil {
 		return fmt.Errorf("authority_rejected: %w", err)
 	}
-	verifier := snapshotauth.NewVerifier(resolved)
-	if _, err := verifier.Verify(leafCBOR, leaf.Audience, []string{requiredCap}, now, nil); err != nil {
+	if err := snapshotauth.VerifyForkTransition(bundle, targetChainName, resolved, now); err != nil {
 		return fmt.Errorf("authority_rejected: %w", err)
 	}
 	return nil
@@ -103,7 +83,7 @@ func (s *Ethereum) resolveOperatorTrustRoots() ([]snapshotauth.TrustRoot, error)
 			spec = override
 		}
 	}
-	if spec == "" || strings.EqualFold(spec, "any") {
+	if spec == "" {
 		return nil, nil
 	}
 	return snapshotauth.ParseTrustRoots(spec)
