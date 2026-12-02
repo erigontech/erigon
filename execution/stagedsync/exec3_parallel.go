@@ -2703,6 +2703,9 @@ func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 
 // dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
 func dispatchWindow(workers int) int {
+	if archWindow > 0 {
+		return archWindow
+	}
 	return min(128, max(32, 8*workers))
 }
 
