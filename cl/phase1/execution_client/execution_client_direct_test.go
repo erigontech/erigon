@@ -45,6 +45,9 @@ type newPayloadModuleStub struct {
 	validationCalls int
 	recoveries      map[common.Hash]*exec.SendersRecovery
 	validation      execmodule.ValidationResult
+	canonicalHash   common.Hash
+	validatedHash   common.Hash
+	canonicalErr    error
 }
 
 func (s *newPayloadModuleStub) AddSendersRecovery(blockHash common.Hash, r *exec.SendersRecovery) {
@@ -61,6 +64,14 @@ func (s *newPayloadModuleStub) InsertBlocks(_ context.Context, blocks []*types.B
 
 func (s *newPayloadModuleStub) CurrentHeader(context.Context) (*types.Header, error) {
 	return &types.Header{}, nil
+}
+
+func (s *newPayloadModuleStub) IsCanonicalHash(_ context.Context, hash common.Hash) (bool, error) {
+	return hash != (common.Hash{}) && hash == s.canonicalHash, s.canonicalErr
+}
+
+func (s *newPayloadModuleStub) IsValidated(hash common.Hash) bool {
+	return hash != (common.Hash{}) && hash == s.validatedHash
 }
 
 func (s *newPayloadModuleStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
@@ -345,17 +356,51 @@ func TestDirectNewPayloadAcceptsMatchingBlobHashes(t *testing.T) {
 func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 	hashes := []common.Hash{{0x01}}
 	payload := gloasPayloadWithBlobTx(t, hashes...)
+	payload.ParentHash = common.Hash{0x42}
 	payload.BlobGasUsed = 0
 	bal, err := DecodeAndValidateBlockAccessList(payload)
 	require.NoError(t, err)
 	payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), bal)
 	require.NoError(t, err)
 
-	client, module := newDirectClientForNewPayload(t)
-	status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
-	require.ErrorContains(t, err, "blobGasUsed by execution")
-	require.EqualValues(t, PayloadStatusInvalidated, status)
-	require.Empty(t, module.inserted)
+	for _, tc := range []struct {
+		name          string
+		canonicalHash common.Hash
+		validatedHash common.Hash
+		canonicalErr  error
+		wantParent    bool
+	}{
+		{name: "unknown parent", canonicalHash: common.Hash{0x99}},
+		{name: "canonical parent", canonicalHash: payload.ParentHash, wantParent: true},
+		{name: "validated side-chain parent", validatedHash: payload.ParentHash, wantParent: true},
+		{name: "parent lookup failed", canonicalErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, module := newDirectClientForNewPayload(t)
+			module.canonicalHash = tc.canonicalHash
+			module.validatedHash = tc.validatedHash
+			module.canonicalErr = tc.canonicalErr
+
+			status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+			require.Empty(t, module.inserted)
+			if tc.canonicalErr != nil {
+				require.ErrorIs(t, err, tc.canonicalErr)
+				require.EqualValues(t, PayloadStatusNone, status)
+				return
+			}
+			require.ErrorContains(t, err, "blobGasUsed by execution")
+			require.EqualValues(t, PayloadStatusInvalidated, status)
+			var invalid *InvalidPayloadError
+			if tc.wantParent {
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, payload.ParentHash, invalid.LatestValidHash)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			} else {
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
+				require.NotErrorAs(t, err, &invalid)
+			}
+		})
+	}
 }
 
 func TestDirectNewPayloadTreatsNilBlobHashesAsACallerError(t *testing.T) {

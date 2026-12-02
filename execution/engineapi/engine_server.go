@@ -592,17 +592,14 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 			if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
 				return status, nil
 			}
-			bad, latestValidHash, _ := e.blockDownloader.IsBadHeader(req.ParentHash)
-			if !bad {
-				canonical, err := e.chainRW.IsCanonicalHash(ctx, req.ParentHash)
+			if bad, latestValidHash, _ := e.blockDownloader.IsBadHeader(req.ParentHash); bad {
+				status.LatestValidHash = latestValidOrNull(latestValidHash)
+			} else {
+				status.LatestValidHash, err = e.chainRW.KnownValidHash(ctx, req.ParentHash)
 				if err != nil {
 					return nil, err
 				}
-				if canonical || e.chainRW.IsValidated(req.ParentHash) {
-					latestValidHash = req.ParentHash
-				}
 			}
-			status.LatestValidHash = latestValidOrNull(latestValidHash)
 			return status, nil
 		}
 	}

@@ -224,6 +224,17 @@ func (c ChainReaderWriterEth1) IsValidated(hash common.Hash) bool {
 	return c.executionModule.IsValidated(hash)
 }
 
+func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+	canonical, err := c.IsCanonicalHash(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	if hash != (common.Hash{}) && (canonical || c.IsValidated(hash)) {
+		return &hash, nil
+	}
+	return nil, nil
+}
+
 func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) {
 	frozen, hasGap, err := c.executionModule.FrozenBlocks(ctx)
 	if err != nil {

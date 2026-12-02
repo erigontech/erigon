@@ -95,7 +95,14 @@ func (cc *ExecutionClientDirect) NewPayload(
 			if errors.Is(err, misc.ErrNilBlobHashes) {
 				return PayloadStatusNone, err
 			}
-			return PayloadStatusInvalidated, err
+			if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
+				return PayloadStatusInvalidated, err
+			}
+			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
+			if lookupErr != nil {
+				return PayloadStatusNone, lookupErr
+			}
+			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, err)
 		}
 	}
 
@@ -133,14 +140,11 @@ func (cc *ExecutionClientDirect) NewPayload(
 	// check status
 	switch status {
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
-		err := errors.New("bad block")
+		var latestValidHash *common.Hash
 		if status == execmodule.ExecutionStatusBadBlock && lvh != (common.Hash{}) {
-			return PayloadStatusInvalidated, &InvalidPayloadError{LatestValidHash: lvh, Err: err}
+			latestValidHash = &lvh
 		}
-		if payload.Version() >= clparams.GloasVersion {
-			err = errors.Join(ErrInvalidEnvelope, err)
-		}
-		return PayloadStatusInvalidated, err
+		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:
