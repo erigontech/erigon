@@ -102,6 +102,9 @@ on Sepolia as soon as you upgrade Caplin to 3.8.3.
   forwarding peer and subnet (#26500) — by @domiwei
 - **EIP-7702 authorizations.** The transaction pool caps EIP-7702 authorization checks per incoming
   batch (#26777) — by @yperbasis. Reported by @MatusKysel (Ethereum bug bounty report 83)
+- **Dependencies.** `github.com/pion/dtls/v3` is updated from v3.1.5 to v3.1.16 for
+  CVE-2026-135388. Erigon does not use DTLS: its STUN client for NAT discovery uses plain UDP
+  (#27115, #27180) — by @yperbasis, @lystopad
 
 ### Chain-specific changes
 
