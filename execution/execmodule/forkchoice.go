@@ -324,7 +324,18 @@ func (e *ExecModule) unwindIfNeeded(
 		// misses them and the walk would backtrack to genesis and re-execute (GetDiffset failures). Treat a LIVE
 		// pre-executed gen as a valid merge point too — its state is already in memory, so there is nothing to
 		// unwind/re-execute below it; FCU adopts the target from the gen (PromoteBlock), no re-execution.
-		mergePoint := isCanonicalHash || e.preExec.Live(currentParentHash, currentParentNumber)
+		// Above the executed head only: at or below it the database holds another block's state, which must be unwound.
+		isMergePoint := func() (bool, error) {
+			if isCanonicalHash || !e.preExec.Live(currentParentHash, currentParentNumber) {
+				return isCanonicalHash, nil
+			}
+			executed, err := stages.GetStageProgress(tx, stages.Execution)
+			return currentParentNumber > executed, err
+		}
+		mergePoint, err := isMergePoint()
+		if err != nil {
+			return nil, nil, err
+		}
 		for !mergePoint {
 			if currentParentNumber < finalisedBlockNum {
 				return e.refuseForkchoice(
@@ -355,7 +366,9 @@ func (e *ExecModule) unwindIfNeeded(
 			if err != nil {
 				return nil, nil, err
 			}
-			mergePoint = isCanonicalHash || e.preExec.Live(currentParentHash, currentParentNumber)
+			if mergePoint, err = isMergePoint(); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	unwindTarget := currentParentNumber

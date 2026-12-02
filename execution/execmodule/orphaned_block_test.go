@@ -1233,13 +1233,16 @@ func TestTheRoundFilterLeavesTheBlocksOverlayOnItsOwnTransaction(t *testing.T) {
 // gone and the first block's are there.
 func TestAForkChoiceToThisNodesBlockOnItsOrphanReplacesTheHead(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		opts []execmoduletester.Option
-		txs  int
+		name    string
+		opts    []execmoduletester.Option
+		txs     int
+		headTxs int
 	}{
-		{"empty blocks", nil, 0},
-		{"blocks with transactions", nil, 2},
-		{"blocks with transactions, parallel", []execmoduletester.Option{execmoduletester.WithExecWorkerCount(4)}, 2},
+		{"empty blocks", nil, 0, 0},
+		{"blocks with transactions", nil, 2, 0},
+		{"blocks with transactions, parallel", []execmoduletester.Option{execmoduletester.WithExecWorkerCount(4)}, 2, 0},
+		{"replacing a head that wrote state", nil, 2, 1},
+		{"replacing a head that wrote state, parallel", []execmoduletester.Option{execmoduletester.WithExecWorkerCount(4)}, 2, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, err := crypto.GenerateKey()
@@ -1256,14 +1259,15 @@ func TestAForkChoiceToThisNodesBlockOnItsOrphanReplacesTheHead(t *testing.T) {
 				return out
 			}
 
+			headWrote := common.Address{0xee}
 			kept, keptIn := a.attrs(head, head.Time+2)
 			a.preExec(keptIn, nonces(0, tc.txs)...)
 			first := a.sealBlock(kept, tc.txs)
 			again, againIn := a.attrs(head, head.Time+4)
 			_, err = a.m.ExecModule.AssembleBlock(a.ctx, again)
 			require.NoError(t, err)
-			a.preExec(againIn)
-			a.adopt(a.seal(again, 0))
+			a.preExecTo(againIn, headWrote, nonces(0, tc.headTxs)...)
+			a.adopt(a.seal(again, tc.headTxs))
 
 			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{first})
 			require.NoError(t, err)
@@ -1281,7 +1285,7 @@ func TestAForkChoiceToThisNodesBlockOnItsOrphanReplacesTheHead(t *testing.T) {
 			var chainBlocks []*types.Block
 			for range 4 {
 				params, in := b.attrs(parent, parent.Time+2)
-				b.preExec(in, nonces(nonce, tc.txs)...)
+				b.preExecTo(in, headWrote, nonces(nonce, tc.txs)...)
 				block := b.sealBlock(params, tc.txs)
 				b.adopt(block.Header())
 				chainBlocks = append(chainBlocks, block)
