@@ -152,6 +152,10 @@ func (v *versionMapWriteView) Count() int {
 	return v.keys.Count()
 }
 
+func (v *versionMapWriteView) hasPath(path AccountPath) bool {
+	return v.keys.hasPath(path)
+}
+
 func (v *versionMapWriteView) Storages() iter.Seq2[accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]] {
 	return func(yield func(accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]) bool) {
 		// The map and the writes it points at are scratch, reused for every address:

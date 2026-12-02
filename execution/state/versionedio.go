@@ -1631,6 +1631,33 @@ func (ws *WriteSet) addrs() map[accounts.Address]struct{} {
 // the self-destruct-vs-field priority iterate these in explicit order (e.g.
 // SelfDestructs before the reviving field writes) rather than relying on a flat
 // stream's element order.
+// hasPath reports whether the set holds a write of path, so a caller can skip
+// ranging that iterator (a range-over-func loop allocates even when nothing is
+// yielded). Incarnation, self-destruct and create-contract are folded into the
+// accountValues cell, so they share its presence.
+func (ws *WriteSet) hasPath(path AccountPath) bool {
+	if ws == nil {
+		return false
+	}
+	switch path {
+	case BalancePath:
+		return len(ws.balance) > 0
+	case NoncePath:
+		return len(ws.nonce) > 0
+	case ValuesPath, SelfDestructPath, CreateContractPath:
+		return len(ws.accountValues) > 0
+	case CodeHashPath:
+		return len(ws.codeHash) > 0
+	case CodePath:
+		return len(ws.code) > 0
+	case CodeSizePath:
+		return len(ws.codeSize) > 0
+	case StoragePath:
+		return len(ws.storage) > 0
+	}
+	return true
+}
+
 func (ws *WriteSet) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
 	if ws == nil {
 		return maps.All(map[accounts.Address]*VersionedWrite[uint256.Int](nil))

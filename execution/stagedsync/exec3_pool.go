@@ -254,6 +254,13 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
+	// A run that recorded a read dependency is void whatever it returned — a run
+	// cancelled mid-flight returns an error — so re-run it once its predecessor writer
+	// validates. The dependency is a scheduler verdict, not an infra failure, so this
+	// precedes the error and sender-charge checks that would otherwise re-run at tx-1.
+	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
+		return pt.rerunAfter(be.taskIndexOf(result.Dep))
+	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		return pt.rerunAfter(tv.Index - 1)
@@ -264,9 +271,6 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 			return false
 		}
 		return pt.rerunAfter(tv.Index - 1)
-	}
-	if result.Dep >= 0 {
-		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut

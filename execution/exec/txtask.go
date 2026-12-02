@@ -472,6 +472,16 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		postApplyMessage := evm.Context.PostApplyMessage
 		evm.Context.PostApplyMessage = nil
 		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+
+		// A speculative run that reads an unfinished write records a dependency and is
+		// re-run once its writer validates, so cancel it mid-flight rather than spend
+		// CPU finishing a result the scheduler will discard. The cancel must not reach
+		// this worker's next task, which may run without a Reset.
+		ts.SetCancel(evm.Cancel)
+		defer func() {
+			ts.SetCancel(nil)
+			evm.Reset(evm.TxContext, ts)
+		}()
 	}
 
 	ts.SetTrace(t.Trace)

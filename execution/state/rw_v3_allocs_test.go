@@ -625,3 +625,21 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 		})
 	}
 }
+
+// A tx that writes only some categories must not pay the range-over-func allocation
+// of the ones it left empty. Incarnation/self-destruct/create-contract are folded
+// into the accountValues cell, so a balance+nonce-only write skips every other range.
+func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	addr := accounts.InternAddress(common.HexToAddress("0x01"))
+	ws := &WriteSet{}
+	ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(5)})
+	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	view := NewVersionMapWriteView(ws, NewVersionMap(nil), 0)
+	txNum := uint64(1)
+	allocs := testing.AllocsPerRun(20, func() {
+		txNum++
+		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
+	})
+	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
+}
