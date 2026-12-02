@@ -31,16 +31,27 @@ import (
 // renews at half-life so a grant never has to be relied on near its end.
 const DefaultAuthorityValidity = 7 * 24 * time.Hour
 
+// Grantor is an authority whose signing key this node holds, so the node can
+// issue itself a grant under it. Only the development root works this way;
+// a real root's key lives somewhere this process cannot reach.
+type Grantor struct {
+	DID    string
+	Signer scid.Signer
+	Log    []map[string]any
+}
+
 // BundleSource is the producer side of the proof bundle: what this node
 // publishes alongside every generation to say who vouches for it.
 //
 // Path names an operator-issued bundle, which is used as it stands — a node
-// cannot mint the authority someone else granted it. Without one the node
-// vouches for itself, which reaches no trust root but its own.
+// cannot mint the authority someone else granted it. Grantor is the one
+// exception, an authority this process holds the key to. With neither, the
+// node vouches for itself, which reaches no trust root but its own.
 type BundleSource struct {
 	Path     string
 	Identity *NodeIdentity
 	Signer   scid.Signer
+	Grantor  *Grantor
 	Command  string
 	Validity time.Duration
 
@@ -77,25 +88,42 @@ func (s *BundleSource) build(ctx context.Context, now time.Time) ([]byte, time.T
 		}
 		return raw, time.Time{}, nil
 	}
-	if s.Identity == nil || s.Signer == nil {
-		return nil, time.Time{}, fmt.Errorf("bundle source: no granted bundle and no identity to vouch for itself")
+	if s.Identity == nil {
+		return nil, time.Time{}, fmt.Errorf("bundle source: no granted bundle and no identity to carry one")
 	}
 	validity := s.Validity
 	if validity <= 0 {
 		validity = DefaultAuthorityValidity
 	}
-	delegation, err := MintSelfAuthority(ctx, s.Identity.DID, s.Signer, s.Command, now.Add(validity))
-	if err != nil {
-		return nil, time.Time{}, err
-	}
 	logBytes, err := scid.MarshalLog(s.Identity.Log)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("bundle source: %w", err)
 	}
-	raw, err := MarshalBundle(&ProofBundle{
-		Delegations: [][]byte{delegation},
-		Logs:        [][]byte{logBytes},
-	})
+	bundle := &ProofBundle{Logs: [][]byte{logBytes}}
+
+	switch {
+	case s.Grantor != nil:
+		delegation, gerr := MintGrant(ctx, s.Grantor.DID, s.Identity.DID, s.Command, s.Grantor.Signer, now.Add(validity))
+		if gerr != nil {
+			return nil, time.Time{}, gerr
+		}
+		grantorLog, gerr := scid.MarshalLog(s.Grantor.Log)
+		if gerr != nil {
+			return nil, time.Time{}, fmt.Errorf("bundle source: %w", gerr)
+		}
+		bundle.Delegations = [][]byte{delegation}
+		bundle.Logs = append(bundle.Logs, grantorLog)
+	case s.Signer != nil:
+		delegation, serr := MintSelfAuthority(ctx, s.Identity.DID, s.Signer, s.Command, now.Add(validity))
+		if serr != nil {
+			return nil, time.Time{}, serr
+		}
+		bundle.Delegations = [][]byte{delegation}
+	default:
+		return nil, time.Time{}, fmt.Errorf("bundle source: nothing here can issue this node a grant")
+	}
+
+	raw, err := MarshalBundle(bundle)
 	if err != nil {
 		return nil, time.Time{}, err
 	}

@@ -584,27 +584,27 @@ func GetEmbeddedTrustRoots(chain string) string {
 
 // ResolveTrustRoots returns the trust-root spec a node verifies publisher
 // credentials against: the operator's override when given, otherwise the
-// chain's embedded root. "any" is an explicit opt-out and reports
-// unauthenticated.
+// chain's embedded root.
 //
 // Having neither is an error, not a default. A node with no root verifies no
 // credential, so no advertisement ever counts as a vote and the canonical
 // view never grows past its pinned genesis — a silent stall that looks like
 // a network problem.
-func ResolveTrustRoots(chain, override string) (spec string, unauthenticated bool, err error) {
+func ResolveTrustRoots(chain, override string) (spec string, err error) {
 	spec = strings.TrimSpace(override)
 	if spec == "" {
 		spec = strings.TrimSpace(GetEmbeddedTrustRoots(chain))
 	}
 	if strings.EqualFold(spec, "any") {
-		return "", true, nil
+		return "", fmt.Errorf("--snapshot.trust-roots=any is no longer accepted: it made every peer " +
+			"its own authority, so the quorum counted sybils. Name the publisher you trust instead")
 	}
 	if spec == "" {
-		return "", false, fmt.Errorf("no snapshot trust root for chain %q: this binary pins none, "+
-			"so pass --snapshot.trust-roots=<enr:/did:key:/hex-pubkey> for the publisher you trust, "+
-			"or --snapshot.trust-roots=any to run without credential checks", chain)
+		return "", fmt.Errorf("no snapshot trust root for chain %q: this binary pins none, "+
+			"so pass --snapshot.trust-roots=<enr:/did:scid:/did:key:/hex-pubkey> for the publisher "+
+			"you trust", chain)
 	}
-	return spec, false, nil
+	return spec, nil
 }
 
 // QuorumConfig parameterises the consumer-computed canonical quorum

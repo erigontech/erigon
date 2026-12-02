@@ -19,7 +19,6 @@ package manifest_exchange
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -206,10 +205,6 @@ func makeSignedPeer(t *testing.T, peerKey *ecdsa.PrivateKey, ct enr.Manifest, en
 	n, err := enode.New(enode.ValidSchemes, &r)
 	require.NoError(t, err)
 	return n
-}
-
-func compressedPub(p *ecdsa.PublicKey) []byte {
-	return elliptic.MarshalCompressed(p.Curve, p.X, p.Y)
 }
 
 // writeV2Manifest writes a V2 manifest TOML naming its sidecars into dir and
@@ -550,39 +545,59 @@ func TestTrustGate_CachedTrustKeepsTheVoterIdentity(t *testing.T) {
 		"the root delegated straight to this peer, so it is the authority")
 }
 
-// --snapshot.trust-roots=any turns credential checking off. The ledger still
-// needs an identity to count votes under, and the only one left is the peer's
-// own key — Sybil-open, which is what the operator asked for. Counting
-// nothing instead would leave the canonical view stuck at genesis with no
-// error anywhere.
-func TestUnauthenticatedVoting_CountsThePeerAsItsOwnAuthority(t *testing.T) {
-	e := newEnv(t)
-	e.p.SetUnauthenticatedVoting(true)
-
-	var (
-		mu      sync.Mutex
-		issuers [][]byte
-	)
-	e.p.SetCanonicalValidator(func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
-		mu.Lock()
-		issuers = append(issuers, issuer)
-		mu.Unlock()
-		return adv
-	})
-
-	peerKey, err := crypto.GenerateKey()
+// The development root replaces the old "any": every check still runs, and
+// what makes it a test root is that its key is published, so any node can be
+// granted authority under it without the operator wiring its DID anywhere.
+func TestTrustGate_DevRootedPeerIsAccepted(t *testing.T) {
+	devRoot, err := snapshotauth.DevRoot()
 	require.NoError(t, err)
-	dir := t.TempDir()
-	v2Path := writeV2Manifest(t, dir, "v2-unauth.toml", "", "")
-	v2Hash := fakeHash("v2-unauth")
-	e.fetcher.register(v2Hash, v2Path)
+	resolved, err := snapshotauth.ResolveTrustRoots([]snapshotauth.TrustRoot{devRoot}, nil)
+	require.NoError(t, err)
 
-	peer := makeSignedPeer(t, peerKey, enr.Manifest{InfoHash: v2Hash})
-	e.sentry.PublishPeerConnected(peer)
-	waitFor(t, func() bool { return e.receivedCount() == 1 }, 2*time.Second, "manifest published without a trust gate")
+	te := newTrustEnv(t, func(c *TrustConfig) {
+		c.Verifier = snapshotauth.NewVerifier(resolved)
+	})
+	peer := newPeerIdentity(t)
 
-	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, issuers, 1)
-	require.Equal(t, compressedPub(&peerKey.PublicKey), issuers[0])
+	bundleBytes, err := (&snapshotauth.BundleSource{
+		Identity: &snapshotauth.NodeIdentity{
+			SCID: peer.genesis.SCID,
+			DID:  peer.genesis.DID,
+			Log:  []map[string]any{peer.genesis.Doc},
+		},
+		Grantor:  snapshotauth.DevGrantor(),
+		Command:  snapshotauth.CommandAdvertise,
+		Validity: time.Hour,
+	}).Bundle(t.Context(), time.Now())
+	require.NoError(t, err)
+
+	v2Hash := te.seed(t, peer, "dev", bundleBytes)
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 },
+		2*time.Second, "a grant under the development root admits the peer")
+}
+
+// Configuring a real root keeps development-rooted nodes out, which is the
+// only thing that makes the published key safe to ship.
+func TestTrustGate_DevRootedPeerIsRejectedUnderARealRoot(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+
+	bundleBytes, err := (&snapshotauth.BundleSource{
+		Identity: &snapshotauth.NodeIdentity{
+			SCID: peer.genesis.SCID,
+			DID:  peer.genesis.DID,
+			Log:  []map[string]any{peer.genesis.Doc},
+		},
+		Grantor:  snapshotauth.DevGrantor(),
+		Command:  snapshotauth.CommandAdvertise,
+		Validity: time.Hour,
+	}).Bundle(t.Context(), time.Now())
+	require.NoError(t, err)
+
+	v2Hash := te.seed(t, peer, "devreject", bundleBytes)
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a development grant must not reach a configured real root")
 }

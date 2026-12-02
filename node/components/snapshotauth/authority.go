@@ -46,8 +46,16 @@ const (
 // revocation dropped, and short grants reissued are what this model prefers
 // to revocation.
 func MintSelfAuthority(ctx context.Context, identityDID string, signer scid.Signer, command string, expires time.Time) ([]byte, error) {
-	if _, ok := scid.ParseDID(identityDID); !ok {
-		return nil, fmt.Errorf("mint authority: %s is not an identity", identityDID)
+	return MintGrant(ctx, identityDID, identityDID, command, signer, expires)
+}
+
+// MintGrant seals one hop: issuer confers command on audience, over the
+// issuer's own subject. An expiry is required for the same reason.
+func MintGrant(ctx context.Context, issuerDID, audienceDID, command string, signer scid.Signer, expires time.Time) ([]byte, error) {
+	for _, did := range []string{issuerDID, audienceDID} {
+		if _, ok := scid.ParseDID(did); !ok {
+			return nil, fmt.Errorf("mint authority: %s is not an identity", did)
+		}
 	}
 	if expires.IsZero() {
 		return nil, fmt.Errorf("mint authority: a grant without an expiry can never be retired")
@@ -58,9 +66,9 @@ func MintSelfAuthority(ctx context.Context, identityDID string, signer scid.Sign
 	}
 	exp := expires.Unix()
 	return ucan.Seal(ctx, &ucan.Delegation{
-		Issuer:   identityDID,
-		Audience: identityDID,
-		Subject:  identityDID,
+		Issuer:   issuerDID,
+		Audience: audienceDID,
+		Subject:  issuerDID,
 		Command:  command,
 		Nonce:    nonce,
 		Expires:  &exp,

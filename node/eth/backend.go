@@ -455,11 +455,11 @@ func New(
 		}
 		// Whether a root can be resolved at all is the snapshot-distribution
 		// startup check's business; this gate only records which universe the
-		// datadir was created under, so an unresolvable or opted-out spec
-		// fingerprints the empty set exactly as before.
-		trustSpec, unauthenticated, resolveErr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
+		// datadir was created under, so an unresolvable spec fingerprints the
+		// empty set exactly as before.
+		trustSpec, resolveErr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
 		var trustRoots []snapshotauth.TrustRoot
-		if resolveErr == nil && !unauthenticated {
+		if resolveErr == nil {
 			trustRoots, err = snapshotauth.ParseTrustRoots(trustSpec)
 			if err != nil {
 				return fmt.Errorf("parsing snapshot trust roots: %w", err)
@@ -877,12 +877,23 @@ func New(
 				return logBytes, nil
 			})
 		}
-		if nodeIdentity != nil && (identitySigner != nil || config.Snapshot.DelegationPath != "") &&
-			backend.components.Downloader.Downloader != nil {
+		// A swarm rooted at the development identity publishes its own key, so
+		// this node can issue itself a grant under it rather than needing its
+		// DID wired into every consumer.
+		var devGrantor *snapshotauth.Grantor
+		if spec, serr := snapcfg.ResolveTrustRoots(chainConfig.ChainName, config.Snapshot.TrustRoots); serr == nil {
+			if devGrantor = snapshotauth.DevGrantorFor(spec); devGrantor != nil {
+				logger.Warn("[snapshotauth] publishing under the development trust root — " +
+					"its signing key is public, so anything can be granted authority under it")
+			}
+		}
+		if nodeIdentity != nil && backend.components.Downloader.Downloader != nil &&
+			(identitySigner != nil || devGrantor != nil || config.Snapshot.DelegationPath != "") {
 			bundles := &snapshotauth.BundleSource{
 				Path:     config.Snapshot.DelegationPath,
 				Identity: nodeIdentity,
 				Signer:   identitySigner,
+				Grantor:  devGrantor,
 				Command:  snapshotauth.CommandAdvertise,
 			}
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
@@ -1204,64 +1215,51 @@ func New(
 			// straddle → reject. Nil on root chains (CutBlock == 0).
 			mx.SetForkPostCutValidator(manifestexchange.BuildForkPostCutValidator(chainConfig.CutBlock, nil))
 
-			// Consumer-side UCAN trust gate
-			// (docs/plans/20260520-chaintoml-ucan-flow-spec.md). Trust
-			// roots come from the compiled-in per-chain default
-			// (snapcfg.GetEmbeddedTrustRoots), overridden by
-			// --snapshot.trust-roots. A blank effective spec — or the
-			// explicit "any" opt-out — leaves the gate inert (SetTrust
-			// never called → trust every peer), preserving pre-UCAN
-			// behaviour; every chain currently ships blank. A non-blank
-			// spec roots gateOnUCAN's verify chain at the configured
-			// authorities.
+			// Consumer-side trust gate. Trust roots come from the
+			// compiled-in per-chain default (snapcfg.GetEmbeddedTrustRoots),
+			// overridden by --snapshot.trust-roots.
 			// A node with no trust root verifies no publisher credential, so
 			// no advertisement counts as a vote and the canonical view never
 			// grows past its pinned genesis. That is a stall with no error in
 			// it, so the missing root is refused here instead.
-			trustSpec, unauthenticated, terr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
+			trustSpec, terr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
 			if terr != nil {
 				return nil, terr
 			}
-			if unauthenticated {
-				logger.Warn("manifest_exchange: credential checks disabled by --snapshot.trust-roots=any — " +
-					"every peer votes as its own authority and the quorum is open to sybils")
-				mx.SetUnauthenticatedVoting(true)
-			} else {
-				roots, rerr := snapshotauth.ParseTrustRoots(trustSpec)
-				if rerr != nil {
-					return nil, fmt.Errorf("parsing snapshot trust roots: %w", rerr)
-				}
-				if len(roots) == 0 {
-					return nil, fmt.Errorf("snapshot trust roots %q name no root", trustSpec)
-				}
-				// A did:scid root names a log, not a key. Resolving it
-				// needs that log; refuse at startup when it cannot be
-				// had, rather than start and turn every peer away one
-				// by one.
-				resolved, rerr := snapshotauth.ResolveTrustRoots(roots,
-					identityLogResolver(config.Snapshot.IdentityLogDir))
-				if rerr != nil {
-					return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
-				}
-				// A peer's bundle carries the logs its own chain is checked
-				// against, so a replayed older copy would present a
-				// delegation its issuer has since rotated away from. The
-				// ratchet outlives the process because so does the rotation.
-				ratchet, raterr := snapshotauth.LoadLogRatchet(
-					filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"))
-				if raterr != nil {
-					return nil, raterr
-				}
-				if serr := mx.SetTrust(&manifestexchange.TrustConfig{
-					Verifier:        snapshotauth.NewVerifier(resolved),
-					Fetcher:         backend.components.Downloader,
-					RequiredCommand: snapshotauth.CommandAdvertise,
-					Ratchet:         ratchet,
-				}); serr != nil {
-					return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
-				}
-				logger.Info("manifest_exchange: UCAN trust gate enabled", "trust_roots", len(roots))
+			roots, rerr := snapshotauth.ParseTrustRoots(trustSpec)
+			if rerr != nil {
+				return nil, fmt.Errorf("parsing snapshot trust roots: %w", rerr)
 			}
+			if len(roots) == 0 {
+				return nil, fmt.Errorf("snapshot trust roots %q name no root", trustSpec)
+			}
+			// A did:scid root names a log, not a key. Resolving it
+			// needs that log; refuse at startup when it cannot be
+			// had, rather than start and turn every peer away one
+			// by one.
+			resolved, rerr := snapshotauth.ResolveTrustRoots(roots,
+				identityLogResolver(config.Snapshot.IdentityLogDir))
+			if rerr != nil {
+				return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
+			}
+			// A peer's bundle carries the logs its own chain is checked
+			// against, so a replayed older copy would present a
+			// delegation its issuer has since rotated away from. The
+			// ratchet outlives the process because so does the rotation.
+			ratchet, raterr := snapshotauth.LoadLogRatchet(
+				filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"))
+			if raterr != nil {
+				return nil, raterr
+			}
+			if serr := mx.SetTrust(&manifestexchange.TrustConfig{
+				Verifier:        snapshotauth.NewVerifier(resolved),
+				Fetcher:         backend.components.Downloader,
+				RequiredCommand: snapshotauth.CommandAdvertise,
+				Ratchet:         ratchet,
+			}); serr != nil {
+				return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
+			}
+			logger.Info("manifest_exchange: trust gate enabled", "trust_roots", len(roots))
 
 			if err := mx.BindBus(ctx, bus, backend.components.Downloader, logger); err != nil {
 				return nil, fmt.Errorf("manifest_exchange BindBus: %w", err)

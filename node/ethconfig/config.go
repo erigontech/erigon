@@ -233,11 +233,11 @@ type BlocksFreezing struct {
 	// before the node can tell which keys speak for it.
 	IdentityLogDir string
 
-	// TrustRoots is the operator override for the consumer-side UCAN
-	// trust gate (--snapshot.trust-roots): a comma-separated list of
-	// enr:/did:key:/hex-pubkey roots. Empty → use the compiled-in
-	// per-chain default (snapcfg.GetEmbeddedTrustRoots). "any" → trust
-	// every peer even when the binary ships a populated default.
+	// TrustRoots is the operator override for the consumer-side trust
+	// gate (--snapshot.trust-roots): a comma-separated list of
+	// did:scid:/enr:/did:key:/hex-pubkey roots. Empty → use the compiled-in
+	// per-chain default (snapcfg.GetEmbeddedTrustRoots). "dev" → the shared
+	// development identity, whose signing key is published.
 	TrustRoots string
 
 	// QuorumFloor overrides the canonical quorum floor Q_floor — the

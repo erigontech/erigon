@@ -104,6 +104,8 @@ func ParseTrustRoots(spec string) ([]TrustRoot, error) {
 
 func parseTrustRoot(elem string) (TrustRoot, error) {
 	switch {
+	case elem == DevRootSpec:
+		return DevRoot()
 	case strings.HasPrefix(elem, scid.DIDPrefix):
 		id, ok := scid.ParseDID(elem)
 		if !ok {

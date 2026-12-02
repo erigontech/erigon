@@ -26,28 +26,31 @@ import (
 
 func TestResolveTrustRoots(t *testing.T) {
 	// An operator's override wins over whatever the binary ships.
-	spec, unauthenticated, err := ResolveTrustRoots(networkname.Hoodi, "  02aabb  ")
+	spec, err := ResolveTrustRoots(networkname.Hoodi, "  02aabb  ")
 	require.NoError(t, err)
-	require.False(t, unauthenticated)
 	require.Equal(t, "02aabb", spec)
 
 	// The chain's embedded root is the default.
 	EmbeddedTrustRoots["unit-test-rooted-chain"] = "did:key:zRoot"
 	t.Cleanup(func() { delete(EmbeddedTrustRoots, "unit-test-rooted-chain") })
-	spec, unauthenticated, err = ResolveTrustRoots("unit-test-rooted-chain", "")
+	spec, err = ResolveTrustRoots("unit-test-rooted-chain", "")
 	require.NoError(t, err)
-	require.False(t, unauthenticated)
 	require.Equal(t, "did:key:zRoot", spec)
-
-	// "any" is an explicit opt-out, not a missing value.
-	spec, unauthenticated, err = ResolveTrustRoots(networkname.Hoodi, "ANY")
-	require.NoError(t, err)
-	require.True(t, unauthenticated)
-	require.Empty(t, spec)
 
 	// Nothing shipped and nothing passed is a configuration error: without a
 	// root no credential verifies, so no entry is ever promoted.
-	_, _, err = ResolveTrustRoots(networkname.Hoodi, "")
+	_, err = ResolveTrustRoots(networkname.Hoodi, "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "snapshot.trust-roots")
+}
+
+// "any" used to turn credential checking off, which made the quorum
+// sybil-open. An operator still carrying it in a launch script is told what
+// happened rather than left to read "any is not a key".
+func TestResolveTrustRoots_AnyIsGone(t *testing.T) {
+	for _, spelling := range []string{"any", "ANY", " Any "} {
+		_, err := ResolveTrustRoots(networkname.Hoodi, spelling)
+		require.Error(t, err, spelling)
+		require.Contains(t, err.Error(), "no longer")
+	}
 }
