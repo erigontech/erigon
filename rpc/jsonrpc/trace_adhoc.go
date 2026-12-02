@@ -95,6 +95,51 @@ func (args *TraceCallParam) UnmarshalJSON(raw []byte) error {
 	return ethapi.CheckCallData(args.Data, args.Input)
 }
 
+// TraceCallConfig is the override parameter of trace_call and trace_callMany. It accepts either
+// an eth_simulateV1 state override map, keyed by account address, or a TraceConfig object.
+type TraceCallConfig config.TraceConfig
+
+func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return err
+	}
+	addresses := 0
+	for key := range members {
+		if common.IsHexAddress(key) || hexutil.Has0xPrefix(key) {
+			addresses++
+		}
+	}
+	switch addresses {
+	case 0:
+		return json.Unmarshal(data, (*config.TraceConfig)(c))
+	case len(members):
+		var overrides ethapi.StateOverrides
+		if err := json.Unmarshal(data, &overrides); err != nil {
+			return err
+		}
+		*c = TraceCallConfig{StateOverrides: &overrides}
+		return nil
+	default:
+		return errors.New("override object mixes account addresses with configuration fields")
+	}
+}
+
+func (c *TraceCallConfig) withBlockOverrides(blockOverrides *ethapi.BlockOverrides) (*config.TraceConfig, error) {
+	if blockOverrides == nil {
+		return (*config.TraceConfig)(c), nil
+	}
+	var merged config.TraceConfig
+	if c != nil {
+		merged = config.TraceConfig(*c)
+	}
+	if merged.BlockOverrides != nil {
+		return nil, &rpc.InvalidParamsError{Message: "block overrides given both in the configuration and as a parameter"}
+	}
+	merged.BlockOverrides = blockOverrides
+	return &merged, nil
+}
+
 // TraceCallResult is the response to `trace_call` method
 type TraceCallResult struct {
 	Output          hexutil.Bytes                          `json:"output"`
@@ -188,8 +233,12 @@ func (args *TraceCallParam) toCallArgs() ethapi.CallArgs {
 }
 
 // ToMessage converts args to the Message eth_call would run for them: omitted fees are zero,
-// and a call with no gas price is not repriced to the base fee.
+// and a call with no gas price is not repriced to the base fee. Unlike eth_call, blob fields
+// without a blob hash are rejected as invalid params at every fork.
 func (args *TraceCallParam) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*types.Message, error) {
+	if (args.BlobVersionedHashes != nil || args.MaxFeePerBlobGas != nil) && len(args.BlobVersionedHashes) == 0 {
+		return nil, &rpc.InvalidParamsError{Message: types.ErrBlobTxnEmptyBlobs.Error()}
+	}
 	callArgs := args.toCallArgs()
 	return callArgs.ToMessage(globalGasCap, baseFee)
 }
@@ -481,7 +530,8 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 				ot.lastVmOp.Cost += int(gas.Execution)
 			}
 		} else {
-			vmTrace.Code = code
+			// The code may reference transaction-scoped mmap memory, so detach before rollback.
+			vmTrace.Code = bytes.Clone(code)
 		}
 	}
 	ot.builtin = precompile
@@ -983,7 +1033,9 @@ func (sd *StateDiff) CompareStates(initialIbs, ibs *state.IntraBlockState) error
 					accountDiff.Code = "="
 				} else {
 					m := make(map[string]*StateDiffCode)
-					m["*"] = &StateDiffCode{From: fromCode, To: toCode}
+					// The pre-state code may reference transaction-scoped mmap memory, so detach before rollback. The
+					// changed code was written by this transaction.
+					m["*"] = &StateDiffCode{From: bytes.Clone(fromCode), To: toCode}
 					accountDiff.Code = m
 					allEqual = false
 				}
@@ -1022,7 +1074,8 @@ func (sd *StateDiff) CompareStates(initialIbs, ibs *state.IntraBlockState) error
 						return err
 					}
 					m := make(map[string]hexutil.Bytes)
-					m["-"] = code
+					// The code may reference transaction-scoped mmap memory, so detach before rollback.
+					m["-"] = bytes.Clone(code)
 					accountDiff.Code = m
 				}
 				{
@@ -1258,7 +1311,11 @@ func (api *TraceAPIImpl) ReplayBlockTransactions(ctx context.Context, blockNrOrH
 }
 
 // Call implements trace_call.
-func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTypes []string, blockNrOrHash *rpc.BlockNumberOrHash, traceConfig *config.TraceConfig) (_ *TraceCallResult, err error) {
+func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTypes []string, blockNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *ethapi.BlockOverrides) (_ *TraceCallResult, err error) {
+	traceConfig, err := callConfig.withBlockOverrides(blockOverrides)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
@@ -1334,13 +1391,9 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	}
 
 	// Get a new instance of the EVM.
-	var blockOverrides *ethapi.BlockOverrides
-	if traceConfig != nil {
-		blockOverrides = traceConfig.BlockOverrides
-	}
-	effectiveHeader := blockOverrides.OverrideHeader(header)
+	effectiveHeader := overrideHeader(traceConfig, header)
 	blockCtx := transactions.NewEVMBlockContext(engine, effectiveHeader, blockNrOrHash.RequireCanonical, tx, api._blockReader, chainConfig)
-	if err := blockOverrides.Override(&blockCtx); err != nil {
+	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, err
 	}
 
@@ -1460,7 +1513,11 @@ func (r *overriddenStorageReader) ReadAccountStorage(address accounts.Address, k
 }
 
 // CallMany implements trace_callMany.
-func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, parentNrOrHash *rpc.BlockNumberOrHash, traceConfig *config.TraceConfig) (_ []*TraceCallResult, err error) {
+func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, parentNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *ethapi.BlockOverrides) (_ []*TraceCallResult, err error) {
+	traceConfig, err := callConfig.withBlockOverrides(blockOverrides)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
@@ -1638,6 +1695,10 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		ibs.Reset()
 		transactions.VersionedBlockState(ibs)
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return nil, nil, err
+	}
 	var tracer *tracers.Tracer
 	var tracingHooks *tracing.Hooks
 
@@ -1659,10 +1720,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		vmConfig := vm.Config{NoBaseFee: noBaseFee}
 		if traceTypeTrace || traceTypeVmTrace {
 			var ot OeTracer
-			ot.config, err = parseOeTracerConfig(traceConfig)
-			if err != nil {
-				return nil, nil, err
-			}
+			ot.config = oeConfig
 			ot.compat = api.compatibility
 			ot.r = traceResult
 			if traceTypeTrace {
@@ -1795,15 +1853,16 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 	if err != nil {
 		return nil, err
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return nil, err
+	}
 
 	traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: args.txHash}
 	vmConfig := vm.Config{}
 	if traceTypeTrace || traceTypeVmTrace {
 		var ot OeTracer
-		ot.config, err = parseOeTracerConfig(traceConfig)
-		if err != nil {
-			return nil, err
-		}
+		ot.config = oeConfig
 		ot.compat = api.compatibility
 		ot.r = traceResult
 		if traceTypeTrace {

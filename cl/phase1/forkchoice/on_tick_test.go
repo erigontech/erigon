@@ -504,7 +504,8 @@ func TestOnTickAdvancesSlotWhileForkChoiceLocked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("OnTick did not finish")
 	}
-	require.Zero(t, f.ProposerBoostRoot())
+	// The slot-start work of a tick that found f.mu held runs once f.mu is free.
+	require.Eventually(t, func() bool { return f.ProposerBoostRoot() == (common.Hash{}) }, 5*time.Second, time.Millisecond)
 }
 
 func TestConcurrentOnTickKeepsLatestTime(t *testing.T) {

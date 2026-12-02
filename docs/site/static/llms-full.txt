@@ -606,7 +606,7 @@ To install the latest Go version, visit the official documentation at [https://g
 This turns the C++ part of Erigon's code into a program your computer can run. You can use either **Clang** or **GCC**:
 
 - For **Clang** follow the instructions at [https://clang.llvm.org/get_started.html](https://clang.llvm.org/get_started.html);
-- For **GCC** (version 11 or newer): [https://gcc.gnu.org/install/index.html](https://gcc.gnu.org/install/index.html).
+- For **GCC** (version 12 or newer): [https://gcc.gnu.org/install/index.html](https://gcc.gnu.org/install/index.html).
 
 **2. Building Erigon from Source**
 
@@ -2243,7 +2243,19 @@ With state archival enabled, Caplin's indexing database (`<datadir>/caplin/index
 
 For nodes participating in PeerDAS (EIP-7594), Caplin retains data column sidecars for a configurable window:
 
-- `--caplin.columns-keep-slots` (default: `0`): Number of slots to retain PeerDAS data column sidecars. `0` uses the chain's own spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, so the retained slot count and the wall-clock duration it covers both follow the chain (on Ethereum mainnet, 131072 slots, ~18 days). Increase this value for data availability (DA) oracle or rollup nodes that require a longer column history.
+- `--caplin.columns-keep-slots` (default: `0`): Number of slots to retain PeerDAS data column sidecars. `0` uses the chain's own spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, so the retained slot count and the wall-clock duration it covers both follow the chain (on Ethereum mainnet, 131072 slots, ~18 days). Increase this value for data availability (DA) oracle or rollup nodes that require a longer column history. On a supernode, a non-zero value also turns off [lazy blob mode](https://docs.erigon.tech/fundamentals/caplin#lazy-blob-mode).
+
+### Lazy Blob Mode
+
+From Fulu on, a supernode (a node that has every data column in custody) can rebuild the blobs of a block from its columns, so it does not need to store the blob sidecars as well. In lazy mode Caplin stores the columns of a block but no blob sidecars, and the blob endpoints build the blobs from the columns when they are requested: `/eth/v1/beacon/blobs` for every block from Fulu on, and `/eth/v1/beacon/blob_sidecars` for Fulu blocks only.
+
+A supernode uses lazy mode for the blocks from the slot at which it became a supernode, when all of these hold:
+
+- none of `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
+- `--caplin.columns-keep-slots` is `0`,
+- the retention windows of the data columns and of the blocks cover the blob retention window (they do on Ethereum mainnet).
+
+Setting `--caplin.columns-keep-slots` to a non-zero value, `--caplin.blobs-no-pruning`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot` or `--caplin.blobs-immediate-backfill` turns lazy mode off, and Caplin stores blob sidecars again. The blobs of the period in which the node ran in lazy mode have no sidecars: the node serves them from their columns, until those columns are pruned. An Erigon binary without lazy mode finds no blob sidecars for that period.
 
 Caplin can also be used for [block production](https://docs.erigon.tech/staking/caplin), aka **staking**.
 
@@ -3028,8 +3040,8 @@ Flags for configuring the parallel block execution engine.
 **Commitment-trie construction.** By default the commitment (state-root) trie is computed with the fully parallel `ParallelPatriciaHashed` implementation.
 
 - `--experimental.parallel-commitment` *(Deprecated)*: No longer has any effect.
-- `--experimental.commitment-v3` *(New in v3.9)*: Compute the commitment trie with commitment v3, which stores one record per trie node; set `ERIGON_COMMITMENT_V3=true` for the same effect. A datadir with legacy commitment files must first be converted with `integration commitment convert --v3`; with the flag off, Erigon refuses a datadir that holds v3 commitment files. If convert refuses the datadir, remove the commitment files with `erigon seg rm-state --domain=commitment`, then run `integration commitment rebuild --yes --no-history` with `ERIGON_COMMITMENT_V3=true` when commitment history was pruned, or `integration commitment rebuild --yes` with `ERIGON_COMMITMENT_V3=true` otherwise. Convert keeps the legacy files in `snapshots/backup/` until you delete them; `integration commitment convert --restore` brings them back only until the node writes its first new commitment file.
-  - Default: `false`
+- `--experimental.commitment-v3` *(New in v3.9)*: Compute the commitment trie with commitment v3, which stores one record per trie node; `ERIGON_COMMITMENT_V3` sets the same choice for Erigon and the other tools. With commitment v3, Erigon downloads snapshots from the erigon-snapshot `release/3.10` branch, which publishes v3 commitment files. When neither the flag nor `ERIGON_COMMITMENT_V3` is set, the commitment files of an existing datadir, or its chaindata commitment state, select the trie for Erigon, `rpcdaemon`, `integration`, the `erigon seg` commands that read state, `capcli retrieve-historical-state` and the `downloader` commands that take `--datadir`; a new datadir and the tools without a datadir use commitment v3. On a datadir with legacy commitment, Erigon keeps the legacy trie and logs warnings at startup; `--experimental.commitment-v3=false` keeps it without the warnings, and `ERIGON_COMMITMENT_V3=false` sets the legacy trie for the other tools. A legacy datadir moves to commitment v3 in one of two ways: stop Erigon, run `erigon seg reset --datadir=<datadir> --chain=<chain>`, which removes chaindata and the legacy commitment files, then start Erigon without `--snap.p2p-manifest` and without a snapshot list override to download the v3 snapshots with the downloader and state snapshot download enabled; or convert it in place with `integration commitment convert --v3`, then run `integration stage_exec --reset --datadir=<datadir> --chain=<chain>` before starting Erigon. With the flag off, Erigon refuses a datadir that holds v3 commitment files. If convert refuses the datadir, remove the commitment files with `erigon seg rm-state --domain=commitment`, then run `integration commitment rebuild --yes --no-history` with `ERIGON_COMMITMENT_V3=true` when commitment history was pruned, or `integration commitment rebuild --yes` with `ERIGON_COMMITMENT_V3=true` otherwise. Convert keeps the legacy files in `snapshots/backup/` until you delete them; `integration commitment convert --restore` brings them back only until the node writes its first new commitment file.
+  - Default: `true`
 
 ### Caplin (Consensus Layer)
 
@@ -5548,6 +5560,8 @@ Methods that execute a call object — among them `eth_call`, `eth_estimateGas`,
 | an empty `blobVersionedHashes` list | from Cancun on | `blob txn must contain at least one blob versioned hash` |
 | a blob versioned hash with the wrong version byte | from Cancun on | `blob txn versioned hash has invalid version byte` |
 
+The `trace_call` family rejects an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, at every fork with `-32602`, before the checks above.
+
 `eth_createAccessList` therefore rejects every request on a block before Berlin, including a plain transfer.
 
 A call object whose `chainId` is not the node's is rejected with `-32602` (`chainId does not match node's`) by `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_callMany`, `debug_traceCall`, `debug_traceCallMany`, `trace_call` and `trace_callMany`. `eth_simulateV1` and `eth_fillTransaction` reject it with `-32000`.
@@ -6213,6 +6227,114 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawReceipts","params":["0x12
 | --- | --- |
 | Array of DATA | Array of binary-encoded transaction receipts |
 
+### debug_getRawHeader
+
+Returns the RLP-encoded header of a block.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag ("earliest", "latest", "safe", "finalized"), or block hash |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawHeader","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| DATA | RLP-encoded block header, or `0x` if the block is not found |
+
+### debug_getRawBlock
+
+Returns the RLP-encoded block, including its transactions.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag ("earliest", "latest", "safe", "finalized"), or block hash |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlock","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| DATA | RLP-encoded block, or `0x` if the block is not found |
+
+### debug_getRawBlockAccessList
+
+Returns the RLP-encoded block access list ([EIP-7928](https://eips.ethereum.org/EIPS/eip-7928)) of a block. The JSON form of the same list is returned by `eth_getBlockAccessList`.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag ("earliest", "latest", "safe", "finalized"), or block hash |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params":["latest"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned |
+
+### debug_getRawTransaction
+
+Returns the EIP-2718 binary encoding of a transaction included in a block. Transactions that are only in the transaction pool are not returned.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| txHash | DATA, 32 bytes | Hash of the transaction |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawTransaction","params":["0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| DATA | Binary-encoded transaction, or `0x` if the transaction is not found |
+
+### debug_getBadBlocks
+
+Returns the most recent bad blocks that the node has seen and rejected.
+
+#### Parameters
+
+None
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getBadBlocks","params":[],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of Object | One object per bad block, with the fields `hash` (block hash), `block` (the block with full transaction objects, as in `eth_getBlockByHash`) and `rlp` (RLP-encoded block). Empty array if there are none |
+
 ### debug_accountRange
 
 Returns a range of accounts involved in the given block range.
@@ -6479,6 +6601,28 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_setMemoryLimit","params":[85899
 | --- | --- |
 | QUANTITY | Previous memory limit |
 
+### debug_setHead
+
+Rewinds the local chain to the given block number. This is a destructive operation: blocks above the new head must be processed again.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| number | QUANTITY | Block number of the new head. It must not be above the current head, and its state history must not be pruned |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_setHead","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| null | Returns `null` on success, or an error |
+
 ### debug_setGCPercent
 
 Sets the garbage collection target percentage.
@@ -6632,8 +6776,8 @@ Besides the parameters described for each method, Erigon accepts optional traili
 
 | Method | Optional trailing parameters |
 | --- | --- |
-| `trace_call` | 4. trace settings |
-| `trace_callMany` | 3. trace settings |
+| `trace_call` | 4. trace settings, 5. block overrides |
+| `trace_callMany` | 3. trace settings, 4. block overrides |
 | `trace_rawTransaction` | none (a third parameter returns `-32602`) |
 | `trace_replayTransaction`, `trace_replayBlockTransactions` | 3. trace settings |
 | `trace_block`, `trace_transaction` | 2. trace settings |
@@ -6653,7 +6797,7 @@ The trace settings object accepts the following members. Member names are matche
 Members of the object used by the `debug_trace*` methods, such as `timeout` or `noRefunds`, are accepted and ignored.
 
 :::warning
-State overrides must be wrapped in the trace settings object: `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`. An address-keyed override map passed directly as the fourth parameter of `trace_call` (or the third of `trace_callMany`) is read as a trace settings object with no known members, so the overrides are silently ignored. The replay, block and filter methods also accept `stateOverrides` without applying it.
+`trace_call` and `trace_callMany` take state overrides in two forms: wrapped in the trace settings object, `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`, or as an address-keyed map passed directly as the fourth parameter of `trace_call` (the third of `trace_callMany`). An object that mixes account addresses with settings members is rejected with `-32602`. Block overrides are taken in the same two forms: as `blockOverrides` in the trace settings, or as the next positional parameter (the fifth of `trace_call`, the fourth of `trace_callMany`); setting both returns `-32602`. The replay, block and filter methods accept `stateOverrides` without applying it.
 :::
 
 ## Precompile frames
@@ -6698,7 +6842,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 
 | Code | Cause |
 | --- | --- |
-| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an integer element in a `trace_get` path; a malformed raw transaction; the `trace_filter` errors listed under [trace_filter](https://docs.erigon.tech/interacting-with-erigon/trace#trace_filter). |
+| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, in `trace_call` and `trace_callMany`; an integer element in a `trace_get` path; a malformed raw transaction; the `trace_filter` errors listed under [trace_filter](https://docs.erigon.tech/interacting-with-erigon/trace#trace_filter). |
 | `-32001` | The selected block is unknown: a block number above the head, a hash the node does not know, or a `safe` or `finalized` tag that cannot be resolved. Also a known hash that is not canonical, in `trace_replayBlockTransactions` and with `requireCanonical: true` in `trace_call` and `trace_callMany`. |
 | `4444` | History outside the retention window, with the message `Pruned history unavailable: old data not available due to pruning: … available from block N`. Also, in `trace_call` and `trace_callMany`, a known hash that is not canonical, without `requireCanonical`: the node keeps state only for canonical blocks. |
 | `-38012` | `trace_call`, `trace_callMany`: the fee cap or gas price is below the block base fee. |
@@ -6706,7 +6850,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
 | `-38026` | `trace_rawTransaction`: the gas limit, or the size of the authorization list, exceeds `--rpc.gascap`. |
-| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, blob fields without blob hashes, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; an unsupported `blockOverrides` member; the `tracer` member; a timeout. |
+| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; an unsupported `blockOverrides` member; the `tracer` member; a timeout. |
 
 ## Configuration flags
 
@@ -6919,7 +7063,8 @@ The call runs on the state at the end of the selected block, with the block envi
 1. `Object` - Call object. Supported fields: `from`, `to`, `gas`, `gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`, `maxFeePerBlobGas`, `value`, `data` or `input`, `accessList`, `nonce`, `chainId`, `blobVersionedHashes`, `authorizationList`. All fields are optional, and `null` is the same as omitting a field. An omitted or `null` `to` creates a contract. `data` and `input` must be equal when both are set. `nonce` is accepted but neither checked nor used, so a creation derives its address from the sender's nonce in the state. `type` and unknown fields are ignored.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 3. `Quantity`, `Tag` or `Hash` - (optional) Block number, one of the tags `"latest"` (default), `"earliest"`, `"safe"`, `"finalized"`, or a block hash, as a string or as an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`). `null` is the same as `"latest"`. A hash selects its block even if it is not canonical, but the node keeps no state for such a block, so the call returns `4444`; with `requireCanonical: true` it returns `-32001`. `"pending"` is not supported and returns `-32602`: the call is executed against committed state, so there is no pending block to execute on top of.
-4. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](https://docs.erigon.tech/interacting-with-erigon/trace#optional-parameters-and-trace-settings).
+4. `Object` - (optional) Trace settings, or an address-keyed state override map; see [Optional parameters and trace settings](https://docs.erigon.tech/interacting-with-erigon/trace#optional-parameters-and-trace-settings).
+5. `Object` - (optional) Block overrides, with the members of `blockOverrides` in the trace settings.
 
 Fees and gas follow `eth_call`:
 
@@ -6969,6 +7114,12 @@ With a state override, wrapped in the trace settings:
 curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db089934071355e5743bf21d60","to":"0x000000000000000000000000000000000000dead","value":"0x1"},["stateDiff"],"latest",{"stateOverrides":{"0x28c6c06298d514db089934071355e5743bf21d60":{"balance":"0x100"}}}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
+With a positional state override map and positional block overrides:
+
+```bash
+curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db089934071355e5743bf21d60","to":"0x000000000000000000000000000000000000dead","value":"0x1"},["stateDiff"],"latest",{"0x28c6c06298d514db089934071355e5743bf21d60":{"balance":"0x100"}},{"number":"0x3e7","time":"0x6553f100"}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+```
+
 ### trace_callMany
 
 Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
@@ -6981,7 +7132,8 @@ If a call fails validation, the whole request returns one error and no results. 
 
 1. `Array` - List of `[call, traceTypes]` pairs: a call object as in `trace_call` and its trace types, zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 2. `Quantity`, `Tag` or `Hash` - (optional) Block selector as in `trace_call`, default `"latest"`. `'pending'` is not supported and returns `-32602`: the calls are executed against committed state, so there is no pending block to execute on top of.
-3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](https://docs.erigon.tech/interacting-with-erigon/trace#optional-parameters-and-trace-settings).
+3. `Object` - (optional) Trace settings, or an address-keyed state override map, as in `trace_call`.
+4. `Object` - (optional) Block overrides, as in `trace_call`.
 
 ```js
 params: [

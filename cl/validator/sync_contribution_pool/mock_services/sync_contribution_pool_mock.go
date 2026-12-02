@@ -81,17 +81,17 @@ func (c *MockSyncContributionPoolAddSyncCommitteeMessageCall) DoAndReturn(f func
 }
 
 // AddSyncContribution mocks base method.
-func (m *MockSyncContributionPool) AddSyncContribution(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+func (m *MockSyncContributionPool) AddSyncContribution(contribution *cltypes.Contribution) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddSyncContribution", headState, contribution)
+	ret := m.ctrl.Call(m, "AddSyncContribution", contribution)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // AddSyncContribution indicates an expected call of AddSyncContribution.
-func (mr *MockSyncContributionPoolMockRecorder) AddSyncContribution(headState, contribution any) *MockSyncContributionPoolAddSyncContributionCall {
+func (mr *MockSyncContributionPoolMockRecorder) AddSyncContribution(contribution any) *MockSyncContributionPoolAddSyncContributionCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddSyncContribution", reflect.TypeOf((*MockSyncContributionPool)(nil).AddSyncContribution), headState, contribution)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddSyncContribution", reflect.TypeOf((*MockSyncContributionPool)(nil).AddSyncContribution), contribution)
 	return &MockSyncContributionPoolAddSyncContributionCall{Call: call}
 }
 
@@ -107,13 +107,13 @@ func (c *MockSyncContributionPoolAddSyncContributionCall) Return(arg0 error) *Mo
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSyncContributionPoolAddSyncContributionCall) Do(f func(*state.CachingBeaconState, *cltypes.Contribution) error) *MockSyncContributionPoolAddSyncContributionCall {
+func (c *MockSyncContributionPoolAddSyncContributionCall) Do(f func(*cltypes.Contribution) error) *MockSyncContributionPoolAddSyncContributionCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSyncContributionPoolAddSyncContributionCall) DoAndReturn(f func(*state.CachingBeaconState, *cltypes.Contribution) error) *MockSyncContributionPoolAddSyncContributionCall {
+func (c *MockSyncContributionPoolAddSyncContributionCall) DoAndReturn(f func(*cltypes.Contribution) error) *MockSyncContributionPoolAddSyncContributionCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
