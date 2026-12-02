@@ -26,12 +26,6 @@ type pubkeyIndexBase struct {
 	length  int
 }
 
-// truncatable reports whether lookups limited to [0, limit) match an index of the first limit validators.
-// A duplicate key keeps its last index, which a shorter registry may not see.
-func (b *pubkeyIndexBase) truncatable(limit int) bool {
-	return limit >= b.length || len(b.entries) == b.length
-}
-
 // pubkeyIndex answers from delta first, then from base entries below limit.
 // A state whose registry is shorter than base's must not see the entries past limit.
 type pubkeyIndex struct {
@@ -51,7 +45,8 @@ func newPubkeyIndex(validators *solid.ValidatorSet) pubkeyIndex {
 
 func pubkeyIndexFromBase(src pubkeyIndex, validators *solid.ValidatorSet) pubkeyIndex {
 	from := min(src.limit, validators.Length())
-	if src.base == nil || !src.base.truncatable(from) {
+	// A duplicate key keeps its last index, which a shorter registry may not see.
+	if src.base == nil || (from < src.base.length && len(src.base.entries) != src.base.length) {
 		return newPubkeyIndex(validators)
 	}
 	copied := pubkeyIndex{base: src.base, limit: from}

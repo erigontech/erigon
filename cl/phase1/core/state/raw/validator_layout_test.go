@@ -34,7 +34,9 @@ func layoutTestState(t *testing.T, version clparams.StateVersion, count int) *Be
 	state.SetVersion(version)
 	for i := range count {
 		validator := solid.NewValidator()
-		binary.LittleEndian.PutUint64(validator.PublicKeyBytes(), uint64(i)+1)
+		var key [48]byte
+		binary.LittleEndian.PutUint64(key[:], uint64(i)+1)
+		validator.SetPublicKey(key)
 		validator.SetEffectiveBalance(uint64(i) * 1_000)
 		require.NoError(t, state.AddValidator(validator, 32_000_000_000))
 	}

@@ -161,15 +161,14 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, err
 	}
 
-	keys := make([][48]byte, inds.Length())
-	pks := make([][]byte, 0, len(keys))
-	if err := solid.RangeErr[uint64](inds, func(i int, v uint64, _ int) error {
+	pks := make([][]byte, 0, inds.Length())
+	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 		val, err := b.ValidatorForValidatorIndex(int(v))
 		if err != nil {
 			return err
 		}
-		keys[i] = val.PublicKey()
-		pks = append(pks, keys[i][:])
+		pk := val.PublicKeyBytes()
+		pks = append(pks, pk)
 		return nil
 	}); err != nil {
 		return false, err
@@ -416,48 +415,45 @@ func GetValidatorsSweepWithdrawals(b abstract.BeaconState, withdrawalIndex uint6
 		return nil, withdrawalIndex, 0, fmt.Errorf("GetValidatorsSweepWithdrawals: next_withdrawal_validator_index %d out of range (validators length %d)", validatorIndex, maxValidators)
 	}
 
-	end := int(validatorIndex + validatorsLimit)
-	ranges := [][2]int{{int(validatorIndex), min(end, int(maxValidators))}}
-	if end > int(maxValidators) {
-		ranges = append(ranges, [2]int{0, end - int(maxValidators)})
-	}
-	for _, r := range ranges {
-		for i, validator := range b.ValidatorSet().All(r[0], r[1]) {
-			if len(priorWithdrawals)+len(withdrawals) >= withdrawalsLimit {
-				return withdrawals, withdrawalIndex, processedCount, nil
-			}
-
-			validatorIndex := uint64(i)
-			var balance uint64
-			if b.Version() >= clparams.ElectraVersion {
-				balance = getBalanceAfterWithdrawals(b, validatorIndex, priorWithdrawals, withdrawals)
-			} else {
-				balance, _ = b.ValidatorBalance(int(validatorIndex))
-			}
-			wd := validator.WithdrawalCredentials()
-
-			if isFullyWithdrawableValidator(b, validator, balance, epoch) {
-				withdrawals = append(withdrawals, &cltypes.Withdrawal{
-					Index:     withdrawalIndex,
-					Validator: validatorIndex,
-					Address:   common.BytesToAddress(wd[12:]),
-					Amount:    balance,
-				})
-				withdrawalIndex++
-			} else if isPartiallyWithdrawableValidator(b, validator, balance) {
-				// [Modified in Electra:EIP7251]
-				maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator, cfg, b.Version())
-				withdrawals = append(withdrawals, &cltypes.Withdrawal{
-					Index:     withdrawalIndex,
-					Validator: validatorIndex,
-					Address:   common.BytesToAddress(wd[12:]),
-					Amount:    balance - maxEffectiveBalance,
-				})
-				withdrawalIndex++
-			}
-
-			processedCount++
+	for range validatorsLimit {
+		if len(priorWithdrawals)+len(withdrawals) >= withdrawalsLimit {
+			break
 		}
+
+		validator, err := b.ValidatorForValidatorIndex(int(validatorIndex))
+		if err != nil {
+			return nil, withdrawalIndex, 0, fmt.Errorf("GetValidatorsSweepWithdrawals: %w", err)
+		}
+		var balance uint64
+		if b.Version() >= clparams.ElectraVersion {
+			balance = getBalanceAfterWithdrawals(b, validatorIndex, priorWithdrawals, withdrawals)
+		} else {
+			balance, _ = b.ValidatorBalance(int(validatorIndex))
+		}
+		wd := validator.WithdrawalCredentials()
+
+		if isFullyWithdrawableValidator(b, validator, balance, epoch) {
+			withdrawals = append(withdrawals, &cltypes.Withdrawal{
+				Index:     withdrawalIndex,
+				Validator: validatorIndex,
+				Address:   common.BytesToAddress(wd[12:]),
+				Amount:    balance,
+			})
+			withdrawalIndex++
+		} else if isPartiallyWithdrawableValidator(b, validator, balance) {
+			// [Modified in Electra:EIP7251]
+			maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator, cfg, b.Version())
+			withdrawals = append(withdrawals, &cltypes.Withdrawal{
+				Index:     withdrawalIndex,
+				Validator: validatorIndex,
+				Address:   common.BytesToAddress(wd[12:]),
+				Amount:    balance - maxEffectiveBalance,
+			})
+			withdrawalIndex++
+		}
+
+		validatorIndex = (validatorIndex + 1) % maxValidators
+		processedCount++
 	}
 
 	return withdrawals, withdrawalIndex, processedCount, nil

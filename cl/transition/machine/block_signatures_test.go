@@ -462,7 +462,7 @@ func setComplementaryValidatorKeys(t testing.TB, s *state.CachingBeaconState) []
 		view, err := s.ValidatorForValidatorIndex(i)
 		require.NoError(t, err)
 		validator := view.Clone()
-		copy(validator.PublicKeyBytes(), bls.CompressPublicKey(key.PublicKey()))
+		validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 		s.SetValidatorAtIndex(i, validator)
 	}
 	return keys

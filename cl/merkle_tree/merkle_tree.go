@@ -294,11 +294,8 @@ func (m *MerkleTree) computeLayer(layerIdx int) {
 		return
 	}
 
-	m.computeLayerRange(layerIdx, 0, ceil(m.leavesCount, currentDivisor), &m.hashBuf)
-}
-
-func (m *MerkleTree) computeLayerRange(layerIdx, start, end int, hashBuf *[64]byte) {
-	for i := start; i < end; i++ {
+	hashBuf := &m.hashBuf
+	for i := range ceil(m.leavesCount, currentDivisor) {
 		fromOffset := i * length.Hash
 		toOffset := (i + 1) * length.Hash
 		if !bytes.Equal(m.layers[layerIdx][fromOffset:toOffset], ZeroHashes[0][:]) {

@@ -127,7 +127,6 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 	if err = bs.BeaconState.DecodeSSZ(f.sszBuffer, int(v[0])); err != nil {
 		return nil, nil, fmt.Errorf("failed to decode beacon state: %w, root: %x, len: %d, decLen: %d, bs: %+v", err, blockRoot, n, len(f.sszBuffer), bs)
 	}
-	decodedStateSizeHistogram.Observe(float64(len(f.sszBuffer)))
 
 	// Try to read the persisted previousStateRoot (appended after SSZ data).
 	// This is needed for GLOAS where the execution payload envelope modifies

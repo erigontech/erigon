@@ -68,6 +68,11 @@ func (v ValidatorView) PublicKey() [48]byte {
 	return Validator(v.b).PublicKey()
 }
 
+// PublicKeyBytes aliases the registry; a validator's public key is never rewritten.
+func (v ValidatorView) PublicKeyBytes() []byte {
+	return v.b[:48:48]
+}
+
 func (v ValidatorView) WithdrawalCredentials() common.Hash {
 	return Validator(v.b).WithdrawalCredentials()
 }
@@ -177,10 +182,6 @@ func (v Validator) PublicKey() (o [48]byte) {
 	return
 }
 
-func (v Validator) PublicKeyBytes() (o []byte) {
-	return v[:48]
-}
-
 func (v Validator) WithdrawalCredentials() (o common.Hash) {
 	copy(o[:], v[48:80])
 	return
@@ -239,10 +240,6 @@ func (v Validator) SetWithdrawalCredentials(o common.Hash) {
 
 func (v Validator) SetEffectiveBalance(i uint64) {
 	binary.LittleEndian.PutUint64(v[80:88], i)
-}
-
-func (v Validator) SetEffectiveBalanceFromBytes(b []byte) {
-	copy(v[80:88], b)
 }
 
 func (v Validator) SetSlashed(b bool) {

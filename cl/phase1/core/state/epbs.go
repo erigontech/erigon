@@ -70,15 +70,13 @@ func IndexedPayloadAttestationSignatureSet(s abstract.BeaconState, attestation *
 		return nil, nil, nil, errors.New("indexedPayloadAttestationSignatureSet: attesting indices are empty or not sorted")
 	}
 
-	keys := make([][48]byte, indices.Length())
-	pks := make([][]byte, 0, len(keys))
+	pks := make([][]byte, 0, indices.Length())
 	for i := range indices.Length() {
 		val, err := s.ValidatorForValidatorIndex(int(indices.Get(i)))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("indexedPayloadAttestationSignatureSet: failed to get validator public key: %w", err)
 		}
-		keys[i] = val.PublicKey()
-		pks = append(pks, keys[i][:])
+		pks = append(pks, val.PublicKeyBytes())
 	}
 
 	epoch := GetEpochAtSlot(s.BeaconConfig(), attestation.Data.Slot)

@@ -44,12 +44,8 @@ func newValidatorModel(limit int) *validatorModel {
 }
 
 func validatorLeafRoot(v Validator) [32]byte {
-	var hashBuffer [8 * 32]byte
-	if err := v.CopyHashBufferTo(hashBuffer[:]); err != nil {
-		panic(err)
-	}
-	var root [32]byte
-	if err := merkle_tree.MerkleRootFromFlatLeaves(hashBuffer[:], root[:]); err != nil {
+	root, err := v.HashSSZ()
+	if err != nil {
 		panic(err)
 	}
 	return root
