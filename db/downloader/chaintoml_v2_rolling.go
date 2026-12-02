@@ -302,9 +302,9 @@ type RollingV2Publisher struct {
 	// invalidating the attestation.
 	//
 	// Wired via a callback — production supplies a closure that calls
-	// snapshotauth.MintContentUCAN with the node's ENR-matching
-	// secp256k1 key. nil means no Content UCAN is written (fine for
-	// tests; production wires this via SetContentUCANMinter).
+	// snapshotauth.MintAttestation under the node's identity. nil means
+	// nothing is attested (fine for tests; production wires this via
+	// SetContentUCANMinter).
 	contentMinter ContentUCANMinterFn
 
 	// chainIdentity{GenesisFork,Forks} are stamped into every published
@@ -351,12 +351,12 @@ type RollingV2Publisher struct {
 // next inventory-change-triggered publish will retry.
 type ManifestSelfCheckFn func(manifest *ChainTomlV2) error
 
-// ContentUCANMinterFn is the type of the producer-side Content UCAN
-// minting callback (see RollingV2Publisher.contentMinter). Receives
-// the bytes of the just-written chain.v2.<seq>.toml file; returns the
-// canonical-CBOR Content UCAN (from snapshotauth.MintContentUCAN).
-// Persistence as the chain.v2.<enr-fp>.<seq>.ucan sidecar and torrent
-// registration happen inside Publish — the minter is content-only.
+// ContentUCANMinterFn is the type of the producer-side attestation
+// callback (see RollingV2Publisher.contentMinter). Receives the bytes of
+// the just-written chain.v2.<seq>.toml file; returns the sealed
+// attestation over them. Persistence as the chain.v2.<enr-fp>.<seq>.ucan
+// sidecar and torrent registration happen inside Publish — the minter is
+// content-only.
 //
 // Returning an error aborts the publish for this generation: the
 // .toml file is removed (don't seed unattested content), no .ucan is
@@ -411,11 +411,10 @@ func (r *RollingV2Publisher) SetSelfCheck(fn ManifestSelfCheckFn) {
 }
 
 // SetContentUCANMinter configures the producer-side Content UCAN
-// minting callback called on every Publish() after the .toml file is
-// written. Pass nil to clear (no Content UCAN; default for
-// tests/harness). Production callers wire a closure that calls
-// snapshotauth.MintContentUCAN with the node's ENR-matching secp256k1
-// key.
+// callback called on every Publish() after the .toml file is written.
+// Pass nil to clear (nothing attested; default for tests/harness).
+// Production callers wire snapshotauth.MintAttestation under the node's
+// identity.
 func (r *RollingV2Publisher) SetContentUCANMinter(fn ContentUCANMinterFn) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

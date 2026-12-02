@@ -148,9 +148,8 @@ type Downloader struct {
 	// most recently passed to enrUpdater by a successful V2 publish.
 	// The defensive re-assert path in publishLocalChainTomlInner uses
 	// this to re-emit verbatim rather than reconstructing a bare
-	// struct that would drop ContentUCANHash, DomainSteps, and
-	// MergeDepth — exactly what caused the leg-M 2026-08-10 UCAN gate
-	// failure (peer ENR carries no Content UCAN hash).
+	// struct that would drop AttestationHash, DomainSteps and MergeDepth,
+	// leaving a peer looking as though it attested nothing.
 	lastEmittedENRManifest enr.Manifest
 
 	// lastServableCount is the torrent count the last advertisement was
@@ -176,13 +175,12 @@ type Downloader struct {
 	// is written.
 	manifestSelfCheck ManifestSelfCheckFn
 
-	// contentMinter is the producer-side Content UCAN minting callback.
-	// Same rationale as manifestSelfCheck (cycle avoidance via
-	// callback). Production wires a closure that calls
-	// snapshotauth.MintContentUCAN with the node's secp256k1 key;
-	// tests/harness leave it nil. RollingV2Publisher.Publish persists
-	// the returned Content UCAN as chain.v2.<enr-fp>.<seq>.ucan
-	// alongside the manifest and registers it as seedable.
+	// contentMinter mints the publisher's attestation over the manifest
+	// bytes. Same rationale as manifestSelfCheck (cycle avoidance via
+	// callback). Production wires snapshotauth.MintAttestation under the
+	// node's identity; tests/harness leave it nil.
+	// RollingV2Publisher.Publish persists what it returns as
+	// chain.v2.<enr-fp>.<seq>.ucan and registers it as seedable.
 	contentMinter ContentUCANMinterFn
 
 	// replacementHandler is asked to replace a file whose local bytes back
@@ -700,7 +698,7 @@ func (d *Downloader) snapDir() string { return d.cfg.Dirs.Snap }
 // d.lastEmittedENRManifest before invoking the caller's fn — the
 // defensive re-assert path in publishLocalChainTomlInner reads that
 // cache to re-emit verbatim rather than reconstructing a bare struct
-// that would drop ContentUCANHash / DomainSteps / MergeDepth.
+// that would drop AttestationHash / DomainSteps / MergeDepth.
 
 func (d *Downloader) SetENRUpdater(fn func(enr.Manifest)) {
 	d.lock.Lock()

@@ -28,9 +28,8 @@ import (
 )
 
 // TestRollingV2Publisher_ContentUCANRepublishStable pins the fix for
-// the leg-M cycle 7 bug: MintContentUCAN embeds time.Now() and a
-// randomised signature, so re-minting the SAME genID's Content UCAN
-// produces different bytes each call. If publishOne re-mints on
+// the leg-M cycle 7 bug: a minter whose output moves between calls
+// produces different bytes for the SAME genID. If publishOne re-mints on
 // republish and overwrites the .ucan file, BuildTorrentIfNeed's
 // exists-short-circuit leaves the .torrent pointing at the previous
 // generation's piece hash — consumers download the current .ucan
@@ -46,8 +45,8 @@ func TestRollingV2Publisher_ContentUCANRepublishStable(t *testing.T) {
 	require.NoError(t, err)
 	pub.SetENRFingerprint(testENRFP)
 
-	// Minter returning DIFFERENT bytes each call — simulating
-	// MintContentUCAN's non-determinism (time.Now() + random signature).
+	// Minter returning DIFFERENT bytes each call, which is what any
+	// non-deterministic attestation would do.
 	var mintCallCount int
 	pub.SetContentUCANMinter(func(tomlBytes []byte) ([]byte, error) {
 		mintCallCount++
