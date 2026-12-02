@@ -117,7 +117,6 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/opencontainers/runtime-spec v1.3.0 // indirect
-	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
 	github.com/pierrec/lz4/v4 v4.1.33 // indirect
 	github.com/pion/datachannel v1.5.10 // indirect
 	github.com/pion/dtls/v3 v3.1.5 // indirect
@@ -192,6 +191,7 @@ require (
 require (
 	github.com/erigontech/erigon v0.0.0
 	github.com/holiman/uint256 v1.3.3-0.20260228135838-087f4b32f234
+	github.com/pelletier/go-toml/v2 v2.4.3
 )
 
 replace (

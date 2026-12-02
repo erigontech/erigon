@@ -34,18 +34,19 @@ import (
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/components/integration/snapshot/harness"
+	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
-	"github.com/erigontech/erigon/p2p/enr"
 )
 
 func TestEnsureFetchesTheBlocksAndReceiptsOfARange(t *testing.T) {
 	src := snapreadtest.EraImport(t, true)
 	blocks, want := lastBlocks(t, src, 3)
 	publisher := harness.NewP2PNode(t, quiet())
+	publisher.PublishUnderIdentity()
 	publish(t, publisher, src.Snap, src.EraReceipts().Snap)
 
 	dirs := datadir.New(t.TempDir())
@@ -64,7 +65,10 @@ func TestEnsureFetchesTheBlocksAndReceiptsOfARange(t *testing.T) {
 			StaticNodes:     []*enode.Node{publisher.DevP2PSelf()},
 			ProtocolVersion: []uint{direct.ETH68},
 		},
-		Logger: quiet(),
+		TrustRoots:  snapshotauth.DevRootSpec,
+		QuorumFloor: 1,
+		Genesis:     genesisFile(t, nil),
+		Logger:      quiet(),
 	}, blocks)
 	require.NoError(t, err)
 
@@ -131,9 +135,7 @@ func publish(t *testing.T, publisher *harness.P2PNode, snapDirs ...string) {
 		})
 		require.NoError(t, err)
 	}
-	_, btPort := publisher.LocalTorrentAddr()
-	publisher.SetDevP2PENREntry(enr.Manifest{InfoHash: publisher.PublishV2Manifest(), DomainSteps: 2048, MergeDepth: 2048})
-	publisher.SetDevP2PENREntry(enr.BT(btPort))
+	publisher.PublishAndAdvertise()
 }
 
 func published(name string) bool {

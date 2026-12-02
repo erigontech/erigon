@@ -56,6 +56,10 @@ func main() {
 		mapBin  = flag.String("map", "", "map binary to run over the range")
 		outDir  = flag.String("out", "", "directory for the map's partial")
 		pqFile  = flag.String("parquet", "", "write the range's blocks, transactions and logs to this Parquet file")
+		roots   = flag.String("trust-roots", "", "roots a publisher's grant must chain to, as --snapshot.trust-roots (required)")
+		quorum  = flag.Int("quorum", 0, "quorum floor; 0 keeps the chain's")
+		logDir  = flag.String("identity-logs", "", "directory holding the logs of did:scid trust roots")
+		genesis = flag.String("genesis", "", "canonical genesis v0 (canonical.v0.toml) to pin into a fresh datadir")
 	)
 	flag.Parse()
 	lvl, err := log.LvlFromString(*verb)
@@ -64,13 +68,21 @@ func main() {
 		os.Exit(1)
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(lvl, log.StreamHandler(os.Stderr, log.TerminalFormat())))
-	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout, *mapBin, *outDir, *pqFile); err != nil {
+	trust := trustOptions{roots: *roots, quorum: *quorum, logDir: *logDir, genesis: *genesis}
+	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout, *mapBin, *outDir, *pqFile, trust); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration, mapBin, outDir, pqFile string) error {
+type trustOptions struct {
+	roots   string
+	quorum  int
+	logDir  string
+	genesis string
+}
+
+func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration, mapBin, outDir, pqFile string, trust trustOptions) error {
 	if dataDir == "" || peer == "" || blocks.To <= blocks.From {
 		return fmt.Errorf("need --datadir, --peer and --from < --to")
 	}
@@ -96,7 +108,11 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 			ListenAddr:      "127.0.0.1:0",
 			StaticNodes:     []*enode.Node{node},
 		},
-		Logger: log.Root(),
+		TrustRoots:     trust.roots,
+		QuorumFloor:    trust.quorum,
+		IdentityLogDir: trust.logDir,
+		Genesis:        trust.genesis,
+		Logger:         log.Root(),
 	}, blocks)
 	if err != nil {
 		return err
