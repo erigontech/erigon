@@ -891,6 +891,9 @@ func filterToBlock(name string, toBlock uint64, toStep kv.Step, headerchain bool
 	if toBlock == 0 {
 		return false // toBlock filtering is not enabled
 	}
+	if name == "erigondb.toml" {
+		return false // root settings metadata carries no block or step range
+	}
 	fileInfo, stateFile, ok := snaptype.ParseFileName("", name)
 	if ok && strings.HasPrefix(name, "salt") {
 		return false // not applicable
