@@ -27,5 +27,6 @@ type OptimisticStore interface {
 	// ValidateChain removes the block and its optimistic ancestors, and keeps the blocks of other forks.
 	ValidateChain(blockRoot common.Hash)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
+	InvalidateSubtree(blockRoot common.Hash)
 	IsOptimistic(root common.Hash) bool
 }
