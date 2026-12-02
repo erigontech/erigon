@@ -1110,91 +1110,7 @@ func New(
 				}
 			})
 
-			mx.SetCanonicalValidator(func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
-				advItems := downloader.ChainTomlV2ToItems(adv)
-				if len(issuer) > 0 {
-					// Quorum accumulates only on non-transitional entries —
-					// jagged-step files from a fork-from non-aligned cut
-					// (PendingReplacement=true) must not lock the swarm
-					// onto a shape that a subsequent retire will supersede.
-					canonicalView.Observe(issuer, downloader.ChainTomlV2ToCanonicalItems(adv), time.Now())
-				}
-				canon := canonicalView.Canonical()
-				validItems := snapshotsync.ValidateAdvertisement(
-					advItems,
-					[]snapcfg.PreverifiedItems{canon},
-				)
-				if dropped := len(advItems) - len(validItems); dropped > 0 {
-					seen, required := canonicalView.Quorum()
-					logger.Info("[canonical-view] peer advertisement filtered",
-						"kept", len(validItems), "dropped", dropped,
-						"issuers", seen, "quorum", required)
-				}
-				if len(validItems) == 0 {
-					return nil // every entry filtered → reject wholesale
-				}
-				// Reconstruct a ChainTomlV2 carrying only the validated
-				// (name, hash) entries. The orchestrator only needs the
-				// flat sets for fetch planning; the structured Coverage
-				// fields are recomputed downstream if needed.
-				out := &downloader.ChainTomlV2{
-					Version:           downloader.ChainTomlV2Version,
-					AuthorityUCANHash: adv.AuthorityUCANHash,
-				}
-				// Preserve the original section boundaries by checking
-				// each name against the original ChainTomlV2.
-				validSet := make(map[string]string, len(validItems))
-				for _, it := range validItems {
-					validSet[it.Name] = it.Hash
-				}
-				for _, b := range adv.Blocks {
-					if vh, ok := validSet[b.Name]; ok && vh == b.Hash {
-						out.Blocks = append(out.Blocks, b)
-					}
-				}
-				for name, h := range adv.Meta {
-					if vh, ok := validSet[name]; ok && vh == h {
-						if out.Meta == nil {
-							out.Meta = map[string]string{}
-						}
-						out.Meta[name] = h
-					}
-				}
-				for name, h := range adv.Salt {
-					if vh, ok := validSet[name]; ok && vh == h {
-						if out.Salt == nil {
-							out.Salt = map[string]string{}
-						}
-						out.Salt[name] = h
-					}
-				}
-				for _, f := range adv.Caplin {
-					if vh, ok := validSet[f.Name]; ok && vh == f.Hash {
-						out.Caplin = append(out.Caplin, f)
-					}
-				}
-				for domain, dm := range adv.Domains {
-					if dm == nil {
-						continue
-					}
-					var keep []downloader.DomainFileEntry
-					for _, f := range dm.Files {
-						if vh, ok := validSet[f.Name]; ok && vh == f.Hash {
-							keep = append(keep, f)
-						}
-					}
-					if len(keep) > 0 {
-						if out.Domains == nil {
-							out.Domains = map[string]*downloader.DomainManifest{}
-						}
-						out.Domains[domain] = &downloader.DomainManifest{
-							Coverage: dm.Coverage,
-							Files:    keep,
-						}
-					}
-				}
-				return out
-			})
+			mx.SetCanonicalValidator(manifestexchange.CanonicalValidator(canonicalView, logger))
 			mx.SetCacheDir(filepath.Join(stack.Config().Dirs.Snap, "peer-manifests"))
 
 			// Consumer-side fork-ID early-reject (fork-spec.md
@@ -1223,48 +1139,15 @@ func New(
 			// no advertisement counts as a vote and the canonical view never
 			// grows past its pinned genesis. That is a stall with no error in
 			// it, so the missing root is refused here instead.
-			trustSpec, terr := snapcfg.ResolveTrustRoots(mxChainName, config.Snapshot.TrustRoots)
+			trust, terr := manifestexchange.TrustConfigFor(mxChainName, config.Snapshot.TrustRoots, config.Snapshot.IdentityLogDir,
+				filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"), backend.components.Downloader, chainConfig.CutBlock)
 			if terr != nil {
 				return nil, terr
 			}
-			roots, rerr := snapshotauth.ParseTrustRoots(trustSpec)
-			if rerr != nil {
-				return nil, fmt.Errorf("parsing snapshot trust roots: %w", rerr)
-			}
-			if len(roots) == 0 {
-				return nil, fmt.Errorf("snapshot trust roots %q name no root", trustSpec)
-			}
-			// A did:scid root names a log, not a key. Resolving it
-			// needs that log; refuse at startup when it cannot be
-			// had, rather than start and turn every peer away one
-			// by one.
-			resolved, rerr := snapshotauth.ResolveTrustRoots(roots,
-				identityLogResolver(config.Snapshot.IdentityLogDir))
-			if rerr != nil {
-				return nil, fmt.Errorf("resolving snapshot trust roots: %w", rerr)
-			}
-			// A peer's bundle carries the logs its own chain is checked
-			// against, so a replayed older copy would present a
-			// delegation its issuer has since rotated away from. The
-			// ratchet outlives the process because so does the rotation.
-			ratchet, raterr := snapshotauth.LoadLogRatchet(
-				filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"))
-			if raterr != nil {
-				return nil, raterr
-			}
-			if serr := snapshotauth.SeedFloors(ratchet, resolved); serr != nil {
-				return nil, serr
-			}
-			if serr := mx.SetTrust(&manifestexchange.TrustConfig{
-				Verifier:        snapshotauth.NewVerifier(resolved),
-				Fetcher:         backend.components.Downloader,
-				RequiredCommand: snapshotauth.CommandAdvertise,
-				CutBlock:        chainConfig.CutBlock,
-				Ratchet:         ratchet,
-			}); serr != nil {
+			if serr := mx.SetTrust(trust); serr != nil {
 				return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
 			}
-			logger.Info("manifest_exchange: trust gate enabled", "trust_roots", len(roots))
+			logger.Info("manifest_exchange: trust gate enabled", "trust_roots", config.Snapshot.TrustRoots)
 
 			if err := mx.BindBus(ctx, bus, backend.components.Downloader, logger); err != nil {
 				return nil, fmt.Errorf("manifest_exchange BindBus: %w", err)
@@ -2992,14 +2875,4 @@ func apisForNamespaces(apis []rpc.API, namespaces []string) []rpc.API {
 		}
 	}
 	return out
-}
-
-// identityLogResolver reads trust-root logs an operator supplied. Nil
-// when none were, so a did:scid root fails loudly instead of resolving
-// to nothing.
-func identityLogResolver(dir string) snapshotauth.LogResolver {
-	if dir == "" {
-		return nil
-	}
-	return snapshotauth.DirLogResolver(dir)
 }
