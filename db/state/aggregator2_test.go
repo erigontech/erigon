@@ -219,26 +219,55 @@ func TestCheckExecResetDoneRecognizesLegacyMarker(t *testing.T) {
 }
 
 func TestCheckChaindataTrie(t *testing.T) {
-	const selectLegacy = "or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false)"
+	const (
+		selectLegacy = "select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"
+		selectV3     = "select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true, or COMMITMENT_V3=true where it is set)"
+		convert      = ", or convert the files with `integration commitment convert --v3` and run `integration stage_exec --reset`"
+	)
 	for _, tc := range []struct {
-		name       string
-		v3         bool
-		keys       [][]byte
-		file       string
-		resetMark  bool
-		wantErr    string
-		wantSelect bool
+		name      string
+		v3        bool
+		keys      [][]byte
+		file      string
+		resetMark bool
+		wantErr   string
 	}{
 		{name: "empty under v3", v3: true},
 		{name: "empty under legacy"},
 		{name: "v3 state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentV3State}},
 		{name: "legacy state under legacy", keys: [][]byte{commitment.KeyCommitmentState}},
-		{name: "legacy state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, wantErr: "holds legacy commitment state, but the commitment v3 trie is selected", wantSelect: true},
-		{name: "v3 state under legacy", keys: [][]byte{commitment.KeyCommitmentV3State}, wantErr: "holds commitment v3 state, but the legacy commitment trie is selected"},
-		{name: "both states under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State}, wantErr: "holds legacy commitment state", wantSelect: true},
-		{name: "legacy state under v3 with v3 files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v3.0-commitment.0-1.kv", wantErr: "holds legacy commitment state"},
-		{name: "legacy state under v3 with legacy files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v2.0-commitment.0-1.kv", wantErr: "holds legacy commitment state", wantSelect: true},
-		{name: "legacy state under v3 with pending reset", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, resetMark: true, wantErr: "run `integration stage_exec --reset` first"},
+		{
+			name: "legacy state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState},
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: remove {db} to run with the commitment v3 trie, or " + selectLegacy,
+		},
+		{
+			name: "v3 state under legacy", keys: [][]byte{commitment.KeyCommitmentV3State},
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: remove {db} to run with the legacy commitment trie, or " + selectV3,
+		},
+		{
+			name: "both states under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: remove {db} to run with the commitment v3 trie",
+		},
+		{
+			name: "both states under legacy", keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: remove {db} to run with the legacy commitment trie",
+		},
+		{
+			name: "legacy state under v3 with v3 files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v3.0-commitment.0-1.kv",
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: remove {db} to run with the commitment v3 trie",
+		},
+		{
+			name: "legacy state under v3 with legacy files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v2.0-commitment.0-1.kv",
+			wantErr: "chaindata {db} and the commitment files hold legacy commitment state, but the commitment v3 trie is selected: " + selectLegacy + convert,
+		},
+		{
+			name: "v3 state under legacy with v3 files", keys: [][]byte{commitment.KeyCommitmentV3State}, file: "v3.0-commitment.0-1.kv",
+			wantErr: "chaindata {db} and the commitment files hold commitment v3 state, but the legacy commitment trie is selected: " + selectV3,
+		},
+		{
+			name: "legacy state under v3 with pending reset", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, resetMark: true,
+			wantErr: "commitment files changed format and the execution state was not reset: run `integration stage_exec --reset` first",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
@@ -250,7 +279,8 @@ func TestCheckChaindataTrie(t *testing.T) {
 				require.NoError(t, os.MkdirAll(filepath.Join(dirs.Snap, "backup"), 0o755))
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "backup", execResetPendingName), nil, 0o644))
 			}
-			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+			dbPath := filepath.Join(t.TempDir(), "other-chaindata")
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dbPath).MustOpen()
 			t.Cleanup(db.Close)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, key := range tc.keys {
@@ -266,13 +296,7 @@ func TestCheckChaindataTrie(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.ErrorContains(t, err, tc.wantErr)
-			if tc.resetMark {
-				return
-			}
-			require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds")
-			require.ErrorContains(t, err, "remove "+dirs.Chaindata+" to run with the")
-			require.Equal(t, tc.wantSelect, strings.Contains(err.Error(), selectLegacy), err.Error())
+			require.EqualError(t, err, strings.ReplaceAll(tc.wantErr, "{db}", dbPath))
 		})
 	}
 }

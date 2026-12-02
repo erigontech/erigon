@@ -35,6 +35,47 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
 
+func legacyChaindataUnderV3(t *testing.T, withV3 bool) datadir.Dirs {
+	t.Helper()
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
+
+	statecfg.SetCommitmentV3(false)
+	dirs := datadir.New(t.TempDir())
+	writeTestErigonDBSettings(t, dirs, 16, 2)
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 0}, 0o644))
+	}
+	settings, err := state.ResolveErigonDBSettings(dirs, log.New(), true)
+	require.NoError(t, err)
+	db, closeDB := openTestTemporalDB(t, dirs, settings)
+	writeChainMetadata(t, t.Context(), db, networkname.Test, 1)
+	writeAccountSteps(t, db, 64)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		const head = 200
+		for blockNum := range uint64(head) {
+			if err := rawdbv3.TxNums.Append(tx, blockNum, blockNum); err != nil {
+				return err
+			}
+		}
+		if withV3 {
+			if err := tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentV3State, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 1}); err != nil {
+				return err
+			}
+		}
+		if err := stages.SaveStageProgress(tx, stages.Execution, head-1); err != nil {
+			return err
+		}
+		return stages.SaveStageProgress(tx, stages.Senders, head-1)
+	}))
+	closeDB()
+	statecfg.SetCommitmentV3(true)
+	return dirs
+}
+
 func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -44,48 +85,30 @@ func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 		{"legacy and v3 state", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
-				t.Setenv(name, "")
-				require.NoError(t, os.Unsetenv(name))
-			}
-			t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
-
-			statecfg.SetCommitmentV3(false)
-			dirs := datadir.New(t.TempDir())
-			writeTestErigonDBSettings(t, dirs, 16, 2)
-			for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
-				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 0}, 0o644))
-			}
-			settings, err := state.ResolveErigonDBSettings(dirs, log.New(), true)
-			require.NoError(t, err)
-			db, closeDB := openTestTemporalDB(t, dirs, settings)
-			writeChainMetadata(t, t.Context(), db, networkname.Test, 1)
-			writeAccountSteps(t, db, 64)
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				const head = 200
-				for blockNum := range uint64(head) {
-					if err := rawdbv3.TxNums.Append(tx, blockNum, blockNum); err != nil {
-						return err
-					}
-				}
-				if tc.withV3 {
-					if err := tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentV3State, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 1}); err != nil {
-						return err
-					}
-				}
-				if err := stages.SaveStageProgress(tx, stages.Execution, head-1); err != nil {
-					return err
-				}
-				return stages.SaveStageProgress(tx, stages.Senders, head-1)
-			}))
-			closeDB()
-
-			statecfg.SetCommitmentV3(true)
+			dirs := legacyChaindataUnderV3(t, tc.withV3)
 			retireErr := doRetireCommand(t.Context(), &cli.Command{}, dirs)
 			commitmentFiles, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment.*"))
 			require.NoError(t, err)
 			require.Empty(t, commitmentFiles, "retire err: %v", retireErr)
 			require.ErrorContains(t, retireErr, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: remove "+dirs.Chaindata)
+		})
+	}
+}
+
+func TestSegCommandsRefuseLegacyChaindataUnderV3(t *testing.T) {
+	for _, args := range [][]string{
+		{"verify-state"},
+		{"export-preimages"},
+		{"accessor", "--rebuild"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			dirs := legacyChaindataUnderV3(t, false)
+			accessor := filepath.Join(dirs.SnapAccessors, "v2.0-accounts.0-1.vi")
+			require.NoError(t, os.WriteFile(accessor, nil, 0o644))
+			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+			err := app.Run(t.Context(), append([]string{"erigon", "seg"}, append(args, "--log.dir.disable", "--datadir", dirs.DataDir)...))
+			require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state")
+			require.FileExists(t, accessor)
 		})
 	}
 }

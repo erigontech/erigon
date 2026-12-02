@@ -35,6 +35,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -68,13 +69,15 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
 			dirs := datadir.New(t.TempDir())
-			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(semaphore.NewWeighted(1)).MustOpen()
 			t.Cleanup(db.Close)
-			require.NoError(t, checkDbCompatibility(t.Context(), db, dirs))
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, checkDbCompatibility(ctx, db, dirs))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
 			}))
-			require.ErrorContains(t, checkDbCompatibility(t.Context(), db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
+			require.ErrorContains(t, checkDbCompatibility(ctx, db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
 		})
 	}
 }

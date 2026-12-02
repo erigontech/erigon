@@ -1022,16 +1022,13 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	return blockNum, txNum, bytes.Clone(state), nil
 }
 
-func OtherTrieStateError(holder, chaindata string, v3, selectOther bool) error {
+func OtherTrieNames(v3 bool) (held, selected, selectHeld string) {
 	held, selected, flag := "legacy commitment", "commitment v3", "--experimental.commitment-v3=false"
 	if !v3 {
 		held, selected, flag = "commitment v3", "legacy commitment", "--experimental.commitment-v3"
 	}
-	msg := fmt.Sprintf("%s holds %s state, but the %s trie is selected: remove %s to run with the %s trie", holder, held, selected, chaindata, selected)
-	if selectOther {
-		msg += fmt.Sprintf(", or select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t)", held, flag, !v3)
-	}
-	return errors.New(msg)
+	selectHeld = fmt.Sprintf("select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t, or COMMITMENT_V3=%t where it is set)", held, flag, !v3, !v3)
+	return held, selected, selectHeld
 }
 
 func otherTrieStateErr(tx kv.TemporalTx, v3 bool) error {
@@ -1043,10 +1040,11 @@ func otherTrieStateErr(tx kv.TemporalTx, v3 bool) error {
 	if err != nil {
 		return err
 	}
-	if len(other) > 0 {
-		return OtherTrieStateError("the datadir", "chaindata", v3, true)
+	if len(other) == 0 {
+		return nil
 	}
-	return nil
+	held, selected, selectHeld := OtherTrieNames(v3)
+	return fmt.Errorf("the datadir holds %s state, but the %s trie is selected: %s", held, selected, selectHeld)
 }
 
 // SeekCommitment searches for last encoded state from DomainCommitted

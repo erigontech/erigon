@@ -262,7 +262,10 @@ func resetExecState(ctx context.Context, dirs datadir.Dirs, logger log.Logger) e
 		return err
 	}
 	defer chainDB.Close()
-	agg := openAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger)
+	if err != nil {
+		return err
+	}
 	defer agg.Close()
 	tdb, err := temporal.New(chainDB, agg, nil)
 	if err != nil {

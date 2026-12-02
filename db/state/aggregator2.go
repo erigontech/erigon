@@ -255,15 +255,18 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 
 func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
 	v3 := statecfg.ExperimentalCommitmentV3
-	otherKey := commitment.KeyCommitmentV3State
+	ownKey, otherKey := commitment.KeyCommitmentState, commitment.KeyCommitmentV3State
 	if v3 {
-		otherKey = commitment.KeyCommitmentState
+		ownKey, otherKey = otherKey, ownKey
 	}
-	var found bool
+	var ownFound, otherFound bool
 	if err := db.View(ctx, func(tx kv.Tx) (err error) {
-		found, err = tx.Has(kv.TblCommitmentVals, otherKey)
+		if otherFound, err = tx.Has(kv.TblCommitmentVals, otherKey); err != nil || !otherFound {
+			return err
+		}
+		ownFound, err = tx.Has(kv.TblCommitmentVals, ownKey)
 		return err
-	}); err != nil || !found {
+	}); err != nil || !otherFound {
 		return err
 	}
 	if err := CheckExecResetDone(d); err != nil {
@@ -273,7 +276,20 @@ func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
 	if err != nil {
 		return err
 	}
-	return commitmentdb.OtherTrieStateError("chaindata "+d.Chaindata, d.Chaindata, v3, !filesFound || filesV3 != v3)
+	held, selected, selectHeld := commitmentdb.OtherTrieNames(v3)
+	path := db.Path()
+	switch {
+	case filesFound && filesV3 != v3:
+		msg := fmt.Sprintf("chaindata %s and the commitment files hold %s state, but the %s trie is selected: %s", path, held, selected, selectHeld)
+		if v3 {
+			msg += ", or convert the files with `integration commitment convert --v3` and run `integration stage_exec --reset`"
+		}
+		return errors.New(msg)
+	case filesFound || ownFound:
+		return fmt.Errorf("chaindata %s holds %s state, but the %s trie is selected: remove %s to run with the %s trie", path, held, selected, path, selected)
+	default:
+		return fmt.Errorf("chaindata %s holds %s state, but the %s trie is selected: remove %s to run with the %s trie, or %s", path, held, selected, path, selected, selectHeld)
+	}
 }
 
 func CommitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {

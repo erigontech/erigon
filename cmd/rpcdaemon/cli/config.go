@@ -295,7 +295,7 @@ func checkDbCompatibility(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) er
 		log.Info("DB schemas compatible", "reader", fmt.Sprintf("%d.%d.%d", dbSchemaVersion.Major, dbSchemaVersion.Minor, dbSchemaVersion.Patch),
 			"database", fmt.Sprintf("%d.%d.%d", major, minor, patch))
 	}
-
+	compatTx.Rollback()
 	return dbstate.CheckChaindataTrie(ctx, db, dirs)
 }
 

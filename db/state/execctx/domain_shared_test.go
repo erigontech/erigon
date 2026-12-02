@@ -2438,8 +2438,8 @@ func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
 		openV3  bool
 		wantErr string
 	}{
-		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "the datadir holds legacy commitment state, but the commitment v3 trie is selected: remove chaindata to run with the commitment v3 trie, or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false)"},
-		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "the datadir holds commitment v3 state, but the legacy commitment trie is selected: remove chaindata to run with the legacy commitment trie, or select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true)"},
+		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "the datadir holds legacy commitment state, but the commitment v3 trie is selected: select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"},
+		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "the datadir holds commitment v3 state, but the legacy commitment trie is selected: select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true, or COMMITMENT_V3=true where it is set)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))

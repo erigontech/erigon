@@ -1929,7 +1929,10 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
-	agg := openAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger)
+	if err != nil {
+		return err
+	}
 	defer agg.Close()
 	db, err := temporal.New(chainDB, agg, nil)
 	if err != nil {
@@ -2992,6 +2995,12 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 	defer chainDB.Close()
 
 	if rebuild {
+		if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+			return err
+		}
+		if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+			return err
+		}
 		if err := removeAccessorsForRebuild(dirs, logger); err != nil {
 			return err
 		}
@@ -3708,14 +3717,6 @@ func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
 		Accede(true) // integration tool: open db without creation and without blocking erigon
 }
 
-func openAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) *state.Aggregator {
-	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger, aggOpts...)
-	if err != nil {
-		panic(err)
-	}
-	return agg
-}
-
 func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
 	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return nil, err
@@ -3732,9 +3733,11 @@ func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger 
 	if err != nil {
 		return nil, err
 	}
-	if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
-		agg.Close()
-		return nil, err
+	if chainDB != nil {
+		if err := state.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+			agg.Close()
+			return nil, err
+		}
 	}
 	temporalDB, err := temporal.New(chainDB, agg, nil)
 	if err != nil {

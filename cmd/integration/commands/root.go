@@ -176,10 +176,8 @@ func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger
 		rawDB.Close()
 		return nil, err
 	}
-	if !reset && !(commitmentRebuildOpen && !resume) {
-		chainDirs := dirs
-		chainDirs.Chaindata = chaindata
-		if err := dbstate.CheckChaindataTrie(ctx, rawDB, chainDirs); err != nil {
+	if !clearsCommitmentState {
+		if err := dbstate.CheckChaindataTrie(ctx, rawDB, dirs); err != nil {
 			rawDB.Close()
 			return nil, err
 		}
