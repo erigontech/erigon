@@ -59,7 +59,7 @@
     "@babel/plugin-transform-modules-systemjs": "^7.29.4",
     "@babel/core": "^7.29.6",
     "fast-uri": "^3.1.9",
-    "http-proxy-middleware": "^2.0.10",
+    "http-proxy-middleware": "^2.0.12",
     "follow-redirects": "^1.16.2",
     "joi": "^17.13.9",
     "js-yaml": "^4.3.0",
