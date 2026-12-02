@@ -32,8 +32,15 @@ type oracleNode struct {
 
 func newOracleNode() *oracleNode { return &oracleNode{next: make(map[byte]*oracleNode)} }
 
+// The match data is up to 8x len(test) and every matcher keeps a state and a
+// match per data byte, so large inputs exhaust the fuzzer's memory limit.
+const maxLongestMatchInput = 4096
+
 func FuzzLongestMatch(f *testing.F) {
 	f.Fuzz(func(t *testing.T, build []byte, test []byte) {
+		if len(build) > maxLongestMatchInput || len(test) > maxLongestMatchInput {
+			return
+		}
 		keyMap := make(map[string][]byte)
 		i := 0
 		for i < len(build) {

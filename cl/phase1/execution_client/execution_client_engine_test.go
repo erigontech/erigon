@@ -417,7 +417,7 @@ func (s *newPayloadEngineStub) NewPayloadV4(context.Context, *engine_types.Execu
 }
 
 func (s *newPayloadEngineStub) NewPayloadV5(context.Context, *engine_types.ExecutionPayload, []common.Hash, *common.Hash, []hexutil.Bytes) (*engine_types.PayloadStatus, error) {
-	return nil, s.err
+	return s.status, s.err
 }
 
 // A timeout of the client's own request is no EL verdict, whatever the fork: the caller must not
@@ -437,6 +437,24 @@ func TestNewPayloadReportsAClientTimeoutAsNoVerdict(t *testing.T) {
 			require.EqualValues(t, PayloadStatusNone, status)
 		})
 	}
+}
+
+func TestNewPayloadReportsUnknownEngineStatus(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	reply := &engine_types.PayloadStatus{Status: "UNKNOWN"}
+	client := &ExecutionClientEngine{engine: &newPayloadEngineStub{status: reply}, beaconCfg: &cfg}
+
+	status, err := client.NewPayload(t.Context(), gloas(&cfg, nil), nil, nil, nil)
+
+	require.EqualValues(t, PayloadStatusNone, status)
+	require.ErrorContains(t, err, "UNKNOWN")
+
+	engineErr := errors.New("engine diagnostic")
+	reply.ValidationError = engine_types.NewStringifiedError(engineErr)
+	status, err = client.NewPayload(t.Context(), gloas(&cfg, nil), nil, nil, nil)
+	require.EqualValues(t, PayloadStatusNone, status)
+	require.ErrorContains(t, err, "UNKNOWN")
+	require.ErrorIs(t, err, engineErr)
 }
 
 func TestNewPayloadCarriesLatestValidHashOfInvalidStatus(t *testing.T) {
@@ -478,4 +496,64 @@ func TestValidationInterrupted(t *testing.T) {
 	require.False(t, ValidationInterrupted(t.Context(), PayloadStatusNone, errors.New("connection refused")))
 	require.False(t, ValidationInterrupted(cancelled, PayloadStatusInvalidated, context.Canceled))
 	require.False(t, ValidationInterrupted(cancelled, PayloadStatusNone, nil))
+}
+
+func TestGloasNewPayloadDistinguishesNullLatestValidHash(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	payload := gloas(&cfg, []byte{0xc0})
+	for _, hash := range []*common.Hash{nil, {}, {1}} {
+		reply := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: hash}
+		client := &ExecutionClientEngine{engine: &newPayloadEngineStub{status: reply}, beaconCfg: &cfg}
+		status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, nil, nil)
+		require.EqualValues(t, PayloadStatusInvalidated, status)
+		if hash == nil {
+			require.ErrorIs(t, err, ErrInvalidEnvelope)
+		} else {
+			var invalid *InvalidPayloadError
+			require.ErrorAs(t, err, &invalid)
+			require.Equal(t, *hash, invalid.LatestValidHash)
+		}
+	}
+}
+
+// Only a VALID answer reports the head valid: a syncing or accepted head is still optimistic.
+func TestForkChoiceUpdateHeadReportsValidOnlyForValidStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    *engine_types.PayloadStatus
+		err       error
+		wantValid bool
+		wantErr   error
+	}{
+		{name: "valid", status: &engine_types.PayloadStatus{Status: engine_types.ValidStatus}, wantValid: true},
+		{name: "syncing", status: &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}},
+		{name: "accepted", status: &engine_types.PayloadStatus{Status: engine_types.AcceptedStatus}},
+		{name: "no payload status"},
+		{name: "invalid", status: &engine_types.PayloadStatus{
+			Status:          engine_types.InvalidStatus,
+			ValidationError: engine_types.NewStringifiedErrorFromString("bad block"),
+		}, wantErr: errors.New("engine payload status error: bad block")},
+		{name: "timeout", err: context.DeadlineExceeded, wantErr: ErrForkChoiceUpdateTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			var response *engine_types.ForkChoiceUpdatedResponse
+			if tc.err == nil {
+				response = &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: tc.status}
+			}
+			cc := &ExecutionClientEngine{engine: &fcuEngineStub{response: response, err: tc.err}, beaconCfg: &cfg}
+
+			valid, err := cc.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, clparams.DenebVersion)
+
+			require.Equal(t, tc.wantValid, valid)
+			switch {
+			case tc.wantErr == nil:
+				require.NoError(t, err)
+			case errors.Is(tc.wantErr, ErrForkChoiceUpdateTimeout):
+				require.ErrorIs(t, err, ErrForkChoiceUpdateTimeout)
+			default:
+				require.EqualError(t, err, tc.wantErr.Error())
+			}
+		})
+	}
 }
