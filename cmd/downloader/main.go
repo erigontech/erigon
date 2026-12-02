@@ -485,6 +485,13 @@ var torrentClean = &cobra.Command{
 }
 
 func cleanTorrentFiles(dirs datadir.Dirs, logger log.Logger) error {
+	snapInfo, err := os.Stat(dirs.Snap)
+	if err != nil {
+		return err
+	}
+	if !snapInfo.IsDir() {
+		return fmt.Errorf("%s is not a directory", dirs.Snap)
+	}
 	logger.Info("[snapshots.webseed] processing local file etags")
 	removedTorrents := 0
 	walker := func(path string, de fs.DirEntry, err error) error {
