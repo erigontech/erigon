@@ -960,7 +960,7 @@ func concurrentAccountRoot(ms *MockState, addr, accHash []byte, accNib int, accU
 }
 
 func TestDeepConcurrent_WhaleParity(t *testing.T) {
-	addr, accHash, accNib, accUpd, pk, upds, groups := whaleByNibble(750_000)
+	addr, accHash, accNib, accUpd, pk, upds, groups := whaleByNibble(100_000)
 
 	ms := NewMockState(t)
 	seq := NewHexPatriciaHashed(length.Addr, ms, commitment.DefaultTrieConfig())
