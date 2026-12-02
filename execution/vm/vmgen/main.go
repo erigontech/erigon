@@ -320,6 +320,10 @@ func callsOutOfLine(s ast.Node) (found bool) {
 			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && (slices.Contains(outOfLine, sel.Sel.Name) || sel.Sel.Name == "Set" && isMemory(sel.X)) {
 				found = true
 			}
+			// append may grow the slice through runtime.growslice.
+			if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "append" {
+				found = true
+			}
 		}
 		return !found
 	})

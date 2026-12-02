@@ -914,8 +914,10 @@ run:
 						for i := range int(op - LOG0) {
 							log.Topics[i] = callContext.Stack.pop().Bytes32()
 						}
+						callContext.gas, callContext.savedPC = gasLeft, pc
 
 						log.Data = append(log.Data, mem...)
+						gasLeft, pc = callContext.gas, callContext.savedPC
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						ibs.NotifyLog(log)
 						gasLeft, pc = callContext.gas, callContext.savedPC
