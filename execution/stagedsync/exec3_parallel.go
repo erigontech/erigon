@@ -272,6 +272,8 @@ func (pe *parallelExecutor) bindBlockChangesetForFold(blockNum uint64, blockHash
 // foldTx applies one published tx's versionMap view and indexes to sd.mem.
 // Finalize logs share the final virtual task's txNum. That task has already
 // handled the receipt cache, so finalize indexes logs without changing it.
+var probeNoReval = dbg.EnvBool("STUB_NO_REVAL", false)
+
 var probeStubApplyIdx = dbg.EnvBool("STUB_APL_IDX", false)
 
 func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *txResult) error {
@@ -2975,7 +2977,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		// too and a failure panics, proving the dirty-tracking is complete. If stale,
 		// un-commit and stop the sweep; the fixpoint loop re-executes it.
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
-			dirty := be.revalidate[tx]
+			dirty := be.revalidate[tx] && !probeNoReval
 			if dirty || dbg.AssertEnabled {
 				if !be.validateNow(txVersion.TxIndex) {
 					if !dirty {
