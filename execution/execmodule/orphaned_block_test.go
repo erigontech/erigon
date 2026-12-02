@@ -966,3 +966,82 @@ func TestARoundOnTheChainsBlockIsJudgedAgainstThatBlock(t *testing.T) {
 		})
 	}
 }
+
+// A pre-exec round is executing into the open block when the consensus layer moves to another parent: the state the
+// round writes to is dropped only once the round is done.
+func TestMovingToAnotherParentWaitsForARunningRound(t *testing.T) {
+	for name, move := range map[string]func(*orphanHarness, *builder.Parameters) error{
+		"assemble": func(h *orphanHarness, params *builder.Parameters) error {
+			_, err := h.m.ExecModule.AssembleBlock(h.ctx, params)
+			return err
+		},
+		"seal": func(h *orphanHarness, params *builder.Parameters) error {
+			_, err := h.m.ExecModule.SealBlock(h.ctx, params, false)
+			return err
+		},
+		"seal for a later slot": func(h *orphanHarness, params *builder.Parameters) error {
+			params.Timestamp += 2
+			_, err := h.m.ExecModule.SealBlock(h.ctx, params, false)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newOrphanHarness(t)
+			head, err := h.m.ExecModule.CurrentHeader(h.ctx)
+			require.NoError(t, err)
+			firstParams, firstIn := h.attrs(head, head.Time+2)
+			h.preExec(firstIn, 0)
+			first := h.seal(firstParams, 1)
+			h.adopt(first)
+			_, openIn := h.attrs(first, first.Time+2)
+			h.preExec(openIn, 1)
+
+			params, _ := h.attrs(head, head.Time+4)
+			if name == "seal for a later slot" {
+				params, _ = h.attrs(first, first.Time+2)
+			}
+			release := h.m.ExecModule.HoldRoundLockForTest()
+			done := make(chan error, 1)
+			go func() { done <- move(h, params) }()
+			time.Sleep(100 * time.Millisecond)
+			_, number, live := h.m.ExecModule.ActivePreExecForTest()
+			release()
+			require.NoError(t, <-done)
+			require.True(t, live && number == 2, "the open block's state outlives the round writing to it")
+		})
+	}
+}
+
+// This node's sealed block lost, its next block is open on the chain's block, and the slot moves on before it seals: the
+// block is opened again on the chain's block.
+func TestABlockReopenedForALaterSlotStaysOnTheChainsBlock(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+
+	ownParams, ownIn := a.attrs(head, head.Time+2)
+	a.preExec(ownIn, 0, 1)
+	a.adopt(a.seal(ownParams, 2))
+
+	theirs, theirsIn := b.attrs(head, head.Time+4)
+	b.preExec(theirsIn)
+	chosen := b.sealBlock(theirs, 0)
+	b.adopt(chosen.Header())
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{chosen})
+	require.NoError(t, err)
+	a.adoptBlock(chosen)
+
+	_, nextIn := a.attrs(chosen.Header(), chosen.Time()+2)
+	a.preExec(nextIn, 0, 1, 2)
+	later, _ := a.attrs(chosen.Header(), chosen.Time()+4)
+	sealed := a.sealBlock(later, 3)
+	require.Equal(t, chosen.Hash(), sealed.ParentHash())
+	_, err = insertBlocks(b.ctx, b.m.ExecModule, []*types.Block{sealed})
+	require.NoError(t, err)
+	vr, err := validateChain(b.ctx, b.m.ExecModule, sealed)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+}

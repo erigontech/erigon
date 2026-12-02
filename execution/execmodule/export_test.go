@@ -76,3 +76,9 @@ func (e *ExecModule) HoldRoundLockForTest() func() {
 	e.roundMu.Lock()
 	return e.roundMu.Unlock
 }
+
+// ActivePreExecForTest returns the open pre-executed block and whether its state is live.
+func (e *ExecModule) ActivePreExecForTest() (common.Hash, uint64, bool) {
+	hash, number, sd := e.preExec.Active()
+	return hash, number, sd != nil && sd.GetCommitmentContext() != nil
+}

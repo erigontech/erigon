@@ -661,9 +661,7 @@ func (e *ExecModule) reconcileForAssembleLocked(ctx context.Context, params *bui
 			return fmt.Errorf("reconcileForAssembleLocked: no parent header to open on")
 		}
 		in := e.flashInputsForChild(parent, params, params.Timestamp)
-		// This path already holds e.semaphore (it is the assemble/FCU side). The round domain is taken
-		// here, in that order — semaphore then roundMu — which is the ONLY place both are held. A round
-		// itself takes roundMu alone, so the order can never invert.
+		// The round domain is taken last: an outer operation may hold the semaphore here, and a round never waits for it.
 		e.roundMu.Lock()
 		_, _, vr, err := e.accumulateFlashblockLocked(ctx, in, body, len(body) > 0)
 		e.roundMu.Unlock()
@@ -681,19 +679,23 @@ func (e *ExecModule) reconcileForAssembleLocked(ctx context.Context, params *bui
 	// it empty. The dropped txs stay in the pool and re-feed later.
 	if forceEmpty {
 		if recorded {
+			e.roundMu.Lock()
 			e.abandonExtendingForkLocked()
+			e.roundMu.Unlock()
 		}
 		return openUnderParams(nil)
 	}
 
 	switch {
 	case !recorded:
-		if frontier := e.frontierHeader.Load(); frontier != nil && frontier.Hash() != params.ParentHash {
-			e.orphanOntoParentLocked(ctx, params.ParentHash)
-		}
+		e.roundMu.Lock()
+		e.frontierOntoParentLocked(ctx, params.ParentHash)
+		e.roundMu.Unlock()
 		return openUnderParams(nil)
 	case built.Parent != params.ParentHash:
+		e.roundMu.Lock()
 		e.orphanOntoParentLocked(ctx, params.ParentHash)
+		e.roundMu.Unlock()
 		return openUnderParams(nil)
 	case executionAttrsMatchParams(built, params):
 		// Only the WITHDRAWALS differ. Alone among the payload attributes they do not affect transaction
@@ -711,6 +713,7 @@ func (e *ExecModule) reconcileForAssembleLocked(ctx context.Context, params *bui
 		// Re-open under the CL's attributes and re-execute the body, which costs one block-start plus the
 		// txs so far. (This used to run only for an EMPTY block; a non-empty one was left alone, and then
 		// the seal rejected it every slot thereafter — the block could never be produced.)
+		e.roundMu.Lock()
 		body := e.flashBodyCopy()
 		var reqPbbr common.Hash
 		if params.ParentBeaconBlockRoot != nil {
@@ -722,6 +725,8 @@ func (e *ExecModule) reconcileForAssembleLocked(ctx context.Context, params *bui
 			"builtCoinbase", built.FeeRecipient, "reqCoinbase", params.SuggestedFeeRecipient,
 			"builtPbbr", built.ParentBeaconBlockRoot, "reqPbbr", reqPbbr)
 		e.abandonExtendingForkLocked()
+		e.frontierOntoParentLocked(ctx, params.ParentHash)
+		e.roundMu.Unlock()
 		return openUnderParams(body)
 	default:
 		return nil
@@ -886,6 +891,8 @@ func (e *ExecModule) PreconfirmedBody(sd *execctx.SharedDomains, number uint64) 
 // No in-progress block, or the CL still on the same parent ⇒ no-op. Caller (AssembleBlock)
 // holds e.semaphore; this is the exec-internal replacement for the driver's former AnchorFrontier callback.
 func (e *ExecModule) reanchorFrontierForBlockLocked(ctx context.Context, params *builder.Parameters) {
+	e.roundMu.Lock()
+	defer e.roundMu.Unlock()
 	// The CL building on a block BELOW the frontier passed over the blocks this node sealed above it.
 	if fr := e.frontierHeader.Load(); fr != nil && fr.Hash() != params.ParentHash {
 		if parent := e.headerByHashLocked(ctx, params.ParentHash); parent != nil && parent.Number.Uint64() < fr.Number.Uint64() {
@@ -924,6 +931,13 @@ func (e *ExecModule) orphanOntoParentLocked(ctx context.Context, parentHash comm
 		from = parent.Number.Uint64()
 	}
 	e.orphanAboveLocked(parent, from)
+}
+
+// frontierOntoParentLocked orphans onto parentHash when the frontier is another block.
+func (e *ExecModule) frontierOntoParentLocked(ctx context.Context, parentHash common.Hash) {
+	if frontier := e.frontierHeader.Load(); frontier != nil && frontier.Hash() != parentHash {
+		e.orphanOntoParentLocked(ctx, parentHash)
+	}
 }
 
 func (e *ExecModule) orphanFromLocked(parent *types.Header) {
