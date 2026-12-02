@@ -78,6 +78,35 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 	}
 }
 
+func TestGetAttesterDutiesRejectsEmptyIndices(t *testing.T) {
+	_, blocks, _, _, headState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = headState.Slot()
+	headEpoch := headState.Slot() / h.beaconChainCfg.SlotsPerEpoch
+
+	for _, tc := range []struct {
+		name      string
+		clockLead uint64
+		epochLead uint64
+	}{
+		{"within_seed_bound", 0, 0},
+		{"beyond_seed_bound", 2, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clockEpoch := headEpoch + tc.clockLead
+			setDutiesClockEpoch(h, clockEpoch)
+			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(headEpoch+tc.epochLead, 10)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`[]`))
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			h.mux.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 func TestGetAttesterDutiesUsesCurrentEpochAtCheckpointFloor(t *testing.T) {
 	db, _, _, _, anchor, h, _, manager, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
