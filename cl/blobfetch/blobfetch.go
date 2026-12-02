@@ -242,7 +242,9 @@ func getBeaconData(ctx context.Context, endpoint, path string, maxEntries int) (
 	var raw []byte
 	req.SetResponseHandler(func(r *http.Response) (err error) {
 		if r.StatusCode == http.StatusOK {
-			raw, err = io.ReadAll(io.LimitReader(RedactBody(r.Body), int64(maxEntries+1)*MaxSidecarJSONSize))
+			if raw, err = io.ReadAll(io.LimitReader(RedactBody(r.Body), int64(maxEntries+1)*MaxSidecarJSONSize)); err != nil {
+				err = fmt.Errorf("read response body: %w", err)
+			}
 		}
 		return err
 	})
@@ -442,6 +444,8 @@ func redactCause(err error) error {
 		return context.DeadlineExceeded
 	case errors.Is(err, http.ErrSchemeMismatch):
 		return http.ErrSchemeMismatch
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return io.ErrUnexpectedEOF
 	}
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 		return errors.New("TLS certificate verification failed")

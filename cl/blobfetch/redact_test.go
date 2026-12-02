@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -51,20 +52,31 @@ func echoServer(t *testing.T, respond func(requestLine string) string) string {
 func TestGetBeaconDataHidesKeyEchoedByServer(t *testing.T) {
 	defer func(wait time.Duration) { RetryWait = wait }(RetryWait)
 	RetryWait = time.Millisecond
-	responses := map[string]func(string) string{
-		"status line": func(line string) string { return line + "\r\n\r\n" },
-		"trailer": func(line string) string {
+	responses := map[string]struct {
+		respond func(string) string
+		want    string
+	}{
+		"status line": {func(line string) string { return line + "\r\n\r\n" }, "HTTP request failed"},
+		"trailer": {func(line string) string {
 			return "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + line + "\r\n\r\n"
-		},
+		}, "read response body: HTTP request failed"},
 	}
-	for name, respond := range responses {
+	for name, c := range responses {
 		t.Run(name, func(t *testing.T) {
-			_, err := getBeaconData(t.Context(), echoServer(t, respond)+"/?apikey="+secret, "eth/v1/beacon/blobs/0x00", 1)
-			require.Error(t, err)
-			require.NotContains(t, err.Error(), secret)
-			require.NotContains(t, err.Error(), "/eth/v1/beacon/blobs/0x00")
+			_, err := getBeaconData(t.Context(), echoServer(t, c.respond)+"/?apikey="+secret, "eth/v1/beacon/blobs/0x00", 1)
+			require.EqualError(t, err, c.want)
 		})
 	}
+}
+
+func TestGetBeaconDataKeepsTruncatedBodyCategory(t *testing.T) {
+	defer func(wait time.Duration) { RetryWait = wait }(RetryWait)
+	RetryWait = time.Millisecond
+	srv := echoServer(t, func(string) string { return "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\"" })
+
+	_, err := getBeaconData(t.Context(), srv, "blobs", 1)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.EqualError(t, err, "read response body: unexpected EOF")
 }
 
 func TestGetBeaconDataNamesTLSAndSchemeFailures(t *testing.T) {
