@@ -21,7 +21,7 @@ bash ~/fastloop/run.sh <SHA> <SHA> 'STUB_X=true'          # HEAD_ENV goes to the
 CPUS=0-15 PROCS=16 bash ~/fastloop/run.sh <BASE> <HEAD>   # when sender wait matters
 ```
 
-- Pass full 40-char SHAs (or branch names; they are fetched). Each SHA gets the bench files from `BENCH_REF`
+- Pass SHAs (a SHA missing in `~/fastloop/repo` must be full 40 chars) or branch names (fetched). Each SHA gets the bench files from `BENCH_REF`
   (default `alex/fastloop_test_39_dbg`) and the np-split timers when they cherry-pick (else `NO_TIMERS`: no stage columns,
   newPayload numbers are still valid). The runner file is taken from `BENCH_REF`, so bases older than 2026-11-25 may not build.
 - `BAL=off`: Osaka fixtures (`FIXTURES_OFF`, default `~/eest-bench-v0.0.9/.../for_osaka_at_0150M`), the BAL-off path.

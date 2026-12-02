@@ -7,7 +7,9 @@ BENCH_REF=${BENCH_REF:-alex/fastloop_test_39_dbg}
 TIMERS="9f75fc6e02 7400d1343f" TIMERS_OLD="b97c26bb02 ea24dca37d" # from alex/np_split_main1202_39_dbg, alex/np_split_cb_a8d1e0_39_dbg
 mkdir -p "$F/bin"
 [ -d "$R" ] || { git clone -q --shared "${ERIGON_CLONE:-$HOME/erigon}" "$R" && git -C "$R" remote add gh https://github.com/erigontech/erigon.git; }
-if [[ $1 =~ ^[0-9a-f]{40}$ ]] && git -C "$R" cat-file -e "$1^{commit}" 2>/dev/null; then S=$1; else git -C "$R" fetch -q gh "$1" >&2 && S=$(git -C "$R" rev-parse "FETCH_HEAD^{commit}"); fi
+S=
+[[ ! $1 =~ ^[0-9a-f]{7,40}$ ]] || S=$(git -C "$R" rev-parse -q --verify "$1^{commit}" || true)
+[ -n "$S" ] || { git -C "$R" fetch -q gh "$1" >&2 && S=$(git -C "$R" rev-parse "FETCH_HEAD^{commit}"); }
 git -C "$R" fetch -q gh "+$BENCH_REF:refs/fastloop/bench" alex/np_split_main1202_39_dbg alex/np_split_cb_a8d1e0_39_dbg >&2
 BS=$(git -C "$R" rev-parse --short=10 refs/fastloop/bench)
 B=$F/bin/${S:0:12}-$BS.test
