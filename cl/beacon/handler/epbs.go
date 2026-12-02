@@ -1747,7 +1747,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			return
 		}
 		if header == "" {
-			err = a.decodeExecutionPayloadBidSSZWithoutVersion(req, octets)
+			err = decodeExecutionPayloadBidSSZWithoutVersion(req, octets)
 		} else {
 			err = req.DecodeSSZStrict(octets, int(version))
 		}
@@ -1977,20 +1977,17 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 	return newBeaconResponse(storedBid).WithVersion(baseState.Version()), nil
 }
 
-// decodeExecutionPayloadBidSSZWithoutVersion takes the layout whose fork matches the decoded bid slot.
-func (a *ApiHandler) decodeExecutionPayloadBidSSZWithoutVersion(bid *cltypes.SignedExecutionPayloadBid, octets []byte) error {
+// decodeExecutionPayloadBidSSZWithoutVersion tries the Gloas layout, then the Heze layout.
+func decodeExecutionPayloadBidSSZWithoutVersion(bid *cltypes.SignedExecutionPayloadBid, octets []byte) error {
 	var firstErr error
 	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
 		err := bid.DecodeSSZStrict(octets, int(version))
-		if err == nil && a.beaconChainCfg.GetCurrentStateVersion(bid.Message.Slot/a.beaconChainCfg.SlotsPerEpoch) == version {
+		if err == nil {
 			return nil
 		}
 		if firstErr == nil {
 			firstErr = err
 		}
-	}
-	if firstErr == nil {
-		firstErr = errors.New("execution payload bid layout does not match the fork of its slot")
 	}
 	return firstErr
 }

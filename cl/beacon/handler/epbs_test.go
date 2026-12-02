@@ -4947,6 +4947,9 @@ func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
 	hezeBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(2*cfg.SlotsPerEpoch, 3, 1000)}
 	hezeBid.Message.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 	hezeBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
+	gloasLayoutAtHezeSlot := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(2*cfg.SlotsPerEpoch, 3, 1000)}
+	hezeLayoutAtGloasSlot := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
+	hezeLayoutAtGloasSlot.Message.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 
 	for name, tc := range map[string]struct {
 		bid      *cltypes.SignedExecutionPayloadBid
@@ -4954,7 +4957,11 @@ func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
 		legacy   bool
 		header   string
 		wantCode int
+		wantErr  string
 	}{
+		"LegacyGloasLayoutAtHezeSlot": {bid: gloasLayoutAtHezeSlot, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "inclusion_list_bits"},
+		"LegacyHezeLayoutAtGloasSlot": {bid: hezeLayoutAtGloasSlot, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "inclusion_list_bits"},
+		"LegacyFuluSlotSSZ":           {bid: fuluBid, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "not available before Gloas"},
 		"LegacyHezeSSZWithoutHeader":  {bid: hezeBid, ssz: true, legacy: true, wantCode: http.StatusOK},
 		"LegacyGloasSSZWithoutHeader": {bid: gloasBid, ssz: true, legacy: true, wantCode: http.StatusOK},
 		"LegacyHezeJSONWithoutHeader": {bid: hezeBid, legacy: true, wantCode: http.StatusOK},
@@ -4993,6 +5000,9 @@ func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
 			}
 
 			require.Equal(t, tc.wantCode, recorder.Code, recorder.Body.String())
+			if tc.wantErr != "" {
+				require.Contains(t, recorder.Body.String(), tc.wantErr)
+			}
 		})
 	}
 }
