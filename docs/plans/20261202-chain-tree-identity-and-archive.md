@@ -33,11 +33,50 @@ The path is verifiable rather than assigned: every element names a transaction
 anyone holding the parent's archive can look up, and each one is the parent's
 own record that the child exists.
 
-**Today's `scid.ForkRef` is coarser than this.** It carries
-`{SCID, AtBlock, ParentHash}` — block granularity. A roll-up is confirmed by a
-transaction, not by a block, and two roll-ups confirmed in one block would
-share an address. Moving `ForkRef` to name the transaction is the first
-concrete change this model asks for.
+`scid.ForkRef` now names that transaction — `AtTxNum` and `TxHash` alongside
+the block, which is kept for the parallel block tree (§1a). Two children
+confirmed in one block are different children and get different identities;
+an edge that names only a block still reads back, with the transaction absent
+rather than wrong.
+
+## 1a. A transaction number is only meaningful under a path
+
+Blocks are a view over transactions. Chains package transactions into blocks
+differently, so the block structure cannot join two chains — the transaction
+can. Erigon is already built this way: state lives in domain and history files
+addressed by **txNum** (a step is a fixed span of them), and block files are a
+separate index. Only block files need blocks at all.
+
+**A fork bends this, and the bend is the important part.** A roll-up's
+transactions are genuinely its own, anchored by the parent transaction that
+confirmed it. A fork instead *continues* its parent's numbering: the fork's
+transaction N and the canonical chain's transaction N can be different
+transactions carrying the same number. They agree on a **prefix** — everything
+up to the cut — and diverge after it.
+
+So a txNum is not a global coordinate. Its full address is
+**(chain path, txNum)**, and the path is a prefix of the numbering space:
+
+```
+tx0          + txNum 0..C     the shared history, stored once
+tx0.tx1      + txNum C..      one child's continuation
+tx0.tx2      + txNum C..      another child's, same numbers, different content
+```
+
+This is what the archive tree is: a trie keyed by chain path, where the shared
+prefix is stored once and every divergence adds a branch. It is also why the
+post-cut rule exists — a child listing pre-cut files is claiming bytes that
+belong to its parent's prefix, not to it.
+
+**Blocks get a parallel tree.** The transaction tree is the canonical one and
+every chain has it. A chain that also has blocks gets a second tree beside it,
+the same shape, carrying its block files and its block→transaction index. A
+chain whose block structure differs from its parent's has its own parallel
+tree and nothing has to reconcile the two; a chain with no blocks at all
+simply has no parallel tree, and nothing downstream notices. That is what
+lets `StepToBlock` disappear from the state path rather than be generalised:
+the translation belongs inside one chain's own block tree, not between
+chains.
 
 ## 2. Identity
 
@@ -125,15 +164,24 @@ Covered: `TestAttestation_MembershipChangeVoidsOutstandingOnes`,
 
 ## 6. What this leaves open
 
-1. **`ForkRef` at transaction granularity** (§1), and the dotted address
-   derived from it. This is the one that generalises forks to roll-ups.
-2. **Composing a manifest chain** (§4): a consumer holding a roll-up's
+1. **The dotted address itself** (§1): `ForkRef` now carries the confirming
+   transaction, but nothing yet derives or stores `tx0.tx1.tx2` from it, and
+   no file is addressed by path.
+2. **Classify state files by txNum, not by block** (§1a). `BuildCopyPlan` and
+   the post-cut validator translate a step to a block through `StepToBlock`,
+   and a step missing from that map is conservatively rejected as a straddle.
+   State files are already txNum-ranged: expressing the cut as a txNum removes
+   both the translation and that whole rejection class — and it is the only
+   form that can be expressed at all between chains whose block structures
+   differ. Block files move to the parallel block tree, where the translation
+   is a within-chain concern.
+3. **Composing a manifest chain** (§4): a consumer holding a roll-up's
    manifest walks to its parent's and so on to the root. The pieces exist
    (`ParentSection`, the post-cut rule, the cut join) and nothing yet walks
    them as a hierarchy.
-4. **A node's datadir carries one `chain.json`**, so it cannot resolve a
+5. **A node's datadir carries one `chain.json`**, so it cannot resolve a
    sibling's spec — which is what actually blocks repeated fork creation, not
    the Controller. See `TestTier2_SiblingForkIsUnresolvableFromThisDatadir`.
-5. **The fork-authority cascade** (`ForkAuthorityAccept`, `WalkForkAncestry`,
+6. **The fork-authority cascade** (`ForkAuthorityAccept`, `WalkForkAncestry`,
    `CapForkedFromPrefix`) predates this model and has no production caller.
    The grant chain replaces it; it should be removed rather than ported.

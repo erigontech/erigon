@@ -60,7 +60,19 @@ func ParseDID(did string) (string, bool) {
 // with its parent, so their catalogues overlap; distinct identifiers are what
 // stop one being presented as the other.
 type ForkRef struct {
-	SCID       string
+	SCID string
+
+	// AtTxNum and TxHash name the parent transaction this child was
+	// confirmed in. A block is a view over transactions and chains package
+	// them differently, so the transaction is what survives the difference
+	// and joins two chains whose block structures have nothing in common.
+	// Two children confirmed in one block are different children.
+	AtTxNum uint64
+	TxHash  common.Hash
+
+	// AtBlock and ParentHash are that transaction's block in the parent.
+	// They place block files, which are the only files blocks are needed
+	// for — state is addressed by transaction throughout.
 	AtBlock    uint64
 	ParentHash common.Hash
 }
@@ -195,7 +207,14 @@ func ChainRefOf(doc map[string]any) ChainRef {
 		atHex, _ := from["atBlock"].(string)
 		at, _ := hexutil.DecodeUint64(atHex)
 		ph, _ := from["parentHash"].(string)
-		ref.ForkedFrom = &ForkRef{SCID: parentSCID, AtBlock: at, ParentHash: common.HexToHash(ph)}
+		edge := &ForkRef{SCID: parentSCID, AtBlock: at, ParentHash: common.HexToHash(ph)}
+		if txHex, ok := from["atTxNum"].(string); ok {
+			edge.AtTxNum, _ = hexutil.DecodeUint64(txHex)
+		}
+		if th, ok := from["txHash"].(string); ok {
+			edge.TxHash = common.HexToHash(th)
+		}
+		ref.ForkedFrom = edge
 	}
 	return ref
 }
@@ -206,11 +225,19 @@ func genesisDoc(p GenesisParams, id string) map[string]any {
 		"genesisHash": p.Chain.GenesisHash.Hex(),
 	}
 	if f := p.Chain.ForkedFrom; f != nil {
-		chain["forkedFrom"] = map[string]any{
+		from := map[string]any{
 			"scid":       f.SCID,
 			"atBlock":    hexutil.EncodeUint64(f.AtBlock),
 			"parentHash": f.ParentHash.Hex(),
 		}
+		// Absent rather than zero when a child names only a block: a
+		// document that records no transaction must not read back as one
+		// confirmed in transaction zero.
+		if f.AtTxNum != 0 || f.TxHash != (common.Hash{}) {
+			from["atTxNum"] = hexutil.EncodeUint64(f.AtTxNum)
+			from["txHash"] = f.TxHash.Hex()
+		}
+		chain["forkedFrom"] = from
 	}
 	return map[string]any{
 		"versionId":   id,
