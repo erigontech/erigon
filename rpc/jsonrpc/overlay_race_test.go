@@ -1287,6 +1287,28 @@ func TestSimulateV1RejectsBlockAheadOfExecution(t *testing.T) {
 	require.ErrorContains(t, err, "not executed")
 }
 
+func TestCallMethodsRejectBlockAheadOfExecution(t *testing.T) {
+	m, aheadHash := newBlockAheadOfExecutionTester(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	args := ethapi.CallArgs{From: &m.Address, To: &m.Address}
+
+	for name, selector := range map[string]rpc.BlockNumberOrHash{
+		"hash":   rpc.BlockNumberOrHashWithHash(aheadHash, false),
+		"latest": rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := api.Call(m.Ctx, args, &selector, nil, nil)
+			require.ErrorContains(t, err, "not executed")
+
+			_, err = api.EstimateGas(m.Ctx, &args, &selector, nil, nil)
+			require.ErrorContains(t, err, "not executed")
+
+			_, err = api.CreateAccessList(m.Ctx, args, &selector, nil, nil)
+			require.ErrorContains(t, err, "not executed")
+		})
+	}
+}
+
 func TestEthWitnessMethodsRejectBlockAheadOfExecution(t *testing.T) {
 	m, aheadHash := newBlockAheadOfExecutionTester(t)
 	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
@@ -2889,4 +2911,23 @@ func TestGetModifiedAccountsByHash_NonCanonicalErrors(t *testing.T) {
 	forkEnd := writeForkHeader(t, m.Ctx, m, 2)
 	_, err = api.GetModifiedAccountsByHash(m.Ctx, c.Blocks[0].Hash(), &forkEnd)
 	require.ErrorContains(t, err, "not currently canonical")
+}
+
+func TestAccountAtRejectsNonCanonicalHash(t *testing.T) {
+	m := execmoduletester.New(t)
+	c := insertOverlayRaceChain(t, m)
+	header := &types.Header{
+		ParentHash: c.TopBlock.Hash(),
+		Number:     *uint256.NewInt(uint64(overlayRaceChainSize) + 1),
+		Difficulty: *uint256.NewInt(0),
+		Time:       c.TopBlock.Time() + 10,
+		GasLimit:   30_000_000,
+	}
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.WriteHeader(tx, header) }))
+	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+
+	_, err := api.AccountAt(m.Ctx, header.Hash(), 0, m.Address)
+	require.EqualError(t, err, "block hash is not canonical")
+	var coded rpc.Error
+	require.NotErrorAs(t, err, &coded, "the error must keep the default JSON-RPC code")
 }

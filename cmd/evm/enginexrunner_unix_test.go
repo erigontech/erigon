@@ -19,13 +19,17 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -41,10 +45,49 @@ func TestLoadEngineXGroupsReadsAPipeOnce(t *testing.T) {
 	groups, total, err := loadEngineXGroups(fifo, regexp.MustCompile(""))
 	require.NoError(t, err)
 	require.Equal(t, 1, total)
+	require.NotEmpty(t, groups)
 	require.NoError(t, dir.RemoveFile(fifo))
 	for _, tests := range groups {
 		def, err := tests[0].definition()
 		require.NoError(t, err)
 		require.Equal(t, common.HexToHash("0x0a"), *def.LastBlockHash)
+	}
+}
+
+// A piped input is a file, not a directory: collectFiles returns it as given. On Linux its
+// /proc/self/fd link points at "pipe:[N]", which filepath.EvalSymlinks can not resolve.
+func TestCollectFilesKeepsAPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	defer r.Close()
+	defer w.Close()
+	path := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	if _, err := os.Stat("/proc/self/fd"); err == nil {
+		path = fmt.Sprintf("/proc/self/fd/%d", r.Fd())
+	}
+	files, err := collectFiles(path)
+	require.NoError(t, err)
+	require.Equal(t, []string{path}, files)
+}
+
+// Opening a FIFO waits for a writer, and a writer serves one open only.
+func TestCollectArgFilesDoesNotOpenFIFO(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "fixtures.json")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	done := make(chan []string, 1)
+	cmd := &cli.Command{Action: func(_ context.Context, cmd *cli.Command) error {
+		files, err := collectArgFiles(cmd, testFilter{})
+		done <- files
+		return err
+	}}
+	go func() { _ = cmd.Run(t.Context(), []string{"evm", fifo}) }()
+	select {
+	case files := <-done:
+		require.Equal(t, []string{fifo}, files)
+	case <-time.After(5 * time.Second):
+		if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+		t.Fatal("collectArgFiles opened the FIFO")
 	}
 }

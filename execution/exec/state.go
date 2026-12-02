@@ -41,10 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
-	"github.com/erigontech/erigon/node/shards"
 )
-
-var noop = state.NewNoopWriter()
 
 type WorkerMetrics struct {
 	Active              activeCount
@@ -110,7 +107,6 @@ type WorkerContext struct {
 	background  bool
 	blockReader dbservices.FullBlockReader
 	rs          *state.StateV3Buffered
-	stateWriter state.StateWriter
 	stateReader state.StateReader
 	historyMode bool // if true - stateReader is HistoryReaderV3, otherwise it's state reader
 	// prevBlockReg, when non-nil, keeps the IBS reading its committed base through a
@@ -160,7 +156,6 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		chainDb: chainDb,
 
 		logger: logger,
-		ctx:    ctx,
 
 		background:  background,
 		blockReader: blockReader,
@@ -177,11 +172,43 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		collectorAcc: kvmetrics.NewDomainMetrics(),
 	}
 	w.ibs = state.New(w.stateReader)
-	w.stopCancel = context.AfterFunc(ctx, w.evm.Cancel)
+	w.watchCtx(ctx)
 	return w
 }
 
-func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.TemporalTx, stateReader state.StateReader, stateWriter state.StateWriter, accumulator *shards.Accumulator) error {
+func (rw *WorkerContext) watchCtx(ctx context.Context) {
+	rw.ctx = ctx
+	// Bound to this run's EVM: Park replaces it, so a late cancel cannot reach the next run.
+	rw.stopCancel = context.AfterFunc(ctx, rw.evm.Cancel)
+}
+
+// Rebind prepares a parked worker for an executor run under ctx.
+func (rw *WorkerContext) Rebind(ctx context.Context, metrics *WorkerMetrics) {
+	rw.lock.Lock()
+	defer rw.lock.Unlock()
+	rw.metrics = metrics
+	rw.watchCtx(ctx)
+}
+
+// Park drops what an executor run bound to the worker; the IntraBlockState
+// keeps its capacity for the next run.
+func (rw *WorkerContext) Park() {
+	rw.lock.Lock()
+	defer rw.lock.Unlock()
+	if rw.stopCancel != nil {
+		rw.stopCancel()
+		rw.stopCancel = nil
+	}
+	_ = rw.bindTx(nil)
+	rw.flushCollector()
+	rw.ibs.ResetReader(nil)
+	// A new worker's EVM: no tracer, contexts or call-output buffers of the run.
+	rw.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, rw.chainConfig, vm.Config{})
+	rw.rs, rw.stateReader, rw.historyMode, rw.prevBlockReg, rw.chain = nil, nil, false, nil, nil
+	rw.ctx, rw.metrics = nil, nil
+}
+
+func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.TemporalTx, stateReader state.StateReader) error {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 
@@ -195,12 +222,6 @@ func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.Tempor
 		rw.SetReader(state.NewReaderV3(nil))
 	}
 
-	if stateWriter != nil {
-		rw.stateWriter = stateWriter
-	} else {
-		rw.stateWriter = state.NewWriter(nil, accumulator, 0)
-	}
-
 	return rw.bindTx(chainTx)
 }
 
@@ -209,9 +230,16 @@ func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.Tempor
 func (rw *WorkerContext) Close() {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
-	rw.stopCancel()
+	if rw.stopCancel != nil {
+		rw.stopCancel()
+		rw.stopCancel = nil
+	}
 	rw.ibs.Close()
 	_ = rw.bindTx(nil)
+	rw.flushCollector()
+}
+
+func (rw *WorkerContext) flushCollector() {
 	if dbg.KVReadLevelledMetrics && rw.rs != nil {
 		if c := rw.rs.Domains().Collector(); c != nil {
 			c.Send(kvmetrics.SourceExec, rw.collectorAcc)
@@ -238,15 +266,11 @@ func (rw *WorkerContext) resetTxNum(txNum uint64) {
 	if resettable, ok := rw.stateReader.(resettable); ok {
 		resettable.SetTxNum(txNum)
 	}
-
-	if resettable, ok := rw.stateWriter.(resettable); ok {
-		resettable.SetTxNum(txNum)
-	}
 }
 
-// bindTx points this worker's reader, writer, and chain reader at chainTx,
+// bindTx points this worker's reader and chain reader at chainTx,
 // overlay-wrapped so block metadata staged in the SharedDomains BlockOverlay is
-// visible. A nil tx detaches (teardown); readers/writer keep their type and are
+// visible. A nil tx detaches (teardown); the reader keeps its type and is
 // re-pointed on the next bind.
 func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 	if chainTx == nil {
@@ -274,16 +298,6 @@ func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 		if rw.stateReader != nil {
 			return fmt.Errorf("can't set tx for reader: %T", rw.stateReader)
 		}
-	}
-
-	// Writers that implement neither (NoopWriter) need no tx — not an error.
-	type withPutter interface{ SetPutDel(kv.TemporalPutDel) }
-	type withTx interface{ SetTx(kv.TemporalTx) }
-	switch typedWriter := rw.stateWriter.(type) {
-	case withPutter:
-		typedWriter.SetPutDel(rw.rs.Domains().AsPutDel(chainTx))
-	case withTx:
-		typedWriter.SetTx(chainTx)
 	}
 
 	rw.chain = consensuschain.NewReader(rw.chainConfig, chainTx, rw.blockReader, rw.logger)
@@ -358,11 +372,10 @@ func (rw *WorkerContext) SetReader(reader state.StateReader) {
 	case historic:
 		typedReader.SetTx(rw.chainTx)
 	}
-	rw.ibs.Close()
 	if rw.prevBlockReg != nil {
-		rw.ibs = state.New(state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg))
+		rw.ibs.ResetReader(state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg))
 	} else {
-		rw.ibs = state.New(rw.stateReader)
+		rw.ibs.ResetReader(rw.stateReader)
 	}
 
 	switch reader.(type) {
@@ -382,8 +395,7 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 	rw.prevBlockReg = reg
-	rw.ibs.Close()
-	rw.ibs = state.New(state.NewPrevBlockReader(rw.stateReader, reg))
+	rw.ibs.ResetReader(state.NewPrevBlockReader(rw.stateReader, reg))
 }
 
 func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
@@ -420,6 +432,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 		return &TxResult{
 			Task: txTask,
 			Err:  err,
+			Dep:  state.UnknownDep,
 		}
 	}
 	// Task reset may clear EVM cancellation, so check the worker context afterward.
@@ -431,7 +444,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 		rw.installWorkerGetHash(txTask)
 	}
 
-	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, rw.ibs, rw.stateWriter, rw.chainConfig, rw.chain, rw.dirs, true)
+	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, rw.ibs, rw.chainConfig, rw.chain, rw.dirs, true)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
 		return &TxResult{Task: txTask, Err: err, Operational: true}
@@ -447,49 +460,4 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	}
 
 	return result
-}
-
-func NewWorkersPool(ctx context.Context, accumulator *shards.Accumulator, background bool, chainDb kv.TemporalRoDB,
-	rs *state.StateV3Buffered, stateReader state.StateReader, stateWriter state.StateWriter, blockReader dbservices.FullBlockReader, chainConfig *chain.Config, genesis *types.Genesis,
-	engine rules.Engine, workerCount int, metrics *WorkerMetrics, dirs datadir.Dirs, logger log.Logger,
-) (reconWorkers []*WorkerContext, applyWorker *WorkerContext, clear func(), err error) {
-	reconWorkers = make([]*WorkerContext, workerCount)
-
-	// Worker contexts are driven per-task by the dispatcher (goroutine-per-task,
-	// joined via pe.runWG on shutdown), so the pool owns no goroutines of its own.
-	gctx := ctx
-
-	// Assigned before the fallible ResetState loop so every early return hands
-	// back a callable closure — the teardown path invokes it unconditionally.
-	var clearDone bool
-	clear = func() {
-		if clearDone {
-			return
-		}
-		clearDone = true
-		for _, w := range reconWorkers {
-			if w != nil {
-				w.Close()
-			}
-		}
-	}
-
-	for i := range workerCount {
-		reconWorkers[i] = NewWorkerContext(gctx, background, metrics, chainDb, blockReader, chainConfig, genesis, engine, dirs, logger)
-
-		if rs != nil {
-			reader := stateReader
-
-			if reader == nil {
-				reader = state.NewReaderV3(rs.Domains().AsGetterMetered(nil, reconWorkers[i].readMetrics))
-			}
-
-			if err = reconWorkers[i].ResetState(rs, nil, reader, stateWriter, accumulator); err != nil {
-				return
-			}
-		}
-	}
-	applyWorker = NewWorkerContext(ctx, false, nil, chainDb, blockReader, chainConfig, genesis, engine, dirs, logger)
-
-	return reconWorkers, applyWorker, clear, err
 }
