@@ -18,6 +18,7 @@ package harness
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/node/components/downloader"
 	"github.com/erigontech/erigon/node/components/manifest_exchange"
 	sentrycomp "github.com/erigontech/erigon/node/components/sentry"
+	"github.com/erigontech/erigon/node/components/snapshotauth"
 	storagecomp "github.com/erigontech/erigon/node/components/storage"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
@@ -108,6 +110,8 @@ type P2PNode struct {
 	storageProvider *storagecomp.Provider
 
 	logger    log.Logger
+	privKey   *ecdsa.PrivateKey
+	identity  *snapshotauth.NodeIdentity
 	mode      storageMode
 	closeOnce sync.Once
 }
@@ -510,7 +514,29 @@ func NewP2PNodeAt(t *testing.T, baseDir string, logger log.Logger) *P2PNode {
 	return newP2PNodeAt(t, baseDir, logger, storageModeMock)
 }
 
+// NewP2PNodeWithTrust builds a node whose manifest gate verifies every peer
+// against the given roots, the way a production node does. SetTrust has to
+// precede BindBus, so it cannot be done to a node that already exists.
+//
+// Scenarios that do not ask for trust keep an inert gate, which is what they
+// have always had.
+func NewP2PNodeWithTrust(t *testing.T, logger log.Logger, trust *manifest_exchange.TrustConfig) *P2PNode {
+	t.Helper()
+	return newP2PNodeAtWithTrust(t, t.TempDir(), logger, storageModeMock, trust)
+}
+
+// NewP2PNodeWithRealStorageAndTrust is the consumer side of a trust-gated
+// publisher-to-consumer scenario: production storage behind a real gate.
+func NewP2PNodeWithRealStorageAndTrust(t *testing.T, logger log.Logger, trust *manifest_exchange.TrustConfig) *P2PNode {
+	t.Helper()
+	return newP2PNodeAtWithTrust(t, t.TempDir(), logger, storageModeInventory, trust)
+}
+
 func newP2PNodeAt(t *testing.T, baseDir string, logger log.Logger, mode storageMode) *P2PNode {
+	return newP2PNodeAtWithTrust(t, baseDir, logger, mode, nil)
+}
+
+func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode storageMode, trust *manifest_exchange.TrustConfig) *P2PNode {
 	t.Helper()
 	if logger == nil {
 		logger = log.New()
@@ -682,6 +708,14 @@ func newP2PNodeAt(t *testing.T, baseDir string, logger log.Logger, mode storageM
 	// Wire the rest of the stack.
 	require.NoError(t, dlProvider.BindBus(ctx, bus))
 	mx := &manifest_exchange.Provider{}
+	if trust != nil {
+		// The gate fetches sidecars over the same route the manifest travels,
+		// so the node's own provider is the fetcher.
+		if trust.Fetcher == nil {
+			trust.Fetcher = dlProvider
+		}
+		require.NoError(t, mx.SetTrust(trust))
+	}
 	require.NoError(t, mx.BindBus(ctx, bus, dlProvider, logger))
 	// The Provider already started its own orchestrator inside Initialize.
 	if mode != storageModeProvider {
@@ -697,6 +731,7 @@ func newP2PNodeAt(t *testing.T, baseDir string, logger log.Logger, mode storageM
 		Downloader:        dlProvider,
 		Sentry:            sp,
 		Mx:                mx,
+		privKey:           privKey,
 		Orch:              orch,
 		Dirs:              dirs,
 		dCore:             d,
