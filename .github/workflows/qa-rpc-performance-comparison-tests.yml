@@ -708,7 +708,17 @@ jobs:
         if: env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBlockReceipts_gen')
         continue-on-error: true
         timeout-minutes: 20
-        run: bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockReceipts stress_test_eth_getBlockReceipts_gen_latest 100:20,1000:20 eth_getBlockReceipts_gen
+        run: |
+          # Study: CPU profiles of Erigon during the pattern
+          if [ "$CLIENT" == "erigon" ]; then
+            mkdir -p "${{ github.workspace }}/build/bin/pprof"
+            ( for i in $(seq -w 1 12); do curl -s -o "${{ github.workspace }}/build/bin/pprof/rcpt_$i.pprof" "http://localhost:6060/debug/pprof/profile?seconds=20" || break; done ) &
+            PROF_PID=$!
+          fi
+          bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockReceipts stress_test_eth_getBlockReceipts_gen_latest 100:20,1000:20 eth_getBlockReceipts_gen
+          status=$?
+          if [ -n "$PROF_PID" ]; then kill "$PROF_PID" 2>/dev/null || true; wait "$PROF_PID" 2>/dev/null || true; fi
+          exit $status
 
       - name: Sync clients before eth_getBlockByNumber_gen
         if: needs.setup.outputs.coordinated == 'true' && env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBlockByNumber_gen')
