@@ -152,7 +152,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if a.forkchoiceStore.LowestAvailableSlot() <= slot {
 		// non-finality case
 		var resp []*committeeResponse
-		var matched, unpublished bool
+		var matched bool
 		err = a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, headSlot uint64) error {
 			if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) {
 				matched = true
@@ -164,15 +164,19 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 		if err != nil && !errors.Is(err, synced_data.ErrNotSynced) {
 			return nil, err
 		}
-		unpublished = err != nil
 		headErr := err
 		if !matched {
 			s, err := a.forkchoiceStateAtBlockSlot(blockId, blockRoot, slot)
 			if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
 				return nil, err
 			}
+			if s == nil && canonicalRoot == blockRoot {
+				if s, err = a.stateReader.ReadHistoricalState(ctx, tx, slot); err != nil {
+					return nil, err
+				}
+			}
 			if s == nil {
-				if unpublished {
+				if headErr != nil {
 					return nil, headErr
 				}
 				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))

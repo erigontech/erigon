@@ -30,6 +30,7 @@ import (
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
@@ -195,6 +196,53 @@ func TestGetCommitteesHeadCacheAvoidsForkChoiceStateLookup(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	require.Equal(t, want, body.Data)
 	require.Zero(t, calls, "the head state must be served from the head view without a fork-choice state lookup")
+}
+
+func TestGetCommitteesCanonicalStateMissingFromForkChoice(t *testing.T) {
+	_, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1-int(h.beaconChainCfg.SlotsPerEpoch)].Block.Slot
+	stateID := strconv.FormatUint(slot, 10)
+	epoch := slot / h.beaconChainCfg.SlotsPerEpoch
+	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{}
+
+	lowestAvailable := uint64(0)
+	fcu.LowestAvailableSlotVal = &lowestAvailable
+	recent := requireCommitteeStatus(t, h, stateID, epoch, http.StatusOK)
+
+	lowestAvailable = slot + 1
+	archive := requireCommitteeStatus(t, h, stateID, epoch, http.StatusOK)
+
+	var recentBody, archiveBody struct {
+		Data []committeeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recent.Body.Bytes(), &recentBody))
+	require.NoError(t, json.Unmarshal(archive.Body.Bytes(), &archiveBody))
+	require.NotEmpty(t, archiveBody.Data)
+	require.Equal(t, archiveBody.Data, recentBody.Data)
+}
+
+func TestGetCommitteesHeadViewMatchesStateIDKind(t *testing.T) {
+	_, _, _, _, head, h, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
+	blockSlot := head.Slot()
+	blockEpoch := blockSlot / slotsPerEpoch
+	root := syncedData.HeadRoot()
+
+	atBlock, err := head.Copy()
+	require.NoError(t, err)
+	stateRoot, err := atBlock.HashSSZ()
+	require.NoError(t, err)
+	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{root: atBlock}
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: blockEpoch, Root: root}
+	lowestAvailable := uint64(0)
+	fcu.LowestAvailableSlotVal = &lowestAvailable
+	require.NoError(t, head.SetSlot(blockSlot+2*slotsPerEpoch))
+	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(head, root))
+
+	requireCommitteeStatus(t, h, "head", blockEpoch+3, http.StatusOK)
+	requireCommitteeStatus(t, h, "finalized", blockEpoch+3, http.StatusOK)
+	requireCommitteeStatus(t, h, strconv.FormatUint(blockSlot, 10), blockEpoch+3, http.StatusBadRequest)
+	requireCommitteeStatus(t, h, common.Hash(stateRoot).Hex(), blockEpoch+3, http.StatusBadRequest)
 }
 
 func committeesOf(t *testing.T, s *state.CachingBeaconState, epoch, slotsPerEpoch uint64) []committeeResponse {
