@@ -8,6 +8,8 @@ import (
 	"math"
 	"time"
 
+	"github.com/erigontech/mdbx-go/mdbx"
+
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
@@ -188,6 +190,100 @@ type StartPos struct {
 	StartVal []byte
 }
 
+// nativeDupsPruner and nativeKeysPruner are cursors that run a prune loop in
+// native code. One call handles many keys, where the Go loops cost several cgo
+// calls per key. A native loop cannot sleep between keys, so a throttled prune
+// takes the Go loops.
+type nativeDupsPruner interface {
+	PruneDups(invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error)
+	Current() ([]byte, []byte, error)
+}
+
+type nativeKeysPruner interface {
+	PruneKeysBelow(hi, maxKeys uint64) (deleted uint64, done bool, err error)
+	Current() ([]byte, []byte, error)
+}
+
+// nativePruneBatch is the number of keys per native call. It bounds the time
+// between two cancellation checks.
+const nativePruneBatch = 4096
+
+// valueNum tells how the values of a table carry the number that decides
+// pruning: they start with a big-endian uint64, bit-inverted when invert is
+// set. The txNum of a value is that number times scale.
+type valueNum struct {
+	invert bool
+	scale  uint64
+}
+
+// valueNumOf describes what the txNumGetter of TableScanningPrune reads from a
+// value. It returns nil when a native loop cannot do the same: the mode keeps
+// the number in the key or not at the start of the value, or the step size is 0.
+func valueNumOf(mode StorageMode, stepSize uint64) *valueNum {
+	switch mode {
+	case PrefixValStorageMode, DefaultStorageMode:
+		return &valueNum{scale: 1}
+	case StepValueStorageMode:
+		if stepSize == 0 {
+			return nil
+		}
+		return &valueNum{invert: true, scale: stepSize}
+	default:
+		return nil
+	}
+}
+
+func ceilDiv(a, b uint64) uint64 {
+	if a == 0 {
+		return 0
+	}
+	return (a-1)/b + 1
+}
+
+// pruneKeysNative deletes the keys below txTo, starting at the key the cursor
+// rests on. It returns the key to resume from when ctx stops it, and nil when
+// it finished.
+func pruneKeysNative(ctx context.Context, cursor nativeKeysPruner, txTo uint64, stat *Stat) ([]byte, error) {
+	for ctx.Err() == nil {
+		deleted, done, err := cursor.PruneKeysBelow(txTo, nativePruneBatch)
+		if err != nil {
+			return nil, err
+		}
+		stat.PruneCountTx += deleted
+		if done {
+			return nil, nil
+		}
+	}
+	k, _, err := cursor.Current()
+	return bytes.Clone(k), err
+}
+
+// pruneDupsNative deletes the values in [txFrom, txTo), starting at the key the
+// cursor rests on. It returns the key to resume from when ctx stops it, and nil
+// when it finished.
+func pruneDupsNative(ctx context.Context, cursor nativeDupsPruner, num valueNum, txFrom, txTo uint64, stat *Stat, logProgress func()) ([]byte, error) {
+	lo, hi := ceilDiv(txFrom, num.scale), ceilDiv(txTo, num.scale)
+	for ctx.Err() == nil {
+		r, err := cursor.PruneDups(num.invert, lo, hi, nativePruneBatch)
+		if err != nil {
+			return nil, err
+		}
+		stat.ScanCountKeys += r.ScannedKeys
+		stat.PruneCountValues += r.DeletedVals
+		stat.DupsDeleted += r.DeletedDups
+		if r.DeletedVals > 0 {
+			stat.MinTxNum = min(stat.MinTxNum, r.MinNum*num.scale)
+			stat.MaxTxNum = max(stat.MaxTxNum, r.MaxNum*num.scale)
+		}
+		if r.Done {
+			return nil, nil
+		}
+		logProgress()
+	}
+	k, _, err := cursor.Current()
+	return bytes.Clone(k), err
+}
+
 func TableScanningPrune(
 	ctx context.Context,
 	name, filenameBase string,
@@ -232,7 +328,23 @@ func TableScanningPrune(
 		}
 	}
 
-	if prevStat.KeyProgress != Done {
+	nativeKeys, isNative := keysCursor.(nativeKeysPruner)
+	switch {
+	case prevStat.KeyProgress == Done:
+	case isNative && throttling == nil && keyCursorPosition.StartKey != nil:
+		if err != nil {
+			return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
+		}
+		resumeKey, err := pruneKeysNative(ctx, nativeKeys, txTo, stat)
+		if err != nil {
+			return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
+		}
+		if resumeKey != nil {
+			stat.LastPrunedKey = resumeKey
+			stat.KeyProgress = InProgress
+			return stat, nil
+		}
+	default:
 		txnb := bytes.Clone(keyCursorPosition.StartKey)
 		// This deletion iterator goes last to preserve invariant: if some `txNum=N` pruned - it's pruned Fully
 		for ; txnb != nil; txnb, _, err = keysCursor.NextNoDup() {
@@ -290,7 +402,7 @@ func TableScanningPrune(
 		}
 	}
 
-	lastVal, err := tableScanningPrune(ctx, stat, filenameBase, txFrom, txTo, txNumGetter, valDelCursor, keysCursor, throttling, logEvery, logger, prevStat.ValueProgress, prevStat.LastPrunedValue)
+	lastVal, err := tableScanningPrune(ctx, stat, filenameBase, txFrom, txTo, txNumGetter, valueNumOf(mode, stepSize), valDelCursor, keysCursor, throttling, logEvery, logger, prevStat.ValueProgress, prevStat.LastPrunedValue)
 	if err != nil {
 		return nil, err
 	}
@@ -312,6 +424,7 @@ func tableScanningPrune(
 	filenameBase string,
 	txFrom, txTo uint64,
 	txNumGetter func(key, val []byte) uint64,
+	valNum *valueNum,
 	valDelCursor kv.PseudoDupSortRwCursor,
 	keysCursor kv.RwCursorDupSort,
 	throttling *time.Duration,
@@ -332,6 +445,27 @@ func tableScanningPrune(
 	if err != nil {
 		return nil, fmt.Errorf("cursor position %s: %w", filenameBase, err)
 	}
+	logProgress := func() {
+		select {
+		case <-logEvery.C:
+			args := []any{"name", filenameBase, "scanned keys", stat.ScanCountKeys, "pruned values", stat.PruneCountValues}
+			if keysCursor != nil {
+				args = append(args, "pruned tx", stat.PruneCountTx)
+			}
+			args = append(args, "val status", stat.ValueProgress.String())
+			logger.Info("[snapshots] prune index", args...)
+		default:
+		}
+	}
+
+	if native, ok := valDelCursor.(nativeDupsPruner); ok && valNum != nil && throttling == nil && val != nil {
+		resumeKey, err := pruneDupsNative(ctx, native, *valNum, txFrom, txTo, stat, logProgress)
+		if err != nil {
+			return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
+		}
+		return resumeKey, nil
+	}
+
 	var polls int
 	var walkKey []byte
 	for ; val != nil; val, txNumBytes, err = valDelCursor.NextNoDup() {
@@ -445,16 +579,7 @@ func tableScanningPrune(
 
 		polls++
 		if polls%logPollEvery == 0 {
-			select {
-			case <-logEvery.C:
-				args := []any{"name", filenameBase, "scanned keys", stat.ScanCountKeys, "pruned values", stat.PruneCountValues}
-				if keysCursor != nil {
-					args = append(args, "pruned tx", stat.PruneCountTx)
-				}
-				args = append(args, "val status", stat.ValueProgress.String())
-				logger.Info("[snapshots] prune index", args...)
-			default:
-			}
+			logProgress()
 		}
 	}
 

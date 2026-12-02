@@ -1954,6 +1954,24 @@ type MdbxDupSortCursor struct {
 	*MdbxCursor
 }
 
+// PruneDups and PruneKeysBelow run a whole prune loop in one cgo call.
+// See mdbx.Cursor.PruneDups and mdbx.Cursor.PruneKeysBelow.
+func (c *MdbxDupSortCursor) PruneDups(invert bool, lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error) {
+	r, err := c.c.PruneDups(invert, lo, hi, maxKeys)
+	if err != nil {
+		return r, fmt.Errorf("in PruneDups, table=%s: %w", c.bucketName, err)
+	}
+	return r, nil
+}
+
+func (c *MdbxDupSortCursor) PruneKeysBelow(hi, maxKeys uint64) (deleted uint64, done bool, err error) {
+	deleted, done, err = c.c.PruneKeysBelow(hi, maxKeys)
+	if err != nil {
+		return deleted, done, fmt.Errorf("in PruneKeysBelow, table=%s: %w", c.bucketName, err)
+	}
+	return deleted, done, nil
+}
+
 // DeleteExact - does delete
 func (c *MdbxDupSortCursor) DeleteExact(k1, k2 []byte) error {
 	_, _, err := c.c.Get(k1, k2, mdbx.GetBoth)
