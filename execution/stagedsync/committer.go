@@ -66,7 +66,7 @@ var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 var stubSkipCommit = dbg.EnvBool("STUB_SKIP_COMMIT", false)
 
 // stubBALNoPrefetch is a bound probe: BAL blocks queue no branch prefetch.
-var stubBALNoPrefetch = dbg.EnvBool("STUB_BAL_NOPREFETCH", false)
+var stubBALNoPrefetch = dbg.EnvBool("STUB_BAL_NOPREFETCH", true)
 
 // commitmentIntraBlockTxs > 0 enables mid-block commitment checkpoints every N
 // txs for non-BAL blocks, overlapping the fold with execution (0 = off). It
