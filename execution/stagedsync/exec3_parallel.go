@@ -374,7 +374,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// goroutine reads txNum. With an injected block source (ephemeral replay) the
 	// caller owns range resolution, so the passed-in inputTxNum is used as-is.
 	restoredTxNum := inputTxNum
-	if pe.blockSrc == nil {
+	if dbg.BundleA && pe.blockSrc == nil {
+		dbg.BundleAHits[1].Add(1) // the stage glue already resolved inputTxNum with restoreTxNum
+	} else if pe.blockSrc == nil {
 		var err error
 		restoredTxNum, _, _, _, err = restoreTxNum(ctx, &pe.cfg, rwTx, inputTxNum, maxBlockNum)
 		if err != nil {

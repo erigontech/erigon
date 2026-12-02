@@ -198,7 +198,10 @@ func ExecV3(ctx context.Context,
 	defer resetExecGauges(ctx)
 	defer resetDomainGauges(ctx)
 
-	stepsInDb := rawdbhelpers.IdxStepsCountV3(applyTx, doms.StepSize())
+	var stepsInDb float64
+	if !(dbg.BundleA && isForkValidation) {
+		stepsInDb = rawdbhelpers.IdxStepsCountV3(applyTx, doms.StepSize())
+	}
 
 	if maxBlockNum < blockNum {
 		return out, nil
@@ -292,7 +295,11 @@ func ExecV3(ctx context.Context,
 		return out, nil
 	}
 
-	execErr = execV3Finalize(ctx, cfg, doms, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
+	var finalizeTx kv.TemporalTx
+	if dbg.BundleA && isForkValidation {
+		finalizeTx = applyTx
+	}
+	execErr = execV3Finalize(ctx, cfg, doms, finalizeTx, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
 		lastHeader, shouldReportToTxPool, logPrefix, logger)
 	return finalizeExecV3Outcome(out, execErr)
 }
@@ -307,7 +314,8 @@ func finalizeExecV3Outcome(out execV3Outcome, err error) (execV3Outcome, error) 
 
 // execV3Finalize runs the post-exec tail of ExecV3: the frozen-step commitment guard and the
 // tx-pool block-progress notification. It never unwinds — that is the caller's job.
-func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.SharedDomains,
+// execV3Finalize reads the frozen step from stepTx when it is not nil, else from a fresh roTx.
+func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.SharedDomains, stepTx kv.TemporalTx,
 	firstBlockNum, lastCommittedTxNum, lastCommittedBlockNum uint64, lastHeader *types.Header,
 	shouldReportToTxPool bool, logPrefix string, logger log.Logger,
 ) error {
@@ -315,7 +323,10 @@ func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.Shar
 	// applyTx may be stale after parallel execution (the underlying mdbx tx
 	// was invalidated by Flush/CommitAndBegin). Use a fresh roTx for the check.
 	var lastFrozenStep kv.Step
-	if stepCheckTx, stepErr := cfg.db.BeginTemporalRo(ctx); stepErr == nil {
+	if stepTx != nil {
+		lastFrozenStep = kv.Step(stepTx.StepsInFiles(kv.CommitmentDomain))
+		dbg.BundleAHits[2].Add(1)
+	} else if stepCheckTx, stepErr := cfg.db.BeginTemporalRo(ctx); stepErr == nil {
 		lastFrozenStep = kv.Step(stepCheckTx.StepsInFiles(kv.CommitmentDomain))
 		stepCheckTx.Rollback()
 	}
