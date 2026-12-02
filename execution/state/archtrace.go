@@ -48,3 +48,6 @@ func (ibs *IntraBlockState) TraceEnd() ([]TraceRead, time.Duration) {
 func (ibs *IntraBlockState) traceRead(addr accounts.Address, path AccountPath, key accounts.StorageKey, op uint8) {
 	ibs.traceReads = append(ibs.traceReads, TraceRead{Addr: addr, Key: key, Off: time.Since(ibs.traceStart), Path: path, Op: op})
 }
+
+// RecordDep marks the run as having read the in-flight write of tx dep (trace replay only).
+func (ibs *IntraBlockState) RecordDep(dep int) { ibs.recordDep(dep) }
