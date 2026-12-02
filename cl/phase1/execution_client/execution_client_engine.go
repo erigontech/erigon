@@ -154,8 +154,15 @@ func (cc *ExecutionClientEngine) NewPayload(
 	}
 	status := newPayloadStatusByEngineStatus(payloadStatus.Status)
 	err = checkPayloadStatus(payloadStatus)
-	if payloadStatus.Status == engine_types.InvalidStatus && payloadStatus.LatestValidHash != nil && *payloadStatus.LatestValidHash != (common.Hash{}) {
-		err = &InvalidPayloadError{LatestValidHash: *payloadStatus.LatestValidHash, Err: err}
+	if status == PayloadStatusNone {
+		return status, errors.Join(fmt.Errorf("engine NewPayload returned unknown status %q", payloadStatus.Status), err)
+	}
+	if payloadStatus.Status == engine_types.InvalidStatus {
+		if payloadStatus.LatestValidHash != nil && (payload.Version() >= clparams.GloasVersion || *payloadStatus.LatestValidHash != (common.Hash{})) {
+			err = &InvalidPayloadError{LatestValidHash: *payloadStatus.LatestValidHash, Err: err}
+		} else if payload.Version() >= clparams.GloasVersion {
+			err = errors.Join(ErrInvalidEnvelope, err)
+		}
 	}
 	return status, err
 }
@@ -166,6 +173,42 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	attributes *engine_types.PayloadAttributes,
 	version clparams.StateVersion,
 ) ([]byte, error) {
+	if attributes == nil {
+		if _, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version); err != nil {
+			return nil, err
+		}
+		return []byte{}, nil
+	}
+	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, attributes, version)
+	if err != nil {
+		return nil, err
+	}
+	if resp.PayloadId == nil {
+		if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
+			return nil, err
+		}
+		return nil, ErrForkChoiceUpdateNoPayloadID
+	}
+	return *resp.PayloadId, checkPayloadStatus(resp.PayloadStatus)
+}
+
+func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, nil, version)
+	if err != nil {
+		return false, err
+	}
+	if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
+		return false, err
+	}
+	return resp.PayloadStatus != nil && resp.PayloadStatus.Status == engine_types.ValidStatus, nil
+}
+
+func (cc *ExecutionClientEngine) forkChoiceUpdated(
+	ctx context.Context,
+	finalized, safe, head common.Hash,
+	attributes *engine_types.PayloadAttributes,
+	version clparams.StateVersion,
+) (*engine_types.ForkChoiceUpdatedResponse, error) {
 	forkChoiceState := &engine_types.ForkChoiceState{
 		HeadHash:           head,
 		SafeBlockHash:      safe,
@@ -194,17 +237,7 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 		}
 		return nil, fmt.Errorf("engine ForkchoiceUpdated failed: %w", err)
 	}
-
-	if resp.PayloadId == nil {
-		if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
-			return nil, err
-		}
-		if attributes != nil {
-			return nil, ErrForkChoiceUpdateNoPayloadID
-		}
-		return []byte{}, nil
-	}
-	return *resp.PayloadId, checkPayloadStatus(resp.PayloadStatus)
+	return resp, nil
 }
 
 func (cc *ExecutionClientEngine) SupportInsertion() bool {

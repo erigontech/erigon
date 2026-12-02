@@ -271,6 +271,13 @@ func (g *headSnapshotForkGraph) IsBlockInvalid(root common.Hash) bool {
 	return g.invalid[root]
 }
 
+func (g *headSnapshotForkGraph) MarkHeaderAsInvalid(root common.Hash) {
+	if g.invalid == nil {
+		g.invalid = make(map[common.Hash]bool)
+	}
+	g.invalid[root] = true
+}
+
 func (g *headSnapshotForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 	if g.onGetBlock != nil {
 		g.onGetBlock()
