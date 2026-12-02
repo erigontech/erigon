@@ -648,10 +648,11 @@ func (vm *VersionMap) seedCodeBytes(addr accounts.Address, v Version, e *Address
 	seed(e.CodeSize, v.TxIndex)
 }
 
-// SeedAdoptedCode fills in the bytecode and size for each adoption before execution.
-// An inline code change can supply the bytes only if its block access index is lower
-// than the first adoption of that hash. Otherwise a listed account must have the
-// matching code in the pre-block state.
+// SeedAdoptedCode fills in bytecode and size so parallel workers can read the
+// new code before the adopting transaction executes. An adoption entry gives
+// only the hash. The bytes must come from an inline change at a lower block
+// access index than the first adoption of that hash, or from pre-block code at
+// an address listed in the BAL.
 func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
 	missing := 0
 	for _, ref := range vm.adoptedCode {

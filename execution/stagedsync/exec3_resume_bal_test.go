@@ -102,6 +102,8 @@ type resumeBALFixture struct {
 	fromStateFiles bool
 }
 
+// newResumeBALFixture stores the target's balance in the same slot before and after
+// a transfer. A checkpoint between those writes tests whether the final BAL retains both.
 func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 	t.Helper()
 	config := chain.TestChainOsakaConfig.Copy()

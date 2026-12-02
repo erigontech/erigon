@@ -31,7 +31,7 @@ type Config struct {
 	BaseFeeSubPoolLimit int
 	QueuedSubPoolLimit  int
 	MinFeeCap           uint64
-	AccountSlots        uint64 // Executable slots guaranteed per account. Each proxy allows up to max(1, AccountSlots) frame transactions.
+	AccountSlots        uint64 // Executable slots guaranteed per account. The pool caps frame transactions per proxy at max(1, AccountSlots).
 	BlobSlots           uint64 // Total number of blobs (not txns) allowed per account
 	TotalBlobPoolLimit  uint64 // Total number of blobs (not txns) allowed within the txpool
 	PriceBump           uint64 // Price bump percentage to replace an already existing transaction

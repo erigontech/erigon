@@ -82,7 +82,8 @@ type journalExtra struct {
 
 // journalEntry is a compact tagged union stored inline in journal.entries.
 // The kind determines how to interpret value, aux, and flags. For a code entry,
-// aux holds the previous write's reason so a revert also restores its BAL representation.
+// aux holds the previous write's reason so the BAL can record a hash for an
+// adoption or inline bytecode for a regular write.
 type journalEntry struct {
 	account accounts.Address
 	key     accounts.StorageKey
@@ -367,6 +368,8 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 		if je.extra != nil {
 			prev = accounts.Code{Hash: je.extra.prevhash, Bytes: je.extra.prevcode}
 		}
+		// Restoring the transaction's original code can remove its pending code writes.
+		// Undoing that change must recreate the earlier writes.
 		s.writeCodeCells(je.account, prev, je.committed(), tracing.CodeChangeReason(je.aux))
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()

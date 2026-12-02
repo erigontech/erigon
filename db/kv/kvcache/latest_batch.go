@@ -61,6 +61,7 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// By this point new database transactions should see the previous batch's commit.
+	// Open views still read the old maps without a lock, so each batch needs fresh maps.
 	c.accounts = nil
 	c.code = nil
 	c.codeOnly = nil

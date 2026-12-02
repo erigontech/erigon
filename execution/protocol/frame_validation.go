@@ -36,7 +36,13 @@ import (
 )
 
 // FrameValidation describes a successful pool simulation at one state snapshot.
-// Its dependencies tell the pool when to revalidate. The execution frames can still fail.
+// The execution frames can still fail.
+//
+// Dependencies lists the accounts the pool watches for changes. A scanned target
+// counts as a proxy if its code contains DELEGATECALL or CALLCODE. Both opcodes
+// run another account's code in the current account's context. ProxyDependencies
+// lets the pool cap how many frame transactions share each proxy, since a change
+// to its code can force revalidation across many senders.
 //
 // MaxCost is the amount debited from the payer at payment approval using the
 // simulated fees. The pool reserves the full signed MaxFee, which can be higher.
