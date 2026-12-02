@@ -10,17 +10,19 @@
 #   seeds a synthetic manifest from preverified.toml at startup and
 #   proceeds without waiting for a chain-toml peer.
 #
-#   leg M (PUBLISHER_ENR + PUBLISHER_TRUST_ROOT set): staticpeer the
-#   local master publisher and pin its trust-root pubkey. Sets
-#   --snap.bootstrap-from-preverified=false so the manifest MUST come
-#   from the publisher — preverified is disabled, no silent
+#   leg M (PUBLISHER_ENR set): staticpeer the local master publisher.
+#   Sets --snap.bootstrap-from-preverified=false so the manifest MUST
+#   come from the publisher — preverified is disabled, no silent
 #   degradation possible.
 #
-#   Optional second publisher (ARCHIVE_ENR + ARCHIVE_TRUST_ROOT set):
-#   also staticpeer a full-history publisher so mode-B unwinds deeper
-#   than the minimal publisher's retention can pull the needed .v/.ef
-#   files on-demand via chain.toml aggregation. Trust-roots is a
-#   comma-separated list; both keys get pinned.
+#   Optional second publisher (ARCHIVE_ENR set): also staticpeer a
+#   full-history publisher so mode-B unwinds deeper than the minimal
+#   publisher's retention can pull the needed .v/.ef files on-demand
+#   via chain.toml aggregation.
+#
+#   Both publishers and this consumer root at the same identity, set by
+#   SNAPSHOT_TRUST_ROOTS (default "dev"), so no per-publisher pinning
+#   is wired here.
 
 set -u
 
@@ -58,17 +60,6 @@ if [[ -n "${ARCHIVE_ENR:-}" ]]; then
     STATICPEERS="$ARCHIVE_ENR"
   fi
 fi
-TRUST_ROOTS=""
-if [[ -n "${PUBLISHER_TRUST_ROOT:-}" ]]; then
-  TRUST_ROOTS="$PUBLISHER_TRUST_ROOT"
-fi
-if [[ -n "${ARCHIVE_TRUST_ROOT:-}" ]]; then
-  if [[ -n "$TRUST_ROOTS" ]]; then
-    TRUST_ROOTS="$TRUST_ROOTS,$ARCHIVE_TRUST_ROOT"
-  else
-    TRUST_ROOTS="$ARCHIVE_TRUST_ROOT"
-  fi
-fi
 EXTRA_ARGS=()
 # ENABLE_PPROF exposes the pprof HTTP server for profiling a run in place.
 # Off by default so the standard soak flag set is unchanged.
@@ -78,15 +69,14 @@ fi
 if [[ -n "$STATICPEERS" ]]; then
   EXTRA_ARGS+=(--staticpeers="$STATICPEERS")
 fi
-# Leg P has no publisher peer and bootstraps from preverified hashes
-# over webseeds, where files are verified by hash and no publisher
-# credential exists to pin. Startup refuses to run with no trust root
-# at all, so say "unchecked" explicitly rather than leave it unset.
-if [[ -n "$TRUST_ROOTS" ]]; then
-  EXTRA_ARGS+=(--snapshot.trust-roots="$TRUST_ROOTS")
-else
-  EXTRA_ARGS+=(--snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-any}")
-fi
+# A root is an identity, and nothing grants authority under the frozen
+# identity a bare publisher pubkey amounts to. The whole swarm therefore
+# roots at the shared development identity: every check in the gate still
+# runs, and the publisher grants itself authority under the same root.
+# Leg P has no publisher peer at all, so nothing is granted and nothing
+# votes — the root is still required because a node without one would
+# stall at its pinned genesis with no error in it.
+EXTRA_ARGS+=(--snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-dev}")
 # One operator runs every publisher in this swarm, so the per-chain floor of
 # three authorities can never be reached and nothing above genesis would ever
 # become canonical. SNAPSHOT_QUORUM=0 restores the chain default.

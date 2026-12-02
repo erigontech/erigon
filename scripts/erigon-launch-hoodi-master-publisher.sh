@@ -44,7 +44,7 @@ mkdir -p "$DATADIR"
 TRUST_ROOT_PUB=$("$INTEGRATION_BIN" trust_root_pubkey --key "$TRUST_ROOT_KEY" --generate-if-missing 2>/dev/null)
 [[ -n "$TRUST_ROOT_PUB" ]] || { echo "FAIL: could not provision/derive master-publisher trust-root pubkey" >&2; exit 1; }
 echo "[master-publisher] trust-root pubkey: $TRUST_ROOT_PUB (key: $TRUST_ROOT_KEY)" >&2
-echo "[master-publisher] consumers pin via: --snapshot.trust-roots=$TRUST_ROOT_PUB" >&2
+echo "[master-publisher] consumers pin via: --snapshot.trust-roots=${SNAPSHOT_TRUST_ROOTS:-dev}" >&2
 
 export USE_STATE_CACHE=false
 # ERIGON_MERGE_MIN_AGE_STEPS delays merges of newly-built files so
@@ -63,20 +63,19 @@ PUB_ADVERTISE_IP="${PUB_ADVERTISE_IP:-127.0.0.1}"
 
 # Pin publisher's discv5 node identity to the trust root key. Consumers
 # validate the peer chain.toml against the configured trust roots by
-# walking the UCAN chain to its root Issuer. When publisher auto-generates
-# a self-signed snapshot.ucan on first run, root Issuer = publisher's
-# operator key. If that operator key isn't the trust root key, the
-# consumer's UCAN gate rejects with "chain root issuer does not match
-# any configured trust root". Aligning nodekey = TRUST_ROOT_KEY makes
-# the auto-generated snapshot.ucan self-signed by the trust root pubkey,
-# which is exactly what the consumer's --snapshot.trust-roots pins.
+# A root is an identity now, not a key: this node's proof bundle is rooted
+# at whatever grants it authority, and nothing grants anything under the
+# frozen identity a bare pubkey amounts to. The swarm therefore roots at the
+# shared development identity, whose signing key is published, so this node
+# can grant itself authority under it and consumers pinning "dev" accept it.
+# TRUST_ROOT_KEY stays the nodekey so the ENR and the datadir are stable.
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=minimal \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.bootstrap-from-preverified \
   --snap.p2p-manifest \
-  --snapshot.trust-roots="$TRUST_ROOT_PUB" \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-dev}" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --nodekey="$TRUST_ROOT_KEY" \
   --nat="extip:$PUB_ADVERTISE_IP" \
