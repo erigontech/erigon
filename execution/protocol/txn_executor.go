@@ -565,6 +565,8 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 			tracer := vmConfig.Tracer
 			tracer.EmitEnter(0, byte(vm.CALL), sender, st.to(), false, st.data, st.gasRemaining, st.value, nil)
 			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+		case st.chargeSenderAtValidation && PrecompileCreditedAtValidation(sender, st.to(), coinbase, st.value, vmConfig.Tracer, rules):
+			ret, st.gasRemaining, gasUsed.frame, vmerr = st.callWithoutRecipientCredit(sender, bailout)
 		default:
 			ret, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Call(sender, st.to(), st.data, st.gasRemaining, st.value, bailout)
 		}
@@ -706,7 +708,29 @@ func RecipientCreditedAtValidation(from, to, coinbase accounts.Address, value ui
 		return false
 	}
 	acc, err := blockStart.ReadAccountData(to)
-	return err == nil && acc != nil && acc.CodeHash.IsEmpty()
+	return err == nil && (acc != nil && acc.CodeHash.IsEmpty() || ArchCredit && acc == nil)
+}
+
+// ArchCredit is a measurement stub (alex/credit_delta_stub_39_dbg): validation also credits a recipient absent at
+// block start and a precompile recipient, whose frame runs without the credit.
+var ArchCredit = dbg.EnvBool("ARCH_CREDIT", false)
+
+// PrecompileCreditedAtValidation reports whether a value transfer to a precompile runs the precompile without the
+// credit and leaves the credit to validation. A precompile never reads a balance, so the credit commutes.
+func PrecompileCreditedAtValidation(from, to, coinbase accounts.Address, value uint256.Int, tracer *tracing.Hooks, rules *chain.Rules) bool {
+	return ArchCredit && !value.IsZero() && to != coinbase && to != from && !tracer.HasGasChangeHook() &&
+		(tracer == nil || tracer.OnBalanceChange == nil) && slices.Contains(vm.ActivePrecompiles(rules), to)
+}
+
+// callWithoutRecipientCredit runs the transfer frame without its top-level credit.
+func (st *TxnExecutor) callWithoutRecipientCredit(sender accounts.Address, bailout bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	transfer := st.evm.Context.Transfer
+	defer func() { st.evm.Context.Transfer = transfer }()
+	st.evm.Context.Transfer = func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+		st.evm.Context.Transfer = transfer
+		return nil
+	}
+	return st.evm.Call(sender, st.to(), st.data, st.gasRemaining, st.value, bailout)
 }
 
 // verifyAuthorities applies individual EIP-7702 authorizations after

@@ -1325,6 +1325,9 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 					executor.coinbase, *tx.GetValue(), txTask.Hooks, txTask.Rules(), blockStart):
 					// Credited at validation: a later user of the recipient still waits for it.
 					prevAccountTx[to] = i
+				case checkCredit && !precompileCallRunsOutOfGas(txTask, accounts.InternAddress(to)) &&
+					protocol.PrecompileCreditedAtValidation(sender, accounts.InternAddress(to), executor.coinbase, *tx.GetValue(), txTask.Hooks, txTask.Rules()):
+					prevAccountTx[to] = i
 				case ok && precompileCallRunsOutOfGas(txTask, accounts.InternAddress(to)):
 					// The failed frame still reads the recipient: wait for its last writer, without becoming one.
 					if prev, ok := prevAccountTx[to]; ok && executor.execTasks.addDependency(prev, i) {
@@ -2365,6 +2368,22 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 			recipient, err := reader.ReadAccountData(to)
 			if err != nil {
 				return nil, nil, err
+			}
+			if recipient == nil && protocol.ArchCredit {
+				created := accounts.NewAccount()
+				ws.SetAddress(to, &state.VersionedWrite[*accounts.Account]{
+					WriteHeader: state.WriteHeader{Address: to, Path: state.AddressPath, Version: version},
+					Val:         &created,
+				})
+				ws.SetCodeHash(to, &state.VersionedWrite[accounts.CodeHash]{
+					WriteHeader: state.WriteHeader{Address: to, Path: state.CodeHashPath, Version: version},
+					Val:         created.CodeHash,
+				})
+				ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
+					WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
+					Val:         *msg.Value(),
+				})
+				return ws, acc, nil
 			}
 			if recipient == nil || !recipient.CodeHash.IsEmpty() {
 				return nil, nil, nil
