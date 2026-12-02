@@ -103,6 +103,14 @@ func WithRequestProfileHook(hook RequestProfileHook) EngineXTestRunnerOption {
 	}
 }
 
+// WithoutGenesisReset makes each test start from the previous test's head, so its first newPayload unwinds the
+// previous test's blocks inside newPayload, as Benchmarkoor does.
+func WithoutGenesisReset() EngineXTestRunnerOption {
+	return func(r *EngineXTestRunner) {
+		r.noGenesisReset = true
+	}
+}
+
 func WithWarmupKzgCtxOnInit(warmup bool) EngineXTestRunnerOption {
 	return func(r *EngineXTestRunner) {
 		r.warmupKzgCtxOnInit = warmup
@@ -117,6 +125,7 @@ type EngineXTestRunner struct {
 	testers            map[testerGroupKey]testerGroup
 	profileHook        RequestProfileHook
 	warmupKzgCtxOnInit bool
+	noGenesisReset     bool
 }
 
 // RequestProfileHook is invoked immediately before each engine API request the
@@ -234,9 +243,11 @@ func (extr *EngineXTestRunner) execute(ctx context.Context, tester EngineApiTest
 	} else {
 		fcuVersion = fcuVersionFromTimestamp(tester.ChainConfig, tester.GenesisBlock.Time())
 	}
-	err := processFcu(ctx, tester, tester.GenesisBlock.Hash(), fcuVersion, name, extr.profileHook)
-	if err != nil {
-		return fmt.Errorf("reset head to genesis: %w", err)
+	if !extr.noGenesisReset {
+		err := processFcu(ctx, tester, tester.GenesisBlock.Hash(), fcuVersion, name, extr.profileHook)
+		if err != nil {
+			return fmt.Errorf("reset head to genesis: %w", err)
+		}
 	}
 	for _, newPayload := range test.NewPayloads {
 		err := processNewPayload(ctx, tester, newPayload, name, extr.profileHook)

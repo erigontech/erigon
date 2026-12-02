@@ -178,6 +178,7 @@ func npStages(r map[string]map[string]float64) map[string]float64 {
 
 // BenchmarkEngineXFixtures runs Benchmarkoor engine-x fixtures through the in-process engine API, one fresh node per
 // pre-alloc group per iteration, and times each test's last newPayload. ns/op is that newPayload; run with -benchtime=1x.
+// Tests run back to back as in Benchmarkoor; FASTLOOP_GENESIS_RESET=true moves the head to genesis before each test.
 //
 //	FASTLOOP_DIR=<...>/blockchain_tests_engine_x/for_osaka_at_0150M FASTLOOP_RUN='test_ether_transfers\[' \
 //	NEWPAYLOAD_PHASES=true go test -run '^$' -bench BenchmarkEngineXFixtures -benchtime=1x ./execution/engineapi/engineapitester/
@@ -233,8 +234,11 @@ func BenchmarkEngineXFixtures(b *testing.B) {
 		}
 	}
 	ctx := b.Context()
-	runner, err := engineapitester.NewEngineXTestRunner(ctx, log.Root(), preAllocDir,
-		engineapitester.WithWarmupKzgCtxOnInit(true), engineapitester.WithRequestProfileHook(hook))
+	opts := []engineapitester.EngineXTestRunnerOption{engineapitester.WithWarmupKzgCtxOnInit(true), engineapitester.WithRequestProfileHook(hook)}
+	if os.Getenv("FASTLOOP_GENESIS_RESET") != "true" {
+		opts = append(opts, engineapitester.WithoutGenesisReset())
+	}
+	runner, err := engineapitester.NewEngineXTestRunner(ctx, log.Root(), preAllocDir, opts...)
 	require.NoError(b, err)
 	defer func() { require.NoError(b, runner.Close()) }()
 
