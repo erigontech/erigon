@@ -981,9 +981,7 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *
 	return deleted, retired
 }
 
-// cleanAfterMerge retires the history inputs covered by mergedHistory before the index pass, because the
-// index keeps every input whose history range is still dirty. An empty mergedHistory (endTxNum 0) retires
-// no history files, so the index keeps the inputs that history still needs.
+// Retire covered history inputs first so the index check sees which ranges still need their inputs.
 func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
 	if mergedHistory == nil || mergedHistory.endTxNum != 0 {
 		outs := ht.garbage(mergedHistory)
@@ -993,9 +991,7 @@ func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (d
 		retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
 	}
 	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIndex)
-	deleted = append(deleted, iNames...)
-	retired = append(retired, iRetired...)
-	return deleted, retired
+	return append(deleted, iNames...), append(retired, iRetired...)
 }
 
 // cleanAfterMerge - mark all small files before `f` as `canDelete=true`

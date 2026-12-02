@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -1205,7 +1207,6 @@ func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
 			}
 			merged, err := source.mergeFiles(ctx, inputs, ranges)
 			require.NoError(t, err)
-			t.Cleanup(merged.Close)
 			source.Close()
 
 			agg.integrateMergedDirtyFiles(merged)
@@ -1223,6 +1224,42 @@ func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
 				require.FileExistsf(t, filepath.Join(agg.dirs.Snap, path), "index input of an unmerged history")
 			}
 		})
+	}
+}
+
+func TestAlignFilesToStepSizeRetiresHistoryIndexOnError(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	for step := range kv.Step(2) {
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+	}
+	accounts := agg.d[kv.AccountsDomain].History
+	storage := agg.d[kv.StorageDomain].History
+	for _, h := range []*History{accounts, storage} {
+		require.NoError(t, os.MkdirAll(filepath.Join(h.vNewFilePath(0, 2), "block"), 0o755))
+	}
+	_, err := agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	require.Error(t, err)
+
+	require.NoError(t, dir.RemoveAll(accounts.vNewFilePath(0, 2)))
+	reader := agg.BeginFilesRo()
+	defer reader.Close()
+	_, err = agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	require.ErrorContains(t, err, storage.vNewFilePath(0, 2))
+	require.FileExists(t, accounts.vNewFilePath(0, 2))
+	require.FileExists(t, accounts.InvertedIndex.efNewFilePath(0, 2))
+	for step := range kv.Step(2) {
+		require.FileExists(t, accounts.vNewFilePath(step, step+1))
+		require.FileExists(t, accounts.InvertedIndex.efNewFilePath(step, step+1))
+	}
+	reader.Close()
+	for step := range kv.Step(2) {
+		require.NoFileExists(t, accounts.vNewFilePath(step, step+1))
+		require.NoFileExists(t, accounts.InvertedIndex.efNewFilePath(step, step+1))
+		require.FileExists(t, storage.vNewFilePath(step, step+1))
+		require.FileExists(t, storage.InvertedIndex.efNewFilePath(step, step+1))
 	}
 }
 
