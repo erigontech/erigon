@@ -814,13 +814,7 @@ func (e *ExecModule) auditSealedBody(ctx context.Context, number uint64, txs typ
 		return
 	}
 	defer roTx.Rollback()
-	var reader state.StateReader
-	if ov := sd.BlockOverlay(); ov != nil {
-		ov.UpdateTxn(roTx)
-		reader = state.NewReaderV3(sd.AsGetter(ov))
-	} else {
-		reader = state.NewReaderV3(sd.AsGetter(roTx))
-	}
+	reader := state.NewReaderV3(sd.AsGetter(roTx))
 	for addr, sp := range seq {
 		acc, aerr := reader.ReadAccountData(addr)
 		if aerr != nil || acc == nil {
@@ -842,24 +836,14 @@ func (e *ExecModule) frontierStateReader(ctx context.Context, number uint64, par
 	if err != nil {
 		return nil, func() {}, err
 	}
-	// The state execution builds on: the open block's own, else its parent's live one, else the canonical state. Any
-	// other generation judges nonces against a block this one is not on.
+	// The state execution builds on: the open block's own, else its parent's live one, else the database. Domain reads
+	// pass through a block's overlay, which other readers share, so they take this transaction directly.
 	_, activeNumber, sd := e.preExec.Active()
 	if sd == nil || activeNumber != number {
 		sd = e.preExec.ParentFor(number, parent)
 	}
 	if sd == nil {
-		sd = e.currentContext
-	}
-	if sd == nil {
-		// No in-progress or canonical SD yet (the very first block): read genesis/canonical state straight off
-		// the DB tx (a TemporalTx is itself a TemporalGetter). A fresh account reads nonce 0 — correct base.
 		return state.NewReaderV3(execctx.NewTemporalTxStateGetter(roTx)), func() { roTx.Rollback() }, nil
-	}
-	ov := sd.BlockOverlay()
-	if ov != nil {
-		ov.UpdateTxn(roTx)
-		return state.NewReaderV3(sd.AsGetter(ov)), func() { roTx.Rollback() }, nil
 	}
 	return state.NewReaderV3(sd.AsGetter(roTx)), func() { roTx.Rollback() }, nil
 }

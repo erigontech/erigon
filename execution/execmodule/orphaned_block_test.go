@@ -1193,3 +1193,14 @@ func TestAForkChoiceOverTwoValidatedBlocksReplacesThisNodesHead(t *testing.T) {
 		})
 	}
 }
+
+// The round filter reads nonces through a block's state while others read through the same block: its short transaction
+// must not become theirs.
+func TestTheRoundFilterLeavesTheBlocksOverlayOnItsOwnTransaction(t *testing.T) {
+	h := newOrphanHarness(t)
+	head, err := h.m.ExecModule.CurrentHeader(h.ctx)
+	require.NoError(t, err)
+	_, in := h.attrs(head, head.Time+2)
+	h.preExec(in, 0)
+	require.NoError(t, h.m.ExecModule.ReadOpenOverlayAfterFilterForTest(h.ctx, in.Number, in.Parent, common.Address{0x77}))
+}
