@@ -19,9 +19,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -86,6 +88,38 @@ func TestStateTestBatchModeIsolatesFiles(t *testing.T) {
 		want = append(want, alone[f]...)
 	}
 	require.Equal(t, want, got)
+}
+
+// Parallel workers write their traces to one stream. A logger keeps the state of a test between its
+// hooks, so each worker needs its own: the trace must have the lines of a sequential run, in any order.
+func TestStateTestParallelTraceMatchesSequential(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("testdata", "statetest.json"))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	for i := range 8 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("statetest%d.json", i)), src, 0o644))
+	}
+	trace := func(workers string) []string {
+		tt := cmdtest.NewTestCmd(t, nil)
+		tt.Run("evm-test", "statetest", "--json", "--nomemory", "--noreturndata", "--workers", workers, dir)
+		tt.Output()
+		tt.WaitExit()
+		require.Zero(t, tt.ExitStatus())
+		var steps []string
+		for line := range strings.Lines(tt.StderrText()) {
+			if strings.HasPrefix(line, `{"pc"`) {
+				steps = append(steps, line)
+			}
+		}
+		slices.Sort(steps)
+		return steps
+	}
+	want, got := trace("1"), trace("4")
+	require.NotEmpty(t, want)
+	require.Len(t, got, len(want))
+	for i := range want {
+		require.Equal(t, want[i], got[i], "sorted step line %d", i)
+	}
 }
 
 // runStateTestBatch feeds files to `statetest` on stdin and decodes the
