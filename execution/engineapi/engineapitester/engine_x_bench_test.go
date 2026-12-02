@@ -246,7 +246,8 @@ func BenchmarkEngineXFixtures(b *testing.B) {
 	slices.SortStableFunc(fixtures, func(x, y benchFixture) int {
 		return strings.Compare(string(x.def.PreAllocHash), string(y.def.PreAllocHash))
 	})
-	for i, f := range fixtures {
+	for i := range fixtures {
+		f := &fixtures[i]
 		require.NoError(b, runner.EnsureTester(f.def))
 		b.Run(benchShortName(f.name), func(sb *testing.B) {
 			sb.StopTimer()
