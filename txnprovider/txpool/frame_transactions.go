@@ -125,7 +125,7 @@ func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
 // Restored frames have no current validation or payer reservation. Keep them
 // indexed but unselectable until revalidation succeeds; a backend failure must
 // not lose transactions we already held. The caller holds the pool lock.
-func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*metaTxn) {
+func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots, view kvcache.CacheView) (parked []*metaTxn, err error) {
 	var announcements Announcements
 	cells := make(blobCells)
 	for i, txn := range txns.Txns {
@@ -141,16 +141,20 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 		if reason == txpoolcfg.Success {
 			txn.frameValidation = nil
 			mt := newMetaTxn(txn, isLocal, blockNum)
-			if reason = p.addLocked(mt, &announcements, cells); reason == txpoolcfg.NotSet {
+			reason, err = p.addLocked(mt, &announcements, cells, view)
+			if err != nil {
+				return nil, err
+			}
+			if reason == txpoolcfg.NotSet {
 				p.senderLastActivity[txn.SenderID] = blockNum
-				p.frameAccountsToRefresh[sender] = struct{}{}
+				p.accountsToRefresh[sender] = struct{}{}
 				parked = append(parked, mt)
 				continue
 			}
 		}
 		p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
 	}
-	return parked
+	return parked, nil
 }
 
 func (p *TxPool) hasParkedLegacyFrame(senderID uint64) bool {
@@ -507,7 +511,7 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 			parked = parked[1:]
 		} else {
 			p.removeFromSubPool(worst, "total pool overflow")
-			p.frameAccountsToRefresh[p.senders.senderID2Addr[worst.TxnSlot.SenderID]] = struct{}{}
+			p.accountsToRefresh[p.senders.senderID2Addr[worst.TxnSlot.SenderID]] = struct{}{}
 		}
 		p.discardLocked(worst, reason)
 		excess--
@@ -528,7 +532,7 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 		r.paymasters++
 	}
 	p.frameReservations[v.Payer] = r
-	p.frameAccountsToRefresh[v.Payer] = struct{}{}
+	p.accountsToRefresh[v.Payer] = struct{}{}
 }
 
 func (p *TxPool) releaseFrame(txn *TxnSlot) {
@@ -546,18 +550,18 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	} else {
 		p.frameReservations[v.Payer] = r
 	}
-	p.frameAccountsToRefresh[v.Payer] = struct{}{}
+	p.accountsToRefresh[v.Payer] = struct{}{}
 }
 
-// Frame removal and payer reservations can change ordinary transaction eligibility.
+// Evictions and payer reservations can change the eligibility of other transactions.
 // Defer refreshes until promotion has a current state view and no sender-index
 // iteration is in progress.
-func (p *TxPool) refreshFrameAccounts(cacheView kvcache.CacheView) error {
-	for len(p.frameAccountsToRefresh) > 0 {
-		for address := range p.frameAccountsToRefresh {
+func (p *TxPool) refreshAffectedAccounts(cacheView kvcache.CacheView) error {
+	for len(p.accountsToRefresh) > 0 {
+		for address := range p.accountsToRefresh {
 			senderID, ok := p.senders.getID(address)
 			if !ok || !p.all.hasTxns(senderID) {
-				delete(p.frameAccountsToRefresh, address)
+				delete(p.accountsToRefresh, address)
 				continue
 			}
 			if err := p.refreshSender(cacheView, senderID); err != nil {
@@ -574,7 +578,7 @@ func (p *TxPool) parkFrameLocked(mt *metaTxn, reason string) {
 	p.removeFromSubPool(mt, reason)
 	frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
 	if frame.UsesLegacyNonce() {
-		p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
+		p.accountsToRefresh[frame.SenderAddress] = struct{}{}
 	}
 }
 
@@ -770,7 +774,7 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 			frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
 			// Blob fees change the sender's fee classification even when another account pays.
 			if frame.UsesLegacyNonce() || frame.GetBlobGas() != 0 {
-				p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
+				p.accountsToRefresh[frame.SenderAddress] = struct{}{}
 			}
 		} else {
 			p.discardLocked(mt, txpoolcfg.FrameStateChanged)

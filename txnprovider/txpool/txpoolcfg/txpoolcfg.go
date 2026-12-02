@@ -118,7 +118,7 @@ const (
 	BlobHashCheckFail          // KZGcommitment's versioned hash has to be equal to blob_versioned_hash at the same index
 	UnmatchedBlobTxExt         // KZGcommitments must match the corresponding blobs and proofs
 	BlobTxReplace              // Cannot replace a transaction with blobs by one without blobs
-	BlobPoolOverflow           // The total number of blobs (through blob txns) in the pool has reached its limit
+	BlobPoolOverflow           // The pool cannot make room for all blobs in this transaction
 	BlobNonceGap               // Blob transaction cannot enter the pool until its nonce gap closes
 	NoAuthorizations           // EIP-7702 transactions with an empty authorization list are invalid
 	InvalidAuthorizationNonce  // EIP-7702 self-authorization nonce does not follow the transaction nonce

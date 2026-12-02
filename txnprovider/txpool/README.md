@@ -34,6 +34,8 @@ Then, if the transaction is assigned into the light green circle, we need to che
 
 At the end, if the new transaction is included into the dark green "pending" circle, a notification needs to be sent.
 
+The blob limit counts individual blobs across all sub-pools. When a new blob transaction needs more slots, it can evict transactions waiting for a lower execution or blob base fee. Its sender must have the nonce sequence and funds to execute it, and the evictions must make room for all its blobs. A same-nonce replacement reuses the slots held by the old transaction.
+
 We can express this function this way perhaps:
 ```
 transaction, pending_pool, queued_pool => pending_pool', queued_pool' bool
