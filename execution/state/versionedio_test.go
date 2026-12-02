@@ -541,7 +541,7 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 	// tx so it falls through to storage). Without this the stale read commits.
 	_, live, _, _ := liveStorageValue(ibs.versionMap, addr, key, 2)
 	valid := ibs.versionMap.validateReadImpl(2, addr, StoragePath, key, MapRead,
-		Version{TxIndex: 1, Incarnation: 0}, live,
+		Version{TxIndex: 1, Incarnation: 0}, false, live,
 		func(rv, wv Version) VersionValidity { return VersionValid }, false, "", false)
 	require.Equal(t, VersionInvalid, valid,
 		"a MapRead whose version-map cell was removed must invalidate at commit")
