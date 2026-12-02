@@ -393,14 +393,12 @@ func TestForkGraphDoesNotRetainAStateSizedBuffer(t *testing.T) {
 	runtime.ReadMemStats(&afterDump)
 	require.Less(t, int(afterDump.HeapAlloc)-int(before.HeapAlloc), size/4, "retained after construction and dump")
 
-	read, err := graph.readBeaconStateFromDisk(streamTestRoot)
+	_, err = graph.readBeaconStateFromDisk(streamTestRoot)
 	require.NoError(t, err)
-	read = nil
 	runtime.GC()
 	runtime.ReadMemStats(&afterRead)
 	require.Less(t, int(afterRead.HeapAlloc)-int(afterDump.HeapAlloc), size/4, "retained after a read")
 	runtime.KeepAlive(graph)
-	_ = read
 }
 
 func TestDumpBeaconStateWriterPanicLeavesNoTempFile(t *testing.T) {
