@@ -38,6 +38,12 @@ type identityLogFetcher interface {
 	FetchPeerIdentityLog(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
 }
 
+// attestationFetcher pulls the word a publisher published about its own
+// manifest bytes.
+type attestationFetcher interface {
+	FetchPeerContentUCAN(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
+}
+
 // verifyPeerIdentity settles whether a peer is the identity its record
 // claims, by fetching the log the manifest points at.
 //
@@ -55,36 +61,78 @@ func verifyPeerIdentity(
 	peerPort uint16,
 	peerPub *ecdsa.PublicKey,
 	now time.Time,
-) error {
+) ([]map[string]any, error) {
 	if claimed == (enr.SCID{}) {
-		return nil
+		return nil, nil
 	}
 	if peerPub == nil {
-		return fmt.Errorf("peer %s claims an identity but offers no key", peerID)
+		return nil, fmt.Errorf("peer %s claims an identity but offers no key", peerID)
 	}
 	if fetcher == nil {
-		return fmt.Errorf("peer %s claims an identity but nothing here can fetch a log", peerID)
+		return nil, fmt.Errorf("peer %s claims an identity but nothing here can fetch a log", peerID)
 	}
 	if logHashHex == "" {
-		return fmt.Errorf("peer %s claims an identity but its manifest carries no identity log", peerID)
+		return nil, fmt.Errorf("peer %s claims an identity but its manifest carries no identity log", peerID)
 	}
 	raw, err := hex.DecodeString(logHashHex)
 	if err != nil || len(raw) != 20 {
-		return fmt.Errorf("peer %s: malformed identity log hash %q", peerID, logHashHex)
+		return nil, fmt.Errorf("peer %s: malformed identity log hash %q", peerID, logHashHex)
 	}
 	var logHash [20]byte
 	copy(logHash[:], raw)
 
 	logBytes, err := fetcher.FetchPeerIdentityLog(ctx, peerID, logHash, peerIP, peerPort)
 	if err != nil {
-		return fmt.Errorf("peer %s: fetch identity log: %w", peerID, err)
+		return nil, fmt.Errorf("peer %s: fetch identity log: %w", peerID, err)
 	}
 	entries, err := scid.ParseLog(logBytes)
 	if err != nil {
-		return fmt.Errorf("peer %s: %w", peerID, err)
+		return nil, fmt.Errorf("peer %s: %w", peerID, err)
 	}
 	if _, err := snapshotauth.VerifyPeerClaim(entries, base58.Encode(claimed[:]),
 		crypto.CompressPubkey(peerPub), now); err != nil {
+		return nil, fmt.Errorf("peer %s: %w", peerID, err)
+	}
+	return entries, nil
+}
+
+// verifyManifestAttestation checks the publisher's own word about these exact
+// bytes.
+//
+// The record that named the manifest is signed, so a wrong info-hash is
+// already caught before anything is downloaded. That check is as good as the
+// transport that carried the record; this one is not, because it travels with
+// the bytes and is checked against them. A peer that claims an identity must
+// carry it, or the transport would be the only thing left saying what the
+// bytes are.
+func verifyManifestAttestation(
+	ctx context.Context,
+	fetcher attestationFetcher,
+	peerID string,
+	claimed enr.SCID,
+	attestationHash [20]byte,
+	manifestBytes []byte,
+	peerLog []map[string]any,
+	peerIP net.IP,
+	peerPort uint16,
+	now time.Time,
+) error {
+	if claimed == (enr.SCID{}) {
+		return nil
+	}
+	if attestationHash == ([20]byte{}) {
+		return fmt.Errorf("peer %s names no attestation over its manifest", peerID)
+	}
+	if fetcher == nil {
+		return fmt.Errorf("peer %s names an attestation but nothing here can fetch it", peerID)
+	}
+	raw, err := fetcher.FetchPeerContentUCAN(ctx, peerID, attestationHash, peerIP, peerPort)
+	if err != nil {
+		return fmt.Errorf("peer %s: fetch attestation: %w", peerID, err)
+	}
+	did := scid.DIDPrefix + base58.Encode(claimed[:])
+	resolve := func(string) ([]map[string]any, error) { return peerLog, nil }
+	if err := snapshotauth.VerifyAttestation(raw, manifestBytes, did, now, resolve); err != nil {
 		return fmt.Errorf("peer %s: %w", peerID, err)
 	}
 	return nil

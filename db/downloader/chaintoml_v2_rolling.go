@@ -845,19 +845,19 @@ func (r *RollingV2Publisher) Publish(
 	// archive. On the live path the peer is authenticated as its identity,
 	// so nothing fetches this by hash and none is advertised; it is found
 	// by name beside the generation it attests.
+	var attestationHash [20]byte
 	if r.contentMinter != nil {
 		cucanName := ChainV2ContentUCANFileName(enrFP, genID)
 		cucanPath := filepath.Join(r.snapDir, cucanName)
 		// genID is content-addressed over the manifest+authority-UCAN
 		// bytes, so a republish of the same generation must reuse the
 		// existing .ucan/.torrent pair. Re-minting would produce
-		// different bytes (MintContentUCAN embeds time.Now() and a
-		// randomised signature), which then desynchronises the .ucan
-		// content from the piece hash in the already-built .torrent —
-		// consumers download the current .ucan bytes over BT, verify
-		// against the stale .torrent's piece hash, mismatch, retry
-		// forever. Skip the mint when both artefacts are already on
-		// disk from a prior publish of this generation.
+		// different bytes, which then desynchronises the .ucan content
+		// from the piece hash in the already-built .torrent — consumers
+		// download the current .ucan bytes over BT, verify against the
+		// stale .torrent's piece hash, mismatch, retry forever. Skip the
+		// mint when both artefacts are already on disk from a prior
+		// publish of this generation.
 		_, cucanErr := os.Stat(cucanPath)
 		_, cucanTorrentErr := os.Stat(cucanPath + ".torrent")
 		if cucanErr != nil || cucanTorrentErr != nil {
@@ -882,11 +882,13 @@ func (r *RollingV2Publisher) Publish(
 			_ = dir.RemoveFile(cucanPath)
 			return metainfo.Hash{}, fmt.Errorf("build %s.torrent: %w", cucanName, berr)
 		}
-		if _, lerr := r.torrentFS.LoadByName(cucanName + ".torrent"); lerr != nil {
+		cucanSpec, lerr := r.torrentFS.LoadByName(cucanName + ".torrent")
+		if lerr != nil {
 			_ = dir.RemoveFile(path)
 			_ = dir.RemoveFile(cucanPath)
 			return metainfo.Hash{}, fmt.Errorf("load %s.torrent: %w", cucanName, lerr)
 		}
+		attestationHash = cucanSpec.InfoHash
 		if r.downloader != nil {
 			if aerr := r.downloader.AddNewSeedableFile(ctx, cucanName); aerr != nil {
 				_ = dir.RemoveFile(path)
@@ -919,6 +921,7 @@ func (r *RollingV2Publisher) Publish(
 			DomainSteps:         domainSteps,
 			MergeDepth:          mergeDepth,
 			MinStep:             minStep,
+			AttestationHash:     attestationHash,
 		})
 	}
 

@@ -171,7 +171,7 @@ func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string
 
 	// Defense-in-depth: a leaf carrying a chain.v2:hash: cap declares
 	// itself a Content UCAN, which by contract is self-issued
-	// (MintContentUCAN). A consumer that reads leaf.Audience to derive
+	// (a self-issued attestation). A consumer that reads leaf.Audience to derive
 	// publisher identity would be fooled by a crafted UCAN with
 	// issuer != audience, so reject that shape here.
 	if leafHasContentHashCap(leaf) && !equalBytes(leaf.Issuer, leaf.Audience) {

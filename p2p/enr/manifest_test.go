@@ -47,3 +47,24 @@ func TestManifestToleratesATrailingGap(t *testing.T) {
 	assert.Equal(t, uint64(10), back.AuthoritativeBlocks)
 	assert.Equal(t, uint64(0), back.MinStep)
 }
+
+// A record written before attestations existed decodes with an empty hash
+// rather than failing: trailing fields are optional precisely so a record a
+// stranger signed can be older than this binary.
+func TestManifest_AttestationHashIsOptional(t *testing.T) {
+	var r Record
+	r.Set(Manifest{AuthoritativeBlocks: 10, KnownBlocks: 10, InfoHash: [20]byte{1}})
+	var got Manifest
+	require.NoError(t, r.Load(&got))
+	require.Equal(t, [20]byte{}, got.AttestationHash)
+}
+
+func TestManifest_AttestationHashRoundTrips(t *testing.T) {
+	want := Manifest{AuthoritativeBlocks: 10, KnownBlocks: 10, InfoHash: [20]byte{1},
+		AttestationHash: [20]byte{9, 8, 7}}
+	var r Record
+	r.Set(want)
+	var got Manifest
+	require.NoError(t, r.Load(&got))
+	require.Equal(t, want, got)
+}

@@ -899,13 +899,14 @@ func New(
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
 				return bundles.Bundle(ctx, time.Now())
 			})
-			if signKey := stack.Config().P2P.PrivateKey; signKey != nil {
+			// What a transport says about these bytes is only as good as that
+			// transport. The attestation travels with them instead, so the
+			// record's info-hash is a fail-fast check and the content is what
+			// finally decides.
+			if attestSigner := identitySigner; attestSigner != nil {
 				backend.components.Downloader.Downloader.SetContentUCANMinter(func(tomlBytes []byte) ([]byte, error) {
-					bundleBytes, berr := bundles.Bundle(ctx, time.Now())
-					if berr != nil {
-						return nil, berr
-					}
-					return snapshotauth.MintContentUCAN(tomlBytes, signKey, bundleBytes, time.Now())
+					return snapshotauth.MintAttestation(ctx, nodeIdentity.DID, attestSigner,
+						tomlBytes, time.Now().Add(snapshotauth.AttestationValidity))
 				})
 			}
 		}

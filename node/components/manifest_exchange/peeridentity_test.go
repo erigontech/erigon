@@ -77,7 +77,8 @@ func hostPub(t *testing.T) *ecdsa.PublicKey {
 // decides it, exactly as before.
 func TestVerifyPeerIdentity_NoClaimIsInert(t *testing.T) {
 	f := newMockSidecarFetcher()
-	require.NoError(t, verifyPeerIdentity(context.Background(), f, "peer", enr.SCID{}, "", nil, 0, hostPub(t), identityNow))
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", enr.SCID{}, "", nil, 0, hostPub(t), identityNow)
+	require.NoError(t, err)
 }
 
 func TestVerifyPeerIdentity_BoundPeerPasses(t *testing.T) {
@@ -85,7 +86,8 @@ func TestVerifyPeerIdentity_BoundPeerPasses(t *testing.T) {
 	host := hostPub(t)
 	claimed, logHash := peerWithIdentity(t, f, host)
 
-	require.NoError(t, verifyPeerIdentity(context.Background(), f, "peer", claimed, logHash, nil, 0, host, identityNow))
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", claimed, logHash, nil, 0, host, identityNow)
+	require.NoError(t, err)
 }
 
 // Claiming an identity you cannot back is worse than claiming none:
@@ -95,7 +97,7 @@ func TestVerifyPeerIdentity_ClaimWithoutALogIsRefused(t *testing.T) {
 	host := hostPub(t)
 	claimed, _ := peerWithIdentity(t, f, host)
 
-	err := verifyPeerIdentity(context.Background(), f, "peer", claimed, "", nil, 0, host, identityNow)
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", claimed, "", nil, 0, host, identityNow)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no identity log")
 }
@@ -104,7 +106,7 @@ func TestVerifyPeerIdentity_UnboundPeerIsRefused(t *testing.T) {
 	f := newMockSidecarFetcher()
 	claimed, logHash := peerWithIdentity(t, f, hostPub(t))
 
-	err := verifyPeerIdentity(context.Background(), f, "peer", claimed, logHash, nil, 0, hostPub(t), identityNow)
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", claimed, logHash, nil, 0, hostPub(t), identityNow)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "does not bind")
 }
@@ -116,7 +118,7 @@ func TestVerifyPeerIdentity_WrongIdentityIsRefused(t *testing.T) {
 
 	var stranger enr.SCID
 	stranger[0] = 0xff
-	err := verifyPeerIdentity(context.Background(), f, "peer", stranger, logHash, nil, 0, host, identityNow)
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", stranger, logHash, nil, 0, host, identityNow)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "does not identify")
 }
@@ -126,7 +128,7 @@ func TestVerifyPeerIdentity_UnfetchableLogIsRefused(t *testing.T) {
 	host := hostPub(t)
 	claimed, _ := peerWithIdentity(t, f, host)
 
-	err := verifyPeerIdentity(context.Background(), f, "peer", claimed, hex.EncodeToString(make([]byte, 20)), nil, 0, host, identityNow)
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", claimed, hex.EncodeToString(make([]byte, 20)), nil, 0, host, identityNow)
 	require.Error(t, err)
 }
 
@@ -135,7 +137,7 @@ func TestVerifyPeerIdentity_MalformedLogHashIsRefused(t *testing.T) {
 	host := hostPub(t)
 	claimed, _ := peerWithIdentity(t, f, host)
 
-	err := verifyPeerIdentity(context.Background(), f, "peer", claimed, "not-hex", nil, 0, host, identityNow)
+	_, err := verifyPeerIdentity(context.Background(), f, "peer", claimed, "not-hex", nil, 0, host, identityNow)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "malformed")
 }
@@ -147,7 +149,7 @@ func TestVerifyPeerIdentity_NoFetcherIsRefusedNotSkipped(t *testing.T) {
 	f := newMockSidecarFetcher()
 	claimed, logHash := peerWithIdentity(t, f, host)
 
-	err := verifyPeerIdentity(context.Background(), nil, "peer", claimed, logHash, nil, 0, host, identityNow)
+	_, err := verifyPeerIdentity(context.Background(), nil, "peer", claimed, logHash, nil, 0, host, identityNow)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "fetch a log")
 }

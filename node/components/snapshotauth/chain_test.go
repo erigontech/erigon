@@ -496,7 +496,7 @@ func TestVerify_LeafNotSelfIssued(t *testing.T) {
 // TestVerify_ContentUCANLeaf_NotSelfIssued_Rejected pins the
 // defense-in-depth rule: a leaf that carries a chain.v2:hash:<hex> cap
 // declares itself a Content UCAN. Content UCANs must be self-issued by
-// contract (MintContentUCAN). If a chain reaches Verify with a
+// contract of a self-issued attestation. If a chain reaches Verify with a
 // content-hash leaf whose issuer != audience, Verify must reject —
 // otherwise a consumer that reads leaf.Audience to derive publisher
 // identity could be tricked by a crafted UCAN.

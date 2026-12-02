@@ -29,6 +29,13 @@ type Manifest struct {
 	DomainSteps         uint64   // total domain steps covered
 	MergeDepth          uint64   // largest canonical file size in steps
 	MinStep             uint64   // prune-window floor in steps; 0 = full history
+
+	// AttestationHash names the torrent carrying this node's attestation
+	// over the manifest bytes. The record is signed, so finding the
+	// attestation this way is a transport convenience; what the attestation
+	// says is checked against the bytes themselves, which is what keeps the
+	// guarantee from resting on any one transport.
+	AttestationHash [20]byte
 }
 
 func (v Manifest) ENRKey() string { return "manifest" }
@@ -41,6 +48,7 @@ func (v Manifest) EncodeRLP(w io.Writer) error {
 		DomainSteps:         v.DomainSteps,
 		MergeDepth:          v.MergeDepth,
 		MinStep:             v.MinStep,
+		AttestationHash:     v.AttestationHash,
 	})
 }
 
@@ -58,6 +66,7 @@ func (v *Manifest) DecodeRLP(s *rlp.Stream) error {
 	v.DomainSteps = dec.DomainSteps
 	v.MergeDepth = dec.MergeDepth
 	v.MinStep = dec.MinStep
+	v.AttestationHash = dec.AttestationHash
 	return nil
 }
 
@@ -68,4 +77,5 @@ type manifestRLP struct {
 	DomainSteps         uint64   `rlp:"optional"`
 	MergeDepth          uint64   `rlp:"optional"`
 	MinStep             uint64   `rlp:"optional"`
+	AttestationHash     [20]byte `rlp:"optional"`
 }

@@ -73,6 +73,16 @@ func (m *mockSidecarFetcher) FetchPeerUCAN(_ context.Context, _ string, infoHash
 	return raw, nil
 }
 
+func (m *mockSidecarFetcher) FetchPeerContentUCAN(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, ok := m.sources[infoHash]
+	if !ok {
+		return nil, fmt.Errorf("attestation hash %x not registered", infoHash)
+	}
+	return raw, nil
+}
+
 func (m *mockSidecarFetcher) FetchPeerIdentityLog(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -276,9 +286,11 @@ func fakeHash(label string) [20]byte {
 // teardown when the goroutine reads from disk).
 type trustEnv struct {
 	*env
-	ucanFetcher *mockSidecarFetcher
-	harness     *trustHarness
-	dir         string
+	ucanFetcher  *mockSidecarFetcher
+	harness      *trustHarness
+	dir          string
+	mu           sync.Mutex
+	attestations map[string][20]byte
 }
 
 func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig, *trustHarness)) *trustEnv {
@@ -324,7 +336,8 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig, *trustHarness)) *tru
 		_ = sp.UnbindBus()
 		bus.WaitAsync()
 	})
-	return &trustEnv{env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir}
+	return &trustEnv{env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir,
+		attestations: map[string][20]byte{}}
 }
 
 // seed registers everything a peer publishes — its proof bundle, its identity
@@ -335,13 +348,31 @@ func (te *trustEnv) seed(t *testing.T, peer *peerIdentity, tag string, bundle []
 	te.ucanFetcher.register(bundleHash, bundle)
 
 	logHash := fakeHash("log-" + tag)
-	te.fetcher.registerLog(logHash, peer.logBytes)
+	te.fetcher.registerSidecar(logHash, peer.logBytes)
 
 	v2Path := writeV2Manifest(t, te.dir, "v2-"+tag+".toml",
 		hex.EncodeToString(bundleHash[:]), hex.EncodeToString(logHash[:]))
 	v2Hash = fakeHash("v2-" + tag)
 	te.fetcher.register(v2Hash, v2Path)
+	te.attest(t, peer, tag, v2Path)
 	return v2Hash
+}
+
+// attest mints the peer's word over exactly the bytes the consumer will
+// receive, and registers it where the record will point.
+func (te *trustEnv) attest(t *testing.T, peer *peerIdentity, tag, v2Path string) {
+	t.Helper()
+	manifestBytes, err := os.ReadFile(v2Path)
+	require.NoError(t, err)
+	raw, err := snapshotauth.MintAttestation(t.Context(), peer.genesis.DID,
+		scid.LocalSigner(peer.authority), manifestBytes, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+
+	hash := fakeHash("attest-" + tag)
+	te.fetcher.registerSidecar(hash, raw)
+	te.mu.Lock()
+	te.attestations[peer.genesis.SCID] = hash
+	te.mu.Unlock()
 }
 
 // settled waits for a peer's pipeline goroutine to finish. Without it a test
@@ -362,8 +393,11 @@ func (te *trustEnv) settled(t *testing.T, node *enode.Node) {
 // connect fires a PeerConnected for a record claiming the peer's identity.
 func (te *trustEnv) connect(t *testing.T, peer *peerIdentity, v2Hash [20]byte) *enode.Node {
 	t.Helper()
-	claim := peer.enrSCID(t)
-	node := makeSignedPeer(t, peer.key, enr.Manifest{InfoHash: v2Hash}, claim)
+	te.mu.Lock()
+	attestHash := te.attestations[peer.genesis.SCID]
+	te.mu.Unlock()
+	node := makeSignedPeer(t, peer.key,
+		enr.Manifest{InfoHash: v2Hash, AttestationHash: attestHash}, peer.enrSCID(t))
 	te.sentry.PublishPeerConnected(node)
 	return node
 }
@@ -483,7 +517,7 @@ func TestTrustGate_MissingBundleHashRejects(t *testing.T) {
 	peer := newPeerIdentity(t)
 
 	logHash := fakeHash("log-nobundle")
-	te.fetcher.registerLog(logHash, peer.logBytes)
+	te.fetcher.registerSidecar(logHash, peer.logBytes)
 	v2Path := writeV2Manifest(t, te.dir, "no-bundle.toml", "", hex.EncodeToString(logHash[:]))
 	v2Hash := fakeHash("v2-nobundle")
 	te.fetcher.register(v2Hash, v2Path)
@@ -737,4 +771,63 @@ func TestTrustGate_SelfVouchingPublisherReachesNoOtherRoot(t *testing.T) {
 
 	require.Equal(t, 0, te.receivedCount(),
 		"vouching for yourself proves nothing to someone who trusts another root")
+}
+
+// The record is signed, so a wrong info-hash is caught before anything is
+// downloaded — but that check is only as good as the transport that carried
+// the record. The attestation is checked against the bytes themselves, so a
+// manifest that arrives any other way is still held to the publisher's word.
+func TestTrustGate_ManifestWithoutAnAttestationIsRejected(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "noattest", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	// The peer's record names no attestation, as a publisher that never
+	// minted one would.
+	node := makeSignedPeer(t, peer.key, enr.Manifest{InfoHash: v2Hash}, peer.enrSCID(t))
+	te.sentry.PublishPeerConnected(node)
+	te.settled(t, node)
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a peer that says who it is must stand behind the bytes it publishes")
+}
+
+// An attestation over some other generation's bytes is not an attestation
+// over these, however well it verifies on its own.
+func TestTrustGate_AttestationOverOtherBytesIsRejected(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "wrongbytes", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	stale, err := snapshotauth.MintAttestation(t.Context(), peer.genesis.DID,
+		scid.LocalSigner(peer.authority), []byte("some other generation"),
+		time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	te.fetcher.registerSidecar(fakeHash("attest-wrongbytes"), stale)
+
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"the attestation has to be over the bytes that arrived")
+}
+
+// A stranger's attestation over this peer's bytes says nothing about this
+// peer, which is the whole point of binding it to the publisher's identity.
+func TestTrustGate_AttestationByAnotherIdentityIsRejected(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	stranger := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "stranger", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	manifestBytes, err := os.ReadFile(filepath.Join(te.dir, "v2-stranger.toml"))
+	require.NoError(t, err)
+	forged, err := snapshotauth.MintAttestation(t.Context(), stranger.genesis.DID,
+		scid.LocalSigner(stranger.authority), manifestBytes, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	te.fetcher.registerSidecar(fakeHash("attest-stranger"), forged)
+
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"only the publisher's own word counts for its own bytes")
 }

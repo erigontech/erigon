@@ -545,7 +545,7 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 
 	go func() {
 		defer p.fetchWG.Done()
-		p.fetchAndPublish(ctx, peerID, ct.InfoHash, claimedSCID, peerIP, uint16(btPort), peerPub)
+		p.fetchAndPublish(ctx, peerID, ct.InfoHash, ct.AttestationHash, claimedSCID, peerIP, uint16(btPort), peerPub)
 	}()
 }
 
@@ -583,7 +583,7 @@ func (p *Provider) onPeerDisconnected(e sentry.PeerDisconnected) {
 // PeerManifestReceived on success. Failures are warn-logged and the
 // peer is added to the in-memory blacklist for
 // trust.BlacklistDuration.
-func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
+func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash, attestationHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
 	defer p.clearInflight(peerID)
 
 	p.mu.Lock()
@@ -615,9 +615,20 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash 
 	// A peer that claims an identity must be in that identity's binding
 	// set. Inert for a peer that claims none.
 	logFetcher, _ := fetcher.(identityLogFetcher)
-	if err := verifyPeerIdentity(ctx, logFetcher, peerID, claimed, manifest.IdentityLogHash,
-		peerIP, peerPort, peerPub, now()); err != nil {
+	peerLog, err := verifyPeerIdentity(ctx, logFetcher, peerID, claimed, manifest.IdentityLogHash,
+		peerIP, peerPort, peerPub, now())
+	if err != nil {
 		logger.Warn("[manifest_exchange] peer manifest dropped — identity claim", "err", err)
+		return
+	}
+
+	// The publisher's own word about these exact bytes, checked against the
+	// bytes rather than against whatever delivered them. It is per-manifest,
+	// so it is never cached with the peer's trust verdict.
+	attestFetcher, _ := fetcher.(attestationFetcher)
+	if err := verifyManifestAttestation(ctx, attestFetcher, peerID, claimed, attestationHash,
+		data, peerLog, peerIP, peerPort, now()); err != nil {
+		logger.Warn("[manifest_exchange] peer manifest dropped — attestation", "err", err)
 		return
 	}
 
