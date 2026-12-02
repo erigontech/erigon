@@ -1009,7 +1009,8 @@ func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash c
 }
 
 // BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash: the
-// hashes come from the stored encodings, in one batch, instead of a re-encode per Hash() call.
+// hashes come from the stored encodings (see types.TxnEncodings) instead of a re-encode per
+// Hash() call.
 func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
 }

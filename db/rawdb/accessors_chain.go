@@ -921,7 +921,8 @@ func HasBlock(db kv.Getter, hash common.Hash, number uint64) bool {
 }
 
 // ReadBlockWithSenders reads a block and its senders. With txnHashes set, every txn gets the hash
-// of its stored encoding, all hashed in one batch: for callers that read every txn hash.
+// of its stored encoding, cached so Hash() does not re-encode it (see types.TxnEncodings): for
+// callers that read every txn hash.
 func ReadBlockWithSenders(db kv.Getter, hash common.Hash, number uint64, txnHashes bool) (*types.Block, []common.Address, error) {
 	block := readBlock(db, hash, number, txnHashes)
 	if block == nil {
