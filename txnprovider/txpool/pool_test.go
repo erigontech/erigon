@@ -1899,7 +1899,7 @@ func TestShanghaiValidateTxn(t *testing.T) {
 			view, err := cache.View(ctx, tx)
 			asrt.NoError(err)
 			pool.blockGasLimit.Store(30_000_000)
-			reason, err := pool.validateOrdinaryTxn(txn, false, view, nil, false)
+			reason, err := pool.validateOrdinaryTxn(txn, false, view, nil, pool.slotHolder(txn, nil), false)
 			asrt.NoError(err)
 
 			if reason != test.expected {
@@ -2039,7 +2039,7 @@ func TestSetCodeTxnValidationWithLargeAuthorizationValues(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	result, err := pool.validateOrdinaryTxn(txn, false, view, nil, false)
+	result, err := pool.validateOrdinaryTxn(txn, false, view, nil, pool.slotHolder(txn, nil), false)
 	require.NoError(t, err)
 	assert.Equal(t, txpoolcfg.Success, result)
 }
@@ -2075,7 +2075,7 @@ func TestValidateTxReturnsSenderInfoError(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	reason, err := pool.validateOrdinaryTxn(txn, true, view, nil, false)
+	reason, err := pool.validateOrdinaryTxn(txn, true, view, nil, pool.slotHolder(txn, nil), false)
 	require.Error(t, err)
 	require.Equal(t, txpoolcfg.ErrGetSenderInfo, reason)
 	require.ErrorContains(t, err, "validateTx: sender info")
@@ -3686,11 +3686,53 @@ func TestRemoteBatchRespectsAccountSlots(t *testing.T) {
 		txns.Append(txn, sender[:], false)
 	}
 	pool.AddRemoteTxns(ctx, txns, nil, nil)
-	require.NoError(t, pool.processRemoteTxns(ctx))
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	for i, reason := range reasons {
+		if uint64(i) < pool.cfg.AccountSlots {
+			require.Equal(t, txpoolcfg.Success, reason, "input %d", i)
+		} else {
+			require.Equal(t, txpoolcfg.Spammer, reason, "input %d", i)
+		}
+	}
 
 	pool.lock.Lock()
 	defer pool.lock.Unlock()
-	require.LessOrEqual(t, uint64(pool.all.count(pool.senders.senderIDs[sender])), pool.cfg.AccountSlots)
+	require.Equal(t, int(pool.cfg.AccountSlots), pool.all.count(pool.senders.senderIDs[sender]))
+}
+
+// Fee bumps of one new nonce can reach the pool in one batch: they take one slot.
+func TestRemoteBatchSameNonceBumpTakesOneSlot(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.started.Store(true)
+	pool.cfg.AccountSlots = 2
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0)))
+
+	bump := newTestTxnSlot(1, 0, 10, 20, 100_000)
+	bump.Txn.SetSender(accounts.InternAddress(sender))
+	bump = encodeRemoteTxn(t, bump)
+	require.NotContains(t, submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 1), bump), txpoolcfg.Spammer)
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	mt := pool.all.get(pool.senders.senderIDs[sender], 1)
+	require.NotNil(t, mt)
+	require.Equal(t, bump.IDHash, mt.TxnSlot.IDHash)
+}
+
+// A penalty evicts pooled txns from the highest nonce down: a later input of the batch must not refill them.
+func TestRemoteBatchInputDoesNotUndoPenalty(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.started.Store(true)
+	pool.cfg.AccountSlots = 4
+	for n := range uint64(4) {
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, n)))
+	}
+	bump := newTestTxnSlot(3, 0, 10, 20, 100_000)
+	bump.Txn.SetSender(accounts.InternAddress(sender))
+	bump = encodeRemoteTxn(t, bump)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer},
+		submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 4), bump))
 }
 
 // A sender at its slot limit can still bump the fee of a pooled txn: a replacement takes no new slot.

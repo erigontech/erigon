@@ -3107,6 +3107,6 @@ func TestKeyedFrameReplacesNoAccountNonceTxn(t *testing.T) {
 	ordinary.SenderID = 7
 	pool.all.replaceOrInsert(&metaTxn{TxnSlot: ordinary}, pool.logger)
 
-	require.Nil(t, pool.pooledTxnReplacedBy(keyed))
-	require.NotNil(t, pool.pooledTxnReplacedBy(ordinary))
+	require.False(t, pool.slotHolder(keyed, nil).taken)
+	require.True(t, pool.slotHolder(ordinary, nil).taken)
 }

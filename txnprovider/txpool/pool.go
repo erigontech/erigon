@@ -1351,48 +1351,87 @@ func toBlobs(_blobs [][]byte) []*goethkzg.Blob {
 
 // batchUsage is what the already accepted txns of a batch will add to the pool.
 type batchUsage struct {
-	senderTxns  map[uint64]int
-	senderBlobs map[uint64]uint64
-	totalBlobs  uint64
 	accepted    map[uint64][]acceptedInput
+	totalBlobs  uint64
+	admission   bool              // the pass right before insertion: inputs passed their sidecar checks
+	evictedFrom map[uint64]uint64 // per punished sender, the lowest nonce its penalty evicted
 }
 
 type acceptedInput struct {
 	a     *txnAdmission
 	slots int
+	blobs uint64 // added to the pool
+	held  uint64 // held by the input's nonce, over all inputs of the batch with this nonce
+}
+
+// slotHolder is what already holds a txn's nonce: a pooled txn or an earlier input of the batch.
+type slotHolder struct {
+	taken bool
 	blobs uint64
 }
 
-func newBatchUsage() *batchUsage {
-	return &batchUsage{senderTxns: map[uint64]int{}, senderBlobs: map[uint64]uint64{}, accepted: map[uint64][]acceptedInput{}}
+func (h slotHolder) addedBlobs(txn *TxnSlot) uint64 {
+	blobs := uint64(len(txn.GetBlobHashes()))
+	return blobs - min(blobs, h.blobs)
 }
 
-func (u *batchUsage) add(a *txnAdmission, replaced *metaTxn) {
-	in := acceptedInput{a: a, blobs: addedBlobs(a.txn, replaced)}
-	if replaced == nil {
+func newBatchUsage(admission bool) *batchUsage {
+	return &batchUsage{accepted: map[uint64][]acceptedInput{}, admission: admission, evictedFrom: map[uint64]uint64{}}
+}
+
+func (u *batchUsage) sender(sender uint64) (slots int, blobs uint64) {
+	if u == nil {
+		return 0, 0
+	}
+	for _, in := range u.accepted[sender] {
+		slots += in.slots
+		blobs += in.blobs
+	}
+	return slots, blobs
+}
+
+func (u *batchUsage) add(a *txnAdmission, holder slotHolder) {
+	blobs := uint64(len(a.txn.GetBlobHashes()))
+	in := acceptedInput{a: a, blobs: holder.addedBlobs(a.txn), held: max(blobs, holder.blobs)}
+	if !holder.taken {
 		in.slots = 1
 	}
-	sender := a.txn.SenderID
-	u.senderTxns[sender] += in.slots
-	u.senderBlobs[sender] += in.blobs
-	u.totalBlobs += in.blobs
-	u.accepted[sender] = append(u.accepted[sender], in)
+	if u.admission {
+		u.totalBlobs += in.blobs
+	}
+	u.accepted[a.txn.SenderID] = append(u.accepted[a.txn.SenderID], in)
 }
 
-// punishBatchSpammer also rejects the sender's accepted remote inputs: the penalty can evict the pooled
-// txns they replace or follow, and inserting them would undo it.
+// followsPenalty reports whether a remote input would fill or follow a nonce that this batch's penalty evicted.
+func (u *batchUsage) followsPenalty(a *txnAdmission) bool {
+	if u == nil || a.local || a.txn.hasKeyedNonce() {
+		return false
+	}
+	from, ok := u.evictedFrom[a.txn.SenderID]
+	return ok && a.txn.Nonce >= from
+}
+
+// punishBatchSpammer punishes a sender once per batch. It also rejects the sender's accepted remote inputs that
+// replace or follow an evicted txn: inserting them would undo the penalty.
 func (p *TxPool) punishBatchSpammer(sender uint64, u *batchUsage) {
-	p.punishSpammer(sender)
+	if _, ok := u.evictedFrom[sender]; ok {
+		return
+	}
+	from, evicted := p.punishSpammer(sender)
+	if !evicted {
+		return
+	}
+	u.evictedFrom[sender] = from
 	kept := u.accepted[sender][:0]
 	for _, in := range u.accepted[sender] {
-		if in.a.local {
+		if !u.followsPenalty(in.a) {
 			kept = append(kept, in)
 			continue
 		}
 		in.a.reason = txpoolcfg.Spammer
-		u.senderTxns[sender] -= in.slots
-		u.senderBlobs[sender] -= in.blobs
-		u.totalBlobs -= in.blobs
+		if u.admission {
+			u.totalBlobs -= in.blobs
+		}
 	}
 	u.accepted[sender] = kept
 }
@@ -1423,7 +1462,7 @@ func poolIntrinsicGas(txn types.Transaction, isSelfTransfer, isShanghai, isPragu
 	})
 }
 
-func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvcache.CacheView, batch *batchUsage, unwinding bool) (txpoolcfg.DiscardReason, error) {
+func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvcache.CacheView, batch *batchUsage, holder slotHolder, unwinding bool) (txpoolcfg.DiscardReason, error) {
 	isEIP3860 := p.isShanghai()
 	isPrague := p.isPrague()
 	isAmsterdam := p.isAmsterdam()
@@ -1499,9 +1538,10 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 
 	slots := p.all.count(txn.SenderID)
 	if batch != nil {
-		slots += batch.senderTxns[txn.SenderID]
-		if p.pooledTxnReplacedBy(txn) == nil {
-			slots++ // a new nonce takes a slot; a replacement keeps the pooled txn's
+		batchSlots, _ := batch.sender(txn.SenderID)
+		slots += batchSlots
+		if !holder.taken {
+			slots++ // a new nonce takes a slot; a replacement keeps the holder's
 		}
 	}
 	// An unwind can return a transaction when the sender is already above its
@@ -1545,20 +1585,20 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 		}
 	}
 	if txn.HasBlobs() {
-		return p.validateBlobTxn(txn, isLocal, batch), nil
+		return p.validateBlobTxn(txn, isLocal, batch, holder), nil
 	}
 	return txpoolcfg.Success, nil
 }
 
 // validateBlobTxnAndSidecar runs both blob checks, for callers that already hold p.lock.
-func (p *TxPool) validateBlobTxnAndSidecar(txn *TxnSlot, isLocal bool, cells blobCells, batch *batchUsage) txpoolcfg.DiscardReason {
-	if reason := p.validateBlobTxn(txn, isLocal, batch); reason != txpoolcfg.Success {
+func (p *TxPool) validateBlobTxnAndSidecar(txn *TxnSlot, isLocal bool, cells blobCells, batch *batchUsage, holder slotHolder) txpoolcfg.DiscardReason {
+	if reason := p.validateBlobTxn(txn, isLocal, batch, holder); reason != txpoolcfg.Success {
 		return reason
 	}
 	return p.validateBlobSidecar(txn, cells)
 }
 
-func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, batch *batchUsage) txpoolcfg.DiscardReason {
+func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, batch *batchUsage, holder slotHolder) txpoolcfg.DiscardReason {
 	if !p.isCancun() {
 		return txpoolcfg.TypeNotActivated
 	}
@@ -1574,11 +1614,11 @@ func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, batch *batchUsage) 
 		return txpoolcfg.TooManyBlobs
 	}
 
-	added := addedBlobs(txn, p.pooledTxnReplacedBy(txn))
-	blobs := p.all.blobCount(txn.SenderID) + added
+	added := holder.addedBlobs(txn)
+	_, batchBlobs := batch.sender(txn.SenderID)
+	blobs := p.all.blobCount(txn.SenderID) + batchBlobs + added
 	total := p.totalBlobsInPool.Load()
 	if batch != nil {
-		blobs += batch.senderBlobs[txn.SenderID]
 		total += batch.totalBlobs
 	}
 	if !isLocal && blobs > p.cfg.BlobSlots {
@@ -1930,7 +1970,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		// can stop the request before admission registers the full batch.
 		var senderIDs []uint64
 		defer func() { p.forgetUnusedSenders(senderIDs) }()
-		usage := newBatchUsage()
+		usage := newBatchUsage(false)
 		for i := range batch.txns {
 			a := &batch.txns[i]
 			if typ := a.txn.TxType(); typ != SetCodeTxnType && typ != BlobTxnType {
@@ -2032,7 +2072,7 @@ func (o *kzgOffenders) add(source remoteSource) {
 
 func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) error {
 	var offenders kzgOffenders
-	usage := newBatchUsage()
+	usage := newBatchUsage(true)
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		if a.reason == txpoolcfg.NotSet {
@@ -2057,19 +2097,23 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 // A candidate that passes validation keeps NotSet until insertion decides its result.
 // A nil batch counts nothing, not even the txn's own slot, for txns that were already in a block.
 func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cells blobCells, batch *batchUsage, unwinding bool) error {
-	replaced := p.pooledTxnReplacedBy(a.txn)
+	if batch.followsPenalty(a) {
+		a.reason = txpoolcfg.Spammer
+		return nil
+	}
+	holder := p.slotHolder(a.txn, batch)
 	if a.txn.TxType() == FrameTxnType {
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
 			// Frame simulation receives only the transaction body. The pool verifies
 			// the frame's sidecar here under the lock.
-			if reason := p.validateBlobTxnAndSidecar(a.txn, a.local, cells, batch); reason != txpoolcfg.Success {
+			if reason := p.validateBlobTxnAndSidecar(a.txn, a.local, cells, batch, holder); reason != txpoolcfg.Success {
 				a.reason = reason
 			}
 		}
 	} else {
-		reason, err := p.validateOrdinaryTxn(a.txn, a.local, view, batch, unwinding)
+		reason, err := p.validateOrdinaryTxn(a.txn, a.local, view, batch, holder, unwinding)
 		if err != nil {
 			if reason != txpoolcfg.ErrGetSenderInfo {
 				return err
@@ -2078,34 +2122,40 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		}
 		if reason != txpoolcfg.Success {
 			a.reason = reason
+		} else if _, pooled := p.byHash[string(a.txn.IDHash[:])]; !pooled && batch != nil && batch.admission {
+			// A rejection at insertion must not hold room that later inputs of the batch need.
+			a.reason = p.insertionReason(a.txn, false, p.all.get(a.txn.SenderID, a.txn.Nonce))
 		}
 	}
 	if a.reason == txpoolcfg.NotSet && batch != nil {
-		batch.add(a, replaced)
+		batch.add(a, holder)
 	}
 	return nil
 }
 
-// pooledTxnReplacedBy returns the txn that txn would replace. Account nonces and keyed sequences can have equal
-// values without conflicting.
-func (p *TxPool) pooledTxnReplacedBy(txn *TxnSlot) *metaTxn {
+// slotHolder finds what already holds txn's nonce. Account nonces and keyed sequences can have equal values
+// without conflicting.
+func (p *TxPool) slotHolder(txn *TxnSlot, batch *batchUsage) slotHolder {
 	if txn.hasKeyedNonce() {
-		return nil
+		return slotHolder{}
 	}
-	return p.all.get(txn.SenderID, txn.Nonce)
-}
-
-// addedBlobs returns the blobs txn adds to the pool: a replacement adds only those over the pooled txn's.
-func addedBlobs(txn *TxnSlot, replaced *metaTxn) uint64 {
-	blobs := uint64(len(txn.GetBlobHashes()))
-	if replaced != nil {
-		blobs -= min(blobs, uint64(len(replaced.TxnSlot.GetBlobHashes())))
+	if batch != nil {
+		ins := batch.accepted[txn.SenderID]
+		for i := len(ins) - 1; i >= 0; i-- {
+			if !ins[i].a.txn.hasKeyedNonce() && ins[i].a.txn.Nonce == txn.Nonce {
+				return slotHolder{taken: true, blobs: ins[i].held}
+			}
+		}
 	}
-	return blobs
+	if mt := p.all.get(txn.SenderID, txn.Nonce); mt != nil {
+		return slotHolder{taken: true, blobs: uint64(len(mt.TxnSlot.GetBlobHashes()))}
+	}
+	return slotHolder{}
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.
-func (p *TxPool) punishSpammer(spammer uint64) {
+// It returns the lowest account nonce it evicted.
+func (p *TxPool) punishSpammer(spammer uint64) (from uint64, evicted bool) {
 	count := p.all.count(spammer) / 2
 	if count > 0 {
 		txnsToDelete := make([]*metaTxn, 0, count)
@@ -2119,10 +2169,14 @@ func (p *TxPool) punishSpammer(spammer uint64) {
 		})
 
 		for _, mt := range txnsToDelete {
+			if !mt.keyedNonce && (!evicted || mt.TxnSlot.Nonce < from) {
+				from, evicted = mt.TxnSlot.Nonce, true
+			}
 			p.removeFromSubPool(mt, "punishSpammer")
 			p.discardLocked(mt, txpoolcfg.Spammer) // can't call it while iterating by all
 		}
 	}
+	return from, evicted
 }
 
 const localAdmissionTimeout = 30 * time.Second
@@ -2444,37 +2498,8 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 
-	// Don't add blob txn to queued if it's less than current pending blob base fee
-	if mt.TxnSlot.HasBlobs() && mt.TxnSlot.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
-		return txpoolcfg.FeeTooLow
-	}
-
-	// Do not allow transaction from this same (sender + nonce) if sender has existing pooled authorization as authority
-	senderAddr, ok := p.senders.senderID2Addr[mt.TxnSlot.SenderID]
-	if !ok {
-		p.logger.Info("senderID not registered, discarding transaction for safety")
-		return txpoolcfg.InvalidSender
-	}
-	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; !mt.keyedNonce && ok && owner != found {
-		return txpoolcfg.ErrAuthorityReserved
-	}
-
-	// Check if we have txn with same authorization in the pool
-	if mt.TxnSlot.TxType() == SetCodeTxnType {
-		for _, a := range mt.TxnSlot.AuthAndNonces {
-			// Self authorization nonce should be senderNonce + 1
-			if a.authority == senderAddr && a.nonce != mt.TxnSlot.Nonce+1 {
-				p.logger.Debug("Self authorization nonce should be senderNonce + 1", "authority", a.authority, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				// This pool rule is stricter than execution. Its rejection depends only on
-				// the transaction, so cache it to avoid repeating authorization recovery.
-				p.discardReasonsLRU.Add(string(mt.TxnSlot.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
-				return txpoolcfg.InvalidAuthorizationNonce
-			}
-			if owner, ok := p.auths[AuthAndNonce{a.authority, a.nonce}]; ok && owner != found {
-				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				return txpoolcfg.ErrAuthorityReserved
-			}
-		}
+	if reason := p.insertionReason(mt.TxnSlot, mt.keyedNonce, found); reason != txpoolcfg.NotSet {
+		return reason
 	}
 
 	if found != nil {
@@ -2520,6 +2545,43 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 
 	// Remove from mined cache as we are now "resurrecting" it to a sub-pool
 	p.deleteMinedBlobTxn(hashStr)
+	return txpoolcfg.NotSet
+}
+
+// insertionReason checks the rules that addLocked applies after a replacement check; found is the replaced txn.
+func (p *TxPool) insertionReason(txn *TxnSlot, keyedNonce bool, found *metaTxn) txpoolcfg.DiscardReason {
+	// Don't add blob txn to queued if it's less than current pending blob base fee
+	if txn.HasBlobs() && txn.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
+		return txpoolcfg.FeeTooLow
+	}
+
+	// Do not allow transaction from this same (sender + nonce) if sender has existing pooled authorization as authority
+	senderAddr, ok := p.senders.senderID2Addr[txn.SenderID]
+	if !ok {
+		p.logger.Info("senderID not registered, discarding transaction for safety")
+		return txpoolcfg.InvalidSender
+	}
+	if owner, ok := p.auths[AuthAndNonce{senderAddr, txn.Nonce}]; !keyedNonce && ok && owner != found {
+		return txpoolcfg.ErrAuthorityReserved
+	}
+
+	// Check if we have txn with same authorization in the pool
+	if txn.TxType() == SetCodeTxnType {
+		for _, a := range txn.AuthAndNonces {
+			// Self authorization nonce should be senderNonce + 1
+			if a.authority == senderAddr && a.nonce != txn.Nonce+1 {
+				p.logger.Debug("Self authorization nonce should be senderNonce + 1", "authority", a.authority, "txn", fmt.Sprintf("%x", txn.IDHash))
+				// This pool rule is stricter than execution. Its rejection depends only on
+				// the transaction, so cache it to avoid repeating authorization recovery.
+				p.discardReasonsLRU.Add(string(txn.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
+				return txpoolcfg.InvalidAuthorizationNonce
+			}
+			if owner, ok := p.auths[AuthAndNonce{a.authority, a.nonce}]; ok && owner != found {
+				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", txn.IDHash))
+				return txpoolcfg.ErrAuthorityReserved
+			}
+		}
+	}
 	return txpoolcfg.NotSet
 }
 
@@ -3592,7 +3654,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 		isLocalTx := immediate.IsLocal[i]
 		txn.SenderID, txn.Traced = p.senders.getOrCreateID(addr, p.logger)
 
-		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, cacheView, nil, false)
+		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, cacheView, nil, p.slotHolder(txn, nil), false)
 		if err != nil {
 			return err
 		}

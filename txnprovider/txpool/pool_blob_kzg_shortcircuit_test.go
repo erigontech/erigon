@@ -410,6 +410,29 @@ func TestRemoteBatchOfBlobFeeBumpsCountsOnlyAddedBlobs(t *testing.T) {
 	}
 }
 
+// A blob txn that insertion rejects must not take pool room from later inputs.
+func TestRemoteBatchRejectedAtInsertionTakesNoBlobRoom(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	var slots TxnSlots
+	for i, sender := range [][20]byte{{1}, {2}} {
+		s := makeBlobSlot(0xb0+byte(i), false)
+		if i == 0 {
+			s.Txn.(*types.BlobTx).MaxFeePerBlobGas = *uint256.NewInt(1) // below the pending blob fee
+		}
+		slots.Append(&s, sender[:], false)
+	}
+	pool.cfg.TotalBlobPoolLimit = uint64(len(slots.Txns[0].GetBlobHashes()))
+	require.Positive(t, pool.pendingBlobFee.Load()-1)
+
+	pool.AddRemoteTxns(ctx, slots, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow, txpoolcfg.Success}, reasons)
+}
+
 // The second txn has a bad proof: BlobSlotsOverflow, not UnmatchedBlobTxExt, shows it was cut before KZG.
 func TestPrepareTxnsCutsSenderBlobBatchBeforeKZG(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
