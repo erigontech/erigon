@@ -149,6 +149,7 @@ func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqDa
 	for i, data := range responses {
 		responseChunk := &cltypes.BlobSidecar{}
 		if err := responseChunk.DecodeSSZ(data.raw, int(data.version)); err != nil {
+			b.BanPeerForInvalidData(ctx, pid)
 			return nil, pid, err
 		}
 		responsePacket[i] = responseChunk

@@ -535,6 +535,28 @@ func TestBlobsRejectMoreChunksThanRequested(t *testing.T) {
 	require.Equal(t, pid, sentinel.bannedPeer, "blob callers do not ban, so the request must")
 }
 
+func TestBlobSidecarDecodeErrorReportsInvalidData(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	denebDigest, err := clock.ComputeForkDigest(cfg.DenebForkEpoch)
+	require.NoError(t, err)
+	var notASidecar bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&notASidecar, cltypes.NewEth1Data(), denebDigest[:]...))
+
+	sentinel := &blockResponseSentinel{response: notASidecar.Bytes()}
+	client := &BeaconRpcP2P{ctx: t.Context(), sentinel: sentinel, beaconConfig: &cfg, ethClock: clock}
+	request := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	request.Append(&cltypes.BlobIdentifier{})
+
+	blobs, pid, err := client.SendBlobsSidecarByIdentifierReq(t.Context(), request)
+	require.Error(t, err)
+	require.Nil(t, blobs)
+	require.Equal(t, "malicious-peer", pid)
+	require.Equal(t, pid, sentinel.bannedPeer)
+	require.Empty(t, sentinel.rewardedPeers)
+}
+
 func TestExecutionPayloadEnvelopesByRootRejectsOverLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxRequestPayloads = 1
