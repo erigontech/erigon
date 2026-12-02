@@ -817,3 +817,60 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 		})
 	}
 }
+
+type rewardContextEngine struct {
+	protocolrules.Engine
+	contract accounts.Address
+	header   *types.Header
+	result   []byte
+}
+
+func (e *rewardContextEngine) CalculateRewards(_ *chain.Config, header *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
+	e.header = header
+	var err error
+	e.result, err = syscall(e.contract, nil)
+	return nil, err
+}
+
+func TestTraceBlockRewardFollowsBlockOverrides(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	// Returns TIMESTAMP, NUMBER and COINBASE as three 32-byte words.
+	code := []byte{
+		byte(vm.TIMESTAMP), byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.NUMBER), byte(vm.PUSH1), 32, byte(vm.MSTORE),
+		byte(vm.COINBASE), byte(vm.PUSH1), 64, byte(vm.MSTORE),
+		byte(vm.PUSH1), 96, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[2]
+	overrideTime := block.Time() + 12345
+	overrideNumber := block.NumberU64() + 100
+	overrideCoinbase := common.HexToAddress("0xfee")
+	api := newTraceApiForTest(m)
+	engine := &rewardContextEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{
+			Time:         newUint64(overrideTime),
+			Number:       newBig(overrideNumber),
+			FeeRecipient: &overrideCoinbase,
+		},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, engine.result, 96)
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideTime)), common.BytesToHash(engine.result[:32]), "reward call TIMESTAMP")
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideNumber)), common.BytesToHash(engine.result[32:64]), "reward call NUMBER")
+	require.Equal(t, overrideCoinbase, common.BytesToAddress(engine.result[64:]), "reward call COINBASE")
+
+	require.NotNil(t, engine.header)
+	require.Equal(t, overrideTime, engine.header.Time, "CalculateRewards header time")
+	require.Equal(t, overrideNumber, engine.header.Number.Uint64(), "CalculateRewards header number")
+	require.Equal(t, overrideCoinbase, engine.header.Coinbase, "CalculateRewards header coinbase")
+}

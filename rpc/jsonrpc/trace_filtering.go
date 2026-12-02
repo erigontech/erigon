@@ -221,7 +221,7 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig,
 		func(syscall protocolrules.SystemCall) error {
 			var err error
-			rewards, err = api.engine().CalculateRewards(cfg, block.Header(), block.Uncles(), syscall)
+			rewards, err = api.engine().CalculateRewards(cfg, overrideHeader(traceConfig, block.Header()), block.Uncles(), syscall)
 			return err
 		})
 	if err != nil {
@@ -863,12 +863,12 @@ func (api *TraceAPIImpl) callBlock(
 		})
 	}
 
-	getHash := protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
+	rewardCtx := blockCtx
+	rewardCtx.GetHash = protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
 		return api._blockReader.Header(ctx, dbtx, hash, number)
 	})
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		ret, err := protocol.SysCallContract(contract, data, cfg, ibs, header, engine, false /* constCall */, vm.Config{}, getHash)
-		return ret, err
+		return protocol.SysCallContractWithBlockContext(contract, data, cfg, ibs, rewardCtx, false /* constCall */, vm.Config{})
 	}
 
 	if withSyscall != nil {
