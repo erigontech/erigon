@@ -64,8 +64,8 @@ func newFullParentProduction(t *testing.T) *fullParentProduction {
 	return &fullParentProduction{handler: handler, forkchoiceStore: forkchoiceStore, baseState: baseState, parentSlot: baseState.Slot()}
 }
 
-// start makes the base state's block a FULL parent and advances the base state over missedSlots to
-// the proposal slot.
+// start makes the base state's block a FULL parent and advances the base state to the proposal slot,
+// missedSlots after the parent's next slot.
 func (f *fullParentProduction) start(t *testing.T, requests *cltypes.ExecutionRequests, missedSlots uint64) {
 	t.Helper()
 	cfg, s := f.handler.beaconChainCfg, f.baseState
@@ -84,18 +84,14 @@ func (f *fullParentProduction) start(t *testing.T, requests *cltypes.ExecutionRe
 	require.NoError(t, err)
 	f.baseBlockRoot = common.Hash(root)
 	f.targetSlot = f.parentSlot + 1 + missedSlots
-	if missedSlots > 0 {
-		require.NoError(t, transition.DefaultMachine.ProcessSlots(s, f.targetSlot))
-		// As after a block: process_slot cleared its bit, and no block has applied its payload yet.
-		s.SetExecutionPayloadAvailability(f.parentSlot, false)
-	}
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, f.targetSlot))
+	require.False(t, s.GetExecutionPayloadAvailability().GetBitAt(int(f.parentSlot%cfg.SlotsPerHistoricalRoot)),
+		"no block has applied the parent payload yet")
 
 	forkchoiceStore := f.forkchoiceStore
 	forkchoiceStore.HeadVal = f.baseBlockRoot
 	forkchoiceStore.HeadSlotVal = f.parentSlot
 	forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusFull
-	forkchoiceStore.ShouldBuildOnFullVal = new(true)
-	forkchoiceStore.ExecutionPayloadGasLimitMap[parentHash] = 30_000_000
 	forkchoiceStore.Envelopes[f.baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{}
 	f.handler.parentExecutionRequests.Add(f.baseBlockRoot, requests)
 
