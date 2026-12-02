@@ -241,6 +241,8 @@ func (pe *parallelExecutor) ensureChangesetAccumulator(blockNum uint64, blockHas
 	}
 }
 
+var stubNoAcc = dbg.EnvBool("STUB_NO_ACC", false)
+
 // clearChangesetAccumulator detaches the current changeset accumulator after
 // its block's changeset has been saved. Exec-loop only.
 func (pe *parallelExecutor) clearChangesetAccumulator() {
@@ -361,7 +363,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	}
 
 	// Set accumulator before pe.run() so execLoop sees it without a race.
-	pe.accumulator = accumulator
+	if !stubNoAcc {
+		pe.accumulator = accumulator
+	}
 
 	// prevBlocks must exist before pe.run(): workers read it from their own goroutines.
 	pe.prevBlocks = state.NewPrevBlockList()
