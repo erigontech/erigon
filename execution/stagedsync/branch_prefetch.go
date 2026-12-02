@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"hash/maphash"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -29,12 +30,13 @@ import (
 )
 
 const (
-	branchPrefetchWorkers  = 8
 	branchPrefetchQueue    = 1 << 16
 	branchPrefetchPerTx    = 256
 	branchPrefetchShards   = 64
 	branchPrefetchMaxBytes = 1 << 30
 )
+
+func branchPrefetchWorkers() int { return runtime.GOMAXPROCS(0) }
 
 type prefetchItem struct {
 	account [32]byte
@@ -83,7 +85,7 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetc
 		p.work = make(chan prefetchItem, branchPrefetchQueue)
 	}
 	ctx = kv.WithNonBlockingAcquire(ctx)
-	for range branchPrefetchWorkers {
+	for range branchPrefetchWorkers() {
 		p.wg.Go(func() { p.run(ctx, db) })
 	}
 	return p
