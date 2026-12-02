@@ -35,6 +35,35 @@ import (
 // sweeps; the code layers themselves are byte-bounded and no longer use it.
 const largeCodePayloadBytes = 12 * 1024
 
+// pairRunner runs two functions at the same time on two long-lived goroutines.
+// Under -race the runtime keeps memory for every goroutine ever started, so a
+// test that races two calls for many rounds reuses one pair.
+type pairRunner struct {
+	a, b chan func()
+	done chan struct{}
+}
+
+func newPairRunner(t *testing.T) *pairRunner {
+	p := &pairRunner{a: make(chan func()), b: make(chan func()), done: make(chan struct{})}
+	for _, in := range []chan func(){p.a, p.b} {
+		go func() {
+			for f := range in {
+				f()
+				p.done <- struct{}{}
+			}
+		}()
+	}
+	t.Cleanup(func() { close(p.a); close(p.b) })
+	return p
+}
+
+func (p *pairRunner) run(a, b func()) {
+	p.a <- a
+	p.b <- b
+	<-p.done
+	<-p.done
+}
+
 // TestGenericCache_ConcurrentPutAndGet is the race-detector smoke test: many
 // goroutines put and read distinct keys. Run with -race, this must stay clean.
 func TestGenericCache_ConcurrentPutAndGet(t *testing.T) {
@@ -80,11 +109,9 @@ func TestGenericCache_ModeNoOpAdmissionAtomicWithUpdate(t *testing.T) {
 	v := []byte("valuevalu")
 	c := fixedGenericCache(t, oneEntryBytes(a, v), ModeNoOp) // fits exactly one entry
 	c.Put(a, v, 1)
+	p := newPairRunner(t)
 	for round := range 200000 {
-		var wg sync.WaitGroup
-		wg.Go(func() { c.Put(a, v, 2) })
-		wg.Go(func() { c.Put(b, v, 1) })
-		wg.Wait()
+		p.run(func() { c.Put(a, v, 2) }, func() { c.Put(b, v, 1) })
 		if _, ok := c.Get(b); ok {
 			t.Fatalf("round %d: ModeNoOp admitted a key past a full budget (SizeBytes=%d, capacityB=%d)",
 				round, c.SizeBytes(), c.CapacityBytes())
@@ -99,12 +126,13 @@ func TestGenericCache_CapacityEvictionAtomicWithPut_NoSizeDrift(t *testing.T) {
 	a, b := makeAddr(1), makeAddr(2)
 	v := []byte("value-one")
 	c := fixedGenericCache(t, oneEntryBytes(a, v), ModeEvictLRU)
+	p := newPairRunner(t)
 	for range 100000 {
 		c.Put(b, v, 10)
-		var wg sync.WaitGroup
-		wg.Go(func() { c.Put(a, v, 10) }) // insert → evicts b (cap 1)
-		wg.Go(func() { c.Put(b, v, 20) }) // same-key update path
-		wg.Wait()
+		p.run(
+			func() { c.Put(a, v, 10) }, // insert → evicts b (cap 1)
+			func() { c.Put(b, v, 20) }, // same-key update path
+		)
 	}
 	c.Delete(a)
 	c.Delete(b)
@@ -138,14 +166,12 @@ func TestGenericCache_ClearRacingPutThenUnwind_DeadEntryStaysDead(t *testing.T) 
 	c := NewGenericCache[[]byte](64*datasize.MB, func(v []byte) int { return len(v) }, ModeEvictLRU)
 	defer c.Close()
 	key := []byte("put-unwind-key")
+	p := newPairRunner(t)
 	for round := range 200000 {
-		var wg sync.WaitGroup
-		wg.Go(func() { c.Clear() })
-		wg.Go(func() {
+		p.run(c.Clear, func() {
 			c.Put(key, []byte("dead-fork-value"), 200)
 			c.Unwind(150)
 		})
-		wg.Wait()
 		_, ok := c.Get(key)
 		require.False(t, ok, "round %d: Clear revived an entry an unwind had invalidated", round)
 		c.Delete(key)
@@ -284,12 +310,10 @@ func TestGenericCache_PutIfAbsentAtomicWithPut(t *testing.T) {
 	live, fill := []byte("live-value"), []byte("fill-value")
 	c := NewGenericCache[[]byte](64*datasize.MB, func(v []byte) int { return len(v) }, ModeEvictLRU)
 	defer c.Close()
+	p := newPairRunner(t)
 	for round := range 200000 {
 		c.Delete(key)
-		var wg sync.WaitGroup
-		wg.Go(func() { c.Put(key, live, 20) })
-		wg.Go(func() { c.PutIfAbsent(key, fill, 10) })
-		wg.Wait()
+		p.run(func() { c.Put(key, live, 20) }, func() { c.PutIfAbsent(key, fill, 10) })
 		if v, _ := c.Get(key); !bytes.Equal(v, live) {
 			t.Fatalf("round %d: PutIfAbsent overwrote a live Put with %q", round, v)
 		}
