@@ -384,11 +384,14 @@ func TestForkGraphDoesNotRetainAStateSizedBuffer(t *testing.T) {
 	_, err := st.HashSSZ()
 	require.NoError(t, err)
 
-	var before, afterDump, afterRead runtime.MemStats
+	var before, beforeDump, afterDump, afterRead runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	graph := newStreamGraph(t, st, fs)
+	runtime.ReadMemStats(&beforeDump)
 	require.NoError(t, graph.DumpBeaconStateOnDisk(streamTestRoot, st, true))
+	runtime.ReadMemStats(&afterDump)
+	require.Less(t, int(afterDump.TotalAlloc-beforeDump.TotalAlloc), size/4, "allocated by the dump")
 	runtime.GC()
 	runtime.ReadMemStats(&afterDump)
 	require.Less(t, int(afterDump.HeapAlloc)-int(before.HeapAlloc), size/4, "retained after construction and dump")
