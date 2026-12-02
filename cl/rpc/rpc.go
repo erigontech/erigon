@@ -235,6 +235,11 @@ func (b *BeaconRpcP2P) SendExecutionPayloadEnvelopesByRangeReq(ctx context.Conte
 	if count > math.MaxUint64-start {
 		return nil, "", fmt.Errorf("execution payload envelopes by range start %d plus count %d overflows", start, count)
 	}
+	// A compliant peer sends up to min(count, MAX_REQUEST_PAYLOADS) envelopes. When one response holds fewer, a longer
+	// span could bring a valid response over the response cap, and the peer would be banned.
+	if b.beaconConfig.MaxRequestPayloadsLimit() > maxRequestPayloads {
+		count = min(count, maxRequestPayloads)
+	}
 	var buf buffer.Buffer
 	if err := ssz_snappy.EncodeAndWrite(&buf, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{
 		StartSlot: start,

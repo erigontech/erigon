@@ -68,6 +68,7 @@
 - caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
 - caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
 - caplin: the per-peer limiter on the `beacon_block` gossip topic is removed. It could ignore a block after gossipsub marked it as seen, so copies from other peers were dropped as duplicates (#27020) — by @DicksonWu654, @lystopad
+- caplin: a peer whose req/resp response goes over the size limit of the request while it is read is banned, also below the peer limit, when that limit bounds every valid response to the request. Before, it was dropped only at the peer limit and could send such responses again (#27089) — by @lystopad
 
 ---
 
