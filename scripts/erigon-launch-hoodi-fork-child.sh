@@ -66,7 +66,7 @@ exec "$BIN" \
   "${DELEGATION_FLAG[@]}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
   --http.port=19745 --authrpc.port=19751 --private.api.addr=127.0.0.1:11790 \
-  --torrent.port=43669 --port=31803 \
+  --torrent.port=43569 --port=31703 \
   --caplin.discovery.port=4950 --caplin.discovery.tcpport=4951 \
   --sentinel.port=8690 --beacon.api.port=6460 --mcp.port=9460 \
   --log.console.verbosity=3 >"$LOG" 2>&1
