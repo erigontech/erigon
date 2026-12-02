@@ -18,7 +18,6 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
@@ -187,11 +186,8 @@ func addSignedTx(t *testing.T, b *blockgen.BlockGen, signer *types.Signer, key *
 
 func runParallelBlock(t *testing.T, alloc types.GenesisAlloc, key *ecdsa.PrivateKey, addTxs func(*blockgen.BlockGen, *types.Signer)) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
-	oldWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
-	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = oldWorkers })
-	ethconfig.Defaults.Sync.ExecWorkerCount = 8
 	config := chain.TestChainOsakaConfig
-	m := execmoduletester.New(t, execmoduletester.WithKey(key), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
+	m := execmoduletester.New(t, execmoduletester.WithKey(key), execmoduletester.WithExecWorkerCount(8), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
 	signer := types.LatestSignerForChainID(config.ChainID)
 	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { addTxs(b, signer) })
 	require.NoError(t, err)

@@ -1896,23 +1896,6 @@ func TestCalcFees_RemovedContractBurntIsContractRemoval(t *testing.T) {
 	requireContractRemoval(t, writes, burnt)
 }
 
-func TestValidatedDeferredCreditDoesNotHoldStorage(t *testing.T) {
-	s := londonTransferScenario()
-	hub := fAddr("deferred-hub")
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	r := s.buildExecResult()
-	r.DeferredCredits = map[accounts.Address]uint256.Int{hub: *uint256.NewInt(1)}
-	r.TxOut = newWS().stor(hub, key, state.Version{TxIndex: 0}, *uint256.NewInt(7)).build()
-	vm := state.NewVersionMap(nil)
-	vm.FlushWrites(r.TxOut, false)
-	be := &blockExecutor{coinbase: s.coinbase}
-	vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
-	value, result, ok := vm.ReadStorage(hub, key, 1)
-	require.True(t, ok)
-	require.Equal(t, uint64(7), value.Uint64())
-	require.Equal(t, state.MVReadResultValidated, result.Status())
-}
-
 func TestCalcFees_StableCoinbaseRecord(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

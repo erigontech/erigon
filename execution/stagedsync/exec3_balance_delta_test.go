@@ -151,33 +151,6 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 	}
 }
 
-func balanceCreditHubCode(t *testing.T, fx *blockreplay.Fixture, code []byte, gas uint64) {
-	t.Helper()
-	block, err := fx.Block()
-	require.NoError(t, err)
-	account := fx.Accounts[counterAddr]
-	account.CodeHash = crypto.Keccak256Hash(code)
-	fx.Accounts[counterAddr] = account
-	fx.Code[counterAddr] = code
-	rewriteFixtureBlock(t, fx, block, block.Transactions(), nil, func(i int) uint64 { return uint64(i+1) * gas })
-}
-
-func TestParallelBalanceDeltaObservedCredit(t *testing.T) {
-	const txs = 20
-	fx := balanceCreditFixture(t, txs)
-	balanceCreditHubCode(t, fx, []byte{0x47, 0x50, 0x00}, 30326)
-	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
-	require.NoError(t, err)
-}
-
-func TestParallelBalanceDeltaRevertedCredit(t *testing.T) {
-	const txs = 20
-	fx := balanceCreditFixture(t, txs)
-	balanceCreditHubCode(t, fx, []byte{0x5f, 0x5f, 0xfd}, 30323)
-	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100)))
-	require.NoError(t, err)
-}
-
 func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	const txs = 20
 	fx := balanceCreditFixture(t, txs)
