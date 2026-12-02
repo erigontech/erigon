@@ -507,15 +507,27 @@ func (l *LogForStorage) DecodeRLP(s *rlp.Stream) error {
 	if err != nil {
 		return err
 	}
+	_, _, err = (*Log)(l).decodeStoredTo(s, []common.Hash{}, []byte{})
+	return err
+}
+
+// decodeStoredTo decodes the fields of a stored log after its list header,
+// appending Topics and Data to the given buffers so that many logs can share
+// them. The log gets capped slices of the buffers.
+func (l *Log) decodeStoredTo(s *rlp.Stream, topics []common.Hash, data []byte) ([]common.Hash, []byte, error) {
+	var err error
 	if l.Address, err = s.Addr(); err != nil {
-		return fmt.Errorf("read Address: %w", err)
+		return topics, data, fmt.Errorf("read Address: %w", err)
 	}
-	l.Topics, err = decodeHashListTo(s, nil)
-	if err != nil {
-		return err
+	start := len(topics)
+	if topics, err = decodeHashListTo(s, topics); err != nil {
+		return topics, data, err
 	}
-	if l.Data, err = s.Bytes(); err != nil {
-		return fmt.Errorf("read Data: %w", err)
+	l.Topics = topics[start:len(topics):len(topics)]
+	start = len(data)
+	if data, err = s.AppendBytes(data); err != nil {
+		return topics, data, fmt.Errorf("read Data: %w", err)
 	}
-	return s.ListEnd()
+	l.Data = data[start:len(data):len(data)]
+	return topics, data, s.ListEnd()
 }

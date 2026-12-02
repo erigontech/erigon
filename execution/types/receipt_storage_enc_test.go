@@ -138,3 +138,28 @@ func TestDecodeLogsForStorageArenaBounded(t *testing.T) {
 	require.Less(t, grew, uint64(32*len(logList)),
 		"decoding %d bytes allocated %d", len(logList), grew)
 }
+
+// Topics and Data of every log share one buffer each, so the allocation count
+// does not grow with the number of logs.
+func TestDecodeLogsForStorageAllocsFlat(t *testing.T) {
+	allocs := func(nLogs int) float64 {
+		enc := encodeStorageReceiptWithLogs(t, nLogs)
+		return testing.AllocsPerRun(20, func() {
+			var got ReceiptForStorage
+			require.NoError(t, rlp.DecodeBytes(enc, &got))
+		})
+	}
+	require.Equal(t, allocs(1), allocs(64))
+}
+
+// Logs share backing arrays, so each slice is capped: an append to one log
+// must not overwrite the next.
+func TestDecodeLogsForStorageCapped(t *testing.T) {
+	t.Parallel()
+	var got ReceiptForStorage
+	require.NoError(t, rlp.DecodeBytes(encodeStorageReceiptWithLogs(t, 3), &got))
+	for _, l := range got.Logs {
+		require.Equal(t, len(l.Topics), cap(l.Topics))
+		require.Equal(t, len(l.Data), cap(l.Data))
+	}
+}

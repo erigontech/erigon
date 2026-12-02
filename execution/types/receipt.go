@@ -532,13 +532,16 @@ func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {
 	if l == 0 {
 		return Logs{}, s.ListEnd()
 	}
-	// One arena backs every Log, so a log costs no allocation of its own.
-	// CountItems is exact for a well-formed list but counts items, not logs, so
-	// minStoredLogSize bounds what a crafted payload can size.
+	// One arena backs every Log, and one buffer each backs all Topics and all
+	// Data, so a log costs no allocation of its own. minStoredLogSize bounds what
+	// a crafted payload can size.
 	const minStoredLogSize = 24 // list header, 21-byte address, empty topics, empty data
 	var arena []Log
+	topics, data := []common.Hash{}, []byte{}
 	if raw := s.Peek(); uint64(len(raw)) >= l {
-		arena = make([]Log, min(rlp.CountItems(raw[:l]), int(l/minStoredLogSize)))
+		nLogs, nTopics, nData := storedLogsSizes(raw[:l])
+		arena = make([]Log, min(nLogs, int(l/minStoredLogSize)))
+		topics, data = make([]common.Hash, 0, nTopics), make([]byte, 0, nData)
 	}
 	logs := make(Logs, 0, len(arena))
 	for s.MoreDataInList() {
@@ -547,12 +550,43 @@ func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {
 		}
 		log := &arena[0]
 		arena = arena[1:]
-		if err := (*LogForStorage)(log).DecodeRLP(s); err != nil {
+		if _, err := s.List(); err != nil {
+			return nil, err
+		}
+		if topics, data, err = log.decodeStoredTo(s, topics, data); err != nil {
 			return nil, err
 		}
 		logs = append(logs, log)
 	}
 	return logs, s.ListEnd()
+}
+
+// storedLogsSizes returns the log count, the topic count and the data bytes of
+// an encoded list of stored logs, stopping at the first malformed log. Each log
+// must end where its data ends, so the sizes are bounded by the payload length.
+func storedLogsSizes(payload []byte) (nLogs, nTopics, nData int) {
+	for pos := 0; pos < len(payload); nLogs++ {
+		logPos, logLen, err := rlp.ParseList(payload, pos)
+		if err != nil {
+			return
+		}
+		pos = logPos + logLen
+		addrPos, addrLen, err := rlp.ParseString(payload, logPos)
+		if err != nil {
+			return
+		}
+		topicsPos, topicsLen, err := rlp.ParseList(payload, addrPos+addrLen)
+		if err != nil {
+			return
+		}
+		dataPos, dataLen, err := rlp.ParseString(payload, topicsPos+topicsLen)
+		if err != nil || dataPos+dataLen != pos {
+			return
+		}
+		nTopics += topicsLen / (1 + length.Hash)
+		nData += dataLen
+	}
+	return
 }
 
 // DecodeRLP implements rlp.Decoder, and loads both consensus and implementation
