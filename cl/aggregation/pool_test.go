@@ -323,28 +323,35 @@ func (t *PoolTestSuite) TestSlotIsStale() {
 }
 
 // From Deneb (EIP-7045) gossip accepts votes from the current and previous epoch, so the legacy pool keeps them
-// that long. Before Deneb it keeps the ATTESTATION_PROPAGATION_SLOT_RANGE slots.
+// that long. Before Deneb it keeps the ATTESTATION_PROPAGATION_SLOT_RANGE slots. The fork of the current epoch decides.
 func (t *PoolTestSuite) TestDenebPoolKeepsPreviousEpochVoteBeyondPropagationRange() {
 	for _, tc := range []struct {
-		name    string
-		version clparams.StateVersion
-		curSlot uint64
-		kept    bool
+		name       string
+		denebEpoch uint64
+		voteSlot   uint64
+		curSlot    uint64
+		kept       bool
 	}{
-		{name: "deneb previous epoch", version: clparams.DenebVersion, curSlot: 351, kept: true},
-		{name: "deneb two epochs old", version: clparams.DenebVersion, curSlot: 352},
-		{name: "capella beyond the slot range", version: clparams.CapellaVersion, curSlot: 321},
+		{name: "deneb previous epoch", voteSlot: 288, curSlot: 351, kept: true},
+		{name: "deneb two epochs old", voteSlot: 319, curSlot: 352},
+		{name: "capella vote in the first deneb epoch", denebEpoch: 10, voteSlot: 288, curSlot: 351, kept: true},
+		{name: "capella beyond the slot range", denebEpoch: 100, voteSlot: 288, curSlot: 321},
 	} {
 		t.Run(tc.name, func() {
 			clock := eth_clock.NewMockEthereumClock(t.ctrl)
 			clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 { return slot / 32 }).AnyTimes()
-			clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(tc.version).AnyTimes()
+			clock.EXPECT().StateVersionByEpoch(gomock.Any()).DoAndReturn(func(epoch uint64) clparams.StateVersion {
+				if epoch >= tc.denebEpoch {
+					return clparams.DenebVersion
+				}
+				return clparams.CapellaVersion
+			}).AnyTimes()
 			clock.EXPECT().GetCurrentSlot().Return(tc.curSlot).AnyTimes()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, clock).(*aggregationPoolImpl)
 			att := att1_1.Copy()
-			att.Data.Slot = 288
+			att.Data.Slot = tc.voteSlot
 			root, err := att.Data.HashSSZ()
 			t.Require().NoError(err)
 			t.Require().NoError(pool.AddAttestation(att))
