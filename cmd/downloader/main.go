@@ -409,7 +409,7 @@ var createTorrent = &cobra.Command{
 
 var printTorrentHashes = &cobra.Command{
 	Use:     "torrent_hashes",
-	Example: "go run ./cmd/downloader torrent_hashes --datadir <your_datadir>",
+	Example: "go run ./cmd/downloader torrent_hashes --datadir <your_datadir> --chain <chain>",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return doPrintTorrentHashes(cmd.Context(), logger)
 	},
