@@ -96,12 +96,11 @@ type Filters struct {
 	// replaces its filter with each request it receives, so a stale snapshot
 	// delivered after a newer one would silently stop delivery of the newer
 	// subscription's events.
-	logsRequestMu         sync.Mutex
-	receiptsSubs          *ReceiptsFilterAggregator
-	receiptsRequestor     atomic.Value
-	receiptsRequestMu     sync.Mutex // see logsRequestMu
-	pendingReceiptsUpdate atomic.Bool
-	onNewSnapshot         func()
+	logsRequestMu     sync.Mutex
+	receiptsSubs      *ReceiptsFilterAggregator
+	receiptsRequestor atomic.Value
+	receiptsRequestMu sync.Mutex // see logsRequestMu
+	onNewSnapshot     func()
 
 	logsStores         *concurrent.SyncMap[LogsSubID, types.Logs]
 	pendingHeadsStores *concurrent.SyncMap[HeadsSubID, []*types.Header]
@@ -201,7 +200,18 @@ func New(ctx context.Context, config FiltersConfig, ethBackend ApiBackend, txPoo
 				return
 			default:
 			}
-			if err := ethBackend.SubscribeLogs(ctx, ff.OnNewLogs, &ff.logsRequestor); err != nil {
+			if err := ethBackend.SubscribeLogs(ctx, ff.OnNewLogs, func(send func(*remoteproto.LogsFilterRequest) error) {
+				ff.mu.Lock()
+				ff.logsRequestor.Store(send)
+				ff.mu.Unlock()
+				// A new stream starts with an empty filter on the server. The update runs apart so that
+				// onReady does not wait for the request lock, which an update on the old stream can hold.
+				go func() {
+					if err := ff.pushRemoteLogsFilter(false); err != nil {
+						logger.Warn("rpc filters: error sending logs filter to a new stream", "err", err)
+					}
+				}()
+			}); err != nil {
 				select {
 				case <-ctx.Done():
 					activeSubscriptionsLogsClientGauge.With(prometheus.Labels{clientLabelName: "ethBackend_Logs"}).Dec()
@@ -233,14 +243,11 @@ func New(ctx context.Context, config FiltersConfig, ethBackend ApiBackend, txPoo
 				ff.mu.Lock()
 				ff.receiptsRequestor.Store(send)
 				ff.mu.Unlock()
-				if ff.pendingReceiptsUpdate.CompareAndSwap(true, false) {
-					// The request lock can be held by an update that waits for an ack this stream reads only after onReady returns.
-					go func() {
-						if err := ff.sendReceiptsFilterUpdate(false); err != nil {
-							logger.Warn("rpc filters: error sending pending receipts filter update", "err", err)
-						}
-					}()
-				}
+				go func() { // runs apart for the same reason as the logs update above
+					if err := ff.sendReceiptsFilterUpdate(false); err != nil {
+						logger.Warn("rpc filters: error sending receipts filter to a new stream", "err", err)
+					}
+				}()
 			})
 			ff.receiptsSubs.endStream()
 			if err != nil {
@@ -787,11 +794,9 @@ func (ff *Filters) UnsubscribeReceipts(id ReceiptsSubID) bool {
 	return true
 }
 
-// sendReceiptsFilterUpdate sends the current receipts filter state to the server.
-// If the requestor is not yet available, it sets a flag so the onReady callback
-// will send the update once the receipts subscription goroutine connects.
-// The load-or-flag operation is atomic under ff.mu to prevent a race with onReady
-// storing the requestor concurrently. ack makes the update wait until the server applies it.
+// sendReceiptsFilterUpdate sends the current receipts filter state to the server. Without a
+// stream it sends nothing: each new stream gets the current state. ack makes the update wait
+// until the server applies it.
 func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 	ff.receiptsRequestMu.Lock()
 	defer ff.receiptsRequestMu.Unlock()
@@ -800,7 +805,6 @@ func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 	ff.mu.Lock()
 	loaded := ff.receiptsRequestor.Load()
 	if loaded == nil {
-		ff.pendingReceiptsUpdate.Store(true)
 		ff.mu.Unlock()
 		return nil
 	}

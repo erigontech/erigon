@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/node/privateapi"
@@ -88,10 +89,9 @@ type (
 
 // connectLogs opens a logs stream to srv until ctx ends and returns its filter requestor.
 func connectLogs(ctx context.Context, srv gatedAckServer, onNewLogs func(*remoteproto.SubscribeLogsReply)) logsSend {
-	var requestor atomic.Value
-	go NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(ctx, onNewLogs, &requestor) //nolint:errcheck
-	synctest.Wait()
-	return requestor.Load().(logsSend)
+	ready := make(chan logsSend, 1)
+	go NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(ctx, onNewLogs, func(send logsSend) { ready <- send }) //nolint:errcheck
+	return <-ready
 }
 
 // connectReceipts opens a receipts stream to srv until ctx ends and returns its filter requestor.
@@ -166,37 +166,22 @@ func TestFilterUpdateDoesNotWaitOnServerWithoutAcks(t *testing.T) {
 	})
 }
 
-// stalledServer stops reading filter requests until resume is closed.
-type stalledServer struct {
-	gatedAckServer
-	resume chan struct{}
-}
-
-func (s stalledServer) SubscribeLogs(st grpc.BidiStreamingServer[remoteproto.LogsFilterRequest, remoteproto.SubscribeLogsReply]) error {
-	<-s.resume
-	for {
-		if _, err := st.Recv(); err != nil {
-			return err
-		}
-	}
-}
-
 func TestFilterUpdateEndsTheStreamWhenTheServerStopsReading(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srv := stalledServer{gatedAckServer: newGatedAckServer(), resume: make(chan struct{})}
-		defer close(srv.resume)
-		var requestor atomic.Value
+		srv := newGatedAckServer()
+		defer close(srv.release)
+		ready := make(chan logsSend, 1)
 		streamErr := make(chan error, 1)
 		go func() {
-			streamErr <- NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(t.Context(), ignoreLogs, &requestor)
+			streamErr <- NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(t.Context(), ignoreLogs, func(send logsSend) { ready <- send })
 		}()
-		synctest.Wait()
-		send := requestor.Load().(logsSend)
+		send := <-ready
+		require.ErrorContains(t, send(&remoteproto.LogsFilterRequest{Ack: true}), "no ack of the filter update") // the server stops reading
 		var err error
 		for err == nil {
 			err = send(&remoteproto.LogsFilterRequest{})
 		}
 		require.ErrorContains(t, err, "not sent within")
-		require.ErrorContains(t, <-streamErr, "not sent within", "the stream must end so the filters reconnect")
+		require.True(t, grpcutil.IsEndOfStream(<-streamErr), "the stream must end so the filters reconnect after the usual backoff")
 	})
 }

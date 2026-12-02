@@ -278,9 +278,9 @@ func (back *RemoteBackend) Subscribe(ctx context.Context, onNewEvent func(*remot
 	return nil
 }
 
-func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(reply *remoteproto.SubscribeLogsReply), requestor *atomic.Value) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(reply *remoteproto.SubscribeLogsReply), onReady func(func(*remoteproto.LogsFilterRequest) error)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	acks, err := back.newFilterAcks(ctx)
 	if err != nil {
 		return err
@@ -293,9 +293,11 @@ func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(rep
 		}
 		return err
 	}
-	requestor.Store(func(req *remoteproto.LogsFilterRequest) error {
-		return sendFilterUpdate(acks, subscription.Send, req, req.Ack, cancel)
-	})
+	if onReady != nil {
+		onReady(func(req *remoteproto.LogsFilterRequest) error {
+			return sendFilterUpdate(acks, subscription.Send, req, req.Ack, cancel)
+		})
+	}
 	for {
 		logs, err := subscription.Recv()
 		if errors.Is(err, io.EOF) {
@@ -303,7 +305,7 @@ func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(rep
 			break
 		}
 		if err != nil {
-			return streamEnd(ctx, err)
+			return err
 		}
 		if logs.FilterApplied {
 			acks.ack()
@@ -315,8 +317,8 @@ func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(rep
 }
 
 func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts func(reply *remoteproto.SubscribeReceiptsReply), onReady func(func(*remoteproto.ReceiptsFilterRequest) error)) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	acks, err := back.newFilterAcks(ctx)
 	if err != nil {
 		return err
@@ -341,7 +343,7 @@ func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts 
 			break
 		}
 		if err != nil {
-			return streamEnd(ctx, err)
+			return err
 		}
 		if receipts.FilterApplied {
 			acks.ack()
@@ -356,14 +358,6 @@ func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts 
 const filterAckTimeout = 5 * time.Second
 
 var errFilterNotSent = fmt.Errorf("filter update not sent within %s", filterAckTimeout)
-
-// streamEnd returns why a filter stream ended: an unsent filter update closes it so that it reconnects.
-func streamEnd(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return err
-}
 
 // filterAcks matches the filter updates sent on one stream to the server's acks, which arrive in
 // request order: counting keeps the late ack of an update that stopped waiting from satisfying a later one.
@@ -397,10 +391,10 @@ func (a *filterAcks) ack() {
 // sendFilterUpdate sends req. With ack it returns once the server has applied req, so events
 // published after it are filtered by req; the stream's end or filterAckTimeout ends the wait.
 // A send that does not complete within filterAckTimeout closes the stream.
-func sendFilterUpdate[R any](a *filterAcks, send func(R) error, req R, ack bool, closeStream context.CancelCauseFunc) error {
+func sendFilterUpdate[R any](a *filterAcks, send func(R) error, req R, ack bool, closeStream context.CancelFunc) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	sendTimer := time.AfterFunc(filterAckTimeout, func() { closeStream(errFilterNotSent) })
+	sendTimer := time.AfterFunc(filterAckTimeout, closeStream)
 	err := send(req)
 	if !sendTimer.Stop() {
 		return errFilterNotSent
