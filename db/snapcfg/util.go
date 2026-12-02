@@ -712,15 +712,16 @@ func LoadRemotePreverified(ctx context.Context, chainName string, forceChainToml
 	default:
 		log.Info("Loading remote snapshot hashes", "chain", chainName)
 
+		branch := snapshotGitBranch()
 		var err error
-		hashes, err = FetchChainToml(ctx, R2, snapshotGitBranch(), chainName)
+		hashes, err = FetchChainToml(ctx, R2, branch, chainName)
 		if err == nil {
 			_, err = fromToml(hashes) // a CDN error page can come back with HTTP 200
 		}
 		if err != nil {
 			log.Root().Warn("Failed to load snapshot hashes from R2; falling back to GitHub", "chain", chainName, "err", err)
 
-			hashes, err = FetchChainToml(ctx, Github, snapshotGitBranch(), chainName)
+			hashes, err = FetchChainToml(ctx, Github, branch, chainName)
 			if err != nil {
 				return err
 			}
