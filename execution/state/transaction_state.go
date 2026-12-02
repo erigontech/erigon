@@ -690,12 +690,11 @@ func (ibs *TransactionState) Empty(addr accounts.Address) (empty bool, err error
 		// it can be of a live balance a run of the destruct's tx left there. It is
 		// conflict-detection only — Empty on an absent account is not a real EVM
 		// balance access, so it stays out of the block access list.
-		if _, seen := ibs.reads.GetBalance(addr); !seen {
-			if destructed, sdRes, ok := ibs.readSelfDestructMemo(addr); ok && sdRes.resolved() && destructed {
-				ibs.reads.SetBalance(addr, VersionedRead[uint256.Int]{
-					ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true, wiped: true},
-				})
-			}
+		_, seen := ibs.reads.GetBalance(addr)
+		if destructed, sdRes, ok := ibs.readSelfDestructMemo(addr); !seen && ok && sdRes.resolved() && destructed {
+			ibs.reads.SetBalance(addr, VersionedRead[uint256.Int]{
+				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true, wiped: true},
+			})
 		}
 		return true, nil
 	}

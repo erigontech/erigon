@@ -2331,7 +2331,8 @@ func (vm *VersionMap) ValidateVersion(txIdx int, lastIO *VersionedIO, checkVersi
 // can write a live zero there. A re-run can move that cell to a new incarnation while the seeded
 // destruct keeps its version.
 func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int) VersionValidity {
-	if tr.wiped {
+	// A read of the block's base state is not at a destruct's version.
+	if tr.wiped || tr.Version.TxIndex == originIndex || tr.Version.TxIndex == UnknownDep {
 		return VersionValid
 	}
 	if e := vm.load(addr); e == nil || !e.destructed.Load() {
