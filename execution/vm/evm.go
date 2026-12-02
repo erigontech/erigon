@@ -43,6 +43,30 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+// resolveCode returns the code a call to the non-precompile addr executes. From Prague it follows
+// an EIP-7702 delegation. A delegation to a precompile active at its fork address runs empty code,
+// even when the state holds code there. A delegation to a movePrecompileToAddress destination runs
+// the account code.
+func (evm *EVM) resolveCode(addr accounts.Address) (accounts.Code, error) {
+	code, err := evm.intraBlockState.ResolveCode(addr)
+	if err != nil || !evm.chainRules.IsPrague {
+		return code, err
+	}
+	target, ok := types.ParseDelegation(code.Bytes)
+	if !ok {
+		return code, nil
+	}
+	// The target's code is read even for a precompile, so the access is recorded as before.
+	if code, err = evm.intraBlockState.ResolveCode(target); err != nil {
+		return code, err
+	}
+	_, forkAddr := Precompiles(evm.chainRules)[target]
+	if _, ok := evm.precompile(target); ok && forkAddr {
+		return accounts.EmptyCode, nil
+	}
+	return code, nil
+}
+
 // runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
@@ -289,7 +313,7 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
@@ -407,7 +431,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
@@ -475,7 +499,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
@@ -533,7 +557,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)

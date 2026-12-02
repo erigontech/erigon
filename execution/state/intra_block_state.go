@@ -871,18 +871,10 @@ func (ibs *IntraBlockState) GetCommittedCodeHash(addr accounts.Address) (account
 	return hash, nil
 }
 
-// ResolveCode returns the code a call to addr executes. With followDelegation set, it follows an
-// EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
-// from the same read as the code.
-func (ibs *IntraBlockState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
-	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
-	// visible rather than stale delegation code from the version map.
+// ResolveCode returns the code at addr. A delegation designator is returned as is; the EVM
+// follows it. The code hash comes from the same read as the code.
+func (ibs *IntraBlockState) ResolveCode(addr accounts.Address) (accounts.Code, error) {
 	code, err := ibs.getCode(addr)
-	if followDelegation {
-		if delegation, ok := types.ParseDelegation(code.Bytes); ok {
-			return ibs.getCode(delegation)
-		}
-	}
 	if err != nil {
 		return accounts.Code{}, err
 	}
