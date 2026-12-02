@@ -126,20 +126,76 @@ func TestKeccak256PreimageTracerStop(t *testing.T) {
 const childOOGKeccakLoop = "36602657" + "62100000" + "5b" + "80600052" + "6000600060206000600030610200f1" + "50" + "60019003" +
 	"80600857" + "00" + "5b600035600020" + "00"
 
+// childOOGKeccakSameSize is childOOGKeccakLoop with size always 1 MiB, so every child hashes the same padded preimage.
+const childOOGKeccakSameSize = "36602257" + "62100000" + "5b" + "80600052" + "6000600060206000600030610200f1" + "50" +
+	"80600857" + "00" + "5b600035600020" + "00"
+
+// childOOGKeccakPastMemory is childOOGKeccakSameSize with each child running KECCAK256(1 MiB - 1, 1): one zero byte of
+// padding, at an offset 1 MiB past its empty memory.
+const childOOGKeccakPastMemory = "36602257" + "62100000" + "5b" + "80600052" + "6000600060206000600030610200f1" + "50" +
+	"80600857" + "00" + "5b6001620fffff20" + "00"
+
 func TestKeccak256PreimageTracerLimit(t *testing.T) {
 	t.Parallel()
-	tracer, err := tracers.New("keccak256PreimageTracer", &tracers.Context{}, nil)
-	require.NoError(t, err)
-	runKeccakTracer(t, tracer, childOOGKeccakLoop, 60_000)
-	res, err := tracer.GetResult()
-	require.ErrorIs(t, err, errPreimageLimit)
-	require.Nil(t, res)
+	for _, tc := range []struct {
+		name string
+		code string
+		gas  uint64
+		want [][]byte // nil: the limit error
+	}{
+		{"distinct padded preimages past the limit", childOOGKeccakLoop, 60_000, nil},
+		// About 53 MiB of padded preimages, each counted once, stay under the limit.
+		{"distinct padded preimages under the limit", childOOGKeccakLoop, 35_000, [][]byte{}},
+		// The padding of a repeated preimage counts on every call, so the loop reaches the limit too.
+		{"same padded preimage repeated", childOOGKeccakSameSize, 60_000, nil},
+		// Only the zero bytes of the copy count, not the distance to the offset: about 70 calls stay under the limit.
+		{"padding at an offset past memory", childOOGKeccakPastMemory, 50_000, [][]byte{{0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracer, err := tracers.New("keccak256PreimageTracer", &tracers.Context{}, nil)
+			require.NoError(t, err)
+			runKeccakTracer(t, tracer, tc.code, tc.gas)
+			res, err := tracer.GetResult()
+			if tc.want == nil {
+				require.ErrorIs(t, err, errPreimageLimit)
+				require.Nil(t, res)
+				return
+			}
+			require.NoError(t, err)
+			if len(tc.want) > 0 {
+				require.JSONEq(t, preimagesJSON(t, tc.want...), string(res))
+			}
+		})
+	}
+}
 
-	// The same loop with size always 1 MiB: the repeated preimage is kept once and counts once.
-	tracer, err = tracers.New("keccak256PreimageTracer", &tracers.Context{}, nil)
-	require.NoError(t, err)
-	runKeccakTracer(t, tracer, "36602257"+"62100000"+"5b"+"80600052"+"6000600060206000600030610200f1"+"50"+"80600857"+"00"+"5b600035600020"+"00", 60_000)
-	res, err = tracer.GetResult()
-	require.NoError(t, err)
-	require.JSONEq(t, preimagesJSON(t, make([]byte, 1<<20)), string(res))
+// Preimages read from memory count once each, since gas pays for hashing bytes already in memory. Distinct ones still
+// reach the limit, while the same one repeated about 70 times, past the limit if each counted, keeps one preimage.
+func TestKeccak256PreimageTracerMemoryPreimages(t *testing.T) {
+	t.Parallel()
+	repeated := make([]byte, 1<<20) // the MSTORE that grows memory leaves 1 in the last byte
+	repeated[len(repeated)-1] = 1
+	for _, tc := range []struct {
+		name string
+		code string // MSTORE at 1 MiB - 32 grows memory to 1 MiB, then KECCAK256(0, 1 MiB) in a loop until out of gas
+		want []byte // nil: the limit error
+	}{
+		{"distinct: a counter in the first word", "6001620fffe0525f5b805f52621000005f2050600101600856", nil},
+		{"repeated", "6001620fffe0525b621000005f2050600756", repeated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracer, err := tracers.New("keccak256PreimageTracer", &tracers.Context{}, nil)
+			require.NoError(t, err)
+			runKeccakTracer(t, tracer, tc.code, 16_000_000)
+			res, err := tracer.GetResult()
+			if tc.want == nil {
+				require.ErrorIs(t, err, errPreimageLimit)
+				return
+			}
+			require.NoError(t, err)
+			require.JSONEq(t, preimagesJSON(t, tc.want), string(res))
+		})
+	}
 }

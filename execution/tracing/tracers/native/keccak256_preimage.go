@@ -37,11 +37,14 @@ func init() {
 	register("keccak256PreimageTracer", newKeccak256PreimageTracer)
 }
 
-// maxPreimageBytes bounds the preimage bytes kept for one transaction. A KECCAK256 that runs out of gas on memory
-// growth is still recorded, with up to 1 MiB of zero padding, so without a bound a cheap call can fill the node's memory.
+// maxPreimageBytes bounds the preimage bytes one transaction records. A KECCAK256 that runs out of gas on memory growth
+// is still recorded, with up to 1 MiB of zero padding that gas does not pay for, so the padding is charged on every call,
+// repeats included, and the other bytes of a new preimage once.
 const maxPreimageBytes = 64 << 20
 
 var errPreimageLimit = errors.New("keccak256PreimageTracer: recorded preimages exceed the size limit")
+
+var keccak256Opcodes = tracing.NewOpcodeMask(byte(vm.KECCAK256))
 
 // keccak256PreimageTracer maps the hash of each KECCAK256 operation of a transaction to its preimage. It sees an
 // operation before it runs, so it also records one that then fails or is reverted.
@@ -56,7 +59,7 @@ func newKeccak256PreimageTracer(_ *tracers.Context, _ json.RawMessage) (*tracers
 	return &tracers.Tracer{
 		Hooks: &tracing.Hooks{
 			OnOpcodeV2:   t.OnOpcodeV2,
-			OnOpcodeMask: tracing.NewOpcodeMask(byte(vm.KECCAK256)),
+			OnOpcodeMask: keccak256Opcodes,
 		},
 		GetResult: t.GetResult,
 		Stop:      t.Stop,
@@ -74,20 +77,34 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 		return
 	}
 	offset, size := tracers.StackBack(stack, 0).Uint64(), tracers.StackBack(stack, 1).Uint64()
-	preimage, err := tracers.GetMemoryCopyPadded(scope.MemoryData(), int64(offset), int64(size))
+	memory := scope.MemoryData()
+	preimage, err := tracers.GetMemoryCopyPadded(memory, int64(offset), int64(size))
 	if err != nil {
+		return
+	}
+	padding := max(int(offset+size)-max(int(offset), len(memory)), 0)
+	if t.record(padding) {
 		return
 	}
 	hash := crypto.Keccak256Hash(preimage)
 	if _, ok := t.preimages[hash]; ok {
 		return
 	}
-	t.recordedBytes += len(preimage)
-	if t.recordedBytes > maxPreimageBytes {
-		t.Stop(errPreimageLimit)
+	if t.record(len(preimage) - padding) {
 		return
 	}
 	t.preimages[hash] = preimage
+}
+
+// record adds n bytes to the recorded total and reports whether that passed the limit, in which case the tracer is
+// stopped.
+func (t *keccak256PreimageTracer) record(n int) bool {
+	t.recordedBytes += n
+	if t.recordedBytes > maxPreimageBytes {
+		t.Stop(errPreimageLimit)
+		return true
+	}
+	return false
 }
 
 func (t *keccak256PreimageTracer) GetResult() (json.RawMessage, error) {
