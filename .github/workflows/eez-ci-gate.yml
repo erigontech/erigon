@@ -142,7 +142,7 @@ jobs:
         run: |
           if [ -f eez/follower/binary_test.go ]; then
             make erigon
-            EEZ_ERIGON="$PWD/build/bin/erigon" go test -count=1 -run 'Binary$' ./eez/follower/
+            EEZ_ERIGON="$PWD/build/bin/erigon" go test -count=1 -run 'Binary' ./eez/follower/
           else
             echo "::notice::No EEZ binary tests on this ref"
           fi
