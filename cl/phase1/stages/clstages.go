@@ -203,6 +203,8 @@ const (
 	DownloadHistoricalBlocks StageName = "DownloadHistoricalBlocks"
 )
 
+var spawnStageHistoryDownload = SpawnStageHistoryDownload
+
 func MetaCatchingUp(args Args) StageName {
 	if !args.hasDownloaded {
 		return DownloadHistoricalBlocks
@@ -435,8 +437,12 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						}
 					}
 
-					if err := SpawnStageHistoryDownload(StageHistoryReconstruction(downloader, cfg.antiquary, cfg.sn, cfg.indiciesDB, cfg.executionClient, cfg.beaconCfg, cfg.caplinConfig, false, startingRoot, startingSlot, cfg.dirs.Tmp, 600*time.Millisecond, cfg.blockCollector, cfg.blockReader, cfg.blobStore, logger, cfg.forkChoice, cfg.blobDownloader), ctx, logger); err != nil {
+					if err := spawnStageHistoryDownload(StageHistoryReconstruction(downloader, cfg.antiquary, cfg.sn, cfg.indiciesDB, cfg.executionClient, cfg.beaconCfg, cfg.caplinConfig, false, startingRoot, startingSlot, cfg.dirs.Tmp, 600*time.Millisecond, cfg.blockCollector, cfg.blockReader, cfg.blobStore, logger, cfg.forkChoice, cfg.blobDownloader), ctx, logger); err != nil {
 						cfg.hasDownloaded = false
+						// The stage graph re-runs this stage right away, so wait before a failed download is retried.
+						if sleepErr := common.Sleep(ctx, time.Second); sleepErr != nil {
+							return errors.Join(err, sleepErr)
+						}
 						return err
 					}
 					cfg.state = nil // Release the state

@@ -17,20 +17,57 @@
 package stages
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
+
+func TestDownloadHistoricalBlocksWaitsAfterDownloaderError(t *testing.T) {
+	beaconCfg := clparams.MainnetBeaconConfig
+	_, _, headState := tests.GetPhase0Random()
+	require.NotZero(t, headState.Slot())
+	cfg := &Cfg{
+		beaconCfg: &beaconCfg,
+		ethClock:  eth_clock.NewEthereumClock(0, common.Hash{}, &beaconCfg),
+		state:     headState,
+		dirs:      datadir.New(t.TempDir()),
+	}
+	wantErr := errors.New("history download failed")
+	original := spawnStageHistoryDownload
+	spawnStageHistoryDownload = func(StageHistoryReconstructionCfg, context.Context, log.Logger) error { return wantErr }
+	t.Cleanup(func() { spawnStageHistoryDownload = original })
+	action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+
+	start := time.Now()
+	err := action(t.Context(), log.New(), cfg, Args{})
+	require.ErrorIs(t, err, wantErr)
+	require.GreaterOrEqual(t, time.Since(start), time.Second, "a failed history download must wait before the stage is retried")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start = time.Now()
+	err = action(ctx, log.New(), cfg, Args{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, time.Since(start), time.Second)
+}
 
 func TestProcessBlockPreservesStateRootForUnacceptedBlock(t *testing.T) {
 	for _, tc := range []struct {
