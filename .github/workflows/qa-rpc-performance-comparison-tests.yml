@@ -257,7 +257,7 @@ jobs:
           set +e # Disable exit on error
           echo "Starting Erigon..."
 
-          taskset -c "$CLIENT_CPUS" ./erigon --prune.mode=minimal --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > erigon.log 2>&1 &
+          taskset -c "$CLIENT_CPUS" ./erigon --prune.mode=minimal --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws --pprof --pprof.port=6060 > erigon.log 2>&1 &
 
           ERIGON_PID=$!
           echo "ERIGON_PID=$ERIGON_PID" >> $GITHUB_ENV
@@ -721,7 +721,19 @@ jobs:
         if: env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBlockByNumber_gen')
         continue-on-error: true
         timeout-minutes: 20
-        run: bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockByNumber stress_test_eth_getBlockByNumber_gen_latest 1000:20,3000:20 eth_getBlockByNumber_gen
+        run: |
+          # Study: CPU profiles of Erigon during the pattern, and where the block files end
+          if [ "$CLIENT" == "erigon" ]; then
+            mkdir -p "${{ github.workspace }}/build/bin/pprof"
+            ls "$ERIGON_TESTBED_DATA_DIR/snapshots" | grep -E 'transactions\.seg$' | sort | tail -12 > "${{ github.workspace }}/build/bin/pprof/block_files.txt"
+            cat "${{ github.workspace }}/build/bin/pprof/block_files.txt"
+            ( for i in $(seq -w 1 12); do curl -s -o "${{ github.workspace }}/build/bin/pprof/gbn_$i.pprof" "http://localhost:6060/debug/pprof/profile?seconds=20" || break; done ) &
+            PROF_PID=$!
+          fi
+          bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockByNumber stress_test_eth_getBlockByNumber_gen_latest 1000:20,3000:20 eth_getBlockByNumber_gen
+          status=$?
+          if [ -n "$PROF_PID" ]; then kill "$PROF_PID" 2>/dev/null; wait "$PROF_PID" 2>/dev/null; fi
+          exit $status
 
       - name: Sync clients before eth_subscribe_newHeads
         if: needs.setup.outputs.coordinated == 'true' && env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_subscribe_newHeads')
@@ -888,7 +900,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: erigon-logs-${{ env.CHAIN }}
-          path: ${{ github.workspace }}/build/bin/erigon.log
+          path: |
+            ${{ github.workspace }}/build/bin/erigon.log
+            ${{ github.workspace }}/build/bin/pprof
 
       - name: Delete Erigon Testbed Data Directory
         if: always() && matrix.client == 'erigon' && steps.save_datadir_step.outputs.datadir_saved == 'true'
