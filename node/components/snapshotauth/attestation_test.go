@@ -101,3 +101,33 @@ func TestAttestation_IsStableForTheSameBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first, second)
 }
+
+// Why a fork binds its validators in its genesis rather than adding them
+// later: a membership change is a log entry, every log entry rotates the
+// authority key, and an attestation signed by the retired key stops verifying
+// the moment it does.
+//
+// The grant from the parent survives — the parent signed that — but
+// everything the fleet had said about its own published bytes has to be said
+// again. A fork that knows its validators at creation never pays this.
+func TestAttestation_MembershipChangeVoidsOutstandingOnes(t *testing.T) {
+	g, cur, next := mintLog(t)
+	manifest := []byte("chain.v2 manifest bytes")
+
+	raw, err := MintAttestation(t.Context(), g.DID, scid.LocalSigner(cur), manifest,
+		rotatedAt.Add(30*24*time.Hour))
+	require.NoError(t, err)
+	require.NoError(t, VerifyAttestation(raw, manifest, g.DID, mintedAt, logOf(g.Doc)))
+
+	rotated := rotate(t, g, next)
+	err = VerifyAttestation(raw, manifest, g.DID, rotatedAt.Add(time.Hour),
+		logOf(g.Doc, rotated))
+	require.Error(t, err, "the key that said it is no longer the identity")
+
+	// Saying it again under the new authority is what restores it.
+	reminted, err := MintAttestation(t.Context(), g.DID, scid.LocalSigner(next), manifest,
+		rotatedAt.Add(30*24*time.Hour))
+	require.NoError(t, err)
+	require.NoError(t, VerifyAttestation(reminted, manifest, g.DID, rotatedAt.Add(time.Hour),
+		logOf(g.Doc, rotated)))
+}
