@@ -19,7 +19,6 @@ package gossip
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"strconv"
 	"sync"
@@ -31,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	gossipnames "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/p2p/mock_services"
 	serviceintf "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/utils"
@@ -1920,9 +1920,9 @@ func TestPublishBackground_DeliversToRemotePeer(t *testing.T) {
 	require.True(t, bytes.HasPrefix(got, []byte(payloadPrefix)))
 }
 
-// TestPublishBackgroundToForkDigest_PublishesOnSuppliedDigest proves the
+// TestRelayBackground_PublishesOnSuppliedDigest proves the
 // message goes to the topic of the supplied digest, not the current one.
-func (s *subscribeUpcomingTopicsTestSuite) TestPublishBackgroundToForkDigest_PublishesOnSuppliedDigest() {
+func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_PublishesOnSuppliedDigest() {
 	suppliedDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
 	topicName := "test_supplied_digest_topic"
 	topic := composeTopic(suppliedDigest, topicName)
@@ -1937,7 +1937,9 @@ func (s *subscribeUpcomingTopicsTestSuite) TestPublishBackgroundToForkDigest_Pub
 	defer sub.Cancel()
 
 	payload := []byte("hello")
-	s.NoError(s.gm.PublishBackgroundToForkDigest(suppliedDigest, topicName, payload, time.Time{}))
+	relayed := make(chan []byte, 1)
+	s.gm.publishHookForTest = func(_ string, data []byte) { relayed <- data }
+	s.NoError(s.gm.RelayBackground(suppliedDigest, topicName, payload, time.Time{}))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -1946,12 +1948,44 @@ func (s *subscribeUpcomingTopicsTestSuite) TestPublishBackgroundToForkDigest_Pub
 	got, err := utils.DecompressSnappy(msg.GetData(), true)
 	s.Require().NoError(err)
 	s.Equal(payload, got)
+	s.Same(&payload[0], &(<-relayed)[0], "the relay must publish the caller's buffer, not a copy")
 }
 
-// TestPublishBackgroundToForkDigest_AdmissionOrder proves shutdown is
+// TestRelayBackground_DoesNotDelayPublishBackground proves a relay that
+// blocks its worker does not hold up PublishBackground jobs.
+func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPublishBackground() {
+	relayStarted := make(chan struct{})
+	releaseRelay := make(chan struct{})
+	defer close(releaseRelay)
+	published := make(chan struct{})
+	s.gm.publishHookForTest = func(name string, _ []byte) {
+		if name == "relay" {
+			close(relayStarted)
+			<-releaseRelay
+			return
+		}
+		close(published)
+	}
+
+	s.Require().NoError(s.gm.RelayBackground(common.Bytes4{0x11, 0x22, 0x33, 0x44}, "relay", nil, time.Time{}))
+	select {
+	case <-relayStarted:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the relay worker never started the relay")
+	}
+
+	s.Require().NoError(s.gm.PublishBackground("publish", nil, time.Time{}))
+	select {
+	case <-published:
+	case <-time.After(2 * time.Second):
+		s.FailNow("a blocked relay delayed a PublishBackground job")
+	}
+}
+
+// TestRelayBackground_AdmissionOrder proves shutdown is
 // reported before expiry, and that an expired message is dropped before it
 // is queued.
-func TestPublishBackgroundToForkDigest_AdmissionOrder(t *testing.T) {
+func TestRelayBackground_AdmissionOrder(t *testing.T) {
 	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
 	now := time.Now()
 	expired := now.Add(-time.Second)
@@ -1959,45 +1993,84 @@ func TestPublishBackgroundToForkDigest_AdmissionOrder(t *testing.T) {
 	shutdownCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	gm := &GossipManager{
-		lifetimeCtx:  shutdownCtx,
-		publishQueue: make(chan publishJob, 1),
-		nowFunc:      func() time.Time { return now },
+		lifetimeCtx: shutdownCtx,
+		relayQueue:  make(chan publishJob, 1),
+		nowFunc:     func() time.Time { return now },
 	}
-	require.ErrorIs(t, gm.PublishBackgroundToForkDigest(digest, "topic", nil, expired), ErrGossipManagerShutdown)
+	require.ErrorIs(t, gm.RelayBackground(digest, "topic", nil, expired), ErrGossipManagerShutdown)
 
 	gm.lifetimeCtx = context.Background()
-	require.ErrorIs(t, gm.PublishBackgroundToForkDigest(digest, "topic", nil, expired), ErrPublishJobExpired)
+	require.ErrorIs(t, gm.RelayBackground(digest, "topic", nil, expired), ErrPublishJobExpired)
+	require.Empty(t, gm.relayQueue)
+}
+
+func newAdmissionTestManager(clock eth_clock.EthereumClock) *GossipManager {
+	return &GossipManager{
+		lifetimeCtx:  context.Background(),
+		ethClock:     clock,
+		publishQueue: make(chan publishJob, 1),
+		relayQueue:   make(chan publishJob, 1),
+		nowFunc:      time.Now,
+	}
+}
+
+// TestRelayBackground_QueuesAreIndependent proves a full queue of one kind
+// of job never rejects the other kind.
+func TestRelayBackground_QueuesAreIndependent(t *testing.T) {
+	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	newManager := func() *GossipManager {
+		clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
+		return newAdmissionTestManager(clock)
+	}
+	data := []byte{1}
+
+	t.Run("full publish queue still admits a relay", func(t *testing.T) {
+		gm := newManager()
+		require.NoError(t, gm.PublishBackground("topic", data, time.Time{}))
+		require.ErrorIs(t, gm.PublishBackground("topic", data, time.Time{}), ErrPublishQueueFull)
+		require.NoError(t, gm.RelayBackground(digest, "topic", data, time.Time{}))
+	})
+	t.Run("full relay queue still admits a publish", func(t *testing.T) {
+		gm := newManager()
+		require.NoError(t, gm.RelayBackground(digest, "topic", data, time.Time{}))
+		require.ErrorIs(t, gm.RelayBackground(digest, "topic", data, time.Time{}), ErrPublishQueueFull)
+		require.NoError(t, gm.PublishBackground("topic", data, time.Time{}))
+	})
+}
+
+// TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest
+// proves the fork digest is resolved only for a live, unexpired message.
+func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *testing.T) {
+	now := time.Now()
+	expired := now.Add(-time.Second)
+
+	noDigestClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	gm := newAdmissionTestManager(noDigestClock)
+	gm.nowFunc = func() time.Time { return now }
+
+	require.ErrorIs(t, gm.PublishBackground("topic", nil, expired), ErrPublishJobExpired)
+
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	gm.lifetimeCtx = shutdownCtx
+	require.ErrorIs(t, gm.PublishBackground("topic", nil, expired), ErrGossipManagerShutdown)
+
+	failingClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	failingClock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, errors.New("no digest")).Times(1)
+	gm = newAdmissionTestManager(failingClock)
+	require.ErrorIs(t, gm.PublishBackground("topic", nil, time.Time{}), ErrPublishForkDigest)
 	require.Empty(t, gm.publishQueue)
 }
 
-// productionMsgID computes the gossipsub message ID like the p2p manager does:
-// the snappy domain, the topic and the decompressed payload.
-func productionMsgID(beacon *clparams.BeaconChainConfig, network *clparams.NetworkConfig) pubsub.MsgIdFunction {
-	return func(pmsg *pb.Message) string {
-		topic := *pmsg.Topic
-		domain, payload := network.MessageDomainValidSnappy, pmsg.Data
-		if decoded, err := gossipnames.DecompressMessage(gossipnames.ExtractTopicName(topic), pmsg.Data, beacon, network); err != nil {
-			domain = network.MessageDomainInvalidSnappy
-		} else {
-			payload = decoded
-		}
-		h := sha256.New()
-		h.Write(domain[:])
-		h.Write(utils.Uint64ToLE(uint64(len(topic))))
-		h.Write([]byte(topic))
-		h.Write(payload)
-		return string(h.Sum(nil)[:20])
-	}
-}
-
-// TestPublishBackgroundToForkDigest_ForwardsAfterIgnore proves what the
+// TestRelayBackground_ForwardsAfterIgnore proves what the
 // deferred relay depends on: a message a node IGNOREd when a remote peer
 // sent it is still sent on to its other peers when the node later
 // publishes the same message itself.
 //
 // Hosts are connected as B - A - C. B sends the wire bytes of payload P to
 // A, whose validator ignores them. Only afterwards does A publish P.
-func TestPublishBackgroundToForkDigest_ForwardsAfterIgnore(t *testing.T) {
+func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockClock := eth_clock.NewMockEthereumClock(ctrl)
 	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
@@ -2011,7 +2084,7 @@ func TestPublishBackgroundToForkDigest_ForwardsAfterIgnore(t *testing.T) {
 	ctx := context.Background()
 	beaconConfig := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
-	msgIDFn := productionMsgID(beaconConfig, &networkConfig)
+	msgIDFn := func(pmsg *pb.Message) string { return p2p.MsgID(pmsg, beaconConfig, &networkConfig) }
 	newNode := func() (host.Host, *pubsub.PubSub) {
 		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 		require.NoError(t, err)
@@ -2090,7 +2163,7 @@ func TestPublishBackgroundToForkDigest_ForwardsAfterIgnore(t *testing.T) {
 	_, err := subC.Next(noMsgCtx)
 	require.Error(t, err, "C must not receive the message before A publishes it")
 
-	require.NoError(t, gm.PublishBackgroundToForkDigest(forkDigest, topicName, payload, time.Time{}))
+	require.NoError(t, gm.RelayBackground(forkDigest, topicName, payload, time.Time{}))
 	recvCtx, cancelRecv := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelRecv()
 	msg, err := subC.Next(recvCtx)

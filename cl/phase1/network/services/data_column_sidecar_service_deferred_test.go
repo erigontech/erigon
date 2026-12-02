@@ -178,7 +178,9 @@ func (t *dataColumnSidecarTestSuite) backdate(service *dataColumnSidecarService,
 	t.Require().NoError(err)
 	job, ok := service.pendingGloasSidecars.jobs.Load(common.Hash(root))
 	t.Require().True(ok)
-	job.(*pendingJob[pendingGloasSidecar]).creationTime = time.Now().Add(-age)
+	queued := job.(*pendingJob[pendingGloasSidecar])
+	queued.creationTime = time.Now().Add(-age)
+	queued.msg.deadline = queued.creationTime.Add(pendingGloasSidecarExpiry)
 }
 
 func (t *dataColumnSidecarTestSuite) quotaUsed(service *dataColumnSidecarService, from peer.ID, subnet uint64) int {
@@ -542,13 +544,27 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredInvalidBlockBansTheForward
 	t.Empty(service.pendingQuota.used)
 }
 
+// pendingDeadlineIs matches the relay deadline of the queued entry of sidecar: its queue time plus pendingGloasSidecarExpiry.
+func (t *dataColumnSidecarTestSuite) pendingDeadlineIs(sidecar *cltypes.DataColumnSidecar) gomock.Matcher {
+	return gomock.Cond(func(x any) bool {
+		root, err := sidecar.HashSSZ()
+		t.Require().NoError(err)
+		job, ok := t.dataColumnSidecarService.(*dataColumnSidecarService).pendingGloasSidecars.jobs.Load(common.Hash(root))
+		t.Require().True(ok)
+		queued := job.(*pendingJob[pendingGloasSidecar])
+		deadline := x.(time.Time)
+		slack := queued.creationTime.Add(pendingGloasSidecarExpiry).Sub(deadline)
+		return deadline.Equal(queued.msg.deadline) && slack >= 0 && slack < time.Second
+	})
+}
+
 // expectRelay expects the one relay of sidecar on its subnet topic under the fork digest of its epoch.
 func (t *dataColumnSidecarTestSuite) expectRelay(gossip *gossipmock.MockGossip, sidecar *cltypes.DataColumnSidecar, digest common.Bytes4) {
 	encoded, err := sidecar.EncodeSSZ(nil)
 	t.Require().NoError(err)
 	t.mockEthClock.EXPECT().ComputeForkDigest(sidecar.Slot/testSlotsPerEpoch).Return(digest, nil)
-	gossip.EXPECT().PublishBackgroundToForkDigest(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
-		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
+	gossip.EXPECT().RelayBackground(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, t.pendingDeadlineIs(sidecar), "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDigestOfItsEpochAtTheEpochBoundary() {
