@@ -17,7 +17,6 @@
 package blobfetch
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -26,7 +25,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -37,23 +35,17 @@ import (
 const secret = "SECRET-DUMMY-KEY"
 
 func echoServer(t *testing.T, respond func(requestLine string) string) string {
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			line, err := bufio.NewReader(conn).ReadString('\n')
-			if err == nil {
-				_, _ = conn.Write([]byte(respond(strings.TrimRight(line, "\r\n"))))
-			}
-			conn.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
 		}
-	}()
-	return "http://" + ln.Addr().String()
+		defer conn.Close()
+		_, _ = buf.WriteString(respond(r.Method + " " + r.RequestURI + " " + r.Proto))
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func TestGetBeaconDataHidesKeyEchoedByServer(t *testing.T) {
@@ -96,6 +88,11 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+type hostAddr string
+
+func (a hostAddr) Network() string { return "tcp" }
+func (a hostAddr) String() string  { return string(a) }
+
 func TestRedactURLErrorGivesFixedTextPerCategory(t *testing.T) {
 	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}, Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
 	notFound := &net.DNSError{Err: "no such host", Name: secret + ".example", IsNotFound: true}
@@ -106,6 +103,8 @@ func TestRedactURLErrorGivesFixedTextPerCategory(t *testing.T) {
 		is    error
 	}{
 		{"dial refused", refused, "dial tcp 192.0.2.1:443: " + syscall.ECONNREFUSED.Error(), syscall.ECONNREFUSED},
+		{"dial zone", &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 1, Zone: secret}, Err: syscall.ECONNREFUSED}, "dial tcp [::1]:1: " + syscall.ECONNREFUSED.Error(), syscall.ECONNREFUSED},
+		{"socks connect", &net.OpError{Op: "socks connect", Net: "tcp", Source: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1080}, Addr: hostAddr(secret + ".example:80"), Err: errors.New("host unreachable")}, "socks connect tcp: HTTP request failed", nil},
 		{"dial diagnostics", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: errors.New("proxy said /eth/v1/node?apikey=" + secret)}, "proxyconnect tcp: HTTP request failed", nil},
 		{"other", errors.New("malformed HTTP status code \"/eth/v1/node?apikey=" + secret + "\""), "HTTP request failed", nil},
 		{"dns not found", notFound, "DNS lookup failed: no such host", nil},
@@ -116,17 +115,8 @@ func TestRedactURLErrorGivesFixedTextPerCategory(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				return nil, fmt.Errorf("request %s failed: %w", req.URL, c.cause)
-			})}
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://beacon.example/eth/v1/node?apikey="+secret, nil)
-			require.NoError(t, err)
-			resp, err := client.Do(req)
-			if resp != nil {
-				resp.Body.Close()
-			}
-			require.Error(t, err)
-			err = RedactURLError(err)
+			u := "http://beacon.example/eth/v1/node?apikey=" + secret
+			err := RedactURLError(&url.Error{Op: "Get", URL: u, Err: fmt.Errorf("request %s failed: %w", u, c.cause)})
 			require.EqualError(t, err, c.want)
 			if c.is != nil {
 				require.ErrorIs(t, err, c.is)

@@ -242,9 +242,7 @@ func getBeaconData(ctx context.Context, endpoint, path string, maxEntries int) (
 	var raw []byte
 	req.SetResponseHandler(func(r *http.Response) (err error) {
 		if r.StatusCode == http.StatusOK {
-			if raw, err = io.ReadAll(io.LimitReader(r.Body, int64(maxEntries+1)*MaxSidecarJSONSize)); err != nil {
-				err = fmt.Errorf("read response body: %w", redactCause(err))
-			}
+			raw, err = io.ReadAll(io.LimitReader(RedactBody(r.Body), int64(maxEntries+1)*MaxSidecarJSONSize))
 		}
 		return err
 	})
@@ -423,8 +421,7 @@ func RedactURL(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
-// RedactURLError replaces a *url.Error from net/http with its cause in fixed text. The URL can be a redirect target
-// that the server chose, and net/http quotes what the server sent in the cause.
+// RedactURLError replaces a *url.Error from net/http with its cause in fixed text.
 func RedactURLError(err error) error {
 	ue, ok := errors.AsType[*url.Error](err)
 	if !ok {
@@ -439,9 +436,6 @@ func RedactURLError(err error) error {
 
 func redactCause(err error) error {
 	switch {
-	case strings.HasPrefix(err.Error(), "failed to parse Location header"):
-		// net/http quotes the header, and a server can repeat the request's path and query in it.
-		return errors.New("malformed redirect Location header")
 	case errors.Is(err, context.Canceled):
 		return context.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
@@ -460,14 +454,28 @@ func redactCause(err error) error {
 	}
 	failed := errors.New("HTTP request failed")
 	if opErr, ok := errors.AsType[*net.OpError](err); ok {
-		redacted := *opErr
-		redacted.Err = failed
+		redacted := &net.OpError{Op: opErr.Op, Net: opErr.Net, Err: failed}
+		if addr, ok := opErr.Addr.(*net.TCPAddr); ok && addr != nil {
+			redacted.Addr = &net.TCPAddr{IP: addr.IP, Port: addr.Port}
+		}
 		if errno, ok := errors.AsType[syscall.Errno](opErr.Err); ok {
 			redacted.Err = errno
 		}
-		return &redacted
+		return redacted
 	}
 	return failed
+}
+
+func RedactBody(r io.Reader) io.Reader { return redactedReader{r} }
+
+type redactedReader struct{ io.Reader }
+
+func (r redactedReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = redactCause(err)
+	}
+	return n, err
 }
 
 // ValidEndpoint reports whether endpoint is an http or https URL with a host. Callers do not echo a rejected value:

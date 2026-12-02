@@ -222,6 +222,28 @@ func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfMalformedRedirects(t *testin
 	}
 }
 
+func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfEchoedTrailers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + r.RequestURI + "\r\n\r\n")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+
+	for name, request := range beaconAPIRequests(t) {
+		t.Run(name, func(t *testing.T) {
+			err := request(srv.URL + "/path-secret?apikey=query-secret")
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "path-secret")
+			require.NotContains(t, err.Error(), "query-secret")
+		})
+	}
+}
+
 // notADatadir is a regular file: a command that touches its datadir fails on it.
 func notADatadir(t *testing.T) string {
 	t.Helper()
