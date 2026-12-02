@@ -49,13 +49,9 @@ var (
 
 func NewLatestBatchCache() *LatestBatchCache { return &LatestBatchCache{} }
 func (c *LatestBatchCache) View(_ context.Context, tx kv.TemporalTx) (CacheView, error) {
-	return c.view(tx), nil
-}
-
-func (c *LatestBatchCache) view(tx kv.TemporalTx) *LatestBatchView {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return &LatestBatchView{accounts: c.accounts, code: c.code, codeOnly: c.codeOnly, tx: tx}
+	return &LatestBatchView{accounts: c.accounts, code: c.code, codeOnly: c.codeOnly, tx: tx}, nil
 }
 
 func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
@@ -112,14 +108,6 @@ func (c *LatestBatchCache) Len() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.accounts)
-}
-
-func (c *LatestBatchCache) Get(k []byte, tx kv.TemporalTx) ([]byte, error) {
-	return c.view(tx).Get(k)
-}
-
-func (c *LatestBatchCache) GetCode(k []byte, tx kv.TemporalTx) ([]byte, error) {
-	return c.view(tx).GetCode(k)
 }
 
 func (c *LatestBatchCache) ValidateCurrentRoot(_ context.Context, _ kv.TemporalTx) (*CacheValidationResult, error) {
