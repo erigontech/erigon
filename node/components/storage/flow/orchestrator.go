@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -365,7 +366,8 @@ func (o *Orchestrator) recomputeOffered() {
 			continue
 		}
 		role := fileRole(name)
-		if o.coverageForRoleLocked(entry.Domain, role).IsComplete(entry.FromStep, entry.ToStep) {
+		if o.coverageForRoleLocked(entry.Domain, role).IsComplete(entry.FromStep, entry.ToStep) ||
+			o.insideHeldBlockFile(entry) {
 			continue
 		}
 		o.pending[name] = entry
@@ -1093,7 +1095,8 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 			continue
 		}
 		role := fileRole(entry.Name)
-		if o.coverageForRoleLocked(domain, role).IsComplete(entry.FromStep, entry.ToStep) {
+		if o.coverageForRoleLocked(domain, role).IsComplete(entry.FromStep, entry.ToStep) ||
+			o.insideHeldBlockFile(entry) {
 			// Subsumed by a larger merged sibling already scheduled (or
 			// locally present). Do not gate on this entry — it won't be
 			// fetched and won't be indexed.
@@ -1495,6 +1498,22 @@ func isAlphabetic(s string) bool {
 	return true
 }
 
+// insideHeldBlockFile reports whether a held block file of the same role strictly contains entry. An offered block file carries its block range in FromStep/ToStep and a
+// held one in FromBlock/ToBlock, so coverageForRoleLocked does not see the held ones.
+func (o *Orchestrator) insideHeldBlockFile(entry *snapshot.FileEntry) bool {
+	if ext := path.Ext(entry.Name); entry.Domain != "" || (ext != ".seg" && ext != ".idx") {
+		return false
+	}
+	role := fileRole(entry.Name)
+	for _, f := range o.storage.Inventory().BlockFiles() {
+		contains := f.FromBlock <= entry.FromStep && entry.ToStep <= f.ToBlock && f.ToBlock-f.FromBlock > entry.ToStep-entry.FromStep
+		if f.Local && contains && fileRole(f.Name) == role {
+			return true
+		}
+	}
+	return false
+}
+
 // coverageForRoleLocked is the body of coverageForRole. The caller must hold
 // peerMu (read or write) for the duration of the call. Used on the
 // request-gaps hot path where peerMu is already held to batch pending
@@ -1678,7 +1697,7 @@ func (o *Orchestrator) PeerManifestFiles(peerID string) map[string]*snapshot.Fil
 // every flat slice rather than make the caller pre-classify by Kind.
 func (o *Orchestrator) haveLocally(domain snapshot.Domain, name string) bool {
 	for _, f := range o.localEntriesFor(domain) {
-		if f.Name == name && f.Local {
+		if f.Local && path.Base(f.Name) == path.Base(name) {
 			return true
 		}
 	}

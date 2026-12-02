@@ -16,7 +16,11 @@
 
 package flow
 
-import "github.com/erigontech/erigon/node/components/storage/snapshot"
+import (
+	"path"
+
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
+)
 
 // staleCoordinates reports the coordinates a peer is advertising at a
 // different generation from the one held locally.
@@ -29,12 +33,16 @@ import "github.com/erigontech/erigon/node/components/storage/snapshot"
 // Entries that are not held, or that carry no hash, say nothing about
 // generations and are left to the ordinary coverage path.
 func staleCoordinates(peerEntries []*snapshot.FileEntry, held map[string][20]byte) map[snapshot.Coordinate]struct{} {
+	heldByLeaf := make(map[string][20]byte, len(held))
+	for name, hash := range held {
+		heldByLeaf[path.Base(name)] = hash
+	}
 	var stale map[snapshot.Coordinate]struct{}
 	for _, entry := range peerEntries {
 		if entry == nil || entry.TorrentHash == ([20]byte{}) {
 			continue
 		}
-		heldHash, ok := held[entry.Name]
+		heldHash, ok := heldByLeaf[path.Base(entry.Name)]
 		if !ok || heldHash == entry.TorrentHash {
 			continue
 		}
