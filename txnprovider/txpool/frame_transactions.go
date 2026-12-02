@@ -250,9 +250,10 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 			pooled = nil
 		}
 		// A frame replacement keeps the sender slot but can change its hash.
-		// A remote copy of a pooled blob frame also needs a result for its own sidecar.
+		// A remote copy with blobs needs its own sidecar check. Even a copy without
+		// blobs can be skipped after an earlier proof failure from the same peer.
 		sameHash := pooled != nil && pooled.TxnSlot.IDHash == a.txn.IDHash
-		if sameHash && !frameMayReplace[pooled] && (a.local || !a.txn.HasBlobs()) {
+		if sameHash && !frameMayReplace[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
 			a.frame = frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
 		} else {
 			a.frame = p.precheckFrame(a.txn, a.local, pooled)

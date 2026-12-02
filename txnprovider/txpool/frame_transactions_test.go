@@ -999,6 +999,33 @@ func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
 	require.Equal(t, tx.Fees.MaxFee, pool.frameReservations[sender].cost)
 }
 
+func TestFramePoolRemoteDuplicateSkippedAfterKZGFailure(t *testing.T) {
+	ctx, pool, blobSender := keyedFramePoolEnv(t)
+	pool.pendingBlobFee.Store(1)
+	frameSender := common.Address{2}
+	pooled := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1})
+	var seed TxnSlots
+	seed.Append(pooled, frameSender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, seed)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	original := pool.byHash[string(pooled.IDHash[:])]
+
+	frame := framePoolSlot(t, blobSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	frame.Fees.MaxFee.AddUint64(&frame.Fees.MaxFee, params.GasPerBlob)
+	bad := framePoolSlotWithBlob(t, frame)
+	bad.BlobBundles[0].Proofs[0][0] ^= 1
+	duplicate := framePoolSlotFromTransaction(t, pooled.Txn.(*types.FrameTransaction))
+	var batch TxnSlots
+	batch.Append(bad, blobSender[:], false)
+	batch.Append(duplicate, frameSender[:], false)
+	reasons, err = pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+	require.Same(t, original, pool.byHash[string(pooled.IDHash[:])])
+	require.NotContains(t, pool.byHash, string(bad.IDHash[:]))
+}
+
 func TestFramePoolResimulatesRemovedDuplicate(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
