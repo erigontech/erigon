@@ -37,6 +37,8 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+var testEnvelopeGenesisValidatorsRoot = common.HexToHash("0x2222222222222222222222222222222222222222222222222222222222222222")
+
 const (
 	testEnvelopeSlot       = 1_000_000
 	testEnvelopeBuilders   = 16
@@ -60,6 +62,7 @@ func newTestEnvelopeHeadState() *state.CachingBeaconState {
 	cfg := &clparams.MainnetBeaconConfig
 	s := state.New(cfg)
 	s.SetVersion(clparams.GloasVersion)
+	s.SetGenesisValidatorsRoot(testEnvelopeGenesisValidatorsRoot)
 	if err := s.SetSlot(testEnvelopeSlot); err != nil {
 		panic(err)
 	}
@@ -113,7 +116,7 @@ func testEnvelopeSelfBuildProposer(slot uint64) int {
 
 func signEnvelopeWithConfig(cfg *clparams.BeaconChainConfig, signed *cltypes.SignedExecutionPayloadEnvelope, key *bls.PrivateKey) *cltypes.SignedExecutionPayloadEnvelope {
 	epoch := state.GetEpochAtSlot(cfg, signed.Message.Payload.SlotNumber)
-	domain, err := fork.ComputeDomainAtEpoch(cfg, cfg.DomainBeaconBuilder, epoch, common.Hash{})
+	domain, err := fork.ComputeDomainAtEpoch(cfg, cfg.DomainBeaconBuilder, epoch, testEnvelopeGenesisValidatorsRoot)
 	if err != nil {
 		panic(err)
 	}
