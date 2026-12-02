@@ -2728,7 +2728,12 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 // indexReads records taskIdx as a reader of every address and path in rs. Entries and path
 // bits only accumulate across incarnations, so the mask over-approximates the latest read
 // set; the DependsOn re-check filters stale entries at the cost of a redundant check.
+var probeStubIndex = dbg.EnvBool("PERTX_STUB_INDEX", false)
+
 func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
+	if probeStubIndex {
+		return
+	}
 	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, _ accounts.StorageKey, _ state.ReadHeader) bool {
 		l := be.readerByAddr[a]
 		i, found := slices.BinarySearchFunc(l, taskIdx, cmpReaderTx)
@@ -2770,7 +2775,7 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 // on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
 // reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
-	if ws == nil {
+	if ws == nil || probeStubIndex {
 		return
 	}
 	written := map[accounts.Address]uint16{}
