@@ -25,6 +25,10 @@ import (
 var benchTxDataSizes = []int{0, 68, 132, 356, 900, 2500}
 
 func makeBenchNewPayloadRequest(b *testing.B, numTx int) []byte {
+	return makeBenchNewPayloadRequestSized(b, numTx, benchTxDataSizes)
+}
+
+func makeBenchNewPayloadRequestSized(b *testing.B, numTx int, sizes []int) []byte {
 	b.Helper()
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -35,7 +39,7 @@ func makeBenchNewPayloadRequest(b *testing.B, numTx int) []byte {
 
 	txs := make([]hexutil.Bytes, numTx)
 	for i := range txs {
-		size := benchTxDataSizes[i%len(benchTxDataSizes)]
+		size := sizes[i%len(sizes)]
 		data := make([]byte, size)
 		for j := range data {
 			data[j] = byte(i + j)

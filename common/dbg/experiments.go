@@ -47,6 +47,7 @@ var (
 
 	StagesOnlyBlocks = EnvBool("STAGES_ONLY_BLOCKS", false)
 	MdbxLockInRam    = EnvBool("MDBX_LOCK_IN_RAM", false)
+	IntakeFast       = EnvBool("INTAKE_FAST", false)
 	MdbxNoSync       = EnvBool("MDBX_NO_FSYNC", false)
 	MdbxNoSyncUnsafe = EnvBool("MDBX_NO_FSYNC_UNSAFE", false)
 
