@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -266,12 +267,12 @@ func TestHandleCheckersDetectOpenResources(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, func(uint64) []byte { return []byte{1} })
 
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	_, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	require.NoError(t, err)
 	closedDB := false
 	defer func() {
 		if !closedDB {
-			db.Close()
+			closeDBs()
 		}
 	}()
 
@@ -300,11 +301,12 @@ func TestHandleCheckersDetectOpenResources(t *testing.T) {
 
 	csn.Close()
 	closedSnap = true
-	db.Close()
+	closeDBs()
 	closedDB = true
 
 	// Assert BEFORE cancel() so we prove Close() released handles rather than ctx cancellation.
 	assertMDBXClosed(t, dbcfg.CaplinDB, dirs.CaplinIndexing)
+	assertMDBXClosed(t, dbcfg.CaplinDB, filepath.Join(dirs.CaplinBlobs, "chaindata"))
 	assertDirHandlesClosed(t, dirs.Snap)
 }
 
@@ -509,6 +511,7 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 
 			// Verify handles are closed BEFORE ctx is cancelled.
 			assertMDBXClosed(t, dbcfg.CaplinDB, dirs.CaplinIndexing)
+			assertMDBXClosed(t, dbcfg.CaplinDB, filepath.Join(dirs.CaplinBlobs, "chaindata"))
 			if tc.needEL {
 				assertMDBXClosed(t, dbcfg.ChainDB, dirs.Chaindata)
 			}
@@ -874,4 +877,19 @@ func TestArchiveSanitizerRejectsInvalidStateRoots(t *testing.T) {
 			require.False(t, requests.Contains("/eth/v2/debug/beacon/states/1"))
 		})
 	}
+}
+
+func TestRetrieveHistoricalStateSelectsTheCommitmentTrieOfTheDatadir(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinIndexing, "beacon_indicies"), nil, 0o644))
+
+	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
+	require.Error(t, err)
+	require.False(t, statecfg.ExperimentalCommitmentV3, "retrieve-historical-state kept the v3 trie on a datadir with legacy commitment files, err: %v", err)
 }

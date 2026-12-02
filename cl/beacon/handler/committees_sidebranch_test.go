@@ -206,7 +206,7 @@ func committeesOf(t *testing.T, s *state.CachingBeaconState, epoch, slotsPerEpoc
 			require.NoError(t, err)
 			c := committeeResponse{Index: i, Slot: slot}
 			for _, v := range idxs {
-				c.Validators = append(c.Validators, strconv.FormatUint(v, 10))
+				c.Validators = append(c.Validators, strconv.FormatUint(uint64(v), 10))
 			}
 			out = append(out, c)
 		}

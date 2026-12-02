@@ -44,6 +44,48 @@ func (r *timeBasedRateLimiter) tryAcquire() bool {
 	return false
 }
 
+// peerLimiterNow is the clock of new per-peer limiters, so that a test can keep a registered limiter in one window.
+var peerLimiterNow = time.Now
+
+// peerTimeBasedRateLimiter gives every key its own counter. All keys share one window and one limit, read once per
+// window.
+type peerTimeBasedRateLimiter struct {
+	mu          sync.Mutex
+	duration    time.Duration
+	maxRequests func() int
+	start       time.Time
+	limit       int
+	counters    map[string]int
+	now         func() time.Time
+}
+
+func newPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) *peerTimeBasedRateLimiter {
+	return &peerTimeBasedRateLimiter{
+		duration:    duration,
+		maxRequests: maxRequests,
+		counters:    make(map[string]int),
+		now:         peerLimiterNow,
+	}
+}
+
+func (r *peerTimeBasedRateLimiter) tryAcquire(key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	if now.Sub(r.start) > r.duration {
+		r.start = now
+		r.limit = r.maxRequests()
+		r.counters = make(map[string]int)
+	}
+
+	if r.counters[key] >= r.limit {
+		return false
+	}
+	r.counters[key]++
+	return true
+}
+
 type tokenBucketLimiter struct {
 	limiter    *rate.Limiter
 	lastAccess time.Time

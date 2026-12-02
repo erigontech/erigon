@@ -669,12 +669,16 @@ func WithFlushCallback(domain Domain, cb func(k []byte, v []byte, step Step, txN
 
 type TemporalMemBatch interface {
 	DomainPut(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
+	// DomainPutOwned is DomainPut that keeps v instead of a copy: v must be heap
+	// memory that nobody changes after the call.
+	DomainPutOwned(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
 	DomainDel(domain Domain, k string, txNum uint64, preval []byte) error
 	// GetLatest returns the key's latest in-mem value. On a miss, step carries
 	// the key's in-flight-unwind bound — NoStepBound when none — so callers
 	// can bound their fall-through read.
 	GetLatest(domain Domain, key []byte) (v []byte, step Step, ok bool)
 	GetDiffset(tx RwTx, blockHash common.Hash, blockNumber uint64) ([DomainLen][]DomainEntryDiff, bool, error)
+	DiffsetHashes(blockNumber uint64) []common.Hash
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error

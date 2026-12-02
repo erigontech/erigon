@@ -213,11 +213,20 @@ var rootCmd = &cobra.Command{
 	PersistentPostRun: func(cmd *cobra.Command, args []string) {
 		debug.Exit()
 	},
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return err
+		}
 		if cmd.Name() != "torrent_cat" {
 			logger = debug.SetupCobra(cmd, "downloader")
 			logger.Info("Build info", "git_branch", version.GitBranch, "git_tag", version.GitTag, "git_commit", version.GitCommit)
 		}
+		if cmd.Flags().Lookup(utils.DataDirFlag.Name) != nil {
+			if _, _, err := utils.SetCommitmentV3FromDatadir(cmd.Context(), datadir.Open(cobraFlagValues.datadir), log.Root(), nil); err != nil {
+				return err
+			}
+		}
+		return nil
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return Downloader(cmd, logger)

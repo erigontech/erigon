@@ -69,6 +69,14 @@ func (s *anchorEnvelopeTestStore) IsEnvelopeRejected(root common.Hash) bool {
 	return root == s.root && s.rejected
 }
 
+func (*anchorEnvelopeTestStore) GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool) {
+	return execution_client.PayloadStatusNone, false
+}
+
+func (*selectedHeadEnvelopeTestStore) GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool) {
+	return execution_client.PayloadStatusNone, false
+}
+
 func (*anchorEnvelopeTestStore) IsBlockInvalid(common.Hash) bool { return false }
 
 func (s *anchorEnvelopeTestStore) AnchorRoot() common.Hash {
@@ -642,7 +650,7 @@ func TestGloasRecoveryReleasesTerminalPayload(t *testing.T) {
 
 			switch verdict {
 			case "invalidated":
-				cfg.forkChoice.MarkPayloadStatus(parentRoot, envelope.Message.Payload.BlockHash, execution_client.PayloadStatusInvalidated)
+				cfg.forkChoice.RecordGloasPayloadResult(parentRoot, envelope.Message.Payload, execution_client.PayloadStatusInvalidated, nil)
 			case "rejected":
 				cfg.forkChoice.RejectEnvelope(parentRoot)
 			}
@@ -655,7 +663,9 @@ func TestGloasRecoveryReleasesTerminalPayload(t *testing.T) {
 			for range 2 {
 				recoverMissingEnvelopes(ctx, cfg)
 				require.Equal(t, verdict == "rejected", cfg.forkChoice.IsEnvelopeRejected(parentRoot))
-				require.Equal(t, verdict != "rejected", cfg.forkChoice.IsBlockInvalid(parentRoot))
+				require.False(t, cfg.forkChoice.IsBlockInvalid(parentRoot))
+				status, _ := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(parentRoot)
+				require.Equal(t, verdict != "rejected", status == execution_client.PayloadStatusInvalidated)
 				require.Empty(t, cfg.gloasEnvelopeRecoveryPending)
 			}
 			if verdict == "invalidated during recovery" {
@@ -1273,7 +1283,7 @@ func TestAnchorPayloadDecodeFailureIsTerminal(t *testing.T) {
 				status, ok = store.GetRecentExecutionPayloadStatus(payload.BlockHash)
 				require.True(t, ok)
 				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
-				require.True(t, store.IsBlockInvalid(root))
+				require.False(t, store.IsBlockInvalid(root))
 				require.False(t, store.IsEnvelopeRejected(root))
 				require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(store.FinalizedCheckpoint().Root))
 				require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(store.JustifiedCheckpoint().Root))
@@ -1614,6 +1624,65 @@ func TestValidateAnchorPayloadWithExecutionClientIgnoresAnInterruptedCall(t *tes
 	require.False(t, found, "an interrupted call is not a verdict")
 }
 
+func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
+	cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+	cfg.InitializeForkSchedule()
+	st.SetLatestExecutionPayloadBid(bid)
+	st.SetLatestBlockHash(bid.ParentBlockHash)
+	root, err := st.BlockRoot()
+	require.NoError(t, err)
+	env.Message.BeaconBlockRoot = root
+	key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+	require.NoError(t, err)
+	signAnchorEnvelope(t, st, key, env, bid.Slot)
+	for _, tc := range []struct {
+		name           string
+		priorStatus    execution_client.PayloadStatus
+		priorErr       error
+		rejectEnvelope bool
+	}{
+		{name: "first EL verdict", rejectEnvelope: true},
+		{name: "retry after EL error", priorErr: errors.New("EL unavailable"), rejectEnvelope: true},
+		{name: "retry after optimistic EL verdict", priorStatus: execution_client.PayloadStatusNotValidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &testExecutionEngine{}
+			store := newAnchorForkChoiceStore(t, cfg, st, engine)
+			require.NoError(t, store.StoreAnchorEnvelope(root, env))
+			stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: engine, gloasPayloadValidator: store}
+			if tc.priorStatus != execution_client.PayloadStatusNone || tc.priorErr != nil {
+				engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+					return tc.priorStatus, tc.priorErr
+				}
+				require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg))
+			}
+			require.NoError(t, ensureStoredParentPayloadAccepted(t.Context(), stageCfg, store, root, env))
+			calls := engine.newPayloadCalls
+			engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+				return execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope
+			}
+
+			err := ensureAnchorEnvelopeOnce(t.Context(), stageCfg)
+			require.Error(t, err)
+			require.Equal(t, tc.rejectEnvelope, store.IsEnvelopeRejected(root))
+			require.False(t, store.IsBlockInvalid(root))
+			status, found := store.GetRecentExecutionPayloadStatus(env.Message.Payload.BlockHash)
+			require.True(t, found)
+			if tc.rejectEnvelope {
+				require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+				require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+				require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+			} else {
+				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+			}
+			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.Equal(t, calls+1, engine.newPayloadCalls)
+		})
+	}
+}
+
 func TestValidateAnchorPayloadWithAnyExecutionClient(t *testing.T) {
 	cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
 	anchorRoot, err := st.BlockRoot()
@@ -1690,7 +1759,7 @@ func TestRetryUnverifiedAnchorPayloadRejectsStoredBlobMismatch(t *testing.T) {
 		require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(store.FinalizedCheckpoint().Root))
 	})
 	t.Run("late validation", func(t *testing.T) {
-		status, recorded := store.MarkPayloadStatusAndGasLimitIfRetained(root, envelope.Message.Payload.BlockHash, execution_client.PayloadStatusValidated, envelope.Message.Payload.GasLimit)
+		status, recorded := store.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusValidated, nil)
 		require.EqualValues(t, execution_client.PayloadStatusNone, status)
 		require.False(t, recorded)
 		require.True(t, store.IsEnvelopeRejected(root))
@@ -2040,7 +2109,7 @@ func validAnchorEnvelopeFixture(t *testing.T, builderIndex uint64) (*clparams.Be
 	payload.Extra = solid.NewExtraData()
 	payload.Transactions = &solid.TransactionsSSZ{}
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-	payload.BlockAccessList = solid.NewByteListSSZ(cfg.MaxBytesPerTransaction)
+	require.NoError(t, payload.BlockAccessList.SetBytes([]byte{0xc0}))
 	payload.BlockHash = anchorPayloadHeaderHash(t, payload, parentRoot, requestsHash)
 
 	bid := &cltypes.ExecutionPayloadBid{
@@ -2154,6 +2223,11 @@ func (t *testExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, s
 		return t.forkChoiceFn(ctx, finalized, safe, head, attr, version)
 	}
 	return nil, t.forkChoiceErr
+}
+
+func (t *testExecutionEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+	_, err := t.ForkChoiceUpdate(ctx, finalized, safe, head, nil, version)
+	return false, err
 }
 
 func (t *testExecutionEngine) SupportInsertion() bool { return t.supportInsertion }
