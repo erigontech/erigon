@@ -99,8 +99,15 @@ var _ io.ReadCloser = (*blockingResponseBody)(nil)
 type peerRequestBackendStub struct {
 	handler       http.Handler
 	useful        *[]peer.ID
+	banned        *[]peer.ID
 	active        int
 	lostDuplicate *atomic.Bool
+}
+
+func (p peerRequestBackendStub) BanPeer(pid peer.ID) {
+	if p.banned != nil {
+		*p.banned = append(*p.banned, pid)
+	}
 }
 
 func (p peerRequestBackendStub) MarkPeerUseful(pid peer.ID) {
