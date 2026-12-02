@@ -1700,8 +1700,9 @@ func drainReorgEvent(t *testing.T, tx kv.RwTx, headSlot uint64, headRoot common.
 }
 
 func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
-	f := newGloasEventHeadFixture(t, false)
-	slot := f.headState.Slot()
+	beaconCfg, headState := newGloasFinalizedState(t)
+	headRoot := common.Hash{2}
+	slot := headState.Slot()
 	for _, test := range []struct {
 		name       string
 		reselected cltypes.PayloadStatus
@@ -1710,10 +1711,10 @@ func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
 		{name: "same root changes to EMPTY", reselected: cltypes.PayloadStatusEmpty},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			store := &mock_services.ForkChoiceStorageMock{HeadPayloadStatusVal: cltypes.PayloadStatusPending}
+			store := &mock_services.ForkChoiceStorageMock{}
 			status := cltypes.PayloadStatusFull
 			store.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
-				head := forkchoice.ForkChoiceNode{Root: f.headRoot, PayloadStatus: status}
+				head := forkchoice.ForkChoiceNode{Root: headRoot, PayloadStatus: status}
 				status = test.reselected
 				return head, slot, nil
 			}
@@ -1721,13 +1722,13 @@ func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
 			events := make(chan *beaconevents.EventStream, 2)
 			subscription := emitter.State().Subscribe(events)
 			defer subscription.Unsubscribe()
-			require.NoError(t, emitHeadEvent(f.cfg.beaconCfg, store, emitter, slot, f.headRoot, f.headState))
+			require.NoError(t, emitHeadEvent(beaconCfg, store, emitter, slot, headRoot, headState))
 
 			if test.reselected == cltypes.PayloadStatusEmpty {
 				require.Empty(t, events)
 				return
 			}
-			require.Len(t, events, 2, "cache invalidation must not drop a matching FULL head event")
+			require.Len(t, events, 2, "a matching FULL head must emit both events")
 			require.Equal(t, beaconevents.StateHead, (<-events).Event)
 			v2 := <-events
 			require.Equal(t, beaconevents.StateHeadV2, v2.Event)

@@ -962,11 +962,11 @@ func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
 }
 
 func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {
-	head, _, optimistic, err := f.GetHeadNodeWithOptimism()
+	head, _, err := f.GetHeadNode()
 	if err != nil || head.Root != root {
 		return false, false
 	}
-	return optimistic, true
+	return f.IsNodeOptimistic(head), true
 }
 
 func (f *ForkChoiceStorageMock) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {
