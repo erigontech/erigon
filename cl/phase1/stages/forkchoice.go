@@ -252,18 +252,18 @@ type eventHead struct {
 	optimistic    bool
 }
 
-func (h *eventHead) matches(root common.Hash, slot uint64) bool {
-	return h != nil && h.root == root && h.slot == slot
+func (h eventHead) matches(root common.Hash, slot uint64) bool {
+	return h.root == root && h.slot == slot
 }
 
-func currentHeadSnapshot(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, headSlot uint64) func() (*eventHead, error) {
+func currentHeadSnapshot(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, headSlot uint64) func() (eventHead, error) {
 	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
-	return func() (*eventHead, error) {
+	return func() (eventHead, error) {
 		head, slot, optimistic, err := store.GetHeadNodeWithOptimism()
 		if err != nil {
-			return nil, fmt.Errorf("failed to revalidate head event: %w", err)
+			return eventHead{}, fmt.Errorf("failed to revalidate head event: %w", err)
 		}
-		return &eventHead{root: head.Root, slot: slot, payloadStatus: headPayloadStatus(head, isGloas), optimistic: optimistic}, nil
+		return eventHead{root: head.Root, slot: slot, payloadStatus: headPayloadStatus(head, isGloas), optimistic: optimistic}, nil
 	}
 }
 
@@ -327,7 +327,7 @@ func emitHeadEventBeforeStateCopy(beaconCfg *clparams.BeaconChainConfig, store f
 	return emitted
 }
 
-func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beaconevents.HeadV2Data, headSlot uint64, headRoot, stateRoot common.Hash, getHead func() (*eventHead, error)) (bool, error) {
+func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beaconevents.HeadV2Data, headSlot uint64, headRoot, stateRoot common.Hash, getHead func() (eventHead, error)) (bool, error) {
 	var validationErr error
 	current := func() bool {
 		head, err := getHead()

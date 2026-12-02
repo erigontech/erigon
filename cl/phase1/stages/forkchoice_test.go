@@ -531,7 +531,7 @@ func TestHeadEventsDropSnapshotWhenSameHeadBecomesOptimistic(t *testing.T) {
 	getHead := currentHeadSnapshot(f.cfg.beaconCfg, store, f.headState.Slot())
 	head, err := getHead()
 	require.NoError(t, err)
-	require.Equal(t, &eventHead{root: f.headRoot, slot: f.headState.Slot(), payloadStatus: "empty", optimistic: false}, head)
+	require.Equal(t, eventHead{root: f.headRoot, slot: f.headState.Slot(), payloadStatus: "empty", optimistic: false}, head)
 	stateRoot := f.headState.PeekPreviousStateRoot()
 	event, err := beaconevents.BuildHeadV2Data(f.cfg.beaconCfg, f.headState, head.slot, head.root, stateRoot, head.payloadStatus, head.optimistic)
 	require.NoError(t, err)
@@ -1789,8 +1789,8 @@ func TestEmitHeadEventsDropsStaleSnapshot(t *testing.T) {
 	defer sub.Unsubscribe()
 	headRoot := common.Hash{1}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, &beaconevents.HeadV2Data{}, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
-		return &eventHead{common.Hash{3}, 11, "pending", false}, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, &beaconevents.HeadV2Data{}, 10, headRoot, common.Hash{2}, func() (eventHead, error) {
+		return eventHead{common.Hash{3}, 11, "pending", false}, nil
 	})
 	require.NoError(t, err)
 	require.False(t, emitted)
@@ -1805,8 +1805,8 @@ func TestEmitHeadEventsDropsStalePayloadStatus(t *testing.T) {
 	headRoot := common.Hash{1}
 	headEvent := &beaconevents.HeadV2Data{Data: beaconevents.HeadV2Content{PayloadStatus: "pending"}}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
-		return &eventHead{headRoot, 10, "full", false}, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (eventHead, error) {
+		return eventHead{headRoot, 10, "full", false}, nil
 	})
 	require.NoError(t, err)
 	require.False(t, emitted)
@@ -1824,13 +1824,13 @@ func TestEmitHeadEventsDoesNotHoldHeadEventLockWhileLegacySubscriberBlocks(t *te
 	validated := make(chan struct{})
 	emitDone := make(chan error, 1)
 	go func() {
-		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
+		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (eventHead, error) {
 			select {
 			case <-validated:
 			default:
 				close(validated)
 			}
-			return &eventHead{headRoot, 10, "pending", false}, nil
+			return eventHead{headRoot, 10, "pending", false}, nil
 		})
 		emitDone <- err
 	}()
@@ -1874,14 +1874,14 @@ func TestEmitHeadEventsKeepsPairOrderedAgainstConcurrentUpdate(t *testing.T) {
 	var updated atomic.Bool
 	emitDone := make(chan error, 1)
 	go func() {
-		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{3}, func() (*eventHead, error) {
+		_, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{3}, func() (eventHead, error) {
 			if validationCalls.Add(1) == 1 {
 				close(validated)
 			}
 			if updated.Load() {
-				return &eventHead{newHeadRoot, 11, "full", false}, nil
+				return eventHead{newHeadRoot, 11, "full", false}, nil
 			}
-			return &eventHead{headRoot, 10, "pending", false}, nil
+			return eventHead{headRoot, 10, "pending", false}, nil
 		})
 		emitDone <- err
 	}()
@@ -1928,8 +1928,8 @@ func TestEmitHeadEventsPreservesLegacyHeadFields(t *testing.T) {
 		ExecutionOptimistic:       true,
 	}}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
-		return &eventHead{headRoot, 10, "pending", true}, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (eventHead, error) {
+		return eventHead{headRoot, 10, "pending", true}, nil
 	})
 	require.NoError(t, err)
 	require.True(t, emitted)
@@ -1948,8 +1948,8 @@ func TestEmitHeadEventsPreGloasEmitsHeadV2AsFull(t *testing.T) {
 	headRoot := common.Hash{1}
 	headEvent := &beaconevents.HeadV2Data{Data: beaconevents.HeadV2Content{PayloadStatus: "full"}}
 
-	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (*eventHead, error) {
-		return &eventHead{headRoot, 10, "full", false}, nil
+	emitted, err := emitHeadEventsIfCurrent(emitter, headEvent, 10, headRoot, common.Hash{2}, func() (eventHead, error) {
+		return eventHead{headRoot, 10, "full", false}, nil
 	})
 	require.NoError(t, err)
 	require.True(t, emitted)
