@@ -2431,37 +2431,6 @@ func decodeStoredState(t *testing.T, state []byte) (txNum, blockNum uint64, payl
 	return txNum, blockNum, bytes.Clone(state[16:])
 }
 
-func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		key     []byte
-		openV3  bool
-		wantErr string
-	}{
-		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "legacy commitment"},
-		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "commitment v3 records"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Cleanup(statecfg.SetCommitmentV3(false))
-			ctx := t.Context()
-			db := newTestDb(t, 16)
-			rwTx, err := db.BeginTemporalRw(ctx)
-			require.NoError(t, err)
-			defer rwTx.Rollback()
-
-			sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, tc.key, make([]byte, 32), 1, nil))
-			require.NoError(t, sd.Flush(ctx, rwTx))
-			sd.Close()
-
-			t.Cleanup(statecfg.SetCommitmentV3(tc.openV3))
-			_, err = execctx.NewSharedDomains(ctx, rwTx, log.New())
-			require.ErrorContains(t, err, tc.wantErr)
-		})
-	}
-}
-
 func TestCheckStateMatchesTrie(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -2498,6 +2467,10 @@ func TestCheckStateMatchesTrie(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
+			require.ErrorContains(t, err, tc.wantErr)
+
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			_, err = execctx.NewSharedDomains(ctx, rwTx, log.New())
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}

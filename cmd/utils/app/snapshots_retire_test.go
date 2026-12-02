@@ -26,9 +26,12 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
 
 func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
@@ -49,6 +52,18 @@ func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 	db, closeDB := openTestTemporalDB(t, dirs, settings)
 	writeChainMetadata(t, t.Context(), db, networkname.Test, 1)
 	writeAccountSteps(t, db, 64)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		const head = 200
+		for blockNum := range uint64(head) {
+			if err := rawdbv3.TxNums.Append(tx, blockNum, blockNum); err != nil {
+				return err
+			}
+		}
+		if err := stages.SaveStageProgress(tx, stages.Execution, head-1); err != nil {
+			return err
+		}
+		return stages.SaveStageProgress(tx, stages.Senders, head-1)
+	}))
 	closeDB()
 
 	statecfg.SetCommitmentV3(true)
