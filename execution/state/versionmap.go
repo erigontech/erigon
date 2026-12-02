@@ -662,15 +662,26 @@ func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
 	if missing == 0 {
 		return nil
 	}
+inlineSources:
 	for i := range vm.bal {
-		for _, change := range vm.bal[i].CodeChanges {
+		account := &vm.bal[i]
+		for _, change := range account.CodeChanges {
 			if !change.CodeHash.IsNil() || len(change.Bytecode) == 0 {
 				continue
 			}
-			code := accounts.NewCode(change.Bytecode)
+			addr := accounts.InternAddress(account.Address)
+			balIndex := int(change.Index)
+			// ReadCode can return an older write at the same address if this deposit's cell is missing.
+			code, read, ok := vm.ReadCode(addr, balIndex)
+			if !ok || read.DepIdx() != balIndex-1 {
+				return fmt.Errorf("missing inline code seed for %s at block access index %d", addr, balIndex)
+			}
 			if ref := vm.adoptions[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.firstAdoptionIndex {
 				ref.code = code
 				missing--
+				if missing == 0 {
+					break inlineSources
+				}
 			}
 		}
 	}

@@ -1448,6 +1448,7 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 func TestResolveBALCodeAdoptions(t *testing.T) {
 	source := accounts.InternAddress(common.Address{19: 2})
 	target := common.Address{19: 1}
+	laterTarget := common.Address{19: 3}
 	code := accounts.NewCode([]byte{0x60, 1})
 	account := accounts.NewAccount()
 	account.CodeHash = code.Hash
@@ -1471,9 +1472,13 @@ func TestResolveBALCodeAdoptions(t *testing.T) {
 			bal := types.BlockAccessList{
 				{Address: target, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: tc.hash}}},
 				{Address: source.Value()},
+				{Address: laterTarget, CodeChanges: []*types.CodeChange{{Index: 4, CodeHash: tc.hash}}},
 			}
 			if tc.deposit != 0 {
-				bal[1].CodeChanges = []*types.CodeChange{{Index: tc.deposit, Bytecode: code.Bytes}}
+				bal[1].CodeChanges = []*types.CodeChange{
+					{Index: tc.deposit, Bytecode: code.Bytes},
+					{Index: tc.deposit + 1},
+				}
 			}
 			vm := NewVersionMap(bal)
 			err := vm.SeedAdoptedCode(tc.base)
@@ -1492,6 +1497,9 @@ func TestResolveBALCodeAdoptions(t *testing.T) {
 			size, _, ok := vm.ReadCodeSize(addr, 2)
 			require.True(t, ok)
 			require.Equal(t, code.Len(), size)
+			got, _, ok = vm.ReadCode(accounts.InternAddress(laterTarget), 4)
+			require.True(t, ok)
+			require.Equal(t, code, got)
 
 			speculative := accounts.NewCode([]byte{0})
 			version := Version{TxIndex: 1}
