@@ -1439,21 +1439,42 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
 }
 
-func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
-	slotStart := time.Now()
-	block, collectedAt := produceBlockWithBuilderAt(t, slotStart, func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
+// relayHeaderWithValueForTest serves a valid signed relay header with the given value.
+func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash) {
+	return func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
 		header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
-		header.Data.Message.Value = "1000000"
+		header.Data.Message.Value = value
 		signBuilderHeaderForTest(t, postState, header)
 		builderClient := relayClient(ctrl)
 		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
 		handler.builderClient = builderClient
-	})
+	}
+}
 
-	require.True(t, block.IsBlinded())
-	window := computeBlockBuilderWindow(slotStart, slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
-	require.False(t, collectedAt.Before(window.earliestGetAt), "the unprepared builder must keep its minimum build time")
-	require.True(t, collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
+	r := produceBlockWithBuilderAt(t, 0, 0, relayHeaderWithValueForTest(t, "1000000"))
+
+	require.True(t, r.block.IsBlinded())
+	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime, "the unprepared builder must keep its minimum build time")
+	require.True(t, r.collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+}
+
+// The minimum build time counts from the forkchoice update's return, when the builder starts.
+func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing.T) {
+	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, relayHeaderWithValueForTest(t, "1000000"))
+
+	require.True(t, r.block.IsBlinded())
+	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
+}
+
+// A bid that cannot win keeps the local collection window.
+func TestProductionKeepsTheLocalWindowForABidThatCannotWin(t *testing.T) {
+	r := produceBlockWithBuilderAt(t, 0, 0, relayHeaderWithValueForTest(t, "0"))
+
+	require.False(t, r.block.IsBlinded())
+	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+	require.False(t, r.collectedAt.Before(window.firstGetAt))
 }
 
 func TestBuilderBidCanWin(t *testing.T) {
@@ -1479,17 +1500,22 @@ func produceBlockWithBuilderForTest(
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) *cltypes.BlindOrExecutionBeaconBlock {
 	t.Helper()
-	block, _ := produceBlockWithBuilderAt(t, time.Now().Add(-10*time.Second), configureBuilder)
-	return block
+	return produceBlockWithBuilderAt(t, 10*time.Second, 0, configureBuilder).block
 }
 
-// produceBlockWithBuilderAt produces a block for a slot that starts at slotStart and returns when the
-// local payload was collected.
+type builderProductionForTest struct {
+	block                                 *cltypes.BlindOrExecutionBeaconBlock
+	slotStart, fcuReturnedAt, collectedAt time.Time
+}
+
+// produceBlockWithBuilderAt produces a block for a slot that started slotAge before production, after a forkchoice
+// update that takes fcuDelay, and reports when the slot started, the update returned and the local payload was
+// collected.
 func produceBlockWithBuilderAt(
 	t *testing.T,
-	slotStart time.Time,
+	slotAge, fcuDelay time.Duration,
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
-) (*cltypes.BlindOrExecutionBeaconBlock, time.Time) {
+) builderProductionForTest {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	_, _, _, _, postState, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
@@ -1505,6 +1531,7 @@ func produceBlockWithBuilderAt(
 	require.True(t, handler.routerCfg.Builder)
 	configureBuilder(ctrl, handler, postState, targetSlot, postState.LatestExecutionPayloadHeader().BlockHash)
 
+	var r builderProductionForTest
 	payloadID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	payload := cltypes.NewEth1Block(clparams.ElectraVersion, handler.beaconChainCfg)
 	expected, err := state.GetExpectedWithdrawals(postState, state.Epoch(postState))
@@ -1512,20 +1539,24 @@ func produceBlockWithBuilderAt(
 	payload.Withdrawals = solid.NewStaticListSSZFromList(expected.Withdrawals, int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(payloadID, nil)
-	var collectedAt time.Time
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+			time.Sleep(fcuDelay)
+			r.fcuReturnedAt = time.Now()
+			return payloadID, nil
+		})
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
 		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
-			collectedAt = time.Now()
+			r.collectedAt = time.Now()
 			return payload, &engine_types.BlobsBundle{}, nil, big.NewInt(7), nil
 		})
 	handler.engine = engine
 
+	r.slotStart = time.Now().Add(-slotAge)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetSlotTime(targetSlot).Return(slotStart)
+	clock.EXPECT().GetSlotTime(targetSlot).Return(r.slotStart)
 	handler.ethClock = clock
 
-	block, err := handler.produceBlock(
+	r.block, err = handler.produceBlock(
 		t.Context(),
 		1,
 		baseBlockSlot,
@@ -1535,9 +1566,8 @@ func produceBlockWithBuilderAt(
 		common.Bytes96{},
 		common.Hash{},
 	)
-
 	require.NoError(t, err)
-	return block, collectedAt
+	return r
 }
 
 func validBuilderHeaderForTest(

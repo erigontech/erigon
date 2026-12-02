@@ -1180,8 +1180,8 @@ func (a *ApiHandler) produceBlock(
 		return nil, err
 	}
 	var wg sync.WaitGroup
-	// A bid that can win makes the local payload only a fallback, so it is collected without
-	// waiting for the rest of its build window.
+	// A bid that can win is not held for the local build window: the local payload is collected early, and the bid is
+	// compared with that earlier, usually lower, value.
 	winningBidReady := make(chan struct{})
 	localCtx := context.WithValue(ctx, winningBidReadyKey{}, (<-chan struct{})(winningBidReady))
 	// produce beacon body
