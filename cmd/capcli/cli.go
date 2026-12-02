@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	cliutils "github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/estimate"
@@ -597,6 +598,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 	dirs := datadir.New(r.Datadir)
+	if _, _, err := cliutils.SetCommitmentV3FromDatadir(ctx, dirs, log.Root(), nil); err != nil {
+		return err
+	}
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
