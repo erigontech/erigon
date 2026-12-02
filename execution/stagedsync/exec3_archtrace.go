@@ -20,7 +20,7 @@ import (
 var (
 	archTraceEvery  = uint64(dbg.EnvInt("ARCHTRACE_EVERY", 0))
 	// archWindow overrides the dispatch window (stub: ARCH_WINDOW=100000 dispatches the whole block at once).
-	archWindow = dbg.EnvInt("ARCH_WINDOW", 0)
+	archWindow = dbg.EnvInt("ARCH_WINDOW", 100000)
 	archTraceBlocks = func() map[uint64]bool {
 		m := map[uint64]bool{}
 		for _, s := range dbg.EnvStrings("ARCHTRACE_BLOCKS", ",", nil) {
