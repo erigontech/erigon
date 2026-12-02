@@ -1354,3 +1354,28 @@ func TestARoundWhoseParentIsNotTheDatabasesHeadIsRefused(t *testing.T) {
 	_, _, _, err = h.m.ExecModule.PreExecuteFlashblock(h.ctx, below, nil)
 	require.ErrorIs(t, err, execmodule.ErrParentStateNotHeld, "an empty open has no state either")
 }
+
+// A committed block's newPayload has nothing to execute, so it is answered while a pre-exec round is running.
+func TestANewPayloadOfACommittedBlockDoesNotWaitForARound(t *testing.T) {
+	h := newOrphanHarness(t)
+	head, err := h.m.ExecModule.CurrentHeader(h.ctx)
+	require.NoError(t, err)
+	params, in := h.attrs(head, head.Time+2)
+	h.preExec(in, 0)
+	block := h.sealBlock(params, 1)
+	h.adopt(block.Header())
+
+	release := h.m.ExecModule.HoldForkValidatorLockForTest()
+	defer release()
+	answered := make(chan error, 1)
+	go func() {
+		_, err := h.m.ExecModule.ValidateChain(h.ctx, block)
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("newPayload waited for the round")
+	}
+}

@@ -623,10 +623,8 @@ const nextForkBanner = `
 func (e *ExecModule) ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error) {
 	start := time.Now()
 	res, err := e.validateChainForEngine(ctx, block)
-	candidate, candidateNum := e.forkValidator.Candidate()
 	e.logger.Info("[engine] newPayload", "num", block.NumberU64(), "hash", block.Hash(), "parent", block.ParentHash(),
-		"status", res.ValidationStatus, "verr", res.ValidationError, "err", err, "ms", time.Since(start).Milliseconds(),
-		"candidate", candidate, "candidateNum", candidateNum)
+		"status", res.ValidationStatus, "verr", res.ValidationError, "err", err, "ms", time.Since(start).Milliseconds())
 	return res, err
 }
 

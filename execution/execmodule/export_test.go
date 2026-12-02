@@ -108,3 +108,9 @@ func (e *ExecModule) ReadOpenOverlayAfterFilterForTest(ctx context.Context, numb
 	_, _, err = sd.AsGetter(ov).GetLatest(kv.AccountsDomain, addr[:], kv.GetLatestOptions{})
 	return err
 }
+
+// HoldForkValidatorLockForTest holds the fork validator's lock, as a pre-exec round does, until the returned func is called.
+func (e *ExecModule) HoldForkValidatorLockForTest() func() {
+	e.forkValidator.lock.Lock()
+	return e.forkValidator.lock.Unlock
+}
