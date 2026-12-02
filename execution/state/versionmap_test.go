@@ -2677,6 +2677,7 @@ func TestValidateReadSet_BaseReadOfQuietAccountPathSkipsValidation(t *testing.T)
 		rs.SetCode(addr, VersionedRead[accounts.Code]{ReadHeader: hdr, Val: accounts.NewCode([]byte{0x01})})
 	}
 	exists := func(rs *ReadSet, addr accounts.Address, hdr ReadHeader) {
+		hdr.fromRecord = false
 		rs.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: hdr})
 	}
 	hash := accounts.InternCodeHash(common.Hash{0x01})
