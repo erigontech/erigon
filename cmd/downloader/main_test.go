@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
@@ -36,4 +37,26 @@ func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
 	err := rootCmd.ExecuteContext(t.Context())
 
 	require.ErrorContains(t, err, corrupt)
+}
+
+func TestRootRejectsInvalidCommitmentV3Env(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "0")
+	require.NotNil(t, rootCmd.PersistentPreRunE)
+	require.ErrorContains(t, rootCmd.PersistentPreRunE(rootCmd, nil), "accepted values are true or false")
+}
+
+func TestCommandsSelectTheCommitmentTrieOfTheDatadir(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dataDir := t.TempDir()
+	dirs := datadir.New(dataDir)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+
+	rootCmd.SetArgs([]string{"torrent_hashes", "--datadir", dataDir, "--chain", "mainnet", "--log.dir.disable"})
+	_ = rootCmd.ExecuteContext(t.Context())
+
+	require.False(t, statecfg.ExperimentalCommitmentV3, "the downloader kept the v3 trie on a datadir with legacy commitment files")
 }

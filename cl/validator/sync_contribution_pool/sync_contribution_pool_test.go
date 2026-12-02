@@ -79,7 +79,7 @@ func TestSyncContributionPool(t *testing.T) {
 	require.NotEqual(t, contribution.Signature, common.Bytes96(bls.InfiniteSignature))
 
 	contribution.SubcommitteeIndex = 1
-	require.NoError(t, pool.AddSyncContribution(s, contribution))
+	require.NoError(t, pool.AddSyncContribution(contribution))
 }
 
 // The next committee signs for the last slot of a period; the head may not have imported that slot yet.
@@ -158,7 +158,7 @@ func TestSyncContributionPoolKeepsOneEpochFromTheHeadForBlocks(t *testing.T) {
 	for slot := range kept {
 		c := contribution.Copy()
 		c.Slot = slot
-		require.NoError(t, pool.AddSyncContribution(s, c))
+		require.NoError(t, pool.AddSyncContribution(c))
 	}
 	next := msgs[0]
 	next.Slot = headSlot + 1
