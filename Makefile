@@ -77,10 +77,8 @@ ifeq ($(shell uname -s), Darwin)
 	endif
 endif
 
-# No -DNDEBUG: evmone's own build keeps assertions, and with gcc 13 -O2/-O3 NDEBUG
-# makes its generic MODEXP Montgomery loop 3-7x slower.
 ifeq ($(origin CGO_CXXFLAGS),undefined)
-	CGO_CXXFLAGS := -g -O3
+	CGO_CXXFLAGS := -g -O3 -DNDEBUG
 endif
 CGO_CXXFLAGS += $(CGO_MARCH)
 export CGO_CXXFLAGS
@@ -235,6 +233,9 @@ endif
 
 test-filtered: export ERIGON_SKIP_CL_SPECTEST = true
 test-filtered:
+	@if $(GO) list $(GOTEST_PACKAGES) | grep -qx 'github.com/erigontech/erigon/cl/ssz/sszspecs'; then \
+		tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs; \
+	fi
 	@_rd=""; \
 	_cleanup() { [ -n "$$_rd" ] && hdiutil detach -force "$$_rd" >/dev/null 2>&1 || true; }; \
 	trap _cleanup EXIT; \
@@ -270,6 +271,11 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/whisk
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
+
+## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
+.PHONY: test-fixtures-ssz
+test-fixtures-ssz:
+	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs
 
 ## test-fixtures-eest:                 download & extract only the EEST tarballs (eest_stable, eest_devnet, eest_benchmark)
 .PHONY: test-fixtures-eest
@@ -316,13 +322,15 @@ $(addprefix eest-spec-,$(EEST_SPEC_RACE_SHARDS)): eest-spec-%: evm.race
 	@EVM_BIN=$(GOBIN)/evm.race bash tools/run-eest-spec-test.sh "$*"
 endif
 
-## check-eest-shards:                  verify stable/devnet EEST fork partitions
+## check-eest-shards:                  verify EEST shard coverage
 .PHONY: check-eest-shards
 check-eest-shards:
-	@bash tools/test-fixtures.sh --download-only test-fixtures.json test-fixtures-cache eest_stable eest_devnet
-	@mkdir -p test-fixtures-cache/eest_stable/fixtures/.meta test-fixtures-cache/eest_devnet/fixtures/.meta
-	@tar -xzf test-fixtures-cache/eest_stable.tar.gz -C test-fixtures-cache/eest_stable fixtures/.meta/index.json
-	@tar -xzf test-fixtures-cache/eest_devnet.tar.gz -C test-fixtures-cache/eest_devnet fixtures/.meta/index.json
+	@set -e; for corpus in eest_stable eest_devnet eest_zkevm; do \
+		bash tools/test-fixtures.sh --download-only test-fixtures.json test-fixtures-cache "$$corpus"; \
+		dir="test-fixtures-cache/$$corpus"; \
+		mkdir -p "$$dir/fixtures/.meta"; \
+		tar -xzf "$$dir.tar.gz" -C "$$dir" fixtures/.meta/index.json; \
+	done
 	@bash tools/check-eest-shard-coverage.sh
 
 ## test-bench:                         check the benchmarks compile and run

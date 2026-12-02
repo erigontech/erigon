@@ -94,67 +94,86 @@ func UnmarshalUint64SSZ(x []byte) uint64 {
 }
 
 func DecodeDynamicList[T Unmarshaler](bytes []byte, start, end uint32, _max uint64, version int) ([]T, error) {
-	return decodeDynamicList[T](bytes, start, end, _max, version, false)
+	return DecodeDynamicListWithDecoder[T](bytes, start, end, _max, version, false, nil)
 }
 
 // DecodeDynamicListStrict rejects non-canonical offset tables and propagates
 // strict decoding to elements that support it. Elements without
 // DecodeSSZStrict are decoded with DecodeSSZ.
 func DecodeDynamicListStrict[T Unmarshaler](bytes []byte, start, end uint32, _max uint64, version int) ([]T, error) {
-	return decodeDynamicList[T](bytes, start, end, _max, version, true)
+	return DecodeDynamicListWithDecoder[T](bytes, start, end, _max, version, true, nil)
 }
 
-func decodeDynamicList[T Unmarshaler](bytes []byte, start, end uint32, _max uint64, version int, strict bool) ([]T, error) {
+// DecodeDynamicListWithDecoder uses decode for each freshly cloned element, while
+// retaining the ordinary or strict list offset and length checks. A nil callback
+// uses the element's ordinary or strict decoder.
+func DecodeDynamicListWithDecoder[T Unmarshaler](bytes []byte, start, end uint32, _max uint64, version int, strict bool, decode func(T, []byte, int) error) ([]T, error) {
 	if start > end || len(bytes) < int(end) {
 		return nil, ErrBadOffset
 	}
 	buf := bytes[start:end]
-	var elementsNum, currentOffset uint32
+	var elementsNum uint32
 	// In a canonical variable-element list, the first offset is the byte length
 	// of the offset table; dividing it by four yields the element count.
 	if strict && len(buf) != 0 {
 		if len(buf) < 4 {
 			return nil, ErrLowBufferSize
 		}
-		currentOffset = DecodeOffset(buf)
-		if currentOffset == 0 || currentOffset%4 != 0 || currentOffset > uint32(len(buf)) {
-			return nil, ErrBadOffset
+		firstOffset := DecodeOffset(buf)
+		switch {
+		case firstOffset < 4:
+			return nil, ErrOffsetBelowTable
+		case firstOffset%4 != 0:
+			return nil, ErrOffsetUnaligned
+		case firstOffset > uint32(len(buf)):
+			return nil, ErrOffsetPastEnd
 		}
-		elementsNum = currentOffset / 4
+		elementsNum = firstOffset / 4
 	} else if len(buf) >= 4 {
-		currentOffset = DecodeOffset(buf)
-		elementsNum = currentOffset / 4
+		firstOffset := DecodeOffset(buf)
+		if firstOffset > uint32(len(buf)) {
+			return nil, ErrOffsetPastEnd
+		}
+		elementsNum = firstOffset / 4
 	}
-	inPos := 4
 	if uint64(elementsNum) > _max {
 		return nil, errors.Join(ErrTooBigList, fmt.Errorf("DecodeDynamicList: expected %d elements, got %d", _max, elementsNum))
 	}
 	objs := make([]T, elementsNum)
+	// Read and validate the whole offset table before decoding any element.
+	offsets := make([]uint32, elementsNum)
+	for i := range offsets {
+		offsets[i] = DecodeOffset(buf[4*i:])
+	}
 	// Equal consecutive offsets are valid because variable-size elements may
 	// have empty encodings.
+	for i := 1; i < len(offsets); i++ {
+		if offsets[i] < offsets[i-1] {
+			return nil, ErrOffsetOrder
+		}
+	}
+	// Once the offsets are in order, only the last one can be past the end.
+	if len(offsets) != 0 && offsets[len(offsets)-1] > uint32(len(buf)) {
+		return nil, ErrOffsetPastEnd
+	}
 	for i := range objs {
 		endOffset := uint32(len(buf))
 		if i != len(objs)-1 {
-			if len(buf[inPos:]) < 4 {
-				return nil, ErrLowBufferSize
-			}
-			endOffset = DecodeOffset(buf[inPos:])
-		}
-		inPos += 4
-		if endOffset < currentOffset || len(buf) < int(endOffset) {
-			return nil, ErrBadOffset
+			endOffset = offsets[i+1]
 		}
 		objs[i] = objs[i].Clone().(T)
 		var err error
-		if strict {
-			err = decodeObjectStrict(objs[i], buf[currentOffset:endOffset], version)
-		} else {
-			err = objs[i].DecodeSSZ(buf[currentOffset:endOffset], version)
+		switch {
+		case decode != nil:
+			err = decode(objs[i], buf[offsets[i]:endOffset], version)
+		case strict:
+			err = decodeObjectStrict(objs[i], buf[offsets[i]:endOffset], version)
+		default:
+			err = objs[i].DecodeSSZ(buf[offsets[i]:endOffset], version)
 		}
 		if err != nil {
 			return nil, err
 		}
-		currentOffset = endOffset
 	}
 	return objs, nil
 }

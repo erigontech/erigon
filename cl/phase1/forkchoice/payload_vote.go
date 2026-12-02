@@ -419,36 +419,43 @@ func (f *ForkChoiceStore) getPayloadStatusTiebreaker(node ForkChoiceNode, curren
 	return 0
 }
 
-// getNodeChildren returns the children of a fork choice node.
+// getNodeChildren returns child nodes and, separately, branches cut off by an INVALID execution verdict.
 // For PENDING nodes, returns EMPTY and possibly FULL variants of the same root.
 // For EMPTY/FULL nodes, returns child blocks with PENDING status.
 // [New in Gloas:EIP7732]
-func (f *ForkChoiceStore) getNodeChildren(node ForkChoiceNode) []ForkChoiceNode {
+func (f *ForkChoiceStore) getNodeChildren(node ForkChoiceNode) (children, invalidated []ForkChoiceNode) {
 	if node.PayloadStatus == cltypes.PayloadStatusPending {
-		children := []ForkChoiceNode{
-			{Root: node.Root, PayloadStatus: cltypes.PayloadStatusEmpty},
-		}
+		children = []ForkChoiceNode{{Root: node.Root, PayloadStatus: cltypes.PayloadStatusEmpty}}
+		full := ForkChoiceNode{Root: node.Root, PayloadStatus: cltypes.PayloadStatusFull}
 		if f.isPayloadAvailable(node.Root) {
-			children = append(children, ForkChoiceNode{
-				Root: node.Root, PayloadStatus: cltypes.PayloadStatusFull,
-			})
+			children = append(children, full)
+		} else if !f.IsEnvelopeRejected(node.Root) && f.payloadExecutionHashInvalidated(node.Root) &&
+			f.executionPayloadBid(node.Root) != nil {
+			// Only a block with a bid could have had a FULL child before invalidation.
+			invalidated = append(invalidated, full)
 		}
-		return children
+		return children, invalidated
 	}
 
-	result := make([]ForkChoiceNode, 0)
 	for _, root := range f.children(node.Root) {
 		block, ok := f.forkGraph.GetBlock(root)
-		if !ok || block == nil {
+		if !ok || block == nil || node.PayloadStatus != f.getParentPayloadStatus(block.Block) {
 			continue
 		}
-		if node.PayloadStatus == f.getParentPayloadStatus(block.Block) {
-			result = append(result, ForkChoiceNode{
-				Root: root, PayloadStatus: cltypes.PayloadStatusPending,
-			})
+		child := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending}
+		if f.invalidPreGloasBlock(root, block.Version()) {
+			invalidated = append(invalidated, child)
+		} else {
+			children = append(children, child)
 		}
 	}
-	return result
+	return children, invalidated
+}
+
+// Before Gloas the payload is part of the beacon block. Invalidating it cuts off
+// the entire branch and its votes, including Gloas descendants reached through EMPTY.
+func (f *ForkChoiceStore) invalidPreGloasBlock(root common.Hash, version clparams.StateVersion) bool {
+	return version < clparams.GloasVersion && f.forkGraph.IsBlockInvalid(root)
 }
 
 func (f *ForkChoiceStore) isPayloadAvailable(root common.Hash) bool {

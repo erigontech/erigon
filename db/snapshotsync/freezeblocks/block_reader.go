@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -475,6 +476,7 @@ func (r *RemoteBlockReader) TxnumReader() rawdbv3.TxNumsReader {
 type BlockReader struct {
 	sn           *blocksnapshots.RoSnapshots
 	txNumsReader rawdbv3.TxNumsReader
+	txNumCache   *BlockTxNumLookupCache
 
 	// files are immutable: no reorgs, on updates - means no invalidation needed
 	headerByNumCache   *lru.Cache[uint64, *types.Header]
@@ -488,7 +490,7 @@ var (
 
 func NewBlockReader(snapshots dbservices.BlockSnapshots) *BlockReader {
 	sn, _ := snapshots.(*blocksnapshots.RoSnapshots)
-	br := &BlockReader{sn: sn}
+	br := &BlockReader{sn: sn, txNumCache: NewBlockTxNumLookupCache(20)}
 	br.headerByNumCache, _ = lru.New[uint64, *types.Header](headerByNumCacheSize)
 	br.canonicalHashCache, _ = lru.New[uint64, common.Hash](canonicalHashCacheSize)
 	br.txNumsReader = rawdbv3.TxNums.WithCustomReadTxNumFunc(TxBlockIndexFromBlockReader(br))
@@ -1370,12 +1372,11 @@ func txnRlpByID(txnID uint64, sn *snapshotsync.VisibleSegment, buf []byte) (send
 	return buf[1 : 1+20], buf[1+20:], buf
 }
 
-func (r *BlockReader) txnByHash(txnHash common.Hash, segments []*snapshotsync.VisibleSegment, buf []byte) (uint64, uint64, bool, error) {
-	for _, sn := range slices.Backward(segments) {
+func (r *BlockReader) txnByHash(txnHash common.Hash, view *blocksnapshots.View) (uint64, uint64, bool, error) {
+	var buf []byte
+	for _, sn := range slices.Backward(view.Segments(snaptype2.Transactions)) {
 		idxTxnHash := sn.Src().Index(snaptype2.Indexes.TxnHash)
-		idxTxnHash2BlockNum := sn.Src().Index(snaptype2.Indexes.TxnHash2BlockNum)
-
-		if idxTxnHash == nil || idxTxnHash2BlockNum == nil {
+		if idxTxnHash == nil {
 			continue
 		}
 
@@ -1397,17 +1398,20 @@ func (r *BlockReader) txnByHash(txnHash common.Hash, segments []*snapshotsync.Vi
 		if err != nil {
 			return 0, 0, false, err
 		}
-
-		reader2 := recsplit.NewIndexReader(idxTxnHash2BlockNum)
-		blockNum, ok := reader2.Lookup(txnHash[:])
-		if !ok {
+		// final txnHash check  - completely avoid false-positives
+		if hash != txnHash {
 			continue
 		}
 
-		// final txnHash check  - completely avoid false-positives
-		if hash == txnHash {
-			return blockNum, idxTxnHash.BaseDataID() + txNumInFile, true, nil
+		txNum := idxTxnHash.BaseDataID() + txNumInFile
+		blockNum, ok, err := blockNumInBodies(view.Bodies(), r.txNumCache, txNum)
+		if err != nil {
+			return 0, 0, false, err
 		}
+		if !ok { // the view has no bodies for the txn's block
+			return 0, 0, false, nil
+		}
+		return blockNum, txNum, true, nil
 	}
 
 	return 0, 0, false, nil
@@ -1533,8 +1537,7 @@ func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Getter, txnHash common.
 		return *blockNumPointer, *txNumPointer, true, nil
 	}
 
-	segments := r.viewType(tx, snaptype2.Transactions)
-	return r.txnByHash(txnHash, segments, nil)
+	return r.txnByHash(txnHash, r.view(tx))
 }
 
 func (r *BlockReader) FirstTxnNumNotInSnapshots(tx kv.Getter) uint64 {
@@ -1761,15 +1764,45 @@ func (r *BlockReader) BlockForTxNum(ctx context.Context, tx kv.Tx, txnNum uint64
 }
 
 func TxBlockIndexFromBlockReader(r dbservices.FullBlockReader) rawdbv3.TxBlockIndex {
-	return &txBlockIndexWithBlockReader{
-		r:     r,
-		cache: NewBlockTxNumLookupCache(20),
+	return &txBlockIndexWithBlockReader{r: r}
+}
+
+// bodiesTxns returns the first txNum and the txn count of a block in bodies.
+func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (types.BaseTxnID, uint32, error) {
+	var g *seg.Getter
+	var buf []byte
+	return func(blockNum uint64) (types.BaseTxnID, uint32, error) {
+		index := bodies.Src().Index()
+		if index == nil {
+			return 0, 0, fmt.Errorf("no index for bodies.seg(%d-%d)", bodies.From(), bodies.To())
+		}
+		if g == nil {
+			g = bodies.Src().MakeGetter()
+		}
+		g.Reset(index.OrdinalLookup(blockNum - index.BaseDataID()))
+		if !g.HasNext() {
+			return 0, 0, fmt.Errorf("empty block: %d in file bodies.seg(%d-%d)", blockNum, bodies.From(), bodies.To())
+		}
+		buf, _ = g.Next(buf[:0])
+		baseTxnID, txCount, err := types.DecodeOnlyTxMetadataFromBody(buf)
+		if err != nil {
+			return 0, 0, fmt.Errorf("block %d in file bodies.seg(%d-%d): %w", blockNum, bodies.From(), bodies.To(), err)
+		}
+		return baseTxnID, txCount, nil
+	}
+}
+
+// bodiesMaxTxNum returns the last txNum of a block in bodies.
+func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
+	txns := bodiesTxns(bodies)
+	return func(blockNum uint64) (uint64, error) {
+		baseTxnID, txCount, err := txns(blockNum)
+		return baseTxnID.U64() + uint64(txCount) - 1, err
 	}
 }
 
 type txBlockIndexWithBlockReader struct {
-	r     dbservices.FullBlockReader
-	cache *BlockTxNumLookupCache
+	r dbservices.FullBlockReader
 }
 
 func (t *txBlockIndexWithBlockReader) MaxTxNum(ctx context.Context, tx kv.Tx, c kv.Cursor, blockNum uint64) (maxTxNum uint64, ok bool, err error) {
@@ -1816,70 +1849,42 @@ func (t *txBlockIndexWithBlockReader) BlockNumber(ctx context.Context, tx kv.Tx,
 	if !isBlockReader {
 		return t.r.BlockForTxNum(ctx, tx, txNum)
 	}
-	var buf []byte
-	var b *types.BodyOnlyTxn
-	view := br.view(tx)
-
-	getMaxTxNum := func(seg *snapshotsync.VisibleSegment) GetMaxTxNum {
-		return func(i uint64) (uint64, error) {
-			b, buf, err = BodyForTxnFromSnapshot(i, seg, buf)
-			if err != nil {
-				return 0, err
-			}
-			if b == nil {
-				return 0, fmt.Errorf("BlockReader.BlockNumber: empty block: %d in file bodies.seg(%d-%d)", i, seg.From(), seg.To())
-			}
-			return b.BaseTxnID.U64() + uint64(b.TxCount) - 1, nil
-		}
+	blockNum, ok, err = blockNumInBodies(br.view(tx).Bodies(), br.txNumCache, txNum)
+	if err != nil || ok {
+		return blockNum, ok, err
 	}
+	return rawdbv3.DefaultTxBlockIndexInstance.BlockNumber(ctx, tx, txNum)
+}
 
-	// find the file
-	bodies := view.Bodies()
-	cache := t.cache
-	var maxTxNum uint64
-
-	blockIndex := sort.Search(len(bodies), func(i int) bool {
+// blockNumInBodies returns the block of txNum; ok is false when the bodies files do not cover txNum.
+func blockNumInBodies(bodies []*snapshotsync.VisibleSegment, cache *BlockTxNumLookupCache, txNum uint64) (blockNum uint64, ok bool, err error) {
+	i := sort.Search(len(bodies), func(i int) bool {
 		if err != nil {
 			return true
 		}
-		seg := bodies[i]
-		ran := seg.Range
-		maxTxNum, err = cache.GetLastMaxTxNum(ran, getMaxTxNum(seg))
-		if err != nil {
-			return true
-		}
-		return maxTxNum >= txNum
+		var maxTxNum uint64
+		maxTxNum, err = cache.GetLastMaxTxNum(bodies[i].Range, bodiesMaxTxNum(bodies[i]))
+		return err != nil || maxTxNum >= txNum
 	})
-
+	if err != nil || i == len(bodies) {
+		return 0, false, err
+	}
+	seg := bodies[i]
+	blockNum, err = cache.Find(seg.Range, txNum, bodiesMaxTxNum(seg))
 	if err != nil {
 		return 0, false, err
 	}
-
-	if blockIndex == len(bodies) {
-		// not in snapshots
-		blockNum, ok, err = rawdbv3.DefaultTxBlockIndexInstance.BlockNumber(ctx, tx, txNum)
+	if blockNum >= seg.To() {
+		return 0, false, fmt.Errorf("blockNumInBodies: not found block: %d in file (%d-%d), searching for %d", blockNum, seg.From(), seg.To(), txNum)
+	}
+	if i == 0 && blockNum == seg.From() { // Find answers the first block for any txNum before it
+		baseTxnID, _, err := bodiesTxns(seg)(blockNum)
 		if err != nil {
-			return
+			return 0, false, err
 		}
-		r := t.r
-		if ok || r == nil {
-			return
+		if txNum < baseTxnID.U64() {
+			return 0, false, nil
 		}
-
-		return 0, false, nil
 	}
-
-	seg := bodies[blockIndex]
-	ran := seg.Range
-
-	blkNum, err := cache.Find(ran, txNum, getMaxTxNum(seg))
-	if err != nil {
-		return 0, false, err
-	}
-
-	if blkNum >= ran.To() {
-		return 0, false, fmt.Errorf("BlockReader.BlockNumber: not found block: %d in file (%d-%d), searching for %d", blkNum, ran.From(), ran.To(), txNum)
-	}
-
-	return blkNum, true, nil
+	return blockNum, true, nil
 }

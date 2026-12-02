@@ -22,7 +22,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"time"
 
@@ -66,9 +65,8 @@ func growthStepFor(size int64) datasize.ByteSize {
 	return min(4*datasize.GB, max(1*datasize.MB, datasize.ByteSize(size)/64))
 }
 
-// openPair opens src and creates dst with src's page size and map size. Both get
-// growthStep: opening src read-write resets its geometry to this process's
-// defaults, whose 1GB step would inflate a small db before it is even read.
+// openPair opens src and creates dst with src's map size, growthStep, and
+// targetPageSize or else src's page size.
 // exclusive makes mdbx refuse a src another process still has open. A nil tables
 // takes the set from src's file instead of the label's schema.
 func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, tables kv.TableCfg, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
@@ -80,7 +78,6 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	src, err := mdbx2.New(label, logger).Path(from).
 		RoTxsLimiter(semaphore.NewWeighted(ThreadsHardLimit)).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return srcCfg }).
-		GrowthStep(growthStep).
 		Accede(true).
 		Exclusive(exclusive).
 		Open(ctx)
@@ -345,12 +342,11 @@ func backupTable(ctx context.Context, src kv.RoDB, srcTx kv.Tx, dst kv.RwDB, tab
 			case <-ctx.Done():
 				return 0, ctx.Err()
 			case <-logEvery.C:
-				var m runtime.MemStats
-				dbg.ReadMemStats(&m)
+				alloc, sys := dbg.MemUsage()
 				logger.Info("Progress", "table", table, "progress",
 					fmt.Sprintf("%s/%s", common.PrettyCounter(i), common.PrettyCounter(total)),
 					"size", common.ByteCount(size), "keys/s", uint64(float64(i)/time.Since(t).Seconds()),
-					"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+					"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 			default:
 			}
 		}

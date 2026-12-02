@@ -18,8 +18,10 @@ package jsonrpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -58,10 +60,10 @@ func rejectPendingNumber(blockNr rpc.BlockNumber) error {
 }
 
 func rejectPending(blockNrOrHash rpc.BlockNumberOrHash) error {
-	if blockNrOrHash.BlockNumber == nil {
-		return nil
+	if blockNrOrHash.IsPending() {
+		return errPendingNotSupported
 	}
-	return rejectPendingNumber(*blockNrOrHash.BlockNumber)
+	return nil
 }
 
 // TraceBlockByNumber implements debug_traceBlockByNumber. Returns Geth style block traces.
@@ -84,7 +86,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	defer tx.Rollback()
 
-	blockNumber, hash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return err
 	}
@@ -122,11 +124,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	engine := api.engine()
 
-	err = rpchelper.CheckBlockExecuted(tx, blockNumber)
-	if err != nil {
-		return err
-	}
-
 	ibs, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
 	if err != nil {
 		return err
@@ -140,7 +137,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 			}
 		}
 	}
-	transactions.VersionedCallState(ibs)
+	ibs.SetNoConflictDetection()
 	api.shareCodeByHash(ibs)
 
 	var precompiles vm.PrecompiledContracts
@@ -288,7 +285,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	defer ibs.Close()
-	transactions.VersionedCallState(ibs)
+	ibs.SetNoConflictDetection()
 	api.shareCodeByHash(ibs)
 
 	// The state is built from history at txnIndex, so the earlier transactions of
@@ -339,12 +336,12 @@ type traceCallState struct {
 func prepareTraceCallState[I int | hexutil.Uint](ctx context.Context, api *DebugAPIImpl, tx kv.TemporalTx, block rpc.BlockNumberOrHash, txIndex *I) (traceCallState, error) {
 	return readWithStableTxView(ctx, tx, func() (traceCallState, error) {
 		var result traceCallState
-		blockNumber, hash, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, block, tx, canonicalViewReader{api._blockReader})
+		blockNumber, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, block, tx, canonicalViewReader{api._blockReader})
 		if err != nil {
+			if _, ok := errors.AsType[*rpchelper.BlockNotExecutedError](err); ok {
+				return result, err
+			}
 			return result, fmt.Errorf("get block number: %w", err)
-		}
-		if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
-			return result, err
 		}
 		var minTxNum uint64
 		var index int
@@ -384,8 +381,34 @@ func prepareTraceCallState[I int | hexutil.Uint](ctx context.Context, api *Debug
 	})
 }
 
+// DebugTraceCallConfig is the debug_traceCall config. Decoding rejects block
+// override keys that are not defined; encoding/json alone ignores them.
+type DebugTraceCallConfig tracersConfig.TraceConfig
+
+func (c *DebugTraceCallConfig) UnmarshalJSON(input []byte) error {
+	dec := struct {
+		*tracersConfig.TraceConfig
+		BlockOverrides *checkedBlockOverrides
+	}{TraceConfig: (*tracersConfig.TraceConfig)(c), BlockOverrides: (*checkedBlockOverrides)(c.BlockOverrides)}
+	if err := json.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	c.BlockOverrides = (*ethapi.BlockOverrides)(dec.BlockOverrides)
+	return nil
+}
+
+type checkedBlockOverrides ethapi.BlockOverrides
+
+func (o *checkedBlockOverrides) UnmarshalJSON(input []byte) error {
+	if err := ethapi.CheckOverrideKeys(input, reflect.TypeFor[ethapi.BlockOverrides](), "block override"); err != nil {
+		return err
+	}
+	return json.Unmarshal(input, (*ethapi.BlockOverrides)(o))
+}
+
 // TraceCall implements debug_traceCall. Returns Geth style call traces.
-func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, requestedBlock *rpc.BlockNumberOrHash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, requestedBlock *rpc.BlockNumberOrHash, callConfig *DebugTraceCallConfig, stream *jsonstream.Stream) error {
+	config := (*tracersConfig.TraceConfig)(callConfig)
 	blockNrOrHash := blockOrLatest(requestedBlock)
 	if err := rejectPending(blockNrOrHash); err != nil {
 		return err
@@ -414,9 +437,8 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 		return err
 	}
 	header := prepared.header
-	ibs := state.New(prepared.reader)
+	ibs := state.NewVersionedCall(prepared.reader)
 	defer ibs.Close()
-	transactions.VersionedCallState(ibs)
 
 	baseFee := overrideBaseFee(config, header.BaseFee)
 
@@ -439,6 +461,9 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 			err := config.BlockOverrides.Override(&blockCtx)
 			if err != nil {
 				return err
+			}
+			if config.BlockOverrides.Difficulty != nil && (header.Difficulty.IsZero() || chainConfig.IsPostMerge(blockCtx.BlockNumber, blockCtx.Time)) {
+				return &rpc.InvalidParamsError{Message: `block override "difficulty" is not allowed after the merge`}
 			}
 		}
 
@@ -500,9 +525,8 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	header := prepared.header
-	ibs := state.New(prepared.reader)
+	ibs := state.NewVersionedCall(prepared.reader)
 	defer ibs.Close()
-	transactions.VersionedCallState(ibs)
 
 	getHash := transactions.MakeBlockHashProvider(ctx, tx, canonicalViewReader{api._blockReader}, overrideBlockHash)
 
