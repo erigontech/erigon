@@ -1867,9 +1867,10 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 	return true, nil
 }
 
-// RetireFilesAbove retires VISIBLE segments whose range ends beyond blockNum — the extra
-// files downloaded past a SnapshotDownloadToBlock target — handing their files (.seg + indexes)
-// to onDelete for the seeder. Reads visible only; unlink is deferred to the reader watermark.
+// RetireFilesAbove retires segments whose range ends beyond blockNum — the extra files
+// downloaded past a SnapshotDownloadToBlock target — handing their files (.seg + indexes) to
+// onDelete for the seeder. A hidden merged file reaching past blockNum is retired too, so a
+// reopen does not show it again. Unlink is deferred to the reader watermark.
 func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []string) error) error {
 	if s == nil {
 		return nil
