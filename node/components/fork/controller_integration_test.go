@@ -276,30 +276,42 @@ func TestTier2_RejectsHeadBelowCutBlock(t *testing.T) {
 	require.Contains(t, err.Error(), "already at or below CutBlock")
 }
 
-// A node that has transitioned onto one fork cannot be moved onto a sibling,
-// and the reason is not the Controller: a datadir carries exactly one
-// chain.json, so the sibling's spec cannot be found from here at all.
-//
-// This is what blocks a hands-off flow from creating a second fork on a node
-// that already made one. Closing it needs the fork's spec to be recorded
-// under its own name when the transition happens, which is work for whatever
-// creates forks — fork-from writes into a fresh datadir by design.
-func TestTier2_SiblingForkIsUnresolvableFromThisDatadir(t *testing.T) {
+// A node that has made one fork can be told about another: the sibling's spec
+// is filed under its own name, so the datadir describes both. This is what a
+// hands-off flow needs to survive creating a second fork, and it was blocked
+// by a datadir carrying exactly one chain.json.
+func TestTier2_SiblingForkResolvesAndTransitions(t *testing.T) {
 	t.Parallel()
 	const (
-		cutBlock    uint64 = 100
+		cutA        uint64 = 100
+		cutB        uint64 = 150
 		initialHead uint64 = 200
 	)
-	forkName := "hoodi-fork-tier2-sibling-a"
-	rt := newTier2Runtime(t, forkName, cutBlock, initialHead)
-	ctrl := forkcomp.New(rt)
+	forkA := "hoodi-fork-tier2-sib-a"
+	forkB := "hoodi-fork-tier2-sib-b"
+	rt := newTier2Runtime(t, forkA, cutA, initialHead)
 
-	_, err := ctrl.Transition(t.Context(), forkName)
+	siblingCfg := &chain.Config{
+		ChainName: forkB,
+		ChainID:   uint256.NewInt(chainspec.Hoodi.Config.ChainID.Uint64() + 2),
+		Parent:    chainspec.Hoodi.Config.ChainName,
+		CutBlock:  cutB,
+	}
+	data, err := json.Marshal(siblingCfg)
 	require.NoError(t, err)
-	require.Equal(t, forkName, rt.current.ChainName)
+	forksDir := filepath.Join(rt.DataDir(), chainspec.ForksDirName)
+	require.NoError(t, os.MkdirAll(forksDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(forksDir, forkB+".json"), data, 0o644))
 
-	_, err = ctrl.Transition(t.Context(), "hoodi-fork-tier2-sibling-b")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "does not match requested",
-		"the lookup fails before any relationship is considered")
+	ctrl := forkcomp.New(rt)
+	_, err = ctrl.Transition(t.Context(), forkA)
+	require.NoError(t, err)
+	require.Equal(t, forkA, rt.current.ChainName)
+
+	// Straight across, without a round trip through the parent. The deeper of
+	// the two cuts is the only point that satisfies leaving A and entering B.
+	res, err := ctrl.Transition(t.Context(), forkB)
+	require.NoError(t, err)
+	require.Equal(t, cutA, res.UnwoundTo, "the deeper cut satisfies both ends")
+	require.Equal(t, forkB, rt.current.ChainName)
 }

@@ -224,10 +224,9 @@ func readCurrentBlockNumber(ctx context.Context, db kv.RwDB) (uint64, error) {
 // Descending onto a fork goes to where that fork left its parent; returning
 // to the parent discards what the fork built after that same point.
 //
-// Two forks of one parent have a correct answer too — the deeper of the two
-// cuts, which satisfies both ends in one unwind — but it is not reachable: a
-// datadir carries one chain.json, so a sibling's spec cannot be resolved from
-// a node already on a fork. See TestTier2_SiblingForkIsUnresolvableFromThisDatadir.
+// Two forks of one parent go to the deeper of the two cuts, which satisfies
+// both ends in one unwind. That needs the sibling's spec to be resolvable,
+// which a datadir carrying only chain.json cannot do — see ForksDirName.
 func transitionCut(current, target *chain.Config) (uint64, error) {
 	var cut uint64
 	switch {
@@ -235,6 +234,12 @@ func transitionCut(current, target *chain.Config) (uint64, error) {
 		cut = target.CutBlock
 	case current.Parent == target.ChainName:
 		cut = current.CutBlock
+	case current.Parent != "" && current.Parent == target.Parent:
+		// Two forks of one parent. Everything the current fork built after its
+		// cut has to go, and the node has to be at or below where the target
+		// left the parent — the deeper cut is the only point both are true of,
+		// and going straight there is one unwind rather than a round trip.
+		cut = min(current.CutBlock, target.CutBlock)
 	default:
 		return 0, fmt.Errorf(
 			"target chain %q has no parent relationship with current %q "+

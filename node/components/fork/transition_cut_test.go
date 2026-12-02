@@ -42,12 +42,27 @@ func TestTransitionCut_ChildToParent(t *testing.T) {
 	require.Equal(t, uint64(900), got)
 }
 
-// Two forks of one parent are refused here, which is not where that limit
-// really lives: the sibling's spec cannot be resolved from a datadir that
-// carries one chain.json, so the lookup fails before this is ever consulted.
-func TestTransitionCut_SiblingsRefusedForNow(t *testing.T) {
-	_, err := transitionCut(cfg("fork-a", "hoodi", 900), cfg("fork-b", "hoodi", 1500))
-	require.Error(t, err)
+// Moving between two forks of one parent has to satisfy both ends at once:
+// everything the current fork built after its cut must go, and the node must
+// already be at or below where the target fork left the parent. The deeper of
+// the two cuts is the only point that is true of, and going there directly is
+// one unwind rather than a round trip through the parent.
+func TestTransitionCut_BetweenSiblings(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		fromCut, toCut uint64
+		want           uint64
+	}{
+		{"target cut is shallower", 900, 1500, 900},
+		{"target cut is deeper", 1500, 900, 900},
+		{"same cut", 900, 900, 900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := transitionCut(cfg("fork-a", "hoodi", tc.fromCut), cfg("fork-b", "hoodi", tc.toCut))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // Two forks of different parents share no point to unwind to, so there is no

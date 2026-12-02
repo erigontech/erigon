@@ -165,3 +165,81 @@ func TestChainSpecByNameOrForkDatadir_FallbackFailsPropagates(t *testing.T) {
 	require.True(t, errors.Is(err, ErrChainSpecUnknown) || err.Error() != "",
 		"error must be actionable (either the registry-miss or the loader-miss)")
 }
+
+// writeForkSpec records a fork's config under its own name, the way a datadir
+// that knows about more than one fork has to.
+func writeForkSpec(t *testing.T, datadir string, cfg *chain.Config) {
+	t.Helper()
+	data, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	dir := filepath.Join(datadir, ForksDirName)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, cfg.ChainName+".json"), data, 0o644))
+}
+
+// A datadir carrying one chain.json can describe exactly one fork, so a node
+// that has made one cannot be told about another. Dev chains forked from a
+// public network are made repeatedly, so a datadir has to hold several.
+func TestLoadForkChainSpec_ResolvesASiblingFromTheForksDir(t *testing.T) {
+	datadir := writeChainJSON(t, &chain.Config{
+		ChainName: "sepolia-fork-sibling-a",
+		ChainID:   uint256.NewInt(900001),
+		Parent:    "sepolia",
+		CutBlock:  5_000_000,
+	})
+	writeForkSpec(t, datadir, &chain.Config{
+		ChainName: "sepolia-fork-sibling-b",
+		ChainID:   uint256.NewInt(900002),
+		Parent:    "sepolia",
+		CutBlock:  6_000_000,
+	})
+
+	spec, err := LoadForkChainSpec("sepolia-fork-sibling-b", datadir)
+	require.NoError(t, err)
+	require.Equal(t, "sepolia-fork-sibling-b", spec.Name)
+	require.Equal(t, uint64(6_000_000), spec.Config.CutBlock)
+
+	// The one named by chain.json still resolves, so nothing that worked before
+	// stops working.
+	spec, err = LoadForkChainSpec("sepolia-fork-sibling-a", datadir)
+	require.NoError(t, err)
+	require.Equal(t, uint64(5_000_000), spec.Config.CutBlock)
+}
+
+// A spec filed under the wrong name is a misfiling, not a rename: the file
+// says what it is and the name asked for has to match it.
+func TestLoadForkChainSpec_ForksDirNameMustMatchTheConfig(t *testing.T) {
+	datadir := writeChainJSON(t, &chain.Config{
+		ChainName: "sepolia-fork-misfiled-a",
+		ChainID:   uint256.NewInt(900003),
+		Parent:    "sepolia",
+		CutBlock:  5_000_000,
+	})
+	dir := filepath.Join(datadir, ForksDirName)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	data, err := json.Marshal(&chain.Config{
+		ChainName: "sepolia-fork-misfiled-real",
+		ChainID:   uint256.NewInt(900004),
+		Parent:    "sepolia",
+		CutBlock:  6_000_000,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sepolia-fork-misfiled-claimed.json"), data, 0o644))
+
+	_, err = LoadForkChainSpec("sepolia-fork-misfiled-claimed", datadir)
+	require.Error(t, err)
+}
+
+// A name in neither place still reports the chain.json it looked at, so the
+// message names something the operator can go and read.
+func TestLoadForkChainSpec_UnknownNameStillReportsChainJSON(t *testing.T) {
+	datadir := writeChainJSON(t, &chain.Config{
+		ChainName: "sepolia-fork-unknown-a",
+		ChainID:   uint256.NewInt(900005),
+		Parent:    "sepolia",
+		CutBlock:  5_000_000,
+	})
+	_, err := LoadForkChainSpec("sepolia-fork-nowhere", datadir)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "chain.json")
+}

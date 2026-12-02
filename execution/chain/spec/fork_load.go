@@ -48,6 +48,12 @@ import (
 // Fork genesis + genesisHash inherit from the parent for
 // pre-CutBlock lookups; forward progression past CutBlock still
 // requires the CL artefacts (Phase 2c-CL).
+// ForksDirName is where a datadir keeps the specs of forks other than the one
+// chain.json names. A datadir that can describe only one fork cannot be told
+// about a second, which is what a node makes when it forks the same parent
+// more than once.
+const ForksDirName = "forks"
+
 func LoadForkChainSpec(chainName, datadir string) (Spec, error) {
 	if chainName == "" {
 		return Spec{}, errors.New("LoadForkChainSpec: empty chain name")
@@ -56,7 +62,14 @@ func LoadForkChainSpec(chainName, datadir string) (Spec, error) {
 		return Spec{}, errors.New("LoadForkChainSpec: empty datadir")
 	}
 	chainJSONPath := filepath.Join(datadir, "chain.json")
-	data, err := os.ReadFile(chainJSONPath)
+	named := filepath.Join(datadir, ForksDirName, chainName+".json")
+	data, err := os.ReadFile(named)
+	if err != nil {
+		// The name is not filed on its own, so the datadir's own chain is the
+		// only one it can be. Errors name chain.json, because that is the file
+		// an operator with one fork actually has.
+		data, err = os.ReadFile(chainJSONPath)
+	}
 	if err != nil {
 		return Spec{}, fmt.Errorf("read fork chain.json: %w", err)
 	}
