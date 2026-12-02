@@ -47,7 +47,7 @@ func BenchmarkHasImportedDescendantAfter(b *testing.B) {
 				}
 				v.store.timeMs.Store((uint64(64+n+1) + v.store.beaconCfg.SlotsPerEpoch) * v.store.beaconCfg.SecondsPerSlot * 1000)
 				require.True(b, v.store.HasImportedDescendantAfter(head, 64) || served.status == cltypes.PayloadStatusEmpty)
-				v.store.selectedHead.Store(&ForkChoiceNode{Root: head, PayloadStatus: served.status})
+				v.store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: head, PayloadStatus: served.status}})
 				b.ReportAllocs()
 				for b.Loop() {
 					v.store.HasImportedDescendantAfter(head, uint64(64+n))
