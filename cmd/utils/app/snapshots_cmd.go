@@ -86,6 +86,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/verify"
@@ -2592,7 +2593,7 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 	if chainDB == nil {
 		chainDB = dbCfg(dbcfg.ChainDB, dat.Chaindata).MustOpen()
 		defer chainDB.Close()
-		if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dat, log.Root(), chainDB); err != nil {
+		if _, _, _, err := utils.SetCommitmentV3FromFiles(dat); err != nil {
 			return err
 		}
 	}
@@ -3490,6 +3491,11 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 		return err
 	}
 	defer clean()
+	if err := res.TemporalDB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		return commitmentdb.CheckStateMatchesTrie(tx, statecfg.ExperimentalCommitmentV3)
+	}); err != nil {
+		return err
+	}
 
 	//defer br.MadvNormal().DisableReadAhead()
 	//defer agg.MadvNormal().DisableReadAhead()
@@ -3714,7 +3720,7 @@ func openAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log
 }
 
 func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, chainDB); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return nil, err
 	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)

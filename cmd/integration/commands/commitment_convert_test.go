@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	chaincfg "github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -107,6 +108,36 @@ func TestOpenDBSelectsV3CommitmentFromDatadir(t *testing.T) {
 	t.Cleanup(opened.Close)
 	require.True(t, statecfg.ExperimentalCommitmentV3)
 	require.NoError(t, checkCommitmentTrieMatchesFiles())
+}
+
+func TestOpenDBSelectsV3OnLegacyChaindataWithoutCommitmentFiles(t *testing.T) {
+	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
+	unsetCommitmentV3Env(t)
+	previousDatadir, previousChaindata := datadirCli, chaindata
+	t.Cleanup(func() {
+		datadirCli, chaindata = previousDatadir, previousChaindata
+		openSnapshotOnce = sync.Once{}
+	})
+
+	restore := statecfg.SetCommitmentV3(false)
+	db, dirs := dbInDatadir(t)
+	fillAccountState(t, db, 64, 5)
+	db.Close()
+	restore()
+	statecfg.SetCommitmentV3(true)
+	datadirCli, chaindata = dirs.DataDir, dirs.Chaindata
+	openSnapshotOnce = sync.Once{}
+
+	opened, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, log.New())
+	require.NoError(t, err)
+	t.Cleanup(opened.Close)
+	require.True(t, statecfg.ExperimentalCommitmentV3, "commitment state in chaindata must not select the trie")
+	tx, err := opened.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.ErrorContains(t, err, "commitment v3 is enabled, but the datadir holds legacy commitment")
 }
 
 const commitmentRebuildGapPathEnv = "ERIGON_TEST_COMMITMENT_REBUILD_GAP_PATH"
@@ -661,6 +692,14 @@ func TestCommitmentConvertRestoreRetryLeavesExecutionUnchanged(t *testing.T) {
 
 func dbWithV3StateRoots(t *testing.T, addrs uint64, skipCommitment ...uint64) (kv.TemporalRwDB, datadir.Dirs, []common.Hash) {
 	t.Helper()
+	db, dirs := dbInDatadir(t)
+	agg, roots := fillAccountState(t, db, 64, addrs, skipCommitment...)
+	require.NoError(t, agg.BuildFiles(db, 48, math.MaxUint64))
+	return db, dirs, roots
+}
+
+func dbInDatadir(t *testing.T) (kv.TemporalRwDB, datadir.Dirs) {
+	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	t.Cleanup(rawDB.Close)
@@ -684,9 +723,7 @@ func dbWithV3StateRoots(t *testing.T, addrs uint64, skipCommitment ...uint64) (k
 	require.NoError(t, err)
 	require.NoError(t, db.OpenStateSnapshots(t.Context()))
 	t.Cleanup(db.Close)
-	agg, roots := fillAccountState(t, db, 64, addrs, skipCommitment...)
-	require.NoError(t, agg.BuildFiles(db, 48, math.MaxUint64))
-	return db, dirs, roots
+	return db, dirs
 }
 
 func dbWithV3State(t *testing.T) (kv.TemporalRwDB, datadir.Dirs) {

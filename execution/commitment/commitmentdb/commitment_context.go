@@ -1022,6 +1022,33 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	return blockNum, txNum, bytes.Clone(state), nil
 }
 
+func CheckStateMatchesTrie(tx kv.TemporalTx, v3 bool) error {
+	key := KeyCommitmentState
+	if v3 {
+		key = commitment.KeyCommitmentV3State
+	}
+	state, _, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
+	if err != nil || len(state) > 0 {
+		return err
+	}
+	return otherTrieStateErr(tx, v3)
+}
+
+func otherTrieStateErr(tx kv.TemporalTx, v3 bool) error {
+	otherKey, otherErr := commitment.KeyCommitmentV3State, "the datadir holds commitment v3 records: start erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true)"
+	if v3 {
+		otherKey, otherErr = KeyCommitmentState, "commitment v3 is enabled, but the datadir holds legacy commitment: start erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false), or convert its legacy commitment files with `integration commitment convert --v3`"
+	}
+	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
+	if err != nil {
+		return err
+	}
+	if len(other) > 0 {
+		return errors.New(otherErr)
+	}
+	return nil
+}
+
 // SeekCommitment searches for last encoded state from DomainCommitted
 // and if state found, sets it up to current domain
 func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, tx kv.TemporalTx) (txNum, blockNum uint64, err error) {
@@ -1038,16 +1065,8 @@ func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, t
 		}
 		return txNum, blockNum, nil
 	}
-	otherKey, otherErr := commitment.KeyCommitmentV3State, "the datadir holds commitment v3 records: start erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true)"
-	if sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3 {
-		otherKey, otherErr = KeyCommitmentState, "commitment v3 is enabled, but the datadir holds legacy commitment: convert it with `integration commitment convert --v3` first, or start erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false)"
-	}
-	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
-	if err != nil {
+	if err := otherTrieStateErr(tx, sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3); err != nil {
 		return 0, 0, err
-	}
-	if len(other) > 0 {
-		return 0, 0, errors.New(otherErr)
 	}
 	// handle case when we have no commitment, but have executed blocks
 	bnBytes, err := tx.GetOne(kv.SyncStageProgress, []byte("Execution"))

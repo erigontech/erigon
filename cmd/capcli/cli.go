@@ -598,7 +598,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 	dirs := datadir.New(r.Datadir)
-	if _, _, err := cliutils.SetCommitmentV3FromDatadir(ctx, dirs, log.Root(), nil); err != nil {
+	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
