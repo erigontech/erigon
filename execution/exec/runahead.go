@@ -28,9 +28,9 @@ import (
 // a reader that never waits for a storage miss. A miss reads as absent and goes to a pool of prefetch readers that
 // fill the state cache, so the real run finds the slots the tx computes (mapping keys, call targets) already read.
 var (
-	archRunahead       = dbg.EnvBool("ARCH_RUNAHEAD", true)
+	archRunahead       = dbg.EnvBool("ARCH_RUNAHEAD", false)
 	archRunaheadMinGas = uint64(dbg.EnvInt("ARCH_RUNAHEAD_MIN_GAS", 300_000))
-	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 4)
+	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 1)
 	archRunaheadIO     = dbg.EnvInt("ARCH_RUNAHEAD_IO", 32)
 	// archRunaheadIdle stops a tx's run that queued no storage miss in this time: a compute-bound tx has nothing to prefetch.
 	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 1000)) * time.Microsecond
