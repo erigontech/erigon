@@ -176,7 +176,8 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 			}
 		}
 
-		dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, true)
+		// The fork epoch's PTC is computed at the fork, so it depends on the last pre-fork block.
+		dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, epoch != a.beaconChainCfg.GloasForkEpoch)
 		if dependentRootSlot == headSlot {
 			dependentRoot = headRoot
 			return nil
@@ -281,7 +282,7 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 		return beaconhttp.NewNoContentResponse(), nil
 	}
 
-	payloadDueMs := a.beaconChainCfg.SecondsPerSlot * a.beaconChainCfg.PayloadDueBps / (clparams.BpsFactor / 1000)
+	payloadDueMs := a.beaconChainCfg.BpsToMs(a.beaconChainCfg.PayloadDueBps)
 	payloadDeadline := a.ethClock.GetSlotTime(slot).Add(time.Duration(payloadDueMs) * time.Millisecond)
 	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(headRoot, payloadDeadline)
 
@@ -925,7 +926,7 @@ func (a *ApiHandler) GetEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrite
 	}
 	return newBeaconResponse(envelope).
 		WithVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch)).
-		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)).
+		WithOptimistic(a.forkchoiceStore.IsNodeOptimistic(forkchoice.ForkChoiceNode{Root: blockRoot, PayloadStatus: cltypes.PayloadStatusFull})).
 		WithFinalized(isFinalized), nil
 }
 
@@ -1033,6 +1034,17 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 
 	if err := signedEnvelope.ValidateForConfig(a.beaconChainCfg); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
+	if err := signedEnvelope.ValidateForPersistence(a.beaconChainCfg); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
+	gossipMaxSize := gossip.MaxUncompressedSize(gossip.TopicNameExecutionPayload, a.beaconChainCfg, a.netConfig)
+	if size := uint64(signedEnvelope.EncodingSizeSSZ()); size > gossipMaxSize {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf(
+			"execution payload envelope encoding size %d exceeds gossip max %d", size, gossipMaxSize,
+		)).WriteTo(w)
 		return
 	}
 	receivedAt := time.Now()
@@ -1151,6 +1163,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	if err := a.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
+	}
+	if contents == nil {
+		a.emitters.NotifyEnvelopeArrived(signedEnvelope.Message.BeaconBlockRoot)
 	}
 	if validation == BlockPublishingValidationConsensusAndEquivocation {
 		block, ok := a.forkchoiceStore.GetBlock(signedEnvelope.Message.BeaconBlockRoot)
@@ -1281,8 +1296,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
-		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted):
-			// The envelope passed every consensus check; only the EL verdict is pending.
+		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
+			// A missing EL verdict can also match ErrIgnore. The envelope passed the
+			// requested broadcast checks, and fork choice can retry the import later.
 			integrationPending = true
 		case validation != BlockPublishingValidationGossip && columnWriteFailed && errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
 			// Consensus validation saw the blob data, so this local write failure remains repairable.
@@ -1297,7 +1313,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		switch {
 		case persistenceErr != nil:
 			gossipValidated = true
-		case errors.Is(err, forkchoice.ErrIgnore):
+		case !integrationPending && errors.Is(err, forkchoice.ErrIgnore):
 			persisted := a.persistedExecutionPayloadEnvelope(signedEnvelope.Message.BeaconBlockRoot)
 			if !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
 				if canonical && !envelopeFirst {
@@ -1316,7 +1332,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				status = http.StatusOK
 			}
 			gossipValidated = true
-		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
+		case integrationPending, errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
 			a.logger.Debug("[Beacon REST] OnExecutionPayload queued or ignored", "err", err)
 			status = http.StatusAccepted
 			gossipValidated = true
@@ -1364,7 +1380,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			a.emitters.Operation().SendExecutionPayload(&beaconevents.ExecutionPayloadData{
 				Slot: block.Block.Slot, BuilderIndex: signedEnvelope.Message.BuilderIndex,
 				BlockHash: signedEnvelope.Message.Payload.BlockHash, BlockRoot: signedEnvelope.Message.BeaconBlockRoot,
-				ExecutionOptimistic: a.forkchoiceStore.IsRootOptimistic(signedEnvelope.Message.BeaconBlockRoot),
+				ExecutionOptimistic: a.forkchoiceStore.IsNodeOptimistic(forkchoice.ForkChoiceNode{Root: signedEnvelope.Message.BeaconBlockRoot, PayloadStatus: cltypes.PayloadStatusFull}),
 			})
 			a.emitters.Operation().SendExecutionPayloadAvailable(&beaconevents.ExecutionPayloadAvailableData{
 				Slot: block.Block.Slot, BlockRoot: signedEnvelope.Message.BeaconBlockRoot,
@@ -1448,7 +1464,7 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	if head.PayloadStatus != cltypes.PayloadStatusFull {
 		return
 	}
-	optimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
+	optimistic := a.forkchoiceStore.IsNodeOptimistic(head)
 	var event *beaconevents.HeadV2Data
 	err = a.forkchoiceStore.ViewStateAtBlockRoot(blockRoot, func(headState *state.CachingBeaconState) error {
 		event, err = beaconevents.BuildHeadV2Data(a.beaconChainCfg, headState, headSlot, head.Root, block.Block.StateRoot, "full", optimistic)
@@ -1457,13 +1473,13 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	if err != nil || event == nil {
 		return
 	}
-	a.emitters.WithHeadEventLock(func() {
+	a.emitters.EmitHeadV2IfCurrent(event, func() bool {
 		currentHead, currentSlot, err := a.forkchoiceStore.GetHeadNode()
 		if err != nil || currentHead != head || currentSlot != headSlot ||
-			a.forkchoiceStore.IsRootOptimistic(currentHead.Root) != optimistic {
-			return
+			a.forkchoiceStore.IsNodeOptimistic(currentHead) != optimistic {
+			return false
 		}
-		a.emitters.State().SendHeadV2(event)
+		return true
 	})
 }
 
@@ -1630,10 +1646,8 @@ func (a *ApiHandler) publishAndStoreExecutionPayloadEnvelopeColumns(storeCtx, pu
 	if len(columns) != 0 && a.columnStorage == nil {
 		return errors.Join(publishErr, fmt.Errorf("%w: data column storage unavailable", errExecutionPayloadEnvelopeIntegration))
 	}
-	for _, column := range columns {
-		if err := a.columnStorage.WriteColumnSidecars(storeCtx, work.blockRoot, int64(column.Index), column); err != nil {
-			return errors.Join(publishErr, fmt.Errorf("%w: %w", errExecutionPayloadEnvelopeIntegration, err))
-		}
+	if err := a.writeColumnSidecarsBatched(storeCtx, work.slot, work.blockRoot, columns); err != nil {
+		return errors.Join(publishErr, fmt.Errorf("%w: %w", errExecutionPayloadEnvelopeIntegration, err))
 	}
 	for _, bundle := range work.bundles {
 		a.blobBundles.Add(bundle.Commitment, bundle)
@@ -1842,6 +1856,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 	ctx := context.WithValue(r.Context(), gloasBlockProductionOptionsKey{}, &gloasBlockProductionOptions{
 		payloadFeeRecipient: &preferences.Message.FeeRecipient,
 		deferPayloadCache:   true,
+		bidRequest:          true,
 	})
 	options := gloasBlockOptionsFromContext(ctx)
 	beaconBody, executionValue, err := a.produceBeaconBody(

@@ -39,11 +39,13 @@ type ForkGraph interface {
 	AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, fullValidation bool) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
 	// BeginChainSegment and CommitChainSegment require the fork-choice write lock;
 	// ChainSegment.Transition between them needs no lock.
-	BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error)
+	// The caller must supply blockRoot as signedBlock.Block's hash tree root.
+	BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error)
 	CommitChainSegment(segment *ChainSegment) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
 	SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState)
 	GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool)
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
+	RangeRetainedBlocks(visit func(*cltypes.BeaconBlock))
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
 	// CurrentStateLocked is valid only while the caller holds the fork-choice lock.
@@ -68,7 +70,8 @@ type ForkGraph interface {
 	LowestAvailableSlot() uint64
 	GetLightClientBootstrap(blockRoot common.Hash) (*cltypes.LightClientBootstrap, bool)
 	NewestLightClientUpdate() *cltypes.LightClientUpdate
-	GetLightClientUpdate(period uint64) (*cltypes.LightClientUpdate, bool)
+	NewestLightClientFinalityUpdate() *cltypes.LightClientUpdate
+	GetLightClientUpdates(startPeriod, endPeriod uint64, head common.Hash) []*cltypes.LightClientUpdate
 	KeepFinalizedLightClientUpdates(finalized common.Hash)
 	GetCurrentParticipationIndicies(epoch uint64) (*solid.ParticipationBitList, error)
 	GetPreviousParticipationIndicies(epoch uint64) (*solid.ParticipationBitList, error)

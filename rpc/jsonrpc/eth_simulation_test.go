@@ -19,11 +19,14 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -38,6 +41,84 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
+
+func TestCheckStorageReplacementsBoundsTheRequest(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addrA, addrB := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
+	putDel := sd.AsPutDel(rwTx)
+	for slot := byte(1); slot <= 2; slot++ {
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addrA, common.Hash{31: slot}), []byte{slot}, 1, nil))
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addrB, common.Hash{31: slot}), []byte{slot}, 1, nil))
+	}
+	empty := map[common.Hash]common.Hash{}
+	overrides := ethapi.StateOverrides{accounts.InternAddress(addrA): {State: &empty}, accounts.InternAddress(addrB): {State: &empty}}
+	check := func(limit int) error {
+		return (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, true, 0, limit)
+	}
+
+	require.NoError(t, check(4))
+	require.ErrorContains(t, check(3), "more than 3 storage slots")
+}
+
+func TestCheckStorageReplacementsCountsSlotsAtTheBaseBlock(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr := common.HexToAddress("0xaa")
+	putDel := sd.AsPutDel(rwTx)
+	for slot := byte(1); slot <= 3; slot++ {
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
+		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
+	}
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	empty := map[common.Hash]common.Hash{}
+	overrides := ethapi.StateOverrides{accounts.InternAddress(addr): {State: &empty}}
+
+	require.NoError(t, (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, true, 2, 2), "the head has no slots")
+	require.ErrorContains(t, (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 2), "more than 2 storage slots")
+}
+
+func TestCheckStorageReplacementsCountsHeadAndBaseSlotsOnce(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr := common.HexToAddress("0xaa")
+	putDel := sd.AsPutDel(rwTx)
+	for slot := byte(1); slot <= 2; slot++ {
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
+		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot + 2}), []byte{slot}, 2, nil))
+	}
+	require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 5}), []byte{5}, 1, nil))
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	empty := map[common.Hash]common.Hash{}
+	overrides := ethapi.StateOverrides{accounts.InternAddress(addr): {State: &empty}}
+
+	require.NoError(t, (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 5))
+	err := (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 4)
+	require.ErrorContains(t, err, "more than 4 storage slots")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
+}
+
+func TestCheckStorageReplacementsSkipsBaseSlotsAlreadySwept(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr := common.HexToAddress("0xaa")
+	putDel := sd.AsPutDel(rwTx)
+	for slot := byte(1); slot <= 3; slot++ {
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
+		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
+	}
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	empty := map[common.Hash]common.Hash{}
+	interned := accounts.InternAddress(addr)
+	overrides := ethapi.StateOverrides{interned: {State: &empty}}
+	sim := &simulator{sweptStorage: map[accounts.Address]struct{}{interned: {}}}
+
+	require.NoError(t, sim.checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 2))
+	require.Zero(t, sim.replacedSlots)
+}
 
 func TestSimulationSkipsDisabledCommitmentHistory(t *testing.T) {
 	t.Parallel()
@@ -497,6 +578,26 @@ func TestSanitizeCallBaseFeeSet(t *testing.T) {
 	assert.Nil(t, args.GasPrice, "GasPrice should not be set when baseFee is provided")
 }
 
+// TestSanitizeCallBaseFeeSetGasPrice verifies that a call with gasPrice keeps the
+// dynamic fee fields unset after London, so it runs as a legacy call like in eth_call.
+func TestSanitizeCallBaseFeeSetGasPrice(t *testing.T) {
+	sim := newTestSimulator(uint256.NewInt(1))
+	args := callArgs()
+	gasPrice := hexutil.U256(*uint256.NewInt(2_000_000_000))
+	args.GasPrice = &gasPrice
+	bc := blockCtx(30_000_000)
+	baseFee := uint256.NewInt(1_000_000_000)
+
+	err := sim.sanitizeCall(&args, nil, &bc, baseFee, protocol.GasUsed{BlockExecution: 0}, 50_000_000)
+	require.NoError(t, err)
+	assert.Nil(t, args.MaxFeePerGas)
+	assert.Nil(t, args.MaxPriorityFeePerGas)
+
+	msg, err := args.ToMessage(50_000_000, baseFee)
+	require.NoError(t, err)
+	assert.Equal(t, uint256.NewInt(2_000_000_000), msg.FeeCap())
+}
+
 // TestSanitizeCallBlobGas verifies that MaxFeePerBlobGas is set when BlobVersionedHashes is provided.
 func TestSanitizeCallBlobGas(t *testing.T) {
 	sim := newTestSimulator(uint256.NewInt(1))
@@ -707,6 +808,50 @@ func TestSimulateV1IgnoresLoneBlobFeeCap(t *testing.T) {
 			require.Len(t, result[0].Calls, 1)
 			require.Nil(t, result[0].Calls[0].Error)
 			require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(result[0].Calls[0].Status))
+		})
+	}
+}
+
+func TestSimulateV1RejectsBlobHashesWithAuthorizationList(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	to := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	gas := hexutil.Uint64(100_000)
+	authorizations := []types.JsonAuthorization{testJsonAuthorization(to)}
+	blobHashes := []common.Hash{{0x01}}
+
+	for _, tc := range []struct {
+		name           string
+		authorizations []types.JsonAuthorization
+		blobHashes     []common.Hash
+		wantErr        bool
+	}{
+		{name: "authorization list", authorizations: authorizations},
+		{name: "blob hashes", blobHashes: blobHashes},
+		{name: "both lists", authorizations: authorizations, blobHashes: blobHashes, wantErr: true},
+		{name: "empty blob hashes and authorization list", authorizations: authorizations, blobHashes: []common.Hash{}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{{
+					From:                &bankAddr,
+					To:                  &to,
+					Gas:                 &gas,
+					AuthorizationList:   tc.authorizations,
+					BlobVersionedHashes: tc.blobHashes,
+				}}}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				require.Len(t, result, 1)
+				require.Len(t, result[0].Calls, 1)
+				require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(result[0].Calls[0].Status))
+				return
+			}
+			var rpcErr *rpc.CustomError
+			require.ErrorAs(t, err, &rpcErr)
+			assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.Code)
+			assert.Equal(t, "both blobVersionedHashes and authorizationList specified", rpcErr.Message)
 		})
 	}
 }
@@ -988,6 +1133,86 @@ func TestComputeSimulatedStateRootWithoutCommitmentHistory(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, common.Hash{}, block.Root())
+		})
+	}
+}
+
+func TestSimulatedChainReaderHeaderLookup(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	stored := &types.Header{Number: *uint256.NewInt(1), Time: 10}
+	require.NoError(t, rawdb.WriteHeader(tx, stored))
+	simulated := types.CopyHeader(stored)
+	simulated.Time = 20
+	reader := &simulatedChainReader{
+		Reader: consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
+		parent: simulated,
+	}
+	for _, tc := range []struct {
+		name   string
+		hash   common.Hash
+		number uint64
+		want   *types.Header
+	}{
+		{name: "simulated", hash: simulated.Hash(), number: 1, want: simulated},
+		{name: "stored", hash: stored.Hash(), number: 1, want: stored},
+		{name: "wrong hash", hash: common.Hash{1}, number: 1},
+		{name: "wrong number", hash: simulated.Hash(), number: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := reader.GetHeader(tc.hash, tc.number)
+			if tc.want == nil {
+				require.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				require.Equal(t, tc.want.Hash(), got.Hash())
+			}
+		})
+	}
+}
+
+func TestSimulateV1EIP8253AcrossBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bogotaTime uint64
+	}{
+		{name: "already active", bogotaTime: 1},
+		{name: "activation in simulation", bogotaTime: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := common.HexToAddress("0x8253")
+			cfg := chain.AllProtocolChanges.Copy()
+			cfg.BogotaTime = &tc.bogotaTime
+			cfg.ZeroNonceStorageAccounts = []common.Address{target}
+			m, bank := contractGenesis(t, cfg, target, types.GenesisAccount{
+				Balance: big.NewInt(1_000_000_000_000_000_000),
+				Storage: map[common.Hash]common.Hash{{}: {31: 42}},
+			})
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			call := ethapi.CallArgs{From: &target, To: &bank, Gas: newUint64(30_000), MaxFeePerGas: newBig(1_000_000_000_000)}
+			result, err := api.SimulateV1(t.Context(), SimulationRequest{
+				Validation:             true,
+				ReturnFullTransactions: true,
+				BlockStateCalls: []SimulatedBlock{
+					{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(20)}},
+					{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(30)}, Calls: []ethapi.CallArgs{call}},
+					{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(40)}, Calls: []ethapi.CallArgs{call}},
+				},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 3)
+			for i, wantNonce := range []uint64{1, 2} {
+				block := result[i+1]
+				require.Equal(t, *result[i].Hash, block.ParentHash)
+				require.Len(t, block.Calls, 1)
+				require.EqualValues(t, types.ReceiptStatusSuccessful, block.Calls[0].Status)
+				txns, ok := block.Transactions.([]*ethapi.RPCTransaction)
+				require.True(t, ok)
+				require.Len(t, txns, 1)
+				require.EqualValues(t, wantNonce, txns[0].Nonce)
+			}
 		})
 	}
 }

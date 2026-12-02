@@ -216,7 +216,7 @@ func (imp *impl) ProcessDeposit(s abstract.BeaconState, deposit *cltypes.Deposit
 	}
 }
 
-func getPendingBalanceToWithdraw(s abstract.BeaconState, validatorIndex uint64) uint64 {
+func GetPendingBalanceToWithdraw(s abstract.BeaconState, validatorIndex uint64) uint64 {
 	ws := s.GetPendingPartialWithdrawals()
 	balance := uint64(0)
 	ws.Range(func(index int, withdrawal *solid.PendingPartialWithdrawal, length int) bool {
@@ -261,7 +261,7 @@ func IsVoluntaryExitApplicable(s abstract.BeaconState, voluntaryExit *cltypes.Vo
 	}
 	if s.Version() >= clparams.ElectraVersion {
 		// Only exit validator if it has no pending withdrawals in the queue
-		if b := getPendingBalanceToWithdraw(s, voluntaryExit.ValidatorIndex); b > 0 {
+		if b := GetPendingBalanceToWithdraw(s, voluntaryExit.ValidatorIndex); b > 0 {
 			return fmt.Errorf("ProcessVoluntaryExit: validator has pending balance to withdraw: %d", b)
 		}
 	}
@@ -770,7 +770,8 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	return imp.ApplyParentExecutionPayload(s, parentExecutionRequests)
 }
 
-// ProcessExecutionPayloadEnvelope processes the execution payload envelope for the Gloas fork.
+// ProcessExecutionPayloadEnvelope checks a Gloas envelope against the beacon state.
+// When execution validation is enabled, fork choice calls NewPayload after these checks pass.
 // [New in Gloas:EIP7732]
 func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil {
@@ -866,6 +867,10 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 		return fmt.Errorf("ProcessExecutionPayloadEnvelope: execution_requests root %v does not match committed bid execution_requests_root %v", requestsRoot, committedBid.ExecutionRequestsRoot)
 	}
 
+	return ValidatePayloadAgainstState(s, payload)
+}
+
+func ValidatePayloadAgainstState(s abstract.BeaconState, payload *cltypes.Eth1Block) error {
 	// Verify consistency of the parent hash with respect to the previous execution payload
 	if payload.ParentHash != s.GetLatestBlockHash() {
 		return errors.New("ProcessExecutionPayloadEnvelope: parent_hash mismatch with latest block hash")
@@ -895,8 +900,6 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 	if payloadWithdrawalsRoot != expectedWithdrawalsRoot {
 		return errors.New("ProcessExecutionPayloadEnvelope: withdrawals root mismatch with expected")
 	}
-
-	// NOTE: execution_engine.verify_and_notify_new_payload is handled outside state transition
 
 	return nil
 }
@@ -1170,14 +1173,15 @@ func (imp *impl) processAttestationPostAltair(
 			if err != nil {
 				return nil, err
 			}
-			attesters := []uint64{}
-			for i, attester := range committee {
+			hasAttester := false
+			for i := range committee {
 				if attestation.AggregationBits.GetBitAt(committeeOffset + i) {
-					attesters = append(attesters, attester)
+					hasAttester = true
+					break
 				}
 			}
 			// assert len(committee_attesters) > 0
-			if len(attesters) == 0 {
+			if !hasAttester {
 				return nil, errors.New("processAttestationPostAltair: no attesters in committee")
 			}
 			committeeOffset += len(committee)
@@ -1731,7 +1735,7 @@ func (imp *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Wit
 	if state.Epoch(s) < validator.ActivationEpoch()+s.BeaconConfig().ShardCommitteePeriod {
 		return nil
 	}
-	pendingBalanceToWithdraw := getPendingBalanceToWithdraw(s, vindex)
+	pendingBalanceToWithdraw := GetPendingBalanceToWithdraw(s, vindex)
 	if isFullExitRequest {
 		// Only exit validator if it has no pending withdrawals in the queue
 		if pendingBalanceToWithdraw == 0 {
@@ -1883,7 +1887,7 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		return nil
 	}
 	// Verify the source has no pending withdrawals in the queue
-	if getPendingBalanceToWithdraw(s, sourceIndex) > 0 {
+	if GetPendingBalanceToWithdraw(s, sourceIndex) > 0 {
 		log.Info("[Consolidation] Source has pending withdrawals, ignoring consolidation request", "slot", s.Slot())
 		return nil
 	}

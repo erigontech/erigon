@@ -1,7 +1,6 @@
 package commitment
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -22,19 +21,19 @@ func KeyToHexNibbleHash(key []byte) []byte {
 	return nibblized
 }
 
-// addrHashCache memoizes the nibblized keccak(addr) prefix of the most recent
+// AddrHashCache memoizes the nibblized keccak(addr) prefix of the most recent
 // storage key's address, so a run of slots under one address (whale storage)
 // reuses the 64-nibble prefix instead of re-hashing the address. keccak(addr)
 // is immutable, so a hit is always correct and a miss simply recomputes.
-type addrHashCache struct {
+type AddrHashCache struct {
 	addr  [20]byte
 	nibs  [64]byte
 	valid bool
 }
 
-func (c *addrHashCache) reset() { c.valid = false }
+func (c *AddrHashCache) reset() { c.valid = false }
 
-func keyToHexNibbleHashCached(key []byte, c *addrHashCache) []byte {
+func KeyToHexNibbleHashCached(key []byte, c *AddrHashCache) []byte {
 	if len(key) <= length.Addr {
 		return KeyToHexNibbleHash(key)
 	}
@@ -68,28 +67,6 @@ func NibblesToString(nibbles []byte) string {
 		b.WriteByte("0123456789abcdef"[n&0x0F])
 	}
 	return b.String()
-}
-
-func updatedNibs(num uint16) string {
-	var nibbles []string
-	for i := range 16 {
-		if num&(1<<i) != 0 {
-			nibbles = append(nibbles, fmt.Sprintf("%X", i))
-		}
-	}
-	return strings.Join(nibbles, ",")
-}
-
-func hashKey(plainKey []byte, dest []byte, hashedKeyOffset int16, hashBuf []byte) {
-	_, _ = hashBuf[length.Hash-1], dest[length.Hash*2-1]
-	h := crypto.Keccak256Hash(plainKey)
-	copy(hashBuf, h[:])
-	hb := hashBuf[hashedKeyOffset/2:]
-	if hashedKeyOffset%2 == 1 {
-		dest[0] = hb[0] & 0xf
-		dest, hb = dest[1:], hb[1:]
-	}
-	nibbles.Expand(hb, dest)
 }
 
 func PrefixStringToNibbles(hexStr string) ([]byte, error) {

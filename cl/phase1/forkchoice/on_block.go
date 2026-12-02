@@ -211,7 +211,26 @@ func (f *ForkChoiceStore) validateBlockAdmissionLocked(block *cltypes.SignedBeac
 	return root, blockVersion, nil
 }
 
+// admitBlockLocked runs the admission checks of a block under the write lock. A tick that advanced
+// the time into an epoch start can still wait for f.mu, and on_tick runs before on_block, so its
+// promotion of the unrealized checkpoints comes first: it can move the finalized checkpoint the
+// block has to descend from. A tick can also advance the time during the checks and admit a block
+// of its epoch, so the checks run again after that epoch's promotion.
+func (f *ForkChoiceStore) admitBlockLocked(block *cltypes.SignedBeaconBlock, rejectEquivocation, requireEngineAcceptance bool) (common.Hash, clparams.StateVersion, error) {
+	for {
+		epoch := f.computeEpochAtSlot(f.Slot())
+		f.promoteUnrealizedCheckpoints(epoch)
+		root, version, err := f.validateBlockAdmissionLocked(block, rejectEquivocation, requireEngineAcceptance)
+		if f.computeEpochAtSlot(f.Slot()) == epoch {
+			return root, version, err
+		}
+	}
+}
+
 func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability, rejectEquivocation bool) error {
+	// on_block runs atomically at the store time it is called with, so the time spent importing
+	// the block must not make it late.
+	storeTimeMs := f.timeMs.Load()
 	if block != nil && block.Block != nil {
 		finishImport := f.BeginPayloadImport(block.Block.Slot)
 		defer finishImport()
@@ -255,19 +274,24 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			return nil
 		}
 	}
-	blockRoot, blockVersion, err := f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload)
+	blockRoot, blockVersion, err := f.admitBlockLocked(block, rejectEquivocation, newPayload)
 	if errors.Is(err, errBlockAtFinalizedHorizon) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	// A block called before its slot is admitted only once the store reaches the slot.
+	if f.slotAtTimeMs(storeTimeMs) < block.Block.Slot {
+		storeTimeMs = f.timeMs.Load()
+	}
+	f.resetProposerBoost(f.Slot())
 	f.invalidateCachedHead()
 	currentSlotOnEntry := f.ethClock.GetCurrentSlot()
 
 	// Validate parent payload status path early (before expensive operations)
 	isGloas := blockVersion >= clparams.GloasVersion
-	headBeforeBlock := common.Hash{}
+	gloasHeadBeforeBlock := common.Hash{}
 	if isGloas && f.Slot() == block.Block.Slot {
 		justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
 		cs, err := f.gloasHeadCheckpointState(justifiedCheckpoint, f.getCheckpointStateLocked)
@@ -278,7 +302,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		if err != nil {
 			return err
 		}
-		headBeforeBlock = head.Root
+		gloasHeadBeforeBlock = head.Root
 	}
 
 	// Pre-GLOAS execution payload processing.
@@ -286,6 +310,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// These fields are handled separately in OnExecutionPayload when the envelope arrives.
 	startEngine := time.Now()
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
+	var overlap *blockImportOverlap
+	overlapResult := ""
+	overlapSettled := false
 	if blockVersion < clparams.GloasVersion {
 		// Find the versioned hashes from blob commitments
 		var versionedHashes []common.Hash
@@ -333,7 +360,31 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					return invalidKzgCommitmentsError(err)
 				}
 			}
+			overlap = f.startBlockImportOverlapLocked(block, blockRoot, fullValidation)
+			if overlap != nil {
+				overlapResult = "abandoned"
+				defer func() {
+					if !overlapSettled {
+						f.settleBlockImportOverlapLocked(blockRoot, overlap)
+					}
+					blockImportOverlapCounter.WithLabelValues(overlapResult).Inc()
+				}()
+			}
 			var admissionErr error
+			var join func()
+			if overlap != nil {
+				join = overlap.join
+			}
+			if justifiedCheckpoint, warm := f.headCheckpointToWarmLocked(block.Block.Slot, storeTimeMs); warm {
+				// Build the justified state for the head before the block while f.mu is released.
+				joinOverlap := join
+				join = func() {
+					_, _ = f.getCheckpointState(justifiedCheckpoint)
+					if joinOverlap != nil {
+						joinOverlap()
+					}
+				}
+			}
 			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, func() error {
 				_, _, admissionErr = f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload)
 				return admissionErr
@@ -344,7 +395,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				executionHash, hashErr := block.Block.Body.ExecutionPayload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
 				return executionHash, hashErr == nil
-			}, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, versionedHashes, executionRequestsList)
+			}, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, versionedHashes, executionRequestsList, join)
 			if publishedInvalidHash != (common.Hash{}) {
 				// Only the caller that published the verdict may retract it, and only once
 				// its own durable write below has happened.
@@ -374,7 +425,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			}
 
 			// Track payload status and gas limit by execution block hash for GLOAS parent payload validation
-			if err := f.rejectKnownInvalidPayloadStatusLocked(payloadStatus, blockRoot, executionBlockHash); err != nil {
+			if err := f.rejectKnownInvalidPayloadStatusLocked(payloadStatus, blockRoot, executionBlockHash, payloadInBeaconBlock); err != nil {
 				if cleanupErr := f.optimisticStore.InvalidateBlock(blockRoot, block.Block); cleanupErr != nil {
 					return fmt.Errorf("failed to remove block from optimistic store: %w", cleanupErr)
 				}
@@ -388,6 +439,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				log.Debug("OnBlock: EL failed to process block", "block", common.Hash(blockRoot), "err", err)
 				return fmt.Errorf("%w: %w", ErrNewPayloadNoStatus, err)
 			case execution_client.PayloadStatusNotValidated:
+				f.trackOptimisticPayloadLocked(blockRoot, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
 				log.Trace("OnBlock: block is not validated yet", "block", common.Hash(blockRoot))
 				// optimistic block candidate
 				if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
@@ -395,7 +447,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 			case execution_client.PayloadStatusInvalidated:
 				log.Warn("OnBlock: block is invalid", "block", common.Hash(blockRoot), "err", err)
-				if ancestorsErr := f.invalidateOptimisticAncestorsLocked(err, block.Block); ancestorsErr != nil {
+				if ancestorsErr := f.invalidatePreGloasPayloadLocked(err, block.Block); ancestorsErr != nil {
 					return ancestorsErr
 				}
 				// remove from optimistic candidate
@@ -404,6 +456,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return invalidBlockError(errors.New("execution payload is invalid"))
 			case execution_client.PayloadStatusValidated:
+				f.validateOptimisticPayloadChainLocked(block.Block.Body.ExecutionPayload)
 				log.Trace("OnBlock: block is validated", "block", common.Hash(blockRoot))
 				// remove from optimistic candidate
 				if err := f.optimisticStore.ValidateBlock(blockRoot, block.Block); err != nil {
@@ -416,7 +469,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			// f.mu was released for the EL call, so every admission condition checked on
 			// entry can have gone stale: another caller may have inserted an equivocating
 			// header, and finality may have moved past this block.
-			if _, _, recheckErr := f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload); recheckErr != nil {
+			if _, _, recheckErr := f.admitBlockLocked(block, rejectEquivocation, newPayload); recheckErr != nil {
 				if errors.Is(recheckErr, errBlockAtFinalizedHorizon) {
 					return nil
 				}
@@ -426,11 +479,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
 
-	// Update highestSeen early so aggregate/attestation acceptance uses the
-	// latest slot even if AddChainSegment returns PreValidated.
 	if block.Block.Slot > f.highestSeen.Load() {
-		f.highestSeen.Store(block.Block.Slot)
-		f.highestSeenRoot.Store(common.Hash(blockRoot))
 		collectOnBlockLatencyToUnixTime(f.ethClock, block.Block.Slot, currentSlotOnEntry)
 	}
 	startStateProcess := time.Now()
@@ -441,22 +490,81 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// not via a separate execution_payload_state. We still validate that the parent's
 	// payload was received (store.payloads check) via validateParentPayloadPath above.
 
-	lastProcessedState, status, err := f.addChainSegmentAndQueueLightClientEvents(block, fullValidation)
+	importedBlock := block.Block
+	var lastProcessedState *state.CachingBeaconState
+	var status fork_graph.ChainSegmentInsertionResult
+	if overlap != nil {
+		if overlap.err != nil {
+			overlapResult = "prepare_failed"
+			return overlap.err
+		}
+		lastProcessedState, status, err = f.insertAndQueueLightClientEvents(func() (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
+			postState, result, commitErr := f.forkGraph.CommitChainSegment(overlap.segment)
+			f.settleBlockImportOverlapLocked(blockRoot, overlap)
+			overlapSettled = true
+			return postState, result, commitErr
+		})
+		if err == nil && status == fork_graph.Success {
+			overlapResult = "committed"
+		} else {
+			overlapResult = "commit_failed"
+		}
+		importedBlock = overlap.block.Block
+	} else {
+		waited := false
+		for {
+			settled, ok := f.blockImportsInFlight[blockRoot]
+			if !ok {
+				break
+			}
+			waited = true
+			// A same-root import must not overtake an open segment.
+			f.mu.Unlock()
+			select {
+			case <-settled:
+			case <-ctx.Done():
+				f.mu.Lock()
+				return fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, ctx.Err())
+			}
+			f.mu.Lock()
+		}
+		if waited {
+			f.invalidateCachedHead()
+			if _, _, recheckErr := f.admitBlockLocked(block, rejectEquivocation, newPayload); recheckErr != nil {
+				if errors.Is(recheckErr, errBlockAtFinalizedHorizon) {
+					return nil
+				}
+				return recheckErr
+			}
+			startStateProcess = time.Now()
+		}
+		lastProcessedState, status, err = f.addChainSegmentAndQueueLightClientEvents(block, fullValidation)
+	}
 	if err != nil {
 		if status == fork_graph.InvalidBlock {
 			return invalidBlockError(err)
 		}
 		return err
 	}
+	if overlap != nil {
+		startStateProcess = time.Now().Add(-overlap.transitionDuration)
+	}
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	}
+	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.
+	// A waiter can release f.mu after the arrival-latency check, so compare the slots again
+	// in case another import has already published a higher slot.
+	if (status == fork_graph.Success || status == fork_graph.PreValidated) && block.Block.Slot > f.highestSeen.Load() {
+		f.highestSeen.Store(block.Block.Slot)
+		f.highestSeenRoot.Store(blockRoot)
 	}
 	switch status {
 	case fork_graph.PreValidated:
 		unlocked = true
 		f.mu.Unlock()
-		f.processPendingEnvelopeAfterBlock(ctx, common.Hash(blockRoot), checkDataAvaiability)
+		f.ProcessPendingExecutionPayloadEnvelope(ctx, common.Hash(blockRoot), checkDataAvaiability)
 		return nil
 	case fork_graph.Success:
 	case fork_graph.BelowAnchor:
@@ -467,12 +575,16 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	default:
 		return fmt.Errorf("replay block, status %+v", status)
 	}
-	storeTimeMs := f.timeMs.Load()
-	prepared := preparePostState(lastProcessedState, block.Block)
+	var prepared *preparedPostState
+	if overlap != nil {
+		prepared = overlap.prepared
+	} else {
+		prepared = preparePostState(lastProcessedState, importedBlock)
+	}
 	pendingEnvelopeFound, err := f.applyBlockImportLocked(
-		block.Block,
+		importedBlock,
 		blockRoot,
-		headBeforeBlock,
+		gloasHeadBeforeBlock,
 		storeTimeMs,
 		lastProcessedState,
 		prepared,
@@ -510,7 +622,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	blockData := &beaconevents.BlockData{
 		Slot:                block.Block.Slot,
 		Block:               blockRoot,
-		ExecutionOptimistic: f.optimisticStore.IsOptimistic(blockRoot),
+		ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 	}
 	f.queueEmit(func() { f.emitters.State().SendBlock(blockData) })
 	f.mu.Unlock()
@@ -592,7 +704,7 @@ func (f *ForkChoiceStore) checkPreGloasBlockDataAvailability(ctx context.Context
 	return nil
 }
 
-func (f *ForkChoiceStore) processPendingEnvelopeAfterBlock(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) {
+func (f *ForkChoiceStore) ProcessPendingExecutionPayloadEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) {
 	if !f.HasPendingExecutionPayloadEnvelope(blockRoot) {
 		return
 	}
@@ -645,7 +757,7 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopes(ctx context.Cont
 				continue
 			}
 			seen[root] = struct{}{}
-			f.processPendingEnvelopeAfterBlock(ctx, root, true)
+			f.ProcessPendingExecutionPayloadEnvelope(ctx, root, true)
 			if f.pendingLocalSelfBuildEnvelopes.Contains(root) {
 				f.pendingLocalSelfBuildEnvelopes.Get(root)
 			}
@@ -672,70 +784,123 @@ const (
 // waits for the next chain tip sync, and the next proposer builds on the empty parent. Column storage probes and
 // application attempts are rate-limited per envelope, so this is cheap to poll.
 func (f *ForkChoiceStore) RetryDataAvailablePendingExecutionPayloadEnvelopes(ctx context.Context, minSlot uint64) {
+	f.retryPendingEnvelopesFrom(ctx, minSlot, false)
+}
+
+// RetryPendingExecutionPayloadEnvelopesOnColumnsStored retries the queued envelopes at or after minSlot after a
+// column store, without waiting out the probe interval.
+func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopesOnColumnsStored(ctx context.Context, minSlot uint64) {
+	f.retryPendingEnvelopesFrom(ctx, minSlot, true)
+}
+
+func (f *ForkChoiceStore) retryPendingEnvelopesFrom(ctx context.Context, minSlot uint64, ignoreProbe bool) {
 	for _, root := range f.pendingEnvelopes.Keys() {
 		if ctx.Err() != nil {
 			return
 		}
-		block, ok := f.forkGraph.GetBlock(root)
-		if !ok || block == nil || block.Block == nil || block.Block.Slot < minSlot {
-			continue
+		if block, ok := f.blockFrom(root, minSlot); ok {
+			f.retryPendingEnvelopeWhenDue(ctx, root, block, ignoreProbe)
 		}
-		f.retryPendingEnvelopeWhenDue(ctx, root, block)
 	}
+}
+
+func (f *ForkChoiceStore) blockFrom(root common.Hash, minSlot uint64) (*cltypes.SignedBeaconBlock, bool) {
+	block, ok := f.forkGraph.GetBlock(root)
+	if !ok || block == nil || block.Block == nil || block.Block.Slot < minSlot {
+		return nil, false
+	}
+	return block, true
+}
+
+func (f *ForkChoiceStore) PendingEnvelopeRetryWake() <-chan struct{} {
+	return f.emitters.PendingEnvelopeRetryWake()
+}
+
+func (f *ForkChoiceStore) WakePendingEnvelopeRetry() {
+	f.emitters.WakePendingEnvelopeRetry()
+}
+
+// HasAttemptablePendingEnvelope reports whether a retry from minSlot could attempt a queued envelope now. It books
+// and applies nothing.
+func (f *ForkChoiceStore) HasAttemptablePendingEnvelope(minSlot uint64) bool {
+	for _, root := range f.pendingEnvelopes.Keys() {
+		if block, ok := f.blockFrom(root, minSlot); ok && !f.pendingEnvelopeAttemptBooked(root) && f.envelopeColumnsAvailable(root, block) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *ForkChoiceStore) pendingEnvelopeAttemptBooked(root common.Hash) bool {
+	f.dataAvailableEnvelopeRetryMu.Lock()
+	defer f.dataAvailableEnvelopeRetryMu.Unlock()
+	booking, ok := f.dataAvailableEnvelopeRetryAt.Peek(root)
+	return ok && booking.attempt && time.Now().Before(booking.at)
+}
+
+func (f *ForkChoiceStore) envelopeColumnsAvailable(root common.Hash, block *cltypes.SignedBeaconBlock) bool {
+	if commitments := block.GetBlobKzgCommitments(); commitments == nil || commitments.Len() == 0 {
+		return true
+	}
+	if f.peerDas == nil {
+		return false
+	}
+	available, err := f.peerDas.IsDataAvailable(block.Block.Slot, root)
+	return err == nil && available
 }
 
 // retryPendingEnvelopeWhenDue applies the envelope queued for root when its pacing allows and its
 // columns are available, and returns when the next attempt is due.
-func (f *ForkChoiceStore) retryPendingEnvelopeWhenDue(ctx context.Context, root common.Hash, block *cltypes.SignedBeaconBlock) time.Time {
+func (f *ForkChoiceStore) retryPendingEnvelopeWhenDue(ctx context.Context, root common.Hash, block *cltypes.SignedBeaconBlock, ignoreProbe bool) time.Time {
 	now := time.Now()
-	retryAt, due := f.bookPendingEnvelopeRetry(root, now, now.Add(missingEnvelopeDataProbeInterval))
+	booked, due := f.bookPendingEnvelopeRetry(root, now, now.Add(missingEnvelopeDataProbeInterval), ignoreProbe)
 	if !due {
-		return retryAt
+		return booked.at
 	}
-	if commitments := block.GetBlobKzgCommitments(); commitments != nil && commitments.Len() > 0 {
-		if f.peerDas == nil {
-			return retryAt
-		}
-		if available, err := f.peerDas.IsDataAvailable(block.Block.Slot, root); err != nil || !available {
-			return retryAt
-		}
+	if !f.envelopeColumnsAvailable(root, block) {
+		return booked.at
 	}
-	attemptAt := now.Add(dataAvailableEnvelopeRetryInterval)
-	f.rebookPendingEnvelopeRetry(root, retryAt, attemptAt)
-	f.processPendingEnvelopeAfterBlock(ctx, root, true)
+	attempt := &pendingEnvelopeRetryBooking{at: now.Add(dataAvailableEnvelopeRetryInterval), attempt: true}
+	if !f.rebookPendingEnvelopeRetry(root, booked, attempt) {
+		return booked.at
+	}
+	f.ProcessPendingExecutionPayloadEnvelope(ctx, root, true)
 	if ctx.Err() != nil {
 		// The caller's context ended the attempt before a verdict, so it does not hold the interval.
-		f.rebookPendingEnvelopeRetry(root, attemptAt, time.Time{})
+		f.rebookPendingEnvelopeRetry(root, attempt, nil)
 		return time.Now()
 	}
-	return attemptAt
+	return attempt.at
 }
 
-// bookPendingEnvelopeRetry books the next retry of root at next unless one is booked for later
-// than now, and reports whether this caller booked it.
-func (f *ForkChoiceStore) bookPendingEnvelopeRetry(root common.Hash, now, next time.Time) (time.Time, bool) {
+// bookPendingEnvelopeRetry books the next retry of root at next unless one is booked for later than now,
+// and reports whether this caller booked it.
+func (f *ForkChoiceStore) bookPendingEnvelopeRetry(root common.Hash, now, next time.Time, ignoreProbe bool) (*pendingEnvelopeRetryBooking, bool) {
 	f.dataAvailableEnvelopeRetryMu.Lock()
 	defer f.dataAvailableEnvelopeRetryMu.Unlock()
-	if retryAt, ok := f.dataAvailableEnvelopeRetryAt.Get(root); ok && now.Before(retryAt) {
-		return retryAt, false
+	if booking, ok := f.dataAvailableEnvelopeRetryAt.Get(root); ok && now.Before(booking.at) && (booking.attempt || !ignoreProbe) {
+		return booking, false
 	}
-	f.dataAvailableEnvelopeRetryAt.Add(root, next)
-	return next, true
+	booking := &pendingEnvelopeRetryBooking{at: next}
+	f.dataAvailableEnvelopeRetryAt.Add(root, booking)
+	return booking, true
 }
 
-// rebookPendingEnvelopeRetry moves the booking of root from booked to next, or drops it when next
-// is zero. A booking that another caller made since is kept.
-func (f *ForkChoiceStore) rebookPendingEnvelopeRetry(root common.Hash, booked, next time.Time) {
+// rebookPendingEnvelopeRetry moves the booking of root from booked to next, or drops it when next is nil, and
+// reports whether the caller may go on. A booking that another caller made since stops the caller when it is an
+// attempt or when the caller drops; otherwise the caller takes it over.
+func (f *ForkChoiceStore) rebookPendingEnvelopeRetry(root common.Hash, booked, next *pendingEnvelopeRetryBooking) bool {
 	f.dataAvailableEnvelopeRetryMu.Lock()
 	defer f.dataAvailableEnvelopeRetryMu.Unlock()
-	if current, ok := f.dataAvailableEnvelopeRetryAt.Peek(root); !ok || !current.Equal(booked) {
-		return
+	if current, ok := f.dataAvailableEnvelopeRetryAt.Peek(root); ok && current != booked && (current.attempt || next == nil) {
+		return false
 	}
-	if next.IsZero() {
+	if next == nil {
 		f.dataAvailableEnvelopeRetryAt.Remove(root)
-		return
+	} else {
+		f.dataAvailableEnvelopeRetryAt.Add(root, next)
 	}
-	f.dataAvailableEnvelopeRetryAt.Add(root, next)
+	return true
 }
 
 func (f *ForkChoiceStore) HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool {
@@ -754,11 +919,11 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelope(ctx context.Conte
 	if !f.HasPendingExecutionPayloadEnvelope(blockRoot) {
 		return time.Time{}
 	}
-	block, ok := f.forkGraph.GetBlock(blockRoot)
-	if !ok || block == nil || block.Block == nil {
+	block, ok := f.blockFrom(blockRoot, 0)
+	if !ok {
 		return time.Time{}
 	}
-	return f.retryPendingEnvelopeWhenDue(ctx, blockRoot, block)
+	return f.retryPendingEnvelopeWhenDue(ctx, blockRoot, block, false)
 }
 
 func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx context.Context, limit int) {
@@ -1013,8 +1178,14 @@ func (f *ForkChoiceStore) retryPendingEnvelopeError(err error, pending *cltypes.
 }
 
 func (f *ForkChoiceStore) addChainSegmentAndQueueLightClientEvents(block *cltypes.SignedBeaconBlock, fullValidation bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
+	return f.insertAndQueueLightClientEvents(func() (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
+		return f.forkGraph.AddChainSegment(block, fullValidation)
+	})
+}
+
+func (f *ForkChoiceStore) insertAndQueueLightClientEvents(insert func() (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error)) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
 	lcUpdateBefore := f.forkGraph.NewestLightClientUpdate()
-	lastProcessedState, status, err := f.forkGraph.AddChainSegment(block, fullValidation)
+	lastProcessedState, status, err := insert()
 	if err != nil {
 		return nil, status, err
 	}
@@ -1023,7 +1194,7 @@ func (f *ForkChoiceStore) addChainSegmentAndQueueLightClientEvents(block *cltype
 }
 
 // queueLightClientEvents emits the light client events for an update stored by
-// AddChainSegment. The fork graph runs under f.mu and must not send events
+// a chain segment insertion. The fork graph runs under f.mu and must not send events
 // itself, so OnBlock detects a freshly stored update and queues the sends.
 func (f *ForkChoiceStore) queueLightClientEvents(before *cltypes.LightClientUpdate) {
 	lcUpdate := f.forkGraph.NewestLightClientUpdate()
@@ -1031,17 +1202,20 @@ func (f *ForkChoiceStore) queueLightClientEvents(before *cltypes.LightClientUpda
 		return
 	}
 	version := lcUpdate.AttestedHeader.Version().String()
+	sendFinality := f.forkGraph.NewestLightClientFinalityUpdate() == lcUpdate
 	f.queueEmit(func() {
-		f.emitters.State().SendLightClientFinalityUpdate(&beaconevents.LightClientFinalityUpdateData{
-			Version: version,
-			Data: cltypes.LightClientFinalityUpdate{
-				AttestedHeader:  lcUpdate.AttestedHeader,
-				FinalizedHeader: lcUpdate.FinalizedHeader,
-				FinalityBranch:  lcUpdate.FinalityBranch,
-				SyncAggregate:   lcUpdate.SyncAggregate,
-				SignatureSlot:   lcUpdate.SignatureSlot,
-			},
-		})
+		if sendFinality {
+			f.emitters.State().SendLightClientFinalityUpdate(&beaconevents.LightClientFinalityUpdateData{
+				Version: version,
+				Data: cltypes.LightClientFinalityUpdate{
+					AttestedHeader:  lcUpdate.AttestedHeader,
+					FinalizedHeader: lcUpdate.FinalizedHeader,
+					FinalityBranch:  lcUpdate.FinalityBranch,
+					SyncAggregate:   lcUpdate.SyncAggregate,
+					SignatureSlot:   lcUpdate.SignatureSlot,
+				},
+			})
+		}
 		f.emitters.State().SendLightClientOptimisticUpdate(&beaconevents.LightClientOptimisticUpdateData{
 			Version: version,
 			Data: cltypes.LightClientOptimisticUpdate{

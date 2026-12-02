@@ -34,8 +34,9 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/cache"
-	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -93,16 +94,10 @@ func frontierAtStateVersion(t *testing.T, tx kv.Tx, frontier cache.Frontier) cac
 	return cache.FrontierWithStateVersion(frontier, stateVersion)
 }
 
-// seed places an entry with an exact txNum stamp through the public fill API
-// without moving the applied frontier. A positive passes admission at any
-// applied end; a negative is stamped frontier-1 by the fill path, so it must
-// be seeded while the applied end is at most txNum+1.
+// seed fills from a view through txNum without moving the applied frontier.
 func seed(t *testing.T, sc *cache.StateCache, tx kv.Tx, domain kv.Domain, k, v []byte, txNum uint64) {
 	t.Helper()
-	end := uint64(math.MaxUint64)
-	if len(v) == 0 {
-		end = txNum + 1
-	}
+	end := txNum + 1
 	sc.View(frontierAtStateVersion(t, tx, frontierAt(end))).Fill(domain, k, v, txNum)
 }
 
@@ -458,7 +453,7 @@ func TestAssertStateCache_NoFalsePanicDuringInFlightUnwind(t *testing.T) {
 	sd.Unwind(10, &diffs) // in-flight: mem publishes maxStep=1; MDBX still holds the step-1 row
 	// A live cache entry below the unwind floor: the restored (correct) value,
 	// as a post-unwind fill would insert it.
-	seed(t, sc, roTx, kv.AccountsDomain, key, v1, 5)
+	seed(t, sc, roTx, kv.AccountsDomain, key, v1, 9)
 
 	old := dbg.AssertStateCache
 	dbg.AssertStateCache = true
@@ -924,7 +919,7 @@ func TestValidationUnwindPreservesCanonicalBranches(t *testing.T) {
 	candidate, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithLocalCacheUnwind())
 	require.NoError(t, err)
 	defer candidate.Close()
-	branches := tx.AggTx().(commitment.BranchCacheProvider).BranchCache()
+	branches := tx.AggTx().(branchcache.BranchCacheProvider).BranchCache()
 	key := []byte{1, 2}
 	branches.Put(key, []byte("canonical"), 1, 20)
 	candidate.Unwind(16, nil)
@@ -937,7 +932,7 @@ func TestValidationUnwindPreservesCanonicalBranches(t *testing.T) {
 }
 
 func TestValidationUnwindAdoptionInvalidatesSharedCache(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db := newTestDb(t, 16)
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
@@ -954,7 +949,7 @@ func TestValidationUnwindAdoptionInvalidatesSharedCache(t *testing.T) {
 	child.BindStateCache(sc)
 	key := make([]byte, 20)
 	seed(t, sc, tx, kv.AccountsDomain, key, encAccount(2), 20)
-	branches := tx.AggTx().(commitment.BranchCacheProvider).BranchCache()
+	branches := tx.AggTx().(branchcache.BranchCacheProvider).BranchCache()
 	branches.Put([]byte{1, 2}, []byte{3}, 1, 20)
 	child.Unwind(16, nil)
 	require.NoError(t, parent.Merge(t.Context(), 0, child, 0))
@@ -1021,7 +1016,7 @@ func TestValidationUnwindDoesNotRevokeCanonicalFills(t *testing.T) {
 }
 
 func TestValidationCachePublicationRequiresCommit(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	for _, fail := range []bool{false, true} {
 		name := "commit"
 		if fail {
@@ -1040,7 +1035,7 @@ func TestValidationCachePublicationRequiresCommit(t *testing.T) {
 			sd.BindStateCache(sc)
 			key := make([]byte, 20)
 			seed(t, sc, tx, kv.AccountsDomain, key, encAccount(2), 20)
-			branches := tx.AggTx().(commitment.BranchCacheProvider).BranchCache()
+			branches := tx.AggTx().(branchcache.BranchCacheProvider).BranchCache()
 			branches.Put([]byte{1, 2}, []byte{3}, 1, 20)
 			sd.Unwind(16, nil)
 			stop := errors.New("cancel publication")
@@ -1195,12 +1190,12 @@ func TestCanonicalUnwindStillFillsSharedStateCache(t *testing.T) {
 }
 
 func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db := newTestDb(t, 16)
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	branches := tx.AggTx().(commitment.BranchCacheProvider).BranchCache()
+	branches := tx.AggTx().(branchcache.BranchCacheProvider).BranchCache()
 	key := []byte{1, 2}
 	branches.Put(key, []byte("stale"), 1, 20)
 

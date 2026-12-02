@@ -63,7 +63,7 @@ func (s *newPayloadModuleStub) CurrentHeader(context.Context) (*types.Header, er
 	return &types.Header{}, nil
 }
 
-func (s *newPayloadModuleStub) ValidateChain(context.Context, common.Hash, uint64) (execmodule.ValidationResult, error) {
+func (s *newPayloadModuleStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
 	s.validationCalls++
 	return s.validation, nil
 }
@@ -162,21 +162,29 @@ func TestDirectNewPayloadRegistersSendersRecovery(t *testing.T) {
 func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 	lvh := common.Hash{0x42}
 	for _, tc := range []struct {
-		name    string
-		status  execmodule.ExecutionStatus
-		lvh     common.Hash
-		wantLVH common.Hash
+		name            string
+		version         clparams.StateVersion
+		status          execmodule.ExecutionStatus
+		lvh             common.Hash
+		wantLVH         common.Hash
+		invalidEnvelope bool
 	}{
-		{name: "bad block with lvh", status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
-		{name: "bad block without lvh", status: execmodule.ExecutionStatusBadBlock},
-		{name: "invalid forkchoice with lvh", status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh},
+		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu bad block without lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock},
+		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh},
+		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Gloas bad block without lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, invalidEnvelope: true},
+		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh, invalidEnvelope: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			module := &newPayloadModuleStub{validation: execmodule.ValidationResult{ValidationStatus: tc.status, LatestValidHash: tc.lvh}}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
 			require.NoError(t, err)
 
-			payload := cltypes.NewEth1Block(clparams.FuluVersion, &clparams.MainnetBeaconConfig)
+			payload := cltypes.NewEth1Block(tc.version, &clparams.MainnetBeaconConfig)
+			if tc.version >= clparams.GloasVersion {
+				require.NoError(t, payload.BlockAccessList.SetBytes([]byte{0xc0}))
+			}
 			payload.BlockNumber = 1
 			payload.Extra = solid.NewExtraData()
 			payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
@@ -186,8 +194,10 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 			require.NoError(t, err)
 
 			status, err := client.NewPayload(t.Context(), payload, &parentRoot, []common.Hash{}, nil)
+			require.Equal(t, 1, module.validationCalls)
 			require.EqualValues(t, PayloadStatusInvalidated, status)
 			require.Error(t, err)
+			require.Equal(t, tc.invalidEnvelope, errors.Is(err, ErrInvalidEnvelope))
 			var invalid *InvalidPayloadError
 			if tc.wantLVH == (common.Hash{}) {
 				require.NotErrorAs(t, err, &invalid)

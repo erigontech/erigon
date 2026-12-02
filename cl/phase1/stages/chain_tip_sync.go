@@ -10,6 +10,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
@@ -19,7 +20,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 const (
@@ -33,6 +34,7 @@ const (
 	chainTipRequestRetryInterval = 300 * time.Millisecond
 	chainTipNoPeersRetryInterval = 2 * time.Second
 	chainTipPollInterval         = time.Second
+	chainTipPresenceInterval     = 20 * time.Millisecond
 )
 
 func validPendingGloasPayload(p forkchoice.PendingELPayload) bool {
@@ -206,14 +208,18 @@ func listenToIncomingBlocksUntilANewBlockIsReceived(ctx context.Context, logger 
 	logTicker := time.NewTicker(30 * time.Second)
 	defer logTicker.Stop()
 
-	// Timer to check block presence every 20 milliseconds
-	presenceTicker := time.NewTicker(20 * time.Millisecond)
+	presenceTicker := time.NewTicker(chainTipPresenceInterval)
 	defer presenceTicker.Stop()
 
 	// Map to keep track of seen block roots
 	seenBlockRoots := make(map[common.Hash]struct{})
 	// Why a block was not imported, so its children report the cause instead of a missing parent.
 	rejected := make(map[common.Hash]error)
+	// An index commit wakes the loop, which returns once the highest seen block is indexed.
+	indicesChanged := cfg.emitter.BlockIndicesChanged()
+	if highestSeenBlockIndexed(ctx, cfg, args.targetSlot) {
+		return nil
+	}
 MainLoop:
 	for {
 		if err := retryPendingBlockWrite(ctx, cfg); err != nil {
@@ -223,6 +229,11 @@ MainLoop:
 		case <-presenceTicker.C:
 			// Check if the highest seen block is greater than or equal to the target slot
 			if cfg.forkChoice.HighestSeen() >= args.targetSlot {
+				break MainLoop
+			}
+		case <-indicesChanged:
+			indicesChanged = cfg.emitter.BlockIndicesChanged()
+			if highestSeenBlockIndexed(ctx, cfg, args.targetSlot) {
 				break MainLoop
 			}
 		case <-ctx.Done():
@@ -244,6 +255,19 @@ MainLoop:
 		}
 	}
 	return nil
+}
+
+func highestSeenBlockIndexed(ctx context.Context, cfg *Cfg, targetSlot uint64) bool {
+	if cfg.forkChoice.HighestSeen() < targetSlot {
+		return false
+	}
+	root := cfg.forkChoice.HighestSeenRoot()
+	var slot *uint64
+	err := cfg.indiciesDB.View(ctx, func(tx kv.Tx) (err error) {
+		slot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		return err
+	})
+	return err == nil && slot != nil && *slot >= targetSlot
 }
 
 // withMissingAncestors puts the ancestors of a batch's first block with an unknown parent before the
@@ -876,12 +900,17 @@ type envelopeStatusReader interface {
 	HasEnvelope(common.Hash) bool
 	IsEnvelopeRejected(common.Hash) bool
 	IsBlockInvalid(common.Hash) bool
+	GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool)
 }
 
 // envelopeResolved reports whether fetching or waiting for an envelope can stop.
 // This includes terminal failures and stored envelopes that still need execution validation.
 func envelopeResolved(store envelopeStatusReader, root common.Hash) bool {
-	return store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root)
+	if store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
+		return true
+	}
+	status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
+	return status == execution_client.PayloadStatusInvalidated
 }
 
 type selectedHeadEnvelopeStore interface {
@@ -1076,13 +1105,13 @@ type gloasPayloadValidator interface {
 }
 
 type gloasPayloadRetryResultStore interface {
-	MarkPayloadStatusAndGasLimitIfRetained(common.Hash, common.Hash, execution_client.PayloadStatus, uint64) (execution_client.PayloadStatus, bool)
+	RecordGloasPayloadResult(common.Hash, *cltypes.Eth1Block, execution_client.PayloadStatus, error) (execution_client.PayloadStatus, bool)
 	RequeuePendingELPayload(forkchoice.PendingELPayload)
-	RejectEnvelope(common.Hash)
 }
 
 type storedParentPayloadStore interface {
 	gloasPayloadRetryResultStore
+	RestoreGloasPayloadStatus(common.Hash, *cltypes.Eth1Block, execution_client.PayloadStatus) (execution_client.PayloadStatus, bool)
 	HasEnvelope(common.Hash) bool
 	GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool)
 	GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool)
@@ -1153,12 +1182,7 @@ func ensureStoredParentPayloadAccepted(
 	if status, ok := store.GetRecentExecutionPayloadStatusByRoot(root); ok {
 		switch status {
 		case execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusValidated:
-			return acceptedParentPayloadStatus(store.MarkPayloadStatusAndGasLimitIfRetained(
-				root,
-				envelope.Message.Payload.BlockHash,
-				status,
-				envelope.Message.Payload.GasLimit,
-			))
+			return acceptedParentPayloadStatus(store.RestoreGloasPayloadStatus(root, envelope.Message.Payload, status))
 		case execution_client.PayloadStatusInvalidated:
 			return errors.New("parent payload invalid")
 		}
@@ -1167,12 +1191,7 @@ func ensureStoredParentPayloadAccepted(
 		return errors.New("parent envelope not stored")
 	}
 	if !canValidateGloasPayloads(cfg) {
-		return acceptedParentPayloadStatus(store.MarkPayloadStatusAndGasLimitIfRetained(
-			root,
-			envelope.Message.Payload.BlockHash,
-			execution_client.PayloadStatusNotValidated,
-			envelope.Message.Payload.GasLimit,
-		))
+		return acceptedParentPayloadStatus(store.RestoreGloasPayloadStatus(root, envelope.Message.Payload, execution_client.PayloadStatusNotValidated))
 	}
 	block, ok := store.GetBlock(root)
 	if !ok || block == nil || block.Block == nil {
@@ -1216,7 +1235,6 @@ func acceptedParentPayloadStatus(status execution_client.PayloadStatus, recorded
 }
 
 // recordGloasPayloadRetryResult records validation results for retained roots and requeues retryable payloads.
-// A blob mismatch rejects only the beacon root, preserving verdicts cached by execution hash.
 func recordGloasPayloadRetryResult(
 	store gloasPayloadRetryResultStore,
 	payload forkchoice.PendingELPayload,
@@ -1228,12 +1246,8 @@ func recordGloasPayloadRetryResult(
 		return execution_client.PayloadStatusNone, false
 	}
 	beaconRoot := payload.Envelope.Message.BeaconBlockRoot
-	if errors.Is(validationErr, misc.ErrMismatchBlobHashes) {
-		store.RejectEnvelope(beaconRoot)
-		return execution_client.PayloadStatusNone, false
-	}
 	executionPayload := payload.Envelope.Message.Payload
-	status, recorded := store.MarkPayloadStatusAndGasLimitIfRetained(beaconRoot, executionPayload.BlockHash, answer, executionPayload.GasLimit)
+	status, recorded := store.RecordGloasPayloadResult(beaconRoot, executionPayload, answer, validationErr)
 	pending := status == execution_client.PayloadStatusNone || status == execution_client.PayloadStatusNotValidated
 	if recorded && pending && !notValidatedBelowDepth(answer, status, executionPayload.BlockNumber, depth) {
 		store.RequeuePendingELPayload(payload)
@@ -1330,15 +1344,6 @@ func retryGloasPayloadWithEL(ctx context.Context, cfg *Cfg, block *cltypes.Signe
 	}
 	parentRoot := block.Block.ParentRoot
 	return cfg.gloasPayloadValidator.NewPayloadWithAdmission(ctx, envelope.Message.Payload, &parentRoot, versionedHashes, executionRequestsList)
-}
-
-func isGloasPayloadKnownInvalid(cfg *Cfg, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
-	executionBlockHash, ok := gloasEnvelopePayloadHash(envelope)
-	if !ok {
-		return false
-	}
-	status, ok := cfg.forkChoice.GetRecentExecutionPayloadStatus(executionBlockHash)
-	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
 func drainPendingGloasPayloads(ctx context.Context, cfg *Cfg) {
@@ -1516,13 +1521,14 @@ func verifyUnverifiedGloasPayloads(ctx context.Context, cfg *Cfg) {
 			log.Debug("[chainTipSync] failed to read GLOAS envelope for verification sweep", "slot", item.block.Block.Slot, "blockRoot", item.root, "err", err)
 			return continueGloasVerificationAfterItemFailure(ctx, &completeBatch)
 		}
-		execHash, ok := gloasEnvelopePayloadHash(envelope)
+		executionBlockHash, ok := gloasEnvelopePayloadHash(envelope)
 		if !ok {
 			log.Warn("[chainTipSync] missing GLOAS envelope payload during verification sweep", "slot", item.block.Block.Slot, "blockRoot", item.root)
 			return continueGloasVerificationAfterItemFailure(ctx, &completeBatch)
 		}
-		if isGloasPayloadKnownInvalid(cfg, envelope) {
-			cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(item.root, execHash, execution_client.PayloadStatusInvalidated, envelope.Message.Payload.GasLimit)
+		cachedStatus, known := cfg.forkChoice.GetRecentExecutionPayloadStatus(executionBlockHash)
+		if known && cachedStatus == execution_client.PayloadStatusInvalidated {
+			cfg.forkChoice.RecordGloasPayloadResult(item.root, envelope.Message.Payload, execution_client.PayloadStatusInvalidated, nil)
 			return true
 		}
 		answer, err := retryGloasPayloadWithEL(ctx, cfg, item.block, envelope)
@@ -1615,12 +1621,7 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 	if err != nil {
 		log.Warn("[chainTipSync] anchor payload NewPayload retry failed", "anchorRoot", anchorRoot, "status", answer, "err", err)
 	}
-	status, recorded := cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(
-		anchorRoot,
-		envelope.Message.Payload.BlockHash,
-		answer,
-		envelope.Message.Payload.GasLimit,
-	)
+	status, recorded := cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, envelope.Message.Payload, answer, err)
 	if !recorded {
 		return
 	}
@@ -1705,6 +1706,7 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 			}
 			if canValidateGloasPayloads(cfg) {
 				verifyCtx, cancelVerify := context.WithTimeout(ctx, gloasPayloadRetryBudget)
+				cfg.forkChoice.ProcessPendingExecutionPayloadEnvelope(verifyCtx, headRoot, true)
 				verifyUnverifiedGloasPayloads(verifyCtx, cfg)
 				cancelVerify()
 			}

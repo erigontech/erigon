@@ -115,6 +115,77 @@ func TestOnBlockYieldsForkChoiceLockDuringNewPayload(t *testing.T) {
 	require.True(t, store.verifiedExecutionPayload.Contains(blockRoot))
 }
 
+func TestValidPreGloasBlockVerifiesOptimisticParentPayload(t *testing.T) {
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
+	store, block := buildExAnteStorePendingLast(t, engine)
+	selfConsistentPayload(t, block)
+	parentHash := block.Block.Body.ExecutionPayload.ParentHash
+	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: parentHash, ParentHash: common.Hash{0xaa}}, payloadInBeaconBlock)
+	require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
+	_, optimistic := store.optimisticPayloads.Load(parentHash)
+	require.False(t, optimistic)
+}
+
+func TestGloasVerdictClearsPreGloasRootOptimism(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status execution_client.PayloadStatus
+	}{
+		{"VALID", execution_client.PayloadStatusValidated},
+		{"INVALID", execution_client.PayloadStatusInvalidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)
+			store, block := buildExAnteStorePendingLast(t, engine)
+			selfConsistentPayload(t, block)
+			require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			require.True(t, store.IsRootOptimistic(root))
+
+			graph := newOptimisticTestGraph(store)
+			graph.blocks[root] = block
+			graph.MarkPayloadAccepted(root, false)
+			childRoot := common.Hash{77}
+			parent := block.Block.Body.ExecutionPayload
+			child := &cltypes.Eth1Block{BlockHash: common.Hash{111}, ParentHash: parent.BlockHash, SlotNumber: block.Block.Slot + 1}
+			graph.addBlock(childRoot, child).Block.ParentRoot = root
+			var verdictErr error
+			if tc.status == execution_client.PayloadStatusInvalidated {
+				verdictErr = &execution_client.InvalidPayloadError{LatestValidHash: parent.ParentHash}
+			}
+			store.RecordGloasPayloadResult(childRoot, child, tc.status, verdictErr)
+			store.payloadStatusByRoot.Remove(root)
+			status, known := store.GetRecentExecutionPayloadStatusByRoot(root)
+			require.True(t, known)
+			require.Equal(t, tc.status, status)
+			require.False(t, store.IsRootOptimistic(root), "cache eviction must not restore the old optimism")
+			delete(graph.blocks, root)
+			require.False(t, store.IsRootOptimistic(root), "the verdict still applies after pruning")
+		})
+	}
+}
+
+func TestValidForkchoiceUpdateClearsOptimisticExecutionHashes(t *testing.T) {
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)
+	store, block := buildExAnteStorePendingLast(t, engine)
+	selfConsistentPayload(t, block)
+	payload := block.Block.Body.ExecutionPayload
+	store.trackOptimisticPayloadLocked(block.Block.ParentRoot, &cltypes.Eth1Block{BlockHash: payload.ParentHash}, payloadInBeaconBlock)
+	require.NoError(t, store.OnBlock(t.Context(), block, true, false, false))
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+
+	store.OnHeadPayloadValidated(root, payload.BlockHash)
+	for _, hash := range []common.Hash{payload.BlockHash, payload.ParentHash} {
+		_, optimistic := store.optimisticPayloads.Load(hash)
+		require.False(t, optimistic, "execution hash %x", hash)
+	}
+}
+
 // A GetHead that runs while f.mu is released caches a head computed without the
 // incoming block, so OnBlock has to drop that cache again after it resumes.
 func TestOnBlockResetsCachedHeadAfterNewPayload(t *testing.T) {
@@ -334,7 +405,7 @@ func TestNewPayloadPublishesInvalidatedBeforeReleasingAdmission(t *testing.T) {
 		defer store.mu.Unlock()
 		_, _, _ = store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 			blockRoot, func() error { return nil }, derived,
-			block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+			block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 	}()
 	awaitSignal(t, elEntered, "NewPayload to start")
 
@@ -396,7 +467,7 @@ func TestNewPayloadSkipsELWhenBlockIsNoLongerAdmissible(t *testing.T) {
 	store.mu.Lock()
 	status, _, err := store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 		blockRoot, func() error { return errBlockAtFinalizedHorizon }, noDerivedHash,
-		block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+		block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 	store.mu.Unlock()
 
 	require.ErrorIs(t, err, errBlockAtFinalizedHorizon)
@@ -548,7 +619,7 @@ func TestNewPayloadKeepsInvalidAheadOfValidated(t *testing.T) {
 		defer store.mu.Unlock()
 		_, _, _ = store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 			blockRoot, func() error { return nil }, noDerivedHash,
-			block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+			block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 	}()
 	awaitSignal(t, elEntered, "NewPayload to start")
 
@@ -577,7 +648,7 @@ func TestNewPayloadPublishesInvalidatedAgainstThePayload(t *testing.T) {
 		defer store.mu.Unlock()
 		_, _, _ = store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 			common.HexToHash("0xaaaa"), func() error { return nil }, derived,
-			payload, &block.Block.ParentRoot, nil, nil)
+			payload, &block.Block.ParentRoot, nil, nil, nil)
 	}()
 	awaitSignal(t, elEntered, "NewPayload to start")
 
@@ -610,7 +681,7 @@ func TestNewPayloadPublishesInvalidatedAgainstThePayload(t *testing.T) {
 	store.mu.Lock()
 	second, _, err := store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 		common.HexToHash("0xbbbb"), func() error { return nil }, derived,
-		payload, &block.Block.ParentRoot, nil, nil)
+		payload, &block.Block.ParentRoot, nil, nil, nil)
 	store.mu.Unlock()
 	require.NoError(t, err)
 	require.EqualValues(t, execution_client.PayloadStatusInvalidated, second)
@@ -629,12 +700,12 @@ func TestNewPayloadHonoursTheAuthoritativeInvalidSet(t *testing.T) {
 	derived := selfConsistentPayload(t, block)
 
 	// Only the authoritative set knows, as it would be once the LRUs evicted the entry.
-	store.invalidatedExecutionPayloads.Store(payload.BlockHash, struct{}{})
+	store.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
 
 	store.mu.Lock()
 	status, _, err := store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 		common.HexToHash("0xcccc"), func() error { return nil }, derived,
-		payload, &block.Block.ParentRoot, nil, nil)
+		payload, &block.Block.ParentRoot, nil, nil, nil)
 	store.mu.Unlock()
 	require.NoError(t, err)
 	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
@@ -664,7 +735,7 @@ func TestNewPayloadChecksAdmissionOnlyAfterWinningTheToken(t *testing.T) {
 			common.HexToHash("0xbbbb"), func() error {
 				checked.Store(true)
 				return nil
-			}, noDerivedHash, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+			}, noDerivedHash, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 		store.mu.Unlock()
 		done <- err
 	}()
@@ -743,7 +814,7 @@ func TestNewPayloadDoesNotWaitForTheLockWhileHoldingTheToken(t *testing.T) {
 			blockRoot, func() error {
 				checked.Store(true)
 				return nil
-			}, noDerivedHash, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+			}, noDerivedHash, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 		store.mu.Unlock()
 	}()
 
@@ -773,7 +844,7 @@ func TestNewPayloadForBlockWhileYieldingLockSkipsValidatedPayload(t *testing.T) 
 	f.mu.Lock()
 	status, _, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 		blockRoot, func() error { return nil }, noDerivedHash,
-		&cltypes.Eth1Block{}, nil, nil, nil)
+		&cltypes.Eth1Block{}, nil, nil, nil, nil)
 	locked := f.mu.TryLock()
 	f.mu.Unlock()
 
@@ -873,7 +944,7 @@ func TestNewPayloadInvalidVerdictSurvivesStatusCacheEviction(t *testing.T) {
 	store.mu.Lock()
 	status, _, err := store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 		blockRoot, func() error { return nil }, derived,
-		block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+		block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 	store.mu.Unlock()
 	require.ErrorContains(t, err, "bad block")
 	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
@@ -952,7 +1023,7 @@ func TestNewPayloadFastPathPublishesNothingToRetract(t *testing.T) {
 	store.mu.Lock()
 	status, published, err := store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),
 		blockRoot, func() error { return nil }, noDerivedHash,
-		block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil)
+		block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, nil, nil, nil)
 	store.mu.Unlock()
 
 	require.NoError(t, err)

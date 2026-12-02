@@ -56,11 +56,6 @@ func Bytes4ToUint32(bytes4 [4]byte) uint32 {
 	return binary.BigEndian.Uint32(bytes4[:])
 }
 
-func BytesToBytes4(b []byte) (ret [4]byte) {
-	copy(ret[:], b)
-	return
-}
-
 func Uint64ToLE(i uint64) []byte {
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint64(buf, i)
@@ -150,21 +145,17 @@ func IsBitOn(b []byte, idx int) bool {
 	return b[idx/8]&i == i
 }
 
-// IsNonStrictSupersetBitlist checks if bitlist 'a' is a non-strict superset of bitlist 'b'
+// IsNonStrictSupersetBitlist reports whether the SSZ bitlists have the same bit length
+// and a contains every bit set in b. Equal bitlists satisfy the test.
 func IsNonStrictSupersetBitlist(a, b []byte) bool {
-	// Ensure 'a' is at least as long as 'b'
-	if len(a) < len(b) {
+	if len(a) != len(b) || GetBitlistLength(a) != GetBitlistLength(b) {
 		return false
 	}
-
-	// Check each bit in 'b' to ensure it is also set in 'a'
 	for i := range b {
-		if (a[i] & b[i]) != b[i] {
+		if a[i]&b[i] != b[i] {
 			return false
 		}
 	}
-
-	// If all bits required by 'b' are present in 'a', return true
 	return true
 }
 

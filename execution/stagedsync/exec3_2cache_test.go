@@ -139,16 +139,16 @@ func TestCrossBlockTimingRace(t *testing.T) {
 		"plain domain reader must NOT see block N's balance yet (the timing hole)")
 
 	// Simulate ApplyStateWrites completing (domain apply catches up).
-	w := state.NewWriter(domains.AsPutDel(tx), nil, 5)
 	ibsApply := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsApply.Close()
 	ibsApply.SetTxContext(1, 0)
 	err = ibsApply.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
 	err = ibsApply.SetNonce(addr, 7, tracing.NonceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibsApply.FinalizeTx(&chain.Rules{}, w)
+	writes, err := ibsApply.FinalizedWrites(&chain.Rules{})
 	require.NoError(t, err)
+	require.NoError(t, state.ApplyWrites(writes, domains, tx, 0, 1, false))
+	ibsApply.Close()
 
 	// After domain apply, plain reader must see the correct value.
 	ibsRawAfter := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
@@ -210,7 +210,7 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 	require.NoError(t, err)
 
 	writes := collector.Writes()
-	require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, 1, writes, nil, &chain.Rules{}))
+	require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, 1, writes))
 	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []state.WriteSetView{writes}))
 
 	changes := accumulator.Changes()
@@ -239,7 +239,7 @@ func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, see
 	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addrVal[:], accounts.SerialiseV3(&seed), 0, nil))
 
 	for i, writeSet := range writes {
-		require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, uint64(i+1), writeSet, nil, &chain.Rules{}))
+		require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, uint64(i+1), writeSet))
 	}
 
 	accumulator := shards.NewAccumulator()
@@ -383,7 +383,7 @@ func BenchmarkNotifyAccumulator(b *testing.B) {
 			hdr.Number.SetUint64(1)
 			b.ReportAllocs()
 			for b.Loop() {
-				accumulator.Reset(0)
+				accumulator.Reset()
 				accumulator.StartChange(&hdr, nil, false)
 				require.NoError(b, rs.NotifyAccumulator(accumulator, tx, writes))
 			}

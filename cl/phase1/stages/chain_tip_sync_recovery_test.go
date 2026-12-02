@@ -84,6 +84,7 @@ type chainTipBatchForkGraph struct {
 	insertOnAdd bool
 	envReads    map[common.Hash]int
 	anchorSlot  *uint64
+	dumpErr     error
 }
 
 type chainTipBatchEnvelopeSentinel struct {
@@ -102,6 +103,10 @@ func (*chainTipBatchEnvelopeSentinel) PeersInfo(context.Context, *sentinelproto.
 }
 
 func (*chainTipBatchEnvelopeSentinel) BanPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (*chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
@@ -200,6 +205,9 @@ func (g *chainTipBatchForkGraph) ReadEnvelopeFromDisk(root common.Hash) (*cltype
 func (g *chainTipBatchForkGraph) DumpEnvelopeOnDisk(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	g.envelopesMu.Lock()
 	defer g.envelopesMu.Unlock()
+	if g.dumpErr != nil {
+		return g.dumpErr
+	}
 	g.envelopes[root] = envelope
 	return nil
 }
@@ -222,8 +230,6 @@ func (g *chainTipBatchForkGraph) WithRetainedBlock(root common.Hash, fn func(fun
 
 func (s *storedParentPayloadTestStore) HasEnvelope(common.Hash) bool { return s.has }
 
-func (s *storedParentPayloadTestStore) RejectEnvelope(common.Hash) { s.has = false }
-
 func (s *storedParentPayloadTestStore) GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool) {
 	return s.status, s.statusFound
 }
@@ -232,9 +238,13 @@ func (s *storedParentPayloadTestStore) GetBlock(common.Hash) (*cltypes.SignedBea
 	return s.block, s.block != nil
 }
 
-func (s *storedParentPayloadTestStore) MarkPayloadStatusAndGasLimitIfRetained(_ common.Hash, _ common.Hash, status execution_client.PayloadStatus, gasLimit uint64) (execution_client.PayloadStatus, bool) {
+func (s *storedParentPayloadTestStore) RecordGloasPayloadResult(root common.Hash, payload *cltypes.Eth1Block, status execution_client.PayloadStatus, _ error) (execution_client.PayloadStatus, bool) {
+	return s.RestoreGloasPayloadStatus(root, payload, status)
+}
+
+func (s *storedParentPayloadTestStore) RestoreGloasPayloadStatus(_ common.Hash, payload *cltypes.Eth1Block, status execution_client.PayloadStatus) (execution_client.PayloadStatus, bool) {
 	s.marked = status
-	s.markedGas = gasLimit
+	s.markedGas = payload.GasLimit
 	return status, s.markRetained
 }
 
@@ -337,13 +347,14 @@ func newChainTipBatchFixtureWithBlob(t *testing.T, replayStatus execution_client
 	}
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconCfg)
 	engine := &testExecutionEngine{payloadStatus: replayStatus}
+	emitter := beaconevents.NewEventEmitter()
 	store, err := forkchoice.NewForkChoiceStore(
 		clock,
 		anchorState,
 		engine,
 		pool.NewOperationsPool(beaconCfg),
 		graph,
-		beaconevents.NewEventEmitter(),
+		emitter,
 		synced_data.NewSyncedDataManager(beaconCfg, true),
 		nil,
 		public_keys_registry.NewInMemoryPublicKeysRegistry(),
@@ -375,6 +386,7 @@ func newChainTipBatchFixtureWithBlob(t *testing.T, replayStatus execution_client
 		indiciesDB:            mdbxtest.NewTestDB(t, dbcfg.ChainDB),
 		executionClient:       engine,
 		gloasPayloadValidator: engine,
+		emitter:               emitter,
 	}
 	return stageCfg, graph, parentRoot, fullChild, emptyChild, engine
 }
@@ -566,7 +578,7 @@ func TestVerifyUnverifiedGloasPayloadsRetriesAnErrorBelowTheELValidationDepth(t 
 	delete(graph.parents, headRoot)
 	graph.insertOnAdd = true
 	require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
-	cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(headRoot, payload.BlockHash, execution_client.PayloadStatusNotValidated, payload.GasLimit)
+	cfg.forkChoice.RecordGloasPayloadResult(headRoot, payload, execution_client.PayloadStatusNotValidated, nil)
 	cfg.gloasVerificationCursor = headRoot
 	cfg.executionClient = validationDepthEngine{testExecutionEngine: engine, below: number + 1}
 
@@ -1210,34 +1222,20 @@ func TestEnsureStoredParentPayloadAcceptedReplaysMissingVerdict(t *testing.T) {
 }
 
 func TestEnsureStoredParentPayloadAcceptedDoesNotCacheBlobMismatch(t *testing.T) {
-	root := common.Hash{1}
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
-	payload.BlockHash = common.Hash{2}
-	payload.GasLimit = 36_000_000
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
-		BeaconBlockRoot: root,
-		Payload:         payload,
-	}}
-	store := &storedParentPayloadTestStore{
-		has:          true,
-		block:        cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion),
-		markRetained: true,
-	}
-	engine := &testExecutionEngine{newPayloadFn: func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+	cfg, graph, root, _, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusInvalidated, false)
+	envelope := graph.envelopes[root]
+	engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
 		return execution_client.PayloadStatusInvalidated, misc.ErrMismatchBlobHashes
-	}}
-	cfg := &Cfg{
-		beaconCfg:             &clparams.MainnetBeaconConfig,
-		executionClient:       engine,
-		gloasPayloadValidator: engine,
 	}
 
+	store := cfg.forkChoice
 	require.ErrorIs(t, ensureStoredParentPayloadAccepted(t.Context(), cfg, store, root, envelope), misc.ErrMismatchBlobHashes)
 	require.Error(t, ensureStoredParentPayloadAccepted(t.Context(), cfg, store, root, envelope))
 	require.Equal(t, 1, engine.newPayloadCalls)
-	require.Zero(t, store.markedGas)
-	require.Zero(t, store.marked)
-	require.Empty(t, store.requeued)
+	require.True(t, store.IsEnvelopeRejected(root))
+	_, known := store.GetRecentExecutionPayloadStatus(envelope.Message.Payload.BlockHash)
+	require.False(t, known)
+	require.Empty(t, store.DrainPendingELPayloads())
 }
 
 func TestEnsureStoredParentPayloadAcceptedRejectsInvalidVerdict(t *testing.T) {
@@ -2459,4 +2457,8 @@ func TestChainTipPollBatchCarriesThePeerThatServedIt(t *testing.T) {
 			require.Equal(t, pollPeer, batch.Peer)
 		})
 	}
+}
+
+func (*chainTipBatchEnvelopeSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return &sentinelproto.EmptyMessage{}, nil
 }
