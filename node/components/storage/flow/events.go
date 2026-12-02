@@ -207,6 +207,13 @@ type PeerManifestReceived struct {
 	Coverage map[snapshot.Domain][2]uint64
 }
 
+// PeerManifestRefused fires when a peer's manifest was fetched and not accepted. The peer may be
+// accepted later, under a manifest it has not published yet.
+type PeerManifestRefused struct {
+	PeerID string
+	Reason string
+}
+
 // PeerDeparted fires when a peer leaves; its manifest is no longer authoritative.
 type PeerDeparted struct {
 	PeerID string

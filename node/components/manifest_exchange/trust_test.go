@@ -656,6 +656,35 @@ func TestTrustGate_DevRootedPeerIsRejectedUnderARealRoot(t *testing.T) {
 		"a development grant must not reach a configured real root")
 }
 
+func TestTrustGate_ARefusalIsReportedWithItsReason(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	refused := make(chan flow.PeerManifestRefused, 4)
+	require.NoError(t, te.bus.Subscribe(func(e flow.PeerManifestRefused) { refused <- e }))
+	peer := newPeerIdentity(t)
+	bundleBytes, err := (&snapshotauth.BundleSource{
+		Identity: &snapshotauth.NodeIdentity{
+			SCID: peer.genesis.SCID,
+			DID:  peer.genesis.DID,
+			Log:  []map[string]any{peer.genesis.Doc},
+		},
+		Grantor:  snapshotauth.DevGrantor(),
+		Command:  snapshotauth.CommandAdvertise,
+		Validity: time.Hour,
+	}).Bundle(t.Context(), time.Now())
+	require.NoError(t, err)
+
+	node := te.connect(t, peer, te.seed(t, peer, "refused", bundleBytes))
+	te.settled(t, node)
+
+	select {
+	case e := <-refused:
+		require.Equal(t, node.ID().String(), e.PeerID)
+		require.Contains(t, e.Reason, "no configured trust root")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refusal was not reported")
+	}
+}
+
 // flooredRoot reconfigures a gate to know this root only by its anchor: its
 // SCID and how far its log had run, with no local copy of the log at all.
 func flooredRoot(t *testing.T, c *TrustConfig, h *trustHarness, depth int) {

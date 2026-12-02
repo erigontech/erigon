@@ -29,6 +29,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -599,6 +600,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	if fetcher == nil || bus == nil {
 		return
 	}
+	refuse := func(reason string) { bus.Publish(flow.PeerManifestRefused{PeerID: peerID, Reason: reason}) }
 
 	data, err := fetcher.FetchPeerManifestV2(ctx, peerID, infoHash, peerIP, peerPort)
 	if err != nil {
@@ -619,6 +621,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 		peerIP, peerPort, peerPub, now())
 	if err != nil {
 		logger.Warn("[manifest_exchange] peer manifest dropped — identity claim", "err", err)
+		refuse("identity claim: " + err.Error())
 		return
 	}
 
@@ -629,6 +632,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	if err := verifyManifestAttestation(ctx, attestFetcher, peerID, claimed, attestationHash,
 		data, peerLog, peerIP, peerPort, now()); err != nil {
 		logger.Warn("[manifest_exchange] peer manifest dropped — attestation", "err", err)
+		refuse("attestation: " + err.Error())
 		return
 	}
 
@@ -643,6 +647,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 		if err := forkIDFilter(manifest); err != nil {
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork-ID incompatible",
 				"peer", peerID, "err", err)
+			refuse("fork ID: " + err.Error())
 			return
 		}
 	}
@@ -654,6 +659,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 		if err := forkPostCutValidator(manifest); err != nil {
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork post-cut violation",
 				"peer", peerID, "err", err)
+			refuse("fork post-cut: " + err.Error())
 			return
 		}
 	}
@@ -664,9 +670,9 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// quorum view counts this advertisement under.
 	var issuer []byte
 	if cfg != nil {
-		var ok bool
-		issuer, ok = p.gateOnBundle(ctx, peerID, claimed, manifest, peerIP, peerPort, peerPub, cfg, state, now, logger)
-		if !ok {
+		issuer, err = p.gateOnBundle(ctx, peerID, claimed, manifest, peerIP, peerPort, peerPub, cfg, state, now, logger)
+		if err != nil {
+			refuse("trust gate: " + err.Error())
 			return
 		}
 	}
@@ -681,6 +687,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 		if manifest == nil {
 			logger.Warn("[manifest_exchange] peer manifest fully filtered against canonical",
 				"peer", peerID)
+			refuse("no entry is canonical")
 			return
 		}
 	}
@@ -748,47 +755,54 @@ func (p *Provider) gateOnBundle(
 	state *trustState,
 	nowFn func() time.Time,
 	logger log.Logger,
-) ([]byte, bool) {
+) ([]byte, error) {
 	if identity, ok := state.trusted(peerID, nowFn()); ok {
-		return identity, true
+		return identity, nil
 	}
 
 	now := nowFn()
-	reject := func(msg string, args ...any) ([]byte, bool) {
+	reject := func(msg string, err error, args ...any) ([]byte, error) {
+		args = append([]any{"peer", peerID}, args...)
+		if err != nil {
+			args = append(args, "err", err)
+		}
 		logger.Warn("[manifest_exchange] trust gate: "+msg, args...)
 		state.markBlacklisted(peerID, now.Add(cfg.blacklistDuration()))
-		return nil, false
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", msg, err)
+		}
+		return nil, errors.New(msg)
 	}
 
 	if peerPub == nil {
-		return reject("peer has no pubkey", "peer", peerID)
+		return reject("peer has no pubkey", nil)
 	}
 	if claimed == (enr.SCID{}) {
-		return reject("peer claims no identity, and a grant is addressed to one", "peer", peerID)
+		return reject("peer claims no identity, and a grant is addressed to one", nil)
 	}
 	audience := scid.DIDPrefix + base58.Encode(claimed[:])
 
 	if manifest.AuthorityUCANHash == "" {
-		return reject("manifest names no proof bundle", "peer", peerID)
+		return reject("manifest names no proof bundle", nil)
 	}
 	bundleHashBytes, err := hex.DecodeString(manifest.AuthorityUCANHash)
 	if err != nil || len(bundleHashBytes) != 20 {
-		return reject("malformed bundle hash", "peer", peerID, "bundle_hash", manifest.AuthorityUCANHash)
+		return reject("malformed bundle hash", nil, "bundle_hash", manifest.AuthorityUCANHash)
 	}
 	var bundleHash [20]byte
 	copy(bundleHash[:], bundleHashBytes)
 	raw, err := cfg.Fetcher.FetchPeerUCAN(ctx, peerID, bundleHash, peerIP, peerPort)
 	if err != nil {
-		return reject("fetch proof bundle", "peer", peerID, "err", err)
+		return reject("fetch proof bundle", err)
 	}
 	bundle, err := snapshotauth.ParseBundle(raw)
 	if err != nil {
-		return reject("parse proof bundle", "peer", peerID, "err", err)
+		return reject("parse proof bundle", err)
 	}
 
 	resolve, err := bundle.Resolver(cfg.Verifier.RootLogs())
 	if err != nil {
-		return reject("proof bundle logs", "peer", peerID, "err", err)
+		return reject("proof bundle logs", err)
 	}
 	if cfg.Ratchet != nil {
 		resolve = snapshotauth.Ratcheted(resolve, cfg.Ratchet)
@@ -797,18 +811,18 @@ func (p *Provider) gateOnBundle(
 	accepted, err := snapshotauth.AcceptBundle(bundle.Delegations, cfg.Verifier.RootDIDs(),
 		audience, cfg.RequiredCommand, now, resolve, cfg.Revocations)
 	if err != nil {
-		return reject("proof bundle verification", "peer", peerID, "err", err)
+		return reject("proof bundle verification", err)
 	}
 
 	if err := snapshotauth.ChainCutAgrees(accepted.Chain, cfg.CutBlock, resolve); err != nil {
-		return reject("fork point", "peer", peerID, "err", err)
+		return reject("fork point", err)
 	}
 
 	identity := []byte(accepted.Voter)
 	state.markVerified(peerID, chainExpiry(accepted.Chain), identity)
 	logger.Debug("[manifest_exchange] trust gate: peer trusted",
 		"peer", peerID, "root", accepted.Root, "voter", accepted.Voter)
-	return identity, true
+	return identity, nil
 }
 
 // chainExpiry is when the weakest link in a chain runs out, which is when the
