@@ -75,7 +75,9 @@ func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
 			doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
 			require.NoError(t, err)
 			defer doms.Close()
-			doms.BindStateCache(cache.NewDefaultStateCache())
+			sc := cache.NewDefaultStateCache()
+			t.Cleanup(sc.Close)
+			doms.BindStateCache(sc)
 			pe := &parallelExecutor{txExecutor: txExecutor{
 				rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
 				progress: NewProgress(0, 0, 0, "test", quiet), isForkValidation: tc.isForkValidation,
