@@ -298,14 +298,6 @@ func (ibs *IntraBlockState) setVersionMap(versionMap *VersionMap) {
 	ibs.blockState = &BlockState{VersionMap: versionMap}
 }
 
-// RebindVersionMap points a reused worker IBS at the block's shared version map. It is
-// the one remaining version-map binder outside construction: the parallel executor reuses
-// a single IBS across tasks of different blocks. It is removed once the worker constructs
-// its state per run instead of reusing one; no other caller should use it.
-func (ibs *IntraBlockState) RebindVersionMap(versionMap *VersionMap) {
-	ibs.setVersionMap(versionMap)
-}
-
 // StateReader returns the committed-base reader. The parallel executor uses it to
 // retune a per-task overlay (PrevBlockReader.SetBlock) without rebuilding the IBS.
 func (ibs *IntraBlockState) StateReader() StateReader {
@@ -412,7 +404,42 @@ func ReleasePooled(ibs *IntraBlockState) {
 	if ibs.journal == nil { // closed
 		return
 	}
-	if ibs.resetForPool() {
+	if ibs.resetForPool(true) {
+		ibsPool.Put(ibs)
+		return
+	}
+	ibs.Close()
+}
+
+// AcquireExec returns a pooled state constructed for one transaction's execution on the
+// parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
+// store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
+// txIndex) context. Release it with ReleaseExec once the result's reads/writes are
+// extracted.
+func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *IntraBlockState {
+	if bs == nil {
+		bs = NewBlockState(nil)
+	}
+	ibs, ok := ibsPool.Get().(*IntraBlockState)
+	if !ok {
+		ibs = New(stateReader)
+	} else {
+		ibs.stateReader = stateReader
+		ibs.codeAccess, _ = stateReader.(codeAccessTracker)
+	}
+	ibs.SetTxContext(blockNum, txIndex)
+	ibs.blockState = bs
+	return ibs
+}
+
+// ReleaseExec returns an AcquireExec state to the pool. Unlike ReleasePooled it does not
+// reuse the read-set maps: the executor's result escapes them (result.TxIn is ibs.reads),
+// so Reset hands them over and the next acquire starts fresh.
+func ReleaseExec(ibs *IntraBlockState) {
+	if ibs.journal == nil { // closed
+		return
+	}
+	if ibs.resetForPool(false) {
 		ibsPool.Put(ibs)
 		return
 	}
@@ -425,17 +452,20 @@ const maxPooledEntries = 16 * 1024
 
 // resetForPool clears everything one call left and reports whether ibs is
 // small enough to pool.
-func (ibs *IntraBlockState) resetForPool() bool {
+func (ibs *IntraBlockState) resetForPool(reuseReads bool) bool {
 	reads := ibs.reads
 	poolable := ibs.accessList.entries()+reads.entries() <= maxPooledEntries
 	ibs.Reset()
 	if !poolable {
 		return false
 	}
-	// One call never hands its read set out, so the maps keep their capacity
-	// instead of the empty set Reset installs.
-	reads.clearForReuse()
-	ibs.reads = reads
+	// An eth_call never hands its read set out, so the maps keep their capacity
+	// instead of the empty set Reset installs. An executor run's reads escape into
+	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
+	if reuseReads {
+		reads.clearForReuse()
+		ibs.reads = reads
+	}
 	// Reset only bumps the probe epoch; a pooled ibs would collect every
 	// address later calls touch.
 	clear(ibs.sdProbe)
@@ -565,11 +595,13 @@ func (ibs *IntraBlockState) LogsSince(first int) types.Logs {
 	return logs.Copy()
 }
 
-func (ibs *IntraBlockState) Logs() types.Logs { return ibs.LogsSince(0) }
+// Logs returns the block's aggregated logs — the per-transaction logs folded into the
+// block aggregate in commit order.
+func (ibs *IntraBlockState) Logs() types.Logs { return ibs.blockState.receipts.Logs() }
 
-// LogsRlpHash is rlpHash of Logs, without building the flattened slice.
+// LogsRlpHash is rlpHash of the block's aggregated Logs, without building the flattened slice.
 func (ibs *IntraBlockState) LogsRlpHash() common.Hash {
-	return types.RlpHashLogs(ibs.logs.entries)
+	return ibs.blockState.receipts.LogsRlpHash()
 }
 
 // AddRefund adds gas to the refund counter
@@ -2335,17 +2367,26 @@ func (ibs *IntraBlockState) SetTxContext(bn uint64, ti int) {
 	ibs.sdProbeEpoch++
 }
 
+// WithTxContext binds a freshly constructed state to its transaction's (blockNum,
+// txIndex) context and returns it, so a per-tx state is created already positioned
+// rather than positioned afterward. Chain it onto a constructor at the call site.
+func (ibs *IntraBlockState) WithTxContext(blockNum uint64, txIndex int) *IntraBlockState {
+	ibs.SetTxContext(blockNum, txIndex)
+	return ibs
+}
+
 // ResumeLogIndexAt continues a block's log numbering at idx, for a caller that
 // starts execution in the middle of a block and has to hand in the count the
-// transactions it skipped left behind. Called mid-block it renumbers everything
-// after it, so it belongs before the first log of the first transaction.
+// transactions it skipped left behind. It seeds the per-transaction arena, where a
+// log's block-wide Index is stamped as it is emitted — which is what a tracer reads.
 func (ibs *IntraBlockState) ResumeLogIndexAt(idx uint32) {
 	ibs.logs.indexInBlock = uint(idx)
 }
 
-// ResetLogs empties the block's logs and takes the numbering back to zero,
-// keeping the state changes Reset would drop.
+// ResetLogs empties the block's aggregated logs and the per-tx logs and takes the
+// numbering back to zero, keeping the state changes Reset would drop.
 func (ibs *IntraBlockState) ResetLogs() {
+	ibs.blockState.receipts.Reset()
 	ibs.logs.reset()
 }
 
@@ -2353,7 +2394,21 @@ func (ibs *IntraBlockState) ResetLogs() {
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
 func (ibs *IntraBlockState) EndTransaction() {
+	ibs.blockState.receipts.CommitLogs(ibs.logs.entries)
 	ibs.clearJournalAndRefund()
+}
+
+// ResetTxLogs clears the per-transaction log arena. A caller that reuses one state
+// across a block's transactions calls it at each transaction's start, so the arena
+// holds only the current transaction's logs; EndTransaction folds them into the block
+// aggregate but no longer clears them, leaving them readable until the next transaction.
+func (ibs *IntraBlockState) ResetTxLogs() { ibs.logs.reset() }
+
+// StampReceipt numbers a per-transaction receipt's logs with their block-wide indices
+// and records its FirstLogIndexWithinBlock, from the block's log count so far. Call
+// after building the receipt and before EndTransaction folds the transaction's logs.
+func (ibs *IntraBlockState) StampReceipt(receipt *types.Receipt) {
+	ibs.blockState.receipts.StampReceipt(receipt)
 }
 
 func (ibs *IntraBlockState) clearJournalAndRefund() {

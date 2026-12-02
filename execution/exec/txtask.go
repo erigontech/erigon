@@ -55,6 +55,10 @@ type Task interface {
 		calcFees bool) *TxResult
 
 	Version() state.Version
+	// BlockState returns the block's shared store the per-run state is constructed over,
+	// or nil for a standalone run that uses a private store.
+	BlockState() *state.BlockState
+	Reads(ibs *state.IntraBlockState) state.ReadSet
 	Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error
 
 	Tx() types.Transaction
@@ -417,13 +421,17 @@ func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
 
-func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error {
-	ibs.Reset()
-	ibs.SetTxContext(t.BlockNumber(), t.TxIndex)
-	if t.TxIndex == -1 {
-		evm.Context.GetHash = t.EvmBlockContext.GetHash
-	}
+func (t *TxTask) Reads(ibs *state.IntraBlockState) state.ReadSet {
+	return ibs.Reads()
+}
 
+// BlockState is nil for a base task: it runs over a private store. The parallel
+// taskVersion overrides this with the block's shared store.
+func (t *TxTask) BlockState() *state.BlockState { return nil }
+
+// Reset configures evm/ibs for this task. The per-run state is acquired already bound to
+// this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
+func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error {
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
 		var vmCfg vm.Config
 		if callTracer != nil {
