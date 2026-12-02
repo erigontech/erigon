@@ -3790,6 +3790,7 @@ func TestTraceCallOverrideForms(t *testing.T) {
 		{name: "positional block overrides with configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap}, blockOverrides: blockOverrides, want: wantNumber},
 		{name: "positional block overrides without state overrides", call: numberCreate, blockOverrides: blockOverrides, want: wantNumber},
 		{name: "block overrides in the configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap, "blockOverrides": blockOverrides}, want: wantNumber},
+		{name: "configuration wrapper key in another case", call: call, overrides: map[string]any{"StateOverrides": stateMap}, want: want42},
 	} {
 		t.Run("trace_call "+tc.name, func(t *testing.T) {
 			var result TraceCallResult
@@ -3813,6 +3814,8 @@ func TestTraceCallOverrideForms(t *testing.T) {
 	}{
 		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}, wantErr: "mixes account addresses"},
 		{name: "block overrides in both the wrapper and the positional parameter", overrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: blockOverrides, wantErr: "block overrides given both"},
+		{name: "unknown configuration field", overrides: map[string]any{"foo": 1}, wantErr: `unknown field "foo"`},
+		{name: "misspelled state overrides", overrides: map[string]any{"stateOverride": stateMap}, wantErr: `unknown field "stateOverride"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, err := range []error{

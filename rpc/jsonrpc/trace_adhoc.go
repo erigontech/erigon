@@ -112,7 +112,9 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		return json.Unmarshal(data, (*config.TraceConfig)(c))
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		return dec.Decode((*config.TraceConfig)(c))
 	case len(members):
 		var overrides ethapi.StateOverrides
 		if err := json.Unmarshal(data, &overrides); err != nil {
