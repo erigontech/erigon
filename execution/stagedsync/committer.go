@@ -65,6 +65,9 @@ var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 // stubSkipCommit is a bound probe: the calculator folds nothing and checks no root.
 var stubSkipCommit = dbg.EnvBool("STUB_SKIP_COMMIT", false)
 
+// stubBALNoPrefetch is a bound probe: BAL blocks queue no branch prefetch.
+var stubBALNoPrefetch = dbg.EnvBool("STUB_BAL_NOPREFETCH", false)
+
 // commitmentIntraBlockTxs > 0 enables mid-block commitment checkpoints every N
 // txs for non-BAL blocks, overlapping the fold with execution (0 = off). It
 // reuses the step-edge mid-block checkpoint path: fold the touches accumulated
@@ -602,7 +605,7 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 	if cc.hasSeenBlockResult && req.blockNum <= cc.lastBlockResultSeen {
 		return
 	}
-	if len(req.bal) > 0 && !dbg.IgnoreBAL && cc.branchPrefetch != nil {
+	if len(req.bal) > 0 && !dbg.IgnoreBAL && cc.branchPrefetch != nil && !stubBALNoPrefetch {
 		cc.prefetchWrites(bal.ToWriteSet(req.bal, math.MaxUint32))
 	}
 	mode := calcModeIncremental
