@@ -96,12 +96,12 @@ func TestDebugSetFork_DelegatesToForkController(t *testing.T) {
 func TestDebugSetFork_PropagatesControllerError(t *testing.T) {
 	t.Parallel()
 
-	fc := &forkControllerBackend{err: errors.New("target chain has no direct parent relationship with current")}
+	fc := &forkControllerBackend{err: errors.New("target chain has no parent relationship with current")}
 	api := &DebugAPIImpl{ethBackend: fc, longOps: longop.NewRegistry(t.Context())}
 	result, err := api.SetFork(context.Background(), "some-fork", "b64-ucan-blob", nil)
 	require.Nil(t, result)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "no direct parent relationship")
+	require.Contains(t, err.Error(), "no parent relationship")
 }
 
 // bareBackend embeds rpchelper.ApiBackend without implementing

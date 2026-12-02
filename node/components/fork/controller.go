@@ -123,24 +123,9 @@ func (c *Controller) Transition(ctx context.Context, targetChainName string) (*r
 		return nil, fmt.Errorf("target chain %q has no config", targetChainName)
 	}
 
-	var cutBlock uint64
-	switch {
-	case target.Parent == currentName:
-		cutBlock = target.CutBlock
-	case current.Parent == targetChainName:
-		cutBlock = current.CutBlock
-	default:
-		return nil, fmt.Errorf(
-			"target chain %q has no direct parent relationship with current %q "+
-				"(target.Parent=%q, current.Parent=%q)",
-			targetChainName, currentName, target.Parent, current.Parent,
-		)
-	}
-	if cutBlock == 0 {
-		return nil, fmt.Errorf(
-			"transition target %q resolves to CutBlock=0; refusing (root-chain transitions not supported)",
-			targetChainName,
-		)
+	cutBlock, err := transitionCut(current, target)
+	if err != nil {
+		return nil, err
 	}
 
 	unwoundFrom, err := readCurrentBlockNumber(ctx, c.rt.ChainDB())
@@ -232,4 +217,36 @@ func readCurrentBlockNumber(ctx context.Context, db kv.RwDB) (uint64, error) {
 	}
 	defer tx.Rollback()
 	return stages.GetStageProgress(tx, stages.Finish)
+}
+
+// transitionCut is the block a transition unwinds to.
+//
+// Descending onto a fork goes to where that fork left its parent; returning
+// to the parent discards what the fork built after that same point.
+//
+// Two forks of one parent have a correct answer too — the deeper of the two
+// cuts, which satisfies both ends in one unwind — but it is not reachable: a
+// datadir carries one chain.json, so a sibling's spec cannot be resolved from
+// a node already on a fork. See TestTier2_SiblingForkIsUnresolvableFromThisDatadir.
+func transitionCut(current, target *chain.Config) (uint64, error) {
+	var cut uint64
+	switch {
+	case target.Parent == current.ChainName:
+		cut = target.CutBlock
+	case current.Parent == target.ChainName:
+		cut = current.CutBlock
+	default:
+		return 0, fmt.Errorf(
+			"target chain %q has no parent relationship with current %q "+
+				"(target.Parent=%q, current.Parent=%q)",
+			target.ChainName, current.ChainName, target.Parent, current.Parent,
+		)
+	}
+	if cut == 0 {
+		return 0, fmt.Errorf(
+			"transition target %q resolves to CutBlock=0; refusing (root-chain transitions not supported)",
+			target.ChainName,
+		)
+	}
+	return cut, nil
 }

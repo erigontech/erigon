@@ -242,9 +242,9 @@ func TestTier2_SequenceRobustness_MultipleTransitions(t *testing.T) {
 	require.Equal(t, int32(6), rt.hooksRan.Load(), "3 round-trips × 2 transitions each")
 }
 
-// TestTier2_RejectsUnrelatedChain: target chain is registered but has
-// no direct parent/child relationship with the currently-loaded
-// chain — Controller must refuse with a diagnostic naming both.
+// TestTier2_RejectsUnrelatedChain: target chain is registered but shares no
+// parent with the currently-loaded chain and is neither its parent nor its
+// child — Controller must refuse with a diagnostic naming both.
 func TestTier2_RejectsUnrelatedChain(t *testing.T) {
 	t.Parallel()
 	rt := newTier2Runtime(t, "unused-fork-name", 100, 200)
@@ -252,7 +252,7 @@ func TestTier2_RejectsUnrelatedChain(t *testing.T) {
 
 	_, err := ctrl.Transition(t.Context(), chainspec.Sepolia.Config.ChainName)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "no direct parent relationship")
+	require.Contains(t, err.Error(), "no parent relationship")
 	require.Contains(t, err.Error(), "hoodi")
 	require.Contains(t, err.Error(), "sepolia")
 }
@@ -274,4 +274,32 @@ func TestTier2_RejectsHeadBelowCutBlock(t *testing.T) {
 	_, err := ctrl.Transition(t.Context(), forkName)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "already at or below CutBlock")
+}
+
+// A node that has transitioned onto one fork cannot be moved onto a sibling,
+// and the reason is not the Controller: a datadir carries exactly one
+// chain.json, so the sibling's spec cannot be found from here at all.
+//
+// This is what blocks a hands-off flow from creating a second fork on a node
+// that already made one. Closing it needs the fork's spec to be recorded
+// under its own name when the transition happens, which is work for whatever
+// creates forks — fork-from writes into a fresh datadir by design.
+func TestTier2_SiblingForkIsUnresolvableFromThisDatadir(t *testing.T) {
+	t.Parallel()
+	const (
+		cutBlock    uint64 = 100
+		initialHead uint64 = 200
+	)
+	forkName := "hoodi-fork-tier2-sibling-a"
+	rt := newTier2Runtime(t, forkName, cutBlock, initialHead)
+	ctrl := forkcomp.New(rt)
+
+	_, err := ctrl.Transition(t.Context(), forkName)
+	require.NoError(t, err)
+	require.Equal(t, forkName, rt.current.ChainName)
+
+	_, err = ctrl.Transition(t.Context(), "hoodi-fork-tier2-sibling-b")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "does not match requested",
+		"the lookup fails before any relationship is considered")
 }
