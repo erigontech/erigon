@@ -114,3 +114,29 @@ func TestCalcBaseFee(t *testing.T) {
 		}
 	}
 }
+
+func TestCalcBaseFeeLargeParentBaseFee(t *testing.T) {
+	parentBaseFee := uint256.MustFromHex("0x1000000000000000000000000000000000000000000000000000000000007") // 2^240 + 7
+	tests := []struct {
+		name            string
+		parentGasUsed   uint64
+		expectedBaseFee string
+	}{
+		{"usage below target", 0, "0xe00000000000000000000000000000000000000000000000000000000007"},
+		{"usage above target", 30_000_000, "0x1200000000000000000000000000000000000000000000000000000000007"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			parent := &types.Header{
+				Number:   *common.Num32,
+				GasLimit: 30_000_000,
+				GasUsed:  test.parentGasUsed,
+				BaseFee:  parentBaseFee.Clone(),
+			}
+			have := CalcBaseFee(config(), parent)
+			if want := uint256.MustFromHex(test.expectedBaseFee); have.Cmp(want) != 0 {
+				t.Errorf("have %s want %s", have.Hex(), want.Hex())
+			}
+		})
+	}
+}
