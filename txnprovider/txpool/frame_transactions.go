@@ -218,11 +218,12 @@ func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission) uint64 
 
 func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	// A remote ordinary input can trigger a sender penalty before insertion,
-	// even if it comes after the sender's frame in the batch.
+	// even if it comes after the sender's frame in the batch. Preparation has
+	// already applied any penalty for an input it rejected.
 	remoteOrdinarySenders := make(map[common.Address]bool)
 	for i := range txns {
 		a := &txns[i]
-		if !a.local && a.txn.TxType() != FrameTxnType {
+		if !a.local && a.reason == txpoolcfg.NotSet && a.txn.TxType() != FrameTxnType {
 			remoteOrdinarySenders[a.sender] = true
 		}
 	}
@@ -238,9 +239,9 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 			pooled = p.all.senderIDFrameTxn[senderID]
 		}
 		if a.txn.TxType() != FrameTxnType {
-			// An ordinary transaction at the same account nonce can free a
-			// legacy frame's sender slot. Later frames then need simulation.
-			if pooled != nil && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce {
+			// An ordinary input still eligible for insertion at the same account nonce
+			// can free a legacy frame's sender slot. Later frames then need simulation.
+			if a.reason == txpoolcfg.NotSet && pooled != nil && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce {
 				ordinaryMayReplace[pooled] = true
 			}
 			continue

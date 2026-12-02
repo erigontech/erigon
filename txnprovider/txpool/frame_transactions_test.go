@@ -1114,6 +1114,45 @@ func TestFramePoolBatchReplacements(t *testing.T) {
 	}
 }
 
+func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, pool, sender := keyedFramePoolEnv(t)
+				original := framePoolSlot(t, sender, 1, 2)
+				var seed TxnSlots
+				seed.Append(original, sender[:], false)
+				reasons, err := pool.AddLocalTxns(ctx, seed)
+				require.NoError(t, err)
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+				rejected := newTestSetCodeTxnSlot(original.Nonce, 0, 2, 4, pool.blockGasLimit.Load()+1)
+				blocked := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+				otherSender := common.Address{2}
+				independent := framePoolSlot(t, otherSender, 1, 2, uint256.Int{1})
+				backend := pool.ethBackend.(*frameValidationBackend)
+				pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+					if bytes.Equal(req.Transaction, blocked.Rlp) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return backend.FrameValidation(ctx, req)
+				}}
+
+				var batch TxnSlots
+				batch.Append(rejected, sender[:], local)
+				batch.Append(blocked, sender[:], true)
+				batch.Append(independent, otherSender[:], true)
+				reasons, err = pool.AddLocalTxns(ctx, batch)
+				require.NoError(t, err)
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.GasLimitTooHigh, txpoolcfg.InvalidFrame, txpoolcfg.Success}, reasons)
+				require.Contains(t, pool.byHash, string(original.IDHash[:]))
+				require.Contains(t, pool.byHash, string(independent.IDHash[:]))
+			})
+		})
+	}
+}
+
 func TestFramePoolDuplicateAfterPossibleSenderPenalty(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
