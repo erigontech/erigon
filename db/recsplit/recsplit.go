@@ -289,7 +289,7 @@ func NewRecSplit(args RecSplitArgs, logger log.Logger) (*RecSplit, error) {
 	}
 	rs.bucketCollector = etl.NewCollectorWithAllocator(RecSplitLogPrefix+" "+fname, rs.tmpDir, etl.SmallSortableBuffers, logger)
 	rs.bucketCollector.SortAndFlushInBackground(rs.workers > 1)
-	rs.bucketCollector.LogLvl(log.LvlDebug)
+	rs.bucketCollector.LogLvl(log.LvlTrace)
 	var err error
 	if args.Enums {
 		rs.offsetFile, err = os.CreateTemp(rs.tmpDir, "recsplit-offsets-")
@@ -467,7 +467,7 @@ func (rs *RecSplit) ResetNextSalt() error {
 	}
 	rs.bucketCollector = etl.NewCollectorWithAllocator(RecSplitLogPrefix+" "+rs.fileName, rs.tmpDir, etl.SmallSortableBuffers, rs.logger)
 	rs.bucketCollector.SortAndFlushInBackground(rs.workers > 1)
-	rs.bucketCollector.LogLvl(log.LvlDebug)
+	rs.bucketCollector.LogLvl(log.LvlTrace)
 	if rs.offsetFile != nil {
 		_ = rs.offsetFile.Truncate(0)
 		_, _ = rs.offsetFile.Seek(0, 0)
@@ -1036,9 +1036,6 @@ func (rs *RecSplit) Build(ctx context.Context) error {
 		}
 	}
 
-	if rs.lvl < log.LvlTrace {
-		log.Log(rs.lvl, "[index] write", "file", rs.fileName)
-	}
 	if rs.enums && rs.keysAdded > 0 {
 		if err := rs.buildOffsetEf(); err != nil {
 			return err

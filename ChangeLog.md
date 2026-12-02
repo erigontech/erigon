@@ -1,3 +1,5 @@
+# Erigon v3.10.0 — TBD
+
 # Erigon v3.9.0 — TBD
 
 ### Breaking Changes
@@ -50,6 +52,7 @@
 - engine: `engine_newPayload` now answers `ACCEPTED` instead of a JSON-RPC error when execution lags the payload by more than one state step can run (the parallel executor's `--batchSize` cut or `--sync.loop.block.limit`), and `latestValidHash` is null unless the status is `VALID` or `INVALID` (#25382) — by @awskii
 - caplin: historical backfill now bans peers that serve invalid Gloas envelopes and retries other peers, even with fewer than 32 peers connected (#25528).
 - caplin: the blob backfill no longer requests blobs for a Gloas block whose payload the next canonical block skipped; such a block has no blobs on the network (#26408) — by @lystopad
+- caplin: before Gloas, a payload that was not prepared ahead of the slot is now collected by a third of the attestation window (1.33 s with 12-second slots, 0.56 s with 5-second slots) instead of by the prepared deadline (3 s and 1.25 s); the first poll is 100 ms earlier (1.23 s and 0.46 s). A production that starts late is first polled 400 ms after the forkchoice update that starts the builder and collected by 500 ms after it, but not later than the prepared deadline. The block leaves the node about 1.7 s earlier and has more time to reach attesters before the attestation deadline. The cost is a shorter build: the execution layer has about 1.2 s instead of about 2.9 s to fill the payload, so it can carry fewer transactions and a lower value, and a relay bid can win more often. A payload prepared less than about 1.67 s before the slot is first polled at the same point. This affects productions without matching preparation, and all productions with `--caplin.payload-preparation.disable` (#27112) — by @lystopad
 - rpc: HTTP-RPC responses to clients connecting from a loopback address (`127.0.0.1`, `::1`) are no longer compressed, because on loopback compression only adds CPU time and latency (4-30x slower round trips for 16 KB-8 MB responses). The check uses the client address, so it also applies when `--http.addr` is `0.0.0.0`. Requests with an `X-Forwarded-For` or `Forwarded` header are treated as remote, so a reverse proxy on the same host that sets one of them keeps compression. The new `--http.compression.loopback` flag restores compression for all loopback clients; set it when such a proxy sets neither header and does not compress responses itself. This can be a breaking change for such setups (#25626) — by @lupin012
 - build: the Linux release binaries and docker images are built with GCC 14.2 on Debian 13 instead of GCC 12.2 on Debian 12. They still need glibc 2.34 and the libstdc++ and libgcc_s of GCC 11 or newer, as shipped by RHEL 9, Amazon Linux 2023, Ubuntu 22.04 and Debian 12, and a release build now fails when a binary needs newer versions (#25742) — by @chfast
 
@@ -68,6 +71,7 @@
 - caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
 - caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
 - caplin: the per-peer limiter on the `beacon_block` gossip topic is removed. It could ignore a block after gossipsub marked it as seen, so copies from other peers were dropped as duplicates (#27020) — by @DicksonWu654, @lystopad
+- caplin: a peer whose req/resp response goes over the size limit of the request while it is read is banned, also below the peer limit, when that limit bounds every valid response to the request. Before, it was dropped only at the peer limit and could send such responses again (#27089) — by @lystopad
 
 ---
 

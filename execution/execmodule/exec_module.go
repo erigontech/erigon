@@ -569,7 +569,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
 	e.forkValidator.ClearWithUnwind()
-	e.logger.Debug("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
+	e.logger.Trace("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
 	header, body := block.HeaderNoCopy(), block.Body()
 	var (
 		currentBlockNumber *uint64
