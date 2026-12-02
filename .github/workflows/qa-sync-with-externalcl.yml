@@ -69,6 +69,9 @@ jobs:
           echo "Generating JWT secret for communication between Erigon and ${{ matrix.client }}"
           openssl rand -hex 32 > $CL_DATA_DIR/jwt.hex
 
+      - name: Set up GCC 14
+        uses: ./.github/actions/setup-gcc
+
       - name: Build Erigon
         run: |
           make erigon

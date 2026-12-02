@@ -50,6 +50,9 @@ jobs:
           cd $GITHUB_WORKSPACE/rpc-tests
           pip3 install -r requirements.txt
 
+      - name: Set up GCC 14
+        uses: ./.github/actions/setup-gcc
+
       - name: Create test script
         run: |
           cat << 'EOF' > $GITHUB_WORKSPACE/.github/scripts/test_script.sh

@@ -218,6 +218,10 @@ jobs:
         run: |
           make clean
 
+      - name: Set up GCC 14
+        if: matrix.client == 'erigon'
+        uses: ./.github/actions/setup-gcc
+
       - name: Build Erigon
         if: matrix.client == 'erigon'
         run: |

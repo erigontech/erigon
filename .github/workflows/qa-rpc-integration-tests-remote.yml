@@ -67,6 +67,9 @@ jobs:
         run: |
           make clean
 
+      - name: Set up GCC 14
+        uses: ./.github/actions/setup-gcc
+
       - name: Build Erigon RPCDaemon and integration
         run: |
           make rpcdaemon erigon integration
