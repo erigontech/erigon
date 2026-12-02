@@ -2694,6 +2694,9 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 // bits only accumulate across incarnations, so the mask over-approximates the latest read
 // set; the DependsOn re-check filters stale entries at the cost of a redundant check.
 func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
+	if spdOCC && be.versionMap.HasBAL {
+		return
+	}
 	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, _ accounts.StorageKey, _ state.ReadHeader) bool {
 		l := be.readerByAddr[a]
 		i, found := slices.BinarySearchFunc(l, taskIdx, cmpReaderTx)
@@ -2718,6 +2721,13 @@ func pathBit(p state.AccountPath) uint16 { return 1 << p }
 
 func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 
+// [spine-diet probe] SPD_OCC: BAL blocks skip read validation, the reverse reader index, dirty marks and
+// dependent re-checks. SPD_MERGE: the BAL-block tip merges into the recorded write set in place.
+var (
+	spdOCC   = dbg.EnvBool("SPD_OCC", false)
+	spdMerge = dbg.EnvBool("SPD_MERGE", false)
+)
+
 // dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
 func dispatchWindow(workers int) int {
 	return min(128, max(32, 8*workers))
@@ -2735,7 +2745,7 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 // on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
 // reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
-	if ws == nil {
+	if ws == nil || (spdOCC && be.versionMap.HasBAL) {
 		return
 	}
 	written := map[accounts.Address]uint16{}
@@ -2991,7 +3001,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
 				be.versionMap.FlushWrites(tipWrites, false)
-				if ownedWrites != nil {
+				if ws := be.blockIO.WriteSet(txVersion.TxIndex); ownedWrites == nil && spdMerge && be.versionMap.HasBAL && ws != nil && !ws.IsEmpty() {
+					ws.MergeFrom(tipWrites)
+				} else if ownedWrites != nil {
 					ownedWrites.MergeFrom(tipWrites)
 				} else {
 					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
@@ -3130,6 +3142,9 @@ func (be *blockExecutor) checkWaitTarget(tx, target int) {
 // NEW write-set — NEW for added/revalued keys, OLD for dropped ones. oldWrites is
 // nil for a validation failure (no prior incarnation).
 func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites *state.WriteSet) {
+	if spdOCC && be.versionMap.HasBAL {
+		return
+	}
 	// be.tasks / status lists are keyed by task index; be.blockIO by block-level
 	// TxIndex. They differ by the block's leading system tx, so blockIO reads map
 	// through be.tasks[i].Task.Version().TxIndex.
@@ -3210,6 +3225,9 @@ func (be *blockExecutor) validateNow(txIdx int) bool {
 }
 
 func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
+	if spdOCC && be.versionMap.HasBAL {
+		return true, -1
+	}
 	stale, blocker, scanned := be.staleReadSet(txIdx, be.blockIO.ReadSet(txIdx))
 	if !scanned || blocker < 0 {
 		blocker = be.taskIndexOf(txIdx) - 1
