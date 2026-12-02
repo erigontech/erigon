@@ -30,7 +30,9 @@ import (
 func TestValidatorParamsZeroValue(t *testing.T) {
 	params := new(ValidatorParams)
 
-	require.Empty(t, params.GetValidators())
+	require.NotPanics(t, func() {
+		require.Empty(t, params.GetValidators())
+	})
 
 	params.AddAttachedValidator(7)
 
