@@ -112,8 +112,11 @@ func TestUnwindStateNotificationCompleteness(t *testing.T) {
 			const unwindTo = uint64(1)
 			head := unwindTo + tc.depth
 			key := dbutils.GenerateStoragePlainKey(types.FrameRecentRootVerifier, common.Hash{1})
+			var parent common.Hash
 			for block := uint64(0); block <= head; block++ {
 				header := makeHeader(block, common.Hash{})
+				header.ParentHash = parent
+				parent = header.Hash()
 				require.NoError(t, rawdb.WriteHeader(tx, header))
 				require.NoError(t, rawdb.WriteCanonicalHash(tx, header.Hash(), block))
 				require.NoError(t, rawdbv3.TxNums.Append(tx, block, 2*block+1))

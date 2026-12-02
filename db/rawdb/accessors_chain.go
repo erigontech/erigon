@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -759,6 +760,38 @@ func DeleteBody(db kv.Putter, hash common.Hash, number uint64) {
 	}
 }
 
+// DeleteBadBlock removes the header, total difficulty, hash-to-number entry, body, transactions,
+// senders and access list of a block that failed validation.
+func DeleteBadBlock(db kv.RwTx, hash common.Hash, number uint64) error {
+	key := dbutils.BlockBodyKey(number, hash)
+	b, ok, err := ReadBodyOnlyTxnByKey(db, key)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := deleteTxs(db, b); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{kv.Senders, kv.BlockBody, kv.BlockAccessList, kv.Headers, kv.HeaderTD} {
+		if err := db.Delete(table, key); err != nil {
+			return err
+		}
+	}
+	return db.Delete(kv.HeaderNumber, hash[:])
+}
+
+func deleteTxs(db kv.RwTx, b types.BodyOnlyTxn) error {
+	txIDBytes := make([]byte, 8)
+	for txID := b.BaseTxnID.U64(); txID <= b.BaseTxnID.LastSystemTx(b.TxCount); txID++ {
+		binary.BigEndian.PutUint64(txIDBytes, txID)
+		if err := db.Delete(kv.EthTx, txIDBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func AppendCanonicalTxNums(tx kv.RwTx, from uint64) error {
 	nextBaseTxNum := 0
 	if from > 0 {
@@ -935,14 +968,8 @@ func PruneBlocks(tx kv.RwTx, blockTo uint64, blocksDeleteLimit int) (deleted int
 		}
 		if !ok {
 			log.Debug("PruneBlocks: block body not found", "height", n)
-		} else {
-			txIDBytes := make([]byte, 8)
-			for txID := b.BaseTxnID.U64(); txID <= b.BaseTxnID.LastSystemTx(b.TxCount); txID++ {
-				binary.BigEndian.PutUint64(txIDBytes, txID)
-				if err := tx.Delete(kv.EthTx, txIDBytes); err != nil {
-					return deleted, err
-				}
-			}
+		} else if err := deleteTxs(tx, b); err != nil {
+			return deleted, err
 		}
 		// Copying k because otherwise the same memory will be reused
 		// for the next key and Delete below will end up deleting 1 more record than required
@@ -987,12 +1014,8 @@ func TruncateBlocks(ctx context.Context, tx kv.RwTx, blockFrom uint64) error {
 			return err
 		}
 		if ok {
-			txIDBytes := make([]byte, 8)
-			for txID := b.BaseTxnID.U64(); txID <= b.BaseTxnID.LastSystemTx(b.TxCount); txID++ {
-				binary.BigEndian.PutUint64(txIDBytes, txID)
-				if err := tx.Delete(kv.EthTx, txIDBytes); err != nil {
-					return err
-				}
+			if err := deleteTxs(tx, b); err != nil {
+				return err
 			}
 		}
 		// Copying k because otherwise the same memory will be reused
@@ -1319,7 +1342,7 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 	}), nil
 }
 
-func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query) (*types.Receipt, bool, error) {
+func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*types.Receipt, bool, error) {
 	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, query.TxNum+1 /*history storing value BEFORE-change*/)
 	if err != nil {
 		return nil, false, err
@@ -1337,8 +1360,31 @@ func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query) (*types.Receipt, 
 		return nil, false, fmt.Errorf("%w, of block %d, len(v)=%d", err, query.BlockNum, len(v))
 	}
 	res := (*types.Receipt)(receipt)
+	if int(res.TransactionIndex) != txIndex {
+		// Some receipt cache files store the txNum instead of the position as the index of a step's first receipt,
+		// and the other fields of such an entry are right. Any other index is not this transaction's receipt.
+		if uint64(res.TransactionIndex) != query.TxNum {
+			return nil, false, nil
+		}
+		warnTxNumAsReceiptIndex(query)
+		res.TransactionIndex = uint(txIndex)
+	}
 	res.DeriveFieldsV4ForCachedReceipt(query.BlockHash, query.BlockNum, query.TxnHash, !query.DontCalcBloom)
 	return res, true, nil
+}
+
+// txNumAsReceiptIndexSteps holds the steps already reported by warnTxNumAsReceiptIndex, so a range scan warns once
+// per step.
+var txNumAsReceiptIndexSteps sync.Map
+
+// warnTxNumAsReceiptIndex reports, once per step, a cached receipt that stores its txNum as its index, so that the
+// operator can regenerate the receipt cache files that cover it.
+func warnTxNumAsReceiptIndex(query RCacheV2Query) {
+	if _, reported := txNumAsReceiptIndexSteps.LoadOrStore(query.TxNum/config3.DefaultStepSize, struct{}{}); reported {
+		return
+	}
+	log.Warn("[rcache] cached receipt stores its txNum as its index, regenerate the rcache files that cover it",
+		"block", query.BlockNum, "txNum", query.TxNum)
 }
 
 func ReadReceiptsCacheV2(tx kv.TemporalTx, block *types.Block, txNumReader rawdbv3.TxNumsReader) (types.Receipts, error) {

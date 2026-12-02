@@ -3,9 +3,10 @@
 # Single source of truth for:
 #   - .github/workflows/test-eest-spec.yml (load-matrix step → matrix.include)
 #   - tools/run-eest-spec-test.sh         (runtime workers / failure budget lookup)
+#   - tools/check-eest-shard-coverage.sh  (CI shard coverage)
 #   - Makefile                            (EEST_SPEC_SHARDS / EEST_SPEC_RACE_SHARDS)
 #
-# All three readers convert YAML→JSON via `yq -o=json` and then query with `jq`,
+# All readers convert YAML→JSON via `yq -o=json` and then query with `jq`,
 # so existing jq expressions are unchanged. mikefarah/yq is pre-installed on
 # GitHub-hosted ubuntu-* runners; locally install via `brew install yq` (macOS)
 # or `snap install yq` (Linux).
@@ -13,12 +14,13 @@
 # Per-entry keys:
 #   shard                 (required) — shard name; see run-eest-spec-test.sh
 #                                      for the routing case statement.
+#   local-only            (optional) — true omits the shard from the CI matrix.
+#                                      Its Make target still runs it.
 #   workers               (required) — parallel worker count.
 #   max-allowed-failures  (required) — failure budget; bump only with a comment
 #                                      explaining why and a tracking issue.
 #   expected-tests        (optional) — exact result count. Used by legacy shards
 #                                      to guard the coverage moved out of Go tests.
-#   commitment-parallel   (required) — pins ERIGON_COMMITMENT_PARALLEL.
 #   commitment-v3         (optional, default false) — pins ERIGON_COMMITMENT_V3.
 #   no-ramdisk            (optional, default false) — true keeps the shard's
 #                                      datadirs on disk instead of a RAM-backed
@@ -34,81 +36,66 @@
 #                                      leaves its goroutine dump in the log, and the
 #                                      shard fails. Set it well above a healthy run:
 #                                      quiet stretches of over 10 min are normal.
-#   run                   (optional) — blocktest --run fork regex for race shards.
-#                                      Read by run-eest-spec-test.sh (to filter the
-#                                      run) and tools/check-eest-shard-coverage.sh
-#                                      (to verify the shards partition every fork).
+#   run                   (optional) — evm --run regex. blocktest matches the case ID.
+#                                      zkevmtest matches <path under blockchain_tests>/<case ID>.
 
 - shard: statetests-stable-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
 - shard: statetests-devnet-parallel
   workers: 12
-  max-allowed-failures: 0
-  commitment-parallel: true
+  max-allowed-failures: 175 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
 - shard: transactiontests-stable-race
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: transactiontests-devnet-race
   workers: 12
-  max-allowed-failures: 17 # Upstream frame intrinsic-gas expectations: https://github.com/erigontech/erigon/issues/25241
-  commitment-parallel: true
+  max-allowed-failures: 2 # Upstream keyed-nonce intrinsic-gas expectations: https://github.com/erigontech/erigon/issues/25241
   no-ramdisk: true
 - shard: statetests-legacy-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   expected-tests: 108503
   exclude:
     - &declined_eip7610_files '/GeneralStateTests/(stCreate2/(RevertInCreateInInitCreate2|create2collisionStorage)|stExtCodeHash/dynamicAccountOverwriteEmpty|stRevertTest/RevertInCreateInInit|stSStoreTest/InitCollision)(Paris|_Paris)?\.json$'
 - shard: rlptests-legacy-race
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   expected-tests: 55
   no-ramdisk: true
 - shard: transactiontests-legacy-race
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   expected-tests: 212
   no-ramdisk: true
 - shard: difficultytests-legacy-race
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   expected-tests: 18598
   no-ramdisk: true
 - shard: blocktests-stable-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
 - shard: blocktests-devnet-parallel
   workers: 12
-  max-allowed-failures: 0
-  commitment-parallel: true
+  max-allowed-failures: 224 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
 - shard: blocktests-legacy-consensus-parallel
   workers: 12
   max-allowed-failures: 0
   expected-tests: 1142
-  commitment-parallel: true
   exclude:
     - '/\.meta/'
 - shard: blocktests-legacy-consensus-race-parallel
   workers: 12
   max-allowed-failures: 0
   expected-tests: 1142
-  commitment-parallel: true
   exclude:
     - '/\.meta/'
 - shard: blocktests-legacy-constantinople-parallel
   workers: 12
   max-allowed-failures: 0
   expected-tests: 32594
-  commitment-parallel: true
   exclude:
     - &declined_eip7610_constantinople_cases '::((RevertInCreateInInitCreate2|dynamicAccountOverwriteEmpty)_d0g0v0_Constantinople(Fix)?|create2collisionStorage_d[0-2]g0v0_Constantinople(Fix)?|RevertInCreateInInit_d0g0v0_(Byzantium|Constantinople(Fix)?)|InitCollision_d[0-3]g0v0_Constantinople(Fix)?)$'
     - '/\.meta/'
@@ -116,7 +103,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 10797
-  commitment-parallel: true
   run: '_Constantinople$'
   exclude:
     - *declined_eip7610_constantinople_cases
@@ -125,7 +111,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 10792
-  commitment-parallel: true
   run: '_ConstantinopleFix$'
   exclude:
     - *declined_eip7610_constantinople_cases
@@ -134,7 +119,6 @@
   workers: 8
   max-allowed-failures: 0
   expected-tests: 4999
-  commitment-parallel: true
   run: '_Byzantium$'
   exclude:
     - *declined_eip7610_constantinople_cases
@@ -143,7 +127,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 6006
-  commitment-parallel: true
   exclude:
     - '/\.meta/'
     - '::.*_Constantinople(Fix)?$'
@@ -152,7 +135,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 111893
-  commitment-parallel: true
   evm-timeout-minutes: 25 # a healthy run takes ~12 min
   exclude:
     - *declined_eip7610_files
@@ -161,7 +143,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 14006
-  commitment-parallel: true
   run: '(_Berlin$|fork_Berlin-)'
   exclude:
     - *declined_eip7610_files
@@ -170,7 +151,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 20679
-  commitment-parallel: true
   run: '(_Shanghai$|fork_Shanghai-)'
   exclude:
     - *declined_eip7610_files
@@ -179,7 +159,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 21839
-  commitment-parallel: true
   run: '(_Cancun$|fork_Cancun-)'
   exclude:
     - *declined_eip7610_files
@@ -188,7 +167,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 20317
-  commitment-parallel: true
   run: '(_London$|fork_London-)'
   exclude:
     - *declined_eip7610_files
@@ -197,7 +175,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 20359
-  commitment-parallel: true
   run: '(_Paris$|fork_Paris-)'
   exclude:
     - *declined_eip7610_files
@@ -206,7 +183,6 @@
   workers: 12
   max-allowed-failures: 0
   expected-tests: 14693
-  commitment-parallel: true
   exclude:
     - *declined_eip7610_files
     - '/\.meta/'
@@ -214,89 +190,87 @@
 - shard: enginextests-stable-parallel
   workers: 8
   max-allowed-failures: 0
-  commitment-parallel: true
 - shard: enginextests-devnet-parallel
   workers: 8
-  max-allowed-failures: 0
-  commitment-parallel: true
+  max-allowed-failures: 224 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
+  no-ramdisk: true # Grouped EngineX databases exceed the default 2 GiB RAM disk
 - shard: enginextests-benchmark-1m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: enginextests-benchmark-5m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: enginextests-benchmark-10m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: enginextests-benchmark-30m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: enginextests-benchmark-60m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: enginextests-benchmark-100m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: enginextests-benchmark-150m-parallel
   workers: 1
   max-allowed-failures: 0
-  commitment-parallel: true
   no-ramdisk: true
 - shard: zkevm-witness
   workers: 8
   max-allowed-failures: 0
-  commitment-parallel: true
-  expected-tests: 26853
+  expected-tests: &zkevm-witness-total 26853
 - shard: zkevm-witness-v3
   workers: 8
   max-allowed-failures: 0
-  commitment-parallel: false
   commitment-v3: true
-  expected-tests: 26853
+  expected-tests: *zkevm-witness-total
 - shard: blocktests-stable-race-pre-cancun-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   run: 'fork_(Frontier|Homestead|TangerineWhistle|SpuriousDragon|Byzantium|ConstantinopleFix|Istanbul|Berlin|London|Paris|Shanghai)'
 - shard: blocktests-stable-race-cancun-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   run: 'fork_Cancun'
 - shard: blocktests-stable-race-prague-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   run: 'fork_Prague'
 - shard: blocktests-stable-race-osaka-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   run: 'fork_(Osaka|BPO[12]-|BPO1ToBPO2)'
 - shard: blocktests-stable-race-amsterdam-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
   run: 'fork_(Amsterdam|BPO2ToAmsterdam)'
 - shard: blocktests-devnet-race-amsterdam-parallel
   workers: 12
   max-allowed-failures: 0
-  commitment-parallel: true
-  run: 'fork_Amsterdam'
+  run: 'fork_Amsterdam(-|BPO|ToBPO)'
+- shard: blocktests-devnet-race-amsterdam-to-bogota-parallel
+  workers: 12
+  max-allowed-failures: 1 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
+  run: 'fork_AmsterdamToBogota'
 - shard: zkevm-witness-race
+  local-only: true
   workers: 8
   max-allowed-failures: 0
-  commitment-parallel: true
-  expected-tests: 26853
+  expected-tests: *zkevm-witness-total
+- shard: zkevm-witness-race-a-h
+  workers: 8
+  max-allowed-failures: 0
+  run: '^[^/]+/[a-h]'
+  expected-tests: 14189
+- shard: zkevm-witness-race-rest
+  workers: 8
+  max-allowed-failures: 0
+  run: '^[^/]+/[^a-h]'
+  expected-tests: 12664

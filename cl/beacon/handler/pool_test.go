@@ -287,6 +287,175 @@ func TestPoolAttesterSlashings(t *testing.T) {
 	require.Equal(t, attesterSlashing, out.Data[0])
 }
 
+func TestPostPoolAttesterSlashingBodyLimit(t *testing.T) {
+	const bodyLimit = attesterSlashingJSONOverhead + attesterSlashingJSONBytesPerIndexPair
+	for _, tc := range []struct {
+		name   string
+		size   int
+		status int
+	}{
+		{name: "at limit", size: bodyLimit, status: http.StatusOK},
+		{name: "over limit", size: bodyLimit + 1, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.MaxValidatorsPerCommittee = 1
+			handler, store := newAttesterSlashingTestHandler(t, &cfg, 0)
+
+			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
+			slashing.Attestation_1.AttestingIndices.Append(1)
+			slashing.Attestation_2.AttestingIndices.Append(1)
+			body, err := json.Marshal(slashing)
+			require.NoError(t, err)
+			body = append(body, bytes.Repeat([]byte(" "), tc.size-len(body))...)
+
+			resp := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
+			handler.PostEthV1BeaconPoolAttesterSlashings(resp, req)
+			require.Equal(t, tc.status, resp.Code, resp.Body.String())
+			if tc.status == http.StatusOK {
+				require.Equal(t, 1, store.Pool.AttesterSlashingsPool.Len())
+			} else {
+				require.Zero(t, store.Pool.AttesterSlashingsPool.Len())
+			}
+		})
+	}
+}
+
+func TestPostPoolAttesterSlashingFullLists(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		name  string
+		epoch uint64
+	}{
+		{name: "pre-Electra", epoch: 0},
+		{name: "Electra", epoch: cfg.ElectraForkEpoch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			version := cfg.GetCurrentStateVersion(tc.epoch)
+			limit := int(state.MaxIndexedAttestationIndices(&cfg, version))
+			handler, store := newAttesterSlashingTestHandler(t, &cfg, tc.epoch)
+
+			slashing := cltypes.NewAttesterSlashing(version)
+			for i := range limit {
+				// 20-digit values, the widest decimal uint64 strings.
+				slashing.Attestation_1.AttestingIndices.Append(math.MaxUint64 - uint64(i))
+				slashing.Attestation_2.AttestingIndices.Append(math.MaxUint64 - uint64(i))
+			}
+			body, err := json.Marshal(slashing)
+			require.NoError(t, err)
+			require.Less(t, len(body), attesterSlashingJSONOverhead+limit*attesterSlashingJSONBytesPerIndexPair)
+
+			resp := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
+			handler.PostEthV1BeaconPoolAttesterSlashings(resp, req)
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			stored := store.Pool.AttesterSlashingsPool.Raw()
+			require.Len(t, stored, 1)
+			require.Equal(t, limit, stored[0].Attestation_1.AttestingIndices.Length())
+			require.Equal(t, limit, stored[0].Attestation_2.AttestingIndices.Length())
+		})
+	}
+}
+
+func TestPostPoolAttesterSlashingIndexLimit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxValidatorsPerCommittee = 1
+	cfg.MaxCommitteesPerSlot = 2
+	for _, tc := range []struct {
+		name           string
+		epoch          uint64
+		limit          int
+		count          int
+		first          bool
+		duplicateField string
+		status         int
+	}{
+		{name: "pre-Electra at limit", epoch: 0, limit: 1, count: 1, status: http.StatusOK},
+		{name: "pre-Electra over limit", epoch: 0, limit: 1, count: 2, status: http.StatusBadRequest},
+		{name: "Electra at limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 2, status: http.StatusOK},
+		{name: "Electra over limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 3, status: http.StatusBadRequest},
+		{name: "Electra first attestation over limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 3, first: true, status: http.StatusBadRequest},
+		{name: "Electra repeated first attestation at limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 2, first: true, duplicateField: "attestation_1", status: http.StatusOK},
+		{name: "Electra repeated second attestation at limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 2, duplicateField: "attestation_2", status: http.StatusOK},
+		{name: "Electra repeated first attestation over limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 3, first: true, duplicateField: "attestation_1", status: http.StatusBadRequest},
+		{name: "Electra repeated second attestation over limit", epoch: cfg.ElectraForkEpoch, limit: 2, count: 3, duplicateField: "attestation_2", status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, store := newAttesterSlashingTestHandler(t, &cfg, tc.epoch)
+			slashing := cltypes.NewAttesterSlashing(cfg.GetCurrentStateVersion(tc.epoch))
+			slashing.Attestation_1.AttestingIndices.Append(1)
+			for i := range tc.count {
+				slashing.Attestation_2.AttestingIndices.Append(uint64(i + 1))
+			}
+			if tc.first {
+				slashing.Attestation_1, slashing.Attestation_2 = slashing.Attestation_2, slashing.Attestation_1
+			}
+			body, err := json.Marshal(slashing)
+			require.NoError(t, err)
+			if tc.duplicateField != "" {
+				body = fmt.Appendf(nil, `{"%s":null,%s`, tc.duplicateField, body[1:])
+			}
+
+			resp := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
+			handler.PostEthV1BeaconPoolAttesterSlashings(resp, req)
+			require.Equal(t, tc.status, resp.Code, resp.Body.String())
+			if tc.status == http.StatusOK {
+				stored := store.Pool.AttesterSlashingsPool.Raw()
+				require.Len(t, stored, 1)
+				require.Equal(t, tc.limit, stored[0].Attestation_1.AttestingIndices.Cap())
+				require.Equal(t, tc.limit, stored[0].Attestation_2.AttestingIndices.Cap())
+			} else {
+				require.Contains(t, resp.Body.String(), "attesting indices exceed limit")
+				if tc.first {
+					require.Contains(t, resp.Body.String(), "attestation_1:")
+				} else {
+					require.Contains(t, resp.Body.String(), "attestation_2:")
+				}
+				require.Zero(t, store.Pool.AttesterSlashingsPool.Len())
+			}
+		})
+	}
+}
+
+func TestPostPoolAttesterSlashingRequiresBothAttestations(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	attestation := cltypes.NewIndexedAttestation(clparams.Phase0Version)
+	attestation.AttestingIndices.Append(1)
+
+	for _, tc := range []struct {
+		name string
+		body map[string]*cltypes.IndexedAttestation
+	}{
+		{name: "missing first", body: map[string]*cltypes.IndexedAttestation{"attestation_2": attestation}},
+		{name: "missing second", body: map[string]*cltypes.IndexedAttestation{"attestation_1": attestation}},
+		{name: "null first", body: map[string]*cltypes.IndexedAttestation{"attestation_1": nil, "attestation_2": attestation}},
+		{name: "null second", body: map[string]*cltypes.IndexedAttestation{"attestation_1": attestation, "attestation_2": nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, store := newAttesterSlashingTestHandler(t, &cfg, 0)
+			body, err := json.Marshal(tc.body)
+			require.NoError(t, err)
+
+			resp := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
+			handler.PostEthV1BeaconPoolAttesterSlashings(resp, req)
+			require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+			require.Zero(t, store.Pool.AttesterSlashingsPool.Len())
+		})
+	}
+}
+
+func newAttesterSlashingTestHandler(t *testing.T, cfg *clparams.BeaconChainConfig, epoch uint64) (*ApiHandler, *mock_services2.ForkChoiceStorageMock) {
+	t.Helper()
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(epoch)
+	store := mock_services2.NewForkChoiceStorageMock(t)
+	store.Pool = pool.NewOperationsPool(cfg)
+	return &ApiHandler{beaconChainCfg: cfg, ethClock: clock, forkchoiceStore: store}, store
+}
+
 func TestPoolProposerSlashings(t *testing.T) {
 	proposerSlashing := &cltypes.ProposerSlashing{
 		Header1: &cltypes.SignedBeaconBlockHeader{
@@ -972,7 +1141,7 @@ func TestPoolAggregatesAndProofsReportsRequestIndex(t *testing.T) {
 			},
 			Signature: common.Bytes96{2},
 		},
-		nil,
+		{},
 	}
 	_, _, _, _, _, handler, _, syncedDataMgr, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
 	mockBeaconState := &state.CachingBeaconState{BeaconState: raw.New(&clparams.BeaconChainConfig{})}
@@ -1980,6 +2149,42 @@ func testPoolContributionIsReported(t *testing.T, ignored error) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
+func TestPoolContributionsAndProofsChecksEachContribution(t *testing.T) {
+	zeroBits := func(length int) string {
+		return fmt.Sprintf(`[{"message":{"contribution":{"aggregation_bits":"0x%x"}}}]`, make([]byte, length))
+	}
+	for _, test := range []struct {
+		name      string
+		body      string
+		processed int
+		status    int
+	}{
+		{name: "null", body: `[null]`, status: http.StatusBadRequest},
+		{name: "no message", body: `[{}]`, status: http.StatusBadRequest},
+		{name: "no contribution", body: `[{"message":{}}]`, status: http.StatusBadRequest},
+		{name: "empty", body: zeroBits(cltypes.DefaultSyncCommitteeAggregationBitsSize), status: http.StatusOK},
+		{name: "empty of the wrong length", body: zeroBits(1), processed: 1, status: http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			ctrl := gomock.NewController(t)
+			service := services_mock.NewMockSyncContributionService(ctrl)
+			service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("wrong length")).Times(test.processed)
+			handler.syncContributionAndProofsService = service
+			mockGossip := gossip_mock.NewMockGossip(ctrl)
+			mockGossip.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			handler.gossipManager = mockGossip
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/contribution_and_proofs", strings.NewReader(test.body))
+			request.Header.Set("Content-Type", "application/json")
+			require.NotPanics(t, func() { handler.PostEthV1ValidatorContributionsAndProofs(recorder, request) })
+			require.Equal(t, test.status, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 // The next committee signs for the last slot of a period, so a message for that slot goes to the
 // validator's subnet in the next committee even while the head is one slot behind.
 func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet(t *testing.T) {
@@ -2035,4 +2240,70 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, []string{clgossip.TopicNameSyncCommittee(1)}, topics)
+}
+
+func TestPostRejectsNullListElement(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, version string
+	}{
+		{name: "attestations v1", path: "/eth/v1/beacon/pool/attestations"},
+		{name: "attestations v2", path: "/eth/v2/beacon/pool/attestations", version: clparams.ElectraVersion.String()},
+		{name: "bls to execution changes", path: "/eth/v1/beacon/pool/bls_to_execution_changes"},
+		{name: "sync committees", path: "/eth/v1/beacon/pool/sync_committees"},
+		{name: "contributions and proofs", path: "/eth/v1/validator/contribution_and_proofs"},
+		{name: "beacon committee subscriptions", path: "/eth/v1/validator/beacon_committee_subscriptions"},
+		{name: "aggregates and proofs", path: "/eth/v1/validator/aggregate_and_proofs"},
+		{name: "payload attestations", path: "/eth/v1/beacon/pool/payload_attestations", version: clparams.GloasVersion.String()},
+		{name: "pool proposer preferences", path: "/eth/v1/beacon/pool/proposer_preferences"},
+		{name: "validator proposer preferences", path: "/eth/v1/validator/proposer_preferences", version: clparams.GloasVersion.String()},
+		{name: "prepare beacon proposer", path: "/eth/v1/validator/prepare_beacon_proposer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader("[null]"))
+			request.Header.Set("Content-Type", "application/json")
+			if tc.version != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.version)
+			}
+
+			require.NotPanics(t, func() { handler.mux.ServeHTTP(recorder, request) })
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Contains(t, recorder.Body.String(), "element at index 0 is null")
+		})
+	}
+}
+
+func TestPostRejectsListElementWithMissingFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, version, body, message string
+	}{
+		{name: "attestations v2 without data", path: "/eth/v2/beacon/pool/attestations", version: clparams.ElectraVersion.String(), body: `[{}]`, message: "attestation is missing data"},
+		{name: "attestations v2 with null data", path: "/eth/v2/beacon/pool/attestations", version: clparams.ElectraVersion.String(), body: `[{"data":null}]`, message: "attestation is missing data"},
+		{name: "proposer preparation without fields", path: "/eth/v1/validator/prepare_beacon_proposer", body: `[{}]`, message: "missing validator_index"},
+		{name: "proposer preparation without fee recipient", path: "/eth/v1/validator/prepare_beacon_proposer", body: `[{"validator_index":"1"}]`, message: "missing fee_recipient"},
+		{name: "proposer preparation with null fee recipient", path: "/eth/v1/validator/prepare_beacon_proposer", body: `[{"validator_index":"1","fee_recipient":null}]`, message: "missing fee_recipient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, validatorParams := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			if tc.version != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.version)
+			}
+
+			require.NotPanics(t, func() { handler.mux.ServeHTTP(recorder, request) })
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), tc.message)
+			_, found := validatorParams.GetFeeRecipient(0)
+			require.False(t, found)
+			_, found = validatorParams.GetFeeRecipient(1)
+			require.False(t, found)
+		})
+	}
 }
