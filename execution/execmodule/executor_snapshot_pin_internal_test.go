@@ -213,7 +213,7 @@ func TestStartupSyncLeavesStateCacheBoundForReadOnlyTxs(t *testing.T) {
 	stateCache := cache.NewStateCache(1<<20, 1<<20, 1<<20, 1<<20)
 	defer stateCache.Close()
 	e := &ExecModule{pipelineExecutor: pe, db: pe.db, stateCache: stateCache, logger: log.New()}
-	require.NoError(t, e.processFrozenBlocks(ctx, hook))
+	require.NoError(t, e.processFrozenBlocks(ctx, hook, stagedsync.CustomTraceCfg{}))
 
 	roTx, err := pe.db.BeginTemporalRo(ctx)
 	require.NoError(t, err)

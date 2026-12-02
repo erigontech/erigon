@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stageloop"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -1015,10 +1016,18 @@ func isInitialSyncPublicationError(err error) bool {
 	return errors.As(err, &publicationErr)
 }
 
-// processFrozenBlocks binds the state cache after the startup sync: its commit
-// advances the state version without publishing to the cache.
-func (e *ExecModule) processFrozenBlocks(ctx context.Context, hook *stageloop.Hook) error {
+// Bind the state cache after startup sync and receipt replay. Both can advance
+// the committed state version without publishing to the cache.
+func (e *ExecModule) processFrozenBlocks(ctx context.Context, hook *stageloop.Hook, receipts stagedsync.CustomTraceCfg) error {
 	err := e.pipelineExecutor.ProcessFrozenBlocks(ctx, hook, e.onlySnapDownloadOnStart)
+	if err == nil && !e.onlySnapDownloadOnStart {
+		if replayErr := receipts.RecoverReceiptHistory(ctx, e.logger); replayErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			e.logger.Warn("Receipt snapshots are waiting for backfill", "err", replayErr)
+		}
+	}
 	if e.stateCache != nil {
 		initErr := execctx.InitStateCacheVersion(ctx, e.db, e.stateCache)
 		if initErr != nil && !commonerrors.IsOnlyCanceled(initErr) {
@@ -1028,7 +1037,7 @@ func (e *ExecModule) processFrozenBlocks(ctx context.Context, hook *stageloop.Ho
 	return err
 }
 
-func (e *ExecModule) Start(ctx context.Context, hook *stageloop.Hook) {
+func (e *ExecModule) Start(ctx context.Context, hook *stageloop.Hook, receipts stagedsync.CustomTraceCfg) {
 	if err := e.semaphore.Acquire(ctx, 1); err != nil {
 		if !commonerrors.IsOnlyCanceled(err) {
 			e.logger.Error("Could not start execution service", "err", err)
@@ -1037,7 +1046,7 @@ func (e *ExecModule) Start(ctx context.Context, hook *stageloop.Hook) {
 	}
 	defer e.semaphore.Release(1)
 
-	if err := e.processFrozenBlocks(ctx, hook); err != nil {
+	if err := e.processFrozenBlocks(ctx, hook, receipts); err != nil {
 		if !isRoutineInitialSyncStop(err) {
 			if isInitialSyncPublicationError(err) {
 				e.logger.Error("Could not publish initial sync updates", "err", err)

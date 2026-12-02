@@ -19,7 +19,11 @@ package stagedsync_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
@@ -39,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -55,6 +61,7 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 	stageCfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
 	err := stagedsync.StageCustomTraceReset(ctx, m.DB, stageCfg.Produce)
 	require.NoError(err)
+	require.NoError(stageCfg.RecoverReceiptHistory(ctx, m.Log))
 	require.NoError(m.DB.View(ctx, func(tx kv.Tx) error {
 		next, target, found, err := dbstate.ReceiptBackfillProgress(tx, kv.ReceiptDomain)
 		require.True(found)
@@ -150,6 +157,19 @@ func (db afterReceiptBackfillCommit) BuildFiles2(ctx context.Context, from, to k
 	return db.TemporalRwDB.BuildFiles2(ctx, from, to, collateTo, merge)
 }
 
+type receiptReplayBlocks struct {
+	dbservices.FullBlockReader
+	replace func(*types.Block) *types.Block
+}
+
+func (r receiptReplayBlocks) BlockByNumber(ctx context.Context, tx kv.Tx, n uint64) (*types.Block, error) {
+	b, err := r.FullBlockReader.BlockByNumber(ctx, tx, n)
+	if err != nil || b == nil {
+		return b, err
+	}
+	return r.replace(b), nil
+}
+
 func TestCustomTraceResumesReceiptHistory(t *testing.T) {
 	saved := statecfg.Schema.RCacheDomain
 	statecfg.EnableHistoricalRCache()
@@ -234,6 +254,93 @@ func TestCustomTraceResumesReceiptHistory(t *testing.T) {
 			require.Equal(t, want[n], got[n], "before transaction %d", n)
 		}
 	}
+	legacyNode := func(t *testing.T) (*execmoduletester.ExecModuleTester, stagedsync.CustomTraceCfg, uint64) {
+		t.Helper()
+		m, cfg := newNode(t, stepSize)
+		settings := fmt.Sprintf("step_size = %d\nsteps_in_frozen_file = 256\n", stepSize)
+		require.NoError(t, os.WriteFile(filepath.Join(m.Dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE), []byte(settings), 0o644))
+		require.NoError(t, m.InsertChain(chain.Slice(0, prefixBlocks)))
+		var liveStart uint64
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			last, err := m.BlockReader.TxnumReader().Max(ctx, tx, uint64(prefixBlocks))
+			liveStart = last + 1
+			return err
+		}))
+		frozenEnd := liveStart - liveStart%stepSize
+		require.Greater(t, liveStart, frozenEnd)
+		freeze(t, m, frozenEnd)
+
+		// Older nodes published these files without recording receipt producer ranges.
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			return tx.ClearTable(kv.TblPruningValsProg)
+		}))
+		return m, cfg, liveStart
+	}
+	assertCheckpoint := func(t *testing.T, m *execmoduletester.ExecModuleTester, end uint64) {
+		t.Helper()
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			for _, d := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+				next, target, ok, err := dbstate.ReceiptBackfillProgress(tx, d)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, end, next, "%s checkpoint", d)
+				require.Equal(t, next, target)
+			}
+			return nil
+		}))
+	}
+	t.Run("upgrade_before_live_execution", func(t *testing.T) {
+		m, cfg, liveStart := legacyNode(t)
+		live := readHistory(t, m)
+		// An interrupted legacy backfill left the published files intact but
+		// cleared receipt rows above them without saving a checkpoint.
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.TblPruningValsProg) }))
+		require.NotEqual(t, live, readHistory(t, m))
+		m.ExecModule.Start(ctx, nil, cfg)
+		assertHistory(t, m, live)
+		assertCheckpoint(t, m, liveStart)
+		require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length())))
+		freeze(t, m, (liveStart/stepSize+1)*stepSize)
+	})
+	t.Run("upgrade_mid_step", func(t *testing.T) {
+		m, cfg, liveStart := legacyNode(t)
+		require.NoError(t, m.InsertChain(chain.Slice(prefixBlocks, chain.Length())))
+		live := readHistory(t, m)
+		for _, tc := range []struct {
+			wantErr string
+			replace func(*types.Block) *types.Block
+		}{
+			{"nil block", func(*types.Block) *types.Block { return nil }},
+			{"receipt root", func(b *types.Block) *types.Block {
+				header := b.Header()
+				header.ReceiptHash[0] ^= 1
+				return b.WithSeal(header)
+			}},
+		} {
+			badInput := cfg
+			args := *cfg.ExecArgs
+			args.BlockReader = receiptReplayBlocks{args.BlockReader, tc.replace}
+			badInput.ExecArgs = &args
+			replayCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			err := badInput.RecoverReceiptHistory(replayCtx, m.Log)
+			ctxErr := replayCtx.Err()
+			cancel()
+			require.NoError(t, ctxErr)
+			require.ErrorContains(t, err, tc.wantErr)
+			assertHistory(t, m, live)
+		}
+
+		m.ExecModule.Start(ctx, nil, cfg)
+		end := (liveStart/stepSize + 1) * stepSize
+		freeze(t, m, end)
+		assertHistory(t, m, live)
+		assertCheckpoint(t, m, end)
+		require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			require.Equal(t, end, tx.Debug().TxNumsInFiles(kv.AccountsDomain))
+			return nil
+		}))
+	})
 	want := reference(t, 0)
 	for _, tc := range []struct {
 		name                  string
@@ -292,9 +399,16 @@ func TestCustomTraceResumesReceiptHistory(t *testing.T) {
 		require.Greater(t, len(history), pauseAt+1)
 		require.Equal(t, want[:pauseAt+1], history[:pauseAt+1], "history through the checkpoint")
 		require.Equal(t, live[pauseAt+1:], history[pauseAt+1:], "live history after the checkpoint")
+		originalTarget := len(history) - 1
+		require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			from, end, err := dbstate.ReceiptReplayRange(tx, kv.ReceiptDomain, uint64(originalTarget))
+			require.NoError(t, err)
+			require.EqualValues(t, pauseAt, from)
+			require.EqualValues(t, originalTarget, end, "the saved target still applies after replay reaches live coverage")
+			return nil
+		}))
 		// Advance the head during the retry. Only the step containing the
 		// original target can require extra transactions to replace it safely.
-		originalTarget := len(history) - 1
 		stopAt := (originalTarget + stepSize - 1) / stepSize * stepSize
 		require.NoError(t, runWith(pauseAt/stepSize+1, func() error {
 			require.NoError(t, m.InsertChain(chain.Slice(chain.Length()-1, chain.Length())))

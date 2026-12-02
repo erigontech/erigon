@@ -127,16 +127,23 @@ integration commitment rebuild
 
 ## Resume receipt backfill after an upgrade
 
-If snapshot building is waiting for receipts, run the backfill using the datadir's historical state.
+On startup, Erigon replays the gap between each receipt domain's published files or saved
+checkpoint and its first recorded live range. On the first startup after an upgrade, that
+range may be missing, so replay stops at the executed head. A large gap can delay the first
+fork choice after an upgrade. Each batch commits its receipts and checkpoint together.
+After an interruption, startup resumes from the last completed batch.
+
+If the required blocks or historical state are unavailable, execution can continue.
+The affected snapshot step stays writable. Once the historical data is available,
+restart Erigon or run the following command.
 
 ```sh
 integration stage_custom_trace --datadir=/path/to/datadir --domain=receipt
 ```
 
 Use `--domain=receipt,rcache` if the datadir also stores the receipt cache.
-On databases that predate receipt checkpoints and snapshot reservations, replay starts
-at the end of each domain's published files, or at transaction 0 if it has none.
-Each batch saves its checkpoint with the receipts. Run the same command to resume after an interruption.
+For a domain with no files or checkpoint, replay starts at transaction 0. After an
+explicit `stage_custom_trace --reset`, run the backfill command to rebuild the cleared data.
 
 ## How to re-generate optional Domain/Index
 

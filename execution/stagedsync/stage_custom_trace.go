@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -52,6 +53,9 @@ type CustomTraceCfg struct {
 	maxReorgDepth uint64
 
 	Produce Produce
+	// Offline backfill writes metadata at block boundaries. Live execution
+	// writes it only for real receipts, and startup preserves that layout.
+	writeSystemReceiptMetadata bool
 }
 type Produce struct {
 	ReceiptDomain bool
@@ -145,7 +149,64 @@ func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) 
 	}
 }
 
+// RecoverReceiptHistory bridges legacy receipt data to live execution before the
+// node accepts new blocks. Domains missing the same range share the block replay.
+func (cfg CustomTraceCfg) RecoverReceiptHistory(ctx context.Context, logger log.Logger) error {
+	domains := cfg.Produce.receiptDomains()
+	if len(domains) == 0 {
+		return nil
+	}
+	type gap struct{ from, end uint64 }
+	jobs := make(map[gap][]string)
+	if err := cfg.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		head, err := stages.GetStageProgress(tx, stages.Execution)
+		if err != nil || head == 0 {
+			return err
+		}
+		last, ok, err := cfg.ExecArgs.BlockReader.TxnumReader().MaxExact(ctx, tx, nil, head)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no transaction numbers for executed block %d", head)
+		}
+		for _, domain := range domains {
+			from, end, err := dbstate.ReceiptReplayRange(tx, domain, last+1)
+			if err != nil {
+				return err
+			}
+			if from < end {
+				r := gap{from, end}
+				jobs[r] = append(jobs[r], domain.String())
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var replayErr error
+	for r, names := range jobs {
+		cfg.Produce = NewProduce(names)
+		logger.Info("Replaying receipt history after upgrade", "domains", names, "fromTxNum", r.from, "endTxNum", r.end)
+		for {
+			batch, err := customTraceBatchProduce(ctx, cfg, 0, r.end, logger)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				replayErr = errors.Join(replayErr, fmt.Errorf("%v: %w", names, err))
+				break
+			}
+			if batch.end == batch.target {
+				break
+			}
+		}
+	}
+	return replayErr
+}
+
 func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
+	cfg.writeSystemReceiptMetadata = true
 	if cfg.Produce.RCacheDomain {
 		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
 			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
@@ -328,7 +389,7 @@ func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCurso
 		return b, err
 	}
 	defer doms.Close()
-	if err := customTraceBatch(ctx, cfg.Produce, cfg.ExecArgs, tx, doms, b, logger); err != nil {
+	if err := cfg.customTraceBatch(ctx, tx, doms, b, logger); err != nil {
 		return b, err
 	}
 	return b, doms.Commit(ctx, tx, func(kv.RwTx) error {
@@ -372,7 +433,30 @@ func AssertReceipts(ctx context.Context, cfg *exec.ExecArgs, db kv.TemporalRoDB,
 	return integrity.ReceiptsNoDupsRange(ctx, fromBlock, toBlock, db, cfg.BlockReader, true)
 }
 
-func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, batch customTraceRange, logger log.Logger) error {
+// Replay runs whole blocks even when the receipt range ends mid-block. Check the
+// receipts against the header before committing any part of that block.
+func verifyReplayedReceipts(tx kv.TemporalTx, task *exec.TxTask, receipts types.Receipts) error {
+	if task.BlockNumber() == 0 {
+		return nil
+	}
+	if !task.Config.IsByzantium(task.BlockNumber()) {
+		// Historical execution doesn't reconstruct the pre-Byzantium post-state
+		// root in each receipt. Its state reads must come from retained history.
+		if len(task.Txs) == 0 {
+			return nil
+		}
+		return state.RequireStateHistory(tx.Debug(), task.TxNum-uint64(len(task.Txs))-1, task.TxNum+1)
+	}
+	for _, receipt := range receipts {
+		receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
+	}
+	if root := types.DeriveSha(receipts); root != task.Header.ReceiptHash {
+		return fmt.Errorf("receipt root mismatch at block %d: replayed %x, header %x", task.BlockNumber(), root, task.Header.ReceiptHash)
+	}
+	return nil
+}
+
+func (cfg CustomTraceCfg) customTraceBatch(ctx context.Context, tx kv.TemporalRwTx, doms *execctx.SharedDomains, batch customTraceRange, logger log.Logger) error {
 	const logPeriod = 5 * time.Second
 	logEvery := time.NewTicker(logPeriod)
 	defer logEvery.Stop()
@@ -383,6 +467,9 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 
 	var putter kv.TemporalPutDel
 	var prevTxNumLog uint64
+	produce := cfg.Produce
+	receiptStart := batch.receipts.FirstTxNum()
+	storeFirstLogIndex := produce.ReceiptDomain && rawtemporaldb.ReceiptStoresFirstLogIdx(tx)
 	return exec.CustomTraceMapReduce(ctx, batch.fromBlock, batch.toBlock, exec.TraceConsumerFunc(
 		func(blockResult *exec.BlockResult, result *exec.TxResult, readTx kv.TemporalTx) error {
 			if result.Err != nil {
@@ -390,6 +477,11 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 			}
 
 			txTask := result.Task.(*exec.TxTask)
+			if blockResult.Complete && receiptStart < batch.end && txTask.TxNum >= receiptStart {
+				if err := verifyReplayedReceipts(readTx, txTask, blockResult.Receipts); err != nil {
+					return err
+				}
+			}
 			if txTask.TxNum >= batch.end {
 				return nil
 			}
@@ -400,21 +492,18 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 			if putter == nil {
 				putter = doms.AsPutDel(batch.receipts.Reader(readTx))
 			}
-			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) {
-				var logIndexAfterTx uint32
+			receipt := result.Receipt
+			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) && (receipt != nil || cfg.writeSystemReceiptMetadata) {
+				var logIndex uint32
 				var cumGasUsed uint64
-
-				if !txTask.IsBlockEnd() {
-					if txTask.TxIndex >= 0 {
-						receipt := blockResult.Receipts[txTask.TxIndex]
-						if receipt != nil {
-							logIndexAfterTx = receipt.FirstLogIndexWithinBlock + uint32(len(result.Logs))
-							cumGasUsed = receipt.CumulativeGasUsed
-						}
+				if receipt != nil {
+					logIndex = receipt.FirstLogIndexWithinBlock
+					if !storeFirstLogIndex {
+						logIndex += uint32(len(receipt.Logs))
 					}
+					cumGasUsed = receipt.CumulativeGasUsed
 				}
-
-				if err := receipts.AppendMetadata(putter, logIndexAfterTx, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
+				if err := receipts.AppendMetadata(putter, logIndex, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
 					return err
 				}
 			}
@@ -423,10 +512,6 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 			}
 
 			if batch.receipts.Contains(kv.RCacheDomain, txTask.TxNum) {
-				var receipt *types.Receipt
-				if !txTask.IsBlockEnd() {
-					receipt = result.Receipt
-				}
 				if err := receipts.Append(putter, receipt, txTask.TxNum); err != nil {
 					return err
 				}
@@ -480,7 +565,7 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 			}
 			return nil
 		},
-	), tx, cfg, logger)
+	), tx, cfg.ExecArgs, logger)
 }
 
 func progressOfIndexes(tx kv.TemporalTx, produce Produce) uint64 {

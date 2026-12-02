@@ -507,14 +507,12 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 	outTxNum := &atomic.Uint64{}
 	outTxNum.Store(fromTxNum)
 
-	ctx, cancleCtx := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	workers := NewHistoricalTraceWorkers(consumer, cfg, ctx, toTxNum, in, WorkerCount, outTxNum, logger)
-	defer func() { _ = workers.Wait() }()
-
 	workersExited := &atomic.Bool{}
 	go func() {
 		if err := workers.Wait(); err != nil {
-			cancleCtx()
+			cancel()
 		}
 		workersExited.Store(true)
 	}()
@@ -523,7 +521,11 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 	// can't use OS-level ReadAhead - because Data >> RAM
 	// it also warmsup state a bit - by touching senders/coninbase accounts and code
 	readAhead, clean := BlocksReadAhead(ctx, 2, cfg.ChainDB, cfg.Engine, cfg.BlockReader)
-	defer clean()
+	defer func() {
+		cancel()
+		clean()
+		_ = workers.Wait()
+	}()
 
 	inputTxNum := fromTxNum
 	for blockNum := fromBlock; blockNum <= toBlock && !workersExited.Load(); blockNum++ {
@@ -538,7 +540,6 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 			return err
 		}
 		if b == nil {
-			// TODO: panic here and see that overall process deadlock
 			return fmt.Errorf("nil block %d", blockNum)
 		}
 		txs := b.Transactions()
@@ -593,13 +594,13 @@ func BlockWithSenders(ctx context.Context, db kv.RoDB, tx kv.Tx, blockReader dbs
 	default:
 	}
 	if tx == nil {
-		tx, err = db.BeginRo(context.Background())
+		tx, err = db.BeginRo(ctx)
 		if err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()
 	}
-	b, err = blockReader.BlockByNumber(context.Background(), tx, blockNum)
+	b, err = blockReader.BlockByNumber(ctx, tx, blockNum)
 	if err != nil {
 		return nil, err
 	}

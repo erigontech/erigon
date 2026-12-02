@@ -55,20 +55,48 @@ func ResetReceiptBackfill(tx kv.Putter, domain kv.Domain) error {
 	return saveReceiptBackfillProgress(tx, domain, 0, math.MaxUint64)
 }
 
-// beginReceiptBackfill resumes after the last replayed transaction or the frozen
-// range, whichever is further ahead. A reserved file may still be under construction.
-func (at *AggregatorRoTx) beginReceiptBackfill(tx kv.RwTx, domain kv.Domain, target uint64) (uint64, error) {
+// Replay resumes after both the verified prefix and any reserved file.
+// A reserved file may still be under construction.
+func (at *AggregatorRoTx) receiptBackfillStart(tx kv.Tx, domain kv.Domain) (start, target uint64, err error) {
+	next, target, _, err := ReceiptBackfillProgress(tx, domain)
+	if err != nil {
+		return 0, 0, err
+	}
 	d := at.d[domain]
 	s, _, err := readSnapshotStart(tx, d.d.ValuesTable)
+	return max(next, s.frozenEnd, d.files.EndTxNum()), target, err
+}
+
+func (at *AggregatorRoTx) beginReceiptBackfill(tx kv.RwTx, domain kv.Domain, target uint64) (uint64, error) {
+	next, _, err := at.receiptBackfillStart(tx, domain)
 	if err != nil {
 		return 0, err
 	}
-	next, _, _, err := ReceiptBackfillProgress(tx, domain)
-	if err != nil {
-		return 0, err
-	}
-	next = max(next, s.frozenEnd, d.files.EndTxNum())
 	return next, saveReceiptBackfillProgress(tx, domain, next, target)
+}
+
+// ReceiptReplayRange joins the verified prefix to live coverage and finishes any
+// saved replay target. Without live coverage, replay runs through the execution tip.
+func ReceiptReplayRange(tx kv.TemporalTx, domain kv.Domain, executionEnd uint64) (from, end uint64, err error) {
+	from, target, err := AggTx(tx).receiptBackfillStart(tx, domain)
+	if err != nil {
+		return 0, 0, err
+	}
+	if target == math.MaxUint64 {
+		return 0, 0, nil // An explicit reset reserves the history for the backfill command.
+	}
+	liveStart, liveEnd, recorded, err := readSnapshotRange(tx, receiptExecutionKey[domain])
+	if err != nil {
+		return 0, 0, err
+	}
+	end = executionEnd
+	if recorded && liveEnd >= executionEnd {
+		end = min(max(liveStart, target), executionEnd)
+	}
+	if from >= end {
+		return 0, 0, nil
+	}
+	return from, end, nil
 }
 
 // RecordReceiptExecution joins consecutive execution batches, including batches
