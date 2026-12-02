@@ -104,13 +104,13 @@ func BenchmarkForkGraphStateFile2400k(b *testing.B) {
 	})
 	b.Run("retained", func(b *testing.B) {
 		for b.Loop() {
-			graphs := []*forkGraphDisk{newGraph(b)}
-			root := graphs[0].anchorRoot
-			require.NoError(b, graphs[0].DumpBeaconStateOnDisk(root, st, true))
-			read, err := graphs[0].readBeaconStateFromDisk(root)
+			graph := newGraph(b)
+			root := graph.anchorRoot
+			require.NoError(b, graph.DumpBeaconStateOnDisk(root, st, true))
+			read, err := graph.readBeaconStateFromDisk(root)
 			require.NoError(b, err)
 			with := heapAfterGC()
-			graphs[0] = nil
+			runtime.KeepAlive(graph)
 			without := heapAfterGC()
 			runtime.KeepAlive(read)
 			b.ReportMetric(float64(int64(with)-int64(without))/(1<<20), "graph-retained-MB")
