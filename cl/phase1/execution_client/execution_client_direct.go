@@ -91,8 +91,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	if payload.Version() >= clparams.DenebVersion {
-		cfg := cc.chainRW.Config()
-		if err := misc.ValidateBlobs(payload.BlobGasUsed, cfg.GetMaxBlobGasPerBlock(payload.Time), cfg.GetMaxBlobsPerBlock(payload.Time), versionedHashes, &txs); err != nil {
+		if err := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs); err != nil {
 			if errors.Is(err, misc.ErrNilBlobHashes) {
 				return PayloadStatusNone, err
 			}

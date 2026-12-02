@@ -342,6 +342,22 @@ func TestDirectNewPayloadAcceptsMatchingBlobHashes(t *testing.T) {
 	require.Len(t, module.inserted, 1)
 }
 
+func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
+	hashes := []common.Hash{{0x01}}
+	payload := gloasPayloadWithBlobTx(t, hashes...)
+	payload.BlobGasUsed = 0
+	bal, err := DecodeAndValidateBlockAccessList(payload)
+	require.NoError(t, err)
+	payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), bal)
+	require.NoError(t, err)
+
+	client, module := newDirectClientForNewPayload(t)
+	status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+	require.ErrorContains(t, err, "blobGasUsed by execution")
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+	require.Empty(t, module.inserted)
+}
+
 func TestDirectNewPayloadTreatsNilBlobHashesAsACallerError(t *testing.T) {
 	client, module := newDirectClientForNewPayload(t)
 

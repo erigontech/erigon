@@ -163,6 +163,7 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
+// ValidateBlobs also runs during beacon fork choice, which delegates blob gas accounting to the execution engine.
 func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions *[]types.Transaction) error {
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes
@@ -183,7 +184,14 @@ func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBl
 	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
 		return ErrMismatchBlobHashes
 	}
-	if want := GetBlobGasUsed(len(actualBlobHashes)); blobGasUsed != want {
+	return nil
+}
+
+func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
+	if err := ValidateBlobs(blobGasUsed, config.GetMaxBlobGasPerBlock(headerTime), config.GetMaxBlobsPerBlock(headerTime), expectedBlobHashes, &transactions); err != nil {
+		return err
+	}
+	if want := GetBlobGasUsed(len(expectedBlobHashes)); blobGasUsed != want {
 		return fmt.Errorf("blobGasUsed by execution: %d, in header: %d", want, blobGasUsed)
 	}
 	return nil
