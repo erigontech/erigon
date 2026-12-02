@@ -334,9 +334,10 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 
 	b.SetNextWithdrawalBuilderIndex(0)
 
-	// Initialize execution_payload_availability to all 1s (all prior slots had payloads)
+	// Treat historical payloads as available, including for skipped slots. The fork
+	// slot starts with its availability bit clear.
 	for i := uint64(0); i < cfg.SlotsPerHistoricalRoot; i++ {
-		b.SetExecutionPayloadAvailability(i, true)
+		b.SetExecutionPayloadAvailability(i, i != b.Slot()%cfg.SlotsPerHistoricalRoot)
 	}
 
 	// Initialize builder_pending_payments with empty payments
@@ -380,41 +381,30 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 	return nil
 }
 
-// onboardBuildersFromPendingDeposits processes pending deposits to onboard builders at the fork.
-// Applies any pending deposit for builders, effectively onboarding builders at the fork.
+// onboardBuildersFromPendingDeposits applies deposits with builder credentials in queue order.
+// If the pubkey is still unregistered as a builder, keep the deposit for a validator
+// that already exists or has an earlier valid deposit in the pending queue.
 // [New in Gloas:EIP7732]
 func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 	cfg := b.BeaconConfig()
 
-	// Process pending deposits
 	pendingDeposits := b.GetPendingDeposits()
 	newPendingDeposits := solid.NewPendingDepositList(cfg)
 
 	for i := 0; i < pendingDeposits.Len(); i++ {
 		deposit := pendingDeposits.Get(i)
 
-		// Deposits for existing validators stay in pending queue
-		if _, isValidator := b.ValidatorIndexByPubkey(deposit.PubKey); isValidator {
+		if !IsBuilderWithdrawalCredential(deposit.WithdrawalCredentials, cfg) {
 			newPendingDeposits.Append(deposit)
 			continue
 		}
-
-		isExistingBuilder := IsBuilderPubkey(b, deposit.PubKey)
-		hasBuilderCredentials := IsBuilderWithdrawalCredential(deposit.WithdrawalCredentials, cfg)
-
-		if !isExistingBuilder {
-			if !hasBuilderCredentials {
-				newPendingDeposits.Append(deposit)
-				continue
-			}
-			if IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
-				newPendingDeposits.Append(deposit)
-				continue
-			}
-		}
-
 		if err := ApplyDepositForBuilder(b, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature, deposit.Slot); err != nil {
 			return err
+		}
+		if !IsBuilderPubkey(b, deposit.PubKey) {
+			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
+				newPendingDeposits.Append(deposit)
+			}
 		}
 	}
 

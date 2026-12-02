@@ -555,8 +555,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				err = fmt.Errorf("exec blocks panic: %s", rec)
 			} else if err != nil && !errors.Is(err, context.Canceled) {
 				err = fmt.Errorf("exec blocks error: %w", err)
-			} else {
-				te.logger.Debug("[" + te.logPrefix + "] exec blocks exit")
 			}
 		}()
 

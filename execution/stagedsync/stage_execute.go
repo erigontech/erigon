@@ -599,7 +599,7 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 
-	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation); logger.Enabled(ctx, lvl) {
+	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlInfo); logger.Enabled(ctx, lvl) {
 		logger.Log(lvl, fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
 	}
 
