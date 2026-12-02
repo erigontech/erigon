@@ -23,7 +23,10 @@
 // cycle that previously forced duplicated implementations.
 package nibbles
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // Terminator is the hex nibble terminator byte (0x10 = 16).
 const Terminator byte = 0x10
@@ -126,14 +129,14 @@ func HasTerm(s []byte) bool {
 
 // CommonPrefixLen returns the length of the common prefix of a and b.
 func CommonPrefixLen(a, b []byte) int {
-	i, length := 0, len(a)
-	if len(b) < length {
-		length = len(b)
-	}
-	for ; i < length; i++ {
-		if a[i] != b[i] {
-			break
+	n := min(len(a), len(b))
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		if x := binary.LittleEndian.Uint64(a[i:]) ^ binary.LittleEndian.Uint64(b[i:]); x != 0 {
+			return i + bits.TrailingZeros64(x)/8
 		}
+	}
+	for ; i < n && a[i] == b[i]; i++ {
 	}
 	return i
 }
