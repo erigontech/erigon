@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""mfl.py LABEL...: per-block newPayload and exec ms of BASE and HEAD on the decision set (set.tsv next to this file), from the
-run.sh runs in ~/bronze (MFL_DIR overrides); a label ending in h is HEAD, else BASE. A block's ratio is the geomean of its HEAD runs
-over the geomean of its BASE runs. GEOMEAN lines: geomean of the block ratios per group, 95% bootstrap interval over blocks."""
+"""mfl.py LABEL...: per-block newPayload, stage and exec ms of BASE and HEAD from run.sh runs in ~/bronze (MFL_DIR overrides);
+a label ending in h is HEAD, else BASE. A block's ratio is the geomean of its HEAD runs over the geomean of its BASE runs.
+GEOMEAN lines: geomean of the block ratios per group, 95% bootstrap interval over blocks. Groups: slow and typ from set.tsv
+(next to this file), set = both, wide = every block from the first set block on."""
 import collections
 import math
 import os
@@ -13,17 +14,21 @@ import sys
 labels = sys.argv[1:]
 D = os.environ.get("MFL_DIR", os.path.expanduser("~/bronze"))
 group = dict(line.split() for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "set.tsv")).read().splitlines()[1:])
+first = min(map(int, group))
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-STAGE = re.compile(r"\[np-phase\] stage\s.*?\bblk=(\d+)\s.*?\bexec=([\d.]+)(ns|µs|us|ms|s)\b")
+BLK = re.compile(r"\[np-phase\] stage\s.*?\bblk=(\d+)\s")
+KV = re.compile(r"\b(stage|exec)=([\d.]+)(ns|µs|us|ms|s)\b")
 UNIT = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}
+METRICS = ("np", "stage", "exec")
 
 
-def execs(log):
-    d = {}
+def phases(log):
+    d = collections.defaultdict(dict)
     for line in open(log, errors="ignore"):
-        m = "[np-phase] stage" in line and STAGE.search(ANSI.sub("", line))
+        m = "[np-phase] stage" in line and BLK.search(line := ANSI.sub("", line))
         if m:
-            d[m[1]] = float(m[2]) * UNIT[m[3]]
+            for k, v, u in KV.findall(line):
+                d[m[1]][k] = float(v) * UNIT[u]
     return d
 
 
@@ -31,20 +36,20 @@ data = collections.defaultdict(lambda: collections.defaultdict(lambda: ([], []))
 meta = {}
 for L in labels:
     arm = L[-1] == "h"
-    ex = execs(os.path.join(D, L + ".log"))
+    ph = phases(os.path.join(D, L + ".log"))
     seen = set()
     for line in open(os.path.join(D, L + ".tsv")):
         f = line.split("\t")
         n = f[0]
-        if n not in group:
+        if int(n) < first:
             continue
         data[n]["np"][arm].append(float(f[4]))
-        if n in ex:
-            data[n]["exec"][arm].append(ex[n])
+        for k, v in ph.get(n, {}).items():
+            data[n][k][arm].append(v)
         meta[n] = (int(f[1]) / 1e6, int(f[2]))
         seen.add(n)
-    if seen != group.keys():
-        sys.exit(f"MFL_INCOMPLETE {L}: {len(group) - len(seen)} decision blocks missing")
+    if not group.keys() <= seen:
+        sys.exit(f"MFL_INCOMPLETE {L}: {len(group.keys() - seen)} decision blocks missing")
 
 
 def gm(v):
@@ -55,20 +60,20 @@ def ratio(p):
     return gm(p[1]) / gm(p[0])
 
 
-print(f"runs={' '.join(labels)} blocks={len(data)}")
-print(f"{'block':>9s} {'group':>5s} {'Mgas':>5s} {'txs':>4s} {'np base':>8s} {'np head':>8s} {'np':>7s} {'exec base':>9s} {'exec head':>9s} {'exec':>7s}")
-for n in sorted(data):
+print(f"runs={' '.join(labels)} set={len(group)} wide={len(data)}")
+print(f"{'block':>9s} {'group':>5s} {'Mgas':>5s} {'txs':>4s}" + "".join(f" {k + ' base':>10s} {k + ' head':>10s} {k:>7s}" for k in METRICS))
+for n in sorted(group):
     row = f"{n:>9s} {group[n]:>5s} {meta[n][0]:5.1f} {meta[n][1]:4d}"
-    for k in ("np", "exec"):
+    for k in METRICS:
         p = data[n][k]
-        if p[0] and p[1]:
-            row += f" {st.median(p[0]):8.2f} {st.median(p[1]):8.2f} {100 * (ratio(p) - 1):+6.2f}%"
+        row += f" {st.median(p[0]):10.2f} {st.median(p[1]):10.2f} {100 * (ratio(p) - 1):+6.2f}%" if p[0] and p[1] else f" {'-':>10s} {'-':>10s} {'-':>7s}"
     print(row)
 
 rnd = random.Random(1)
-for k in ("np", "exec"):
-    for g in ("slow", "typ", "all"):
-        lr = [math.log(ratio(data[n][k])) for n in data if data[n][k][0] and data[n][k][1] and g in ("all", group[n])]
+for k in METRICS:
+    for g in ("slow", "typ", "set", "wide"):
+        ns = [n for n in data if g == "wide" or group.get(n) == g or (g == "set" and n in group)]
+        lr = [math.log(ratio(data[n][k])) for n in ns if data[n][k][0] and data[n][k][1]]
         if not lr:
             continue
         boot = sorted(st.mean(rnd.choices(lr, k=len(lr))) for _ in range(2000))
