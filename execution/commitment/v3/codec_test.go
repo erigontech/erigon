@@ -64,6 +64,12 @@ func TestPathCodec(t *testing.T) {
 		packed = PackPath([]byte{6, 7, 8, 9}, packed)
 		require.Equal(t, []byte{0x67, 0x89}, packed)
 	})
+	t.Run("PackPathInPlace", func(t *testing.T) {
+		for _, path := range [][]byte{{3, 10, 1}, {3, 10, 1, 4}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 3}} {
+			want := PackPath(path, nil)
+			require.Equal(t, want, PackPath(path, path[:0]), "%x", want)
+		}
+	})
 	t.Run("PackPathRejectsNibbleOutOfRange", func(t *testing.T) {
 		for _, at := range []int{0, 7, 8, 16} {
 			path := make([]byte, 17)

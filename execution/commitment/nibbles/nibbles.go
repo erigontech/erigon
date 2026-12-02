@@ -152,10 +152,10 @@ func Pack(nibbles, dst []byte) {
 	if all&0xf0f0f0f0f0f0f0f0 != 0 {
 		panic("nibble out of range")
 	}
-	if len(nibbles)&1 == 1 {
-		dst[len(nibbles)/2] = 0
-	}
 	decodeNibbles(nibbles, dst)
+	if len(nibbles)&1 == 1 {
+		dst[len(nibbles)/2] &= 0xf0
+	}
 }
 
 func decodeNibbles(nibbles []byte, bytes []byte) {
