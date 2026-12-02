@@ -468,6 +468,14 @@ func (extr *EngineXTestRunner) createTester(test EngineXTestDefinition) (testerE
 		_ = dir.RemoveAll(dataDir)
 		return testerEntry{}, fmt.Errorf("initialise tester for fork=%s preAlloc=%s: %w", fork, preAllocHash, err)
 	}
+	if extr.noGenesisReset {
+		err = processFcu(extr.ctx, tester, tester.GenesisBlock.Hash(), fcuVersionFromTimestamp(tester.ChainConfig, tester.GenesisBlock.Time()), "", nil)
+		if err != nil {
+			_ = tester.Close()
+			_ = dir.RemoveAll(dataDir)
+			return testerEntry{}, fmt.Errorf("initial fcu to genesis for fork=%s preAlloc=%s: %w", fork, preAllocHash, err)
+		}
+	}
 	return testerEntry{tester: tester, dataDir: dataDir}, nil
 }
 
