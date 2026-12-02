@@ -350,18 +350,16 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 // Earlier inputs may have added or replaced the sender's frame since simulation.
 // Resolve an unavailable result against the pool at this input's turn.
 func (p *TxPool) finalizeFrameRejection(txn *TxnSlot, reason txpoolcfg.DiscardReason) txpoolcfg.DiscardReason {
-	if reason == txpoolcfg.DuplicateHash && p.byHash[string(txn.IDHash[:])] == nil {
-		// The precheck skipped simulation because the hash was pooled. With
-		// that entry gone, the caller can retry the frame for a fresh result.
-		reason = txpoolcfg.FrameValidationUnavailable
-	}
 	switch reason {
 	case txpoolcfg.NonceTooLow:
 		p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, reason)
-	case txpoolcfg.FrameValidationUnavailable:
+	case txpoolcfg.DuplicateHash, txpoolcfg.FrameValidationUnavailable:
+		// A duplicate reaches this point only after its pooled entry has gone.
+		// The precheck skipped its simulation, so it needs a fresh one before admission.
 		if senderReason := p.checkFrameSender(txn, p.all.senderIDFrameTxn[txn.SenderID]); senderReason != txpoolcfg.Success {
 			return senderReason
 		}
+		reason = txpoolcfg.FrameValidationUnavailable
 		p.discardReasonsLRU.Add(string(txn.IDHash[:]), reason)
 	}
 	return reason
