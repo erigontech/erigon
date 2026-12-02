@@ -503,12 +503,16 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			break
 		}
 
+		getHash := evm.Context.GetHash
+		if getHash == nil {
+			getHash = protocol.GetHashFnFromChain(header, chainReader)
+		}
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", t.TxNum, t.BlockNum)
 		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 			// Block initialisation runs between transactions, so the worker's EVM is
 			// free: reuse it instead of building one per system call.
-			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ts, header, engine, constCall /* constCall */, evm.Config())
+			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ts, header, engine, constCall /* constCall */, evm.Config(), getHash)
 			return ret, err
 		}
 		result.Err = engine.Initialize(chainConfig, chainReader, header, ts, syscall, t.Logger, nil)

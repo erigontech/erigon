@@ -928,7 +928,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 func (pe *parallelExecutor) LogExecution() {
 	pe.progress.LogExecution(pe.rs.StateV3, pe)
-	pe.doms.PrintCacheStats()
+	pe.doms.PrintCacheStats(execLogLvl(pe.isForkValidation, log.LvlDebug))
 	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
 		pe.logger.Info(fmt.Sprintf("[%s] domain reads", pe.logPrefix), domainMetrics...)
 	}
@@ -3496,7 +3496,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				syscallTS := ts
 
 				syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-					ret, err := protocol.SysCallContract(contract, data, pe.cfg.chainConfig, syscallTS, tt.Header, pe.cfg.engine, false, *pe.cfg.vmConfig)
+					ret, err := protocol.SysCallContract(contract, data, pe.cfg.chainConfig, syscallTS, tt.Header, pe.cfg.engine, false, *pe.cfg.vmConfig, nil)
 					if err != nil {
 						return nil, err
 					}

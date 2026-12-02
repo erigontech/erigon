@@ -184,6 +184,7 @@ type TransactionState struct {
 	codeReadCount       int64
 	version             Incarnation
 	dep                 int
+	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 
 	// Per-attempt memo of the shared-versionMap SelfDestruct probe: it reads only
@@ -369,6 +370,26 @@ func (ts *TransactionState) resetFields() {
 	ts.stateReadErr = nil
 }
 
+// ResetReader is Reset over another committed-base reader. It also replaces the maps
+// that clear keeps at their largest size and drops an oversized journal and output
+// buffer, so a state kept across blocks does not keep its largest transaction's memory.
+func (ts *TransactionState) ResetReader(stateReader StateReader) {
+	ts.Reset()
+	ts.stateReader = stateReader
+	ts.codeAccess, _ = stateReader.(codeAccessTracker)
+	ts.accessList = accessList{addresses: make(map[accounts.Address]int)}
+	ts.sdProbe = nil
+	ts.committedBase = nil
+	ts.journal.dirties = make(map[accounts.Address]int)
+	ts.transientStorage = newTransientStorage()
+	if cap(ts.journal.entries) > maxKeptJournalEntries {
+		ts.journal.entries = nil
+	}
+	if cap(ts.txOutput) > maxKeptTxOutput {
+		ts.txOutput = nil
+	}
+}
+
 // statePool is sync.Pool's surface, so a test can substitute one that keeps
 // what it is given: sync.Pool may discard any item.
 type statePool interface {
@@ -522,6 +543,9 @@ func (ts *TransactionState) TxOutputBuffer() *[]byte {
 
 // maxKeptTxOutput bounds the output buffer one transaction leaves to the next.
 const maxKeptTxOutput = int(datasize.MB)
+
+// maxKeptJournalEntries bounds the journal a kept state carries to its next block: about 1 MB.
+const maxKeptJournalEntries = 1 << 14
 
 // AllocLog reserves the next log slot of the current tx and returns it sized for
 // numTopics/dataSize. The caller must write every topic and every data byte, then
@@ -862,7 +886,10 @@ func (ts *TransactionState) GetCodeSize(addr accounts.Address) (int, error) {
 // EIP-7702 delegation). No-op when the reader doesn't implement it.
 type codeAccessTracker interface {
 	OnCodeAccess(accounts.Address, []byte)
-	OnCodeChange(accounts.CodeHash) func()
+}
+
+type codeChangeTracker interface {
+	OnCodeChange(accounts.Code) (undo func())
 }
 
 func (ts *TransactionState) callCodeAccessHook(addr accounts.Address, code []byte) {
@@ -1283,12 +1310,12 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 		}
 		// An in-flight destruct below is not net-absent yet, but the committed record predates it.
 		if destructDep != UnknownDep {
-			ts.dep = max(ts.dep, destructDep)
+			ts.recordDep(destructDep)
 		}
 		// Only the re-creation keeps the account present, so the read must fail validation once it is gone.
 		if recreation != nil {
 			if recreation.Status() == MVReadResultDependency {
-				ts.dep = max(ts.dep, recreation.DepIdx())
+				ts.recordDep(recreation.DepIdx())
 			}
 			if _, ok := ts.reads.GetAccountValues(addr); !ok {
 				acc := *readAccount
@@ -1469,8 +1496,8 @@ func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.
 // journalCodeChange journals a code change and calls the tracing hooks.
 func (ts *TransactionState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
 	entry := ts.journal.codeChange(addr, prevCode, prevHash, wasCommited)
-	if ts.codeAccess != nil {
-		if undo := ts.codeAccess.OnCodeChange(code.Hash); undo != nil {
+	if tracker, ok := ts.stateReader.(codeChangeTracker); ok {
+		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
 				entry.extra = &journalExtra{prevhash: accounts.EmptyCodeHash}
 			}
@@ -1673,6 +1700,16 @@ func (ts *TransactionState) GetIncarnation(addr accounts.Address) (uint64, error
 	}
 
 	return incarnation, err
+}
+
+// StorageWrites returns a copy of the storage writes this tx recorded for addr.
+func (ts *TransactionState) StorageWrites(addr accounts.Address) Storage {
+	slots := ts.writes.storage[addr]
+	storage := make(Storage, len(slots))
+	for key, vw := range slots {
+		storage[key] = vw.Val
+	}
+	return storage
 }
 
 // Selfdestruct marks the given account as suicided. When preserveBalance is
