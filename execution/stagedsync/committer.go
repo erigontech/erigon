@@ -62,6 +62,9 @@ var computedAheadCount atomic.Int64
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
 var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 
+// stubSkipCommit is a bound probe: the calculator folds nothing and checks no root.
+var stubSkipCommit = dbg.EnvBool("STUB_SKIP_COMMIT", false)
+
 // commitmentIntraBlockTxs > 0 enables mid-block commitment checkpoints every N
 // txs for non-BAL blocks, overlapping the fold with execution (0 = off). It
 // reuses the step-edge mid-block checkpoint path: fold the touches accumulated
@@ -418,6 +421,21 @@ func (cc *commitmentCalculator) ownsChangeset(n uint64) bool {
 // message in the stream.
 
 func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResult) {
+	if stubSkipCommit {
+		switch r := msg.(type) {
+		case *blockResult:
+			if r.Err == nil {
+				cc.lastBlockResult, cc.lastComputedBlock, cc.hasComputed = r, r.BlockNum, true
+			}
+		case *commitComputeRequest:
+			res := commitmentResult{blockNum: cc.lastComputedBlock}
+			if lb := cc.lastBlockResult; lb != nil {
+				res.blockHash, res.txNum = lb.BlockHash, lb.lastTxNum
+			}
+			cc.publish(ctx, res)
+		}
+		return
+	}
 	switch r := msg.(type) {
 	case *txResult:
 		var base state.StateReader
@@ -567,6 +585,9 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 // BALDrivenCommitment is set, else incremental — then tries to compute the
 // block ahead of its result stream (maybeComputeAhead).
 func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blockRequest) {
+	if stubSkipCommit {
+		return
+	}
 	// Record the batch's first block before the drop-guard: if blockResult(n)
 	// arrives before blockRequest(n), a dropped first request must still set
 	// firstBlockNum to n, else n+1 claims it and computes ahead on a baseline
