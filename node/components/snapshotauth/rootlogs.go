@@ -31,11 +31,18 @@ import (
 func (v *Verifier) RootLogs() LogResolver {
 	return func(scidID string) ([]map[string]any, error) {
 		for _, r := range v.roots {
-			if r.SCID == scidID {
-				return r.Entries, nil
+			if r.SCID != scidID {
+				continue
 			}
+			if r.Entries == nil {
+				// Configured but never proven: say nothing, so the caller falls
+				// through to whatever carried a copy rather than being handed
+				// an empty log.
+				break
+			}
+			return r.Entries, nil
 		}
-		return nil, fmt.Errorf("resolve %s: not a configured trust root", scidID)
+		return nil, fmt.Errorf("resolve %s: no log held for it", scidID)
 	}
 }
 

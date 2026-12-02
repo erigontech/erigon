@@ -1251,6 +1251,9 @@ func New(
 			if raterr != nil {
 				return nil, raterr
 			}
+			if serr := snapshotauth.SeedFloors(ratchet, resolved); serr != nil {
+				return nil, serr
+			}
 			if serr := mx.SetTrust(&manifestexchange.TrustConfig{
 				Verifier:        snapshotauth.NewVerifier(resolved),
 				Fetcher:         backend.components.Downloader,

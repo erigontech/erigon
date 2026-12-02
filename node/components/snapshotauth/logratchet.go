@@ -136,6 +136,31 @@ func (r *LogRatchet) Accept(scidID string, entries []map[string]any) error {
 	return r.save()
 }
 
+// Seed installs a floor an anchor names, so a log carried by a peer is held
+// to it even on a datadir that has never seen one.
+//
+// It only ever raises the mark. A floor behind what this node already proved
+// changes nothing, and one that disagrees with it is a fork between the
+// anchor and this node's own history, which is refused rather than resolved.
+func (r *LogRatchet) Seed(scidID string, floor LogFloor) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	held, seen := r.marks[scidID]
+	switch {
+	case !seen:
+		r.marks[scidID] = logMark{depth: floor.Depth, version: floor.Version}
+		return r.save()
+	case floor.Depth == held.depth && floor.Version != held.version:
+		return fmt.Errorf("log ratchet %s: anchor names %s at entry %d, and %s was already proven there",
+			scidID, floor.Version, floor.Depth, held.version)
+	case floor.Depth <= held.depth:
+		return nil
+	default:
+		r.marks[scidID] = logMark{depth: floor.Depth, version: floor.Version}
+		return r.save()
+	}
+}
+
 // Depth reports how far this identity's log has been proven to run, and
 // whether it has been seen at all.
 func (r *LogRatchet) Depth(scidID string) (int, bool) {

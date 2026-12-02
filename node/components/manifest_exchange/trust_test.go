@@ -261,7 +261,7 @@ type trustEnv struct {
 	dir         string
 }
 
-func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig)) *trustEnv {
+func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig, *trustHarness)) *trustEnv {
 	t.Helper()
 	// Allocate the tempdir BEFORE registering the Provider's cleanup so
 	// the Provider's UnbindBus runs first (LIFO) and the fetch
@@ -283,7 +283,7 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig)) *trustEnv {
 		RequiredCommand: snapshotauth.CommandAdvertise,
 	}
 	if cfgMutate != nil {
-		cfgMutate(cfg)
+		cfgMutate(cfg, harness)
 	}
 	require.NoError(t, p.SetTrust(cfg))
 	require.NoError(t, p.BindBus(context.Background(), bus, manifestFetcher, nil))
@@ -425,7 +425,7 @@ func TestTrustGate_BundleGrantingAnotherCommandIsRejected(t *testing.T) {
 }
 
 func TestTrustGate_BundleUnderAnotherRootIsRejectedAndPeerBlacklisted(t *testing.T) {
-	te := newTrustEnv(t, func(c *TrustConfig) {
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) {
 		c.BlacklistDuration = 50 * time.Millisecond
 	})
 	rogue := newTrustHarness(t)
@@ -493,7 +493,7 @@ func TestTrustGate_CachedTrustSkipsReverify(t *testing.T) {
 }
 
 func TestTrustGate_ReverifyOnReconnectEvictsCache(t *testing.T) {
-	te := newTrustEnv(t, func(c *TrustConfig) { c.ReverifyOnReconnect = true })
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) { c.ReverifyOnReconnect = true })
 	peer := newPeerIdentity(t)
 	v2Hash := te.seed(t, peer, "reverify", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
 
@@ -554,7 +554,7 @@ func TestTrustGate_DevRootedPeerIsAccepted(t *testing.T) {
 	resolved, err := snapshotauth.ResolveTrustRoots([]snapshotauth.TrustRoot{devRoot}, nil)
 	require.NoError(t, err)
 
-	te := newTrustEnv(t, func(c *TrustConfig) {
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) {
 		c.Verifier = snapshotauth.NewVerifier(resolved)
 	})
 	peer := newPeerIdentity(t)
@@ -600,4 +600,67 @@ func TestTrustGate_DevRootedPeerIsRejectedUnderARealRoot(t *testing.T) {
 
 	require.Equal(t, 0, te.receivedCount(),
 		"a development grant must not reach a configured real root")
+}
+
+// flooredRoot reconfigures a gate to know this root only by its anchor: its
+// SCID and how far its log had run, with no local copy of the log at all.
+func flooredRoot(t *testing.T, c *TrustConfig, h *trustHarness, depth int) {
+	t.Helper()
+	version, err := scid.VersionIDOf(h.genesis.Doc)
+	require.NoError(t, err)
+
+	roots, err := snapshotauth.ParseTrustRoots(
+		fmt.Sprintf("%s@%d:%s", h.genesis.DID, depth, version))
+	require.NoError(t, err)
+	resolved, err := snapshotauth.ResolveTrustRoots(roots, nil)
+	require.NoError(t, err)
+	require.Nil(t, resolved[0].State, "the anchor alone proves nothing yet")
+
+	ratchet := snapshotauth.NewLogRatchet()
+	require.NoError(t, snapshotauth.SeedFloors(ratchet, resolved))
+	c.Verifier = snapshotauth.NewVerifier(resolved)
+	c.Ratchet = ratchet
+}
+
+// coldBundle is what a peer granted by a cold root publishes: the grant, its
+// own log, and the root's log, because nothing else here holds a copy.
+func (h *trustHarness) coldBundle(t *testing.T, peer *peerIdentity) []byte {
+	t.Helper()
+	raw, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
+		Delegations: [][]byte{h.grantTo(t, peer.genesis.DID, snapshotauth.CommandSnapshot)},
+		Logs:        [][]byte{peer.logBytes, logBytesOf(t, h.genesis)},
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// A trust root kept cold is never a peer, so the node starts knowing only its
+// anchor. The log arrives in the bundle of whoever advertises under it, and
+// the chain is walked against that.
+func TestTrustGate_ColdRootIsLearnedFromTheBundle(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig, h *trustHarness) {
+		flooredRoot(t, c, h, 1)
+	})
+
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "cold", te.harness.coldBundle(t, peer))
+	te.connect(t, peer, v2Hash)
+
+	waitFor(t, func() bool { return te.receivedCount() == 1 },
+		2*time.Second, "a cold root's log travels with the bundle that claims it")
+}
+
+// The same bundle, against an anchor that says the root's log had already run
+// further: the copy carried is a truncation and must not be believed.
+func TestTrustGate_ColdRootRefusesALogShortOfItsAnchor(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig, h *trustHarness) {
+		flooredRoot(t, c, h, 2)
+	})
+
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "coldshort", te.harness.coldBundle(t, peer))
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a carried log short of the anchor's floor is a truncation")
 }

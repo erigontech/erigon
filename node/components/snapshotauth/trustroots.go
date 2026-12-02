@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mr-tron/base58"
@@ -47,10 +48,25 @@ type TrustRoot struct {
 	SCID string
 	DID  string
 
+	// Floor is how far the anchor says this identity's log had run when it
+	// was written. A root kept cold is never a peer, so its log arrives from
+	// whoever carries it, and a prefix of a valid log is a valid log — the
+	// floor is what a carried copy has to clear. Nil for a root whose log is
+	// already held.
+	Floor *LogFloor
+
 	// log is carried only by a root minted from a bare key, where the
 	// identity is synthetic and we already hold every entry it will
 	// ever have. A did:scid root leaves this empty and is resolved.
 	log []map[string]any
+}
+
+// LogFloor is a position in a log and the entry that occupies it. The
+// position alone would miss an authority that signed two different
+// successors: both forks verify and run to the same length.
+type LogFloor struct {
+	Depth   int
+	Version string
 }
 
 // ResolvedRoot is a TrustRoot together with its verified log. Trust
@@ -103,6 +119,37 @@ func ParseTrustRoots(spec string) ([]TrustRoot, error) {
 }
 
 func parseTrustRoot(elem string) (TrustRoot, error) {
+	elem, floor, err := splitFloor(elem)
+	if err != nil {
+		return TrustRoot{}, err
+	}
+	root, err := parseRootIdentity(elem)
+	if err != nil {
+		return TrustRoot{}, err
+	}
+	root.Floor = floor
+	return root, nil
+}
+
+// splitFloor takes the "@<depth>:<versionId>" an anchor may carry off the
+// identity it qualifies.
+func splitFloor(elem string) (string, *LogFloor, error) {
+	id, suffix, found := strings.Cut(elem, "@")
+	if !found {
+		return elem, nil, nil
+	}
+	depthText, version, ok := strings.Cut(suffix, ":")
+	if !ok || version == "" {
+		return "", nil, fmt.Errorf("floor %q is not <depth>:<versionId>", suffix)
+	}
+	depth, err := strconv.Atoi(depthText)
+	if err != nil || depth < 1 {
+		return "", nil, fmt.Errorf("floor depth %q is not a positive count", depthText)
+	}
+	return id, &LogFloor{Depth: depth, Version: version}, nil
+}
+
+func parseRootIdentity(elem string) (TrustRoot, error) {
 	switch {
 	case elem == DevRootSpec:
 		return DevRoot()
@@ -206,15 +253,16 @@ type LogResolver func(scidID string) (entries []map[string]any, err error)
 func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]ResolvedRoot, error) {
 	out := make([]ResolvedRoot, 0, len(roots))
 	for _, r := range roots {
-		entries := r.log
+		entries, err := rootEntries(r, resolve)
+		if err != nil {
+			return nil, err
+		}
 		if entries == nil {
-			if resolve == nil {
-				return nil, fmt.Errorf("trust root %s: no log resolver supplied", r.DID)
-			}
-			var err error
-			if entries, err = resolve(r.SCID); err != nil {
-				return nil, fmt.Errorf("trust root %s: resolve log: %w", r.DID, err)
-			}
+			// Nothing local, but the anchor says how far the log had run, so a
+			// copy carried by a peer can be held to that and the node starts
+			// without one.
+			out = append(out, ResolvedRoot{TrustRoot: r})
+			continue
 		}
 		state, err := scid.VerifyLog(entries)
 		if err != nil {
@@ -226,9 +274,54 @@ func ResolveTrustRoots(roots []TrustRoot, resolve LogResolver) ([]ResolvedRoot, 
 		if len(state.Authorities) == 0 {
 			return nil, fmt.Errorf("trust root %s: log names no authority", r.DID)
 		}
+		if err := r.Floor.satisfiedBy(entries); err != nil {
+			return nil, fmt.Errorf("trust root %s: %w", r.DID, err)
+		}
 		out = append(out, ResolvedRoot{TrustRoot: r, State: state, Entries: entries})
 	}
 	return out, nil
+}
+
+// rootEntries returns the log a root was configured with or resolved to, and
+// nil when there is none to be had and the anchor's floor makes that safe.
+func rootEntries(r TrustRoot, resolve LogResolver) ([]map[string]any, error) {
+	if r.log != nil {
+		return r.log, nil
+	}
+	if resolve != nil {
+		entries, err := resolve(r.SCID)
+		if err == nil {
+			return entries, nil
+		}
+		if r.Floor == nil {
+			return nil, fmt.Errorf("trust root %s: resolve log: %w", r.DID, err)
+		}
+		return nil, nil
+	}
+	if r.Floor == nil {
+		return nil, fmt.Errorf("trust root %s: no log resolver supplied, and the anchor names no floor "+
+			"a carried copy could be held to", r.DID)
+	}
+	return nil, nil
+}
+
+// satisfiedBy reports whether a log reaches the floor and holds the entry the
+// floor names there. A nil floor asks nothing.
+func (f *LogFloor) satisfiedBy(entries []map[string]any) error {
+	if f == nil {
+		return nil
+	}
+	if len(entries) < f.Depth {
+		return fmt.Errorf("log stops at %d entries, short of the anchor's floor at %d", len(entries), f.Depth)
+	}
+	version, err := scid.VersionIDOf(entries[f.Depth-1])
+	if err != nil {
+		return fmt.Errorf("entry %d: %w", f.Depth, err)
+	}
+	if version != f.Version {
+		return fmt.Errorf("entry %d is %s, and the anchor names %s there", f.Depth, version, f.Version)
+	}
+	return nil
 }
 
 // TrustRootPin is the stored form of a configured root set: the SCIDs it
@@ -256,4 +349,22 @@ func TrustRootPinMatches(stored []byte, spec string, roots []TrustRoot) bool {
 		return err == nil && bytes.Equal(stored, legacy[:])
 	}
 	return string(stored) == TrustRootPin(roots)
+}
+
+// SeedFloors installs every configured anchor's floor into the ratchet, so a
+// log carried by a peer is held to what the anchor said even on a datadir
+// that has never seen that identity.
+func SeedFloors(ratchet *LogRatchet, roots []ResolvedRoot) error {
+	if ratchet == nil {
+		return nil
+	}
+	for _, r := range roots {
+		if r.Floor == nil {
+			continue
+		}
+		if err := ratchet.Seed(r.SCID, *r.Floor); err != nil {
+			return fmt.Errorf("trust root %s: %w", r.DID, err)
+		}
+	}
+	return nil
 }
