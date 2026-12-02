@@ -68,7 +68,7 @@ func (v ValidatorView) PublicKey() [48]byte {
 	return Validator(v.b).PublicKey()
 }
 
-// PublicKeyBytes aliases the registry, so it is valid only until the state is next written.
+// PublicKeyBytes aliases the registry: callers must not write to it, and it is valid only until the state is next written.
 func (v ValidatorView) PublicKeyBytes() []byte {
 	return v.b[:48:48]
 }
