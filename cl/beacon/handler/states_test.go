@@ -826,23 +826,14 @@ func TestGetCommitteesHeadSeedBounds(t *testing.T) {
 	require.NotEqual(t, head.GetRandaoMixes(headEpoch), head.GetRandaoMixes(headEpoch+1))
 
 	for _, tc := range []struct {
-		epoch uint64
-		code  int
+		stateID string
+		epoch   uint64
 	}{
-		{headEpoch + 2, http.StatusOK},
-		{headEpoch + 3, http.StatusBadRequest},
+		{"head", headEpoch},
+		{strconv.FormatUint(recentSlot, 10), recentSlot / h.beaconChainCfg.SlotsPerEpoch},
 	} {
-		requireCommitteeStatus(t, h, "head", tc.epoch, tc.code)
-	}
-	recentEpoch := recentSlot / h.beaconChainCfg.SlotsPerEpoch
-	for _, tc := range []struct {
-		epoch uint64
-		code  int
-	}{
-		{recentEpoch + 2, http.StatusOK},
-		{recentEpoch + 3, http.StatusBadRequest},
-	} {
-		requireCommitteeStatus(t, h, strconv.FormatUint(recentSlot, 10), tc.epoch, tc.code)
+		requireCommitteeStatus(t, h, tc.stateID, tc.epoch+2, http.StatusOK)
+		requireCommitteeStatus(t, h, tc.stateID, tc.epoch+3, http.StatusBadRequest)
 	}
 }
 

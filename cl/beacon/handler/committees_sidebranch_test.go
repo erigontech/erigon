@@ -18,9 +18,7 @@ package handler
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"testing"
 
@@ -33,14 +31,15 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	mock_services2 "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"go.uber.org/mock/gomock"
 )
 
-func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
-	db, _, _, _, head, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+func addSideBranchState(t *testing.T, db kv.RwDB, h *ApiHandler, head *state.CachingBeaconState, fcu *mock_services2.ForkChoiceStorageMock) (*state.CachingBeaconState, *cltypes.SignedBeaconBlockHeader, common.Hash) {
+	t.Helper()
 	cfg := h.beaconChainCfg
 	epoch := head.Slot() / cfg.SlotsPerEpoch
 
@@ -60,25 +59,30 @@ func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, sideHeader, false)
 	}))
+	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{sideRoot: side}
+	lowestAvailable := uint64(0)
+	fcu.LowestAvailableSlotVal = &lowestAvailable
+	fcu.FinalizedSlotVal = head.Slot()
+	return side, sideHeader, sideRoot
+}
+
+func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
+	db, _, _, _, head, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	epoch := head.Slot() / cfg.SlotsPerEpoch
+	side, sideHeader, sideRoot := addSideBranchState(t, db, h, head, fcu)
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, head.Slot())
 		require.NoError(t, err)
 		require.NotEqual(t, sideRoot, canonical)
 		return nil
 	}))
-	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{sideRoot: side}
-	lowestAvailable := uint64(0)
-	fcu.LowestAvailableSlotVal = &lowestAvailable
-	fcu.FinalizedSlotVal = head.Slot()
 
 	want := committeesOf(t, side, epoch, cfg.SlotsPerEpoch)
 	headCommittees := committeesOf(t, head, epoch, cfg.SlotsPerEpoch)
 	require.NotEqual(t, headCommittees, want)
 
-	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", sideHeader.Header.Root.Hex(), epoch)
-	rec := httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec := requireCommitteeStatus(t, h, sideHeader.Header.Root.Hex(), epoch, http.StatusOK)
 	var body struct {
 		Data      []committeeResponse `json:"data"`
 		Finalized bool                `json:"finalized"`
@@ -88,9 +92,7 @@ func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
 	require.False(t, body.Finalized)
 
 	delete(fcu.StateAtBlockRootVal, sideRoot)
-	rec = httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	requireCommitteeStatus(t, h, sideHeader.Header.Root.Hex(), epoch, http.StatusNotFound)
 
 	require.NoError(t, side.SetSlot(head.Slot()-1))
 	sideHeader.Header.Slot = side.Slot()
@@ -101,77 +103,28 @@ func TestGetCommitteesSideBranchStateUsesBranchRandao(t *testing.T) {
 		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, sideHeader, true)
 	}))
 	fcu.StateAtBlockRootVal[canonicalRoot] = side
-	path = fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", sideHeader.Header.Root.Hex(), epoch)
-	rec = httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = requireCommitteeStatus(t, h, sideHeader.Header.Root.Hex(), epoch, http.StatusOK)
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	require.Equal(t, committeesOf(t, side, epoch, cfg.SlotsPerEpoch), body.Data)
 	require.True(t, body.Finalized)
 }
 
-func TestGetCommitteesServesHeldStateWhenHeadCacheUnpublished(t *testing.T) {
+func TestGetCommitteesWhenHeadCacheUnpublished(t *testing.T) {
 	db, _, _, _, head, h, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
 	cfg := h.beaconChainCfg
 	epoch := head.Slot() / cfg.SlotsPerEpoch
-
-	side, err := head.Copy()
-	require.NoError(t, err)
-	mixIdx := int((epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector)
-	require.NoError(t, side.SetRandaoMixAt(mixIdx, common.Hash{0xde, 0xad, 0xbe, 0xef}))
-
-	sideHeader := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
-		Slot:       head.Slot(),
-		ParentRoot: common.Hash{0x01},
-		Root:       common.Hash{0x02},
-		BodyRoot:   common.Hash{0x03},
-	}}
-	sideRoot, err := sideHeader.Header.HashSSZ()
-	require.NoError(t, err)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, sideHeader, false)
-	}))
-	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{sideRoot: side}
-	lowestAvailable := uint64(0)
-	fcu.LowestAvailableSlotVal = &lowestAvailable
-	fcu.FinalizedSlotVal = head.Slot()
+	side, sideHeader, sideRoot := addSideBranchState(t, db, h, head, fcu)
 	syncedData.(*sync_mock_services.MockSyncedData).EXPECT().ViewHeadStateWithIdentity(gomock.Any()).Return(synced_data.ErrNotSynced).AnyTimes()
 
-	want := committeesOf(t, side, epoch, cfg.SlotsPerEpoch)
-	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", sideHeader.Header.Root.Hex(), epoch)
-	rec := httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec := requireCommitteeStatus(t, h, sideHeader.Header.Root.Hex(), epoch, http.StatusOK)
 	var body struct {
 		Data []committeeResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	require.Equal(t, want, body.Data, "committees must come from the held state")
-}
+	require.Equal(t, committeesOf(t, side, epoch, cfg.SlotsPerEpoch), body.Data, "committees must come from the held state")
 
-func TestGetCommitteesUnpublishedHeadAndMissingStateAnswers503(t *testing.T) {
-	db, _, _, _, head, h, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
-	epoch := head.Slot() / h.beaconChainCfg.SlotsPerEpoch
-
-	sideHeader := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
-		Slot:       head.Slot(),
-		ParentRoot: common.Hash{0x01},
-		Root:       common.Hash{0x02},
-		BodyRoot:   common.Hash{0x03},
-	}}
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, sideHeader, false)
-	}))
-	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{}
-	lowestAvailable := uint64(0)
-	fcu.LowestAvailableSlotVal = &lowestAvailable
-	fcu.FinalizedSlotVal = head.Slot()
-	syncedData.(*sync_mock_services.MockSyncedData).EXPECT().ViewHeadStateWithIdentity(gomock.Any()).Return(synced_data.ErrNotSynced).AnyTimes()
-
-	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", sideHeader.Header.Root.Hex(), epoch)
-	rec := httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	delete(fcu.StateAtBlockRootVal, sideRoot)
+	requireCommitteeStatus(t, h, sideHeader.Header.Root.Hex(), epoch, http.StatusServiceUnavailable)
 }
 
 func TestGetCommitteesHeadCacheAvoidsForkChoiceStateLookup(t *testing.T) {
@@ -186,10 +139,7 @@ func TestGetCommitteesHeadCacheAvoidsForkChoiceStateLookup(t *testing.T) {
 	}
 
 	want := committeesOf(t, head, epoch, cfg.SlotsPerEpoch)
-	path := fmt.Sprintf("/eth/v1/beacon/states/%d/committees?epoch=%d", head.Slot(), epoch)
-	rec := httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec := requireCommitteeStatus(t, h, strconv.FormatUint(head.Slot(), 10), epoch, http.StatusOK)
 	var body struct {
 		Data []committeeResponse `json:"data"`
 	}
