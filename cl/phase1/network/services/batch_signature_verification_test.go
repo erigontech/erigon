@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -506,27 +507,32 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	})
 	verifier.Start()
 
-	queueInvalidBatch := func() {
+	// Each batch comes from its own peer, so banPeer does not skip its ban as a
+	// duplicate and the bans fill and overflow peerBanQueue.
+	queueInvalidBatch := func(batch int) {
 		for range batchSignatureVerificationThreshold {
 			verifier.syncContributionVerify <- &AggregateVerificationData{
 				Signatures:  [][]byte{{2}},
 				SignRoots:   [][]byte{{2}},
 				Pks:         [][]byte{{2}},
 				F:           func() {},
-				SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
+				SendingPeer: &sentinelproto.Peer{Pid: fmt.Sprintf("invalid-peer-%d", batch)},
 			}
 		}
 	}
 
-	queueInvalidBatch()
+	queueInvalidBatch(0)
 	select {
 	case <-banStarted:
 	case <-time.After(time.Second):
 		t.Fatal("peer ban did not start")
 	}
 	baselineGoroutines := runtime.NumGoroutine()
-	for range 319 {
-		queueInvalidBatch()
+	// One ban blocks in BanPeer and peerBanQueueSize wait in the queue; the
+	// remaining batches find the queue full.
+	const invalidBatches = peerBanQueueSize + 64
+	for batch := 1; batch < invalidBatches; batch++ {
+		queueInvalidBatch(batch)
 	}
 
 	validResult := make(chan error, 1)
@@ -543,6 +549,14 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("later batch did not report its result")
 	}
+
+	// The valid entry is verified after every invalid batch before it, so all
+	// of their bans have been offered to the queue by now.
+	require.Len(t, verifier.peerBanQueue, peerBanQueueSize, "peer ban queue was not saturated")
+	verifier.pendingPeerBansMu.Lock()
+	pendingBans := len(verifier.pendingPeerBans)
+	verifier.pendingPeerBansMu.Unlock()
+	require.Equal(t, peerBanQueueSize+1, pendingBans, "only the blocked ban and the queued bans are pending")
 
 	require.LessOrEqual(t, runtime.NumGoroutine(), baselineGoroutines+4)
 }
