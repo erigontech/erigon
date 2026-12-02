@@ -17,6 +17,7 @@
 package commands
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -24,12 +25,14 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/debug"
 )
 
 var (
+	mintTransitionKeyFile     string
 	mintTransitionSeedFile    string
 	mintTransitionLogFile     string
 	mintTransitionTargetChain string
@@ -38,13 +41,12 @@ var (
 )
 
 func init() {
-	mintForkTransitionCmd.Flags().StringVar(&mintTransitionSeedFile, "root-seed", "", "path to the root's authority seed, as written by mint_snapshot_root")
+	mintForkTransitionCmd.Flags().StringVar(&mintTransitionKeyFile, "trust-root-key", "", "path to a hex-encoded secp256k1 private key configured as one of the target node's --snapshot.trust-roots; issues under the frozen identity that key amounts to")
+	mintForkTransitionCmd.Flags().StringVar(&mintTransitionSeedFile, "root-seed", "", "path to the root's authority seed, as written by mint_snapshot_root (alternative to --trust-root-key)")
 	mintForkTransitionCmd.Flags().StringVar(&mintTransitionLogFile, "root-log", "", "path to the root identity's log")
 	mintForkTransitionCmd.Flags().StringVar(&mintTransitionTargetChain, "chain", "", "target fork chain name (must exactly match the debug_setFork target)")
 	mintForkTransitionCmd.Flags().DurationVar(&mintTransitionValidity, "validity", snapshotauth.ForkTransitionValidity, "how long the UCAN remains valid")
 	mintForkTransitionCmd.Flags().StringVar(&mintTransitionOutFile, "out", "", "write the base64 UCAN to this file (default: stdout)")
-	must(mintForkTransitionCmd.MarkFlagRequired("root-seed"))
-	must(mintForkTransitionCmd.MarkFlagRequired("root-log"))
 	must(mintForkTransitionCmd.MarkFlagRequired("chain"))
 	rootCmd.AddCommand(mintForkTransitionCmd)
 }
@@ -64,42 +66,12 @@ the root can stay cold and the node needs only its anchor.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		logger := debug.SetupCobra(cmd, "integration")
 
-		// Never LoadOrCreate: a mistyped path would mint a fresh seed that
-		// speaks for nothing and report only that it cannot sign.
-		if _, err := os.Stat(mintTransitionSeedFile); err != nil {
-			logger.Error("no root seed at this path; mint_snapshot_root writes one",
-				"path", mintTransitionSeedFile, "err", err)
-			os.Exit(1)
-		}
-		seed, err := snapshotauth.AuthoritySeedStore{Path: mintTransitionSeedFile}.LoadOrCreate()
+		rootLog, signer, err := transitionIssuer(cmd.Context())
 		if err != nil {
-			logger.Error("load root seed", "path", mintTransitionSeedFile, "err", err)
+			logger.Error("resolve issuing root", "err", err)
 			os.Exit(1)
 		}
-		rawLog, err := os.ReadFile(mintTransitionLogFile)
-		if err != nil {
-			logger.Error("read root log", "path", mintTransitionLogFile, "err", err)
-			os.Exit(1)
-		}
-		rootLog, err := scid.ParseLog(rawLog)
-		if err != nil {
-			logger.Error("parse root log", "path", mintTransitionLogFile, "err", err)
-			os.Exit(1)
-		}
-		state, err := scid.VerifyLog(rootLog)
-		if err != nil {
-			logger.Error("verify root log", "path", mintTransitionLogFile, "err", err)
-			os.Exit(1)
-		}
-
 		now := time.Now()
-		signer, err := snapshotauth.AuthoritySignerFor(cmd.Context(),
-			scid.SeedKeyring{Seed: seed}, state, len(rootLog), now)
-		if err != nil || signer == nil {
-			logger.Error("this seed does not derive the key the root's log names as its authority",
-				"seed", mintTransitionSeedFile, "root", state.SCID, "err", err)
-			os.Exit(1)
-		}
 		enc, err := snapshotauth.MintForkTransition(cmd.Context(), rootLog, signer,
 			mintTransitionTargetChain, now.Add(mintTransitionValidity))
 		if err != nil {
@@ -122,4 +94,56 @@ the root can stay cold and the node needs only its anchor.`,
 			"path", mintTransitionOutFile,
 		)
 	},
+}
+
+// transitionIssuer resolves which identity is issuing: a bare key, meaning
+// the frozen identity it amounts to, or a seed and the log it derives the
+// authority for.
+func transitionIssuer(ctx context.Context) ([]map[string]any, scid.Signer, error) {
+	switch {
+	case mintTransitionKeyFile != "" && mintTransitionSeedFile != "":
+		return nil, nil, fmt.Errorf("pass --trust-root-key or --root-seed, not both")
+	case mintTransitionKeyFile != "":
+		key, err := crypto.LoadECDSA(mintTransitionKeyFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load trust-root key %s: %w", mintTransitionKeyFile, err)
+		}
+		return snapshotauth.FrozenRoot(key)
+	case mintTransitionSeedFile != "":
+		if mintTransitionLogFile == "" {
+			return nil, nil, fmt.Errorf("--root-seed needs --root-log")
+		}
+		// Never LoadOrCreate: a mistyped path would mint a fresh seed that
+		// speaks for nothing and report only that it cannot sign.
+		if _, err := os.Stat(mintTransitionSeedFile); err != nil {
+			return nil, nil, fmt.Errorf("no root seed at %s; mint_snapshot_root writes one", mintTransitionSeedFile)
+		}
+		seed, err := snapshotauth.AuthoritySeedStore{Path: mintTransitionSeedFile}.LoadOrCreate()
+		if err != nil {
+			return nil, nil, err
+		}
+		rawLog, err := os.ReadFile(mintTransitionLogFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read root log %s: %w", mintTransitionLogFile, err)
+		}
+		rootLog, err := scid.ParseLog(rawLog)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse root log %s: %w", mintTransitionLogFile, err)
+		}
+		state, err := scid.VerifyLog(rootLog)
+		if err != nil {
+			return nil, nil, fmt.Errorf("verify root log %s: %w", mintTransitionLogFile, err)
+		}
+		signer, err := snapshotauth.AuthoritySignerFor(ctx, scid.SeedKeyring{Seed: seed},
+			state, len(rootLog), time.Now())
+		if err != nil {
+			return nil, nil, err
+		}
+		if signer == nil {
+			return nil, nil, fmt.Errorf("this seed does not derive the key %s names as its authority", state.SCID)
+		}
+		return rootLog, signer, nil
+	default:
+		return nil, nil, fmt.Errorf("one of --trust-root-key or --root-seed is required")
+	}
 }
