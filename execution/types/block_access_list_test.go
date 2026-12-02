@@ -466,7 +466,9 @@ func TestCodeChangeRLP(t *testing.T) {
 		want   *CodeChange
 	}{
 		{"32 bytes of code", []any{uint64(1), hash[:]}, &CodeChange{Index: 1, Bytecode: hash[:]}},
+		{"clear code", []any{uint64(1), []byte{}}, &CodeChange{Index: 1}},
 		{"adopted hash", []any{uint64(1), []byte{}, hash[:]}, &CodeChange{Index: 1, CodeHash: accounts.InternCodeHash(hash)}},
+		{"all-zero adoption hash", []any{uint64(1), []byte{}, common.Hash{}}, &CodeChange{Index: 1, CodeHash: accounts.ZeroCodeHash}},
 		{"code and hash", []any{uint64(1), []byte{1}, hash[:]}, nil},
 		{"short hash", []any{uint64(1), []byte{}, hash[:31]}, nil},
 		{"extra field", []any{uint64(1), []byte{}, hash[:], []byte{}}, nil},
@@ -495,6 +497,21 @@ func TestCodeChangeRLP(t *testing.T) {
 				t.Fatalf("encoded %x, want %x, error %v", encoded, raw, err)
 			}
 		})
+	}
+}
+
+func TestCodeChangeRejectsEmptyAdoptionHash(t *testing.T) {
+	raw, err := rlp.EncodeToBytes([]any{uint64(1), []byte{}, empty.CodeHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded CodeChange
+	if err := rlp.DecodeBytes(raw, &decoded); !errors.Is(err, ErrInvalidBlockAccessList) {
+		t.Errorf("decode empty adoption hash: got %v, want ErrInvalidBlockAccessList", err)
+	}
+	change := CodeChange{Index: 1, CodeHash: accounts.EmptyCodeHash}
+	if _, err := rlp.EncodeToBytes(&change); !errors.Is(err, ErrInvalidBlockAccessList) {
+		t.Errorf("encode empty adoption hash: got %v, want ErrInvalidBlockAccessList", err)
 	}
 }
 

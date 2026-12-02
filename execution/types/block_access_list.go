@@ -698,6 +698,9 @@ func (cc *CodeChange) validate() error {
 	if !cc.CodeHash.IsNil() && len(cc.Bytecode) != 0 {
 		return fmt.Errorf("%w: adopted code change contains bytecode", ErrInvalidBlockAccessList)
 	}
+	if cc.CodeHash == accounts.EmptyCodeHash {
+		return fmt.Errorf("%w: cannot adopt the empty code hash", ErrInvalidBlockAccessList)
+	}
 	return nil
 }
 
