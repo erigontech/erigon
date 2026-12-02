@@ -133,10 +133,15 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 					// The immediate is 16, the top the check below wants.
 					scope.Contract.Code = append(make([]byte, op-PUSH0), 16)
 				}
-				_, _, err := got.execute(0, nil, scope)
+				// Without receipts a LOG only pops its operands.
+				_, _, err := got.execute(0, &EVM{config: Config{NoReceipts: true}}, scope)
 				require.NoError(t, err)
-				require.Equal(t, 17, scope.Stack.len(), "table %d %s stack", i, op)
-				require.Equal(t, uint64(16-w.numPop), scope.Stack.peek().Uint64(), "table %d %s top", i, op)
+				if w.numPush == 0 {
+					require.Equal(t, 16-w.numPop, scope.Stack.len(), "table %d %s stack", i, op)
+				} else {
+					require.Equal(t, 17, scope.Stack.len(), "table %d %s stack", i, op)
+					require.Equal(t, uint64(16-w.numPop), scope.Stack.peek().Uint64(), "table %d %s top", i, op)
+				}
 			}
 			require.Equal(t, w.gas, got.constantGas, "table %d %s gas", i, op)
 			require.Equal(t, w.numPop, got.numPop, "table %d %s numPop", i, op)
@@ -254,6 +259,7 @@ func TestRunEmptyCodeReturnsBeforeTraceChoice(t *testing.T) {
 // not in the measured cost, so the full budget is always run as well.
 func TestRunMatchesRunTraced(t *testing.T) {
 	t.Parallel()
+	var readOnly bool
 	runOnce := func(code, input []byte, gas uint64, traced bool) (string, []byte, uint64) {
 		// A fresh state per run: a shared one leaves the first run's cold accesses warm.
 		ibs := state.New(state.NewNoopReader())
@@ -275,8 +281,12 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		if traced {
 			f = evm.runTraced
 		}
-		ret, left, used, err := f(*c, mdgas.MdGas{Execution: gas}, input, false, false, false)
-		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v", ret, left.Execution, used, err), ret, gas - left.Execution
+		ret, left, used, err := f(*c, mdgas.MdGas{Execution: gas}, input, readOnly, false, false)
+		var logs []string
+		for _, l := range ibs.Logs() {
+			logs = append(logs, fmt.Sprintf("%x %x %x %d", l.Address, l.Topics, l.Data, l.BlockNumber))
+		}
+		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v logs=%v", ret, left.Execution, used, err, logs), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
 		calldata := make([]byte, 40)
@@ -350,6 +360,10 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		"jumpinot": prog(PUSH1, 0, PUSH1, 0xff, JUMPI, pushes(4)),
 		"jumpibad": prog(PUSH1, 1, PUSH1, 0xff, JUMPI),
 		"jumpend":  {byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST)},
+		"logs":     prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH1, 0, PUSH1, 0, LOG0, PUSH1, 3, PUSH1, 30, LOG0, PUSH1, 7, PUSH1, 32, PUSH1, 0, LOG1, PUSH1, 1, PUSH1, 2, PUSH1, 3, PUSH1, 4, PUSH1, 2, PUSH1, 31, LOG4, pushes(4)),
+		"logzero":  prog(PUSH1, 9, PUSH1, 0, PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, LOG1, pushes(4)),
+		"logpast":  prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH1, 2, PUSH1, 31, LOG0, PUSH1, 1, PUSH1, 64, LOG0, pushes(4)),
+		"loghuge":  prog(PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, PUSH1, 0, LOG0),
 		// A failed frame returns no data, whatever the last CALL returned.
 		"callthenbadjump": {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL), byte(PUSH1), 0, byte(JUMP)},
 		"callthenend":     {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL)},
@@ -449,6 +463,16 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		programs[fmt.Sprintf("random%d", i)] = prog(b)
 	}
+	// A static frame rejects every LOG, the fast path's included.
+	t.Run("static", func(t *testing.T) {
+		readOnly = true
+		defer func() { readOnly = false }()
+		code := prog(PUSH1, 0, PUSH1, 0, LOG0)
+		want, _, _ := runOnce(code, nil, 100_000, true)
+		got, _, _ := runOnce(code, nil, 100_000, false)
+		require.Contains(t, want, ErrWriteProtection.Error())
+		require.Equal(t, want, got)
+	})
 	t.Run("existing", func(t *testing.T) {
 		for name, code := range programs {
 			const plenty = 1_000_000
@@ -520,6 +544,32 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = evm.runTraced(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, errJumpTable)
+}
+
+// TestRunTakesLogFastPath fails when a LOG of allocated memory, or of none,
+// falls back to the jump table.
+func TestRunTakesLogFastPath(t *testing.T) {
+	t.Parallel()
+	errJumpTable := errors.New("jump table LOG")
+	for _, code := range [][]byte{
+		{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 1, byte(PUSH1), 31, byte(PUSH1), 0, byte(LOG1)},
+		{byte(PUSH1), 0, byte(PUSH2), 0xff, 0xff, byte(LOG0)},
+	} {
+		ibs := state.New(state.NewNoopReader())
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+		jt := *evm.jt
+		for op := LOG0; op <= LOG4; op++ {
+			jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
+		}
+		evm.jt = &jt
+		c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		c.Code = code
+		_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		require.NoError(t, err, "%x", code)
+		_, _, _, err = evm.runTraced(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		require.ErrorIs(t, err, errJumpTable, "%x", code)
+		ibs.Close()
+	}
 }
 
 func TestRunRejectsMcopyBeforeCancun(t *testing.T) {

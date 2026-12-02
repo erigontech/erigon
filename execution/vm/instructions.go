@@ -1625,11 +1625,11 @@ func makeLog(size int) executionFunc {
 		if evm.readOnly {
 			return pc, nil, ErrWriteProtection
 		}
-		stack, ibs := &scope.Stack, evm.IntraBlockState()
-		mStart, mSize := stack.pop2Uint64()
+		ibs := evm.IntraBlockState()
+		mStart, mSize := scope.Stack.pop2Uint64()
 		if evm.config.NoReceipts && (evm.config.Tracer == nil || evm.config.Tracer.OnLog == nil) {
 			for range size {
-				stack.pop()
+				scope.Stack.pop()
 			}
 			return pc, nil, nil
 		}
@@ -1639,7 +1639,7 @@ func makeLog(size int) executionFunc {
 		// execution/state doesn't know the current block number.
 		log.BlockNumber = hexutil.Uint64(evm.Context.BlockNumber)
 		for i := range size {
-			log.Topics[i] = stack.pop().Bytes32()
+			log.Topics[i] = scope.Stack.pop().Bytes32()
 		}
 		// Append fills a new buffer without zeroing it before the copy.
 		log.Data = append(log.Data, mem...)

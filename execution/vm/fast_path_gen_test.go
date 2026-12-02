@@ -124,4 +124,9 @@ var fastPathOps = map[OpCode]fastPathWant{
 	DUP14:          {nil, GasFastestStep, 14, 15, nil, nil},
 	DUP15:          {nil, GasFastestStep, 15, 16, nil, nil},
 	DUP16:          {nil, GasFastestStep, 16, 17, nil, nil},
+	LOG0:           {nil, 0, 2, 0, memoryLog, makeGasLog(0)},
+	LOG1:           {nil, 0, 3, 0, memoryLog, makeGasLog(1)},
+	LOG2:           {nil, 0, 4, 0, memoryLog, makeGasLog(2)},
+	LOG3:           {nil, 0, 5, 0, memoryLog, makeGasLog(3)},
+	LOG4:           {nil, 0, 6, 0, memoryLog, makeGasLog(4)},
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -888,6 +889,39 @@ run:
 						pc++
 						continue run
 					}
+				case LOG0, LOG1, LOG2, LOG3, LOG4:
+					if sLen >= int(op-LOG0)+2 && (stack.back(1).IsZero() || callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1))) && gasLeft >= params.LogGas+params.LogTopicGas*uint64(op-LOG0)+params.LogDataGas*stack.back(1).Uint64() {
+						gasLeft -= params.LogGas + params.LogTopicGas*uint64(op-LOG0) + params.LogDataGas*stack.back(1).Uint64()
+						if evm.readOnly {
+							res, err = nil, ErrWriteProtection
+							break run
+						}
+						ibs := evm.IntraBlockState()
+						mStart, mSize := callContext.Stack.pop2Uint64()
+						if evm.config.NoReceipts && (evm.config.Tracer == nil || evm.config.Tracer.OnLog == nil) {
+							for range int(op - LOG0) {
+								callContext.Stack.pop()
+							}
+							pc++
+							continue run
+						}
+						mem := callContext.Memory.GetPtr(mStart, mSize)
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						log := ibs.AllocLog(callContext.Contract.Address().Value(), int(op-LOG0), 0)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+
+						log.BlockNumber = hexutil.Uint64(evm.Context.BlockNumber)
+						for i := range int(op - LOG0) {
+							log.Topics[i] = callContext.Stack.pop().Bytes32()
+						}
+
+						log.Data = append(log.Data, mem...)
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						ibs.NotifyLog(log)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
 				}
 			}
 			callContext.gas = gasLeft
@@ -1017,4 +1051,9 @@ var isColdOp = [256]bool{
 	DUP14:          true,
 	DUP15:          true,
 	DUP16:          true,
+	LOG0:           true,
+	LOG1:           true,
+	LOG2:           true,
+	LOG3:           true,
+	LOG4:           true,
 }
