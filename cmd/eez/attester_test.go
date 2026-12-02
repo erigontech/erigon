@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -89,8 +90,10 @@ func TestAttesterConfig(t *testing.T) {
 	require.Equal(t, common.HexToAddress(devnetAttesterAddr), cfg.Attester)
 	require.Equal(t, uint64(6290), cfg.Chain.ChainID.Uint64())
 	require.Equal(t, uint64(30_000_000), cfg.Chain.L2.(*config.L2Config).BlockGasLimit)
-	run(attesterArgs(t, 0o644, "--attester.address", devnetAttesterAddr))
-	require.ErrorContains(t, got, "accessible to other users")
+	if runtime.GOOS != "windows" {
+		run(attesterArgs(t, 0o644, "--attester.address", devnetAttesterAddr))
+		require.ErrorContains(t, got, "accessible to other users")
+	}
 	run(attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--vkey", "0x01"))
 	require.ErrorContains(t, got, "--vkey must be 32 bytes")
 	run(attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"))
