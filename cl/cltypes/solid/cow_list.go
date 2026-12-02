@@ -77,7 +77,6 @@ func (s *cowSlot) Store(ch *cowChunk) {
 func (s *cowSlot) dataBase() *byte { return s.base.Load() }
 
 type cowLayout struct {
-	elemSize    int
 	limitLeaves uint64
 	h           int
 	shift       int
@@ -87,17 +86,15 @@ func (l cowLayout) progressive() bool { return l.shift != 0 }
 
 func (l cowLayout) chunkLeaves() int { return 1 << l.h }
 
-func binaryCowLayout(elemSize, limit int) cowLayout {
+func binaryCowLayout(limit int) cowLayout {
 	return cowLayout{
-		elemSize:    elemSize,
 		limitLeaves: uint64(limit),
 		h:           min(cowMaxChunkHeight, int(merkle_tree.GetDepth(uint64(limit)))),
 	}
 }
 
-func progressiveCowLayout(elemSize, limit int) cowLayout {
+func progressiveCowLayout(limit int) cowLayout {
 	return cowLayout{
-		elemSize:    elemSize,
 		limitLeaves: uint64(limit),
 		h:           cowMaxChunkHeight,
 		shift:       progressiveChunkShift,
@@ -108,7 +105,6 @@ func progressiveCowLayout(elemSize, limit int) cowLayout {
 // share.
 type cowList struct {
 	layout cowLayout
-	c      int
 	l      int
 
 	chunks  []cowSlot
@@ -122,15 +118,12 @@ type cowList struct {
 	topValid   atomic.Bool
 }
 
-func (l *cowList) init(elemSize, c int) {
-	l.layout = binaryCowLayout(elemSize, c)
-	l.c = c
+func (l *cowList) init(c int) {
+	l.layout = binaryCowLayout(c)
 	l.owner.Store(new(cowOwner))
 }
 
-func newSlots(n int) []cowSlot {
-	return make([]cowSlot, n, n+16)
-}
+func (l *cowList) limit() int { return int(l.layout.limitLeaves) }
 
 func (l *cowList) locate(e int) (chunk, offset int) {
 	p := e + l.layout.shift
@@ -139,24 +132,23 @@ func (l *cowList) locate(e int) (chunk, offset int) {
 
 func (l *cowList) elem(e int) []byte {
 	ci, off := l.locate(e)
-	size := l.layout.elemSize
-	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(l.chunks[ci].dataBase()), off*size)), size)
+	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(l.chunks[ci].dataBase()), off*ValidatorSize)), ValidatorSize)
 }
 
-func chunkLeafFn(ch *cowChunk, elemSize int) func(int, []byte) {
+func chunkLeafFn(ch *cowChunk) func(int, []byte) {
 	return func(idx int, out []byte) {
-		validatorLeaf(ch.data[idx*elemSize:(idx+1)*elemSize], out)
+		validatorLeaf(ch.data[idx*ValidatorSize:(idx+1)*ValidatorSize], out)
 	}
 }
 
-func (c *cowChunk) clone(owner *cowOwner, elemSize int) *cowChunk {
+func (c *cowChunk) clone(owner *cowOwner) *cowChunk {
 	n := &cowChunk{owner: owner, data: slices.Clone(c.data)}
 	c.hashMu.Lock()
 	defer c.hashMu.Unlock()
 	if c.tree != nil {
 		n.tree = new(merkle_tree.MerkleTree)
 		c.tree.CopyInto(n.tree)
-		n.tree.SetComputeLeafFn(chunkLeafFn(n, elemSize))
+		n.tree.SetComputeLeafFn(chunkLeafFn(n))
 	}
 	return n
 }
@@ -170,7 +162,7 @@ func (l *cowList) privateChunk(ci int) *cowChunk {
 	defer l.cloneMu.Unlock()
 	ch = l.chunks[ci].Load()
 	if owner := l.owner.Load(); ch.owner != owner {
-		ch = ch.clone(owner, l.layout.elemSize)
+		ch = ch.clone(owner)
 		l.chunks[ci].Store(ch)
 	}
 	return ch
@@ -188,8 +180,7 @@ func (l *cowList) write(e int) []byte {
 	ci, off := l.locate(e)
 	ch := l.privateChunk(ci)
 	l.markDirty(ch, off)
-	size := l.layout.elemSize
-	return ch.data[off*size : (off+1)*size]
+	return ch.data[off*ValidatorSize : (off+1)*ValidatorSize]
 }
 
 func (l *cowList) append(elem []byte) {
@@ -197,7 +188,7 @@ func (l *cowList) append(elem []byte) {
 	var ch *cowChunk
 	if ci == len(l.chunks) {
 		l.chunks = append(l.chunks, cowSlot{})
-		ch = &cowChunk{owner: l.owner.Load(), data: make([]byte, l.layout.chunkLeaves()*l.layout.elemSize)}
+		ch = &cowChunk{owner: l.owner.Load(), data: make([]byte, l.layout.chunkLeaves()*ValidatorSize)}
 		l.chunks[ci].Store(ch)
 	} else {
 		ch = l.privateChunk(ci)
@@ -205,14 +196,13 @@ func (l *cowList) append(elem []byte) {
 			ch.tree.AppendLeaf()
 		}
 	}
-	size := l.layout.elemSize
-	copy(ch.data[off*size:(off+1)*size], elem)
+	copy(ch.data[off*ValidatorSize:(off+1)*ValidatorSize], elem)
 	l.markDirty(ch, off)
 	l.l++
 }
 
 func (l *cowList) readInto(dst []byte, from int) {
-	size := l.layout.elemSize
+	const size = ValidatorSize
 	for len(dst) > 0 && from < l.l {
 		ci, off := l.locate(from)
 		n := min(l.layout.chunkLeaves()-off, len(dst)/size, l.l-from)
@@ -223,24 +213,22 @@ func (l *cowList) readInto(dst []byte, from int) {
 }
 
 func (l *cowList) encode(dst []byte) []byte {
-	size := l.l * l.layout.elemSize
+	size := l.l * ValidatorSize
 	dst = slices.Grow(dst, size)
 	l.readInto(dst[len(dst):len(dst)+size], 0)
 	return dst[:len(dst)+size]
 }
 
 func (l *cowList) build(layout cowLayout, n int, read func(dst []byte, from int)) []cowSlot {
-	per, size := layout.chunkLeaves(), layout.elemSize
+	per, size := layout.chunkLeaves(), ValidatorSize
 	count := 0
 	if n > 0 {
 		count = (n + layout.shift + per - 1) / per
 	}
-	chunks := newSlots(count)
+	chunks := make([]cowSlot, count)
 	owner := l.owner.Load()
-	slab := make([]byte, count*per*size)
 	for ci := range chunks {
-		end := (ci + 1) * per * size
-		ch := &cowChunk{owner: owner, data: slab[ci*per*size : end : end]}
+		ch := &cowChunk{owner: owner, data: make([]byte, per*size)}
 		first := ci*per - layout.shift
 		skip := max(0, -first)
 		if filled := min(per-skip, n-first-skip); read != nil && filled > 0 {
@@ -258,8 +246,7 @@ func (l *cowList) reset(n int, read func(dst []byte, from int)) {
 }
 
 func (l *cowList) decode(buf []byte) {
-	size := l.layout.elemSize
-	l.reset(len(buf)/size, func(dst []byte, from int) { copy(dst, buf[from*size:]) })
+	l.reset(len(buf)/ValidatorSize, func(dst []byte, from int) { copy(dst, buf[from*ValidatorSize:]) })
 }
 
 func (l *cowList) clear() {
@@ -272,9 +259,9 @@ func (l *cowList) clear() {
 }
 
 func (l *cowList) setProgressive(enabled bool) {
-	next := binaryCowLayout(l.layout.elemSize, l.c)
+	next := binaryCowLayout(l.limit())
 	if enabled {
-		next = progressiveCowLayout(l.layout.elemSize, l.c)
+		next = progressiveCowLayout(l.limit())
 	}
 	if next == l.layout {
 		return
@@ -289,7 +276,7 @@ func (l *cowList) setProgressive(enabled bool) {
 func (l *cowList) copyTo(dst *cowList) {
 	n := len(l.chunks)
 	if cap(dst.chunks) < n {
-		dst.chunks = newSlots(n)
+		dst.chunks = make([]cowSlot, n)
 	} else {
 		for i := n; i < len(dst.chunks); i++ {
 			dst.chunks[i].Store(nil)
@@ -297,7 +284,7 @@ func (l *cowList) copyTo(dst *cowList) {
 		dst.chunks = dst.chunks[:n]
 	}
 	copy(dst.chunks, l.chunks)
-	dst.layout, dst.l, dst.c = l.layout, l.l, l.c
+	dst.layout, dst.l = l.layout, l.l
 
 	l.hashMu.Lock()
 	dst.copyTop(l)
@@ -321,16 +308,8 @@ func (l *cowList) shareChunks(ref *cowList) int {
 			shared++
 		}
 	}
-	if shared == 0 {
-		return 0
-	}
-	ref.owner.Store(new(cowOwner))
-	owner := l.owner.Load()
-	// Each private chunk gets its own bytes: one of them would otherwise keep the whole decode slab alive.
-	for ci := range l.chunks {
-		if ch := l.chunks[ci].Load(); ci >= len(ref.chunks) || ch != ref.chunks[ci].Load() {
-			l.chunks[ci].Store(ch.clone(owner, l.layout.elemSize))
-		}
+	if shared > 0 {
+		ref.owner.Store(new(cowOwner))
 	}
 	return shared
 }
@@ -341,7 +320,7 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 	if ch.rootValid.Load() {
 		return
 	}
-	size := l.layout.elemSize
+	const size = ValidatorSize
 	switch {
 	case l.layout.progressive() && ci == 0:
 		l.fillHead(ch)
@@ -352,7 +331,7 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 			per := l.layout.chunkLeaves()
 			limit := uint64(per)
 			ch.tree = new(merkle_tree.MerkleTree)
-			ch.tree.Initialize(min(per, l.l+l.layout.shift-ci*per), l.layout.h, chunkLeafFn(ch, size), &limit)
+			ch.tree.Initialize(min(per, l.l+l.layout.shift-ci*per), l.layout.h, chunkLeafFn(ch), &limit)
 		}
 		ch.root = ch.tree.ComputeRoot()
 	}
@@ -360,7 +339,7 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 }
 
 func (l *cowList) fillHead(ch *cowChunk) {
-	size := l.layout.elemSize
+	const size = ValidatorSize
 	n := min(l.l, progressiveHeadLeaves)
 	var leaves [progressiveHeadLeaves * 32]byte
 	for i := range n {
@@ -401,12 +380,8 @@ func (l *cowList) fillCold(cold []int) {
 		}
 	}
 	var wg sync.WaitGroup
-	wg.Add(helpers)
 	for range helpers {
-		go func() {
-			defer wg.Done()
-			work()
-		}()
+		wg.Go(work)
 	}
 	work()
 	wg.Wait()

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -177,4 +178,45 @@ func TestValidatorSetCopyIntoZeroValueHashes(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestValidatorSetBuiltChunksAreSeparateAllocations(t *testing.T) {
+	rng := rand.New(rand.NewSource(32))
+	vals := randomValidators(rng, 3000)
+	built := map[string]func(progressive bool) *ValidatorSet{
+		"decode": func(progressive bool) *ValidatorSet { return decodedLiveSetOf(t, vals, progressive).set },
+		"with length": func(progressive bool) *ValidatorSet {
+			return NewValidatorSetWithLength(shareTestLimit, len(vals), progressive)
+		},
+		"layout switch": func(progressive bool) *ValidatorSet {
+			set := liveSetOf(vals, !progressive).set
+			set.SetProgressiveHashing(progressive)
+			return set
+		},
+	}
+	for name, build := range built {
+		forBothLayouts(t, func(t *testing.T, progressive bool) {
+			chunks := build(progressive).list.chunks
+			require.Greater(t, len(chunks), 2, name)
+			for ci := 1; ci < len(chunks); ci++ {
+				prev := chunks[ci-1].Load().data
+				end := unsafe.Add(unsafe.Pointer(unsafe.SliceData(prev)), cap(prev))
+				require.NotEqual(t, end, unsafe.Pointer(unsafe.SliceData(chunks[ci].Load().data)),
+					"%s: chunk %d shares an allocation with chunk %d", name, ci, ci-1)
+			}
+		})
+	}
+}
+
+func TestValidatorSetZeroValue(t *testing.T) {
+	val := randomValidatorBytes(rand.New(rand.NewSource(33)))
+	var set ValidatorSet
+	require.NoError(t, set.DecodeSSZ(nil, 0))
+
+	set.Append(val)
+
+	require.Equal(t, 1, set.Length())
+	encoded, err := set.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte(val), encoded)
 }

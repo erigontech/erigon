@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -192,46 +193,6 @@ func TestValidatorSetShareChunksNeedsSameLayout(t *testing.T) {
 	}
 }
 
-func TestValidatorSetShareChunksReleasesDecodeSlab(t *testing.T) {
-	rng := rand.New(rand.NewSource(5))
-	vals := randomValidators(rng, 3000)
-	forBothLayouts(t, func(t *testing.T, progressive bool) {
-		ref := liveSetOf(vals, progressive)
-		recv := decodedLiveSetOf(t, withReplaced(rng, vals, []int{1300}), progressive)
-		before := make([][]byte, len(recv.set.list.chunks))
-		for ci := range before {
-			before[ci] = recv.set.list.chunks[ci].Load().data
-		}
-
-		require.Positive(t, recv.set.ShareChunks(ref.set))
-
-		private := 0
-		for ci := range before {
-			ch := recv.set.list.chunks[ci].Load()
-			if ch == ref.set.list.chunks[ci].Load() {
-				continue
-			}
-			private++
-			require.NotSame(t, &before[ci][0], &ch.data[0], "chunk %d still points into the decode slab", ci)
-			require.True(t, bytes.Equal(before[ci], ch.data), "chunk %d bytes changed", ci)
-		}
-		require.Positive(t, private)
-	})
-}
-
-func TestValidatorSetShareChunksWithoutSharingKeepsSlab(t *testing.T) {
-	rng := rand.New(rand.NewSource(6))
-	forBothLayouts(t, func(t *testing.T, progressive bool) {
-		ref := liveSetOf(randomValidators(rng, 3000), progressive)
-		recv := decodedLiveSetOf(t, randomValidators(rng, 3000), progressive)
-		first := recv.set.list.chunks[0].Load().data
-
-		require.Zero(t, recv.set.ShareChunks(ref.set))
-
-		require.Same(t, &first[0], &recv.set.list.chunks[0].Load().data[0])
-	})
-}
-
 func TestValidatorSetSamePubkeys(t *testing.T) {
 	rng := rand.New(rand.NewSource(9))
 	const n = 3000
@@ -281,4 +242,27 @@ func TestValidatorSetSamePubkeys(t *testing.T) {
 		other := decodedLiveSetOf(t, vals, !progressive)
 		require.True(t, other.set.SamePubkeys(ref.set, n), "layouts differ but pubkeys are equal")
 	})
+}
+
+func TestValidatorSetSharingSnapshotDoesNotWaitForHashing(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	vals := randomValidators(rng, 3000)
+	ref := liveSetOf(vals, false)
+	ref.set.list.hashMu.Lock()
+	done := make(chan *ValidatorSet)
+	go func() { done <- ref.set.SharingSnapshot() }()
+	var snapshot *ValidatorSet
+	select {
+	case snapshot = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("SharingSnapshot waited for the registry hash lock")
+	}
+	ref.set.list.hashMu.Unlock()
+
+	recv := decodedLiveSetOf(t, withReplaced(rng, vals, []int{1300}), false)
+	require.Equal(t, expectedShared(recv.set.list.layout, 3000, 3000, []int{1300}), recv.set.ShareChunks(snapshot))
+	require.True(t, recv.set.SamePubkeys(snapshot, 1300))
+	ref.applyRandomSetter(rng)
+	ref.check(t, "reference after sharing")
+	recv.check(t, "receiver after reference mutated")
 }

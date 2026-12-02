@@ -281,11 +281,12 @@ func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingB
 		refBase  *pubkeyIndexBase
 		refLimit int
 	)
-	// The view may hold a lock the caller's writers wait on, so it only snapshots; copies are immutable.
+	// The view may hold a lock the caller's writers wait on, so it only snapshots; snapshots are immutable.
 	view(func(ref *CachingBeaconState) {
-		ref.ValidatorSet().CopyTo(snapshot)
+		snapshot = ref.ValidatorSet().SharingSnapshot()
 		refBase, refLimit = ref.publicKeyIndices.base, ref.publicKeyIndices.limit
 	})
+	decodedStateSize.Observe(float64(b.EncodingSizeSSZ()))
 	validators := b.ValidatorSet()
 	shared := validators.ShareChunks(snapshot)
 	limit := min(validators.Length(), refLimit)

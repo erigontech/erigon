@@ -58,7 +58,7 @@ var errValidatorLayout = errors.New("validator set hashed with the wrong layout"
 
 func NewValidatorSet(c int) *ValidatorSet {
 	v := &ValidatorSet{}
-	v.list.init(ValidatorSize, c)
+	v.list.init(c)
 	return v
 }
 
@@ -79,7 +79,7 @@ func (v *ValidatorSet) Append(val Validator) {
 }
 
 func (v *ValidatorSet) Cap() int {
-	return v.list.c
+	return v.list.limit()
 }
 
 func (v *ValidatorSet) Length() int {
@@ -101,7 +101,7 @@ func (v *ValidatorSet) ClearPhase0Data() {
 }
 
 func (v *ValidatorSet) Clone() clonable.Clonable {
-	clone := NewValidatorSet(v.list.c)
+	clone := NewValidatorSet(v.list.limit())
 	clone.list.layout = v.list.layout
 	return clone
 }
@@ -120,8 +120,8 @@ func (v *ValidatorSet) DecodeSSZ(buf []byte, _ int) error {
 	if len(buf)%ValidatorSize > 0 {
 		return ssz.ErrBufferNotRounded
 	}
-	if l := len(buf) / ValidatorSize; l > v.list.c {
-		return fmt.Errorf("validator set length exceeds limit: %d > %d", l, v.list.c)
+	if l := len(buf) / ValidatorSize; l > v.list.limit() {
+		return fmt.Errorf("validator set length exceeds limit: %d > %d", l, v.list.limit())
 	}
 	v.list.decode(buf)
 	v.phase0Data = nil
@@ -152,8 +152,8 @@ func (v *ValidatorSet) Get(idx int) ValidatorView {
 }
 
 func (v *ValidatorSet) HashSSZ() ([32]byte, error) {
-	if v.list.l > v.list.c {
-		return [32]byte{}, fmt.Errorf("validator set length exceeds limit: %d > %d", v.list.l, v.list.c)
+	if v.list.l > v.list.limit() {
+		return [32]byte{}, fmt.Errorf("validator set length exceeds limit: %d > %d", v.list.l, v.list.limit())
 	}
 	if v.list.layout.progressive() {
 		return [32]byte{}, errValidatorLayout
@@ -172,6 +172,18 @@ func (v *ValidatorSet) hashWithLength() ([32]byte, error) {
 	core := v.list.coreRoot()
 	lengthRoot := merkle_tree.Uint64Root(uint64(v.list.l))
 	return crypto.Sha256(core[:], lengthRoot[:]), nil
+}
+
+// SharingSnapshot returns a set that holds only v's chunks and layout, for ShareChunks and SamePubkeys.
+// Unlike CopyTo it does not wait for v's hashing, and v copies a chunk before its next write to it.
+func (v *ValidatorSet) SharingSnapshot() *ValidatorSet {
+	s := &ValidatorSet{}
+	s.list.layout, s.list.l = v.list.layout, v.list.l
+	s.list.chunks = make([]cowSlot, len(v.list.chunks))
+	copy(s.list.chunks, v.list.chunks)
+	s.list.owner.Store(new(cowOwner))
+	v.list.owner.Store(new(cowOwner))
+	return s
 }
 
 // ShareChunks makes v use ref's chunks wherever they hold the same bytes, and returns how many it shares.
@@ -269,7 +281,7 @@ func (v *ValidatorSet) All(from, to int) iter.Seq2[int, ValidatorView] {
 		panic("ValidatorSet -- All: out of bounds")
 	}
 	return func(yield func(int, ValidatorView) bool) {
-		size := v.list.layout.elemSize
+		const size = ValidatorSize
 		for i := from; i < to; {
 			ci, off := v.list.locate(i)
 			count := min(v.list.layout.chunkLeaves()-off, to-i)
