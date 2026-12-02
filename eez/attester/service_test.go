@@ -19,6 +19,7 @@ package attester
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
@@ -63,12 +65,18 @@ func newService(t *testing.T, w *window, limits Limits) *Service {
 	t.Helper()
 	key, err := crypto.HexToECDSA(devnetAttesterKey)
 	require.NoError(t, err)
-	r := newRequest(t, w)
+	return newServiceAs(t, w, limits, key, newRequest(t, w).profile.proofSystem, w.vkey())
+}
+
+// newServiceAs is newService for the proof system at proofSystem, keyed
+// vkey, whose signer is key's address.
+func newServiceAs(t *testing.T, w *window, limits Limits, key *ecdsa.PrivateKey, proofSystem common.Address, vkey common.Hash) *Service {
+	t.Helper()
 	svc, err := New(Config{
 		Chain:       w.replayer(t).config,
-		RollupID:    r.profile.rollupID,
-		ProofSystem: r.profile.proofSystem,
-		VKey:        r.profile.vkey,
+		RollupID:    w.oracle.RollupID,
+		ProofSystem: proofSystem,
+		VKey:        vkey,
 		Key:         key,
 		Attester:    crypto.PubkeyToAddress(key.PublicKey),
 		Limits:      limits,
@@ -82,7 +90,12 @@ func newService(t *testing.T, w *window, limits Limits) *Service {
 // returns its address.
 func listen(t *testing.T, w *window, limits Limits) string {
 	t.Helper()
-	svc := newService(t, w, limits)
+	return listenOn(t, newService(t, w, limits))
+}
+
+// listenOn serves svc on a local port and returns its address.
+func listenOn(t *testing.T, svc *Service) string {
+	t.Helper()
 	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer(svc.ServerOptions()...)
@@ -116,6 +129,38 @@ func TestRefusesOtherRuleSets(t *testing.T) {
 		}
 		require.ErrorContains(t, err, "only the rollup0 rule set", "rule set %d", tc.ruleSet)
 	}
+}
+
+// proved is w as the composer's client proves it.
+func (w *window) proved(t *testing.T) *prove.Window {
+	t.Helper()
+	_, root := w.anchor(t)
+	headers := w.Blocks[0].Witness.Headers
+	anchor := new(types.Header)
+	require.NoError(t, rlp.DecodeBytes(headers[len(headers)-1], anchor))
+	require.Equal(t, root, anchor.Root)
+	b := w.batch(t)
+	hashes := make([]common.Hash, len(w.blocks))
+	for i, block := range w.blocks {
+		hashes[i] = block.Hash()
+	}
+	win := &prove.Window{
+		RollupID: w.oracle.RollupID,
+		Batch:    b,
+		Anchor:   anchor,
+		From:     w.blocks[0].NumberU64(),
+		To:       w.blocks[len(w.blocks)-1].NumberU64(),
+		Hashes:   hashes,
+		Block: func(_ context.Context, n uint64) (*types.Block, *prove.Witness, error) {
+			i := int(n - w.blocks[0].NumberU64())
+			f := w.frame(i)
+			return w.blocks[i], &prove.Witness{State: f.Witness.State, Codes: f.Witness.Codes, Keys: f.Witness.Keys, Headers: f.Witness.Headers}, nil
+		},
+	}
+	if b.BlockNumber != 0 {
+		win.L1Parent, win.Time = w.oracle.L1ParentHash, w.terminal().Time
+	}
+	return win
 }
 
 // transcripts are recorded ProveStream exchanges with the reference signer
@@ -360,33 +405,7 @@ func TestClientRoundTrip(t *testing.T) {
 			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey())
 			require.NoError(t, err)
 			defer client.Close()
-			_, root := w.anchor(t)
-			headers := w.Blocks[0].Witness.Headers
-			anchor := new(types.Header)
-			require.NoError(t, rlp.DecodeBytes(headers[len(headers)-1], anchor))
-			require.Equal(t, root, anchor.Root)
-			b := w.batch(t)
-			hashes := make([]common.Hash, len(w.blocks))
-			for i, block := range w.blocks {
-				hashes[i] = block.Hash()
-			}
-			win := &prove.Window{
-				RollupID: w.oracle.RollupID,
-				Batch:    b,
-				Anchor:   anchor,
-				From:     w.blocks[0].NumberU64(),
-				To:       w.blocks[len(w.blocks)-1].NumberU64(),
-				Hashes:   hashes,
-				Block: func(_ context.Context, n uint64) (*types.Block, *prove.Witness, error) {
-					i := int(n - w.blocks[0].NumberU64())
-					f := w.frame(i)
-					return w.blocks[i], &prove.Witness{State: f.Witness.State, Codes: f.Witness.Codes, Keys: f.Witness.Keys, Headers: f.Witness.Headers}, nil
-				},
-			}
-			if b.BlockNumber != 0 {
-				win.L1Parent, win.Time = w.oracle.L1ParentHash, w.terminal().Time
-			}
-			sig, err := client.Prove(t.Context(), win)
+			sig, err := client.Prove(t.Context(), w.proved(t))
 			require.NoError(t, err)
 			require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
 		})
@@ -478,4 +497,53 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode(), r.GetRejected().GetMessage())
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "decoded before refusing")
+}
+
+// TestQuorumRoundTrip: two attesters, each for its proof system, attest one
+// recorded batch under a manager requiring both, and each signature recovers
+// on the hash its proof system verifies in the batch that carries both.
+func TestQuorumRoundTrip(t *testing.T) {
+	for _, name := range []string{"captured-devnet-anchor-402", "captured-devnet-mixed-774"} {
+		t.Run(name, func(t *testing.T) {
+			w := loadWindow(t, name)
+			q := &prove.Quorum{Grace: prove.DefaultGrace, Logger: log.New()}
+			reg := l1.Registration{Threshold: 2, Keys: map[common.Address]l1.Key{}}
+			// The second member's proof system sorts first.
+			systems := []common.Address{{0x22}, {0x11}}
+			for _, ps := range systems {
+				key, err := crypto.GenerateKey()
+				require.NoError(t, err)
+				signer := crypto.PubkeyToAddress(key.PublicKey)
+				vkey := common.BytesToHash(signer[:])
+				client, err := prove.Dial("http://"+listenOn(t, newServiceAs(t, w, DefaultLimits, key, ps, vkey)), signer, vkey)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = client.Close() })
+				q.Members = append(q.Members, &prove.Member{ProofSystem: ps, Attester: signer, Client: client})
+				reg.Keys[ps] = l1.Key{VKey: vkey, Signer: signer}
+			}
+			q.Register = func(context.Context) (l1.Registration, error) { return reg, nil }
+			win := w.proved(t)
+			atts, err := q.ProveBy(t.Context(), win, time.Now().Add(time.Minute), 0)
+			require.NoError(t, err)
+			require.Len(t, atts, 2)
+
+			b := *win.Batch
+			b.ProofSystems = []common.Address{atts[0].ProofSystem, atts[1].ProofSystem}
+			require.Equal(t, []common.Address{{0x11}, {0x22}}, b.ProofSystems)
+			b.RollupIDsWithProofSystems = []protocol.RollupIDWithProofSystems{{RollupID: win.RollupID, ProofSystemIndexes: []uint64{0, 1}}}
+			custom, err := protocol.SettlementCustomData(b.BlockNumber, win.Time, win.L1Parent)
+			require.NoError(t, err)
+			in, err := protocol.NewPublicInputs(&b, nil, [][]byte{custom}, [][]common.Hash{{reg.Keys[b.ProofSystems[0]].VKey, reg.Keys[b.ProofSystems[1]].VKey}}, common.Address{})
+			require.NoError(t, err)
+			hashes, err := in.ProofSystemHashes(2)
+			require.NoError(t, err)
+			for i, a := range atts {
+				sig := bytes.Clone(a.Proof)
+				sig[64] -= 27
+				pub, err := crypto.SigToPub(hashes[i][:], sig)
+				require.NoError(t, err)
+				require.Equal(t, reg.Keys[a.ProofSystem].Signer, crypto.PubkeyToAddress(*pub))
+			}
+		})
+	}
 }
