@@ -56,6 +56,8 @@ type BlockReadAheader struct {
 	stateCache *cache.StateCache
 
 	runaheadConfig *chain.Config
+	cancelRunahead context.CancelFunc // under warmupMu
+	runaheads      sync.WaitGroup
 }
 
 func NewBlockReadAheader() *BlockReadAheader {
@@ -224,6 +226,7 @@ func (bra *BlockReadAheader) CancelWarmup() {
 	if bra.cancelWarmup != nil {
 		bra.cancelWarmup()
 	}
+	bra.stopRunaheadLocked()
 }
 
 func (bra *BlockReadAheader) startWarmup(warm func()) bool {
@@ -277,6 +280,10 @@ func (bra *BlockReadAheader) markWarmupRunning() chan struct{} {
 // or until the context is cancelled. Call it before closing the database to
 // avoid waitTxsAllDoneOnClose hangs.
 func (bra *BlockReadAheader) WaitForWarmup(ctx context.Context) {
+	bra.warmupMu.Lock()
+	bra.stopRunaheadLocked()
+	bra.warmupMu.Unlock()
+	bra.runaheads.Wait()
 	if err := bra.warmupGate.Acquire(ctx, 1); err == nil {
 		bra.warmupGate.Release(1)
 	}
@@ -487,15 +494,34 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
-	var ra errgroup.Group
 	if archRunahead {
-		ra.Go(func() error { return bra.runahead(ctx, db, header, body.Transactions) })
+		bra.startRunahead(ctx, db, header, body.Transactions)
 	}
 	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
-	if err := ra.Wait(); err != nil && !errors.Is(err, context.Canceled) {
-		log.Warn("[runahead] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
+}
+
+// startRunahead runs outside the warmup permit: a precompile cannot be cancelled, and a run that outlives its block
+// must not make the next block skip its read-ahead. The next block, CancelWarmup and WaitForWarmup cancel it.
+func (bra *BlockReadAheader) startRunahead(ctx context.Context, db kv.RoDB, header *types.Header, txns types.Transactions) {
+	rctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	bra.warmupMu.Lock()
+	bra.stopRunaheadLocked()
+	bra.cancelRunahead = cancel
+	bra.warmupMu.Unlock()
+	bra.runaheads.Go(func() {
+		defer cancel()
+		if err := bra.runahead(rctx, db, header, txns); err != nil && !errors.Is(err, context.Canceled) {
+			log.Warn("[runahead] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
+		}
+	})
+}
+
+func (bra *BlockReadAheader) stopRunaheadLocked() {
+	if bra.cancelRunahead != nil {
+		bra.cancelRunahead()
+		bra.cancelRunahead = nil
 	}
 }
 
