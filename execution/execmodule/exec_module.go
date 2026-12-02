@@ -310,6 +310,7 @@ type ExecModule struct {
 	sealedByHash   map[common.Hash]*types.Header
 	postExecuted   map[uint64]*types.Header
 	acceptedSealed map[common.Hash]uint64
+	bodies         recentBodies
 
 	// flash is the exec-owned in-progress flashblock body (see flashBodyState / PreExecuteFlashblock): the
 	// execution half maintains the filtered block body here so the driver only streams unfiltered txs.
@@ -1010,6 +1011,10 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 			doms.Close()
 			return ValidationResult{}, fmt.Errorf("ValidateChain: flush overlay to validation tx: %w", err)
 		}
+	}
+	if err := e.bodies.restoreFork(tx, blockHash); err != nil {
+		doms.Close()
+		return ValidationResult{}, fmt.Errorf("ValidateChain: %w", err)
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)

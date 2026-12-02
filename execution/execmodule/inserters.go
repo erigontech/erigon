@@ -501,6 +501,9 @@ func (e *ExecModule) insertBlocksLocked(ctx context.Context, blocks []*types.Blo
 			}
 			traceBodyIds(e.logger, "insert-blocks", blockOverlay, blockHash, height, seqBefore, allocated)
 		}
+		if e.syncCfg.TxnIDsFollowParent {
+			e.bodies.add(header, body)
+		}
 		if blockAccessList != nil {
 			if err := rawdb.WriteBlockAccessListBytes(blockOverlay, blockHash, height, blockAccessListBytes); err != nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: writeBlockAccessList, block %d: %w", height, err)

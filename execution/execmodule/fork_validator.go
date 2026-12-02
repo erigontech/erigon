@@ -285,8 +285,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 	// SD (FCU lags). Chain to that live SD rather than treating it as a committed-canonical base — the
 	// latter reads a lagging/absent DB base and makes the commitment root diverge. A genuinely committed
 	// (non-live) canonical ancestor is unaffected: isPreExecutedLive is false there.
-	if fv.preExec.Live(currentHash, unwindPoint) {
-		foundCanonical = true
+	if foundCanonical && fv.preExec.Live(currentHash, unwindPoint) {
 		baseIsPreExecLive = true
 	}
 
@@ -330,8 +329,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		// blocks at once, so a run of extending blocks can still be un-canonicalised here). Its state is
 		// already in memory on the frontier stack — do not re-execute it. Takes PRECEDENCE over a canonical
 		// marking (a re-keyed-canonical-but-still-live frontier block must chain to its live SD, not the DB).
-		if fv.preExec.Live(currentHash, unwindPoint) {
-			foundCanonical = true
+		if foundCanonical && fv.preExec.Live(currentHash, unwindPoint) {
 			baseIsPreExecLive = true
 		}
 		logger.Debug("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)

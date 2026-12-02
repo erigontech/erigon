@@ -776,6 +776,15 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		}
 		rawdb.WriteHeadBlockHash(tx, blockHash)
 	}
+	restoreFrom := e.bodies.contested
+	if fcuUnwindPoint != nil && (restoreFrom == 0 || *fcuUnwindPoint+1 < restoreFrom) {
+		restoreFrom = *fcuUnwindPoint + 1
+	}
+	if restoreFrom > 0 {
+		if err := e.bodies.restoreCanonical(tx, restoreFrom, fcuHeader.Number.Uint64()); err != nil {
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+		}
+	}
 	// Run the forkchoice.
 	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
 	const smallBlockJumpThreshold = 16
@@ -975,6 +984,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if headNumber != nil {
 			e.preExec.NotifyCommitted(*headNumber)
 		}
+		e.bodies.contested = 0
 		checkpointStateChanges()
 		restoreRecentReceipts = nil
 		// Update head and announce block range (notifications already dispatched).

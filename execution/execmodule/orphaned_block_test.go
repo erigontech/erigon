@@ -1422,3 +1422,83 @@ func TestAnotherBuildersBlockOnABlockTheChainReturnedToIsValid(t *testing.T) {
 		})
 	}
 }
+
+// Another builder's block on this node's orphan arrives while a replacement is the head: the orphan executes under it.
+func TestAnotherBuildersBlockOnThisNodesOrphanIsValid(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    []execmoduletester.Option
+		headTxs int
+	}{
+		{"empty replacement", nil, 0},
+		{"replacement with a transaction", nil, 1},
+		{"replacement with a transaction, parallel", []execmoduletester.Option{execmoduletester.WithExecWorkerCount(4)}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			opts := append(tc.opts, execmoduletester.WithTxnIDsFollowParent())
+			a := newOrphanHarnessFor(t, key, opts...)
+			b := newOrphanHarnessFor(t, key, opts...)
+			head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+			require.NoError(t, err)
+
+			kept, keptIn := a.attrs(head, head.Time+2)
+			a.preExec(keptIn, 0, 1)
+			first := a.sealBlock(kept, 2)
+			again, againIn := a.attrs(head, head.Time+4)
+			_, err = a.m.ExecModule.AssembleBlock(a.ctx, again)
+			require.NoError(t, err)
+			a.preExecTo(againIn, common.Address{0xee}, []uint64{0}[:tc.headTxs]...)
+			a.adoptBlock(a.sealBlock(again, tc.headTxs))
+
+			require.NoError(t, insertValidateAndUfc1By1(b.ctx, b.m.ExecModule, []*types.Block{first}))
+			params, in := b.attrs(first.Header(), first.Time()+4)
+			b.preExecTo(in, common.Address{0xee}, 2, 3)
+			next := b.sealBlock(params, 2)
+			_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{first, next})
+			require.NoError(t, err)
+			vr, err := validateChain(a.ctx, a.m.ExecModule, first)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+			a.adoptBlock(next)
+		})
+	}
+}
+
+// A sibling shares the txn ids of the block it competes with, and the chain keeps its own block's transactions.
+func TestALateSiblingLeavesTheChainsTransactionsInPlace(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	a := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	b := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	c := newOrphanHarnessFor(t, key, execmoduletester.WithTxnIDsFollowParent())
+	head, err := a.m.ExecModule.CurrentHeader(a.ctx)
+	require.NoError(t, err)
+
+	params, in := b.attrs(head, head.Time+2)
+	b.preExec(in, 0, 1)
+	chosen := b.sealBlock(params, 2)
+	b.adoptBlock(chosen)
+	nextParams, nextIn := b.attrs(chosen.Header(), chosen.Time()+2)
+	b.preExec(nextIn, 2, 3)
+	next := b.sealBlock(nextParams, 2)
+	params, in = c.attrs(head, head.Time+4)
+	c.preExecTo(in, common.Address{0xee}, 0, 1, 2, 3)
+	late := c.sealBlock(params, 4)
+
+	require.NoError(t, insertValidateAndUfc1By1(a.ctx, a.m.ExecModule, []*types.Block{chosen}))
+	_, err = insertBlocks(a.ctx, a.m.ExecModule, []*types.Block{late})
+	require.NoError(t, err)
+	vr, err := validateChain(a.ctx, a.m.ExecModule, late)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+	require.NoError(t, insertValidateAndUfc1By1(a.ctx, a.m.ExecModule, []*types.Block{next}))
+
+	for _, want := range []*types.Block{chosen, next} {
+		hash, number := want.Hash(), want.NumberU64()
+		body, err := a.m.ExecModule.GetBody(a.ctx, &hash, &number)
+		require.NoError(t, err)
+		require.Equal(t, want.RawBody().Transactions, body.Transactions, "block %d", number)
+	}
+}
