@@ -1,0 +1,161 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package attester
+
+import (
+	"maps"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/recording"
+)
+
+// TestProvenance: the window's parent is the block L1 settled the rollup at,
+// after the live batch's L1 parent or the head for a timeless one, and the
+// manager keys the proof system with the attester's. An L1 node behind the
+// composer's is waited for.
+func TestProvenance(t *testing.T) {
+	const live, timeless = "captured-devnet-mixed-774", "captured-devnet-anchor-402"
+	key, err := crypto.HexToECDSA(devnetAttesterKey)
+	require.NoError(t, err)
+	attester := crypto.PubkeyToAddress(key.PublicKey)
+	other := common.Hash{0xee}
+	for name, c := range map[string]struct {
+		window string
+		// l1 returns the L1 the attester reads; later changes it, after a
+		// second.
+		l1    func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain
+		later func(t *testing.T, w *window, c *recording.MemoryChain, pre common.Hash, keys map[common.Address]l1.Key)
+		keys  func(map[common.Address]l1.Key, common.Address)
+		code  codes.Code
+		want  string
+		// waited is how long the check takes at least.
+		waited time.Duration
+	}{
+		"live on the settled block":     {window: live},
+		"timeless on the settled block": {window: timeless},
+		"live on an unsettled block": {
+			window: live, code: codes.FailedPrecondition, want: "is not the settled block",
+			l1: func(t *testing.T, w *window, _ common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				return w.l1(t, other, keys)
+			},
+		},
+		"timeless on an unsettled block": {
+			window: timeless, code: codes.FailedPrecondition, want: "is not the settled block", waited: provenanceWait,
+			l1: func(t *testing.T, w *window, _ common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				return w.l1(t, other, keys)
+			},
+		},
+		"timeless, settled while the attester waits": {
+			window: timeless, waited: time.Second,
+			l1: func(t *testing.T, w *window, _ common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				return w.l1(t, other, keys)
+			},
+			later: func(t *testing.T, w *window, c *recording.MemoryChain, pre common.Hash, keys map[common.Address]l1.Key) {
+				head, err := c.Head(t.Context())
+				require.NoError(t, err)
+				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number + 1, Hash: common.Hash{0x12}, ParentHash: head.Hash}, Calls: w.settledAt(pre, keys)}))
+			},
+		},
+		"live, on an L1 parent not seen": {
+			window: live, code: codes.Unavailable, want: "not served", waited: provenanceWait,
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
+				require.NoError(t, err)
+				return c
+			},
+		},
+		"live, its L1 parent seen while the attester waits": {
+			window: live, waited: time.Second,
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
+				require.NoError(t, err)
+				return c
+			},
+			later: func(t *testing.T, w *window, c *recording.MemoryChain, pre common.Hash, keys map[common.Address]l1.Key) {
+				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+			},
+		},
+		"live, on an L1 parent reorged out": {
+			window: live, code: codes.FailedPrecondition, want: "canonical",
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
+				require.NoError(t, err)
+				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x13}, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+				return c
+			},
+		},
+		"proof system not registered": {
+			window: live, code: codes.FailedPrecondition, want: "not registered",
+			keys: func(keys map[common.Address]l1.Key, ps common.Address) { keys[ps] = l1.Key{} },
+		},
+		"another verification key": {
+			window: live, code: codes.FailedPrecondition, want: "the manager keys",
+			keys: func(keys map[common.Address]l1.Key, ps common.Address) {
+				keys[ps] = l1.Key{VKey: other, Signer: attester}
+			},
+		},
+		"another signer": {
+			window: live, code: codes.FailedPrecondition, want: "accepts",
+			keys: func(keys map[common.Address]l1.Key, ps common.Address) {
+				keys[ps] = l1.Key{VKey: keys[ps].VKey, Signer: common.Address{0xee}}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := loadWindow(t, c.window)
+			r := newRequest(t, w)
+			s, _, err := r.settle()
+			require.NoError(t, err)
+			keys := map[common.Address]l1.Key{r.profile.proofSystem: {VKey: r.profile.vkey, Signer: attester}}
+			if c.keys != nil {
+				c.keys(keys, r.profile.proofSystem)
+			}
+			chain := w.l1(t, r.pre, keys)
+			if c.l1 != nil {
+				chain = c.l1(t, w, r.pre, keys)
+			}
+			p := &provenance{l1: chain, registry: common.HexToAddress("0x01")}
+			synctest.Test(t, func(t *testing.T) {
+				if c.later != nil {
+					go func() {
+						time.Sleep(time.Second)
+						c.later(t, w, chain, r.pre, maps.Clone(keys))
+					}()
+				}
+				start := time.Now()
+				err := p.check(t.Context(), s, attester)
+				require.GreaterOrEqual(t, time.Since(start), c.waited)
+				require.LessOrEqual(t, time.Since(start), provenanceWait)
+				if c.code == codes.OK {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, c.want)
+				require.Equal(t, c.code, codeOf(err))
+			})
+		})
+	}
+}

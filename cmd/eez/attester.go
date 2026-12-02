@@ -36,11 +36,13 @@ import (
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/l1"
 )
 
 var attesterFlags = []cli.Flag{
 	&cli.StringFlag{Name: "listen", Usage: "host:port the prover listens on", Value: "127.0.0.1:50061"},
 	&cli.StringFlag{Name: "chain", Usage: "Genesis file of the L2, whose config section sets its chain rules", Required: true},
+	&cli.StringFlag{Name: eez.L1RPCFlag.Name, Usage: "JSON-RPC endpoint of the L1 node showing the block the rollup is settled at", Required: true},
 	&eez.L1ChainIDFlag, &eez.RegistryFlag, &eez.RegistryDeployBlockFlag, &eez.RollupIDFlag, &eez.L1BlockTimeFlag, &eez.L2BlockTimeFlag,
 	&cli.StringFlag{Name: "proofsystem", Usage: "L1 address of the proof system the attestations are for", Required: true},
 	&cli.StringFlag{Name: "vkey", Usage: "The proof system's verification key in the rollup manager, 32 bytes hex", Required: true},
@@ -66,6 +68,19 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	node, err := l1.DialRPC(ctx, cmd.String(eez.L1RPCFlag.Name), cfg.Logger)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	id, err := node.ChainID(ctx)
+	if err != nil {
+		return fmt.Errorf("--%s: %w", eez.L1RPCFlag.Name, err)
+	}
+	if want := cfg.Chain.L2.(*config.L2Config).L1ChainID; id != want {
+		return fmt.Errorf("--%s is chain %d, not the L1 %d", eez.L1RPCFlag.Name, id, want)
+	}
+	cfg.L1 = node
 	svc, err := attester.New(*cfg)
 	if err != nil {
 		return err

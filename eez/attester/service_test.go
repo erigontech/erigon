@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/common"
@@ -63,27 +64,38 @@ func serve(t *testing.T, w *window, limits Limits) provepb.ProverClient {
 // newService returns a Service for window w's deployment.
 func newService(t *testing.T, w *window, limits Limits) *Service {
 	t.Helper()
-	key, err := crypto.HexToECDSA(devnetAttesterKey)
+	cfg := w.config(t)
+	cfg.Limits = limits
+	svc, err := New(cfg)
 	require.NoError(t, err)
-	return newServiceAs(t, w, limits, key, newRequest(t, w).profile.proofSystem, w.vkey())
+	return svc
 }
 
-// newServiceAs is newService for the proof system at proofSystem, keyed
-// vkey, whose signer is key's address.
-func newServiceAs(t *testing.T, w *window, limits Limits, key *ecdsa.PrivateKey, proofSystem common.Address, vkey common.Hash) *Service {
+// config is the attester of w's deployment, on an L1 that settled w's
+// parent.
+func (w *window) config(t *testing.T) Config {
 	t.Helper()
-	svc, err := New(Config{
+	key, err := crypto.HexToECDSA(devnetAttesterKey)
+	require.NoError(t, err)
+	return w.configAs(t, key, newRequest(t, w).profile.proofSystem, w.vkey())
+}
+
+// configAs is config for the proof system at proofSystem, keyed vkey, whose
+// signer is key's address.
+func (w *window) configAs(t *testing.T, key *ecdsa.PrivateKey, proofSystem common.Address, vkey common.Hash) Config {
+	t.Helper()
+	attester := crypto.PubkeyToAddress(key.PublicKey)
+	return Config{
 		Chain:       w.replayer(t).config,
 		RollupID:    w.oracle.RollupID,
 		ProofSystem: proofSystem,
 		VKey:        vkey,
 		Key:         key,
-		Attester:    crypto.PubkeyToAddress(key.PublicKey),
-		Limits:      limits,
+		Attester:    attester,
+		L1:          w.l1(t, w.blocks[0].ParentHash(), map[common.Address]l1.Key{proofSystem: {VKey: vkey, Signer: attester}}),
+		Limits:      DefaultLimits,
 		Logger:      log.New(),
-	})
-	require.NoError(t, err)
-	return svc
+	}
 }
 
 // listen runs a Service for window w's deployment on a local port and
@@ -91,6 +103,14 @@ func newServiceAs(t *testing.T, w *window, limits Limits, key *ecdsa.PrivateKey,
 func listen(t *testing.T, w *window, limits Limits) string {
 	t.Helper()
 	return listenOn(t, newService(t, w, limits))
+}
+
+// listenConfig is listen for cfg.
+func listenConfig(t *testing.T, cfg Config) string {
+	t.Helper()
+	svc, err := New(cfg)
+	require.NoError(t, err)
+	return listenOn(t, svc)
 }
 
 // listenOn serves svc on a local port and returns its address.
@@ -121,6 +141,7 @@ func TestRefusesOtherRuleSets(t *testing.T) {
 			VKey:        common.Hash{1},
 			Key:         key,
 			Attester:    crypto.PubkeyToAddress(key.PublicKey),
+			L1:          struct{ L1 }{},
 			Limits:      DefaultLimits,
 		})
 		if tc.ruleSet == config.Rollup0 {
@@ -499,6 +520,20 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "decoded before refusing")
 }
 
+// TestUnsettledParentIsNotSigned: a window every gate passes gets no proof
+// while L1 settled the rollup elsewhere.
+func TestUnsettledParentIsNotSigned(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.L1 = w.l1(t, common.Hash{0xee}, map[common.Address]l1.Key{cfg.ProofSystem: {VKey: cfg.VKey, Signer: cfg.Attester}})
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey)
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.Prove(t.Context(), w.proved(t))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, "is not the settled block")
+}
+
 // TestQuorumRoundTrip: two attesters, each for its proof system, attest one
 // recorded batch under a manager requiring both, and each signature recovers
 // on the hash its proof system verifies in the batch that carries both.
@@ -515,7 +550,7 @@ func TestQuorumRoundTrip(t *testing.T) {
 				require.NoError(t, err)
 				signer := crypto.PubkeyToAddress(key.PublicKey)
 				vkey := common.BytesToHash(signer[:])
-				client, err := prove.Dial("http://"+listenOn(t, newServiceAs(t, w, DefaultLimits, key, ps, vkey)), signer, vkey)
+				client, err := prove.Dial("http://"+listenConfig(t, w.configAs(t, key, ps, vkey)), signer, vkey)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = client.Close() })
 				q.Members = append(q.Members, &prove.Member{ProofSystem: ps, Attester: signer, Client: client})

@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	eezconfig "github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	eezrules "github.com/erigontech/erigon/eez/rules"
@@ -163,3 +165,35 @@ func (w *window) anchor(t *testing.T) (common.Hash, common.Hash) {
 }
 
 func (w *window) vkey() common.Hash { return w.vkeyWord }
+
+// l1Number is the number of the L1 block a window's L1 starts at.
+const l1Number = 100
+
+// l1 is an L1 whose head, the parent w's batch was posted on, holds the
+// rollup settled at root and a manager requiring one of keys.
+func (w *window) l1(t *testing.T, root common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+	t.Helper()
+	at := w.oracle.L1ParentHash
+	if at == (common.Hash{}) {
+		at = common.Hash{0x11}
+	}
+	c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: at}, Calls: w.settledAt(root, keys)})
+	require.NoError(t, err)
+	return c
+}
+
+// settledAt are the answers of the registry and manager of l1.
+func (w *window) settledAt(root common.Hash, keys map[common.Address]l1.Key) []recording.CallResult {
+	word := func(b []byte) []byte { return common.LeftPadBytes(b, 32) }
+	registry, manager := common.HexToAddress("0x01"), common.Address{0x2}
+	calls := []recording.CallResult{
+		{Call: l1.Call{To: registry, Data: protocol.EncodeRollups(w.oracle.RollupID)}, Return: append(append(word(manager[:]), root[:]...), make([]byte, 32)...)},
+		{Call: l1.Call{To: manager, Data: protocol.EncodeThreshold()}, Return: word([]byte{1})},
+	}
+	for ps, k := range keys {
+		calls = append(calls,
+			recording.CallResult{Call: l1.Call{To: manager, Data: protocol.EncodeVerificationKey(ps)}, Return: k.VKey[:]},
+			recording.CallResult{Call: l1.Call{To: ps, Data: protocol.EncodeSigner()}, Return: word(k.Signer[:])})
+	}
+	return calls
+}

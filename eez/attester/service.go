@@ -76,8 +76,10 @@ type Config struct {
 	VKey     common.Hash
 	Key      *ecdsa.PrivateKey
 	Attester common.Address
-	Limits   Limits
-	Logger   log.Logger
+	// L1 shows the block the registry settled the rollup at.
+	L1     L1
+	Limits Limits
+	Logger log.Logger
 }
 
 // Service serves prove.v1.Prover/ProveStream as a baseline prover: one
@@ -87,6 +89,7 @@ type Service struct {
 	provepb.UnimplementedProverServer
 	profile  profile
 	replayer replayer
+	l1       provenance
 	signer   *signer
 	limits   Limits
 	logger   log.Logger
@@ -99,6 +102,8 @@ func New(cfg Config) (*Service, error) {
 	switch {
 	case cfg.Chain == nil || cfg.Chain.ChainID == nil || cfg.Chain.L2 == nil:
 		return nil, errors.New("attester: no L2 chain configuration")
+	case cfg.L1 == nil:
+		return nil, errors.New("attester: no L1 to check a window's parent against")
 	case cfg.RollupID == 0:
 		return nil, errors.New("attester: rollup id must be nonzero")
 	case cfg.ProofSystem == (common.Address{}) || cfg.VKey == (common.Hash{}):
@@ -108,7 +113,8 @@ func New(cfg Config) (*Service, error) {
 	}
 	// The gates recognize rollup0's system transactions and EEZL2 only:
 	// another rule set's effects could go unchecked.
-	if l2, ok := cfg.Chain.L2.(*config.L2Config); !ok || l2.RuleSet() != config.Rollup0 {
+	section, ok := cfg.Chain.L2.(*config.L2Config)
+	if !ok || section.RuleSet() != config.Rollup0 {
 		return nil, errors.New("attester: only the rollup0 rule set is supported")
 	}
 	sg, err := newSigner(cfg.Key, cfg.Attester)
@@ -126,6 +132,7 @@ func New(cfg Config) (*Service, error) {
 	return &Service{
 		profile:  profile{rollupID: cfg.RollupID, proofSystem: cfg.ProofSystem, vkey: cfg.VKey, chainID: cfg.Chain.ChainID.Uint64()},
 		replayer: replayer{config: cfg.Chain, engine: engine},
+		l1:       provenance{l1: cfg.L1, registry: section.Registry},
 		signer:   sg,
 		limits:   cfg.Limits,
 		logger:   logger,
@@ -374,12 +381,16 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "terminal %x, validated %x", fin.GetTerminalHash(), h)), false
 	}
-	hash, err := settle(&ss.svc.profile, window, ss.anchorHash, read)
+	s, hash, err := settle(&ss.svc.profile, window, ss.anchorHash, read)
 	if err != nil {
 		return ss.reject(f, true, err), false
 	}
+	err = ss.svc.l1.check(ctx, s, ss.svc.signer.address)
 	if ctx.Err() != nil {
 		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "finalization deadline")), false
+	}
+	if err != nil {
+		return ss.reject(f, true, err), false
 	}
 	sig, err := ss.svc.signer.sign(hash)
 	if err != nil {

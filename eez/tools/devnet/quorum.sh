@@ -152,7 +152,7 @@ log "manager $manager, threshold 2: $ps1 by $att1, $ps2 by $att2"
 printf '%s' "${attester_key#0x}" > "$OUT/attester.key"
 chmod 600 "$OUT/attester.key"
 "$EEZ" attester --listen "$ATTESTER" --chain "$OUT/deployments/l2-genesis.json" \
-	--eez.l1.chainid "$l1_chain" --eez.registry "$registry" --eez.rollupid "$rollup_id" \
+	--eez.l1.rpc "$L1" --eez.l1.chainid "$l1_chain" --eez.registry "$registry" --eez.rollupid "$rollup_id" \
 	--eez.l1.blocktime "${l1_ms}ms" --eez.l2.blocktime "${l2_ms}ms" \
 	--proofsystem "$ps2" --vkey "$vkey2" --keyfile "$OUT/attester.key" --attester.address "$att2" \
 	> "$OUT/attester.log" 2>&1 &

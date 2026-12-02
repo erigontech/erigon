@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,8 +38,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/l1test"
+	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
@@ -51,9 +56,23 @@ const (
 )
 
 // attesterArgs writes a devnet genesis and key file and returns the flags
-// of an attester for them, with extra appended.
+// of an attester for them, reading an L1 of chain 7331, with extra appended.
 func attesterArgs(t *testing.T, keyMode os.FileMode, extra ...string) []string {
 	t.Helper()
+	return attesterArgsAt(t, 7331, keyMode, extra...)
+}
+
+func attesterArgsAt(t *testing.T, l1Chain uint64, keyMode os.FileMode, extra ...string) []string {
+	t.Helper()
+	chain, err := recording.NewMemoryChain(l1Chain, &recording.Block{Header: l1.Header{Hash: common.Hash{0x1}}})
+	require.NoError(t, err)
+	rpcServer, err := l1test.NewServer(chain, log.New())
+	require.NoError(t, err)
+	node := httptest.NewServer(rpcServer)
+	t.Cleanup(func() {
+		node.Close()
+		rpcServer.Stop()
+	})
 	dir := t.TempDir()
 	config, err := os.ReadFile("../../eez/testdata/windows/captured-devnet-mixed-774/chain-config.json")
 	require.NoError(t, err)
@@ -63,6 +82,7 @@ func attesterArgs(t *testing.T, keyMode os.FileMode, extra ...string) []string {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "key"), []byte(devnetAttesterKey), keyMode))
 	return append([]string{
 		"eez", "attester",
+		"--eez.l1.rpc", node.URL,
 		"--chain", filepath.Join(dir, "genesis.json"),
 		"--eez.l1.chainid", "7331", "--eez.registry", "0x5fbdb2315678afecb367f032d93f642f64180aa3", "--eez.rollupid", "1",
 		"--eez.l1.blocktime", "12s", "--eez.l2.blocktime", "2s",
@@ -188,6 +208,9 @@ func TestAttesterServes(t *testing.T) {
 
 	err = attesterApp(runAttester).Run(t.Context(), attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "--listen", addr))
 	require.ErrorContains(t, err, "not the attester")
+
+	err = attesterApp(runAttester).Run(t.Context(), attesterArgsAt(t, 1, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr))
+	require.ErrorContains(t, err, "is chain 1, not the L1 7331")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

@@ -66,10 +66,10 @@ func (r *request) admit() (*settlement, error) {
 }
 
 // settle reads r's input and runs every gate over it, as Finalize does.
-func (r *request) settle() (common.Hash, error) {
+func (r *request) settle() (*settlement, common.Hash, error) {
 	in, err := readInput(r.input)
 	if err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, err
 	}
 	return settle(r.profile, r.window, r.pre, in)
 }
@@ -202,7 +202,7 @@ func TestSettleRecordedBatches(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			r := newRequest(t, w)
-			hash, err := r.settle()
+			_, hash, err := r.settle()
 			if name == "captured-devnet-window-468" {
 				require.ErrorContains(t, err, "needs the live profile")
 				return
