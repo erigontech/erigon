@@ -1112,6 +1112,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
+				blockExecutor.archBlockEnd(pe.workerCount)
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
 					wall := npWait + npProc
@@ -2423,8 +2424,12 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 		// The cancel must not reach this worker's next task, which may run without a Reset.
 		evm.Reset(evm.TxContext, evm.IntraBlockState())
 	}()
+	ibs.TraceBegin()
 	result = ev.execTask.Execute(evm, engine, genesis, ibs,
 		chainConfig, chainReader, dirs, !ev.shouldDelayFeeCalc)
+	if state.ArchTraceOn && result != nil {
+		result.TraceReads, result.TraceDur = ibs.TraceEnd()
+	}
 
 	// Occupancy accounting: sum every incarnation's exec CPU (including aborts) so
 	// occupancy reveals whether workers are starved or compute-bound.
@@ -2618,6 +2623,7 @@ type blockExecutor struct {
 	// runInc[i] is the highest incarnation ever RUN for task i, enforcing that each
 	// execution uses a strictly ascending incarnation. Init -1.
 	runInc []atomic.Int64
+	arch   *archTrace
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -2881,6 +2887,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 	// be.results[tx] is overwritten by a concurrent worker.
 	be.finalizedResults[tx] = txResult
 	txResult.cumulativeBlobGasUsed = be.blobGasUsed
+	be.archTx(tx, txTask, txResult, txVersion)
 	be.publishTasks.pushPending(tx)
 	return nil, nil
 }
@@ -3684,6 +3691,9 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		be.runInc = make([]atomic.Int64, len(be.tasks))
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
+		}
+		if archTraceWanted(be.blockNum) {
+			be.arch = &archTrace{begin: time.Now()}
 		}
 	}
 

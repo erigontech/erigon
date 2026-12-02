@@ -111,6 +111,9 @@ type TxResult struct {
 	// verdict (a blocker to wait for), not an execution error. UnknownDep (< 0)
 	// means every read was settled.
 	Dep int
+
+	TraceReads []state.TraceRead // probe only (ARCHTRACE_FILE)
+	TraceDur   time.Duration
 }
 
 func (r *TxResult) compare(other *TxResult) int {
