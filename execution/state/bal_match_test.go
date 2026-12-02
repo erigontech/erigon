@@ -35,14 +35,14 @@ func matchTestBuilder() *BlockAccessListBuilder {
 
 	b.readBalance(addr(1), *uint256.NewInt(7))
 
-	writer := ensureAccountState(b.ac, addr(2))
+	writer := b.state(addr(2))
 	writer.updateReadBalance(*uint256.NewInt(100))
 	writer.applyWriteBalance(*uint256.NewInt(90), 1)
 	writer.applyWriteBalance(*uint256.NewInt(80), 3)
 	writer.applyWriteNonce(5, 1)
 	writer.applyWriteCode(accounts.Code{Bytes: []byte{0x60, 0x00}}, 2)
 
-	slots := ensureAccountState(b.ac, addr(3))
+	slots := b.state(addr(3))
 	slots.updateReadStorage(key(3), *uint256.NewInt(1))
 	slots.updateReadStorage(key(1), *uint256.NewInt(1))
 	slots.updateReadStorage(key(3), *uint256.NewInt(1))
@@ -51,7 +51,7 @@ func matchTestBuilder() *BlockAccessListBuilder {
 	slots.applyWriteStorage(key(4), *uint256.NewInt(8), 1)
 	slots.applyWriteStorage(key(4), *uint256.NewInt(6), 2)
 
-	bulk := ensureAccountState(b.ac, addr(4))
+	bulk := b.state(addr(4))
 	for i := 40; i > 0; i-- {
 		bulk.updateReadStorage(key(1000+i), *uint256.NewInt(1))
 		bulk.applyWriteStorage(key(i), *uint256.NewInt(uint64(i)), uint32(i%3+1))
@@ -179,7 +179,7 @@ func TestBlockAccessListBuilderMatchesAcrossWorkers(t *testing.T) {
 				b.readBalance(a, *uint256.NewInt(uint64(i)))
 				continue
 			}
-			account := ensureAccountState(b.ac, a)
+			account := b.state(a)
 			account.updateReadBalance(*uint256.NewInt(uint64(i)))
 			account.applyWriteBalance(*uint256.NewInt(uint64(i) + 1), uint32(i%5+1))
 		}
@@ -234,7 +234,7 @@ func TestBlockAccessListBuilderMatchesRandomHistories(t *testing.T) {
 		}
 		build := func() *BlockAccessListBuilder {
 			b := NewBlockAccessListBuilder()
-			account := ensureAccountState(b.ac, addr)
+			account := b.state(addr)
 			for _, o := range ops {
 				if o.write {
 					account.applyWriteStorage(key(o.slot), *uint256.NewInt(o.value), o.accessIdx)
