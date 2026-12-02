@@ -265,8 +265,9 @@ func ExecV3(ctx context.Context,
 	}()
 
 	var endRun func(bool)
+	clean := false // stays false on an escaping panic, so the pool is dropped
 	if ctx, pe.persist, endRun = cfg.workers.begin(ctx, poolSizeFor(pe.workerCount)); endRun != nil {
-		defer func() { endRun(execErr == nil && out.verdict == nil) }()
+		defer func() { endRun(clean) }()
 	}
 
 	var lastHeader *types.Header
@@ -294,6 +295,7 @@ func ExecV3(ctx context.Context,
 
 	execErr = execV3Finalize(ctx, cfg, doms, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
 		lastHeader, shouldReportToTxPool, logPrefix, logger)
+	clean = execErr == nil
 	return finalizeExecV3Outcome(out, execErr)
 }
 

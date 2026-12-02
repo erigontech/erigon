@@ -3,7 +3,9 @@ package stagedsync
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,4 +266,33 @@ func TestExecV3KeepsOnePoolUntilAPanic(t *testing.T) {
 	t.Cleanup(func() { poolOnRun = nil })
 	require.ErrorContains(t, runOnParent(t, r, fx), "injected")
 	require.Nil(t, parkedPool(r), "a call with a worker panic kept the pool")
+}
+
+// finalizePanicDB panics on the read tx that execV3Finalize opens on ExecV3's own goroutine.
+type finalizePanicDB struct {
+	kv.TemporalRwDB
+}
+
+func (d finalizePanicDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if strings.Contains(string(debug.Stack()), ".execV3Finalize(") {
+		panic("injected")
+	}
+	return d.TemporalRwDB.BeginTemporalRo(ctx)
+}
+
+func TestExecV3DropsThePoolWhenAPanicEscapes(t *testing.T) {
+	r, fx := newReuseReplay(t)
+	require.NoError(t, runOnParent(t, r, fx))
+	require.NotNil(t, parkedPool(r))
+
+	cfg := r.cfg
+	cfg.db = finalizePanicDB{TemporalRwDB: r.cfg.db}
+	tx, doms, _ := r.newDomains(t, fx)
+	defer tx.Rollback()
+	defer doms.Close()
+	src := &singleBlockSource{block: r.block, num: r.num, parent: r.parent}
+	require.PanicsWithValue(t, "injected", func() {
+		_, _ = ExecV3(r.ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "replay", r.rng, src, r.logger)
+	})
+	require.Nil(t, parkedPool(r), "a call that panicked kept the pool")
 }
