@@ -713,10 +713,15 @@ func (a *Aggregator) OpenFolder(db kv.RoDB) error {
 	return a.checkFilesDBGap(db)
 }
 
-// checkFilesDBGap refuses to open a datadir where the DB was pruned past where the
-// snapshot files end (the hole `rm-state --latest` leaves without a reset — reads
-// below it silently return stale data). Skipped when SkipFilesDBGapCheck is set so
-// `--reset` tooling can open and fix it.
+// checkFilesDBGap reports a datadir where the DB was pruned past where the
+// snapshot files end (the hole `rm-state --latest` leaves without a reset —
+// reads below it silently return stale data). Skipped when SkipFilesDBGapCheck
+// is set so `--reset` tooling can open and fix it.
+//
+// It logs and returns; it does not end the process. OpenFolder runs on every
+// reopen, including from inside an unwind whose caller discards what it
+// downloaded and aborts, and a library that calls os.Exit takes that decision
+// away from every caller it has.
 func (a *Aggregator) checkFilesDBGap(db kv.RoDB) error {
 	if a.skipFilesDBGapCheck || db == nil {
 		return nil
@@ -725,10 +730,10 @@ func (a *Aggregator) checkFilesDBGap(db kv.RoDB) error {
 		at := a.BeginFilesRo()
 		defer at.Close()
 		if err := at.CheckFilesDBGap(tx); err != nil {
-			// The datadir is corrupt and can't be executed on; exit hard rather than
-			// let the error be swallowed/retried up the stack.
+			// Logged here as well as returned: a caller that only warns still
+			// leaves this in the record.
 			a.logger.Error("[snapshots] " + err.Error())
-			os.Exit(1)
+			return err
 		}
 		return nil
 	})

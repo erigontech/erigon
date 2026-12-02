@@ -139,3 +139,59 @@ func TestInvertedIndex_RmStateLatestHole(t *testing.T) {
 	require.Less(t, ic.files.EndTxNum(), filesEnd, "newest file dropped")
 	require.ErrorContains(t, ic.checkFilesDBGap(tx), "gap between snapshot files and DB")
 }
+
+// TestDomain_UnwindTruncatedVisibleSetIsNotAGap reproduces the soak failure of
+// 2026-12-02: a deep unwind truncates the visible file set to the unwind
+// target, so the newest files are correctly hidden while still sitting on
+// disk. Comparing that truncated view against the DB's prune progress — which
+// still records where pruning had reached before the unwind — reported a hole
+// that did not exist, and the aggregator ended the process over it.
+//
+// The datadir question is whether the data is THERE, which is about the files
+// on disk, not about which of them a particular view has chosen to show.
+func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
+	t.Parallel()
+	logger := log.New()
+	ctx := t.Context()
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	const aggStep = uint64(4)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	k := []byte("unwind-key")
+	drt := d.beginForTests()
+	w := drt.NewWriter()
+	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
+	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
+	require.NoError(t, w.Flush(ctx, tx))
+	w.Close()
+	drt.Close()
+
+	require.NoError(t, d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(t, d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
+	drt = d.beginForTests()
+	_, err = drt.Prune(ctx, tx, 0, 0, 2*aggStep, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	drt.Close()
+
+	// Steady state: both files visible, pruned up to where they end.
+	drt = d.beginForTests()
+	require.NoError(t, drt.checkFilesDBGap(tx), "healthy datadir")
+	drt.Close()
+
+	// What an unwind does: build a view whose ceiling is the unwind target, so
+	// the step-1 file is hidden. Nothing is removed from disk.
+	dv, hv, iv := d.calcVisibleFiles(aggStep)
+	unwound := d.beginFilesRo(dv, hv, iv)
+	defer unwound.Close()
+	require.Less(t, unwound.files.EndTxNum(), 2*aggStep,
+		"the unwind view must really be truncated, or this test proves nothing")
+
+	require.NoError(t, unwound.checkFilesDBGap(tx),
+		"the files are on disk; a view that hides them is not a hole in the datadir")
+}

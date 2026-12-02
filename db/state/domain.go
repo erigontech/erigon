@@ -2220,7 +2220,11 @@ func (dt *DomainRoTx) checkFilesDBGap(tx kv.Tx) error {
 	if err != nil {
 		return err
 	}
-	if filesEnd := dt.files.EndTxNum(); prg.TxTo > filesEnd {
+	// On-disk coverage, not the visible set. A view can be deliberately
+	// truncated — an unwind builds one whose ceiling is the unwind target —
+	// and the files it hides are still in the datadir. The question here is
+	// whether the data is THERE.
+	if filesEnd := dt.d.dirtyFilesEndTxNumMinimax(); prg.TxTo > filesEnd {
 		return fmt.Errorf("gap between snapshot files and DB for domain %s: files end at txNum %d but the DB was pruned up to %d — [%d, %d) is in neither. Maybe you removed snapshot files (e.g. `snapshots rm-state --latest`) but forgot to run `integration stage_exec --reset` (or `integration stage_custom_trace --reset` for custom-trace domains)?",
 			dt.d.FilenameBase, filesEnd, prg.TxTo, filesEnd, prg.TxTo)
 	}
