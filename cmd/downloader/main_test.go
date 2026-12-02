@@ -17,6 +17,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,7 +29,13 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
@@ -66,6 +74,35 @@ func TestManifestReturnsSnapshotReadError(t *testing.T) {
 	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapIdx))
 }
 
+func TestManifestReturnsErrorOnSnapshotsFile(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.Open(t.TempDir())
+	require.NoError(t, os.WriteFile(dirs.Snap, nil, 0o644))
+	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
+	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), dirs.Snap)
+}
+
+func TestDownloaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	spec, err := chainspec.ChainSpecByName("mainnet")
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, spec.GenesisHash, 0); err != nil {
+			return err
+		}
+		if err := rawdb.WriteChainConfig(tx, spec.GenesisHash, spec.Config); err != nil {
+			return err
+		}
+		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentState, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+	}))
+	db.Close()
+
+	require.NoError(t, checkChainName(t.Context(), dirs, "mainnet", false))
+	require.ErrorContains(t, checkChainName(t.Context(), dirs, "mainnet", true), "chaindata "+dirs.Chaindata+" holds legacy commitment state")
+}
+
 func TestCommandsWithMetrics(t *testing.T) {
 	clearCommitmentV3Env(t)
 	if args := os.Getenv("DOWNLOADER_TEST_METRICS_ARGS"); args != "" {
@@ -75,8 +112,8 @@ func TestCommandsWithMetrics(t *testing.T) {
 	}
 
 	for _, args := range [][]string{
-		{"manifest", "--datadir", t.TempDir(), "--chain", "mainnet"},
-		{"torrent_hashes", "--datadir", t.TempDir(), "--chain", "mainnet"},
+		{"manifest", "--datadir", datadir.New(t.TempDir()).DataDir, "--chain", "mainnet"},
+		{"torrent_hashes", "--datadir", datadir.New(t.TempDir()).DataDir, "--chain", "mainnet"},
 		{"manifest_verify", "--chain", "mainnet", "--webseed", "none"},
 	} {
 		t.Run(args[0], func(t *testing.T) {
@@ -90,22 +127,32 @@ func TestCommandsWithMetrics(t *testing.T) {
 
 func TestFailedCommandWritesCPUProfile(t *testing.T) {
 	clearCommitmentV3Env(t)
-	if dataDir := os.Getenv("DOWNLOADER_TEST_PROFILE_DATADIR"); dataDir != "" {
-		rootCmd.SetArgs([]string{"manifest", "--datadir", dataDir, "--chain", "mainnet", "--pprof.cpuprofile", filepath.Join(dataDir, "cpu.prof"), "--log.dir.disable"})
+	if args := os.Getenv("DOWNLOADER_TEST_PROFILE_ARGS"); args != "" {
+		rootCmd.SetArgs(append(strings.Split(args, "\n"), "--log.dir.disable"))
 		require.Error(t, rootCmd.ExecuteContext(t.Context()))
 		return
 	}
 
+	webseed := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(webseed.Close)
 	dirs := datadir.Open(t.TempDir())
 	require.NoError(t, os.Mkdir(dirs.Snap, 0o755))
 	require.NoError(t, os.WriteFile(dirs.SnapIdx, nil, 0o644))
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFailedCommandWritesCPUProfile$")
-	cmd.Env = append(os.Environ(), "DOWNLOADER_TEST_PROFILE_DATADIR="+dirs.DataDir)
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, "%s", output)
-	profile, err := os.Stat(filepath.Join(dirs.DataDir, "cpu.prof"))
-	require.NoError(t, err, "%s", output)
-	require.NotZero(t, profile.Size(), "%s", output)
+	for _, args := range [][]string{
+		{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet"},
+		{"manifest_verify", "--chain", "mainnet", "--webseed", webseed.URL},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			profile := filepath.Join(t.TempDir(), "cpu.prof")
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFailedCommandWritesCPUProfile$")
+			cmd.Env = append(os.Environ(), "DOWNLOADER_TEST_PROFILE_ARGS="+strings.Join(append(args, "--pprof.cpuprofile", profile), "\n"))
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+			info, err := os.Stat(profile)
+			require.NoError(t, err, "%s", output)
+			require.NotZero(t, info.Size(), "%s", output)
+		})
+	}
 }
 
 func TestManifestReturnsWriteError(t *testing.T) {

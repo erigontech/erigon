@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/version"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/debug"
@@ -209,7 +210,7 @@ var logger log.Logger
 var rootCmd = &cobra.Command{
 	Use:          "",
 	Short:        "snapshot downloader",
-	Example:      "go run ./cmd/downloader --datadir <your_datadir> --downloader.api.addr 127.0.0.1:9093",
+	Example:      "go run ./cmd/downloader --datadir <your_datadir> --chain <chain> --downloader.api.addr 127.0.0.1:9093",
 	SilenceUsage: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if err := utils.CheckCommitmentV3Env(); err != nil {
@@ -236,7 +237,7 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	if err := backup.ApplyMigrations(ctx, dirs, logger); err != nil {
 		return err
 	}
-	if err := checkChainName(ctx, dirs, chain); err != nil {
+	if err := checkChainName(ctx, dirs, chain, true); err != nil {
 		return err
 	}
 	torrentLogLevel, err := downloadercfg.Int2LogLevel(torrentVerbosity)
@@ -391,10 +392,10 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 
 var createTorrent = &cobra.Command{
 	Use:     "torrent_create",
-	Example: "go run ./cmd/downloader torrent_create --datadir=<your_datadir> --file=<relative_file_path> ",
+	Example: "go run ./cmd/downloader torrent_create --datadir=<your_datadir> --chain=<chain> --file=<relative_file_path> ",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dirs := datadir.New(cobraFlagValues.datadir)
-		if err := checkChainName(cmd.Context(), dirs, chain); err != nil {
+		if err := checkChainName(cmd.Context(), dirs, chain, false); err != nil {
 			return err
 		}
 		createdAmount, err := downloader.BuildTorrentFilesIfNeed(cmd.Context(), dirs, downloader.NewAtomicTorrentFS(dirs.Snap), chain, nil, all)
@@ -427,11 +428,7 @@ var manifestVerifyCmd = &cobra.Command{
 	Aliases: []string{"manifest-verify"},
 	Example: "go run ./cmd/downloader manifest_verify --chain <chain> [--webseed 'a','b','c']",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := manifestVerify(cmd.Context(), logger); err != nil {
-			log.Error(err.Error())
-			os.Exit(1) // to mark CI as failed
-		}
-		return nil
+		return manifestVerify(cmd.Context(), logger)
 	},
 }
 
@@ -480,7 +477,7 @@ var torrentCat = &cobra.Command{
 
 var torrentClean = &cobra.Command{
 	Use:     "torrent_clean",
-	Short:   "Remove .torrent files under snapshots except names starting with a dot; directory symlinks are skipped",
+	Short:   "Remove .torrent files under snapshots except names starting with a dot; directory symlinks inside snapshots are skipped",
 	Example: "go run ./cmd/downloader torrent_clean --datadir=<datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return cleanTorrentFiles(datadir.Open(cobraFlagValues.datadir), logger)
@@ -587,7 +584,7 @@ func manifestVerify(ctx context.Context, logger log.Logger) error {
 }
 
 func manifest() error {
-	dirs := datadir.New(cobraFlagValues.datadir)
+	dirs := datadir.Open(cobraFlagValues.datadir)
 
 	files, err := downloader.SeedableFiles(dirs, chain, true)
 	if err != nil {
@@ -759,7 +756,7 @@ func StartGrpc(ctx context.Context, snServer *downloader.GrpcServer, addr string
 	return grpcServer, nil
 }
 
-func checkChainName(ctx context.Context, dirs datadir.Dirs, chainName string) error {
+func checkChainName(ctx context.Context, dirs datadir.Dirs, chainName string, checkTrie bool) error {
 	exists, err := dir.FileExist(filepath.Join(dirs.Chaindata, "mdbx.dat"))
 	if err != nil {
 		return err
@@ -785,6 +782,9 @@ func checkChainName(ctx context.Context, dirs datadir.Dirs, chainName string) er
 			advice := fmt.Sprintf("\nTo change to '%s', remove %s %s\nAnd then start over with --chain=%s", chainName, dirs.Chaindata, filepath.Join(dirs.Snap, "preverified.toml"), chainName)
 			return fmt.Errorf("datadir already was configured with --chain=%s"+advice, cc.ChainName)
 		}
+	}
+	if checkTrie {
+		return dbstate.CheckChaindataTrie(ctx, db, dirs)
 	}
 	return nil
 }

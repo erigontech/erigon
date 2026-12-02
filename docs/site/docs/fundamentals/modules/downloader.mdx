@@ -51,7 +51,7 @@ Usage:
    [command]
 
 Examples:
-go run ./cmd/downloader --datadir <your_datadir> --downloader.api.addr 127.0.0.1:9093
+go run ./cmd/downloader --datadir <your_datadir> --chain <chain> --downloader.api.addr 127.0.0.1:9093
 
 Available Commands:
   completion      Generate the autocompletion script for the specified shell
@@ -59,7 +59,7 @@ Available Commands:
   manifest        
   manifest-verify 
   torrent_cat     
-  torrent_clean   Remove .torrent files under snapshots except names starting with a dot; directory symlinks are skipped
+  torrent_clean   Remove .torrent files under snapshots except names starting with a dot; directory symlinks inside snapshots are skipped
   torrent_create  
   torrent_hashes  
   torrent_magnet  
