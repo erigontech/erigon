@@ -584,22 +584,26 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 
 	if version >= clparams.DenebVersion {
 		err := misc.ValidateBlobs(req.BlobGasUsed.Uint64(), e.config.GetMaxBlobGasPerBlock(header.Time), e.config.GetMaxBlobsPerBlock(header.Time), expectedBlobHashes, &transactions)
-		if errors.Is(err, misc.ErrMaxBlobGasUsed) {
+		if err != nil {
+			status := &engine_types.PayloadStatus{
+				Status:          engine_types.InvalidStatus,
+				ValidationError: engine_types.NewStringifiedError(err),
+			}
+			if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
+				return status, nil
+			}
 			bad, latestValidHash, _ := e.blockDownloader.IsBadHeader(req.ParentHash)
 			if !bad {
-				latestValidHash = req.ParentHash
+				canonical, err := e.chainRW.IsCanonicalHash(ctx, req.ParentHash)
+				if err != nil {
+					return nil, err
+				}
+				if canonical || e.chainRW.IsValidated(req.ParentHash) {
+					latestValidHash = req.ParentHash
+				}
 			}
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedErrorFromString(err.Error()),
-				LatestValidHash: latestValidOrNull(latestValidHash),
-			}, nil
-		}
-		if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedErrorFromString(err.Error()),
-			}, nil
+			status.LatestValidHash = latestValidOrNull(latestValidHash)
+			return status, nil
 		}
 	}
 

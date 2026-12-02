@@ -183,5 +183,8 @@ func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBl
 	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
 		return ErrMismatchBlobHashes
 	}
+	if want := GetBlobGasUsed(len(actualBlobHashes)); blobGasUsed != want {
+		return fmt.Errorf("blobGasUsed by execution: %d, in header: %d", want, blobGasUsed)
+	}
 	return nil
 }

@@ -1439,6 +1439,8 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		name           string
 		blobHash       common.Hash
 		blobCounts     []int
+		reportedGas    *uint64
+		validParent    bool
 		frame          bool
 		wrongBlockHash bool
 		wantStatus     engine_types.EngineStatus
@@ -1449,6 +1451,8 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		{name: "frame transaction", blobHash: common.Hash{0x01, 0x01}, frame: true, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit}, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 4}, wantStatus: engine_types.SyncingStatus},
+		{name: "header counts an extra blob", blobHash: common.Hash{0x01}, reportedGas: common.NewUint64(2 * params.GasPerBlob), wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 262144"},
+		{name: "header omits a blob", blobHash: common.Hash{0x01}, reportedGas: new(uint64), validParent: true, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 0"},
 		{name: "too many blobs in one transaction", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
 		{name: "too many blobs across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 3}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
 		{name: "block hash checked before blob limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wrongBlockHash: true, wantStatus: engine_types.InvalidStatus, wantError: "invalid block hash"},
@@ -1494,6 +1498,9 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			withdrawalsHash := types.DeriveSha(withdrawals)
 			header.WithdrawalsHash = &withdrawalsHash
 			header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(blobCount))
+			if tc.reportedGas != nil {
+				header.BlobGasUsed = tc.reportedGas
+			}
 			header.ExcessBlobGas = new(uint64)
 			header.ParentBeaconBlockRoot = &common.Hash{}
 			if tc.frame {
@@ -1514,7 +1521,11 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			}
 			body, err := encodeNewPayloadEnvelope(version, payload, *header.ParentBeaconBlockRoot, nil)
 			require.NoError(t, err)
-			stub := &stubExecutionModule{}
+			stub := &stubExecutionModule{
+				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+					return tc.validParent && hash == header.ParentHash, nil
+				},
+			}
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
 			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
 			srv.test = true
@@ -1530,8 +1541,10 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			require.Equal(t, tc.wantStatus, status.Status, "validation error: %v", validationErr)
 			if tc.wantError != "" {
 				require.EqualError(t, status.ValidationError.Error(), tc.wantError)
-				if tc.wantError == misc.ErrMaxBlobGasUsed.Error() {
+				if tc.validParent {
 					require.Equal(t, &header.ParentHash, status.LatestValidHash)
+				} else {
+					require.Nil(t, status.LatestValidHash)
 				}
 				return
 			}
