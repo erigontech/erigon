@@ -93,12 +93,7 @@ func fetch(ctx context.Context, opts Options, want Want) error {
 		return err
 	}
 	defer node.Close()
-	select {
-	case <-node.InitialStateReady:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return node.Wait(ctx)
 }
 
 func txNumsOf(ctx context.Context, opts Options, blocks BlockRange) (TxNumRange, uint64, error) {

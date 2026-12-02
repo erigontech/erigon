@@ -18,6 +18,7 @@ package snapfetch_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"maps"
@@ -152,7 +153,7 @@ func TestStartRefusesAPublisherWithoutAnIdentity(t *testing.T) {
 	pin(t, dirs, name, hash)
 	node := start(t, dirs, publisher)
 
-	requireNothingFetched(t, node)
+	requireRefused(t, node, "claims no identity")
 }
 
 func TestStartRefusesAPublisherRootedElsewhere(t *testing.T) {
@@ -164,7 +165,7 @@ func TestStartRefusesAPublisherRootedElsewhere(t *testing.T) {
 	pin(t, dirs, offered[0].name, offered[0].hash)
 	node := start(t, dirs, publisher, func(c *snapfetch.Config) { c.TrustRoots = otherRoot })
 
-	requireNothingFetched(t, node)
+	requireRefused(t, node, "no configured trust root")
 }
 
 func TestStartFetchesOnlyThePinnedFilesBelowQuorum(t *testing.T) {
@@ -186,24 +187,15 @@ func pin(t *testing.T, dirs datadir.Dirs, name string, hash [20]byte) {
 	require.NoError(t, snapcfg.WritePinnedGenesis(dirs.Snap, snapcfg.PreverifiedItems{{Name: name, Hash: hex.EncodeToString(hash[:])}}))
 }
 
-// requireNothingFetched waits until the node holds a connection to its peer, gives the manifest
-// exchange time to run, and checks that nothing was taken from it.
-func requireNothingFetched(t *testing.T, node *snapfetch.Node) {
+// requireRefused checks that waiting on the node reports why its one peer was refused, well before
+// the wait's own deadline, and that nothing was taken from the peer.
+func requireRefused(t *testing.T, node *snapfetch.Node, reason string) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		for _, srv := range node.Sentry.Servers {
-			if srv.GetP2PServer().PeerCount() > 0 {
-				return true
-			}
-		}
-		return false
-	}, 30*time.Second, 100*time.Millisecond)
-	time.Sleep(5 * time.Second)
-	select {
-	case <-node.InitialStateReady:
-		t.Fatal("an untrusted offer was taken")
-	default:
-	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	err := node.Wait(ctx)
+	require.ErrorContains(t, err, reason)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, node.Inventory.LocalFiles(snapshot.DomainAccounts))
 }
 
@@ -287,11 +279,9 @@ func staticNodes(publisher *harness.P2PNode) []*enode.Node {
 
 func awaitReady(t *testing.T, node *snapfetch.Node) {
 	t.Helper()
-	select {
-	case <-node.InitialStateReady:
-	case <-time.After(45 * time.Second):
-		t.Fatal("the offered files were not fetched")
-	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	require.NoError(t, node.Wait(ctx))
 }
 
 func quiet() log.Logger {

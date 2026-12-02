@@ -70,6 +70,7 @@ type Node struct {
 	Sentry            *sentrycomp.Provider
 	InitialStateReady <-chan struct{}
 
+	refused <-chan error
 	cancel  context.CancelFunc
 	closers []func()
 }
@@ -114,6 +115,12 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		return nil, err
 	}
 	n.InitialStateReady = flow.InitialStateReadyChannel(n.Bus)
+	if cfg.P2P.NoDiscovery {
+		n.refused, err = allRefused(n.Bus, cfg.P2P.StaticNodes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	trust, err := manifest_exchange.TrustConfigFor(cfg.Chain.Name, cfg.TrustRoots, cfg.IdentityLogDir,
 		filepath.Join(cfg.Dirs.DataDir, "snapshot-logs.ratchet"), n.Downloader.Provider, cfg.Chain.Config.CutBlock)
 	if err != nil {
@@ -163,6 +170,19 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 	}
 	n.closers = append(n.closers, func() { _ = orch.Close() })
 	return n, nil
+}
+
+// Wait returns once everything wanted is fetched, or with the reasons once every static peer of a
+// node without discovery was refused, as no other peer can then offer anything.
+func (n *Node) Wait(ctx context.Context) error {
+	select {
+	case <-n.InitialStateReady:
+		return nil
+	case err := <-n.refused:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Close stops the node; the files it fetched stay in its datadir.
