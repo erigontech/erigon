@@ -1941,9 +1941,9 @@ func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	return sd.domainDel(domain, tx, k, txNum, prevVal, true)
 }
 
-// DomainDelNoCascade is DomainDel without removing a deleted account's storage and code: the caller removes them.
-func (sd *SharedDomains) DomainDelNoCascade(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
-	return sd.domainDel(domain, tx, k, txNum, prevVal, false)
+// DeleteAccountNoCascade deletes an account without removing its storage and code: the caller removes them.
+func (sd *SharedDomains) DeleteAccountNoCascade(tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
+	return sd.domainDel(kv.AccountsDomain, tx, k, txNum, prevVal, false)
 }
 
 func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte, cascade bool) error {

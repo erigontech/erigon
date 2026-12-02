@@ -207,19 +207,35 @@ func TestHistoricalRemovalSkipsHeadOnlySlots(t *testing.T) {
 }
 
 // storageWalkCountingTx calls walked for each walk over an account's stored slots made through it: history walks of
-// the base block, and walks of the head that seek an address prefix in the storage table.
+// the base block, and walks of the head that seek an address prefix in the storage table. stepped, when set, is called
+// for each entry such a walk reads.
 type storageWalkCountingTx struct {
 	kv.TemporalTx
-	walked func()
+	walked  func()
+	stepped func()
 }
 
 func (tx storageWalkCountingTx) AggTx() any { return tx.TemporalTx.(interface{ AggTx() any }).AggTx() }
 
 func (tx storageWalkCountingTx) RangeAsOf(name kv.Domain, fromKey, toKey []byte, asOfTs uint64, asc order.By, limit int) (stream.KV, error) {
-	if name == kv.StorageDomain {
-		tx.walked()
+	it, err := tx.TemporalTx.RangeAsOf(name, fromKey, toKey, asOfTs, asc, limit)
+	if err != nil || name != kv.StorageDomain {
+		return it, err
 	}
-	return tx.TemporalTx.RangeAsOf(name, fromKey, toKey, asOfTs, asc, limit)
+	tx.walked()
+	return storageStepCountingKV{KV: it, stepped: tx.stepped}, nil
+}
+
+type storageStepCountingKV struct {
+	stream.KV
+	stepped func()
+}
+
+func (it storageStepCountingKV) Next() ([]byte, []byte, error) {
+	if it.stepped != nil {
+		it.stepped()
+	}
+	return it.KV.Next()
 }
 
 func (tx storageWalkCountingTx) CursorDupSort(table string) (kv.CursorDupSort, error) {
@@ -230,12 +246,20 @@ func (tx storageWalkCountingTx) CursorDupSort(table string) (kv.CursorDupSort, e
 	if table != kv.TblStorageVals {
 		return c, nil
 	}
-	return storageWalkCountingCursor{CursorDupSort: c, walked: tx.walked}, nil
+	return storageWalkCountingCursor{CursorDupSort: c, walked: tx.walked, stepped: tx.stepped}, nil
 }
 
 type storageWalkCountingCursor struct {
 	kv.CursorDupSort
-	walked func()
+	walked  func()
+	stepped func()
+}
+
+func (c storageWalkCountingCursor) NextNoDup() ([]byte, []byte, error) {
+	if c.stepped != nil {
+		c.stepped()
+	}
+	return c.CursorDupSort.NextNoDup()
 }
 
 func (c storageWalkCountingCursor) Seek(seek []byte) ([]byte, []byte, error) {
@@ -245,8 +269,29 @@ func (c storageWalkCountingCursor) Seek(seek []byte) ([]byte, []byte, error) {
 	return c.CursorDupSort.Seek(seek)
 }
 
-// The stored slots of an account are walked on its first removal only, once to count them and once to remove them,
-// and every removal also removes the slots the simulation wrote since.
+// A count over the request's bound stops walking at once: the bound caps the work, not only the answer.
+func TestCountStorageSlotsStopsWalkingOverTheBound(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr := common.HexToAddress("0xaa")
+	putSlots(t, sd.AsPutDel(rwTx), addr, 20)
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(sd.Close)
+	for _, latest := range []bool{true, false} {
+		steps := 0
+		tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {}, stepped: func() { steps++ }}
+		err := (&simulator{}).countStorageSlots(t.Context(), addr[:], accounts.InternAddress(addr), false, sd, tx, latest, 2, 3)
+		require.ErrorContains(t, err, "more than 3 storage slots", "latest=%t", latest)
+		require.Positive(t, steps, "latest=%t: the walk was not seen", latest)
+		require.LessOrEqual(t, steps, 5, "latest=%t: 20 stored slots, the 4th is over the bound", latest)
+	}
+}
+
+// The stored slots of an account are walked on its first removal only: on latest once, to count them and keep them for
+// the removal, on a historical base once to count and once to remove them. Every removal also removes the slots the
+// simulation wrote since.
 func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 	addr := common.HexToAddress("0xaa")
 	interned := accounts.InternAddress(addr)
@@ -274,7 +319,9 @@ func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 					require.True(t, ok && len(v) == 0, "removal %d: slot %d is not removed", removal, slot)
 				}
 			}
-			require.Equal(t, 2, walks)
+			// The first removal walks the stored slots once on latest (count, then delete what it walked), and on a
+			// historical base once to count and once to remove; later removals only visit the slots written since.
+			require.Equal(t, map[bool]int{true: 1, false: 2}[latest], walks)
 			require.Equal(t, 6, sim.removedSlots, "4 slots on the first removal, then the rewritten slot 9 on each later one")
 		})
 	}
@@ -330,8 +377,89 @@ func TestStorageRemovalStopsOnCanceledContext(t *testing.T) {
 	require.False(t, removed)
 }
 
-// Every write that removes all of an account's slots is counted before it runs, and a refused one leaves them, and
-// for an account delete also its code.
+// A slot the simulation clears holds no value, so the live set forgets it and later removals do not look at it.
+func TestSimulationLiveSlotsForgetClearedSlot(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	interned := accounts.InternAddress(common.HexToAddress("0xaa"))
+	slot := accounts.InternKey(common.Hash{31: 9})
+	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+	w := newDiffTrackingWriter(newSimulationPutDel(t.Context(), sim, sd, rwTx, 2, false), 10)
+	require.NoError(t, w.WriteAccountStorage(interned, 1, slot, uint256.Int{}, *uint256.NewInt(9)))
+	require.Contains(t, sim.liveSlots[interned], slot)
+	require.NoError(t, w.WriteAccountStorage(interned, 1, slot, *uint256.NewInt(9), uint256.Int{}))
+	require.NotContains(t, sim.liveSlots[interned], slot)
+	require.Contains(t, sim.touchedKeys[interned], slot, "the state root replay still needs the cleared key")
+}
+
+// On latest, a cancelled request stops both the walk that counts the head's slots and the deletion of the walked slots.
+func TestLatestStorageRemovalStopsOnCanceledContext(t *testing.T) {
+	t.Parallel()
+	addr := common.HexToAddress("0xaa")
+	for _, during := range []string{"count", "delete"} {
+		t.Run(during, func(t *testing.T) {
+			t.Parallel()
+			rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+			putSlots(t, sd.AsPutDel(rwTx), addr, 3)
+			require.NoError(t, sd.Flush(t.Context(), rwTx))
+			sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+			require.NoError(t, err)
+			t.Cleanup(sd.Close)
+			ctx, cancel := context.WithCancel(t.Context())
+			tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {
+				if during == "count" {
+					cancel()
+				}
+			}}
+			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+			putDel := newSimulationPutDel(ctx, sim, sd, tx, 0, true)
+			if during == "delete" {
+				putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: func() error { cancel(); return nil }}
+			}
+			require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled)
+			if during == "count" {
+				require.Len(t, sim.headSlots, 1, "the count's walk stops at the first slot")
+			}
+			for slot, wantRemoved := range map[byte]bool{1: during == "delete", 2: false, 3: false} {
+				v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
+				require.Equal(t, wantRemoved, ok && len(v) == 0, "slot %d", slot)
+			}
+		})
+	}
+}
+
+// A failed delete while removing the base block's slots stops the removal with its error.
+func TestHistoricalRemovalReturnsDeleteError(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr := common.HexToAddress("0xaa")
+	putSlots(t, sd.AsPutDel(rwTx), addr, 2)
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(sd.Close)
+	failed := errors.New("delete failed")
+	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+	putDel := newSimulationPutDel(t.Context(), sim, sd, rwTx, 2, false)
+	putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: func() error { return failed }}
+	require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), failed)
+}
+
+// hookDomainDel runs hook before each delete it passes on, and returns hook's error instead.
+type hookDomainDel struct {
+	kv.TemporalPutDel
+	hook func() error
+}
+
+func (p hookDomainDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
+	if err := p.hook(); err != nil {
+		return err
+	}
+	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
+}
+
+// Every write that removes all of an account's slots is counted before it runs, and a refused one leaves them and the
+// code, and its slots are not removed by the next removal of another account.
 func TestSimulationPutDelCountsBeforeRemoving(t *testing.T) {
 	t.Parallel()
 	addr := common.HexToAddress("0xaa")
@@ -365,10 +493,12 @@ func TestSimulationPutDelCountsBeforeRemoving(t *testing.T) {
 			putDel := newSimulationPutDel(t.Context(), sim, sd, rwTx, 0, true)
 			require.ErrorContains(t, tc.remove(state.NewWriter(putDel, nil, 2)), "more than 100000 storage slots")
 			require.Equal(t, 2, countSlots())
-			if tc.name == "delete account" {
-				code, _, _ := sd.GetMemBatch().GetLatest(kv.CodeDomain, addr[:])
-				require.NotEmpty(t, code, "a refused count removed the code")
-			}
+			code, _, _ := sd.GetMemBatch().GetLatest(kv.CodeDomain, addr[:])
+			require.NotEmpty(t, code, "a refused count removed the code")
+			sim.removedSlots = 0
+			other := common.HexToAddress("0xbb")
+			require.NoError(t, putDel.DomainDelPrefix(kv.StorageDomain, other[:], 2))
+			require.Equal(t, 2, countSlots(), "the next removal deleted the slots the refused count walked")
 
 			sim.removedSlots = 0
 			require.NoError(t, tc.remove(state.NewWriter(putDel, nil, 2)))

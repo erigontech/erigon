@@ -2737,8 +2737,8 @@ func TestSharedDomain_DomainPutOwnedKeepsTheValue(t *testing.T) {
 	require.NotSame(t, &copied[0], &got[0])
 }
 
-// DomainDel of an account removes its storage and code; DomainDelNoCascade removes only the account.
-func TestSharedDomain_DomainDelNoCascadeKeepsStorageAndCode(t *testing.T) {
+// DomainDel of an account removes its storage and code; DeleteAccountNoCascade removes only the account.
+func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 	addr := common.HexToAddress("0x0000000000000000000000000000000000000004")
 	slot := common.Hash{31: 1}
 	storageKey := composite(addr[:], slot[:])
@@ -2751,8 +2751,8 @@ func TestSharedDomain_DomainDelNoCascadeKeepsStorageAndCode(t *testing.T) {
 		{"DomainDel", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
 			return sd.DomainDel(kv.AccountsDomain, tx, addr[:], 2, nil)
 		}, false},
-		{"DomainDelNoCascade", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
-			return sd.DomainDelNoCascade(kv.AccountsDomain, tx, addr[:], 2, nil)
+		{"DeleteAccountNoCascade", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
+			return sd.DeleteAccountNoCascade(tx, addr[:], 2, nil)
 		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
