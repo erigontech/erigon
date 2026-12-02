@@ -336,6 +336,73 @@ func TestFollowerBinary(t *testing.T) {
 	}
 }
 
+// initDevnet initializes dirs with eez-devnet, its genesis timestamp set to
+// genesisTime as a deployment rewrites it, settling on the L1 chain l1ChainID
+// whose registry deploy block and block time in seconds are deployBlock and
+// l1BlockTime.
+func initDevnet(t *testing.T, bin string, genesisTime, l1ChainID, deployBlock, l1BlockTime uint64, dirs ...string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "networks", "devnet-genesis.json"))
+	require.NoError(t, err)
+	var genesis map[string]any
+	require.NoError(t, json.Unmarshal(raw, &genesis))
+	genesis["timestamp"] = hexutil.Uint64(genesisTime).String()
+	raw, err = json.Marshal(genesis)
+	require.NoError(t, err)
+	genesisFile := filepath.Join(t.TempDir(), "genesis.json")
+	require.NoError(t, os.WriteFile(genesisFile, raw, 0o644))
+	l2 := networks.Devnet.Config.L2.(*config.L2Config)
+	for _, dir := range dirs {
+		out, err := exec.CommandContext(t.Context(), bin, "init", "--eez.enabled", "--datadir", dir,
+			"--eez.l1.chainid", strconv.FormatUint(l1ChainID, 10), "--eez.registry", l2.Registry.Hex(),
+			"--eez.registry.deployblock", strconv.FormatUint(deployBlock, 10), "--eez.rollupid", strconv.FormatUint(l2.RollupID, 10),
+			fmt.Sprintf("--eez.l1.blocktime=%ds", l1BlockTime), fmt.Sprintf("--eez.l2.blocktime=%ds", l2.BlockInterval), genesisFile).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+}
+
+// chainID returns the chain id the node at url serves, 0 while it does not
+// answer.
+func chainID(ctx context.Context, url string) uint64 {
+	var id hexutil.Uint64
+	_ = call(ctx, url, "eth_chainId", &id)
+	return uint64(id)
+}
+
+// devnetTx returns the user's transaction to bob on eez-devnet at nonce,
+// carrying value wei and data zero bytes.
+func devnetTx(t *testing.T, nonce, value, data uint64) hexutil.Bytes {
+	t.Helper()
+	chainID := networks.Devnet.Config.ChainID
+	signed, err := types.SignTx(&types.DynamicFeeTransaction{
+		CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 21_000 + 10*data, To: &bob, Value: *uint256.NewInt(value), Data: make([]byte, data)},
+		ChainID:  *uint256.MustFromBig(chainID.ToBig()),
+		TipCap:   *uint256.NewInt(1),
+		FeeCap:   *uint256.NewInt(10 * common.GWei),
+	}, *types.LatestSignerForChainID(chainID), derivertest.UserKey)
+	require.NoError(t, err)
+	var encoded bytes.Buffer
+	require.NoError(t, signed.MarshalBinary(&encoded))
+	return encoded.Bytes()
+}
+
+// inclusion is where eth_getTransactionReceipt places a transaction.
+type inclusion struct {
+	BlockNumber hexutil.Uint64 `json:"blockNumber"`
+	BlockHash   common.Hash    `json:"blockHash"`
+}
+
+// included waits for the node at url to report the transaction of hash in a
+// block, failing if n exits first.
+func (n *proc) included(url string, hash common.Hash) inclusion {
+	n.t.Helper()
+	var r *inclusion
+	n.waitFor("a produced block holds the transaction", func() bool {
+		return call(n.t.Context(), url, "eth_getTransactionReceipt", &r, hash) == nil && r != nil
+	})
+	return *r
+}
+
 // nodeInfo returns the enode of the node whose admin API is at url.
 func nodeInfo(t *testing.T, url string) *enode.Node {
 	t.Helper()
@@ -392,23 +459,8 @@ func TestAllInOneBinary(t *testing.T) {
 	require.NoError(t, err)
 	signer := crypto.PubkeyToAddress(sequencer.PublicKey)
 
-	// eez-devnet settling on the dev chain, with the timestamp rewritten
-	// as a deployment does, so the stored l2 section stands.
-	raw, err := os.ReadFile(filepath.Join("..", "networks", "devnet-genesis.json"))
-	require.NoError(t, err)
-	var genesis map[string]any
-	require.NoError(t, json.Unmarshal(raw, &genesis))
-	genesis["timestamp"] = "0x1"
-	raw, err = json.Marshal(genesis)
-	require.NoError(t, err)
-	genesisFile := filepath.Join(t.TempDir(), "genesis.json")
-	require.NoError(t, os.WriteFile(genesisFile, raw, 0o644))
-	for _, d := range []string{dir, peerDir} {
-		out, err := exec.CommandContext(t.Context(), bin, "init", "--eez.enabled", "--datadir", d, "--eez.l1.chainid=1337",
-			"--eez.registry=0x5fbdb2315678afecb367f032d93f642f64180aa3", "--eez.registry.deployblock=0", "--eez.rollupid=1",
-			"--eez.l1.blocktime=12s", "--eez.l2.blocktime=2s", genesisFile).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-	}
+	// eez-devnet settling on the dev chain, so the stored l2 section stands.
+	initDevnet(t, bin, 1, 1337, 0, 12, dir, peerDir)
 
 	// A standalone node of the same chain, on an L1 that holds its genesis
 	// block only.
@@ -506,14 +558,9 @@ func TestAllInOneBinary(t *testing.T) {
 		}
 	}
 
-	chainID := func(url string) uint64 {
-		var id hexutil.Uint64
-		_ = call(t.Context(), url, "eth_chainId", &id)
-		return uint64(id)
-	}
 	start("--eez.sync.l1only=true")
-	waitFor("L1 chain id", func() bool { return chainID(l1URL) == 1337 })
-	waitFor("EEZ chain id", func() bool { return chainID(l2URL) == networks.Devnet.Config.ChainID.Uint64() })
+	waitFor("L1 chain id", func() bool { return chainID(t.Context(), l1URL) == 1337 })
+	waitFor("EEZ chain id", func() bool { return chainID(t.Context(), l2URL) == networks.Devnet.Config.ChainID.Uint64() })
 	var status struct {
 		L1Scanned hexutil.Uint64 `json:"l1Scanned"`
 		Safe      hexutil.Uint64 `json:"safe"`
@@ -605,7 +652,7 @@ func TestAllInOneBinary(t *testing.T) {
 	overlayPort := freePort(t)
 	output := start("--eez.sync.l1only=false", "--eez.p2p.listen=/ip4/127.0.0.1/tcp/"+overlayPort, "--eez.sequencer.address="+signer.Hex(),
 		"--eez.p2p.peers=/ip4/127.0.0.1/tcp/"+peerOverlay+"/p2p/"+peerID.String())
-	waitFor("EEZ chain id", func() bool { return chainID(l2URL) == networks.Devnet.Config.ChainID.Uint64() })
+	waitFor("EEZ chain id", func() bool { return chainID(t.Context(), l2URL) == networks.Devnet.Config.ChainID.Uint64() })
 	require.Equal(t, l2Node.ID(), nodeInfo(t, l2URL).ID(), "the node key is kept")
 	var restarted hexutil.Uint64
 	require.NoError(t, call(t.Context(), l1URL, "eth_blockNumber", &restarted))
@@ -686,8 +733,10 @@ func TestAllInOneBinary(t *testing.T) {
 
 // proc is an erigon process of a binary test.
 type proc struct {
-	t      *testing.T
-	url    string
+	t   *testing.T
+	url string
+	// auth is the engine API's URL.
+	auth   string
 	output syncBuffer
 	exited chan error
 	cmd    *exec.Cmd
@@ -696,14 +745,8 @@ type proc struct {
 // start runs bin with args, its HTTP-RPC on httpPort.
 func start(t *testing.T, bin, httpPort string, args ...string) *proc {
 	t.Helper()
-	return startAuth(t, bin, httpPort, freePort(t), args...)
-}
-
-// startAuth runs bin with args, its HTTP-RPC on httpPort and its engine API
-// on authPort.
-func startAuth(t *testing.T, bin, httpPort, authPort string, args ...string) *proc {
-	t.Helper()
-	n := &proc{t: t, url: "http://127.0.0.1:" + httpPort, exited: make(chan error, 1)}
+	authPort := freePort(t)
+	n := &proc{t: t, url: "http://127.0.0.1:" + httpPort, auth: "http://127.0.0.1:" + authPort, exited: make(chan error, 1)}
 	n.cmd = exec.CommandContext(t.Context(), bin, append(args, "--http.port", httpPort, "--authrpc.port", authPort,
 		"--private.api.addr", "127.0.0.1:"+freePort(t), "--torrent.port", freePort(t), "--mcp.disable")...)
 	n.cmd.Stdout, n.cmd.Stderr = &n.output, &n.output
@@ -813,23 +856,8 @@ func TestSequencerBinary(t *testing.T) {
 		}
 	}()
 
-	raw, err := os.ReadFile(filepath.Join("..", "networks", "devnet-genesis.json"))
-	require.NoError(t, err)
-	var genesis map[string]any
-	require.NoError(t, json.Unmarshal(raw, &genesis))
-	genesis["timestamp"] = hexutil.Uint64(genesisTime).String()
-	raw, err = json.Marshal(genesis)
-	require.NoError(t, err)
-	genesisFile := filepath.Join(t.TempDir(), "genesis.json")
-	require.NoError(t, os.WriteFile(genesisFile, raw, 0o644))
 	seqDir, followerDir, signedDir := t.TempDir(), t.TempDir(), t.TempDir()
-	for _, dir := range []string{seqDir, followerDir, signedDir} {
-		out, err := exec.CommandContext(t.Context(), bin, "init", "--eez.enabled", "--datadir", dir,
-			"--eez.l1.chainid", strconv.FormatUint(l2.L1ChainID, 10), "--eez.registry", l2.Registry.Hex(),
-			"--eez.registry.deployblock", strconv.FormatUint(l2.RegistryDeployBlock, 10), "--eez.rollupid", strconv.FormatUint(l2.RollupID, 10),
-			"--eez.l1.blocktime=12s", "--eez.l2.blocktime=2s", genesisFile).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-	}
+	initDevnet(t, bin, genesisTime, l2.L1ChainID, l2.RegistryDeployBlock, l2.L1BlockTime, seqDir, followerDir, signedDir)
 
 	// The node keys, which set the devp2p and overlay identities, are known
 	// before the nodes start.
@@ -857,24 +885,12 @@ func TestSequencerBinary(t *testing.T) {
 		return call(t.Context(), s.url, "eth_sendRawTransaction", &hash, tx) == nil
 	})
 	k := l2.L1BlockTime / l2.BlockInterval
-	sign := func(nonce uint64, data uint64) hexutil.Bytes {
-		signed, err := types.SignTx(&types.DynamicFeeTransaction{
-			CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 21_000 + 10*data, To: &bob, Data: make([]byte, data)},
-			ChainID:  *c.L2.ChainConfig.ChainID,
-			TipCap:   *uint256.NewInt(1),
-			FeeCap:   *uint256.NewInt(10 * common.GWei),
-		}, *types.LatestSignerForChainID(c.L2.ChainConfig.ChainID), derivertest.UserKey)
-		require.NoError(t, err)
-		var encoded bytes.Buffer
-		require.NoError(t, signed.MarshalBinary(&encoded))
-		return encoded.Bytes()
-	}
 	// The pool refuses a transaction too large for any block's DA budget.
-	require.ErrorContains(t, call(t.Context(), s.url, "eth_sendRawTransaction", new(common.Hash), sign(1, seqpkg.MaxTxnSize(seqpkg.DABudget(k, seqpkg.MaxBatchGas)))), "RLPTooLong")
+	require.ErrorContains(t, call(t.Context(), s.url, "eth_sendRawTransaction", new(common.Hash), devnetTx(t, 1, 0, seqpkg.MaxTxnSize(seqpkg.DABudget(k, seqpkg.MaxBatchGas)))), "RLPTooLong")
 	// Block 1 takes the transfer and two of three transactions of 30 KB, as
 	// many as its DA budget carries; a later block takes the third.
 	spanSize := func(tx hexutil.Bytes) int { return len(tx) + len(binary.AppendUvarint(nil, uint64(len(tx)))) }
-	fill := []hexutil.Bytes{sign(1, 30_000), sign(2, 30_000), sign(3, 30_000)}
+	fill := []hexutil.Bytes{devnetTx(t, 1, 0, 30_000), devnetTx(t, 2, 0, 30_000), devnetTx(t, 3, 0, 30_000)}
 	two := spanSize(tx) + spanSize(fill[0]) + spanSize(fill[1])
 	budget := seqpkg.DABudget(k, seqpkg.MaxBatchGas)
 	require.True(t, two <= budget && two+spanSize(fill[2]) > budget, "two fill the budget")
@@ -882,22 +898,10 @@ func TestSequencerBinary(t *testing.T) {
 		require.NoError(t, call(t.Context(), s.url, "eth_sendRawTransaction", new(common.Hash), raw))
 	}
 	l1Up.Store(true)
-	var receipt *struct {
-		BlockNumber hexutil.Uint64 `json:"blockNumber"`
-		BlockHash   common.Hash    `json:"blockHash"`
-	}
-	txHash := crypto.Keccak256Hash(tx)
-	s.waitFor("a produced block holds the transaction", func() bool {
-		return call(t.Context(), s.url, "eth_getTransactionReceipt", &receipt, txHash) == nil && receipt != nil
-	})
+	receipt := s.included(s.url, crypto.Keccak256Hash(tx))
 	require.Equal(t, hexutil.Uint64(1), receipt.BlockNumber, "block 1 holds the transaction")
 	for i, raw := range fill {
-		var r *struct {
-			BlockNumber hexutil.Uint64 `json:"blockNumber"`
-		}
-		s.waitFor("a produced block holds the 30 KB transaction", func() bool {
-			return call(t.Context(), s.url, "eth_getTransactionReceipt", &r, crypto.Keccak256Hash(raw)) == nil && r != nil
-		})
+		r := s.included(s.url, crypto.Keccak256Hash(raw))
 		if i < 2 {
 			require.Equal(t, hexutil.Uint64(1), r.BlockNumber, "block 1 holds 30 KB transaction %d", i)
 		} else {
@@ -905,7 +909,7 @@ func TestSequencerBinary(t *testing.T) {
 		}
 	}
 	f.waitFor("the follower takes the sequencer's block", func() bool {
-		h, err := blockHash(t.Context(), f.url, hexutil.Uint64(receipt.BlockNumber).String())
+		h, err := blockHash(t.Context(), f.url, receipt.BlockNumber.String())
 		return err == nil && h == receipt.BlockHash
 	})
 	f.waitFor("the follower's head reaches the sequencer's", func() bool {
@@ -1048,21 +1052,8 @@ func TestSequencerBinaryHaltsOffTheL1Grid(t *testing.T) {
 		}
 	}()
 
-	raw, err := os.ReadFile(filepath.Join("..", "networks", "devnet-genesis.json"))
-	require.NoError(t, err)
-	var genesis map[string]any
-	require.NoError(t, json.Unmarshal(raw, &genesis))
-	genesis["timestamp"] = hexutil.Uint64(genesisTime).String()
-	raw, err = json.Marshal(genesis)
-	require.NoError(t, err)
-	genesisFile := filepath.Join(t.TempDir(), "genesis.json")
-	require.NoError(t, os.WriteFile(genesisFile, raw, 0o644))
 	dir := t.TempDir()
-	out, err := exec.CommandContext(t.Context(), bin, "init", "--eez.enabled", "--datadir", dir,
-		"--eez.l1.chainid", strconv.FormatUint(l2.L1ChainID, 10), "--eez.registry", l2.Registry.Hex(),
-		"--eez.registry.deployblock", strconv.FormatUint(l2.RegistryDeployBlock, 10), "--eez.rollupid", strconv.FormatUint(l2.RollupID, 10),
-		"--eez.l1.blocktime=12s", "--eez.l2.blocktime=2s", genesisFile).CombinedOutput()
-	require.NoError(t, err, "%s", out)
+	initDevnet(t, bin, genesisTime, l2.L1ChainID, l2.RegistryDeployBlock, l2.L1BlockTime, dir)
 
 	s := start(t, bin, freePort(t), "--eez.enabled", "--chain=eez-devnet", "--datadir", dir, "--eez.l1.rpc", l1Server.URL,
 		"--eez.l1.poll=200ms", "--eez.sync.l1only=true", "--eez.sequencer", "--eez.proof.time=4s", "--eez.submission.slack=1500ms",
@@ -1092,7 +1083,7 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	}
 	// The dev genesis on a chain id no network claims, so that the node
 	// keeps its stored genesis and runs no consensus layer of its own.
-	const l1ChainID, l1BlockTime, l2BlockTime = 31337, 6, 2
+	const l1ChainID, l1BlockTime = 31337, 6
 	l1Genesis := chainspec.DeveloperGenesisBlock()
 	l1Genesis.Config.ChainID = uint256.NewInt(l1ChainID)
 	raw, err := json.Marshal(l1Genesis)
@@ -1103,25 +1094,10 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	l2 := networks.Devnet.Config.L2.(*config.L2Config)
 	// On the slot grid of the L1 genesis, at timestamp 0.
 	genesisTime := uint64(time.Now().Unix()) / l1BlockTime * l1BlockTime
-	raw, err = os.ReadFile(filepath.Join("..", "networks", "devnet-genesis.json"))
-	require.NoError(t, err)
-	var genesis map[string]any
-	require.NoError(t, json.Unmarshal(raw, &genesis))
-	genesis["timestamp"] = hexutil.Uint64(genesisTime).String()
-	raw, err = json.Marshal(genesis)
-	require.NoError(t, err)
-	genesisFile := filepath.Join(t.TempDir(), "genesis.json")
-	require.NoError(t, os.WriteFile(genesisFile, raw, 0o644))
 	dir, followerDir, signedDir := t.TempDir(), t.TempDir(), t.TempDir()
 	out, err := exec.CommandContext(t.Context(), bin, "init", "--datadir", dir, l1GenesisFile).CombinedOutput()
 	require.NoError(t, err, "%s", out)
-	for _, d := range []string{dir, followerDir, signedDir} {
-		out, err := exec.CommandContext(t.Context(), bin, "init", "--eez.enabled", "--datadir", d,
-			"--eez.l1.chainid", strconv.FormatUint(l1ChainID, 10), "--eez.registry", l2.Registry.Hex(),
-			"--eez.registry.deployblock=0", "--eez.rollupid", strconv.FormatUint(l2.RollupID, 10),
-			"--eez.l1.blocktime="+strconv.Itoa(l1BlockTime)+"s", "--eez.l2.blocktime="+strconv.Itoa(l2BlockTime)+"s", genesisFile).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-	}
+	initDevnet(t, bin, genesisTime, l1ChainID, 0, l1BlockTime, dir, followerDir, signedDir)
 	// The EEZ chain's node key, in its datadir, sets its devp2p and overlay
 	// identities.
 	seqNode, signedNode, seqKey := newKey(t), newKey(t), newKey(t)
@@ -1136,28 +1112,23 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	secret[0] = 1
 	jwt := filepath.Join(t.TempDir(), "jwt.hex")
 	require.NoError(t, os.WriteFile(jwt, []byte(hex.EncodeToString(secret)), 0o600))
-	l1HTTP, l2HTTP, auth := freePort(t), freePort(t), freePort(t)
+	l1HTTP, l2HTTP := freePort(t), freePort(t)
 	l2URL := "http://127.0.0.1:" + l2HTTP
-	s := startAuth(t, bin, l1HTTP, auth, "--datadir", dir, "--networkid", strconv.FormatUint(l1ChainID, 10), "--externalcl",
+	s := start(t, bin, l1HTTP, "--datadir", dir, "--networkid", strconv.FormatUint(l1ChainID, 10), "--externalcl",
 		"--authrpc.jwtsecret", jwt, "--http.api=eth", "--port", freePort(t), "--nat=none", "--nodiscover",
 		"--eez.enabled", "--eez.chain=eez-devnet", "--eez.sync.l1only=true", "--eez.http.port", l2HTTP, "--eez.http.api=eth,debug,eez,admin",
 		"--eez.port", l2P2P, "--eez.l1.poll=200ms", "--eez.sequencer", "--eez.proof.time=2s", "--eez.submission.slack=500ms",
 		"--eez.sequencer.maxdepth=0", "--eez.sequencer.keyfile", keyFile, "--eez.p2p.listen=/ip4/127.0.0.1/tcp/"+seqOverlay,
 		"--eez.trustedpeers", enodeURL(signedNode, signedP2P))
-	chainID := func(url string) uint64 {
-		var id hexutil.Uint64
-		_ = call(t.Context(), url, "eth_chainId", &id)
-		return uint64(id)
-	}
-	s.waitFor("the L1's RPC", func() bool { return chainID(s.url) == l1ChainID })
-	s.waitFor("the EEZ chain's RPC", func() bool { return chainID(l2URL) == networks.Devnet.Config.ChainID.Uint64() })
+	s.waitFor("the L1's RPC", func() bool { return chainID(t.Context(), s.url) == l1ChainID })
+	s.waitFor("the EEZ chain's RPC", func() bool { return chainID(t.Context(), l2URL) == networks.Devnet.Config.ChainID.Uint64() })
 
 	// L1 blocks on the slot grid of the EEZ genesis, each built once its
 	// time comes.
 	block, ibs, err := genesiswrite.GenesisToBlock(l1Genesis)
 	require.NoError(t, err)
 	ibs.Close()
-	engine, err := engineapi.DialJsonRpcClient("http://127.0.0.1:"+auth, secret, log.New())
+	engine, err := engineapi.DialJsonRpcClient(s.auth, secret, log.New())
 	require.NoError(t, err)
 	cl := engineapitester.NewMockCl(log.New(), engine, block, l1Genesis.Config)
 	go func() {
@@ -1179,23 +1150,9 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 		return call(t.Context(), l2URL, "eez_followerStatus", &status) == nil && status.L1Scanned >= 2
 	})
 
-	signed, err := types.SignTx(&types.DynamicFeeTransaction{
-		CommonTx: types.CommonTx{GasLimit: 21_000, To: &bob, Value: *uint256.NewInt(7)},
-		ChainID:  *uint256.MustFromBig(networks.Devnet.Config.ChainID.ToBig()),
-		TipCap:   *uint256.NewInt(1),
-		FeeCap:   *uint256.NewInt(10 * common.GWei),
-	}, *types.LatestSignerForChainID(networks.Devnet.Config.ChainID), derivertest.UserKey)
-	require.NoError(t, err)
-	var tx bytes.Buffer
-	require.NoError(t, signed.MarshalBinary(&tx))
-	require.NoError(t, call(t.Context(), l2URL, "eth_sendRawTransaction", new(common.Hash), hexutil.Bytes(tx.Bytes())))
-	var receipt *struct {
-		BlockNumber hexutil.Uint64 `json:"blockNumber"`
-		BlockHash   common.Hash    `json:"blockHash"`
-	}
-	s.waitFor("a produced block holds the transaction", func() bool {
-		return call(t.Context(), l2URL, "eth_getTransactionReceipt", &receipt, signed.Hash()) == nil && receipt != nil
-	})
+	tx := devnetTx(t, 0, 7, 0)
+	require.NoError(t, call(t.Context(), l2URL, "eth_sendRawTransaction", new(common.Hash), tx))
+	receipt := s.included(l2URL, crypto.Keccak256Hash(tx))
 
 	f := start(t, bin, freePort(t), "--eez.enabled", "--chain=eez-devnet", "--datadir", followerDir, "--eez.l1.rpc", s.url,
 		"--eez.l1.poll=200ms", "--eez.sync.l1only=true", "--eez.sequencer.rpc", l2URL, "--http.api=eth,eez",
@@ -1221,7 +1178,7 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 		h, err := blockHash(t.Context(), o.url, receipt.BlockNumber.String())
 		return err == nil && h == receipt.BlockHash
 	})
-	followsSignedHeads(t, s, l2URL, o, l2BlockTime)
+	followsSignedHeads(t, s, l2URL, o, l2.BlockInterval)
 	s.waitFor("the follower of signed heads is a trusted eth/69 peer of the EEZ chain", func() bool {
 		var peers []struct {
 			Caps    []string `json:"caps"`
