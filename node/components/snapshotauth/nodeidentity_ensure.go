@@ -17,7 +17,6 @@
 package snapshotauth
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"path/filepath"
@@ -83,23 +82,9 @@ func EnsureNodeIdentity(ctx context.Context, datadir, backupDir string, nodeKey 
 }
 
 // authoritySigner walks the keyring for the generation the log currently
-// names, and returns nil when this node holds none of them. A log cannot have
-// rotated more often than it has entries, so the search is bounded by the log
-// itself.
+// names, and returns nil when this node holds none of them.
 func authoritySigner(ctx context.Context, ring scid.Keyring, id *NodeIdentity, at time.Time) (scid.Signer, error) {
-	want := id.State.AuthoritiesAt(at)
-	for generation := uint32(0); int(generation) <= len(id.Log); generation++ {
-		signer, err := ring.At(ctx, generation)
-		if err != nil {
-			return nil, err
-		}
-		for _, key := range want {
-			if bytes.Equal(key, signer.PublicKey()) {
-				return signer, nil
-			}
-		}
-	}
-	return nil, nil
+	return AuthoritySignerFor(ctx, ring, id.State, len(id.Log), at)
 }
 
 // ENRLocator renders an identity for the "scid" ENR entry, and reports
