@@ -356,7 +356,7 @@ func TestPreGloasHeadIgnoresVotesForInvalidatedBlocks(t *testing.T) {
 		f.setLatestMessage(uint64(i), LatestMessage{Epoch: 10, Root: root})
 	}
 
-	head, _, err := f.getHead(nil, false)
+	head, _, err := f.getHead(nil, false, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, a1, head.Root)

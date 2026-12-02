@@ -256,15 +256,12 @@ func (h *eventHead) matches(root common.Hash, slot uint64) bool {
 	return h != nil && h.root == root && h.slot == slot
 }
 
-func currentHeadSnapshot(store forkchoice.ForkChoiceStorageReader, isGloas bool) func() (*eventHead, error) {
+func currentHeadSnapshot(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, headSlot uint64) func() (*eventHead, error) {
+	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
 	return func() (*eventHead, error) {
-		head, slot, err := store.GetHeadNode()
+		head, slot, optimistic, err := store.GetHeadNodeWithOptimism()
 		if err != nil {
 			return nil, fmt.Errorf("failed to revalidate head event: %w", err)
-		}
-		optimistic, matched := store.SelectedNodeOptimism(head)
-		if !matched {
-			return nil, nil
 		}
 		return &eventHead{root: head.Root, slot: slot, payloadStatus: headPayloadStatus(head, isGloas), optimistic: optimistic}, nil
 	}
@@ -286,8 +283,7 @@ func emitHeadEvent(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkC
 			return fmt.Errorf("failed to hash ssz: %w", err)
 		}
 	}
-	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
-	getHead := currentHeadSnapshot(store, isGloas)
+	getHead := currentHeadSnapshot(beaconCfg, store, headSlot)
 	head, err := getHead()
 	if err != nil || !head.matches(headRoot, headSlot) {
 		return err
@@ -309,8 +305,7 @@ func emitHeadEvent(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkC
 }
 
 func emitHeadEventBeforeStateCopy(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, emitter *beaconevents.EventEmitter, headSlot uint64, headRoot common.Hash) bool {
-	isGloas := beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion
-	getHead := currentHeadSnapshot(store, isGloas)
+	getHead := currentHeadSnapshot(beaconCfg, store, headSlot)
 	head, err := getHead()
 	if err != nil || !head.matches(headRoot, headSlot) {
 		return false

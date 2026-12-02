@@ -528,7 +528,7 @@ func TestHeadEventsReportInvalidationFallbackAsOptimistic(t *testing.T) {
 func TestHeadEventsDropSnapshotWhenSameHeadBecomesOptimistic(t *testing.T) {
 	f := newGloasEventHeadFixture(t, false)
 	store := f.cfg.forkChoice
-	getHead := currentHeadSnapshot(store, true)
+	getHead := currentHeadSnapshot(f.cfg.beaconCfg, store, f.headState.Slot())
 	head, err := getHead()
 	require.NoError(t, err)
 	require.Equal(t, &eventHead{root: f.headRoot, slot: f.headState.Slot(), payloadStatus: "empty", optimistic: false}, head)
@@ -1699,75 +1699,34 @@ func drainReorgEvent(t *testing.T, tx kv.RwTx, headSlot uint64, headRoot common.
 	}
 }
 
-type invalidatingEventHeadStore struct {
-	*mock_services.ForkChoiceStorageMock
-	reads           int
-	invalidateAfter int
-	changeSelection bool
-	selected        forkchoice.ForkChoiceNode
-}
-
-func (s *invalidatingEventHeadStore) GetHeadNode() (forkchoice.ForkChoiceNode, uint64, error) {
-	s.reads++
-	s.HeadPayloadStatusVal = cltypes.PayloadStatusFull
-	head := forkchoice.ForkChoiceNode{Root: s.HeadVal, PayloadStatus: s.HeadPayloadStatusVal}
-	s.selected = head
-	// Invalidation after a head read must not change the status returned with that root.
-	if s.reads == s.invalidateAfter {
-		s.HeadPayloadStatusVal = cltypes.PayloadStatusPending
-		if s.changeSelection {
-			s.selected.PayloadStatus = cltypes.PayloadStatusEmpty
-		}
-	}
-	return head, s.HeadSlotVal, nil
-}
-
-func (s *invalidatingEventHeadStore) SelectedNodeOptimism(node forkchoice.ForkChoiceNode) (bool, bool) {
-	return false, node == s.selected
-}
-
 func TestEmitHeadEventKeepsPayloadStatusWithHeadSnapshot(t *testing.T) {
+	f := newGloasEventHeadFixture(t, false)
+	slot := f.headState.Slot()
 	for _, test := range []struct {
-		name            string
-		invalidateAfter int
-		changeSelection bool
+		name       string
+		reselected cltypes.PayloadStatus
 	}{
-		{name: "initial snapshot", invalidateAfter: 1},
-		{name: "publication recheck", invalidateAfter: 2},
-		{name: "variant changed during initial snapshot", invalidateAfter: 1, changeSelection: true},
-		{name: "variant changed during publication recheck", invalidateAfter: 2, changeSelection: true},
+		{name: "FULL stays selected", reselected: cltypes.PayloadStatusFull},
+		{name: "same root changes to EMPTY", reselected: cltypes.PayloadStatusEmpty},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			beaconCfg := clparams.MainnetBeaconConfig
-			beaconCfg.AltairForkEpoch = 0
-			beaconCfg.BellatrixForkEpoch = 0
-			beaconCfg.CapellaForkEpoch = 0
-			beaconCfg.DenebForkEpoch = 0
-			beaconCfg.ElectraForkEpoch = 0
-			beaconCfg.FuluForkEpoch = 0
-			beaconCfg.GloasForkEpoch = 0
-			headState := state.New(&beaconCfg)
-			headState.SetVersion(clparams.GloasVersion)
-			require.NoError(t, headState.SetSlot(1))
-			require.NoError(t, headState.SetBlockRootAt(0, common.Hash{1}))
-			store := &invalidatingEventHeadStore{
-				ForkChoiceStorageMock: &mock_services.ForkChoiceStorageMock{
-					HeadVal: common.Hash{2}, HeadSlotVal: 1,
-				},
-				invalidateAfter: test.invalidateAfter,
-				changeSelection: test.changeSelection,
+			store := &mock_services.ForkChoiceStorageMock{HeadPayloadStatusVal: cltypes.PayloadStatusPending}
+			status := cltypes.PayloadStatusFull
+			store.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
+				head := forkchoice.ForkChoiceNode{Root: f.headRoot, PayloadStatus: status}
+				status = test.reselected
+				return head, slot, nil
 			}
 			emitter := beaconevents.NewEventEmitter()
 			events := make(chan *beaconevents.EventStream, 2)
 			subscription := emitter.State().Subscribe(events)
 			defer subscription.Unsubscribe()
-			require.NoError(t, emitHeadEvent(&beaconCfg, store, emitter, store.HeadSlotVal, store.HeadVal, headState))
+			require.NoError(t, emitHeadEvent(f.cfg.beaconCfg, store, emitter, slot, f.headRoot, f.headState))
 
-			if test.changeSelection {
+			if test.reselected == cltypes.PayloadStatusEmpty {
 				require.Empty(t, events)
 				return
 			}
-			require.Equal(t, 2, store.reads)
 			require.Len(t, events, 2, "cache invalidation must not drop a matching FULL head event")
 			require.Equal(t, beaconevents.StateHead, (<-events).Event)
 			v2 := <-events

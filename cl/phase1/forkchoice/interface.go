@@ -50,6 +50,7 @@ type ForkChoiceStorageReader interface {
 	GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash
 	GetHead(auxilliaryState *state.CachingBeaconState) (common.Hash, uint64, error)
 	GetHeadNode() (ForkChoiceNode, uint64, error)
+	GetHeadNodeWithOptimism() (ForkChoiceNode, uint64, bool, error)
 	TryGetHeadNode() (ForkChoiceNode, bool)
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
 	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
@@ -142,7 +143,6 @@ type ForkChoiceStorageReader interface {
 	IsRootOptimistic(root common.Hash) bool
 	IsNodeOptimistic(node ForkChoiceNode) bool
 	SelectedHeadOptimism(root common.Hash) (optimistic, ok bool)
-	SelectedNodeOptimism(node ForkChoiceNode) (optimistic, ok bool)
 	IsHeadOptimistic() bool
 	GetPeerDas() das.PeerDas
 	// GetRecentExecutionPayloadStatus looks up an execution hash in the bounded status cache.

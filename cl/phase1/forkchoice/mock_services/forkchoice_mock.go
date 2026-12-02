@@ -875,6 +875,11 @@ func (f *ForkChoiceStorageMock) GetHeadNode() (forkchoice.ForkChoiceNode, uint64
 	return forkchoice.ForkChoiceNode{Root: f.HeadVal, PayloadStatus: f.HeadPayloadStatusVal}, f.HeadSlotVal, nil
 }
 
+func (f *ForkChoiceStorageMock) GetHeadNodeWithOptimism() (forkchoice.ForkChoiceNode, uint64, bool, error) {
+	head, slot, err := f.GetHeadNode()
+	return head, slot, err == nil && f.IsNodeOptimistic(head), err
+}
+
 func (f *ForkChoiceStorageMock) TryGetHeadNode() (forkchoice.ForkChoiceNode, bool) {
 	if f.TryGetHeadNodeFn != nil {
 		return f.TryGetHeadNodeFn()
@@ -957,19 +962,11 @@ func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
 }
 
 func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {
-	head, _, err := f.GetHeadNode()
+	head, _, optimistic, err := f.GetHeadNodeWithOptimism()
 	if err != nil || head.Root != root {
 		return false, false
 	}
-	return f.IsNodeOptimistic(head), true
-}
-
-func (f *ForkChoiceStorageMock) SelectedNodeOptimism(node forkchoice.ForkChoiceNode) (bool, bool) {
-	head, _, err := f.GetHeadNode()
-	if err != nil || head != node {
-		return false, false
-	}
-	return f.IsNodeOptimistic(node), true
+	return optimistic, true
 }
 
 func (f *ForkChoiceStorageMock) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {

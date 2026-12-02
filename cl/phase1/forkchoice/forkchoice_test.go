@@ -932,7 +932,7 @@ func TestGetHeadOnceReusesCachedHead(t *testing.T) {
 	store.headPayloadStatus = cltypes.PayloadStatusFull
 	store.weights = map[common.Hash]uint64{root: 17}
 
-	head, slot, ok, err := store.getHeadOnce(nil, store.JustifiedCheckpoint(), false)
+	head, slot, ok, err := store.getHeadOnce(nil, store.JustifiedCheckpoint(), false, nil)
 
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -2941,6 +2941,73 @@ func TestSelectedNodeOptimismDropsSelectionClearedDuringLookup(t *testing.T) {
 
 	_, matched := store.SelectedNodeOptimism(head)
 	require.False(t, matched)
+}
+
+func TestGetHeadNodeWithOptimismKeepsSelectionLockedDuringPayloadRead(t *testing.T) {
+	store, graph := newHeadSnapshotTestStore()
+	head, slot, err := store.GetHeadNode()
+	require.NoError(t, err)
+	hash, ok := store.GetExecutionHead(head)
+	require.True(t, ok)
+	store.optimisticPayloads.Store(hash, &optimisticPayload{})
+	payloadRead := false
+	graph.onGetBlock = func() {
+		payloadRead = true
+		if store.mu.TryLock() {
+			store.mu.Unlock()
+			t.Error("a payload verdict could change the selection during the read")
+		}
+	}
+
+	current, currentSlot, isOptimistic, err := store.GetHeadNodeWithOptimism()
+	require.NoError(t, err)
+	require.True(t, payloadRead)
+	require.True(t, isOptimistic)
+	require.Equal(t, head, current)
+	require.Equal(t, slot, currentSlot)
+}
+
+type optimisticStoreWithReadHook struct {
+	optimistic.OptimisticStore
+	afterRead func()
+}
+
+func (s *optimisticStoreWithReadHook) IsOptimistic(root common.Hash) bool {
+	result := s.OptimisticStore.IsOptimistic(root)
+	if s.afterRead != nil {
+		afterRead := s.afterRead
+		s.afterRead = nil
+		afterRead()
+	}
+	return result
+}
+
+func TestSelectedNodeOptimismUsesVerdictForRepublishedHead(t *testing.T) {
+	store, graph := newHeadSnapshotTestStore()
+	store.forkGraph = graph.getFinalizedExecutionHashForkGraph
+	root := store.JustifiedCheckpoint().Root
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.FuluVersion)
+	payload := block.Block.Body.ExecutionPayload
+	payload.BlockHash = common.Hash{1}
+	graph.blocks[root] = block
+	tracker := &optimisticStoreWithReadHook{OptimisticStore: optimistic.NewOptimisticStore()}
+	store.optimisticStore = tracker
+	require.NoError(t, tracker.AddOptimisticCandidate(root, block.Block))
+	store.trackOptimisticPayloadLocked(root, payload, payloadInBeaconBlock)
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.True(t, store.IsNodeOptimistic(head))
+
+	tracker.afterRead = func() {
+		store.OnHeadPayloadValidated(root, payload.BlockHash)
+		require.Nil(t, store.selectedHead.Load())
+		republished, _, err := store.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, head, republished)
+	}
+	isOptimistic, matched := store.SelectedNodeOptimism(head)
+	require.True(t, matched)
+	require.False(t, isOptimistic, "the republished head has a validated payload")
 }
 
 func TestGetHeadPublishesTheSelectedNode(t *testing.T) {

@@ -1697,17 +1697,26 @@ func (f *ForkChoiceStore) SelectedNodeOptimism(node ForkChoiceNode) (optimistic,
 	if f.computeEpochAtSlot(f.Slot()) < f.beaconCfg.GloasForkEpoch {
 		return f.IsRootOptimistic(node.Root), true
 	}
-	// A payload verdict can clear the selection even when the head stays the same.
-	// Try to refresh it before reading optimism so a verdict during the lookup can still invalidate the match.
-	if f.selectedHead.Load() == nil {
-		f.TryGetHeadNode()
+	if head := f.selectedHead.Load(); head != nil {
+		if head.ForkChoiceNode != node {
+			return false, false
+		}
+		optimistic = f.isPublishedHeadOptimistic(head)
+		current := f.selectedHead.Load()
+		if current == head {
+			return optimistic, true
+		}
+		if current == nil || current.ForkChoiceNode != node {
+			return false, false
+		}
 	}
-	optimistic = f.IsNodeOptimistic(node)
-	head := f.selectedHead.Load()
-	if head == nil || head.ForkChoiceNode != node {
+	// A verdict can clear the selection. The next publication can have the same
+	// root and variant with different optimism. Refresh both without waiting for block import.
+	head, _, err := f.getHeadNode(nil, true, &optimistic)
+	if err != nil || head != node {
 		return false, false
 	}
-	return head.optimisticFallback || optimistic, true
+	return optimistic, true
 }
 
 func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*publishedHead, bool) {
@@ -1727,7 +1736,11 @@ func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*published
 			}
 		}
 	}
-	return head, head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
+	return head, f.isPublishedHeadOptimistic(head)
+}
+
+func (f *ForkChoiceStore) isPublishedHeadOptimistic(head *publishedHead) bool {
+	return head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
 }
 
 func (f *ForkChoiceStore) DumpBeaconStateOnDisk(bs *state.CachingBeaconState) error {

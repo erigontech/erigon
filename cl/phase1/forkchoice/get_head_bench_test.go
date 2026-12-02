@@ -129,7 +129,7 @@ func BenchmarkGetHeadPreGloas(b *testing.B) {
 	f.checkpointStates.Store(justified, votes.cs)
 	runHeadBench(b, func(b *testing.B) {
 		f.headHash = common.Hash{}
-		if _, _, err := f.getHead(nil, false); err != nil {
+		if _, _, err := f.getHead(nil, false, nil); err != nil {
 			b.Fatal(err)
 		}
 	}, func() {
@@ -160,7 +160,7 @@ func BenchmarkGetHeadGloas(b *testing.B) {
 	f.checkpointStates.Store(v.justified, votes.cs)
 	runHeadBench(b, func(b *testing.B) {
 		f.headHash = common.Hash{}
-		if _, _, err := f.getHeadGloas(false); err != nil {
+		if _, _, err := f.getHeadGloas(false, nil); err != nil {
 			b.Fatal(err)
 		}
 	}, func() {
