@@ -41,82 +41,66 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 type historyRetryErrorDB struct {
 	kv.RwDB
-	err    error
-	failed chan<- time.Time
+	fail func() error
 }
 
 func (d historyRetryErrorDB) BeginRw(context.Context) (kv.RwTx, error) {
-	select {
-	case d.failed <- time.Now():
-	default:
-	}
-	return nil, d.err
+	return nil, d.fail()
 }
 
 func TestDownloadHistoricalBlocksWaitsAfterDownloaderError(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.InitializeForkSchedule()
+	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	blocks, _, head := tests.GetPhase0Random()
 	block := blocks[len(blocks)-1]
-	headRoot, err := head.BlockRoot()
-	require.NoError(t, err)
-	blockRoot, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, headRoot, blockRoot)
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &beaconCfg)
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconCfg)
 	digest, err := clock.ComputeForkDigest(block.Block.Slot / beaconCfg.SlotsPerEpoch)
 	require.NoError(t, err)
 	var response bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
 
-	for _, cancelWait := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			wantErr := errors.New("history index write transaction unavailable")
-			failed := make(chan time.Time, 1)
-			sentinel := &forwardSyncTipSentinel{firstBlocks: response.Bytes()}
-			cfg := &Cfg{
-				state:      head,
-				beaconCfg:  &beaconCfg,
-				ethClock:   clock,
-				rpc:        rpc.NewBeaconRpcP2P(ctx, sentinel, &beaconCfg, clock),
-				indiciesDB: historyRetryErrorDB{err: wantErr, failed: failed},
-			}
-
-			action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
-			done := make(chan error, 1)
-			go func() { done <- action(ctx, log.New(), cfg, Args{}) }()
-
-			var failedAt time.Time
-			select {
-			case failedAt = <-failed:
-			case earlyErr := <-done:
-				t.Fatalf("action returned before retry test reached the database: %v", earlyErr)
-			}
-
-			if cancelWait {
-				synctest.Wait()
-				select {
-				case earlyErr := <-done:
-					t.Fatalf("action returned before cancellation: %v", earlyErr)
-				default:
+	for _, tc := range []struct {
+		name       string
+		cancelWait bool
+		wait       time.Duration
+	}{
+		{name: "retry", wait: time.Second},
+		{name: "shutdown", cancelWait: true, wait: 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				wantErr := errors.New("history index write transaction unavailable")
+				var failedAt time.Time
+				sentinel := &forwardSyncTipSentinel{firstBlocks: response.Bytes()}
+				cfg := &Cfg{
+					state:     head,
+					beaconCfg: beaconCfg,
+					ethClock:  clock,
+					rpc:       rpc.NewBeaconRpcP2P(ctx, sentinel, beaconCfg, clock),
+					indiciesDB: historyRetryErrorDB{fail: func() error {
+						failedAt = time.Now()
+						if tc.cancelWait {
+							time.AfterFunc(tc.wait, cancel)
+						}
+						return wantErr
+					}},
 				}
-				cancel()
-			}
-			err := <-done
-			require.ErrorIs(t, err, wantErr)
-			require.False(t, cfg.hasDownloaded)
-			if cancelWait {
-				require.ErrorIs(t, err, context.Canceled)
-				require.Zero(t, time.Since(failedAt))
-			} else {
-				require.Equal(t, time.Second, time.Since(failedAt))
-			}
+
+				action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+				err := action(ctx, log.New(), cfg, Args{})
+				require.ErrorIs(t, err, wantErr)
+				require.False(t, cfg.hasDownloaded)
+				require.Equal(t, tc.wait, time.Since(failedAt))
+				if tc.cancelWait {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
 		})
 	}
 }
