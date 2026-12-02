@@ -115,7 +115,7 @@ func TestForkTrust_UngrantedForkRootReachesNothing(t *testing.T) {
 		"a fork cannot credential itself into a parent's trust")
 }
 
-// Authority narrows along the chain: a fork granted only the right to serve
+// Authority narrows along the chain: a fork granted only the right to supply content
 // cannot turn round and let its publishers advertise.
 func TestForkTrust_ForkCannotWidenWhatItWasGranted(t *testing.T) {
 	fork := newForkRoot(t)
@@ -126,7 +126,7 @@ func TestForkTrust_ForkCannotWidenWhatItWasGranted(t *testing.T) {
 
 	bundle, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
 		Delegations: [][]byte{
-			parent.grantTo(t, fork.genesis.DID, snapshotauth.CommandServe),
+			parent.grantTo(t, fork.genesis.DID, snapshotauth.CommandActivateSnapshot),
 			fork.grantTo(t, peer.genesis.DID, parent.genesis.DID, snapshotauth.CommandSnapshot),
 		},
 		Logs: [][]byte{peer.logBytes, logBytesOf(t, fork.genesis), logBytesOf(t, parent.genesis)},

@@ -105,7 +105,7 @@ distributors. A proof bundle carries the whole chain of grants plus every
 issuer log needed to check it, so nothing is fetched and no root has to be
 online.
 
-Attenuation falls out of the command path: a child granted `/snapshot/serve`
+Attenuation falls out of the command path: a child granted `/activate/snapshot`
 cannot let its distributors advertise, and a child cannot pass on authority it
 was never given. A grant keeps the subject it was issued over, so authority
 flows down the tree and never sideways.

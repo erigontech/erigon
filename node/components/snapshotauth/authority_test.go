@@ -74,6 +74,7 @@ func TestMintSelfAuthority_ConfersOnlyWhatItNames(t *testing.T) {
 	}{
 		{"/snapshot", true},
 		{CommandAdvertise, true},
+		{CommandActivateSnapshot, false},
 		{"/map/execute", false},
 	} {
 		_, err := VerifyChain(raw2bundle(raw), ChainClaim{

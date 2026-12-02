@@ -465,12 +465,12 @@ func TestTrustGate_BundleAddressedToAnotherIdentityIsRejected(t *testing.T) {
 		"a grant issued to another identity must not admit this peer")
 }
 
-// Commands are paths: a grant of /snapshot/serve does not confer
+// Commands are paths: a grant of /activate/snapshot does not confer
 // /snapshot/advertise, which is what the gate asks for.
 func TestTrustGate_BundleGrantingAnotherCommandIsRejected(t *testing.T) {
 	te := newTrustEnv(t, nil)
 	peer := newPeerIdentity(t)
-	v2Hash := te.seed(t, peer, "wrongcmd", te.harness.bundleFor(t, peer, snapshotauth.CommandServe))
+	v2Hash := te.seed(t, peer, "wrongcmd", te.harness.bundleFor(t, peer, snapshotauth.CommandActivateSnapshot))
 
 	te.settled(t, te.connect(t, peer, v2Hash))
 
