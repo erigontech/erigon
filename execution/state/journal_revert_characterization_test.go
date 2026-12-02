@@ -426,6 +426,23 @@ func TestJournalRevert_DeferredCredit(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(100), got)
 }
 
+func TestDeferredCredit_RepeatedCreditsAddUp(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x58})
+	ibs := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ibs.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	snap := ibs.PushSnapshot()
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(12), ibs.DeferredCredits()[addr])
+	ibs.RevertToSnapshot(snap, nil)
+	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
+	got, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(110), got)
+}
+
 func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x57})

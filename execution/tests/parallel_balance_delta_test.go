@@ -151,6 +151,28 @@ func TestParallelDeferredCreditSelfdestructMatchesSerial(t *testing.T) {
 	checkParallelHubCredit(t, hubCreditCase{code: code, beneficiary: &beneficiary})
 }
 
+func TestParallelRepeatedHubCreditMatchesSerial(t *testing.T) {
+	const n = 20
+	alloc := types.GenesisAlloc{parallelHub: {Balance: big.NewInt(100), Code: []byte{0x00}}}
+	call := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, parallelHub[:]...)
+	call = append(call, 0x61, 0x75, 0x30, 0xf1, 0x50)
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte {
+		return append(append(append([]byte{}, call...), call...), 0x00)
+	})
+	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		hub, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(parallelHub))
+		require.NoError(t, err)
+		require.NotNil(t, hub)
+		require.Equal(t, uint64(100+2*n), hub.Balance.Uint64())
+		return nil
+	}))
+}
+
 func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T) {
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f002")
 	hubCode := append([]byte{0x34, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x73}, beneficiary[:]...)
