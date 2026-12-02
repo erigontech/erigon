@@ -272,6 +272,8 @@ func (pe *parallelExecutor) bindBlockChangesetForFold(blockNum uint64, blockHash
 // foldTx applies one published tx's versionMap view and indexes to sd.mem.
 // Finalize logs share the final virtual task's txNum. That task has already
 // handled the receipt cache, so finalize indexes logs without changing it.
+var probeStubMark = dbg.EnvBool("PERTX_STUB_MARK", false)
+
 var probeNoReval = dbg.EnvBool("STUB_NO_REVAL", false)
 
 var probeStubApplyIdx = dbg.EnvBool("STUB_APL_IDX", false)
@@ -2782,7 +2784,7 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 // on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
 // reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
-	if ws == nil || probeStubIndex {
+	if ws == nil || probeStubIndex || probeStubMark {
 		return
 	}
 	written := map[accounts.Address]uint16{}
