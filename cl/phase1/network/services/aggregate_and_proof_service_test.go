@@ -371,7 +371,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	message := agg.SignedAggregateAndProof.Message
-	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.Add(seenAggregateIndex{
+	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
 	}, common.Hash{0x81})
@@ -542,7 +542,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	aggregate.ImmediateProcess = true
 	aggregateRoot, err := aggregate.SignedAggregateAndProof.HashSSZ()
 	require.NoError(t, err)
-	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.Add(seenAggregateIndex{
+	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: data.Target.Epoch,
 		index: aggregatorIndex,
 	}, aggregateRoot)
@@ -819,6 +819,56 @@ func TestAggregateAndProofImmediateRetryReturnsAlreadySeenOnlyForSameAggregate(t
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
+}
+
+// Mainnet can have MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregators per slot. An aggregator seen
+// early in the epoch must stay seen after every other aggregator of the epoch has been recorded.
+func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
+		return true, nil
+	})
+
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
+	agg.ImmediateProcess = true
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
+
+	seen := service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes
+	aggregators := (cfg.SlotsPerEpoch - 1) * cfg.MaxCommitteesPerSlot * cfg.TargetAggregatorsPerCommittee
+	for index := range aggregators {
+		seen.add(seenAggregateIndex{epoch: epoch, index: 1_000_000 + index}, common.Hash{})
+	}
+
+	differentSignedAggregate := *agg.SignedAggregateAndProof
+	differentSignedAggregate.Signature[0] ^= 1
+	differentAggregate := *agg
+	differentAggregate.SignedAggregateAndProof = &differentSignedAggregate
+	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &differentAggregate), ErrAggregatorAlreadyKnown)
+}
+
+// With the head in epoch 10, validationEpochRange admits epochs 9 through 12.
+func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
+	seen := newSeenAggregators()
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
+	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+
+	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 7})
+	require.True(t, ok)
+	require.Equal(t, common.Hash{1}, root)
+	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
+
+	seen.add(seenAggregateIndex{epoch: 13, index: 1}, common.Hash{4})
+	require.Len(t, seen.byEpoch, 2)
+	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.True(t, ok)
+	require.Zero(t, root)
+	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
+	require.Len(t, seen.byEpoch, 2)
 }
 
 func setValidAggregateSelectionProof(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState) {

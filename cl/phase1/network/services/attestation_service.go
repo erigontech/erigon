@@ -367,7 +367,11 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	if !ok {
 		if !att.ImmediateProcess {
-			s.awaitingBlock.add(root, func(ctx context.Context) { _ = s.ProcessMessage(ctx, subnet, att) })
+			s.awaitingBlock.add(root, func(ctx context.Context) {
+				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) {
+					s.batchSignatureVerifier.banPeer(att.Receiver)
+				}
+			})
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, root)
 	}
