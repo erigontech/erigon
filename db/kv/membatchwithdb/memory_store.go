@@ -729,6 +729,11 @@ func (c *memStoreCursor) DeleteCurrent() error {
 func (c *memStoreCursor) DeleteExact(k, v []byte) error {
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
+	if !c.table.dupSort {
+		if e, ok := c.table.tree.Get(memEntry{k: k}); !ok || !bytes.Equal(e.v, v) {
+			return nil
+		}
+	}
 	c.table.tree.Delete(memEntry{k: k, v: v})
 	return nil
 }
