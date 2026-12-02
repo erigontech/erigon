@@ -50,6 +50,31 @@ func TestVersionMapWriteView_ValuesFromMap(t *testing.T) {
 	}
 }
 
+func TestVersionMapWriteView_GettersReturnTheViewValues(t *testing.T) {
+	t.Parallel()
+
+	const txIdx = 4
+	addr := getAddress(1)
+	keys := &WriteSet{}
+	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
+	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
+	view := NewVersionMapWriteView(keys, vm, txIdx)
+
+	bal, ok := view.GetBalance(addr)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(250), bal.Val)
+	nonce, ok := view.GetNonce(addr)
+	require.True(t, ok)
+	require.Equal(t, uint64(9), nonce.Val)
+	raw, _ := keys.GetBalance(addr)
+	require.Equal(t, *uint256.NewInt(1), raw.Val, "the key-set keeps its own values")
+	require.Panics(t, func() { view.GetCodeSize(addr) }, "a view has no version-map value for code size")
+	require.Panics(t, func() { view.GetAddress(addr) }, "a view has no version-map value for the account")
+}
+
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
 // base-complete: when the versionMap has no cell for a key at txIdx (e.g. a
 // normalize-filled field, or the 7702 SetCode short-circuit whose codeHash/code

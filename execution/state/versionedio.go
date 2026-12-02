@@ -1493,6 +1493,9 @@ func (ws *WriteSet) GetAddress(addr accounts.Address) (*VersionedWrite[*accounts
 	if ws == nil {
 		return nil, false
 	}
+	if ws.vm != nil {
+		panic("WriteSet: a version-map view has no account value")
+	}
 	vw, ok := ws.address[addr]
 	return vw, ok
 }
@@ -1502,6 +1505,9 @@ func (ws *WriteSet) GetBalance(addr accounts.Address) (*VersionedWrite[uint256.I
 		return nil, false
 	}
 	vw, ok := ws.balance[addr]
+	if ok && ws.vm != nil {
+		return ws.balanceAt(addr, vw, &VersionedWrite[uint256.Int]{}), true
+	}
 	return vw, ok
 }
 
@@ -1510,6 +1516,9 @@ func (ws *WriteSet) GetNonce(addr accounts.Address) (*VersionedWrite[uint64], bo
 		return nil, false
 	}
 	vw, ok := ws.nonce[addr]
+	if ok && ws.vm != nil {
+		return ws.uint64At(addr, vw, &VersionedWrite[uint64]{}, NoncePath, versionedUpdateNonce), true
+	}
 	return vw, ok
 }
 
@@ -1518,6 +1527,9 @@ func (ws *WriteSet) GetIncarnation(addr accounts.Address) (*VersionedWrite[uint6
 		return nil, false
 	}
 	vw, ok := ws.incarnation[addr]
+	if ok && ws.vm != nil {
+		return ws.uint64At(addr, vw, &VersionedWrite[uint64]{}, IncarnationPath, versionedUpdateIncarnation), true
+	}
 	return vw, ok
 }
 
@@ -1526,6 +1538,9 @@ func (ws *WriteSet) GetSelfDestruct(addr accounts.Address) (*VersionedWrite[bool
 		return nil, false
 	}
 	vw, ok := ws.selfDestruct[addr]
+	if ok && ws.vm != nil {
+		return ws.selfDestructAt(addr, vw, &VersionedWrite[bool]{}), true
+	}
 	return vw, ok
 }
 
@@ -1542,6 +1557,9 @@ func (ws *WriteSet) GetCode(addr accounts.Address) (*VersionedWrite[accounts.Cod
 		return nil, false
 	}
 	vw, ok := ws.code[addr]
+	if ok && ws.vm != nil {
+		return ws.codeAt(addr, vw, &VersionedWrite[accounts.Code]{}), true
+	}
 	return vw, ok
 }
 
@@ -1550,12 +1568,18 @@ func (ws *WriteSet) GetCodeHash(addr accounts.Address) (*VersionedWrite[accounts
 		return nil, false
 	}
 	vw, ok := ws.codeHash[addr]
+	if ok && ws.vm != nil {
+		return ws.codeHashAt(addr, vw, &VersionedWrite[accounts.CodeHash]{}), true
+	}
 	return vw, ok
 }
 
 func (ws *WriteSet) GetCodeSize(addr accounts.Address) (*VersionedWrite[int], bool) {
 	if ws == nil {
 		return nil, false
+	}
+	if ws.vm != nil {
+		panic("WriteSet: a version-map view has no code size value")
 	}
 	vw, ok := ws.codeSize[addr]
 	return vw, ok
@@ -1570,6 +1594,9 @@ func (ws *WriteSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (
 		return nil, false
 	}
 	vw, ok := inner[key]
+	if ok && ws.vm != nil {
+		return &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key}, Val: vw.Val}, true
+	}
 	return vw, ok
 }
 
