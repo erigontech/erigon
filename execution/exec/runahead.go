@@ -89,6 +89,11 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 	var next, nRuns, nMisses atomic.Int64
 	for range archRunaheadIO {
 		g.Go(func() error {
+			// The read tx opens on the first miss: a block with nothing to prefetch opens none.
+			key, open := <-misses
+			if !open {
+				return nil
+			}
 			tx, err := db.BeginRo(gctx)
 			if err != nil {
 				return err
@@ -99,7 +104,7 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 				return errors.New("runahead requires a temporal read transaction")
 			}
 			getter := readAheadGetter(ttx, bra.stateCache, false)
-			for key := range misses {
+			for ; open; key, open = <-misses {
 				if gctx.Err() != nil {
 					continue
 				}
