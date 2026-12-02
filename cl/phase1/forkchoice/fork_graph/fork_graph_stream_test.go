@@ -55,34 +55,15 @@ func copyState(t *testing.T, st *state.CachingBeaconState) *state.CachingBeaconS
 	return out
 }
 
-// streamTestStates returns one state per fork, reaching forks without a fixture through the upgrade chain.
+// streamTestStates returns one state per fork and the Gloas fixture.
 func streamTestStates(t *testing.T) []namedState {
 	t.Helper()
-	_, phase0, _ := tests.GetPhase0Random()
-	altair := copyState(t, phase0)
-	require.NoError(t, altair.UpgradeToAltair())
-	bellatrix := copyState(t, altair)
-	require.NoError(t, bellatrix.UpgradeToBellatrix())
-	_, capella, _ := tests.GetCapellaRandom()
-	deneb := copyState(t, capella)
-	require.NoError(t, deneb.UpgradeToDeneb())
-	_, electra, _ := tests.GetElectraRandom()
-	fulu := copyState(t, electra)
-	require.NoError(t, fulu.UpgradeToFulu())
-	gloas := copyState(t, fulu)
-	require.NoError(t, gloas.UpgradeToGloas())
-	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
-	return []namedState{
-		{"phase0", phase0},
-		{"altair", altair},
-		{"bellatrix", bellatrix},
-		{"capella", capella},
-		{"deneb", deneb},
-		{"electra", electra},
-		{"fulu", fulu},
-		{"gloas upgraded", gloas},
-		{"gloas fixture", fixture.PreState},
+	var states []namedState
+	for version, st := range tests.StatesPerFork(t) {
+		states = append(states, namedState{version.String(), st})
 	}
+	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
+	return append(states, namedState{"gloas fixture", fixture.PreState})
 }
 
 func newStreamGraph(t testing.TB, anchor *state.CachingBeaconState, fs afero.Fs) *forkGraphDisk {
@@ -395,17 +376,31 @@ func TestStateFileWithTooManyValidatorsIsRejected(t *testing.T) {
 	require.Nil(t, replayed)
 }
 
-func TestDumpDoesNotBufferTheWholeState(t *testing.T) {
+func TestForkGraphDoesNotRetainAStateSizedBuffer(t *testing.T) {
 	st := streamCorruptionState(t, &clparams.MainnetBeaconConfig, 300_000)
-	graph := newStreamGraph(t, st, afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
+	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
 	size := st.EncodingSizeSSZ()
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	require.NoError(t, graph.DumpBeaconStateOnDisk(streamTestRoot, st, true))
-	runtime.ReadMemStats(&after)
+	_, err := st.HashSSZ()
+	require.NoError(t, err)
 
-	require.Less(t, int(after.TotalAlloc-before.TotalAlloc), size/4)
+	var before, afterDump, afterRead runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	graph := newStreamGraph(t, st, fs)
+	require.NoError(t, graph.DumpBeaconStateOnDisk(streamTestRoot, st, true))
+	runtime.GC()
+	runtime.ReadMemStats(&afterDump)
+	require.Less(t, int(afterDump.HeapAlloc)-int(before.HeapAlloc), size/4, "retained after construction and dump")
+
+	read, err := graph.readBeaconStateFromDisk(streamTestRoot)
+	require.NoError(t, err)
+	read = nil
+	runtime.GC()
+	runtime.ReadMemStats(&afterRead)
+	require.Less(t, int(afterRead.HeapAlloc)-int(afterDump.HeapAlloc), size/4, "retained after a read")
+	runtime.KeepAlive(graph)
+	_ = read
 }
 
 func TestDumpBeaconStateWriterPanicLeavesNoTempFile(t *testing.T) {
@@ -538,4 +533,74 @@ func TestDumpBeaconStateOnDiskAfterPruneLeavesNoStateFile(t *testing.T) {
 	exists, err := afero.Exists(fs, getBeaconStateFilename(oldRoot))
 	require.NoError(t, err)
 	require.False(t, exists, "a dump published the state file of a pruned root")
+}
+
+func TestStateFileWithUnknownForkVersionIsRejected(t *testing.T) {
+	gloas, err := shareTestState(t).Copy()
+	require.NoError(t, err)
+	require.NoError(t, gloas.UpgradeToGloas())
+	fs := afero.NewMemMapFs()
+	graph := newStreamGraph(t, gloas, fs)
+	raw := readStateFile(t, fs, graph.anchorRoot)
+	_, err = graph.readBeaconStateFromDisk(graph.anchorRoot)
+	require.NoError(t, err)
+
+	raw[0] = 255
+	writeStateFile(t, fs, graph.anchorRoot, raw)
+
+	_, _, err = graph.decodeBeaconStateFile(graph.anchorRoot)
+	require.Error(t, err)
+}
+
+func TestStateFilePreviousRootEnvelope(t *testing.T) {
+	anchor := shareTestState(t)
+	validFs := afero.NewMemMapFs()
+	validGraph := newStreamGraph(t, anchor, validFs)
+	valid := readStateFile(t, validFs, validGraph.anchorRoot)
+	body := valid[:len(valid)-32]
+
+	cases := map[string]struct {
+		raw     []byte
+		wantErr bool
+		hasRoot bool
+	}{
+		"no root":            {raw: body},
+		"complete root":      {raw: valid, hasRoot: true},
+		"partial root":       {raw: valid[:len(valid)-10], wantErr: true},
+		"bytes after a root": {raw: append(bytes.Clone(valid), 1), wantErr: true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			graph := newStreamGraph(t, anchor, fs)
+			writeStateFile(t, fs, graph.anchorRoot, c.raw)
+
+			_, prevRoot, err := graph.decodeBeaconStateFile(graph.anchorRoot)
+			if c.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, c.hasRoot, prevRoot != nil)
+		})
+	}
+}
+
+type failTempOpenFs struct{ afero.Fs }
+
+func (f failTempOpenFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
+	if strings.HasSuffix(name, ".tmp") {
+		return nil, errInjected
+	}
+	return f.Fs.OpenFile(name, flag, perm)
+}
+
+func TestDumpOfAPrunedRootSkipsFileWrites(t *testing.T) {
+	oldRoot, newRoot := common.Hash{1}, common.Hash{2}
+	fs := failTempOpenFs{afero.NewMemMapFs()}
+	f := newPruneTestGraph(fs, map[common.Hash]uint64{oldRoot: 100, newRoot: 200})
+	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	require.NoError(t, f.Prune(150))
+
+	require.NoError(t, f.DumpBeaconStateOnDisk(oldRoot, prunableState(t, 100), true))
 }

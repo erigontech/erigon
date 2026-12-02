@@ -118,6 +118,9 @@ func (v *ValidatorSet) CopyTo(t *ValidatorSet) {
 }
 
 func (v *ValidatorSet) checkEncodedLen(n int) error {
+	if n < 0 {
+		return fmt.Errorf("negative validator set length %d", n)
+	}
 	if n%ValidatorSize > 0 {
 		return ssz.ErrBufferNotRounded
 	}
@@ -146,15 +149,10 @@ func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int) error {
 	if err := v.checkEncodedLen(n); err != nil {
 		return err
 	}
-	if err := v.list.decodeFrom(r, n); err != nil {
+	if err := v.list.decodeFrom(r, n/ValidatorSize); err != nil {
 		return err
 	}
 	v.resetDerived()
-	for i, val := range v.All(0, v.list.l) {
-		if val.b[88] > 1 {
-			return fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", i, val.b[88])
-		}
-	}
 	return nil
 }
 

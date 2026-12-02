@@ -119,11 +119,17 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 	// the block's state_root. Older state files won't have this field;
 	// in that case we leave previousStateRoot as zero (HashSSZ fallback).
 	var root common.Hash
-	if _, readErr := io.ReadFull(sr, root[:]); readErr == nil {
-		prevRoot = &root
+	switch _, err = io.ReadFull(sr, root[:]); {
+	case errors.Is(err, io.EOF):
+		return bs, nil, nil
+	case err != nil:
+		return nil, nil, fmt.Errorf("failed to read previous state root: %w, root: %x", err, blockRoot)
 	}
-
-	return
+	var extra [1]byte
+	if _, err = io.ReadFull(sr, extra[:]); !errors.Is(err, io.EOF) {
+		return nil, nil, fmt.Errorf("corrupt beacon state file: bytes after the previous state root (%v), root: %x", err, blockRoot)
+	}
+	return bs, &root, nil
 }
 
 // DumpBeaconStateOnDisk streams a beacon state to disk in ssz snappy format.
@@ -139,6 +145,9 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 		return nil
 	}
 	f.lastDumpedRoot, f.lastDumpedSlot = common.Hash{}, 0
+	if f.isPrunedRoot(blockRoot, bs) {
+		return nil
+	}
 
 	filename := getBeaconStateFilename(blockRoot)
 	tempFilename := getBeaconStateTempFilename(blockRoot)
@@ -168,7 +177,7 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 	}
 	renamed = true
 	// Prune raises the boundary before it removes state files, so either that Prune or this check removes the file.
-	if blockRoot != f.anchorRoot && isBelowPrunedBoundary(bs.LatestBlockHeader().Slot, f.lowestAvailableBlock.Load()) {
+	if f.isPrunedRoot(blockRoot, bs) {
 		if err := f.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Debug("failed to remove pruned beacon state file", "root", blockRoot, "err", err)
 		}
@@ -176,6 +185,10 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 	}
 	f.lastDumpedRoot, f.lastDumpedSlot = blockRoot, slot
 	return nil
+}
+
+func (f *forkGraphDisk) isPrunedRoot(blockRoot common.Hash, bs *state.CachingBeaconState) bool {
+	return blockRoot != f.anchorRoot && isBelowPrunedBoundary(bs.LatestBlockHeader().Slot, f.lowestAvailableBlock.Load())
 }
 
 func (f *forkGraphDisk) writeBeaconState(file io.Writer, blockRoot common.Hash, bs *state.CachingBeaconState) error {

@@ -18,6 +18,7 @@ package solid
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math/bits"
 	"slices"
@@ -263,13 +264,28 @@ func (l *cowList) decode(buf []byte) {
 	l.reset(len(buf)/ValidatorSize, func(dst []byte, from int) { copy(dst, buf[from*ValidatorSize:]) })
 }
 
+// decodeFrom reads n validators from r and keeps l unchanged unless every read and slashed byte is valid.
 func (l *cowList) decodeFrom(r io.Reader, n int) (err error) {
-	l.reset(n/ValidatorSize, func(dst []byte, _ int) {
-		if err == nil {
-			_, err = io.ReadFull(r, dst)
+	chunks := l.build(l.layout, n, func(dst []byte, from int) {
+		if err != nil {
+			return
+		}
+		if _, err = io.ReadFull(r, dst); err != nil {
+			return
+		}
+		for i := 88; i < len(dst); i += ValidatorSize {
+			if dst[i] > 1 {
+				err = fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/ValidatorSize, dst[i])
+				return
+			}
 		}
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	l.chunks, l.l = chunks, n
+	l.dropTop()
+	return nil
 }
 
 func (l *cowList) clear() {

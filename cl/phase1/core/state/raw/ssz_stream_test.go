@@ -389,3 +389,39 @@ func TestDecodeCanonicalSSZFromRejectsNonBooleanSlashed(t *testing.T) {
 		})
 	}
 }
+
+type staticFakeField struct{ fakeField }
+
+func (*staticFakeField) Static() bool { return true }
+
+func TestMarshalSSZToRejectsOffsettingStaticSizeMismatches(t *testing.T) {
+	over := &staticFakeField{fakeField{data: []byte{1, 2, 3}, declared: 2}}
+	under := &staticFakeField{fakeField{data: []byte{4}, declared: 2}}
+	var out bytes.Buffer
+	_, err := marshalSSZTo(&out, over, under, newFakeField(9))
+	require.Error(t, err)
+}
+
+func TestDecodeCanonicalSSZFromRejectsNonCanonicalJustificationBits(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			state := newTestState(version)
+			valid, err := state.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, decodeCanonical(valid, version))
+			position := 0
+			for _, element := range state.getSchema() {
+				if element == &state.justificationBits {
+					break
+				}
+				size, err := fixedPartSize([]any{element})
+				require.NoError(t, err)
+				position += size
+			}
+			buf := bytes.Clone(valid)
+			buf[position] |= 0x10
+
+			require.ErrorIs(t, decodeCanonical(buf, version), errNotCanonical)
+		})
+	}
+}

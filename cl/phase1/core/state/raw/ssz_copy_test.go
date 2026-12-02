@@ -26,45 +26,9 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/common"
 )
-
-func copyTestState(t *testing.T, st *state.CachingBeaconState) *state.CachingBeaconState {
-	t.Helper()
-	out, err := st.Copy()
-	require.NoError(t, err)
-	return out
-}
-
-// copyTestStates returns one state per fork, reaching forks without a fixture through the upgrade chain.
-func copyTestStates(t *testing.T) map[clparams.StateVersion]*state.CachingBeaconState {
-	t.Helper()
-	_, phase0, _ := tests.GetPhase0Random()
-	altair := copyTestState(t, phase0)
-	require.NoError(t, altair.UpgradeToAltair())
-	bellatrix := copyTestState(t, altair)
-	require.NoError(t, bellatrix.UpgradeToBellatrix())
-	_, capella, _ := tests.GetCapellaRandom()
-	deneb := copyTestState(t, capella)
-	require.NoError(t, deneb.UpgradeToDeneb())
-	_, electra, _ := tests.GetElectraRandom()
-	fulu := copyTestState(t, electra)
-	require.NoError(t, fulu.UpgradeToFulu())
-	gloas := copyTestState(t, fulu)
-	require.NoError(t, gloas.UpgradeToGloas())
-	return map[clparams.StateVersion]*state.CachingBeaconState{
-		clparams.Phase0Version:    phase0,
-		clparams.AltairVersion:    altair,
-		clparams.BellatrixVersion: bellatrix,
-		clparams.CapellaVersion:   capella,
-		clparams.DenebVersion:     deneb,
-		clparams.ElectraVersion:   electra,
-		clparams.FuluVersion:      fulu,
-		clparams.GloasVersion:     gloas,
-	}
-}
 
 func pendingAttestation(seed byte) *solid.PendingAttestation {
 	bits := solid.NewBitList(0, 2048)
@@ -118,7 +82,7 @@ func populateDynamicLists(t *testing.T, st *raw.BeaconState) {
 // TestDecodeSSZCopiesEveryDynamicField overwrites the input after decoding: a field that aliases it, or a scratch
 // slice that the streaming decoder reuses, would change the state.
 func TestDecodeSSZCopiesEveryDynamicField(t *testing.T) {
-	for version, source := range copyTestStates(t) {
+	for version, source := range tests.StatesPerFork(t) {
 		t.Run(version.String(), func(t *testing.T) {
 			populateDynamicLists(t, source.BeaconState)
 			want, err := source.EncodeSSZ(nil)

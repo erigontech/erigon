@@ -97,6 +97,9 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 				if static, err = encodeSSZ(obj, static[:0]); err != nil {
 					return 0, err
 				}
+				if len(static) != obj.EncodingSizeSSZ() {
+					return 0, fmt.Errorf("static field %T wrote %d bytes, want %d", obj, len(static), obj.EncodingSizeSSZ())
+				}
 				fixed = append(fixed, static...)
 				continue
 			}
@@ -206,12 +209,14 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 			return ssz.ErrBadOffset
 		}
 		span := end - offsets[i]
-		field := &io.LimitedReader{R: total, N: int64(span)}
 		if validators, ok := obj.(*solid.ValidatorSet); ok {
-			err = validators.DecodeSSZFrom(field, span)
+			field := &io.LimitedReader{R: total, N: int64(span)}
+			if err = validators.DecodeSSZFrom(field, span); err == nil && field.N != 0 {
+				err = fmt.Errorf("left %d of %d bytes unread", field.N, span)
+			}
 		} else {
 			scratch = slices.Grow(scratch[:0], span)[:span]
-			if _, err = io.ReadFull(field, scratch); err == nil {
+			if _, err = io.ReadFull(total, scratch); err == nil {
 				err = obj.DecodeSSZ(scratch, version)
 			}
 		}
@@ -220,9 +225,6 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 		}
 		if size := obj.EncodingSizeSSZ(); size != span {
 			return fmt.Errorf("dynamic element %d/%T decoded to %d of %d bytes", i, obj, size, span)
-		}
-		if field.N != 0 {
-			return fmt.Errorf("dynamic element %d/%T left %d of %d bytes unread", i, obj, field.N, span)
 		}
 		if err = checkReencodes(obj, scratch, &encoded); err != nil {
 			return fmt.Errorf("dynamic element %d/%T: %w", i, obj, err)

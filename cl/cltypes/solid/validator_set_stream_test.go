@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -141,4 +142,34 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += n
 	return n, err
+}
+
+func TestValidatorSetDecodeSSZFromKeepsStateOnError(t *testing.T) {
+	incoming := encodedTestSet(t, 300, false)
+	badSlashed := bytes.Clone(incoming)
+	badSlashed[299*ValidatorSize+88] = 2
+	cases := map[string]struct {
+		r io.Reader
+		n int
+	}{
+		"short read":      {bytes.NewReader(incoming[:len(incoming)-1]), len(incoming)},
+		"invalid slashed": {bytes.NewReader(badSlashed), len(badSlashed)},
+		"negative length": {bytes.NewReader(incoming), -1},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			live := liveSetOf(randomValidators(rand.New(rand.NewSource(8)), 700), false)
+			live.set.SetIsCurrentMatchingSourceAttester(5, true)
+			before, err := live.set.EncodeSSZ(nil)
+			require.NoError(t, err)
+
+			require.Error(t, live.set.DecodeSSZFrom(c.r, c.n))
+
+			after, err := live.set.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.True(t, live.set.IsCurrentMatchingSourceAttester(5))
+			live.check(t, "after failed decode")
+		})
+	}
 }
