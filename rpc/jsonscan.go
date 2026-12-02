@@ -426,3 +426,9 @@ func skipJSONDigits(data []byte, i int) int {
 	}
 	return i
 }
+
+// ForEachJSONField calls fn with the raw key and value of every member of the already validated JSON object in data.
+func ForEachJSONField(data []byte, fn func(key, value []byte)) { forEachJSONField(data, fn) }
+
+// ForEachJSONElement calls fn with every element of the already validated JSON array in data, until fn returns false.
+func ForEachJSONElement(data []byte, fn func(value []byte) bool) { forEachJSONElement(data, fn) }

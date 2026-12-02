@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/execution/commitment/trie"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -71,8 +72,12 @@ func DeriveSha(list DerivableList) common.Hash {
 		value.Reset()
 
 		if curr.Len() > 0 {
-			list.EncodeIndex(i, &value)
-			leafData.Value = rlp.RlpEncodedBytes(value.Bytes())
+			if bin, ok := list.(BinaryTransactions); ok && dbg.IntakeFast {
+				leafData.Value = rlp.RlpEncodedBytes(bin[i])
+			} else {
+				list.EncodeIndex(i, &value)
+				leafData.Value = rlp.RlpEncodedBytes(value.Bytes())
+			}
 			groups, branches, hashes, _ = trie.GenStructStep(retain, curr.Bytes(), succ.Bytes(), hb, nil /* hashCollector */, &leafData, groups, branches, hashes, false)
 		}
 	})

@@ -338,3 +338,9 @@ func AppendUint64(dst []byte, v uint64) []byte {
 	}
 	return dst
 }
+
+// DecodeInto hex-decodes src, without a 0x prefix, into dst, which must hold len(src)/2 bytes.
+func DecodeInto(dst, src []byte) error {
+	_, err := decodeHex(dst, src)
+	return err
+}
