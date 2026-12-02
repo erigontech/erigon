@@ -119,6 +119,7 @@ var cobraFlagValues struct {
 }
 
 func init() {
+	cobra.OnFinalize(debug.Exit)
 	utils.CobraFlags(rootCmd, debug.Flags, utils.MetricFlags, logging.Flags)
 
 	withDataDir(rootCmd)
@@ -210,9 +211,6 @@ var rootCmd = &cobra.Command{
 	Short:        "snapshot downloader",
 	Example:      "go run ./cmd/downloader --datadir <your_datadir> --downloader.api.addr 127.0.0.1:9093",
 	SilenceUsage: true,
-	PersistentPostRun: func(cmd *cobra.Command, args []string) {
-		debug.Exit()
-	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if err := utils.CheckCommitmentV3Env(); err != nil {
 			return err
@@ -412,14 +410,13 @@ var printTorrentHashes = &cobra.Command{
 	Use:     "torrent_hashes",
 	Example: "go run ./cmd/downloader torrent_hashes --datadir <your_datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := debug.SetupCobra(cmd, "downloader")
 		return doPrintTorrentHashes(cmd.Context(), logger)
 	},
 }
 
 var manifestCmd = &cobra.Command{
 	Use:     "manifest",
-	Example: "go run ./cmd/downloader manifest --datadir <your_datadir>",
+	Example: "go run ./cmd/downloader manifest --datadir <your_datadir> --chain <chain>",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return manifest()
 	},
@@ -430,7 +427,6 @@ var manifestVerifyCmd = &cobra.Command{
 	Aliases: []string{"manifest-verify"},
 	Example: "go run ./cmd/downloader manifest_verify --chain <chain> [--webseed 'a','b','c']",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := debug.SetupCobra(cmd, "downloader")
 		if err := manifestVerify(cmd.Context(), logger); err != nil {
 			log.Error(err.Error())
 			os.Exit(1) // to mark CI as failed
@@ -484,10 +480,10 @@ var torrentCat = &cobra.Command{
 
 var torrentClean = &cobra.Command{
 	Use:     "torrent_clean",
-	Short:   "Remove .torrent files under snapshots except names starting with a dot",
+	Short:   "Remove .torrent files under snapshots except names starting with a dot; directory symlinks are skipped",
 	Example: "go run ./cmd/downloader torrent_clean --datadir=<datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return cleanTorrentFiles(datadir.New(cobraFlagValues.datadir), logger)
+		return cleanTorrentFiles(datadir.Open(cobraFlagValues.datadir), logger)
 	},
 }
 
@@ -512,7 +508,7 @@ func cleanTorrentFiles(dirs datadir.Dirs, logger log.Logger) error {
 
 	sfs := os.DirFS(dirs.Snap)
 	if err := fs.WalkDir(sfs, ".", walker); err != nil {
-		return err
+		return fmt.Errorf("walk %s: %w", dirs.Snap, err)
 	}
 	logger.Info("[snapshots.torrent] cleanup finished", "count", removedTorrents)
 	return nil
@@ -606,30 +602,26 @@ func manifest() error {
 		//".ef", ".efi", //e3 idx
 		".txt", // salt-state.txt, salt-blocks.txt, manifest.txt
 	}
-	l, _ := dir.ListFiles(dirs.Snap, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, fName)
-	}
-	l, _ = dir.ListFiles(dirs.SnapDomain, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, "domain/"+fName)
-	}
-	l, _ = dir.ListFiles(dirs.SnapHistory, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, "history/"+fName)
-	}
-	l, _ = dir.ListFiles(dirs.SnapIdx, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, "idx/"+fName)
+	for _, sub := range []struct{ path, prefix string }{
+		{dirs.Snap, ""},
+		{dirs.SnapDomain, "domain/"},
+		{dirs.SnapHistory, "history/"},
+		{dirs.SnapIdx, "idx/"},
+	} {
+		l, err := dir.ListFiles(sub.path, extList...)
+		if err != nil {
+			return err
+		}
+		for _, fPath := range l {
+			files = append(files, sub.prefix+filepath.Base(fPath))
+		}
 	}
 
 	slices.Sort(files)
 	for _, f := range files {
-		fmt.Printf("%s\n", f)
+		if _, err := fmt.Println(f); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -65,18 +66,64 @@ func TestManifestReturnsSnapshotReadError(t *testing.T) {
 	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapIdx))
 }
 
-func TestManifestWithMetrics(t *testing.T) {
+func TestCommandsWithMetrics(t *testing.T) {
 	clearCommitmentV3Env(t)
-	if dataDir := os.Getenv("DOWNLOADER_TEST_METRICS_DATADIR"); dataDir != "" {
-		rootCmd.SetArgs([]string{"manifest", "--datadir", dataDir, "--chain", "mainnet", "--metrics", "--metrics.addr", "127.0.0.1", "--metrics.port", "0", "--log.dir.disable"})
+	if args := os.Getenv("DOWNLOADER_TEST_METRICS_ARGS"); args != "" {
+		rootCmd.SetArgs(append(strings.Split(args, "\n"), "--metrics", "--metrics.addr", "127.0.0.1", "--metrics.port", "0", "--log.dir.disable"))
 		require.NoError(t, rootCmd.ExecuteContext(t.Context()))
 		return
 	}
 
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestManifestWithMetrics$")
-	cmd.Env = append(os.Environ(), "DOWNLOADER_TEST_METRICS_DATADIR="+t.TempDir())
+	for _, args := range [][]string{
+		{"manifest", "--datadir", t.TempDir(), "--chain", "mainnet"},
+		{"torrent_hashes", "--datadir", t.TempDir(), "--chain", "mainnet"},
+		{"manifest_verify", "--chain", "mainnet", "--webseed", "none"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommandsWithMetrics$")
+			cmd.Env = append(os.Environ(), "DOWNLOADER_TEST_METRICS_ARGS="+strings.Join(args, "\n"))
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+		})
+	}
+}
+
+func TestFailedCommandWritesCPUProfile(t *testing.T) {
+	clearCommitmentV3Env(t)
+	if dataDir := os.Getenv("DOWNLOADER_TEST_PROFILE_DATADIR"); dataDir != "" {
+		rootCmd.SetArgs([]string{"manifest", "--datadir", dataDir, "--chain", "mainnet", "--pprof.cpuprofile", filepath.Join(dataDir, "cpu.prof"), "--log.dir.disable"})
+		require.Error(t, rootCmd.ExecuteContext(t.Context()))
+		return
+	}
+
+	dirs := datadir.Open(t.TempDir())
+	require.NoError(t, os.Mkdir(dirs.Snap, 0o755))
+	require.NoError(t, os.WriteFile(dirs.SnapIdx, nil, 0o644))
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFailedCommandWritesCPUProfile$")
+	cmd.Env = append(os.Environ(), "DOWNLOADER_TEST_PROFILE_DATADIR="+dirs.DataDir)
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
+	profile, err := os.Stat(filepath.Join(dirs.DataDir, "cpu.prof"))
+	require.NoError(t, err, "%s", output)
+	require.NotZero(t, profile.Size(), "%s", output)
+}
+
+func TestManifestReturnsWriteError(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.New(t.TempDir())
+	salt := filepath.Join(dirs.Snap, "salt-state.txt")
+	require.NoError(t, os.WriteFile(salt, nil, 0o644))
+	closed, err := os.Open(salt)
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	stdout := os.Stdout
+	os.Stdout = closed
+	t.Cleanup(func() { os.Stdout = stdout })
+
+	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
+	err = rootCmd.ExecuteContext(t.Context())
+	os.Stdout = stdout
+	require.ErrorIs(t, err, os.ErrClosed)
 }
 
 func TestTorrentCleanRemovesSnapshotTorrents(t *testing.T) {
@@ -98,6 +145,16 @@ func TestTorrentCleanRemovesSnapshotTorrents(t *testing.T) {
 	require.FileExists(t, domainFile)
 }
 
+func TestTorrentCleanRefusesMissingSnapshotsDir(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.Open(t.TempDir())
+	rootCmd.SetArgs([]string{"torrent_clean", "--datadir", dirs.DataDir, "--log.dir.disable"})
+	err := rootCmd.ExecuteContext(t.Context())
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, dirs.Snap)
+	require.NoDirExists(t, dirs.Snap)
+}
+
 func TestCleanTorrentFilesReturnsWalkError(t *testing.T) {
 	clearCommitmentV3Env(t)
 	dirs := datadir.Open(t.TempDir())
@@ -116,10 +173,12 @@ func TestDownloaderCommitmentTrieSelection(t *testing.T) {
 		require.False(t, statecfg.ExperimentalCommitmentV3)
 	})
 
-	t.Run("torrent clean skips chaindata", func(t *testing.T) {
+	t.Run("subcommand keeps the selected trie", func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(true))
 		dirs := datadir.New(t.TempDir())
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), make([]byte, 3*65536), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
 		rootCmd.SetArgs([]string{"torrent_clean", "--datadir", dirs.DataDir, "--log.dir.disable"})
 		require.NoError(t, rootCmd.ExecuteContext(t.Context()))
+		require.True(t, statecfg.ExperimentalCommitmentV3)
 	})
 }
