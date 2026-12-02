@@ -21,6 +21,7 @@ package blobfetch
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
@@ -240,7 +242,9 @@ func getBeaconData(ctx context.Context, endpoint, path string, maxEntries int) (
 	var raw []byte
 	req.SetResponseHandler(func(r *http.Response) (err error) {
 		if r.StatusCode == http.StatusOK {
-			raw, err = io.ReadAll(io.LimitReader(r.Body, int64(maxEntries+1)*MaxSidecarJSONSize))
+			if raw, err = io.ReadAll(io.LimitReader(r.Body, int64(maxEntries+1)*MaxSidecarJSONSize)); err != nil {
+				err = fmt.Errorf("read response body: %w", redactCause(err))
+			}
 		}
 		return err
 	})
@@ -419,7 +423,8 @@ func RedactURL(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
-// RedactURLError redacts the request URL that a *url.Error from net/http carries.
+// RedactURLError replaces a *url.Error from net/http with its cause in fixed text. The URL can be a redirect target
+// that the server chose, and net/http quotes what the server sent in the cause.
 func RedactURLError(err error) error {
 	ue, ok := errors.AsType[*url.Error](err)
 	if !ok {
@@ -429,31 +434,40 @@ func RedactURLError(err error) error {
 		// The parse error quotes the malformed part of the URL, which can be the key.
 		return errors.New("malformed endpoint URL")
 	}
-	ue.URL = RedactEndpoint(ue.URL)
-	switch {
-	case strings.HasPrefix(ue.Err.Error(), "failed to parse Location header"):
-		// net/http quotes the header, and a server can repeat the request's path and query in it.
-		ue.Err = errors.New("malformed redirect Location header")
-	case errors.Is(ue.Err, context.Canceled):
-		ue.Err = context.Canceled
-	case errors.Is(ue.Err, context.DeadlineExceeded):
-		ue.Err = context.DeadlineExceeded
-	default:
-		ue.Err = networkCause(ue.Err)
-	}
-	return ue
+	return redactCause(ue.Err)
 }
 
-func networkCause(err error) error {
-	dnsErr, isDNS := errors.AsType[*net.DNSError](err)
-	opErr, isOp := errors.AsType[*net.OpError](err)
+func redactCause(err error) error {
 	switch {
-	case isDNS && (!isOp || errors.Is(dnsErr, opErr)):
-		return dnsErr
-	case isOp:
-		return opErr
+	case strings.HasPrefix(err.Error(), "failed to parse Location header"):
+		// net/http quotes the header, and a server can repeat the request's path and query in it.
+		return errors.New("malformed redirect Location header")
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, http.ErrSchemeMismatch):
+		return http.ErrSchemeMismatch
 	}
-	return errors.New("HTTP request failed")
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return errors.New("TLS certificate verification failed")
+	}
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
+		if dnsErr.IsNotFound {
+			return errors.New("DNS lookup failed: no such host")
+		}
+		return errors.New("DNS lookup failed")
+	}
+	failed := errors.New("HTTP request failed")
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
+		redacted := *opErr
+		redacted.Err = failed
+		if errno, ok := errors.AsType[syscall.Errno](opErr.Err); ok {
+			redacted.Err = errno
+		}
+		return &redacted
+	}
+	return failed
 }
 
 // ValidEndpoint reports whether endpoint is an http or https URL with a host. Callers do not echo a rejected value:
