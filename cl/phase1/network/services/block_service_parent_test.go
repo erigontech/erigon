@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -53,6 +54,7 @@ func TestBlockServiceGossipIgnoresChildOfInvalidatedGrandparentPayload(t *testin
 	store.Headers[grandparentRoot] = &cltypes.BeaconBlockHeader{Slot: parentHeader.Slot - 1}
 	parentHeader.ParentRoot = grandparentRoot
 	store.InvalidBlocks = map[common.Hash]struct{}{grandparentRoot: {}}
+	store.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusNotValidated
 
 	err := service.ProcessMessage(t.Context(), nil, block)
 	require.ErrorIs(t, err, ErrIgnore)
@@ -60,14 +62,34 @@ func TestBlockServiceGossipIgnoresChildOfInvalidatedGrandparentPayload(t *testin
 	require.Zero(t, scheduledBlockCount(t, service))
 }
 
+func TestBlockServiceGossipAncestorWalkStopsAtUnseenPayloadStatus(t *testing.T) {
+	service, block, processing, _ := newFuluColumnGossipFixture(t)
+	store := forkChoiceMock(processing)
+	parentRoot := block.Block.ParentRoot
+	grandparentRoot := common.Hash{0x61}
+	parentHeader := store.Headers[parentRoot]
+	store.Headers[grandparentRoot] = &cltypes.BeaconBlockHeader{Slot: parentHeader.Slot - 1}
+	parentHeader.ParentRoot = grandparentRoot
+	store.InvalidBlocks = map[common.Hash]struct{}{grandparentRoot: {}}
+
+	require.False(t, service.isParentPayloadInvalidated(parentRoot, parentHeader, 0))
+}
+
 func TestBlockServiceGossipParentThatFailedValidation(t *testing.T) {
+	validated := ptr[execution_client.PayloadStatus](execution_client.PayloadStatusValidated)
+	invalidated := ptr[execution_client.PayloadStatus](execution_client.PayloadStatusInvalidated)
+	notValidated := ptr[execution_client.PayloadStatus](execution_client.PayloadStatusNotValidated)
 	for name, tc := range map[string]struct {
-		status     *execution_client.PayloadStatus
+		byRoot     *execution_client.PayloadStatus
+		byHash     *execution_client.PayloadStatus
 		wantIgnore bool
 	}{
-		"payload not processed": {},
-		"payload validated":     {status: ptr[execution_client.PayloadStatus](execution_client.PayloadStatusValidated), wantIgnore: true},
-		"payload invalidated":   {status: ptr[execution_client.PayloadStatus](execution_client.PayloadStatusInvalidated), wantIgnore: true},
+		"payload not processed":            {},
+		"payload not validated by root":    {byRoot: notValidated},
+		"payload not validated by hash":    {byHash: notValidated},
+		"payload invalidated by root":      {byRoot: invalidated, wantIgnore: true},
+		"payload validated by hash only":   {byHash: validated, wantIgnore: true},
+		"payload invalidated by hash only": {byHash: invalidated, wantIgnore: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, block, processing, _ := newFuluColumnGossipFixture(t)
@@ -75,10 +97,13 @@ func TestBlockServiceGossipParentThatFailedValidation(t *testing.T) {
 			parentRoot := block.Block.ParentRoot
 			delete(store.Headers, parentRoot)
 			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
-			if tc.status != nil {
-				payloadHash := common.Hash{0x62}
-				store.Eth1Hashes[parentRoot] = payloadHash
-				store.ExecutionPayloadStatusMap[payloadHash] = *tc.status
+			if tc.byRoot != nil {
+				store.PayloadStatusByRootMap[parentRoot] = *tc.byRoot
+			}
+			if tc.byHash != nil {
+				parentHash := common.Hash{0x71}
+				store.Eth1Hashes = map[common.Hash]common.Hash{parentRoot: parentHash}
+				store.ExecutionPayloadStatusMap[parentHash] = *tc.byHash
 			}
 
 			err := service.ProcessMessage(t.Context(), nil, block)
@@ -99,7 +124,8 @@ func TestBlockServiceGossipInvalidatedParentPayload(t *testing.T) {
 		wantIgnore bool
 	}{
 		"fulu ignores":                           {version: clparams.FuluVersion, offset: 1, wantIgnore: true},
-		"electra rejects":                        {version: clparams.ElectraVersion, offset: 1},
+		"electra ignores":                        {version: clparams.ElectraVersion, offset: 1, wantIgnore: true},
+		"capella ignores":                        {version: clparams.CapellaVersion, offset: 1, wantIgnore: true},
 		"electra ignores with correct timestamp": {version: clparams.ElectraVersion, wantIgnore: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -205,4 +231,54 @@ func TestBlockServiceGossipPreMergeBellatrixTimestamp(t *testing.T) {
 		service, block := newPreMergeBellatrixGossipFixture(t, func(*cltypes.SignedBeaconBlock) {})
 		require.NoError(t, service.validateGossip(t.Context(), block, nil))
 	})
+}
+
+func TestBlockServiceGossipPreMergeBellatrixDoesNotIgnoreInvalidatedParentWithoutExecution(t *testing.T) {
+	service, block := newPreMergeBellatrixGossipFixture(t, func(*cltypes.SignedBeaconBlock) {})
+	service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).PayloadStatusByRootMap[block.Block.ParentRoot] = execution_client.PayloadStatusInvalidated
+
+	require.NoError(t, service.validateGossip(t.Context(), block, nil))
+}
+
+func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate     func(*cltypes.SignedBeaconBlock)
+		wantIgnore bool
+	}{
+		"execution disabled rejects a processed payload": {mutate: func(*cltypes.SignedBeaconBlock) {}},
+		"execution enabled ignores a processed payload": {
+			mutate:     func(block *cltypes.SignedBeaconBlock) { block.Block.Body.ExecutionPayload.Time = 1 },
+			wantIgnore: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, block := newPreMergeBellatrixGossipFixture(t, tc.mutate)
+			store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+			parentRoot := block.Block.ParentRoot
+			justifiedRoot := common.Hash{0x63}
+			store.JustifiedCheckpointVal = solid.Checkpoint{Root: justifiedRoot}
+			store.StateAtBlockRootVal[justifiedRoot] = store.StateAtBlockRootVal[parentRoot]
+			delete(store.Headers, parentRoot)
+			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+			parentHash := common.Hash{0x71}
+			store.Eth1Hashes = map[common.Hash]common.Hash{parentRoot: parentHash}
+			store.ExecutionPayloadStatusMap = map[common.Hash]execution_client.PayloadStatus{parentHash: execution_client.PayloadStatusValidated}
+
+			err := service.validateGossip(t.Context(), block, nil)
+			require.Error(t, err)
+			require.Equal(t, tc.wantIgnore, errors.Is(err, ErrIgnore))
+		})
+	}
+}
+
+func TestBlockServiceGossipBellatrixJustifiedStateLookupFailureIsIgnored(t *testing.T) {
+	service, block := newPreMergeBellatrixGossipFixture(t, func(*cltypes.SignedBeaconBlock) {})
+	store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+	parentRoot := block.Block.ParentRoot
+	store.JustifiedCheckpointVal = solid.Checkpoint{Root: common.Hash{0x64}}
+	delete(store.Headers, parentRoot)
+	store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+
+	err := service.validateGossip(t.Context(), block, nil)
+	require.ErrorIs(t, err, ErrIgnore)
 }

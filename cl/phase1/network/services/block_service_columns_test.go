@@ -170,25 +170,25 @@ func TestProcessMessageRetriesWhenLastColumnArrivesBeforeJobWaits(t *testing.T) 
 
 func newFuluColumnGossipFixture(t *testing.T) (*blockService, *cltypes.SignedBeaconBlock, *onBlockErrorStore, *das_mock.MockPeerDas) {
 	t.Helper()
-	return newFuluColumnGossipFixtureWithPayloadTimeOffset(t, 0)
+	return newColumnGossipFixture(t, clparams.FuluVersion, 0)
 }
 
-// newFuluColumnGossipFixtureWithPayloadTimeOffset shifts the payload timestamp by that many seconds before the block is signed.
-func newFuluColumnGossipFixtureWithPayloadTimeOffset(t *testing.T, offset uint64) (*blockService, *cltypes.SignedBeaconBlock, *onBlockErrorStore, *das_mock.MockPeerDas) {
-	t.Helper()
-	return newColumnGossipFixture(t, clparams.FuluVersion, offset)
-}
-
-// newColumnGossipFixture supports Electra and Fulu.
+// newColumnGossipFixture builds a signed block of the given version; offset shifts the payload timestamp.
 func newColumnGossipFixture(t *testing.T, version clparams.StateVersion, offset uint64) (*blockService, *cltypes.SignedBeaconBlock, *onBlockErrorStore, *das_mock.MockPeerDas) {
 	t.Helper()
 	parentState, cfg := newUpgradedValidationState(t, version, func(cfg *clparams.BeaconChainConfig, _ uint64) {
 		cfg.AltairForkEpoch = 0
 		cfg.BellatrixForkEpoch = 0
 		cfg.CapellaForkEpoch = 0
-		cfg.DenebForkEpoch = 0
-		cfg.ElectraForkEpoch = 0
+		cfg.DenebForkEpoch = cfg.FarFutureEpoch
+		cfg.ElectraForkEpoch = cfg.FarFutureEpoch
 		cfg.FuluForkEpoch = cfg.FarFutureEpoch
+		if version >= clparams.DenebVersion {
+			cfg.DenebForkEpoch = 0
+		}
+		if version >= clparams.ElectraVersion {
+			cfg.ElectraForkEpoch = 0
+		}
 		if version >= clparams.FuluVersion {
 			cfg.FuluForkEpoch = 0
 		}

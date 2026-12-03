@@ -237,6 +237,34 @@ func TestProcessMessageCountsImportSkippedByForkChoice(t *testing.T) {
 	require.False(t, blockPersisted(t, service, root))
 }
 
+func TestScheduledRetryRunsUnderImportDeadline(t *testing.T) {
+	service, block, store, root := newAcceptFixture(t)
+	service.gossipImportTimeout = 50 * time.Millisecond
+	bound := &ctxBoundOnBlockStore{onBlockErrorStore: store.onBlockErrorStore, hadDeadline: make(chan bool, 2)}
+	service.forkchoiceStore = bound
+	require.NoError(t, processMessageWithin(t, t.Context(), service, block))
+	waitForGossipImports(t, service)
+	require.True(t, <-bound.hadDeadline)
+	v, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
+	require.True(t, queued)
+	job := v.(*blockJob)
+	job.mu.Lock()
+	job.retryAfter = time.Time{}
+	job.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		service.processScheduledBlock(t.Context(), [32]byte(root), job, time.Now())
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled import attempt has no deadline")
+	}
+	require.True(t, <-bound.hadDeadline, "a scheduled import attempt must run under a deadline")
+}
+
 func TestProcessMessageBoundsBackgroundImportAndSchedulesRetry(t *testing.T) {
 	service, block, store, root := newAcceptFixture(t)
 	service.gossipImportTimeout = 50 * time.Millisecond

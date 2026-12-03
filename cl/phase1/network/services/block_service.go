@@ -390,7 +390,6 @@ const (
 	gossipImportWaiting  gossipImportResult = "waiting"
 	gossipImportRetry    gossipImportResult = "retry"
 	gossipImportInvalid  gossipImportResult = "invalid"
-	gossipImportFailed   gossipImportResult = "failed"
 	gossipImportPanic    gossipImportResult = "panic"
 )
 
@@ -422,12 +421,11 @@ func (b *blockService) runAcceptedImport(msg *cltypes.SignedBeaconBlock, finishP
 	defer cancel()
 	result, err := b.importGossipBlock(ctx, msg)
 	gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).Inc()
-	switch {
-	case result == gossipImportInvalid:
+	if result == gossipImportInvalid {
 		root, _ := msg.Block.HashSSZ()
 		log.Warn("Accepted gossip block failed import", "slot", msg.Block.Slot, "root", common.Hash(root), "proposer", msg.Block.ProposerIndex, "err", err)
-	case result == gossipImportFailed:
-		log.Debug("Accepted gossip block was not imported", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "err", err)
+	} else if err != nil {
+		log.Debug("Accepted gossip block import failed, retrying", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "err", err)
 	}
 }
 
@@ -450,19 +448,16 @@ func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.Signe
 			}
 			return gossipImportWaiting, nil
 		}
-		// Retain canceled imports too: gossip validation has already marked the block as seen.
-		if shouldBackOffBlockRetry(err) || isCallerCancellation(ctx, err) {
-			job, _ := b.scheduleBlockForLaterProcessing(msg, nil, true, accepted)
-			job.logStorageErrorOnce(err)
-			if accepted {
-				return gossipImportRetry, nil
-			}
-			return gossipImportRetry, fmt.Errorf("%w: %w", ErrIgnore, err)
-		}
-		if errors.Is(err, forkchoice.ErrBlockInvalid) {
+		if errors.Is(err, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(err) && !isCallerCancellation(ctx, err) {
 			return gossipImportInvalid, err
 		}
-		return gossipImportFailed, fmt.Errorf("%w: %w", ErrIgnore, err)
+		// Gossip validation has already marked the block as seen, so any other failure is retried.
+		job, _ := b.scheduleBlockForLaterProcessing(msg, nil, shouldRetainBlockImportClaim(err), accepted)
+		job.logStorageErrorOnce(err)
+		if accepted {
+			return gossipImportRetry, nil
+		}
+		return gossipImportRetry, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if !accepted {
 		return gossipImportSkipped, nil
@@ -872,6 +867,15 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	// [REJECT] The block's parent failed validation and its payload was not processed; [IGNORE] if the payload was processed (VALID or INVALIDATED).
 	if preGloas && b.forkchoiceStore.IsBlockInvalid(msg.Block.ParentRoot) {
 		if _, stored := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot); !stored {
+			if blockVersion == clparams.BellatrixVersion {
+				enabled, err := b.isExecutionEnabledAtJustified(msg.Block.Body.ExecutionPayload)
+				if err != nil {
+					return fmt.Errorf("%w: justified state: %w", ErrIgnore, err)
+				}
+				if !enabled {
+					return fmt.Errorf("parent %v failed validation and execution is not enabled", msg.Block.ParentRoot)
+				}
+			}
 			if b.isPayloadProcessed(msg.Block.ParentRoot) {
 				return fmt.Errorf("%w: parent %v failed validation", ErrIgnore, msg.Block.ParentRoot)
 			}
@@ -889,16 +893,16 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		return fmt.Errorf("%w: parent header not found: %v", ErrIgnore, msg.Block.ParentRoot)
 	}
 	parentPayloadInvalidated := preGloas && b.isParentPayloadInvalidated(msg.Block.ParentRoot, parentHeader, finalizedCheckpoint.Epoch)
-	// [IGNORE] [Fulu] The block's parent payload is not INVALIDATED, checked before the timestamp.
-	if parentPayloadInvalidated && blockVersion >= clparams.FuluVersion {
+	// [IGNORE] [Capella..] The block's parent payload is not INVALIDATED, checked before the timestamp.
+	if parentPayloadInvalidated && blockVersion >= clparams.CapellaVersion {
 		return fmt.Errorf("%w: parent %v payload is invalidated", ErrIgnore, msg.Block.ParentRoot)
 	}
 	// [REJECT] block.body.execution_payload.timestamp == compute_timestamp_at_slot(state, block.slot), if execution is enabled for the block.
 	if executionEnabled && msg.Block.Body.ExecutionPayload.Time != expectedTimestamp {
 		return fmt.Errorf("invalid execution payload timestamp %d for slot %d", msg.Block.Body.ExecutionPayload.Time, msg.Block.Slot)
 	}
-	// [IGNORE] [Bellatrix..Electra] The block's parent passes all validation, including the execution node verification of its payload, when that is complete.
-	if parentPayloadInvalidated {
+	// [IGNORE] [Bellatrix] The block's parent passes all validation, including the execution node verification of its payload, when that is complete.
+	if parentPayloadInvalidated && executionEnabled {
 		return fmt.Errorf("%w: parent %v payload is invalidated", ErrIgnore, msg.Block.ParentRoot)
 	}
 	if parentHeader.Slot >= msg.Block.Slot {
@@ -996,10 +1000,14 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 
 func (b *blockService) isPayloadProcessed(blockRoot common.Hash) bool {
 	status, seen := b.forkchoiceStore.GetRecentExecutionPayloadStatus(b.forkchoiceStore.GetEth1Hash(blockRoot))
-	return seen && (status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated)
+	if seen && (status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated) {
+		return true
+	}
+	status, seen = b.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(blockRoot)
+	return seen && status == execution_client.PayloadStatusInvalidated
 }
 
-// isParentPayloadInvalidated also reports a payload that is invalid only because an ancestor's payload is.
+// isParentPayloadInvalidated walks up through NOT_VALIDATED ancestors, so it also reports a payload invalid only because an ancestor's payload is.
 func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *cltypes.BeaconBlockHeader, finalizedEpoch uint64) bool {
 	finalizedStartSlot, ok := safeMultiplyUint64(finalizedEpoch, b.beaconCfg.SlotsPerEpoch)
 	if !ok {
@@ -1013,7 +1021,7 @@ func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *clty
 		if seen && status == execution_client.PayloadStatusInvalidated {
 			return true
 		}
-		if (seen && status == execution_client.PayloadStatusValidated) || header.Slot <= finalizedStartSlot {
+		if !seen || status == execution_client.PayloadStatusValidated || header.Slot <= finalizedStartSlot {
 			return false
 		}
 		root = header.ParentRoot
@@ -1021,6 +1029,14 @@ func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *clty
 			return false
 		}
 	}
+}
+
+func (b *blockService) isExecutionEnabledAtJustified(payload *cltypes.Eth1Block) (enabled bool, err error) {
+	err = b.forkchoiceStore.ViewStateAtBlockRoot(b.forkchoiceStore.JustifiedCheckpoint().Root, func(justifiedState *state.CachingBeaconState) error {
+		enabled, err = b.isExecutionEnabled(justifiedState, payload)
+		return err
+	})
+	return enabled, err
 }
 
 // isExecutionEnabled is is_execution_enabled: the merge is complete, or the payload is not the default one.
@@ -1592,6 +1608,7 @@ func (b *blockService) expireScheduledBlockLocked(key [32]byte, job *blockJob, n
 	if job.running || job.pendingBlockWrite != nil || now.Sub(job.creationTime) <= blockJobExpiry {
 		return
 	}
+	log.Debug("Scheduled block expired before import", "slot", job.block.Block.Slot, "root", common.Hash(key))
 	job.terminateLocked(ErrPublishedBlockJobExpired)
 	b.removeScheduledBlock(key, job)
 }
@@ -1618,6 +1635,9 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	accepted := false
 	var blockErr error
 	if store == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.gossipImportTimeout)
+		defer cancel()
 		store = func(ctx context.Context) error {
 			if !hasPendingBlockWrite && needsImportClaim {
 				block := job.block.Block
