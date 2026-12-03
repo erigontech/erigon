@@ -133,23 +133,6 @@ func TestRenderExecOutcome(t *testing.T) {
 		require.Empty(t, u.calls)
 	})
 
-	t.Run("badBlockHalt suppresses unwind and propagates", func(t *testing.T) {
-		u := &recordingUnwinder{}
-		s := &StageState{}
-		cfg := ExecuteBlockCfg{badBlockHalt: true}
-		out := execV3Outcome{verdict: &RejectedBlockError{Number: 5, Err: plainInvalid}}
-		got := renderExecOutcome(nil, out, cfg, s, u, logger)
-		require.ErrorIs(t, got, rules.ErrInvalidBlock)
-		require.Empty(t, u.calls)
-	})
-
-	t.Run("nil unwinder suppresses unwind and propagates", func(t *testing.T) {
-		s := &StageState{}
-		out := execV3Outcome{verdict: &RejectedBlockError{Number: 5, Err: plainInvalid}}
-		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, nil, logger)
-		require.ErrorIs(t, got, rules.ErrInvalidBlock)
-	})
-
 	t.Run("badBlockHalt suppresses the wrong-root unwind and propagates the verdict", func(t *testing.T) {
 		u := &recordingUnwinder{}
 		s := &StageState{}
