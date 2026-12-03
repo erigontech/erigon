@@ -286,6 +286,34 @@ func TestStallHorizonColdCommittee(t *testing.T) {
 	}
 }
 
+type stallAttestationSetup struct {
+	advanced *state.CachingBeaconState
+	netCfg   *clparams.NetworkConfig
+	subnet   uint64
+	att      *solid.SingleAttestation
+}
+
+func newStallAttestationSetup(t *testing.T, f *stallValidationFixture, slot uint64, target solid.Checkpoint) *stallAttestationSetup {
+	t.Helper()
+	width := f.config.SlotsPerEpoch
+	advanced, err := f.anchor.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, target.Epoch*width))
+	committee, err := advanced.GetBeaconCommitee(slot, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, committee)
+	netCfg := &clparams.NetworkConfig{AttestationSubnetCount: 64, AttestationPropagationSlotRange: width}
+	count := computeCommitteeCountPerSlot(advanced, slot, width)
+	subnet := computeSubnetForAttestation(count, slot, 0, width, netCfg.AttestationSubnetCount)
+	att := &solid.SingleAttestation{
+		AttesterIndex: uint64(committee[0]),
+		Data: &solid.AttestationData{
+			Slot: slot, Target: target, BeaconBlockRoot: f.anchorRoot, Source: f.store.FinalizedCheckpoint(),
+		},
+	}
+	return &stallAttestationSetup{advanced: advanced, netCfg: netCfg, subnet: subnet, att: att}
+}
+
 func TestStallHorizonCacheAgreement(t *testing.T) {
 	f := newStallValidationFixture(t, clparams.ElectraVersion)
 	width := f.config.SlotsPerEpoch
@@ -293,44 +321,30 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 	slot := f.anchor.Slot() + 4*width + 1
 	require.Equal(t, target.Epoch, slot/width)
 	f.store.MarkStallObserved(slot, f.store.HighestSeen())
-	advanced, err := f.anchor.Copy()
+	s := newStallAttestationSetup(t, f, slot, target)
+	domain, err := fork.ComputeDomainAtEpoch(&f.config, f.config.DomainBeaconAttester, target.Epoch, s.advanced.GenesisValidatorsRoot())
 	require.NoError(t, err)
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, target.Epoch*width))
-	committee, err := advanced.GetBeaconCommitee(slot, 0)
-	require.NoError(t, err)
-	require.NotEmpty(t, committee)
-	att := &solid.SingleAttestation{
-		AttesterIndex: uint64(committee[0]),
-		Data: &solid.AttestationData{
-			Slot: slot, Target: target, BeaconBlockRoot: f.anchorRoot, Source: f.store.FinalizedCheckpoint(),
-		},
-	}
-	domain, err := fork.ComputeDomainAtEpoch(&f.config, f.config.DomainBeaconAttester, target.Epoch, advanced.GenesisValidatorsRoot())
-	require.NoError(t, err)
-	root, err := fork.ComputeSigningRoot(att.Data, domain)
+	root, err := fork.ComputeSigningRoot(s.att.Data, domain)
 	require.NoError(t, err)
 	var scalar [32]byte
-	binary.BigEndian.PutUint64(scalar[24:], att.AttesterIndex+1)
+	binary.BigEndian.PutUint64(scalar[24:], s.att.AttesterIndex+1)
 	key, err := bls.NewPrivateKeyFromBytes(scalar[:])
 	require.NoError(t, err)
-	copy(att.Signature[:], key.Sign(root[:]).Bytes())
-	wire, err := att.EncodeSSZ(nil)
+	copy(s.att.Signature[:], key.Sign(root[:]).Bytes())
+	wire, err := s.att.EncodeSSZ(nil)
 	require.NoError(t, err)
 
-	netCfg := &clparams.NetworkConfig{AttestationSubnetCount: 64, AttestationPropagationSlotRange: width}
-	count := computeCommitteeCountPerSlot(advanced, slot, width)
-	subnet := computeSubnetForAttestation(count, slot, 0, width, netCfg.AttestationSubnetCount)
 	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
 	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	f.clock.EXPECT().GetEpochAtSlot(slot).Return(target.Epoch).Times(2)
 	f.clock.EXPECT().GetCurrentSlot().Return(slot).Times(2)
 	process := func() error {
 		service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
-			netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
 		msg, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 		require.NoError(t, err)
 		msg.ImmediateProcess = true
-		return service.ProcessMessage(t.Context(), &subnet, msg)
+		return service.ProcessMessage(t.Context(), &s.subnet, msg)
 	}
 	require.NoError(t, process())
 	require.NoError(t, process())
@@ -350,42 +364,20 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	slot := target.Epoch * width
 	f.store.MarkStallObserved(slot, f.store.HighestSeen())
 	require.True(t, f.store.StallObserved(slot))
-	advanced, err := f.anchor.Copy()
-	require.NoError(t, err)
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, slot))
-	committee, err := advanced.GetBeaconCommitee(slot, 0)
-	require.NoError(t, err)
-	require.NotEmpty(t, committee)
-	att := &solid.SingleAttestation{
-		AttesterIndex: uint64(committee[0]),
-		Data: &solid.AttestationData{
-			Slot: slot, Target: target, BeaconBlockRoot: f.anchorRoot, Source: f.store.FinalizedCheckpoint(),
-		},
-	}
-	domain, err := fork.ComputeDomainAtEpoch(&f.config, f.config.DomainBeaconAttester, target.Epoch, advanced.GenesisValidatorsRoot())
-	require.NoError(t, err)
-	root, err := fork.ComputeSigningRoot(att.Data, domain)
-	require.NoError(t, err)
-	var scalar [32]byte
-	binary.BigEndian.PutUint64(scalar[24:], att.AttesterIndex+1)
-	key, err := bls.NewPrivateKeyFromBytes(scalar[:])
-	require.NoError(t, err)
-	copy(att.Signature[:], key.Sign(root[:]).Bytes())
-	wire, err := att.EncodeSSZ(nil)
+	s := newStallAttestationSetup(t, f, slot, target)
+	s.att.Signature = common.Bytes96{1}
+	wire, err := s.att.EncodeSSZ(nil)
 	require.NoError(t, err)
 
-	netCfg := &clparams.NetworkConfig{AttestationSubnetCount: 64, AttestationPropagationSlotRange: width}
-	count := computeCommitteeCountPerSlot(advanced, slot, width)
-	subnet := computeSubnetForAttestation(count, slot, 0, width, netCfg.AttestationSubnetCount)
 	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
 	f.clock.EXPECT().GetEpochAtSlot(slot).Return(target.Epoch).Times(1)
 	f.clock.EXPECT().GetCurrentSlot().Return(slot).Times(1)
 	service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
-		netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+		s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
 	msg, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 	require.NoError(t, err)
 	msg.ImmediateProcess = true
-	err = service.ProcessMessage(t.Context(), &subnet, msg)
+	err = service.ProcessMessage(t.Context(), &s.subnet, msg)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Zero(t, verifyCalls, "past-horizon stall attestation must not verify its signature")
 }
