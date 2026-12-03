@@ -761,7 +761,7 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 	if gloasPathRequiresForkChoiceUpdate(payloadSource.gloasPath) {
 		return key, errGloasPathNeedsForkChoice
 	}
-	withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, payloadSource)
+	withdrawalsState, err := parentPayloadAppliedState(baseState, payloadSource)
 	if err != nil {
 		return key, fmt.Errorf("prepare payload: derive withdrawals state: %w", err)
 	}
@@ -961,7 +961,7 @@ type executionPayloadSource struct {
 	fallbackCause           error
 }
 
-func withdrawalsStateForExecutionPayloadSource(
+func parentPayloadAppliedState(
 	baseState *state.CachingBeaconState,
 	payloadSource executionPayloadSource,
 ) (*state.CachingBeaconState, error) {
@@ -974,7 +974,7 @@ func withdrawalsStateForExecutionPayloadSource(
 		return nil, nil
 	}
 	// Block processing applies the FULL parent itself, so the produced block is processed on the
-	// unmodified base state. Withdrawals, operations and attestations are checked against this copy.
+	// unmodified base state.
 	withdrawalsState, err := baseState.Copy()
 	if err != nil {
 		return nil, fmt.Errorf("copy state for FULL parent payload: %w", err)

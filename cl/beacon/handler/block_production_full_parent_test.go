@@ -41,9 +41,9 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
 
-// fullParentProduction produces a block on a FULL parent: the base state's block, whose payload
-// carries the given execution requests.
-type fullParentProduction struct {
+// parentProduction produces a block on the base state's block, whose payload carries the given
+// execution requests and is FULL or EMPTY in fork choice.
+type parentProduction struct {
 	handler         *ApiHandler
 	forkchoiceStore *mock_services.ForkChoiceStorageMock
 	baseState       *state.CachingBeaconState
@@ -52,7 +52,7 @@ type fullParentProduction struct {
 	targetSlot      uint64
 }
 
-func newFullParentProduction(t *testing.T) *fullParentProduction {
+func newParentProduction(t *testing.T) *parentProduction {
 	t.Helper()
 	postState, handler, _, forkchoiceStore, _ := setupGloasPreparationTest(t)
 	baseState := state.New(handler.beaconChainCfg)
@@ -61,12 +61,12 @@ func newFullParentProduction(t *testing.T) *fullParentProduction {
 	handler.elClientVersion.Store(elClientVersionUnavailable)
 	handler.selfBuildPayloads = evictingSelfBuildPayloadCache{}
 	handler.blobBundles = evictingBlobBundleCache{}
-	return &fullParentProduction{handler: handler, forkchoiceStore: forkchoiceStore, baseState: baseState, parentSlot: baseState.Slot()}
+	return &parentProduction{handler: handler, forkchoiceStore: forkchoiceStore, baseState: baseState, parentSlot: baseState.Slot()}
 }
 
-// start makes the base state's block a FULL parent and advances the base state to the proposal slot,
-// missedSlots after the parent's next slot.
-func (f *fullParentProduction) start(t *testing.T, requests *cltypes.ExecutionRequests, missedSlots uint64) {
+// start makes the base state's block a parent with the given payload status and advances the base
+// state to the proposal slot, missedSlots after the parent's next slot.
+func (f *parentProduction) start(t *testing.T, requests *cltypes.ExecutionRequests, missedSlots uint64, parentStatus cltypes.PayloadStatus) {
 	t.Helper()
 	cfg, s := f.handler.beaconChainCfg, f.baseState
 	requestsRoot, err := requests.HashSSZ()
@@ -91,9 +91,13 @@ func (f *fullParentProduction) start(t *testing.T, requests *cltypes.ExecutionRe
 	forkchoiceStore := f.forkchoiceStore
 	forkchoiceStore.HeadVal = f.baseBlockRoot
 	forkchoiceStore.HeadSlotVal = f.parentSlot
-	forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusFull
-	forkchoiceStore.Envelopes[f.baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{}
-	f.handler.parentExecutionRequests.Add(f.baseBlockRoot, requests)
+	forkchoiceStore.HeadPayloadStatusVal = parentStatus
+	executionParent := grandparentHash
+	if parentStatus == cltypes.PayloadStatusFull {
+		executionParent = parentHash
+		forkchoiceStore.Envelopes[f.baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{}
+		f.handler.parentExecutionRequests.Add(f.baseBlockRoot, requests)
+	}
 
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
@@ -102,7 +106,7 @@ func (f *fullParentProduction) start(t *testing.T, requests *cltypes.ExecutionRe
 	f.handler.ethClock = clock
 
 	payload := cltypes.NewEth1Block(clparams.GloasVersion, cfg)
-	payload.ParentHash = parentHash
+	payload.ParentHash = executionParent
 	payload.BlockHash = common.HexToHash("0x3333")
 	payload.PrevRandao = s.GetRandaoMixes(f.targetSlot / cfg.SlotsPerEpoch)
 	payload.GasLimit = 30_000_000
@@ -110,14 +114,14 @@ func (f *fullParentProduction) start(t *testing.T, requests *cltypes.ExecutionRe
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.GloasVersion).
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), executionParent, gomock.Any(), clparams.GloasVersion).
 		Return([]byte{1}, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil)
 	f.handler.engine = engine
 }
 
-func (f *fullParentProduction) produce(t *testing.T) *cltypes.BeaconBody {
+func (f *parentProduction) produce(t *testing.T) *cltypes.BeaconBody {
 	t.Helper()
 	body, _, err := f.handler.produceBeaconBody(t.Context(), f.parentSlot, f.baseBlockRoot, f.baseState,
 		f.targetSlot, common.Bytes96{0xc0}, common.Hash{})
@@ -126,34 +130,51 @@ func (f *fullParentProduction) produce(t *testing.T) *cltypes.BeaconBody {
 }
 
 // A withdrawal request in the FULL parent payload exits a validator before the block's operations
-// run, so a voluntary exit of the same validator would make the produced block invalid.
-func TestProduceBeaconBodyChecksOperationsAgainstTheFullParentState(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFullParentProduction(t)
-		cfg := f.handler.beaconChainCfg
-		cfg.ShardCommitteePeriod = 0
-		const exiting = 32 // active, not exiting
-		sourceAddress := common.Address{0x51}
-		var credentials common.Hash
-		credentials[0] = byte(cfg.ETH1AddressWithdrawalPrefixByte)
-		copy(credentials[12:], sourceAddress[:])
-		require.NoError(t, f.baseState.SetWithdrawalCredentialForValidatorAtIndex(exiting, credentials))
-		exit := &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: exiting}}
-		require.NoError(t, eth2.IsVoluntaryExitApplicable(f.baseState, exit.VoluntaryExit), "the exit is valid before the parent payload")
-		f.handler.operationsPool.VoluntaryExitsPool.Insert(exiting, exit)
-		requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
-		requests.Withdrawals.Append(&solid.WithdrawalRequest{
-			SourceAddress:   sourceAddress,
-			ValidatorPubKey: f.baseState.ValidatorSet().Get(exiting).PublicKey(),
-			Amount:          cfg.FullExitRequestAmount,
+// run, so a voluntary exit of the same validator would make the produced block invalid. On an EMPTY
+// parent the request is not applied and the exit stays valid.
+func TestProduceBeaconBodyChecksOperationsAgainstTheParentPayloadState(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		parentStatus cltypes.PayloadStatus
+		packed       bool
+	}{
+		{name: "FULL parent payload exits the validator", parentStatus: cltypes.PayloadStatusFull, packed: false},
+		{name: "EMPTY parent leaves the exit valid", parentStatus: cltypes.PayloadStatusEmpty, packed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newParentProduction(t)
+				cfg := f.handler.beaconChainCfg
+				cfg.ShardCommitteePeriod = 0
+				const exiting = 32 // active, not exiting
+				sourceAddress := common.Address{0x51}
+				var credentials common.Hash
+				credentials[0] = byte(cfg.ETH1AddressWithdrawalPrefixByte)
+				copy(credentials[12:], sourceAddress[:])
+				require.NoError(t, f.baseState.SetWithdrawalCredentialForValidatorAtIndex(exiting, credentials))
+				exit := &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: exiting}}
+				require.NoError(t, eth2.IsVoluntaryExitApplicable(f.baseState, exit.VoluntaryExit), "the exit is valid before the parent payload")
+				f.handler.operationsPool.VoluntaryExitsPool.Insert(exiting, exit)
+				requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
+				requests.Withdrawals.Append(&solid.WithdrawalRequest{
+					SourceAddress:   sourceAddress,
+					ValidatorPubKey: f.baseState.ValidatorSet().Get(exiting).PublicKey(),
+					Amount:          cfg.FullExitRequestAmount,
+				})
+				f.start(t, requests, 0, test.parentStatus)
+
+				body := f.produce(t)
+
+				if test.packed {
+					require.Equal(t, 1, body.VoluntaryExits.Len())
+					require.Equal(t, uint64(exiting), body.VoluntaryExits.Get(0).VoluntaryExit.ValidatorIndex)
+				} else {
+					require.Zero(t, body.VoluntaryExits.Len())
+				}
+				require.NoError(t, eth2.IsVoluntaryExitApplicable(f.baseState, exit.VoluntaryExit), "production must not modify the base state")
+			})
 		})
-		f.start(t, requests, 0)
-
-		body := f.produce(t)
-
-		require.Zero(t, body.VoluntaryExits.Len(), "the FULL parent payload already exits the validator")
-		require.NoError(t, eth2.IsVoluntaryExitApplicable(f.baseState, exit.VoluntaryExit), "production must not modify the base state")
-	})
+	}
 }
 
 // The parent at slot P is FULL, slot P+1 is missed and the block is proposed at P+2. A vote made at
@@ -171,7 +192,7 @@ func TestProduceBeaconBodyScoresTheHeadFlagWithTheFullParentPayloadApplied(t *te
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := newFullParentProduction(t)
+				f := newParentProduction(t)
 				cfg, s := f.handler.beaconChainCfg, f.baseState
 				voteSlot := f.parentSlot + 1
 				committee, err := s.GetBeaconCommitee(voteSlot, 0)
@@ -183,7 +204,7 @@ func TestProduceBeaconBodyScoresTheHeadFlagWithTheFullParentPayloadApplied(t *te
 				validator := s.ValidatorSet().Get(int(voter))
 				validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 				s.SetValidatorAtIndex(int(voter), validator)
-				f.start(t, cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion), 1)
+				f.start(t, cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion), 1, cltypes.PayloadStatusFull)
 
 				targetEpoch := voteSlot / cfg.SlotsPerEpoch
 				require.Equal(t, state.Epoch(s), targetEpoch)
