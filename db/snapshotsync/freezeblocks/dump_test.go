@@ -692,10 +692,24 @@ func TestDumpTxsRejectsTxCountOne(t *testing.T) {
 }
 
 func TestDumpTxsCorruptTxCountAllocatesBounded(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	db := storedDumpBodyWithTxCount(t, 1<<24)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	_, _ = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
 	runtime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "bytes allocated for a stored transaction count of 1<<24 with no rows")
+}
+
+func TestDumpTxsRejectsOversizedUnknownTypeWithoutCopy(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	record := make([]byte, 4<<20)
+	record[0] = 0x6f
+	db := storedDumpBlock(t, record)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
+	runtime.ReadMemStats(&after)
+	require.Error(t, err)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record of an unknown type")
 }
