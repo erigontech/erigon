@@ -443,3 +443,13 @@ func TestOpenPairKeepsTableFlags(t *testing.T) {
 	defer dst.Close()
 	require.Equal(t, kv.DupSort, dst.AllTables()[kv.HeaderNumber].Flags)
 }
+
+func TestOpenPairRefusesDestinationWithOtherTableFlags(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).MustOpen().Close()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(to).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {Flags: kv.DupSort}}
+	}).MustOpen().Close()
+	_, _, err := openPair(t.Context(), from, to, dbcfg.ChainDB, false, 0, 0, log.New())
+	require.ErrorContains(t, err, kv.HeaderNumber)
+}
