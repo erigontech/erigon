@@ -419,6 +419,11 @@ var (
 		Value: "",
 	}
 
+	SnapshotSwarmAuthFlag = cli.BoolFlag{
+		Name:  "snapshot.swarm-auth",
+		Usage: "Close the snapshot swarm: peers reach this node only over an authenticated QUIC socket, and only with a /swarm/join grant from a configured trust root. Not needed on a public chain, where a snapshot is public and more seeders is better; for a private rollup or fork, without it knowing an info-hash is enough to read the chain's data. Takes the torrent client's own TCP and uTP sockets away, so an authorized swarm is QUIC-only and every member needs the flag. Incompatible with --torrent.dht.",
+	}
+
 	SnapshotQuorumFlag = cli.IntFlag{
 		Name:  "snapshot.quorum",
 		Usage: "Override the canonical quorum floor — the minimum number of distinct trust-verified publishers that must advertise a snapshot before it is promoted to canonical. 0 uses the per-chain default.",
@@ -2153,6 +2158,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.IdentityBackupDir = ctx.String(SnapshotIdentityBackup.Name)
 	cfg.Snapshot.IdentityLogDir = ctx.String(SnapshotIdentityLogs.Name)
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
+	cfg.Snapshot.SwarmAuth = ctx.Bool(SnapshotSwarmAuthFlag.Name)
 	cfg.Snapshot.QuorumFloor = ctx.Int(SnapshotQuorumFlag.Name)
 	cfg.Snapshot.AdoptionPolicy = ctx.String(SnapshotAdoptionPolicyFlag.Name)
 	cfg.Snapshot.RevalidationPolicy = ctx.String(SnapshotRevalidationPolicyFlag.Name)
@@ -2329,6 +2335,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 				DisableTrackers:          boolFlagOpt(ctx, &TorrentDisableTrackers),
 				EnableDHT:                boolFlagOpt(ctx, &TorrentEnableDHT),
 				DisableTCP:               boolFlagOpt(ctx, &DisableTCP),
+				SwarmAuth:                boolFlagOpt(ctx, &SnapshotSwarmAuthFlag),
 				Verify:                   ctx.Bool(DownloaderVerifyFlag.Name),
 				DownloadRateLimit:        MustGetStringFlagDownloaderRateLimit(ctx.String(TorrentDownloadRateFlag.Name)),
 				UploadRateLimit:          MustGetStringFlagDownloaderRateLimit(ctx.String(TorrentUploadRateFlag.Name)),

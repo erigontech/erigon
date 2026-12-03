@@ -114,6 +114,7 @@ type Downloader struct {
 	// Synchronizes state-sensitive changes to things affected by Downloader.Close.
 	lock           sync.RWMutex
 	torrentClient  *torrent.Client
+	swarmSocket    SwarmSocket
 	torrentStorage storage.ClientImplCloser
 
 	// sweepOrphansEvery paces the running-node orphan sidecar sweep.
@@ -2468,6 +2469,11 @@ func (d *Downloader) lockingClose() {
 	d.stop()
 	d.log(log.LvlDebug, "Closing torrents")
 	d.torrentClient.Close()
+	if d.swarmSocket != nil {
+		if err := d.swarmSocket.Close(); err != nil {
+			d.log(log.LvlWarn, "Error closing the swarm socket", "err", err)
+		}
+	}
 	if err := d.torrentStorage.Close(); err != nil {
 		d.log(log.LvlWarn, "Error closing torrent storage", "err", err)
 	}
@@ -2479,6 +2485,27 @@ func (d *Downloader) PeerID() []byte {
 }
 
 func (d *Downloader) TorrentClient() *torrent.Client { return d.torrentClient }
+
+// SwarmSocket is an authenticated transport the torrent client reaches peers
+// over in place of its own sockets.
+type SwarmSocket interface {
+	torrent.Listener
+	torrent.Dialer
+	io.Closer
+}
+
+// AttachSwarmSocket gives the torrent client its only way in and out.
+//
+// It arrives after the client because this node's identity is settled later.
+// Until then the client holds no socket at all, so there is no window in
+// which it could serve ungated.
+func (d *Downloader) AttachSwarmSocket(s SwarmSocket) {
+	d.lock.Lock()
+	d.swarmSocket = s
+	d.lock.Unlock()
+	d.torrentClient.AddDialer(s)
+	d.torrentClient.AddListener(s)
+}
 
 // TorrentPort returns the local port the torrent client is listening on.
 func (d *Downloader) TorrentPort() int { return d.torrentClient.LocalPort() }

@@ -21,6 +21,7 @@ import (
 
 	g "github.com/anacrolix/generics"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A DHT announce tells anyone who asks which info-hashes this node holds. For
@@ -32,12 +33,37 @@ func TestDHT_OffByDefault(t *testing.T) {
 
 func TestDHT_EnabledByTheOption(t *testing.T) {
 	cfg := defaultTorrentClientConfig()
-	applyCfgOpts(cfg, NewCfgOpts{EnableDHT: g.Some(true)})
+	require.NoError(t, applyCfgOpts(cfg, NewCfgOpts{EnableDHT: g.Some(true)}))
 	assert.False(t, cfg.NoDHT)
 }
 
 func TestDHT_StaysOffWhenTheOptionSaysSo(t *testing.T) {
 	cfg := defaultTorrentClientConfig()
-	applyCfgOpts(cfg, NewCfgOpts{EnableDHT: g.Some(false)})
+	require.NoError(t, applyCfgOpts(cfg, NewCfgOpts{EnableDHT: g.Some(false)}))
 	assert.True(t, cfg.NoDHT)
+}
+
+// Turning authorization on takes the client's own sockets away, so an
+// unauthorized peer is left with nothing to connect to.
+func TestSwarmAuth_TakesAwayTheDefaultSockets(t *testing.T) {
+	cfg := defaultTorrentClientConfig()
+	require.NoError(t, applyCfgOpts(cfg, NewCfgOpts{SwarmAuth: g.Some(true)}))
+	assert.True(t, cfg.DisableTCP)
+	assert.True(t, cfg.DisableUTP)
+}
+
+func TestSwarmAuth_LeavesThemAloneByDefault(t *testing.T) {
+	cfg := defaultTorrentClientConfig()
+	require.NoError(t, applyCfgOpts(cfg, NewCfgOpts{}))
+	assert.False(t, cfg.DisableTCP)
+	assert.False(t, cfg.DisableUTP)
+}
+
+// A DHT announce publishes which info-hashes this node holds, which is the
+// disclosure authorization exists to prevent. Refused rather than quietly
+// resolved either way.
+func TestSwarmAuth_RefusesToRunAlongsideTheDHT(t *testing.T) {
+	cfg := defaultTorrentClientConfig()
+	err := applyCfgOpts(cfg, NewCfgOpts{SwarmAuth: g.Some(true), EnableDHT: g.Some(true)})
+	require.ErrorContains(t, err, "cannot use the DHT")
 }

@@ -91,6 +91,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.SnapshotIdentityBackup,
 	&utils.SnapshotIdentityLogs,
 	&utils.SnapshotTrustRoots,
+	&utils.SnapshotSwarmAuthFlag,
 	&utils.SnapshotQuorumFlag,
 	&utils.SnapshotAdoptionPolicyFlag,
 	&utils.SnapshotRevalidationPolicyFlag,

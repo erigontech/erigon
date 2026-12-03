@@ -240,6 +240,14 @@ type BlocksFreezing struct {
 	// development identity, whose signing key is published.
 	TrustRoots string
 
+	// SwarmAuth closes the snapshot swarm (--snapshot.swarm-auth): peers
+	// reach this node only over an authenticated QUIC socket, and only
+	// with a grant from a configured trust root. Off by default, because
+	// on a public chain a snapshot is public and more seeders is better;
+	// on a private rollup or fork, knowing an info-hash would otherwise be
+	// enough to read the chain's data.
+	SwarmAuth bool
+
 	// QuorumFloor overrides the canonical quorum floor Q_floor — the
 	// minimum number of distinct trust-verified publishers that must
 	// advertise an entry before it is promoted to canonical

@@ -111,6 +111,7 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/ops"
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/views"
+	"github.com/erigontech/erigon/node/components/swarmauth"
 	"github.com/erigontech/erigon/node/components/tracker"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -754,6 +755,12 @@ func New(
 	// Gated on --snap.p2p-manifest to match the ENR-updater wiring
 	// below at backend.go:1118 — without the flag the publisher's
 	// fingerprint guard rejects every emit, producing only error logs.
+	// An authorized swarm needs both halves, and they are settled in
+	// different places: what this node can prove about itself, and what it
+	// demands of others.
+	var swarmBundle func(context.Context) ([]byte, error)
+	var swarmGate *swarmauth.Gate
+
 	if backend.components.Downloader != nil && backend.components.Downloader.Downloader != nil &&
 		backend.components.Storage != nil && config.Snapshot.P2PManifest {
 		backend.components.Downloader.Downloader.SetInventory(backend.components.Storage.Inventory)
@@ -894,16 +901,21 @@ func New(
 		}
 		if nodeIdentity != nil && backend.components.Downloader.Downloader != nil &&
 			(identitySigner != nil || devGrantor != nil || config.Snapshot.DelegationPath != "") {
+			grants := []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise}}
+			if config.Snapshot.SwarmAuth {
+				grants = append(grants, snapshotauth.GrantSpec{Command: snapshotauth.CommandSwarmJoin})
+			}
 			bundles := &snapshotauth.BundleSource{
 				Path:     config.Snapshot.DelegationPath,
 				Identity: nodeIdentity,
 				Signer:   identitySigner,
 				Grantor:  devGrantor,
-				Grants:   []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise}},
+				Grants:   grants,
 			}
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
 				return bundles.Bundle(ctx, time.Now())
 			})
+			swarmBundle = func(c context.Context) ([]byte, error) { return bundles.Bundle(c, time.Now()) }
 			// What a transport says about these bytes is only as good as that
 			// transport. The attestation travels with them instead, so the
 			// record's info-hash is a fail-fast check and the content is what
@@ -1153,6 +1165,15 @@ func New(
 				return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
 			}
 			logger.Info("manifest_exchange: trust gate enabled", "trust_roots", config.Snapshot.TrustRoots)
+			// The same roots and the same ratchet: two of either would
+			// advance apart over one set of logs.
+			swarmGate = &swarmauth.Gate{
+				Roots:       trust.Verifier.RootDIDs(),
+				RootLogs:    trust.Verifier.RootLogs(),
+				Command:     snapshotauth.CommandSwarmJoin,
+				Revocations: trust.Revocations,
+				Ratchet:     trust.Ratchet,
+			}
 
 			if err := mx.BindBus(ctx, bus, backend.components.Downloader, logger); err != nil {
 				return nil, fmt.Errorf("manifest_exchange BindBus: %w", err)
@@ -1190,6 +1211,42 @@ func New(
 		// manifest_exchange subscriber fetches the parent's V2 manifest
 		// by ParentManifestHash. No-op for root chains.
 		backend.components.Storage.EmitForkBootstrap()
+	}
+
+	// An authorized swarm: the torrent client's own sockets were taken away
+	// at construction, so this socket is its only way in or out. A peer that
+	// cannot show a /swarm/join grant reaching a configured root never gets
+	// as far as the BitTorrent handshake.
+	if config.Snapshot.SwarmAuth {
+		dl := backend.components.Downloader.Downloader
+		switch {
+		case dl == nil:
+			return nil, errors.New("--snapshot.swarm-auth needs the downloader, which is not running")
+		case swarmGate == nil:
+			return nil, errors.New("--snapshot.swarm-auth needs the trust gate, which is not configured: " +
+				"without roots to check against, no peer could be admitted")
+		case swarmBundle == nil:
+			return nil, errors.New("--snapshot.swarm-auth needs this node's proof bundle, which is not configured: " +
+				"without one this node could not prove its own membership")
+		case config.Downloader == nil || config.Downloader.ClientConfig == nil:
+			return nil, errors.New("--snapshot.swarm-auth needs the downloader's torrent config, which names the port to bind")
+		case stack.Config().P2P.PrivateKey == nil:
+			return nil, errors.New("--snapshot.swarm-auth needs the devp2p key, which is what this node's identity binds")
+		}
+		socket, serr := swarmauth.Listen(ctx, swarmauth.Config{
+			Addr:   fmt.Sprintf(":%d", config.Downloader.ClientConfig.ListenPort),
+			DID:    backend.snapshotIdentity.DID,
+			Signer: scid.LocalSigner(stack.Config().P2P.PrivateKey),
+			Bundle: swarmBundle,
+			Gate:   *swarmGate,
+			Logger: logger,
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("authorized swarm socket: %w", serr)
+		}
+		dl.AttachSwarmSocket(socket)
+		logger.Info("[swarmauth] authorized swarm enabled — QUIC only, and every member needs a grant",
+			"addr", socket.Addr(), "did", backend.snapshotIdentity.DID)
 	}
 
 	// A tracker answers "who has this info-hash" in one round trip, where a

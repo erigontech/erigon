@@ -159,7 +159,7 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 }
 
 // applyCfgOpts puts the operator's choices onto a default config.
-func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) {
+func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) error {
 	if opts.UploadRateLimit.Ok {
 		torrentConfig.UploadRateLimiter = rate.NewLimiter(opts.UploadRateLimit.Value, 0)
 	}
@@ -191,6 +191,25 @@ func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) {
 	for value := range opts.EnableDHT.Iter {
 		torrentConfig.NoDHT = !value
 	}
+
+	// An authorized swarm is reached over one QUIC socket this node owns, so
+	// the client's own sockets are taken away: a peer that cannot show a
+	// chain to a trust root is left with nothing to connect to, and a node
+	// that never attaches the socket serves nothing rather than falling back
+	// to open TCP.
+	for value := range opts.SwarmAuth.Iter {
+		if !value {
+			continue
+		}
+		if !torrentConfig.NoDHT {
+			return errors.New("an authorized swarm cannot use the DHT: a DHT announce tells " +
+				"anyone who asks which info-hashes this node holds, which is the disclosure " +
+				"authorization exists to prevent")
+		}
+		torrentConfig.DisableTCP = true
+		torrentConfig.DisableUTP = true
+	}
+	return nil
 }
 
 // Typed abstraction to make it easier to get config parameters in. Can't pull flags directly due to
@@ -198,9 +217,12 @@ func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) {
 // annoys you.
 type NewCfgOpts struct {
 	// If set, clobber the default torrent config value.
-	DisableTrackers          g.Option[bool]
-	EnableDHT                g.Option[bool]
-	DisableTCP               g.Option[bool]
+	DisableTrackers g.Option[bool]
+	EnableDHT       g.Option[bool]
+	DisableTCP      g.Option[bool]
+	// SwarmAuth closes the swarm: peers reach this node only over an
+	// authenticated QUIC socket, and only with a grant from a trust root.
+	SwarmAuth                g.Option[bool]
 	Verify                   bool
 	UploadRateLimit          g.Option[rate.Limit]
 	DownloadRateLimit        g.Option[rate.Limit]
@@ -246,7 +268,9 @@ func New(
 	// check if ipv6 is enabled
 	torrentConfig.DisableIPv6 = !getIpv6Enabled()
 
-	applyCfgOpts(torrentConfig, opts)
+	if err := applyCfgOpts(torrentConfig, opts); err != nil {
+		return nil, err
+	}
 
 	var analogLevel analog.Level
 	analogLevel, torrentConfig.Debug, err = erigonToAnalogLevel(verbosity)
