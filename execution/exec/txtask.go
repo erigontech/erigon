@@ -221,6 +221,8 @@ type TxTask struct {
 	Logger log.Logger
 	Trace  bool
 
+	NoDeferredCredits bool
+
 	message      *types.Message
 	signer       *types.Signer
 	dependencies []int
@@ -522,7 +524,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if !calcFees && !rules.IsAmsterdam {
+			if !calcFees && !rules.IsAmsterdam && !t.NoDeferredCredits {
 				ibs.EnableDeferredCredits(message.From(), result.Coinbase)
 			}
 

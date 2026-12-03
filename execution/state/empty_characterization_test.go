@@ -333,3 +333,66 @@ func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		set   func(a *accounts.Account)
+		reads func(ibs *IntraBlockState, addr accounts.Address)
+	}{
+		{"balance not read", func(a *accounts.Account) { a.Balance = *uint256.NewInt(100) }, func(ibs *IntraBlockState, addr accounts.Address) {
+			_, _ = ibs.GetNonce(addr)
+			_, _ = ibs.GetCodeHash(addr)
+		}},
+		{"nonce not read", func(a *accounts.Account) { a.Nonce = 5 }, func(ibs *IntraBlockState, addr accounts.Address) {
+			_, _ = ibs.GetBalance(addr)
+			_, _ = ibs.GetCodeHash(addr)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr := getAddress(40)
+			account := accounts.NewAccount()
+			tc.set(&account)
+			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+			ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+			tc.reads(ibs, addr)
+
+			_, ok := ibs.emptyFromWarmReads(addr)
+			require.False(t, ok, "the recorded reads cannot decide")
+			empty, err := ibs.Empty(addr)
+			require.NoError(t, err)
+			require.False(t, empty)
+		})
+	}
+}
+
+func TestDeferredCredits_NotToAccountCreatedInTx(t *testing.T) {
+	t.Parallel()
+	coinbase := getAddress(42)
+	delegate := getAddress(43).Value()
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+	ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+	ibs.EnableDeferredCredits(getAddress(41), coinbase)
+	require.NoError(t, ibs.SetNonce(coinbase, 1, tracing.NonceChangeAuthorization))
+	require.NoError(t, ibs.SetCode(coinbase, append([]byte{0xef, 0x01, 0x00}, delegate[:]...), tracing.CodeChangeAuthorization))
+	require.NoError(t, ibs.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Nil(t, ibs.DeferredCredits(), "the account is absent before the tx, so validation could not apply the credit")
+	balance, err := ibs.GetBalance(coinbase)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(7), balance)
+}
+
+func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
+	t.Parallel()
+	coinbase := getAddress(42)
+	account := accounts.NewAccount()
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{coinbase: &account}}
+	ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+	ibs.EnableDeferredCredits(getAddress(41), coinbase)
+	require.NoError(t, ibs.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	empty, err := ibs.Empty(coinbase)
+	require.NoError(t, err)
+	require.False(t, empty, "Empty does not see a deferred credit, so an account whose emptiness depends on its balance must not defer")
+}

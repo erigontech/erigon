@@ -97,8 +97,7 @@ func checkParallelHubCredit(t *testing.T, tc hubCreditCase) {
 			return []byte{0x00}
 		}
 		if tc.laterReader && i == n-1 {
-			code := append([]byte{0x73}, parallelHub[:]...)
-			return append(code, 0x31, 0x5f, 0x55, 0x00)
+			return hubBalanceLoggerCode()
 		}
 		return hubCreditCode()
 	})
@@ -154,10 +153,8 @@ func TestParallelDeferredCreditSelfdestructMatchesSerial(t *testing.T) {
 func TestParallelRepeatedHubCreditMatchesSerial(t *testing.T) {
 	const n = 20
 	alloc := types.GenesisAlloc{parallelHub: {Balance: big.NewInt(100), Code: []byte{0x00}}}
-	call := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, parallelHub[:]...)
-	call = append(call, 0x61, 0x75, 0x30, 0xf1, 0x50)
 	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte {
-		return append(append(append([]byte{}, call...), call...), 0x00)
+		return append(append(creditCall(parallelHub, 1), creditCall(parallelHub, 1)...), 0x00)
 	})
 	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
 		for i := range n {
@@ -210,9 +207,107 @@ func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T)
 	}))
 }
 
+func TestParallelDelegatedSenderCreditedInOwnTxMatchesSerial(t *testing.T) {
+	delegate := common.HexToAddress("0x00000000000000000000000000000000000000e1")
+	const n = 8
+	alloc := types.GenesisAlloc{delegate: {Code: []byte{0x00}}}
+	senderKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x77}, 32))
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(senderKey.PublicKey)
+	alloc[sender] = types.GenesisAccount{Balance: big.NewInt(common.Ether), Code: append([]byte{0xef, 0x01, 0x00}, delegate[:]...)}
+	payback := common.HexToAddress("0x00000000000000000000000000000000006f0000")
+	alloc[payback] = types.GenesisAccount{Balance: big.NewInt(1000), Code: append(creditCall(sender, 1), 0x00)}
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
+	alloc[parallelHub] = types.GenesisAccount{Balance: big.NewInt(100), Code: []byte{0x00}}
+	runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+			if i == n/2 {
+				addSignedTx(t, b, signer, senderKey, payback, uint256.NewInt(0))
+			}
+		}
+	})
+}
+
+func TestParallelCreditToAuthorityCreatedInSameTxMatchesSerial(t *testing.T) {
+	delegate := common.HexToAddress("0x00000000000000000000000000000000000000e1")
+	const n = 8
+	alloc := types.GenesisAlloc{delegate: {Code: []byte{0x00}}}
+	authorityKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x78}, 32))
+	require.NoError(t, err)
+	authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
+	senderKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x79}, 32))
+	require.NoError(t, err)
+	alloc[crypto.PubkeyToAddress(senderKey.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	payer := common.HexToAddress("0x00000000000000000000000000000000006f0001")
+	alloc[payer] = types.GenesisAccount{Balance: big.NewInt(1000), Code: append(creditCall(authority, 1), 0x00)}
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
+	alloc[parallelHub] = types.GenesisAccount{Balance: big.NewInt(100), Code: []byte{0x00}}
+	config := chain.TestChainOsakaConfig
+	auth, err := types.SignAuthorization(authorityKey, *config.ChainID, delegate, 0)
+	require.NoError(t, err)
+	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+			if i == n/2 {
+				setCode, err := types.SignTx(&types.SetCodeTransaction{
+					DynamicFeeTransaction: types.DynamicFeeTransaction{
+						CommonTx: types.CommonTx{GasLimit: 200_000, To: &payer},
+						ChainID:  *config.ChainID,
+						TipCap:   *uint256.NewInt(1_000_000_000),
+						FeeCap:   *uint256.NewInt(10_000_000_000),
+					},
+					Authorizations: []types.Authorization{auth},
+				}, *signer, senderKey)
+				require.NoError(t, err)
+				b.AddTx(setCode)
+			}
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(authority))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, uint64(1), account.Balance.Uint64())
+		require.Equal(t, uint64(1), account.Nonce)
+		require.False(t, account.CodeHash.IsEmpty())
+		return nil
+	}))
+}
+
+func TestParallelCreditToCoinbaseCreatedInSameTxMatchesSerial(t *testing.T) {
+	coinbase := common.HexToAddress("0x00000000000000000000000000000000000c0b01")
+	const n = 8
+	alloc := types.GenesisAlloc{parallelHub: {Balance: big.NewInt(100), Code: []byte{0x00}}}
+	keys, routers := addParallelSenders(t, alloc, n, func(i int) []byte {
+		if i == 0 {
+			return append(append(creditCall(coinbase, 0), creditCall(coinbase, 1)...), 0x00)
+		}
+		return hubCreditCode()
+	})
+	m, blocks := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		b.SetCoinbase(coinbase)
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(coinbase))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		tip := 10_000_000_000 - blocks.Blocks[0].BaseFee().Uint64()
+		require.Equal(t, 1+tip*blocks.Blocks[0].GasUsed(), account.Balance.Uint64())
+		return nil
+	}))
+}
+
+func creditCall(to common.Address, value byte) []byte {
+	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, value, 0x73}, to[:]...)
+	return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50)
+}
+
 func hubCreditCode() []byte {
-	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73}, parallelHub[:]...)
-	return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
+	return append(creditCall(parallelHub, 1), 0x00)
 }
 
 func hubBalanceLoggerCode() []byte {

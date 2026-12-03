@@ -2326,7 +2326,7 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
 }
 
-func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
+func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader, reads *state.ReadSet) (*state.WriteSet, error) {
 	writes := &state.WriteSet{}
 	reader := state.NewVersionedStateReader(version.TxIndex, state.ReadSet{}, vm, stateReader)
 	for addr, amount := range credits {
@@ -2335,8 +2335,9 @@ func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version stat
 			return nil, err
 		}
 		if acc == nil {
-			return nil, fmt.Errorf("deferred credit to absent account %x", addr.Value())
+			return nil, nil
 		}
+		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
 		balance := acc.Balance
 		balance.Add(&balance, &amount)
 		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
@@ -2967,6 +2968,24 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				be.markReadersDirty(tx, ws)
 				txResult.TxOut = ownedWrites
 			}
+			var credits *state.WriteSet
+			if len(txResult.DeferredCredits) > 0 {
+				reads := be.blockIO.ReadSet(txVersion.TxIndex)
+				applied, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.versionMap, *stateReader, &reads)
+				if err != nil {
+					return nil, err
+				}
+				credits = applied
+				if credits == nil {
+					if chainTx, ok := txTask.(*exec.TxTask); ok {
+						chainTx.NoDeferredCredits = true
+					}
+					be.validateTasks.clearComplete(tx)
+					be.signalSelfLoopReexec(tx, tx-1)
+					break
+				}
+				be.blockIO.RecordReads(txVersion, reads)
+			}
 			if chainTx, ok := txTask.(*exec.TxTask); ok && chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
 				senderWrites, charged, err := chargeSenderAtValidation(chainTx, txResult, txVersion, be.versionMap, *stateReader)
 				if err != nil {
@@ -2990,11 +3009,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				publish(senderWrites)
 			}
-			if len(txResult.DeferredCredits) > 0 {
-				credits, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.versionMap, *stateReader)
-				if err != nil {
-					return nil, err
-				}
+			if credits != nil {
 				publish(credits)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.versionMap, *stateReader, txTask.Rules())

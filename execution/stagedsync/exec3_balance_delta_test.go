@@ -3,6 +3,8 @@ package stagedsync
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -12,6 +14,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -76,6 +79,9 @@ func counterBalanceIs(t *testing.T, want uint256.Int) func(*state.ReaderV3) {
 func TestParallelBalanceDeltaCredits(t *testing.T) {
 	const txs = 20
 	fx := balanceCreditFixture(t, txs)
+	account := fx.Accounts[counterAddr]
+	account.Nonce = 0
+	fx.Accounts[counterAddr] = account
 	c := countPool(t)
 	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
 	require.NoError(t, err)
@@ -151,6 +157,75 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 	}
 }
 
+func TestParallelBalanceDeltaCoinbaseCredit(t *testing.T) {
+	for _, eoa := range []bool{false, true} {
+		t.Run(fmt.Sprintf("eoa=%v", eoa), func(t *testing.T) {
+			const txs = 20
+			fx := balanceCreditFixture(t, txs)
+			if eoa {
+				account := fx.Accounts[counterAddr]
+				account.CodeHash = crypto.Keccak256Hash(nil)
+				fx.Accounts[counterAddr] = account
+				delete(fx.Code, counterAddr)
+			}
+			block, err := fx.Block()
+			require.NoError(t, err)
+			h := rewriteFixtureBlock(t, fx, block, block.Transactions(), &counterAddr, func(i int) uint64 { return uint64(i+1) * 27819 })
+			want := new(uint256.Int).Mul(h.BaseFee, uint256.NewInt(txs*27819))
+			want.Add(want, uint256.NewInt(100+txs))
+			c := countPool(t)
+			err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *want))
+			require.NoError(t, err)
+			require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+		})
+	}
+}
+
+func TestParallelBalanceDeltaCoinbaseAfterFee(t *testing.T) {
+	const txs = 20
+	fx := balanceCreditFixture(t, txs)
+	block, err := fx.Block()
+	require.NoError(t, err)
+	firstRouter := *block.Transactions()[0].GetTo()
+	account := fx.Accounts[firstRouter]
+	account.CodeHash = crypto.Keccak256Hash([]byte{0x00})
+	fx.Accounts[firstRouter] = account
+	fx.Code[firstRouter] = []byte{0x00}
+	h := rewriteFixtureBlock(t, fx, block, block.Transactions(), &counterAddr, func(i int) uint64 { return uint64(21000 + i*27819) })
+	want := new(uint256.Int).Mul(h.BaseFee, uint256.NewInt(h.GasUsed))
+	want.Add(want, uint256.NewInt(100+txs-1))
+	c := countPool(t)
+	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *want))
+	require.NoError(t, err)
+	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+}
+
+func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
+	coinbase := accounts.InternAddress(common.Address{0xcb})
+	absent := accounts.InternAddress(common.Address{0xab})
+	be := newDetExecutor(t, 1)
+	be.gasPool = new(protocol.GasPool).AddGas(50_000)
+	config := chain.TestChainOsakaConfig
+	result := (&testFinalizeScenario{
+		coinbase: coinbase,
+		config:   config,
+		header:   &types.Header{Number: *uint256.NewInt(1), Coinbase: coinbase.Value(), BaseFee: uint256.NewInt(1)},
+		txs:      []types.Transaction{signSelfSendTx(t, 0, 0, 1, 21_000, config, 0)},
+	}).buildExecResult()
+	result.TxOut = &state.WriteSet{}
+	result.DeferredCredits = map[accounts.Address]uint256.Int{absent: *uint256.NewInt(1)}
+	be.tasks[0] = result.Task.(*taskVersion).execTask
+	be.finalizedResults[0] = result
+	markValidated(be, 0)
+
+	var stateReader state.StateReader = newMapStateReader()
+	blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
+	require.NoError(t, err)
+	require.Nil(t, blockResult)
+	require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
+	require.True(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits, "the next run does not defer credits")
+}
+
 func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	const txs = 20
 	fx := balanceCreditFixture(t, txs)
@@ -184,7 +259,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAddress(addr, state.Version{TxIndex: 0}, &created, true)
 
 	credits := map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}
-	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader())
+	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader(), &state.ReadSet{})
 	require.NoError(t, err)
 	balance, ok := writes.GetBalance(addr)
 	require.True(t, ok)
@@ -193,4 +268,29 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	before, err := state.NewVersionedStateReader(0, state.ReadSet{}, vm, newMapStateReader()).ReadAccountData(addr)
 	require.NoError(t, err)
 	require.Nil(t, before, "a view before the creating tx must not see the account")
+}
+
+func TestParallelBalanceDeltaWrappedCreditKeepsBALChange(t *testing.T) {
+	const txs = 3
+	fx := balanceCreditFixture(t, txs)
+	account := fx.Accounts[counterAddr]
+	account.Balance = new(uint256.Int).SetAllOne().Bytes32()
+	fx.Accounts[counterAddr] = account
+	t.Setenv("EPHEMERAL_WORKERS", "4")
+	r, closeFn := setupEphemeralReplay(t, fx)
+	defer closeFn()
+	r.cfg.experimentalBAL = true
+	var captured types.BlockAccessList
+	r.cfg.SetBALSink(func(_ uint64, bal types.BlockAccessList) { captured = bal })
+	tx, doms, _ := r.newDomains(t, fx)
+	defer tx.Rollback()
+	defer doms.Close()
+	require.NoError(t, r.exec(tx, doms))
+	idx := slices.IndexFunc(captured, func(ac types.AccountChanges) bool { return ac.Address == counterAddr })
+	require.NotEqual(t, -1, idx)
+	var got []types.BalanceChange
+	for _, change := range captured[idx].BalanceChanges {
+		got = append(got, *change)
+	}
+	require.Equal(t, []types.BalanceChange{{Index: 1, Value: *uint256.NewInt(0)}, {Index: 2, Value: *uint256.NewInt(1)}, {Index: 3, Value: *uint256.NewInt(2)}}, got)
 }
