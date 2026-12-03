@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/trie"
@@ -151,25 +152,9 @@ var (
 	}
 )
 
-func TestIsBuiltinTransactionEncodingWrappedLegacyList(t *testing.T) {
+func TestBuiltinTransactionBinary(t *testing.T) {
 	legacy, err := rlp.EncodeToBytes(new(LegacyTx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored, err := rlp.EncodeToBytes(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := IsBuiltinTransactionEncoding(stored); got {
-		t.Fatalf("IsBuiltinTransactionEncoding(%x) = %t, want false for a legacy list inside an RLP string", stored, got)
-	}
-}
-
-func TestIsBuiltinTransactionEncodingAcceptsBuiltinEnvelopes(t *testing.T) {
-	legacy, err := rlp.EncodeToBytes(new(LegacyTx))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name   string
 		stored []byte
@@ -182,24 +167,23 @@ func TestIsBuiltinTransactionEncodingAcceptsBuiltinEnvelopes(t *testing.T) {
 		{"frame", []byte{FrameTxType, 0xc0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := IsBuiltinTransactionEncoding(tc.stored); !got {
-				t.Fatalf("IsBuiltinTransactionEncoding(%x) = false, want true", tc.stored)
-			}
+			binary, ok := BuiltinTransactionBinary(tc.stored)
+			require.True(t, ok)
+			require.Equal(t, tc.stored, binary)
 			if tc.stored[0] >= 0xc0 {
 				return
 			}
 			wrapped, err := rlp.EncodeToBytes(tc.stored)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := IsBuiltinTransactionEncoding(wrapped); !got {
-				t.Fatalf("IsBuiltinTransactionEncoding(%x) = false, want true for an RLP-wrapped envelope", wrapped)
-			}
+			require.NoError(t, err)
+			binary, ok = BuiltinTransactionBinary(wrapped)
+			require.True(t, ok, "RLP-wrapped envelope")
+			require.Equal(t, tc.stored, binary)
 		})
 	}
-	for _, stored := range [][]byte{nil, {0x00, 0xc0}, {0x7b, 0xc0}} {
-		if got := IsBuiltinTransactionEncoding(stored); got {
-			t.Fatalf("IsBuiltinTransactionEncoding(%x) = true, want false", stored)
-		}
+	wrappedLegacy, err := rlp.EncodeToBytes(legacy)
+	require.NoError(t, err)
+	for _, stored := range [][]byte{nil, {0x00, 0xc0}, {0x7b, 0xc0}, wrappedLegacy} {
+		_, ok := BuiltinTransactionBinary(stored)
+		require.False(t, ok, "stored %x", stored)
 	}
 }

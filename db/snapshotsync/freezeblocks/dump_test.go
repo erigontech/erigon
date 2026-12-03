@@ -703,30 +703,21 @@ func TestDumpTxsCorruptTxCountAllocatesBounded(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "bytes allocated for a stored transaction count of 1<<24 with no rows")
 }
 
-func TestDumpTxsRejectsOversizedUnknownTypeWithoutCopy(t *testing.T) {
+func TestDumpTxsRejectsOversizedRecordWithoutCopy(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	record := make([]byte, 4<<20)
-	record[0] = 0x6f
-	db := storedDumpBlock(t, record)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
-	runtime.ReadMemStats(&after)
-	require.Error(t, err)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record of an unknown type")
-}
-
-func TestDumpTxsRejectsOversizedBuiltinTypeWithoutCopy(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	record := make([]byte, 4<<20)
-	record[0] = types.DynamicFeeTxType
-	db := storedDumpBlock(t, record)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
-	runtime.ReadMemStats(&after)
-	require.Error(t, err)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record of a built-in type")
+	for _, typ := range []byte{0x6f, types.DynamicFeeTxType} {
+		t.Run(fmt.Sprintf("type-%02x", typ), func(t *testing.T) {
+			record := make([]byte, 4<<20)
+			record[0] = typ
+			db := storedDumpBlock(t, record)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
+			runtime.ReadMemStats(&after)
+			require.Error(t, err)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record")
+		})
+	}
 }
 
 func signedDumpRecords(t *testing.T, n int) [][]byte {
@@ -801,26 +792,37 @@ func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
 	}
 }
 
-func TestDumpTxsCollectsFirstGroupBeforeReadingPastIt(t *testing.T) {
+func TestDumpTxsCollectsGroupBeforeReadingPastIt(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	records := signedDumpRecords(t, 300)
-	var collected atomic.Int64
-	collectedAtRow := int64(-1)
-	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-		if row == 256 {
-			collectedAtRow = collected.Load()
-		}
-		return nil
-	}}
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if v != nil {
-			collected.Add(1)
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	require.Positive(t, collectedAtRow, "user records collected before the cursor delivered row 257")
-	require.EqualValues(t, len(records), collected.Load())
+	for _, tc := range []struct {
+		name     string
+		dataLens []int
+		row      int
+	}{
+		{"count", make([]int, 300), 256},
+		{"bytes", []int{300 << 10, 300 << 10, 300 << 10}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := signedDumpRecordsWithData(t, tc.dataLens)
+			var collected atomic.Int64
+			collectedAtRow := int64(-1)
+			db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+				if row == tc.row {
+					collectedAtRow = collected.Load()
+				}
+				return nil
+			}}
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+				if v != nil {
+					collected.Add(1)
+				}
+				return nil
+			}, 1, log.LvlError, log.New())
+			require.NoError(t, err)
+			require.Positive(t, collectedAtRow, "user records collected before the cursor delivered row %d", tc.row+1)
+			require.EqualValues(t, len(records), collected.Load())
+		})
+	}
 }
 
 func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
@@ -850,28 +852,6 @@ func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
 	for i, v := range got {
 		require.Equal(t, records[i], v[1+20:], "record %d", i)
 	}
-}
-
-func TestDumpTxsFlushesGroupAtByteLimit(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	records := signedDumpRecordsWithData(t, []int{300 << 10, 300 << 10, 300 << 10})
-	var collected atomic.Int64
-	collectedAtRow := int64(-1)
-	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-		if row == 2 {
-			collectedAtRow = collected.Load()
-		}
-		return nil
-	}}
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if v != nil {
-			collected.Add(1)
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	require.Positive(t, collectedAtRow, "user records collected before the cursor delivered row 3")
-	require.EqualValues(t, len(records), collected.Load())
 }
 
 func TestDumpTxsReleasesRowsOfFlushedGroups(t *testing.T) {

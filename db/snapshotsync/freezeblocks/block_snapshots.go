@@ -668,6 +668,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 	doWarmup, warmupTxs, warmupSenders := blockTo-blockFrom >= 100_000 && workers > 4, &atomic.Bool{}, &atomic.Bool{}
 	from := hexutil.EncodeTs(blockFrom)
 	group := make([][]byte, 0, dumpTxsHashGroup)
+	msgs := make([][]byte, 0, dumpTxsHashGroup)
 	batchHashes := keccak.SumManyLanes() > 1
 	if err := kv.BigChunks(db, kv.HeaderCanonical, from, func(tx kv.Tx, k, v []byte) (bool, error) {
 		blockNum := binary.BigEndian.Uint64(k)
@@ -737,7 +738,10 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		collectorLock := sync.Mutex{}
 		collections := sync.NewCond(&collectorLock)
 		failed := false
-		dispatch := func(tv []byte, tx int, hash *[32]byte) {
+		next := 0
+		dispatch := func(tv []byte, hash *[32]byte) {
+			tx := next
+			next++
 			parsers.Go(func() error {
 				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx, hash)
 				collectorLock.Lock()
@@ -765,47 +769,34 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		}
 
 		groupBytes := 0
-		next := 0
 		flush := func() {
 			if len(group) == 0 {
 				return
 			}
-			encodings := types.NewTxnEncodings(len(group))
-			for _, tv := range group {
-				if encodings.Add(tv) != nil {
-					break
-				}
-			}
-			hashes := encodings.Hashes()
-			encodings.Release()
+			hashes := make([][32]byte, len(msgs))
+			keccak.SumMany256(msgs, hashes)
 			for i, tv := range group {
-				var hash *[32]byte
-				if i < len(hashes) {
-					hash = &hashes[i]
-				}
-				dispatch(tv, next, hash)
-				next++
+				dispatch(tv, &hashes[i])
 			}
 			clear(group)
-			group = group[:0]
-			groupBytes = 0
-		}
-		dispatchUnhashed := func(tv []byte) {
-			flush()
-			dispatch(tv, next, nil)
-			next++
+			clear(msgs)
+			group, msgs, groupBytes = group[:0], msgs[:0], 0
 		}
 		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
 		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
-			if !batchHashes || len(tv) > dumpTxsMaxHashedTxn || !types.IsBuiltinTransactionEncoding(tv) {
-				dispatchUnhashed(tv)
-				return nil
+			if batchHashes && len(tv) <= dumpTxsMaxHashedTxn {
+				if bin, ok := types.BuiltinTransactionBinary(tv); ok {
+					group = append(group, tv)
+					msgs = append(msgs, bin)
+					groupBytes += len(tv)
+					if len(group) == dumpTxsHashGroup || groupBytes >= dumpTxsMaxHashedTxn {
+						flush()
+					}
+					return nil
+				}
 			}
-			group = append(group, tv)
-			groupBytes += len(tv)
-			if len(group) == dumpTxsHashGroup || groupBytes >= dumpTxsMaxHashedTxn {
-				flush()
-			}
+			flush()
+			dispatch(tv, nil)
 			return nil
 		})
 		flush()

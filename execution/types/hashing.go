@@ -178,22 +178,21 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// IsBuiltinTransactionEncoding reports whether stored, optionally wrapped in an RLP string, carries a
-// built-in wire type, so that its hash is the keccak of its binary form once it decodes. It does not
-// check the fields: a caller decodes the transaction to validate it.
-func IsBuiltinTransactionEncoding(stored []byte) bool {
-	binary := stored
+// BuiltinTransactionBinary returns the binary encoding inside stored, unwrapped from an optional RLP
+// string, and whether it carries a built-in wire type, so that its keccak is the transaction hash once
+// it decodes. It does not check the fields: a caller decodes the transaction to validate it.
+func BuiltinTransactionBinary(stored []byte) ([]byte, bool) {
 	if TypedTransactionMarshalledAsRlpString(stored) {
-		var err error
-		if binary, _, err = rlp.SplitString(stored); err != nil {
-			return false
+		binary, _, err := rlp.SplitString(stored)
+		if err != nil || len(binary) == 0 {
+			return nil, false
 		}
-		return len(binary) > 0 && binary[0] != LegacyTxType && builtinTxType(binary[0])
+		return binary, binary[0] != LegacyTxType && builtinTxType(binary[0])
 	}
-	if len(binary) == 0 {
-		return false
+	if len(stored) == 0 {
+		return nil, false
 	}
-	return binary[0] >= 0xc0 || binary[0] != LegacyTxType && builtinTxType(binary[0])
+	return stored, stored[0] >= 0xc0 || stored[0] != LegacyTxType && builtinTxType(stored[0])
 }
 
 // TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
@@ -204,7 +203,7 @@ type TxnEncodings struct {
 	batch  bool
 	buf    []byte
 	msgs   [][]byte   // the encodings not hashed yet: slices of buf, or of its older arrays if it grew
-	hashes [][32]byte // one per added encoding, a new slice per TxnEncodings; CacheHashes leaves txns pointing into it
+	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
 }
 
 // txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above
@@ -250,8 +249,8 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes stored, the encoding of the next transaction: only its RLP string wrapper, if any, is
-// removed, and its fields are not checked, so a caller validates the transaction before it uses the hash.
+// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
+// only its RLP string wrapper, if any, is removed, its fields are not checked again.
 func (e *TxnEncodings) Add(stored []byte) error {
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
@@ -273,15 +272,6 @@ func (e *TxnEncodings) Add(stored []byte) error {
 	return nil
 }
 
-// Hashes returns the hashes of all encodings added so far, in add order. The caller must not change
-// them; they stay valid after Release.
-func (e *TxnEncodings) Hashes() [][32]byte {
-	if len(e.msgs) > 0 {
-		e.hashBatch()
-	}
-	return e.hashes
-}
-
 // hashBatch hashes the encodings added since the last batch and empties buf.
 func (e *TxnEncodings) hashBatch() {
 	n := len(e.hashes)
@@ -293,9 +283,11 @@ func (e *TxnEncodings) hashBatch() {
 
 // CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
-	hashes := e.Hashes()
-	for i, txn := range txs[:len(hashes)] {
-		txn.setCachedHash((*common.Hash)(&hashes[i]))
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	for i, txn := range txs[:len(e.hashes)] {
+		txn.setCachedHash((*common.Hash)(&e.hashes[i]))
 	}
 }
 
