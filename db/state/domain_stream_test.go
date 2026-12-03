@@ -389,3 +389,36 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 	require.Equal(v1[:], gotVal,
 		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
 }
+
+func TestWalkLatestInDB(t *testing.T) {
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 10)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for _, row := range []struct {
+		step   kv.Step
+		key, v string
+	}{
+		{1, "b", "in files"}, {1, "e", "in files"},
+		{2, "a", "out of range"}, {2, "b", "old"}, {2, "c", "old"}, {2, "d", "only"},
+		{4, "b", "new"}, {4, "c", ""}, {4, "f", "out of range"},
+	} {
+		require.NoError(t, tx.Put(d.ValuesTable, valsKey(nil, []byte(row.key), row.step), []byte(row.v)))
+	}
+	dt := d.beginForTests()
+	defer dt.Close()
+	dt.files = visibleFiles{{endTxNum: 20}}
+	defer func() { dt.files = nil }()
+	at := &AggregatorRoTx{}
+	at.d[kv.CommitmentDomain] = dt
+
+	walk := func(limit int) (got []string) {
+		require.NoError(t, at.WalkLatestInDB(kv.CommitmentDomain, []byte("b"), []byte("f"), tx, func(k, v []byte) bool {
+			got = append(got, string(k)+"="+string(v))
+			return len(got) < limit
+		}))
+		return got
+	}
+	require.Equal(t, []string{"b=new", "c=", "d=only"}, walk(10))
+	require.Equal(t, []string{"b=new"}, walk(1))
+}
