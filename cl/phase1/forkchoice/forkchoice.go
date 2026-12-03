@@ -677,6 +677,10 @@ func (f *ForkChoiceStore) HighestSeen() uint64 {
 	return f.highestSeen.Load()
 }
 
+func HeadSlotReady(highestSeen, currentSlot uint64) bool {
+	return highestSeen+8 >= currentSlot
+}
+
 func (f *ForkChoiceStore) StallObserved(currentSlot uint64) bool {
 	observation := f.stallObservation.Load()
 	return observation != nil && f.highestSeen.Load() <= observation.highestSeen &&

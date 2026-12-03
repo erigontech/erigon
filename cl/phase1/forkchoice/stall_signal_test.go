@@ -35,8 +35,9 @@ func TestStallObserved(t *testing.T) {
 	require.True(t, store.StallObserved(mark+31), "fresh")
 	require.False(t, store.StallObserved(mark+32), "expired")
 
-	store.MarkStallObserved(mark, mark)
-	require.False(t, store.StallObserved(mark+32), "refreshed mark expires after one epoch")
+	store.MarkStallObserved(mark+10, mark)
+	require.True(t, store.StallObserved(mark+41), "re-marked")
+	require.False(t, store.StallObserved(mark+42), "re-mark expires one epoch after its clock slot")
 
 	store.highestSeen.Store(mark + 1)
 	require.False(t, store.StallObserved(mark+1), "head advanced")

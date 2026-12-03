@@ -29,8 +29,11 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	clgossip "github.com/erigontech/erigon/cl/gossip"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestHeadSlotReadyOrStall(t *testing.T) {
@@ -176,4 +179,31 @@ func TestSyncCommitteeMessageRateLimiterRefillsOneMessageAtATime(t *testing.T) {
 	now = now.Add(time.Millisecond)
 	require.True(t, condition(pid, syncCommitteeGossipMessage(0), clparams.FuluVersion), "a refilled token was not admitted")
 	require.False(t, condition(pid, syncCommitteeGossipMessage(0), clparams.FuluVersion))
+}
+
+func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
+	for _, topic := range []string{clgossip.TopicNameBeaconAttestation(0), clgossip.TopicNameBeaconAggregateAndProof} {
+		t.Run(topic, func(t *testing.T) {
+			gm, m := newGossipManagerWithOneService(t, topic)
+			m.attestation.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.AttestationForGossip), nil).AnyTimes()
+			m.attestation.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			m.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.SignedAggregateAndProofForGossip), nil).AnyTimes()
+			m.aggregateAndProof.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(uint64(9)).AnyTimes()
+			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+			forkChoice.StallObservedVal = true
+			beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
+			RegisterGossipServices(
+				gm, forkChoice, func() uint64 { return 0 }, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
+				m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
+				m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
+				m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
+			)
+			require.NoError(t, gm.SubscribeWithExpiry(topic, time.Now().Add(time.Minute)))
+			require.NoError(t, gm.Publish(t.Context(), topic, []byte("stalled")))
+			forkChoice.StallObservedVal = false
+			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
+		})
+	}
 }
