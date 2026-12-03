@@ -83,4 +83,10 @@ func BenchmarkCommonPrefixLen(b *testing.B) {
 			}
 		})
 	}
+	short := append([]byte(nil), key[:3]...)
+	b.Run("len=3", func(b *testing.B) {
+		for b.Loop() {
+			CommonPrefixLen(key[:3], short)
+		}
+	})
 }
