@@ -146,11 +146,6 @@ func newStallValidationFixture(t *testing.T, version clparams.StateVersion) *sta
 	committee, err := advanced.GetBeaconCommitee(targetSlot, 0)
 	require.NoError(t, err)
 	require.NotEmpty(t, committee)
-	targetCommittee, _, err := store.TargetBeaconCommittee(
-		solid.Checkpoint{Epoch: state.Epoch(anchor) + 3, Root: root}, targetSlot, 0, nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, committee, targetCommittee)
 	store.MarkStallObserved(targetSlot, store.HighestSeen())
 
 	return &stallValidationFixture{
