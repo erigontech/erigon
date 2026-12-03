@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -316,7 +317,7 @@ func runFixtures(ctx *cli.Command, fname string, filter testFilter, reportPath f
 		test, bt := newTest()
 		start := dec.InputOffset()
 		if err := dec.Decode(test); err != nil {
-			if _, ok := errors.AsType[*json.SyntaxError](err); ok || dec.InputOffset() == start {
+			if _, ok := errors.AsType[*json.SyntaxError](err); ok || errors.Is(err, io.ErrUnexpectedEOF) || dec.InputOffset() == start {
 				return err // the decoder cannot move on to the next fixture
 			}
 			results = append(results, unreadableFixture(name, err))

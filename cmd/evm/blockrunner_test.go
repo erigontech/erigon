@@ -45,10 +45,15 @@ func TestRunBlockTestWithoutFixturesHasEmptyResults(t *testing.T) {
 
 func TestRunBlockTestNamesAFixtureWithASyntaxError(t *testing.T) {
 	fname := filepath.Join(t.TempDir(), "bad.json")
-	require.NoError(t, os.WriteFile(fname, []byte(`{"a": {"network": tru}, "b": {}}`), 0o600))
-	_, err := runBlockTest(&cli.Command{}, fname, testFilter{run: regexp.MustCompile("")}, nil)
-	require.ErrorContains(t, err, "fixture a: ")
-	require.ErrorContains(t, err, "invalid character")
+	for body, wantErr := range map[string]string{
+		`{"a": {"network": tru}, "b": {}}`: "invalid character",
+		`{"a": {"network": "`:              "unexpected EOF",
+	} {
+		require.NoError(t, os.WriteFile(fname, []byte(body), 0o600))
+		_, err := runBlockTest(&cli.Command{}, fname, testFilter{run: regexp.MustCompile("")}, nil)
+		require.ErrorContains(t, err, "fixture a: ")
+		require.ErrorContains(t, err, wantErr)
+	}
 }
 
 func TestBlockTestReportsStdinReadError(t *testing.T) {
