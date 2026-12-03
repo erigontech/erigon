@@ -313,6 +313,23 @@ func TestCheckCaplinBlobSidecarsRejectsBlobSnapshotHiddenPastGapBelowArchiveSlot
 	require.ErrorContains(t, err, "blob snapshot segment 20000-30000 is not visible")
 }
 
+func TestCheckCaplinBlobSidecarsRejectsHiddenBlobSegmentInsideVisibleRange(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, 2*limit, func(uint64) []byte { return nil })
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, 2*limit, func(uint64) []byte { return nil })
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, limit, func(uint64) []byte { return nil })
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New())
+	require.ErrorContains(t, err, snaptype.BlobSidecars.FileName(version.ZeroVersion, 0, limit))
+}
+
 func TestCheckCaplinBlobSidecarsRejectsMissingBlobSnapshotIndex(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 
