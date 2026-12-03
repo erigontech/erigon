@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -54,9 +55,8 @@ func serve(t *testing.T, w *window, limits Limits) provepb.ProverClient {
 	return provepb.NewProverClient(conn)
 }
 
-// listen runs a Service for window w's deployment on a local port and
-// returns its address.
-func listen(t *testing.T, w *window, limits Limits) string {
+// newService returns a Service for window w's deployment.
+func newService(t *testing.T, w *window, limits Limits) *Service {
 	t.Helper()
 	key, err := crypto.HexToECDSA(devnetAttesterKey)
 	require.NoError(t, err)
@@ -72,6 +72,14 @@ func listen(t *testing.T, w *window, limits Limits) string {
 		Logger:      log.New(),
 	})
 	require.NoError(t, err)
+	return svc
+}
+
+// listen runs a Service for window w's deployment on a local port and
+// returns its address.
+func listen(t *testing.T, w *window, limits Limits) string {
+	t.Helper()
+	svc := newService(t, w, limits)
 	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer(svc.ServerOptions()...)
@@ -223,6 +231,90 @@ func TestOneSessionAtATime(t *testing.T) {
 	third, err := client.ProveStream(context.Background())
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return begin(third).GetReady() != nil }, 5e9, 1e7, "the slot frees once the first stream ends")
+}
+
+// TestUnreadRepliesEndTheStream: a client that keeps sending and reads no
+// reply loses its stream, and with it the session.
+func TestUnreadRepliesEndTheStream(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Idle = 200 * time.Millisecond
+	client := serve(t, w, limits)
+	pre, root := w.anchor(t)
+	begin := &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}}
+	deaf, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, deaf.Send(begin))
+	_, err = deaf.Recv()
+	require.NoError(t, err)
+	// Each frame is answered by a rejection, until the replies fill the
+	// stream's flow-control window and the server's write quota.
+	go func() {
+		for deaf.Send(&provepb.ClientFrame{RequestId: 2}) == nil {
+		}
+	}()
+	require.Eventually(t, func() bool {
+		s, err := client.ProveStream(t.Context())
+		if err != nil || s.Send(begin) != nil {
+			return false
+		}
+		f, err := s.Recv()
+		return err == nil && f.GetReady() != nil
+	}, 10*time.Second, 50*time.Millisecond, "the session is never released")
+}
+
+// TestOperationDeadline: a block validated or a window settled late changes
+// nothing and signs nothing, and the session can retry it.
+func TestOperationDeadline(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	ss := &session{svc: newService(t, w, DefaultLimits)}
+	late, cancel := context.WithCancel(t.Context())
+	cancel()
+	pre, root := w.anchor(t)
+	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}})
+	require.NotNil(t, ready.GetReady())
+	for i, b := range w.blocks {
+		f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}
+		r, done := ss.handle(late, f)
+		require.False(t, done)
+		require.Equal(t, int32(codes.DeadlineExceeded), r.GetRejected().GetCode())
+		require.Equal(t, b.NumberU64()-1, r.GetRejected().GetValidatedThrough())
+		r, _ = ss.handle(t.Context(), f)
+		require.NotNil(t, r.GetValidated())
+	}
+	terminal := w.terminal()
+	hash := terminal.Hash()
+	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 3, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
+		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
+		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: terminal.Time, ParentHash: w.oracle.L1ParentHash[:]}},
+	}}}
+	r, done := ss.handle(late, f)
+	require.False(t, done)
+	require.Equal(t, int32(codes.DeadlineExceeded), r.GetRejected().GetCode())
+	r, done = ss.handle(t.Context(), f)
+	require.True(t, done)
+	require.Equal(t, w.minedProof, r.GetProof().GetProof())
+}
+
+// TestStreamOutlivesOperationDeadline: Limits.Request does not bound the
+// stream.
+func TestStreamOutlivesOperationDeadline(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Request = time.Second
+	s, err := serve(t, w, limits).ProveStream(t.Context())
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1}))
+		f, err := s.Recv()
+		require.NoError(t, err)
+		require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
+		time.Sleep(limits.Request + 100*time.Millisecond)
+	}
 }
 
 func TestSessionLimits(t *testing.T) {

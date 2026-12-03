@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"github.com/urfave/cli/v3"
 	"google.golang.org/grpc"
@@ -48,9 +49,12 @@ var attesterFlags = []cli.Flag{
 	&cli.Uint64Flag{Name: "max.blocks", Usage: "Most blocks a session validates", Value: attester.DefaultLimits.Blocks},
 	&cli.Uint64Flag{Name: "max.bytes", Usage: "Most bytes of blocks and witnesses a session takes", Value: attester.DefaultLimits.Bytes},
 	&cli.Uint64Flag{Name: "max.witnessitems", Usage: "Most witness items a session takes", Value: attester.DefaultLimits.WitnessItems},
-	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a session's next frame", Value: attester.DefaultLimits.Idle},
-	&cli.DurationFlag{Name: "timeout", Usage: "Longest session", Value: attester.DefaultLimits.Request},
+	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to send a frame or read a reply", Value: attester.DefaultLimits.Idle},
+	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
 }
+
+// stopTimeout bounds the wait for open streams when the command stops.
+const stopTimeout = 5 * time.Second
 
 // runAttester serves prove.v1.Prover/ProveStream for the configured rollup
 // and proof system until interrupted.
@@ -73,6 +77,8 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	svc.Register(server)
 	go func() {
 		<-ctx.Done()
+		// GracefulStop waits for every stream, idle ones included.
+		defer time.AfterFunc(stopTimeout, server.Stop).Stop()
 		server.GracefulStop()
 	}()
 	cfg.Logger.Info("[eez] attester listening", "event", "eez.attester.listening", "addr", lis.Addr(), "rollup", cfg.RollupID,

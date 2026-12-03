@@ -43,7 +43,9 @@ import (
 // Limits bound one session (proof-signer SPEC §3.1, §4.1).
 type Limits struct {
 	Blocks, Bytes, WitnessItems uint64
-	// Idle bounds the wait for a frame, Request a whole stream.
+	// Idle bounds each wait for the client, to send a frame or to take a
+	// reply. Request bounds each block's validation and each finalization:
+	// late work is not interrupted, its result is dropped.
 	Idle, Request time.Duration
 }
 
@@ -144,7 +146,7 @@ type received struct {
 // ProveStream runs one session: Begin, Blocks, then a Finalize whose Proof
 // ends the stream.
 func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
-	ctx, cancel := context.WithTimeout(stream.Context(), s.limits.Request)
+	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	frames := make(chan received)
 	go func() {
@@ -165,9 +167,10 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 	idle := time.NewTimer(s.limits.Idle)
 	defer idle.Stop()
 	for {
+		idle.Reset(s.limits.Idle)
 		select {
 		case <-ctx.Done():
-			return status.Error(codes.DeadlineExceeded, "request deadline")
+			return status.FromContextError(ctx.Err()).Err()
 		case <-idle.C:
 			return status.Error(codes.DeadlineExceeded, "stream idle")
 		case r := <-frames:
@@ -177,15 +180,31 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			if r.err != nil {
 				return r.err
 			}
-			idle.Reset(s.limits.Idle)
-			reply, done := sess.handle(ctx, r.frame)
-			if err := stream.Send(reply); err != nil {
+			opCtx, cancelOp := context.WithTimeout(ctx, s.limits.Request)
+			reply, done := sess.handle(opCtx, r.frame)
+			cancelOp()
+			if err := s.send(stream, reply); err != nil {
 				return err
 			}
 			if done {
 				return nil
 			}
 		}
+	}
+}
+
+// send bounds stream.Send, which waits for a client that does not read;
+// returning from the handler releases it.
+func (s *Service) send(stream provepb.Prover_ProveStreamServer, reply *provepb.ServerFrame) error {
+	sent := make(chan error, 1)
+	go func() { sent <- stream.Send(reply) }()
+	late := time.NewTimer(s.limits.Idle)
+	defer late.Stop()
+	select {
+	case err := <-sent:
+		return err
+	case <-late.C:
+		return status.Error(codes.DeadlineExceeded, "replies are not read")
 	}
 }
 
@@ -224,7 +243,7 @@ func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 	return b.NumberU64(), b.Hash(), b.Root()
 }
 
-// handle answers f; done ends the stream.
+// handle answers f, ctx being the operation's; done ends the stream.
 func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
 	if !ss.bound {
 		if b := f.GetBegin(); b != nil {
@@ -243,7 +262,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	}
 	switch k := f.GetKind().(type) {
 	case *provepb.ClientFrame_Block:
-		return ss.block(f, k.Block), false
+		return ss.block(ctx, f, k.Block), false
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
 	default:
@@ -278,7 +297,7 @@ func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.Serv
 	return ss.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: ss.anchorNumber, ValidatedHash: ss.anchorHash[:]}})
 }
 
-func (ss *session) block(f *provepb.ClientFrame, b *provepb.Block) *provepb.ServerFrame {
+func (ss *session) block(ctx context.Context, f *provepb.ClientFrame, b *provepb.Block) *provepb.ServerFrame {
 	w := b.GetData()
 	switch {
 	case w == nil || w.GetWitness() == nil:
@@ -308,6 +327,9 @@ func (ss *session) block(f *provepb.ClientFrame, b *provepb.Block) *provepb.Serv
 	c, err := ss.svc.replayer.check(w, tipHash, tipRoot)
 	if err != nil {
 		return ss.reject(f, true, err)
+	}
+	if ctx.Err() != nil {
+		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "block %d: validation deadline", n))
 	}
 	ss.prefix, ss.frames = append(ss.prefix, c), append(ss.frames, w)
 	ss.bytes, ss.witnessItems = ss.bytes+size, ss.witnessItems+items
@@ -350,7 +372,7 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 		return ss.reject(f, true, err), false
 	}
 	if ctx.Err() != nil {
-		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "request deadline")), false
+		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "finalization deadline")), false
 	}
 	sig, err := ss.svc.signer.sign(hash)
 	if err != nil {
