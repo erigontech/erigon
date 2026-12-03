@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary"
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -1195,6 +1196,7 @@ func TestHistoricalProposerMissedFirstSlotReadsNextRecordedSlot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 			fcu.FinalizedSlotVal = 127
+			delete(h.blockReader.(*tests.MockBlockReader).U, 96)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				// Slot 96 is a real miss: no block was recorded there, so the duties
 				// have to be read at slot 97.
@@ -1227,6 +1229,74 @@ func TestHistoricalProposerMissedFirstSlotReadsNextRecordedSlot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHistoricalProposerReadsStateAheadOfCanonicalIndex(t *testing.T) {
+	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 127
+	const path = "/eth/v1/validator/duties/proposer/3"
+	status, want := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+	require.Equal(t, http.StatusOK, status, want)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot := uint64(96); slot < 128; slot++ {
+			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				return err
+			}
+		}
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, 96)
+	}))
+
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+	require.Equal(t, http.StatusOK, status, body)
+	require.JSONEq(t, want, body)
+}
+
+func TestHistoricalProposerMissingStateAtUnindexedBlock(t *testing.T) {
+	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 127
+	const slot = 96
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		block, err := h.blockReader.ReadBeaconBlockBodyBySlot(t.Context(), tx, slot)
+		require.NoError(t, err)
+		require.NotNil(t, block)
+		later, err := state_accessors.ReadSlotData(tx.GetOne, slot+1)
+		require.NoError(t, err)
+		require.NotNil(t, later)
+		key := base_encoding.Encode64ToBytes4(slot)
+		if err := tx.Delete(kv.SlotData, key); err != nil {
+			return err
+		}
+		if err := tx.Delete(kv.CanonicalBlockRoots, key); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, slot)
+	}))
+
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/3", "")
+	require.Equal(t, http.StatusInternalServerError, status, body)
+	require.Contains(t, body, "validators not found for slot 96")
+}
+
+func TestHistoricalProposerNoActiveValidatorsReturnsServerError(t *testing.T) {
+	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 127
+	const slot = 96
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		row, err := state_accessors.ReadSlotData(tx.GetOne, slot)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		row.ValidatorLength = 0
+		var stored bytes.Buffer
+		if err := row.Serialize(&stored); err != nil {
+			return err
+		}
+		return tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), stored.Bytes())
+	}))
+
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/3", "")
+	require.Equal(t, http.StatusInternalServerError, status, body)
+	require.Contains(t, body, "active validators not found for slot 96")
 }
 
 func TestHistoricalProposerMissingDataAtRecordedSlotIsNotSkipped(t *testing.T) {
