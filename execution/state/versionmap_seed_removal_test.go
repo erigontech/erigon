@@ -1524,3 +1524,48 @@ func TestResolveBALAdoptedCode(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedAdoptedCodeResolvesEveryHash(t *testing.T) {
+	first, second := accounts.NewCode([]byte{0x60, 1}), accounts.NewCode([]byte{0x60, 2})
+	firstAdopter, secondAdopter := common.Address{19: 3}, common.Address{19: 4}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: common.Address{19: 1}, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: first.Bytes}}},
+		{Address: common.Address{19: 2}, CodeChanges: []*types.CodeChange{{Index: 3, Bytecode: second.Bytes}}},
+		{Address: firstAdopter, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: first.Hash}}},
+		{Address: secondAdopter, CodeChanges: []*types.CodeChange{{Index: 4, CodeHash: second.Hash}}},
+	})
+	require.NoError(t, vm.SeedAdoptedCode(NewNoopReader()))
+	for addr, want := range map[common.Address]accounts.Code{firstAdopter: first, secondAdopter: second} {
+		got, _, ok := vm.ReadCode(accounts.InternAddress(addr), 4)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
+}
+
+func TestSeedAdoptedCodeOwnsPreBlockBytes(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	raw := []byte{0x60, 1}
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.NewCode(raw).Hash
+	reader := &codeReader{addr: accounts.InternAddress(source), account: &account, code: raw}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: source},
+		{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: account.CodeHash}}},
+	})
+	require.NoError(t, vm.SeedAdoptedCode(reader))
+
+	clear(raw) // The reader can reuse its buffer once the read transaction closes.
+	got, _, ok := vm.ReadCode(accounts.InternAddress(adopter), 1)
+	require.True(t, ok)
+	require.Equal(t, []byte{0x60, 1}, got.Bytes)
+}
+
+func TestSeedAdoptedCodeUsesEarliestAdoption(t *testing.T) {
+	code := accounts.NewCode([]byte{0x60, 1})
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: common.Address{19: 1}, CodeChanges: []*types.CodeChange{{Index: 3, CodeHash: code.Hash}}},
+		{Address: common.Address{19: 2}, CodeChanges: []*types.CodeChange{{Index: 2, Bytecode: code.Bytes}}},
+		{Address: common.Address{19: 3}, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: code.Hash}}},
+	})
+	require.ErrorIs(t, vm.SeedAdoptedCode(NewNoopReader()), types.ErrInvalidBlockAccessList)
+}

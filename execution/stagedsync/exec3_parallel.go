@@ -966,6 +966,10 @@ func (pe *parallelExecutor) prevBlockBase(raw state.StateReader, blockNum uint64
 	return state.PrevBlockBase(raw, pe.prevBlocks, blockNum)
 }
 
+// A rejected block can stop scheduling before any worker runs. The apply loop
+// already has its verdict and must be allowed to finish without a scheduler error.
+var errBlockRejectionSent = errors.New("block rejection sent to apply loop")
+
 func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	pprof.SetGoroutineLabels(pprof.WithLabels(ctx, pprof.Labels("sub", "exec-loop")))
 	// The exec loop owns shutdown sequencing: on exit it closes commitResults then
@@ -990,6 +994,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			if err == nil {
 				err = fmt.Errorf("exec loop panic: %v", rec)
 			}
+		} else if errors.Is(err, errBlockRejectionSent) {
+			err = nil
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		}
@@ -1388,9 +1394,13 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 		base := pe.prevBlockBase(reader, be.blockNum)
 		if err := be.blockState.SeedAdoptedCode(base); err != nil {
 			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
+				return fmt.Errorf("seed adopted code for block %d: %w", be.blockNum, err)
+			}
+			result := be.invalidBlockResult(fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err))
+			if err := be.sendResult(pe.workersCtx, result, false); err != nil {
 				return err
 			}
-			return fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err)
+			return errBlockRejectionSent
 		}
 		if err := be.blockState.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),

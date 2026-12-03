@@ -66,10 +66,7 @@ func TestBlockWithUnresolvableCodeAdoptionIsBad(t *testing.T) {
 		}
 	}
 	require.True(t, replaced)
-	raw, err := types.EncodeBlockAccessListBytes(list)
-	require.NoError(t, err)
-	sidecar, err := types.DecodeBlockAccessListSidecarForBlock(raw, block.GasLimit(), len(block.Transactions()))
-	require.NoError(t, err)
+	sidecar := types.NewBlockAccessListSidecar(list)
 	hash, err := sidecar.Hash()
 	require.NoError(t, err)
 	header := block.Header()

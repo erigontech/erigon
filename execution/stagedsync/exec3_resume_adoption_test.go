@@ -97,6 +97,27 @@ func TestResumedBlockWithAdoptedCodeIsValid(t *testing.T) {
 	}
 }
 
+func TestUnresolvableAdoptionProducesBlockVerdict(t *testing.T) {
+	fx := newAdoptionResumeFixture(t)
+	list := fx.block.BlockAccessList().Copy()
+	for i := range list {
+		if changes := list[i].CodeChanges; len(changes) != 0 {
+			changes[0].CodeHash = accounts.InternCodeHash(common.Hash{1})
+			break
+		}
+	}
+	block := fx.withAccessList(t, list)
+	for _, point := range []resumePoint{fromBlockStart, afterTx0} {
+		verdict, err := fx.exec(t, block, point)
+		require.NoError(t, err, "resume point %d", point)
+		require.NotNil(t, verdict)
+		require.Equal(t, block.NumberU64(), verdict.blockNum)
+		require.Equal(t, block.Hash(), verdict.blockHash)
+		require.ErrorIs(t, verdict.err, rules.ErrInvalidBlock)
+		require.ErrorIs(t, verdict.err, types.ErrInvalidBlockAccessList)
+	}
+}
+
 func TestResumedAdoptionBlockWithoutPrefixHistoryIsOperational(t *testing.T) {
 	fx := newAdoptionResumeFixture(t)
 	fx.wipeHistory = true

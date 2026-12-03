@@ -693,7 +693,7 @@ inlineSources:
 		addr := accounts.InternAddress(vm.bal[i].Address)
 		acc, err := base.ReadAccountData(addr)
 		if err != nil {
-			return err
+			return fmt.Errorf("read pre-block account %s: %w", addr, err)
 		}
 		if acc == nil || acc.IsEmptyCodeHash() {
 			continue
@@ -701,9 +701,10 @@ inlineSources:
 		if ref := vm.adoptedCode[acc.CodeHash]; ref != nil && ref.code.IsEmpty() {
 			raw, err := base.ReadAccountCode(addr)
 			if err != nil {
-				return err
+				return fmt.Errorf("read pre-block code at %s: %w", addr, err)
 			}
-			code := accounts.NewCode(raw)
+			// The version map can outlive the transaction that owns the reader's bytes.
+			code := accounts.NewCode(bytes.Clone(raw))
 			if code.IsEmpty() || code.Hash != acc.CodeHash {
 				return fmt.Errorf("pre-block code does not match %s at %s", acc.CodeHash, addr)
 			}

@@ -2072,6 +2072,50 @@ func TestStartBlockFailsOnSeedBaseReadError(t *testing.T) {
 	require.ErrorContains(t, err, "seed EIP-161 removals of block 1")
 }
 
+func TestStartBlockKeepsAdoptedCodeReadErrorOperational(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	adopted := accounts.NewCode([]byte{0x60, 1})
+	account := accounts.NewAccount()
+	account.CodeHash = adopted.Hash
+	malformed := []byte{0, 0, 0}
+	decodeErr := accounts.DeserialiseV3(new(accounts.Account), malformed)
+	require.Error(t, decodeErr)
+	for _, tc := range []struct {
+		name    string
+		record  []byte
+		wantErr string
+	}{
+		{"undecodable account", malformed, decodeErr.Error()},
+		{"mismatched bytecode", accounts.SerialiseV3(&account), "pre-block code does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newResumeTestDB(t)
+			seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+				if err := putter.DomainPut(kv.AccountsDomain, source[:], tc.record, 0, nil); err != nil {
+					return err
+				}
+				return putter.DomainPut(kv.CodeDomain, source[:], []byte{0x60, 2}, 0, nil)
+			})
+			config := chain.AllProtocolChanges
+			pe, roTx := newResumeTestExec(t, db, config)
+			pe.applyTx = roTx
+			list := types.BlockAccessList{
+				{Address: source},
+				{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: adopted.Hash}}},
+			}
+			header := &types.Header{Number: *uint256.NewInt(1)}
+			block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+			block.tasks = []*execTask{{Task: &exec.TxTask{Header: header, Config: config, TxIndex: -1, TxNum: 1}}}
+			err := pe.startBlock(block)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, err, "block 1")
+			require.ErrorContains(t, err, source.Hex())
+			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+			require.NotErrorIs(t, err, types.ErrInvalidBlockAccessList)
+		})
+	}
+}
+
 func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xd7a5"))
 	av := addr.Value()
