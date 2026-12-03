@@ -166,7 +166,7 @@ func TestCheckCaplinStateAcceptsValidTables(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.BalancesDump}, true)
 
-	require.NoError(t, CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New()))
+	require.NoError(t, CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New()))
 }
 
 func TestCheckCaplinStateRejectsGap(t *testing.T) {
@@ -176,7 +176,7 @@ func TestCheckCaplinStateRejectsGap(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.ErrorContains(t, err, "BlockRoot snapshot segment v1.1-000000016-000000024-BlockRoot.seg is not visible")
 }
 
@@ -249,7 +249,7 @@ func TestCheckCaplinStateRejectsShortSegment(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: v1.1-000000000-000000008-BlockRoot.seg: BlockRoot snapshot segment 0-8: expected 8 words, got 7")
 }
 
@@ -260,7 +260,7 @@ func TestCheckCaplinStateRejectsWrongIndexBase(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, false)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.ErrorContains(t, err, "expected index base 0, got 1")
 }
 
@@ -270,7 +270,7 @@ func TestCheckCaplinStateRejectsShortRootWord(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: v1.1-000000000-000000008-BlockRoot.seg: state table BlockRoot slot 0: expected 32 bytes, got 31")
 }
 
@@ -281,7 +281,7 @@ func TestCheckCaplinStateRejectsDifferentEndSlots(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.RandaoMixes}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: table RandaoMixes ends at slot 16, expected BlockRoot to end at slot 8")
 }
 
@@ -291,7 +291,7 @@ func TestCheckCaplinStateRejectsTableStartingAfterGenesis(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.ErrorContains(t, err, "table BlockRoot starts at slot 8, expected slot 0")
 }
 
@@ -302,7 +302,7 @@ func TestCheckCaplinStateRejectsWrongOrdinalOffset(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, false)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.ErrorContains(t, err, "index ordinal 0 points to offset 1, word starts at 0")
 	require.ErrorContains(t, err, filepath.Base(info.Type.IdxFileName(info.Version, info.From, info.To)))
 }
@@ -316,7 +316,7 @@ func TestCheckCaplinStateRejectsPresentPtcWindowEpochEndMismatch(t *testing.T) {
 	cfg.GloasForkEpoch = 1
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.PtcWindowEpochTable}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: table PtcWindowEpoch ends at slot 4, expected BlockRoot to end at slot 8")
 }
 
@@ -328,7 +328,7 @@ func TestCheckCaplinStateAllowsMissingPtcWindowEpochBeforeGloas(t *testing.T) {
 	cfg.GloasForkEpoch = 1
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 
-	require.NoError(t, CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New()))
+	require.NoError(t, CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New()))
 }
 
 func TestCheckCaplinStateRejectsMissingPtcWindowEpochAfterGloas(t *testing.T) {
@@ -339,7 +339,7 @@ func TestCheckCaplinStateRejectsMissingPtcWindowEpochAfterGloas(t *testing.T) {
 	cfg.GloasForkEpoch = 1
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.PtcWindowEpochTable}, true)
 
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: table PtcWindowEpoch is missing; expected it to end at slot 8 after Gloas slot 4")
 }
 
@@ -351,7 +351,7 @@ func TestCheckCaplinStateRejectsMissingRequiredTable(t *testing.T) {
 	snapshots := openAllCaplinStateSnapshots(t, dirs, &cfg, true)
 
 	logger, logs := caplinTestLogger()
-	err := CheckCaplinState(t.Context(), snapshots, &cfg, false, logger)
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, false, logger)
 	require.ErrorContains(t, err, "table ValidatorEffectiveBalance is missing")
 	require.Contains(t, logs.String(), "table StateRoot is missing")
 }
@@ -687,7 +687,7 @@ func TestCheckCaplinStateDoesNotReopenTruncatedPtcWindowEpoch(t *testing.T) {
 
 	var checkErr error
 	require.NotPanics(t, func() {
-		checkErr = CheckCaplinState(t.Context(), snapshots, &cfg, false, log.New())
+		checkErr = CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, false, log.New())
 	})
 	require.ErrorContains(t, checkErr, "word 7 ends at offset")
 }
@@ -832,7 +832,7 @@ func TestCaplinStateAcceptsCollidingTableNames(t *testing.T) {
 		writeRootSeg(t, dirs, name, 0, 8, stateWords(8, size))
 	}
 	snaps := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, names, true)
-	require.NoError(t, CheckCaplinState(t.Context(), snaps, &cfg, true, log.New()))
+	require.NoError(t, CheckCaplinStateWithBlocks(t.Context(), snaps, nil, &cfg, nil, nil, true, log.New()))
 }
 
 func TestCheckCaplinStateRejectsConflictingMissedRootsAcrossSegments(t *testing.T) {
@@ -1049,7 +1049,7 @@ func TestStateChecksLiteralDirectory(t *testing.T) {
 	name := snaptype.BlockRoot.FileName(version.ZeroVersion, 0, 1000)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, name), nil, 0o644))
 	snaps := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, false)
-	require.ErrorContains(t, CheckCaplinState(t.Context(), snaps, &cfg, true, log.New()), name)
+	require.ErrorContains(t, CheckCaplinStateWithBlocks(t.Context(), snaps, nil, &cfg, nil, nil, true, log.New()), name)
 }
 
 func TestCaplinTruncatedWordDiagnostic(t *testing.T) {
@@ -1085,7 +1085,7 @@ func TestStateReportsFirstBadRootPerFile(t *testing.T) {
 	writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, words)
 	snaps := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 	logger := log.New()
-	require.ErrorContains(t, CheckCaplinState(t.Context(), snaps, &cfg, false, logger), "BlockRoot slot 1")
+	require.ErrorContains(t, CheckCaplinStateWithBlocks(t.Context(), snaps, nil, &cfg, nil, nil, false, logger), "BlockRoot slot 1")
 }
 
 func TestStateRootsKeepsFilenameCompatibility(t *testing.T) {
@@ -1101,7 +1101,7 @@ func TestCheckCaplinStateReportsMissingIndexBeforeVisibility(t *testing.T) {
 	info := writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, stateWords(8, length.Hash))
 	snaps := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, false)
 
-	err := CheckCaplinState(t.Context(), snaps, &cfg, true, log.New())
+	err := CheckCaplinStateWithBlocks(t.Context(), snaps, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "BlockRoot snapshot segment 0-8: index is missing ("+filepath.Base(info.Path)+")")
 }
 

@@ -42,10 +42,6 @@ import (
 // DB (snapshots take read precedence) and breaks historical-state reads for its range.
 var caplinDenseRootTables = []snaptype.Enum{snaptype.BlockRoot.Enum(), snaptype.StateRoot.Enum()}
 
-func CheckCaplinState(ctx context.Context, snapshots *snapshotsync.CaplinStateSnapshots, beaconCfg *clparams.BeaconChainConfig, failFast bool, logger log.Logger) error {
-	return CheckCaplinStateWithBlocks(ctx, snapshots, nil, beaconCfg, nil, nil, failFast, logger)
-}
-
 func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.CaplinStateSnapshots, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, failFast bool, logger log.Logger) error {
 	if snapshots == nil {
 		return fmt.Errorf("state snapshot integrity: caplin state snapshots are unavailable")
@@ -272,9 +268,6 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 				return source, word, err
 			}
 			checkRoot := func(source *snapshotsync.DirtySegment, slot uint64, kind string, want, got common.Hash) error {
-				if want == got {
-					return nil
-				}
 				return fmt.Errorf("CaplinState: %s slot %d: expected %s %s, got %s", source.FileName(), slot, kind, want.Hex(), got.Hex())
 			}
 			onWord := func(slot uint64, header *cltypes.SignedBeaconBlockHeader, blockRoot common.Hash, predecessor caplinPredecessor) error {

@@ -2156,7 +2156,7 @@ func reviewStateCheck(t *testing.T, dirs datadir.Dirs, cfg *clparams.BeaconChain
 	snaps := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: cfg.ConfigName}, dirs, types, log.New())
 	defer snaps.Close()
 	require.NoError(t, snaps.OpenFolder())
-	return integrity.CheckCaplinState(t.Context(), snaps, cfg, true, log.New())
+	return integrity.CheckCaplinStateWithBlocks(t.Context(), snaps, nil, cfg, nil, nil, true, log.New())
 }
 
 func reviewRoot(uint64) ([]byte, []byte, error)  { return nil, make([]byte, 32), nil }
