@@ -800,13 +800,13 @@ func TestReadHistoricalState_GloasQueuesMissingDumpAfterFork(t *testing.T) {
 // minimal data needed for ReadHistoricalState() to succeed at a GLOAS-version
 // slot, then verifies that all 9 GLOAS fields are correctly reconstructed.
 func TestReadHistoricalState_GloasFieldsReconstruction(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
 	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
 	cfg.GloasForkEpoch = 0
 	slot := cfg.SlotsPerEpoch
-	fixture := seedGloasHistoricalState(t, cfg, slot)
+	fixture := seedGloasHistoricalState(t, &cfg, slot)
 
 	expectedLatestBlockHash := fixture.expectedLatestBlockHash
 	expectedNextWithdrawalBuilderIndex := fixture.expectedNextWithdrawalBuilderIndex

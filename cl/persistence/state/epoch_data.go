@@ -18,7 +18,6 @@ package state_accessors
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -84,43 +83,20 @@ func (m *EpochData) Serialize(w io.Writer) error {
 // Deserialize deserializes the state from a byte slice with zstd compression.
 func (m *EpochData) Deserialize(r io.Reader) error {
 	m.JustificationBits = &cltypes.JustificationBits{}
-	if !caplinStateRowVersionSupported(m.Version) {
-		return fmt.Errorf("unsupported state version %d", m.Version)
-	}
-	if m.Version >= clparams.FuluVersion {
-		if m.BeaconConfig == nil {
-			return fmt.Errorf("beacon chain config is missing for version %s", m.Version)
-		}
-		m.ProposerLookahead = solid.NewUint64VectorSSZ(int((1 + m.BeaconConfig.MinSeedLookahead) * m.BeaconConfig.SlotsPerEpoch))
-	}
-	expectedSize, err := m.encodingSize()
-	if err != nil {
-		return err
-	}
 
-	var lenB [8]byte
-	if _, err := io.ReadFull(r, lenB[:]); err != nil {
+	lenB := make([]byte, 8)
+	if _, err := io.ReadFull(r, lenB); err != nil {
 		return err
 	}
-	if declaredSize := binary.LittleEndian.Uint64(lenB[:]); declaredSize != expectedSize {
-		return fmt.Errorf("declared payload length %d, expected %d", declaredSize, expectedSize)
-	}
-	buf := make([]byte, expectedSize)
+	len := binary.LittleEndian.Uint64(lenB)
+	buf := make([]byte, len)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
 	}
-	if err := requireNoTrailingBytes(r); err != nil {
-		return err
+	if m.Version >= clparams.FuluVersion {
+		m.ProposerLookahead = solid.NewUint64VectorSSZ(int((1 + m.BeaconConfig.MinSeedLookahead) * m.BeaconConfig.SlotsPerEpoch))
 	}
 	return ssz2.UnmarshalSSZ(buf, 0, m.getSchema()...)
-}
-
-func (m *EpochData) encodingSize() (uint64, error) {
-	buf, err := ssz2.MarshalSSZ(nil, m.getSchema()...)
-	if err != nil {
-		return 0, err
-	}
-	return uint64(len(buf)), nil
 }
 
 func (m *EpochData) getSchema() []any {

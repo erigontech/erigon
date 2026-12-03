@@ -88,7 +88,7 @@ func TestEpochDataFromBeaconStateTotalActiveBalance(t *testing.T) {
 	require.Equal(t, want, got.TotalActiveBalance)
 }
 
-func TestEpochDataDeserializeRejectsMalformedFrames(t *testing.T) {
+func TestValidateEpochDataWordRejectsMalformedFrames(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MinSeedLookahead = 1
 	cfg.SlotsPerEpoch = 4
@@ -107,22 +107,22 @@ func TestEpochDataDeserializeRejectsMalformedFrames(t *testing.T) {
 	t.Run("declared length", func(t *testing.T) {
 		raw := encode(t)
 		binary.LittleEndian.PutUint64(raw[:8], uint64(len(raw)))
-		require.Error(t, (&EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}).Deserialize(bytes.NewReader(raw)))
+		require.Error(t, ValidateEpochDataWord(raw, clparams.FuluVersion, &cfg))
 	})
 	t.Run("truncated payload", func(t *testing.T) {
 		raw := encode(t)
 		raw = raw[:len(raw)-1]
-		require.Error(t, (&EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}).Deserialize(bytes.NewReader(raw)))
+		require.Error(t, ValidateEpochDataWord(raw, clparams.FuluVersion, &cfg))
 	})
 	t.Run("trailing bytes", func(t *testing.T) {
 		raw := append(encode(t), 0)
-		require.Error(t, (&EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}).Deserialize(bytes.NewReader(raw)))
+		require.Error(t, ValidateEpochDataWord(raw, clparams.FuluVersion, &cfg))
 	})
 	t.Run("missing config", func(t *testing.T) {
-		require.Error(t, (&EpochData{Version: clparams.FuluVersion}).Deserialize(bytes.NewReader(encode(t))))
+		require.Error(t, ValidateEpochDataWord(encode(t), clparams.FuluVersion, nil))
 	})
 	t.Run("unsupported version", func(t *testing.T) {
-		require.Error(t, (&EpochData{Version: clparams.HezeVersion + 1}).Deserialize(bytes.NewReader(encode(t))))
+		require.Error(t, ValidateEpochDataWord(encode(t), clparams.HezeVersion+1, &cfg))
 	})
 }
 
@@ -139,8 +139,23 @@ func TestEpochDataDeserializeAcceptsFuluLookahead(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	require.NoError(t, want.Serialize(&buf))
+	require.NoError(t, ValidateEpochDataWord(buf.Bytes(), want.Version, &cfg))
 
 	got := &EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}
 	require.NoError(t, got.Deserialize(&buf))
 	require.Equal(t, want, got)
+}
+
+func TestEpochDataDeserializeReadsConsecutiveFrames(t *testing.T) {
+	var frames bytes.Buffer
+	for _, balance := range []uint64{100, 200} {
+		row := EpochData{Version: clparams.ElectraVersion, JustificationBits: &cltypes.JustificationBits{}, TotalActiveBalance: balance}
+		require.NoError(t, row.Serialize(&frames))
+	}
+	for _, balance := range []uint64{100, 200} {
+		row := EpochData{Version: clparams.ElectraVersion}
+		require.NoError(t, row.Deserialize(&frames))
+		require.Equal(t, balance, row.TotalActiveBalance)
+	}
+	require.Zero(t, frames.Len())
 }
