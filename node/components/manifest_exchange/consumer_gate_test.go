@@ -105,5 +105,6 @@ func TestTrustConfigForTheDevRoot(t *testing.T) {
 	require.NotNil(t, cfg.Verifier)
 	require.NotNil(t, cfg.Ratchet)
 	require.Equal(t, snapshotauth.CommandAdvertise, cfg.RequiredCommand)
+	require.Equal(t, snapshotauth.CommandActivateSnapshot, cfg.ServeCommand)
 	require.EqualValues(t, 7, cfg.CutBlock)
 }

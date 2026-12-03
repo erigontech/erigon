@@ -860,3 +860,57 @@ func TestTrustGate_AttestationByAnotherIdentityIsRejected(t *testing.T) {
 	require.Equal(t, 0, te.receivedCount(),
 		"only the publisher's own word counts for its own bytes")
 }
+
+func recordIssuers(te *trustEnv) func() [][]byte {
+	var (
+		mu      sync.Mutex
+		issuers [][]byte
+	)
+	te.p.SetCanonicalValidator(func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
+		mu.Lock()
+		issuers = append(issuers, issuer)
+		mu.Unlock()
+		return adv
+	})
+	return func() [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][]byte(nil), issuers...)
+	}
+}
+
+func serving(c *TrustConfig, _ *trustHarness) { c.ServeCommand = snapshotauth.CommandActivateSnapshot }
+
+// A supplier holds copies. Its manifest says what it can serve, and must not
+// count as a witness to what is canonical, or a fleet of caches could carry
+// a quorum.
+func TestTrustGate_ASupplierIsAdmittedWithoutAVote(t *testing.T) {
+	te := newTrustEnv(t, serving)
+	issuers := recordIssuers(te)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "supplier", te.harness.bundleFor(t, peer, snapshotauth.CommandActivateSnapshot))
+
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "a supplier's manifest is used")
+	require.Equal(t, [][]byte{nil}, issuers(), "and it votes under no identity")
+}
+
+func TestTrustGate_AnAdvertiserStillVotesWhenSuppliersAreAdmitted(t *testing.T) {
+	te := newTrustEnv(t, serving)
+	issuers := recordIssuers(te)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "voter", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "an advertiser's manifest is used")
+	require.Equal(t, [][]byte{[]byte(peer.genesis.DID)}, issuers())
+}
+
+func TestTrustGate_AGrantCoveringNeitherIsRejectedWhenSuppliersAreAdmitted(t *testing.T) {
+	te := newTrustEnv(t, serving)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "mapper", te.harness.bundleFor(t, peer, "/activate/map"))
+
+	te.settled(t, te.connect(t, peer, v2Hash))
+	require.Equal(t, 0, te.receivedCount())
+}

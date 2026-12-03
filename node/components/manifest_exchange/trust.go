@@ -58,6 +58,11 @@ type TrustConfig struct {
 	// rejects every peer; callers always populate this.
 	RequiredCommand string
 
+	// ServeCommand, when set, admits a peer whose chain confers it but not
+	// RequiredCommand: its manifest is used for what it can serve and never
+	// counted as a vote.
+	ServeCommand string
+
 	// Revocations holds the revocations this node has accepted. A chain
 	// whose link has been revoked by its own issuer is refused even though
 	// it still verifies. Nil means nothing has been revoked.

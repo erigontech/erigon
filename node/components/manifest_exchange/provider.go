@@ -810,6 +810,13 @@ func (p *Provider) gateOnBundle(
 
 	accepted, err := snapshotauth.AcceptBundle(bundle.Delegations, cfg.Verifier.RootDIDs(),
 		audience, cfg.RequiredCommand, now, resolve, cfg.Revocations)
+	votes := err == nil
+	if err != nil && cfg.ServeCommand != "" {
+		if served, serveErr := snapshotauth.AcceptBundle(bundle.Delegations, cfg.Verifier.RootDIDs(),
+			audience, cfg.ServeCommand, now, resolve, cfg.Revocations); serveErr == nil {
+			accepted, err = served, nil
+		}
+	}
 	if err != nil {
 		return reject("proof bundle verification", err)
 	}
@@ -818,7 +825,10 @@ func (p *Provider) gateOnBundle(
 		return reject("fork point", err)
 	}
 
-	identity := []byte(accepted.Voter)
+	var identity []byte
+	if votes {
+		identity = []byte(accepted.Voter)
+	}
 	state.markVerified(peerID, chainExpiry(accepted.Chain), identity)
 	logger.Debug("[manifest_exchange] trust gate: peer trusted",
 		"peer", peerID, "root", accepted.Root, "voter", accepted.Voter)
