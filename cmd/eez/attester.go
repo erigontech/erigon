@@ -105,6 +105,7 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	config.Register()
 	if err := l2.ApplyGenesis(genesis.Config, genesis.GasLimit); err != nil {
 		return nil, err
 	}

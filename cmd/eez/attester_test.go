@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -98,6 +99,33 @@ func TestAttesterConfig(t *testing.T) {
 	require.ErrorContains(t, got, "--vkey must be 32 bytes")
 	run(attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"))
 	require.NoError(t, got, "the key is checked against the address when the service starts")
+}
+
+// TestAttesterConfigReadsL2Section starts from a genesis whose config already
+// has an l2 section, with a field no attester flag sets.
+func TestAttesterConfigReadsL2Section(t *testing.T) {
+	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
+	path := args[slices.Index(args, "--chain")+1]
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var genesis map[string]any
+	require.NoError(t, json.Unmarshal(raw, &genesis))
+	genesis["config"].(map[string]any)["l2"] = &config.L2Config{
+		RollupID: 1, L1ChainID: 7331, Registry: common.HexToAddress("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
+		RegistryDeployBlock: 7, BlockInterval: 2, L1BlockTime: 12, BlockGasLimit: 30_000_000,
+	}
+	raw, err = json.Marshal(genesis)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
+
+	require.NoError(t, attesterApp(func(_ context.Context, cmd *cli.Command) error {
+		cfg, err := attesterConfig(cmd)
+		if err != nil {
+			return err
+		}
+		require.Equal(t, uint64(7), cfg.Chain.L2.(*config.L2Config).RegistryDeployBlock)
+		return nil
+	}).Run(t.Context(), args))
 }
 
 // TestAttesterServes runs the command: it serves ProveStream, refuses a key
