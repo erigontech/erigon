@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -310,10 +311,10 @@ func TestCheckCaplinBlobSidecarsRejectsBlobSnapshotHiddenPastGapBelowArchiveSlot
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
 	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 2*limit+limit/2, true, nil, log.New())
-	require.ErrorContains(t, err, "blob snapshot segment 20000-30000 is not visible")
+	require.ErrorContains(t, err, snaptype.BlobSidecars.FileName(version.ZeroVersion, 2*limit, 3*limit)+" is not visible")
 }
 
-func TestCheckCaplinBlobSidecarsRejectsHiddenBlobSegmentInsideVisibleRange(t *testing.T) {
+func TestCheckCaplinBlobSidecarsAcceptsCoveredMergeInput(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 
 	dirs := datadir.New(t.TempDir())
@@ -326,8 +327,111 @@ func TestCheckCaplinBlobSidecarsRejectsHiddenBlobSegmentInsideVisibleRange(t *te
 	cfg.DenebForkEpoch = 0
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
+	mergeInput := snaptype.BlobSidecars.FileName(version.ZeroVersion, 0, limit)
+	covered := newRecordingLogger(t, "[integrity] blob snapshot segment covered by a visible segment")
+	require.NoError(t, CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, covered.logger))
+	require.Contains(t, covered.logged(), mergeInput)
+}
+
+func TestCheckCaplinBlobSidecarsRejectsMalformedBlobSnapshotIndex(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, limit, func(uint64) []byte { return nil })
+	malformed := "corrupt-000000-010000-" + snaptype.CaplinIndexes.BlobSidecarSlot.Name + ".idx"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, malformed), nil, 0o644))
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
 	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New())
-	require.ErrorContains(t, err, snaptype.BlobSidecars.FileName(version.ZeroVersion, 0, limit))
+	require.ErrorContains(t, err, malformed)
+	require.ErrorContains(t, err, "invalid index filename")
+}
+
+func TestCheckCaplinBlobSidecarsIgnoresUnrelatedSnapshotFiles(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, limit, func(uint64) []byte { return nil })
+	for _, name := range []string{
+		"v1.1-000000-010000-unknownindex.idx",
+		"notes-blobsidecars.txt",
+		"v1.1-000000-010000-unknownindex.seg",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o644))
+	}
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+	require.NoError(t, CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New()))
+}
+
+func TestCheckCaplinSnapshotSegmentReportsBothDiagnosticsInCollectingMode(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegmentWithExtraWord(t, dirs, snaptype.BlobSidecars, 0, limit)
+
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+	var segment *snapshotsync.DirtySegment
+	snapshots.WalkDirtySegments(snaptype.BlobSidecars.Enum(), func(candidate *snapshotsync.DirtySegment) bool {
+		segment = candidate
+		return false
+	})
+	require.NotNil(t, segment)
+
+	err := checkCaplinSnapshotSegment(t.Context(), "blob", segment, false)
+	require.ErrorContains(t, err, "expected 10000 words, got 10001")
+	require.ErrorContains(t, err, "expected 10000 index keys, got 10001")
+}
+
+func TestCheckCaplinBlobSidecarsAcceptsSupersededBlobSnapshotIndex(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, limit, func(uint64) []byte { return nil })
+	superseded := snaptype.IdxFileName(version.V1_0, 0, limit, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, superseded), nil, 0o644))
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+	supersededLogger := newRecordingLogger(t, "[integrity] blob snapshot index file is superseded by the segment index")
+	require.NoError(t, CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, supersededLogger.logger))
+	require.Contains(t, supersededLogger.logged(), superseded)
+}
+
+func TestCheckCaplinBlobSidecarsRejectsIndexNameAsSegmentFile(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, limit, func(uint64) []byte { return nil })
+	misnamed := "v1.1-000000-010000-" + snaptype.CaplinIndexes.BlobSidecarSlot.Name + ".seg"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, misnamed), nil, 0o644))
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New())
+	require.ErrorContains(t, err, misnamed)
+	require.ErrorContains(t, err, "invalid segment filename")
 }
 
 func TestCheckCaplinBlobSidecarsRejectsMissingBlobSnapshotIndex(t *testing.T) {
@@ -342,7 +446,7 @@ func TestCheckCaplinBlobSidecarsRejectsMissingBlobSnapshotIndex(t *testing.T) {
 	cfg.DenebForkEpoch = 0
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New())
-	require.ErrorContains(t, err, "blob snapshot segment 0-10000: index is missing")
+	require.ErrorContains(t, err, snaptype.BlobSidecars.FileName(version.ZeroVersion, 0, limit)+": index is missing")
 }
 
 func TestCheckCaplinBlobSidecarsRejectsMissingBeaconSnapshotIndexAfterDeneb(t *testing.T) {
@@ -356,7 +460,7 @@ func TestCheckCaplinBlobSidecarsRejectsMissingBeaconSnapshotIndexAfterDeneb(t *t
 	cfg.DenebForkEpoch = 0
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New())
-	require.ErrorContains(t, err, "beacon snapshot segment 0-10000: index is missing")
+	require.ErrorContains(t, err, snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, limit)+": index is missing")
 }
 
 func TestCheckCaplinBlobSidecarsIgnoresMissingPreDenebBeaconIndex(t *testing.T) {
@@ -566,6 +670,25 @@ func denebBlobIntegrityConfig() clparams.BeaconChainConfig {
 	cfg.GloasForkEpoch = math.MaxUint64
 	return cfg
 }
+
+type recordingLogger struct {
+	matched []string
+	logger  log.Logger
+}
+
+func newRecordingLogger(t *testing.T, msg string) *recordingLogger {
+	t.Helper()
+	r := &recordingLogger{logger: log.New()}
+	r.logger.SetHandler(log.FilterHandler(func(record *log.Record) bool {
+		if record.Msg == msg {
+			r.matched = append(r.matched, fmt.Sprint(record.Ctx...))
+		}
+		return false
+	}, log.DiscardHandler()))
+	return r
+}
+
+func (r *recordingLogger) logged() string { return strings.Join(r.matched, ",") }
 
 func checkCaplinBlobIntegrityFixture(t *testing.T, cfg *clparams.BeaconChainConfig, slot uint64, block *cltypes.SignedBeaconBlock, sidecars []*cltypes.BlobSidecar, canonicalRoot common.Hash, encodedBlock []byte) error {
 	t.Helper()

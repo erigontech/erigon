@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -56,6 +57,22 @@ func caplinIntegrityReporter(name string, logger log.Logger, failFast bool, firs
 	}
 }
 
+// caplinFileSuffixes lists the names a type registers at ext: the segment name for .seg,
+// the index names for .idx.
+func caplinFileSuffixes(segmentType snaptype.Enum, ext string) []string {
+	names := []string{segmentType.Type().Name()}
+	if strings.EqualFold(ext, ".idx") {
+		names = names[:0]
+		for _, index := range segmentType.Type().Indexes() {
+			names = append(names, index.Name)
+		}
+	}
+	for i := range names {
+		names[i] = strings.ToLower("-" + names[i] + ext)
+	}
+	return names
+}
+
 func caplinSnapshotFiles(dir string, segmentType snaptype.Enum, ext string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -64,8 +81,8 @@ func caplinSnapshotFiles(dir string, segmentType snaptype.Enum, ext string) ([]s
 		}
 		return nil, err
 	}
+	suffixes := caplinFileSuffixes(segmentType, ext)
 	paths := make([]string, 0)
-	suffix := strings.ToLower("-" + segmentType.String() + ext)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -76,7 +93,9 @@ func caplinSnapshotFiles(dir string, segmentType snaptype.Enum, ext string) ([]s
 			if info.Type.Enum() != segmentType || !strings.EqualFold(info.Ext, ext) {
 				continue
 			}
-		} else if !strings.HasSuffix(strings.ToLower(name), suffix) {
+		} else if lower := strings.ToLower(name); !slices.ContainsFunc(suffixes, func(suffix string) bool {
+			return strings.HasSuffix(lower, suffix)
+		}) {
 			continue
 		}
 		paths = append(paths, filepath.Join(dir, name))
@@ -84,47 +103,32 @@ func caplinSnapshotFiles(dir string, segmentType snaptype.Enum, ext string) ([]s
 	return paths, nil
 }
 
-func checkCaplinSnapshotSegmentTo(ctx context.Context, name string, segment *snapshotsync.DirtySegment, wordCheck func(uint64, []byte) error, end uint64, failFast bool) (err error) {
+func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snapshotsync.DirtySegment, failFast bool) (err error) {
 	from, to := segment.GetRange()
 	var segmentErr, indexErr error
-	recordSegmentErr := func(err error) error {
-		if segmentErr == nil {
-			segmentErr = err
+	record := func(target *error, next error) error {
+		if *target == nil {
+			*target = next
 		}
 		if failFast {
-			return err
-		}
-		return nil
-	}
-	recordIndexErr := func(err error) error {
-		if indexErr == nil {
-			indexErr = err
-		}
-		if failFast {
-			return err
+			return next
 		}
 		return nil
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil && segmentErr == nil {
-			segmentErr = fmt.Errorf("%s snapshot segment %d-%d: corrupt index/segment traversal: %v", name, from, to, recovered)
+			segmentErr = fmt.Errorf("%s snapshot segment %s: corrupt index/segment traversal: %v", name, segment.FileName(), recovered)
 		}
 		if segmentErr != nil || indexErr != nil {
 			err = errors.Join(segmentErr, indexErr)
 		}
 	}()
 	if to <= from {
-		return recordSegmentErr(fmt.Errorf("%s snapshot segment %d-%d: invalid range", name, from, to))
+		return record(&segmentErr, fmt.Errorf("%s snapshot segment %s: invalid range %d-%d", name, segment.FileName(), from, to))
 	}
-	expected := end - from
-	if count := uint64(segment.Count()); (end == to && count != expected) || (end < to && count < expected) {
-		var countErr error
-		if end == to {
-			countErr = fmt.Errorf("%s snapshot segment %d-%d: expected %d words, got %d", name, from, to, expected, count)
-		} else {
-			countErr = fmt.Errorf("%s snapshot segment %d-%d: expected at least %d words, got %d", name, from, to, expected, count)
-		}
-		if err := recordSegmentErr(countErr); err != nil {
+	expected := to - from
+	if count := uint64(segment.Count()); count != expected {
+		if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: expected %d words, got %d", name, segment.FileName(), expected, count)); err != nil {
 			return err
 		}
 	}
@@ -132,26 +136,20 @@ func checkCaplinSnapshotSegmentTo(ctx context.Context, name string, segment *sna
 	checkOffsets := index != nil
 	indexFileName := "<missing>"
 	if index == nil {
-		if err := recordIndexErr(fmt.Errorf("%s snapshot segment %d-%d: index is missing", name, from, to)); err != nil {
+		if err := record(&indexErr, fmt.Errorf("%s snapshot segment %s: index is missing", name, segment.FileName())); err != nil {
 			return err
 		}
 	} else {
 		indexFileName = filepath.Base(index.FilePath())
-		if keyCount := index.KeyCount(); (end == to && keyCount != expected) || (end < to && keyCount < expected) {
+		if keyCount := index.KeyCount(); keyCount != expected {
 			checkOffsets = false
-			var keyErr error
-			if end == to {
-				keyErr = fmt.Errorf("%s snapshot segment %d-%d: expected %d index keys, got %d in %s", name, from, to, expected, keyCount, indexFileName)
-			} else {
-				keyErr = fmt.Errorf("%s snapshot segment %d-%d: expected at least %d index keys, got %d in %s", name, from, to, expected, keyCount, indexFileName)
-			}
-			if err := recordIndexErr(keyErr); err != nil {
+			if err := record(&indexErr, fmt.Errorf("%s snapshot segment %s: expected %d index keys, got %d in %s", name, segment.FileName(), expected, keyCount, indexFileName)); err != nil {
 				return err
 			}
 		}
 		if base := index.BaseDataID(); base != from {
 			checkOffsets = false
-			if err := recordIndexErr(fmt.Errorf("%s snapshot segment %d-%d: expected index base %d, got %d in %s", name, from, to, from, base, indexFileName)); err != nil {
+			if err := record(&indexErr, fmt.Errorf("%s snapshot segment %s: expected index base %d, got %d in %s", name, segment.FileName(), from, base, indexFileName)); err != nil {
 				return err
 			}
 		}
@@ -162,9 +160,7 @@ func checkCaplinSnapshotSegmentTo(ctx context.Context, name string, segment *sna
 	getter := segment.MakeGetter()
 	getterSize := uint64(getter.DataLen())
 	var wordOffset uint64
-	var word []byte
-	checkWords := wordCheck != nil
-	for ordinal := uint64(0); ordinal < end-from; ordinal++ {
+	for ordinal := range expected {
 		if segmentErr != nil && indexErr != nil {
 			break
 		}
@@ -172,41 +168,30 @@ func checkCaplinSnapshotSegmentTo(ctx context.Context, name string, segment *sna
 			return ctxErr
 		}
 		if checkOffsets {
-			indexedOffset := index.OrdinalLookup(ordinal)
-			if indexedOffset != wordOffset {
-				if err := recordIndexErr(fmt.Errorf("%s snapshot segment %d-%d: index ordinal %d points to offset %d, word starts at %d in %s", name, from, to, ordinal, indexedOffset, wordOffset, indexFileName)); err != nil {
+			if indexedOffset := index.OrdinalLookup(ordinal); indexedOffset != wordOffset {
+				if err := record(&indexErr, fmt.Errorf("%s snapshot segment %s: index ordinal %d points to offset %d, word starts at %d in %s", name, segment.FileName(), ordinal, indexedOffset, wordOffset, indexFileName)); err != nil {
 					return err
 				}
 				checkOffsets = false
 			}
 		}
 		if !getter.HasNext() {
-			if err := recordSegmentErr(fmt.Errorf("%s snapshot segment %d-%d: word %d is missing", name, from, to, ordinal)); err != nil {
+			if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d is missing", name, segment.FileName(), ordinal)); err != nil {
 				return err
 			}
 			break
 		}
 		nextOffset, _ := getter.Skip()
 		if nextOffset > getterSize {
-			if err := recordSegmentErr(fmt.Errorf("%s snapshot segment %d-%d: word %d ends at offset %d beyond data size %d", name, from, to, ordinal, nextOffset, getterSize)); err != nil {
+			if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d ends at offset %d beyond data size %d", name, segment.FileName(), ordinal, nextOffset, getterSize)); err != nil {
 				return err
 			}
 			break
 		}
-		if checkWords {
-			getter.Reset(wordOffset)
-			word, _ = getter.Next(word[:0])
-			if wordCheckErr := wordCheck(ordinal, word); wordCheckErr != nil {
-				if err := recordSegmentErr(wordCheckErr); err != nil {
-					return err
-				}
-				checkWords = false
-			}
-		}
 		wordOffset = nextOffset
 	}
-	if segmentErr == nil && end == to && wordOffset != getterSize {
-		if err := recordSegmentErr(fmt.Errorf("%s snapshot segment %d-%d: final word ends at offset %d, data size is %d", name, from, to, wordOffset, getterSize)); err != nil {
+	if segmentErr == nil && wordOffset != getterSize {
+		if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: final word ends at offset %d, data size is %d", name, segment.FileName(), wordOffset, getterSize)); err != nil {
 			return err
 		}
 	}
@@ -229,7 +214,7 @@ func checkCaplinSnapshotFiles(snapshots caplinSnapshotWalker, dir string, segmen
 		fileName := filepath.Base(path)
 		info, _, ok := snaptype.ParseFileName(dir, fileName)
 		var fileErr error
-		if !ok || info.Type == nil || info.Type.Enum() != segmentType {
+		if !ok || info.Type == nil || info.Type.Enum() != segmentType || !strings.EqualFold(info.TypeString, info.Type.Name()) {
 			fileErr = fmt.Errorf("%s snapshot file %s: invalid segment filename", name, fileName)
 		} else if _, ok := open[fileName]; !ok {
 			fileErr = fmt.Errorf("%s snapshot file %s is not an open segment", name, fileName)
@@ -241,7 +226,11 @@ func checkCaplinSnapshotFiles(snapshots caplinSnapshotWalker, dir string, segmen
 	return nil
 }
 
-func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segmentType snaptype.Enum, name string, lowestIndexedSlot uint64, report func(error) error) error {
+func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segmentType snaptype.Enum, name string, lowestIndexedSlot uint64, report func(error) error, logger log.Logger) error {
+	registered := make(map[string]snaptype.Index)
+	for _, index := range segmentType.Type().Indexes() {
+		registered[index.Name] = index
+	}
 	var stopErr error
 	usedIndexes := make(map[string]struct{})
 	openByRange := make(map[[2]uint64]string)
@@ -258,7 +247,7 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 		if segment.IsIndexed() || to <= lowestIndexedSlot {
 			return true
 		}
-		err := fmt.Errorf("%s snapshot segment %d-%d: index is missing (%s)", name, from, to, segment.FileName())
+		err := fmt.Errorf("%s snapshot segment %s: index is missing", name, segment.FileName())
 		if reportErr := report(err); reportErr != nil {
 			stopErr = reportErr
 			return false
@@ -275,10 +264,12 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 	for _, path := range paths {
 		fileName := filepath.Base(path)
 		info, _, ok := snaptype.ParseFileName(dir, fileName)
+		index, registeredIndex := registered[info.TypeString]
 		_, used := usedIndexes[filepath.Clean(path)]
+		owner := openByRange[[2]uint64{info.From, info.To}]
 		var err error
 		switch {
-		case !ok || info.Type == nil || info.Type.Enum() != segmentType:
+		case !ok || info.Type == nil || info.Type.Enum() != segmentType || !registeredIndex:
 			err = fmt.Errorf("%s snapshot index file %s: invalid index filename", name, fileName)
 		case info.To <= info.From:
 			kind := "empty"
@@ -288,14 +279,15 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 			err = fmt.Errorf("%s snapshot index file %s: %s index range %d-%d", name, fileName, kind, info.From, info.To)
 		case info.To <= lowestIndexedSlot:
 			continue
-		case !segmentType.Type().Indexes()[0].Version.Supports(info.Version):
+		case !index.Version.Supports(info.Version):
 			err = fmt.Errorf("%s snapshot index file %s: unsupported index version %s", name, fileName, info.Version)
 		case used:
 			continue
-		case openByRange[[2]uint64{info.From, info.To}] == "":
-			err = fmt.Errorf("%s snapshot index file %s is not used by an open segment", name, fileName)
+		case owner != "":
+			logger.Warn("[integrity] "+name+" snapshot index file is superseded by the segment index", "file", fileName, "segment", owner)
+			continue
 		default:
-			err = fmt.Errorf("%s snapshot index file %s is not used by segment %s", name, fileName, openByRange[[2]uint64{info.From, info.To}])
+			err = fmt.Errorf("%s snapshot index file %s is not used by an open segment", name, fileName)
 		}
 		if reportErr := report(err); reportErr != nil {
 			return reportErr
@@ -304,9 +296,9 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 	return nil
 }
 
-func checkCaplinSnapshotsVisible(snapshots caplinSnapshotWalker, visible snapshotsync.VisibleSegments, segmentType snaptype.Enum, name string) []error {
+func checkCaplinSnapshotsVisible(snapshots caplinSnapshotWalker, visible snapshotsync.VisibleSegments, segmentType snaptype.Enum, name string, logger log.Logger) []error {
 	visibleFrom, visibleTo, _ := caplinVisibleRange(visible)
-	var errors []error
+	var errs []error
 	snapshots.WalkDirtySegments(segmentType, func(segment *snapshotsync.DirtySegment) bool {
 		if segment.Decompressor == nil {
 			return true
@@ -318,18 +310,14 @@ func checkCaplinSnapshotsVisible(snapshots caplinSnapshotWalker, visible snapsho
 		}
 		from, to := segment.GetRange()
 		for _, visibleSegment := range visible {
-			visibleFromSegment, visibleToSegment := visibleSegment.Src().GetRange()
-			if visibleFromSegment <= from && to <= visibleToSegment {
-				errors = append(errors, fmt.Errorf("%s snapshot segment %s is hidden by visible %s snapshot segment %s covering %d-%d", name, segment.FileName(), name, visibleSegment.Src().FileName(), from, to))
+			coveredFrom, coveredTo := visibleSegment.Src().GetRange()
+			if coveredFrom <= from && to <= coveredTo {
+				logger.Warn("[integrity] "+name+" snapshot segment covered by a visible segment", "file", segment.FileName(), "covered_by", visibleSegment.Src().FileName())
 				return true
 			}
 		}
-		if name == "beacon" || name == "blob" {
-			errors = append(errors, fmt.Errorf("%s snapshot segment %d-%d is not visible; visible %s snapshots cover %d-%d", name, from, to, name, visibleFrom, visibleTo))
-		} else {
-			errors = append(errors, fmt.Errorf("%s snapshot segment %s is not visible; visible %s snapshots cover %d-%d", name, segment.FileName(), name, visibleFrom, visibleTo))
-		}
+		errs = append(errs, fmt.Errorf("%s snapshot segment %s is not visible; visible %s snapshots cover %d-%d", name, segment.FileName(), name, visibleFrom, visibleTo))
 		return true
 	})
-	return errors
+	return errs
 }
