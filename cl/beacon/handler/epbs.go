@@ -60,8 +60,12 @@ const (
 	executionPayloadEnvelopeRebuildTimeout = 5 * time.Second
 )
 
-func maxSignedExecutionPayloadBidSSZSize() int64 {
-	emptyBidSize := (&cltypes.SignedExecutionPayloadBid{Message: &cltypes.ExecutionPayloadBid{}}).EncodingSizeSSZ()
+func maxSignedExecutionPayloadBidSSZSize(version clparams.StateVersion) int64 {
+	emptyBid := &cltypes.ExecutionPayloadBid{}
+	if version >= clparams.HezeVersion {
+		emptyBid.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
+	}
+	emptyBidSize := (&cltypes.SignedExecutionPayloadBid{Message: emptyBid}).EncodingSizeSSZ()
 	return int64(emptyBidSize + cltypes.MaxBlobsCommittmentsPerBlock*length.Bytes48)
 }
 
@@ -1705,9 +1709,15 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBidLegacy(w http.ResponseWri
 }
 
 func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r *http.Request, canonical bool) {
-	if canonical && r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
-		return
+	header := r.Header.Get("Eth-Consensus-Version")
+	version := clparams.GloasVersion
+	if header != "" || canonical {
+		var err error
+		version, err = clparams.StringToClVersion(header)
+		if err != nil || version < clparams.GloasVersion {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("an Eth-Consensus-Version header of Gloas or later is required")).WriteTo(w)
+			return
+		}
 	}
 	req := new(cltypes.SignedExecutionPayloadBid)
 	contentType, err := requestContentType(r)
@@ -1727,12 +1737,21 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			return
 		}
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedExecutionPayloadBidSSZSize()))
+		limit := maxSignedExecutionPayloadBidSSZSize(version)
+		if header == "" {
+			limit = maxSignedExecutionPayloadBidSSZSize(clparams.HezeVersion)
+		}
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
-		if err := req.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+		if header == "" {
+			err = decodeExecutionPayloadBidSSZWithoutVersion(req, octets)
+		} else {
+			err = req.DecodeSSZStrict(octets, int(version))
+		}
+		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1743,6 +1762,20 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 	}
 	if req.Message == nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("missing message in signed execution payload bid")).WriteTo(w)
+		return
+	}
+	bidEpoch := req.Message.Slot / a.beaconChainCfg.SlotsPerEpoch
+	bidVersion := a.beaconChainCfg.GetCurrentStateVersion(bidEpoch)
+	if bidVersion < clparams.GloasVersion {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("execution payload bids are not available before Gloas")).WriteTo(w)
+		return
+	}
+	if header != "" && version != bidVersion {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("Eth-Consensus-Version %s does not match the fork %s of the bid slot", header, bidVersion)).WriteTo(w)
+		return
+	}
+	if err := req.Message.ValidateInclusionListBits(bidVersion); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 
@@ -1761,7 +1794,11 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameExecutionPayloadBid, encodedSSZ); err != nil {
+		forkDigest, err := a.ethClock.ComputeForkDigest(bidEpoch)
+		if err == nil {
+			err = a.gossipManager.PublishToForkDigest(r.Context(), forkDigest, gossip.TopicNameExecutionPayloadBid, encodedSSZ)
+		}
+		if err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish execution payload bid to gossip", "err", err)
 		}
 	}
@@ -1937,7 +1974,22 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound,
 			errors.New("pending execution payload bid capacity is unavailable"))
 	}
-	return newBeaconResponse(storedBid).WithVersion(clparams.GloasVersion), nil
+	return newBeaconResponse(storedBid).WithVersion(baseState.Version()), nil
+}
+
+// decodeExecutionPayloadBidSSZWithoutVersion tries the Gloas layout, then the Heze layout.
+func decodeExecutionPayloadBidSSZWithoutVersion(bid *cltypes.SignedExecutionPayloadBid, octets []byte) error {
+	var firstErr error
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
+		err := bid.DecodeSSZStrict(octets, int(version))
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func executionPayloadValueGwei(value *big.Int) (uint64, error) {

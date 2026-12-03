@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
@@ -110,6 +111,78 @@ func TestUpgradeToGloasStateRootMatchesDecodedState(t *testing.T) {
 	expected, err := fresh.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, expected, actual)
+}
+
+func gloasStateForHezeUpgrade(t *testing.T, cfg *clparams.BeaconChainConfig) *CachingBeaconState {
+	t.Helper()
+	s := New(cfg)
+	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
+	require.NoError(t, s.UpgradeToAltair())
+	require.NoError(t, s.UpgradeToBellatrix())
+	require.NoError(t, s.UpgradeToCapella())
+	require.NoError(t, s.UpgradeToDeneb())
+	require.NoError(t, s.UpgradeToElectra())
+	require.NoError(t, s.UpgradeToFulu())
+	require.NoError(t, s.UpgradeToGloas())
+	return s
+}
+
+func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
+	s := gloasStateForHezeUpgrade(t, &clparams.MainnetBeaconConfig)
+	s.SetEth1Data(&cltypes.Eth1Data{DepositCount: 5, BlockHash: common.Hash{1}})
+	require.NoError(t, s.AddEth1DataVote(&cltypes.Eth1Data{DepositCount: 6}))
+	s.SetEth1DepositIndex(7)
+	s.SetDepositRequestsStartIndex(7)
+	preBid := s.GetLatestExecutionPayloadBid().Copy()
+	preVersion := s.Fork().CurrentVersion
+	_, err := s.HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, s.UpgradeToHeze())
+	require.Equal(t, clparams.HezeVersion, s.Version())
+	require.Equal(t, common.Bytes4(utils.Uint32ToBytes4(uint32(s.BeaconConfig().HezeForkVersion))), s.Fork().CurrentVersion)
+	require.Equal(t, preVersion, s.Fork().PreviousVersion)
+	require.Equal(t, Epoch(s.BeaconState), s.Fork().Epoch)
+
+	bid := s.GetLatestExecutionPayloadBid()
+	require.NotNil(t, bid.InclusionListBits)
+	require.Empty(t, bid.InclusionListBits.GetOnIndices())
+	require.Equal(t, preBid.BlockHash, bid.BlockHash)
+	require.Equal(t, preBid.ExecutionRequestsRoot, bid.ExecutionRequestsRoot)
+
+	actual, err := s.HashSSZ()
+	require.NoError(t, err)
+	encoded, err := s.EncodeSSZ(nil)
+	require.NoError(t, err)
+	fresh := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, fresh.DecodeSSZ(encoded, int(clparams.HezeVersion)))
+	expected, err := fresh.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+	require.Equal(t, fresh.Eth1Data(), s.Eth1Data())
+	require.Equal(t, fresh.Eth1DataVotes().Len(), s.Eth1DataVotes().Len())
+	require.Equal(t, fresh.Eth1DepositIndex(), s.Eth1DepositIndex())
+	require.Equal(t, fresh.GetDepositRequestsStartIndex(), s.GetDepositRequestsStartIndex())
+}
+
+func TestUpgradeToHezeIgnoresConfiguredInclusionListCommitteeSize(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InclusionListCommitteeSize = 8
+	s := gloasStateForHezeUpgrade(t, &cfg)
+
+	require.NoError(t, s.UpgradeToHeze())
+	encoded, err := s.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, New(&cfg).DecodeSSZ(encoded, int(clparams.HezeVersion)))
+}
+
+func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {
+	s := gloasStateForHezeUpgrade(t, &clparams.MainnetBeaconConfig)
+	require.Equal(t, s.BeaconConfig().UnsetDepositRequestsStartIndex, s.GetDepositRequestsStartIndex())
+	require.NotEqual(t, s.Eth1DepositIndex(), s.GetDepositRequestsStartIndex())
+
+	require.NoError(t, s.UpgradeToHeze())
+	require.Equal(t, clparams.HezeVersion, s.Version())
 }
 
 // TestUpgradeToElectraPropagatesQueueExcessActiveBalanceError pins that a
