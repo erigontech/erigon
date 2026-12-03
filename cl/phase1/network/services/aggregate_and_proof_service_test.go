@@ -845,20 +845,21 @@ func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &differentAggregate), ErrAggregatorAlreadyKnown)
 }
 
-// With the head in epoch 10, validationEpochRange admits epochs 9 through 12.
+// With the head in epoch 10, validationEpochRange admits epochs 9 through 14 under the stall signal.
 func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	seen := newSeenAggregators()
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
-	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
+
+	_, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
 
 	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 7})
 	require.True(t, ok)
 	require.Equal(t, common.Hash{1}, root)
-	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
-	require.False(t, ok)
 
-	seen.add(seenAggregateIndex{epoch: 13, index: 1}, common.Hash{4})
+	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
 	require.Len(t, seen.byEpoch, 2)
 	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.True(t, ok)

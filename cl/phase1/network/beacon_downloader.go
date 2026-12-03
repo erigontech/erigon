@@ -52,21 +52,22 @@ type ProcessFn func(
 var ErrUnattributableProcess = errors.New("unattributable process error")
 
 type ForwardBeaconDownloader struct {
-	ctx                   context.Context
-	highestSlotProcessed  uint64
-	highestSlotUpdateTime time.Time
-	minSlot               uint64 // earliest requestable slot (e.g. checkpoint anchor)
-	rpc                   *rpc.BeaconRpcP2P
-	requestBlocksByRange  func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error)
-	banPeer               func(string)
-	process               ProcessFn
-	currentSlot           func() uint64
-	highestSeenSampler    func() uint64
-	emptyRangeObserver    func(stall bool, highestSeen uint64)
-	beaconCfg             *clparams.BeaconChainConfig
-	httpFallbackURL       string      // beacon API base URL for HTTP fallback when P2P fails
-	httpPreferred         atomic.Bool // set after first HTTP fallback success; skips P2P probing
-	onRequestComplete     func(response *peerAndBlocks, empty bool)
+	ctx                        context.Context
+	highestSlotProcessed       uint64
+	highestSlotUpdateTime      time.Time
+	minSlot                    uint64 // earliest requestable slot (e.g. checkpoint anchor)
+	rpc                        *rpc.BeaconRpcP2P
+	requestBlocksByRange       func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error)
+	requestBlocksByRangeToPeer func(context.Context, string, uint64, uint64) ([]*cltypes.SignedBeaconBlock, error)
+	banPeer                    func(string)
+	process                    ProcessFn
+	currentSlot                func() uint64
+	highestSeenSampler         func() uint64
+	emptyRangeObserver         func(stall bool, highestSeen uint64)
+	beaconCfg                  *clparams.BeaconChainConfig
+	httpFallbackURL            string      // beacon API base URL for HTTP fallback when P2P fails
+	httpPreferred              atomic.Bool // set after first HTTP fallback success; skips P2P probing
+	onRequestComplete          func(response *peerAndBlocks, empty bool)
 
 	mu                 sync.Mutex
 	gloasLookahead     *cltypes.SignedBeaconBlock
@@ -99,6 +100,7 @@ func NewForwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, beac
 	}
 	if rpc != nil {
 		f.requestBlocksByRange = rpc.SendBeaconBlocksByRangeReq
+		f.requestBlocksByRangeToPeer = rpc.SendBeaconBlocksByRangeReqToPeer
 		f.banPeer = rpc.BanPeer
 	}
 	return f
@@ -188,23 +190,31 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	if f.emptyRangeObserver != nil {
 		highestSeen = f.highestSeenSampler()
 	}
-	var roundSawNewer atomic.Bool
+	var roundSawNewer bool
 	var observeMu sync.Mutex
 	observe := func(stall bool) {
-		if f.emptyRangeObserver != nil {
-			observeMu.Lock()
-			defer observeMu.Unlock()
-			f.emptyRangeObserver(stall, highestSeen)
+		if f.emptyRangeObserver == nil {
+			return
 		}
+		observeMu.Lock()
+		defer observeMu.Unlock()
+		if roundSawNewer {
+			return
+		}
+		roundSawNewer = !stall
+		f.emptyRangeObserver(stall, highestSeen)
 	}
-	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
-		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
+	clearStallOnNewerBlock := func(blocks []*cltypes.SignedBeaconBlock) bool {
+		if slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
-		})
-		if newer {
-			roundSawNewer.Store(true)
+		}) {
+			observe(false)
+			return true
 		}
-		return newer
+		return false
+	}
+	rangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
+		return rangeEnd > highestSeen && (lookahead == nil || lookahead.Block == nil || lookahead.Block.Slot <= highestSeen)
 	}
 
 	count := uint64(32)
@@ -216,6 +226,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	var atomicResp atomic.Value
 	atomicResp.Store(peerAndBlocks{})
 	var answeredEmpty atomic.Bool
+	// At most one overlap-only reply per round is followed up, so concurrent probes ask the same suffix once.
+	var suffixRequested atomic.Bool
 	commitHTTPBlocks := func(sampledHighestSlot, httpStart, httpCount, completedHTTPCount uint64, hadGloasPending bool, blocks []*cltypes.SignedBeaconBlock) bool {
 		if len(blocks) == 0 {
 			return false
@@ -254,16 +266,22 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		httpBlocks, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
-			sawNewer(httpBlocks)
+			clearStallOnNewerBlock(httpBlocks)
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
-		case httpErr == nil && hadGloasPending:
-			if completedHTTPCount > 0 {
-				f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
+		case httpErr == nil:
+			if requestCtx.Err() == nil && rangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
+				observe(true)
 			}
-			waitForForwardRequestRetry(ctx)
-			return f.scanReachedCurrentSlot()
+			if hadGloasPending {
+				if completedHTTPCount > 0 {
+					f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
+				}
+				waitForForwardRequestRetry(ctx)
+				return f.scanReachedCurrentSlot()
+			}
+			f.httpPreferred.Store(false)
 		default:
 			// HTTP failed — fall back to P2P probing.
 			f.httpPreferred.Store(false)
@@ -358,11 +376,13 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					return
 				}
 				httpBlocks, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
+				if httpErr == nil && len(httpBlocks) > 0 {
+					clearStallOnNewerBlock(httpBlocks)
+				}
 				if probeCtx.Err() != nil {
 					return
 				}
 				if httpErr == nil && len(httpBlocks) > 0 {
-					sawNewer(httpBlocks)
 					currentHighestSlotProcessed, _, _ := f.progressSnapshot()
 					if currentHighestSlotProcessed == latestHighestSlotProcessed {
 						response := peerAndBlocks{
@@ -379,19 +399,22 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					}
 					return
 				}
-				if httpErr == nil && hadGloasPending {
-					answeredEmpty.Store(true)
-					if completedHTTPCount > 0 {
-						emptyResponse = &emptyRangeResult{
-							lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
-							apply:    func() { f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount)) },
+				if httpErr == nil {
+					if rangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
+						observe(true)
+					}
+					if hadGloasPending {
+						answeredEmpty.Store(true)
+						if completedHTTPCount > 0 {
+							emptyResponse = &emptyRangeResult{
+								lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
+								apply:    func() { f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount)) },
+							}
 						}
 					}
 					return
 				}
-				if httpErr != nil {
-					log.Debug("[ForwardBeaconDownloader] HTTP fallback also failed", "err", httpErr)
-				}
+				log.Debug("[ForwardBeaconDownloader] HTTP fallback also failed", "err", httpErr)
 			})
 		}
 
@@ -448,7 +471,6 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						}
 						return
 					}
-					rangeReachesPastHighest := reqSlot+reqCount-1 > highestSeen
 					// leave a warning if we are stuck for more than 90 seconds
 					if time.Since(highestSlotUpdateTime) > 90*time.Second {
 						log.Trace("Forward beacon downloader gets stuck", "time", time.Since(highestSlotUpdateTime).Seconds(), "highestSlotProcessed", highestSlotProcessed)
@@ -456,6 +478,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, forwardBeaconProbeTimeout)
 					responses, peerId, err := f.requestBlocksByRange(attemptCtx, reqSlot, reqCount)
 					cancelAttempt()
+					sawNewer := err == nil && clearStallOnNewerBlock(responses)
 					if probeCtx.Err() != nil {
 						return
 					}
@@ -489,8 +512,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					if responses == nil {
 						return
 					}
-					if !sawNewer(responses) && rangeReachesPastHighest && (!hadGloasPending ||
-						(len(responses) == 0 && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen)) {
+					// A short reply of known blocks does not show the later slots are empty; only an empty reply does.
+					if len(responses) == 0 && rangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead) {
 						observe(true)
 					}
 					if len(responses) == 0 {
@@ -515,6 +538,29 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					// Success: reset backoff
 					consecutiveFailures.Store(0)
 					reqInterval.Reset(baseInterval)
+					needsLookahead := hadGloasPending || slices.ContainsFunc(responses, func(block *cltypes.SignedBeaconBlock) bool {
+						return block.Block.Slot > highestSlotProcessed && block.Version() >= clparams.GloasVersion
+					})
+					if !sawNewer && !needsLookahead && f.emptyRangeObserver != nil && f.requestBlocksByRangeToPeer != nil && peerId != "" {
+						if suffixStart, suffixCount, ok := f.overlapProbeRange(reqSlot, reqCount, highestSeen); ok {
+							if !suffixRequested.CompareAndSwap(false, true) {
+								return
+							}
+							suffix := f.probePeerSuffix(probeCtx, peerId, suffixStart, suffixCount)
+							switch {
+							case suffix == nil:
+							case len(suffix) == 0:
+								observe(true)
+							default:
+								clearStallOnNewerBlock(suffix)
+								overlapCount := len(responses)
+								responses = append(responses, suffix...)
+								if anyGloasBlock(responses) && !connectedGloasBlocks(responses) {
+									responses = responses[:overlapCount]
+								}
+							}
+						}
+					}
 					response := peerAndBlocks{
 						peerId:          peerId,
 						blocks:          responses,
@@ -528,8 +574,10 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				waitForForwardRequestRetry(ctx)
 				return f.scanReachedCurrentSlot()
 			case <-requestCtx.Done():
-				// No blocks received in time — return to let stale detection run.
 				stopProbes()
+				if suffixRequested.Load() && ctx.Err() == nil && len(atomicResp.Load().(peerAndBlocks).blocks) > 0 {
+					goto Process
+				}
 				return
 			case <-fallbackTimerC:
 				startHTTPFallback()
@@ -551,9 +599,6 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	} // end P2P probing block
 
 Process:
-	if roundSawNewer.Load() {
-		observe(false)
-	}
 	resp := atomicResp.Load().(peerAndBlocks)
 	processBlocks := resp.blocks
 	pid := resp.peerId
@@ -711,6 +756,38 @@ Process:
 		f.clearGloasScan()
 	}
 	return false
+}
+
+func (f *ForwardBeaconDownloader) overlapProbeRange(reqSlot, reqCount, highestSeen uint64) (start, count uint64, ok bool) {
+	end := lastSlotInRange(reqSlot, reqCount)
+	if reqCount == 0 || reqSlot > highestSeen || end <= highestSeen {
+		return 0, 0, false
+	}
+	start = highestSeen + 1
+	count = f.capAtCurrentSlot(start, end-highestSeen)
+	if count == 0 {
+		return 0, 0, false
+	}
+	return start, count, true
+}
+
+func (f *ForwardBeaconDownloader) probePeerSuffix(ctx context.Context, pid string, start, count uint64) []*cltypes.SignedBeaconBlock {
+	ctx, cancel := context.WithTimeout(ctx, forwardBeaconProbeTimeout)
+	defer cancel()
+	blocks, err := f.requestBlocksByRangeToPeer(ctx, pid, start, count)
+	if err != nil || len(blocks) == 0 && ctx.Err() != nil || !slotsIncreasingWithin(blocks, start, count) {
+		return nil
+	}
+	return blocks
+}
+
+func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, count uint64) bool {
+	for i, block := range blocks {
+		if block.Block.Slot < from || block.Block.Slot-from >= count || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
+			return false
+		}
+	}
+	return true
 }
 
 func waitForForwardRequestRetry(ctx context.Context) {

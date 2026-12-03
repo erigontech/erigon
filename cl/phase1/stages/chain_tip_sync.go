@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -186,7 +188,18 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			return
 		}
 		cfg.chainTipResumeSlot.Store(next)
-		cfg.recordStall(blocks == nil || blocks.Data[len(blocks.Data)-1].Block.Slot <= highestSeen, highestSeen)
+		// A short reply of known blocks leaves the later slots unknown, so it neither marks nor clears the
+		// signal; only an empty reply for a range past the held tip shows a stall, and any newer block clears it.
+		switch {
+		case blocks == nil:
+			if from+count-1 > highestSeen {
+				cfg.recordStall(true, highestSeen)
+			}
+		case blocks.Data[len(blocks.Data)-1].Block.Slot > highestSeen:
+			cfg.recordStall(false, highestSeen)
+		default:
+			probeChainTipSuffix(ctx, cfg, blocks, from, count, highestSeen, currentSlot)
+		}
 
 		// Send fetched blocks to the response channel or handle context cancellation
 		select {
@@ -200,6 +213,49 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			return
 		}
 	}
+}
+
+// chainTipProbeRange returns the range strictly above highestSeen that is worth a follow-up request after an
+// overlap-only reply, or ok=false when the reply covered nothing above the sample or no slot above it can be
+// requested yet.
+func chainTipProbeRange(from, count, highestSeen, currentSlot uint64) (start, probeCount uint64, ok bool) {
+	if highestSeen == math.MaxUint64 || count == 0 || from > highestSeen || highestSeen-from >= count-1 {
+		return 0, 0, false
+	}
+	start = highestSeen + 1
+	if start > currentSlot {
+		return 0, 0, false
+	}
+	return start, min(count-(start-from), currentSlot-start+1), true
+}
+
+// probeChainTipSuffix asks the peer that served an overlap-only reply for the slots above the sampled tip, so a
+// peer answering every round with our own tip cannot hide an empty chain suffix. Only an affirmative empty reply
+// marks the stall; newer blocks clear it and join the batch for the normal import, and a failed probe changes
+// neither the batch nor the signal.
+func probeChainTipSuffix(ctx context.Context, cfg *Cfg, batch *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], from, count, highestSeen, currentSlot uint64) {
+	start, probeCount, ok := chainTipProbeRange(from, count, highestSeen, currentSlot)
+	if !ok || cfg.rpc == nil || batch.Peer == "" {
+		return
+	}
+	// Bound the optional probe so a silent peer cannot hold the poll far past its interval.
+	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second/2)
+	defer cancel()
+	suffix, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(probeCtx, batch.Peer, start, probeCount)
+	if err != nil || suffix == nil {
+		return
+	}
+	if len(suffix) == 0 {
+		if probeCtx.Err() == nil {
+			cfg.recordStall(true, highestSeen)
+		}
+		return
+	}
+	if !slotsIncreasingWithin(suffix, start, probeCount) {
+		return
+	}
+	cfg.recordStall(false, highestSeen)
+	batch.Data = append(batch.Data, suffix...)
 }
 
 // listenToIncomingBlocksUntilANewBlockIsReceived listens for incoming blocks until a new block with a slot greater than or equal to the target slot is received.
@@ -314,7 +370,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			continue
 		case len(blocks) == 0:
 			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
-		case !slotsIncreasingWithin(blocks, next, next+count):
+		case !slotsIncreasingWithin(blocks, next, count):
 			return nil, errors.New("response slots out of range or not increasing")
 		}
 		fetched = append(fetched, blocks...)
@@ -329,9 +385,9 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 	return nil, errors.New("window does not link the orphan to a known block")
 }
 
-func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, to uint64) bool {
+func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, count uint64) bool {
 	for i, block := range blocks {
-		if block.Block.Slot < from || block.Block.Slot >= to || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
+		if block.Block.Slot < from || block.Block.Slot-from >= count || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
 			return false
 		}
 	}
@@ -1747,9 +1803,13 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 
 	// 25 seconds is a good timeout for this
 	ctx, cn := context.WithTimeout(ctx, 25*time.Second)
+	var workerWG sync.WaitGroup
+	defer workerWG.Wait()
 	defer cn()
 
-	go startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, args, respCh, errCh)
+	workerWG.Go(func() {
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, args, respCh, errCh)
+	})
 
 	return listenToIncomingBlocksUntilANewBlockIsReceived(ctx, logger, cfg, args, respCh, errCh)
 }

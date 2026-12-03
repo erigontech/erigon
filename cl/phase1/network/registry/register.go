@@ -11,6 +11,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -19,7 +20,7 @@ import (
 func RegisterGossipServices(
 	gm *gossip.GossipManager,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
-	publishedHeadSlot func() uint64,
+	publishedHead func() (common.Hash, uint64, bool),
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	activeValidatorCount func() uint64,
@@ -41,7 +42,7 @@ func RegisterGossipServices(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 ) {
 	waitReady := withHeadSlotReady(forkChoiceReader, ethClock)
-	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, publishedHeadSlot)
+	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, publishedHead)
 
 	var subscribed, expired int
 	add := func(s, e int) {
@@ -82,13 +83,21 @@ func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethC
 	}
 }
 
-func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadSlot func() uint64) gossip.ConditionFunc {
+func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHead func() (common.Hash, uint64, bool)) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
 		currentSlot := ethClock.GetCurrentSlot()
 		if forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) {
 			return true
 		}
-		return forkChoiceReader.StallObserved(currentSlot) && publishedHeadSlot() >= forkChoiceReader.HighestSeen()
+		if !forkChoiceReader.StallObserved(currentSlot) {
+			return false
+		}
+		forkChoiceHead, ok := forkChoiceReader.TryGetHeadNode()
+		if !ok {
+			return false
+		}
+		publishedRoot, _, published := publishedHead()
+		return published && publishedRoot == forkChoiceHead.Root
 	}
 }
 

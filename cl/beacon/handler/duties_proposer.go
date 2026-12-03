@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -81,7 +82,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		stateEpoch := state.Epoch(s)
 		beyondSeed := epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead+1
 		if epoch > stateEpoch+maxEpochsLookaheadForDuties || (beyondSeed && !a.stallAdvanceAllowed(headSlot)) {
-			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
+			return proposerDutiesUnavailable(epoch, stateEpoch)
 		}
 		useHistory = epoch < stateEpoch && (isFinalized || expectedSlot < lowestAvailableSlot)
 		if useHistory {
@@ -147,10 +148,13 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		stateVersion := stateToAdvance.Version()
 		if err := transition.DefaultMachine.ProcessSlots(stateToAdvance, expectedSlot); err != nil {
 			log.Warn("getDutiesProposer: failed to advance state", "epoch", epoch, "stateEpoch", stateEpoch, "stateVersion", stateVersion, "targetVersion", targetVersion, "err", err)
+			if errors.Is(err, state.ErrNoActiveValidators) || errors.Is(err, shuffling2.ErrNoUnslashedProposers) {
+				return nil, proposerDutiesUnavailable(epoch, stateEpoch)
+			}
 			return nil, err
 		}
-		if targetVersion < clparams.FuluVersion && len(stateToAdvance.GetActiveValidatorsIndices(epoch)) == 0 {
-			return nil, beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
+		if len(stateToAdvance.GetActiveValidatorsIndices(epoch)) == 0 {
+			return nil, proposerDutiesUnavailable(epoch, stateEpoch)
 		}
 		if err := fillProposerDutiesFromState(duties, stateToAdvance, epoch, expectedSlot); err != nil {
 			return nil, err
@@ -162,6 +166,10 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		WithOptimistic(optimistic).
 		WithVersion(targetVersion).
 		With("dependent_root", dependentRoot), nil
+}
+
+func proposerDutiesUnavailable(epoch, stateEpoch uint64) error {
+	return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
 }
 
 func (a *ApiHandler) stallAdvanceAllowed(headSlot uint64) bool {
@@ -179,7 +187,11 @@ func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *
 		s = versionedState
 	}
 
-	if targetVersion.After(s.Version()) || (s.Version() >= clparams.FuluVersion && epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead) || (s.Version() < clparams.FuluVersion && stateEpoch < epoch) {
+	lastEpochWithoutAdvance := stateEpoch
+	if s.Version() >= clparams.FuluVersion {
+		lastEpochWithoutAdvance += a.beaconChainCfg.MinSeedLookahead
+	}
+	if targetVersion.After(s.Version()) || epoch > lastEpochWithoutAdvance {
 		return a.copyHeadStateForDuties(s)
 	}
 	return nil, fillProposerDutiesFromState(duties, s, epoch, expectedSlot)
@@ -196,8 +208,15 @@ func (a *ApiHandler) copyHeadStateForDuties(s *state.CachingBeaconState) (*state
 
 func fillProposerDutiesFromState(duties []proposerDuties, s *state.CachingBeaconState, epoch, expectedSlot uint64) error {
 	if s.Version() >= clparams.FuluVersion {
-		if _, ok := s.ProposerIndexFromLookahead(expectedSlot); !ok {
+		proposer, ok := s.ProposerIndexFromLookahead(expectedSlot)
+		if !ok {
 			return fmt.Errorf("proposer lookahead does not cover epoch %d", epoch)
+		}
+		// An empty active set can leave validator zero in Fulu's lookahead.
+		if s.Version() == clparams.FuluVersion &&
+			(proposer >= uint64(s.ValidatorLength()) || !s.ValidatorSet().Get(int(proposer)).Active(epoch)) &&
+			len(s.GetActiveValidatorsIndices(epoch)) == 0 {
+			return proposerDutiesUnavailable(epoch, state.Epoch(s))
 		}
 		return fillProposerDuties(duties, s.BeaconState, expectedSlot, func(i int) uint64 {
 			proposerIndex, _ := s.ProposerIndexFromLookahead(expectedSlot + uint64(i))

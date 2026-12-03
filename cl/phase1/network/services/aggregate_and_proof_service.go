@@ -64,8 +64,8 @@ type seenAggregateIndex struct {
 }
 
 // seenAggregatorEpochs is how many target epochs seenAggregators keeps: validationEpochRange admits the previous
-// epoch of the head through two epochs past it, so four epochs hold every key it can admit.
-const seenAggregatorEpochs = 4
+// epoch of the head through the stall horizon, so the horizon age plus the previous and current epochs covers it.
+const seenAggregatorEpochs = forkchoice.MaxTargetCheckpointBlockAge + 2
 
 // seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
 // newest seenAggregatorEpochs epochs; an aggregate for an older epoch is never the first one. Keys are added only for
@@ -315,7 +315,15 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		// [IGNORE] the epoch of aggregate.data.slot is either the current or previous epoch
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, a.beaconCfg.SlotsPerEpoch, a.forkchoiceStore.StallObserved(currentSlot))
+		stallObserved := a.forkchoiceStore.StallObserved(currentSlot)
+		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallObserved)
+		if stallObserved {
+			clockEpoch := currentSlot / a.beaconCfg.SlotsPerEpoch
+			currEpoch = min(currEpoch, clockEpoch)
+			if clockEpoch > 0 {
+				prevEpoch = max(prevEpoch, clockEpoch-1)
+			}
+		}
 		if epoch < prevEpoch || epoch > currEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
 		}

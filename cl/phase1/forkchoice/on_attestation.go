@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -125,17 +126,41 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 	return targetDependentRoot == f.Ancestor(headRoot, dependentSlot).Root
 }
 
+// ErrTargetCheckpointUnavailable marks a target checkpoint this store refuses to serve right now:
+// past the stall horizon, absent from the fork graph, or over the build limit. Endpoints answer it
+// with 503; every other target-state error is a failed build and stays a 500.
+var ErrTargetCheckpointUnavailable = errors.New("target checkpoint is unavailable")
+
+func targetCheckpointUnavailable(reason string) error {
+	return fmt.Errorf("%w: %s", ErrTargetCheckpointUnavailable, reason)
+}
+
+// TargetCommitteeView returns the committee at a committee index for a slot and the committees per
+// slot. It serves one resolved target checkpoint state and never touches the store, so one view
+// covers a whole committee walk while the store may evict its cache.
+type TargetCommitteeView func(slot, committeeIndex uint64) ([]uint32, uint64)
+
+// ResolveTargetCommittees resolves target once and returns the committees it holds.
+// claimBuild is called only by the caller that starts an uncached build, and a false result refuses the build.
+func (f *ForkChoiceStore) ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (TargetCommitteeView, error) {
+	targetState, err := f.targetCheckpointState(target, claimBuild)
+	if err != nil {
+		return nil, err
+	}
+	if targetState == nil {
+		return nil, errors.New("target state does not exist")
+	}
+	return targetState.beaconCommittee, nil
+}
+
 // TargetBeaconCommittee returns a committee from the target checkpoint state.
 // claimBuild is called only by the caller that starts an uncached build, and a false result refuses the build.
 func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
-	targetState, err := f.targetCheckpointState(target, claimBuild)
+	view, err := f.ResolveTargetCommittees(target, claimBuild)
 	if err != nil {
 		return nil, 0, err
 	}
-	if targetState == nil {
-		return nil, 0, errors.New("target state does not exist")
-	}
-	committee, committeesPerSlot := targetState.beaconCommittee(slot, committeeIndex)
+	committee, committeesPerSlot := view(slot, committeeIndex)
 	return committee, committeesPerSlot, nil
 }
 
@@ -148,10 +173,10 @@ type targetStateBuild struct {
 func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
 	header, ok := f.forkGraph.GetHeader(target.Root)
 	if !ok {
-		return nil, errors.New("target checkpoint block does not exist")
+		return nil, targetCheckpointUnavailable("target checkpoint block does not exist")
 	}
-	if target.Epoch > StallHorizonEpoch(header.Slot, f.beaconCfg) {
-		return nil, errors.New("target checkpoint block is too old")
+	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
+		return nil, targetCheckpointUnavailable("target checkpoint block is too old")
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
@@ -168,11 +193,11 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 	}
 	if len(f.targetStateBuilds) >= maxConcurrentTargetCommitteeBuilds {
 		f.targetStateBuildsMu.Unlock()
-		return nil, errors.New("too many target committee builds")
+		return nil, targetCheckpointUnavailable("too many target committee builds")
 	}
 	if claimBuild != nil && !claimBuild() {
 		f.targetStateBuildsMu.Unlock()
-		return nil, errors.New("target state build already claimed")
+		return nil, targetCheckpointUnavailable("target state build already claimed")
 	}
 	if f.targetStateBuilds == nil {
 		f.targetStateBuilds = make(map[solid.Checkpoint]*targetStateBuild)

@@ -70,16 +70,15 @@ const (
 	checkpointsPerCache                = 1024
 	maxCheckpointStates                = 10
 	maxConcurrentTargetCommitteeBuilds = 2
-	maxTargetCheckpointBlockAge        = 4
+	MaxTargetCheckpointBlockAge        = 4
 	allowedCachedStates                = 8
 	queueCacheSize                     = 128
 	pendingELPayloadsShrinkCap         = 256 // drain releases the backing array when cap exceeds this
 	maxPendingELPayloads               = 1024
 )
 
-func StallHorizonEpoch(headSlot uint64, beaconCfg *clparams.BeaconChainConfig) uint64 {
-	slotsPerEpoch := beaconCfg.SlotsPerEpoch
-	return (headSlot + maxTargetCheckpointBlockAge*slotsPerEpoch) / slotsPerEpoch
+func StallHorizonEpoch(blockEpoch uint64) uint64 {
+	return blockEpoch + MaxTargetCheckpointBlockAge
 }
 
 type randaoDelta struct {
