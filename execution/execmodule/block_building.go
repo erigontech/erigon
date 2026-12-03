@@ -465,8 +465,12 @@ func (e *ExecModule) assemblePreconfirmed(ctx context.Context, params *builder.P
 	sealed.GasUsed = res.GasUsed
 	sealed.ReceiptHash = res.ReceiptHash
 	sealed.Bloom = res.Bloom
+	var sidecar *types.BlockAccessListSidecar
 	if sealed.BlockAccessListHash != nil {
-		h := res.BlockAccessList.Hash()
+		var h common.Hash
+		if sidecar, h, err = accessListSidecar(res.BlockAccessList, sealed.GasLimit, len(body.Transactions)); err != nil {
+			return nil, false, fmt.Errorf("assemblePreconfirmed: %w", err)
+		}
 		sealed.BlockAccessListHash = &h
 	}
 
@@ -478,7 +482,7 @@ func (e *ExecModule) assemblePreconfirmed(ctx context.Context, params *builder.P
 
 	e.auditSealedBody(ctx, number, body.Transactions)
 
-	block := types.NewBlockForAsembling(sealed, body.Transactions, nil, receipts, params.Withdrawals, nil)
+	block := types.NewBlockForAsembling(sealed, body.Transactions, nil, receipts, params.Withdrawals, sidecar)
 	if got := block.Header(); got.Hash() != sealed.Hash() {
 		e.logger.Warn("[execmodule] sealed block differs from the header it is recorded under", "number", number,
 			"recorded", sealed.Hash(), "returned", got.Hash(),
@@ -734,6 +738,7 @@ func (e *ExecModule) flashInputsForChild(parent *types.Header, params *builder.P
 		FeeRecipient:          params.SuggestedFeeRecipient,
 		ParentBeaconBlockRoot: pbbr,
 		Withdrawals:           params.Withdrawals,
+		SlotNumber:            params.SlotNumber,
 	}
 }
 

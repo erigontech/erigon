@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -35,6 +36,9 @@ func TestAmsterdamRoundsSealTheSlotNumberAndAccessList(t *testing.T) {
 	b := h.sealOnProducer(params, txs)
 	require.Equal(t, params.SlotNumber, b.Header().SlotNumber)
 	require.NotNil(t, b.Header().BlockAccessListHash)
+	payload, err := engine_types.ExecutionPayloadFromBlock(b)
+	require.NoError(t, err)
+	require.NotNil(t, payload.BlockAccessList, "the payload the consensus layer reveals carries the access list")
 	require.NoError(t, insertValidateAndUfc1By1(h.ctx, h.independentNode().ExecModule, []*types.Block{b}),
 		"an independent node re-executing the block must accept it")
 }

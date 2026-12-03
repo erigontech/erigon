@@ -94,6 +94,19 @@ func BuildFlashHeader(in FlashblockInputs, txs [][]byte, out FlashblockOutputs) 
 	}
 }
 
+// accessListSidecar is a sealed block's access list sidecar and the hash its header carries.
+func accessListSidecar(list types.BlockAccessList, gasLimit uint64, txs int) (*types.BlockAccessListSidecar, common.Hash, error) {
+	sidecar := types.NewBlockAccessListSidecar(list)
+	if err := sidecar.ValidateForBlock(gasLimit, txs); err != nil {
+		return nil, common.Hash{}, fmt.Errorf("block access list: %w", err)
+	}
+	h, err := sidecar.Hash()
+	if err != nil {
+		return nil, common.Hash{}, fmt.Errorf("hash block access list: %w", err)
+	}
+	return sidecar, h, nil
+}
+
 // accessListHash is the header's block access list hash, which a block carries from Amsterdam, as its slot number.
 func accessListHash(in FlashblockInputs, out FlashblockOutputs) *common.Hash {
 	if in.SlotNumber == nil {
@@ -207,13 +220,13 @@ func (e *ExecModule) AssembleInProgress(ctx context.Context) (*types.Header, boo
 	if res.ValidationStatus != ExecutionStatusSuccess {
 		return nil, false, fmt.Errorf("AssembleInProgress: close status=%v err=%q", res.ValidationStatus, res.ValidationError)
 	}
-	sealed := BuildFlashHeader(built, body, FlashblockOutputs{
-		Root:                res.ComputedRoot,
-		GasUsed:             res.GasUsed,
-		ReceiptHash:         res.ReceiptHash,
-		Bloom:               res.Bloom,
-		BlockAccessListHash: res.BlockAccessList.Hash(),
-	})
+	out := FlashblockOutputs{Root: res.ComputedRoot, GasUsed: res.GasUsed, ReceiptHash: res.ReceiptHash, Bloom: res.Bloom}
+	if built.SlotNumber != nil {
+		if _, out.BlockAccessListHash, err = accessListSidecar(res.BlockAccessList, built.GasLimit, len(body)); err != nil {
+			return nil, false, fmt.Errorf("AssembleInProgress: %w", err)
+		}
+	}
+	sealed := BuildFlashHeader(built, body, out)
 	return sealed, true, nil
 }
 
