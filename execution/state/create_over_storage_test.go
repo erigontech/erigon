@@ -210,10 +210,10 @@ func TestRevertedSelfdestructKeepsCreatedContract(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		new  func(StateReader) *IntraBlockState
+		new  func(StateReader) *TransactionState
 	}{
 		{"serial", New},
-		{"versioned", func(r StateReader) *IntraBlockState { return NewWithVersionMap(r, NewVersionMap(nil)) }},
+		{"versioned", func(r StateReader) *TransactionState { return NewWithVersionMap(r, NewVersionMap(nil)) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

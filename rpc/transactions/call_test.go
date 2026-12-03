@@ -83,7 +83,7 @@ func (r slotReader) callArgs() ethapi.CallArgs {
 }
 
 // slotOriginPublished publishes the origins ibs collected and reports whether the slot is among them.
-func (r slotReader) slotOriginPublished(ibs *state.IntraBlockState) bool {
+func (r slotReader) slotOriginPublished(ibs *state.TransactionState) bool {
 	ibs.PublishOrigins()
 	_, ok := ibs.VersionMap().LoadOriginStorage(r.addr, r.slot)
 	return ok
@@ -101,7 +101,7 @@ func TestReusableCallerProbesCollectNoOrigins(t *testing.T) {
 		res, err := caller.DoCallWithNewGas(t.Context(), gas, engine)
 		require.NoError(t, err)
 		require.NoError(t, res.Err)
-		require.False(t, reader.slotOriginPublished(caller.evm.IntraBlockState()), "probe with gas %d", gas)
+		require.False(t, reader.slotOriginPublished(caller.evm.TransactionState()), "probe with gas %d", gas)
 	}
 }
 

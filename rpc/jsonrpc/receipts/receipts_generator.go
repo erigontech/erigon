@@ -68,7 +68,7 @@ type Generator struct {
 }
 
 type ReceiptEnv struct {
-	ibs       *state.IntraBlockState
+	ibs       *state.TransactionState
 	gasUsed   *protocol.GasUsed
 	gp        *protocol.GasPool
 	getHeader func(hash common.Hash, number uint64) (*types.Header, error)
