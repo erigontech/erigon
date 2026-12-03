@@ -121,6 +121,10 @@ type Cfg struct {
 	// rollout / recovery); leave default for regular V2 nodes.
 	BootstrapFromPreverified bool
 
+	// SwarmAuth records that this node runs a closed swarm, so parts of the
+	// downloader that must not disclose what it holds can see it.
+	SwarmAuth bool
+
 	LogPrefix string
 }
 
@@ -346,6 +350,7 @@ func New(
 		MdbxWriteMap:      mdbxWriteMap,
 		VerifyTorrentData: opts.Verify,
 		LogPrefix:         "[Downloader] ",
+		SwarmAuth:         opts.SwarmAuth.UnwrapOr(false),
 	}
 
 	cfg.WebSeedUrls = make([]string, 0, len(webseeds))

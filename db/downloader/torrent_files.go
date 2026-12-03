@@ -37,10 +37,18 @@ import (
 type AtomicTorrentFS struct {
 	lock sync.Mutex
 	dir  string
+	// announce is the tracker list stamped onto every metainfo this node
+	// renders. Empty means none, which is what a closed swarm needs: an
+	// announce to a tracker we do not run publishes the info-hashes we hold
+	// to whoever does, and on a private chain those name its state.
+	//
+	// Trackers a peer advertises are added to each torrent at runtime, so
+	// emptying this does not cost the swarm its own discovery.
+	announce [][]string
 }
 
 func NewAtomicTorrentFS(dir string) *AtomicTorrentFS {
-	return &AtomicTorrentFS{dir: dir}
+	return &AtomicTorrentFS{dir: dir, announce: Trackers}
 }
 
 func (tf *AtomicTorrentFS) Exists(name string) (bool, error) {
@@ -147,7 +155,7 @@ func (tf *AtomicTorrentFS) CreateWithMetaInfo(info *metainfo.Info, additionalMet
 	if !strings.HasSuffix(name, ".torrent") {
 		name += ".torrent"
 	}
-	mi, err := CreateMetaInfo(info, additionalMetaInfo)
+	mi, err := CreateMetaInfo(info, additionalMetaInfo, tf.announce)
 	if err != nil {
 		return false, err
 	}
@@ -188,7 +196,7 @@ func (tf *AtomicTorrentFS) load(fPath string) (*torrent.TorrentSpec, error) {
 	if err != nil {
 		return nil, fmt.Errorf("LoadFromFile: %w, file=%s", err, fPath)
 	}
-	mi.AnnounceList = Trackers
+	mi.AnnounceList = tf.announce
 	return torrent.TorrentSpecFromMetaInfoErr(mi)
 }
 

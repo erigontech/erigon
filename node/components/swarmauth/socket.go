@@ -229,11 +229,11 @@ func (s *Socket) member(ctx context.Context, addr string) (*quic.Conn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		_ = conn.CloseWithError(errUnauthorized, "closing")
+		_ = conn.CloseWithError(0, "closing")
 		return nil, net.ErrClosed
 	}
 	if existing, ok := s.dialed[addr]; ok {
-		_ = conn.CloseWithError(errUnauthorized, "duplicate")
+		_ = conn.CloseWithError(0, "duplicate")
 		return existing, nil
 	}
 	s.dialed[addr] = conn

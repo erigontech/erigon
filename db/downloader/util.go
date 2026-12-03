@@ -262,7 +262,10 @@ Loop:
 	return int(createdAmount.Load()), nil
 }
 
-func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaInfo, error) {
+// CreateMetaInfo renders a torrent for info. announce is the tracker list to
+// stamp on it, and is outside the info dict, so changing it never renames a
+// torrent.
+func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo, announce [][]string) (*metainfo.MetaInfo, error) {
 	if mi == nil {
 		infoBytes, err := bencode.Marshal(info)
 		if err != nil {
@@ -273,10 +276,10 @@ func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaI
 			// TODO: Differentiate direct web source vs generated locally.
 			CreatedBy:    "erigon",
 			InfoBytes:    infoBytes,
-			AnnounceList: Trackers,
+			AnnounceList: announce,
 		}
 	} else {
-		mi.AnnounceList = Trackers
+		mi.AnnounceList = announce
 	}
 	return mi, nil
 }

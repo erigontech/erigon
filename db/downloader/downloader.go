@@ -521,7 +521,7 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 		torrentClient:      torrentClient,
 		addWebSeedOpts:     addWebSeedOpts,
 		logger:             logger,
-		torrentFS:          &AtomicTorrentFS{dir: cfg.Dirs.Snap},
+		torrentFS:          &AtomicTorrentFS{dir: cfg.Dirs.Snap, announce: publicTrackersFor(cfg)},
 	}
 
 	d.zeroActiveDownloadRequests.L = &d.activeDownloadRequestsLock
@@ -2485,6 +2485,20 @@ func (d *Downloader) PeerID() []byte {
 }
 
 func (d *Downloader) TorrentClient() *torrent.Client { return d.torrentClient }
+
+// publicTrackersFor is the tracker list this node stamps on the torrents it
+// renders.
+//
+// A closed swarm gets none: announcing there tells whoever runs those trackers
+// every info-hash this node holds, and on a private chain those name its
+// state. It is the same disclosure that keeps the DHT off, and the swarm still
+// finds its own trackers from the records its peers publish.
+func publicTrackersFor(cfg *downloadercfg.Cfg) [][]string {
+	if cfg != nil && cfg.SwarmAuth {
+		return nil
+	}
+	return Trackers
+}
 
 // SwarmSocket is an authenticated transport the torrent client reaches peers
 // over in place of its own sockets.

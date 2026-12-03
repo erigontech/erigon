@@ -123,6 +123,13 @@ connection close.
 - **The DHT is refused alongside it**, rather than quietly disabled. A DHT
   announce publishes which info-hashes this node holds, which is the disclosure
   authorization exists to prevent.
+- **No public tracker announce.** Every metainfo erigon renders carried the
+  three default public trackers, so a closed swarm would have told their
+  operators every info-hash it holds — the same disclosure as the DHT, by
+  another route. A closed swarm stamps no tracker list; trackers a peer
+  advertises are still added per torrent at runtime, so it keeps its own
+  discovery. The announce list is outside the info dict, so this renames
+  nothing.
 - No interoperability with other BitTorrent clients.
 
 ## Not in scope
