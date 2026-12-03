@@ -42,5 +42,14 @@ func VerifyDelegation(raw []byte, at time.Time, resolve LogResolver) (*ucan.Dele
 	if err != nil {
 		return nil, fmt.Errorf("delegation from %s: %w", d.Issuer, err)
 	}
-	return ucan.Verify(raw, state.AuthoritiesAt(at), at)
+	verified, err := ucan.Verify(raw, state.AuthoritiesAt(at), at)
+	if err != nil {
+		return nil, err
+	}
+	// A policy only ever narrows a grant, so one nothing evaluates must refuse
+	// rather than read as the grant without it.
+	if len(verified.Policy) != 0 {
+		return nil, fmt.Errorf("delegation from %s: carries a policy, and policies are not evaluated", d.Issuer)
+	}
+	return verified, nil
 }

@@ -240,3 +240,25 @@ func TestVerifyChain_RefusesAChainDeeperThanTheBound(t *testing.T) {
 	}, logsOf(logs...), nil)
 	require.ErrorContains(t, err, "hops")
 }
+
+// A policy narrows what a grant allows. Nothing here evaluates one yet, so a
+// grant carrying one must not be read as the wider grant without it.
+func TestVerifyChain_RefusesAGrantWithAPolicyNothingEvaluates(t *testing.T) {
+	root, rootKey, _ := mintLog(t)
+	node, _, _ := mintLog(t)
+
+	narrowed, err := ucan.Seal(t.Context(), &ucan.Delegation{
+		Issuer:   root.DID,
+		Audience: node.DID,
+		Subject:  root.DID,
+		Command:  "/snapshot/advertise",
+		Policy:   []any{[]any{"==", ".chain", "hoodi"}},
+		Nonce:    []byte("narrowed"),
+	}, scid.LocalSigner(rootKey))
+	require.NoError(t, err)
+
+	_, err = VerifyChain([][]byte{narrowed}, ChainClaim{
+		Root: root.DID, Audience: node.DID, Command: "/snapshot/advertise", At: beforeRotation,
+	}, logsOf(root, node), nil)
+	require.ErrorContains(t, err, "policy")
+}
