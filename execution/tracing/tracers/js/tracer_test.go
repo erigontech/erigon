@@ -570,6 +570,20 @@ func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
 	}
 }
 
+func TestTimeoutWhilePrintingInterruptIsKept(t *testing.T) {
+	t.Parallel()
+	const code = `{result: function() {
+		var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw {toString: function() { while (true) {} }} }})
+		toHex(a)
+	}, fault: function() {}}`
+	tracer, err := newJsTracer(code, new(tracers.Context), nil)
+	require.NoError(t, err)
+	timeout := errors.New("execution timeout")
+	defer time.AfterFunc(100*time.Millisecond, func() { tracer.Stop(timeout) }).Stop()
+	_, err = tracer.GetResult()
+	require.ErrorIs(t, err, timeout)
+}
+
 func TestMarshalErrorDescribesStackOverflow(t *testing.T) {
 	t.Parallel()
 	tracer, err := newJsTracer(`{result: function() { return {toJSON: function() { throw {toString: function() { return String(this) }} }} }, fault: function() {}}`, new(tracers.Context), nil)
