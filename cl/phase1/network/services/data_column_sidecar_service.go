@@ -761,5 +761,23 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 	}
 	log.Debug("[dataColumnSidecarService] successfully processed pending GLOAS sidecar",
 		"slot", sidecar.Slot, "blockRoot", sidecar.BeaconBlockRoot.String(), "index", sidecar.Index)
+	s.relayDeferredSidecar(sidecar)
 	return pendingJobRemove
+}
+
+// relayDeferredSidecar publishes a sidecar that gossip validation ignored for its missing block and that then
+// validated. Gossipsub did not forward the first copy, so the node publishes it itself.
+func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataColumnSidecar) {
+	encoded, err := sidecar.EncodeSSZ(nil)
+	if err != nil {
+		log.Debug("[dataColumnSidecarService] failed to encode a pending GLOAS sidecar for relay", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
+		return
+	}
+	forkDigest, err := s.ethClock.ComputeForkDigest(sidecar.Slot / s.cfg.SlotsPerEpoch)
+	if err != nil {
+		log.Debug("[dataColumnSidecarService] failed to compute the fork digest of a pending GLOAS sidecar", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
+		return
+	}
+	_ = s.gossipManager.PublishBackgroundToForkDigest(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index)
 }
