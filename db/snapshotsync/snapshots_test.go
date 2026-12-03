@@ -2025,19 +2025,34 @@ func readFirstWord(sn *DirtySegment) ([]byte, bool) {
 	return word, true
 }
 
-func TestOpenListToleratesDuplicateNames(t *testing.T) {
-	logger := log.New()
-	dir, require := t.TempDir(), require.New(t)
-	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
-	name := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
+func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
+	segmentName := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
+	indexName := snaptype.IdxFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers.String())
+	for _, tc := range []struct {
+		name  string
+		files []string
+	}{
+		{
+			name:  "duplicate names",
+			files: []string{segmentName, segmentName},
+		},
+		{
+			name:  "segment and index",
+			files: []string{segmentName, indexName},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
+			defer s.Close()
 
-	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
-	s := NewBaseRoSnapshots(cfg, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
-	defer s.Close()
-
-	require.NoError(s.OpenList([]string{name, name}, false))
-	require.Equal(1, s.dirty[snaptype2.Enums.Headers].Len())
-	require.True(visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+			require.NoError(t, s.OpenList(tc.files, false))
+			require.Equal(t, 1, s.dirty[snaptype2.Enums.Headers].Len())
+			require.True(t, visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+		})
+	}
 }
 
 func TestViewSegmentsOfUnmanagedType(t *testing.T) {
