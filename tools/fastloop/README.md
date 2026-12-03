@@ -42,6 +42,8 @@ CPUS=0-15 PROCS=16 bash ~/fastloop/run.sh <BASE> <HEAD>   # when sender wait mat
 - Check `EVM.run%64` in the `BIN` lines: equal in both arms, or the delta can be layout (pad commit 1acb7b8f56).
 - Noise (2026-12-02, A/A): BAL-off rows within +-1.7%, geomean +0.06% (10 rounds); BAL-on rows up to +-4%, geomean +0.2% (6 rounds)
   and once -2.3% (10 rounds, older harness): BAL-on needs a bigger margin.
+\-\ BAL\-on\ gate\:\ run\ BAL\-on\ decisions\ with\ \`CPUS\=3\-7\,11\-15\ PROCS\=10\`\ \(Benchmarkoor\'s\ cpuset\)\.\ There\ the\ et\-row\ spine\ is\ within\ 12\%\ of\ same\-box\ Benchmarkoor\ \(x0\.88\-1\.00\)\ and\ setup\ within\ 20\%\ in\ 3\ of\ 4\ rows\ \(wF_a_to\ x0\.70\)\.\ Setup\-side\ and\ tail\-side\ levers\ still\ go\ to\ the\ box\ screen\.
+- BAL-on gate: run BAL-on decisions with `CPUS=3-7,11-15 PROCS=10` (Benchmarkoor's cpuset). There the et-row spine is within 12% of same-box Benchmarkoor (x0.88-1.00) and setup within 20% in 3 of 4 rows (wF_a_to x0.70). Setup-side and tail-side levers still go to the box screen.
 - Decision rule: decide on BAL-off for anything under 3%. A candidate must show >= 1-2% on the gap set geomean (and
   beyond the A/A band on its target rows) before it gets a box screen or a full Benchmarkoor pair.
 
