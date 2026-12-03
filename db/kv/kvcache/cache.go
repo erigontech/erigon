@@ -532,6 +532,8 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	result.LatestStateID = stateID
 
+	// Comparing an older cache root with a newer database snapshot can report
+	// false mismatches and cause valid cache entries to be cleared.
 	if stateID > c.latestStateVersionID {
 		result.LatestStateBehind = true
 		return result, nil
