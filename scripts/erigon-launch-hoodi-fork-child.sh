@@ -7,8 +7,8 @@
 # Boot path: --chain=<fork-name> reads chain.json from the fork
 # datadir via chainspec.ChainSpecByNameOrForkDatadir. The fork
 # inherits genesis from the parent chain's built-in registry entry
-# (chain.Config.Parent). Without Phase 2c-CL the fork cannot advance
-# past CutBlock — head remains at the parent's snapshot tip.
+# (chain.Config.Parent). A fork with clValidatorCount > 0 runs its own
+# validators and advances past CutBlock; one without stays pinned there.
 
 set -u
 
