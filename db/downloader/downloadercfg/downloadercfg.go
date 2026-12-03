@@ -149,7 +149,7 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// 3.2 when there are no 3.0 users.
 	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, DefaultPieceSize)
 
-	// enable dht. TODO: We want DHT.
+	// Off unless the operator asks: see applyCfgOpts.
 	torrentConfig.NoDHT = true
 
 	torrentConfig.Seed = true
@@ -158,12 +158,48 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	return torrentConfig
 }
 
+// applyCfgOpts puts the operator's choices onto a default config.
+func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) {
+	if opts.UploadRateLimit.Ok {
+		torrentConfig.UploadRateLimiter = rate.NewLimiter(opts.UploadRateLimit.Value, 0)
+	}
+	for value := range opts.DownloadRateLimit.Iter {
+		switch value {
+		case rate.Inf:
+			torrentConfig.DownloadRateLimiter = nil
+		case 0:
+			torrentConfig.DialForPeerConns = false
+			torrentConfig.AcceptPeerConnections = false
+			fallthrough
+		default:
+			torrentConfig.DownloadRateLimiter = rate.NewLimiter(value, 0)
+		}
+	}
+
+	// Override value set by download rate-limit.
+	for value := range opts.DisableTrackers.Iter {
+		torrentConfig.DisableTrackers = value
+	}
+
+	for value := range opts.DisableTCP.Iter {
+		torrentConfig.DisableTCP = value
+	}
+
+	// A DHT announce tells anyone who asks which info-hashes this node holds,
+	// so for a private chain turning it on is a disclosure rather than a
+	// default.
+	for value := range opts.EnableDHT.Iter {
+		torrentConfig.NoDHT = !value
+	}
+}
+
 // Typed abstraction to make it easier to get config parameters in. Can't pull flags directly due to
 // import cycles. cmd/util calls us... Move stuff into this struct as the crazy number of arguments
 // annoys you.
 type NewCfgOpts struct {
 	// If set, clobber the default torrent config value.
 	DisableTrackers          g.Option[bool]
+	EnableDHT                g.Option[bool]
 	DisableTCP               g.Option[bool]
 	Verify                   bool
 	UploadRateLimit          g.Option[rate.Limit]
@@ -210,30 +246,7 @@ func New(
 	// check if ipv6 is enabled
 	torrentConfig.DisableIPv6 = !getIpv6Enabled()
 
-	if opts.UploadRateLimit.Ok {
-		torrentConfig.UploadRateLimiter = rate.NewLimiter(opts.UploadRateLimit.Value, 0)
-	}
-	for value := range opts.DownloadRateLimit.Iter {
-		switch value {
-		case rate.Inf:
-			torrentConfig.DownloadRateLimiter = nil
-		case 0:
-			torrentConfig.DialForPeerConns = false
-			torrentConfig.AcceptPeerConnections = false
-			fallthrough
-		default:
-			torrentConfig.DownloadRateLimiter = rate.NewLimiter(value, 0)
-		}
-	}
-
-	// Override value set by download rate-limit.
-	for value := range opts.DisableTrackers.Iter {
-		torrentConfig.DisableTrackers = value
-	}
-
-	for value := range opts.DisableTCP.Iter {
-		torrentConfig.DisableTCP = value
-	}
+	applyCfgOpts(torrentConfig, opts)
 
 	var analogLevel analog.Level
 	analogLevel, torrentConfig.Debug, err = erigonToAnalogLevel(verbosity)

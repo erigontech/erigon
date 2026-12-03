@@ -909,6 +909,11 @@ var (
 		Value: 42069,
 		Usage: "Port to listen and serve BitTorrent protocol",
 	}
+	TorrentEnableDHT = cli.BoolFlag{
+		Name:  "torrent.dht",
+		Usage: "Join the BitTorrent DHT. Off by default: an announce tells anyone who asks which snapshot files this node holds",
+		Value: false,
+	}
 	TorrentTrackerPortFlag = cli.IntFlag{
 		Name:  "torrent.tracker.port",
 		Value: 0,
@@ -2322,6 +2327,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			ctx.Bool(DbWriteMapFlag.Name),
 			downloadercfg.NewCfgOpts{
 				DisableTrackers:          boolFlagOpt(ctx, &TorrentDisableTrackers),
+				EnableDHT:                boolFlagOpt(ctx, &TorrentEnableDHT),
 				DisableTCP:               boolFlagOpt(ctx, &DisableTCP),
 				Verify:                   ctx.Bool(DownloaderVerifyFlag.Name),
 				DownloadRateLimit:        MustGetStringFlagDownloaderRateLimit(ctx.String(TorrentDownloadRateFlag.Name)),
