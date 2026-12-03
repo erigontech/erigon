@@ -173,6 +173,7 @@ func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, f
 		return ForkChoiceResult{Status: ExecutionStatusBusy}, nil
 	}
 	outcomeCh := make(chan forkchoiceOutcome, 1)
+	logForkchoice := e.warmupTipForkchoice(headHash)
 
 	// Spawn the actual forkchoice work using the module's background context so
 	// it is not cancelled when the caller's context times out. We return as soon
@@ -190,6 +191,7 @@ func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, f
 
 	select {
 	case outcome := <-outcomeCh:
+		logForkchoice(outcome.result)
 		return outcome.result, outcome.err
 	case <-ctx.Done():
 		if ctx.Err() == context.DeadlineExceeded {

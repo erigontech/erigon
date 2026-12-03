@@ -65,6 +65,7 @@ func (e *ExecModule) BeginPayload() func() {
 	if p == nil {
 		return func() {}
 	}
+	logPayload := e.warmupTipPayload()
 	p.mu.Lock()
 	p.active++
 	p.generation++
@@ -72,6 +73,7 @@ func (e *ExecModule) BeginPayload() func() {
 	p.cancelLocked()
 	p.mu.Unlock()
 	return func() {
+		logPayload()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.active--
@@ -137,7 +139,7 @@ func (e *ExecModule) prepareMempoolWarmup() func(*types.Header) {
 
 func (e *ExecModule) startMempoolWarmupLocked(head *types.Header) {
 	p := e.mempoolWarmup
-	if p.cancel != nil || e.backgroundCtx.Err() != nil {
+	if p.cancel != nil || e.backgroundCtx.Err() != nil || !warmupTipOn(head.Number.Uint64()+1) {
 		return
 	}
 	child := builder.MakeEmptyHeader(head, e.config, head.Time+e.config.SecondsPerSlot(), nil)

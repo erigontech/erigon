@@ -513,6 +513,9 @@ func (sdc *SharedDomainsCommitmentContext) ComputeCommitmentWithDiff(ctx context
 	return sdc.computeCommitment(ctx, tx, saveState, blockNum, txNum, logPrefix, onProgress, sdc.sharedDomains.AsPutDelWithDiff(tx, diff))
 }
 
+// CommittedKeys counts the state keys all commitments hashed since the last reset.
+var CommittedKeys atomic.Uint64
+
 func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context, tx kv.TemporalTx, saveState bool, blockNum uint64, txNum uint64, logPrefix string, onProgress func(*commitment.CommitProgress), putter kv.TemporalPutDel) (rootHash []byte, err error) {
 	if sdc.pendingUpdate != nil {
 		panic("sdCtx.ComputeCommitment called directly with non-nil pendingUpdate; use SharedDomains.ComputeCommitment wrapper instead")
@@ -532,6 +535,7 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 	if feed != nil {
 		updateCount = uint64(feed.Keys)
 	}
+	CommittedKeys.Add(updateCount)
 	start := time.Now()
 	defer func() {
 		took := time.Since(start)

@@ -561,6 +561,7 @@ func closeWithoutView(view *func() error, close func()) {
 // validateChain with revalidate executes again a non-canonical block that passed validation before, so the fork
 // validator holds its state.
 func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, revalidate bool) (ValidationResult, error) {
+	warmupTipBlock.Store(block)
 	e.stopMempoolWarmup()
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	if e.readAheader != nil {

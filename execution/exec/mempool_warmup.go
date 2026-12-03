@@ -62,6 +62,9 @@ var mempoolWarmupTxGas uint64 = 500_000
 // Each worker may queue only its share of the budget that is left.
 const mempoolWarmupMaxBranchPaths = 50_000
 
+// MempoolWarmupBusy is true while a warmup round runs transactions.
+var MempoolWarmupBusy atomic.Bool
+
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
@@ -128,8 +131,10 @@ func (bra *BlockReadAheader) WarmMempool(
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil {
+			MempoolWarmupBusy.Store(len(txns) != 0)
 			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, v3Paths, &stats)
 		}
+		MempoolWarmupBusy.Store(false)
 		if err != nil {
 			lastErr = err
 		}
@@ -141,7 +146,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		case <-ticker.C:
 		}
 	}
-	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
+	logger.Info("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
 		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
