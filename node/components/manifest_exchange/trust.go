@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/erigontech/erigon/node/components/cidstore"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 )
 
@@ -62,6 +63,11 @@ type TrustConfig struct {
 	// RequiredCommand: its manifest is used for what it can serve and never
 	// counted as a vote.
 	ServeCommand string
+
+	// Documents is where sidecars named by content are kept, so one is
+	// fetched once ever rather than once per peer referring it. Nil keeps
+	// nothing, and every fetch then goes to the swarm.
+	Documents *cidstore.Store
 
 	// Revocations holds the revocations this node has accepted. A chain
 	// whose link has been revoked by its own issuer is refused even though

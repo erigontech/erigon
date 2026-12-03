@@ -61,9 +61,13 @@ func TestInfoBytesMatchInfoHash(t *testing.T) {
 	foreign := metainfoOverContent(t, name, bytes.Repeat([]byte("b"), 4<<14))
 	require.NotEqual(t, wanted.HashInfoBytes(), foreign.HashInfoBytes())
 
+	// Since anacrolix/torrent v1.63.0 the library refuses this itself, on
+	// every route info bytes arrive by, so the swap no longer reaches our
+	// check. The check stays as a net: this is the one place a wrong
+	// generation's piece hashes would be installed silently.
 	swapped, _ := client.AddTorrentInfoHash(wanted.HashInfoBytes())
-	require.NoError(t, swapped.SetInfoBytes(foreign.InfoBytes),
-		"info bytes are installed as given; validating them is the caller's job")
+	require.Error(t, swapped.SetInfoBytes(foreign.InfoBytes),
+		"info bytes that are not the ones the infohash names must not install")
 	require.False(t, infoBytesMatchInfoHash(swapped))
 
 	intact, _ := client.AddTorrentInfoHash(wanted.HashInfoBytes())

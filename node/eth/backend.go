@@ -1183,7 +1183,9 @@ func New(
 			// grows past its pinned genesis. That is a stall with no error in
 			// it, so the missing root is refused here instead.
 			trust, terr := manifestexchange.TrustConfigFor(mxChainName, config.Snapshot.TrustRoots, config.Snapshot.IdentityLogDir,
-				filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"), backend.components.Downloader, chainConfig.CutBlock)
+				filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"),
+				filepath.Join(dirs.DataDir, "snapshot-documents"),
+				backend.components.Downloader, chainConfig.CutBlock)
 			if terr != nil {
 				return nil, terr
 			}

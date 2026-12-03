@@ -92,11 +92,22 @@ type ChainTomlV2 struct {
 	// (chain.v2.<enr-fp>.<seq>.ucan), so it needs no manifest field.
 	AuthorityUCANHash string `toml:"authority_ucan_hash,omitempty"`
 
+	// AuthorityUCANCID names the same bundle by its content: a CIDv1 over
+	// SHA2-256. The info-hash beside it is only a locator, and a torrent v1
+	// info-hash is SHA-1 — so without this the reference's integrity rests on
+	// SHA-1, and with it that weakness is a routing nuisance rather than an
+	// authenticity break. Empty from a publisher that predates it, which says
+	// nothing about the content rather than naming the wrong thing.
+	AuthorityUCANCID string `toml:"authority_ucan_cid,omitempty"`
+
 	// IdentityLogHash is the torrent infohash of this publisher's SCID
 	// log sidecar. A consumer fetches it to learn which keys and which
 	// peers are this identity, which is what lets a trust root name an
 	// identity rather than a key. Empty when the node has no identity.
 	IdentityLogHash string `toml:"identity_log_hash,omitempty"`
+
+	// IdentityLogCID names the log by its content, for the same reason.
+	IdentityLogCID string `toml:"identity_log_cid,omitempty"`
 
 	// Block snapshot files — deterministic, all nodes produce identical
 	// files. Typed list of BlockFileEntry (name + range + hash + trust +
@@ -629,7 +640,9 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Forks             []ForkActivation           `toml:"forks,omitempty"`
 		Parent            *ParentSection             `toml:"parent,omitempty"`
 		AuthorityUCANHash string                     `toml:"authority_ucan_hash,omitempty"`
+		AuthorityUCANCID  string                     `toml:"authority_ucan_cid,omitempty"`
 		IdentityLogHash   string                     `toml:"identity_log_hash,omitempty"`
+		IdentityLogCID    string                     `toml:"identity_log_cid,omitempty"`
 		Blocks            any                        `toml:"blocks,omitempty"`
 		Meta              map[string]string          `toml:"meta,omitempty"`
 		Salt              map[string]string          `toml:"salt,omitempty"`
@@ -653,7 +666,9 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Forks:             raw.Forks,
 		Parent:            raw.Parent,
 		AuthorityUCANHash: raw.AuthorityUCANHash,
+		AuthorityUCANCID:  raw.AuthorityUCANCID,
 		IdentityLogHash:   raw.IdentityLogHash,
+		IdentityLogCID:    raw.IdentityLogCID,
 		Blocks:            blocks,
 		Meta:              raw.Meta,
 		Salt:              raw.Salt,

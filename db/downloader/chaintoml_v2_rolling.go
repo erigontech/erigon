@@ -60,6 +60,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/node/components/cidstore"
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/p2p/enr"
 )
@@ -821,6 +822,14 @@ func (r *RollingV2Publisher) Publish(
 	if ucanHashHex != "" || logHashHex != "" {
 		manifest.AuthorityUCANHash = ucanHashHex
 		manifest.IdentityLogHash = logHashHex
+		// The CID is the integrity check and the info-hash beside it only a
+		// locator, so both are stamped from the same bytes the sidecar holds.
+		if manifest.AuthorityUCANCID, err = sidecarCID(ucanHashHex, ucanBytes); err != nil {
+			return metainfo.Hash{}, err
+		}
+		if manifest.IdentityLogCID, err = sidecarCID(logHashHex, identityLog); err != nil {
+			return metainfo.Hash{}, err
+		}
 		tomlBytes, err = MarshalV2(manifest)
 		if err != nil {
 			return metainfo.Hash{}, fmt.Errorf("marshal chain.v2 manifest: %w", err)
@@ -1283,4 +1292,16 @@ func (r *RollingV2Publisher) publishSidecar(ctx context.Context, kind, enrFP str
 		}
 	}
 	return hex.EncodeToString(spec.InfoHash[:]), nil
+}
+
+// sidecarCID names a sidecar's content, or nothing when there is no sidecar.
+func sidecarCID(infoHashHex string, body []byte) (string, error) {
+	if infoHashHex == "" || len(body) == 0 {
+		return "", nil
+	}
+	id, err := cidstore.CIDOf(body)
+	if err != nil {
+		return "", fmt.Errorf("naming sidecar content: %w", err)
+	}
+	return id.String(), nil
 }

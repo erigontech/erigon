@@ -24,13 +24,14 @@ import (
 	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/node/components/cidstore"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 )
 
 // TrustConfigFor builds the consumer trust gate from a trust-root spec (the compiled-in default
 // of chain when spec is empty). A gate without a root verifies no credential, so no advertisement
 // would ever count as a vote; that is refused here rather than left to stall.
-func TrustConfigFor(chain, spec, identityLogDir, ratchetPath string, fetcher SidecarFetcher, cutBlock uint64) (*TrustConfig, error) {
+func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string, fetcher SidecarFetcher, cutBlock uint64) (*TrustConfig, error) {
 	trustSpec, err := snapcfg.ResolveTrustRoots(chain, spec)
 	if err != nil {
 		return nil, err
@@ -62,8 +63,18 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath string, fetcher Sid
 	if err != nil {
 		return nil, err
 	}
+	// Sidecars named by content are kept here, so a delegation or a log is
+	// fetched once ever rather than once per peer that refers it.
+	var documents *cidstore.Store
+	if documentDir != "" {
+		documents, err = cidstore.New(documentDir)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot document store: %w", err)
+		}
+	}
 	return &TrustConfig{
 		Verifier:        snapshotauth.NewVerifier(resolved),
+		Documents:       documents,
 		Fetcher:         fetcher,
 		RequiredCommand: snapshotauth.CommandAdvertise,
 		ServeCommand:    snapshotauth.CommandActivateSnapshot,

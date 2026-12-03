@@ -618,7 +618,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// set. Inert for a peer that claims none.
 	logFetcher, _ := fetcher.(identityLogFetcher)
 	peerLog, err := verifyPeerIdentity(ctx, logFetcher, peerID, claimed, manifest.IdentityLogHash,
-		peerIP, peerPort, peerPub, now())
+		manifest.IdentityLogCID, documentStore(cfg), peerIP, peerPort, peerPub, now())
 	if err != nil {
 		logger.Warn("[manifest_exchange] peer manifest dropped — identity claim", "err", err)
 		refuse("identity claim: " + err.Error())
@@ -791,9 +791,11 @@ func (p *Provider) gateOnBundle(
 	}
 	var bundleHash [20]byte
 	copy(bundleHash[:], bundleHashBytes)
-	raw, err := cfg.Fetcher.FetchPeerUCAN(ctx, peerID, bundleHash, peerIP, peerPort)
+	raw, err := sidecar(cfg.Documents, "proof bundle", manifest.AuthorityUCANCID, func() ([]byte, error) {
+		return cfg.Fetcher.FetchPeerUCAN(ctx, peerID, bundleHash, peerIP, peerPort)
+	})
 	if err != nil {
-		return reject("fetch proof bundle", err)
+		return reject("proof bundle", err)
 	}
 	bundle, err := snapshotauth.ParseBundle(raw)
 	if err != nil {
