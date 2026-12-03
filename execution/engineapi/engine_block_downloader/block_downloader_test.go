@@ -68,6 +68,13 @@ func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
 	require.Equal(t, errStr, gotErr)
 }
 
+func TestBadHeader_MissDoesNotAllocate(t *testing.T) {
+	e := newTestBadHeadersDownloader(t)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		e.IsBadHeader(common.Hash{1})
+	}))
+}
+
 func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
 	e := newTestBadHeadersDownloader(t)
 

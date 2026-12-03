@@ -116,7 +116,7 @@ func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestVal
 func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, latestValidHash *common.Hash, validationErr string) {
 	entry, ok := e.badHeaders.Get(h)
 	if entry.hasLatestValidHash {
-		return true, &entry.LastValidAncestor, entry.ValidationErr
+		return true, new(entry.LastValidAncestor), entry.ValidationErr
 	}
 	return ok, nil, entry.ValidationErr
 }
