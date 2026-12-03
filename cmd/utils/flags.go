@@ -2343,7 +2343,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			},
 		)
 		if err != nil {
-			panic(err)
+			// A flag combination can reach this, so it is the operator's
+			// mistake to read, not a stack trace to decode.
+			Fatalf("%v", err)
 		}
 		// Propagate bootstrap mode from Snapshot config — controls
 		// ApplyDiscoveredChainToml behaviour. Default false (regular V2

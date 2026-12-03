@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/validation"
+	"github.com/erigontech/erigon/node/components/swarmauth"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p"
@@ -113,6 +114,8 @@ type P2PNode struct {
 	privKey   *ecdsa.PrivateKey
 	identity  *snapshotauth.NodeIdentity
 	mode      storageMode
+	swarmAuth bool
+	swarmSock *swarmauth.Socket
 	closeOnce sync.Once
 }
 
@@ -318,7 +321,7 @@ func (n *P2PNode) Close() {
 func (n *P2PNode) Restart() *P2PNode {
 	n.T.Helper()
 	n.Close()
-	return newP2PNodeAt(n.T, n.Dirs.DataDir, n.logger, n.mode)
+	return newP2PNodeAtWithSwarm(n.T, n.Dirs.DataDir, n.logger, n.mode, nil, n.swarmAuth)
 }
 
 // SeedFile writes real content to the node's snap directory, registers it
@@ -532,11 +535,25 @@ func NewP2PNodeWithRealStorageAndTrust(t *testing.T, logger log.Logger, trust *m
 	return newP2PNodeAtWithTrust(t, t.TempDir(), logger, storageModeInventory, trust)
 }
 
+// NewP2PNodeWithSwarmAuth is a node on a closed swarm: its torrent client has
+// no sockets of its own, and peers reach it only with a /swarm/join grant
+// under the development root.
+func NewP2PNodeWithSwarmAuth(t *testing.T, logger log.Logger) *P2PNode {
+	t.Helper()
+	return newP2PNodeAtWithSwarm(t, t.TempDir(), logger, storageModeInventory, nil, true)
+}
+
 func newP2PNodeAt(t *testing.T, baseDir string, logger log.Logger, mode storageMode) *P2PNode {
 	return newP2PNodeAtWithTrust(t, baseDir, logger, mode, nil)
 }
 
 func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode storageMode, trust *manifest_exchange.TrustConfig) *P2PNode {
+	return newP2PNodeAtWithSwarm(t, baseDir, logger, mode, trust, false)
+}
+
+// newP2PNodeAtWithSwarm builds a node whose torrent client reaches peers only
+// over an authenticated socket when swarmAuth is set.
+func newP2PNodeAtWithSwarm(t *testing.T, baseDir string, logger log.Logger, mode storageMode, trust *manifest_exchange.TrustConfig, swarmAuth bool) *P2PNode {
 	t.Helper()
 	if logger == nil {
 		logger = log.New()
@@ -563,6 +580,10 @@ func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode
 	cfg.ClientConfig.ListenPort = 0
 	cfg.ClientConfig.MaxUnverifiedBytes = 16 << 20
 	if runtime.GOOS == "windows" {
+		cfg.ClientConfig.DisableUTP = true
+	}
+	if swarmAuth {
+		cfg.ClientConfig.DisableTCP = true
 		cfg.ClientConfig.DisableUTP = true
 	}
 
@@ -744,6 +765,10 @@ func newP2PNodeAtWithTrust(t *testing.T, baseDir string, logger log.Logger, mode
 		storageProvider:   storageProvider,
 		logger:            logger,
 		mode:              mode,
+		swarmAuth:         swarmAuth,
+	}
+	if swarmAuth {
+		n.attachSwarmSocket()
 	}
 	t.Cleanup(n.Close)
 	return n
