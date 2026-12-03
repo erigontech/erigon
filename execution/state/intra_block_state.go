@@ -184,6 +184,10 @@ type IntraBlockState struct {
 	codeReadCount       int64
 	version             Incarnation
 	dep                 int
+	traceStart          time.Time
+	traceReads          []TraceRead
+	traceIO             bool
+	traceRun            TraceIO
 	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 
@@ -719,6 +723,9 @@ func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *acco
 // GetBalance retrieves the balance from the given address or 0 if object not found
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *IntraBlockState) GetBalance(addr accounts.Address) (uint256.Int, error) {
+	if ArchTraceOn && !ibs.traceStart.IsZero() {
+		ibs.traceRead(addr, BalancePath, accounts.NilKey, TraceOpGet)
+	}
 	balance, _, err := ibs.getBalance(addr)
 	return balance, err
 }
@@ -976,6 +983,9 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 		return ibs.TouchAccount(addr)
 	}
 
+	if ArchTraceOn && !ibs.traceStart.IsZero() {
+		ibs.traceRead(addr, BalancePath, accounts.NilKey, TraceOpCredit)
+	}
 	prev, wasCommited, err := ibs.getBalance(addr)
 	if err != nil {
 		return err
@@ -1296,6 +1306,9 @@ func (ibs *IntraBlockState) SubBalance(addr accounts.Address, amount uint256.Int
 		return nil
 	}
 
+	if ArchTraceOn && !ibs.traceStart.IsZero() {
+		ibs.traceRead(addr, BalancePath, accounts.NilKey, TraceOpDebit)
+	}
 	prev, wasCommited, err := ibs.getBalance(addr)
 	if err != nil {
 		return err

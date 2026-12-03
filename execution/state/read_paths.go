@@ -255,6 +255,12 @@ func (ibs *IntraBlockState) wroteAccountLifecycle(addr accounts.Address) bool {
 }
 
 func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
+	if ArchTraceOn && !s.traceStart.IsZero() {
+		s.traceRead(addr, path, key, TraceOpRead)
+		if s.traceIO {
+			defer s.traceReadIO(len(s.traceReads)-1, time.Now(), threadUsage())
+		}
+	}
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
