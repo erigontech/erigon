@@ -79,6 +79,7 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	svc.Register(server)
 	go func() {
 		<-ctx.Done()
+		stop() // a second signal kills the process
 		// GracefulStop waits for every stream, idle ones included.
 		defer time.AfterFunc(stopTimeout, server.Stop).Stop()
 		server.GracefulStop()
