@@ -76,7 +76,10 @@ var bigIntProgram *goja.Program
 // such a tracer run for seconds.
 const maxCallStackSize = 4096
 
-var errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+var (
+	errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+	errUnprintable   = errors.New("the tracer threw a value that cannot be printed")
+)
 
 type (
 	toBigFn   = func(vm *goja.Runtime, val string) (goja.Value, error)
@@ -489,9 +492,9 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	}
 	encoded, err := marshalResult(t.vm, res)
 	if err != nil {
-		return nil, plainError(t.vm, err)
+		return nil, describeStackOverflow(plainError(t.vm, err))
 	}
-	return json.RawMessage(encoded), t.err
+	return json.RawMessage(encoded), describeStackOverflow(plainError(t.vm, t.err))
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
@@ -542,12 +545,14 @@ func plainError(vm *goja.Runtime, err error) (plain error) {
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			plain = uncatchableError(r)
+			if plain = uncatchableError(r); carriesException(plain) {
+				plain = errUnprintable
+			}
 		}
 	}()
 	var msg string
 	if ex := vm.Try(func() { msg = err.Error() }); ex != nil {
-		msg = "the tracer threw a value that cannot be printed"
+		return errUnprintable
 	}
 	return errors.New(msg)
 }
