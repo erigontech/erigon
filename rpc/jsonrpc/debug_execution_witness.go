@@ -676,7 +676,7 @@ func (api *BaseAPI) buildAccessedState(
 		return nil, nil, fmt.Errorf("engine does not support full rules.Engine interface")
 	}
 	chainReader := consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root())
-	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.IntraBlockState, hdr *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, fullEngine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
 	if err = fullEngine.Initialize(chainConfig, chainReader, header, ibs, systemCallCustom, log.Root(), nil); err != nil {
@@ -2346,7 +2346,7 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		config: chainConfig,
 		parent: matchingParent(result.headerByNumber[parentNumber], header.ParentHash, parentNumber),
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.IntraBlockState, hdr *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, engine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
 	if err = engine.Initialize(chainConfig, chainReader, header, ibs, systemCallCustom, log.Root(), nil); err != nil {

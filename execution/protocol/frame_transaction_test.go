@@ -115,14 +115,14 @@ func TestFrameTransactionContractApproval(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
 	sender := accounts.InternAddress(tx.SenderAddress)
-	require.NoError(t, evm.IntraBlockState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
 	require.Equal(t, &tx.SenderAddress, result.Payer)
 	require.Equal(t, uint64(107), result.FrameReceipts[0].GasUsed.Execution)
-	nonce, err := evm.IntraBlockState().GetNonce(sender)
+	nonce, err := evm.TransactionState().GetNonce(sender)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), nonce)
 }
@@ -166,7 +166,7 @@ func TestFrameTransactionStaticCallSelfBalance(t *testing.T) {
 			code.Bytes()[approveJump+1] = byte(approvePC)
 			code.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
 			sender := accounts.InternAddress(tx.SenderAddress)
-			require.NoError(t, evm.IntraBlockState().SetCode(sender, code.Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(sender, code.Bytes(), tracing.CodeChangeUnspecified))
 			observations := 0
 			config := evm.Config()
 			config.Tracer = &tracing.Hooks{OnExitV2: func(depth int, output []byte, _ mdgas.MdGasUsage, err error, reverted bool) {
@@ -187,12 +187,12 @@ func TestFrameTransactionStaticCallSelfBalance(t *testing.T) {
 				require.Equal(t, uint256.NewInt(want), new(uint256.Int).SetBytes(output[32:]), "BALANCE at depth %d", depth)
 				require.Equal(t, uint256.NewInt(want), new(uint256.Int).SetBytes(output[:32]), "SELFBALANCE at depth %d", depth)
 			}}
-			evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.IntraBlockState(), config, evm.ChainRules())
+			evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.TransactionState(), config, evm.ChainRules())
 			result, err := applyFrameTest(t, evm, tx)
 			require.NoError(t, err)
 			require.NoError(t, result.Err)
 			require.Equal(t, tc.depth, observations)
-			nonce, err := evm.IntraBlockState().GetNonce(sender)
+			nonce, err := evm.TransactionState().GetNonce(sender)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), nonce)
 		})
@@ -201,7 +201,7 @@ func TestFrameTransactionStaticCallSelfBalance(t *testing.T) {
 
 func TestFrameTransactionKeyedNonce(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	manager := accounts.InternAddress(common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7"))
 	slot := accounts.InternKey(crypto.Keccak256Hash(append(common.LeftPadBytes(tx.SenderAddress[:], 32), common.LeftPadBytes([]byte{1}, 32)...)))
@@ -272,7 +272,7 @@ func TestFrameTransactionSingleUseKeys(t *testing.T) {
 	for _, key := range []uint256.Int{{}, {1}} {
 		t.Run(key.String(), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			manager := accounts.InternAddress(types.FrameNonceManager)
 			require.NoError(t, ibs.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
@@ -310,7 +310,7 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 			evm.Context.BaseFee.SetUint64(2)
 			tx.Fees.TipCap.SetUint64(3)
 			sender := accounts.InternAddress(tx.SenderAddress)
-			require.NoError(t, evm.IntraBlockState().SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 			maxGas := tx.GetGasLimit()
 			maxFee := maxGas*2 + test.headroom
@@ -321,7 +321,7 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 			maxCost := maxGas*2 + min(3*maxGas, test.headroom)
 			baseFeePaid := result.ReceiptGasUsed * 2
 			tipPaid := min(3*result.ReceiptGasUsed, maxCost-baseFeePaid)
-			balance, err := evm.IntraBlockState().GetBalance(sender)
+			balance, err := evm.TransactionState().GetBalance(sender)
 			require.NoError(t, err)
 			require.Equal(t, uint256.Int{10_000_000 - baseFeePaid - tipPaid}, balance)
 			require.Equal(t, uint256.Int{tipPaid}, result.FeeTipped)
@@ -334,7 +334,7 @@ func TestFrameTransactionKeyedNonceRefill(t *testing.T) {
 	for _, revert := range []bool{false, true} {
 		t.Run(fmt.Sprintf("revert=%t", revert), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			tx.NonceKeys = []uint256.Int{{1}}
 			manager := accounts.InternAddress(types.FrameNonceManager)
 			slot := types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])
@@ -375,7 +375,7 @@ func TestFrameTransactionRPCNonceCheck(t *testing.T) {
 		for _, checkNonce := range []bool{false, true} {
 			t.Run(fmt.Sprintf("keyed=%t/checkNonce=%t", keyed, checkNonce), func(t *testing.T) {
 				evm, tx := frameTestEnv(t)
-				ibs := evm.IntraBlockState()
+				ibs := evm.TransactionState()
 				sender := accounts.InternAddress(tx.SenderAddress)
 				require.NoError(t, ibs.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 				require.NoError(t, ibs.SetNonce(sender, 5, tracing.NonceChangeUnspecified))
@@ -421,7 +421,7 @@ func TestFrameTransactionRPCFeeChecks(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			require.NoError(t, ibs.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
@@ -452,7 +452,7 @@ func TestFrameTransactionRPCFeeChecks(t *testing.T) {
 
 func TestFrameTransactionInsufficientPayerBalance(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	payer := common.HexToAddress("0x2000")
 	payerAddress := accounts.InternAddress(payer)
@@ -472,7 +472,7 @@ func TestFrameTransactionValueTransfer(t *testing.T) {
 	for _, balance := range []uint64{0, 20} {
 		t.Run(fmt.Sprintf("balance=%d", balance), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			target := common.HexToAddress("0x2000")
 			require.NoError(t, ibs.SetBalance(sender, uint256.Int{balance}, tracing.BalanceChangeUnspecified))
@@ -501,7 +501,7 @@ func TestFrameTransactionValueTransfer(t *testing.T) {
 
 func TestFrameTransactionGasRefund(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	target := common.HexToAddress("0x2000")
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
@@ -529,7 +529,7 @@ func TestFrameTransactionRPCBlobFeeCheck(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 			tx.BlobVersionedHashes = []common.Hash{{1}}
@@ -551,7 +551,7 @@ func TestFrameTransactionRPCBlobFeeCheck(t *testing.T) {
 
 func TestFrameTransactionTraceGas(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	target := common.HexToAddress("0x2000")
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Sstore(0, 1).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
@@ -580,7 +580,7 @@ func TestFrameTransactionStateBudget(t *testing.T) {
 	for _, stateGas := range []uint64{0, params.StateGasPerStorageSet} {
 		t.Run(fmt.Sprint(stateGas), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			target := common.HexToAddress("0x2000")
 			addr := accounts.InternAddress(target)
@@ -613,7 +613,7 @@ func TestFrameTransactionSameFrameRefill(t *testing.T) {
 	for _, traced := range []bool{false, true} {
 		t.Run(fmt.Sprint(traced), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			target := common.HexToAddress("0x2000")
 			addr := accounts.InternAddress(target)
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
@@ -654,7 +654,7 @@ func TestFrameTransactionCrossFrameRefill(t *testing.T) {
 	for _, failure := range []string{"none", "revert", "out of gas"} {
 		t.Run(failure, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			target := common.HexToAddress("0x2000")
 			addr := accounts.InternAddress(target)
@@ -695,7 +695,7 @@ func TestFrameTransactionCrossFrameRefill(t *testing.T) {
 func TestFrameTransactionAtomicBatch(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	target := common.HexToAddress("0x2000")
 	failure := common.HexToAddress("0x3000")
 	end := common.HexToAddress("0x4000")
@@ -732,7 +732,7 @@ func TestFrameTransactionAtomicBatch(t *testing.T) {
 func TestFrameTransactionTransientStorage(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	target := common.HexToAddress("0x2000")
 	addr := accounts.InternAddress(target)
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
@@ -755,7 +755,7 @@ func TestFrameTransactionTransientStorage(t *testing.T) {
 func TestFrameTransactionCodeDepositBudget(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	initCode := program.New().Push(1).Push0().Op(vm.RETURN).Bytes()
 	code := program.New().Create2(initCode, 0).Push0().Op(vm.MSTORE).Push(32).Push0().Op(vm.RETURN).Bytes()
@@ -772,11 +772,11 @@ func TestFrameTransactionCodeDepositBudget(t *testing.T) {
 func TestFrameTransactionMakeReceipt(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
-	receipt := MakeReceipt(uint256.NewInt(1), common.Hash{}, tx, result.ReceiptGasUsed, result, evm.IntraBlockState(), evm)
+	receipt := MakeReceipt(uint256.NewInt(1), common.Hash{}, tx, result.ReceiptGasUsed, result, evm.TransactionState(), evm)
 	require.Equal(t, result.Payer, receipt.Payer)
 	require.Equal(t, result.FrameReceipts, receipt.FrameReceipts)
 	require.Zero(t, receipt.ContractAddress)
@@ -793,13 +793,13 @@ func TestFrameBlockGasLimits(t *testing.T) {
 func TestFrameTransactionStateFailureIsFatal(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	sender := accounts.InternAddress(tx.SenderAddress)
-	require.NoError(t, evm.IntraBlockState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}, {Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 10_000}, Value: *uint256.NewInt(1)}}
 	readErr := errors.New("state read failed")
-	evm.Context.CanTransfer = func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return false, readErr }
+	evm.Context.CanTransfer = func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return false, readErr }
 	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, readErr)
-	nonce, err := evm.IntraBlockState().GetNonce(sender)
+	nonce, err := evm.TransactionState().GetNonce(sender)
 	require.NoError(t, err)
 	require.Zero(t, nonce)
 }
@@ -807,7 +807,7 @@ func TestFrameTransactionStateFailureIsFatal(t *testing.T) {
 func TestFrameTransactionCancellation(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	sender := accounts.InternAddress(tx.SenderAddress)
-	require.NoError(t, evm.IntraBlockState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	evm.Cancel()
 	_, err := applyFrameTest(t, evm, tx)
@@ -856,7 +856,7 @@ func TestFrameTransactionFeeSettlement(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			payer, target := common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
 			coinbase, burn := common.HexToAddress("0x4000"), common.HexToAddress("0x5000")
@@ -921,21 +921,21 @@ func TestFrameTransactionFeeSettlementHook(t *testing.T) {
 	evm.ChainConfig().BurntContract = map[string]common.Address{"0": burn}
 	evm.Context.BaseFee.SetUint64(1)
 	tx.Fees.TipCap.SetUint64(1)
-	require.NoError(t, evm.IntraBlockState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit() * 3)
 	called := false
-	evm.Context.PostApplyMessage = func(_ evmtypes.IntraBlockState, from, _ accounts.Address, _ *evmtypes.ExecutionResult, _ *chain.Rules) {
+	evm.Context.PostApplyMessage = func(_ evmtypes.TransactionState, from, _ accounts.Address, _ *evmtypes.ExecutionResult, _ *chain.Rules) {
 		called = true
 		require.Equal(t, sender, from)
 	}
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.True(t, called)
-	balance, err := evm.IntraBlockState().GetBalance(accounts.InternAddress(burn))
+	balance, err := evm.TransactionState().GetBalance(accounts.InternAddress(burn))
 	require.NoError(t, err)
 	require.Equal(t, result.ReceiptGasUsed, balance.Uint64())
-	balance, err = evm.IntraBlockState().GetBalance(sender)
+	balance, err = evm.TransactionState().GetBalance(sender)
 	require.NoError(t, err)
 	require.Equal(t, 10_000_000-result.ReceiptGasUsed*2, balance.Uint64())
 }

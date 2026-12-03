@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -47,7 +48,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-var _ evmtypes.IntraBlockState = new(IntraBlockState) // compile-time interface-check
+var _ evmtypes.TransactionState = new(TransactionState) // compile-time interface-check
 
 type revision struct {
 	id           int
@@ -130,10 +131,10 @@ func (aa AccessSet) Merge(other AccessSet) AccessSet {
 	return dst
 }
 
-// IntraBlockState is responsible for caching and managing state changes
+// TransactionState is responsible for caching and managing state changes
 // that occur during block's execution.
 // NOT THREAD SAFE!
-type IntraBlockState struct {
+type TransactionState struct {
 	stateReader StateReader
 	codeAccess  codeAccessTracker // stateReader, if it tracks code access
 
@@ -216,8 +217,8 @@ type sdProbeEntry struct {
 }
 
 // Create a new state from a given trie
-func New(stateReader StateReader) *IntraBlockState {
-	ibs := &IntraBlockState{
+func New(stateReader StateReader) *TransactionState {
+	ibs := &TransactionState{
 		stateReader:      stateReader,
 		journal:          newJournal(),
 		accessList:       accessList{addresses: make(map[accounts.Address]int)},
@@ -236,101 +237,101 @@ func New(stateReader StateReader) *IntraBlockState {
 	return ibs
 }
 
-func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *IntraBlockState {
+func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *TransactionState {
+	return NewWithBlockState(stateReader, &BlockState{VersionMap: mvhm})
+}
+
+func NewWithBlockState(stateReader StateReader, bs *BlockState) *TransactionState {
 	ibs := New(stateReader)
-	ibs.setVersionMap(mvhm)
+	ibs.setBlockState(bs)
 	return ibs
 }
 
 // NewVersionedBlock returns a state that reads through the version-map view, for
 // re-executing a block's txs in order (a later tx may re-create an account an
 // earlier one destroyed, so conflict detection stays on).
-func NewVersionedBlock(stateReader StateReader) *IntraBlockState {
+func NewVersionedBlock(stateReader StateReader) *TransactionState {
 	return New(stateReader)
 }
 
 // NewVersionedCall is NewVersionedBlock for a single call, with cross-tx conflict
 // detection off.
-func NewVersionedCall(stateReader StateReader) *IntraBlockState {
+func NewVersionedCall(stateReader StateReader) *TransactionState {
 	ibs := NewVersionedBlock(stateReader)
 	ibs.SetNoConflictDetection()
 	return ibs
 }
 
-func (ibs *IntraBlockState) ReadDuration() time.Duration {
+func (ibs *TransactionState) ReadDuration() time.Duration {
 	return ibs.accountReadDuration + ibs.storageReadDuration + ibs.codeReadDuration
 }
 
-func (ibs *IntraBlockState) ReadCount() int64 {
+func (ibs *TransactionState) ReadCount() int64 {
 	return ibs.accountReadCount + ibs.storageReadCount + ibs.codeReadCount
 }
 
-func (ibs *IntraBlockState) AccountReadDuration() time.Duration {
+func (ibs *TransactionState) AccountReadDuration() time.Duration {
 	return ibs.accountReadDuration
 }
 
-func (ibs *IntraBlockState) AccountReadCount() int64 {
+func (ibs *TransactionState) AccountReadCount() int64 {
 	return ibs.accountReadCount
 }
 
-func (ibs *IntraBlockState) StorageReadDuration() time.Duration {
+func (ibs *TransactionState) StorageReadDuration() time.Duration {
 	return ibs.storageReadDuration
 }
 
-func (ibs *IntraBlockState) StorageReadCount() int64 {
+func (ibs *TransactionState) StorageReadCount() int64 {
 	return ibs.storageReadCount
 }
 
-func (ibs *IntraBlockState) CodeReadDuration() time.Duration {
+func (ibs *TransactionState) CodeReadDuration() time.Duration {
 	return ibs.codeReadDuration
 }
 
-func (ibs *IntraBlockState) CodeReadCount() int64 {
+func (ibs *TransactionState) CodeReadCount() int64 {
 	return ibs.codeReadCount
 }
 
 // setVersionMap binds the IBS to a non-nil version map at construction. The IBS always
 // reads and writes through a version map; a nil map is an invariant violation, not a state.
-func (ibs *IntraBlockState) setVersionMap(versionMap *VersionMap) {
-	if versionMap == nil {
-		panic("IntraBlockState requires a non-nil version map")
-	}
-	ibs.blockState = &BlockState{VersionMap: versionMap}
+func (ibs *TransactionState) setVersionMap(versionMap *VersionMap) {
+	ibs.setBlockState(&BlockState{VersionMap: versionMap})
 }
 
-// RebindVersionMap points a reused worker IBS at the block's shared version map. It is
-// the one remaining version-map binder outside construction: the parallel executor reuses
-// a single IBS across tasks of different blocks. It is removed once the worker constructs
-// its state per run instead of reusing one; no other caller should use it.
-func (ibs *IntraBlockState) RebindVersionMap(versionMap *VersionMap) {
-	ibs.setVersionMap(versionMap)
+func (ibs *TransactionState) setBlockState(bs *BlockState) {
+	if bs == nil || bs.VersionMap == nil {
+		panic("TransactionState requires a non-nil version map")
+	}
+	ibs.blockState = bs
 }
 
 // StateReader returns the committed-base reader. The parallel executor uses it to
 // retune a per-task overlay (PrevBlockReader.SetBlock) without rebuilding the IBS.
-func (ibs *IntraBlockState) StateReader() StateReader {
+func (ibs *TransactionState) StateReader() StateReader {
 	return ibs.stateReader
 }
 
-func (ibs *IntraBlockState) VersionMap() *VersionMap {
+func (ibs *TransactionState) VersionMap() *VersionMap {
 	return ibs.blockState.VersionMap
 }
 
-func (ibs *IntraBlockState) SetHooks(hooks *tracing.Hooks) {
+func (ibs *TransactionState) SetHooks(hooks *tracing.Hooks) {
 	ibs.tracingHooks = hooks
 }
 
-func (ibs *IntraBlockState) SetTrace(trace bool) {
+func (ibs *TransactionState) SetTrace(trace bool) {
 	ibs.trace = trace
 }
 
-func (ibs *IntraBlockState) hasWrite(addr accounts.Address, path AccountPath, key accounts.StorageKey) bool {
+func (ibs *TransactionState) hasWrite(addr accounts.Address, path AccountPath, key accounts.StorageKey) bool {
 	return ibs.writes.Has(WriteHeader{Address: addr, Path: path, Key: key})
 }
 
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
-func (ibs *IntraBlockState) Reset() {
+func (ibs *TransactionState) Reset() {
 	ibs.lastCode = accounts.Code{}
 	ibs.logs.reset()
 	ibs.clearJournalAndRefund()
@@ -366,7 +367,7 @@ func (ibs *IntraBlockState) Reset() {
 // ResetReader is Reset over another committed-base reader. It also replaces the maps
 // that clear keeps at their largest size and drops an oversized journal and output
 // buffer, so a state kept across blocks does not keep its largest transaction's memory.
-func (ibs *IntraBlockState) ResetReader(stateReader StateReader) {
+func (ibs *TransactionState) ResetReader(stateReader StateReader) {
 	ibs.Reset()
 	ibs.stateReader = stateReader
 	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
@@ -392,10 +393,10 @@ type statePool interface {
 
 var ibsPool statePool = &sync.Pool{}
 
-// NewPooled is New over an IntraBlockState reused from an earlier call, whose
+// NewPooled is New over an TransactionState reused from an earlier call, whose
 // maps keep their capacity. Release it with ReleasePooled.
-func NewPooled(stateReader StateReader) *IntraBlockState {
-	ibs, ok := ibsPool.Get().(*IntraBlockState)
+func NewPooled(stateReader StateReader) *TransactionState {
+	ibs, ok := ibsPool.Get().(*TransactionState)
 	if !ok {
 		return New(stateReader)
 	}
@@ -406,11 +407,45 @@ func NewPooled(stateReader StateReader) *IntraBlockState {
 
 // ReleasePooled hands ibs to the next NewPooled, or closes it when it grew too
 // large to keep.
-func ReleasePooled(ibs *IntraBlockState) {
+func ReleasePooled(ibs *TransactionState) {
 	if ibs.journal == nil { // closed
 		return
 	}
-	if ibs.resetForPool() {
+	if ibs.resetForPool(true) {
+		ibsPool.Put(ibs)
+		return
+	}
+	ibs.Close()
+}
+
+// AcquireExec returns a pooled state constructed for one transaction's execution on the
+// parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
+// store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
+// txIndex) context. Release it with ReleaseExec once the result's reads/writes are
+// extracted.
+func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *TransactionState {
+	ibs, ok := ibsPool.Get().(*TransactionState)
+	if !ok {
+		ibs = New(stateReader)
+	} else {
+		ibs.stateReader = stateReader
+		ibs.codeAccess, _ = stateReader.(codeAccessTracker)
+	}
+	ibs.SetTxContext(blockNum, txIndex)
+	if bs != nil {
+		ibs.blockState = bs
+	}
+	return ibs
+}
+
+// ReleaseExec returns an AcquireExec state to the pool. Unlike ReleasePooled it does not
+// reuse the read-set maps: the executor's result escapes them (result.TxIn is ibs.reads),
+// so Reset hands them over and the next acquire starts fresh.
+func ReleaseExec(ibs *TransactionState) {
+	if ibs.journal == nil { // closed
+		return
+	}
+	if ibs.resetForPool(false) {
 		ibsPool.Put(ibs)
 		return
 	}
@@ -423,17 +458,20 @@ const maxPooledEntries = 16 * 1024
 
 // resetForPool clears everything one call left and reports whether ibs is
 // small enough to pool.
-func (ibs *IntraBlockState) resetForPool() bool {
+func (ibs *TransactionState) resetForPool(reuseReads bool) bool {
 	reads := ibs.reads
 	poolable := ibs.accessList.entries()+reads.entries() <= maxPooledEntries
 	ibs.Reset()
 	if !poolable {
 		return false
 	}
-	// One call never hands its read set out, so the maps keep their capacity
-	// instead of the empty set Reset installs.
-	reads.clearForReuse()
-	ibs.reads = reads
+	// An eth_call never hands its read set out, so the maps keep their capacity
+	// instead of the empty set Reset installs. An executor run's reads escape into
+	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
+	if reuseReads {
+		reads.clearForReuse()
+		ibs.reads = reads
+	}
 	// Reset only bumps the probe epoch; a pooled ibs would collect every
 	// address later calls touch.
 	clear(ibs.sdProbe)
@@ -451,21 +489,21 @@ func (ibs *IntraBlockState) resetForPool() bool {
 // nor a block access list is built from, such as eth_call. CreateAccount's
 // balance read serves both, so skipping it needs both to be absent. Reset
 // clears it.
-func (ibs *IntraBlockState) SetNoConflictDetection() { ibs.noConflictDetection = true }
+func (ibs *TransactionState) SetNoConflictDetection() { ibs.noConflictDetection = true }
 
 // SetNoOrigins marks a run whose writes are never finalized, such as the
 // message of eth_call: only FinalizedWrites publishes the origins cold reads
 // collect, so they are not collected, and FinalizedWrites refuses such a run.
 // Reset clears it.
-func (ibs *IntraBlockState) SetNoOrigins() { ibs.noOrigins = true }
+func (ibs *TransactionState) SetNoOrigins() { ibs.noOrigins = true }
 
-func (ibs *IntraBlockState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
+func (ibs *TransactionState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
 
 // Close returns pooled resources (like journal, versioned writes)
-// back to their pools. Call this when the IntraBlockState is no longer needed.
-// Call Reset() to re-use IntraBlockState object
+// back to their pools. Call this when the TransactionState is no longer needed.
+// Call Reset() to re-use TransactionState object
 // Idempotent, thread-unsafe
-func (ibs *IntraBlockState) Close() {
+func (ibs *TransactionState) Close() {
 	if ibs == nil || ibs.journal == nil {
 		return
 	}
@@ -484,7 +522,7 @@ func (ibs *IntraBlockState) Close() {
 // TxOutputBuffer gives the first top-level frame after Prepare a buffer for its
 // output that the next transaction reuses, and nil to any other caller. Whoever
 // keeps a transaction's output past the next Prepare must copy it.
-func (ibs *IntraBlockState) TxOutputBuffer() *[]byte {
+func (ibs *TransactionState) TxOutputBuffer() *[]byte {
 	if !ibs.txOutputFree {
 		return nil
 	}
@@ -506,12 +544,12 @@ const maxKeptJournalEntries = 1 << 14
 // call NotifyLog; whatever it leaves unwritten belongs to whichever transaction
 // held the entry before. The entry is owned by the arena and handed to a later
 // transaction, so it must never be passed on without copying.
-func (ibs *IntraBlockState) AllocLog(addr common.Address, numTopics, dataSize int) *types.Log {
+func (ibs *TransactionState) AllocLog(addr common.Address, numTopics, dataSize int) *types.Log {
 	return ibs.logs.alloc(addr, ibs.txIndex, numTopics, dataSize)
 }
 
 // NotifyLog runs the OnLog hook after a log's fields are populated.
-func (ibs *IntraBlockState) NotifyLog(lp *types.Log) {
+func (ibs *TransactionState) NotifyLog(lp *types.Log) {
 	if dbg.TraceLogs && (ibs.trace || dbg.TraceAccount(lp.Address)) {
 		var topics string
 		for i := 0; i < len(lp.Topics); i++ {
@@ -530,7 +568,7 @@ func (ibs *IntraBlockState) NotifyLog(lp *types.Log) {
 
 // AddLog copies log into the next slot. TxIndex and Index are assigned by the
 // state; every other field comes from the caller.
-func (ibs *IntraBlockState) AddLog(log *types.Log) {
+func (ibs *TransactionState) AddLog(log *types.Log) {
 	lp := ibs.AllocLog(log.Address, len(log.Topics), len(log.Data))
 	copy(lp.Topics, log.Topics)
 	copy(lp.Data, log.Data)
@@ -542,7 +580,7 @@ func (ibs *IntraBlockState) AddLog(log *types.Log) {
 
 // GetLogs deep-copies the tx's logs, so the result is safe to hold after the
 // arena reuses the entry.
-func (ibs *IntraBlockState) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) types.Logs {
+func (ibs *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) types.Logs {
 	logs := ibs.logs.forTx(txIndex).Copy()
 	for _, l := range logs {
 		l.TxHash = txnHash
@@ -554,14 +592,14 @@ func (ibs *IntraBlockState) GetLogs(txIndex int, txnHash common.Hash, blockNumbe
 
 // GetRawLogs - is like GetLogs, but allow postpone calculation of `txn.Hash()`.
 // Example: if you need filter logs and only then set `txn.Hash()` for filtered logs - then no reason to calc for all transactions.
-func (ibs *IntraBlockState) GetRawLogs(txIndex int) types.Logs {
+func (ibs *TransactionState) GetRawLogs(txIndex int) types.Logs {
 	return ibs.logs.forTx(txIndex).Copy()
 }
 
-func (ibs *IntraBlockState) LogCount() int { return len(ibs.logs.entries) }
+func (ibs *TransactionState) LogCount() int { return len(ibs.logs.entries) }
 
 // LogsSince deep-copies entries added after a saved LogCount.
-func (ibs *IntraBlockState) LogsSince(first int) types.Logs {
+func (ibs *TransactionState) LogsSince(first int) types.Logs {
 	logs := ibs.logs.entries[first:]
 	if len(logs) == 0 {
 		return nil
@@ -569,22 +607,28 @@ func (ibs *IntraBlockState) LogsSince(first int) types.Logs {
 	return logs.Copy()
 }
 
-func (ibs *IntraBlockState) Logs() types.Logs { return ibs.LogsSince(0) }
-
-// LogsRlpHash is rlpHash of Logs, without building the flattened slice.
-func (ibs *IntraBlockState) LogsRlpHash() common.Hash {
-	return types.RlpHashLogs(ibs.logs.entries)
+// Logs returns the block's aggregated logs, followed by the logs of a transaction that
+// EndTransaction has not folded yet.
+func (ibs *TransactionState) Logs() types.Logs {
+	folded := ibs.blockState.receipts.Logs()
+	unfolded := ibs.logs.entries[ibs.logs.folded:]
+	if len(unfolded) == 0 {
+		return folded
+	}
+	return slices.Concat(folded, unfolded)
 }
 
+func (ibs *TransactionState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ibs.Logs()) }
+
 // AddRefund adds gas to the refund counter
-func (ibs *IntraBlockState) AddRefund(gas uint64) {
+func (ibs *TransactionState) AddRefund(gas uint64) {
 	ibs.journal.refundChange(ibs.refund)
 	ibs.refund += gas
 }
 
 // SubRefund removes gas from the refund counter.
 // This method will panic if the refund counter goes below zero
-func (ibs *IntraBlockState) SubRefund(gas uint64) error {
+func (ibs *TransactionState) SubRefund(gas uint64) error {
 	ibs.journal.refundChange(ibs.refund)
 	if gas > ibs.refund {
 		return errors.New("refund counter below zero")
@@ -595,7 +639,7 @@ func (ibs *IntraBlockState) SubRefund(gas uint64) error {
 
 // Exist reports whether the given account address exists in the state.
 // Notably this also returns true for self destructed accounts.
-func (ibs *IntraBlockState) Exist(addr accounts.Address) (exists bool, err error) {
+func (ibs *TransactionState) Exist(addr accounts.Address) (exists bool, err error) {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		defer func() {
 			fmt.Printf("%d (%d.%d) Exists %x: %v\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, exists)
@@ -613,7 +657,7 @@ func (ibs *IntraBlockState) Exist(addr accounts.Address) (exists bool, err error
 
 // Empty returns whether the state object is either non-existent
 // or empty according to the EIP161 specification (balance = nonce = code = 0)
-func (ibs *IntraBlockState) Empty(addr accounts.Address) (empty bool, err error) {
+func (ibs *TransactionState) Empty(addr accounts.Address) (empty bool, err error) {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		defer func() {
 			fmt.Printf("%d (%d.%d) Empty %x: %v\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, empty)
@@ -674,7 +718,7 @@ func (ibs *IntraBlockState) Empty(addr accounts.Address) (empty bool, err error)
 // repeat Empty looks each one up once. ok is false when the full path must decide: addr
 // has an own write, a read is missing, or the account read found no account (a field cell
 // can exist with no account record, so a recorded balance does not prove existence).
-func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
+func (ibs *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
 	if !ibs.warmReadable(addr) {
 		return false, false
 	}
@@ -703,7 +747,7 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
-func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
+func (ibs *TransactionState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
 	balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
 	if err != nil {
 		return false, err
@@ -727,12 +771,12 @@ func (ibs *IntraBlockState) emptyFromFields(addr accounts.Address, account *acco
 
 // GetBalance retrieves the balance from the given address or 0 if object not found
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) GetBalance(addr accounts.Address) (uint256.Int, error) {
+func (ibs *TransactionState) GetBalance(addr accounts.Address) (uint256.Int, error) {
 	balance, _, err := ibs.getBalance(addr)
 	return balance, err
 }
 
-func (ibs *IntraBlockState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
+func (ibs *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
 	balance, source, _, err := readBalance(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -742,7 +786,7 @@ func (ibs *IntraBlockState) getBalance(addr accounts.Address) (uint256.Int, bool
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) GetNonce(addr accounts.Address) (uint64, error) {
+func (ibs *TransactionState) GetNonce(addr accounts.Address) (uint64, error) {
 	nonce, _, _, err := readNonce(ibs, addr, false)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -753,12 +797,12 @@ func (ibs *IntraBlockState) GetNonce(addr accounts.Address) (uint64, error) {
 }
 
 // TxIndex returns the current transaction index set by Prepare.
-func (ibs *IntraBlockState) TxnIndex() int {
+func (ibs *TransactionState) TxnIndex() int {
 	return ibs.txIndex
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) GetCode(addr accounts.Address) ([]byte, error) {
+func (ibs *TransactionState) GetCode(addr accounts.Address) ([]byte, error) {
 	code, err := ibs.getCode(addr)
 	return code.Bytes, err
 }
@@ -767,7 +811,7 @@ func (ibs *IntraBlockState) GetCode(addr accounts.Address) ([]byte, error) {
 // end. On a code-cache miss a reader that serves segments copies without caching the code; any
 // other reader reads the whole code, which fills the cache. With a code-access hook it always
 // reads the whole code.
-func (ibs *IntraBlockState) ReadCodeSegmentTo(addr accounts.Address, from uint64, dst []byte) error {
+func (ibs *TransactionState) ReadCodeSegmentTo(addr accounts.Address, from uint64, dst []byte) error {
 	if ibs.codeAccess != nil {
 		code, err := ibs.GetCode(addr)
 		common.CopySegment(dst, code, from)
@@ -784,7 +828,7 @@ func (ibs *IntraBlockState) ReadCodeSegmentTo(addr accounts.Address, from uint64
 	return err
 }
 
-func (ibs *IntraBlockState) getCode(addr accounts.Address) (accounts.Code, error) {
+func (ibs *TransactionState) getCode(addr accounts.Address) (accounts.Code, error) {
 	code, source, _, err := readCode(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -802,7 +846,7 @@ func (ibs *IntraBlockState) getCode(addr accounts.Address) (accounts.Code, error
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) GetCodeSize(addr accounts.Address) (int, error) {
+func (ibs *TransactionState) GetCodeSize(addr accounts.Address) (int, error) {
 	if ibs.codeAccess != nil {
 		code, err := ibs.getCode(addr)
 		return code.Len(), err
@@ -827,13 +871,13 @@ type codeChangeTracker interface {
 	OnCodeChange(accounts.Code) (undo func())
 }
 
-func (ibs *IntraBlockState) callCodeAccessHook(addr accounts.Address, code []byte) {
+func (ibs *TransactionState) callCodeAccessHook(addr accounts.Address, code []byte) {
 	if ibs.codeAccess != nil {
 		ibs.codeAccess.OnCodeAccess(addr, code)
 	}
 }
 
-func (ibs *IntraBlockState) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
+func (ibs *TransactionState) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	hash, _, _, err := readCodeHash(ibs, addr, false)
 	if err != nil {
 		return accounts.NilCodeHash, err
@@ -869,7 +913,7 @@ func (ibs *IntraBlockState) GetCodeHash(addr accounts.Address) (accounts.CodeHas
 // as a dependency rather than silently falling back to the pre-block value. It is
 // the code-hash analogue of GetCommittedState; SetCode's net-zero baseline uses
 // it. Absent/code-less accounts normalise to EmptyCodeHash.
-func (ibs *IntraBlockState) GetCommittedCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
+func (ibs *TransactionState) GetCommittedCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	hash, _, _, err := readCodeHash(ibs, addr, true)
 	if err != nil {
 		return accounts.EmptyCodeHash, err
@@ -883,7 +927,7 @@ func (ibs *IntraBlockState) GetCommittedCodeHash(addr accounts.Address) (account
 // ResolveCode returns the code a call to addr executes. With followDelegation set, it follows an
 // EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
 // from the same read as the code.
-func (ibs *IntraBlockState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
+func (ibs *TransactionState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
 	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
 	// visible rather than stale delegation code from the version map.
 	code, err := ibs.getCode(addr)
@@ -898,7 +942,7 @@ func (ibs *IntraBlockState) ResolveCode(addr accounts.Address, followDelegation 
 	return code, nil
 }
 
-func (ibs *IntraBlockState) GetDelegatedDesignation(addr accounts.Address) (accounts.Address, bool, error) {
+func (ibs *TransactionState) GetDelegatedDesignation(addr accounts.Address) (accounts.Address, bool, error) {
 	// eip-7702 - for account read recording we don't count this as
 	// it may not result in an actual gas recorded access - if it
 	// is it will be marked via a direct call
@@ -915,7 +959,7 @@ func (ibs *IntraBlockState) GetDelegatedDesignation(addr accounts.Address) (acco
 
 // GetState retrieves a value from the given account's storage trie.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) GetState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
+func (ibs *TransactionState) GetState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
 	value, source, _, err := readState(ibs, addr, key)
 
 	if dbg.TraceTransactionIO && (ibs.trace || (dbg.TraceAccount(addr.Value()) && traceKey(key))) {
@@ -927,7 +971,7 @@ func (ibs *IntraBlockState) GetState(addr accounts.Address, key accounts.Storage
 
 // GetCommittedState retrieves a value from the given account's committed storage trie.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) GetCommittedState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
+func (ibs *TransactionState) GetCommittedState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
 	value, source, _, err := readCommittedState(ibs, addr, key)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -937,13 +981,13 @@ func (ibs *IntraBlockState) GetCommittedState(addr accounts.Address, key account
 	return value, err
 }
 
-func (ibs *IntraBlockState) HasSelfdestructed(addr accounts.Address) (bool, error) {
+func (ibs *TransactionState) HasSelfdestructed(addr accounts.Address) (bool, error) {
 	destructed, source, _, err := readSelfDestruct(ibs, addr)
 	// A destruct read from the version map is an earlier transaction's, not this one's.
 	return destructed && source != MapRead, err
 }
 
-func (ibs *IntraBlockState) ReadVersion(addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int) ReadResult {
+func (ibs *TransactionState) ReadVersion(addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int) ReadResult {
 	return ibs.blockState.ReadStatus(addr, path, key, txIdx)
 }
 
@@ -953,7 +997,7 @@ func (ibs *IntraBlockState) ReadVersion(addr accounts.Address, path AccountPath,
 // account's zero. A live account — including one with an in-block lifecycle event such as
 // a SELFDESTRUCT — keeps its record and journals its own balance, read from the caller
 // or, when nil, here so a create does not widen the OCC read-set with a spurious balance read.
-func (ibs *IntraBlockState) writeBalance(addr accounts.Address, prev *uint256.Int, update uint256.Int, wasCommited bool, reason tracing.BalanceChangeReason) error {
+func (ibs *TransactionState) writeBalance(addr accounts.Address, prev *uint256.Int, update uint256.Int, wasCommited bool, reason tracing.BalanceChangeReason) error {
 	base, _, _, err := ibs.accountBase(addr, true)
 	if err != nil {
 		return err
@@ -978,7 +1022,7 @@ func (ibs *IntraBlockState) writeBalance(addr accounts.Address, prev *uint256.In
 
 // AddBalance adds amount to the account associated with addr.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+func (ibs *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
 	// EIP161: We must check emptiness for the objects such that the account
 	// clearing (0,0,0 objects) can take effect.
 	if amount.IsZero() {
@@ -1010,7 +1054,7 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 
 // TouchAccount materializes an empty account and records the zero-balance touch
 // needed for state clearing and trie consistency.
-func (ibs *IntraBlockState) TouchAccount(addr accounts.Address) error {
+func (ibs *TransactionState) TouchAccount(addr accounts.Address) error {
 	// An own balance write settles the touch: zero already is the touch, non-zero is a non-empty account.
 	if addr != ripemd {
 		if _, ok := ibs.writes.GetBalance(addr); ok {
@@ -1053,7 +1097,7 @@ func (ibs *IntraBlockState) TouchAccount(addr accounts.Address) error {
 
 // sdProbeMemo returns the SelfDestruct probe memoized for the current execution
 // attempt, or a zero entry, without probing the version map.
-func (ibs *IntraBlockState) sdProbeMemo(addr accounts.Address) (sdProbeEntry, bool) {
+func (ibs *TransactionState) sdProbeMemo(addr accounts.Address) (sdProbeEntry, bool) {
 	if e, hit := ibs.sdProbe[addr]; hit && e.epoch == ibs.sdProbeEpoch {
 		return e, true
 	}
@@ -1064,7 +1108,7 @@ func (ibs *IntraBlockState) sdProbeMemo(addr accounts.Address) (sdProbeEntry, bo
 // current execution attempt, caching it so a warm multi-field read does not
 // re-acquire the versionMap RWMutex per field. The probe reads only prior-tx SD
 // writes, so the memoized value is stable for the attempt.
-func (ibs *IntraBlockState) readSelfDestructMemo(addr accounts.Address) (bool, ReadResult, bool) {
+func (ibs *TransactionState) readSelfDestructMemo(addr accounts.Address) (bool, ReadResult, bool) {
 	if e, hit := ibs.sdProbeMemo(addr); hit {
 		return e.destructed, e.res, e.ok
 	}
@@ -1086,7 +1130,7 @@ func (ibs *IntraBlockState) readSelfDestructMemo(addr accounts.Address) (bool, R
 // the reconstruction so account-level reads agree with the field-level ones.
 // Returns nil when the result is EIP-161 empty: the balance was moved out and
 // no later tx re-established a nonce or code, so the account is gone.
-func (ibs *IntraBlockState) eip8246PreservedAccount(addr accounts.Address) (*accounts.Account, error) {
+func (ibs *TransactionState) eip8246PreservedAccount(addr accounts.Address) (*accounts.Account, error) {
 	bal, _, _, err := readBalance(ibs, addr)
 	if err != nil {
 		return nil, err
@@ -1114,20 +1158,20 @@ func (ibs *IntraBlockState) eip8246PreservedAccount(addr accounts.Address) (*acc
 // readAbsentFromMap reports whether this tx already read addr as absent from the
 // version map (a destruct with no revival). That verdict is final for the tx: the
 // committed record must not revive it, and validation catches a later re-creation.
-func (ibs *IntraBlockState) readAbsentFromMap(addr accounts.Address) bool {
+func (ibs *TransactionState) readAbsentFromMap(addr accounts.Address) bool {
 	tr, ok := ibs.reads.GetAddress(addr)
 	return ok && tr.Source == MapRead && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
 // readAbsentFromCommitted reports whether this tx already read addr as absent from the committed state.
-func (ibs *IntraBlockState) readAbsentFromCommitted(addr accounts.Address) bool {
+func (ibs *TransactionState) readAbsentFromCommitted(addr accounts.Address) bool {
 	tr, ok := ibs.reads.GetAddress(addr)
 	return ok && tr.Source == StorageRead && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
 // readAbsent is like readAbsentFromMap, but also counts an absence read from the committed state:
 // the base reader can serve a lower tx's creation later in the attempt.
-func (ibs *IntraBlockState) readAbsent(addr accounts.Address) bool {
+func (ibs *TransactionState) readAbsent(addr accounts.Address) bool {
 	tr, ok := ibs.reads.GetAddress(addr)
 	return ok && (tr.Val == nil || tr.Val.Account() == nil)
 }
@@ -1135,7 +1179,7 @@ func (ibs *IntraBlockState) readAbsent(addr accounts.Address) bool {
 // absenceIsFinal is readAbsentFromMap, except for an absence recorded at a destruct that
 // kept a balance: this tx read the kept account there, and validation rejects it if a
 // re-creation stays.
-func (ibs *IntraBlockState) absenceIsFinal(addr accounts.Address) bool {
+func (ibs *TransactionState) absenceIsFinal(addr accounts.Address) bool {
 	if !ibs.readAbsentFromMap(addr) {
 		return false
 	}
@@ -1148,7 +1192,7 @@ func (ibs *IntraBlockState) absenceIsFinal(addr accounts.Address) bool {
 // overlay the per-field versionMap cells. It returns nil when the account is
 // absent or was destroyed with no revival. The AddressPath read it performs
 // records the nil-read that OCC uses to detect create/absent conflicts.
-func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool) (*accounts.Account, ReadSource, Version, error) {
+func (ibs *TransactionState) accountBase(addr accounts.Address, readStorage bool) (*accounts.Account, ReadSource, Version, error) {
 	readAccount, source, version, err := readAccount(ibs, addr)
 	if err != nil {
 		return nil, UnknownSource, UnknownVersion, err
@@ -1263,7 +1307,7 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 }
 
 // committedAccount reads the committed (pre-block) account once per tx.
-func (ibs *IntraBlockState) committedAccount(addr accounts.Address) (*accounts.Account, error) {
+func (ibs *TransactionState) committedAccount(addr accounts.Address) (*accounts.Account, error) {
 	if cached, ok := ibs.committedBase[addr]; ok {
 		return cached, nil
 	}
@@ -1296,7 +1340,7 @@ func (ibs *IntraBlockState) committedAccount(addr accounts.Address) (*accounts.A
 
 // SubBalance subtracts amount from the account associated with addr.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) SubBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+func (ibs *TransactionState) SubBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
 	if amount.IsZero() {
 		if addr == params.SystemAddress {
 			// Gnosis/AuRa keeps an empty system account even after Spurious Dragon.
@@ -1325,7 +1369,7 @@ func (ibs *IntraBlockState) SubBalance(addr accounts.Address, amount uint256.Int
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) SetBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
+func (ibs *TransactionState) SetBalance(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) error {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		amount := amount
 		fmt.Printf("%d (%d.%d) SetBalance %x, %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, amount.String())
@@ -1334,7 +1378,7 @@ func (ibs *IntraBlockState) SetBalance(addr accounts.Address, amount uint256.Int
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
+func (ibs *TransactionState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetNonce %x, %d\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, nonce)
 	}
@@ -1348,7 +1392,7 @@ func (ibs *IntraBlockState) SetNonce(addr accounts.Address, nonce uint64, reason
 // so prev is read WITHOUT recording an OCC read. An absent account (base == nil)
 // is created via create with no stateObject; a live account with an in-block
 // lifecycle event keeps its record and code.
-func (ibs *IntraBlockState) writeNonce(addr accounts.Address, nonce uint64, wasCommited bool, reason tracing.NonceChangeReason) error {
+func (ibs *TransactionState) writeNonce(addr accounts.Address, nonce uint64, wasCommited bool, reason tracing.NonceChangeReason) error {
 	base, _, _, err := ibs.accountBase(addr, true)
 	if err != nil {
 		return err
@@ -1395,7 +1439,7 @@ func printCode(c []byte) (int, string) {
 //
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
+func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		lenc, cs := printCode(code)
 		fmt.Printf("%d (%d.%d) SetCode %x, %d: %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, lenc, cs)
@@ -1416,7 +1460,7 @@ func (ibs *IntraBlockState) SetCode(addr accounts.Address, code []byte, reason t
 
 // writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
 // drops those writes when the code is unchanged.
-func (ibs *IntraBlockState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
+func (ibs *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
 	if unchanged {
 		ibs.writes.DelCode(addr)
 		ibs.writes.DelCodeHash(addr)
@@ -1429,7 +1473,7 @@ func (ibs *IntraBlockState) writeCodeCells(addr accounts.Address, code accounts.
 }
 
 // journalCodeChange journals a code change and calls the tracing hooks.
-func (ibs *IntraBlockState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
+func (ibs *TransactionState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
 	entry := ibs.journal.codeChange(addr, prevCode, prevHash, wasCommited)
 	if tracker, ok := ibs.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
@@ -1448,7 +1492,7 @@ func (ibs *IntraBlockState) journalCodeChange(addr accounts.Address, prevHash ac
 
 // setCreatedCode is SetCode for an account this tx created: its prior code is this
 // tx's own cells, so the net-zero check against the tx-start code does not apply.
-func (ibs *IntraBlockState) setCreatedCode(addr accounts.Address, code accounts.Code, reason tracing.CodeChangeReason) error {
+func (ibs *TransactionState) setCreatedCode(addr accounts.Address, code accounts.Code, reason tracing.CodeChangeReason) error {
 	cw, hadCode := ibs.writes.GetCode(addr)
 	hw, hadHash := ibs.writes.GetCodeHash(addr)
 	var prev accounts.Code
@@ -1478,7 +1522,7 @@ func (ibs *IntraBlockState) setCreatedCode(addr accounts.Address, code accounts.
 // getOrCreate ensures addr has a record — creating one when the version map has
 // none — and reports whether this tx created it (its own AddressPath write, from the
 // create here or an earlier op in this tx).
-func (ibs *IntraBlockState) getOrCreate(addr accounts.Address) (created bool, err error) {
+func (ibs *TransactionState) getOrCreate(addr accounts.Address) (created bool, err error) {
 	base, _, _, err := ibs.accountBase(addr, false)
 	if err != nil {
 		return false, err
@@ -1493,7 +1537,7 @@ func (ibs *IntraBlockState) getOrCreate(addr accounts.Address) (created bool, er
 // writeCode is SetCode for an account not caught by setCreatedCode (an existing,
 // warm or lifecycle account). An absent account is created first, which makes the
 // pre-write code empty and disables the net-zero check.
-func (ibs *IntraBlockState) writeCode(addr accounts.Address, code accounts.Code, reason tracing.CodeChangeReason) error {
+func (ibs *TransactionState) writeCode(addr accounts.Address, code accounts.Code, reason tracing.CodeChangeReason) error {
 	// createdThisTx is the own AddressPath write (from the create here or an earlier
 	// op in this tx, e.g. create→SELFDESTRUCT), not base == nil: the create's own
 	// AddressPath write already makes base non-nil.
@@ -1559,24 +1603,24 @@ func traceKey(key accounts.StorageKey) bool {
 	return len(tracedKeys) == 0 || ok
 }
 
-func (ibs *IntraBlockState) Trace() bool {
+func (ibs *TransactionState) Trace() bool {
 	return ibs.trace || dbg.Trace
 }
 
-func (ibs *IntraBlockState) BlockNumber() uint64 {
+func (ibs *TransactionState) BlockNumber() uint64 {
 	return ibs.blockNum
 }
 
-func (ibs *IntraBlockState) TxIndex() int {
+func (ibs *TransactionState) TxIndex() int {
 	return ibs.txIndex
 }
 
-func (ibs *IntraBlockState) Incarnation() int {
+func (ibs *TransactionState) Incarnation() int {
 	return int(ibs.version)
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
-func (ibs *IntraBlockState) SetState(addr accounts.Address, key accounts.StorageKey, value uint256.Int) error {
+func (ibs *TransactionState) SetState(addr accounts.Address, key accounts.StorageKey, value uint256.Int) error {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetState %x, %x=%s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, key, value.Hex())
 	}
@@ -1605,7 +1649,7 @@ type Storage map[accounts.StorageKey]uint256.Int
 
 // SetStorage replaces the entire storage for the specified account with given
 // storage. This function should only be used for debugging.
-func (ibs *IntraBlockState) SetStorage(addr accounts.Address, storage Storage) error {
+func (ibs *TransactionState) SetStorage(addr accounts.Address, storage Storage) error {
 	if _, err := ibs.getOrCreate(addr); err != nil {
 		return err
 	}
@@ -1636,7 +1680,7 @@ func (ibs *IntraBlockState) SetStorage(addr accounts.Address, storage Storage) e
 }
 
 // StorageWrites returns a copy of the storage writes this tx recorded for addr.
-func (ibs *IntraBlockState) StorageWrites(addr accounts.Address) Storage {
+func (ibs *TransactionState) StorageWrites(addr accounts.Address) Storage {
 	slots := ibs.writes.storage[addr]
 	storage := make(Storage, len(slots))
 	for key, vw := range slots {
@@ -1646,7 +1690,7 @@ func (ibs *IntraBlockState) StorageWrites(addr accounts.Address) Storage {
 }
 
 // SetIncarnation sets incarnation for account if account exists
-func (ibs *IntraBlockState) SetIncarnation(addr accounts.Address, incarnation uint64) error {
+func (ibs *TransactionState) SetIncarnation(addr accounts.Address, incarnation uint64) error {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetIncarnation %x, %d\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, incarnation)
 	}
@@ -1658,7 +1702,7 @@ func (ibs *IntraBlockState) SetIncarnation(addr accounts.Address, incarnation ui
 	return nil
 }
 
-func (ibs *IntraBlockState) GetIncarnation(addr accounts.Address) (uint64, error) {
+func (ibs *TransactionState) GetIncarnation(addr accounts.Address) (uint64, error) {
 	incarnation, _, _, err := readIncarnation(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -1672,7 +1716,7 @@ func (ibs *IntraBlockState) GetIncarnation(addr accounts.Address) (uint64, error
 // false the account balance is burned (pre-EIP-6780/6780 behaviour); when true
 // the balance is left untouched (EIP-8246) and only cleared at finalization if
 // the account ends up empty.
-func (ibs *IntraBlockState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
+func (ibs *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ibs.blockNum, ibs.txIndex, ibs.version, addr)
 	}
@@ -1680,7 +1724,7 @@ func (ibs *IntraBlockState) Selfdestruct(addr accounts.Address, preserveBalance 
 }
 
 // selfdestruct records a self-destruct as versioned writes.
-func (ibs *IntraBlockState) selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
+func (ibs *TransactionState) selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	sdW, hadSD := ibs.writes.GetSelfDestruct(addr)
 	balW, hadBalance := ibs.writes.GetBalance(addr)
 	incW, hadIncarnation := ibs.writes.GetIncarnation(addr)
@@ -1743,13 +1787,13 @@ var zeroBalance uint256.Int
 
 // ContractCreatedInTx reports whether the current transaction created a contract at addr.
 // The marker survives SELFDESTRUCT and is cleared if the creation is rolled back.
-func (ibs *IntraBlockState) ContractCreatedInTx(addr accounts.Address) bool {
+func (ibs *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	created, _ := ibs.ownCreateContract(addr)
 	return created
 }
 
 // Used for EIP-6780
-func (ibs *IntraBlockState) IsNewContract(addr accounts.Address) (bool, error) {
+func (ibs *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
 	if !ibs.createdThisTx(addr) {
 		return false, nil
 	}
@@ -1765,7 +1809,7 @@ func (ibs *IntraBlockState) IsNewContract(addr accounts.Address) (bool, error) {
 // is the only writer of an AddressPath cell, and reverting a creation drops or
 // restores that write, so an own address write under a journal-dirty address is
 // exactly the newly-created signal.
-func (ibs *IntraBlockState) createdThisTx(addr accounts.Address) bool {
+func (ibs *TransactionState) createdThisTx(addr accounts.Address) bool {
 	if _, isDirty := ibs.journal.dirties[addr]; !isDirty {
 		return false
 	}
@@ -1776,12 +1820,12 @@ func (ibs *IntraBlockState) createdThisTx(addr accounts.Address) bool {
 // SetTransientState sets transient storage for a given account. It
 // adds the change to the journal so that it can be rolled back
 // to its previous value if there is a revert.
-func (ibs *IntraBlockState) SetTransientState(addr accounts.Address, key *TransientKey, value *uint256.Int) {
+func (ibs *TransactionState) SetTransientState(addr accounts.Address, key *TransientKey, value *uint256.Int) {
 	ibs.transientStorage.Set(ibs.journal, addr, key, value)
 }
 
 // GetTransientState gets transient storage for a given account.
-func (ibs *IntraBlockState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
+func (ibs *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
 	return ibs.transientStorage.Get(addr, key)
 }
 
@@ -1789,7 +1833,7 @@ func (ibs *IntraBlockState) GetTransientState(addr accounts.Address, key Transie
 // hadPrevious means the account resolved to a live record (a cross-tx-destructed
 // account resolves to nil), so the create is a reset whose fields the journal
 // snapshots for revert rather than a fresh createObjectChange entry.
-func (ibs *IntraBlockState) create(addr accounts.Address, hadPrevious bool) {
+func (ibs *TransactionState) create(addr accounts.Address, hadPrevious bool) {
 	account := accounts.NewAccount() // Root=empty.RootHash, CodeHash=EmptyCodeHash: newObject's normalized output
 	if !hadPrevious {
 		ibs.journal.createObjectChange(addr)
@@ -1811,7 +1855,7 @@ func (ibs *IntraBlockState) create(addr accounts.Address, hadPrevious bool) {
 // not: readers skip a nonce cell at or below a destruct and the fresh address cell gives
 // nonce 0, so the write is not needed, and a write that depended on such a cell would
 // rest on a read the tx does not record.
-func (ibs *IntraBlockState) recordCreateCells(addr accounts.Address, account *accounts.Account) {
+func (ibs *TransactionState) recordCreateCells(addr accounts.Address, account *accounts.Account) {
 	ibs.recordWriteAddress(addr, account)
 	ibs.recordWriteCodeHash(addr, account.CodeHash)
 	ibs.recordWriteBalance(addr, account.Balance)
@@ -1819,7 +1863,7 @@ func (ibs *IntraBlockState) recordCreateCells(addr accounts.Address, account *ac
 
 // traceCreateAccount returns the deferred CreateAccount logger; the error and the
 // balance closure are evaluated at defer time.
-func (ibs *IntraBlockState) traceCreateAccount(addr accounts.Address, contractCreation bool, errp *error, balance func() string) func() {
+func (ibs *TransactionState) traceCreateAccount(addr accounts.Address, contractCreation bool, errp *error, balance func() string) func() {
 	return func() {
 		var creatingContract string
 		if contractCreation {
@@ -1836,7 +1880,7 @@ func (ibs *IntraBlockState) traceCreateAccount(addr accounts.Address, contractCr
 // createAccount resolves the prior account's lifecycle (existence,
 // self-destruct, carried balance, prior incarnation) from the version map and
 // base reader.
-func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreation bool) (err error) {
+func (ibs *TransactionState) createAccount(addr accounts.Address, contractCreation bool) (err error) {
 	var hadPrevious, prevSelfdestructed bool
 	var prevIncarnation, prevPrevIncarnation uint64
 	var prevBalance uint256.Int
@@ -1996,21 +2040,21 @@ func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreatio
 //  2. tx_create(sha(account ++ nonce)) (note that this gets the address of 1)
 //
 // Carrying over the balance ensures that Ether doesn't disappear.
-func (ibs *IntraBlockState) CreateAccount(addr accounts.Address, contractCreation bool) (err error) {
+func (ibs *TransactionState) CreateAccount(addr accounts.Address, contractCreation bool) (err error) {
 	return ibs.createAccount(addr, contractCreation)
 }
 
 // Snapshot returns an identifier for the current revision of the state.
-func (ibs *IntraBlockState) PushSnapshot() int {
+func (ibs *TransactionState) PushSnapshot() int {
 	return ibs.revisions.snapshot(ibs.journal, len(ibs.logs.entries))
 }
 
-func (ibs *IntraBlockState) PopSnapshot(snapshot int) {
+func (ibs *TransactionState) PopSnapshot(snapshot int) {
 	ibs.revisions.returnSnapshot(snapshot)
 }
 
 // RevertToSnapshot reverts all state changes made since the given revision.
-func (ibs *IntraBlockState) RevertToSnapshot(revid int, err error) {
+func (ibs *TransactionState) RevertToSnapshot(revid int, err error) {
 	var traced bool
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TracingAccounts()) {
 		for addr := range ibs.journal.dirties {
@@ -2036,7 +2080,7 @@ func (ibs *IntraBlockState) RevertToSnapshot(revid int, err error) {
 }
 
 // GetRefund returns the current value of the refund counter.
-func (ibs *IntraBlockState) GetRefund() uint64 {
+func (ibs *TransactionState) GetRefund() uint64 {
 	return ibs.refund
 }
 
@@ -2050,7 +2094,7 @@ func EIP161EmptyRemoval(eip161Enabled, isAura bool, addr accounts.Address) bool 
 // BurnSelfDestructs makes every self-destruct of this state delete its account, also one
 // that ran with balance-preserving (EIP-8246) rules. For genesis only, which finalizes
 // without EIP-8246: a block keeps the balance that EIP-8246 preserves.
-func (ibs *IntraBlockState) BurnSelfDestructs() {
+func (ibs *TransactionState) BurnSelfDestructs() {
 	for addr, sd := range ibs.writes.SelfDestructs() {
 		if b, ok := ibs.writes.GetBalance(addr); sd.Val && ok && !b.Deletes() {
 			ibs.recordWriteBalanceDeleted(addr)
@@ -2061,7 +2105,7 @@ func (ibs *IntraBlockState) BurnSelfDestructs() {
 // FinalizedWrites applies EIP-6780 normalization and EIP-161 filtering, then
 // returns a detached committable snapshot. The EIP-161 filtering reads pre-tx state,
 // so it returns the IBS state read error, which ResetIO would clear.
-func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
+func (ibs *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
@@ -2099,7 +2143,7 @@ func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 // with the zero incarnation that the destruct leaves and the dead contract's zeroed slots, which
 // readers of the state changes see; such an account that ends empty keeps the destruct, which
 // removes it. It returns the replaced addresses.
-func (ibs *IntraBlockState) publishCreateDestructAsBalances(writes *WriteSet) map[accounts.Address]struct{} {
+func (ibs *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) map[accounts.Address]struct{} {
 	var replaced map[accounts.Address]struct{}
 	for addr, sd := range writes.selfDestruct {
 		cc, ok := writes.createContract[addr]
@@ -2153,7 +2197,7 @@ func createdSelfDestructEmpty(writes *WriteSet, realSelfDestruct map[accounts.Ad
 	return bal.Val.IsZero(), true
 }
 
-func (ibs *IntraBlockState) encodeExistingEmptyRemovals(chainRules *chain.Rules, writes *WriteSet, realSelfDestruct, replaced map[accounts.Address]struct{}) {
+func (ibs *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules, writes *WriteSet, realSelfDestruct, replaced map[accounts.Address]struct{}) {
 	if chainRules == nil {
 		return
 	}
@@ -2210,7 +2254,7 @@ func (ibs *IntraBlockState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 // map holds cells for the account. An account that existed
 // before is kept even when it ends empty — clearing it needs an explicit delete,
 // which encodeExistingEmptyRemovals emits.
-func (ibs *IntraBlockState) withholdCreatedEmptyAccounts(chainRules *chain.Rules, writes *WriteSet) {
+func (ibs *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules, writes *WriteSet) {
 	if chainRules == nil {
 		return
 	}
@@ -2238,13 +2282,13 @@ func (ibs *IntraBlockState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 }
 
 // MergeTxIOInto folds the current transaction's reads and supplied writes into io.
-func (ibs *IntraBlockState) MergeTxIOInto(io *VersionedIO, writes *WriteSet) {
+func (ibs *TransactionState) MergeTxIOInto(io *VersionedIO, writes *WriteSet) {
 	version := Version{BlockNum: ibs.blockNum, TxIndex: ibs.txIndex, Incarnation: ibs.version}
 	io.mergeTx(version, ibs.reads, writes)
 }
 
 // FlushWritesToVersionMap publishes the supplied writes to this state's version map.
-func (ibs *IntraBlockState) FlushWritesToVersionMap(writes *WriteSet) {
+func (ibs *TransactionState) FlushWritesToVersionMap(writes *WriteSet) {
 	writes.assertNotArena("flush")
 	ibs.blockState.FlushWrites(writes, true)
 }
@@ -2252,7 +2296,7 @@ func (ibs *IntraBlockState) FlushWritesToVersionMap(writes *WriteSet) {
 // WriteFlushedTo hands the current tx's writes, already flushed to the versionMap, to
 // stateWriter the way FinalizeTx hands a materialized tx's: each account as it reads
 // before and after the tx, each storage slot with its value at tx start.
-func (ibs *IntraBlockState) WriteFlushedTo(writes *WriteSet, stateWriter StateWriter) error {
+func (ibs *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWriter) error {
 	for addr := range writes.addrs() {
 		before := NewVersionedAccountView(addr, ibs.txIndex, ibs.blockState.VersionMap, ibs.stateReader)
 		original := before.Account()
@@ -2326,7 +2370,7 @@ func (ibs *IntraBlockState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 // SetTxContext sets the current transaction index which
 // used when the EVM emits new state logs. It should be invoked before
 // transaction execution.
-func (ibs *IntraBlockState) SetTxContext(bn uint64, ti int) {
+func (ibs *TransactionState) SetTxContext(bn uint64, ti int) {
 	/* Not sure what this test is for it seems to break some tests
 	if len(ibs.logs.entries) > 0 && ti == 0 {
 		err := fmt.Errorf("seems you forgot `ibs.Reset` or `ibs.TxIndex()`. len(ibs.logs.entries)=%d, ti=%d", len(ibs.logs.entries), ti)
@@ -2342,28 +2386,46 @@ func (ibs *IntraBlockState) SetTxContext(bn uint64, ti int) {
 	ibs.sdProbeEpoch++
 }
 
+// WithTxContext binds a freshly constructed state to its transaction's (blockNum,
+// txIndex) context and returns it, so a per-tx state is created already positioned
+// rather than positioned afterward. Chain it onto a constructor at the call site.
+func (ibs *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
+	ibs.SetTxContext(blockNum, txIndex)
+	return ibs
+}
+
 // ResumeLogIndexAt continues a block's log numbering at idx, for a caller that
 // starts execution in the middle of a block and has to hand in the count the
-// transactions it skipped left behind. Called mid-block it renumbers everything
-// after it, so it belongs before the first log of the first transaction.
-func (ibs *IntraBlockState) ResumeLogIndexAt(idx uint32) {
+// transactions it skipped left behind. It seeds the per-transaction arena, where a
+// log's block-wide Index is stamped as it is emitted — which is what a tracer reads.
+func (ibs *TransactionState) ResumeLogIndexAt(idx uint32) {
 	ibs.logs.indexInBlock = uint(idx)
 }
 
-// ResetLogs empties the block's logs and takes the numbering back to zero,
-// keeping the state changes Reset would drop.
-func (ibs *IntraBlockState) ResetLogs() {
+// ResetLogs empties the block's aggregated logs and the per-tx logs and takes the
+// numbering back to zero, keeping the state changes Reset would drop.
+func (ibs *TransactionState) ResetLogs() {
+	ibs.blockState.receipts.Reset()
 	ibs.logs.reset()
 }
 
 // EndTransaction is the versioned per-transaction boundary: it clears the
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
-func (ibs *IntraBlockState) EndTransaction() {
+func (ibs *TransactionState) EndTransaction() {
+	ibs.blockState.receipts.CommitLogs(ibs.logs.entries[ibs.logs.folded:])
+	ibs.logs.folded = len(ibs.logs.entries)
 	ibs.clearJournalAndRefund()
 }
 
-func (ibs *IntraBlockState) clearJournalAndRefund() {
+// StampReceipt numbers a per-transaction receipt's logs with their block-wide indices
+// and records its FirstLogIndexWithinBlock, from the block's log count so far. Call
+// after building the receipt and before EndTransaction folds the transaction's logs.
+func (ibs *TransactionState) StampReceipt(receipt *types.Receipt) {
+	ibs.blockState.receipts.StampReceipt(receipt)
+}
+
+func (ibs *TransactionState) clearJournalAndRefund() {
 	ibs.journal.Reset()
 	ibs.revisions.reset()
 	ibs.refund = uint64(0)
@@ -2383,7 +2445,7 @@ func (ibs *IntraBlockState) clearJournalAndRefund() {
 //
 // Cancun fork:
 // - Reset transient storage (EIP-1153)
-func (ibs *IntraBlockState) Prepare(rules *chain.Rules, sender, coinbase accounts.Address, dst accounts.Address,
+func (ibs *TransactionState) Prepare(rules *chain.Rules, sender, coinbase accounts.Address, dst accounts.Address,
 	precompiles []accounts.Address, list types.AccessList,
 ) {
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(sender.Value()) || !dst.IsNil() && dbg.TraceAccount(dst.Value())) {
@@ -2428,7 +2490,7 @@ func (ibs *IntraBlockState) Prepare(rules *chain.Rules, sender, coinbase account
 }
 
 // AddAddressToAccessList adds the given address to the access list
-func (ibs *IntraBlockState) AddAddressToAccessList(addr accounts.Address) (addrMod bool) {
+func (ibs *TransactionState) AddAddressToAccessList(addr accounts.Address) (addrMod bool) {
 	addrMod = ibs.accessList.AddAddress(addr)
 	if addrMod {
 		ibs.journal.accessListAddAccountChange(addr)
@@ -2437,7 +2499,7 @@ func (ibs *IntraBlockState) AddAddressToAccessList(addr accounts.Address) (addrM
 }
 
 // AddSlotToAccessList adds the given (address, slot)-tuple to the access list
-func (ibs *IntraBlockState) AddSlotToAccessList(addr accounts.Address, slot accounts.StorageKey) (addrMod, slotMod bool) {
+func (ibs *TransactionState) AddSlotToAccessList(addr accounts.Address, slot accounts.StorageKey) (addrMod, slotMod bool) {
 	addrMod, slotMod = ibs.accessList.AddSlot(addr, slot)
 	if addrMod {
 		// In practice, this should not happen, since there is no way to enter the
@@ -2453,22 +2515,22 @@ func (ibs *IntraBlockState) AddSlotToAccessList(addr accounts.Address, slot acco
 }
 
 // AddressInAccessList returns true if the given address is in the access list.
-func (ibs *IntraBlockState) AddressInAccessList(addr accounts.Address) bool {
+func (ibs *TransactionState) AddressInAccessList(addr accounts.Address) bool {
 	return ibs.accessList.ContainsAddress(addr)
 }
 
-func (ibs *IntraBlockState) SlotInAccessList(addr accounts.Address, slot accounts.StorageKey) (addressPresent bool, slotPresent bool) {
+func (ibs *TransactionState) SlotInAccessList(addr accounts.Address, slot accounts.StorageKey) (addressPresent bool, slotPresent bool) {
 	return ibs.accessList.Contains(addr, slot)
 }
 
 // SlotKnownWarm is a conservative fast check: true means the (addr, slot) pair
 // is warm; false means unknown — callers must fall back to AddSlotToAccessList.
 // It stays cheap enough to inline at every SLOAD/SSTORE gas-charge site.
-func (ibs *IntraBlockState) SlotKnownWarm(addr accounts.Address, slot accounts.StorageKey) bool {
+func (ibs *TransactionState) SlotKnownWarm(addr accounts.Address, slot accounts.StorageKey) bool {
 	return ibs.accessList.lastSlots != nil && ibs.accessList.lastAddr == addr && slot == ibs.accessList.lastWarmSlot
 }
 
-func (ibs *IntraBlockState) MarkAddressAccess(addr accounts.Address, revertable bool) {
+func (ibs *TransactionState) MarkAddressAccess(addr accounts.Address, revertable bool) {
 	if !ibs.recordAccess {
 		return
 	}
@@ -2490,13 +2552,13 @@ func (ibs *IntraBlockState) MarkAddressAccess(addr accounts.Address, revertable 
 // address touched but left absent — e.g. a zero-amount withdrawal recipient —
 // still reaches the BAL as an access-only entry: its reads are validation-only
 // and FinalizedWrites withholds its created-empty writes.
-func (ibs *IntraBlockState) StartAccessRecording() {
+func (ibs *TransactionState) StartAccessRecording() {
 	ibs.recordAccess = true
 }
 
 // StopAccessRecording disables versioned access tracking and drops the recorded
 // access set, used on the NoBAL path (eth_call) where no block access list is built.
-func (ibs *IntraBlockState) StopAccessRecording() {
+func (ibs *TransactionState) StopAccessRecording() {
 	ibs.recordAccess = false
 	ibs.reads.access = nil
 }
@@ -2506,13 +2568,13 @@ func (ibs *IntraBlockState) StopAccessRecording() {
 // but excluded from the block access list (BAL).  This is used when
 // a state read was performed for gas calculation but the operation
 // was rejected (e.g. CALL with value inside STATICCALL).
-func (ibs *IntraBlockState) MarkReadsInternal(addr accounts.Address) {
+func (ibs *TransactionState) MarkReadsInternal(addr accounts.Address) {
 	ibs.reads.ScanAddr(addr, func(_ AccountPath, _ accounts.StorageKey, hdr *ReadHeader) {
 		hdr.internal = true
 	})
 }
 
-func (ibs *IntraBlockState) AccessedAddr(addr accounts.Address) bool {
+func (ibs *TransactionState) AccessedAddr(addr accounts.Address) bool {
 	_, ok := ibs.reads.access[addr]
 	return ok
 }
@@ -2527,7 +2589,7 @@ func (ibs *IntraBlockState) AccessedAddr(addr accounts.Address) bool {
 // write per (addr[,key]) per tx hits getVW* + SetX.  WriteSet.ReleaseAndReset
 // takes every VW back.
 
-func (ibs *IntraBlockState) recordWriteBalance(addr accounts.Address, val uint256.Int) {
+func (ibs *TransactionState) recordWriteBalance(addr accounts.Address, val uint256.Int) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetBalance(addr); ok {
 		vw.Version = ibs.Version()
@@ -2545,7 +2607,7 @@ func (ibs *IntraBlockState) recordWriteBalance(addr accounts.Address, val uint25
 // recordWriteBalanceDeleted records a balance write that deletes the account's
 // leaf (ValueDeleted ⇒ nil on the projection, absent to the reader). Used by the
 // self-destruct burn so the delete decision rides the write, not the balance value.
-func (ibs *IntraBlockState) recordWriteBalanceDeleted(addr accounts.Address) {
+func (ibs *TransactionState) recordWriteBalanceDeleted(addr accounts.Address) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetBalance(addr); ok {
 		vw.Version = ibs.Version()
@@ -2561,7 +2623,7 @@ func (ibs *IntraBlockState) recordWriteBalanceDeleted(addr accounts.Address) {
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteNonce(addr accounts.Address, val uint64) {
+func (ibs *TransactionState) recordWriteNonce(addr accounts.Address, val uint64) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetNonce(addr); ok {
 		vw.Version = ibs.Version()
@@ -2576,7 +2638,7 @@ func (ibs *IntraBlockState) recordWriteNonce(addr accounts.Address, val uint64) 
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteIncarnation(addr accounts.Address, val uint64) {
+func (ibs *TransactionState) recordWriteIncarnation(addr accounts.Address, val uint64) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetIncarnation(addr); ok {
 		vw.Version = ibs.Version()
@@ -2591,7 +2653,7 @@ func (ibs *IntraBlockState) recordWriteIncarnation(addr accounts.Address, val ui
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteSelfDestruct(addr accounts.Address, val bool) {
+func (ibs *TransactionState) recordWriteSelfDestruct(addr accounts.Address, val bool) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetSelfDestruct(addr); ok {
 		vw.Version = ibs.Version()
@@ -2606,7 +2668,7 @@ func (ibs *IntraBlockState) recordWriteSelfDestruct(addr accounts.Address, val b
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteCreateContract(addr accounts.Address, val bool) {
+func (ibs *TransactionState) recordWriteCreateContract(addr accounts.Address, val bool) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetCreateContract(addr); ok {
 		vw.Version = ibs.Version()
@@ -2621,7 +2683,7 @@ func (ibs *IntraBlockState) recordWriteCreateContract(addr accounts.Address, val
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteCode(addr accounts.Address, val accounts.Code) {
+func (ibs *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetCode(addr); ok {
 		vw.Version = ibs.Version()
@@ -2636,7 +2698,7 @@ func (ibs *IntraBlockState) recordWriteCode(addr accounts.Address, val accounts.
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteCodeHash(addr accounts.Address, val accounts.CodeHash) {
+func (ibs *TransactionState) recordWriteCodeHash(addr accounts.Address, val accounts.CodeHash) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetCodeHash(addr); ok {
 		vw.Version = ibs.Version()
@@ -2651,7 +2713,7 @@ func (ibs *IntraBlockState) recordWriteCodeHash(addr accounts.Address, val accou
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteCodeSize(addr accounts.Address, val int) {
+func (ibs *TransactionState) recordWriteCodeSize(addr accounts.Address, val int) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetCodeSize(addr); ok {
 		vw.Version = ibs.Version()
@@ -2666,7 +2728,7 @@ func (ibs *IntraBlockState) recordWriteCodeSize(addr accounts.Address, val int) 
 	traceWrite(ibs, vw)
 }
 
-func (ibs *IntraBlockState) recordWriteAddress(addr accounts.Address, account *accounts.Account) {
+func (ibs *TransactionState) recordWriteAddress(addr accounts.Address, account *accounts.Account) {
 	ibs.MarkAddressAccess(addr, true)
 	// A copy, made only here: the caller's account keeps changing.
 	val := ibs.writes.copyAccount(account)
@@ -2703,7 +2765,7 @@ func storageValueStatus(prev, val uint256.Int) valueStatus {
 // committed origin for the key. prev is the value the tx read for this key; on the
 // first write it is that committed origin and is captured, so a later re-write (an
 // intra-tx oscillation) still classifies against the origin rather than the prior step.
-func (ibs *IntraBlockState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) {
+func (ibs *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetStorage(addr, key); ok {
 		vw.Version = ibs.Version()
@@ -2720,7 +2782,7 @@ func (ibs *IntraBlockState) recordWriteStorage(addr accounts.Address, key accoun
 	traceWrite(ibs, vw)
 }
 
-func traceWrite[T any](ibs *IntraBlockState, vw *VersionedWrite[T]) {
+func traceWrite[T any](ibs *TransactionState, vw *VersionedWrite[T]) {
 	if !dbg.TraceTransactionIO {
 		return
 	}
@@ -2736,14 +2798,14 @@ func traceWrite[T any](ibs *IntraBlockState, vw *VersionedWrite[T]) {
 // the tx's own field-level SelfDestruct write over the versionMap floor. An own-tx
 // write is authoritative (true after a same-tx SD, false after a same-tx recreate);
 // with no own write, the floor's destroyed-and-not-revived verdict applies.
-func (ibs *IntraBlockState) accountLifecycle(addr accounts.Address) (destroyed bool) {
+func (ibs *TransactionState) accountLifecycle(addr accounts.Address) (destroyed bool) {
 	if own, ok := ibs.ownSelfDestruct(addr); ok {
 		return own
 	}
 	return ibs.blockState.IsNetAbsent(addr, ibs.txIndex)
 }
 
-func (ibs *IntraBlockState) ownSelfDestruct(addr accounts.Address) (bool, bool) {
+func (ibs *TransactionState) ownSelfDestruct(addr accounts.Address) (bool, bool) {
 	vw, ok := ibs.writes.GetSelfDestruct(addr)
 	if !ok {
 		return false, false
@@ -2757,7 +2819,7 @@ func (ibs *IntraBlockState) ownSelfDestruct(addr accounts.Address) (bool, bool) 
 // ownCreateContract reports whether this tx's own writes created a
 // contract at addr (the CreateContract cell). Guarded by journal.dirties so a
 // stale entry from a reverted create is ignored.
-func (ibs *IntraBlockState) ownCreateContract(addr accounts.Address) (bool, bool) {
+func (ibs *TransactionState) ownCreateContract(addr accounts.Address) (bool, bool) {
 	if _, isDirty := ibs.journal.dirties[addr]; !isDirty {
 		return false, false
 	}
@@ -2773,7 +2835,7 @@ func (ibs *IntraBlockState) ownCreateContract(addr accounts.Address) (bool, bool
 // per-typed pointer field on r.  Returns true when a write was found.
 // The non-storage paths share a single non-nil typed field; the storage
 // path uses r.vwStorage.
-func (ibs *IntraBlockState) writeHit(addr accounts.Address, path AccountPath, key accounts.StorageKey, r *readPathResult) bool {
+func (ibs *TransactionState) writeHit(addr accounts.Address, path AccountPath, key accounts.StorageKey, r *readPathResult) bool {
 	if _, isDirty := ibs.journal.dirties[addr]; !isDirty {
 		return false
 	}
@@ -2832,29 +2894,29 @@ func (ibs *IntraBlockState) writeHit(addr accounts.Address, path AccountPath, ke
 	return false
 }
 
-func (ibs *IntraBlockState) HadInvalidRead() bool {
+func (ibs *TransactionState) HadInvalidRead() bool {
 	return ibs.dep >= 0
 }
 
-func (ibs *IntraBlockState) DepTxIndex() int {
+func (ibs *TransactionState) DepTxIndex() int {
 	return ibs.dep
 }
 
-func (ibs *IntraBlockState) StateReadError() error {
+func (ibs *TransactionState) StateReadError() error {
 	return ibs.stateReadErr
 }
 
-func (ibs *IntraBlockState) RecordStateReadError(err error) {
+func (ibs *TransactionState) RecordStateReadError(err error) {
 	if err != nil && ibs.stateReadErr == nil {
 		ibs.stateReadErr = err
 	}
 }
 
-func (ibs *IntraBlockState) SetVersion(inc Incarnation) {
+func (ibs *TransactionState) SetVersion(inc Incarnation) {
 	ibs.version = inc
 }
 
-func (ibs *IntraBlockState) Version() Version {
+func (ibs *TransactionState) Version() Version {
 	return Version{
 		BlockNum:    ibs.blockNum,
 		TxIndex:     ibs.txIndex,
@@ -2866,11 +2928,11 @@ func (ibs *IntraBlockState) Version() Version {
 // value shares the underlying maps with the IBS; it is handed over at
 // end of tx (RecordReads / TxIn), after which ResetIO rebinds
 // the IBS field to a fresh set.
-func (ibs *IntraBlockState) Reads() ReadSet {
+func (ibs *TransactionState) Reads() ReadSet {
 	return ibs.reads
 }
 
-func (ibs *IntraBlockState) ResetIO() {
+func (ibs *TransactionState) ResetIO() {
 	ibs.reads = ReadSet{}
 	ibs.writes.recycle()
 	ibs.dep = UnknownDep
@@ -2879,20 +2941,20 @@ func (ibs *IntraBlockState) ResetIO() {
 }
 
 // ResetReads clears tracked reads without affecting writes.
-func (ibs *IntraBlockState) ResetReads() {
+func (ibs *TransactionState) ResetReads() {
 	ibs.reads = ReadSet{}
 }
 
 // Writes returns a frozen typed snapshot of this tx's recorded writes.
 // The snapshot logic lives on the write-set itself (WriteSet.Snapshot); this is
-// the IntraBlockState accessor for it.
-func (ibs *IntraBlockState) Writes() *WriteSet {
+// the TransactionState accessor for it.
+func (ibs *TransactionState) Writes() *WriteSet {
 	return ibs.writes.Snapshot()
 }
 
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
-func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+func (ibs *TransactionState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
 	if ibs.noOrigins {
 		return
 	}
@@ -2902,7 +2964,7 @@ func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accou
 	ibs.origins.SetStorage(addr, key, vw)
 }
 
-func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+func (ibs *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
 	if ibs.noOrigins {
 		return
 	}
@@ -2915,7 +2977,7 @@ func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *acco
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's
 // lock-free origin layer (write-once), so later reads resolve the pre-block base without taking
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
-func (ibs *IntraBlockState) PublishOrigins() {
+func (ibs *TransactionState) PublishOrigins() {
 	ws := &ibs.origins
 	for addr, vw := range ws.address {
 		ibs.blockState.StoreOriginAccount(addr, vw.Val)

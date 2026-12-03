@@ -105,7 +105,7 @@ func TestAssertionReadErrorIsRecorded(t *testing.T) {
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
 	readErr := errors.New("read failed")
 	err := evm.assertionReadError(readErr)
-	require.ErrorIs(t, err, ErrIntraBlockStateFailed)
+	require.ErrorIs(t, err, ErrTransactionStateFailed)
 	require.ErrorIs(t, err, readErr)
 	require.Equal(t, err, ibs.StateReadError())
 }
