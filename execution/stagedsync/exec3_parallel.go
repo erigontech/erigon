@@ -88,6 +88,7 @@ When rwLoop has nothing to do - it does Prune, or flush of WAL to RwTx (agg.rota
 */
 
 type parallelExecutor struct {
+	iiCh chan iiJob // [idx-offpath probe]
 	txExecutor
 	// verdict and exhausted carry the apply loop's typed outcome as data, out of a
 	// run whose executor stayed healthy. At most one is set, and neither is set when
@@ -281,6 +282,21 @@ func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *t
 		return fmt.Errorf("fold state block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 	}
 	if spdNoIdx || spdIdxEnd {
+		return nil
+	}
+	if spdNoII || spdIIGo {
+		if err := pe.rs.ApplyTxReceipt(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.isFinalize); err != nil {
+			return fmt.Errorf("fold receipt block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
+		}
+		if spdIIGo {
+			pe.iiCh <- iiJob{txNum: r.txNum, logs: r.logs, froms: r.traceFroms, tos: r.traceTos}
+		}
+		return nil
+	}
+	if spdNoRC {
+		if err := pe.rs.AddTxIndexes(r.txNum, r.logs, r.traceFroms, r.traceTos); err != nil {
+			return fmt.Errorf("fold index block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
+		}
 		return nil
 	}
 	if err := pe.rs.ApplyTxIndexes(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.logs, r.traceFroms, r.traceTos, r.isFinalize); err != nil {
@@ -523,6 +539,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		// arrives with the blockResult, after all txResults).
 		var pendingAccumulatorWrites []state.WriteSetView
 		var pendingIndexes []*txResult
+		if spdIIGo {
+			pe.iiCh = make(chan iiJob, 4096)
+			go pe.runIIWriter(pe.iiCh)
+			defer func() { close(pe.iiCh); pe.iiCh = nil }()
+		}
 		// balBuilder holds the current block's access list up to its last published tx.
 		var balBuilder *state.BlockAccessListBuilder
 		// foldErr is the first per-tx fold error of the current block, surfaced at
@@ -852,9 +873,14 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					blockUpdateCount = 0
 					blockApplyCount = 0
 
+					iiErr := pe.iiBarrier()
 					npAcc = time.Now()
 					<-balDone
 					npBalW = time.Now()
+					if iiErr != nil {
+						failInfra(fmt.Errorf("index writes, block %d: %w", applyResult.BlockNum, iiErr))
+						continue
+					}
 					// Join the per-block validator spawned above; its verdict wins over
 					// a bal.Process error.
 					if err := blockValidatorWaiter.Wait(); err != nil {
@@ -2763,7 +2789,42 @@ var (
 	spdMerge  = dbg.EnvBool("SPD_MERGE", false)
 	spdNoIdx  = dbg.EnvBool("SPD_NOIDX", false)  // apply loop skips the per-tx index writes
 	spdIdxEnd = dbg.EnvBool("SPD_IDXEND", false) // per-tx index writes run once per block, at block end
+	spdNoII   = dbg.EnvBool("SPD_NOII", false)   // apply loop skips the trace/log inverted-index writes, keeps receipts
+	spdNoRC   = dbg.EnvBool("SPD_NORC", false)   // apply loop skips the receipt writes, keeps trace/log indexes
+	spdIIGo   = dbg.EnvBool("SPD_IIGO", false)   // trace/log inverted-index writes on one goroutine, joined at block end
 )
+
+// iiJob is one tx's trace/log index work for the SPD_IIGO writer; a non-nil done is a barrier.
+type iiJob struct {
+	txNum uint64
+	logs  []*types.Log
+	froms map[accounts.Address]struct{}
+	tos   map[accounts.Address]struct{}
+	done  chan error
+}
+
+func (pe *parallelExecutor) runIIWriter(ch <-chan iiJob) {
+	var err error
+	for j := range ch {
+		if j.done != nil {
+			j.done <- err
+			err = nil
+			continue
+		}
+		if err == nil {
+			err = pe.rs.AddTxIndexes(j.txNum, j.logs, j.froms, j.tos)
+		}
+	}
+}
+
+func (pe *parallelExecutor) iiBarrier() error {
+	if pe.iiCh == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	pe.iiCh <- iiJob{done: done}
+	return <-done
+}
 
 // dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
 func dispatchWindow(workers int) int {

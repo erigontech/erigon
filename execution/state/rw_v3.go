@@ -381,6 +381,39 @@ func (rs *StateV3) ApplyTxIndexes(
 	return nil
 }
 
+// [idx-offpath probe] AddTxIndexes writes only the trace and log inverted indexes.
+func (rs *StateV3) AddTxIndexes(txNum uint64, logs []*types.Log, traceFroms map[accounts.Address]struct{}, traceTos map[accounts.Address]struct{}) error {
+	domains := rs.domains
+	for addr := range traceFroms {
+		a := addr.Value()
+		if err := domains.IndexAdd(kv.TracesFromIdx, a[:], txNum); err != nil {
+			return err
+		}
+	}
+	for addr := range traceTos {
+		a := addr.Value()
+		if err := domains.IndexAdd(kv.TracesToIdx, a[:], txNum); err != nil {
+			return err
+		}
+	}
+	for _, lg := range logs {
+		if err := domains.IndexAdd(kv.LogAddrIdx, lg.Address[:], txNum); err != nil {
+			return err
+		}
+		for i := range lg.Topics {
+			if err := domains.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txNum); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// [idx-offpath probe] ApplyTxReceipt writes only the receipt metadata and the receipt cache.
+func (rs *StateV3) ApplyTxReceipt(tx kv.TemporalTx, txNum uint64, receipt *types.Receipt, cummulativeBlobGas uint64, skipReceiptCache bool) error {
+	return rs.applyLogsAndTraces4(tx, txNum, receipt, cummulativeBlobGas, nil, nil, nil, false, skipReceiptCache)
+}
+
 func (rs *StateV3) applyLogsAndTraces4(tx kv.TemporalTx, txNum uint64, receipt *types.Receipt, cummulativeBlobGas uint64, logs []*types.Log, traceFroms map[accounts.Address]struct{}, traceTos map[accounts.Address]struct{}, historyExecution bool, skipReceiptCache bool) error {
 	domains := rs.domains
 	for addr := range traceFroms {
