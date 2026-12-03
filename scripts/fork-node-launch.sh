@@ -22,6 +22,10 @@
 #                     parent's network will not find it.
 #   TORRENT_STATIC_PEERS  ip:port of a torrent peer for the fork's snapshots
 #   WITH_TRACKER      set to also serve a tracker on 44500+NODE*100
+#   WITH_SWARM_AUTH   set to close the swarm: peers reach this node only over
+#                     an authenticated QUIC socket and only with a /swarm/join
+#                     grant. Every member of the fork needs it, and it is
+#                     incompatible with the DHT.
 #   BIN, INTEGRATION_BIN, LOG
 
 set -u
@@ -63,6 +67,14 @@ if [[ -n "${WITH_TRACKER:-}" ]]; then
     TRACKER_FLAGS+=(--torrent.tracker.port=$((44500 + OFF)))
 fi
 
+# A fork's snapshots are its chain's state, and the info-hash naming them is
+# in every manifest and ENR. Closing the swarm is what makes knowing one not
+# enough.
+SWARM_AUTH_FLAGS=()
+if [[ -n "${WITH_SWARM_AUTH:-}" ]]; then
+    SWARM_AUTH_FLAGS+=(--snapshot.swarm-auth)
+fi
+
 PEER_FLAGS=()
 if [[ -n "${STATIC_PEERS:-}" ]]; then
     PEER_FLAGS+=(--staticpeers="$STATIC_PEERS" --bootnodes="$STATIC_PEERS")
@@ -91,6 +103,7 @@ exec "$BIN" \
   "${VALIDATOR_FLAGS[@]}" \
   "${PEER_FLAGS[@]}" \
   "${TRACKER_FLAGS[@]}" \
+  "${SWARM_AUTH_FLAGS[@]}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
   --http.port=$((21545 + OFF)) \
   --authrpc.port=$((21551 + OFF)) \
