@@ -952,13 +952,10 @@ func (d *Downloader) publishLocalChainTomlInner() error {
 	return nil
 }
 
-// servableCount is how many files the torrent client can currently serve, and
-// so how many the next advertisement can carry.
+// servableCount is how many of our files the torrent client can currently
+// serve, and so how many the next advertisement can carry.
 func (d *Downloader) servableCount() int {
-	if d.torrentClient == nil {
-		return 0
-	}
-	return len(d.torrentClient.Torrents())
+	return len(d.ownTorrents())
 }
 
 // republishOnServableGrowth advertises the set once the torrent client can
@@ -1091,11 +1088,12 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 	// written; see FilterManifestByServable for why the inventory alone
 	// is not sufficient.
 	pub.SetServableSource(func() map[metainfo.Hash]struct{} {
-		if d.torrentClient == nil {
+		own := d.ownTorrents()
+		if own == nil {
 			return nil
 		}
-		servable := make(map[metainfo.Hash]struct{})
-		for _, t := range d.torrentClient.Torrents() {
+		servable := make(map[metainfo.Hash]struct{}, len(own))
+		for _, t := range own {
 			servable[t.InfoHash()] = struct{}{}
 		}
 		return servable
@@ -1369,7 +1367,7 @@ func (d *Downloader) VerifyData(
 ) error {
 
 	var totalBytes int64
-	allTorrents := d.torrentClient.Torrents()
+	allTorrents := d.ownTorrents()
 	toVerify := make([]*torrent.Torrent, 0, len(allTorrents))
 	for _, t := range allTorrents {
 		if t.Info() == nil {
