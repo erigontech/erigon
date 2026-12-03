@@ -85,12 +85,14 @@ func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
 	require.Len(t, frames, 2)
 
 	// Under a state override a precompile address can run code; its calls are omitted with it.
-	nested := []tracedCall{{typ: vm.CALL, to: identity, calls: []tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress}}}, {typ: vm.CALL, to: accounts.ZeroAddress}}
-	res, err = traceCalls(t, "flatCallTracer", "{}", nil, nested)
+	omitted := tracedCall{typ: vm.CALL, to: identity, calls: []tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress}}}
+	parent := tracedCall{typ: vm.CALL, to: accounts.ZeroAddress, calls: []tracedCall{omitted, {typ: vm.CALL, to: accounts.ZeroAddress}}}
+	res, err = traceCalls(t, "flatCallTracer", "{}", nil, []tracedCall{parent})
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(res, &frames))
-	require.Len(t, frames, 2)
+	require.Len(t, frames, 3)
 	require.Equal(t, 1, frames[0].Subtraces)
+	require.Equal(t, 1, frames[1].Subtraces)
 }
 
 // tracedCall is one call in a traced transaction, with the calls it makes.
