@@ -117,6 +117,8 @@ func DoCall(
 		evm.SetPrecompiles(precompiles)
 	}
 
+	// The overrides above are finalized; the message is not.
+	ibs.SetNoOrigins()
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 	result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	if err != nil {
@@ -287,6 +289,8 @@ func (r *ReusableCaller) DoCallWithNewGas(
 		}
 	}()
 
+	// InitialState finalized the overrides; the message is not.
+	ibs.SetNoOrigins()
 	gp := new(protocol.GasPool).AddGas(r.message.Gas()).AddBlobGas(r.message.BlobGas())
 
 	result, err := protocol.ApplyMessage(r.evm, r.message, gp, true /* refunds */, false /* gasBailout */, engine)

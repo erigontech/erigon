@@ -95,6 +95,7 @@ func (e *TraceWorker) ExecTxn(txNum uint64, txIndex int, txn types.Transaction) 
 	e.stateReader.SetTxNum(txNum)
 	ibs := state.NewPooled(e.stateReader).WithTxContext(e.blockNum, txIndex)
 	defer state.ReleasePooled(ibs)
+	ibs.SetNoConflictDetection()
 
 	msg, err := txn.AsMessage(*e.signer, e.header.BaseFee, e.rules)
 	if err != nil {

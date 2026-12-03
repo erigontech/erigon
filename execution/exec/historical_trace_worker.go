@@ -147,6 +147,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 
 	ibs, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
 	defer state.ReleasePooled(ibs)
+	ibs.SetNoConflictDetection()
 
 	ibs.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")
