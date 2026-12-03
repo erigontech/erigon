@@ -101,7 +101,6 @@ func (w *window) configAs(t *testing.T, key *ecdsa.PrivateKey, proofSystem commo
 		Attester:    attester,
 		L1:          w.l1(t, w.blocks[0].ParentHash(), map[common.Address]l1.Key{proofSystem: {VKey: vkey, Signer: attester}}),
 		Limits:      DefaultLimits,
-		Admission:   DefaultAdmission,
 		Logger:      log.New(),
 	}
 }
@@ -124,13 +123,26 @@ func listenConfig(t *testing.T, cfg Config) string {
 // listenOn serves svc on a local port and returns its address.
 func listenOn(t *testing.T, svc *Service) string {
 	t.Helper()
+	return listenUnder(t, svc, DefaultAdmission)
+}
+
+// listenUnder is listenOn under admission.
+func listenUnder(t *testing.T, svc *Service, admission Admission) string {
+	t.Helper()
+	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: admission, Logger: svc.logger})
+	require.NoError(t, err)
+	lis := localListener(t)
+	done := make(chan error, 1)
+	go func() { done <- e.serve(t.Context(), svc, lis) }()
+	t.Cleanup(func() { require.NoError(t, <-done) })
+	return lis.Addr().String()
+}
+
+func localListener(t *testing.T) net.Listener {
+	t.Helper()
 	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := grpc.NewServer(svc.ServerOptions()...)
-	svc.Register(server)
-	go func() { _ = server.Serve(lis) }()
-	t.Cleanup(server.Stop)
-	return lis.Addr().String()
+	return lis
 }
 
 func TestRefusesOtherRuleSets(t *testing.T) {
@@ -151,7 +163,6 @@ func TestRefusesOtherRuleSets(t *testing.T) {
 			Attester:    crypto.PubkeyToAddress(key.PublicKey),
 			L1:          struct{ L1 }{},
 			Limits:      DefaultLimits,
-			Admission:   DefaultAdmission,
 		})
 		if tc.ruleSet == config.Rollup0 {
 			require.NoError(t, err)

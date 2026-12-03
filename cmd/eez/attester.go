@@ -18,17 +18,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/urfave/cli/v3"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
@@ -39,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/l1"
-	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 )
 
 var attesterFlags = []cli.Flag{
@@ -58,6 +52,7 @@ var attesterFlags = []cli.Flag{
 	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to send a frame or read a reply", Value: attester.DefaultLimits.Idle},
 	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
 	&cli.IntFlag{Name: "max.streams", Usage: "Most streams open at once", Value: attester.DefaultAdmission.Streams},
+	&cli.IntFlag{Name: "max.clientstreams", Usage: "Most streams a client opens at once", Value: attester.DefaultAdmission.ClientStreams},
 	&cli.IntFlag{Name: "rate.streams", Usage: "Most streams a client opens per second", Value: attester.DefaultAdmission.StreamRate},
 	&cli.IntFlag{Name: "rate.malformed", Usage: "Most malformed requests a client sends per minute before it is banned", Value: attester.DefaultAdmission.Malformed},
 	&cli.DurationFlag{Name: "ban", Usage: "How long a client is banned", Value: attester.DefaultAdmission.Ban},
@@ -67,16 +62,19 @@ var attesterFlags = []cli.Flag{
 	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client"},
 }
 
-// stopTimeout bounds the wait for open streams when the command stops.
-const stopTimeout = 5 * time.Second
-
 // runAttester serves prove.v1.Prover/ProveStream for the configured rollup
 // and proof system until interrupted or terminated.
 func runAttester(ctx context.Context, cmd *cli.Command) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// After the first signal, a second one kills the process.
+	context.AfterFunc(ctx, stop)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	cfg, err := attesterConfig(cmd)
+	if err != nil {
+		return err
+	}
+	endpoint, err := attester.NewEndpoint(attesterEndpoint(cmd))
 	if err != nil {
 		return err
 	}
@@ -100,52 +98,24 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if addr := cmd.String("metrics"); addr != "" {
 		metrics.Setup(addr, cfg.Logger)
 	}
-	addr, creds, err := transport(cmd)
-	if err != nil {
-		return err
-	}
-	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr.String())
-	if err != nil {
-		return err
-	}
-	opts := svc.ServerOptions()
-	if creds != nil {
-		opts = append(opts, grpc.Creds(creds))
-	}
-	server := grpc.NewServer(opts...)
-	svc.Register(server)
-	go func() {
-		<-ctx.Done()
-		stop() // a second signal kills the process
-		// GracefulStop waits for every stream, idle ones included.
-		defer time.AfterFunc(stopTimeout, server.Stop).Stop()
-		server.GracefulStop()
-	}()
-	cfg.Logger.Info("[eez] attester listening", "event", "eez.proof_signer.listening", "addr", lis.Addr(), "rollup", cfg.RollupID,
-		"proofSystem", cfg.ProofSystem, "attester", cfg.Attester, "shadow", cfg.Shadow)
-	if err := server.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-		return err
-	}
-	return nil
+	return endpoint.Serve(ctx, svc)
 }
 
-// transport returns the address the prover listens on and its credentials,
-// nil for plaintext. Beyond loopback a route must be confidential and both
-// its ends authenticated (Rollup0 §6.2).
-func transport(cmd *cli.Command) (*net.TCPAddr, credentials.TransportCredentials, error) {
-	addr, err := net.ResolveTCPAddr("tcp", cmd.String("listen"))
-	if err != nil {
-		return nil, nil, fmt.Errorf("--listen: %w", err)
+func attesterEndpoint(cmd *cli.Command) attester.EndpointConfig {
+	return attester.EndpointConfig{
+		Listen: cmd.String("listen"),
+		CACert: cmd.String("tls.cacert"),
+		Cert:   cmd.String("tls.cert"),
+		Key:    cmd.String("tls.key"),
+		Admission: attester.Admission{
+			Streams:       cmd.Int("max.streams"),
+			ClientStreams: cmd.Int("max.clientstreams"),
+			StreamRate:    cmd.Int("rate.streams"),
+			Malformed:     cmd.Int("rate.malformed"),
+			Ban:           cmd.Duration("ban"),
+		},
+		Logger: log.Root(),
 	}
-	ca, cert, key := cmd.String("tls.cacert"), cmd.String("tls.cert"), cmd.String("tls.key")
-	if !addr.IP.IsLoopback() && (ca == "" || cert == "" || key == "") {
-		return nil, nil, fmt.Errorf("--listen %s is not a loopback address: --tls.cert, --tls.key and --tls.cacert are required", addr)
-	}
-	creds, err := grpcutil.TLS(ca, cert, key)
-	if err != nil {
-		return nil, nil, fmt.Errorf("--tls: %w", err)
-	}
-	return addr, creds, nil
 }
 
 func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
@@ -201,12 +171,6 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 			WitnessItems: cmd.Uint64("max.witnessitems"),
 			Idle:         cmd.Duration("idle"),
 			Request:      cmd.Duration("timeout"),
-		},
-		Admission: attester.Admission{
-			Streams:    int(cmd.Int("max.streams")),
-			StreamRate: int(cmd.Int("rate.streams")),
-			Malformed:  int(cmd.Int("rate.malformed")),
-			Ban:        cmd.Duration("ban"),
 		},
 		Logger: log.Root(),
 	}

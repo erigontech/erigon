@@ -37,6 +37,8 @@ type refusal struct {
 	// expected marks an answer of normal operation, neither logged as a
 	// warning nor counted.
 	expected bool
+	// malformed marks a request no composer sends, whatever the window.
+	malformed bool
 }
 
 func (r *refusal) Error() string { return fmt.Sprintf("%s: %v", r.code, r.err) }
@@ -49,6 +51,11 @@ func refuse(code codes.Code, format string, args ...any) error {
 // expect is refuse for an answer of normal operation.
 func expect(code codes.Code, format string, args ...any) error {
 	return &refusal{code: code, err: fmt.Errorf(format, args...), expected: true}
+}
+
+// malformed refuses a request no composer sends, with INVALID_ARGUMENT.
+func malformed(format string, args ...any) error {
+	return &refusal{code: codes.InvalidArgument, err: fmt.Errorf(format, args...), malformed: true}
 }
 
 // refusalOf returns the refusal err is: INTERNAL for any error no gate

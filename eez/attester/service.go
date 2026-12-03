@@ -27,7 +27,6 @@ import (
 	"math"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -81,10 +80,9 @@ type Config struct {
 	// composer may send windows to the registered ones only.
 	Shadow bool
 	// L1 shows the block the registry settled the rollup at.
-	L1        L1
-	Limits    Limits
-	Admission Admission
-	Logger    log.Logger
+	L1     L1
+	Limits Limits
+	Logger log.Logger
 }
 
 // Service serves prove.v1.Prover/ProveStream as a baseline prover: one
@@ -100,7 +98,6 @@ type Service struct {
 	limits  Limits
 	logger  log.Logger
 	metrics *attesterMetrics
-	clients *clients
 	// slot holds the one active session.
 	slot chan struct{}
 }
@@ -118,8 +115,6 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("attester: proof system and verification key must be nonzero")
 	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
 		return nil, errors.New("attester: every limit must be nonzero")
-	case cfg.Admission.Streams <= 0 || cfg.Admission.StreamRate <= 0 || cfg.Admission.Malformed <= 0 || cfg.Admission.Ban <= 0:
-		return nil, errors.New("attester: every admission limit must be positive")
 	}
 	var err error
 	// The gates recognize rollup0's system transactions and EEZL2 only:
@@ -152,21 +147,9 @@ func New(cfg Config) (*Service, error) {
 		limits:   cfg.Limits,
 		logger:   logger,
 		metrics:  loadMetrics(),
-		clients:  newClients(cfg.Admission),
 		slot:     make(chan struct{}, 1),
 	}, nil
 }
-
-// ServerOptions are the message limits a server of s needs.
-func (s *Service) ServerOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{
-		grpc.MaxRecvMsgSize(int(min(s.limits.Bytes, maxRequestMessage))),
-		grpc.MaxSendMsgSize(maxReply),
-	}
-}
-
-// Register serves s on server.
-func (s *Service) Register(server *grpc.Server) { provepb.RegisterProverServer(server, s) }
 
 type received struct {
 	frame *provepb.ClientFrame
@@ -176,14 +159,6 @@ type received struct {
 // ProveStream runs one session: Begin, Blocks, then a Finalize whose Proof
 // ends the stream.
 func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
-	id := clientID(stream.Context())
-	leave, err := s.clients.admit(id, time.Now())
-	if err != nil {
-		rejections(status.Code(err)).Inc()
-		s.logger.Debug("[eez] stream refused", "event", "eez.proof_signer.stream_refused", "err", err)
-		return err
-	}
-	defer leave()
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	frames := make(chan received)
@@ -200,7 +175,7 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			}
 		}
 	}()
-	sess := &session{svc: s}
+	sess := &session{svc: s, client: admittedOf(ctx)}
 	defer sess.release()
 	idle := time.NewTimer(s.limits.Idle)
 	defer idle.Stop()
@@ -208,7 +183,7 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 		idle.Reset(s.limits.Idle)
 		select {
 		case <-ctx.Done():
-			return status.FromContextError(ctx.Err()).Err()
+			return ended(ctx)
 		case <-idle.C:
 			return status.Error(codes.DeadlineExceeded, "stream idle")
 		case r := <-frames:
@@ -221,13 +196,13 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			opCtx, cancelOp := context.WithTimeout(ctx, s.limits.Request)
 			reply, done := sess.handle(opCtx, r.frame)
 			cancelOp()
+			if sess.malformed && sess.client.malformed(time.Now()) {
+				s.metrics.banned.Inc()
+				s.logger.Warn("[eez] client banned for malformed requests", "event", "eez.proof_signer.client_banned", "client", sess.client.name())
+				return errBanned
+			}
 			if err := s.send(stream, reply); err != nil {
 				return err
-			}
-			if reply.GetRejected().GetCode() == int32(codes.InvalidArgument) && s.clients.refused(id, time.Now()) {
-				s.metrics.banned.Inc()
-				s.logger.Warn("[eez] client banned for malformed requests", "event", "eez.proof_signer.client_banned", "for", s.clients.limits.Ban)
-				return status.Error(codes.PermissionDenied, "banned for malformed requests")
 			}
 			if done {
 				return nil
@@ -246,16 +221,30 @@ func (s *Service) send(stream provepb.Prover_ProveStreamServer, reply *provepb.S
 	select {
 	case err := <-sent:
 		return err
+	case <-stream.Context().Done():
+		return ended(stream.Context())
 	case <-late.C:
 		return status.Error(codes.DeadlineExceeded, "replies are not read")
 	}
 }
 
+// ended is the status a stream whose ctx ended ends with.
+func ended(ctx context.Context) error {
+	if cause, ok := status.FromError(context.Cause(ctx)); ok {
+		return cause.Err()
+	}
+	return status.FromContextError(ctx.Err()).Err()
+}
+
 // session is a stream's baseline session: its anchor and validated prefix.
 type session struct {
-	svc   *Service
-	bound bool
-	id    []byte
+	svc *Service
+	// client is nil for a composer in the same process.
+	client *admitted
+	// malformed reports the last request was.
+	malformed bool
+	bound     bool
+	id        []byte
 	// anchor is the execution parent; prefix the blocks validated on it, in
 	// order, with the frames they came in.
 	anchorNumber        uint64
@@ -288,6 +277,7 @@ func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 
 // handle answers f, ctx being the operation's; done ends the stream.
 func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
+	ss.malformed = false
 	if !ss.bound {
 		if b := f.GetBegin(); b != nil {
 			return ss.begin(f, b), false
@@ -295,13 +285,13 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 		if f.GetResume() != nil {
 			return ss.reject(f, false, expect(codes.Unimplemented, "Resume is not supported")), false
 		}
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "the first frame must be Begin")), false
+		return ss.reject(f, false, malformed("the first frame must be Begin")), false
 	}
 	if f.GetBegin() != nil || f.GetResume() != nil {
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "the stream already has a session")), false
+		return ss.reject(f, false, malformed("the stream already has a session")), false
 	}
 	if !bytes.Equal(f.GetSessionId(), ss.id) || f.GetEpoch() != epoch {
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "not this stream's session")), false
+		return ss.reject(f, false, malformed("not this stream's session")), false
 	}
 	switch k := f.GetKind().(type) {
 	case *provepb.ClientFrame_Block:
@@ -316,13 +306,13 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.ServerFrame {
 	switch {
 	case len(f.GetSessionId()) != 0 || f.GetEpoch() != 0:
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "Begin carries no session"))
+		return ss.reject(f, false, malformed("Begin carries no session"))
 	case b.GetRollupId() != ss.svc.profile.rollupID:
 		return ss.reject(f, false, refuse(codes.Unimplemented, "rollup %d is not served", b.GetRollupId()))
 	case b.GetAnchorNumber() == math.MaxUint64:
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "anchor %d has no child", b.GetAnchorNumber()))
+		return ss.reject(f, false, malformed("anchor %d has no child", b.GetAnchorNumber()))
 	case len(b.GetAnchorHash()) != 32 || len(b.GetAnchorStateRoot()) != 32:
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "anchor hash and state root must be 32 bytes"))
+		return ss.reject(f, false, malformed("anchor hash and state root must be 32 bytes"))
 	}
 	select {
 	case ss.svc.slot <- struct{}{}:
@@ -344,9 +334,9 @@ func (ss *session) block(ctx context.Context, f *provepb.ClientFrame, b *provepb
 	w := b.GetData()
 	switch {
 	case w == nil || w.GetWitness() == nil:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "a block needs its data and witness"))
+		return ss.reject(f, true, malformed("a block needs its data and witness"))
 	case len(w.GetHash()) != 32 || len(w.GetParentHash()) != 32:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "block hash and parent hash must be 32 bytes"))
+		return ss.reject(f, true, malformed("block hash and parent hash must be 32 bytes"))
 	}
 	n := w.GetNumber()
 	tip, tipHash, tipRoot := ss.tip()
@@ -392,11 +382,11 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	in := fin.GetSettlement()
 	switch {
 	case len(fin.GetTerminalHash()) != 32:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "terminal hash must be 32 bytes")), false
+		return ss.reject(f, true, malformed("terminal hash must be 32 bytes")), false
 	case in == nil:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "no settlement input")), false
+		return ss.reject(f, true, malformed("no settlement input")), false
 	case fin.GetFromBlock() == 0 || fin.GetToBlock() < fin.GetFromBlock():
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "range %d..%d", fin.GetFromBlock(), fin.GetToBlock())), false
+		return ss.reject(f, true, malformed("range %d..%d", fin.GetFromBlock(), fin.GetToBlock())), false
 	}
 	read, err := readInput(in)
 	if err != nil {
@@ -475,6 +465,7 @@ func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame 
 // session and its validated cursor.
 func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provepb.ServerFrame {
 	rf := refusalOf(err)
+	ss.malformed = rf.malformed
 	r := &provepb.Rejected{Code: int32(rf.code), Message: truncate(err.Error())}
 	if rf.detail != nil {
 		if d, merr := proto.Marshal(rf.detail); merr == nil {
@@ -493,7 +484,7 @@ func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provep
 	} else {
 		rejections(rf.code).Inc()
 	}
-	warn("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
+	warn("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "client", ss.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
 	return out
 }
 

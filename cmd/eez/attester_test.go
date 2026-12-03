@@ -45,6 +45,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -302,22 +303,19 @@ func TestAttesterTransport(t *testing.T) {
 	for name, c := range map[string]struct {
 		args []string
 		want string
-		tls  bool
 	}{
 		"plaintext on loopback":            {args: []string{"--listen", "127.0.0.1:50061"}},
 		"plaintext on localhost":           {args: []string{"--listen", "localhost:50061"}},
-		"TLS on loopback":                  {args: append([]string{"--listen", "127.0.0.1:50061"}, tlsArgs...), tls: true},
-		"mutual TLS on every address":      {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs...), tls: true},
+		"TLS on loopback":                  {args: append([]string{"--listen", "127.0.0.1:50061"}, tlsArgs...)},
+		"mutual TLS on every address":      {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs...)},
 		"plaintext on every address":       {args: []string{"--listen", "0.0.0.0:50061"}, want: "required"},
 		"plaintext without a host":         {args: []string{"--listen", ":50061"}, want: "required"},
 		"no client authority off loopback": {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs[2:]...), want: "required"},
-		"a certificate without its key":    {args: []string{"--listen", "127.0.0.1:50061", "--tls.cert", filepath.Join(dir, "server.pem")}, want: "--tls"},
+		"a certificate without its key":    {args: []string{"--listen", "127.0.0.1:50061", "--tls.cert", filepath.Join(dir, "server.pem")}, want: "TLS"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var creds credentials.TransportCredentials
 			err := attesterApp(func(_ context.Context, cmd *cli.Command) error {
-				var err error
-				_, creds, err = transport(cmd)
+				_, err := attester.NewEndpoint(attesterEndpoint(cmd))
 				return err
 			}).Run(t.Context(), attesterArgs(t, 0o600, append([]string{"--attester.address", devnetAttesterAddr}, c.args...)...))
 			if c.want != "" {
@@ -325,18 +323,19 @@ func TestAttesterTransport(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, c.tls, creds != nil)
 		})
 	}
 }
 
 // TestAttesterTLS: a prover requiring client certificates serves the
-// composer's client presenting one its authority signed, and no other.
+// composer's client presenting one its authority signed, and no other; a
+// ban follows the certificate, not the address.
 func TestAttesterTLS(t *testing.T) {
 	dir := t.TempDir()
 	ca := pemCert(t, dir, "ca", nil)
 	pemCert(t, dir, "server", ca)
 	pemCert(t, dir, "client", ca)
+	pemCert(t, dir, "rogue", ca)
 	pemCert(t, dir, "stranger", pemCert(t, dir, "otherca", nil))
 	file := func(name string) string { return filepath.Join(dir, name) }
 	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -346,10 +345,11 @@ func TestAttesterTLS(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr,
-		"--tls.cacert", file("ca.pem"), "--tls.cert", file("server.pem"), "--tls.key", file("server.key"))
+		"--tls.cacert", file("ca.pem"), "--tls.cert", file("server.pem"), "--tls.key", file("server.key"), "--rate.malformed", "1")
 	done := make(chan error, 1)
 	go func() { done <- attesterApp(runAttester).Run(ctx, args) }()
-	ask := func(cert, key string) error {
+	begin := &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{RollupId: 2}}}
+	ask := func(cert, key string, frames ...*provepb.ClientFrame) error {
 		config, err := prove.ClientTLS(file("ca.pem"), cert, key)
 		require.NoError(t, err)
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(config)))
@@ -359,15 +359,23 @@ func TestAttesterTLS(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{RollupId: 2}}}); err != nil {
-			return err
+		for _, f := range append([]*provepb.ClientFrame{begin}, frames...) {
+			if err := s.Send(f); err != nil {
+				return err
+			}
+			if _, err = s.Recv(); err != nil {
+				return err
+			}
 		}
-		_, err = s.Recv()
-		return err
+		return nil
 	}
 	require.Eventually(t, func() bool { return ask(file("client.pem"), file("client.key")) == nil }, 10*time.Second, 50*time.Millisecond)
 	require.Error(t, ask("", ""), "no client certificate")
 	require.Error(t, ask(file("stranger.pem"), file("stranger.key")), "a certificate of another authority")
+	empty := &provepb.ClientFrame{RequestId: 2}
+	require.Equal(t, codes.PermissionDenied, status.Code(ask(file("rogue.pem"), file("rogue.key"), empty, empty)))
+	require.Equal(t, codes.PermissionDenied, status.Code(ask(file("rogue.pem"), file("rogue.key"))))
+	require.NoError(t, ask(file("client.pem"), file("client.key")))
 	cancel()
 	require.NoError(t, <-done)
 }
