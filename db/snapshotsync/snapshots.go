@@ -1340,8 +1340,10 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 // OpenList retires segments whose filenames are absent from fileNames, then opens
 // segments selected by the list. A recognized index name selects the segment of
 // the same type, range and version. A v0.0 index selects the current version.
-// Strict and optimistic modes both skip ranges held by builders and panic if the
-// version check finds an unsupported Caplin segment on disk.
+// Strict mode stops at the first missing segment without an error and fails on
+// any other open error; optimistic mode skips each segment it cannot open. Both
+// modes skip ranges held by builders and panic if the version check finds an
+// unsupported Caplin segment on disk.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
