@@ -139,7 +139,7 @@ func resolvePrefix(pathPrefix string) ([]string, error) {
 func isUnder(path string, prefixes []string) bool {
 	return len(prefixes) == 0 || slices.ContainsFunc(prefixes, func(p string) bool {
 		rest, ok := strings.CutPrefix(path, p)
-		return ok && (p == "" || rest == "" || rest[0] == '/')
+		return ok && (p == "" || rest == "" || os.IsPathSeparator(rest[0]))
 	})
 }
 
