@@ -2330,7 +2330,7 @@ func (vm *VersionMap) ValidateVersion(txIdx int, lastIO *VersionedIO, checkVersi
 // the destruct's wipe came from the balance cell, also a zero one: a run at the seed's incarnation
 // can write a live zero there. A re-run can move that cell to a new incarnation while the seeded
 // destruct keeps its version.
-func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int) VersionValidity {
+func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int, checkVersion func(readVersion, writeVersion Version) VersionValidity) VersionValidity {
 	// A read of the block's base state is not at a destruct's version.
 	if tr.wiped || tr.Version.TxIndex == originIndex || tr.Version.TxIndex == UnknownDep {
 		return VersionValid
@@ -2339,7 +2339,7 @@ func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr Versio
 		return VersionValid
 	}
 	if rr := vm.ReadStatus(addr, BalancePath, accounts.NilKey, txIdx); rr.DepIdx() == tr.Version.TxIndex && rr.Incarnation() != tr.Version.Incarnation {
-		return VersionInvalid
+		return checkVersion(tr.Version, rr.Version())
 	}
 	return VersionValid
 }
@@ -2419,7 +2419,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 	}
 	for a, tr := range rs.balance {
-		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx)) {
+		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx, checkVersion)) {
 			return
 		}
 		if !ok(validatePath(a, BalancePath, tr.ReadHeader)) {

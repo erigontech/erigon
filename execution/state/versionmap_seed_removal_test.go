@@ -1442,6 +1442,16 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 			require.True(t, ok)
 			require.Equal(t, Incarnation(1), c.loadInc())
 			require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, reads, validateEqualVersion, false, ""))
+			var writer Version
+			collect := func(rv, wv Version) VersionValidity {
+				if rv == wv {
+					return VersionValid
+				}
+				writer = wv
+				return VersionStale
+			}
+			require.Equal(t, VersionStale, vm.ValidateReadSet(4, reads, collect, false, ""))
+			require.Equal(t, Version{TxIndex: 3, Incarnation: 1}, writer, "the stale read names its writer")
 			require.Equal(t, VersionValid, vm.ValidateReadSet(4, readBalance(0), validateEqualVersion, false, ""))
 
 			ibs := NewWithVersionMap(base, vm)
@@ -1456,31 +1466,51 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 }
 
 // Seeding derives a removal of x at tx 1 from code changes: a deleted zero balance. A run of tx 1
-// that writes a live zero balance writes the value the cell holds with another status, so the
-// cell takes the run's flag and a reader of the balance waits for the run: a deleted balance
-// reads as a removed account.
-func TestEqualBalanceFlushThatRevivesARemovalIsAChange(t *testing.T) {
+// that writes the zero balance with the other status is a change: a live zero over the removal, or
+// the removal over a live zero an earlier run left. The seeded destruct stays Done, but the balance
+// takes the run's flag, and a reader of the balance, or of whether x is empty, waits for the run: a
+// deleted balance reads as a removed account.
+func TestEqualBalanceFlushWithAnotherStatusIsAChange(t *testing.T) {
 	t.Parallel()
 	x := accounts.InternAddress(common.HexToAddress("0xc4"))
-	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
-	vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60}}, {Index: 2}}}})
-	vm.SeedAddresses()
-	require.NoError(t, vm.SeedEmptyRemovals(true, false, reader))
-	require.Equal(t, ValueDeleted, requireDoneCell(t, vm.load(x).Balance, 1, 0).valStatus)
+	for _, removes := range []bool{false, true} {
+		for _, read := range []string{"GetBalance", "Empty"} {
+			t.Run(fmt.Sprintf("the run removes x=%v/%s", removes, read), func(t *testing.T) {
+				t.Parallel()
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+				vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60}}, {Index: 2}}}})
+				vm.SeedAddresses()
+				require.NoError(t, vm.SeedEmptyRemovals(true, false, reader))
+				require.Equal(t, ValueDeleted, requireDoneCell(t, vm.load(x).Balance, 1, 0).valStatus)
 
-	run := &WriteSet{}
-	run.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 1, Incarnation: 1}}})
-	vm.FlushWrites(run, false)
-	c, ok := vm.load(x).Balance.Get(1)
-	require.True(t, ok)
-	require.Equal(t, FlagEstimate, c.loadFlag())
+				run := &WriteSet{}
+				run.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 1, Incarnation: 1}}})
+				vm.FlushWrites(run, false)
+				if removes {
+					vm.MarkWritesValidated(run, nil)
+					removal := &WriteSet{}
+					removal.SetEmptyRemoval(x, Version{TxIndex: 1, Incarnation: 2})
+					reflush(vm, run, removal, Version{TxIndex: 1, Incarnation: 2})
+					requireDoneCell(t, vm.load(x).SelfDestruct, 1, 0)
+				}
+				c, ok := vm.load(x).Balance.Get(1)
+				require.True(t, ok)
+				require.Equal(t, FlagEstimate, c.loadFlag())
 
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 2)
-	_, err := ibs.GetBalance(x)
-	require.NoError(t, err)
-	require.True(t, ibs.HadInvalidRead(), "a reader of the balance waits for the run")
+				ibs := NewWithVersionMap(reader, vm)
+				defer ibs.Close()
+				ibs.SetTxContext(1, 2)
+				var err error
+				if read == "GetBalance" {
+					_, err = ibs.GetBalance(x)
+				} else {
+					_, err = ibs.Empty(x)
+				}
+				require.NoError(t, err)
+				require.Equal(t, 1, ibs.DepTxIndex(), "the reader waits for the run")
+			})
+		}
+	}
 }
 
 // Seeding derives a removal of x at tx 1 from code changes. A run of tx 1 creates x, which puts a
@@ -1504,15 +1534,19 @@ func TestBalanceReadOfACreateOverARemoval(t *testing.T) {
 		}},
 	} {
 		for _, creatingRun := range []Incarnation{0, 2} {
-			for _, validated := range []bool{false, true} {
-				for _, nextRemoves := range []bool{true, false} {
-					for _, emptyCall := range []string{"none", "first", "last", "after the next run"} {
-						name := fmt.Sprintf("%s/creating run %d/validated=%v/next run removes x=%v/Empty %s", bal.name, creatingRun, validated, nextRemoves, emptyCall)
-						t.Run(name, func(t *testing.T) {
-							t.Parallel()
-							balanceReadOfACreateOverARemoval(t, x, bal.changes, creatingRun, validated, nextRemoves, emptyCall)
-						})
-					}
+			run := fmt.Sprintf("%s/creating run %d", bal.name, creatingRun)
+			for _, emptyCall := range []string{"none", "first", "last"} {
+				t.Run(fmt.Sprintf("%s/in flight/Empty %s", run, emptyCall), func(t *testing.T) {
+					t.Parallel()
+					balanceReadOfACreateOverARemoval(t, x, bal.changes, creatingRun, false, false, emptyCall)
+				})
+			}
+			for _, nextRemoves := range []bool{true, false} {
+				for _, emptyCall := range []string{"none", "first", "last", "after the next run"} {
+					t.Run(fmt.Sprintf("%s/validated/next run removes x=%v/Empty %s", run, nextRemoves, emptyCall), func(t *testing.T) {
+						t.Parallel()
+						balanceReadOfACreateOverARemoval(t, x, bal.changes, creatingRun, true, nextRemoves, emptyCall)
+					})
 				}
 			}
 		}
