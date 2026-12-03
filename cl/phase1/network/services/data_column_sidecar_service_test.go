@@ -365,6 +365,20 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_Ignore
 	t.Equal(ErrIgnore, err)
 }
 
+// An archive node checks its stored columns before it stores one outside custody. A sidecar that is ignored must not
+// cost those checks.
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenArchiveAndParentUnknown_IgnoresBeforeStorageChecks() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	t.mockForkChoice.MockPeerDas = t.archivePeerDasWithCustodyColumn0()
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true).AnyTimes()
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion))
+
+	t.Equal(ErrIgnore, err)
+}
+
 // TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore() {
 	// Setup mock functions
@@ -659,16 +673,20 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenBackgroundWriteLimit
 }
 
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenCustodyLookupFails_ReturnsErrIgnore() {
+	t.expectFuluSidecarOutsideCustody(true)
 	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
 	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
 	t.mockForkChoice.MockPeerDas = peerDas
-	t.mockSyncedData.EXPECT().Syncing().Return(false)
 	peerDas.EXPECT().StateReader().Return(stateReader)
 	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable"))
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
 
-	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion))
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar)
 
 	t.ErrorIs(err, ErrIgnore)
+	header := sidecar.SignedBlockHeader.Header
+	_, seen := t.dataColumnSidecarService.(*dataColumnSidecarService).seenSidecar.Get(seenSidecarKey{slot: header.Slot, proposerIndex: header.ProposerIndex, index: sidecar.Index})
+	t.False(seen)
 }
 
 func (t *dataColumnSidecarTestSuite) waitFor(done <-chan struct{}) {
