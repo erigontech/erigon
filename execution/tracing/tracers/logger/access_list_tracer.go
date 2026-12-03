@@ -170,7 +170,7 @@ func (al accessList) accessListSorted() types.AccessList {
 type AccessListTracer struct {
 	excl               map[common.Address]struct{} // Set of account to exclude from the list
 	list               accessList                  // Set of accounts and storage slots touched
-	state              *state.IntraBlockState      // State for nonce calculation of created contracts
+	state              *state.TransactionState     // State for nonce calculation of created contracts
 	createdContracts   map[common.Address]struct{} // Set of all addresses of contracts created during txn execution
 	usedBeforeCreation map[common.Address]struct{} // Set of all contract addresses first used before creation
 }
@@ -181,7 +181,7 @@ type AccessListTracer struct {
 // An optional set of addresses to be excluded from the resulting accesslist can
 // also be specified.
 // state is borrowed for CREATE nonce lookups; the caller keeps ownership of it.
-func NewAccessListTracer(acl types.AccessList, exclude map[common.Address]struct{}, state *state.IntraBlockState) *AccessListTracer {
+func NewAccessListTracer(acl types.AccessList, exclude map[common.Address]struct{}, state *state.TransactionState) *AccessListTracer {
 	t := newAccessListTracer(exclude, newAccessList(), state)
 	for _, al := range acl {
 		if _, ok := t.excl[al.Address]; ok {
@@ -197,7 +197,7 @@ func NewAccessListTracer(acl types.AccessList, exclude map[common.Address]struct
 
 // newAccessListTracer holds the construction both entry points share, so they
 // cannot drift.
-func newAccessListTracer(excl map[common.Address]struct{}, list accessList, state *state.IntraBlockState) *AccessListTracer {
+func newAccessListTracer(excl map[common.Address]struct{}, list accessList, state *state.TransactionState) *AccessListTracer {
 	if excl == nil {
 		excl = make(map[common.Address]struct{})
 	}
@@ -211,7 +211,7 @@ func newAccessListTracer(excl map[common.Address]struct{}, list accessList, stat
 // SeedNew returns a tracer that starts from a's accumulated list, for the next
 // convergence iteration, copying the maps directly rather than round-tripping
 // through types.AccessList.
-func (a *AccessListTracer) SeedNew(state *state.IntraBlockState) *AccessListTracer {
+func (a *AccessListTracer) SeedNew(state *state.TransactionState) *AccessListTracer {
 	return newAccessListTracer(a.excl, a.list.cloneExcluding(a.excl), state)
 }
 
@@ -243,9 +243,14 @@ var accessListOpcodes = tracing.NewOpcodeMask(
 
 func (a *AccessListTracer) Hooks() *tracing.Hooks {
 	return &tracing.Hooks{
-		OnOpcodeV2:   a.OnOpcodeV2,
-		OnOpcodeMask: accessListOpcodes,
+		OnOpcodeV2:      a.OnOpcodeV2,
+		OnOpcodeMask:    accessListOpcodes,
+		OnAccountAccess: a.OnAccountAccess,
 	}
+}
+
+func (a *AccessListTracer) OnAccountAccess(addr accounts.Address) {
+	a.addTouchedAddress(addr.Value())
 }
 
 func (a *AccessListTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {

@@ -26,10 +26,11 @@ type poolTask struct {
 	result     *exec.TxResult
 	reruns     int
 
-	mu      sync.Mutex
-	parked  bool
-	pending bool
-	fin     bool
+	mu            sync.Mutex
+	parked        bool
+	pending       bool
+	pendingTarget int
+	fin           bool
 }
 
 type poolWorker struct {
@@ -170,18 +171,33 @@ func (pt *poolTask) bumpInc(p *taskPool) bool {
 
 func (pt *poolTask) waitThen(t, next int) bool {
 	pt.next = next
-	return !pt.be.requeueAt(pt.tv.index, t, pt)
+	return !pt.be.requeueAt(pt.tv.index, t, pt, pt.be.wakeAt)
 }
 
 const poolNamedReruns = 3
 
 func (pt *poolTask) rerunAfter(named int) bool {
-	t := pt.tv.index - 1
-	if pt.reruns < poolNamedReruns {
-		t = named
+	if t, ok := pt.rerunTarget(named); ok {
+		pt.next = psReexec
+		return !pt.be.requeueAt(pt.tv.index, t, pt, pt.be.wakeValidated)
 	}
-	pt.reruns++
+	return pt.waitThen(pt.tv.index-1, psReexec)
+}
+
+// rerunAfterPredecessor re-runs the task once its predecessor commits: the predecessor's deferred sender charge
+// (pre-Amsterdam) lands only at commit, so waking on its validation could repeat the same failure.
+func (pt *poolTask) rerunAfterPredecessor() bool {
+	t, _ := pt.rerunTarget(pt.tv.index - 1)
 	return pt.waitThen(t, psReexec)
+}
+
+// rerunStale re-runs a task whose read set failed validation: after its blocker validates, or after
+// tx-1 commits when the scan stopped at a check that names no writer.
+func (pt *poolTask) rerunStale(blocker int, scanned bool) bool {
+	if !scanned {
+		return pt.rerunAfterPredecessor()
+	}
+	return pt.rerunAfter(blocker)
 }
 
 func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
@@ -200,9 +216,9 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			}
 			pt.next = psRun
 		case psRecheck:
-			valid, _, blocker := be.selfLoopEvaluate(tv, pt.result)
+			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
-				if !pt.rerunAfter(blocker) {
+				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
 				continue
@@ -238,37 +254,52 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	result := wk.w.RunTxTask(tv)
+	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
+}
+
+// afterRun decides what follows a run: re-run, publish, or wait for the read target.
+func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
+	be, tv := pt.be, pt.tv
+	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
+	// A recorded dependency always names a lower tx.
+	if result.Dep >= 0 && result.Dep < tv.version.TxIndex && !result.Operational {
+		return pt.rerunAfter(be.taskIndexOf(result.Dep))
+	}
 	if txTask, ok := tv.Task.(*exec.TxTask); ok && txTask.ChargesSenderAtValidation(int(tv.version.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(txTask, result)) {
-		return pt.rerunAfter(tv.index - 1)
+		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
 		if finalExec {
 			pt.send(p, result)
 			return false
 		}
-		return pt.rerunAfter(tv.index - 1)
-	}
-	if result.Dep >= 0 {
-		return pt.rerunAfter(be.taskIndexOf(result.Dep))
+		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.version, result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
-	valid, target, blocker := be.selfLoopEvaluate(tv, result)
+	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
-		return pt.rerunAfter(blocker)
+		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
 }
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
 	pt.result = result
-	if !pt.be.versionMap.HasBAL {
+	if !pt.be.blockState.HasBAL {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)
+}
+
+func (pt *poolTask) rerunTarget(t int) (int, bool) {
+	pt.reruns++
+	if pt.reruns > poolNamedReruns {
+		return pt.tv.index - 1, false
+	}
+	return t, true
 }
 
 func (pt *poolTask) publish(p *taskPool) bool {
@@ -278,8 +309,9 @@ func (pt *poolTask) publish(p *taskPool) bool {
 	pt.mu.Lock()
 	if pt.pending {
 		pt.pending = false
+		target, _ := pt.rerunTarget(pt.pendingTarget)
 		pt.mu.Unlock()
-		return pt.rerunAfter(pt.tv.index - 1)
+		return pt.waitThen(target, psReexec)
 	}
 	pt.parked = true
 	pt.mu.Unlock()

@@ -127,7 +127,7 @@ func TestAuRaSkipGasLimit(t *testing.T) {
 		Nonce:       [8]byte{0, 0, 0, 0, 0, 0, 0, 0},
 	}
 
-	syscallCustom := func(accounts.Address, []byte, *state.IntraBlockState, *types.Header, bool) ([]byte, error) {
+	syscallCustom := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
 		// Packing as constructor gives the same effect as unpacking the returned value
 		json := `[{"inputs": [{"internalType": "uint256","name": "blockGasLimit","type": "uint256"}],"stateMutability": "nonpayable","type": "constructor"}]`
 		fakeAbi, err := abi.JSON(strings.NewReader(json))

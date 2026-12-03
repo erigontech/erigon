@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -458,4 +459,29 @@ func TestRegisteredTxTypeWithoutStandardReceiptPayload(t *testing.T) {
 
 	_, err = rlp.EncodeToBytes((*ReceiptForStorage)(r))
 	require.ErrorContains(t, err, "invalid receipt type")
+}
+
+// TxnEncodings.Add takes a txn its caller has decoded: a registered type is not decoded again.
+func TestTxnEncodingsAddDoesNotDecodeRegisteredTxnAgain(t *testing.T) {
+	const countedTxType = 0x78
+	var decoders int
+	RegisterTxType(countedTxType, TxTypeSpec{New: func() Transaction { decoders++; return &fakeRegisteredTx{} }})
+	t.Cleanup(func() { unregisterTxType(countedTxType) })
+
+	var buf bytes.Buffer
+	require.NoError(t, (&fakeRegisteredTx{Nonce: 7, Data: []byte{0xde, 0xad}}).MarshalBinary(&buf))
+	stored := buf.Bytes()
+	stored[0] = countedTxType
+	txn, err := UnmarshalTransactionFromBinary(stored, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, decoders)
+
+	forEachTxnHashPath(t, func(t *testing.T, batch bool) {
+		e := newTxnEncodings(1, batch)
+		defer e.Release()
+		require.NoError(t, e.Add(stored))
+		e.CacheHashes([]Transaction{txn})
+		require.Equal(t, 1, decoders, "Add decoded the txn again")
+		require.Equal(t, crypto.Keccak256Hash(stored), common.Hash(e.hashes[0]))
+	})
 }

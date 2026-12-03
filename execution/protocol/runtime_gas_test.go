@@ -42,7 +42,7 @@ type gasChange struct {
 	reason tracing.GasChangeReason
 }
 
-func gasTracingEVM(ibs *state.IntraBlockState, cfg *chain.Config, changes *[]gasChange) *vm.EVM {
+func gasTracingEVM(ibs *state.TransactionState, cfg *chain.Config, changes *[]gasChange) *vm.EVM {
 	return vm.NewEVM(evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}, evmtypes.TxContext{}, ibs, cfg, vm.Config{
 		NoBaseFee: true, Tracer: &tracing.Hooks{OnGasChangeV2: func(old, new mdgas.MdGas, reason tracing.GasChangeReason) {
 			*changes = append(*changes, gasChange{old: old, new: new, reason: reason})
