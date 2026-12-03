@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -512,9 +513,11 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 func TestConstructorStopsWhenCancelled(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string]string{
-		"tracer body": "(function(){ while (true) {} })()",
-		"setup":       "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
-		"getter":      "{get result() { while (true) {} }, fault: function() {}}",
+		"tracer body":                   "(function(){ while (true) {} })()",
+		"setup":                         "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
+		"getter":                        "{get result() { while (true) {} }, fault: function() {}}",
+		"getter throws a looping proxy": "{get result() { throw new Proxy({}, {getPrototypeOf: function() { while (true) {} }}) }, fault: function() {}}",
+		"getter throws a proxy that loops when printed": "{get result() { throw new Proxy({}, {get: function() { while (true) {} }}) }, fault: function() {}}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -531,6 +534,30 @@ func TestConstructorStopsWhenCancelled(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("the tracer constructor did not stop")
 			}
+		})
+	}
+}
+
+func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
+	t.Parallel()
+	const trap = `new Proxy({}, {getPrototypeOf: function() { throw new Error("trap") }})`
+	for name, code := range map[string]string{
+		"constructor": `{get result() { throw ` + trap + ` }, fault: function() {}}`,
+		"result":      `{result: function() { throw ` + trap + ` }, fault: function() {}}`,
+		"step":        `{step: function() { throw ` + trap + ` }, result: function() {}, fault: function() {}}`,
+		"marshal":     `{result: function() { return {toJSON: function() { throw ` + trap + ` }} }, fault: function() {}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var err error
+			require.NotPanics(t, func() {
+				var tracer *tracers.Tracer
+				if tracer, err = newJsTracer(code, new(tracers.Context), nil); err == nil {
+					_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+				}
+			})
+			require.Error(t, err)
+			require.NotPanics(t, func() { _ = errors.Is(err, io.EOF) })
 		})
 	}
 }
