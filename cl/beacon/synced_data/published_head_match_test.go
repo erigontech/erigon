@@ -41,7 +41,8 @@ func TestTryMatchPublishedHeadRequiresOneGenerationAcrossTheProbe(t *testing.T) 
 		want                 bool
 	}{
 		{name: "stable published head", published: rootA, probeHead: rootA, want: true},
-		{name: "late publication", published: rootA, probeHead: rootA, publishedDuringProbe: []common.Hash{rootB}},
+		{name: "different selected head", published: rootA, probeHead: rootB},
+		{name: "late publication", published: rootA, probeHead: rootB, publishedDuringProbe: []common.Hash{rootB}},
 		{name: "same root republished", published: rootA, probeHead: rootA, publishedDuringProbe: []common.Hash{rootB, rootA}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
