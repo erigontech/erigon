@@ -550,6 +550,19 @@ func TestBlobSidecarDecodeErrorReportsInvalidData(t *testing.T) {
 	require.Empty(t, sentinel.rewardedPeers)
 }
 
+func TestBlockDecodeErrorReportsInvalidData(t *testing.T) {
+	client, digest := testClient(t, clparams.DenebVersion)
+	sentinel := &blockResponseSentinel{response: zeroChunk(t, digest, 72)}
+	client.sentinel = sentinel
+
+	blocks, pid, err := client.SendBeaconBlocksByRangeReq(t.Context(), 1, 1)
+	require.ErrorIs(t, err, ssz.ErrLowBufferSize)
+	require.Nil(t, blocks)
+	require.Equal(t, "malicious-peer", pid)
+	require.Equal(t, pid, sentinel.bannedPeer)
+	require.Empty(t, sentinel.rewardedPeers)
+}
+
 func TestExecutionPayloadEnvelopesByRootRejectsOverLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxRequestPayloads = 1
