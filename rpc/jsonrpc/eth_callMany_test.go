@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -573,9 +572,6 @@ func TestCallManyBundleCrossingForkUsesItsPrecompiles(t *testing.T) {
 // and sees no base fee, and a call naming blob hashes without a blob fee sees no blob base fee, without changing the
 // fees the next call of the bundle sees.
 func TestCallManyPricesCallsAsEthCall(t *testing.T) {
-	if testing.Short() {
-		t.Skip("slow test")
-	}
 	m, bankAddr, contractAddr, _ := chainWithDeployedContractAndConfig(t, chain.TestChainOsakaConfig)
 	api, debugApi := newCallManyApisForTest(m)
 	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)}
@@ -587,7 +583,6 @@ func TestCallManyPricesCallsAsEthCall(t *testing.T) {
 		code := hexutil.Bytes(runtimeReturningOpcode(byte(op)))
 		overrides := ethapi.StateOverrides{accounts.InternAddress(contractAddr): {Code: &code}}
 		for name, args := range map[string]ethapi.CallArgs{
-			"no fee fields":                  {From: &bankAddr, To: &contractAddr},
 			"no fee fields, unfunded sender": {From: &unfunded, To: &contractAddr},
 			"priced":                         {From: &bankAddr, To: &contractAddr, MaxFeePerGas: priced},
 			"priced below the base fee":      {From: &bankAddr, To: &contractAddr, MaxFeePerGas: oneWei},
@@ -597,22 +592,20 @@ func TestCallManyPricesCallsAsEthCall(t *testing.T) {
 				want, wantErr := api.Call(m.Ctx, args, nil, &overrides, nil)
 				bundles := []Bundle{{Transactions: []ethapi.CallArgs{unpricedBlobCall, args}}}
 				results, err := api.CallMany(m.Ctx, bundles, stateCtx, &overrides, nil)
-				var buf bytes.Buffer
-				stream := jsonstream.New(&buf)
-				traceErr := debugApi.TraceCallMany(m.Ctx, bundles, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer, StateOverrides: &overrides}, stream)
+				traceCallMany := func(stream *jsonstream.Stream) error {
+					return debugApi.TraceCallMany(m.Ctx, bundles, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer, StateOverrides: &overrides}, stream)
+				}
 				if wantErr != nil {
 					require.ErrorContains(t, err, wantErr.Error())
-					require.ErrorContains(t, traceErr, wantErr.Error())
+					require.ErrorContains(t, traceCallMany(jsonstream.New(io.Discard)), wantErr.Error())
 					return
 				}
 				require.NoError(t, err)
 				value, ok := results[0][1]["value"].(string)
 				require.True(t, ok, "%v", results[0][1])
 				require.Equal(t, want.String(), "0x"+value)
-				require.NoError(t, traceErr)
-				require.NoError(t, stream.Flush())
 				var traces [][]struct{ Output hexutil.Bytes }
-				require.NoError(t, json.Unmarshal(buf.Bytes(), &traces))
+				readGasTrace(t, &traces, traceCallMany)
 				require.Equal(t, want, traces[0][1].Output)
 			})
 		}

@@ -582,9 +582,9 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			ibs := evm.TransactionState()
 			ibs.SetTxContext(blockCtx.BlockNumber, txIndex)
 			txIndex++
-			callCtx := blockCtx
-			txn.ZeroUnpricedBlobBaseFee(&callCtx)
-			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, callCtx, txCtx, nil, common.Hash{}, txnIndex, evm.TransactionState(), config, chainConfig, stream, api.evmCallTimeout, precompiles)
+			txBlockCtx := blockCtx
+			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
+			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, evm.TransactionState(), config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
 				return err
 			}
