@@ -31,6 +31,7 @@ var (
 	archRunahead       = dbg.EnvBool("ARCH_RUNAHEAD", false)
 	archRunaheadMinGas = uint64(dbg.EnvInt("ARCH_RUNAHEAD_MIN_GAS", 300_000))
 	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 1)
+	archRunaheadLog    = dbg.EnvBool("ARCH_RUNAHEAD_LOG", false)
 	archRunaheadIO     = dbg.EnvInt("ARCH_RUNAHEAD_IO", 32)
 	// archRunaheadIdle stops a tx's run once a window of this length passes with no state read: compute has nothing to prefetch.
 	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 200)) * time.Microsecond
@@ -43,6 +44,7 @@ type runaheadGetter struct {
 	ctx    context.Context
 	misses chan<- []byte
 	queued atomic.Int64 // state reads, the idle guard's progress
+	missed atomic.Int64 // storage reads answered as absent
 }
 
 func (g *runaheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -58,6 +60,7 @@ func (g *runaheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLate
 			return v, 0, nil
 		}
 	}
+	g.missed.Add(1)
 	select {
 	case g.misses <- common.Copy(key):
 	default:
@@ -83,6 +86,7 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 	}
 	slices.SortStableFunc(big, func(a, b types.Transaction) int { return cmp.Compare(b.GetGasLimit(), a.GetGasLimit()) })
 
+	start := time.Now()
 	misses := make(chan []byte, 1<<16)
 	g, gctx := errgroup.WithContext(ctx)
 	var runs errgroup.Group
@@ -152,6 +156,7 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 				evm.Reset(protocol.NewEVMTxContext(msg), ibs)
 				stop := context.AfterFunc(gctx, evm.Cancel)
 				last := getter.queued.Load()
+				reads0, missed0, begin := last, getter.missed.Load(), time.Since(start)
 				var done atomic.Bool
 				var idle *time.Timer
 				idle = time.AfterFunc(archRunaheadIdle, func() {
@@ -165,7 +170,7 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 					}
 					evm.Cancel()
 				})
-				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, true, nil)
+				res, applyErr := protocol.ApplyMessage(evm, msg, gp, true, true, nil)
 				done.Store(true)
 				idle.Stop()
 				stop()
@@ -173,6 +178,17 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 					return applyErr
 				}
 				nRuns.Add(1)
+				if archRunaheadLog {
+					var used uint64
+					var reverted bool
+					var execErr error
+					if res != nil {
+						used, reverted, execErr = res.ReceiptGasUsed, res.Reverted, res.Err
+					}
+					log.Info("[runahead] tx", "num", header.Number.Uint64(), "to", txn.GetTo(), "limit", txn.GetGasLimit(), "used", used, "reverted", reverted,
+						"execErr", execErr, "applyErr", applyErr, "cancelled", evm.Cancelled(), "reads", getter.queued.Load()-reads0,
+						"missed", getter.missed.Load()-missed0, "begin", begin, "end", time.Since(start))
+				}
 			}
 			return nil
 		})
@@ -181,6 +197,9 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 	close(misses)
 	if perr := g.Wait(); err == nil {
 		err = perr
+	}
+	if archRunaheadLog {
+		log.Info("[runahead] block", "num", header.Number.Uint64(), "txs", len(big), "runs", nRuns.Load(), "prefetched", nMisses.Load(), "took", time.Since(start), "err", err)
 	}
 	log.Debug("[runahead] block", "num", header.Number.Uint64(), "txs", len(big), "runs", nRuns.Load(), "misses", nMisses.Load(), "err", err)
 	return err
