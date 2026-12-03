@@ -29,7 +29,7 @@ type panicsAfterDependencyRead struct {
 	cancelledBeforePanic bool
 }
 
-func (r *panicsAfterDependencyRead) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, ibs *state.IntraBlockState,
+func (r *panicsAfterDependencyRead) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, ibs *state.TransactionState,
 	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs, _ bool,
 ) *exec.TxResult {
 	_, _ = ibs.GetBalance(r.addr)
