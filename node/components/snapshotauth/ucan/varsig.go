@@ -35,23 +35,12 @@ func signerSuite(signer scid.Signer) (*scid.Suite, error) {
 }
 
 func signBody(ctx context.Context, signer scid.Signer, body []byte) ([]byte, error) {
-	suite, err := signerSuite(signer)
-	if err != nil {
-		return nil, err
-	}
 	digest := sha256.Sum256(body)
-	sig, err := signer.Sign(ctx, digest[:])
+	sig, err := scid.SignDigest(ctx, signer, digest[:])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ucan: %w", err)
 	}
-	// The signer returns what it produces; secp256k1 appends a recovery byte
-	// the envelope must not carry, or one grant would have two CIDs.
-	canonical, ok := suite.SignatureDroppingRecoveryByte(sig)
-	if !ok {
-		return nil, fmt.Errorf("ucan: %s signer returned %d bytes, want %d",
-			suite.Name(), len(sig), suite.SignatureSize())
-	}
-	return canonical, nil
+	return sig, nil
 }
 
 // verifyBody checks a signature against the authorities of the suite the body

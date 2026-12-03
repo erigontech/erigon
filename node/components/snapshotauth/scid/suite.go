@@ -17,6 +17,7 @@
 package scid
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -171,4 +172,24 @@ func AuthoritySignerAt(seed []byte, generation uint32, suite *Suite) (Signer, er
 		return nil, fmt.Errorf("authority seed is %d bytes, needs at least %d", len(seed), MinSeedLen)
 	}
 	return suite.derive(seed, generation)
+}
+
+// SignDigest signs a digest and returns the signature at its suite's
+// canonical length. secp256k1 signs r || s || v, and the recovery byte is the
+// signer's business: a verifier that is handed the public key never needs it.
+func SignDigest(ctx context.Context, signer Signer, digest []byte) ([]byte, error) {
+	suite, err := SuiteForKey(signer.PublicKey())
+	if err != nil {
+		return nil, err
+	}
+	sig, err := signer.Sign(ctx, digest)
+	if err != nil {
+		return nil, err
+	}
+	canonical, ok := suite.SignatureDroppingRecoveryByte(sig)
+	if !ok {
+		return nil, fmt.Errorf("%s signer returned %d bytes, want %d",
+			suite.name, len(sig), suite.signatureSize)
+	}
+	return canonical, nil
 }
