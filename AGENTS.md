@@ -28,8 +28,8 @@ Before committing, pushing, or opening/updating a PR, select checks for the chan
 For example, from the repository root, replace `./execution/types` with the affected package paths:
 
 ```bash
-GOEXPERIMENT=jsonv2 go tool -modfile=golangci-lint.mod golangci-lint run --config .golangci.yml ./execution/types
-GOEXPERIMENT=jsonv2 go test -short ./execution/types
+go tool -modfile=golangci-lint.mod golangci-lint run --config .golangci.yml ./execution/types
+go test -short ./execution/types
 ```
 
 Run affected long tests without `-short`.
