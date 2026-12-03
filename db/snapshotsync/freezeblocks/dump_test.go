@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -727,12 +728,13 @@ func TestDumpTxsRejectsOversizedBuiltinTypeWithoutCopy(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record of a built-in type")
 }
 
-func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
+func signedDumpRecords(t *testing.T, n int) [][]byte {
+	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	signer := types.LatestSigner(chain.AllProtocolChanges)
 	to := common.Address{2}
-	records := make([][]byte, 300)
+	records := make([][]byte, n)
 	for i := range records {
 		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), nil), *signer, key)
 		require.NoError(t, signErr)
@@ -740,9 +742,39 @@ func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
 		require.NoError(t, txn.MarshalBinary(&buf))
 		records[i] = buf.Bytes()
 	}
+	return records
+}
+
+type forAmountObserverDB struct {
+	kv.RoDB
+	onRow func(row int) error
+}
+
+func (d forAmountObserverDB) View(ctx context.Context, f func(tx kv.Tx) error) error {
+	return d.RoDB.View(ctx, func(tx kv.Tx) error { return f(forAmountObserverTx{Tx: tx, onRow: d.onRow}) })
+}
+
+type forAmountObserverTx struct {
+	kv.Tx
+	onRow func(row int) error
+}
+
+func (t forAmountObserverTx) ForAmount(table string, prefix []byte, amount uint32, walker func(k, v []byte) error) error {
+	row := 0
+	return t.Tx.ForAmount(table, prefix, amount, func(k, v []byte) error {
+		if err := t.onRow(row); err != nil {
+			return err
+		}
+		row++
+		return walker(k, v)
+	})
+}
+
+func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
+	records := signedDumpRecords(t, 300)
 	db := storedDumpBlock(t, records...)
 	var got [][]byte
-	_, err = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
 		if v != nil {
 			got = append(got, bytes.Clone(v))
 		}
@@ -755,5 +787,56 @@ func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
 		txn, decodeErr := types.DecodeTransaction(records[i])
 		require.NoError(t, decodeErr)
 		require.Equal(t, txn.Hash()[0], v[0], "record %d hash prefix", i)
+	}
+}
+
+func TestDumpTxsCollectsFirstGroupBeforeReadingPastIt(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	records := signedDumpRecords(t, 300)
+	var collected atomic.Int64
+	collectedAtRow := int64(-1)
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+		if row == 256 {
+			collectedAtRow = collected.Load()
+		}
+		return nil
+	}}
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if v != nil {
+			collected.Add(1)
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Positive(t, collectedAtRow, "user records collected before the cursor delivered row 257")
+	require.EqualValues(t, len(records), collected.Load())
+}
+
+func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
+	records := signedDumpRecords(t, 300)
+	errCursor := errors.New("cursor failed")
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+		if row == 260 {
+			return errCursor
+		}
+		return nil
+	}}
+	var returned atomic.Bool
+	var got [][]byte
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if returned.Load() {
+			t.Error("collect called after DumpTxs returned")
+		}
+		if v != nil {
+			got = append(got, bytes.Clone(v))
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	returned.Store(true)
+	require.ErrorIs(t, err, errCursor)
+	require.ErrorContains(t, err, "block: 1")
+	require.Len(t, got, 260)
+	for i, v := range got {
+		require.Equal(t, records[i], v[1+20:], "record %d", i)
 	}
 }

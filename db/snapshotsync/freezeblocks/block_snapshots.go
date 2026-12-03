@@ -763,16 +763,19 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 
 		group := make([][]byte, 0, dumpTxsHashGroup)
 		groupBytes := 0
-		var encodings *types.TxnEncodings
 		next := 0
-		userTxns := int(body.TxCount - 2)
 		flush := func() {
-			var hashes [][32]byte
-			if encodings != nil {
-				hashes = encodings.Hashes()
-				encodings.Release()
-				encodings = nil
+			if len(group) == 0 {
+				return
 			}
+			encodings := types.NewTxnEncodings(len(group))
+			for _, tv := range group {
+				if encodings.Add(tv) != nil {
+					break
+				}
+			}
+			hashes := encodings.Hashes()
+			encodings.Release()
 			for i, tv := range group {
 				var hash *[32]byte
 				if i < len(hashes) {
@@ -781,6 +784,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				dispatch(tv, next, hash)
 				next++
 			}
+			clear(group)
 			group = group[:0]
 			groupBytes = 0
 		}
@@ -792,13 +796,6 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
 		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
 			if len(tv) > dumpTxsMaxHashedTxn || !types.IsBuiltinTransactionEncoding(tv) {
-				dispatchUnhashed(tv)
-				return nil
-			}
-			if encodings == nil {
-				encodings = types.NewTxnEncodings(min(dumpTxsHashGroup, max(userTxns-next, 1)))
-			}
-			if err := encodings.Add(tv); err != nil {
 				dispatchUnhashed(tv)
 				return nil
 			}

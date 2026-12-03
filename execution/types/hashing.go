@@ -178,7 +178,9 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// IsBuiltinTransactionEncoding reports whether the stored transaction's binary encoding uses keccak as its hash.
+// IsBuiltinTransactionEncoding reports whether stored, optionally wrapped in an RLP string, carries a
+// built-in wire type, so that its hash is the keccak of its binary form once it decodes. It does not
+// check the fields: a caller decodes the transaction to validate it.
 func IsBuiltinTransactionEncoding(stored []byte) bool {
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
@@ -271,7 +273,8 @@ func (e *TxnEncodings) Add(stored []byte) error {
 	return nil
 }
 
-// Hashes returns the hashes of all encodings added so far, in add order.
+// Hashes returns the hashes of all encodings added so far, in add order. The caller must not change
+// them; they stay valid after Release.
 func (e *TxnEncodings) Hashes() [][32]byte {
 	if len(e.msgs) > 0 {
 		e.hashBatch()
