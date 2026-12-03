@@ -18,8 +18,10 @@ package jsonrpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -319,6 +321,8 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		}
 	}
 
+	// The overrides above are finalized; the message is not.
+	ibs.SetNoOrigins()
 	// Trace the transaction and return
 	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ibs, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err
@@ -379,8 +383,34 @@ func prepareTraceCallState[I int | hexutil.Uint](ctx context.Context, api *Debug
 	})
 }
 
+// DebugTraceCallConfig is the debug_traceCall config. Decoding rejects block
+// override keys that are not defined; encoding/json alone ignores them.
+type DebugTraceCallConfig tracersConfig.TraceConfig
+
+func (c *DebugTraceCallConfig) UnmarshalJSON(input []byte) error {
+	dec := struct {
+		*tracersConfig.TraceConfig
+		BlockOverrides *checkedBlockOverrides
+	}{TraceConfig: (*tracersConfig.TraceConfig)(c), BlockOverrides: (*checkedBlockOverrides)(c.BlockOverrides)}
+	if err := json.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	c.BlockOverrides = (*ethapi.BlockOverrides)(dec.BlockOverrides)
+	return nil
+}
+
+type checkedBlockOverrides ethapi.BlockOverrides
+
+func (o *checkedBlockOverrides) UnmarshalJSON(input []byte) error {
+	if err := checkOverrideKeys(input, reflect.TypeFor[ethapi.BlockOverrides](), "block override"); err != nil {
+		return err
+	}
+	return json.Unmarshal(input, (*ethapi.BlockOverrides)(o))
+}
+
 // TraceCall implements debug_traceCall. Returns Geth style call traces.
-func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, requestedBlock *rpc.BlockNumberOrHash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, requestedBlock *rpc.BlockNumberOrHash, callConfig *DebugTraceCallConfig, stream *jsonstream.Stream) error {
+	config := (*tracersConfig.TraceConfig)(callConfig)
 	blockNrOrHash := blockOrLatest(requestedBlock)
 	if err := rejectPending(blockNrOrHash); err != nil {
 		return err
@@ -434,6 +464,9 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 			if err != nil {
 				return err
 			}
+			if config.BlockOverrides.Difficulty != nil && (header.Difficulty.IsZero() || chainConfig.IsPostMerge(blockCtx.BlockNumber, blockCtx.Time)) {
+				return &rpc.InvalidParamsError{Message: `block override "difficulty" is not allowed after the merge`}
+			}
 		}
 
 		// Override the state before block execution.
@@ -448,6 +481,8 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	txCtx := protocol.NewEVMTxContext(msg)
+	// The overrides above are finalized; the message is not.
+	ibs.SetNoOrigins()
 	// Trace the transaction and return
 	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ibs, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err

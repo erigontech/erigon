@@ -573,6 +573,24 @@ func TestExecutionPayloadEnvelopesByRangeAllowsSpanAboveResponseLimit(t *testing
 	require.Equal(t, uint64(2), wireRequest.Count)
 }
 
+// With MAX_REQUEST_PAYLOADS above what one response can hold, a compliant response to a longer span could be over the
+// response cap, so the request asks for no more slots than the response can hold.
+func TestExecutionPayloadEnvelopesByRangeSpanStaysWithinTheLocalResponseLimit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InitializeForkSchedule()
+	require.Greater(t, cfg.MaxRequestPayloadsLimit(), uint64(httpreqresp.MaxResponseChunks))
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	sentinel := &blockResponseSentinel{}
+	client := &BeaconRpcP2P{ctx: t.Context(), sentinel: sentinel, beaconConfig: &cfg, ethClock: clock}
+	_, _, _ = client.SendExecutionPayloadEnvelopesByRangeReq(t.Context(), 1, cfg.MaxRequestPayloadsLimit())
+	require.Len(t, sentinel.requestData, 1)
+
+	wireRequest := &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}
+	require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(sentinel.requestData[0]), wireRequest, clparams.GloasVersion))
+	require.Equal(t, uint64(httpreqresp.MaxResponseChunks), wireRequest.Count)
+	require.Equal(t, []uint64{communication.MaxWireResponseBytes(int(clparams.MaxPayloadSize), httpreqresp.MaxResponseChunks)}, sentinel.maxResponseBytes)
+}
+
 func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxRequestPayloads = 1

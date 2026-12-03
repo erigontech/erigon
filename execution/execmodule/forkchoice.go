@@ -780,7 +780,9 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return nil, nil, fmt.Errorf("updateForkChoice: flush+commit sd after hasMore: %w", err)
 			}
 			checkpointStateChanges()
-			restoreRecentReceipts = nil
+			if restoreRecentReceipts != nil {
+				restoreRecentReceipts = e.accum.RecentReceipts.Snapshot()
+			}
 			e.observeStateTransition(ctx, StateTransitionFCUCatchupCommitComplete)
 			// Fresh RO snapshot + SharedDomains + block overlay on the committed state.
 			roTx, err = e.db.BeginTemporalRo(ctx) //nolint:gocritic
@@ -822,6 +824,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return nil
 		}
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+	}
+	if initialCycle {
+		// Every catch-up cycle is committed: a later failure must not bring back notifications sent below.
+		restoreRecentReceipts = nil
 	}
 
 	// if head hash was set then success otherwise no
