@@ -669,6 +669,8 @@ func resetWithoutChaindata(cmd *cobra.Command) *cobra.Command {
 				return dbstate.CompleteExecReset(datadir.Open(datadirCli), logger)
 			}
 		}
+		clearsCommitmentState = reset
+		defer func() { clearsCommitmentState = false }()
 		return runE(cmd, args)
 	}
 	return cmd

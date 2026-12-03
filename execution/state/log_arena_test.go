@@ -89,16 +89,19 @@ func TestAllocLogClearsReusedEntry(t *testing.T) {
 func TestAllocLogKeepsEarlierTxsAcrossGrowth(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
+	var rs ReceiptState
 	for txIndex := range 64 {
-		ibs.SetTxContext(1, txIndex)
-		ibs.AddLog(&types.Log{Address: common.BytesToAddress([]byte{byte(txIndex)})})
+		rs.CommitLogs(types.Logs{{
+			Address: common.BytesToAddress([]byte{byte(txIndex)}),
+			TxIndex: hexutil.Uint(txIndex),
+		}})
 	}
-	logs := ibs.Logs()
+	logs := rs.Logs()
 	require.Len(t, logs, 64)
 	for txIndex := range 64 {
 		require.Equal(t, common.BytesToAddress([]byte{byte(txIndex)}), logs[txIndex].Address, "tx %d", txIndex)
 		require.Equal(t, hexutil.Uint(txIndex), logs[txIndex].TxIndex)
+		require.Equal(t, hexutil.Uint(txIndex), logs[txIndex].Index, "block-wide index tracks the aggregate")
 	}
 }
 
@@ -131,7 +134,7 @@ func TestAddLogKeepsCallerTxAndBlockHash(t *testing.T) {
 	require.Equal(t, common.HexToHash("0xad"), logs[0].BlockHash)
 }
 
-// Entries survive Reset for reuse, so retention belongs to the IntraBlockState
+// Entries survive Reset for reuse, so retention belongs to the TransactionState
 // and not to one block: a burst of logs at a fresh tx index every block would
 // otherwise add a high-water mark per block.
 func TestResetBoundsRetainedLogMemory(t *testing.T) {
@@ -251,13 +254,13 @@ func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
 func TestResetDropsARunPastTheCap(t *testing.T) {
 	t.Parallel()
 
-	for name, emit := range map[string]func(*IntraBlockState){
-		"entries": func(ibs *IntraBlockState) {
+	for name, emit := range map[string]func(*TransactionState){
+		"entries": func(ibs *TransactionState) {
 			for range maxKeptLogBytes/logEntryBytes + 1 {
 				ibs.AllocLog(common.HexToAddress("0x1"), 0, 0)
 			}
 		},
-		"data": func(ibs *IntraBlockState) { ibs.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
+		"data": func(ibs *TransactionState) { ibs.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
 	} {
 		ibs := New(nil)
 		ibs.SetTxContext(1, 0)
@@ -269,7 +272,7 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 }
 
 // releasedLogs is what the arena keeps for reuse: the entries past the run.
-func releasedLogs(ibs *IntraBlockState) types.Logs {
+func releasedLogs(ibs *TransactionState) types.Logs {
 	var released types.Logs
 	run := ibs.logs.entries
 	for _, lp := range run[len(run):cap(run)] {
@@ -444,37 +447,35 @@ func TestLogTakesNoJournalEntry(t *testing.T) {
 }
 
 // TestLogIndexIsBlockWide pins that AddLog stamps a block-wide log index:
-// receipts.DeriveFields derives FirstLogIndexWithinBlock from Logs[0].Index, so
-// the counter must run across transactions, roll back with a reverted log, and
-// restart at zero on Reset.
+// The block-wide log index runs across transactions: ReceiptState.CommitLogs numbers
+// each transaction's logs from the running block count (receipts.DeriveFields later
+// derives FirstLogIndexWithinBlock from Logs[0].Index), and Reset restarts at zero.
 func TestLogIndexIsBlockWide(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x01}})
-	ibs.AddLog(&types.Log{Address: common.Address{0x02}})
+	var rs ReceiptState
+	require.Equal(t, uint32(0), rs.CommitLogs(types.Logs{
+		{Address: common.Address{0x01}, TxIndex: 0},
+		{Address: common.Address{0x02}, TxIndex: 0},
+	}), "the first transaction's logs start at zero")
+	require.Equal(t, uint32(2), rs.CommitLogs(types.Logs{
+		{Address: common.Address{0x04}, TxIndex: 1},
+	}), "the next transaction continues the block count")
 
-	ibs.SetTxContext(1, 1)
-	snap := ibs.PushSnapshot()
-	ibs.AddLog(&types.Log{Address: common.Address{0x03}})
-	ibs.RevertToSnapshot(snap, nil)
-	ibs.AddLog(&types.Log{Address: common.Address{0x04}})
-
-	block := ibs.Logs()
+	block := rs.Logs()
 	require.Len(t, block, 3)
 	require.Equal(t, hexutil.Uint(0), block[0].Index)
 	require.Equal(t, hexutil.Uint(1), block[1].Index)
-	require.Equal(t, hexutil.Uint(2), block[2].Index, "index continues across txs and reuses a reverted slot")
-	require.Len(t, ibs.GetRawLogs(1), 1, "the transaction in context has one")
+	require.Equal(t, hexutil.Uint(2), block[2].Index, "the index continues across transactions")
+	require.Equal(t, common.Address{0x04}, block[2].Address)
+	require.Equal(t, uint32(3), rs.LogIndex())
 
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x05}})
-	require.Equal(t, hexutil.Uint(0), ibs.GetRawLogs(0)[0].Index, "next block restarts at zero")
+	rs.Reset()
+	require.Equal(t, uint32(0), rs.LogIndex(), "a new block restarts at zero")
+	require.Empty(t, rs.Logs())
 }
 
-// A traced transaction resumes the block's log numbering on a new IntraBlockState.
+// A traced transaction resumes the block's log numbering on a new TransactionState.
 func TestResumedLogIndexSurvivesTheFirstLog(t *testing.T) {
 	t.Parallel()
 
@@ -543,7 +544,7 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 	}
 }
 
-func emitMaxLogs(ibs *IntraBlockState, txIndex int) {
+func emitMaxLogs(ibs *TransactionState, txIndex int) {
 	ibs.SetTxContext(1, txIndex)
 	for range maxLogsPerTxn {
 		ibs.AllocLog(common.Address{0x01}, 0, 0)
@@ -569,7 +570,7 @@ func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
 }
 
 // Released entries are reused in place with their old contents, so neither a
-// later transaction nor the next IntraBlockState may see a reverted log.
+// later transaction nor the next TransactionState may see a reverted log.
 func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 	t.Parallel()
 
@@ -609,7 +610,7 @@ func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 }
 
 // A receipt keeps what GetLogs returned while the entry behind it is reused by
-// a later transaction and by the next IntraBlockState.
+// a later transaction and by the next TransactionState.
 func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	t.Parallel()
 
@@ -620,7 +621,7 @@ func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	entry := ibs.logs.entries[0]
 	require.NotSame(t, entry, receipt[0])
 
-	overwrite := func(ibs *IntraBlockState) *types.Log {
+	overwrite := func(ibs *TransactionState) *types.Log {
 		ibs.SetTxContext(2, 0)
 		lp := ibs.AllocLog(common.Address{0x02}, 1, 3)
 		lp.Topics[0] = common.Hash{0xbb}

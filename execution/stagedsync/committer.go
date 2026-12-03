@@ -86,6 +86,8 @@ type commitmentCalculator struct {
 	logPrefix   string
 	logger      log.Logger
 
+	isForkValidation bool
+
 	// logCommit emits the periodic commit log/gauges for the executor; nil disables
 	// it. Called on this calculator's goroutine, serialized against the exec
 	// goroutine's LogExecution by Progress.logMu.
@@ -320,7 +322,7 @@ func (cc *commitmentCalculator) Stop() {
 	cc.wg.Wait()
 	if p := cc.branchPrefetch; p != nil {
 		p.close()
-		cc.logger.Debug("["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
+		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
 		if commitmentdb.ParentReadsWanted() {
 			if r := cc.parentRecords(); r != nil {
 				commitmentdb.PublishParentRecords(r)

@@ -1044,7 +1044,7 @@ func TestWitnessParentForAuRaGasLimit(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(2), ParentHash: parent.Hash(), Difficulty: *uint256.NewInt(1)}
 	reader := witnessHeaderReader{config: config, parent: parent}
 	var gasLimitHeader *types.Header
-	syscall := func(_ accounts.Address, _ []byte, _ *state.IntraBlockState, h *types.Header, _ bool) ([]byte, error) {
+	syscall := func(_ accounts.Address, _ []byte, _ *state.TransactionState, h *types.Header, _ bool) ([]byte, error) {
 		gasLimitHeader = h
 		return nil, nil
 	}

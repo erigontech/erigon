@@ -1929,7 +1929,10 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
-	agg := openAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
+	if err != nil {
+		return err
+	}
 	defer agg.Close()
 	db, err := temporal.New(chainDB, agg, nil)
 	if err != nil {
@@ -2592,7 +2595,7 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 	if chainDB == nil {
 		chainDB = dbCfg(dbcfg.ChainDB, dat.Chaindata).MustOpen()
 		defer chainDB.Close()
-		if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dat, log.Root(), chainDB); err != nil {
+		if _, _, _, err := utils.SetCommitmentV3FromFiles(dat); err != nil {
 			return err
 		}
 	}
@@ -2990,6 +2993,9 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 	}
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
+	if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 
 	if rebuild {
 		if err := removeAccessorsForRebuild(dirs, logger); err != nil {
@@ -3058,7 +3064,7 @@ func lsDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error 
 	defer blockSnaps.Close()
 	blockSnaps.Ls()
 
-	if agg, err := tryOpenAgg(ctx, dirs, chainDB, logger); err == nil {
+	if agg, err := tryOpenAgg(ctx, dirs, chainDB, false, logger); err == nil {
 		defer agg.Close()
 		agg.LS()
 	} else {
@@ -3110,8 +3116,23 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	err error,
 ) {
 	defer func() {
-		if err != nil && res.CaplinIndexDB != nil {
+		if err == nil {
+			return
+		}
+		if res.CaplinIndexDB != nil {
 			res.CaplinIndexDB.Close()
+		}
+		if res.Aggregator != nil {
+			res.Aggregator.Close()
+		}
+		if res.CaplinStateSnaps != nil {
+			res.CaplinStateSnaps.Close()
+		}
+		if res.CaplinSnaps != nil {
+			res.CaplinSnaps.Close()
+		}
+		if res.BlockSnaps != nil {
+			res.BlockSnaps.Close()
 		}
 	}()
 	if _, err = features.EnableSyncCfg(chainDB, ethconfig.Sync{}); err != nil {
@@ -3155,7 +3176,10 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	blockWriter := blockio.NewBlockWriter()
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	res.Aggregator = openAgg(ctx, dirs, chainDB, logger, aggOpts...)
+	res.Aggregator, err = tryOpenAgg(ctx, dirs, chainDB, true, logger, aggOpts...)
+	if err != nil {
+		return
+	}
 	res.Aggregator.SetSnapshotBuildSema(blockSnapBuildSema)
 
 	res.TemporalDB, err = temporal.New(chainDB, res.Aggregator, res.BlockSnaps)
@@ -3705,16 +3729,19 @@ func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
 		Accede(true) // integration tool: open db without creation and without blocking erigon
 }
 
-func openAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) *state.Aggregator {
-	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger, aggOpts...)
-	if err != nil {
-		panic(err)
+func checkChaindataTrie(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
 	}
-	return agg
+	return state.CheckChaindataTrie(ctx, db, dirs)
 }
 
-func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, chainDB); err != nil {
+func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, checkTrie bool, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
+	if checkTrie {
+		if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+			return nil, err
+		}
+	} else if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return nil, err
 	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)

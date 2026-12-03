@@ -31,11 +31,10 @@ import (
 // rationalizing the whole-account refresh it drives. Empty keys off AddressPath
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
-func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *IntraBlockState {
-	ibs := New(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader))
+func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
+	ibs := NewWithVersionMap(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader), vm)
 	ibs.SetTxContext(0, txIndex)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 	return ibs
 }
 

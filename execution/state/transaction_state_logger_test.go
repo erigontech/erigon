@@ -35,19 +35,19 @@ func TestStateLogger(t *testing.T) {
 
 	cases := []struct {
 		name                    string
-		run                     func(state *IntraBlockState) error
-		checker                 func(t *testing.T, state *IntraBlockState)
+		run                     func(state *TransactionState) error
+		checker                 func(t *testing.T, state *TransactionState)
 		wantBalanceChangeTraces []balanceChangeTrace
 	}{
 		{
 			name: "multiple add balance",
-			run: func(state *IntraBlockState) error {
+			run: func(state *TransactionState) error {
 				if err := state.AddBalance(accounts.ZeroAddress, *uint256.NewInt(2), tracing.BalanceChangeUnspecified); err != nil {
 					return err
 				}
 				return state.AddBalance(accounts.ZeroAddress, *uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 			},
-			checker: func(t *testing.T, stateDB *IntraBlockState) {
+			checker: func(t *testing.T, stateDB *TransactionState) {
 				if len(stateDB.journal.entries) != 3 {
 					t.Errorf("Incorrect number of journal entries expectedBalance: %d, got:%d", 3, len(stateDB.journal.entries))
 				}
@@ -83,13 +83,13 @@ func TestStateLogger(t *testing.T) {
 		},
 		{
 			name: "sub balance",
-			run: func(state *IntraBlockState) error {
+			run: func(state *TransactionState) error {
 				if err := state.AddBalance(accounts.ZeroAddress, *uint256.NewInt(2), tracing.BalanceChangeUnspecified); err != nil {
 					return err
 				}
 				return state.SubBalance(accounts.ZeroAddress, *uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 			},
-			checker: func(t *testing.T, stateDB *IntraBlockState) {
+			checker: func(t *testing.T, stateDB *TransactionState) {
 				balance, err := stateDB.GetBalance(accounts.ZeroAddress)
 				require.NoError(t, err)
 				if !reflect.DeepEqual(balance, *uint256.NewInt(1)) {

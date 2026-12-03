@@ -49,6 +49,7 @@ type logArena struct {
 	entries      types.Logs // the block so far, in order; past len, released entries alloc reuses
 	bufferBytes  int        // Topics and Data all entries hold, released ones included
 	indexInBlock uint
+	folded       int // entries[:folded] are already in the block aggregate
 }
 
 // alloc returns txIndex's next entry sized for numTopics/dataSize. The caller must write every topic and data
@@ -86,6 +87,7 @@ func (a *logArena) reset() {
 		return
 	}
 	a.indexInBlock = 0
+	a.folded = 0
 	a.entries = a.entries[:0]
 }
 
@@ -94,6 +96,7 @@ func (a *logArena) truncate(n int) {
 	if n < len(a.entries) {
 		a.indexInBlock -= uint(len(a.entries) - n)
 		a.entries = a.entries[:n]
+		a.folded = min(a.folded, n)
 	}
 }
 

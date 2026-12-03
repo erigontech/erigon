@@ -222,13 +222,13 @@ func TestCodeSegment_CopiedReadCountsOnce(t *testing.T) {
 	require.Equal(t, int64(1), ibs.CodeReadCount())
 }
 
-func segmentOf(ibs *IntraBlockState, addr accounts.Address, n int) ([]byte, error) {
+func segmentOf(ibs *TransactionState, addr accounts.Address, n int) ([]byte, error) {
 	dst := make([]byte, n)
 	err := ibs.ReadCodeSegmentTo(addr, 0, dst)
 	return dst, err
 }
 
-func newSegmentRead(t *testing.T, vm *VersionMap) (*IntraBlockState, *segmentCodeReader, accounts.Address, []byte) {
+func newSegmentRead(t *testing.T, vm *VersionMap) (*TransactionState, *segmentCodeReader, accounts.Address, []byte) {
 	t.Helper()
 	addr := accounts.InternAddress([20]byte{0xC0, 0xDE})
 	code := []byte{0x60, 0x01, 0x60, 0x02, 0x01}
@@ -277,13 +277,13 @@ func TestCodeSegment_RepeatedReadDecodesOnce(t *testing.T) {
 }
 
 func TestCodeSegment_LaterReadSeesFullCode(t *testing.T) {
-	for name, read := range map[string]func(*IntraBlockState, accounts.Address) ([]byte, error){
-		"GetCode": (*IntraBlockState).GetCode,
-		"ResolveCode": func(ibs *IntraBlockState, addr accounts.Address) ([]byte, error) {
+	for name, read := range map[string]func(*TransactionState, accounts.Address) ([]byte, error){
+		"GetCode": (*TransactionState).GetCode,
+		"ResolveCode": func(ibs *TransactionState, addr accounts.Address) ([]byte, error) {
 			code, err := ibs.ResolveCode(addr, true)
 			return code.Bytes, err
 		},
-		"ReadCodeSegmentTo": func(ibs *IntraBlockState, addr accounts.Address) ([]byte, error) {
+		"ReadCodeSegmentTo": func(ibs *TransactionState, addr accounts.Address) ([]byte, error) {
 			return segmentOf(ibs, addr, 5)
 		},
 	} {
@@ -363,7 +363,7 @@ func TestCodeSegment_CopiesFromTheOffsetAndZeroPads(t *testing.T) {
 	require.Equal(t, []byte{code[3], code[4], 0, 0}, dst)
 }
 
-func segmentReadThenLowerCodeWrite(t *testing.T) (*IntraBlockState, *VersionMap, accounts.Address, []byte) {
+func segmentReadThenLowerCodeWrite(t *testing.T) (*TransactionState, *VersionMap, accounts.Address, []byte) {
 	t.Helper()
 	vm := NewVersionMap(nil)
 	ibs, _, addr, code := newSegmentRead(t, vm)
