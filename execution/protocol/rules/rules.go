@@ -81,7 +81,7 @@ type SystemCall func(contract accounts.Address, data []byte) ([]byte, error)
 
 // Use more options to call contract
 type (
-	SysCallCustom func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error)
+	SysCallCustom func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error)
 	Call          func(contract accounts.Address, data []byte) ([]byte, error)
 )
 
@@ -163,11 +163,11 @@ type EngineWriter interface {
 
 	// Initialize runs any pre-transaction state modifications (e.g. epoch start)
 	Initialize(config *chain.Config, chain ChainHeaderReader, header *types.Header,
-		state *state.IntraBlockState, syscall SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error
+		state *state.TransactionState, syscall SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error
 
 	// Finalize runs any post-transaction state modifications (e.g. block rewards)
 	// but does not assemble the block.
-	Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+	Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 		uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain ChainReader, syscall SystemCall, skipReceiptsEval bool, logger log.Logger,
 	) (types.FlatRequests, error)
 
@@ -176,7 +176,7 @@ type EngineWriter interface {
 	//
 	// Note: The block header and state database might be updated to reflect any
 	// consensus rules that happen at finalization (e.g. block rewards).
-	FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+	FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 		txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain ChainReader, syscall SystemCall, call Call, logger log.Logger,
 	) (*types.Block, types.FlatRequests, error)
 

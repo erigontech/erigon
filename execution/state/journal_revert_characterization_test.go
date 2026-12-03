@@ -34,7 +34,7 @@ import (
 // kind on the versioned path. See TestJournalDirtySymmetry for the complementary
 // per-kind dirty accounting.
 
-func revertIBS(reader StateReader) *IntraBlockState {
+func revertIBS(reader StateReader) *TransactionState {
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
 	ibs.SetTxContext(0, 0)
 	ibs.SetVersion(0)
@@ -448,22 +448,22 @@ func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xba, 0x57})
 	for _, tc := range []struct {
 		name    string
-		change  func(ibs *IntraBlockState) error
+		change  func(ibs *TransactionState) error
 		balance uint64
 	}{
-		{"SetBalance", func(ibs *IntraBlockState) error {
+		{"SetBalance", func(ibs *TransactionState) error {
 			return ibs.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
 		}, 50},
-		{"SetNonce", func(ibs *IntraBlockState) error {
+		{"SetNonce", func(ibs *TransactionState) error {
 			return ibs.SetNonce(addr, 2, tracing.NonceChangeUnspecified)
 		}, 107},
-		{"SetCode", func(ibs *IntraBlockState) error {
+		{"SetCode", func(ibs *TransactionState) error {
 			return ibs.SetCode(addr, []byte{0x01}, tracing.CodeChangeUnspecified)
 		}, 107},
-		{"CreateAccount", func(ibs *IntraBlockState) error {
+		{"CreateAccount", func(ibs *TransactionState) error {
 			return ibs.CreateAccount(addr, true)
 		}, 107},
-		{"Selfdestruct", func(ibs *IntraBlockState) error {
+		{"Selfdestruct", func(ibs *TransactionState) error {
 			_, err := ibs.Selfdestruct(addr, false)
 			return err
 		}, 0},

@@ -36,7 +36,7 @@ import (
 // rationalizing the whole-account refresh it drives. Empty keys off AddressPath
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
-func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *IntraBlockState {
+func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
 	ibs := NewWithVersionMap(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader), vm)
 	ibs.SetTxContext(0, txIndex)
 	ibs.SetVersion(0)
@@ -281,17 +281,17 @@ func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 	t.Parallel()
 	addr := getAddress(40)
 	amount := *uint256.NewInt(7)
-	steps := map[string]func(ibs *IntraBlockState) error{
-		"AddBalance": func(ibs *IntraBlockState) error {
+	steps := map[string]func(ibs *TransactionState) error{
+		"AddBalance": func(ibs *TransactionState) error {
 			return ibs.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
 		},
-		"Empty+AddBalance": func(ibs *IntraBlockState) error {
+		"Empty+AddBalance": func(ibs *TransactionState) error {
 			if _, err := ibs.Empty(addr); err != nil {
 				return err
 			}
 			return ibs.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
 		},
-		"Empty+ResolveCode+AddBalance": func(ibs *IntraBlockState) error {
+		"Empty+ResolveCode+AddBalance": func(ibs *TransactionState) error {
 			if _, err := ibs.Empty(addr); err != nil {
 				return err
 			}
@@ -301,7 +301,7 @@ func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 			return ibs.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
 		},
 	}
-	readPaths := func(ibs *IntraBlockState) []AccountPath {
+	readPaths := func(ibs *TransactionState) []AccountPath {
 		var paths []AccountPath
 		reads := ibs.Reads()
 		reads.ScanAddr(addr, func(path AccountPath, _ accounts.StorageKey, _ *ReadHeader) {
@@ -342,13 +342,13 @@ func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		set   func(a *accounts.Account)
-		reads func(ibs *IntraBlockState, addr accounts.Address)
+		reads func(ibs *TransactionState, addr accounts.Address)
 	}{
-		{"balance not read", func(a *accounts.Account) { a.Balance = *uint256.NewInt(100) }, func(ibs *IntraBlockState, addr accounts.Address) {
+		{"balance not read", func(a *accounts.Account) { a.Balance = *uint256.NewInt(100) }, func(ibs *TransactionState, addr accounts.Address) {
 			_, _ = ibs.GetNonce(addr)
 			_, _ = ibs.GetCodeHash(addr)
 		}},
-		{"nonce not read", func(a *accounts.Account) { a.Nonce = 5 }, func(ibs *IntraBlockState, addr accounts.Address) {
+		{"nonce not read", func(a *accounts.Account) { a.Nonce = 5 }, func(ibs *TransactionState, addr accounts.Address) {
 			_, _ = ibs.GetBalance(addr)
 			_, _ = ibs.GetCodeHash(addr)
 		}},
