@@ -26,6 +26,7 @@ type entry struct {
 type MemoryDiff struct {
 	diff              map[table][]entry // god.
 	deletedEntries    map[string][]string
+	deletedDups       map[string][]entry
 	clearedTableNames []string
 }
 
@@ -47,6 +48,11 @@ func (m *MemoryDiff) Flush(tx kv.RwTx) error {
 			if err := tx.Delete(bucket, []byte(key)); err != nil {
 				return err
 			}
+		}
+	}
+	for bucket, pairs := range m.deletedDups {
+		if err := deleteExactPairs(tx, bucket, pairs); err != nil {
+			return err
 		}
 	}
 	// Iterate over each bucket and apply changes accordingly.
@@ -72,6 +78,23 @@ func (m *MemoryDiff) Flush(tx kv.RwTx) error {
 			}
 			return nil
 		}(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteExactPairs(tx kv.RwTx, table string, pairs []entry) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	c, err := tx.RwCursorDupSort(table)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	for _, p := range pairs {
+		if err := c.DeleteExact(p.k, p.v); err != nil {
 			return err
 		}
 	}

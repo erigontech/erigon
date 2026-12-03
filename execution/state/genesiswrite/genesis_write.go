@@ -182,7 +182,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	number := rawdb.ReadHeaderNumber(tx, storedHash)
 	if number != nil {
 		var err error
-		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number)
+		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number, false)
 		if err != nil {
 			return genesis.Config, nil, err
 		}
@@ -506,6 +506,14 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState,
 		err = statedb.SetNonce(address, account.Nonce, tracing.NonceChangeGenesis)
 		if err != nil {
 			return nil, nil, err
+		}
+		if len(account.Constructor) > 0 {
+			// An earlier constructor may have created this address: deploy over empty storage.
+			for key := range statedb.StorageWrites(address) {
+				if err := statedb.SetState(address, key, uint256.Int{}); err != nil {
+					return nil, nil, err
+				}
+			}
 		}
 		var slotVal uint256.Int
 		for key, value := range account.Storage {

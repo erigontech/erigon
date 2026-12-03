@@ -812,6 +812,50 @@ func TestSimulateV1IgnoresLoneBlobFeeCap(t *testing.T) {
 	}
 }
 
+func TestSimulateV1RejectsBlobHashesWithAuthorizationList(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	to := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	gas := hexutil.Uint64(100_000)
+	authorizations := []types.JsonAuthorization{testJsonAuthorization(to)}
+	blobHashes := []common.Hash{{0x01}}
+
+	for _, tc := range []struct {
+		name           string
+		authorizations []types.JsonAuthorization
+		blobHashes     []common.Hash
+		wantErr        bool
+	}{
+		{name: "authorization list", authorizations: authorizations},
+		{name: "blob hashes", blobHashes: blobHashes},
+		{name: "both lists", authorizations: authorizations, blobHashes: blobHashes, wantErr: true},
+		{name: "empty blob hashes and authorization list", authorizations: authorizations, blobHashes: []common.Hash{}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{{
+					From:                &bankAddr,
+					To:                  &to,
+					Gas:                 &gas,
+					AuthorizationList:   tc.authorizations,
+					BlobVersionedHashes: tc.blobHashes,
+				}}}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				require.Len(t, result, 1)
+				require.Len(t, result[0].Calls, 1)
+				require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(result[0].Calls[0].Status))
+				return
+			}
+			var rpcErr *rpc.CustomError
+			require.ErrorAs(t, err, &rpcErr)
+			assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.Code)
+			assert.Equal(t, "both blobVersionedHashes and authorizationList specified", rpcErr.Message)
+		})
+	}
+}
+
 // A base fee override must reach the BASEFEE opcode in non-validation mode too,
 // where the call carries no gas price of its own.
 func TestSimulateV1BaseFeeOverrideReachesEVM(t *testing.T) {
@@ -901,6 +945,48 @@ func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
 	require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(calls[0].Status))
 	require.Len(t, calls[0].Logs, 1)
 	assert.Equal(t, common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe"), calls[0].Logs[0].Address)
+}
+
+// A log emitted by a system call belongs to no call: it must not be returned
+// and must not take a log index, with or without traceTransfers.
+func TestSimulateV1SystemCallLogs(t *testing.T) {
+	logCode := hexutil.Bytes{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.LOG0), byte(vm.STOP)}
+	logger := common.HexToAddress("0x000000000000000000000000000000000000e000")
+	gas := hexutil.Uint64(100_000)
+
+	for _, systemContract := range []accounts.Address{
+		params.BeaconRootsAddress,
+		params.HistoryStorageAddress,
+		params.WithdrawalRequestAddress,
+		params.ConsolidationRequestAddress,
+	} {
+		for _, traceTransfers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%x traceTransfers %v", systemContract.Value(), traceTransfers), func(t *testing.T) {
+				m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{
+					BlockStateCalls: []SimulatedBlock{
+						{StateOverrides: &ethapi.StateOverrides{
+							systemContract:                 {Code: &logCode},
+							accounts.InternAddress(logger): {Code: &logCode},
+						}},
+						{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &logger, Gas: &gas}}},
+					},
+					TraceTransfers: traceTransfers,
+				}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+				require.NoError(t, err)
+				require.Len(t, result, 2)
+
+				calls := result[1].Calls
+				require.Len(t, calls, 1)
+				require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(calls[0].Status))
+				require.Len(t, calls[0].Logs, 1)
+				assert.Equal(t, logger, calls[0].Logs[0].Address)
+				assert.Equal(t, hexutil.Uint(0), calls[0].Logs[0].Index)
+			})
+		}
+	}
 }
 
 func TestSimulateV1WithdrawalsOverrideCreditsBalance(t *testing.T) {
