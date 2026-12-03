@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 )
 
 // forkChainIdentity mints a chain identity whose genesis records where it left
@@ -108,4 +109,57 @@ func TestCutMatchesIdentity(t *testing.T) {
 	require.NoError(t, CutMatchesIdentity([]map[string]any{root.Doc}, 0))
 	require.Error(t, CutMatchesIdentity([]map[string]any{root.Doc}, 900),
 		"a chain with no edge cannot claim to have cut from one")
+}
+
+// A fork's identity must name as its parent the identity that granted it.
+//
+// Without this a fork granted by one chain can claim descent from another: the
+// cut block is checked against the archive, but the claimed parent is what
+// places a chain in the tree, so a false one misplaces every file it serves
+// and borrows a lineage nobody vouched for.
+func TestChainEdgeAgrees_RefusesAForkThatNamesAnotherParent(t *testing.T) {
+	granter, granterKey, _ := mintLog(t)
+	other, _, _ := mintLog(t)
+	fork := forkChainIdentity(t, other.SCID, 1500)
+
+	grant, err := MintGrant(t.Context(), granter.DID, fork.DID, CommandSnapshot,
+		scid.LocalSigner(granterKey), time.Unix(1700000000, 0).Add(time.Hour))
+	require.NoError(t, err)
+	d, _, err := ucan.Decode(grant)
+	require.NoError(t, err)
+	chain := []*ucan.Delegation{d}
+
+	resolve := logsOf(granter, other, fork)
+	err = ChainEdgeAgrees(chain, resolve)
+	require.ErrorContains(t, err, "granted by")
+}
+
+func TestChainEdgeAgrees_AcceptsAForkNamingItsGranter(t *testing.T) {
+	granter, granterKey, _ := mintLog(t)
+	fork := forkChainIdentity(t, granter.SCID, 1500)
+
+	grant, err := MintGrant(t.Context(), granter.DID, fork.DID, CommandSnapshot,
+		scid.LocalSigner(granterKey), time.Unix(1700000000, 0).Add(time.Hour))
+	require.NoError(t, err)
+	d, _, err := ucan.Decode(grant)
+	require.NoError(t, err)
+	chain := []*ucan.Delegation{d}
+
+	require.NoError(t, ChainEdgeAgrees(chain, logsOf(granter, fork)))
+}
+
+// A distributor's own identity names no parent, so it has nothing to agree
+// about — only a chain in the tree does.
+func TestChainEdgeAgrees_SaysNothingAboutARootChain(t *testing.T) {
+	granter, granterKey, _ := mintLog(t)
+	peer, _, _ := mintLog(t)
+
+	grant, err := MintGrant(t.Context(), granter.DID, peer.DID, CommandSnapshot,
+		scid.LocalSigner(granterKey), time.Unix(1700000000, 0).Add(time.Hour))
+	require.NoError(t, err)
+	d, _, err := ucan.Decode(grant)
+	require.NoError(t, err)
+	chain := []*ucan.Delegation{d}
+
+	require.NoError(t, ChainEdgeAgrees(chain, logsOf(granter, peer)))
 }

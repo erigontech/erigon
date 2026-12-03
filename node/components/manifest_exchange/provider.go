@@ -824,6 +824,9 @@ func (p *Provider) gateOnBundle(
 	if err := snapshotauth.ChainCutAgrees(accepted.Chain, cfg.CutBlock, resolve); err != nil {
 		return reject("fork point", err)
 	}
+	if err := snapshotauth.ChainEdgeAgrees(accepted.Chain, resolve); err != nil {
+		return reject("fork parent", err)
+	}
 
 	var identity []byte
 	if votes {

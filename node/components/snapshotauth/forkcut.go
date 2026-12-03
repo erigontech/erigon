@@ -99,3 +99,42 @@ func ChainCutAgrees(chain []*ucan.Delegation, cutBlock uint64, resolve LogResolv
 	}
 	return nil
 }
+
+// ChainEdgeAgrees checks that every fork in a chain names as its parent the
+// identity that granted it.
+//
+// A chain's genesis says where it left its parent, and a delegation says who
+// vouched for it. Those are separate claims, and only one of them is signed by
+// the parent: without this check a fork granted by one chain can claim descent
+// from another, borrowing a lineage nobody issued and misplacing every file it
+// serves, since the edge is what places a chain in the tree.
+//
+// The cut block is checked separately, against the archive. This is about
+// which parent, not which block.
+func ChainEdgeAgrees(chain []*ucan.Delegation, resolve LogResolver) error {
+	for _, d := range chain {
+		audience, ok := scid.ParseDID(d.Audience)
+		if !ok {
+			continue
+		}
+		entries, err := resolve(audience)
+		if err != nil {
+			// The chain walk already decided which identities it needed.
+			continue
+		}
+		edge := scid.ChainRefOf(entries[0]).ForkedFrom
+		if edge == nil {
+			continue
+		}
+		issuer, ok := scid.ParseDID(d.Issuer)
+		if !ok {
+			return fmt.Errorf("%s names a parent, and its grant comes from %q, which is not an identity",
+				d.Audience, d.Issuer)
+		}
+		if edge.SCID != issuer {
+			return fmt.Errorf("%s says it forked from %s, and it was granted by %s",
+				d.Audience, scid.DIDPrefix+edge.SCID, d.Issuer)
+		}
+	}
+	return nil
+}
