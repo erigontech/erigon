@@ -1020,7 +1020,7 @@ func TestGetDutiesProposerFutureEpochBounds(t *testing.T) {
 		{"within_seed_bound", headEpoch + 1, headEpoch + 2, http.StatusOK, false},
 		{"within_clock_bound_beyond_seed_bound", headEpoch + 2, headEpoch + 3, http.StatusServiceUnavailable, false},
 		{"within_clock_bound_beyond_seed_bound_with_stall", headEpoch + 2, headEpoch + 3, http.StatusOK, true},
-		{"within_clock_bound_beyond_head_lookahead", headEpoch + maxEpochsLookaheadForDuties, headEpoch + maxEpochsLookaheadForDuties + 1, http.StatusServiceUnavailable, false},
+		{"within_clock_bound_beyond_head_lookahead", headEpoch + maxEpochsLookaheadForDuties, headEpoch + maxEpochsLookaheadForDuties + 1, http.StatusServiceUnavailable, true},
 		{"beyond_clock_bound", headEpoch + maxEpochsLookaheadForDuties, headEpoch + maxEpochsLookaheadForDuties + 2, http.StatusBadRequest, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1512,6 +1512,67 @@ func TestProposerStallAfterLastValidatorExit(t *testing.T) {
 	for _, version := range []string{"v1", "v2"} {
 		t.Run(version, func(t *testing.T) {
 			code, body := getProposerDutiesStatus(t, handler, "/eth/"+version+"/validator/duties/proposer/"+strconv.FormatUint(lastExit, 10))
+			require.Equal(t, http.StatusServiceUnavailable, code, body)
+		})
+	}
+}
+
+func TestProposerStallAfterLastValidatorExitAcrossSyncCommitteeRollover(t *testing.T) {
+	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	rolloverEpoch := cfg.EpochsPerSyncCommitteePeriod
+	head, err := handler.copyHeadStateForDuties(postState)
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(head, (rolloverEpoch-1-cfg.MaxSeedLookahead)*cfg.SlotsPerEpoch))
+	for i := range head.ValidatorLength() {
+		require.NoError(t, head.SetExitEpochForValidatorAtIndex(i, rolloverEpoch))
+	}
+	require.Empty(t, head.GetActiveValidatorsIndices(rolloverEpoch))
+	proposer, err := head.GetBeaconProposerIndex()
+	require.NoError(t, err)
+	require.True(t, head.ValidatorSet().Get(int(proposer)).Active(state.Epoch(head)))
+	parentRoot, err := head.BlockRoot()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessBlockHeader(head, head.Slot(), proposer, parentRoot, [32]byte{}))
+	require.NoError(t, manager.OnHeadState(head))
+	fcu.HighestSeenVal = head.Slot()
+	fcu.StallObservedVal = true
+	setDutiesClockEpoch(handler, rolloverEpoch)
+
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			code, body := getProposerDutiesStatus(t, handler, "/eth/"+version+"/validator/duties/proposer/"+strconv.FormatUint(rolloverEpoch, 10))
+			require.Equal(t, http.StatusServiceUnavailable, code, body)
+		})
+	}
+}
+
+func TestProposerFuluLookaheadWithoutActiveValidators(t *testing.T) {
+	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	head, err := handler.copyHeadStateForDuties(postState)
+	require.NoError(t, err)
+	var lastExit uint64
+	for i := range head.ValidatorLength() {
+		require.NoError(t, head.InitiateValidatorExit(uint64(i)))
+		exitEpoch, err := head.ValidatorExitEpoch(i)
+		require.NoError(t, err)
+		lastExit = max(lastExit, exitEpoch)
+	}
+	cfg.FuluForkEpoch = lastExit
+	cfg.InitializeForkSchedule()
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(head, lastExit*cfg.SlotsPerEpoch))
+	require.Equal(t, clparams.FuluVersion, head.Version())
+	require.Empty(t, head.GetActiveValidatorsIndices(lastExit))
+	require.NoError(t, manager.OnHeadState(head))
+	fcu.HighestSeenVal = head.Slot()
+	fcu.StallObservedVal = true
+	targetEpoch := lastExit + cfg.MinSeedLookahead + 2
+	setDutiesClockEpoch(handler, targetEpoch)
+
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			code, body := getProposerDutiesStatus(t, handler, "/eth/"+version+"/validator/duties/proposer/"+strconv.FormatUint(targetEpoch, 10))
 			require.Equal(t, http.StatusServiceUnavailable, code, body)
 		})
 	}
