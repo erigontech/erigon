@@ -20,10 +20,9 @@ func TestEIP6780_Selfdestruct_CodeHashSameTx(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x82474"))
 	vm := NewVersionMap(nil)
-	ibs := New(newAccountStateReader())
+	ibs := NewWithVersionMap(newAccountStateReader(), vm)
 	ibs.SetTxContext(0, 0)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	require.NoError(t, ibs.SetCode(addr, []byte("contract-runtime-code"), tracing.CodeChangeUnspecified))

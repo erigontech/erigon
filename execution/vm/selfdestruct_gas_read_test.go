@@ -17,7 +17,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-func runSelfdestructGasFn(t *testing.T, gasFn gasFunc) *state.IntraBlockState {
+func runSelfdestructGasFn(t *testing.T, gasFn gasFunc) *state.TransactionState {
 	t.Helper()
 	self := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
 	beneficiary := accounts.InternAddress(common.HexToAddress("0x4444444444444444444444444444444444444444"))

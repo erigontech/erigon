@@ -57,19 +57,19 @@ func assertMemoMatches[H comparable](t *testing.T, rounds int, memo func(*uint25
 }
 
 func TestInternStorageKeyMatchesInternKey(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	assertMemoMatches(t, storageKeyCacheMinOps+10, ibs.InternStorageKey,
 		func(w *uint256.Int) accounts.StorageKey { return accounts.InternKey(w.Bytes32()) })
 }
 
 func TestInternAddressMatchesInternAddress(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	assertMemoMatches(t, addressCacheMinOps+10, ibs.InternAddress,
 		func(w *uint256.Int) accounts.Address { return accounts.InternAddress(w.Bytes20()) })
 }
 
 func TestStorageKeyCacheNotAllocatedForShortLivedState(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	word := uint256.NewInt(7)
 	for range storageKeyCacheMinOps {
 		ibs.InternStorageKey(word)
@@ -81,7 +81,7 @@ func TestStorageKeyCacheNotAllocatedForShortLivedState(t *testing.T) {
 }
 
 func TestAddressCacheNotAllocatedForShortLivedState(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	word := uint256.NewInt(7)
 	for range addressCacheMinOps {
 		ibs.InternAddress(word)
@@ -107,7 +107,7 @@ func poisonEntry[H comparable](handles []H, want, sentinel H) int {
 }
 
 func TestInternAddressServesHitsFromTheTable(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	word := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	for range addressCacheMinOps + 1 {
 		ibs.InternAddress(&word)
@@ -127,7 +127,7 @@ func TestInternAddressServesHitsFromTheTable(t *testing.T) {
 // bytes hold. Keying on the whole word would leave the two forms fighting over
 // one bucket, each evicting the other.
 func TestInternAddressSharesOneEntryPerAddress(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	clean := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	dirty := clean
 	dirty[2] |= 0xffffffff00000000
@@ -148,7 +148,7 @@ func TestInternAddressSharesOneEntryPerAddress(t *testing.T) {
 // serve a probe with the clean form. Storing the raw word still passes
 // TestInternAddressSharesOneEntryPerAddress and misses here.
 func TestInternAddressFillClearsBitsAboveTheAddress(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	clean := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	dirty := clean
 	dirty[2] |= 0xffffffff00000000
@@ -181,7 +181,7 @@ func TestInternAddressSeparatesAddressesSharingABucket(t *testing.T) {
 		{"2", uint256.Int{first[0], first[1], 0x12345778, 0}},
 	} {
 		t.Run("limb_"+tc.limb, func(t *testing.T) {
-			ibs := &IntraBlockState{}
+			ibs := &TransactionState{}
 			second := tc.second
 			require.Equal(t, addrIndex(&first), addrIndex(&second), "the pair must collide to test the compare")
 			require.NotEqual(t, first.Bytes20(), second.Bytes20())
@@ -203,7 +203,7 @@ func TestInternAddressSeparatesAddressesSharingABucket(t *testing.T) {
 // limb: without the guard the caller is handed the zero handle, which means "no
 // address" rather than address 0x0.
 func TestInternAddressInternsTheZeroAddressOnAnEmptyBucket(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	var zero uint256.Int
 
 	// Warm past the delay with words that leave the zero word's bucket empty.
@@ -223,7 +223,7 @@ func TestInternAddressInternsTheZeroAddressOnAnEmptyBucket(t *testing.T) {
 // TestInternStorageKeyInternsTheZeroKeyOnAnEmptyBucket is the same guard on the
 // key table: slot 0 is a legitimate key, and an empty entry holds its word.
 func TestInternStorageKeyInternsTheZeroKeyOnAnEmptyBucket(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ibs := &TransactionState{}
 	var zero uint256.Int
 
 	for i := range uint64(storageKeyCacheMinOps + 1) {

@@ -17,10 +17,12 @@
 package commands
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/migrations"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -331,6 +334,14 @@ func init() {
 	withTraceFlags(cmdStageCustomTrace)
 	withDomain(cmdStageCustomTrace)
 	withErigondbDomainStepsInFrozenFile(cmdStageCustomTrace)
+	cmdStageCustomTrace.PreRunE = func(cmd *cobra.Command, args []string) error {
+		db, err := openRawDB(cmd.Context(), dbCfg(dbcfg.ChainDB, chaindata), true, log.Root())
+		if err != nil {
+			return fmt.Errorf("opening DB: %w", err)
+		}
+		defer db.Close()
+		return enableReceiptsForRCache(cmd.Context(), db, strings.Split(domain, ","), os.Stdin, os.Stdout)
+	}
 	rootCmd.AddCommand(cmdStageCustomTrace)
 
 	withStageBase(cmdStageTxLookup)
@@ -658,6 +669,8 @@ func resetWithoutChaindata(cmd *cobra.Command) *cobra.Command {
 				return dbstate.CompleteExecReset(datadir.Open(datadirCli), logger)
 			}
 		}
+		clearsCommitmentState = reset
+		defer func() { clearsCommitmentState = false }()
 		return runE(cmd, args)
 	}
 	return cmd
@@ -1068,6 +1081,27 @@ func stageExecReplay(db kv.TemporalRwDB, ctx context.Context, logger log.Logger)
 		"blocks", lastBlockNum, "elapsed", elapsed, "blk/s", fmt.Sprintf("%.1f", blkPerSec))
 
 	return nil
+}
+
+// The persisted-receipts flag selects the rcache schema when the temporal DB opens,
+// so it must be enabled before that open, not by the stage itself.
+func enableReceiptsForRCache(ctx context.Context, db kv.RwDB, domains []string, in io.Reader, out io.Writer) error {
+	if !stagedsync.NewProduce(domains).RCacheDomain {
+		return nil
+	}
+	return db.Update(ctx, func(tx kv.RwTx) error {
+		enabled, err := kvcfg.PersistReceipts.Enabled(tx)
+		if err != nil || enabled {
+			return err
+		}
+		fmt.Fprint(out, "rcache is currently disabled in this datadir, enable it (--prune.include-receipts)? (y/n): ")
+		answer, _ := bufio.NewReader(in).ReadString('\n')
+		answer = strings.ToLower(strings.TrimSpace(answer))
+		if answer != "y" && answer != "yes" {
+			return errors.New("aborted: producing rcache needs --prune.include-receipts enabled in the datadir")
+		}
+		return kvcfg.PersistReceipts.ForceWrite(tx, true)
+	})
 }
 
 func stageCustomTrace(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {

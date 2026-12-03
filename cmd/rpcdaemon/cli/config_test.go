@@ -35,17 +35,52 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/temporal"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/rpc"
 )
+
+func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		v3      bool
+		key     []byte
+		wantErr string
+	}{
+		{"v3 on legacy state", true, commitment.KeyCommitmentState, "holds legacy commitment state, but the commitment v3 trie is selected"},
+		{"legacy on v3 state", false, commitment.KeyCommitmentV3State, "holds commitment v3 state, but the legacy commitment trie is selected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			dirs := datadir.New(t.TempDir())
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(semaphore.NewWeighted(1)).MustOpen()
+			t.Cleanup(db.Close)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, checkDbCompatibility(ctx, db, dirs))
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+			}))
+			require.ErrorContains(t, checkDbCompatibility(ctx, db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
+		})
+	}
+}
 
 func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "")
@@ -65,8 +100,40 @@ func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
 			}
 			statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
-			require.NoError(t, checkDatadirCompatibility(t.Context(), dirs, log.New()))
+			require.NoError(t, checkDatadirCompatibility(dirs))
 			require.Equal(t, tc.v3, statecfg.ExperimentalCommitmentV3)
+		})
+	}
+}
+
+func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
+	for _, tc := range []struct {
+		name string
+		v3   bool
+		file string
+		stop bool
+	}{
+		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv", stop: true},
+		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv", stop: true},
+		{name: "v3 rpcdaemon, v3 files", v3: true, file: "v3.0-commitment.0-1.kv"},
+		{name: "legacy rpcdaemon, legacy files", v3: false, file: "v2.0-commitment.0-1.kv"},
+		{name: "v3 rpcdaemon, no commitment files", v3: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statecfg.SetCommitmentV3(tc.v3)
+			dirs := datadir.New(t.TempDir())
+			db := temporaltest.NewTestDB(t, dirs).(*temporal.DB)
+			blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
+			t.Cleanup(blocks.Close)
+			if tc.file != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+			}
+
+			var stopped, reopened bool
+			reopenSnapshots(t.Context(), dirs, blocks, db, func() { reopened = true }, log.New(), func() { stopped = true })
+			require.Equal(t, tc.stop, stopped)
+			require.Equal(t, !tc.stop, reopened)
 		})
 	}
 }

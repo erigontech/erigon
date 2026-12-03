@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	cliutils "github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/estimate"
@@ -205,7 +206,7 @@ func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -597,6 +598,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 	dirs := datadir.New(r.Datadir)
+	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
@@ -629,6 +633,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return fmt.Errorf("opening chaindata for EL payload reads: %w", err)
 	}
 	defer chainDB.Close()
+	if err := dbstate.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 	erigonDBSettings, err := dbstate.ResolveErigonDBSettings(dirs, log.Root(), false)
 	if err != nil {
 		return err
@@ -789,17 +796,13 @@ func getBeaconJSON(ctx context.Context, beaconApiURL, path string, out any) (int
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		err = blobfetch.RedactURLError(err)
-		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = urlErr.Err
-		}
-		return 0, fmt.Errorf("beacon %s: %w", path, err)
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("beacon %s: bad status code %d", path, resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(blobfetch.RedactBody(resp.Body)).Decode(out); err != nil {
 		return resp.StatusCode, fmt.Errorf("beacon %s: %w", path, err)
 	}
 	return resp.StatusCode, nil
@@ -885,7 +888,7 @@ func getBeaconState(ctx context.Context, beaconConfig *clparams.BeaconChainConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -1046,7 +1049,7 @@ func timeRequest(ctx context.Context, uri, accept, method, body string) (time.Du
 	if r.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("bad status code %d", r.StatusCode)
 	}
-	_, err = io.ReadAll(r.Body) // we wait for the body to be read
+	_, err = io.ReadAll(blobfetch.RedactBody(r.Body)) // we wait for the body to be read
 	if err != nil {
 		return 0, err
 	}

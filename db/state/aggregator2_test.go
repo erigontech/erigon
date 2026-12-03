@@ -19,6 +19,7 @@ package state
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 // A background build and merge can overlap; editing must stay disabled until
@@ -120,18 +122,6 @@ func TestCheckSnapshotsCompatibilityV3RecordsRejectsLegacyCommitment(t *testing.
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
 
 	require.ErrorContains(t, CheckSnapshotsCompatibility(dirs), "convert the datadir with `integration commitment convert --v3`, or roll back an interrupted conversion with `integration commitment convert --restore`; to build v3 commitment from state instead, remove the commitment files with `erigon seg rm-state --domain=commitment`, then run `integration commitment rebuild --yes` with ERIGON_COMMITMENT_V3=true, adding `--no-history` if the history of accounts, storage, code or commitment was pruned")
-}
-
-func TestCommitmentV3OfDatadirWithoutCommitmentTable(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	db := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).MustOpen()
-	db.Close()
-
-	v3, found, err := CommitmentV3OfDatadir(t.Context(), dirs, log.Root(), nil)
-	require.NoError(t, err)
-	require.False(t, v3)
-	require.False(t, found)
 }
 
 func TestCheckSnapshotsCompatibilityV3RecordsIgnoresConvertBackups(t *testing.T) {
@@ -226,4 +216,87 @@ func TestCheckExecResetDoneRecognizesLegacyMarker(t *testing.T) {
 	require.NoError(t, CompleteExecReset(dirs, log.New()))
 	require.NoError(t, CheckExecResetDone(dirs))
 	require.NoDirExists(t, backupRoot)
+}
+
+func TestCheckChaindataTrie(t *testing.T) {
+	const (
+		selectLegacy = "select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"
+		selectV3     = "select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true, or COMMITMENT_V3=true where it is set)"
+		convert      = ", or convert the files with `integration commitment convert --v3` and run `integration stage_exec --reset`"
+	)
+	for _, tc := range []struct {
+		name      string
+		v3        bool
+		keys      [][]byte
+		file      string
+		resetMark bool
+		wantErr   string
+	}{
+		{name: "empty under v3", v3: true},
+		{name: "empty under legacy"},
+		{name: "v3 state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentV3State}},
+		{name: "legacy state under legacy", keys: [][]byte{commitment.KeyCommitmentState}},
+		{
+			name: "legacy state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState},
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`); or " + selectLegacy,
+		},
+		{
+			name: "v3 state under legacy", keys: [][]byte{commitment.KeyCommitmentV3State},
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`); or " + selectV3,
+		},
+		{
+			name: "both states under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
+		},
+		{
+			name: "both states under legacy", keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
+		},
+		{
+			name: "legacy state under v3 with v3 files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v3.0-commitment.0-1.kv",
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
+		},
+		{
+			name: "legacy state under v3 with legacy files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v2.0-commitment.0-1.kv",
+			wantErr: "chaindata {db} and the commitment files hold legacy commitment state, but the commitment v3 trie is selected: " + selectLegacy + convert,
+		},
+		{
+			name: "v3 state under legacy with v3 files", keys: [][]byte{commitment.KeyCommitmentV3State}, file: "v3.0-commitment.0-1.kv",
+			wantErr: "chaindata {db} and the commitment files hold commitment v3 state, but the legacy commitment trie is selected: " + selectV3,
+		},
+		{
+			name: "legacy state under v3 with pending reset", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, resetMark: true,
+			wantErr: "commitment files changed format and the execution state was not reset: run `integration stage_exec --reset` first",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			dirs := datadir.New(t.TempDir())
+			if tc.file != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+			}
+			if tc.resetMark {
+				require.NoError(t, os.MkdirAll(filepath.Join(dirs.Snap, "backup"), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "backup", execResetPendingName), nil, 0o644))
+			}
+			dbPath := filepath.Join(t.TempDir(), "other-chaindata")
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dbPath).MustOpen()
+			t.Cleanup(db.Close)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, key := range tc.keys {
+					if err := tx.Put(kv.TblCommitmentVals, key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+
+			err := CheckChaindataTrie(t.Context(), db, dirs)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, strings.ReplaceAll(tc.wantErr, "{db}", dbPath))
+		})
+	}
 }

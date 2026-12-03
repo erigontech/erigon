@@ -71,7 +71,7 @@ type PrecompiledContract interface {
 // RunState receives Run's output and remaining gas. This step also runs on cache
 // hits; its result must not be cached because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -285,7 +285,7 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 // then performs its optional state-dependent step. That step requires a non-nil ibs.
 // It returns the output, remaining gas, and any error. Paid charges are deducted
 // even on error; the caller burns any remaining execution gas on exceptional halt.
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.IntraBlockState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -352,7 +352,7 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
@@ -377,7 +377,7 @@ func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte,
 	}
 	code, err := ibs.GetCode(signer)
 	if err != nil {
-		return nil, remaining, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	if _, delegated := types.ParseDelegation(code); len(code) != 0 && !delegated {
 		return nil, remaining, nil
@@ -654,10 +654,10 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && smallExp:
-		// For small exponents (≤255) with large moduli (>256 bits), use Go's math/big
-		// directly. evmone uses Montgomery multiplication whose O(n²) setup (converting
-		// to Montgomery form) doesn't pay off when the exponent only needs a few squarings.
+	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
+		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
+		// which pay the least gas; larger exponents pay enough gas for math/big too.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
