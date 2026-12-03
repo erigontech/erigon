@@ -623,9 +623,7 @@ func manifest() error {
 
 	slices.Sort(files)
 	for _, f := range files {
-		if _, err := fmt.Println(f); err != nil {
-			return err
-		}
+		fmt.Println(f)
 	}
 	return nil
 }

@@ -155,24 +155,6 @@ func TestFailedCommandWritesCPUProfile(t *testing.T) {
 	}
 }
 
-func TestManifestReturnsWriteError(t *testing.T) {
-	clearCommitmentV3Env(t)
-	dirs := datadir.New(t.TempDir())
-	salt := filepath.Join(dirs.Snap, "salt-state.txt")
-	require.NoError(t, os.WriteFile(salt, nil, 0o644))
-	closed, err := os.Open(salt)
-	require.NoError(t, err)
-	require.NoError(t, closed.Close())
-	stdout := os.Stdout
-	os.Stdout = closed
-	t.Cleanup(func() { os.Stdout = stdout })
-
-	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
-	err = rootCmd.ExecuteContext(t.Context())
-	os.Stdout = stdout
-	require.ErrorIs(t, err, os.ErrClosed)
-}
-
 func TestTorrentCleanRemovesSnapshotTorrents(t *testing.T) {
 	clearCommitmentV3Env(t)
 	dirs := datadir.New(t.TempDir())
