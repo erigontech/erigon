@@ -2989,8 +2989,15 @@ func TestFramePoolRevalidationIgnoresReplacedEntry(t *testing.T) {
 }
 
 func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
-	for _, failure := range []string{"invalid prefix", "payer balance"} {
-		t.Run(failure, func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		simulationValid bool
+		payerBalance    uint64
+	}{
+		{"simulation rejection", false, 1_000_000},
+		{"insufficient payer balance", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)
 			backend := pool.ethBackend.(*frameValidationBackend)
 			frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
@@ -2998,12 +3005,7 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 			_, err := pool.flushNoFsync(ctx)
 			require.NoError(t, err)
 
-			switch failure {
-			case "invalid prefix":
-				backend.valid = false
-			case "payer balance":
-				backend.balance = 1
-			}
+			backend.valid, backend.balance = tc.simulationValid, tc.payerBalance
 			pool.lock.Lock()
 			pending := pool.invalidateFrames(&remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{Changes: []*remoteproto.AccountChange{{
 				Address: gointerfaces.ConvertAddressToH160(sender), Action: remoteproto.Action_STORAGE,
@@ -3014,7 +3016,7 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 			require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 			require.Empty(t, pool.frameReservations)
 			backend.valid, backend.balance = true, 1_000_000
-			if failure == "invalid prefix" {
+			if !tc.simulationValid {
 				calls := len(backend.calls)
 				requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.InvalidFrame)
 				require.Len(t, backend.calls, calls, "the revalidation rejection applies until the head changes")

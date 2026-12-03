@@ -231,8 +231,8 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	}
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	ordinaryMayReplace := make(map[*metaTxn]bool)
-	frameMayReplace := make(map[*metaTxn]bool)
+	ordinaryMayFreeSlot := make(map[*metaTxn]bool)
+	frameMayDisplaceHash := make(map[*metaTxn]bool)
 	for i := range txns {
 		a := &txns[i]
 		var pooled *metaTxn
@@ -244,12 +244,12 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 			// An ordinary input still eligible for insertion at the same account nonce
 			// can free a legacy frame's sender slot. Later frames then need simulation.
 			if a.reason == txpoolcfg.NotSet && pooled != nil && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce {
-				ordinaryMayReplace[pooled] = true
+				ordinaryMayFreeSlot[pooled] = true
 			}
 			continue
 		}
 		mayBeEvicted := pooled != nil && pooled.subPool&IsLocal == 0 && remoteOrdinarySenders[a.sender]
-		if ordinaryMayReplace[pooled] || mayBeEvicted {
+		if ordinaryMayFreeSlot[pooled] || mayBeEvicted {
 			pooled = nil
 		}
 		// A replacement frame keeps the sender's slot occupied, but a later copy
@@ -257,13 +257,13 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 		// A remote copy with blobs needs its own sidecar check. Even a copy without
 		// blobs can be skipped after an earlier proof failure from the same peer.
 		sameHash := pooled != nil && pooled.TxnSlot.IDHash == a.txn.IDHash
-		if sameHash && !frameMayReplace[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
+		if sameHash && !frameMayDisplaceHash[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
 			a.frame = frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
-		} else {
-			a.frame = p.precheckFrame(a.txn, a.local, pooled)
-			if a.frame.reason == txpoolcfg.NotSet && pooled != nil && !sameHash {
-				frameMayReplace[pooled] = true
-			}
+			continue
+		}
+		a.frame = p.precheckFrame(a.txn, a.local, pooled)
+		if a.frame.reason == txpoolcfg.NotSet && pooled != nil && !sameHash {
+			frameMayDisplaceHash[pooled] = true
 		}
 	}
 	return p.stateGeneration, p.stateBlockHash
@@ -324,29 +324,30 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 				result.reason = reason
 			}
 		}
-		if result.blocker != nil || result.reason == txpoolcfg.FrameValidationUnavailable {
-			blockerChanged := result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker
-			if result.reason == txpoolcfg.DuplicateHash && !blockerChanged {
-				a.reason = txpoolcfg.DuplicateHash
-				continue
-			}
-			// A consumed nonce takes precedence over a sender conflict or an unavailable
-			// simulation. Check it against the state view used for admission.
-			consumed, err := p.nonceConsumed(txn, stateCache)
-			if err != nil {
-				return err
-			}
-			if consumed {
-				a.reason = txpoolcfg.NonceTooLow
-				continue
-			}
-			if blockerChanged && ctx.Err() == nil {
-				return errFrameStateChanged
-			}
-			result.reason = txpoolcfg.FrameValidationUnavailable
+		if result.blocker == nil && result.reason != txpoolcfg.FrameValidationUnavailable {
+			// Copy NotSet too so a successful retry clears the previous pass's rejection.
+			a.reason = result.reason
+			continue
 		}
-		// Copy NotSet too so a successful retry clears the previous pass's rejection.
-		a.reason = result.reason
+		blockerChanged := result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker
+		if result.reason == txpoolcfg.DuplicateHash && !blockerChanged {
+			a.reason = txpoolcfg.DuplicateHash
+			continue
+		}
+		// A consumed nonce takes precedence over a sender conflict or an unavailable
+		// simulation. Check it against the state view used for admission.
+		consumed, err := p.nonceConsumed(txn, stateCache)
+		if err != nil {
+			return err
+		}
+		if consumed {
+			a.reason = txpoolcfg.NonceTooLow
+			continue
+		}
+		if blockerChanged && ctx.Err() == nil {
+			return errFrameStateChanged
+		}
+		a.reason = txpoolcfg.FrameValidationUnavailable
 	}
 	return nil
 }
