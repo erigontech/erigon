@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -35,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -361,6 +361,9 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			nextNumber := prevNumber + 1
 			block.BlockOverrides.Number = (*hexutil.U256)(uint256.NewInt(nextNumber))
 		}
+		if !(*uint256.Int)(block.BlockOverrides.Number).IsUint64() {
+			return nil, invalidBlockNumberError(fmt.Sprintf("block number does not fit in 64 bits: %s", (*uint256.Int)(block.BlockOverrides.Number).Dec()))
+		}
 		blockNumber := block.BlockOverrides.Number.Uint64()
 		if blockNumber <= prevNumber {
 			return nil, invalidBlockNumberError(fmt.Sprintf("block numbers must be in order: %d <= %d", blockNumber, prevNumber))
@@ -411,10 +414,11 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 }
 
 func nextTimestamp(prev uint64) (uint64, error) {
-	if prev > math.MaxUint64-timestampIncrement {
+	t, overflow := math.SafeAdd(prev, timestampIncrement)
+	if overflow {
 		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
 	}
-	return prev + timestampIncrement, nil
+	return t, nil
 }
 
 // makeHeaders makes Header objects with preliminary fields based on simulated blocks. Not all header fields are filled here:
