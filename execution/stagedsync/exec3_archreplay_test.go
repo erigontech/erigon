@@ -171,7 +171,8 @@ type archTask struct {
 	// read and keeps its prefix).
 	resume       bool
 	resumeOp     int
-	depAbortedOp int // the last op depAbort voided a run at; each known dependency voids at most one run
+	kept         []state.ReadHeader // versions the parked run's prefix read; validation still checks them
+	depAbortedOp int                // the last op depAbort voided a run at; each known dependency voids at most one run
 	// park: a read of an in-flight (Estimate) write waits on this worker up to park for the writer's verdict, then
 	// re-reads and continues; on timeout it voids the run as today.
 	park       time.Duration
@@ -200,11 +201,23 @@ func (t *archTask) Execute(evm *vm.EVM, engine rules.Engine, genesis *types.Gene
 	version := t.Version()
 	var rs state.ReadSet
 	ws := &state.WriteSet{}
+	resumeOp := 0
+	if t.resume {
+		resumeOp = t.resumeOp
+		if t.kept == nil {
+			t.kept = make([]state.ReadHeader, len(t.ops))
+		}
+	}
+	t.resumeOp = 0 // only a run that parks at a read hands its prefix over
 	for i, op := range t.ops {
-		if op.kind == archSpin {
-			if !t.resume || i >= t.resumeOp {
-				archSpinFor(op.d)
+		if i < resumeOp {
+			if op.kind == archRead {
+				rs.SetHeader(op.addr, op.path, op.key, t.kept[i])
 			}
+			continue
+		}
+		if op.kind == archSpin {
+			archSpinFor(op.d)
 			continue
 		}
 		res := ibs.ReadVersion(op.addr, op.path, op.key, version.TxIndex)
@@ -220,7 +233,7 @@ func (t *archTask) Execute(evm *vm.EVM, engine rules.Engine, genesis *types.Gene
 		}
 		if t.depAbort && op.writer >= 0 && i > t.depAbortedOp && (res.Status() == state.MVReadResultDependency || res.DepIdx() < op.writer) {
 			t.depAbortedOp = i
-			t.resumeOp = max(t.resumeOp, i)
+			t.resumeOp = i
 			ibs.RecordDep(op.writer)
 			return &exec.TxResult{}
 		}
@@ -241,15 +254,20 @@ func (t *archTask) Execute(evm *vm.EVM, engine rules.Engine, genesis *types.Gene
 				}
 			}
 		}
+		var h state.ReadHeader
 		switch res.Status() {
 		case state.MVReadResultDependency:
-			t.resumeOp = max(t.resumeOp, i)
+			t.resumeOp = i
 			ibs.RecordDep(res.DepIdx())
 			return &exec.TxResult{}
 		case state.MVReadResultDone, state.MVReadResultValidated:
-			rs.SetHeader(op.addr, op.path, op.key, state.ReadHeader{Source: state.MapRead, Version: res.Version()})
+			h = state.ReadHeader{Source: state.MapRead, Version: res.Version()}
 		default:
-			rs.SetHeader(op.addr, op.path, op.key, state.ReadHeader{Source: state.StorageRead, Version: state.UnknownVersion})
+			h = state.ReadHeader{Source: state.StorageRead, Version: state.UnknownVersion}
+		}
+		rs.SetHeader(op.addr, op.path, op.key, h)
+		if t.resume {
+			t.kept[i] = h
 		}
 		archSpinFor(op.d)
 	}
