@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -129,7 +130,8 @@ func TestAttesterConfigReadsL2Section(t *testing.T) {
 }
 
 // TestAttesterServes runs the command: it serves ProveStream, refuses a key
-// that is not the attester's, and stops with its context.
+// that is not the attester's, and stops on SIGTERM, or with its context where
+// a process cannot signal itself.
 func TestAttesterServes(t *testing.T) {
 	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -140,6 +142,7 @@ func TestAttesterServes(t *testing.T) {
 	require.ErrorContains(t, err, "not the attester")
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr)
 	done := make(chan error, 1)
 	go func() { done <- attesterApp(runAttester).Run(ctx, args) }()
@@ -159,6 +162,14 @@ func TestAttesterServes(t *testing.T) {
 		return err == nil
 	}, 10*time.Second, 50*time.Millisecond)
 	require.Equal(t, int32(codes.Unimplemented), reply.GetRejected().GetCode(), fmt.Sprint(reply))
-	cancel()
+	// An open stream would hold the stop for stopTimeout.
+	require.NoError(t, conn.Close())
+	if runtime.GOOS == "windows" {
+		cancel()
+	} else {
+		self, err := os.FindProcess(os.Getpid())
+		require.NoError(t, err)
+		require.NoError(t, self.Signal(syscall.SIGTERM))
+	}
 	require.NoError(t, <-done)
 }

@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/urfave/cli/v3"
@@ -57,8 +59,10 @@ var attesterFlags = []cli.Flag{
 const stopTimeout = 5 * time.Second
 
 // runAttester serves prove.v1.Prover/ProveStream for the configured rollup
-// and proof system until interrupted.
+// and proof system until interrupted or terminated.
 func runAttester(ctx context.Context, cmd *cli.Command) error {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	cfg, err := attesterConfig(cmd)
 	if err != nil {
