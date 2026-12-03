@@ -112,20 +112,6 @@ func TestStallSignalClearedByNewerChainTipBlock(t *testing.T) {
 	})
 }
 
-func (f *forwardSyncTipFixture) downloader(t *testing.T) *network.ForwardBeaconDownloader {
-	t.Helper()
-	d := network.NewForwardBeaconDownloader(t.Context(), f.cfg.rpc, f.cfg.beaconCfg)
-	d.SetHighestProcessedSlot(f.cfg.forkChoice.HighestSeen())
-	d.SetMinSlot(f.cfg.forkChoice.AnchorSlot())
-	d.SetCurrentSlotSampler(f.clock.GetCurrentSlot)
-	d.SetHighestSeenSampler(f.cfg.forkChoice.HighestSeen)
-	d.SetEmptyRangeObserver(f.cfg.recordStall)
-	d.SetProcessFunction(func(slot uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		return processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, slot, false, blocks, envelopes)
-	})
-	return d
-}
-
 func TestStallSignalAcrossStaleHandoffs(t *testing.T) {
 	for _, tc := range []struct {
 		name                                string
@@ -178,7 +164,15 @@ func TestStallSignalOnNewGloasTip(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newForwardSyncTipFixture(t, 2, false)
 		cfg := f.cfg
-		d := f.downloader(t)
+		d := network.NewForwardBeaconDownloader(t.Context(), cfg.rpc, cfg.beaconCfg)
+		d.SetHighestProcessedSlot(cfg.forkChoice.HighestSeen())
+		d.SetMinSlot(cfg.forkChoice.AnchorSlot())
+		d.SetCurrentSlotSampler(f.clock.GetCurrentSlot)
+		d.SetHighestSeenSampler(cfg.forkChoice.HighestSeen)
+		d.SetEmptyRangeObserver(cfg.recordStall)
+		d.SetProcessFunction(func(slot uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			return processDownloadedBlockBatches(t.Context(), log.Root(), cfg, slot, false, blocks, envelopes)
+		})
 		cfg.forkChoice.MarkStallObserved(f.currentSlot, cfg.forkChoice.HighestSeen())
 		d.RequestMore(t.Context())
 		require.False(t, cfg.forkChoice.StallObserved(f.currentSlot))

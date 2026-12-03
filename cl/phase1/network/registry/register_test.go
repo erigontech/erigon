@@ -33,26 +33,18 @@ import (
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestHeadSlotReadyOrStall(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	var currentSlot atomic.Uint64
-	currentSlot.Store(9)
+	currentSlot.Store(8)
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(currentSlot.Load).AnyTimes()
 
 	forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
-	forkChoice.HighestSeenVal = 0
-	forkChoice.StallObservedVal = true
 	condition := withHeadSlotReadyOrStall(forkChoice, clock, func() uint64 { return 0 })
-
-	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
-	forkChoice.StallObservedVal = false
-	require.False(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
-	currentSlot.Store(8)
-	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
+	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version), "within the head tolerance")
 
 	currentSlot.Store(9)
 	importing := withHeadSlotReadyOrStall(importDuringStallRead{forkChoice}, clock, func() uint64 { return 0 })
@@ -189,17 +181,9 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 			m.attestation.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			m.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.SignedAggregateAndProofForGossip), nil).AnyTimes()
 			m.aggregateAndProof.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-			clock.EXPECT().GetCurrentSlot().Return(uint64(9)).AnyTimes()
 			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
 			forkChoice.StallObservedVal = true
-			beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
-			RegisterGossipServices(
-				gm, forkChoice, func() uint64 { return 0 }, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
-				m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
-				m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
-				m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
-			)
+			registerMockServices(t, gm, m, forkChoice, 9)
 			require.NoError(t, gm.SubscribeWithExpiry(topic, time.Now().Add(time.Minute)))
 			require.NoError(t, gm.Publish(t.Context(), topic, []byte("stalled")))
 			forkChoice.StallObservedVal = false
