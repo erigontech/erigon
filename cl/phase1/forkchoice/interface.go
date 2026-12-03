@@ -210,7 +210,7 @@ type ForkChoiceStorageWriter interface {
 	StoreAnchorEnvelope(blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	AddPreverifiedBlobSidecar(blobSidecar *cltypes.BlobSidecar) error
 	OnTick(timeMs uint64)
-	MarkStallObserved(clockSlot uint64)
+	MarkStallObserved(clockSlot, highestSeen uint64)
 	ClearStallObserved()
 	SetSynced(synced bool)
 	ProcessAttestingIndicies(attestation *solid.Attestation, attestionIndicies []uint64)

@@ -235,6 +235,14 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 	return
 }
 
+func (cfg *Cfg) recordStall(stall bool, highestSeen uint64) {
+	if stall {
+		cfg.forkChoice.MarkStallObserved(cfg.ethClock.GetCurrentSlot(), highestSeen)
+	} else {
+		cfg.forkChoice.ClearStallObserved()
+	}
+}
+
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	var (
@@ -271,23 +279,13 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Initialize the slot to download from the finalized checkpoint
 	currentSlot.Store(startSlot)
-	var lastRoundStalled bool
-	var lastRoundHighestSeen uint64
 
 	// Always start from the current finalized checkpoint
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
 	downloader.SetMinSlot(startSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
 	downloader.SetHighestSeenSampler(cfg.forkChoice.HighestSeen)
-	downloader.SetEmptyRangeObserver(func(stall bool) {
-		lastRoundStalled = stall
-		if stall {
-			lastRoundHighestSeen = cfg.forkChoice.HighestSeen()
-			cfg.forkChoice.MarkStallObserved(cfg.ethClock.GetCurrentSlot())
-		} else {
-			cfg.forkChoice.ClearStallObserved()
-		}
-	})
+	downloader.SetEmptyRangeObserver(cfg.recordStall)
 
 	// Set the function to process downloaded blocks
 	downloader.SetProcessFunction(func(initialHighestSlotProcessed uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestSlotProcessed uint64, err error) {
@@ -361,7 +359,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
 	for downloader.GetHighestProcessedSlot() < chainTipSlot {
-		lastRoundStalled = false
 		if downloader.RequestMore(ctx) && downloader.ImportHeldGloasTip(ctx, gloasPayloadRetryBudget, importTip) {
 			endedAtTip = true
 			logger.Info("[Caplin] Forward sync ended at a Gloas tip without a successor", "slot", downloader.GetHighestProcessedSlot())
@@ -382,9 +379,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 			setHeadStateFromForkChoice(cfg, logger)
 			// A failing batch does not advance currentSlot, but its earlier blocks were imported.
 			requestCustodyBackfill(cfg, startSlot, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))
-			if lastRoundStalled && cfg.forkChoice.HighestSeen() == lastRoundHighestSeen {
-				cfg.forkChoice.MarkStallObserved(cfg.ethClock.GetCurrentSlot())
-			}
 			return ErrForwardSyncStale
 		}
 

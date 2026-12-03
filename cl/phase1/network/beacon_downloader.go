@@ -62,7 +62,7 @@ type ForwardBeaconDownloader struct {
 	process               ProcessFn
 	currentSlot           func() uint64
 	highestSeenSampler    func() uint64
-	emptyRangeObserver    func(bool)
+	emptyRangeObserver    func(stall bool, highestSeen uint64)
 	beaconCfg             *clparams.BeaconChainConfig
 	httpFallbackURL       string      // beacon API base URL for HTTP fallback when P2P fails
 	httpPreferred         atomic.Bool // set after first HTTP fallback success; skips P2P probing
@@ -91,7 +91,7 @@ func (f *ForwardBeaconDownloader) SetHighestSeenSampler(highestSeen func() uint6
 	f.highestSeenSampler = highestSeen
 }
 
-func (f *ForwardBeaconDownloader) SetEmptyRangeObserver(observer func(bool)) {
+func (f *ForwardBeaconDownloader) SetEmptyRangeObserver(observer func(stall bool, highestSeen uint64)) {
 	f.emptyRangeObserver = observer
 }
 
@@ -187,20 +187,32 @@ const maxConcurrentForwardBeaconRequests = 2
 func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip bool) {
 	requestCtx, cancelRequests := context.WithTimeout(ctx, forwardBeaconRequestTimeout)
 	defer cancelRequests()
-	var roundSawEvidence atomic.Bool
-	var roundSawNewer atomic.Bool
+	f.restartGloasScanAtHead()
+	highestSeen, _, _ := f.progressSnapshot()
+	if f.highestSeenSampler != nil {
+		highestSeen = max(highestSeen, f.highestSeenSampler())
+	}
+	var roundSawEvidence, roundSawNewer atomic.Bool
 	defer func() {
 		if (roundSawEvidence.Load() || roundSawNewer.Load()) && f.emptyRangeObserver != nil {
-			f.emptyRangeObserver(roundSawEvidence.Load() && !roundSawNewer.Load())
+			f.emptyRangeObserver(roundSawEvidence.Load() && !roundSawNewer.Load(), highestSeen)
 		}
 	}()
-	f.restartGloasScanAtHead()
+	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
+		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
+			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
+		})
+		if newer {
+			roundSawNewer.Store(true)
+		}
+		return newer
+	}
 
 	count := uint64(32)
-	requestStart, lookahead := f.nextRequestStart(true)
+	requestStart, heldTip := f.nextRequestStart(true)
 	if f.capAtCurrentSlot(requestStart, 1) == 0 {
 		waitForForwardRequestRetry(ctx)
-		return lookahead != nil
+		return heldTip != nil
 	}
 	var atomicResp atomic.Value
 	atomicResp.Store(peerAndBlocks{})
@@ -243,6 +255,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		httpBlocks, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
+			sawNewer(httpBlocks)
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
@@ -350,6 +363,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					return
 				}
 				if httpErr == nil && len(httpBlocks) > 0 {
+					sawNewer(httpBlocks)
 					currentHighestSlotProcessed, _, _ := f.progressSnapshot()
 					if currentHighestSlotProcessed == latestHighestSlotProcessed {
 						response := peerAndBlocks{
@@ -420,10 +434,6 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						return
 					}
 					highestSlotProcessed, highestSlotUpdateTime, _ := f.progressSnapshot()
-					highestSeen := highestSlotProcessed
-					if f.highestSeenSampler != nil {
-						highestSeen = max(highestSeen, f.highestSeenSampler())
-					}
 					reqSlot, lookahead := f.nextRequestStart(true)
 					hadGloasPending := lookahead != nil
 					// Request one extra block beyond the batch for GLOAS lookahead:
@@ -480,12 +490,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					if responses == nil {
 						return
 					}
-					newerBlock := slices.ContainsFunc(responses, func(block *cltypes.SignedBeaconBlock) bool {
-						return block != nil && block.Block != nil && block.Block.Slot > highestSeen
-					})
-					if newerBlock {
-						roundSawNewer.Store(true)
-					} else if rangeReachesPastHighest && (!hadGloasPending ||
+					if !sawNewer(responses) && rangeReachesPastHighest && (!hadGloasPending ||
 						(len(responses) == 0 && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen)) {
 						roundSawEvidence.Store(true)
 					}
@@ -565,13 +570,13 @@ Process:
 		return
 	}
 	f.mu.Lock()
-	currentLookahead := f.gloasLookahead
+	lookahead := f.gloasLookahead
 	lookaheadPeer := f.gloasLookaheadPeer
 	f.mu.Unlock()
 	// A response processes or holds at most its first count+1 blocks, so the next block is the last child that matters.
 	children := processBlocks[:min(len(processBlocks), int(count)+2)]
-	if currentLookahead != nil {
-		processBlocks = mergeGloasLookahead(processBlocks, currentLookahead)
+	if lookahead != nil {
+		processBlocks = mergeGloasLookahead(processBlocks, lookahead)
 	}
 
 	slices.SortFunc(processBlocks, func(a, b *cltypes.SignedBeaconBlock) int {
@@ -581,7 +586,7 @@ Process:
 	hasGloasBlocks := anyGloasBlock(processBlocks)
 	if hasGloasBlocks && !connectedGloasBlocks(processBlocks) {
 		f.mu.Lock()
-		if currentLookahead != nil && f.gloasLookahead == currentLookahead {
+		if lookahead != nil && f.gloasLookahead == lookahead {
 			f.clearGloasScan()
 		}
 		f.mu.Unlock()

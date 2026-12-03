@@ -50,6 +50,19 @@ func TestHeadSlotReadyOrStall(t *testing.T) {
 	require.False(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
 	currentSlot.Store(8)
 	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
+
+	currentSlot.Store(9)
+	importing := withHeadSlotReadyOrStall(importDuringStallRead{forkChoice}, clock, func() uint64 { return 0 })
+	require.False(t, importing(peer.ID("stall-peer"), nil, clparams.Phase0Version), "block imported past the published head")
+}
+
+type importDuringStallRead struct {
+	*forkchoice_mock.ForkChoiceStorageMock
+}
+
+func (r importDuringStallRead) StallObserved(uint64) bool {
+	r.HighestSeenVal++
+	return true
 }
 
 // PTC votes are due at one point in the slot, so a single peer can forward the

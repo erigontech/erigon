@@ -695,7 +695,7 @@ func (f *ForkChoiceStorageMock) OnTick(timeMs uint64) {
 	panic("implement me")
 }
 
-func (f *ForkChoiceStorageMock) MarkStallObserved(uint64) {
+func (f *ForkChoiceStorageMock) MarkStallObserved(uint64, uint64) {
 	f.StallObservedVal = true
 }
 

@@ -186,6 +186,7 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			return
 		}
 		cfg.chainTipResumeSlot.Store(next)
+		cfg.recordStall(blocks == nil || blocks.Data[len(blocks.Data)-1].Block.Slot <= highestSeen, highestSeen)
 
 		// Send fetched blocks to the response channel or handle context cancellation
 		select {

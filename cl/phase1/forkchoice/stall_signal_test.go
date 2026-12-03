@@ -19,7 +19,6 @@ package forkchoice
 import (
 	"testing"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,33 +28,14 @@ func TestStallObserved(t *testing.T) {
 
 	require.False(t, store.StallObserved(mark), "unmarked")
 
-	store.MarkStallObserved(0)
-	require.False(t, store.StallObserved(0), "zero mark")
-
 	store.highestSeen.Store(mark)
-	store.MarkStallObserved(mark)
+	store.MarkStallObserved(mark, mark)
 	require.True(t, store.StallObserved(mark+31), "fresh")
 	require.False(t, store.StallObserved(mark+32), "expired")
 
+	store.MarkStallObserved(mark, mark)
+	require.False(t, store.StallObserved(mark+32), "refreshed mark expires after one epoch")
+
 	store.highestSeen.Store(mark + 1)
 	require.False(t, store.StallObserved(mark+1), "head advanced")
-}
-
-func TestStallHorizonEpoch(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.SlotsPerEpoch = 8
-	slotsPerEpoch := beaconCfg.SlotsPerEpoch
-	for _, headSlot := range []uint64{0, slotsPerEpoch - 1, 3 * slotsPerEpoch, 4*slotsPerEpoch - 1} {
-		require.Equal(t, headSlot/slotsPerEpoch+4, StallHorizonEpoch(headSlot, &beaconCfg))
-	}
-}
-
-func TestStallHorizonOnGnosis(t *testing.T) {
-	_, cfg, _, err := clparams.GetConfigsByNetworkName("gnosis")
-	require.NoError(t, err)
-	const head = 64
-	want := uint64(head)/cfg.SlotsPerEpoch + 4
-	if got := StallHorizonEpoch(head, cfg); got != want {
-		t.Errorf("Gnosis head 64: horizon=%d, want %d", got, want)
-	}
 }

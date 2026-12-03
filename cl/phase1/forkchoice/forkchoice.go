@@ -75,13 +75,7 @@ const (
 	queueCacheSize                     = 128
 	pendingELPayloadsShrinkCap         = 256 // drain releases the backing array when cap exceeds this
 	maxPendingELPayloads               = 1024
-	stallObservationRefreshWindow      = 2 * time.Minute
 )
-
-func StallHorizonEpoch(headSlot uint64, beaconCfg *clparams.BeaconChainConfig) uint64 {
-	slotsPerEpoch := beaconCfg.SlotsPerEpoch
-	return (headSlot + maxTargetCheckpointBlockAge*slotsPerEpoch) / slotsPerEpoch
-}
 
 type randaoDelta struct {
 	epoch uint64
@@ -91,7 +85,6 @@ type randaoDelta struct {
 type stallObservation struct {
 	clockSlot   uint64
 	highestSeen uint64
-	refreshedAt time.Time
 }
 
 type finalityCheckpoints struct {
@@ -681,26 +674,12 @@ func (f *ForkChoiceStore) HighestSeen() uint64 {
 
 func (f *ForkChoiceStore) StallObserved(currentSlot uint64) bool {
 	observation := f.stallObservation.Load()
-	if observation == nil || f.beaconCfg == nil {
-		return false
-	}
-	if observation.clockSlot == 0 || f.highestSeen.Load() > observation.highestSeen {
-		return false
-	}
-	return currentSlot < observation.clockSlot+f.beaconCfg.SlotsPerEpoch ||
-		(!observation.refreshedAt.IsZero() && time.Since(observation.refreshedAt) < stallObservationRefreshWindow)
+	return observation != nil && f.highestSeen.Load() <= observation.highestSeen &&
+		currentSlot < observation.clockSlot+f.beaconCfg.SlotsPerEpoch
 }
 
-func (f *ForkChoiceStore) MarkStallObserved(clockSlot uint64) {
-	highestSeen := f.highestSeen.Load()
-	observation := stallObservation{
-		clockSlot:   clockSlot,
-		highestSeen: highestSeen,
-	}
-	if previous := f.stallObservation.Load(); previous != nil && previous.clockSlot != 0 && previous.highestSeen == highestSeen {
-		observation.refreshedAt = time.Now()
-	}
-	f.stallObservation.Store(&observation)
+func (f *ForkChoiceStore) MarkStallObserved(clockSlot, highestSeen uint64) {
+	f.stallObservation.Store(&stallObservation{clockSlot: clockSlot, highestSeen: highestSeen})
 }
 
 func (f *ForkChoiceStore) ClearStallObserved() {
