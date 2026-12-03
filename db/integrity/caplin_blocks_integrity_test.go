@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
@@ -676,6 +677,38 @@ func TestCaplinBlocksStopsOnCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, CheckCaplinBlocks(ctx, snaps, &clparams.MainnetBeaconConfig, nil, false, log.New()), context.Canceled)
+}
+
+func TestCaplinBlocksStopsOnCanceledContextWithNoSegments(t *testing.T) {
+	snaps := openReviewBeaconSnapshots(t, datadir.New(t.TempDir()), &clparams.MainnetBeaconConfig)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, CheckCaplinBlocks(ctx, snaps, &clparams.MainnetBeaconConfig, nil, false, log.New()), context.Canceled)
+}
+
+func TestCheckCaplinSnapshotSegmentRejectsInvalidWordLength(t *testing.T) {
+	const wordCount = 1
+	data := binary.BigEndian.AppendUint64(nil, wordCount)
+	data = binary.BigEndian.AppendUint64(data, 0)
+	data = binary.BigEndian.AppendUint64(data, 0)
+	// The first word starts with the terminator instead of a length code.
+	positions := []byte{1, 0, 1, 1}
+	data = binary.BigEndian.AppendUint64(data, uint64(len(positions)))
+	data = append(data, positions...)
+	data = append(data, 0)
+	path := filepath.Join(t.TempDir(), "invalid-length.seg")
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+	segment := snapshotsync.NewDirtySegment(snaptype.BeaconBlocks, version.ZeroVersion, 0, wordCount, false)
+	var err error
+	segment.Decompressor, err = seg.NewDecompressor(path)
+	require.NoError(t, err)
+	t.Cleanup(segment.Decompressor.Close)
+
+	err = checkCaplinSnapshotSegment(t.Context(), "beacon", segment, false, func(uint64, []byte) error {
+		t.Error("invalid word reached the payload check")
+		return nil
+	})
+	require.ErrorContains(t, err, "word 0 has an invalid length")
 }
 
 func TestCheckCaplinSnapshotSegmentStopsOnCancellation(t *testing.T) {

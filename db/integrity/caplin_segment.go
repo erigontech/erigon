@@ -186,7 +186,13 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 			}
 			break
 		}
-		nextOffset, _ := getter.Skip()
+		nextOffset, wordLen := getter.Skip()
+		if wordLen < 0 {
+			if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d has an invalid length", name, segment.FileName(), ordinal)); err != nil {
+				return err
+			}
+			break
+		}
 		if nextOffset > getterSize {
 			if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d ends at offset %d beyond data size %d", name, segment.FileName(), ordinal, nextOffset, getterSize)); err != nil {
 				return err
@@ -195,7 +201,14 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 		}
 		if checkWords {
 			getter.Reset(wordOffset)
-			word, _ = getter.Next(word[:0])
+			var decodedOffset uint64
+			word, decodedOffset = getter.Next(word[:0])
+			if word == nil || decodedOffset != nextOffset {
+				if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d could not be decoded at offset %d", name, segment.FileName(), ordinal, wordOffset)); err != nil {
+					return err
+				}
+				break
+			}
 			if wordErr := onWord(ordinal, word); wordErr != nil {
 				if err := record(&segmentErr, wordErr); err != nil {
 					return err

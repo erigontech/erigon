@@ -96,7 +96,7 @@ func WriteBlockForSnapshot(w io.Writer, block *cltypes.SignedBeaconBlock, reusab
 }
 
 func readMetadataForBlock(r io.Reader, b []byte) (clparams.StateVersion, common.Hash, error) {
-	if _, err := r.Read(b); err != nil {
+	if _, err := io.ReadFull(r, b); err != nil {
 		return 0, common.Hash{}, err
 	}
 	return clparams.StateVersion(b[0]), common.BytesToHash(b[1:]), nil

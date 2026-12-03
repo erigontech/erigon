@@ -47,6 +47,9 @@ type caplinBlockSegmentResult struct {
 }
 
 func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot *common.Hash, failFast bool, logger log.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if snapshots == nil {
 		return fmt.Errorf("beacon snapshot integrity: caplin snapshots are unavailable")
 	}
@@ -77,7 +80,7 @@ func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapsh
 		if firstErr == nil {
 			logger.Warn("[integrity] CaplinBlocks: no beacon block segments found")
 		}
-		return firstErr
+		return errors.Join(firstErr, ctx.Err())
 	}
 	if genesisBlockRoot == nil {
 		logger.Warn("[integrity] CaplinBlocks: genesis block root unavailable, skipping genesis anchor")
@@ -158,7 +161,7 @@ func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapsh
 			expected, hasExpected, fromGenesis = result.lastRoot, true, false
 		}
 	}
-	return firstErr
+	return errors.Join(firstErr, ctx.Err())
 }
 
 func checkCaplinBlockSegment(ctx context.Context, segment *snapshotsync.VisibleSegment, beaconCfg *clparams.BeaconChainConfig, failFast bool) (result caplinBlockSegmentResult) {
