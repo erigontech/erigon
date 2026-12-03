@@ -964,6 +964,7 @@ func TestDeepConcurrent_WhaleParity(t *testing.T) {
 
 	ms := NewMockState(t)
 	seq := NewHexPatriciaHashed(length.Addr, ms, commitment.DefaultTrieConfig())
+	seq.branchEncoder.maxDeferredUpdates = 10_000 // the fold must also resume after a capacity flush
 	seqRoot := processBatch(t, ms, seq, pk, upds)
 
 	conRoot, err := concurrentAccountRoot(ms, addr, accHash, accNib, accUpd, groups, true)
