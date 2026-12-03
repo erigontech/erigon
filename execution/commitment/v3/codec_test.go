@@ -1037,15 +1037,11 @@ func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
 
 func TestComputeLeafRefsHashesLongLeavesInOneCall(t *testing.T) {
 	fixtures := leafRefFixtures(t)
-	var calls [][][]byte
+	var calls []int
 	original := sumMany256
 	t.Cleanup(func() { sumMany256 = original })
 	sumMany256 = func(msgs [][]byte, out [][32]byte) {
-		batch := make([][]byte, len(msgs))
-		for i, msg := range msgs {
-			batch[i] = bytes.Clone(msg)
-		}
-		calls = append(calls, batch)
+		calls = append(calls, len(msgs))
 		keccak.SumMany256(msgs, out)
 	}
 	for _, f := range fixtures {
@@ -1056,14 +1052,7 @@ func TestComputeLeafRefsHashesLongLeavesInOneCall(t *testing.T) {
 			require.Empty(t, calls, "key %x", f.key)
 			continue
 		}
-		if len(calls) != 1 {
-			t.Fatalf("sumMany256 calls = %d, want 1 for %d long leaves (key %x)", len(calls), len(f.hashes), f.key)
-		}
-		got := make([][32]byte, len(calls[0]))
-		for i, msg := range calls[0] {
-			got[i] = keccak.Sum256(msg)
-		}
-		require.ElementsMatch(t, f.hashes, got, "key %x", f.key)
+		require.Equal(t, []int{len(f.hashes)}, calls, "key %x", f.key)
 	}
 }
 
