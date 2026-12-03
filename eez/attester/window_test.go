@@ -166,8 +166,12 @@ func (w *window) anchor(t *testing.T) (common.Hash, common.Hash) {
 
 func (w *window) vkey() common.Hash { return w.vkeyWord }
 
-// l1Number is the number of the L1 block a window's L1 starts at.
-const l1Number = 100
+// l1Number and l1Time are the number and timestamp of the L1 block a
+// window's L1 starts at: ahead of the clock, it is never a stale head.
+const (
+	l1Number = 100
+	l1Time   = 4_000_000_000
+)
 
 // l1 is an L1 whose head, the parent w's batch was posted on, holds the
 // rollup settled at root and a manager requiring one of keys.
@@ -177,7 +181,7 @@ func (w *window) l1(t *testing.T, root common.Hash, keys map[common.Address]l1.K
 	if at == (common.Hash{}) {
 		at = common.Hash{0x11}
 	}
-	c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: at}, Calls: w.settledAt(root, keys)})
+	c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: at, Time: l1Time}, Calls: w.settledAt(root, keys)})
 	require.NoError(t, err)
 	return c
 }
@@ -188,7 +192,6 @@ func (w *window) settledAt(root common.Hash, keys map[common.Address]l1.Key) []r
 	registry, manager := common.HexToAddress("0x01"), common.Address{0x2}
 	calls := []recording.CallResult{
 		{Call: l1.Call{To: registry, Data: protocol.EncodeRollups(w.oracle.RollupID)}, Return: append(append(word(manager[:]), root[:]...), make([]byte, 32)...)},
-		{Call: l1.Call{To: manager, Data: protocol.EncodeThreshold()}, Return: word([]byte{1})},
 	}
 	for ps, k := range keys {
 		calls = append(calls,

@@ -38,7 +38,13 @@ const (
 	// this L1 node to reach the block the composer already sees.
 	provenanceWait = 3 * time.Second
 	provenancePoll = 200 * time.Millisecond
+	// staleHead is the age of an L1 head past which the node is taken to be
+	// off the chain's tip.
+	staleHead = 2 * time.Minute
 )
+
+// errUnsettled reports a window's parent that L1 settled the rollup not at.
+var errUnsettled = errors.New("not the settled block")
 
 // provenance checks what no witness shows: the block L1 settled the rollup
 // at, and what the rollup's manager registers.
@@ -56,36 +62,52 @@ type provenance struct {
 func (p *provenance) check(ctx context.Context, s *settlement, sg *signer) error {
 	ctx, cancel := context.WithTimeout(ctx, provenanceWait)
 	defer cancel()
-	var last error
+	var (
+		last error
+		// unsettled is the head whose root is known to be another: only a
+		// new one is worth reading.
+		unsettled common.Hash
+	)
 	for {
-		behind, err := p.read(ctx, s, sg)
-		if err == nil || !behind {
-			if ctx.Err() != nil && last != nil {
-				// The deadline cut this read off: the last whole one answers.
-				return last
+		at, old := s.parent, false
+		if !s.live {
+			head, err := p.l1.Head(ctx)
+			if err != nil {
+				return cut(ctx, last, refuse(codes.Unavailable, "L1 head: %w", err))
 			}
-			return err
+			at, old = head.Hash, time.Since(time.Unix(int64(head.Time), 0)) > staleHead
 		}
-		last = err
-		select {
-		case <-ctx.Done():
+		if at != unsettled {
+			behind, err := p.read(ctx, s, sg, at)
+			switch {
+			case err == nil:
+				return nil
+			case !behind:
+				return cut(ctx, last, err)
+			case errors.Is(err, errUnsettled) && old:
+				return refuse(codes.Unavailable, "L1 head is over %v old: %w", staleHead, err)
+			case errors.Is(err, errUnsettled):
+				unsettled = at
+			}
+			last = err
+		}
+		if common.Sleep(ctx, provenancePoll) != nil {
 			return last
-		case <-time.After(provenancePoll):
 		}
 	}
 }
 
-// read checks s once; behind reports a failure this L1 node may clear by
-// catching up with the composer's.
-func (p *provenance) read(ctx context.Context, s *settlement, sg *signer) (behind bool, err error) {
-	at := s.parent
-	if !s.live {
-		head, err := p.l1.Head(ctx)
-		if err != nil {
-			return false, refuse(codes.Unavailable, "L1 head: %w", err)
-		}
-		at = head.Hash
+// cut returns err, or last when ctx's end cut the read err comes from.
+func cut(ctx context.Context, last, err error) error {
+	if ctx.Err() != nil && last != nil {
+		return last
 	}
+	return err
+}
+
+// read checks s after L1 block at; behind reports a failure that this L1
+// node may clear by catching up with the composer's.
+func (p *provenance) read(ctx context.Context, s *settlement, sg *signer, at common.Hash) (behind bool, err error) {
 	record, err := l1.ReadRecord(ctx, p.l1, p.registry, s.profile.rollupID, at)
 	if err != nil {
 		return p.unread(at, err)
@@ -94,7 +116,7 @@ func (p *provenance) read(ctx context.Context, s *settlement, sg *signer) (behin
 		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w: rollup %d", at, l1.ErrNoManager, s.profile.rollupID)
 	}
 	if record.Root != s.pre {
-		return !s.live, refuse(codes.FailedPrecondition, "parent %x is not the settled block %x at L1 block %x", s.pre, record.Root, at)
+		return !s.live, refuse(codes.FailedPrecondition, "parent %x is %w, %x at L1 block %x", s.pre, errUnsettled, record.Root, at)
 	}
 	if sg == nil {
 		return false, nil
@@ -118,7 +140,9 @@ func (p *provenance) read(ctx context.Context, s *settlement, sg *signer) (behin
 func (p *provenance) unread(at common.Hash, err error) (behind bool, _ error) {
 	switch {
 	case errors.Is(err, l1.ErrNotCanonical):
-		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
+		// Replaced, or imported but not yet the head. A replaced target is
+		// ABORTED (control-RPC SPEC, Parent authorization by profile).
+		return true, refuse(codes.Aborted, "L1 block %x: %w", at, err)
 	case errors.Is(err, l1.ErrNotFound):
 		return true, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
 	case errors.Is(err, l1.ErrNotRollups), errors.Is(err, l1.ErrNotManager), errors.Is(err, l1.ErrReverted):

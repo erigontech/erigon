@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"maps"
 	"testing"
 	"testing/synctest"
@@ -77,7 +78,7 @@ func TestProvenance(t *testing.T) {
 			later: func(t *testing.T, w *window, c *recording.MemoryChain, pre common.Hash, keys map[common.Address]l1.Key) {
 				head, err := c.Head(t.Context())
 				require.NoError(t, err)
-				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number + 1, Hash: common.Hash{0x12}, ParentHash: head.Hash}, Calls: w.settledAt(pre, keys)}))
+				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number + 1, Hash: common.Hash{0x12}, ParentHash: head.Hash, Time: l1Time}, Calls: w.settledAt(pre, keys)}))
 			},
 		},
 		"live, on an L1 parent not seen": {
@@ -100,12 +101,51 @@ func TestProvenance(t *testing.T) {
 			},
 		},
 		"live, on an L1 parent reorged out": {
-			window: live, code: codes.FailedPrecondition, want: "canonical",
+			window: live, code: codes.Aborted, want: "canonical", waited: provenanceWait,
 			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
 				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
 				require.NoError(t, err)
 				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
 				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x13}, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+				return c
+			},
+		},
+		"live, its L1 parent the head again while the attester waits": {
+			window: live, waited: time.Second,
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
+				require.NoError(t, err)
+				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x13}, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+				return c
+			},
+			later: func(t *testing.T, w *window, c *recording.MemoryChain, pre common.Hash, keys map[common.Address]l1.Key) {
+				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+			},
+		},
+		"timeless on an unsettled block, the head old": {
+			window: timeless, code: codes.Unavailable, want: "old",
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x11}}, Calls: w.settledAt(other, keys)})
+				require.NoError(t, err)
+				return c
+			},
+		},
+		"timeless on the settled block, the head old": {
+			window: timeless,
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x11}}, Calls: w.settledAt(pre, keys)})
+				require.NoError(t, err)
+				return c
+			},
+		},
+		"a manager answer that does not decode": {
+			window: live, code: codes.FailedPrecondition, want: "not a rollup manager's answer",
+			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+				calls := w.settledAt(pre, keys)
+				calls[1].Return = []byte{1}
+				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash}, Calls: calls})
+				require.NoError(t, err)
 				return c
 			},
 		},
@@ -160,4 +200,58 @@ func TestProvenance(t *testing.T) {
 			})
 		})
 	}
+}
+
+// replacing is an L1 whose first head is replaced before it is read.
+type replacing struct {
+	*recording.MemoryChain
+	replace func()
+}
+
+func (r *replacing) Head(ctx context.Context) (*l1.Header, error) {
+	head, err := r.MemoryChain.Head(ctx)
+	if r.replace != nil {
+		r.replace()
+		r.replace = nil
+	}
+	return head, err
+}
+
+// counting counts the state reads of an L1.
+type counting struct {
+	*recording.MemoryChain
+	calls int
+}
+
+func (c *counting) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byte, error) {
+	c.calls++
+	return c.MemoryChain.CallAt(ctx, call, at)
+}
+
+// TestProvenanceHead: a timeless batch is checked after the head that
+// replaced the one first seen, and a head known not to hold its parent is
+// not read again.
+func TestProvenanceHead(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-anchor-402")
+	r := newRequest(t, w)
+	s, _, err := r.settle()
+	require.NoError(t, err)
+	registry := common.HexToAddress("0x01")
+	block := func(number uint64, hash, parent, root common.Hash) *recording.Block {
+		return &recording.Block{Header: l1.Header{Number: number, Hash: hash, ParentHash: parent, Time: l1Time}, Calls: w.settledAt(root, nil)}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		c, err := recording.NewMemoryChain(7331, block(l1Number-1, common.Hash{0x10}, common.Hash{}, r.pre))
+		require.NoError(t, err)
+		require.NoError(t, c.Append(block(l1Number, common.Hash{0x11}, common.Hash{0x10}, r.pre)))
+		p := &provenance{registry: registry, l1: &replacing{MemoryChain: c, replace: func() {
+			require.NoError(t, c.Reorg(l1Number-1, block(l1Number, common.Hash{0x12}, common.Hash{0x10}, r.pre)))
+		}}}
+		require.NoError(t, p.check(t.Context(), s, nil))
+
+		n := &counting{MemoryChain: w.l1(t, common.Hash{0xee}, nil)}
+		p = &provenance{registry: registry, l1: n}
+		require.ErrorIs(t, p.check(t.Context(), s, nil), errUnsettled)
+		require.Equal(t, 1, n.calls)
+	})
 }
