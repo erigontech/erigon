@@ -2329,221 +2329,67 @@ func TestDomain_PruneAfterAggregation(t *testing.T) {
 //     from the injected key position rather than scanning from First.
 //  2. Early-exit: when prg.TxTo >= txTo && Done, prune returns Done with no work.
 //  3. Rotation reset: after Done a new call with larger txTo starts from First.
-func TestDomain_PruneProgress(t *testing.T) {
+func TestDomain_PruneDropsWholeSteps(t *testing.T) {
 	t.Parallel()
 
-	const (
-		stepSize = uint64(1000)
-		keyCount = 200 // enough keys to make the midpoint test meaningful
-	)
-	ctx := t.Context()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
-	d.HistoryLargeValues = false
+	const stepSize, keyCount = uint64(16), 40
+	for _, largeValues := range []bool{false, true} {
+		t.Run(fmt.Sprintf("largeValues=%t", largeValues), func(t *testing.T) {
+			t.Parallel()
+			cfg := statecfg.Schema.AccountsDomain
+			if largeValues {
+				cfg = statecfg.Schema.CodeDomain
+			}
+			db, d := testDbAndDomainOfStep(t, cfg, stepSize)
+			rwTx := mdbxtest.BeginRw(t, db)
+			dt := d.beginForTests()
+			defer dt.Close()
 
-	rwTx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer rwTx.Rollback()
+			key := func(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
+			w := dt.NewWriter(db)
+			defer w.Close()
+			for step := range uint64(4) {
+				for i := range keyCount {
+					require.NoError(t, w.PutWithPrev(key(i), []byte{byte(step)}, step*stepSize, nil))
+				}
+			}
+			require.NoError(t, w.Flush(t.Context(), rwTx))
+			requireRows := func(want int) {
+				t.Helper()
+				n, err := rwTx.Count(d.ValuesTable)
+				require.NoError(t, err)
+				require.EqualValues(t, want, n)
+			}
+			requireRows(4 * keyCount)
 
-	domainRoTx := d.beginForTests()
-	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter(db)
-	defer writer.Close()
+			logEvery := time.NewTicker(time.Hour)
+			defer logEvery.Stop()
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			stat, err := dt.prune(canceled, rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
+			require.NoError(t, err)
+			require.Equal(t, prune.InProgress, stat.Progress)
+			requireRows(4 * keyCount)
 
-	// Write keyCount keys at txNum=1 (step 0).
-	// No segment files are built, so history CanPrune returns false and
-	// history.Prune is a no-op, letting us test domain values prune in isolation.
-	var k, v [8]byte
-	for keyNum := range uint64(keyCount) {
-		binary.BigEndian.PutUint64(k[:], keyNum)
-		binary.BigEndian.PutUint64(v[:], keyNum) // distinct value per key
-		err = writer.PutWithPrev(k[:], v[:], 1, nil)
-		require.NoError(t, err)
+			stat, err = dt.prune(t.Context(), rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
+			require.NoError(t, err)
+			require.Equal(t, prune.Done, stat.Progress)
+			require.EqualValues(t, 2*keyCount, stat.Values)
+			require.Equal(t, [2]kv.Step{0, 1}, [2]kv.Step{stat.MinStep, stat.MaxStep})
+			requireRows(2 * keyCount)
+
+			stat, err = dt.prune(t.Context(), rwTx, 3, 3*stepSize, 4*stepSize, math.MaxUint64, logEvery)
+			require.NoError(t, err)
+			require.EqualValues(t, keyCount, stat.Values)
+			for i := range keyCount {
+				v, step, ok, err := dt.GetLatest(key(i), rwTx)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, kv.Step(2), step)
+				require.Equal(t, []byte{2}, v)
+			}
+		})
 	}
-	err = writer.Flush(ctx, rwTx)
-	require.NoError(t, err)
-
-	logEvery := time.NewTicker(30 * time.Second)
-	defer logEvery.Stop()
-
-	// --- Part 1: cursor injection — resume from midpoint -------------------
-	//
-	// Inject InProgress with LastPrunedValue = key[keyCount/2]. The subsequent
-	// prune call must seek to that key and only delete entries at or after it,
-	// leaving the first half untouched.
-	midKey := make([]byte, 8)
-	binary.BigEndian.PutUint64(midKey, keyCount/2)
-	injected := &prune.Stat{
-		ValueProgress:   prune.InProgress,
-		KeyProgress:     prune.Done,
-		LastPrunedValue: midKey,
-		TxFrom:          0,
-		TxTo:            stepSize,
-	}
-	err = SavePruneValProgress(rwTx, d.ValuesTable, injected)
-	require.NoError(t, err)
-
-	stat, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat.Progress, "prune must complete the rotation from midpoint")
-	// Keys 0..keyCount/2-1 were skipped (before cursor); only keyCount/2..keyCount-1 deleted.
-	require.LessOrEqual(t, stat.Values+stat.Dups, uint64(keyCount/2),
-		"only entries at/after the cursor position should be deleted")
-
-	prg, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg.ValueProgress)
-	require.Nil(t, prg.LastPrunedValue, "cursor must be nil after a completed rotation")
-
-	// Verify the first half of keys still exists (before the cursor, not pruned).
-	remaining := countDupSortKeys(t, rwTx, d.ValuesTable)
-	require.Equal(t, int(keyCount/2), remaining,
-		"keys 0..keyCount/2-1 skipped by rolling cursor must remain")
-
-	// --- Part 2: early-exit ------------------------------------------------
-	//
-	// prg.TxTo == txTo && Done → prune must return Done immediately (no work).
-	stat2, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat2.Progress)
-	require.Zero(t, stat2.Values+stat2.Dups, "early-exit must do no deletions")
-	require.Equal(t, int(keyCount/2), countDupSortKeys(t, rwTx, d.ValuesTable),
-		"early-exit must not change table contents")
-
-	// --- Part 3: new rotation when txTo advances ---------------------------
-	//
-	// Previous rotation completed with TxTo=stepSize. A call with TxTo=stepSize+1
-	// triggers a new rotation starting from First, cleaning the remaining keys.
-	stat3, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize+1, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat3.Progress)
-	require.EqualValues(t, keyCount/2, stat3.Values+stat3.Dups,
-		"new rotation must clean the first half skipped in rotation 1")
-	require.Zero(t, countDupSortKeys(t, rwTx, d.ValuesTable), "all step-0 entries must be gone")
-
-	prg3, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg3.ValueProgress)
-}
-
-// countDupSortKeys counts unique keys in a DupSort table.
-func countDupSortKeys(t testing.TB, tx kv.Tx, tbl string) int {
-	t.Helper()
-	cur, err := tx.CursorDupSort(tbl)
-	require.NoError(t, err)
-	defer cur.Close()
-	n := 0
-	for k, _, err := cur.First(); k != nil; k, _, err = cur.NextNoDup() {
-		require.NoError(t, err)
-		n++
-	}
-	return n
-}
-
-// TestDomain_PruneRollingCursorProgress verifies the three properties of the
-// rolling-cursor optimisation added to domain.prune:
-//
-//  1. Early-exit: prg.TxTo >= txTo && Done → return immediately, no work.
-//  2. Rotation reset: Done → next call with higher txTo resets cursor to First.
-//  3. Cursor preservation: InProgress cursor survives a txTo advance — the
-//     subsequent call continues from LastPrunedValue, not from First.
-func TestDomain_PruneRollingCursorProgress(t *testing.T) {
-	t.Parallel()
-
-	const (
-		stepSize = uint64(16)
-		keyCount = 40
-	)
-	ctx := t.Context()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
-	d.HistoryLargeValues = false
-
-	rwTx := mdbxtest.BeginRw(t, db)
-
-	domRoTx := d.beginForTests()
-	defer domRoTx.Close()
-
-	writeStep := func(step kv.Step) {
-		t.Helper()
-		w := domRoTx.NewWriter(db)
-		defer w.Close()
-		txNum := uint64(step)*stepSize + 1 // first txNum of the step
-		var k, v [8]byte
-		for keyNum := range uint64(keyCount) {
-			binary.BigEndian.PutUint64(k[:], keyNum)
-			binary.BigEndian.PutUint64(v[:], txNum+keyNum)
-			require.NoError(t, w.PutWithPrev(k[:], v[:], txNum, nil))
-		}
-		require.NoError(t, w.Flush(ctx, rwTx))
-	}
-	logEvery := time.NewTicker(30 * time.Second)
-	defer logEvery.Stop()
-
-	// ── Property 1: full prune of step 0 + early-exit ─────────────────────
-	// Write only step 0 so each key has a single dup (^0 || v0, txNum=0).
-	// TableScanningPrune uses NextNoDup which returns only the first dup per
-	// key; writing step 1 first would place its dup ahead, hiding step 0.
-	writeStep(0)
-	stat0, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat0.Progress)
-	require.NotZero(t, stat0.Values+stat0.Dups, "step-0 entries must have been deleted")
-	require.Zero(t, countDupSortKeys(t, rwTx, d.ValuesTable), "table must be empty after step-0 prune")
-
-	prg, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg.ValueProgress)
-	require.EqualValues(t, stepSize, prg.TxTo)
-
-	// Same txTo again → early-exit, no work.
-	statEarly, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, statEarly.Progress)
-	require.Zero(t, statEarly.Values+statEarly.Dups, "early-exit must delete nothing")
-
-	// ── Property 2: rotation reset when txTo advances ──────────────────────
-	// Previous state is Done with TxTo=stepSize. Write step 1 (one dup per
-	// key: ^1 || v1, txNum=16), then call with TxTo=2*stepSize.
-	// The code resets cursor to First (new rotation) and deletes step-1 entries.
-	writeStep(1)
-	stat1, err := domRoTx.prune(ctx, rwTx, 1, stepSize, stepSize*2, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat1.Progress)
-	require.NotZero(t, stat1.Values+stat1.Dups, "step-1 entries must be deleted in new rotation")
-	require.Zero(t, countDupSortKeys(t, rwTx, d.ValuesTable), "table must be empty after both rotations")
-
-	prg1, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg1.ValueProgress)
-	require.Nil(t, prg1.LastPrunedValue, "cursor reset after rotation completion")
-
-	// ── Property 3: cursor preservation when txTo advances mid-rotation ────
-	// Inject an InProgress state at key[keyCount/2] with TxTo=X, then call
-	// prune with a larger TxTo=Y. The cursor must continue from key[keyCount/2]
-	// rather than resetting to First.
-	writeStep(2)
-
-	midKey := make([]byte, 8)
-	binary.BigEndian.PutUint64(midKey, keyCount/2)
-	txFrom2, txTo2 := stepSize*2, stepSize*3
-	injected := &prune.Stat{
-		ValueProgress:   prune.InProgress,
-		KeyProgress:     prune.Done,
-		LastPrunedValue: midKey,
-		TxFrom:          txFrom2,
-		TxTo:            txTo2,
-	}
-	require.NoError(t, SavePruneValProgress(rwTx, d.ValuesTable, injected))
-
-	// Call with the same txTo2 (InProgress, not Done → no reset).
-	stat2, err := domRoTx.prune(ctx, rwTx, 2, txFrom2, txTo2, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat2.Progress)
-	// Only keys >= keyCount/2 were visited → at most keyCount/2 deletions.
-	require.LessOrEqual(t, stat2.Values+stat2.Dups, uint64(keyCount/2),
-		"cursor started at midKey so only the second half of keys could be deleted")
-	// First half still in table (cursor skipped them).
-	require.Equal(t, int(keyCount/2), countDupSortKeys(t, rwTx, d.ValuesTable),
-		"first half of step-2 keys must remain (before cursor position)")
 }
 
 func TestDomain_Unwind(t *testing.T) {

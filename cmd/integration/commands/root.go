@@ -148,7 +148,7 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 		return nil, err
 	}
 	if applyMigrations && opts.GetLabel() == dbcfg.ChainDB {
-		if err := migrations.NewMigrator(dbcfg.ChainDB).StampVersion(db, ""); err != nil {
+		if err := migrations.NewMigrator(dbcfg.ChainDB).StampVersion(db, datadir.New(datadirCli), "", logger); err != nil {
 			db.Close()
 			return nil, err
 		}

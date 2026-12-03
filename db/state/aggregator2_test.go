@@ -17,6 +17,8 @@
 package state
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 )
@@ -218,6 +221,25 @@ func TestCheckExecResetDoneRecognizesLegacyMarker(t *testing.T) {
 	require.NoDirExists(t, backupRoot)
 }
 
+func TestCheckChaindataTrieRefusesOlderSchema(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MustOpen()
+	t.Cleanup(db.Close)
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, db.Update(t.Context(), rawdb.WriteDBSchemaVersion))
+	require.NoError(t, CheckChaindataTrie(t.Context(), db, dirs))
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		version, err := tx.GetOne(kv.DatabaseInfo, kv.DBSchemaVersionKey)
+		if err != nil {
+			return err
+		}
+		older := bytes.Clone(version)
+		binary.BigEndian.PutUint32(older[4:], kv.DBSchemaVersion.Minor-1)
+		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, older)
+	}))
+	require.ErrorContains(t, CheckChaindataTrie(t.Context(), db, dirs), "start Erigon once to upgrade it")
+}
+
 func TestCheckChaindataTrie(t *testing.T) {
 	const (
 		selectLegacy = "select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"
@@ -284,7 +306,7 @@ func TestCheckChaindataTrie(t *testing.T) {
 			t.Cleanup(db.Close)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, key := range tc.keys {
-					if err := tx.Put(kv.TblCommitmentVals, key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1}); err != nil {
+					if err := tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1}); err != nil {
 						return err
 					}
 				}

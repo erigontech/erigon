@@ -17,6 +17,7 @@
 package migrations
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -364,5 +365,50 @@ func TestVerifyVersionRefusesNewerDB(t *testing.T) {
 		require.ErrorContains(t, err, fmt.Sprintf("DB schema %d.%d", newer[0], newer[1]))
 		require.ErrorContains(t, err, fmt.Sprintf("supports %d.%d", cur.Major, cur.Minor))
 		require.ErrorContains(t, err, "remove /data/chaindata")
+	}
+}
+
+func TestStampVersionMovesDomainValsStepToFront(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	step := func(s uint64) []byte { return binary.BigEndian.AppendUint64(nil, ^s) }
+	row := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, r := range []struct {
+			table string
+			k, v  []byte
+		}{
+			{kv.TblAccountVals, []byte("addr-1"), row(step(1), []byte("old"))},
+			{kv.TblAccountVals, []byte("addr-1"), row(step(2), []byte("new"))},
+			{kv.TblAccountVals, []byte("addr-2"), step(2)}, // deleted account
+			{kv.TblCodeVals, row([]byte("addr-1"), step(2)), []byte("code")},
+			{kv.TblCodeVals, row([]byte("addr-2"), step(1)), []byte{}},
+		} {
+			if err := tx.Put(r.table, r.k, r.v); err != nil {
+				return err
+			}
+		}
+		v := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 7), 1)
+		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, binary.BigEndian.AppendUint32(v, 0))
+	}))
+
+	dirs := datadir.New(t.TempDir())
+	for range 2 { // every open stamps the version, the upgrade must run once
+		require.NoError(t, NewMigrator(dbcfg.ChainDB).StampVersion(db, dirs, "", log.New()))
+		got := map[string][]string{}
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			for _, table := range []string{kv.TblAccountVals, kv.TblCodeVals} {
+				if err := tx.ForEach(table, nil, func(k, v []byte) error {
+					got[table] = append(got[table], fmt.Sprintf("%d %s=%s", ^binary.BigEndian.Uint64(k), k[8:], v))
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		require.Equal(t, map[string][]string{
+			kv.TblAccountVals: {"2 addr-1=new", "2 addr-2=", "1 addr-1=old"},
+			kv.TblCodeVals:    {"2 addr-1=code", "1 addr-2="},
+		}, got)
 	}
 }

@@ -30,7 +30,8 @@ import (
 // 6.0 - BlockTransaction table now has system-txs before and after block (records are absent if block has no system-tx, but sequence increasing)
 // 6.1 - Canonical/NonCanonical/BadBlock transitions now stored in same table: kv.EthTx. Add kv.BadBlockNumber table
 // 7.1 - standalone InvertedIndex values tables store chunks of txNums per dup
-var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 1, Patch: 0}
+// 7.2 - domain values tables are keyed by ^step + key
+var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 2, Patch: 0}
 
 const ChangeSets3 = "ChangeSets3"
 

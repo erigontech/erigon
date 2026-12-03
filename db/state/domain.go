@@ -32,7 +32,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	mdbx2 "github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/mvcc"
 	"github.com/erigontech/erigon/execution/commitment/v2/branch"
@@ -447,18 +447,7 @@ func (d *Domain) maxStepInDBNoHistory(tx kv.Tx) (lstInDb kv.Step) {
 	if len(firstKey) == 0 {
 		return 0
 	}
-	if d.LargeValues {
-		stepBytes := firstKey[len(firstKey)-8:]
-		return kv.Step(^binary.BigEndian.Uint64(stepBytes))
-	}
-	firstVal, err := tx.GetOne(d.ValuesTable, firstKey)
-	if err != nil {
-		d.logger.Warn("[agg] Domain.maxStepInDBNoHistory", "firstKey", firstKey, "err", err)
-		return 0
-	}
-
-	stepBytes := firstVal[:8]
-	return kv.Step(^binary.BigEndian.Uint64(stepBytes))
+	return valsKeyStep(firstKey)
 }
 
 func (d *Domain) minStepInDB(tx kv.Tx) (lstInDb uint64) {
@@ -641,10 +630,8 @@ type DomainBufferedWriter struct {
 	valsTable string
 	largeVals bool
 
-	stepBytes [8]byte // current inverted step representation
-	aux       []byte  // auxilary buffer for key1 + key2
-	aux2      []byte  // auxilary buffer for step + val
-	diff      *kv.DomainDiff
+	aux  []byte // auxilary buffer for step + val and step + key
+	diff *kv.DomainDiff
 
 	h *historyBufferedWriter
 }
@@ -682,29 +669,29 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return nil
 	}
 
-	if w.largeVals {
-		if err := w.values.Load(tx, w.valsTable, loadFunc, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true}); err != nil {
-			return err
-		}
-		w.Close()
-		return nil
-	}
-
-	valuesCursor, err := tx.RwCursorDupSort(w.valsTable)
+	valuesCursor, err := tx.RwCursor(w.valsTable)
 	if err != nil {
 		return err
 	}
 	defer valuesCursor.Close()
-	if err := w.values.Load(tx, w.valsTable, func(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
-		foundVal, err := valuesCursor.SeekBothRange(k, v[:8])
-		if err != nil {
-			return err
+	put := valuesCursor.Put
+	if !w.largeVals {
+		dup := valuesCursor.(kv.RwCursorDupSort)
+		put = func(k, v []byte) error { // plain Put adds a duplicate instead of replacing the value
+			found, _, err := dup.SeekExact(k)
+			if err != nil {
+				return err
+			}
+			if found == nil {
+				return dup.Put(k, v)
+			}
+			return dup.PutCurrent(k, v)
 		}
-		if len(foundVal) == 0 || !bytes.Equal(foundVal[:8], v[:8]) {
-			return valuesCursor.Put(k, v)
-		}
-		return valuesCursor.PutCurrent(k, v) // DeleteCurrent+Put
-	}, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true}); err != nil {
+	}
+	if err := w.values.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+		w.aux = append(append(w.aux[:0], v[:8]...), k...)
+		return put(w.aux, v[8:])
+	}, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}
 	w.Close()
@@ -723,42 +710,41 @@ func (w *DomainBufferedWriter) addValue(k, value []byte, step kv.Step) error {
 	if w.discard {
 		return nil
 	}
-	binary.BigEndian.PutUint64(w.stepBytes[:], ^uint64(step))
+	w.aux = append(binary.BigEndian.AppendUint64(w.aux[:0], ^uint64(step)), value...)
+	return w.valsCollector().Collect(k, w.aux)
+}
 
-	if w.largeVals {
-		kl := len(k)
-		w.aux = append(append(w.aux[:0], k...), w.stepBytes[:]...)
-		fullkey := w.aux[:kl+8]
-		if asserts {
-			seeStep := kv.Step(^binary.BigEndian.Uint64(w.stepBytes[:]))
-			if step != seeStep {
-				panic(fmt.Sprintf("assert: %d != %d", step, ^binary.BigEndian.Uint64(w.stepBytes[:])))
-			}
+// valsKey is the key of a domain values table: ^step + key. One step is one
+// contiguous key range and the newest step comes first, so a flush touches only
+// the pages of its own step and prune drops the tail of the table.
+func valsKey(buf, key []byte, step kv.Step) []byte {
+	return append(binary.BigEndian.AppendUint64(buf[:0], ^uint64(step)), key...)
+}
+
+func valsKeyStep(k []byte) kv.Step { return kv.Step(^binary.BigEndian.Uint64(k)) }
+
+// seekVals finds the newest row of key with a step in [minStep, maxStep].
+func seekVals(c kv.Cursor, buf, key []byte, minStep, maxStep kv.Step) (v []byte, step kv.Step, found bool, err error) {
+	for step = maxStep; ; {
+		k, v, err := c.Seek(valsKey(buf, key, step))
+		if err != nil {
+			return nil, 0, false, err
 		}
-
-		if err := w.valsCollector().Collect(fullkey, value); err != nil {
-			return err
+		if k == nil || valsKeyStep(k) < minStep {
+			return nil, 0, false, nil
 		}
-		return nil
-	}
-
-	w.aux2 = append(append(w.aux2[:0], w.stepBytes[:]...), value...)
-
-	if asserts {
-		seeStep := kv.Step(^binary.BigEndian.Uint64(w.stepBytes[:]))
-		if step != seeStep {
-			panic(fmt.Sprintf("assert: %d != %d", step, ^binary.BigEndian.Uint64(w.stepBytes[:])))
+		if rowStep := valsKeyStep(k); rowStep < step {
+			step = rowStep // nothing in the requested step: look up the key in this older one
+			continue
 		}
+		if bytes.Equal(k[8:], key) {
+			return v, step, true, nil
+		}
+		if step <= minStep {
+			return nil, 0, false, nil
+		}
+		step--
 	}
-
-	//defer func() {
-	//	fmt.Printf("addValue     [%p;tx=%d] '%x' -> '%x'\n", w, w.h.ii.txNum, fullkey, value)
-	//}()
-
-	if err := w.valsCollector().Collect(k, w.aux2); err != nil {
-		return err
-	}
-	return nil
 }
 
 // DomainRoTx allows accesing the same domain from multiple go-routines
@@ -779,8 +765,10 @@ type DomainRoTx struct {
 
 	lookupFullKey []byte // scratch buffer for lookupByShortenedKey
 
-	valsC      kv.Cursor
-	valCViewID uint64 // to make sure that valsC reading from the same view with given kv.Tx
+	valsC       kv.Cursor
+	valsMaxStep kv.Step // newest step in DB; known only for a read-only tx, where it can't change
+	valsKeyBuf  []byte
+	valCViewID  uint64 // to make sure that valsC reading from the same view with given kv.Tx
 }
 
 func domainReadMetric(name kv.Domain, level int) metrics.Summary {
@@ -938,11 +926,7 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 	var lastK, lastV []byte
 	var hasLast bool
 	write := func(k, v []byte) error {
-		if d.LargeValues {
-			k = k[:len(k)-8]
-		} else {
-			v = v[8:]
-		}
+		v = v[8:] // step
 		if _, err := comp.Write(k); err != nil {
 			return fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k, err)
 		}
@@ -1014,50 +998,23 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 	// Compress files only in `merge` which ok to be slow.
 	comp := seg.NewWriter(coll.valuesComp, seg.CompressNone)
 
-	stepVal := ^uint64(step)
-
-	if d.LargeValues {
-		valsCursor, err := roTx.Cursor(d.ValuesTable)
+	valsCursor, err := roTx.Cursor(d.ValuesTable)
+	if err != nil {
+		return Collation{}, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
+	}
+	defer valsCursor.Close()
+	for k, v, err := valsCursor.Seek(valsKey(nil, nil, step)); k != nil; k, v, err = valsCursor.Next() {
 		if err != nil {
-			return Collation{}, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
+			return coll, err
 		}
-		defer valsCursor.Close()
-		for k, v, err := valsCursor.First(); k != nil; k, v, err = valsCursor.Next() {
-			if err != nil {
-				return coll, err
-			}
-			if binary.BigEndian.Uint64(k[len(k)-8:]) != stepVal {
-				continue
-			}
-			bareKey := k[:len(k)-8]
-			if _, err = comp.Write(bareKey); err != nil {
-				return coll, fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, bareKey, err)
-			}
-			if _, err = comp.Write(v); err != nil {
-				return coll, fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, bareKey, v, err)
-			}
+		if valsKeyStep(k) != step {
+			break
 		}
-	} else {
-		valsCursor, err := roTx.CursorDupSort(d.ValuesTable)
-		if err != nil {
-			return Collation{}, fmt.Errorf("create %s values cursorDupsort: %w", d.FilenameBase, err)
+		if _, err = comp.Write(k[8:]); err != nil {
+			return coll, fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k[8:], err)
 		}
-		defer valsCursor.Close()
-		for k, v, err := valsCursor.First(); k != nil; {
-			if err != nil {
-				return coll, err
-			}
-			if binary.BigEndian.Uint64(v[:8]) != stepVal {
-				k, v, err = valsCursor.Next()
-				continue
-			}
-			if _, err = comp.Write(k); err != nil {
-				return coll, fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k, err)
-			}
-			if _, err = comp.Write(v[8:]); err != nil {
-				return coll, fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k, v[8:], err)
-			}
-			k, v, err = valsCursor.NextNoDup()
+		if _, err = comp.Write(v); err != nil {
+			return coll, fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k[8:], v, err)
 		}
 	}
 
@@ -1509,7 +1466,7 @@ func (dt *DomainRoTx) unwind(
 	expandBranch func([]byte, branch.BranchData, uint64, uint64) (branch.BranchData, error),
 ) error {
 	d := dt.d
-	step := txNumUnwindTo / dt.stepSize
+	step := kv.Step(txNumUnwindTo / dt.stepSize)
 
 	sf := time.Now()
 	defer mxUnwindTook.ObserveDuration(sf)
@@ -1518,39 +1475,30 @@ func (dt *DomainRoTx) unwind(
 	logEvery := time.NewTicker(time.Second * 30)
 	defer logEvery.Stop()
 
-	valsCursor, err := rwTx.RwCursorDupSort(d.ValuesTable)
+	valsCursor, err := rwTx.RwCursor(d.ValuesTable)
 	if err != nil {
 		return err
 	}
 	defer valsCursor.Close()
-	unwindStepInverted := make([]byte, 8)
-	binary.BigEndian.PutUint64(unwindStepInverted, ^uint64(step))
+	var keyBuf []byte
 
 	for _, diff := range domainDiffs {
 		diffKey := common.ToBytesZeroCopy(diff.Key)
-		diffStepInverted, domainKey := diffKey[len(diffKey)-8:], diffKey[:len(diffKey)-8]
+		diffStep, domainKey := kv.Step(^binary.BigEndian.Uint64(diffKey[len(diffKey)-8:])), diffKey[:len(diffKey)-8]
+		keyBuf = slices.Grow(keyBuf[:0], len(diffKey))
 		var retainedValue []byte
 		var found bool
-		k, v, err := valsCursor.Seek(domainKey)
-		for err == nil && k != nil {
-			var storedStepInverted, value []byte
-			if d.LargeValues {
-				if len(k) != len(domainKey)+8 || !bytes.Equal(k[:len(domainKey)], domainKey) {
-					break
-				}
-				storedStepInverted, value = k[len(domainKey):], v
-			} else {
-				if !bytes.Equal(k, domainKey) {
-					break
-				}
-				storedStepInverted, value = v[:8], v[8:]
+		for maxStep := kv.NoStepBound; ; {
+			value, storedStep, ok, err := seekVals(valsCursor, keyBuf, domainKey, 0, maxStep)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				break
 			}
 			// Earlier restores can leave newer versions absent from this branch's diffs.
-			newerThanUnwind := bytes.Compare(storedStepInverted, unwindStepInverted) < 0
-			writtenAtDiffStep := bytes.Equal(storedStepInverted, diffStepInverted)
-			if !newerThanUnwind && !writtenAtDiffStep {
+			if storedStep <= step && storedStep != diffStep {
 				// A partial prune may leave rows already superseded by snapshot files.
-				storedStep := kv.Step(^binary.BigEndian.Uint64(storedStepInverted))
 				if storedStep.LastTxNum(dt.stepSize) >= dt.files.EndTxNum() {
 					retainedValue, found = value, true
 				}
@@ -1559,13 +1507,13 @@ func (dt *DomainRoTx) unwind(
 			if err := valsCursor.DeleteCurrent(); err != nil {
 				return err
 			}
-			k, v, err = valsCursor.Next()
-		}
-		if err != nil {
-			return err
+			if storedStep == 0 {
+				break
+			}
+			maxStep = storedStep - 1
 		}
 		// Only the partially retained step needs its overwritten value restored.
-		if diff.Value == nil || txNumUnwindTo%dt.stepSize == 0 || !bytes.Equal(diffStepInverted, unwindStepInverted) {
+		if diff.Value == nil || txNumUnwindTo%dt.stepSize == 0 || diffStep != step {
 			continue
 		}
 		// A branch absent from the trie may still have unreachable bytes in storage.
@@ -1592,11 +1540,7 @@ func (dt *DomainRoTx) unwind(
 		if bytes.Equal(retainedValue, diff.Value) {
 			continue
 		}
-		if d.LargeValues {
-			err = rwTx.Put(d.ValuesTable, diffKey, diff.Value)
-		} else {
-			err = valsCursor.Put(domainKey, append(unwindStepInverted, diff.Value...)) //nolint:makezero
-		}
+		err = valsCursor.Put(valsKey(keyBuf, domainKey, step), diff.Value)
 		if err != nil {
 			return err
 		}
@@ -1910,12 +1854,20 @@ func (dt *DomainRoTx) valsCursor(tx kv.Tx) (c kv.Cursor, err error) {
 	if asserts {
 		dt.valCViewID = tx.ViewID()
 	}
-	if dt.d.LargeValues {
-		dt.valsC, err = tx.Cursor(dt.d.ValuesTable)
-		return dt.valsC, err
+	if dt.valsC, err = tx.Cursor(dt.d.ValuesTable); err != nil {
+		return nil, err
 	}
-	dt.valsC, err = tx.CursorDupSort(dt.d.ValuesTable)
-	return dt.valsC, err
+	dt.valsMaxStep = kv.NoStepBound
+	if ro, ok := tx.(*mdbx.MdbxTx); ok && ro.IsRo() {
+		k, _, err := dt.valsC.First()
+		if err != nil {
+			return nil, err
+		}
+		if k != nil {
+			dt.valsMaxStep = valsKeyStep(k)
+		}
+	}
+	return dt.valsC, nil
 }
 
 func (dt *DomainRoTx) getLatestFromDb(key []byte, roTx kv.Tx, maxStep kv.Step) ([]byte, kv.Step, bool, error) {
@@ -1927,63 +1879,13 @@ func (dt *DomainRoTx) getLatestFromDb(key []byte, roTx kv.Tx, maxStep kv.Step) (
 	if err != nil {
 		return nil, 0, false, err
 	}
-	var v, foundInvStep []byte
-
-	if dt.d.LargeValues {
-		var fullkey []byte
-		if maxStep == kv.NoStepBound {
-			fullkey, v, err = valsC.Seek(key)
-		} else {
-			seekKey := make([]byte, len(key)+8)
-			copy(seekKey, key)
-			binary.BigEndian.PutUint64(seekKey[len(key):], ^uint64(maxStep))
-			fullkey, v, err = valsC.Seek(seekKey)
-		}
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("valsCursor.Seek: %w", err)
-		}
-		if len(fullkey) == 0 {
-			return nil, 0, false, nil // This key is not in DB
-		}
-		if !bytes.Equal(fullkey[:len(fullkey)-8], key) {
-			return nil, 0, false, nil // This key is not in DB
-		}
-		foundInvStep = fullkey[len(fullkey)-8:]
-	} else {
-		var stepWithVal []byte
-		if maxStep == kv.NoStepBound {
-			_, stepWithVal, err = func() (_ []byte, _ []byte, err error) {
-				defer func() {
-					if rec := recover(); rec != nil {
-						fmt.Println(fmt.Sprintf("%p: seek failed for: %d", dt, roTx.ViewID()), "reason", rec, "stack", dbg.Stack())
-						err = fmt.Errorf("paniced ")
-					}
-				}()
-				return valsC.SeekExact(key)
-			}()
-		} else {
-			var invStep [8]byte
-			binary.BigEndian.PutUint64(invStep[:], ^uint64(maxStep))
-			stepWithVal, err = valsC.(kv.CursorDupSort).SeekBothRange(key, invStep[:])
-		}
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("valsCursor.Seek: %w", err)
-		}
-		if len(stepWithVal) == 0 {
-			return nil, 0, false, nil
-		}
-
-		v = stepWithVal[8:]
-		foundInvStep = stepWithVal[:8]
+	dt.valsKeyBuf = slices.Grow(dt.valsKeyBuf[:0], 8+len(key))
+	// Rows of steps covered by files are superseded by them.
+	v, step, found, err := seekVals(valsC, dt.valsKeyBuf, key, dt.FirstStepNotInFiles(), min(maxStep, dt.valsMaxStep))
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("valsCursor.Seek: %w", err)
 	}
-
-	foundStep := kv.Step(^binary.BigEndian.Uint64(foundInvStep))
-
-	if foundStep.LastTxNum(dt.stepSize) >= dt.files.EndTxNum() {
-		return v, foundStep, true, nil
-	}
-
-	return nil, 0, false, err
+	return v, step, found, nil
 }
 
 // GetLatest returns the latest value and its MDBX row step or snapshot file's
@@ -2057,7 +1959,6 @@ func (dt *DomainRoTx) DebugRangeLatest(roTx kv.Tx, fromKey, toKey []byte, limit 
 		orderAscend: order.Asc,
 		aggStep:     dt.stepSize,
 		roTx:        roTx,
-		valsTable:   dt.d.ValuesTable,
 		logger:      dt.d.logger,
 		h:           &CursorHeap{},
 	}
@@ -2151,7 +2052,6 @@ type DomainPruneStat struct {
 	MinStep  kv.Step
 	MaxStep  kv.Step
 	Values   uint64
-	Dups     uint64
 	Progress prune.Progress
 	History  *InvertedIndexPruneStat
 }
@@ -2165,7 +2065,7 @@ func (dc *DomainPruneStat) String() (kvstr string) {
 		return ""
 	}
 	if dc.Values > 0 {
-		kvstr = fmt.Sprintf("kv: %s %s from steps %d-%d; status: %s", common.PrettyCounter(dc.Values), common.PrettyCounter(dc.Dups), dc.MinStep, dc.MaxStep, dc.Progress)
+		kvstr = fmt.Sprintf("kv: %s from steps %d-%d; status: %s", common.PrettyCounter(dc.Values), dc.MinStep, dc.MaxStep, dc.Progress)
 	}
 	if dc.History != nil {
 		if kvstr != "" {
@@ -2215,76 +2115,57 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 		stat.Progress = prune.Done
 		return stat, nil
 	}
-	if prg == nil {
-		prg = &prune.Stat{}
-	}
-	// Rolling scan: preserve the B-tree key cursor across txTo advances.
-	// Only reset to First when the previous rotation completed.
-	if prg.ValueProgress == prune.Done {
-		prg.ValueProgress = prune.First
-		prg.LastPrunedValue = nil
-		prg.LastPrunedKey = nil
-	}
-	prg.TxFrom = txFrom
-	prg.TxTo = txTo
 
 	mxPruneInProgress.Inc()
 	defer mxPruneInProgress.Dec()
-	var valsCursor kv.PseudoDupSortRwCursor
-	var mode prune.StorageMode
-	if dt.d.LargeValues {
-		mode = prune.StepKeyStorageMode
-		valsRwCursor, err := rwTx.RwCursor(dt.d.ValuesTable)
-		if err != nil {
-			return stat, fmt.Errorf("create %s domain values cursor: %w", dt.name.String(), err)
-		}
-		defer valsRwCursor.Close()
-
-		switch c := valsRwCursor.(type) {
-		case *mdbx2.MdbxCursor:
-			valsCursor = &mdbx2.MdbxCursorPseudoDupSort{MdbxCursor: c}
-		case *mdbx2.MdbxDupSortCursor:
-			valsCursor = valsRwCursor.(*mdbx2.MdbxDupSortCursor)
-		default:
-			valsCursor = &kv.RwCursorPseudoDupSort{RwCursor: c}
-		}
-		defer valsCursor.Close()
-	} else {
-		mode = prune.StepValueStorageMode
-		valsCursor, err = rwTx.RwCursorDupSort(dt.d.ValuesTable)
-		if err != nil {
-			return stat, fmt.Errorf("create %s domain values cursor: %w", dt.name.String(), err)
-		}
-		defer valsCursor.Close()
+	if err := dt.pruneValues(ctx, rwTx, txFrom, txTo, stat); err != nil {
+		return stat, fmt.Errorf("prune %s domain values [%d, %d): %w", dt.name, txFrom, txTo, err)
 	}
+	mxPruneSizeDomain.AddUint64(stat.Values)
+	return stat, SavePruneValProgress(rwTx, dt.d.ValuesTable, &prune.Stat{
+		TxFrom: txFrom, TxTo: txTo, KeyProgress: prune.Done, ValueProgress: stat.Progress,
+	})
+}
 
-	prg.KeyProgress = prune.Done // domains don't have key tables
-
-	pruneStat, err := prune.TableScanningPrune(ctx, "domain "+dt.name.String(), dt.d.FilenameBase, txFrom, txTo, dt.stepSize,
-		logEvery, dt.d.logger, nil, valsCursor, prg, mode)
+// pruneValues deletes the steps that start in [txFrom, txTo).
+func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64, stat *DomainPruneStat) error {
+	stat.Progress = prune.Done
+	if txFrom >= txTo {
+		return nil
+	}
+	c, err := rwTx.Cursor(dt.d.ValuesTable)
 	if err != nil {
-		return stat, err
+		return err
 	}
-	defer func() {
-		pruneStat.TxFrom, pruneStat.TxTo = txFrom, txTo
-		err = SavePruneValProgress(rwTx, dt.d.ValuesTable, pruneStat)
+	defer c.Close()
+	for maxStep := kv.Step((txTo - 1) / dt.stepSize); ; {
+		k, _, err := c.Seek(valsKey(nil, nil, maxStep))
 		if err != nil {
-			dt.d.logger.Error("prune val progress", "name", dt.name, "err", err)
+			return err
 		}
-	}()
-	if pruneStat == nil {
-		return stat, errors.New("prune stat is nil")
+		if k == nil || valsKeyStep(k).ToTxNum(dt.stepSize) < txFrom {
+			return nil
+		}
+		if ctx.Err() != nil {
+			stat.Progress = prune.InProgress
+			return nil
+		}
+		step := valsKeyStep(k)
+		var to []byte
+		if step > 0 {
+			to = valsKey(nil, nil, step-1)
+		}
+		deleted, err := rwTx.(kv.HasDeleteRange).DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to)
+		if err != nil {
+			return err
+		}
+		stat.Values += deleted
+		stat.MinStep, stat.MaxStep = min(stat.MinStep, step), max(stat.MaxStep, step)
+		if step == 0 {
+			return nil
+		}
+		maxStep = step - 1
 	}
-	mxPruneSizeDomain.AddUint64(pruneStat.PruneCountValues)
-	mxDupsPruneSizeIndex.AddUint64(pruneStat.DupsDeleted)
-
-	stat.MinStep = kv.Step(pruneStat.MinTxNum / dt.stepSize)
-	stat.MaxStep = kv.Step(pruneStat.MaxTxNum / dt.stepSize)
-	stat.Values = pruneStat.PruneCountValues
-	stat.Dups = pruneStat.DupsDeleted
-	stat.Progress = pruneStat.ValueProgress
-
-	return stat, err
 }
 
 func (dt *DomainRoTx) stepsRangeInDB(tx kv.Tx) (from, to float64) {

@@ -933,12 +933,9 @@ func requireNoCommitmentStepAbove(t *testing.T, rwTx kv.TemporalRwTx, maxStep ui
 
 	offending := 0
 	var exampleStep uint64
-	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		require.NoError(err)
-		if len(v) < 8 {
-			continue
-		}
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := ^binary.BigEndian.Uint64(k)
 		if step > maxStep {
 			if offending == 0 {
 				exampleStep = step
@@ -1088,12 +1085,9 @@ func TestSharedDomain_MergeUnwindAcrossStepBoundary(t *testing.T) {
 		defer c.Close()
 		offending := 0
 		var exampleStep uint64
-		for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+		for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 			require.NoError(err)
-			if len(v) < 8 {
-				continue
-			}
-			step := ^binary.BigEndian.Uint64(v[:8])
+			step := ^binary.BigEndian.Uint64(k)
 			if step > maxStep {
 				if offending == 0 {
 					exampleStep = step
@@ -1216,12 +1210,9 @@ func TestSharedDomain_UnwindAcrossStepBoundary(t *testing.T) {
 	require.NoError(err)
 	defer c.Close()
 	offending := 0
-	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		require.NoError(err)
-		if len(v) < 8 {
-			continue
-		}
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := ^binary.BigEndian.Uint64(k)
 		if step > maxStep {
 			offending++
 		}
@@ -1368,17 +1359,17 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 	// Assertion 2: no addr rows with step > unwindTarget/stepSize. This
 	// is the direct orphan-tombstone check — the ^1 tombstone must be gone.
 	maxStep := unwindTarget / stepSize
-	c, err := rwTx.CursorDupSort(kv.TblAccountVals)
+	c, err := rwTx.Cursor(kv.TblAccountVals)
 	require.NoError(err)
 	defer c.Close()
 	offending := 0
 	var exampleStep uint64
-	for k, v, err := c.SeekExact(addr); k != nil; k, v, err = c.NextDup() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		require.NoError(err)
-		if len(v) < 8 {
+		if !bytes.Equal(k[8:], addr) {
 			continue
 		}
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := ^binary.BigEndian.Uint64(k)
 		if step > maxStep {
 			if offending == 0 {
 				exampleStep = step
@@ -1992,11 +1983,9 @@ func TestSharedDomain_TouchChangedKeysFromHistory(t *testing.T) {
 		t.Cleanup(c1.Close)
 		k, v, err := c1.Next()
 		require.NoError(t, err)
-		require.Equal(t, acc1Addr[:], k)
-		wantValueBytes := make([]byte, 8)                       // 8 bytes for uint64 step num
-		binary.BigEndian.PutUint64(wantValueBytes, ^uint64(1))  // step num
-		wantValueBytes = append(wantValueBytes, acc1Encoded...) //nolint:makezero // value we wrote to the account
-		require.Equal(t, wantValueBytes, v)
+		step1 := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+		require.Equal(t, append(bytes.Clone(step1), acc1Addr[:]...), k)
+		require.Equal(t, acc1Encoded, v)
 		k, v, err = c1.Next()
 		require.NoError(t, err)
 		require.Nil(t, k)
@@ -2006,11 +1995,8 @@ func TestSharedDomain_TouchChangedKeysFromHistory(t *testing.T) {
 		t.Cleanup(c2.Close)
 		k, v, err = c2.Next()
 		require.NoError(t, err)
-		require.Equal(t, append(append([]byte{}, acc1Addr[:]...), acc1Slot[:]...), k)
-		wantValueBytes = make([]byte, 8)                       // 8 bytes for uint64 step num
-		binary.BigEndian.PutUint64(wantValueBytes, ^uint64(1)) // step num
-		wantValueBytes = append(wantValueBytes, storageV1...)  //nolint:makezero // value we wrote to the storage slot
-		require.Equal(t, wantValueBytes, v)
+		require.Equal(t, append(append(step1, acc1Addr[:]...), acc1Slot[:]...), k)
+		require.Equal(t, storageV1, v)
 		k, v, err = c2.Next()
 		require.NoError(t, err)
 		require.Nil(t, k)

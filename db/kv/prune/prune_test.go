@@ -246,19 +246,11 @@ func TestTableScanningPrune_CtxCancelOnOutOfRange(t *testing.T) {
 		"no entries should be deleted — all are out of range")
 }
 
-// --- DupSort domain prune tests (mirrors commitmentvals: StepValueStorageMode) ---
+// --- DupSort prune tests (mirrors small-value history: PrefixValStorageMode) ---
 
-// encodeStepVal builds the value bytes a domain writes for a (step,value) pair:
-//
-//	value = ^step (BE u64) || actualValue
-//
-// This is the layout for non-largeValues domains like commitmentvals (see
-// domain.go:addValue and StepValueStorageMode decoder).
+// encodeStepVal builds the value bytes `txNum || actualValue`, with the first txNum of a 16-txNum step.
 func encodeStepVal(step uint64, val []byte) []byte {
-	buf := make([]byte, 8+len(val))
-	binary.BigEndian.PutUint64(buf[:8], ^step)
-	copy(buf[8:], val)
-	return buf
+	return append(binary.BigEndian.AppendUint64(nil, step*16), val...)
 }
 
 // userKey returns a 20-byte address-shaped key for test determinism.
@@ -324,7 +316,7 @@ func TestDupSortPrune_SingleDupAllInRange(t *testing.T) {
 	stat, err := prune.TableScanningPrune(
 		t.Context(), "test", "dup",
 		0, 64, stepSize, logEvery, log.New(),
-		nil, cur, &prune.Stat{}, prune.StepValueStorageMode,
+		nil, cur, &prune.Stat{}, prune.PrefixValStorageMode,
 	)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat.ValueProgress)
@@ -369,7 +361,7 @@ func TestDupSortPrune_MultipleDupsAllInRange(t *testing.T) {
 	stat, err := prune.TableScanningPrune(
 		t.Context(), "test", "dup",
 		0, 64, stepSize, logEvery, log.New(),
-		nil, cur, &prune.Stat{}, prune.StepValueStorageMode,
+		nil, cur, &prune.Stat{}, prune.PrefixValStorageMode,
 	)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat.ValueProgress)
@@ -411,7 +403,7 @@ func TestDupSortPrune_MixedDupsPartialRange(t *testing.T) {
 	stat, err := prune.TableScanningPrune(
 		t.Context(), "test", "dup",
 		0, 64, stepSize, logEvery, log.New(),
-		nil, cur, &prune.Stat{}, prune.StepValueStorageMode,
+		nil, cur, &prune.Stat{}, prune.PrefixValStorageMode,
 	)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat.ValueProgress)
@@ -470,7 +462,7 @@ func TestDupSortPrune_ProductionLike(t *testing.T) {
 	_, err = prune.TableScanningPrune(
 		t.Context(), "test", "dup",
 		0, txTo, stepSize, logEvery, log.New(),
-		nil, cur, &prune.Stat{}, prune.StepValueStorageMode,
+		nil, cur, &prune.Stat{}, prune.PrefixValStorageMode,
 	)
 	require.NoError(t, err)
 
@@ -483,7 +475,7 @@ func TestDupSortPrune_ProductionLike(t *testing.T) {
 	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
 		require.NoError(t, err)
 		idx := binary.BigEndian.Uint64(k[12:])
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := binary.BigEndian.Uint64(v[:8]) / stepSize
 		got = append(got, remaining{idx, step})
 	}
 	// Allowed survivors: Group B (idx 100..119) and Group C (idx 200..219) at activeStep only.
@@ -516,9 +508,6 @@ func TestDupSortPrune_WalkCancelResumesAtTheCutKey(t *testing.T) {
 		{"PrefixVal", prune.PrefixValStorageMode, func(i uint64) []byte {
 			return append(binary.BigEndian.AppendUint64(nil, i*10), byte(i))
 		}, 4},
-		{"StepValue", prune.StepValueStorageMode, func(i uint64) []byte {
-			return encodeStepVal(i, []byte{byte(i)})
-		}, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openTestDupSortDB(t)

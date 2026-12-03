@@ -15,6 +15,7 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -253,7 +254,21 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 	return nil
 }
 
+// checkSchemaUpgraded refuses a chaindata whose domain values still have the old keys.
+func checkSchemaUpgraded(ctx context.Context, db kv.RoDB) error {
+	return db.View(ctx, func(tx kv.Tx) error {
+		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
+		if err != nil || !ok || major != kv.DBSchemaVersion.Major || minor >= kv.DBSchemaVersion.Minor {
+			return err
+		}
+		return fmt.Errorf("%s has the older DB schema %d.%d: start Erigon once to upgrade it to %d.%d", db.Path(), major, minor, kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor)
+	})
+}
+
 func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
+	if err := checkSchemaUpgraded(ctx, db); err != nil {
+		return err
+	}
 	v3 := statecfg.ExperimentalCommitmentV3
 	ownKey, otherKey := commitment.KeyCommitmentState, commitment.KeyCommitmentV3State
 	if v3 {
@@ -261,10 +276,15 @@ func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
 	}
 	var ownFound, otherFound bool
 	if err := db.View(ctx, func(tx kv.Tx) (err error) {
-		if otherFound, err = tx.Has(kv.TblCommitmentVals, otherKey); err != nil || !otherFound {
+		c, err := tx.Cursor(kv.TblCommitmentVals)
+		if err != nil {
 			return err
 		}
-		ownFound, err = tx.Has(kv.TblCommitmentVals, ownKey)
+		defer c.Close()
+		if _, _, otherFound, err = seekVals(c, nil, otherKey, 0, kv.NoStepBound); err != nil || !otherFound {
+			return err
+		}
+		_, _, ownFound, err = seekVals(c, nil, ownKey, 0, kv.NoStepBound)
 		return err
 	}); err != nil || !otherFound {
 		return err

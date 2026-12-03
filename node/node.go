@@ -416,7 +416,7 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 				return nil, err
 			}
 		}
-		if err := migrator.StampVersion(db, dbPath); err != nil {
+		if err := migrator.StampVersion(db, config.Dirs, dbPath, logger); err != nil {
 			return nil, err
 		}
 		if err := db.Update(context.Background(), func(tx kv.RwTx) (err error) {

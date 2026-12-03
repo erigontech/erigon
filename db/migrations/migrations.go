@@ -198,13 +198,18 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	return nil
 }
 
-// StampVersion refuses a DB from a newer schema, then marks it with this binary's schema.
+// StampVersion refuses a DB from a newer schema, then upgrades it to this binary's schema and marks it so.
 // It runs on every open: applied migrations are recorded outside chaindata, so a re-created chaindata has no pending ones.
-func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
+func (m *Migrator) StampVersion(db kv.RwDB, dirs datadir.Dirs, chaindata string, logger log.Logger) error {
 	if err := m.VerifyVersion(db, chaindata); err != nil {
 		return err
 	}
-	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
+	return db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := upgradeDomainVals(tx, dirs.Tmp, logger); err != nil {
+			return err
+		}
+		return rawdb.WriteDBSchemaVersion(tx)
+	})
 }
 
 // Apply runs all pending migrations in order.
@@ -302,7 +307,7 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 		logger.Info("Applied migration", "name", v.Name)
 	}
-	if err := db.Update(context.Background(), rawdb.WriteDBSchemaVersion); err != nil {
+	if err := m.StampVersion(db, dirs, chaindata, logger); err != nil {
 		return fmt.Errorf("migrator.Apply: %w", err)
 	}
 	logger.Info(
