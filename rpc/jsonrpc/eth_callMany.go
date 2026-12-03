@@ -27,7 +27,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -271,10 +270,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			txn := &bundle.Transactions[i]
 			st.SetTxContext(blockNum, txIndex)
 			txIndex++
-			if txn.Gas == nil || *txn.Gas == 0 {
-				gas := hexutil.Uint64(gasBudget)
-				txn.Gas = &gas
-			}
 			if gasBudget == 0 {
 				return nil, clientLimitExceededError("the transactions of the request used all of --rpc.gascap")
 			}
