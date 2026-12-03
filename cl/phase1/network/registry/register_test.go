@@ -18,7 +18,6 @@ package registry
 
 import (
 	"fmt"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,34 +29,156 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 )
 
-func TestHeadSlotReadyOrStall(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	var currentSlot atomic.Uint64
-	currentSlot.Store(8)
-	clock.EXPECT().GetCurrentSlot().DoAndReturn(currentSlot.Load).AnyTimes()
-
-	forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
-	condition := withHeadSlotReadyOrStall(forkChoice, clock, func() uint64 { return 0 })
-	require.True(t, condition(peer.ID("stall-peer"), nil, clparams.Phase0Version), "within the head tolerance")
-
-	currentSlot.Store(9)
-	importing := withHeadSlotReadyOrStall(importDuringStallRead{forkChoice}, clock, func() uint64 { return 0 })
-	require.False(t, importing(peer.ID("stall-peer"), nil, clparams.Phase0Version), "block imported past the published head")
+type publishedGossipHead struct {
+	root  common.Hash
+	slot  uint64
+	known bool
 }
 
-type importDuringStallRead struct {
+func (h *publishedGossipHead) read() (common.Hash, uint64, bool) {
+	return h.root, h.slot, h.known
+}
+
+type stallGateFixture struct {
 	*forkchoice_mock.ForkChoiceStorageMock
+	published     publishedGossipHead
+	currentSlot   uint64
+	observedAt    uint64
+	headAvailable bool
+	condition     gossip.ConditionFunc
 }
 
-func (r importDuringStallRead) StallObserved(uint64) bool {
-	r.HighestSeenVal++
-	return true
+func (f *stallGateFixture) StallObserved(slot uint64) bool {
+	return slot == f.observedAt && f.ForkChoiceStorageMock.StallObserved(slot)
+}
+
+func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixture {
+	t.Helper()
+	root := common.Hash{0: 0x5e, 15: byte(headSlot), 31: 0xa9}
+	f := &stallGateFixture{
+		ForkChoiceStorageMock: forkchoice_mock.NewForkChoiceStorageMock(t),
+		published:             publishedGossipHead{root: root, slot: headSlot, known: true},
+		currentSlot:           highest + 9,
+		observedAt:            highest + 9,
+		headAvailable:         true,
+	}
+	f.HighestSeenVal, f.HeadSlotVal, f.HeadVal = highest, headSlot, root
+	f.StallObservedVal = true
+	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+		return forkchoice.ForkChoiceNode{Root: f.HeadVal}, f.headAvailable
+	}
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return f.currentSlot }).AnyTimes()
+	f.condition = withHeadSlotReadyOrStall(f, clock, f.published.read)
+	return f
+}
+
+func (f *stallGateFixture) requireReady(t *testing.T, want bool) {
+	t.Helper()
+	require.Equal(t, want, f.condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
+}
+
+func TestHeadSlotReadyOpensGateWithinEightSlots(t *testing.T) {
+	for _, highest := range []uint64{0, 173} {
+		t.Run(fmt.Sprint(highest), func(t *testing.T) {
+			f := newStallGateFixture(t, highest, highest/2)
+			f.StallObservedVal, f.published.known, f.headAvailable = false, false, false
+			f.published.root[3] ^= 1
+			for _, offset := range []uint64{0, 7, 8} {
+				f.currentSlot = highest + offset
+				f.requireReady(t, true)
+			}
+			f.currentSlot = highest + 9
+			f.requireReady(t, false)
+			f.StallObservedVal = true
+			f.currentSlot = highest + 8
+			f.observedAt = f.currentSlot
+			f.requireReady(t, true)
+		})
+	}
+}
+
+func TestStallGateOpensForPublishedForkChoiceHeadBelowHighestSeen(t *testing.T) {
+	for _, tc := range []struct{ head, highest uint64 }{{63, 64}, {257, 280}} {
+		t.Run(fmt.Sprint(tc.highest), func(t *testing.T) {
+			f := newStallGateFixture(t, tc.highest, tc.head)
+			published := f.published
+			f.published.slot--
+			f.published.root[31] ^= 1
+			f.requireReady(t, false)
+			f.published = published
+			f.requireReady(t, true)
+		})
+	}
+}
+
+func TestStallGateWaitsForNewForkChoiceHeadToBePublished(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		head, next, highest uint64
+		rootByte            int
+	}{
+		{"higher head with highest seen unchanged", 76, 79, 84, 31},
+		{"sibling at the highest seen slot", 133, 133, 133, 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStallGateFixture(t, tc.highest, tc.head)
+			f.requireReady(t, true)
+			f.HeadVal[tc.rootByte] ^= 1
+			f.HeadSlotVal = tc.next
+			f.requireReady(t, false)
+			f.published.root, f.published.slot = f.HeadVal, tc.next
+			f.requireReady(t, true)
+		})
+	}
+}
+
+func TestStallGateRequiresBothHeadsToBeKnown(t *testing.T) {
+	t.Run("fork choice unavailable", func(t *testing.T) {
+		f := newStallGateFixture(t, 32, 32)
+		f.requireReady(t, true)
+		f.headAvailable = false
+		f.requireReady(t, false)
+		f.HeadVal = common.Hash{}
+		f.requireReady(t, false)
+		f.HeadVal, f.headAvailable = f.published.root, true
+		f.requireReady(t, true)
+	})
+	t.Run("publication unknown", func(t *testing.T) {
+		f := newStallGateFixture(t, 193, 193)
+		published := f.published
+		f.requireReady(t, true)
+		f.published.known = false
+		f.requireReady(t, false)
+		f.published = publishedGossipHead{}
+		f.requireReady(t, false)
+		f.published = published
+		f.requireReady(t, true)
+	})
+}
+
+func TestStallGateRequiresAnObservationAtTheCurrentSlot(t *testing.T) {
+	for _, highest := range []uint64{24, 209} {
+		t.Run(fmt.Sprint(highest), func(t *testing.T) {
+			f := newStallGateFixture(t, highest, highest)
+			f.StallObservedVal = false
+			f.requireReady(t, false)
+			f.StallObservedVal = true
+			f.requireReady(t, true)
+			f.currentSlot++
+			f.requireReady(t, false)
+			f.observedAt = f.currentSlot
+			f.requireReady(t, true)
+		})
+	}
 }
 
 // PTC votes are due at one point in the slot, so a single peer can forward the
@@ -176,18 +297,39 @@ func TestSyncCommitteeMessageRateLimiterRefillsOneMessageAtATime(t *testing.T) {
 func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 	for _, topic := range []string{clgossip.TopicNameBeaconAttestation(0), clgossip.TopicNameBeaconAggregateAndProof} {
 		t.Run(topic, func(t *testing.T) {
-			gm, m := newGossipManagerWithOneService(t, topic)
+			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+			forkChoice.HighestSeenVal, forkChoice.HeadSlotVal = 71, 68
+			forkChoice.HeadVal = common.Hash{6: 0x51, 31: 0xce}
+			forkChoice.StallObservedVal = true
+			published := publishedGossipHead{root: forkChoice.HeadVal, slot: forkChoice.HeadSlotVal, known: true}
+			gm, m := newGossipManagerWithOneService(t, topic, forkChoice, published.read, 83)
 			m.attestation.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.AttestationForGossip), nil).AnyTimes()
 			m.attestation.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			m.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.SignedAggregateAndProofForGossip), nil).AnyTimes()
 			m.aggregateAndProof.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
-			forkChoice.StallObservedVal = true
-			registerMockServices(t, gm, m, forkChoice, 9)
 			require.NoError(t, gm.SubscribeWithExpiry(topic, time.Now().Add(time.Minute)))
 			require.NoError(t, gm.Publish(t.Context(), topic, []byte("stalled")))
+			forkChoice.HeadVal[31] ^= 1
+			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("unpublished sibling")), pubsub.RejectValidationIgnored)
+			published.root = forkChoice.HeadVal
+			require.NoError(t, gm.Publish(t.Context(), topic, []byte("published sibling")))
 			forkChoice.StallObservedVal = false
 			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
 		})
 	}
+}
+
+func TestStallGateRejectsHeadsThatNeverMatched(t *testing.T) {
+	const slot = 150
+	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
+	f := newStallGateFixture(t, slot+1, slot)
+	f.published.root = rootA
+	f.HeadVal = rootC
+	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+		f.published.root = rootB
+		f.HeadVal = rootA
+		return forkchoice.ForkChoiceNode{Root: f.HeadVal}, true
+	}
+	ready := f.condition("", nil, clparams.GloasVersion)
+	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,C), (B,C), (B,A)", ready)
 }

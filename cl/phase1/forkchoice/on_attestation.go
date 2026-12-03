@@ -150,7 +150,7 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 	if !ok {
 		return nil, errors.New("target checkpoint block does not exist")
 	}
-	if target.Epoch > StallHorizonEpoch(header.Slot, f.beaconCfg) {
+	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
 		return nil, errors.New("target checkpoint block is too old")
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {

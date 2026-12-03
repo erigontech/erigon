@@ -135,10 +135,9 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.topic, func(t *testing.T) {
-			gm, m := newGossipManagerWithOneService(t, tc.topic)
+			gm, m := newGossipManagerWithOneService(t, tc.topic, forkchoice_mock.NewForkChoiceStorageMock(t), new(publishedGossipHead).read, 0)
 			processed := 0
 			tc.expect(m, &processed)
-			registerMockServices(t, gm, m, forkchoice_mock.NewForkChoiceStorageMock(t), 0)
 
 			for i := range ignoredBeforeRealMessage {
 				require.EqualError(t, gm.Publish(t.Context(), tc.topic, fmt.Appendf(nil, "ignored-%d", i)), pubsub.RejectValidationIgnored)
@@ -151,7 +150,7 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 
 // newGossipManagerWithOneService returns a gossip manager whose local publishes run the validator, on a config with
 // every fork at epoch 0, and service mocks of which only the one for topic serves a topic.
-func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipManager, *registryServiceMocks) {
+func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkchoice.ForkChoiceStorageReader, publishedHead func() (common.Hash, uint64, bool), currentSlot uint64) (*gossip.GossipManager, *registryServiceMocks) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
@@ -202,18 +201,13 @@ func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipM
 	m.payloadAttestation.EXPECT().Names().Return(nil)
 	m.proposerPreferences.EXPECT().Names().Return(nil)
 	m.executionPayloadBid.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayloadBid))
-	return gm, m
-}
-
-func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks, forkChoice forkchoice.ForkChoiceStorageReader, currentSlot uint64) {
-	t.Helper()
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
-	beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
 	RegisterGossipServices(
-		gm, forkChoice, func() uint64 { return 0 }, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
+		gm, forkChoice, publishedHead, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
 	)
+	return gm, m
 }
