@@ -23,7 +23,7 @@ var (
 	archWindow = dbg.EnvInt("ARCH_WINDOW", 0)
 	// archNoSettle publishes a valid non-BAL run at once instead of waiting until the commit frontier reaches the
 	// highest tx it read from (stub: the bound of removing the settle wait).
-	archNoSettle = dbg.EnvBool("ARCH_NOSETTLE", false)
+	archNoSettle = dbg.EnvBool("ARCH_NOSETTLE", true)
 	// archWakeCommit wakes a named re-run when its writer commits (the in-order frontier) instead of when it
 	// validates (stub: the wake point of the old block-at-read design).
 	archWakeCommit = dbg.EnvBool("ARCH_WAKECOMMIT", false)
