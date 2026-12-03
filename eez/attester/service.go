@@ -301,7 +301,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 			return ss.begin(f, b), false
 		}
 		if f.GetResume() != nil {
-			return ss.reject(f, false, expect(codes.Unimplemented, "Resume is not supported")), false
+			return ss.reject(f, false, unsupported("Resume is not supported")), false
 		}
 		return ss.reject(f, false, malformed("the first frame must be Begin")), false
 	}
@@ -317,7 +317,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
 	default:
-		return ss.reject(f, true, expect(codes.Unimplemented, "operation not supported")), false
+		return ss.reject(f, true, unsupported("operation not supported")), false
 	}
 }
 
@@ -336,7 +336,7 @@ func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.Serv
 	case ss.svc.slot <- struct{}{}:
 		ss.held = true
 	default:
-		return ss.reject(f, false, refuse(codes.ResourceExhausted, "a session is active"))
+		return ss.reject(f, false, expect(codes.ResourceExhausted, "a session is active"))
 	}
 	ss.id = make([]byte, 32)
 	if _, err := rand.Read(ss.id); err != nil {
@@ -417,7 +417,7 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	case fin.GetToBlock() > tip:
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "range %d..%d past the validated block %d", fin.GetFromBlock(), fin.GetToBlock(), tip)), false
 	case fin.GetFromBlock() != ss.anchorNumber+1:
-		return ss.reject(f, true, refuse(codes.Unimplemented, "subrange finalization is not supported")), false
+		return ss.reject(f, true, unsupported("subrange finalization is not supported")), false
 	}
 	window := ss.prefix[:fin.GetToBlock()-ss.anchorNumber]
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
@@ -431,8 +431,9 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 		ss.svc.metrics.valid.Inc()
 		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 		// UNIMPLEMENTED would ask the composer for the window again, on a
-		// new session (control-RPC SPEC §5).
-		return ss.reject(f, true, expect(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), false
+		// new session (control-RPC SPEC §5). The stream ends as after a
+		// proof: the next window is a subrange of this session.
+		return ss.reject(f, true, expect(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), true
 	}
 	ss.svc.metrics.signed.Inc()
 	ss.svc.logger.Info("[eez] window signed", "event", "eez.proof_signer.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)

@@ -515,8 +515,9 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 
 // TestShadow: without a key, a window every gate passes is answered
 // PERMISSION_DENIED whatever the manager registers, each block executed once
-// though the session was prevalidated, and one a gate refuses as a signing
-// attester would.
+// though the session was prevalidated, and the stream ends, as the next
+// window is a subrange of its session; one a gate refuses is refused as a
+// signing attester would.
 func TestShadow(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	cfg := w.config(t)
@@ -526,7 +527,17 @@ func TestShadow(t *testing.T) {
 	attester := cfg.Attester
 	cfg.Key, cfg.Attester = nil, common.Address{}
 	cfg.L1 = w.l1(t, w.blocks[0].ParentHash(), nil)
-	client, err := prove.Dial("http://"+listenConfig(t, cfg), attester, cfg.VKey, nil)
+	addr := listenConfig(t, cfg)
+	for range 2 {
+		s, err := dialProver(t, addr).ProveStream(t.Context())
+		require.NoError(t, err)
+		f, err := w.settle(t, s, w.terminal().Time)
+		require.NoError(t, err)
+		require.Equal(t, int32(codes.PermissionDenied), f.GetRejected().GetCode())
+		_, err = s.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	}
+	client, err := prove.Dial("http://"+addr, attester, cfg.VKey, nil)
 	require.NoError(t, err)
 	defer client.Close()
 	win := w.proved(t)

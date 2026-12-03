@@ -44,7 +44,8 @@ var loadMetrics = sync.OnceValue(func() *attesterMetrics {
 	}
 })
 
-// rejections counts the requests rejected with code.
+// rejections counts the requests rejected with code, but the refusals of
+// normal operation.
 func rejections(code codes.Code) metrics.Counter {
 	return metrics.GetOrCreateCounter(fmt.Sprintf(`eez_attester_rejections_total{code=%q}`, code))
 }
