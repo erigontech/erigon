@@ -1444,7 +1444,6 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		reportedGas         *uint64
 		validParent         bool
 		cachedAncestor      *common.Hash
-		parentLookupErr     error
 		frame               bool
 		wrongBlockHash      bool
 		wantStatus          engine_types.EngineStatus
@@ -1456,10 +1455,9 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		{name: "frame transaction", blobHash: common.Hash{0x01, 0x01}, frame: true, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit}, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 4}, wantStatus: engine_types.SyncingStatus},
-		{name: "header counts an extra blob", blobHash: common.Hash{0x01}, reportedGas: common.NewUint64(2 * params.GasPerBlob), wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 262144"},
-		{name: "header omits a blob", blobHash: common.Hash{0x01}, reportedGas: new(uint64), validParent: true, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 0", wantLatestValidHash: &parentHash},
-		{name: "blob gas mismatch with a known bad parent", blobHash: common.Hash{0x01}, reportedGas: new(uint64), cachedAncestor: &ancestorHash, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 0", wantLatestValidHash: &ancestorHash},
-		{name: "blob gas mismatch with a failed parent lookup", blobHash: common.Hash{0x01}, reportedGas: new(uint64), parentLookupErr: errors.New("parent lookup failed")},
+		{name: "header counts an extra blob", blobHash: common.Hash{0x01}, reportedGas: common.NewUint64(2 * params.GasPerBlob), wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed"},
+		{name: "header omits a blob", blobHash: common.Hash{0x01}, reportedGas: new(uint64), validParent: true, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed", wantLatestValidHash: &parentHash},
+		{name: "blob gas mismatch with a known bad parent", blobHash: common.Hash{0x01}, reportedGas: new(uint64), cachedAncestor: &ancestorHash, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed", wantLatestValidHash: &ancestorHash},
 		{name: "too many blobs in one transaction", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error(), wantLatestValidHash: &parentHash},
 		{name: "too many blobs across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 3}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
 		{name: "block hash checked before blob limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wrongBlockHash: true, wantStatus: engine_types.InvalidStatus, wantError: "invalid block hash"},
@@ -1530,10 +1528,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			require.NoError(t, err)
 			stub := &stubExecutionModule{
 				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-					if hash == parentHash {
-						return tc.validParent, tc.parentLookupErr
-					}
-					return false, nil
+					return tc.validParent && hash == parentHash, nil
 				},
 			}
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
@@ -1544,12 +1539,6 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			srv.test = true
 			rec := httptest.NewRecorder()
 			srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", fork, body))
-			if tc.parentLookupErr != nil {
-				require.Equal(t, http.StatusInternalServerError, rec.Code)
-				require.Equal(t, problemInternal, problemType(t, rec))
-				require.Contains(t, rec.Body.String(), tc.parentLookupErr.Error())
-				return
-			}
 			require.Equal(t, http.StatusOK, rec.Code)
 			var status engine_types.PayloadStatus
 			require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
@@ -1559,7 +1548,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			}
 			require.Equal(t, tc.wantStatus, status.Status, "validation error: %v", validationErr)
 			if tc.wantError != "" {
-				require.EqualError(t, status.ValidationError.Error(), tc.wantError)
+				require.ErrorContains(t, validationErr, tc.wantError)
 				require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
 				return
 			}

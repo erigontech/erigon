@@ -495,6 +495,32 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 	}
 }
 
+func TestNewPayloadBlobGasMismatchReturnsParentLookupError(t *testing.T) {
+	t.Parallel()
+
+	header := makeParentHeader(1001)
+	header.ParentHash = common.Hash{0x42}
+	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(1))
+	header.ExcessBlobGas = new(uint64)
+	header.ParentBeaconBlockRoot = new(common.Hash)
+	block := types.NewBlock(header, nil, nil, nil, types.Withdrawals{}, nil)
+	payload, err := engine_types.ExecutionPayloadFromBlock(block)
+	require.NoError(t, err)
+
+	lookupErr := errors.New("parent lookup failed")
+	stub := &stubExecutionModule{isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+		require.Equal(t, header.ParentHash, hash)
+		return false, lookupErr
+	}}
+	cfg := prePragueChainConfig()
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+	srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+
+	status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
+	require.ErrorIs(t, err, lookupErr)
+	require.Nil(t, status)
+}
+
 // With the stub, a payload that takes the normal path is ACCEPTED, as beyond the reorg depth.
 func TestNewPayloadVerifiesTheHeaderAgainstTheParent(t *testing.T) {
 	t.Parallel()
