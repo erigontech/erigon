@@ -83,8 +83,7 @@ func newService(t *testing.T, w *window, limits Limits) *Service {
 // parent.
 func (w *window) config(t *testing.T) Config {
 	t.Helper()
-	key, err := crypto.HexToECDSA(devnetAttesterKey)
-	require.NoError(t, err)
+	key := devnetKey(t)
 	return w.configAs(t, key, newRequest(t, w).profile.proofSystem, w.vkey())
 }
 
@@ -146,8 +145,7 @@ func localListener(t *testing.T) net.Listener {
 }
 
 func TestRefusesOtherRuleSets(t *testing.T) {
-	key, err := crypto.HexToECDSA(devnetAttesterKey)
-	require.NoError(t, err)
+	key := devnetKey(t)
 	for _, tc := range []struct {
 		spec    *chainspec.Spec
 		ruleSet uint64

@@ -27,7 +27,6 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/l1/recording"
 )
@@ -38,11 +37,8 @@ import (
 // composer's is waited for.
 func TestProvenance(t *testing.T) {
 	const live, timeless = "captured-devnet-mixed-774", "captured-devnet-anchor-402"
-	key, err := crypto.HexToECDSA(devnetAttesterKey)
-	require.NoError(t, err)
-	attester := crypto.PubkeyToAddress(key.PublicKey)
-	sg, err := newSigner(key, attester)
-	require.NoError(t, err)
+	sg := devnetSigner(t)
+	attester := sg.address
 	other := common.Hash{0xee}
 	for name, c := range map[string]struct {
 		window string

@@ -218,16 +218,22 @@ func TestAttesterConfigL2Section(t *testing.T) {
 	}
 }
 
+// freeAddr is a local address nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, lis.Close())
+	return lis.Addr().String()
+}
+
 // TestAttesterServes runs the command: it serves ProveStream, refuses a key
 // that is not the attester's, and stops on SIGTERM, or with its context where
 // a process cannot signal itself.
 func TestAttesterServes(t *testing.T) {
-	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
+	addr := freeAddr(t)
 
-	err = attesterApp(runAttester).Run(t.Context(), attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "--listen", addr))
+	err := attesterApp(runAttester).Run(t.Context(), attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "--listen", addr))
 	require.ErrorContains(t, err, "not the attester")
 
 	err = attesterApp(runAttester).Run(t.Context(), attesterArgsAt(t, 1, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr))
@@ -339,10 +345,7 @@ func TestAttesterTLS(t *testing.T) {
 	pemCert(t, dir, "rogue", ca)
 	pemCert(t, dir, "stranger", pemCert(t, dir, "otherca", nil))
 	file := func(name string) string { return filepath.Join(dir, name) }
-	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
+	addr := freeAddr(t)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr,
