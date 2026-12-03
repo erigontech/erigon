@@ -703,61 +703,90 @@ func TestJsonStreamLogger_HaltedStorageStepIsNotRecorded(t *testing.T) {
 		string(result.StructLogs[2]["storage"]))
 }
 
+// haltedStepCase is a step at pc 1 at depth 1, after a PUSH1 at pc 0, with the events the
+// interpreter can send for it.
+type haltedStepCase struct {
+	name     string
+	op       vm.OpCode
+	stepErr  error  // error of the opcode hook: a halt found before the opcode runs
+	fault    error  // error of the fault hook: a halt found while the opcode runs
+	written  bool   // the step is already written when the fault arrives
+	differs  string // which of the fault's "pc", "op" or "depth" differs from the step
+	limit    int
+	halted   bool
+	wantLogs int
+}
+
+var haltedStepCases = []haltedStepCase{
+	{name: "halt while the opcode runs", op: vm.JUMP, fault: vm.ErrInvalidJump, halted: true, wantLogs: 2},
+	{name: "halt before the opcode runs", op: vm.SSTORE, stepErr: vm.ErrOutOfGas, halted: true, wantLogs: 2},
+	{name: "completed REVERT", op: vm.REVERT, fault: vm.ErrExecutionReverted, wantLogs: 2},
+	{name: "fault after the step was written", op: vm.CALL, fault: vm.ErrOutOfGas, written: true, wantLogs: 2},
+	{name: "fault at another pc", op: vm.JUMP, fault: vm.ErrInvalidJump, differs: "pc", wantLogs: 2},
+	{name: "fault of another opcode", op: vm.JUMP, fault: vm.ErrInvalidJump, differs: "op", wantLogs: 2},
+	{name: "fault at another depth", op: vm.JUMP, fault: vm.ErrInvalidJump, differs: "depth", wantLogs: 2},
+	{name: "fault of a step past the limit", op: vm.JUMP, fault: vm.ErrInvalidJump, limit: 1, wantLogs: 1},
+}
+
+// stepHooks are the hooks of a logger that record steps.
+type stepHooks interface {
+	OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error)
+	OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error)
+	OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool)
+}
+
+// runHaltedStep sends the events of tc to l. The refund is 4 at the first step and 7 at the
+// second; what the opcode changes after the capture of the second step must not reach its entry.
+func runHaltedStep(l stepHooks, ibs *mockIBS, tc haltedStepCase) {
+	ibs.refund = 4
+	rData := []byte{0x22}
+	scope := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(5)}, memory: bytes.Repeat([]byte{0x11}, 32)}
+	l.OnOpcodeV2(0, byte(vm.PUSH1), mdgas.MdGas{Execution: 100, State: 50}, mdgas.MdGasCost{Execution: 3}, scope, rData, 1, nil)
+	ibs.refund = 7
+	l.OnOpcodeV2(1, byte(tc.op), mdgas.MdGas{Execution: 97, State: 50}, mdgas.MdGasCost{Execution: 8, State: 20}, scope, rData, 1, tc.stepErr)
+	scope.stack = nil
+	scope.memory[0], rData[0] = 0xff, 0xff
+	ibs.refund = 9
+	if tc.written {
+		l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false) // a child frame of the step ends
+	}
+	if tc.fault != nil {
+		pc, op, depth := uint64(1), tc.op, 1
+		switch tc.differs {
+		case "pc":
+			pc = 7
+		case "op":
+			op = vm.JUMPI
+		case "depth":
+			depth = 2
+		}
+		l.OnFaultV2(pc, byte(op), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, depth, vm.VMErrorFromErr(tc.fault))
+	}
+}
+
+// wantErr is the error that the entry of the step of tc must have, or nil.
+func (tc haltedStepCase) wantErr() error {
+	switch {
+	case !tc.halted:
+		return nil
+	case tc.stepErr != nil:
+		return tc.stepErr
+	}
+	return tc.fault
+}
+
 // A step whose opcode halts its frame has the error and no cost on its own entry, whether the
 // interpreter finds the halt before the opcode runs or while it runs. The entry keeps the state
 // from before the opcode. A REVERT that completes is not a halt.
 func TestJsonStreamLogger_HaltedStepHasErrorAndNoCost(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		op       vm.OpCode
-		stepErr  error  // error of the opcode hook: a halt found before the opcode runs
-		fault    error  // error of the fault hook: a halt found while the opcode runs
-		written  bool   // the step is already written when the fault arrives
-		differs  string // which of the fault's "pc", "op" or "depth" differs from the step
-		limit    int
-		halted   bool
-		wantLogs int
-	}{
-		{name: "halt while the opcode runs", op: vm.JUMP, fault: vm.ErrInvalidJump, halted: true, wantLogs: 2},
-		{name: "halt before the opcode runs", op: vm.SSTORE, stepErr: vm.ErrOutOfGas, halted: true, wantLogs: 2},
-		{name: "completed REVERT", op: vm.REVERT, fault: vm.ErrExecutionReverted, wantLogs: 2},
-		{name: "fault after the step was written", op: vm.CALL, fault: vm.ErrOutOfGas, written: true, wantLogs: 2},
-		{name: "fault at another pc", op: vm.JUMP, fault: vm.ErrInvalidJump, differs: "pc", wantLogs: 2},
-		{name: "fault of another opcode", op: vm.JUMP, fault: vm.ErrInvalidJump, differs: "op", wantLogs: 2},
-		{name: "fault at another depth", op: vm.JUMP, fault: vm.ErrInvalidJump, differs: "depth", wantLogs: 2},
-		{name: "fault of a step past the limit", op: vm.JUMP, fault: vm.ErrInvalidJump, limit: 1, wantLogs: 1},
-	} {
+	for _, tc := range haltedStepCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
 			l := NewJsonStreamLogger(&LogConfig{Limit: tc.limit, DisableStorage: true, EnableMemory: true, EnableReturnData: true}, t.Context(), stream)
-			ibs := &mockIBS{refund: 4}
+			ibs := &mockIBS{}
 			l.env = &tracing.VMContext{TransactionState: ibs}
-
-			rData := []byte{0x22}
-			scope := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(5)}, memory: bytes.Repeat([]byte{0x11}, 32)}
-			l.OnOpcodeV2(0, byte(vm.PUSH1), mdgas.MdGas{Execution: 100, State: 50}, mdgas.MdGasCost{Execution: 3}, scope, rData, 1, nil)
-			ibs.refund = 7
-			l.OnOpcodeV2(1, byte(tc.op), mdgas.MdGas{Execution: 97, State: 50}, mdgas.MdGasCost{Execution: 8, State: 20}, scope, rData, 1, tc.stepErr)
-			// What the opcode changes after the capture must not reach the entry.
-			scope.stack = nil
-			scope.memory[0], rData[0] = 0xff, 0xff
-			ibs.refund = 9
-			if tc.written {
-				l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false) // a child frame of the step ends
-			}
-			if tc.fault != nil {
-				pc, op, depth := uint64(1), tc.op, 1
-				switch tc.differs {
-				case "pc":
-					pc = 7
-				case "op":
-					op = vm.JUMPI
-				case "depth":
-					depth = 2
-				}
-				l.OnFaultV2(pc, byte(op), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, depth, vm.VMErrorFromErr(tc.fault))
-			}
+			runHaltedStep(l, ibs, tc)
 			closeStreamLikeCaller(l, stream)
 			require.NoError(t, stream.Flush())
 
@@ -778,11 +807,7 @@ func TestJsonStreamLogger_HaltedStepHasErrorAndNoCost(t *testing.T) {
 			require.JSONEq(t, `["0x`+strings.Repeat("11", 32)+`"]`, string(step["memory"]))
 			require.JSONEq(t, `"0x22"`, string(step["returnData"]))
 			require.JSONEq(t, `50`, string(step["stateGasReservoir"]))
-			if tc.halted {
-				want := tc.stepErr
-				if want == nil {
-					want = tc.fault
-				}
+			if want := tc.wantErr(); want != nil {
 				var msg string
 				require.NoError(t, json.Unmarshal(step["error"], &msg))
 				require.Equal(t, want.Error(), msg)

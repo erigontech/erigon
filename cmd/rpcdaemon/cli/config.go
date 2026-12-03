@@ -264,7 +264,7 @@ func subscribeToStateChanges(ctx context.Context, client StateChangesClient, cac
 	}
 }
 
-func checkDbCompatibility(ctx context.Context, db kv.RoDB) error {
+func checkDbCompatibility(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
 	// DB schema version compatibility check
 	var compatErr error
 	var compatTx kv.Tx
@@ -295,8 +295,8 @@ func checkDbCompatibility(ctx context.Context, db kv.RoDB) error {
 		log.Info("DB schemas compatible", "reader", fmt.Sprintf("%d.%d.%d", dbSchemaVersion.Major, dbSchemaVersion.Minor, dbSchemaVersion.Patch),
 			"database", fmt.Sprintf("%d.%d.%d", major, minor, patch))
 	}
-
-	return nil
+	compatTx.Rollback()
+	return dbstate.CheckChaindataTrie(ctx, db, dirs)
 }
 
 func EmbeddedServices(ctx context.Context,
@@ -333,7 +333,7 @@ func EmbeddedServices(ctx context.Context,
 	return
 }
 
-func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+func checkDatadirCompatibility(dirs datadir.Dirs) error {
 	// using salt files as proxy for empty directory or not
 	ok, err := dbstate.CheckSaltFilesExist(dirs)
 	if err != nil {
@@ -342,7 +342,7 @@ func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger lo
 	if !ok {
 		return dbstate.ErrCannotStartWithoutSaltFiles
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	return dbstate.CheckSnapshotsCompatibility(dirs)
@@ -393,7 +393,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		//    at first start RpcDaemon may start earlier than Erigon
 		//    Accede mode will check db existence (may wait with retries). It's ok to fail in this case - some supervisor will restart us.
 
-		if err := checkDatadirCompatibility(ctx, cfg.Dirs, logger); err != nil {
+		if err := checkDatadirCompatibility(cfg.Dirs); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
 
@@ -403,7 +403,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
-		if compatErr := checkDbCompatibility(ctx, rawDB); compatErr != nil {
+		if compatErr := checkDbCompatibility(ctx, rawDB, cfg.Dirs); compatErr != nil {
+			rawDB.Close()
 			return nil, nil, nil, nil, nil, nil, nil, ff, compatErr
 		}
 

@@ -32,10 +32,9 @@ import (
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
 func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
-	ibs := New(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader))
+	ibs := NewWithVersionMap(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader), vm)
 	ibs.SetTxContext(0, txIndex)
 	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
 	return ibs
 }
 

@@ -194,6 +194,7 @@ type TransactionState struct {
 	sdProbeEpoch uint64
 
 	noConflictDetection bool
+	noOrigins           bool
 	codeByHash          CodeByHash
 
 	revisions revisions
@@ -232,13 +233,16 @@ func New(stateReader StateReader) *TransactionState {
 	// materializes a stateObject. Callers that need a shared block-level map construct
 	// with NewWithVersionMap; the rest get a private empty map.
 	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
 	return ibs
 }
 
 func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *TransactionState {
+	return NewWithBlockState(stateReader, &BlockState{VersionMap: mvhm})
+}
+
+func NewWithBlockState(stateReader StateReader, bs *BlockState) *TransactionState {
 	ibs := New(stateReader)
-	ibs.setVersionMap(mvhm)
+	ibs.setBlockState(bs)
 	return ibs
 }
 
@@ -292,10 +296,14 @@ func (ibs *TransactionState) CodeReadCount() int64 {
 // setVersionMap binds the IBS to a non-nil version map at construction. The IBS always
 // reads and writes through a version map; a nil map is an invariant violation, not a state.
 func (ibs *TransactionState) setVersionMap(versionMap *VersionMap) {
-	if versionMap == nil {
+	ibs.setBlockState(&BlockState{VersionMap: versionMap})
+}
+
+func (ibs *TransactionState) setBlockState(bs *BlockState) {
+	if bs == nil || bs.VersionMap == nil {
 		panic("TransactionState requires a non-nil version map")
 	}
-	ibs.blockState = &BlockState{VersionMap: versionMap}
+	ibs.blockState = bs
 }
 
 // StateReader returns the committed-base reader. The parallel executor uses it to
@@ -332,6 +340,7 @@ func (ibs *TransactionState) Reset() {
 	clear(ibs.transientStorage)
 	ibs.setVersionMap(NewVersionMap(nil))
 	ibs.noConflictDetection = false
+	ibs.noOrigins = false
 	ibs.codeByHash = nil
 	clear(ibs.committedBase)
 	// Read side rebinds to a fresh empty set: Reads() at end of
@@ -392,9 +401,6 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	}
 	ibs.stateReader = stateReader
 	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
-	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetNoConflictDetection()
 	return ibs
 }
 
@@ -417,9 +423,6 @@ func ReleasePooled(ibs *TransactionState) {
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
 // extracted.
 func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *TransactionState {
-	if bs == nil {
-		bs = NewBlockState(nil)
-	}
 	ibs, ok := ibsPool.Get().(*TransactionState)
 	if !ok {
 		ibs = New(stateReader)
@@ -428,7 +431,9 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ibs.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
 	ibs.SetTxContext(blockNum, txIndex)
-	ibs.blockState = bs
+	if bs != nil {
+		ibs.blockState = bs
+	}
 	return ibs
 }
 
@@ -484,6 +489,11 @@ func (ibs *TransactionState) resetForPool(reuseReads bool) bool {
 // balance read serves both, so skipping it needs both to be absent. Reset
 // clears it.
 func (ibs *TransactionState) SetNoConflictDetection() { ibs.noConflictDetection = true }
+
+// SetNoOrigins marks a run whose writes are never finalized, such as the
+// message of eth_call: only FinalizedWrites publishes the origins cold reads
+// collect, so they are not collected. Reset clears it.
+func (ibs *TransactionState) SetNoOrigins() { ibs.noOrigins = true }
 
 func (ibs *TransactionState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
 
@@ -595,14 +605,18 @@ func (ibs *TransactionState) LogsSince(first int) types.Logs {
 	return logs.Copy()
 }
 
-// Logs returns the block's aggregated logs — the per-transaction logs folded into the
-// block aggregate in commit order.
-func (ibs *TransactionState) Logs() types.Logs { return ibs.blockState.receipts.Logs() }
-
-// LogsRlpHash is rlpHash of the block's aggregated Logs, without building the flattened slice.
-func (ibs *TransactionState) LogsRlpHash() common.Hash {
-	return ibs.blockState.receipts.LogsRlpHash()
+// Logs returns the block's aggregated logs, followed by the logs of a transaction that
+// EndTransaction has not folded yet.
+func (ibs *TransactionState) Logs() types.Logs {
+	folded := ibs.blockState.receipts.Logs()
+	unfolded := ibs.logs.entries[ibs.logs.folded:]
+	if len(unfolded) == 0 {
+		return folded
+	}
+	return append(folded[:len(folded):len(folded)], unfolded...)
 }
+
+func (ibs *TransactionState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ibs.Logs()) }
 
 // AddRefund adds gas to the refund counter
 func (ibs *TransactionState) AddRefund(gas uint64) {
@@ -2394,15 +2408,10 @@ func (ibs *TransactionState) ResetLogs() {
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
 func (ibs *TransactionState) EndTransaction() {
-	ibs.blockState.receipts.CommitLogs(ibs.logs.entries)
+	ibs.blockState.receipts.CommitLogs(ibs.logs.entries[ibs.logs.folded:])
+	ibs.logs.folded = len(ibs.logs.entries)
 	ibs.clearJournalAndRefund()
 }
-
-// ResetTxLogs clears the per-transaction log arena. A caller that reuses one state
-// across a block's transactions calls it at each transaction's start, so the arena
-// holds only the current transaction's logs; EndTransaction folds them into the block
-// aggregate but no longer clears them, leaving them readable until the next transaction.
-func (ibs *TransactionState) ResetTxLogs() { ibs.logs.reset() }
 
 // StampReceipt numbers a per-transaction receipt's logs with their block-wide indices
 // and records its FirstLogIndexWithinBlock, from the block's log count so far. Call
@@ -2941,6 +2950,9 @@ func (ibs *TransactionState) Writes() *WriteSet {
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
 func (ibs *TransactionState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
 	vw.Val = val
@@ -2948,6 +2960,9 @@ func (ibs *TransactionState) recordStorageOrigin(addr accounts.Address, key acco
 }
 
 func (ibs *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWAddress()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
 	vw.Val = acc

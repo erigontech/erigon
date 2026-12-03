@@ -68,10 +68,9 @@ func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
 	first := uint32(r.logs.indexInBlock)
 	for _, src := range txLogs {
 		dst := r.logs.alloc(src.Address, int(src.TxIndex), len(src.Topics), len(src.Data))
-		copy(dst.Topics, src.Topics)
-		copy(dst.Data, src.Data)
-		dst.Removed = src.Removed
-		dst.TxHash, dst.BlockHash, dst.BlockNumber = src.TxHash, src.BlockHash, src.BlockNumber
+		index := dst.Index
+		src.CopyTo(dst)
+		dst.Index = index
 	}
 	return first
 }

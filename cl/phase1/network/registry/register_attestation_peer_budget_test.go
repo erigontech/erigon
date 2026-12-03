@@ -94,7 +94,7 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 	validated := &validatedTrace{}
 	node, nodePubsub := newHost(validated)
 
-	gm, clock := newTestGossipManager(t, ctrl, nodePubsub, &beaconConfig, &networkConfig, digest)
+	gm, clock := newTestGossipManager(t, ctrl, nodePubsub, clparams.Phase0Version, &beaconConfig, &networkConfig, digest)
 
 	// Messages starting with "ignored" end in IGNORE, as an attestation for an old slot does; others are accepted.
 	attestationService := service_mock.NewMockAttestationService(ctrl)
