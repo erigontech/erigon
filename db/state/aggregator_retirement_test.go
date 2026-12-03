@@ -40,7 +40,6 @@ func TestAggregatorBuildRetiresReplacedFiles(t *testing.T) {
 			}
 			require.NoError(t, writer.Flush(ctx, tx))
 		}
-		require.NoError(t, RecordReceiptExecution(tx, kv.ReceiptDomain, 0, stepSize))
 		writer := at.searchII(kv.LogAddrIdx).newWriter(db, agg.dirs.Tmp, false)
 		defer writer.close()
 		require.NoError(t, writer.Add([]byte{1}, 1))

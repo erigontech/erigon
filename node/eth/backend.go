@@ -1425,9 +1425,7 @@ func (s *Ethereum) Start() error {
 	}
 
 	if chainspec.IsChainPoS(s.chainConfig, currentTDProvider) {
-		receipts := stagedsync.StageCustomTraceCfg(nil, s.chainDB, s.config.Dirs, s.blockReader, s.chainConfig, s.engine, s.config.Genesis, s.config.Sync)
-		receipts.Produce = stagedsync.Produce{ReceiptDomain: true, RCacheDomain: s.config.PersistReceiptsCacheV2}
-		go s.execModule.Start(s.sentryCtx, hook, receipts)
+		go s.execModule.Start(s.sentryCtx, hook)
 	}
 
 	if s.txPool != nil {

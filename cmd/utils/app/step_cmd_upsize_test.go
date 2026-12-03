@@ -25,7 +25,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -188,14 +187,12 @@ func writeReceiptCacheSteps(t *testing.T, db kv.TemporalRwDB, txNums uint64) {
 	}
 	require.NoError(t, kvcfg.PersistReceipts.ForceWrite(rwTx, true))
 	require.NoError(t, domains.Flush(t.Context(), rwTx))
-	require.NoError(t, state.RecordReceiptExecution(rwTx, kv.RCacheDomain, 0, txNums))
 	require.NoError(t, rwTx.Commit())
 }
 
 func openTestTemporalDB(t *testing.T, dirs datadir.Dirs, settings *state.ErigonDBSettings) (kv.TemporalRwDB, func()) {
 	t.Helper()
-	// A production-sized MDBX map can overlap the Go race detector's heap on macOS.
-	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MapSize(datasize.GB).MustOpen()
+	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	agg := state.New(dirs).WithErigonDBSettings(settings).Logger(log.New()).MustOpen(t.Context())
 	require.NoError(t, agg.OpenFolder(rawDB))
 	db, err := temporal.New(rawDB, agg, nil)

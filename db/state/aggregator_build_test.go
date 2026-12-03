@@ -44,13 +44,6 @@ func writeSnapshotTestValues(ctx context.Context, db kv.RwDB, dt *DomainRoTx, en
 	})
 }
 
-func recordSnapshotTestExecution(t *testing.T, db kv.RwDB, domain kv.Domain, from, end uint64) {
-	t.Helper()
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return RecordReceiptExecution(tx, domain, from, end)
-	}))
-}
-
 func requireSnapshotTestValues(t *testing.T, db kv.RoDB, agg *Aggregator, domain kv.Domain, entries ...snapshotTestEntry) {
 	t.Helper()
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
@@ -93,6 +86,10 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 			receipts: []snapshotTestEntry{{key: 2, txNum: 1}, {key: 1, txNum: stepSize}},
 		},
 		{
+			name: "oldest_legacy_receipt_under_first_key", domain: kv.ReceiptDomain, legacy: true,
+			receipts: []snapshotTestEntry{{key: 1, txNum: stepSize}, {key: 2, txNum: buildEnd}}, mustBuild: true,
+		},
+		{
 			name: "late_receipt_cache_before_upgrade", domain: kv.RCacheDomain, legacy: true,
 			receipts: []snapshotTestEntry{{key: 0, txNum: stepSize}, {key: 0, txNum: buildEnd}}, mustBuild: true,
 		},
@@ -116,7 +113,6 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 				// Simulate rows written before the writer recorded a domain's first step.
 				require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.TblPruningValsProg) }))
 			}
-			recordSnapshotTestExecution(t, db, tc.domain, stepSize, buildEnd)
 
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
 			done, started := agg.buildFilesInBackground(db, buildEnd, false, collateAll)
@@ -154,7 +150,6 @@ func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 			// Receipts being backfilled may lag the state snapshots used for replay.
 			defer agg.Unalign(kv.ReceiptDomain)()
 			if tc.partial {
-				recordSnapshotTestExecution(t, db, kv.ReceiptDomain, 0, stepSize)
 				require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
 			}
 			agg.d[kv.ReceiptDomain].Enabled = false
@@ -247,9 +242,7 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 			start := tc.step.ToTxNum(size)
 			end := start + size
 			if tc.step != 0 {
-				if tc.filePrefix {
-					recordSnapshotTestExecution(t, db, kv.ReceiptDomain, 0, size)
-				} else {
+				if !tc.filePrefix {
 					agg.d[kv.ReceiptDomain].Enabled = false
 				}
 				require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
@@ -263,7 +256,13 @@ func TestReceiptSnapshotWaitsForCompletedStep(t *testing.T) {
 				require.Zero(t, at.TxNumsInFiles(kv.ReceiptDomain))
 			}
 			first, second := snapshotTestEntry{1, start + 1}, snapshotTestEntry{2, start + 5}
-			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], first))
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				w := at.d[kv.ReceiptDomain].NewWriter(db)
+				defer w.Close()
+				require.NoError(t, w.PutWithPrev([]byte{first.key}, []byte("receipt data"), first.txNum, nil))
+				require.NoError(t, w.Flush(ctx, tx))
+				return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, first.txNum+1, end)
+			}))
 			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.AccountsDomain], snapshotTestEntry{1, start + 1}, snapshotTestEntry{2, end}))
 
 			write := make(chan error, 1)
@@ -317,8 +316,6 @@ func TestSnapshotBuildWaitsForAlignedReceipts(t *testing.T) {
 			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.AccountsDomain],
 				snapshotTestEntry{1, 11}, snapshotTestEntry{2, end}))
 			at.Close()
-			recordSnapshotTestExecution(t, db, kv.ReceiptDomain, 0, end)
-			recordSnapshotTestExecution(t, db, kv.RCacheDomain, 0, end)
 			require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
 			files := agg.BeginFilesRo()
 			require.Equal(t, stepSize, files.TxNumsInFiles(domain))
@@ -368,7 +365,6 @@ func TestLateFirstSnapshotProtectsAgainstStaleWriter(t *testing.T) {
 	before := agg.BeginFilesRo()
 	defer before.Close()
 	require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[kv.ReceiptDomain], snapshotTestEntry{1, 24}, snapshotTestEntry{1, 29}))
-	recordSnapshotTestExecution(t, db, kv.ReceiptDomain, 2*stepSize, 3*stepSize)
 	require.NoError(t, agg.buildFiles(ctx, db, 2, collateAll, nil))
 	files := agg.BeginFilesRo()
 	require.Equal(t, 3*stepSize, files.TxNumsInFiles(kv.ReceiptDomain))
@@ -394,9 +390,6 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 		return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 12, 81)
 	}))
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], live))
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		return RecordReceiptExecution(tx, kv.ReceiptDomain, live.txNum, live.txNum+1)
-	}))
 	at.Close()
 	dirs := agg.Dirs()
 	agg.Close()
@@ -409,8 +402,8 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	defer at.Close()
 	require.Zero(t, at.TxNumsInFiles(kv.ReceiptDomain))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		p, err := at.beginReceiptBackfill(tx, kv.ReceiptDomain, 81, ReceiptReplayOffline)
-		require.Equal(t, uint64(12), p.next)
+		next, err := at.beginReceiptBackfill(tx, kv.ReceiptDomain, 81)
+		require.Equal(t, uint64(12), next)
 		return err
 	}))
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], resumed))
@@ -425,119 +418,34 @@ func TestPausedReceiptBackfillSurvivesRestart(t *testing.T) {
 	require.Equal(t, uint64(20), files.TxNumsInFiles(kv.ReceiptDomain))
 }
 
-func TestLegacyReceiptStepWaitsForBackfill(t *testing.T) {
-	const stepSize = uint64(10)
-	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
-		t.Run(domain.String(), func(t *testing.T) {
-			ctx := t.Context()
-			db, agg := testDbAndAggregatorv3(t, stepSize)
-			agg.EnableDomain(domain)
-			recordSnapshotTestExecution(t, db, domain, 0, stepSize)
-			require.NoError(t, agg.buildFiles(ctx, db, 0, collateAll, nil))
-			at := agg.BeginFilesRo()
-			defer at.Close()
-			require.Equal(t, stepSize, at.TxNumsInFiles(domain))
-
-			// Legacy replay and live execution could leave separate ranges
-			// of receipts without recording where either producer finished.
-			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[domain], snapshotTestEntry{0, 11}, snapshotTestEntry{0, 80}))
-			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.TblPruningValsProg) }))
-			require.ErrorIs(t, agg.buildFiles(ctx, db, 1, collateAll, nil), errStepNotReady)
-
-			// The first execution checkpoint after an upgrade can start beyond the gap.
-			recordSnapshotTestExecution(t, db, domain, 81, 90)
-			require.ErrorIs(t, agg.buildFiles(ctx, db, 1, collateAll, nil), errStepNotReady)
-			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				p, err := at.beginReceiptBackfill(tx, domain, 90, ReceiptReplayOffline)
-				require.NoError(t, err)
-				require.Equal(t, stepSize, p.next, "replay starts at the end of the published file")
-				return saveReceiptBackfillProgress(tx, domain, 12, 90)
-			}))
-
-			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				p, err := at.beginReceiptBackfill(tx, domain, 90, ReceiptReplayOffline)
-				require.NoError(t, err)
-				require.EqualValues(t, 12, p.next, "replay resumes at the last committed batch")
-				w := at.d[domain].NewWriter(db)
-				defer w.Close()
-				require.NoError(t, w.PutWithPrev([]byte{0}, []byte("replayed receipt"), 15, []byte("receipt data")))
-				require.NoError(t, w.Flush(ctx, tx))
-				return saveReceiptBackfillProgress(tx, domain, 20, 90)
-			}))
-			require.NoError(t, agg.buildFiles(ctx, db, 1, collateAll, nil))
-			files := agg.BeginFilesRo()
-			defer files.Close()
-			require.EqualValues(t, 20, files.TxNumsInFiles(domain))
-			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
-				previous, ok, err := files.HistorySeek(domain, []byte{0}, 15, tx)
-				require.NoError(t, err)
-				require.True(t, ok)
-				require.Equal(t, []byte("receipt data"), previous)
-				return nil
-			}))
-		})
-	}
-}
-
-func TestReceiptExecutionMustCoverTheWholeStep(t *testing.T) {
-	ctx := t.Context()
+func TestReceiptSnapshotWaitsOnlyForPendingBackfill(t *testing.T) {
+	const stepEnd = 20
 	db, agg := testDbAndAggregatorv3(t, 10)
 	d := agg.d[kv.ReceiptDomain]
-	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
-		ready, err := d.receiptStepComplete(tx, 1)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		ready, err := d.receiptStepComplete(tx, stepEnd)
 		require.NoError(t, err)
-		require.False(t, ready, "an empty table alone cannot certify a receipt step")
-		return nil
-	}))
-	at := agg.BeginFilesRo()
-	defer at.Close()
-	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{1, 11}, snapshotTestEntry{2, 22}))
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		// Execution starts inside step 1. Step 2 is processed by two batches,
-		// neither of which has to produce a receipt.
-		for _, batch := range [][2]uint64{{16, 23}, {23, 30}} {
-			if err := RecordReceiptExecution(tx, d.Name, batch[0], batch[1]); err != nil {
-				return err
-			}
-		}
-		ready, err := d.receiptStepComplete(tx, 1)
-		require.NoError(t, err)
-		require.False(t, ready)
-		ready, err = d.receiptStepComplete(tx, 2)
-		require.NoError(t, err)
-		require.True(t, ready)
-		// A completed replay and the following live batch can meet mid-step.
-		require.NoError(t, saveReceiptBackfillProgress(tx, d.Name, 16, 16))
-		ready, err = d.receiptStepComplete(tx, 1)
-		require.NoError(t, err)
-		require.True(t, ready)
-		require.NoError(t, UnwindReceiptExecution(tx, 19))
-		ready, err = d.receiptStepComplete(tx, 1)
-		require.NoError(t, err)
-		require.False(t, ready, "the abandoned branch no longer certifies the end of the step")
-		return nil
-	}))
-}
+		require.True(t, ready, "ordinary execution needs no backfill checkpoint")
 
-func TestReceiptBackfillRequiresModeForPendingCheckpoint(t *testing.T) {
-	ctx := t.Context()
-	db, agg := testDbAndAggregatorv3(t, 10)
-	at := agg.BeginFilesRo()
-	defer at.Close()
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		const domain = kv.ReceiptDomain
-		require.NoError(t, tx.Put(kv.TblPruningValsProg, receiptBackfillKey[domain], encodeRange(10, 30)))
-		for _, mode := range []ReceiptReplayMode{ReceiptReplayLive, ReceiptReplayOffline} {
-			_, err := at.beginReceiptBackfill(tx, domain, 30, mode)
-			require.ErrorContains(t, err, "stage_custom_trace --reset")
-		}
-		next, target, _, err := ReceiptBackfillProgress(tx, domain)
+		require.NoError(t, ResetReceiptBackfill(tx, d.Name))
+		ready, err = d.receiptStepComplete(tx, stepEnd)
 		require.NoError(t, err)
-		require.EqualValues(t, 10, next)
-		require.EqualValues(t, 30, target)
-		require.NoError(t, ResetReceiptBackfill(tx, domain))
-		_, err = at.beginReceiptBackfill(tx, domain, 30, ReceiptReplayOffline)
-		return err
+		require.False(t, ready, "the cleared domain is waiting for backfill")
+
+		for _, tc := range []struct {
+			next, target uint64
+			ready        bool
+		}{
+			{19, 30, false}, // Transaction 19 still belongs to step 1.
+			{20, 30, true},
+			{19, 19, true}, // The backfill finished before the end of the step.
+		} {
+			require.NoError(t, saveReceiptBackfillProgress(tx, d.Name, tc.next, tc.target))
+			ready, err := d.receiptStepComplete(tx, stepEnd)
+			require.NoError(t, err)
+			require.Equal(t, tc.ready, ready, "next %d, target %d", tc.next, tc.target)
+		}
+		return nil
 	}))
 }
 
@@ -547,8 +455,7 @@ func TestReceiptBackfillProgressFollowsUnwind(t *testing.T) {
 	at := agg.BeginFilesRo()
 	defer at.Close()
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		live := receiptCheckpoint{next: 25, target: 35, mode: ReceiptReplayLive}
-		require.NoError(t, live.save(tx, kv.ReceiptDomain))
+		require.NoError(t, saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 25, 35))
 		require.NoError(t, saveReceiptBackfillProgress(tx, kv.RCacheDomain, 35, 35))
 		require.NoError(t, at.Unwind(ctx, tx, 20, new([kv.DomainLen][]kv.DomainEntryDiff)))
 		for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
@@ -560,9 +467,6 @@ func TestReceiptBackfillProgressFollowsUnwind(t *testing.T) {
 				require.Equal(t, next, target, "a completed backfill can hand off to execution")
 			} else {
 				require.Greater(t, target, next, "an interrupted replay still owns its range")
-				p, err := at.beginReceiptBackfill(tx, domain, target, ReceiptReplayOffline)
-				require.NoError(t, err)
-				require.Equal(t, ReceiptReplayLive, p.mode)
 			}
 		}
 		return nil
@@ -579,7 +483,6 @@ func TestUnwindRespectsReceiptSnapshotReservation(t *testing.T) {
 			at := agg.BeginFilesRo()
 			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[domain], snapshotTestEntry{1, 19}))
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-				require.NoError(t, RecordReceiptExecution(tx, domain, stepSize, 2*stepSize))
 				return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 25, 30)
 			}))
 			domains, err := at.prepareBuildStep(ctx, db, 1)
@@ -623,7 +526,6 @@ func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 	at := agg.BeginFilesRo()
 	require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], snapshotTestEntry{1, 24}, snapshotTestEntry{1, 29}))
-	recordSnapshotTestExecution(t, db, kv.ReceiptDomain, 2*stepSize, 3*stepSize)
 
 	// A crash can leave the MDBX reservation durable before the first file exists.
 	domains, err := at.prepareBuildStep(ctx, db, 2)

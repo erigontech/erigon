@@ -125,34 +125,21 @@ integration stage_exec
 integration commitment rebuild
 ```
 
-## Resume receipt backfill after an upgrade
+## Resume an interrupted receipt backfill
 
-On startup, Erigon replays missing receipt history from the published files or saved
-checkpoint. Where live execution has already run, replay stops once its receipt metadata
-agrees with the live history, or when it reaches the executed head. Empty blocks can
-carry a stale value past the gap. If there is no recorded live range, replay runs to
-the executed head. The first fork choice waits for this replay.
-
-Each batch commits its receipts and checkpoint together. Once the first batch commits,
-either startup or the backfill command can resume the job with the same treatment of
-system transactions.
-
-If the required blocks or historical state are unavailable, execution can continue.
-The affected snapshot step stays writable. Once the historical data is available,
-restart Erigon or run the following command.
+If an older version of `stage_custom_trace` stopped partway through a receipt
+backfill, finish it offline with the upgraded binary before starting Erigon.
+Older versions did not record the unfinished range, so the node can publish
+a snapshot while receipts are still missing from that range.
 
 ```sh
 integration stage_custom_trace --datadir=/path/to/datadir --domain=receipt
 ```
 
-Use `--domain=receipt,rcache` if the datadir also stores the receipt cache.
-For a domain with no files or checkpoint, replay starts at transaction 0. After an
-explicit reset, run the backfill command to rebuild the cleared data. Use the
-following command to reset an unfinished receipt checkpoint with no recorded mode.
-
-```sh
-integration stage_custom_trace --datadir=/path/to/datadir --reset --domain=receipt
-```
+Use the same domains as the interrupted run, for example `--domain=receipt,rcache`
+if it was rebuilding both. The command resumes from the published files or its
+saved checkpoint. It commits each batch with its checkpoint, so unfinished steps
+stay writable across restarts. An ordinary node upgrade needs no receipt replay.
 
 ## How to re-generate optional Domain/Index
 

@@ -171,7 +171,7 @@ func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step kv.Step) (bool, *snapsho
 		return ready, nil, nil
 	}
 	if receipt {
-		if ready, err := d.receiptStepComplete(tx, step); err != nil || !ready {
+		if ready, err := d.receiptStepComplete(tx, end); err != nil || !ready {
 			return false, nil, err
 		}
 	}
