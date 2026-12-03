@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -309,7 +310,8 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	}
 
 	t.Parallel()
-	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), 10)
+	const stepSize = uint64(10)
+	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), stepSize)
 
 	rwTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
@@ -382,25 +384,36 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	mustSeeFile := func(files []string, folderName, fileNameWithoutVersion string) bool { // file-version agnostic
-		for _, f := range files {
-			if strings.HasPrefix(f, folderName) && strings.HasSuffix(f, fileNameWithoutVersion) {
-				return true
-			}
+	// splitSnapPath splits "<folder>/<version>-<name>.<from>-<to>.<ext>" into the folder and "<name>.<from>-<to>".
+	splitSnapPath := func(path string) (folder, item string) {
+		folder, rest, ok := strings.Cut(path, "/")
+		if !ok {
+			return "", path
 		}
-		return false
+		if _, rest, ok = strings.Cut(rest, "-"); !ok {
+			return folder, ""
+		}
+		if i := strings.LastIndex(rest, "."); i > 0 {
+			rest = rest[:i]
+		}
+		return folder, rest
 	}
 
+	snapDir := agg.Dirs().Snap
 	onChangeCalls, onDelCalls := 0, 0
+	published, retired := map[string]struct{}{}, map[string]struct{}{}
+	var deleteBatches [][]string
 	agg.OnFilesChange(func(newFiles []string) {
 		if len(newFiles) == 0 {
 			return
 		}
 
 		onChangeCalls++
-		if onChangeCalls == 1 {
-			mustSeeFile(newFiles, "domain", "accounts.0-64.kv")
-			require.False(t, filepath.IsAbs(newFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+		for _, path := range newFiles {
+			require.False(t, filepath.IsAbs(path)) // expecting non-absolute paths (relative as of snapshots dir)
+			require.FileExists(t, filepath.Join(snapDir, path))
+			folder, item := splitSnapPath(path)
+			published[folder+"/"+item] = struct{}{}
 		}
 	}, func(deletedFiles []string) {
 		if len(deletedFiles) == 0 {
@@ -408,17 +421,54 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		}
 
 		onDelCalls++
-		if onDelCalls == 1 {
-			mustSeeFile(deletedFiles, "history", "accounts.0-1.v")
-			mustSeeFile(deletedFiles, "accessor", "accounts.0-1.vi")
-			require.False(t, filepath.IsAbs(deletedFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+		deleteBatches = append(deleteBatches, deletedFiles)
+		for _, path := range deletedFiles {
+			require.False(t, filepath.IsAbs(path)) // expecting non-absolute paths (relative as of snapshots dir)
+			folder, item := splitSnapPath(path)
+			retired[folder+"/"+item] = struct{}{}
 		}
 	})
 
 	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
-	require.Equal(t, 6, onChangeCalls)
-	require.Equal(t, 7, onDelCalls)
+	require.NotZero(t, onChangeCalls)
+	require.NotZero(t, onDelCalls)
+	require.Contains(t, published, "domain/accounts.0-64")
+	require.Contains(t, retired, "history/accounts.0-1")
+	require.Contains(t, retired, "accessor/accounts.0-1")
+
+	historyItems := map[string]struct{}{} // items of the domains that produce history files
+	for _, batch := range deleteBatches {
+		for _, path := range batch {
+			if folder, item := splitSnapPath(path); folder == "history" {
+				historyItems[item] = struct{}{}
+			}
+		}
+	}
+
+	// An index input is retired in the same batch as the history inputs it was built from: the index
+	// garbage check must not see a history file that is either still pending or already retired.
+	for _, batch := range deleteBatches {
+		batchItems := map[string]struct{}{}
+		for _, path := range batch {
+			folder, item := splitSnapPath(path)
+			batchItems[folder+"/"+item] = struct{}{}
+		}
+		for _, path := range batch {
+			folder, item := splitSnapPath(path)
+			if _, hasHistory := historyItems[item]; folder != "idx" || !hasHistory {
+				continue
+			}
+			require.Containsf(t, batchItems, "history/"+item, "%s retired without its history inputs", path)
+		}
+	}
+
+	// No retirement is lost: every one-step accounts file of the merged range is reported.
+	for step := range txs / stepSize {
+		item := fmt.Sprintf("accounts.%d-%d", step, step+1)
+		require.Contains(t, retired, "history/"+item)
+		require.Contains(t, retired, "idx/"+item)
+	}
 
 	{ // prune
 		rwTx, err = db.BeginTemporalRw(t.Context())
