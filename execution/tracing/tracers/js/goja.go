@@ -78,7 +78,7 @@ const maxCallStackSize = 4096
 
 var (
 	errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
-	errUnprintable   = errors.New("the tracer threw a value that cannot be printed")
+	errInvalidThrow  = errors.New("the tracer threw a value that cannot be printed")
 )
 
 type (
@@ -175,7 +175,7 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 		if r := recover(); r != nil {
 			tracer, err = nil, uncatchableError(r)
 		}
-		err = describeStackOverflow(plainError(vm, err))
+		err = plainError(vm, err)
 	}()
 	// By default field names are exported to JS as is, i.e. capitalized.
 	vm.SetFieldNameMapper(goja.UncapFieldNameMapper())
@@ -490,11 +490,15 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, wrapError(t.vm, "result", err)
 	}
-	encoded, err := marshalResult(t.vm, res)
-	if err != nil {
-		return nil, describeStackOverflow(plainError(t.vm, err))
+	var encoded []byte
+	// json.Marshal may call errors.Is on a toJSON error, which runs JavaScript.
+	if ex := t.vm.Try(func() { encoded, err = marshalResult(t.vm, res) }); ex != nil {
+		err = ex
 	}
-	return json.RawMessage(encoded), describeStackOverflow(plainError(t.vm, t.err))
+	if err != nil {
+		return nil, plainError(t.vm, err)
+	}
+	return json.RawMessage(encoded), plainError(t.vm, t.err)
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
@@ -536,34 +540,28 @@ func (t *jsTracer) onError(context string, err error) {
 }
 
 func wrapError(vm *goja.Runtime, context string, err error) error {
-	return fmt.Errorf("%w    in server-side tracer function '%v'", describeStackOverflow(plainError(vm, err)), context)
+	return fmt.Errorf("%w    in server-side tracer function '%v'", plainError(vm, err), context)
 }
 
 func plainError(vm *goja.Runtime, err error) (plain error) {
-	if !carriesException(err) {
-		return err
+	exception, ok := errors.AsType[*goja.Exception](err)
+	if !ok {
+		return describeStackOverflow(err)
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			if plain = uncatchableError(r); carriesException(plain) {
-				plain = errUnprintable
+			plain = uncatchableError(r)
+			if _, ok := errors.AsType[*goja.Exception](plain); ok {
+				plain = errInvalidThrow
 			}
+			plain = describeStackOverflow(plain)
 		}
 	}()
 	var msg string
-	if ex := vm.Try(func() { msg = err.Error() }); ex != nil {
-		return errUnprintable
+	if ex := vm.Try(func() { msg = exception.Error() }); ex != nil {
+		return errInvalidThrow
 	}
 	return errors.New(msg)
-}
-
-func carriesException(err error) bool {
-	for ; err != nil; err = errors.Unwrap(err) {
-		if _, ok := err.(*goja.Exception); ok { //nolint:errorlint
-			return true
-		}
-	}
-	return false
 }
 
 // uncatchableError returns the goja error that vm.Try does not catch and that reaches Go as a panic,
