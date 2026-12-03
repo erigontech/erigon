@@ -911,6 +911,14 @@ func (t *attestationTestSuite) assertPublishingSubnetUsesTargetCount(version clp
 	} else {
 		msg.Attestation = &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{0b11}, 2048), Data: data}
 	}
+	gossipMessage := *msg
+	gossipMessage.ImmediateProcess = false
+	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(slot)
+	ctx, cancel := context.WithTimeout(t.T().Context(), time.Second)
+	defer cancel()
+	t.Require().ErrorContains(t.attService.ProcessMessage(ctx, nil, &gossipMessage), "wrong subnet")
+
 	t.Require().NoError(t.attService.ProcessMessage(context.Background(), nil, msg))
 	t.Require().Equal(targetCount, countUsed)
 	t.Require().NotEqual(headCount, countUsed)
