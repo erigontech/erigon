@@ -226,7 +226,7 @@ func TestEthExistAfterConstructorSelfDestruct(t *testing.T) {
 	}
 }
 
-func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
+func TestForkchoiceInvalidatesDeletedStorageAndCode(t *testing.T) {
 	for _, sameBlockRefund := range []bool{false, true} {
 		name := "later_refund"
 		if sameBlockRefund {
@@ -264,7 +264,7 @@ func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
 			type headState struct {
 				block          *types.Block
 				accountExists  bool
-				storagePresent bool
+				contractExists bool
 			}
 			cache := kvcache.New(kvcache.DefaultCoherentConfig)
 			assertCachedState := func(want headState) {
@@ -279,12 +279,20 @@ func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
 					cachedAccount, err := view.Get(address[:])
 					require.NoError(t, err)
 					require.True(t, bytes.Equal(account, cachedAccount), "head %d account: stored %x cached %x", headNum, account, cachedAccount)
+
+					code, _, err := tx.GetLatest(kv.CodeDomain, address[:], kv.GetLatestOptions{})
+					require.NoError(t, err)
+					require.Equal(t, want.contractExists, len(code) != 0, "contract code at head %d", headNum)
+					cachedCode, err := view.GetCode(address[:])
+					require.NoError(t, err)
+					require.True(t, bytes.Equal(code, cachedCode), "head %d code: stored %x cached %x", headNum, code, cachedCode)
+
 					for slot := range 2 {
 						location := common.Hash{31: byte(slot)}
 						storageKey := dbutils.GenerateStoragePlainKey(address, location)
 						stored, _, err := tx.GetLatest(kv.StorageDomain, storageKey, kv.GetLatestOptions{})
 						require.NoError(t, err)
-						if want.storagePresent {
+						if want.contractExists {
 							require.Equal(t, []byte{byte(slot + 1)}, stored)
 						} else {
 							require.Empty(t, stored)
@@ -314,9 +322,9 @@ func TestForkchoiceInvalidatesDeletedStorage(t *testing.T) {
 				assertCachedState(head)
 			}
 
-			deployment := headState{block: blocks.Blocks[0], accountExists: true, storagePresent: true}
-			deletion := headState{block: blocks.Blocks[1], accountExists: sameBlockRefund, storagePresent: false}
-			tip := headState{block: blocks.TopBlock, accountExists: true, storagePresent: false}
+			deployment := headState{block: blocks.Blocks[0], accountExists: true, contractExists: true}
+			deletion := headState{block: blocks.Blocks[1], accountExists: sameBlockRefund}
+			tip := headState{block: blocks.TopBlock, accountExists: true}
 			for _, head := range []headState{deployment, deletion, tip} {
 				status, err := m.InsertBlocks(t.Context(), []*types.Block{head.block})
 				require.NoError(t, err)

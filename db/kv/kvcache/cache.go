@@ -288,6 +288,10 @@ func (c *Coherent) OnNewBlock(stateChanges *remoteproto.StateChangeBatch) {
 				// WithStorage controls how the cache handles individual slot notifications.
 				// Reads can cache slots even when it is off, so evict every slot for this address.
 				c.evictStorage(addr[:], r)
+				// GetCode stores database reads under the account address.
+				if e, ok := r.codeCache.Delete(&Element{K: addr[:]}); ok {
+					c.codeEvict.Remove(e)
+				}
 				c.add(addr[:], nil, r, id)
 			case remoteproto.Action_STORAGE:
 				// skip, will check later

@@ -776,14 +776,16 @@ func TestStreamedStorageValueIsNotServed(t *testing.T) {
 	}))
 }
 
-func TestOnNewBlockRemoveInvalidatesStorage(t *testing.T) {
+func TestOnNewBlockRemoveInvalidatesStorageAndCode(t *testing.T) {
 	c := New(DefaultCoherentConfig)
 	old := c.advanceRoot(1, false)
 	address := common.Address{0xaa}
 	neighbor := common.Address{0xaa, 19: 1}
+	code := []byte{0x60, 0x01}
 	maxSlot := new(uint256.Int).SetAllOne().Bytes32()
 	var keys [][]byte
 	for _, addr := range []common.Address{address, neighbor} {
+		c.addCode(addr[:], bytes.Clone(code), old, 1)
 		keys = append(keys, bytes.Clone(addr[:]))
 		for slot := range 100 {
 			location := common.Hash{31: byte(slot)}
@@ -818,4 +820,14 @@ func TestOnNewBlockRemoveInvalidatesStorage(t *testing.T) {
 		}
 	}
 	require.Equal(t, c.latestStateView.cache.Len(), c.stateEvict.Len())
+
+	oldCode, found := old.codeCache.Get(&Element{K: address[:]})
+	require.True(t, found)
+	require.Equal(t, code, oldCode.V, "older readers retain the contract code")
+	_, found = c.latestStateView.codeCache.Get(&Element{K: address[:]})
+	require.False(t, found, "deleted code must fall back to the reader's transaction")
+	neighborCode, found := c.latestStateView.codeCache.Get(&Element{K: neighbor[:]})
+	require.True(t, found, "neighboring accounts retain their code")
+	require.Equal(t, 1, c.codeEvict.Len())
+	require.Same(t, neighborCode, c.codeEvict.Front())
 }
