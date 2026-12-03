@@ -168,8 +168,7 @@ func TestStallSignalOnNewGloasTip(t *testing.T) {
 		d.SetHighestProcessedSlot(cfg.forkChoice.HighestSeen())
 		d.SetMinSlot(cfg.forkChoice.AnchorSlot())
 		d.SetCurrentSlotSampler(f.clock.GetCurrentSlot)
-		d.SetHighestSeenSampler(cfg.forkChoice.HighestSeen)
-		d.SetEmptyRangeObserver(cfg.recordStall)
+		d.SetEmptyRangeObserver(cfg.forkChoice.HighestSeen, cfg.recordStall)
 		d.SetProcessFunction(func(slot uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
 			return processDownloadedBlockBatches(t.Context(), log.Root(), cfg, slot, false, blocks, envelopes)
 		})

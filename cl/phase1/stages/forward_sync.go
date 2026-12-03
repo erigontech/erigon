@@ -285,8 +285,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
 	downloader.SetMinSlot(startSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
-	downloader.SetHighestSeenSampler(cfg.forkChoice.HighestSeen)
-	downloader.SetEmptyRangeObserver(cfg.recordStall)
+	downloader.SetEmptyRangeObserver(cfg.forkChoice.HighestSeen, cfg.recordStall)
 
 	// Set the function to process downloaded blocks
 	downloader.SetProcessFunction(func(initialHighestSlotProcessed uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestSlotProcessed uint64, err error) {
