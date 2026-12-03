@@ -2529,7 +2529,7 @@ func TestStallSignalMarkedDuringRound(t *testing.T) {
 		var marks []time.Duration
 		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(bool, uint64) { marks = append(marks, time.Since(start)) })
 		d.RequestMore(t.Context())
-		require.NotEmpty(t, marks)
+		require.GreaterOrEqual(t, len(marks), 2, "at least two marks so the interval check has a pair")
 		require.Less(t, marks[0], time.Second, "first mark at the first empty answer, not at the end of the round")
 		for i := 1; i < len(marks); i++ {
 			require.LessOrEqual(t, marks[i]-marks[i-1], 6*time.Second)
