@@ -37,6 +37,8 @@ const (
 	leafRefScratch = 3 + 34 + accountRLPScratch
 )
 
+var sumMany256 = keccak.SumMany256
+
 func appendLeafRLP(dst, suffix, payload []byte) []byte {
 	contentLen := rlp.StringLen(suffix) + rlp.StringLen(payload)
 	start := len(dst)

@@ -17,10 +17,14 @@ package v3
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"maps"
 	"math/rand"
 	randv2 "math/rand/v2"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	keccak "github.com/erigontech/fastkeccak"
@@ -873,4 +877,240 @@ func TestComputeLeafRefsRejectsOversizedStorageValue(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Nil(t, refs)
+}
+
+type leafRefFixture struct {
+	key, data []byte
+	hashes    [][32]byte
+}
+
+func leafRefFixtures(t *testing.T) []leafRefFixture {
+	t.Helper()
+	var fixtures []leafRefFixture
+	add := func(key, data []byte, n *node) {
+		t.Helper()
+		depth := int(key[len(key)-1])
+		require.NoError(t, Validate(data, depth))
+		f := leafRefFixture{key: key, data: data}
+		for nib := range 16 {
+			if depth == 0 || n.leafMask&(1<<nib) == 0 {
+				continue
+			}
+			ref, err := foldLeaf(n, nib, false, nil)
+			require.NoError(t, err)
+			if len(ref) == 32 {
+				f.hashes = append(f.hashes, [32]byte(ref))
+			}
+		}
+		fixtures = append(fixtures, f)
+	}
+
+	for _, seed := range []commitmenttest.Seed{19, 83} {
+		ctx := newMockContext()
+		accounts := commitmenttest.Generate(seed, commitmenttest.SequenceSpec{Kind: "one-slot", BatchSizes: []int{192}})
+		slots := commitmenttest.Generate(seed+1, commitmenttest.SequenceSpec{Kind: "whale", Count: 240})
+		runV3(t, ctx, v3Config{workers: 1, feed: true}, append(accounts.Rounds[0], slots.Rounds[0]...))
+		var h RecordHasher
+		for _, key := range slices.Sorted(maps.Keys(ctx.branches)) {
+			tag, addr, err := h.parseKey([]byte(key))
+			require.NoError(t, err)
+			n, err := unfold(ctx, h.path, tag, addr)
+			require.NoError(t, err)
+			add([]byte(key), ctx.branches[key], n)
+		}
+	}
+
+	for count := 0; count <= 16; count++ {
+		n := newNode(PlaneStorage, bytes.Repeat([]byte{6}, 63)...)
+		for nib := range 16 {
+			size := 27
+			if (nib*7)%16 < count {
+				size = 28 + nib%5
+			}
+			n.addLeaf(nib, 0, bytes.Repeat([]byte{byte(1 + nib%5)}, size)...)
+		}
+		add(StorageNodeKey([32]byte{9}, n.path, nil), encodeRecord(n, 63, nil), n)
+		require.Len(t, fixtures[len(fixtures)-1].hashes, count)
+	}
+
+	n := newNode(PlaneAccount, 7)
+	for nib := range 16 {
+		update := commitment.Update{Nonce: ^uint64(nib), CodeHash: common.Hash{byte(nib + 1)}}
+		update.Balance.SetAllOne()
+		value := EncodeAccountLeaf(&update, empty.RootHash[:], nil)
+		n.addLeaf(nib, byte(nib), value...)
+	}
+	data := encodeRecord(n, 1, nil)
+	add(AccountNodeKey(n.path, nil), data, n)
+	add([]byte{PlaneAccount, 1}, data, n)
+	return fixtures
+}
+
+func TestComputeLeafRefsPreservesMaskAndFoldedRefs(t *testing.T) {
+	var encoded []byte
+	for _, f := range leafRefFixtures(t) {
+		refs, err := ComputeLeafRefs(f.key, f.data)
+		require.NoError(t, err, "key %x", f.key)
+		if len(f.hashes) == 0 {
+			require.Nil(t, refs, "key %x", f.key)
+			encoded = binary.BigEndian.AppendUint16(encoded, 0)
+			continue
+		}
+		require.NotNil(t, refs, "key %x", f.key)
+		require.Equal(t, f.hashes, refs.Refs, "key %x", f.key)
+		encoded = binary.BigEndian.AppendUint16(encoded, refs.Mask)
+		for _, ref := range refs.Refs {
+			encoded = append(encoded, ref[:]...)
+		}
+	}
+	const baseDigest = "d230500ebe9661826d80ea39eced7f1f947a69ac02e8503c17c77f5d2cae5b3f"
+	require.Equal(t, baseDigest, fmt.Sprintf("%x", keccak.Sum256(encoded)))
+}
+
+func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
+	n := newNode(PlaneAccount, 3)
+	n.addLeaf(2, 5, 0)
+	n.addLeaf(11, 9, 0)
+	key := AccountNodeKey(n.path, nil)
+	data := encodeRecord(n, 1, nil)
+	branch := commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 3})
+	root := newNode(PlaneAccount)
+	root.addLeaf(1, 1, 0)
+	root.addLeaf(2, 2, 0)
+	for _, tc := range []struct {
+		name      string
+		key, data []byte
+	}{
+		{"empty key", nil, data},
+		{"one byte key", key[:1], data},
+		{"empty data", key, nil},
+		{"root branch", AccountNodeKey(nil, nil), encodeRecord(root, 0, nil)},
+		{"depth 64", AccountNodeKey(make([]byte, 64), nil), data},
+		{"wrong plane", NodeKey(0xff, nil, n.path, nil), data},
+		{"truncated record", key, data[:len(data)-1]},
+		{"trailing byte", key, append(bytes.Clone(data), 0)},
+		{"branch without leaves", key, branch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, err := ComputeLeafRefs(tc.key, tc.data)
+			require.NoError(t, err)
+			require.Nil(t, refs)
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		plane byte
+		bad   []byte
+		cause error
+	}{
+		{"invalid account flags", PlaneAccount, []byte{0xff}, errAccountLeafFlags},
+		{"truncated account", PlaneAccount, []byte{accountHasNonce}, errAccountLeafTruncated},
+		{"empty account", PlaneAccount, nil, errAccountLeafEmpty},
+		{"oversized storage", PlaneStorage, make([]byte, 33), errFoldNode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newNode(tc.plane, 3)
+			n.addLeaf(2, 5, 0)
+			n.addLeaf(11, 9, tc.bad...)
+			data := encodeRecord(n, 1, nil)
+			require.NoError(t, Validate(data, 1))
+			_, wantErr := foldLeaf(n, 11, false, nil)
+			require.ErrorIs(t, wantErr, tc.cause)
+			key := AccountNodeKey(n.path, nil)
+			if tc.plane == PlaneStorage {
+				key = StorageNodeKey([32]byte{1}, n.path, nil)
+			}
+			refs, err := ComputeLeafRefs(key, data)
+			require.Nil(t, refs)
+			require.ErrorIs(t, err, errFoldNode)
+			require.ErrorIs(t, err, tc.cause)
+			require.EqualError(t, err, wantErr.Error())
+		})
+	}
+}
+
+func TestComputeLeafRefsHashesLongLeavesInOneCall(t *testing.T) {
+	fixtures := leafRefFixtures(t)
+	var calls [][][]byte
+	original := sumMany256
+	t.Cleanup(func() { sumMany256 = original })
+	sumMany256 = func(msgs [][]byte, out [][32]byte) {
+		batch := make([][]byte, len(msgs))
+		for i, msg := range msgs {
+			batch[i] = bytes.Clone(msg)
+		}
+		calls = append(calls, batch)
+		keccak.SumMany256(msgs, out)
+	}
+	for _, f := range fixtures {
+		calls = nil
+		_, err := ComputeLeafRefs(f.key, f.data)
+		require.NoError(t, err)
+		if len(f.hashes) == 0 {
+			require.Empty(t, calls, "key %x", f.key)
+			continue
+		}
+		if len(calls) != 1 {
+			t.Fatalf("sumMany256 calls = %d, want 1 for %d long leaves (key %x)", len(calls), len(f.hashes), f.key)
+		}
+		got := make([][32]byte, len(calls[0]))
+		for i, msg := range calls[0] {
+			got[i] = keccak.Sum256(msg)
+		}
+		require.ElementsMatch(t, f.hashes, got, "key %x", f.key)
+	}
+}
+
+func TestComputeLeafRefsConcurrentCallsKeepTheirOwnRefs(t *testing.T) {
+	fixtures := leafRefFixtures(t)
+	got := make([]*commitment.LeafRefs, len(fixtures))
+	errs := make([]error, len(fixtures))
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			<-start
+			for i := worker; i < len(fixtures); i += workers {
+				f := fixtures[i]
+				got[i], errs[i] = ComputeLeafRefs(f.key, f.data)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i, f := range fixtures {
+		require.NoError(t, errs[i], "key %x", f.key)
+		if len(f.hashes) == 0 {
+			require.Nil(t, got[i], "key %x", f.key)
+			continue
+		}
+		require.NotNil(t, got[i], "key %x", f.key)
+		require.Equal(t, f.hashes, got[i].Refs, "key %x", f.key)
+	}
+}
+
+func TestComputeLeafRefsInlineAfterGCAllocations(t *testing.T) {
+	n := newNode(PlaneStorage, bytes.Repeat([]byte{1}, 63)...)
+	n.addLeaf(0, 0, 1)
+	n.addLeaf(1, 0, 2)
+	key := StorageNodeKey([32]byte{}, n.path, nil)
+	data := encodeRecord(n, len(n.path), nil)
+	require.NoError(t, Validate(data, len(n.path)))
+	var refs *commitment.LeafRefs
+	var err error
+	warmup := true
+	allocs := testing.AllocsPerRun(1, func() {
+		refs, err = ComputeLeafRefs(key, data)
+		if warmup {
+			runtime.GC()
+			runtime.GC()
+			warmup = false
+		}
+	})
+	require.NoError(t, err)
+	require.Nil(t, refs)
+	if allocs != 0 {
+		t.Fatalf("inline-only record after GC: %.0f allocations, want 0", allocs)
+	}
 }

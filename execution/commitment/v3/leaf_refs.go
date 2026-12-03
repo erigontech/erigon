@@ -18,9 +18,19 @@ package v3
 
 import (
 	"math/bits"
+	"sync"
 
 	"github.com/erigontech/erigon/execution/commitment"
 )
+
+const leafRefsMaxLeaves = 16
+
+type leafRefsScratch struct {
+	msgs      [leafRefsMaxLeaves][]byte
+	encodings [leafRefsMaxLeaves * leafRefScratch]byte
+}
+
+var leafRefsScratchPool = sync.Pool{New: func() any { return new(leafRefsScratch) }}
 
 type leafRefSource interface {
 	LeafRefs(key, data []byte) *commitment.LeafRefs
@@ -52,23 +62,52 @@ func ComputeLeafRefs(key, data []byte) (*commitment.LeafRefs, error) {
 	}
 	var path [64]byte
 	n := node{path: path[:depth], record: record, layout: l, plane: plane, childMask: l.child, leafMask: l.leaf, hashMask: l.child &^ l.leaf}
-	refs := &commitment.LeafRefs{Refs: make([][32]byte, 0, bits.OnesCount16(l.leaf))}
-	var out [32]byte
+	var inline [leafRefScratch]byte
+	var firstLongLen int
+	var firstNib int
+	var mask uint16
 	for m := l.leaf; m != 0; m &= m - 1 {
 		nib := bits.TrailingZeros16(m)
-		ref, err := foldLeaf(&n, nib, false, out[:0])
+		encoded, err := appendLeafEncoding(&n, nib, false, inline[:0])
 		if err != nil {
 			return nil, err
 		}
-		if len(ref) != 32 {
+		if len(encoded) < 32 {
 			continue
 		}
-		refs.Mask |= uint16(1) << nib
-		refs.Refs = append(refs.Refs, [32]byte(ref))
+		firstLongLen = len(encoded)
+		firstNib = nib
+		mask |= uint16(1) << nib
+		break
 	}
-	if refs.Mask == 0 {
+	if firstLongLen == 0 {
 		return nil, nil
 	}
+	scratch := leafRefsScratchPool.Get().(*leafRefsScratch)
+	defer func(s *leafRefsScratch) {
+		clear(s.msgs[:])
+		leafRefsScratchPool.Put(s)
+	}(scratch)
+	msgs := scratch.msgs[:0]
+	encodings := scratch.encodings[:firstLongLen]
+	copy(encodings, inline[:firstLongLen])
+	msgs = append(msgs, encodings)
+	for m := l.leaf &^ ((uint16(1) << uint(firstNib+1)) - 1); m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
+		start := len(encodings)
+		encoded, err := appendLeafEncoding(&n, nib, false, encodings)
+		if err != nil {
+			return nil, err
+		}
+		encodings = encoded
+		if len(encoded)-start < 32 {
+			continue
+		}
+		mask |= uint16(1) << nib
+		msgs = append(msgs, encoded[start:])
+	}
+	refs := &commitment.LeafRefs{Mask: mask, Refs: make([][32]byte, len(msgs))}
+	sumMany256(msgs, refs.Refs)
 	return refs, nil
 }
 
