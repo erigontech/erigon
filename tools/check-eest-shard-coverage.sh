@@ -42,9 +42,12 @@ check_transaction_race_shards() {
 	fi
 	printf '  ok  %s\n' "${actual//$'\n'/$'\n  ok  '}"
 }
+# The full matrix: a direct Hive EEST run with the devnet rows included.
 hive_consumer_regexes() {
 	local fixture_set="$1" sim="$2"
 	yq -o=json '.jobs.load-matrix.steps[] | select(.id == "load") | .env.SHARDS | from_yaml' "$hive" \
+		| jq -c --arg workflow_ref "erigontech/erigon/.github/workflows/test-hive-eest.yml@refs/heads/main" \
+			--arg skip_devnet false -f "$here/tools/eest-hive-matrix.jq" \
 		| jq -r --arg fixture_set "$fixture_set" --arg sim "$sim" '.[] | select(.sim==$sim and .["fixtures-tarball"]==$fixture_set) | "\(.shard)=\(.["sim-limit"])"' \
 		| sort -u
 }
@@ -119,6 +122,6 @@ done
 if (( rc == 0 )); then
 	echo "EEST shard coverage OK."
 else
-	echo "EEST shard coverage FAILED: check tools/eest-spec-shards.yml and the Hive matrix in .github/workflows/test-hive-eest.yml." >&2
+	echo "EEST shard coverage FAILED: check tools/eest-spec-shards.yml and the Hive matrix in .github/workflows/test-hive-eest.yml (WireX rows are derived by tools/eest-hive-matrix.jq)." >&2
 fi
 exit $rc

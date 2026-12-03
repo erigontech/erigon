@@ -274,7 +274,7 @@ export async function run() {
                         owner,
                         repo,
                         run_id: run.id,
-                        per_page: 100,
+                        per_page,
                     });
 
                     // Iterate through the jobs in the workflow run
