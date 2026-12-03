@@ -120,7 +120,7 @@ func setupAggregateAndProofTest(t *testing.T) (AggregateAndProofService, *synced
 	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
 	go batchSignatureVerifier.Start()
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier)
+	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, aggregateTestNetworkConfig, p, true, batchSignatureVerifier)
 	return blockService, syncedDataManager, forkchoiceMock
 }
 
@@ -944,7 +944,7 @@ func setupAggregateAndProofTestWithConfig(t *testing.T, cfg *clparams.BeaconChai
 	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
 	go batchSignatureVerifier.Start()
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier)
+	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, aggregateTestNetworkConfig, p, true, batchSignatureVerifier)
 	return blockService, syncedDataManager, forkchoiceMock
 }
 
@@ -1658,7 +1658,7 @@ func TestAggregateAndProofForLateBlockIsProcessedOnceBlockArrives(t *testing.T) 
 	verifier.Start()
 	opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier)
+	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, aggregateTestNetworkConfig, opPool, false, verifier)
 
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, agg), ErrIgnore)
 
@@ -1721,7 +1721,7 @@ func TestAggregateAndProofIsVerifiedWithoutValidators(t *testing.T) {
 	verifier.Start()
 	opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier)
+	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, aggregateTestNetworkConfig, opPool, false, verifier)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
 	require.Eventually(t, func() bool {

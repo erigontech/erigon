@@ -126,6 +126,7 @@ type aggregateAndProofServiceImpl struct {
 	forkchoiceStore        forkchoice.ForkChoiceStorage
 	ethClock               eth_clock.EthereumClock
 	beaconCfg              *clparams.BeaconChainConfig
+	netCfg                 *clparams.NetworkConfig
 	opPool                 pool.OperationsPool
 	test                   bool
 	batchSignatureVerifier *BatchSignatureVerifier
@@ -141,6 +142,7 @@ func NewAggregateAndProofService(
 	forkchoiceStore forkchoice.ForkChoiceStorage,
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
+	netCfg *clparams.NetworkConfig,
 	opPool pool.OperationsPool,
 	test bool,
 	batchSignatureVerifier *BatchSignatureVerifier,
@@ -150,6 +152,7 @@ func NewAggregateAndProofService(
 		forkchoiceStore:        forkchoiceStore,
 		ethClock:               ethClock,
 		beaconCfg:              beaconCfg,
+		netCfg:                 netCfg,
 		opPool:                 opPool,
 		test:                   test,
 		batchSignatureVerifier: batchSignatureVerifier,
@@ -307,23 +310,24 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		seenIndex        seenAggregateIndex
 	)
 	currentSlot := a.ethClock.GetCurrentSlot()
+	stallObserved := a.forkchoiceStore.StallObserved(currentSlot)
+	if stallObserved {
+		// [IGNORE] the aggregate's slot is within the propagation range, with MAXIMUM_GOSSIP_CLOCK_DISPARITY on both sides.
+		if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
+			return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+		}
+		// An aggregate accepted while its slot is just ahead of the clock widens the epoch window by that slot, so its
+		// own epoch is not rejected by the wall-clock reading.
+		currentSlot = max(currentSlot, slot)
+	}
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
 		// with wrong target.Epoch still reach the reject check below.
-		// [IGNORE] the epoch of aggregate.data.slot is either the current or previous epoch
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		stallObserved := a.forkchoiceStore.StallObserved(currentSlot)
 		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallObserved)
-		if stallObserved {
-			clockEpoch := currentSlot / a.beaconCfg.SlotsPerEpoch
-			currEpoch = min(currEpoch, clockEpoch)
-			if clockEpoch > 0 {
-				prevEpoch = max(prevEpoch, clockEpoch-1)
-			}
-		}
 		if epoch < prevEpoch || epoch > currEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
 		}
