@@ -569,7 +569,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
 	e.forkValidator.ClearWithUnwind()
-	e.logger.Debug("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
+	e.logger.Trace("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
 	header, body := block.HeaderNoCopy(), block.Body()
 	var (
 		currentBlockNumber *uint64
@@ -668,8 +668,8 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 		return ValidationResult{}, err
 	}
-	// Do not defer doms.Close(): on the success path ownership transfers to
-	// forkValidator.sharedDom inside ValidatePayload and later phases close it,
+	// Do not defer doms.Close(): ValidatePayload takes ownership and either keeps
+	// it as forkValidator.sharedDom for later phases to close or closes it itself,
 	// so we Close explicitly only on the early-return error paths below.
 	if err := doms.InitBlockOverlay(roTx); err != nil {
 		doms.Close()

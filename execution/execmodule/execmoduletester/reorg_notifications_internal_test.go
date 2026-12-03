@@ -19,9 +19,11 @@ package execmoduletester
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -919,19 +921,14 @@ func TestBelowFinalityForkchoiceKeepsPendingNotifications(t *testing.T) {
 	require.Empty(t, m.Notifications.Accumulator.Changes())
 }
 
-func TestRejectedHeadOnlyCatchupRetainsHeaderRange(t *testing.T) {
-	m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
-	chain, err := m.GenerateChain(100, nil)
-	require.NoError(t, err)
-	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
-	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), chain.Blocks[:2]))
-	m.ExecModule.WaitIdle(t.Context())
-	waitForBatchWithHead(chain.Blocks[1].Hash())
-
+// rejectBadTipCatchup inserts chain.Blocks[from:] with an invalid tip, runs a catch-up forkchoice to it that
+// fails with BadBlock, and returns the last committed block.
+func rejectBadTipCatchup(t *testing.T, m *ExecModuleTester, chain *blockgen.ChainPack, from int) uint64 {
+	t.Helper()
 	header := types.CopyHeader(chain.TopBlock.HeaderNoCopy())
 	header.Root[0] ^= 1
 	badTip := types.NewBlockFromNetwork(header, chain.TopBlock.Body(), chain.TopBlock.BlockAccessListSidecar())
-	blocks := append([]*types.Block(nil), chain.Blocks[2:]...)
+	blocks := append([]*types.Block(nil), chain.Blocks[from:]...)
 	blocks[len(blocks)-1] = badTip
 	status, err := m.InsertBlocks(t.Context(), blocks)
 	require.NoError(t, err)
@@ -947,12 +944,25 @@ func TestRejectedHeadOnlyCatchupRetainsHeaderRange(t *testing.T) {
 		committed, err = stages.GetStageProgress(tx, stages.Finish)
 		return err
 	}))
+	return committed
+}
+
+func TestRejectedHeadOnlyCatchupRetainsHeaderRange(t *testing.T) {
+	m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
+	chain, err := m.GenerateChain(100, nil)
+	require.NoError(t, err)
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), chain.Blocks[:2]))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(chain.Blocks[1].Hash())
+
+	committed := rejectBadTipCatchup(t, m, chain, 2)
 	require.Greater(t, committed, uint64(10))
 	require.Greater(t, m.Notifications.Accumulator.Changes()[0].BlockHeight, uint64(3), "catch-up must omit individual block changes")
 	headers, unsubscribe := m.Notifications.Events.AddHeaderSubscription()
 	t.Cleanup(unsubscribe)
 	accepted := chain.Blocks[committed-1]
-	fcu, err = m.UpdateForkChoice(t.Context(), accepted.Header())
+	fcu, err := m.UpdateForkChoice(t.Context(), accepted.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 	m.ExecModule.WaitIdle(t.Context())
@@ -974,25 +984,7 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			m.ExecModule.WaitIdle(t.Context())
 			waitForBatchWithHead(canonical.TopBlock.Hash())
 
-			header := types.CopyHeader(side.TopBlock.HeaderNoCopy())
-			header.Root[0] ^= 1
-			badTip := types.NewBlockFromNetwork(header, side.TopBlock.Body(), side.TopBlock.BlockAccessListSidecar())
-			blocks := append([]*types.Block(nil), side.Blocks[1:]...)
-			blocks[len(blocks)-1] = badTip
-			status, err := m.InsertBlocks(t.Context(), blocks)
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-			fcu, err := m.UpdateForkChoice(t.Context(), badTip.Header())
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
-			m.ExecModule.WaitIdle(t.Context())
-
-			var committed uint64
-			require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
-				var err error
-				committed, err = stages.GetStageProgress(tx, stages.Finish)
-				return err
-			}))
+			committed := rejectBadTipCatchup(t, m, side, 1)
 			require.Greater(t, committed, canonical.TopBlock.NumberU64(), "catch-up must commit before the rejected cycle")
 			require.Less(t, committed, side.TopBlock.NumberU64()-1, "the failed cycle must also contain a valid, uncommitted block")
 			changes := m.Notifications.Accumulator.Changes()
@@ -1010,11 +1002,11 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			if sameHead {
 				newHead = side.Blocks[committed-1]
 			} else {
-				status, err = m.InsertBlocks(t.Context(), []*types.Block{newHead})
+				status, err := m.InsertBlocks(t.Context(), []*types.Block{newHead})
 				require.NoError(t, err)
 				require.Equal(t, execmodule.ExecutionStatusSuccess, status)
 			}
-			fcu, err = m.UpdateForkChoice(t.Context(), newHead.Header())
+			fcu, err := m.UpdateForkChoice(t.Context(), newHead.Header())
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 			m.ExecModule.WaitIdle(t.Context())
@@ -1042,6 +1034,116 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			require.Empty(t, m.Notifications.Accumulator.Changes())
 			require.Empty(t, collectReorgSubscriptions(headers, nil, nil).headers, "repeated forkchoice must not repeat delivered headers")
 		})
+	}
+}
+
+func TestRejectedCatchupCycleDropsUncommittedReceipts(t *testing.T) {
+	m, canonical, side := newReorgChains(t, 2, 27, WithStepSize(16), WithLoopBlockLimit(8))
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), side.Blocks[:1]))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(side.Blocks[0].Hash())
+	logs, unsubscribe := m.Notifications.Events.AddLogsSubscription()
+	t.Cleanup(unsubscribe)
+	m.Notifications.Events.EmptyLogSubscription(false)
+
+	committed := rejectBadTipCatchup(t, m, side, 1)
+	require.Greater(t, committed, uint64(2), "catch-up must commit before the rejected cycle")
+	require.Less(t, committed, side.TopBlock.NumberU64()-1, "the failed cycle must also contain a valid, uncommitted block")
+	var uncommitted []uint64
+	for bn := committed + 1; bn < side.TopBlock.NumberU64(); bn++ {
+		uncommitted = append(uncommitted, bn)
+	}
+	require.Equal(t, uncommitted, m.Notifications.RecentReceipts.Missing(committed+1, side.TopBlock.NumberU64()), "receipts of the failed cycle must not stay cached")
+
+	a2 := canonical.Blocks[1]
+	status, err := m.InsertBlocks(t.Context(), []*types.Block{a2})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	fcu, err := m.UpdateForkChoice(t.Context(), a2.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(a2.Hash())
+
+	got := collectReorgSubscriptions(nil, logs, nil)
+	for _, block := range side.Blocks[1:committed] {
+		require.Equal(t, 1, got.logCount(block.Hash(), true), "committed block %d", block.NumberU64())
+	}
+	for _, block := range side.Blocks[committed:] {
+		require.Zero(t, got.logCount(block.Hash(), true), "never committed block %d", block.NumberU64())
+	}
+}
+
+type failingCommitDB struct {
+	kv.TemporalRwDB
+	fail *atomic.Bool
+}
+
+func (db failingCommitDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, error) {
+	tx, err := db.TemporalRwDB.BeginTemporalRw(ctx) //nolint:gocritic // The caller owns the returned transaction.
+	if err != nil {
+		return nil, err
+	}
+	return failingCommitTx{tx, db.fail}, nil
+}
+
+func (db failingCommitDB) Agg() any { return db.TemporalRwDB.(interface{ Agg() any }).Agg() }
+
+type failingCommitTx struct {
+	kv.TemporalRwTx
+	fail *atomic.Bool
+}
+
+func (tx failingCommitTx) Commit() error {
+	if tx.fail.Load() {
+		return errors.New("injected commit failure")
+	}
+	return tx.TemporalRwTx.Commit()
+}
+
+// The final commit of a catch-up forkchoice fails after its notifications were sent: they must not be sent again.
+func TestCatchupFinalCommitFailureSendsRemovedLogsOnce(t *testing.T) {
+	var armed, fail atomic.Bool
+	m, canonical, side := newReorgChains(t, 3, 28, WithStepSize(16), WithLoopBlockLimit(8),
+		WithExecModuleDBWrap(func(db kv.TemporalRwDB) kv.TemporalRwDB { return failingCommitDB{db, &fail} }),
+		WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionCommitReady && armed.Load() {
+				fail.Store(true)
+			}
+		}))
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), canonical.Blocks))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(canonical.TopBlock.Hash())
+	logs, unsubscribe := m.Notifications.Events.AddLogsSubscription()
+	t.Cleanup(unsubscribe)
+	m.Notifications.Events.EmptyLogSubscription(false)
+
+	failingHead := side.Blocks[len(side.Blocks)-2]
+	status, err := m.InsertBlocks(t.Context(), side.Blocks[1:len(side.Blocks)-1])
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	armed.Store(true)
+	fcu, err := m.UpdateForkChoice(t.Context(), failingHead.Header())
+	m.ExecModule.WaitIdle(t.Context())
+	armed.Store(false)
+	require.True(t, fail.Load(), "the final commit must have been reached")
+	fail.Store(false)
+	require.True(t, err != nil || fcu.Status != execmodule.ExecutionStatusSuccess, "the forkchoice update must fail")
+
+	status, err = m.InsertBlocks(t.Context(), []*types.Block{side.TopBlock})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	fcu, err = m.UpdateForkChoice(t.Context(), side.TopBlock.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(side.TopBlock.Hash())
+
+	got := collectReorgSubscriptions(nil, logs, nil)
+	for _, block := range canonical.Blocks[1:] {
+		require.Equal(t, 1, got.logCount(block.Hash(), true), "removed logs of block %d", block.NumberU64())
 	}
 }
 

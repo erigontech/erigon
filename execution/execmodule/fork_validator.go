@@ -188,6 +188,11 @@ type HasDiff interface {
 func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, header *types.Header, body *types.Body, revalidate bool, ensureReadAheadSuspended func() error, logger log.Logger) (status engine_types.EngineStatus, latestValidHash common.Hash, validationError error, criticalError error) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
+	defer func() {
+		if sd != nil {
+			sd.Close()
+		}
+	}()
 	if fv.executor == nil {
 		status = engine_types.AcceptedStatus
 		return
@@ -231,7 +236,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		return
 	}
 
-	logger.Debug("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
+	logger.Trace("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
 
 	var bodiesChain []*types.Body
 	var headersChain []*types.Header
@@ -267,7 +272,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		if criticalError != nil {
 			return
 		}
-		logger.Debug("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
+		logger.Trace("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
 	}
 	// Do not set an unwind point if we are already there.
 	if unwindPoint == fv.currentHeight {
@@ -282,6 +287,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		fv.sharedDom.Close()
 	}
 	fv.sharedDom = sd
+	sd = nil
 	// Use the validation pipeline's own notifications object so that state
 	// changes accumulated by exec3 during ValidateBlock are visible here.
 	// Reset accumulator and receipts to match main's behaviour of creating

@@ -71,7 +71,7 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 		}, blockNotFound, nonCanonical},
 		{"trace_call", func(hash common.Hash) (any, error) {
 			sel := rpc.BlockNumberOrHashWithHash(hash, false)
-			return traceAPI.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &sel, nil)
+			return traceAPI.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &sel, nil, nil)
 		}, func(t *testing.T, err error) {
 			require.ErrorAs(t, err, new(*rpc.ResourceNotFoundError))
 		}, func(t *testing.T, err error) {

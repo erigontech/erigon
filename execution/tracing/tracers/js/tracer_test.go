@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -273,6 +274,48 @@ func TestIsPrecompile(t *testing.T) {
 	}
 }
 
+func TestAccountRead(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		read: null,
+		accountRead: function(addr, db, ctx) {
+			this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from)};
+		},
+		fault: function() {},
+		result: function() { return this.read; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnAccountRead)
+	ibs := state.New(state.NewNoopReader())
+	t.Cleanup(ibs.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	from := accounts.InternAddress(common.HexToAddress("0x2000"))
+	require.NoError(t, ibs.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
+	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+	tracer.OnAccountRead(addr)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+}
+
+func TestAccountReadError(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		reads: 0,
+		accountRead: function() { this.reads++; throw new Error("read failed"); },
+		fault: function() {},
+		result: function() { return this.reads; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnAccountRead)
+	tracer.OnAccountRead(accounts.ZeroAddress)
+	tracer.OnAccountRead(accounts.ZeroAddress)
+	result, err := tracer.GetResult()
+	require.ErrorContains(t, err, "read failed")
+	require.ErrorContains(t, err, "tracer function 'accountRead'")
+	require.JSONEq(t, `1`, string(result))
+}
+
 func TestEnterExit(t *testing.T) {
 	// c := vm.NewJumpDestCache(16)
 	// test that either both or none of enter() and exit() are defined
@@ -470,9 +513,11 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 func TestConstructorStopsWhenCancelled(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string]string{
-		"tracer body": "(function(){ while (true) {} })()",
-		"setup":       "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
-		"getter":      "{get result() { while (true) {} }, fault: function() {}}",
+		"tracer body":                   "(function(){ while (true) {} })()",
+		"setup":                         "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
+		"getter":                        "{get result() { while (true) {} }, fault: function() {}}",
+		"getter throws a looping proxy": "{get result() { throw new Proxy({}, {getPrototypeOf: function() { while (true) {} }}) }, fault: function() {}}",
+		"getter throws a proxy that loops when printed": "{get result() { throw new Proxy({}, {get: function() { while (true) {} }}) }, fault: function() {}}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -493,6 +538,60 @@ func TestConstructorStopsWhenCancelled(t *testing.T) {
 	}
 }
 
+func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
+	t.Parallel()
+	const trap = `new Proxy({}, {getPrototypeOf: function() { throw new Error("trap") }})`
+	for name, code := range map[string]string{
+		"constructor": `{get result() { throw ` + trap + ` }, fault: function() {}}`,
+		"result":      `{result: function() { throw ` + trap + ` }, fault: function() {}}`,
+		"step":        `{step: function() { throw ` + trap + ` }, result: function() {}, fault: function() {}}`,
+		"marshal":     `{result: function() { return {toJSON: function() { throw ` + trap + ` }} }, fault: function() {}}`,
+		"interrupt while printing": `{result: function() {
+			var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw ` + trap + ` }})
+			throw {toString: function() { return toHex(a) }}
+		}, fault: function() {}}`,
+		"converter": `{setup: function() {
+			var f = function() { throw ` + trap + ` }
+			Math.floor = f; Math.ceil = f; String.prototype.split = f
+		}, result: function() {}, fault: function() {}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var err error
+			require.NotPanics(t, func() {
+				var tracer *tracers.Tracer
+				if tracer, err = newJsTracer(code, new(tracers.Context), nil); err == nil {
+					_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+				}
+			})
+			require.Error(t, err)
+			require.NotPanics(t, func() { _ = errors.Is(err, io.EOF) })
+		})
+	}
+}
+
+func TestTimeoutWhilePrintingInterruptIsKept(t *testing.T) {
+	t.Parallel()
+	const code = `{result: function() {
+		var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw {toString: function() { while (true) {} }} }})
+		toHex(a)
+	}, fault: function() {}}`
+	tracer, err := newJsTracer(code, new(tracers.Context), nil)
+	require.NoError(t, err)
+	timeout := errors.New("execution timeout")
+	defer time.AfterFunc(100*time.Millisecond, func() { tracer.Stop(timeout) }).Stop()
+	_, err = tracer.GetResult()
+	require.ErrorIs(t, err, timeout)
+}
+
+func TestMarshalErrorDescribesStackOverflow(t *testing.T) {
+	t.Parallel()
+	tracer, err := newJsTracer(`{result: function() { return {toJSON: function() { throw {toString: function() { return String(this) }} }} }, fault: function() {}}`, new(tracers.Context), nil)
+	require.NoError(t, err)
+	_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+	require.ErrorContains(t, err, "maximum call stack size")
+}
+
 func TestTracerInterfaceErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -504,6 +603,7 @@ func TestTracerInterfaceErrors(t *testing.T) {
 		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "1 at"},
 		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "boom"},
 		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "boom"},
+		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "boom"},
 		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "boom"},
 		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "boom"},
 		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "maximum call stack size"},
@@ -520,8 +620,9 @@ func TestTracerInterfaceErrors(t *testing.T) {
 		})
 	}
 
-	_, err := newJsTracer(`{result: function() {}, fault: function() {}}`, new(tracers.Context), nil)
+	tracer, err := newJsTracer(`{result: function() {}, fault: function() {}}`, new(tracers.Context), nil)
 	require.NoError(t, err)
+	require.Nil(t, tracer.OnAccountRead)
 }
 
 // A tracer walking the call tree recurses once per call frame, and EVM calls nest up to 1024 deep
