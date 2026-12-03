@@ -1058,7 +1058,7 @@ func TestDropWriteAtARevivalKeepsTheRevivedAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			x, reader, vm := seededRemovalOfPrefundedAccount(t)
-			readInTx2 := func(inc Incarnation) (*IntraBlockState, accounts.Account) {
+			readInTx2 := func(inc Incarnation) (*TransactionState, accounts.Account) {
 				ibs := NewWithVersionMap(reader, vm)
 				t.Cleanup(ibs.Close)
 				ibs.SetTxContext(1, 2)
@@ -1153,6 +1153,17 @@ func TestDropWritePutsBackTheListedBalanceNextToADerivedRemoval(t *testing.T) {
 	}
 }
 
+// reflush replaces a tx's run prev with its next run cur: it drops the cells that only prev
+// wrote and flushes cur.
+func reflush(vm *VersionMap, prev, cur *WriteSet, v Version) {
+	for h := range prev.AllHeaders() {
+		if !cur.Has(h) {
+			vm.DropWrite(h.Address, h.Path, h.Key, v)
+		}
+	}
+	vm.FlushWrites(cur, false)
+}
+
 // The access list seeds a removal of x at tx 3. A run of tx 3 writes a balance, the next creates
 // x with a zero balance, and tx 4 reads that x exists. The third run writes nothing, and the
 // final run removes x.
@@ -1165,14 +1176,6 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 	vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), BalanceChanges: []*types.BalanceChange{{Index: 4, Value: uint256.Int{}}}}})
 	vm.SeedAddresses()
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
-	rerun := func(prev, cur *WriteSet, v Version) {
-		for h := range prev.AllHeaders() {
-			if !cur.Has(h) {
-				vm.DropWrite(h.Address, h.Path, h.Key, v)
-			}
-		}
-		vm.FlushWrites(cur, false)
-	}
 	exists := func() (bool, ReadSet) {
 		ibs := NewWithVersionMap(base, vm)
 		t.Cleanup(ibs.Close)
@@ -1197,16 +1200,16 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 	require.NoError(t, creator.SetBalance(x, uint256.Int{}, tracing.BalanceChangeUnspecified))
 	run1, err := creator.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
 	require.NoError(t, err)
-	rerun(run0, run1, Version{TxIndex: 3, Incarnation: 1})
+	reflush(vm, run0, run1, Version{TxIndex: 3, Incarnation: 1})
 	vm.MarkWritesValidated(run1, nil)
 	existed, reads := exists()
 	require.True(t, existed)
 
 	run2 := &WriteSet{}
-	rerun(run1, run2, Version{TxIndex: 3, Incarnation: 2})
+	reflush(vm, run1, run2, Version{TxIndex: 3, Incarnation: 2})
 	removal := &WriteSet{}
 	removal.SetEmptyRemoval(x, Version{TxIndex: 3, Incarnation: 3})
-	rerun(run2, removal, Version{TxIndex: 3, Incarnation: 3})
+	reflush(vm, run2, removal, Version{TxIndex: 3, Incarnation: 3})
 	vm.MarkWritesValidated(removal, nil)
 	vm.MarkWritesComplete(removal)
 	vm.SealUpTo(3)
@@ -1311,14 +1314,14 @@ func TestRepeatLoadsOfAnAccountCreatedByTheRemovingTx(t *testing.T) {
 	x, base, vm, _ := createAtTheSeededRemoval(t)
 	loads := []struct {
 		name string
-		load func(*IntraBlockState) (any, error)
+		load func(*TransactionState) (any, error)
 	}{
-		{"Exist", func(ibs *IntraBlockState) (any, error) { return ibs.Exist(x) }},
-		{"Empty", func(ibs *IntraBlockState) (any, error) { return ibs.Empty(x) }},
-		{"GetBalance", func(ibs *IntraBlockState) (any, error) { return ibs.GetBalance(x) }},
-		{"GetNonce", func(ibs *IntraBlockState) (any, error) { return ibs.GetNonce(x) }},
+		{"Exist", func(ibs *TransactionState) (any, error) { return ibs.Exist(x) }},
+		{"Empty", func(ibs *TransactionState) (any, error) { return ibs.Empty(x) }},
+		{"GetBalance", func(ibs *TransactionState) (any, error) { return ibs.GetBalance(x) }},
+		{"GetNonce", func(ibs *TransactionState) (any, error) { return ibs.GetNonce(x) }},
 	}
-	tx4 := func() *IntraBlockState {
+	tx4 := func() *TransactionState {
 		ibs := NewWithVersionMap(base, vm)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(1, 4)
