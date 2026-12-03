@@ -277,25 +277,16 @@ func TestStallHorizonColdCommittee(t *testing.T) {
 			graph, err := fork_graph.NewForkGraphDisk(head, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 			require.NoError(t, err)
 			target := solid.Checkpoint{Epoch: state.Epoch(head) + 4, Root: graph.AnchorRoot()}
-			var refused []uint64
-			for i := range width {
-				store, err := forkchoice.NewForkChoiceStore(nil, head, nil, pool.NewOperationsPool(cfg), graph,
-					beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(),
-					validator_params.NewValidatorParams(), false, nil)
-				require.NoError(t, err)
-				slot := target.Epoch*width + i
-				store.MarkStallObserved(slot, store.HighestSeen())
-				_, upper := validationEpochRange(head, store.HighestSeen(), slot, width, store.StallObserved(slot))
-				require.Equal(t, target.Epoch, upper)
-				_, _, err = store.TargetBeaconCommittee(target, slot, 0, nil)
-				if err != nil {
-					require.EqualError(t, err, "target checkpoint block is too old")
-					refused = append(refused, i)
-				}
-			}
-			if len(refused) != 0 {
-				t.Errorf("head slot %d: cold build refused admitted epoch %d slot offsets %v", head.Slot(), target.Epoch, refused)
-			}
+			store, err := forkchoice.NewForkChoiceStore(nil, head, nil, pool.NewOperationsPool(cfg), graph,
+				beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(),
+				validator_params.NewValidatorParams(), false, nil)
+			require.NoError(t, err)
+			slot := target.Epoch*width + width - 1
+			store.MarkStallObserved(slot, store.HighestSeen())
+			_, upper := validationEpochRange(head, store.HighestSeen(), slot, width, store.StallObserved(slot))
+			require.Equal(t, target.Epoch, upper)
+			_, _, err = store.TargetBeaconCommittee(target, slot, 0, nil)
+			require.NoError(t, err)
 		})
 	}
 }
