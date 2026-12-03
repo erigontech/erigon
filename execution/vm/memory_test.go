@@ -125,7 +125,7 @@ func TestMemoryResizeCapacity(t *testing.T) {
 
 func memoryCopyTestData(n int) []byte {
 	data := make([]byte, n)
-	rand.NewChaCha8([32]byte{}).Read(data)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
 	return data
 }
 
