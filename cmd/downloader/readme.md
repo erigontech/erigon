@@ -53,7 +53,7 @@ erigon --snapshots --datadir=<your_datadir>
 make erigon downloader 
 
 # Start downloader (can limit network usage by 512mb/sec: --torrent.download.rate=512mb --torrent.upload.rate=512mb)
-downloader --downloader.api.addr=127.0.0.1:9093 --torrent.port=42068 --datadir=<your_datadir>
+downloader --downloader.api.addr=127.0.0.1:9093 --torrent.port=42068 --datadir=<your_datadir> --chain=<chain>
 # --downloader.api.addr - is for internal communication with Erigon
 # --torrent.port=42068  - is for public BitTorrent protocol listen 
 
@@ -192,7 +192,7 @@ downloader torrent_cat /path/to.torrent
 
 downloader torrent_magnet /path/to.torrent
 
-downloader torrent_clean --datadir <datadir> # remote all .torrent files in datadir
+downloader torrent_clean --datadir <datadir> # remove .torrent files under snapshots except names starting with a dot; directory symlinks inside snapshots are skipped
 ```
 
 ## Remote manifest verify
@@ -201,7 +201,7 @@ To check that remote webseeds has available manifest and all manifested files ar
 does not have dangling torrents etc.
 
 ```
-downloader manifest-verify --chain <chain> [--webseeds 'a','b','c']
+downloader manifest-verify --chain <chain> [--webseed 'a','b','c']
 ```
 
 ## Faster rsync

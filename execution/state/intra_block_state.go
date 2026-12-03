@@ -163,7 +163,7 @@ type IntraBlockState struct {
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
 	// at the block level.
-	versionMap       *VersionMap
+	blockState       *BlockState
 	writes           WriteSet
 	reads            ReadSet
 	deferredCredits  map[accounts.Address]uint256.Int
@@ -198,6 +198,7 @@ type IntraBlockState struct {
 	sdProbeEpoch uint64
 
 	noConflictDetection bool
+	noOrigins           bool
 	codeByHash          CodeByHash
 
 	revisions revisions
@@ -233,15 +234,15 @@ func New(stateReader StateReader) *IntraBlockState {
 	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
 	ibs.revisions.init()
 	// The IBS is always versioned: it reads through the version-map view and never
-	// materializes a stateObject. Callers that need a shared block-level map rebind
-	// it via SetVersionMap (NewWithVersionMap); the rest get a private empty map.
-	ibs.SetVersionMap(NewVersionMap(nil))
+	// materializes a stateObject. Callers that need a shared block-level map construct
+	// with NewWithVersionMap; the rest get a private empty map.
+	ibs.setVersionMap(NewVersionMap(nil))
 	return ibs
 }
 
 func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *IntraBlockState {
 	ibs := New(stateReader)
-	ibs.SetVersionMap(mvhm)
+	ibs.setVersionMap(mvhm)
 	return ibs
 }
 
@@ -292,13 +293,21 @@ func (ibs *IntraBlockState) CodeReadCount() int64 {
 	return ibs.codeReadCount
 }
 
-// SetVersionMap binds the IBS to a non-nil version map. The IBS always reads and
-// writes through a version map; a nil map is an invariant violation, not a state.
-func (ibs *IntraBlockState) SetVersionMap(versionMap *VersionMap) {
+// setVersionMap binds the IBS to a non-nil version map at construction. The IBS always
+// reads and writes through a version map; a nil map is an invariant violation, not a state.
+func (ibs *IntraBlockState) setVersionMap(versionMap *VersionMap) {
 	if versionMap == nil {
 		panic("IntraBlockState requires a non-nil version map")
 	}
-	ibs.versionMap = versionMap
+	ibs.blockState = &BlockState{VersionMap: versionMap}
+}
+
+// RebindVersionMap points a reused worker IBS at the block's shared version map. It is
+// the one remaining version-map binder outside construction: the parallel executor reuses
+// a single IBS across tasks of different blocks. It is removed once the worker constructs
+// its state per run instead of reusing one; no other caller should use it.
+func (ibs *IntraBlockState) RebindVersionMap(versionMap *VersionMap) {
+	ibs.setVersionMap(versionMap)
 }
 
 // StateReader returns the committed-base reader. The parallel executor uses it to
@@ -308,7 +317,7 @@ func (ibs *IntraBlockState) StateReader() StateReader {
 }
 
 func (ibs *IntraBlockState) VersionMap() *VersionMap {
-	return ibs.versionMap
+	return ibs.blockState.VersionMap
 }
 
 func (ibs *IntraBlockState) SetHooks(hooks *tracing.Hooks) {
@@ -335,8 +344,9 @@ func (ibs *IntraBlockState) Reset() {
 	ibs.sdProbeEpoch++
 	ibs.accessList.Reset()
 	clear(ibs.transientStorage)
-	ibs.SetVersionMap(NewVersionMap(nil))
+	ibs.setVersionMap(NewVersionMap(nil))
 	ibs.noConflictDetection = false
+	ibs.noOrigins = false
 	ibs.codeByHash = nil
 	clear(ibs.committedBase)
 	// Read side rebinds to a fresh empty set: Reads() at end of
@@ -448,6 +458,12 @@ func (ibs *IntraBlockState) resetForPool() bool {
 // balance read serves both, so skipping it needs both to be absent. Reset
 // clears it.
 func (ibs *IntraBlockState) SetNoConflictDetection() { ibs.noConflictDetection = true }
+
+// SetNoOrigins marks a run whose writes are never finalized, such as the
+// message of eth_call: only FinalizedWrites publishes the origins cold reads
+// collect, so they are not collected, and FinalizedWrites refuses such a run.
+// Reset clears it.
+func (ibs *IntraBlockState) SetNoOrigins() { ibs.noOrigins = true }
 
 func (ibs *IntraBlockState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
 
@@ -975,7 +991,7 @@ func (ibs *IntraBlockState) HasSelfdestructed(addr accounts.Address) (bool, erro
 }
 
 func (ibs *IntraBlockState) ReadVersion(addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int) ReadResult {
-	return ibs.versionMap.ReadStatus(addr, path, key, txIdx)
+	return ibs.blockState.ReadStatus(addr, path, key, txIdx)
 }
 
 // writeBalance records a balance change on the versionMap write-set and the journal.
@@ -1173,9 +1189,9 @@ func (ibs *IntraBlockState) readSelfDestructMemo(addr accounts.Address) (bool, R
 	if e, hit := ibs.sdProbeMemo(addr); hit {
 		return e.destructed, e.res, e.ok
 	}
-	destructed, res, ok := ibs.versionMap.ReadSelfDestruct(addr, ibs.txIndex)
+	destructed, res, ok := ibs.blockState.ReadSelfDestruct(addr, ibs.txIndex)
 	// An address with no cells costs no lock to probe; memoizing it only grows the map.
-	if !ok && ibs.versionMap.load(addr) == nil {
+	if !ok && ibs.blockState.load(addr) == nil {
 		return destructed, res, ok
 	}
 	if ibs.sdProbe == nil {
@@ -1245,7 +1261,7 @@ func (ibs *IntraBlockState) absenceIsFinal(addr accounts.Address) bool {
 		return false
 	}
 	tr, _ := ibs.reads.GetAddress(addr)
-	return !ibs.versionMap.destructKeptBalance(addr, tr.Version.TxIndex)
+	return !ibs.blockState.destructKeptBalance(addr, tr.Version.TxIndex)
 }
 
 // accountBase resolves account existence via the AddressPath read (and
@@ -1270,8 +1286,8 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 	repeatedCommittedAbsence := readAccount == nil && source == StorageRead && ibs.readAbsentFromCommitted(addr)
 	var recreation *ReadResult
 	if readAccount == nil && !repeatedCommittedAbsence {
-		if ibs.versionMap.absentAccountHook != nil {
-			ibs.versionMap.absentAccountHook()
+		if ibs.blockState.absentAccountHook != nil {
+			ibs.blockState.absentAccountHook()
 		}
 		// Prefer the destruct that the read above saw, so that an in-flight re-creation
 		// does not hide it; without one, probe the version map, as a destruct may have
@@ -1279,7 +1295,7 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 		memo, _ := ibs.sdProbeMemo(addr)
 		destructed, sdRes, ok := memo.destructed, memo.res, memo.ok
 		if !ok || !sdRes.resolved() || !destructed {
-			destructed, sdRes, ok = ibs.versionMap.ReadSelfDestruct(addr, ibs.txIndex)
+			destructed, sdRes, ok = ibs.blockState.ReadSelfDestruct(addr, ibs.txIndex)
 		}
 		if ok && sdRes.resolved() && destructed {
 			destructTxIndex := sdRes.DepIdx()
@@ -1287,7 +1303,7 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 			// skips reconstruction. Later Balance/Nonce/CodeHash writes are updates
 			// to the still-preserved account, not a revival.
 			revived := false
-			if hi, ok := ibs.versionMap.LatestTxIndex(addr, AddressPath, accounts.NilKey, ibs.txIndex-1); ok && hi > destructTxIndex {
+			if hi, ok := ibs.blockState.LatestTxIndex(addr, AddressPath, accounts.NilKey, ibs.txIndex-1); ok && hi > destructTxIndex {
 				// The re-creation may have been flushed after the read above. If the
 				// re-read finds no account either and this tx has no final absence of it,
 				// the re-creation was withdrawn, or this tx read the account before the
@@ -1310,7 +1326,7 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 				// estimate again, so the committed record must not revive the account, here or
 				// in a later load of it. Only a re-creation by the destroying tx itself is left to
 				// the committed reader.
-				_, res, _ := ibs.versionMap.ReadAddress(addr, destructTxIndex+1)
+				_, res, _ := ibs.blockState.ReadAddress(addr, destructTxIndex+1)
 				if res.DepIdx() != destructTxIndex || res.accSource() == AccountFromBAL {
 					destructVersion := sdRes.Version()
 					if _, ok := ibs.reads.GetAddress(addr); !ok {
@@ -1344,7 +1360,7 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 		// stale nonce/codeHash flows through the per-field refresh (which
 		// only overwrites fields a versionMap cell exists for), so Empty()
 		// returns false and the EVM misses CallNewAccountGas.
-		state, destructDep := ibs.versionMap.AccountLifecycleWithDestructDep(addr, ibs.txIndex)
+		state, destructDep := ibs.blockState.AccountLifecycleWithDestructDep(addr, ibs.txIndex)
 		if state == LifecycleAbsent {
 			return nil, StorageRead, UnknownVersion, nil
 		}
@@ -1735,15 +1751,25 @@ func (ibs *IntraBlockState) SetStorage(addr accounts.Address, storage Storage) e
 	}
 	ibs.recordWriteIncarnation(addr, incarnation)
 	// The incarnation cell does not hide a slot cell of an earlier transaction.
-	for _, key := range ibs.versionMap.StorageKeys(addr) {
-		prev, _, _ := ibs.versionMap.ReadStorage(addr, key, ibs.txIndex)
+	for _, key := range ibs.blockState.StorageKeys(addr) {
+		prev, _, _ := ibs.blockState.ReadStorage(addr, key, ibs.txIndex)
 		ibs.recordWriteStorage(addr, key, uint256.Int{}, prev)
 	}
 	for key, value := range storage {
-		prev, _, _ := ibs.versionMap.ReadStorage(addr, key, ibs.txIndex)
+		prev, _, _ := ibs.blockState.ReadStorage(addr, key, ibs.txIndex)
 		ibs.recordWriteStorage(addr, key, value, prev)
 	}
 	return nil
+}
+
+// StorageWrites returns a copy of the storage writes this tx recorded for addr.
+func (ibs *IntraBlockState) StorageWrites(addr accounts.Address) Storage {
+	slots := ibs.writes.storage[addr]
+	storage := make(Storage, len(slots))
+	for key, vw := range slots {
+		storage[key] = vw.Val
+	}
+	return storage
 }
 
 // SetIncarnation sets incarnation for account if account exists
@@ -1967,7 +1993,7 @@ func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreatio
 		// The versionMap may hold a prior tx's SelfDestructPath=true that
 		// readCore short-circuits, so read the versionMap directly.
 		if !destructed {
-			if d, res, ok := ibs.versionMap.ReadSelfDestruct(addr, ibs.txIndex); ok && res.resolved() && d {
+			if d, res, ok := ibs.blockState.ReadSelfDestruct(addr, ibs.txIndex); ok && res.resolved() && d {
 				destructed = true
 			}
 		}
@@ -1995,7 +2021,7 @@ func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreatio
 	// below; inheriting the account-record version would trip the validator on
 	// the recursive AddressPath check.
 	incSource, incVersion := StorageRead, UnknownVersion
-	if inc, res, ok := ibs.versionMap.ReadIncarnation(addr, ibs.txIndex); ok && res.resolved() {
+	if inc, res, ok := ibs.blockState.ReadIncarnation(addr, ibs.txIndex); ok && res.resolved() {
 		incSource = MapRead
 		incVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
 		if inc > prevInc {
@@ -2006,13 +2032,13 @@ func (ibs *IntraBlockState) createAccount(addr accounts.Address, contractCreatio
 	var preTxBalance uint256.Int
 	balWiped := false
 	if !ibs.noConflictDetection {
-		if bal, res, ok := ibs.versionMap.ReadBalance(addr, ibs.txIndex); ok && res.resolved() {
+		if bal, res, ok := ibs.blockState.ReadBalance(addr, ibs.txIndex); ok && res.resolved() {
 			balSource = MapRead
 			balVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
 			preTxBalance = bal
 			// A burning destruct at or above the cell wipes the balance. As on the read
 			// path, the zero depends on the destruct, not on the wiped cell.
-			if destructed, sdRes, ok := ibs.versionMap.ReadSelfDestruct(addr, ibs.txIndex); ok && sdRes.resolved() && destructed &&
+			if destructed, sdRes, ok := ibs.blockState.ReadSelfDestruct(addr, ibs.txIndex); ok && sdRes.resolved() && destructed &&
 				sdRes.DepIdx() >= res.DepIdx() && res.ValStatus() == ValueDeleted {
 				preTxBalance.Clear()
 				balWiped = true
@@ -2170,6 +2196,9 @@ func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
+	if ibs.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	ibs.PublishOrigins()
 	writes := ibs.writes.Finalize()
 	var replaced map[accounts.Address]struct{}
@@ -2271,7 +2300,7 @@ func (ibs *IntraBlockState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
-		view := NewVersionedAccountView(addr, ibs.txIndex, ibs.versionMap, ibs.stateReader)
+		view := NewVersionedAccountView(addr, ibs.txIndex, ibs.blockState.VersionMap, ibs.stateReader)
 		if err := view.Err(); err != nil {
 			// A failed base read zeroes the composed fields, which would read as
 			// an EIP-161 empty and delete a live account. Surface the error and
@@ -2325,7 +2354,7 @@ func (ibs *IntraBlockState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 		}
 		// With no version-map cell the account is absent before and after the tx, so dropping the
 		// writes is exact; a removal stamp would make every later toucher depend on this tx.
-		if ibs.versionMap.load(addr) == nil {
+		if ibs.blockState.load(addr) == nil {
 			writes.deleteAddr(addr)
 			continue
 		}
@@ -2347,7 +2376,7 @@ func (ibs *IntraBlockState) MergeTxIOInto(io *VersionedIO, writes *WriteSet) {
 // FlushWritesToVersionMap publishes the supplied writes to this state's version map.
 func (ibs *IntraBlockState) FlushWritesToVersionMap(writes *WriteSet) {
 	writes.assertNotArena("flush")
-	ibs.versionMap.FlushWrites(writes, true)
+	ibs.blockState.FlushWrites(writes, true)
 }
 
 // WriteFlushedTo hands the current tx's writes, already flushed to the versionMap, to
@@ -2355,7 +2384,7 @@ func (ibs *IntraBlockState) FlushWritesToVersionMap(writes *WriteSet) {
 // before and after the tx, each storage slot with its value at tx start.
 func (ibs *IntraBlockState) WriteFlushedTo(writes *WriteSet, stateWriter StateWriter) error {
 	for addr := range writes.addrs() {
-		before := NewVersionedAccountView(addr, ibs.txIndex, ibs.versionMap, ibs.stateReader)
+		before := NewVersionedAccountView(addr, ibs.txIndex, ibs.blockState.VersionMap, ibs.stateReader)
 		original := before.Account()
 		if err := before.Err(); err != nil {
 			return err
@@ -2363,7 +2392,7 @@ func (ibs *IntraBlockState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 		if original == nil {
 			original = &accounts.Account{}
 		}
-		after := NewVersionedAccountView(addr, ibs.txIndex+1, ibs.versionMap, ibs.stateReader)
+		after := NewVersionedAccountView(addr, ibs.txIndex+1, ibs.blockState.VersionMap, ibs.stateReader)
 		account := after.Account()
 		if err := after.Err(); err != nil {
 			return err
@@ -2841,7 +2870,7 @@ func (ibs *IntraBlockState) accountLifecycle(addr accounts.Address) (destroyed b
 	if own, ok := ibs.ownSelfDestruct(addr); ok {
 		return own
 	}
-	return ibs.versionMap.IsNetAbsent(addr, ibs.txIndex)
+	return ibs.blockState.IsNetAbsent(addr, ibs.txIndex)
 }
 
 func (ibs *IntraBlockState) ownSelfDestruct(addr accounts.Address) (bool, bool) {
@@ -2996,6 +3025,9 @@ func (ibs *IntraBlockState) Writes() *WriteSet {
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
 func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
 	vw.Val = val
@@ -3003,6 +3035,9 @@ func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accou
 }
 
 func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWAddress()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
 	vw.Val = acc
@@ -3015,11 +3050,11 @@ func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *acco
 func (ibs *IntraBlockState) PublishOrigins() {
 	ws := &ibs.origins
 	for addr, vw := range ws.address {
-		ibs.versionMap.StoreOriginAccount(addr, vw.Val)
+		ibs.blockState.StoreOriginAccount(addr, vw.Val)
 	}
 	for addr, inner := range ws.storage {
 		for key, vw := range inner {
-			ibs.versionMap.StoreOriginStorage(addr, key, vw.Val)
+			ibs.blockState.StoreOriginStorage(addr, key, vw.Val)
 		}
 	}
 	ws.ReleaseAndReset()

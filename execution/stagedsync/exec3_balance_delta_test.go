@@ -129,7 +129,7 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 			account.Balance.SetUint64(100)
 			account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
 			base.accounts[recipient] = &account
-			ibs := state.NewWithVersionMap(base, be.versionMap)
+			ibs := state.NewWithVersionMap(base, be.blockState.VersionMap)
 			defer ibs.Close()
 			reader := be.tasks[2].Task.Version()
 			ibs.SetTxContext(reader.BlockNum, reader.TxIndex)

@@ -114,7 +114,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	// record_block_timeliness: store [block_timely, ptc_timely] vector.
 	// [Modified in Gloas:EIP7732] Post-GLOAS stores a two-element timeliness vector;
 	// pre-GLOAS stores [block_timely, false]. See recordBlockTimeliness for details.
-	currentSlot := f.recordBlockTimeliness(block, blockRoot, storeTimeMs)
+	f.recordBlockTimeliness(block, blockRoot, storeTimeMs)
 	// update_proposer_boost_root takes the head right before the block is added. Gloas holds f.mu for the whole
 	// import, so onBlock takes it before the state transition, where a failure still rejects the block. Before
 	// Gloas the import releases f.mu during the EL call, so the head is taken here, before the block enters the
@@ -122,7 +122,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	// imports it without the boost.
 	headBeforeBlock := gloasHeadBeforeBlock
 	timeliness, _ := f.getBlockTimeliness(blockRoot)
-	if blockVersion < clparams.GloasVersion && timeliness[clparams.AttestationTimelinessIndex] &&
+	if f.Slot() == block.Slot && blockVersion < clparams.GloasVersion && timeliness[clparams.AttestationTimelinessIndex] &&
 		f.proposerBoostRoot.Load().(common.Hash) == (common.Hash{}) {
 		head, err := f.headBeforeBlockPreGloasLocked(block.Slot)
 		if err != nil {
@@ -145,8 +145,9 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	// Remove the parent from the head set
 	delete(f.headSet, block.ParentRoot)
 	f.headSet[blockRoot] = struct{}{}
-	// update_proposer_boost_root: conditionally set proposer boost root.
-	f.updateProposerBoostRoot(headBeforeBlock, blockRoot, currentSlot)
+	// update_proposer_boost_root: only a timely block gets the boost, and a timely block's call time is in its
+	// slot. While the store time is still in that slot, onBlock has already run the boost reset of the slot.
+	f.updateProposerBoostRoot(headBeforeBlock, blockRoot, block.Slot)
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)
 	if blockVersion >= clparams.GloasVersion {
@@ -194,7 +195,9 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	f.unrealizedFinalizations.Store(blockRoot, prepared.postPullupFinalized)
 	f.updateUnrealizedCheckpoints(prepared.postPullupJustified, prepared.postPullupFinalized)
 	// Spec compute_pulled_up_tip: if the block is from a prior epoch, apply the post-pull-up checkpoints to the store.
-	currentEpoch := f.computeEpochAtSlot(currentSlot)
+	// The epoch is taken at commit: an epoch tick that ran during the import has already promoted the unrealized
+	// checkpoints, which would otherwise miss this block's advance.
+	currentEpoch := f.computeEpochAtSlot(f.Slot())
 	if blockEpoch < currentEpoch {
 		f.updateCheckpoints(prepared.postPullupJustified, prepared.postPullupFinalized)
 	}
