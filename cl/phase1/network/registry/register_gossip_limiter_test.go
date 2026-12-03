@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -137,7 +138,7 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 			gm, m := newGossipManagerWithOneService(t, tc.topic)
 			processed := 0
 			tc.expect(m, &processed)
-			registerMockServices(t, gm, m)
+			registerMockServices(t, gm, m, forkchoice_mock.NewForkChoiceStorageMock(t), 0)
 
 			for i := range ignoredBeforeRealMessage {
 				require.EqualError(t, gm.Publish(t.Context(), tc.topic, fmt.Appendf(nil, "ignored-%d", i)), pubsub.RejectValidationIgnored)
@@ -204,13 +205,13 @@ func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipM
 	return gm, m
 }
 
-func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks) {
+func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks, forkChoice forkchoice.ForkChoiceStorageReader, currentSlot uint64) {
 	t.Helper()
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
 	beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
 	RegisterGossipServices(
-		gm, forkchoice_mock.NewForkChoiceStorageMock(t), func() uint64 { return 0 }, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
+		gm, forkChoice, func() uint64 { return 0 }, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
