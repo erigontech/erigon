@@ -84,10 +84,7 @@ func ComputeLeafRefs(key, data []byte) (*commitment.LeafRefs, error) {
 		return nil, nil
 	}
 	scratch := leafRefsScratchPool.Get().(*leafRefsScratch)
-	defer func(s *leafRefsScratch) {
-		clear(s.msgs[:])
-		leafRefsScratchPool.Put(s)
-	}(scratch)
+	defer leafRefsScratchPool.Put(scratch)
 	msgs := scratch.msgs[:0]
 	encodings := scratch.encodings[:firstLongLen]
 	copy(encodings, inline[:firstLongLen])

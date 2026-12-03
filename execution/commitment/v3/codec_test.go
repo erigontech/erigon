@@ -941,6 +941,13 @@ func leafRefFixtures(t *testing.T) []leafRefFixture {
 		n.addLeaf(nib, byte(nib), value...)
 	}
 	data := encodeRecord(n, 1, nil)
+	var encodedLen int
+	for nib := range 16 {
+		encoded, err := appendLeafEncoding(n, nib, false, nil)
+		require.NoError(t, err)
+		encodedLen += len(encoded)
+	}
+	require.LessOrEqual(t, encodedLen, len(leafRefsScratch{}.encodings), "16 long account leaves fit the pooled scratch")
 	add(AccountNodeKey(n.path, nil), data, n)
 	add([]byte{PlaneAccount, 1}, data, n)
 	return fixtures
@@ -1002,11 +1009,12 @@ func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
 		plane byte
 		bad   []byte
 		cause error
+		want  string
 	}{
-		{"invalid account flags", PlaneAccount, []byte{0xff}, errAccountLeafFlags},
-		{"truncated account", PlaneAccount, []byte{accountHasNonce}, errAccountLeafTruncated},
-		{"empty account", PlaneAccount, nil, errAccountLeafEmpty},
-		{"oversized storage", PlaneStorage, make([]byte, 33), errFoldNode},
+		{"invalid account flags", PlaneAccount, []byte{0xff}, errAccountLeafFlags, "commitment v3: invalid fold node: account leaf 11: commitment v3: invalid account leaf flags: 0xff"},
+		{"truncated account", PlaneAccount, []byte{accountHasNonce}, errAccountLeafTruncated, "commitment v3: invalid fold node: account leaf 11: commitment v3: truncated account leaf: nonce"},
+		{"empty account", PlaneAccount, nil, errAccountLeafEmpty, "commitment v3: invalid fold node: account leaf 11: commitment v3: empty account leaf"},
+		{"oversized storage", PlaneStorage, make([]byte, 33), errFoldNode, "commitment v3: invalid fold node: storage leaf 11 payload length 33"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newNode(tc.plane, 3)
@@ -1014,8 +1022,6 @@ func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
 			n.addLeaf(11, 9, tc.bad...)
 			data := encodeRecord(n, 1, nil)
 			require.NoError(t, Validate(data, 1))
-			_, wantErr := foldLeaf(n, 11, false, nil)
-			require.ErrorIs(t, wantErr, tc.cause)
 			key := AccountNodeKey(n.path, nil)
 			if tc.plane == PlaneStorage {
 				key = StorageNodeKey([32]byte{1}, n.path, nil)
@@ -1024,7 +1030,7 @@ func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
 			require.Nil(t, refs)
 			require.ErrorIs(t, err, errFoldNode)
 			require.ErrorIs(t, err, tc.cause)
-			require.EqualError(t, err, wantErr.Error())
+			require.EqualError(t, err, tc.want)
 		})
 	}
 }
