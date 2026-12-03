@@ -26,7 +26,6 @@ import (
 	"net"
 	"runtime"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -108,7 +107,7 @@ func (w *window) configAs(t *testing.T, key *ecdsa.PrivateKey, proofSystem commo
 // returns its address.
 func listen(t *testing.T, w *window, limits Limits) string {
 	t.Helper()
-	return listenOn(t, newService(t, w, limits))
+	return listenUnder(t, newService(t, w, limits), DefaultAdmission)
 }
 
 // listenConfig is listen for cfg.
@@ -116,16 +115,11 @@ func listenConfig(t *testing.T, cfg Config) string {
 	t.Helper()
 	svc, err := New(t.Context(), cfg)
 	require.NoError(t, err)
-	return listenOn(t, svc)
-}
-
-// listenOn serves svc on a local port and returns its address.
-func listenOn(t *testing.T, svc *Service) string {
-	t.Helper()
 	return listenUnder(t, svc, DefaultAdmission)
 }
 
-// listenUnder is listenOn under admission.
+// listenUnder serves svc on a local port, under admission, and returns its
+// address.
 func listenUnder(t *testing.T, svc *Service, admission Admission) string {
 	t.Helper()
 	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: admission})
@@ -559,28 +553,14 @@ func TestShadow(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 }
 
-// onLog calls itself with every record.
-type onLog func(*log.Record)
-
-func (f onLog) Log(r *log.Record) error { f(r); return nil }
-
-func (onLog) Enabled(context.Context, log.Lvl) bool { return true }
-
 // TestSessionControlsAreQuiet: the Resume a composer opens its next stream
 // with, unsupported here, is neither a warning nor a counted rejection.
 func TestSessionControlsAreQuiet(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	cfg := w.config(t)
-	var mu sync.Mutex
-	levels := map[string]log.Lvl{}
 	cfg.Logger = log.New()
-	cfg.Logger.SetHandler(onLog(func(r *log.Record) {
-		mu.Lock()
-		defer mu.Unlock()
-		if i := slices.Index(r.Ctx, any("phase")); i >= 0 {
-			levels[r.Ctx[i+1].(string)] = r.Lvl
-		}
-	}))
+	records := make(chan *log.Record, 256)
+	cfg.Logger.SetHandler(log.ChannelHandler(records))
 	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
 	require.NoError(t, err)
 	defer client.Close()
@@ -589,9 +569,17 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 		_, err = client.Prove(t.Context(), w.proved(t))
 		require.NoError(t, err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	require.Equal(t, map[string]log.Lvl{"resume": log.LvlDebug}, levels)
+	var resumes int
+	for len(records) > 0 {
+		r := <-records
+		if i := slices.Index(r.Ctx, any("phase")); i >= 0 {
+			require.Equal(t, log.LvlDebug, r.Lvl, "%v", r.Ctx)
+			if r.Ctx[i+1] == "resume" {
+				resumes++
+			}
+		}
+	}
+	require.Positive(t, resumes)
 	require.Equal(t, before, rejections(codes.Unimplemented).GetValueUint64())
 }
 

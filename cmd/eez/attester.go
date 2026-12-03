@@ -22,7 +22,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strconv"
+	"slices"
 	"syscall"
 
 	"github.com/urfave/cli/v3"
@@ -38,7 +38,7 @@ import (
 	"github.com/erigontech/erigon/eez/l1"
 )
 
-var attesterFlags = []cli.Flag{
+var attesterFlags = slices.Concat([]cli.Flag{
 	&cli.StringFlag{Name: "listen", Usage: "host:port the prover listens on", Value: "127.0.0.1:50061"},
 	&cli.StringFlag{Name: "chain", Usage: "Genesis file of the L2, whose config section sets its chain rules", Required: true},
 	&cli.StringFlag{Name: eez.L1RPCFlag.Name, Usage: "JSON-RPC endpoint of the L1 node showing the block the rollup is settled at", Required: true},
@@ -58,11 +58,10 @@ var attesterFlags = []cli.Flag{
 	&cli.IntFlag{Name: "rate.streams", Usage: "Most streams a client with a certificate opens per second", Value: attester.DefaultAdmission.StreamRate},
 	&cli.IntFlag{Name: "rate.malformed", Usage: "Most malformed requests a client sends per minute before its streams end", Value: attester.DefaultAdmission.Malformed},
 	&cli.DurationFlag{Name: "ban", Usage: "How long a client with a certificate is banned after too many malformed requests", Value: attester.DefaultAdmission.Ban},
-	&utils.MetricsEnabledFlag, &utils.MetricsHTTPFlag, &utils.MetricsPortFlag,
 	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
 	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
 	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client and trusts with its availability"},
-}
+}, utils.MetricFlags)
 
 // runAttester serves prove.v1.Prover/ProveStream for the configured rollup
 // and proof system until interrupted or terminated.
@@ -91,7 +90,7 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	if cmd.Bool(utils.MetricsEnabledFlag.Name) {
-		metrics.Setup(net.JoinHostPort(cmd.String(utils.MetricsHTTPFlag.Name), strconv.FormatUint(uint64(cmd.Uint(utils.MetricsPortFlag.Name)), 10)), cfg.Logger)
+		metrics.Setup(net.JoinHostPort(cmd.String(utils.MetricsHTTPFlag.Name), fmt.Sprint(cmd.Uint(utils.MetricsPortFlag.Name))), cfg.Logger)
 	}
 	return endpoint.Serve(ctx, svc)
 }
