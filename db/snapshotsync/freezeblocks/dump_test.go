@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -535,9 +536,7 @@ func TestDumpTxsStopsCollectionAtMalformedTransaction(t *testing.T) {
 			require.NoError(t, err)
 			got, err := collectDumpTxs(m, 1, 4)
 			require.Error(t, err)
-			require.GreaterOrEqual(t, len(got), 8, "previous block")
-			require.LessOrEqual(t, len(got), 8+1+tc.index, "collected through failed transaction")
-			require.Equal(t, valid[:len(got)], got)
+			require.Equal(t, valid[:8+1+tc.index], got)
 		})
 	}
 }
@@ -666,4 +665,37 @@ func TestDumpTxsUsesRegisteredWireType(t *testing.T) {
 	if want := decoded.Hash()[0]; prefix != want {
 		t.Fatalf("registered wire type 0x68: got prefix %02x, want %02x", prefix, want)
 	}
+}
+
+func storedDumpBodyWithTxCount(t *testing.T, txCount uint32) kv.RwDB {
+	t.Helper()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	hash := common.Hash{1}
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, 1))
+	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, 1, &types.BodyForStorage{TxCount: txCount}))
+	require.NoError(t, tx.Commit())
+	return db
+}
+
+func TestDumpTxsRejectsTxCountOne(t *testing.T) {
+	db := storedDumpBodyWithTxCount(t, 1)
+	var calls int
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error {
+		calls++
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.ErrorContains(t, err, "block 1: invalid transaction count 1")
+	require.Zero(t, calls)
+}
+
+func TestDumpTxsCorruptTxCountAllocatesBounded(t *testing.T) {
+	db := storedDumpBodyWithTxCount(t, 1<<24)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _ = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "bytes allocated for a stored transaction count of 1<<24 with no rows")
 }

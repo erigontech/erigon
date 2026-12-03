@@ -593,6 +593,8 @@ var bufPool = sync.Pool{
 	},
 }
 
+const dumpTxsMaxPrealloc = 4096
+
 // DumpTxs - [from, to)
 // Format: hash[0]_1byte + sender_address_2bytes + txnRlp
 func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (lastTx uint64, err error) {
@@ -725,9 +727,10 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, err
 		}
 
-		txnEncodings := types.NewTxnEncodings(int(body.TxCount - 2))
+		prealloc := min(int(body.TxCount-2), dumpTxsMaxPrealloc)
+		txnEncodings := types.NewTxnEncodings(prealloc)
 		defer txnEncodings.Release()
-		storedTxns := make([][]byte, 0, body.TxCount-2)
+		storedTxns := make([][]byte, 0, prealloc)
 		hashing := true
 		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
 		if err := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
