@@ -20,8 +20,11 @@
 package native
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/common"
@@ -31,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 func init() {
@@ -38,8 +42,8 @@ func init() {
 }
 
 // maxPreimageBytes bounds the preimage bytes one transaction records. A KECCAK256 that runs out of gas on memory growth
-// is still recorded, with up to 1 MiB of zero padding that gas does not pay for, so the padding is charged on every call,
-// repeats included, and the other bytes of a new preimage once.
+// is still recorded, with up to 1 MiB of zero padding that gas does not pay for, so the padding of a failed operation is
+// charged on every call, repeats included, and the other bytes of a new preimage once.
 const maxPreimageBytes = 64 << 20
 
 var errPreimageLimit = errors.New("keccak256PreimageTracer: recorded preimages exceed the size limit")
@@ -51,7 +55,7 @@ var keccak256Opcodes = tracing.NewOpcodeMask(byte(vm.KECCAK256))
 type keccak256PreimageTracer struct {
 	preimages     map[common.Hash]hexutil.Bytes
 	recordedBytes int
-	stopReason    atomic.Pointer[error]
+	reason        atomic.Pointer[error]
 }
 
 func newKeccak256PreimageTracer(_ *tracers.Context, _ json.RawMessage) (*tracers.Tracer, error) {
@@ -61,15 +65,16 @@ func newKeccak256PreimageTracer(_ *tracers.Context, _ json.RawMessage) (*tracers
 			OnOpcodeV2:   t.OnOpcodeV2,
 			OnOpcodeMask: keccak256Opcodes,
 		},
-		GetResult: t.GetResult,
-		Stop:      t.Stop,
+		GetResult:         t.GetResult,
+		MarshalFastJSONTo: t.MarshalFastJSONTo,
+		Stop:              t.Stop,
 	}, nil
 }
 
 // OnOpcodeV2 checks the opcode as well: the opcode mask only filters the interpreter, and a wrapping tracer forwards
 // every opcode.
-func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, _ error) {
-	if op != byte(vm.KECCAK256) || t.stopReason.Load() != nil {
+func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+	if op != byte(vm.KECCAK256) || t.reason.Load() != nil {
 		return
 	}
 	stack := scope.StackData()
@@ -78,20 +83,33 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 	}
 	offset, size := tracers.StackBack(stack, 0).Uint64(), tracers.StackBack(stack, 1).Uint64()
 	memory := scope.MemoryData()
-	preimage, err := tracers.GetMemoryCopyPadded(memory, int64(offset), int64(size))
-	if err != nil {
-		return
+	end := offset + size
+	inMemory := end >= offset && end <= uint64(len(memory))
+	var preimage []byte
+	unpaid := 0
+	if inMemory {
+		preimage = memory[offset:end]
+	} else {
+		var copyErr error
+		if preimage, copyErr = tracers.GetMemoryCopyPadded(memory, int64(offset), int64(size)); copyErr != nil {
+			return
+		}
+		if err != nil { // a failed operation never paid for the memory growth behind its zero padding
+			unpaid = max(int(end)-max(int(offset), len(memory)), 0)
+		}
 	}
-	padding := max(int(offset+size)-max(int(offset), len(memory)), 0)
-	if t.record(padding) {
+	if t.record(unpaid) {
 		return
 	}
 	hash := crypto.Keccak256Hash(preimage)
 	if _, ok := t.preimages[hash]; ok {
 		return
 	}
-	if t.record(len(preimage) - padding) {
+	if t.record(len(preimage) - unpaid) {
 		return
+	}
+	if inMemory {
+		preimage = bytes.Clone(preimage)
 	}
 	t.preimages[hash] = preimage
 }
@@ -107,13 +125,34 @@ func (t *keccak256PreimageTracer) record(n int) bool {
 	return false
 }
 
+// GetResult writes through MarshalFastJSONTo into a buffer sized for the whole result up front, so a large result is
+// allocated once.
 func (t *keccak256PreimageTracer) GetResult() (json.RawMessage, error) {
-	if p := t.stopReason.Load(); p != nil {
-		return nil, *p
+	size := len("{}")
+	for _, preimage := range t.preimages {
+		size += len(`"0x":"0x",`) + 2*len(common.Hash{}) + 2*len(preimage)
 	}
-	return json.Marshal(t.preimages)
+	var buf bytes.Buffer
+	buf.Grow(size)
+	if err := jsonstream.MarshalTo(&buf, t); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (t *keccak256PreimageTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	if p := t.reason.Load(); p != nil {
+		return *p
+	}
+	s.WriteObjectStart()
+	for _, h := range slices.SortedFunc(maps.Keys(t.preimages), common.Hash.Cmp) {
+		jsonstream.HexKey(s, h[:])
+		s.WriteHex(t.preimages[h])
+	}
+	s.WriteObjectEnd()
+	return nil
 }
 
 func (t *keccak256PreimageTracer) Stop(err error) {
-	t.stopReason.Store(&err)
+	t.reason.Store(&err)
 }

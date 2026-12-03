@@ -82,7 +82,7 @@ func TestKeccak256PreimageTracer(t *testing.T) {
 			runKeccakTracer(t, tracer, tc.code, tc.gas)
 			res, err := tracer.GetResult()
 			require.NoError(t, err)
-			require.JSONEq(t, preimagesJSON(t, tc.want...), string(res))
+			require.Equal(t, preimagesJSON(t, tc.want...), string(res))
 		})
 	}
 }
@@ -99,7 +99,7 @@ func TestKeccak256PreimageTracerInMux(t *testing.T) {
 	runKeccakTracer(t, tracer, "602a600053600160002060005100", 100_000)
 	res, err := tracer.GetResult()
 	require.NoError(t, err)
-	require.JSONEq(t, `{"keccak256PreimageTracer":`+preimagesJSON(t, []byte{0x2a})+`}`, string(res))
+	require.Equal(t, `{"keccak256PreimageTracer":`+preimagesJSON(t, []byte{0x2a})+`}`, string(res))
 }
 
 func TestKeccak256PreimageTracerStop(t *testing.T) {
@@ -121,6 +121,33 @@ func TestKeccak256PreimageTracerStop(t *testing.T) {
 	require.Empty(t, stoppedTracer.preimages)
 }
 
+// A new preimage counts once in full, and the zero padding of a failed operation on every call.
+func TestKeccak256PreimageTracerRecordedBytes(t *testing.T) {
+	t.Parallel()
+	tracer := &keccak256PreimageTracer{preimages: make(map[common.Hash]hexutil.Bytes)}
+	failed := errors.New("out of gas")
+	for _, step := range []struct {
+		name   string
+		size   uint64
+		memory []byte
+		err    error
+		want   int
+	}{
+		{"new preimage in memory", 4, []byte{1, 2, 3, 4}, nil, 4},
+		{"same preimage in memory", 4, []byte{1, 2, 3, 4}, nil, 4},
+		{"new padded preimage of a failed operation", 8, nil, failed, 12},
+		{"same padded preimage of a failed operation", 8, nil, failed, 20},
+		{"new padded preimage of a successful operation", 16, nil, nil, 36},
+		{"same padded preimage of a successful operation", 16, nil, nil, 36},
+		{"new preimage of a failed operation partly past memory", 8, []byte{1, 2, 3, 4}, failed, 44},
+		{"same preimage of a failed operation partly past memory", 8, []byte{1, 2, 3, 4}, failed, 48},
+	} {
+		scope := &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(step.size), {}}, memory: step.memory}
+		tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 1, step.err)
+		require.Equal(t, step.want, tracer.recordedBytes, step.name)
+	}
+}
+
 // A child that runs out of gas on KECCAK256(0, size) costs about 700 gas but is recorded with size bytes of zero padding.
 // The parent calls itself with 512 gas and size as calldata: first 1 MiB, then one byte less each call.
 const childOOGKeccakLoop = "36602657" + "62100000" + "5b" + "80600052" + "6000600060206000600030610200f1" + "50" + "60019003" +
@@ -135,21 +162,38 @@ const childOOGKeccakSameSize = "36602257" + "62100000" + "5b" + "80600052" + "60
 const childOOGKeccakPastMemory = "36602257" + "62100000" + "5b" + "80600052" + "6000600060206000600030610200f1" + "50" +
 	"80600857" + "00" + "5b6001620fffff20" + "00"
 
+// childKeccakSameSize is childOOGKeccakSameSize with size 32 KiB and 20480 gas per child, so every child pays for its
+// memory growth and hashes the same padded preimage.
+const childKeccakSameSize = "36602157" + "618000" + "5b" + "80600052" + "6000600060206000600030615000f1" + "50" +
+	"80600757" + "00" + "5b600035600020" + "00"
+
+// zeroPreimages returns the n zero preimages childOOGKeccakLoop records: 1 MiB, 1 MiB - 1, ... bytes.
+func zeroPreimages(n int) [][]byte {
+	preimages := make([][]byte, n)
+	for i := range preimages {
+		preimages[i] = make([]byte, 1<<20-i)
+	}
+	return preimages
+}
+
 func TestKeccak256PreimageTracerLimit(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		code string
-		gas  uint64
-		want [][]byte // nil: the limit error
+		name    string
+		code    string
+		gas     uint64
+		want    [][]byte
+		wantErr bool
 	}{
-		{"distinct padded preimages past the limit", childOOGKeccakLoop, 60_000, nil},
+		{"distinct padded preimages past the limit", childOOGKeccakLoop, 60_000, nil, true},
 		// About 53 MiB of padded preimages, each counted once, stay under the limit.
-		{"distinct padded preimages under the limit", childOOGKeccakLoop, 35_000, [][]byte{}},
-		// The padding of a repeated preimage counts on every call, so the loop reaches the limit too.
-		{"same padded preimage repeated", childOOGKeccakSameSize, 60_000, nil},
+		{"distinct padded preimages under the limit", childOOGKeccakLoop, 35_000, zeroPreimages(53), false},
+		// The padding of a failed operation counts on every call, so the loop reaches the limit too.
+		{"same padded preimage repeated", childOOGKeccakSameSize, 60_000, nil, true},
 		// Only the zero bytes of the copy count, not the distance to the offset: about 70 calls stay under the limit.
-		{"padding at an offset past memory", childOOGKeccakPastMemory, 50_000, [][]byte{{0}}},
+		{"padding at an offset past memory", childOOGKeccakPastMemory, 50_000, [][]byte{{0}}, false},
+		// A successful operation paid for its memory growth, so its padding counts once: about 2,600 calls of 32 KiB.
+		{"same padded preimage repeated by successful calls", childKeccakSameSize, 30_000_000, [][]byte{make([]byte, 1<<15)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -157,14 +201,14 @@ func TestKeccak256PreimageTracerLimit(t *testing.T) {
 			require.NoError(t, err)
 			runKeccakTracer(t, tracer, tc.code, tc.gas)
 			res, err := tracer.GetResult()
-			if tc.want == nil {
+			if tc.wantErr {
 				require.ErrorIs(t, err, errPreimageLimit)
 				require.Nil(t, res)
 				return
 			}
 			require.NoError(t, err)
-			if len(tc.want) > 0 {
-				require.JSONEq(t, preimagesJSON(t, tc.want...), string(res))
+			if want := preimagesJSON(t, tc.want...); want != string(res) { // tens of MB: report the sizes, not the text
+				t.Fatalf("result differs: got %d bytes, want %d", len(res), len(want))
 			}
 		})
 	}
@@ -177,12 +221,13 @@ func TestKeccak256PreimageTracerMemoryPreimages(t *testing.T) {
 	repeated := make([]byte, 1<<20) // the MSTORE that grows memory leaves 1 in the last byte
 	repeated[len(repeated)-1] = 1
 	for _, tc := range []struct {
-		name string
-		code string // MSTORE at 1 MiB - 32 grows memory to 1 MiB, then KECCAK256(0, 1 MiB) in a loop until out of gas
-		want []byte // nil: the limit error
+		name    string
+		code    string // MSTORE at 1 MiB - 32 grows memory to 1 MiB, then KECCAK256(0, 1 MiB) in a loop until out of gas
+		want    []byte
+		wantErr bool
 	}{
-		{"distinct: a counter in the first word", "6001620fffe0525f5b805f52621000005f2050600101600856", nil},
-		{"repeated", "6001620fffe0525b621000005f2050600756", repeated},
+		{"distinct: a counter in the first word", "6001620fffe0525f5b805f52621000005f2050600101600856", nil, true},
+		{"repeated", "6001620fffe0525b621000005f2050600756", repeated, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -190,12 +235,15 @@ func TestKeccak256PreimageTracerMemoryPreimages(t *testing.T) {
 			require.NoError(t, err)
 			runKeccakTracer(t, tracer, tc.code, 16_000_000)
 			res, err := tracer.GetResult()
-			if tc.want == nil {
+			if tc.wantErr {
 				require.ErrorIs(t, err, errPreimageLimit)
+				require.Nil(t, res)
 				return
 			}
 			require.NoError(t, err)
-			require.JSONEq(t, preimagesJSON(t, tc.want), string(res))
+			if want := preimagesJSON(t, tc.want); want != string(res) { // megabytes: report the sizes, not the text
+				t.Fatalf("result differs: got %d bytes, want %d", len(res), len(want))
+			}
 		})
 	}
 }
