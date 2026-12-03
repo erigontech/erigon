@@ -154,7 +154,7 @@ func TestRevertDropsOversizedLogData(t *testing.T) {
 	require.LessOrEqual(t, cap(lp.Data), maxPooledLogDataCap)
 }
 
-// Entries survive Reset for reuse, so retention belongs to the IntraBlockState
+// Entries survive Reset for reuse, so retention belongs to the TransactionState
 // and not to one block: a burst of logs at a fresh tx index every block would
 // otherwise add a high-water mark per block. The pool is the whole of it.
 func TestResetBoundsRetainedLogMemory(t *testing.T) {
@@ -305,7 +305,7 @@ func TestResetDropsOutsizedLogSlots(t *testing.T) {
 	require.Zero(t, cap(ibs.logs.entries))
 }
 
-func retainedLogs(ibs *IntraBlockState) (entries, slotCap, dataBytes int) {
+func retainedLogs(ibs *TransactionState) (entries, slotCap, dataBytes int) {
 	run := ibs.logs.entries
 	slotCap = cap(run)
 	for _, lp := range run[:cap(run)] {

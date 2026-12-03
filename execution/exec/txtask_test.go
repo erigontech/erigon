@@ -183,7 +183,7 @@ type logEmittingFinalizeEngine struct {
 	failAt   int
 }
 
-func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -199,7 +199,7 @@ func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types
 }
 
 // TestHistoricalBlockEndLogs pins the block-end log run of the historical
-// tracer: the finalize system calls share one IntraBlockState and one txIndex,
+// tracer: the finalize system calls share one TransactionState and one txIndex,
 // so the state holds their cumulative logs, and collecting per call counted the
 // earlier ones again — k(k+1)/2 logs for k calls. A failed finalize attaches no
 // logs at all, matching the serial and parallel paths.
@@ -563,13 +563,13 @@ func (e *historicalHashEngine) check(syscall rules.SystemCall) error {
 	return nil
 }
 
-func (e *historicalHashEngine) Initialize(cfg *chain.Config, reader rules.ChainHeaderReader, header *types.Header, ibs *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
+func (e *historicalHashEngine) Initialize(cfg *chain.Config, reader rules.ChainHeaderReader, header *types.Header, ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
 	return e.check(func(addr accounts.Address, data []byte) ([]byte, error) {
 		return syscall(addr, data, ibs, header, false)
 	})
 }
 
-func (e *historicalHashEngine) Finalize(cfg *chain.Config, header *types.Header, ibs *state.IntraBlockState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, reader rules.ChainReader, syscall rules.SystemCall, skip bool, logger log.Logger) (types.FlatRequests, error) {
+func (e *historicalHashEngine) Finalize(cfg *chain.Config, header *types.Header, ibs *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, reader rules.ChainReader, syscall rules.SystemCall, skip bool, logger log.Logger) (types.FlatRequests, error) {
 	return nil, e.check(syscall)
 }
 

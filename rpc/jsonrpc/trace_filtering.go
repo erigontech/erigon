@@ -884,7 +884,7 @@ func (api *TraceAPIImpl) callBlock(
 	// often never call syscall, so eager allocation would be wasted on every
 	// mainnet trace_block (issue #26963).
 	syscallIbs := ibs
-	var parallelRewardIbs *state.IntraBlockState
+	var parallelRewardIbs *state.TransactionState
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		ibsForCall := syscallIbs
 		if usedParallel {

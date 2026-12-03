@@ -144,7 +144,7 @@ func counterCalls(t *testing.T) (*chain.Config, types.Transactions, *types.Heade
 func TestDeriveForRangeVersionedSeesEarlierTxs(t *testing.T) {
 	t.Parallel()
 	cfg, txns, header, reader := counterCalls(t)
-	derive := func(ibs *state.IntraBlockState, fromIdx int) types.Receipts {
+	derive := func(ibs *state.TransactionState, fromIdx int) types.Receipts {
 		defer ibs.Close()
 		gp := new(protocol.GasPool).AddGas(header.GasLimit)
 		receipts, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, fromIdx, len(txns), ibs, gp, nil)
