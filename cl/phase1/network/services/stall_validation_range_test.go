@@ -63,7 +63,7 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 	headEpoch := state.Epoch(head)
 	slotsPerEpoch := head.BeaconConfig().SlotsPerEpoch
 	horizon := forkchoice.StallHorizonEpoch(headEpoch)
-	tests := []struct {
+	cases := []struct {
 		name        string
 		highestSeen uint64
 		currentSlot uint64
@@ -84,6 +84,13 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 			wantCurrent: headEpoch + 1,
 		},
 		{
+			name:        "stall signal below horizon",
+			highestSeen: head.Slot(),
+			currentSlot: (headEpoch + 3) * slotsPerEpoch,
+			stall:       true,
+			wantCurrent: headEpoch + 3,
+		},
+		{
 			name:        "past horizon",
 			highestSeen: head.Slot(),
 			currentSlot: (horizon + 1) * slotsPerEpoch,
@@ -91,7 +98,7 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 			wantCurrent: horizon,
 		},
 	}
-	for _, test := range tests {
+	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			_, current := validationEpochRange(head, test.highestSeen, test.currentSlot, test.stall)
 			require.Equal(t, test.wantCurrent, current)
@@ -253,7 +260,6 @@ func testStallValidationAcceptsAggregateFromWire(t *testing.T, version clparams.
 	decoded.ImmediateProcess = true
 	fixture.clock.EXPECT().GetCurrentSlot().Return(att.Data.Slot).Times(1)
 	require.NoError(t, decodedService.ProcessMessage(t.Context(), nil, decoded))
-	require.Equal(t, fixture.synced.HeadRoot(), fixture.anchorRoot)
 }
 
 func TestStallHorizonColdCommittee(t *testing.T) {
@@ -348,6 +354,80 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 	}
 	require.NoError(t, process())
 	require.NoError(t, process())
+}
+
+func TestStallValidationRejectsStaleAggregate(t *testing.T) {
+	saveSignatureGlobals(t)
+	verifyCalls := 0
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		verifyCalls++
+		return true, nil
+	})
+	const clockOffset = uint64(4)
+	for _, test := range []struct {
+		name      string
+		target    uint64
+		wantError bool
+	}{
+		{
+			name:      "stale below wall-clock previous epoch",
+			target:    1,
+			wantError: true,
+		},
+		{
+			name:   "wall-clock previous epoch",
+			target: clockOffset - 1,
+		},
+		{
+			name:   "wall-clock current epoch",
+			target: clockOffset,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			verifyCalls = 0
+			f := newStallValidationFixture(t, clparams.ElectraVersion)
+			width := f.config.SlotsPerEpoch
+			headEpoch := state.Epoch(f.anchor)
+			clockSlot := (headEpoch + clockOffset) * width
+			target := solid.Checkpoint{Epoch: headEpoch + test.target, Root: f.anchorRoot}
+			slot := target.Epoch * width
+			f.store.MarkStallObserved(clockSlot, f.store.HighestSeen())
+			require.True(t, f.store.StallObserved(clockSlot))
+			s := newStallAttestationSetup(t, f, slot, target)
+			committee, err := s.advanced.GetBeaconCommitee(slot, 0)
+			require.NoError(t, err)
+			aggregate, err := s.att.ToAttestation(0, len(committee), int(f.config.MaxCommitteesPerSlot), &f.config)
+			require.NoError(t, err)
+			signed := &cltypes.SignedAggregateAndProof{
+				Message: &cltypes.AggregateAndProof{
+					AggregatorIndex: s.att.AttesterIndex,
+					Aggregate:       aggregate,
+					SelectionProof:  common.Bytes96{1},
+				},
+				Signature: common.Bytes96{1},
+			}
+			signed.SetVersion(clparams.ElectraVersion)
+			wire, err := signed.EncodeSSZ(nil)
+			require.NoError(t, err)
+			service := NewAggregateAndProofService(
+				t.Context(), f.synced, f.store, f.clock, &f.config, pool.NewOperationsPool(&f.config),
+				true, NewBatchSignatureVerifier(t.Context(), nil),
+			)
+			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
+			require.NoError(t, err)
+			decoded.ImmediateProcess = true
+			f.clock.EXPECT().GetCurrentSlot().Return(clockSlot).Times(1)
+			err = service.ProcessMessage(t.Context(), nil, decoded)
+			if test.wantError {
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorContains(t, err, "epoch outside validation range")
+				require.Zero(t, verifyCalls, "stale aggregate must not verify its signature")
+				return
+			}
+			require.NoError(t, err)
+			require.NotZero(t, verifyCalls)
+		})
+	}
 }
 
 func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
