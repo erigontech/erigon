@@ -1139,6 +1139,21 @@ func (a *ApiHandler) setBuilderRouteHeader(w http.ResponseWriter, root common.Ha
 	return nil
 }
 
+// relayCanReplaceLocalPayload reports whether a relay bid may make the block after the local payload failed. Only a
+// busy execution module leaves the slot to the relay bid: any other local failure, such as a syncing EL, says nothing
+// about the head. The head must be neither optimistic nor invalidated, and the block must still be in time for the
+// attestation deadline, which a forkchoice update that retries while busy can pass.
+func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr error, baseBlockRoot common.Hash, targetSlot uint64, stateVersion clparams.StateVersion) bool {
+	if ctx.Err() != nil || classifyProductionError(localErr) != productionErrorBusy {
+		return false
+	}
+	if a.forkchoiceStore.IsRootOptimistic(baseBlockRoot) || a.forkchoiceStore.IsBlockInvalid(baseBlockRoot) {
+		return false
+	}
+	attestationDeadline := a.ethClock.GetSlotTime(targetSlot).Add(attestationDue(a.beaconChainCfg, stateVersion))
+	return time.Now().Before(attestationDeadline)
+}
+
 func (a *ApiHandler) produceBlock(
 	ctx context.Context,
 	boostFactor uint64,
@@ -1227,10 +1242,7 @@ func (a *ApiHandler) produceBlock(
 	wg.Wait()
 
 	relayBid := builderHeader != nil && builderErr == nil && a.builderRelayEnabled() && stateVersion.Before(clparams.GloasVersion)
-	// Only a busy execution module leaves the slot to the relay bid. Any other local failure, such as a syncing EL,
-	// says nothing about the head, and an optimistic node must not propose.
-	relayReplacesLocalPayload := relayBid && boostFactor > 0 && ctx.Err() == nil &&
-		classifyProductionError(localErr) == productionErrorBusy && !a.forkchoiceStore.IsRootOptimistic(baseBlockRoot)
+	relayReplacesLocalPayload := relayBid && boostFactor > 0 && a.relayCanReplaceLocalPayload(ctx, localErr, baseBlockRoot, targetSlot, stateVersion)
 	if localErr != nil && (beaconBody == nil || (stateVersion.Before(clparams.GloasVersion) && !relayReplacesLocalPayload)) {
 		return nil, localErr
 	}
@@ -2190,8 +2202,8 @@ func (a *ApiHandler) produceBeaconBody(
 		log.Debug("BlockProduction: aggregatePayloadAttestations took", "duration", time.Since(start), "selectedPAs", beaconBody.PayloadAttestations.Len())
 	}
 	if executionErr != nil {
-		// The consensus part of the body is still valid, so a builder payload can complete it. Drop what the rejected
-		// payload added.
+		// The consensus part of the body is still valid, so before Gloas a relay payload can complete it: drop the
+		// commitments and requests of the rejected payload.
 		empty := cltypes.NewBeaconBody(a.beaconChainCfg, stateVersion)
 		beaconBody.BlobKzgCommitments = empty.BlobKzgCommitments
 		beaconBody.ExecutionRequests = empty.ExecutionRequests
