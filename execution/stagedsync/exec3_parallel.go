@@ -1760,7 +1760,10 @@ func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxRes
 	}
 	// Flush as ESTIMATE (complete=false) so a downstream read observes the in-flight
 	// dependency and re-runs once this tx validates.
-	be.versionMap.FlushWrites(result.TxOut, false)
+	be.versionMap.FlushWrites(result.TxOut, archFlushDone)
+	if t := be.taskIndexOf(version.TxIndex); t >= 0 && t < len(be.archFlushAt) {
+		be.archFlushAt[t].Store(time.Now().UnixNano())
+	}
 }
 
 // dropUnwritten drops the writes that an earlier run made and the run at version does not (see
@@ -2623,7 +2626,9 @@ type blockExecutor struct {
 	// runInc[i] is the highest incarnation ever RUN for task i, enforcing that each
 	// execution uses a strictly ascending incarnation. Init -1.
 	runInc []atomic.Int64
-	arch   *archTrace
+	// archFlushAt/archPubAt: probe, unix ns of a task's last flush and last publish (verdict latency).
+	archFlushAt, archPubAt []atomic.Int64
+	arch                   *archTrace
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -3271,6 +3276,9 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 					be.versionMap.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
+				if tx < len(be.archFlushAt) {
+					archVerdictNote(be.archFlushAt[tx].Load(), be.archPubAt[tx].Load())
+				}
 				be.signalValidated(tx)
 				// Validated against current state; only a later write to one of its
 				// read cells (markReadersDirty) re-flags it for finalize re-validation.
@@ -3692,6 +3700,8 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		be.poolTasks = make([]*poolTask, len(be.tasks))
 		be.pool = pe.pool
 		be.runInc = make([]atomic.Int64, len(be.tasks))
+		be.archFlushAt = make([]atomic.Int64, len(be.tasks))
+		be.archPubAt = make([]atomic.Int64, len(be.tasks))
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}

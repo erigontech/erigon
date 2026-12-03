@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
@@ -25,6 +27,7 @@ type poolTask struct {
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
 	reruns     int
+	lastRun    time.Duration // probe: wall of the last run
 
 	mu            sync.Mutex
 	parked        bool
@@ -176,8 +179,44 @@ func (pt *poolTask) waitThen(t, next int) bool {
 
 const poolNamedReruns = 3
 
+// archRunStats counts void runs by cause and their wall, for the trace replay (probe).
+// archVerdict: probe, per validated task the time from its last flush (Estimate visible) to publish (settle) and
+// from publish to the spine's Validated verdict, in buckets <0.1, <0.5, <2 ms, more.
+var archVerdict struct {
+	n, settleNs, spineNs atomic.Int64
+	b                    [4]atomic.Int64
+}
+
+func archVerdictNote(flushAt, pubAt int64) {
+	if flushAt == 0 || pubAt == 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	archVerdict.n.Add(1)
+	archVerdict.settleNs.Add(max(pubAt-flushAt, 0))
+	archVerdict.spineNs.Add(now - pubAt)
+	switch d := time.Duration(now - flushAt); {
+	case d < 100*time.Microsecond:
+		archVerdict.b[0].Add(1)
+	case d < 500*time.Microsecond:
+		archVerdict.b[1].Add(1)
+	case d < 2*time.Millisecond:
+		archVerdict.b[2].Add(1)
+	default:
+		archVerdict.b[3].Add(1)
+	}
+}
+
+var archRunStats struct {
+	dep, stale, recheck, pred         atomic.Int64
+	depNs, staleNs, recheckNs, predNs atomic.Int64
+}
+
 func (pt *poolTask) rerunAfter(named int) bool {
 	if t, ok := pt.rerunTarget(named); ok {
+		if archWakeCommit {
+			return pt.waitThen(t, psReexec)
+		}
 		pt.next = psReexec
 		return !pt.be.requeueAt(pt.tv.index, t, pt, pt.be.wakeValidated)
 	}
@@ -218,6 +257,8 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 		case psRecheck:
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
+				archRunStats.recheck.Add(1)
+				archRunStats.recheckNs.Add(int64(pt.lastRun))
 				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
@@ -254,7 +295,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
+	t0 := time.Now()
+	res := wk.w.RunTxTask(tv)
+	pt.lastRun = time.Since(t0)
+	return pt.afterRun(p, res, finalExec)
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
@@ -263,10 +307,14 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.version.TxIndex && !result.Operational {
+		archRunStats.dep.Add(1)
+		archRunStats.depNs.Add(int64(pt.lastRun))
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if txTask, ok := tv.Task.(*exec.TxTask); ok && txTask.ChargesSenderAtValidation(int(tv.version.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(txTask, result)) {
+		archRunStats.pred.Add(1)
+		archRunStats.predNs.Add(int64(pt.lastRun))
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -274,6 +322,8 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			pt.send(p, result)
 			return false
 		}
+		archRunStats.pred.Add(1)
+		archRunStats.predNs.Add(int64(pt.lastRun))
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.version, result, pt.prevWrites)
@@ -281,6 +331,8 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
+		archRunStats.stale.Add(1)
+		archRunStats.staleNs.Add(int64(pt.lastRun))
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
@@ -288,7 +340,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
 	pt.result = result
-	if !pt.be.versionMap.HasBAL {
+	if !pt.be.versionMap.HasBAL && !archNoSettle {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)
@@ -303,6 +355,9 @@ func (pt *poolTask) rerunTarget(t int) (int, bool) {
 }
 
 func (pt *poolTask) publish(p *taskPool) bool {
+	if i := pt.tv.index; i < len(pt.be.archPubAt) {
+		pt.be.archPubAt[i].Store(time.Now().UnixNano())
+	}
 	pt.send(p, pt.result)
 	pt.result = nil
 	pt.next = psReexec

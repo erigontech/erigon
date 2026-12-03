@@ -146,11 +146,12 @@ const (
 )
 
 type archOp struct {
-	kind archKind
-	d    time.Duration
-	addr accounts.Address
-	key  accounts.StorageKey
-	path state.AccountPath
+	kind   archKind
+	d      time.Duration
+	addr   accounts.Address
+	key    accounts.StorageKey
+	path   state.AccountPath
+	writer int // in-block writer from the trace, -1 for none
 }
 
 type archTask struct {
@@ -159,7 +160,28 @@ type archTask struct {
 	writes []archWrite
 	deps   []int
 	runs   *atomic.Int64
+	// waitDep: a read with a known in-block writer waits at the read until that writer's write is visible and
+	// not an Estimate (block at the data dependency with the dependency known), up to archWaitCap.
+	waitDep  bool
+	timeouts *atomic.Int64
+	// depAbort: a read with a known in-block writer whose write is not visible yet voids the run at that read and
+	// names the writer (perfect dependency detection; the worker is released).
+	depAbort bool
+	// resume: a run voided at a read skips the spins before that read on its next run (the goroutine parks at the
+	// read and keeps its prefix).
+	resume       bool
+	resumeOp     int
+	depAbortedOp int // the last op depAbort voided a run at; each known dependency voids at most one run
+	// park: a read of an in-flight (Estimate) write waits on this worker up to park for the writer's verdict, then
+	// re-reads and continues; on timeout it voids the run as today.
+	park       time.Duration
+	coinbase   accounts.Address
+	cbTimeouts *atomic.Int64
 }
+
+const archWaitCap = 50 * time.Millisecond
+
+var archCbTimeouts atomic.Int64
 
 func archSpinFor(d time.Duration) {
 	if d <= 0 {
@@ -178,14 +200,50 @@ func (t *archTask) Execute(evm *vm.EVM, engine rules.Engine, genesis *types.Gene
 	version := t.Version()
 	var rs state.ReadSet
 	ws := &state.WriteSet{}
-	for _, op := range t.ops {
+	for i, op := range t.ops {
 		if op.kind == archSpin {
-			archSpinFor(op.d)
+			if !t.resume || i >= t.resumeOp {
+				archSpinFor(op.d)
+			}
 			continue
 		}
 		res := ibs.ReadVersion(op.addr, op.path, op.key, version.TxIndex)
+		if t.waitDep && op.writer >= 0 {
+			for end := time.Now().Add(archWaitCap); res.Status() == state.MVReadResultDependency || res.DepIdx() < op.writer; {
+				if time.Now().After(end) {
+					t.timeouts.Add(1)
+					break
+				}
+				runtime.Gosched()
+				res = ibs.ReadVersion(op.addr, op.path, op.key, version.TxIndex)
+			}
+		}
+		if t.depAbort && op.writer >= 0 && i > t.depAbortedOp && (res.Status() == state.MVReadResultDependency || res.DepIdx() < op.writer) {
+			t.depAbortedOp = i
+			t.resumeOp = max(t.resumeOp, i)
+			ibs.RecordDep(op.writer)
+			return &exec.TxResult{}
+		}
+		if t.park > 0 && res.Status() == state.MVReadResultDependency {
+			// park in place: the writer has run and flushed; wait for its verdict on this worker, up to t.park
+			for end, n := time.Now().Add(t.park), 0; res.Status() == state.MVReadResultDependency && time.Now().Before(end); n++ {
+				if n < 64 {
+					runtime.Gosched()
+				} else {
+					time.Sleep(10 * time.Microsecond)
+				}
+				res = ibs.ReadVersion(op.addr, op.path, op.key, version.TxIndex)
+			}
+			if res.Status() == state.MVReadResultDependency {
+				t.timeouts.Add(1)
+				if op.addr == t.coinbase {
+					t.cbTimeouts.Add(1)
+				}
+			}
+		}
 		switch res.Status() {
 		case state.MVReadResultDependency:
+			t.resumeOp = max(t.resumeOp, i)
 			ibs.RecordDep(res.DepIdx())
 			return &exec.TxResult{}
 		case state.MVReadResultDone, state.MVReadResultValidated:
@@ -217,6 +275,10 @@ type archStubs struct {
 	coinbase bool // the same for credits to the block's coinbase
 	nodeps   bool // no dispatch dependencies
 	noread   bool // every read is free and conflict-free (exec time only): the parallelism of the work itself
+	waitDep  bool // see archTask.waitDep
+	depAbort bool // see archTask.depAbort
+	resume   bool // see archTask.resume
+	park     time.Duration
 	readNs   time.Duration
 }
 
@@ -232,7 +294,16 @@ func parseArchStubs() archStubs {
 			s.nodeps = true
 		case "noread":
 			s.noread = true
+		case "waitdep":
+			s.waitDep = true
+		case "depabort":
+			s.depAbort = true
+		case "resume":
+			s.resume = true
 		}
+	}
+	if n, err := strconv.Atoi(os.Getenv("ARCHREPLAY_PARKUS")); err == nil {
+		s.park = time.Duration(n) * time.Microsecond
 	}
 	if n, err := strconv.Atoi(os.Getenv("ARCHREPLAY_READNS")); err == nil {
 		s.readNs = time.Duration(n)
@@ -266,11 +337,19 @@ func creditOnly(tx *archTx) map[accounts.Address]bool {
 	return m
 }
 
-func buildArchTasks(b *archBlock, s archStubs, runs *atomic.Int64, cfg *chain.Config) []exec.Task {
+func buildArchTasks(b *archBlock, s archStubs, runs, timeouts *atomic.Int64, cfg *chain.Config) []exec.Task {
 	n := len(b.txs)
 	txs := make([]types.Transaction, n)
 	tasks := make([]exec.Task, 0, n+1)
 	prevAcc := map[accounts.Address]int{}
+	wrote := map[int]map[archKeyRef]bool{}
+	for _, tx := range b.txs {
+		m := map[archKeyRef]bool{}
+		for _, w := range tx.writes {
+			m[archKeyRef{w.addr, w.key, w.path}] = true
+		}
+		wrote[tx.txIndex] = m
+	}
 	for i, tx := range b.txs {
 		drop := map[accounts.Address]bool{}
 		credits := creditOnly(tx)
@@ -300,7 +379,11 @@ func buildArchTasks(b *archBlock, s archStubs, runs *atomic.Int64, cfg *chain.Co
 			if r.src == 's' {
 				d = s.readNs
 			}
-			ops = append(ops, archOp{kind: archRead, addr: r.addr, key: r.key, path: r.path, d: d})
+			writer := r.writer
+			if !wrote[writer][k] {
+				writer = -1 // the replay does not make that write (e.g. a fee credit, spine work)
+			}
+			ops = append(ops, archOp{kind: archRead, addr: r.addr, key: r.key, path: r.path, d: d, writer: writer})
 		}
 		ops = append(ops, archOp{kind: archSpin, d: tx.dur - last})
 		var writes []archWrite
@@ -326,7 +409,7 @@ func buildArchTasks(b *archBlock, s archStubs, runs *atomic.Int64, cfg *chain.Co
 			}
 			prevAcc[tx.to], prevAcc[tx.from] = i, i
 		}
-		tasks = append(tasks, &archTask{TxTask: archTxTask(i, txs, cfg), ops: ops, writes: writes, deps: deps, runs: runs})
+		tasks = append(tasks, &archTask{TxTask: archTxTask(i, txs, cfg), ops: ops, writes: writes, deps: deps, runs: runs, depAbortedOp: -1, waitDep: s.waitDep, timeouts: timeouts, depAbort: s.depAbort, resume: s.resume, park: s.park, coinbase: b.coinbase, cbTimeouts: &archCbTimeouts})
 	}
 	tasks = append(tasks, &archTask{TxTask: archTxTask(n, txs, cfg), runs: runs})
 	return tasks
@@ -412,15 +495,23 @@ func TestArchTraceReplay(t *testing.T) {
 			serial += tx.dur
 		}
 		walls := make([]time.Duration, 0, rounds)
-		var runs atomic.Int64
+		var runs, timeouts atomic.Int64
+		st, av := &archRunStats, &archVerdict
+		v0 := [7]int64{av.n.Load(), av.settleNs.Load(), av.spineNs.Load(), av.b[0].Load(), av.b[1].Load(), av.b[2].Load(), av.b[3].Load()}
+		c0 := [8]int64{st.dep.Load(), st.stale.Load(), st.recheck.Load(), st.pred.Load(), st.depNs.Load(), st.staleNs.Load(), st.recheckNs.Load(), st.predNs.Load()}
 		for range rounds {
-			walls = append(walls, runArchBlock(t, buildArchTasks(b, stubs, &runs, cfg), workers))
+			walls = append(walls, runArchBlock(t, buildArchTasks(b, stubs, &runs, &timeouts, cfg), workers))
 		}
 		slices.Sort(walls)
 		med := walls[len(walls)/2]
-		fmt.Printf("REPLAY blk=%d stub=%q readns=%d txs=%d workers=%d wall_ms=%.2f min_ms=%.2f serial_ms=%.2f par=%.2f runs_per_tx=%.2f node_wall_ms=%.2f node_execs=%d node_valfail=%d\n",
+		fmt.Printf("REPLAY blk=%d stub=%q readns=%d txs=%d workers=%d wall_ms=%.2f min_ms=%.2f serial_ms=%.2f par=%.2f runs_per_tx=%.2f node_wall_ms=%.2f node_execs=%d node_valfail=%d wait_timeouts=%d void_dep=%d void_stale=%d void_recheck=%d void_pred=%d void_dep_ms=%.2f void_stale_ms=%.2f void_recheck_ms=%.2f void_pred_ms=%.2f verdicts=%d settle_ms=%.2f spine_ms=%.2f vb=%d/%d/%d/%d cb_timeouts=%d\n",
 			b.num, os.Getenv("ARCHREPLAY_STUB"), stubs.readNs, len(b.txs), workers, ms(med), ms(walls[0]), ms(serial),
-			float64(serial)/float64(med), float64(runs.Load())/float64(rounds*(len(b.txs)+1)), ms(b.wall), b.execs, b.valFail)
+			float64(serial)/float64(med), float64(runs.Load())/float64(rounds*(len(b.txs)+1)), ms(b.wall), b.execs, b.valFail, timeouts.Load(),
+			st.dep.Load()-c0[0], st.stale.Load()-c0[1], st.recheck.Load()-c0[2], st.pred.Load()-c0[3],
+			ms(time.Duration(st.depNs.Load()-c0[4]))/float64(rounds), ms(time.Duration(st.staleNs.Load()-c0[5]))/float64(rounds),
+			ms(time.Duration(st.recheckNs.Load()-c0[6]))/float64(rounds), ms(time.Duration(st.predNs.Load()-c0[7]))/float64(rounds),
+			av.n.Load()-v0[0], ms(time.Duration(av.settleNs.Load()-v0[1]))/float64(rounds), ms(time.Duration(av.spineNs.Load()-v0[2]))/float64(rounds),
+			av.b[0].Load()-v0[3], av.b[1].Load()-v0[4], av.b[2].Load()-v0[5], av.b[3].Load()-v0[6], archCbTimeouts.Swap(0))
 	}
 }
 

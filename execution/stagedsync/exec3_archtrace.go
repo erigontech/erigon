@@ -21,6 +21,15 @@ var (
 	archTraceEvery = uint64(dbg.EnvInt("ARCHTRACE_EVERY", 0))
 	// archWindow overrides the dispatch window (stub: ARCH_WINDOW=100000 dispatches the whole block at once).
 	archWindow = dbg.EnvInt("ARCH_WINDOW", 0)
+	// archNoSettle publishes a valid non-BAL run at once instead of waiting until the commit frontier reaches the
+	// highest tx it read from (stub: the bound of removing the settle wait).
+	archNoSettle = dbg.EnvBool("ARCH_NOSETTLE", false)
+	// archWakeCommit wakes a named re-run when its writer commits (the in-order frontier) instead of when it
+	// validates (stub: the wake point of the old block-at-read design).
+	archWakeCommit = dbg.EnvBool("ARCH_WAKECOMMIT", false)
+	// archFlushDone flushes a finished run's writes as Done instead of Estimate, so readers use them before the
+	// writer validates (stub: Block-STM write visibility; validation still catches a changed writer).
+	archFlushDone = dbg.EnvBool("ARCH_FLUSHDONE", false)
 	// archTraceIO adds per-run and per-read wall, thread CPU and page faults (U and Q lines) on traced blocks.
 	archTraceIO     = dbg.EnvBool("ARCHTRACE_IO", false)
 	archTraceBlocks = func() map[uint64]bool {
