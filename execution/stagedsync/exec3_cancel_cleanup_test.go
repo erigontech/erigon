@@ -48,7 +48,7 @@ func TestSpeculativeRunPanicClearsWorkerCancellation(t *testing.T) {
 
 	evm := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{})
 	task := &panicsAfterDependencyRead{readsUnfinishedWrite: readsUnfinishedWrite{addr: addr}}
-	tv := &taskVersion{execTask: &execTask{Task: task}, version: state.Version{TxIndex: 2}, versionMap: versions}
+	tv := &taskVersion{execTask: &execTask{Task: task}, version: state.Version{TxIndex: 2}, blockState: &state.BlockState{VersionMap: versions}}
 
 	require.Panics(t, func() {
 		tv.Execute(evm, nil, nil, ibs, chain.AllProtocolChanges, nil, datadir.Dirs{}, false)

@@ -94,7 +94,7 @@ func TestParkDropsTheRunBindings(t *testing.T) {
 	w.rs = state.NewStateV3Buffered(state.NewStateV3(&execctx.SharedDomains{}, false, log.New()))
 
 	versionMap := state.NewVersionMap(nil)
-	w.ibs.SetVersionMap(versionMap)
+	w.ibs = state.NewWithVersionMap(w.ibs.StateReader(), versionMap)
 	w.ibs.SetTxContext(1, 0)
 	addr := accounts.InternAddress(common.HexToAddress("0xbeef"))
 	require.NoError(t, w.ibs.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
