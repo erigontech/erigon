@@ -244,7 +244,7 @@ type httpServerConn struct {
 	r *http.Request
 }
 
-func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) ServerCodec {
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -409,12 +409,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", contentType)
-	codec := newHTTPServerConn(r, w, body)
+	sent := &sentWriter{w: w}
+	codec := newHTTPServerConn(r, sent, body)
 	defer codec.Close()
 	var stream *jsonstream.Stream
-	var sent *sentWriter
 	if !s.disableStreaming {
-		sent = &sentWriter{w: w}
 		stream = jsonstream.Get(sent)
 		defer jsonstream.Put(stream)
 	}
@@ -437,12 +436,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Codec writes (batches) never share a request with a buffered answer, so a non-empty buffer is the whole response.
 		if !sent.sent && len(stream.Buffer()) > 0 {
 			w.Header().Set("Content-Length", strconv.Itoa(len(stream.Buffer())))
-			// If the inner DB gate rejected the request, the JSON-RPC error body is already
-			// buffered in the stream. Set 503 before flushing so the status is correct.
-			if overloaded.Load() {
-				w.Header().Set("Retry-After", "1")
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
+		}
+		// If the inner DB gate rejected the request, the JSON-RPC error body is already
+		// buffered in the stream. Set 503 before flushing so the status is correct.
+		if overloaded.Load() && !sent.sent {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		if err := stream.Flush(); err != nil {
 			// The status is already sent, so this is the only place a truncated

@@ -400,6 +400,24 @@ func TestOverloadedBatchSetsNoStatusAfterBody(t *testing.T) {
 	require.Empty(t, rec.Header().Get("Retry-After"))
 }
 
+func TestOverloadedNotificationGets503(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"test_reject","params":[]}`,
+		`[{"jsonrpc":"2.0","method":"test_reject","params":[]}]`,
+	} {
+		srv := NewServer(50, false, false, false, log.Root(), 100)
+		require.NoError(t, srv.RegisterName("test", new(overloadService)))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		srv.Stop()
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, body)
+		require.Equal(t, "1", rec.Header().Get("Retry-After"), body)
+	}
+}
+
 // hangUpWriter accepts headers, then fails every body write, standing in for a
 // client that goes away mid-response.
 type hangUpWriter struct {
