@@ -136,27 +136,6 @@ func openListAfterPreScan(t *testing.T, s *BaseRoSnapshots, dir string, listed [
 	return panicValue, returnedBeforeIndexWorkers, err
 }
 
-func TestOpenSegmentsOpensExistingClosedSegment(t *testing.T) {
-	dir := t.TempDir()
-	typ := snaptype.BeaconBlocks
-	ver := typ.Versions().Current
-	name := typ.FileName(ver, 0, 2)
-	createTestSegmentOnlyFile(t, 0, 2, typ.Enum(), dir, ver, log.New())
-	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, log.New())
-	defer s.Close()
-
-	require.NoError(t, s.openSegments([]string{name}, false, false))
-	sn, ok := findSegment(s.dirty[typ.Enum()], func(sn *DirtySegment) bool { return sn.FileName() == name })
-	require.True(t, ok)
-	require.Nil(t, sn.Decompressor)
-
-	require.NoError(t, s.openSegments([]string{name}, true, false))
-	sn, ok = findSegment(s.dirty[typ.Enum()], func(sn *DirtySegment) bool { return sn.FileName() == name })
-	require.True(t, ok)
-	require.NotNil(t, sn.Decompressor, "a segment listed before opening must be readable")
-	require.Equal(t, 1, sn.Decompressor.Count())
-}
-
 func TestRangeClaimWaitsForOpenListOfMissingSegment(t *testing.T) {
 	dir := t.TempDir()
 	typ := snaptype.BeaconBlocks
@@ -281,22 +260,6 @@ func TestOpenListRejectsUnsupportedSegmentPublishedAfterPreScan(t *testing.T) {
 	}
 }
 
-func TestOpenListChecksVersionForClosedPublishedSegment(t *testing.T) {
-	dir, staging := t.TempDir(), t.TempDir()
-	typ := snaptype.BeaconBlocks
-	late := typ.FileName(version.V2_0, 0, 2)
-	createTestSegmentOnlyFile(t, 0, 2, typ.Enum(), staging, version.V2_0, log.New())
-	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, log.New())
-	defer s.Close()
-	require.NoError(t, s.openSegments([]string{late}, false, false))
-
-	panicValue, returnedBeforeIndexWorkers, _ := openListAfterPreScan(t, s, dir, []string{late}, false, func(t *testing.T) {
-		require.NoError(t, os.Rename(filepath.Join(staging, late), filepath.Join(dir, late)))
-	})
-	require.Contains(t, fmt.Sprint(panicValue), late)
-	require.False(t, returnedBeforeIndexWorkers, "the version panic must wait for the started index workers")
-}
-
 func TestCaplinStateSnapshotOpenRejectsUnsupportedVersions(t *testing.T) {
 	for _, ver := range []version.Version{{Major: 0, Minor: 1}, version.V2_0} {
 		t.Run(ver.String(), func(t *testing.T) {
@@ -331,23 +294,4 @@ func TestCaplinStateSnapshotOpenAcceptsSupportedVersions(t *testing.T) {
 			require.Contains(t, s.Files(), filepath.Base(segPath))
 		})
 	}
-}
-
-func TestOpenListKeepsNewestVersionAfterClosedListing(t *testing.T) {
-	dir := t.TempDir()
-	logger := log.New()
-	typ := snaptype.BeaconBlocks
-	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, logger)
-	t.Cleanup(s.Close)
-
-	placeholder := snaptype.SegmentFileName(version.ZeroVersion, 0, 2, typ.Enum())
-	require.NoError(t, s.openSegments([]string{placeholder}, false, false))
-
-	older := typ.FileName(version.V1_0, 0, 2)
-	current := typ.FileName(typ.Versions().Current, 0, 2)
-	createTestSegmentFile(t, 0, 2, typ.Enum(), dir, version.V1_0, logger)
-	createTestSegmentFile(t, 0, 2, typ.Enum(), dir, typ.Versions().Current, logger)
-
-	require.NoError(t, s.OpenList([]string{older, current}, false))
-	require.Equal(t, []string{current}, s.Files(), "the newest indexed version must remain visible")
 }

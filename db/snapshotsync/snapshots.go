@@ -796,9 +796,7 @@ func (s *BaseRoSnapshots) indexedDirtyFilePaths(t snaptype.Enum, path, snapDir s
 	name := filepath.Base(path)
 	s.dirtyLock.RLock()
 	defer s.dirtyLock.RUnlock()
-	sn, ok := findSegment(s.dirty[t], func(sn *DirtySegment) bool {
-		return sn.Decompressor != nil && sn.IsIndexed() && sn.FileName() == name
-	})
+	sn, ok := findOpenSegment(s.dirty[t], func(sn *DirtySegment) bool { return sn.IsIndexed() && sn.FileName() == name })
 	if !ok {
 		return nil
 	}
@@ -1222,15 +1220,10 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 	}
 
-	seen := make(map[string]struct{}, len(fileNames))
 	indexJobs := make(map[*DirtySegment]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
 	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
-		if _, dup := seen[fName]; dup {
-			continue
-		}
-		seen[fName] = struct{}{}
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
@@ -1317,10 +1310,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			}
 			indexJobs[sn] = struct{}{}
 			wg.Go(func() error {
-				if err := openIndexJob(sn, s.dir, optimistic, dirEntries); err != nil {
-					return err
-				}
-				return nil
+				return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
 			})
 		}
 
@@ -1330,10 +1320,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		openErr = err
 	}
 	return openErr
-}
-
-var openIndexJob = func(sn *DirtySegment, dir string, optimistic bool, dirEntries []string) error {
-	return sn.OpenIdxIfNeed(dir, optimistic, dirEntries)
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {
@@ -1496,14 +1482,15 @@ func (s *BaseRoSnapshots) detachNotInList(protect []string) retiredSegments {
 
 // FindOpenSegment returns tree's already-open segment named fName, if any.
 func FindOpenSegment(tree *btree.BTreeG[*DirtySegment], fName string) (*DirtySegment, bool) {
-	return findSegment(tree, func(sn *DirtySegment) bool {
-		return sn.Decompressor != nil && sn.FileName() == fName
-	})
+	return findOpenSegment(tree, func(sn *DirtySegment) bool { return sn.FileName() == fName })
 }
 
-func findSegment(tree *btree.BTreeG[*DirtySegment], match func(*DirtySegment) bool) (sn *DirtySegment, ok bool) {
+func findOpenSegment(tree *btree.BTreeG[*DirtySegment], match func(*DirtySegment) bool) (sn *DirtySegment, ok bool) {
 	tree.Walk(func(segs []*DirtySegment) bool {
 		for _, sn2 := range segs {
+			if sn2.Decompressor == nil { // it's ok if some segment was not able to open
+				continue
+			}
 			if match(sn2) {
 				sn, ok = sn2, true
 				return false

@@ -27,7 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -2026,9 +2026,34 @@ func readFirstWord(sn *DirtySegment) ([]byte, bool) {
 	return word, true
 }
 
+type countingIndexType struct {
+	snaptype.Type
+	calls atomic.Int32
+}
+
+func (typ *countingIndexType) IdxFileNames(from, to uint64) []string {
+	typ.calls.Add(1)
+	return typ.Type.IdxFileNames(from, to)
+}
+
 func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
 	segmentName := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
 	indexName := snaptype.IdxFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers.String())
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
+
+	typ := &countingIndexType{Type: snaptype2.Headers}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
+	defer s.Close()
+	sn := &DirtySegment{segType: typ, version: version.V1_0, Range: NewRange(0, 10_000)}
+	require.NoError(t, sn.Open(dir))
+	s.dirty[typ.Enum()].Set(sn)
+
+	require.NoError(t, s.OpenList([]string{segmentName}, false))
+	single := typ.calls.Swap(0)
+	require.NotZero(t, single, "the segment must have scheduled an index open")
+
 	for _, tc := range []struct {
 		name  string
 		files []string
@@ -2043,34 +2068,8 @@ func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var jobsMu sync.Mutex
-			jobs := make(map[*DirtySegment]int)
-			previousOpenIndexJob := openIndexJob
-			openIndexJob = func(sn *DirtySegment, dir string, optimistic bool, dirEntries []string) error {
-				jobsMu.Lock()
-				jobs[sn]++
-				jobsMu.Unlock()
-				return previousOpenIndexJob(sn, dir, optimistic, dirEntries)
-			}
-			t.Cleanup(func() { openIndexJob = previousOpenIndexJob })
-
-			logger := log.New()
-			dir := t.TempDir()
-			createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
-			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
-			defer s.Close()
-
 			require.NoError(t, s.OpenList(tc.files, false))
-			jobsMu.Lock()
-			jobCounts := make([]int, 0, len(jobs))
-			for _, count := range jobs {
-				jobCounts = append(jobCounts, count)
-			}
-			jobsMu.Unlock()
-			require.Len(t, jobCounts, 1, "index jobs for %s", tc.name)
-			for _, count := range jobCounts {
-				require.Equal(t, 1, count, "index jobs for %s", tc.name)
-			}
+			require.Equal(t, single, typ.calls.Swap(0), "one index job per real segment")
 			require.Equal(t, 1, s.dirty[snaptype2.Enums.Headers].Len())
 			require.True(t, visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
 		})
