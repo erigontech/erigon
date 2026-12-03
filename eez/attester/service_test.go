@@ -33,9 +33,12 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/prove/provepb"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -76,6 +79,32 @@ func listen(t *testing.T, w *window, limits Limits) string {
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 	return lis.Addr().String()
+}
+
+func TestRefusesOtherRuleSets(t *testing.T) {
+	key, err := crypto.HexToECDSA(devnetAttesterKey)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		spec    *chainspec.Spec
+		ruleSet uint64
+	}{{&networks.Devnet, config.Rollup0}, {&networks.Chiado699069, config.RollupX}, {&networks.Chiado699169, config.RollupXV01}} {
+		l2 := tc.spec.Config.L2.(*config.L2Config)
+		require.Equal(t, tc.ruleSet, l2.RuleSet())
+		_, err := New(Config{
+			Chain:       tc.spec.Config,
+			RollupID:    l2.RollupID,
+			ProofSystem: common.Address{1},
+			VKey:        common.Hash{1},
+			Key:         key,
+			Attester:    crypto.PubkeyToAddress(key.PublicKey),
+			Limits:      DefaultLimits,
+		})
+		if tc.ruleSet == config.Rollup0 {
+			require.NoError(t, err)
+			continue
+		}
+		require.ErrorContains(t, err, "only the rollup0 rule set", "rule set %d", tc.ruleSet)
+	}
 }
 
 // transcripts are recorded ProveStream exchanges with the reference signer

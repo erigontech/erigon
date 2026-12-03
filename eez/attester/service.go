@@ -34,6 +34,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	eezrules "github.com/erigontech/erigon/eez/rules"
 	"github.com/erigontech/erigon/execution/chain"
@@ -96,6 +97,11 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("attester: proof system and verification key must be nonzero")
 	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
 		return nil, errors.New("attester: every limit must be nonzero")
+	}
+	// The gates recognize rollup0's system transactions and EEZL2 only:
+	// another rule set's effects could go unchecked.
+	if l2, ok := cfg.Chain.L2.(*config.L2Config); !ok || l2.RuleSet() != config.Rollup0 {
+		return nil, errors.New("attester: only the rollup0 rule set is supported")
 	}
 	sg, err := newSigner(cfg.Key, cfg.Attester)
 	if err != nil {
