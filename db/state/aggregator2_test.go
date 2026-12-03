@@ -17,8 +17,6 @@
 package state
 
 import (
-	"bytes"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
-	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 )
@@ -222,22 +220,9 @@ func TestCheckExecResetDoneRecognizesLegacyMarker(t *testing.T) {
 }
 
 func TestCheckChaindataTrieRefusesOlderSchema(t *testing.T) {
-	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MustOpen()
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
 	t.Cleanup(db.Close)
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, db.Update(t.Context(), rawdb.WriteDBSchemaVersion))
-	require.NoError(t, CheckChaindataTrie(t.Context(), db, dirs))
-
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		version, err := tx.GetOne(kv.DatabaseInfo, kv.DBSchemaVersionKey)
-		if err != nil {
-			return err
-		}
-		older := bytes.Clone(version)
-		binary.BigEndian.PutUint32(older[4:], kv.DBSchemaVersion.Minor-1)
-		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, older)
-	}))
-	require.ErrorContains(t, CheckChaindataTrie(t.Context(), db, dirs), "start Erigon once to upgrade it")
+	require.ErrorContains(t, CheckChaindataTrie(t.Context(), db, datadir.New(t.TempDir())), "start Erigon once to upgrade it")
 }
 
 func TestCheckChaindataTrie(t *testing.T) {
@@ -305,9 +290,6 @@ func TestCheckChaindataTrie(t *testing.T) {
 			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dbPath).MustOpen()
 			t.Cleanup(db.Close)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				if err := rawdb.WriteDBSchemaVersion(tx); err != nil {
-					return err
-				}
 				for _, key := range tc.keys {
 					if err := tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1}); err != nil {
 						return err

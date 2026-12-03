@@ -17,7 +17,6 @@
 package app
 
 import (
-	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,15 +27,12 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
 func TestDomainStatRejectsLegacyRows(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TblReceiptVals, []byte{0}, append(binary.BigEndian.AppendUint64(nil, ^uint64(1)), 42))
-	}))
-	db.Close()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen().Close()
 
 	cmd := &cli.Command{Flags: []cli.Flag{
 		&cli.StringFlag{Name: "datadir", Value: dirs.DataDir},

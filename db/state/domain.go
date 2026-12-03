@@ -614,7 +614,6 @@ func (dt *DomainRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *Domain
 	w := &DomainBufferedWriter{
 		discard:   discard,
 		valsTable: dt.d.ValuesTable,
-		largeVals: dt.d.LargeValues,
 		name:      dt.d.Name,
 		h:         dt.ht.newWriter(db, tmpdir, discardHistory),
 	}
@@ -628,7 +627,6 @@ type DomainBufferedWriter struct {
 	discard bool
 
 	valsTable string
-	largeVals bool
 
 	aux  []byte // auxilary buffer for step + val and step + key
 	diff *kv.DomainDiff
@@ -675,23 +673,9 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return err
 	}
 	defer valuesCursor.Close()
-	put := valuesCursor.Put
-	if !w.largeVals {
-		dup := valuesCursor.(kv.RwCursorDupSort)
-		put = func(k, v []byte) error { // plain Put adds a duplicate instead of replacing the value
-			found, _, err := dup.SeekExact(k)
-			if err != nil {
-				return err
-			}
-			if found == nil {
-				return dup.Put(k, v)
-			}
-			return dup.PutCurrent(k, v)
-		}
-	}
 	if err := w.values.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
 		w.aux = append(append(w.aux[:0], v[:8]...), k...)
-		return put(w.aux, v[8:])
+		return valuesCursor.Put(w.aux, v[8:])
 	}, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}

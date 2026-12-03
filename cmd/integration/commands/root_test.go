@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/migrations"
 )
 
@@ -119,7 +120,7 @@ func TestOpenRawDBUpgradesDomainValsWithoutPendingMigrations(t *testing.T) {
 	dataDir := useTestDatadir(t)
 	chaindataPath := filepath.Join(dataDir, "chaindata")
 	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
-	legacy := kv2.New(dbcfg.ChainDB, logger).Path(chaindataPath).MustOpen()
+	legacy := kv2.New(dbcfg.ChainDB, logger).Path(chaindataPath).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
 	require.NoError(t, legacy.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Put(kv.TblAccountVals, []byte("addr"), append(step, 42))
 	}))

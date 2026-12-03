@@ -389,3 +389,12 @@ func TestCopyAndCloseReportsAFailedFlush(t *testing.T) {
 	dst := open(dstDir).Readonly(true).MustOpen()
 	require.Error(t, copyAndClose(t.Context(), src, dst, log.New()))
 }
+
+func TestOpenPairKeepsTableFlags(t *testing.T) {
+	from := t.TempDir()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen().Close()
+	src, dst := OpenPair(from, t.TempDir(), dbcfg.ChainDB, 0, log.New())
+	defer src.Close()
+	defer dst.Close()
+	require.True(t, kv.HasLegacyDomainVals(dst))
+}

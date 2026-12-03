@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
@@ -378,10 +379,11 @@ func TestApplyMovesDomainValsStepToFront(t *testing.T) {
 }
 
 func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
+	legacyDB := opts.WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
 	step := func(s uint64) []byte { return binary.BigEndian.AppendUint64(nil, ^s) }
 	row := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+	require.NoError(t, legacyDB.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, r := range []struct {
 			table string
 			k, v  []byte
@@ -402,6 +404,9 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 		v := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 7), 1)
 		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, binary.BigEndian.AppendUint32(v, 0))
 	}))
+	legacyDB.Close()
+	db := opts.MustOpen()
+	defer func() { db.Close() }()
 
 	migrator := NewMigrator(dbcfg.ChainDB)
 	require.ErrorContains(t, migrator.StampVersion(db, ""), "older DB schema")
@@ -428,6 +433,11 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 			kv.TblAccountVals: {"2 addr-1=new", "2 addr-2=", "1 addr-1=old"},
 			kv.TblCodeVals:    {"2 addr-1=code", "1 addr-2="},
 		}, got)
+		db.Close()
+		db = opts.MustOpen()
+		for _, table := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblReceiptVals} {
+			require.Zero(t, db.AllTables()[table].Flags&kv.DupSort, table)
+		}
 	}
 }
 
@@ -445,7 +455,8 @@ func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
 func TestApplyUpgradesDomainValsInDatadirTemp(t *testing.T) {
 	defer func(size datasize.ByteSize) { etl.BufferOptimalSize = size }(etl.BufferOptimalSize)
 	etl.BufferOptimalSize = datasize.KB // spill to disk
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	defer db.Close()
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		for i := range uint64(1000) {
 			if err := tx.Put(kv.TblAccountVals, binary.BigEndian.AppendUint64(nil, i), binary.BigEndian.AppendUint64(nil, ^uint64(1))); err != nil {

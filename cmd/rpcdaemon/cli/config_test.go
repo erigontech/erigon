@@ -45,7 +45,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -76,9 +75,6 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			defer cancel()
 			require.NoError(t, checkDbCompatibility(ctx, db, dirs))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				if err := rawdb.WriteDBSchemaVersion(tx); err != nil {
-					return err
-				}
 				return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, tc.key...), []byte{1})
 			}))
 			require.ErrorContains(t, checkDbCompatibility(ctx, db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)

@@ -33,6 +33,11 @@ import (
 // 7.2 - domain values tables are keyed by ^step + key
 var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 2, Patch: 0}
 
+// HasLegacyDomainVals reports whether domain values have keys from before schema 7.2, when their tables were DupSort.
+func HasLegacyDomainVals(db RoDB) bool {
+	return db.AllTables()[TblAccountVals].Flags&DupSort != 0
+}
+
 const ChangeSets3 = "ChangeSets3"
 
 const (
@@ -524,12 +529,10 @@ var ChaindataTablesCfg = TableCfg{
 	AccountChangeSetDeprecated: {Flags: DupSort},
 	StorageChangeSetDeprecated: {Flags: DupSort},
 
-	TblAccountVals:        {Flags: DupSort},
 	TblAccountHistoryKeys: {Flags: DupSort},
 	TblAccountHistoryVals: {Flags: DupSort},
 	TblAccountIdx:         {Flags: DupSort},
 
-	TblStorageVals:        {Flags: DupSort},
 	TblStorageHistoryKeys: {Flags: DupSort},
 	TblStorageHistoryVals: {Flags: DupSort},
 	TblStorageIdx:         {Flags: DupSort},
@@ -537,12 +540,10 @@ var ChaindataTablesCfg = TableCfg{
 	TblCodeHistoryKeys: {Flags: DupSort},
 	TblCodeIdx:         {Flags: DupSort},
 
-	TblCommitmentVals:        {Flags: DupSort},
 	TblCommitmentHistoryKeys: {Flags: DupSort},
 	TblCommitmentHistoryVals: {Flags: DupSort},
 	TblCommitmentIdx:         {Flags: DupSort},
 
-	TblReceiptVals:        {Flags: DupSort},
 	TblReceiptHistoryKeys: {Flags: DupSort},
 	TblReceiptHistoryVals: {Flags: DupSort},
 	TblReceiptIdx:         {Flags: DupSort},

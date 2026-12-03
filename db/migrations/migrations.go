@@ -198,31 +198,16 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	return nil
 }
 
-// HasLegacyDomainVals reports whether Apply must convert domain values, also when no migration is pending.
-func (m *Migrator) HasLegacyDomainVals(db kv.RoDB) (legacy bool, err error) {
-	err = db.View(context.Background(), func(tx kv.Tx) (err error) {
-		legacy, err = rawdb.HasLegacyDomainVals(tx)
-		return err
-	})
-	return legacy, err
-}
-
 // StampVersion refuses a DB from a newer schema or one that Apply must convert, then marks it with this binary's schema.
 // It runs on every open: applied migrations are recorded outside chaindata, so a re-created chaindata has no pending ones.
 func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 	if err := m.VerifyVersion(db, chaindata); err != nil {
 		return err
 	}
-	return db.Update(context.Background(), func(tx kv.RwTx) error {
-		legacy, err := rawdb.HasLegacyDomainVals(tx)
-		if err != nil {
-			return err
-		}
-		if legacy {
-			return fmt.Errorf("%s has domain values of an older DB schema", chaindata)
-		}
-		return rawdb.WriteDBSchemaVersion(tx)
-	})
+	if kv.HasLegacyDomainVals(db) {
+		return fmt.Errorf("%s has domain values of an older DB schema", chaindata)
+	}
+	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
 }
 
 // Apply runs all pending migrations in order.
@@ -322,8 +307,10 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		logger.Info("Applied migration", "name", v.Name)
 	}
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		if err := upgradeDomainVals(tx, dirs.Tmp, logger); err != nil {
-			return err
+		if kv.HasLegacyDomainVals(db) {
+			if err := upgradeDomainVals(tx, dirs.Tmp, logger); err != nil {
+				return err
+			}
 		}
 		return rawdb.WriteDBSchemaVersion(tx)
 	}); err != nil {

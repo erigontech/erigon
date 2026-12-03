@@ -22,17 +22,13 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
-// upgradeDomainVals moves the step of domain values to the front of the key. A
-// second run would corrupt the tables, so the caller writes the schema version in
-// the same tx. The migrations DB can't guard it: it outlives chaindata.
+// upgradeDomainVals moves the step of domain values to the front of the key and
+// drops the DupSort flag, which tells that a chaindata still needs this upgrade.
 func upgradeDomainVals(tx kv.RwTx, tmpDir string, logger log.Logger) error {
-	if legacy, err := rawdb.HasLegacyDomainVals(tx); err != nil || !legacy {
-		return err
-	}
 	for d := range kv.DomainLen {
 		cfg := statecfg.Schema.GetDomainCfg(d)
 		logger.Info("[migration] step-first domain values", "table", cfg.ValuesTable)
@@ -59,7 +55,7 @@ func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, tmpDir string, l
 	}); err != nil {
 		return err
 	}
-	if err := tx.ClearTable(cfg.ValuesTable); err != nil {
+	if err := tx.(*mdbx.MdbxTx).RecreateTable(cfg.ValuesTable, kv.ChaindataTablesCfg[cfg.ValuesTable].Flags); err != nil {
 		return err
 	}
 	return rows.Load(tx, cfg.ValuesTable, etl.IdentityLoadFunc, etl.TransformArgs{EmptyVals: true})

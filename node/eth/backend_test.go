@@ -169,9 +169,6 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 			t.Cleanup(chainDB.Close)
 			require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
-				if err := rawdb.WriteDBSchemaVersion(tx); err != nil {
-					return err
-				}
 				return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, tc.key...), []byte{1})
 			}))
 			cfg := ethconfig.Defaults

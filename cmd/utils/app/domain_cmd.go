@@ -35,7 +35,7 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 	}
 	defer db.Close()
 
-	if err := state.CheckChaindataSchema(ctx, db); err != nil {
+	if err := state.CheckChaindataSchema(db); err != nil {
 		return err
 	}
 

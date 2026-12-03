@@ -154,8 +154,7 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 	if !applyMigrations || opts.GetLabel() != dbcfg.ChainDB {
 		return db, nil
 	}
-	legacy, err := migrator.HasLegacyDomainVals(db)
-	if err == nil && legacy {
+	if kv.HasLegacyDomainVals(db) {
 		db.Close()
 		if err := applyExclusive(); err != nil {
 			return nil, err
@@ -164,10 +163,7 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 			return nil, err
 		}
 	}
-	if err == nil {
-		err = migrator.StampVersion(db, "")
-	}
-	if err != nil {
+	if err := migrator.StampVersion(db, ""); err != nil {
 		db.Close()
 		return nil, err
 	}

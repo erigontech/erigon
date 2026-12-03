@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
@@ -468,11 +469,14 @@ func TestOpenDatabaseUpgradesDomainValsExclusively(t *testing.T) {
 	open := func() (kv.RwDB, error) {
 		return OpenDatabase(t.Context(), cfg, dbcfg.ChainDB, "", false, logger)
 	}
-	db, err := open()
+	db, err := open() // applies all migrations
 	require.NoError(t, err)
+	db.Close()
+	require.NoError(t, dir.RemoveAll(cfg.Dirs.Chaindata))
 	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+	db = mdbx.New(dbcfg.ChainDB, logger).Path(cfg.Dirs.Chaindata).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return errors.Join(tx.Put(kv.TblAccountVals, []byte("addr"), append(step, 42)), tx.Delete(kv.DatabaseInfo, kv.DBSchemaVersionKey))
+		return tx.Put(kv.TblAccountVals, []byte("addr"), append(step, 42))
 	}))
 
 	holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")

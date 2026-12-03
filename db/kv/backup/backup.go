@@ -51,7 +51,7 @@ func OpenPair(from, to string, label kv.Label, targetPageSize datasize.ByteSize,
 	if st, err := os.Stat(filepath.Join(from, dataFileName)); err == nil { // a db we can't stat fails the open below anyway
 		size = st.Size()
 	}
-	src, dst, err := openPair(context.Background(), from, to, label, false, targetPageSize, growthStepFor(size), kv.TablesCfgByLabel(label), logger)
+	src, dst, err := openPair(context.Background(), from, to, label, false, targetPageSize, growthStepFor(size), logger)
 	if err != nil {
 		panic(err)
 	}
@@ -69,15 +69,11 @@ func growthStepFor(size int64) datasize.ByteSize {
 // targetPageSize or else src's page size.
 // exclusive makes mdbx refuse a src another process still has open. A nil tables
 // takes the set from src's file instead of the label's schema.
-func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, tables kv.TableCfg, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
+func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
 	const ThreadsHardLimit = 9_000
-	srcCfg := tables
-	if srcCfg == nil {
-		srcCfg = kv.TableCfg{} // src opens bare, then reports what the file holds
-	}
 	src, err := mdbx2.New(label, logger).Path(from).
 		RoTxsLimiter(semaphore.NewWeighted(ThreadsHardLimit)).
-		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return srcCfg }).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
 		Accede(true).
 		Exclusive(exclusive).
 		Open(ctx)
@@ -89,10 +85,9 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 			src.Close()
 		}
 	}()
-	if tables == nil {
-		if tables, err = tablesOnDisk(ctx, src); err != nil {
-			return nil, nil, err
-		}
+	tables, err := tablesOnDisk(ctx, src)
+	if err != nil {
+		return nil, nil, err
 	}
 	if targetPageSize <= 0 {
 		targetPageSize = src.PageSize()
@@ -187,7 +182,7 @@ func moveOver(copied, original string, before os.FileInfo) error {
 
 // copyToDir closes the copy before it returns and returns src still open.
 func copyToDir(ctx context.Context, from, to string, label kv.Label, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
-	src, dst, err := openPair(ctx, from, to, label, true, 0, growthStep, nil, logger)
+	src, dst, err := openPair(ctx, from, to, label, true, 0, growthStep, logger)
 	if err != nil {
 		return nil, err
 	}

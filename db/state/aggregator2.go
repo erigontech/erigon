@@ -15,7 +15,6 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -255,17 +254,15 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 }
 
 // CheckChaindataSchema refuses a chaindata whose domain values still have the old keys.
-func CheckChaindataSchema(ctx context.Context, db kv.RoDB) error {
-	return db.View(ctx, func(tx kv.Tx) error {
-		if legacy, err := rawdb.HasLegacyDomainVals(tx); err != nil || !legacy {
-			return err
-		}
-		return fmt.Errorf("%s has an older DB schema: start Erigon once to upgrade it to %d.%d", db.Path(), kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor)
-	})
+func CheckChaindataSchema(db kv.RoDB) error {
+	if !kv.HasLegacyDomainVals(db) {
+		return nil
+	}
+	return fmt.Errorf("%s has an older DB schema: start Erigon once to upgrade it to %d.%d", db.Path(), kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor)
 }
 
 func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
-	if err := CheckChaindataSchema(ctx, db); err != nil {
+	if err := CheckChaindataSchema(db); err != nil {
 		return err
 	}
 	v3 := statecfg.ExperimentalCommitmentV3
