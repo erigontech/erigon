@@ -2459,7 +2459,7 @@ func (ev *taskVersion) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer
 	if err := ev.execTask.Reset(evm, ibs, callTracer); err != nil {
 		return err
 	}
-	ibs.RebindVersionMap(ev.blockState.VersionMap)
+	ibs.RebindBlockState(ev.blockState)
 	// Point the per-task reader at this task's block: it reads finished-but-uncommitted
 	// blocks < this one in front of the raw base.
 	if r, ok := ibs.StateReader().(*state.PrevBlockReader); ok {
@@ -3545,7 +3545,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 			pe.RUnlock()
 
-			ibs := state.NewWithVersionMap(reader, be.blockState.VersionMap)
+			ibs := state.NewWithBlockState(reader, be.blockState)
 			defer ibs.Close()
 			ibs.SetVersion(finalVersion.Incarnation)
 			ibs.SetTxContext(finalVersion.BlockNum, finalVersion.TxIndex)

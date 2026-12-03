@@ -237,8 +237,12 @@ func New(stateReader StateReader) *IntraBlockState {
 }
 
 func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *IntraBlockState {
+	return NewWithBlockState(stateReader, &BlockState{VersionMap: mvhm})
+}
+
+func NewWithBlockState(stateReader StateReader, bs *BlockState) *IntraBlockState {
 	ibs := New(stateReader)
-	ibs.setVersionMap(mvhm)
+	ibs.setBlockState(bs)
 	return ibs
 }
 
@@ -292,18 +296,22 @@ func (ibs *IntraBlockState) CodeReadCount() int64 {
 // setVersionMap binds the IBS to a non-nil version map at construction. The IBS always
 // reads and writes through a version map; a nil map is an invariant violation, not a state.
 func (ibs *IntraBlockState) setVersionMap(versionMap *VersionMap) {
-	if versionMap == nil {
-		panic("IntraBlockState requires a non-nil version map")
-	}
-	ibs.blockState = &BlockState{VersionMap: versionMap}
+	ibs.setBlockState(&BlockState{VersionMap: versionMap})
 }
 
-// RebindVersionMap points a reused worker IBS at the block's shared version map. It is
+func (ibs *IntraBlockState) setBlockState(bs *BlockState) {
+	if bs == nil || bs.VersionMap == nil {
+		panic("IntraBlockState requires a non-nil version map")
+	}
+	ibs.blockState = bs
+}
+
+// RebindBlockState points a reused worker IBS at the block's shared store. It is
 // the one remaining version-map binder outside construction: the parallel executor reuses
 // a single IBS across tasks of different blocks. It is removed once the worker constructs
 // its state per run instead of reusing one; no other caller should use it.
-func (ibs *IntraBlockState) RebindVersionMap(versionMap *VersionMap) {
-	ibs.setVersionMap(versionMap)
+func (ibs *IntraBlockState) RebindBlockState(bs *BlockState) {
+	ibs.setBlockState(bs)
 }
 
 // StateReader returns the committed-base reader. The parallel executor uses it to

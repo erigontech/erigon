@@ -1589,6 +1589,14 @@ func TestSetVersionMapRejectsNil(t *testing.T) {
 	require.Panics(t, func() { ibs.setVersionMap(nil) }, "a nil version map is an invariant violation")
 }
 
+func TestRebindHoldsTheBlocksBlockState(t *testing.T) {
+	bs := NewBlockState(nil)
+	ibs := New(NewNoopReader())
+	defer ibs.Close()
+	require.Zero(t, testing.AllocsPerRun(100, func() { ibs.RebindBlockState(bs) }))
+	require.Same(t, bs, ibs.blockState)
+}
+
 // Close hands back everything a call collected, origin cells included, so the
 // next state takes them from the pools instead of the heap.
 func TestCloseReleasesOriginCells(t *testing.T) {
