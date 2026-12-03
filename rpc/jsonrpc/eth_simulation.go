@@ -664,11 +664,12 @@ const maxSimRemovedSlots = 100_000
 // and fails once they exceed limit. On latest these are the head's slots, which it returns so the removal deletes
 // them without walking the head again. On a historical base they are the slots the simulation wrote and the base
 // block's slots. Once a removal swept addr, only the slots the simulation wrote since.
-func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool, limit int) (headSlots []struct{ k, v []byte }, err error) {
+func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool, limit int) ([]struct{ k, v []byte }, error) {
 	ctx, sd, tx := p.ctx, p.view.sd, p.view.roTx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var headSlots []struct{ k, v []byte }
 	budget := limit - p.sim.removedSlots
 	removed := 0
 	add := func() bool {
