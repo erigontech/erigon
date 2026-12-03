@@ -166,6 +166,9 @@ func ServeFileMappings(w http.ResponseWriter, r *http.Request) {
 		Total:     len(mappings),
 	}
 	prefix := r.URL.Query().Get("prefix")
+	if resolved, err := resolvePrefix(prefix); err == nil {
+		prefix = resolved
+	}
 	resp.NonRandom = nonRandomGroups(mappings, prefix)
 	if r.URL.Query().Get("all") == "true" {
 		resp.All = allGroups(mappings, prefix)
