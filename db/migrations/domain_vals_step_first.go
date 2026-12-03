@@ -17,6 +17,7 @@
 package migrations
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -42,7 +43,7 @@ func upgradeDomainVals(tx kv.RwTx, tmpDir string, logger log.Logger) error {
 func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, tmpDir string, logger log.Logger) error {
 	rows := etl.NewCollector(cfg.ValuesTable, tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize), logger)
 	defer rows.Close()
-	var newKey []byte
+	var newKey, prevKey []byte
 	if err := tx.ForEach(cfg.ValuesTable, nil, func(k, v []byte) error {
 		var step []byte
 		if cfg.LargeValues {
@@ -51,11 +52,15 @@ func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, tmpDir string, l
 			step, v = v[:8], v[8:]
 		}
 		newKey = append(append(newKey[:0], step...), k...)
+		if bytes.Equal(newKey, prevKey) { // an old unwind could leave more rows of one step: the first is the valid one
+			return nil
+		}
+		prevKey = append(prevKey[:0], newKey...)
 		return rows.Collect(newKey, v)
 	}); err != nil {
 		return err
 	}
-	if err := tx.(*mdbx.MdbxTx).RecreateTable(cfg.ValuesTable, kv.ChaindataTablesCfg[cfg.ValuesTable].Flags); err != nil {
+	if err := tx.(*mdbx.MdbxTx).RecreateTable(cfg.ValuesTable); err != nil {
 		return err
 	}
 	return rows.Load(tx, cfg.ValuesTable, etl.IdentityLoadFunc, etl.TransformArgs{EmptyVals: true})

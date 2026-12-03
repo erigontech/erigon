@@ -390,7 +390,8 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 		}{
 			{kv.TblAccountVals, []byte("addr-1"), row(step(1), []byte("old"))},
 			{kv.TblAccountVals, []byte("addr-1"), row(step(2), []byte("new"))},
-			{kv.TblAccountVals, []byte("addr-2"), step(2)}, // deleted account
+			{kv.TblAccountVals, []byte("addr-1"), row(step(2), []byte("unused"))}, // old readers take the first row of a step
+			{kv.TblAccountVals, []byte("addr-2"), step(2)},                        // deleted account
 			{kv.TblCodeVals, row([]byte("addr-1"), step(2)), []byte("code")},
 			{kv.TblCodeVals, row([]byte("addr-2"), step(1)), []byte{}},
 		} {
@@ -479,4 +480,25 @@ func TestApplyUpgradesDomainValsInDatadirTemp(t *testing.T) {
 		})
 	}}}}
 	require.NoError(t, migrator.Apply(db, migrationsDB, dirs.DataDir, "", log.New()))
+}
+
+func TestFailedDomainValsUpgradeKeepsOldRows(t *testing.T) {
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
+	db := opts.WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	defer func() { db.Close() }()
+	v := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Put(kv.TblAccountVals, []byte("addr"), v) }))
+	failed := errors.New("failed")
+	require.ErrorIs(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return errors.Join(upgradeDomainVals(tx, t.TempDir(), log.New()), failed)
+	}), failed)
+
+	db.Close()
+	db = opts.MustOpen()
+	require.True(t, kv.HasLegacyDomainVals(db))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		got, err := tx.GetOne(kv.TblAccountVals, []byte("addr"))
+		require.Equal(t, v, got)
+		return err
+	}))
 }

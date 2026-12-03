@@ -129,7 +129,7 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 			logger.Info("Re-Opening DB in exclusive mode to apply DB migrations")
 			rawDBExcl, err := opts.Accede(false).Exclusive(true).Open(ctx)
 			if err != nil {
-				return err
+				return fmt.Errorf("upgrade needs exclusive access, stop Erigon and other users of the DB: %w", err)
 			}
 			defer rawDBExcl.Close()
 			return migrator.Apply(rawDBExcl, migrationsDB, datadirCli, "", logger)
