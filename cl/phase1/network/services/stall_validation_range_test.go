@@ -151,7 +151,7 @@ func newStallValidationFixture(t *testing.T, version clparams.StateVersion) *sta
 	)
 	require.NoError(t, err)
 	require.Equal(t, committee, targetCommittee)
-	store.MarkStallObserved(targetSlot)
+	store.MarkStallObserved(targetSlot, store.HighestSeen())
 
 	return &stallValidationFixture{
 		config:     config,
@@ -284,7 +284,7 @@ func TestStallHorizonColdCommittee(t *testing.T) {
 					validator_params.NewValidatorParams(), false, nil)
 				require.NoError(t, err)
 				slot := target.Epoch*width + i
-				store.MarkStallObserved(slot)
+				store.MarkStallObserved(slot, store.HighestSeen())
 				_, upper := validationEpochRange(head, store.HighestSeen(), slot, width, store.StallObserved(slot))
 				require.Equal(t, target.Epoch, upper)
 				_, _, err = store.TargetBeaconCommittee(target, slot, 0, nil)
@@ -306,7 +306,7 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 4, Root: f.anchorRoot}
 	slot := f.anchor.Slot() + 4*width + 1
 	require.Equal(t, target.Epoch, slot/width)
-	f.store.MarkStallObserved(slot)
+	f.store.MarkStallObserved(slot, f.store.HighestSeen())
 	advanced, err := f.anchor.Copy()
 	require.NoError(t, err)
 	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, target.Epoch*width))

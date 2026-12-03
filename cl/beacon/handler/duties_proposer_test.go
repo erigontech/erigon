@@ -1572,7 +1572,7 @@ func TestProposerGateNewObservationDuringRequest(t *testing.T) {
 		require.Equal(t, fixture.parentSlot, fixture.store.HighestSeen())
 		h.forkchoiceStore = &proposerGateImportStore{fixture.store, func() {
 			require.NoError(t, fixture.store.OnBlock(t.Context(), block, true, false, false))
-			fixture.store.MarkStallObserved(clockSlot)
+			fixture.store.MarkStallObserved(clockSlot, fixture.store.HighestSeen())
 			require.Equal(t, childSlot, fixture.store.HighestSeen())
 			require.Equal(t, fixture.parentSlot, fixture.synced.HeadSlot())
 		}}

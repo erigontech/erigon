@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
-	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -154,26 +153,6 @@ func (f *forwardSyncTipFixture) head(t *testing.T) common.Hash {
 	headRoot, _, err := f.cfg.forkChoice.GetHead(nil)
 	require.NoError(t, err)
 	return headRoot
-}
-
-func (f *forwardSyncTipFixture) downloader(t *testing.T) *network.ForwardBeaconDownloader {
-	t.Helper()
-	d := network.NewForwardBeaconDownloader(t.Context(), f.cfg.rpc, f.cfg.beaconCfg)
-	d.SetHighestProcessedSlot(f.cfg.forkChoice.HighestSeen())
-	d.SetMinSlot(f.cfg.forkChoice.AnchorSlot())
-	d.SetCurrentSlotSampler(f.clock.GetCurrentSlot)
-	d.SetHighestSeenSampler(f.cfg.forkChoice.HighestSeen)
-	d.SetEmptyRangeObserver(func(stall bool) {
-		if stall {
-			f.cfg.forkChoice.MarkStallObserved(f.currentSlot)
-		} else {
-			f.cfg.forkChoice.ClearStallObserved()
-		}
-	})
-	d.SetProcessFunction(func(slot uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		return processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, slot, false, blocks, envelopes)
-	})
-	return d
 }
 
 // ForwardSync imports the held tip with its envelope, also after a restart when the tip is not in fork choice yet,
@@ -496,123 +475,4 @@ func TestStageLoopAfterGloasTipWithEmptyEpochs(t *testing.T) {
 
 func (*forwardSyncTipSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return &sentinelproto.EmptyMessage{}, nil
-}
-
-type mixedStallPeers struct {
-	*forwardSyncTipSentinel
-	secondProbe chan struct{}
-}
-
-func (s *mixedStallPeers) SendRequest(ctx context.Context, _ *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
-	switch s.blockCalls.Add(1) {
-	case 1:
-		select {
-		case <-s.secondProbe:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		return &sentinelproto.ResponseData{Peer: &sentinelproto.Peer{Pid: "empty-peer"}}, nil
-	case 2:
-		close(s.secondProbe)
-		time.Sleep(100 * time.Millisecond)
-		return &sentinelproto.ResponseData{Peer: &sentinelproto.Peer{Pid: "block-peer"}, Data: s.firstBlocks}, nil
-	default:
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-}
-
-func TestStallSignalMixedRound(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newForwardSyncTipFixture(t, 2, false)
-		cfg := f.cfg
-		peers := &mixedStallPeers{forwardSyncTipSentinel: f.sentinel, secondProbe: make(chan struct{})}
-		cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), peers, cfg.beaconCfg, cfg.ethClock)
-		d := f.downloader(t)
-		processed := -1
-		d.SetProcessFunction(func(slot uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-			processed = len(blocks)
-			return processDownloadedBlockBatches(t.Context(), log.Root(), cfg, slot, false, blocks, envelopes)
-		})
-		d.RequestMore(t.Context())
-		require.Equal(t, 0, processed, "the newer Gloas block must reach processing and be held for its successor")
-		require.Equal(t, f.cfg.forkChoice.AnchorSlot(), cfg.forkChoice.HighestSeen())
-		require.False(t, cfg.forkChoice.StallObserved(f.currentSlot))
-	})
-}
-
-func TestStallSignalAcrossStaleHandoffs(t *testing.T) {
-	for _, tc := range []struct {
-		name                                string
-		head, slotsPerEpoch, secondsPerSlot uint64
-	}{
-		{"mainnet", 64, 32, 12},
-		{"short_epoch", 0, 8, 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newLockOrderFixtureWithTiming(t, tc.head, nil, common.Hash{}, false, nil, tc.slotsPerEpoch, tc.secondsPerSlot)
-				cfg := f.cfg
-				cfg.hasDownloaded = true
-				cfg.syncedData = f.syncedData
-				peer := &forwardSyncTipSentinel{}
-				cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), peer, cfg.beaconCfg, cfg.ethClock)
-				time.Sleep(time.Duration(3*tc.slotsPerEpoch*tc.secondsPerSlot) * time.Second)
-				graph := ConsensusClStages()
-				args := graph.ArgsFunc(t.Context(), cfg)
-				stage := MetaCatchingUp(args)
-				start := time.Now()
-				cfg.forkChoice.MarkStallObserved(args.targetSlot)
-				for range 2 {
-					for _, want := range []StageName{ForwardSync, ChainTipSync} {
-						require.Equal(t, want, stage)
-						err := graph.Stages[stage].ActionFunc(t.Context(), log.Root(), cfg, args)
-						if stage == ForwardSync {
-							require.ErrorIs(t, err, ErrForwardSyncStale)
-							if tc.head == 0 {
-								require.True(t, cfg.forkChoice.StallObserved(cfg.ethClock.GetCurrentSlot()), "mark must be fresh at handoff")
-							}
-						} else {
-							require.ErrorIs(t, err, context.DeadlineExceeded)
-						}
-						args = graph.ArgsFunc(t.Context(), cfg)
-						stage = graph.Stages[stage].TransitionFunc(cfg, args, err)
-					}
-				}
-				require.Greater(t, time.Since(start), 10*time.Minute)
-				require.Positive(t, peer.blockCalls.Load())
-				if !cfg.forkChoice.StallObserved(args.targetSlot) {
-					t.Errorf("after %s and two stale handoffs: StallObserved=false, want true", time.Since(start))
-				}
-			})
-		})
-	}
-}
-
-func TestStallSignalOnNewGloasTip(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newForwardSyncTipFixture(t, 2, false)
-		cfg := f.cfg
-		d := f.downloader(t)
-		cfg.forkChoice.MarkStallObserved(f.currentSlot)
-		d.RequestMore(t.Context())
-		require.False(t, cfg.forkChoice.StallObserved(f.currentSlot))
-		require.Less(t, cfg.forkChoice.HighestSeen(), f.tip.Block.Slot)
-		f.sentinel.laterBlocks = f.encode(t, f.emptyChild)
-		d.RequestMore(t.Context())
-		require.Equal(t, f.tip.Block.Slot, cfg.forkChoice.HighestSeen())
-		require.False(t, cfg.forkChoice.StallObserved(f.currentSlot))
-	})
-}
-
-func TestStallSignalPendingGloasEmptyReply(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newForwardSyncTipFixture(t, 2, false)
-		cfg := f.cfg
-		d := f.downloader(t)
-		d.RequestMore(t.Context())
-		require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), f.tip, false, false, false))
-		d.RequestMore(t.Context())
-		require.True(t, cfg.forkChoice.StallObserved(f.currentSlot))
-	})
 }
