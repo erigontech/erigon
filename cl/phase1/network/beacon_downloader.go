@@ -274,10 +274,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				f.httpPreferred.Store(false)
 			}
 		case httpErr == nil:
-			if requestCtx.Err() != nil {
-				return
-			}
-			if emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
+			if requestCtx.Err() == nil && emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 				observe(true)
 			}
 			if hadGloasPending {

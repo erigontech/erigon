@@ -2937,3 +2937,55 @@ func TestEmptyRangeAtRoundDeadlineMatchesP2P(t *testing.T) {
 		}
 	})
 }
+
+func delayEmptyPreferredHTTPUntilDeadline(t *testing.T, lastSlot uint64) {
+	t.Helper()
+	previous := beaconAPIClient
+	t.Cleanup(func() { beaconAPIClient = previous })
+	lastPath := fmt.Sprintf("/eth/v2/beacon/blocks/%d", lastSlot)
+	beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == lastPath {
+			<-r.Context().Done()
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+	})}
+}
+
+func TestPreferredHTTPDeadlineAdvancesHeldGloasTip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const currentSlot = 105
+		delayEmptyPreferredHTTPUntilDeadline(t, currentSlot)
+		d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+		d.SetHighestProcessedSlot(100)
+		d.gloasLookahead = makeGloasBlock(101, common.Hash{1}, common.Hash{})
+		d.gloasNextUnscanned = 102
+		d.SetCurrentSlotSampler(func() uint64 { return currentSlot })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+
+		atTip := d.RequestMore(t.Context())
+		next, _ := d.nextRequestStart(false)
+		require.Truef(t, atTip && next == currentSlot, "atGloasTip=%t, next slot=%d, want true and %d after successful 404s", atTip, next, currentSlot)
+	})
+}
+
+func TestExpiredEmptyPreferredHTTPUsesPeerNextRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		delayEmptyPreferredHTTPUntilDeadline(t, 105)
+		d := NewForwardBeaconDownloader(t.Context(), nil, &clparams.MainnetBeaconConfig)
+		d.SetHighestProcessedSlot(104)
+		d.SetCurrentSlotSampler(func() uint64 { return 105 })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return []*cltypes.SignedBeaconBlock{makeFuluBlock(105)}, "peer", nil
+		}
+		d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			return blocks[len(blocks)-1].Block.Slot, nil
+		})
+
+		d.RequestMore(t.Context())
+		d.RequestMore(t.Context())
+		require.EqualValues(t, 105, d.GetHighestProcessedSlot(), "the peer must supply slot 105 in the round after the HTTP deadline")
+	})
+}

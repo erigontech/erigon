@@ -92,12 +92,12 @@ func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReade
 		if !forkChoiceReader.StallObserved(currentSlot) {
 			return false
 		}
-		publishedRoot, _, published := publishedHead()
-		if !published {
+		forkChoiceHead, ok := forkChoiceReader.TryGetHeadNode()
+		if !ok {
 			return false
 		}
-		forkChoiceHead, ok := forkChoiceReader.TryGetHeadNode()
-		return ok && publishedRoot == forkChoiceHead.Root
+		publishedRoot, _, published := publishedHead()
+		return published && publishedRoot == forkChoiceHead.Root
 	}
 }
 
