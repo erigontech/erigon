@@ -782,8 +782,8 @@ func TestServerStartFailureReleasesListeners(t *testing.T) {
 		require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
 		require.Error(t, srv.quitCtx.Err())
 
-		_, err := srv.listener.Accept()
-		require.ErrorIs(t, err, net.ErrClosed)
+		// Unlike Accept, SetDeadline does not block on a listener left open.
+		require.ErrorIs(t, srv.listener.(*net.TCPListener).SetDeadline(time.Now()), net.ErrClosed)
 		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.localnode.Node().UDP()})
 		require.NoError(t, err, "the discovery socket is still open")
 		conn.Close()
