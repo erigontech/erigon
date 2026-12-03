@@ -282,3 +282,8 @@ func TestConfigSnapshotStability(t *testing.T) {
 	require.False(t, snap.ExperimentalBAL)
 	require.False(t, snap.NoDownloader)
 }
+
+func TestConfigExternalDownloaderWithIPVersionDisabled(t *testing.T) {
+	cfg := buildEthConfig(t, []string{"--downloader.api.addr=127.0.0.1:9093", "--downloader.disable.ipv6", "--downloader.disable.ipv4"})
+	require.Equal(t, "127.0.0.1:9093", cfg.Snapshot.DownloaderAddr)
+}
