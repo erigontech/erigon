@@ -17,7 +17,12 @@
 package protocol
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"math"
+	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -321,4 +326,93 @@ func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
 	require.Equal(t, []FrameCreationNonce{{Address: factory, MinNonce: math.MaxUint64, MaxNonce: math.MaxUint64}}, result.CreationNonces)
+}
+
+func canonicalPaymasterEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransaction, common.Address) {
+	t.Helper()
+	evm, tx := frameTestEnv(t)
+	ibs := evm.IntraBlockState()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer, payer := crypto.PubkeyToAddress(key.PublicKey), common.HexToAddress("0x2000")
+	payerAddress := accounts.InternAddress(payer)
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetCode(payerAddress, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetBalance(payerAddress, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ibs.SetState(payerAddress, accounts.InternKey(common.Hash{}), *new(uint256.Int).SetBytes(signer[:])))
+	require.NoError(t, ibs.SetState(payerAddress, canonicalPaymasterWithdrawalSlot, *uint256.NewInt(123)))
+	tx.Signatures = []types.FrameSignature{
+		{Scheme: types.FrameSignatureArbitrary},
+		{Scheme: types.FrameSignatureSecp256k1, Signer: signer[:], Signature: make([]byte, 65)},
+	}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 1_000}},
+		{Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &payer, Limits: mdgas.MdGas{Execution: 15_000}},
+	}
+	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
+	hash := tx.SigningHash(nil)
+	sig, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	tx.Signatures[1].Signature = append([]byte{sig[64]}, sig[:64]...)
+	return evm, tx, payer
+}
+
+func TestFrameValidationCanonicalPaymaster(t *testing.T) {
+	t.Parallel()
+	evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, payer, result.Payer)
+	require.True(t, result.Paymaster)
+	require.True(t, result.CanonicalPaymaster)
+	require.Equal(t, uint256.NewInt(123), &result.PendingWithdrawal)
+	require.Equal(t, uint256.NewInt(10_000_000), &result.PayerBalance)
+}
+
+func TestFrameValidationCanonicalPaymasterRejections(t *testing.T) {
+	t.Parallel()
+	t.Run("code mismatch", func(t *testing.T) {
+		evm, tx, _ := canonicalPaymasterEnv(t, append(slices.Clone(canonicalPaymasterCode), byte(vm.STOP)))
+		_, err := ValidateFrameTransaction(evm, tx)
+		require.ErrorContains(t, err, "opcode SLOAD is not allowed in frame validation")
+	})
+	t.Run("unauthorized signer", func(t *testing.T) {
+		evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+		require.NoError(t, evm.IntraBlockState().SetState(accounts.InternAddress(payer), accounts.InternKey(common.Hash{}), *uint256.NewInt(0x4000)))
+		_, err := ValidateFrameTransaction(evm, tx)
+		require.ErrorIs(t, err, vm.ErrExecutionReverted)
+	})
+}
+
+func TestFrameValidationCanonicalPaymasterSchemes(t *testing.T) {
+	t.Parallel()
+	t.Run("p256", func(t *testing.T) {
+		evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		pub := make([]byte, 64)
+		key.X.FillBytes(pub[:32])
+		key.Y.FillBytes(pub[32:])
+		signer := common.BytesToAddress(crypto.Keccak256(pub)[12:])
+		require.NoError(t, evm.IntraBlockState().SetState(accounts.InternAddress(payer), accounts.InternKey(common.Hash{}), *new(uint256.Int).SetBytes(signer[:])))
+		tx.Signatures[1] = types.FrameSignature{Scheme: types.FrameSignatureP256, Signer: signer[:], Signature: make([]byte, 128)}
+		hash := tx.SigningHash(nil)
+		r, s, err := ecdsa.Sign(rand.Reader, key, hash[:])
+		require.NoError(t, err)
+		if n := key.Curve.Params().N; s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
+			s.Sub(n, s)
+		}
+		r.FillBytes(tx.Signatures[1].Signature[:32])
+		s.FillBytes(tx.Signatures[1].Signature[32:64])
+		copy(tx.Signatures[1].Signature[64:], pub)
+		result, err := ValidateFrameTransaction(evm, tx)
+		require.NoError(t, err)
+		require.True(t, result.CanonicalPaymaster)
+	})
+	t.Run("arbitrary", func(t *testing.T) {
+		evm, tx, _ := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+		tx.Signatures[1] = types.FrameSignature{Scheme: types.FrameSignatureArbitrary, Signature: []byte{1}}
+		_, err := ValidateFrameTransaction(evm, tx)
+		require.ErrorIs(t, err, vm.ErrExecutionReverted)
+	})
 }

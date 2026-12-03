@@ -311,6 +311,8 @@ message FrameValidationReply {
   repeated FrameCreationNonce creation_nonces = 8;
   // Only meaningful when valid is false; unspecified reasons are generic rejections.
   RejectionReason rejection_reason = 9;
+  bool canonical_paymaster = 10;
+  types.H256 pending_withdrawal = 11;
 }
 
 message BlockForTxNumRequest {
