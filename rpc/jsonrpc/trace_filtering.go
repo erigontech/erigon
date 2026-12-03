@@ -70,7 +70,8 @@ type withdrawalBalanceDiff struct {
 }
 
 // Transaction implements trace_transaction
-func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, traceConfig *config.TraceConfig) (ParityTraces, error) {
+func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, traceConfig *config.TraceConfig) (_ ParityTraces, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -177,7 +178,8 @@ func newRewardTrace(blockHash common.Hash, blockNum uint64, author common.Addres
 }
 
 // Block implements trace_block
-func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, traceConfig *config.TraceConfig) (ParityTraces, error) {
+func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, traceConfig *config.TraceConfig) (_ ParityTraces, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := rejectPendingNumber(blockNr); err != nil {
 		return nil, err
 	}
@@ -296,7 +298,8 @@ func traceFilterBitmapsV3(tx kv.TemporalTx, req TraceFilterRequest, from, to uin
 // Filter implements trace_filter
 // NOTE: We do not store full traces - we just store index for each address
 // Pull blocks which have txs with matching address
-func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, traceConfig *config.TraceConfig, stream *jsonstream.Stream) error {
+func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, traceConfig *config.TraceConfig, stream *jsonstream.Stream) (err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if req.BlockHash != nil && (req.FromBlock != nil || req.ToBlock != nil) {
 		return &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
 	}
@@ -767,7 +770,7 @@ func (api *TraceAPIImpl) callBlock(
 
 	logger := log.New("component", "trace_filtering")
 	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, ibs, nil, logger, nil)
+	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, ibs, logger, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -796,8 +799,8 @@ func (api *TraceAPIImpl) callBlock(
 	// so workers never share mutable state and need no conflict detection.
 	// vmTrace is excluded because the parallel path does not initialise
 	// traceResult.VmTrace.
-	// When the parallel path is taken, ibs only has InitializeBlockExecution effects
-	// (no user-tx state); CalculateRewards is safe because rewards are header-derived.
+	// Parallel leaves ibs at InitializeBlockExecution only; block-end system
+	// calls (AuRa rewards) rebuild post-tx state from history below.
 	hasStateDiff := false
 	hasVmTrace := false
 	for _, t := range traceTypes {
@@ -819,12 +822,26 @@ func (api *TraceAPIImpl) callBlock(
 
 	var traces []*TraceCallResult
 	cmErr := errNoReplayReadTx
-	if isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks {
+	usedParallel := false
+	// Parallel workers read canonical history. BlockOverrides only reshape the
+	// EVM context, so a reward syscall that depends on overridden tx writes
+	// (for example TIMESTAMP) would see the wrong storage. Stay sequential when
+	// a reward callback and block overrides are both present.
+	hasBlockOverrides := traceConfig != nil && traceConfig.BlockOverrides != nil
+	canParallel := isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks
+	// When BlockOverrides reshape tx execution, keep the history reader pinned
+	// at baseTxNum. Advancing it would let a cache miss pull canonical writes
+	// that the overridden replay never made; ibs already carries the simulated
+	// post-state for the reward syscall.
+	freezeHistoryForOverrides := withSyscall != nil && hasBlockOverrides
+	if canParallel && !freezeHistoryForOverrides {
 		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
+		usedParallel = cmErr == nil
 	}
 	if errors.Is(cmErr, errNoReplayReadTx) {
+		advanceTxNum := !freezeHistoryForOverrides
 		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
-			header, true /* requireCanonical */, true /* advanceTxNum */, false /* noBaseFee */, traceConfig, nil /* overrides */)
+			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
 	}
 
 	if cmErr != nil {
@@ -860,13 +877,48 @@ func (api *TraceAPIImpl) callBlock(
 		})
 	}
 
+	getHash := protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
+		return api._blockReader.Header(ctx, dbtx, hash, number)
+	})
+	// Parallel path: reward/finalize may need post-tx history. Allocate that
+	// IBS only on the first syscall. Ethash and post-Merge CalculateRewards
+	// often never call syscall, so eager allocation would be wasted on every
+	// mainnet trace_block (issue #26963).
+	syscallIbs := ibs
+	var parallelRewardIbs *state.IntraBlockState
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		ret, err := protocol.SysCallContract(contract, data, cfg, ibs, header, engine, false /* constCall */, vm.Config{})
+		ibsForCall := syscallIbs
+		if usedParallel {
+			if parallelRewardIbs == nil {
+				// History at baseTxNum+len(txs) is the block-end txNum: after all
+				// user txs, before the reward call's own writes.
+				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
+				parallelRewardIbs.SetTxContext(block.NumberU64(), len(txs))
+			}
+			ibsForCall = parallelRewardIbs
+		}
+		ret, err := protocol.SysCallContract(contract, data, cfg, ibsForCall, header, engine, false /* constCall */, vm.Config{}, getHash)
 		return ret, err
 	}
 
 	if withSyscall != nil {
-		if err := withSyscall(syscall); err != nil {
+		// Register cleanup before the callback: AuRa's reward helper can panic
+		// after the first syscall (for example while decoding return data). A
+		// defer placed after withSyscall would never run in that case.
+		defer func() {
+			if parallelRewardIbs != nil {
+				parallelRewardIbs.Close()
+			}
+		}()
+		err := withSyscall(syscall)
+		if err != nil {
+			return nil, nil, err
+		}
+		checkIbs := syscallIbs
+		if parallelRewardIbs != nil {
+			checkIbs = parallelRewardIbs
+		}
+		if err := checkIbs.StateReadError(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1022,7 +1074,7 @@ func (api *TraceAPIImpl) callTransaction(
 
 	logger := log.New("component", "trace_filtering")
 	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ibs, nil, logger, nil)
+	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ibs, logger, nil)
 	if err != nil {
 		return nil, err
 	}

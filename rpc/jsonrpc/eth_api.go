@@ -418,6 +418,10 @@ func (api *BaseAPI) txnIndexInBlock(ctx context.Context, tx kv.Tx, blockNum, txN
 }
 
 func (api *BaseAPI) blockByNumberWithSenders(ctx context.Context, tx kv.Tx, number uint64) (*types.Block, error) {
+	return api.readBlockByNumber(ctx, tx, number, false)
+}
+
+func (api *BaseAPI) readBlockByNumber(ctx context.Context, tx kv.Tx, number uint64, txnHashes bool) (*types.Block, error) {
 	hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, number)
 	if err != nil {
 		return nil, err
@@ -425,10 +429,14 @@ func (api *BaseAPI) blockByNumberWithSenders(ctx context.Context, tx kv.Tx, numb
 	if !ok {
 		return nil, nil
 	}
-	return api.blockWithSenders(ctx, tx, hash, number)
+	return api.readBlock(ctx, tx, hash, number, txnHashes)
 }
 
 func (api *BaseAPI) blockByHashWithSenders(ctx context.Context, tx kv.Tx, hash common.Hash) (*types.Block, error) {
+	return api.readBlockByHash(ctx, tx, hash, false)
+}
+
+func (api *BaseAPI) readBlockByHash(ctx context.Context, tx kv.Tx, hash common.Hash, txnHashes bool) (*types.Block, error) {
 	if api.blocksLRU != nil {
 		if it, ok := api.blocksLRU.Get(hash); ok && it != nil {
 			return it, nil
@@ -442,16 +450,26 @@ func (api *BaseAPI) blockByHashWithSenders(ctx context.Context, tx kv.Tx, hash c
 		return nil, nil
 	}
 
-	return api.blockWithSenders(ctx, tx, hash, *number)
+	return api.readBlock(ctx, tx, hash, *number, txnHashes)
 }
 
 func (api *BaseAPI) blockWithSenders(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64) (*types.Block, error) {
+	return api.readBlock(ctx, tx, hash, number, false)
+}
+
+func (api *BaseAPI) readBlock(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64, txnHashes bool) (*types.Block, error) {
 	if api.blocksLRU != nil {
 		if it, ok := api.blocksLRU.Get(hash); ok && it != nil {
 			return it, nil
 		}
 	}
-	block, _, err := api._blockReader.BlockWithSenders(ctx, tx, hash, number)
+	var block *types.Block
+	var err error
+	if txnHashes {
+		block, _, err = api._blockReader.BlockWithSendersAndTxnHashes(ctx, tx, hash, number)
+	} else {
+		block, _, err = api._blockReader.BlockWithSenders(ctx, tx, hash, number)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -514,13 +532,14 @@ func (api *BaseAPI) canonicalHeaderByNumber(ctx context.Context, tx kv.Getter, n
 	return api.headerByHashAndNumber(ctx, tx, hash, number)
 }
 
-// canonicalHeaderByNumberOrHash resolves the selector and header through tx.
-// It never selects an overlay, so callers can keep dependent reads on one view.
+// canonicalHeaderByNumberOrHash resolves the selector and header through tx and
+// rejects a block that tx has not executed yet. It never selects an overlay, so
+// callers can keep dependent reads on one view.
 func (api *BaseAPI) canonicalHeaderByNumberOrHash(ctx context.Context, tx kv.Tx, blockNrOrHash rpc.BlockNumberOrHash) (*types.Header, bool, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		return nil, false, nil
 	}
-	blockNum, hash, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNum, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1352,7 +1371,7 @@ func NewEthAPI(base *BaseAPI, db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPo
 
 // newRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation
 func newRPCPendingTransaction(txn types.Transaction) *ethapi.RPCTransaction {
-	return ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil)
+	return ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil, nil, 0)
 }
 
 // newRPCRawTransactionFromBlockIndex returns the bytes of a transaction given a block and a transaction index.

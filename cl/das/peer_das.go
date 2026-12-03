@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto/kzg"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
@@ -75,6 +74,11 @@ type PeerDas interface {
 	UpdateValidatorsCustody(cgc uint64)
 	TryScheduleRecover(slot uint64, blockRoot common.Hash) error
 	IsBlobAlreadyRecovered(blockRoot common.Hash) bool
+	// BlobsFromColumns rebuilds from the stored columns the blobs of a Fulu or later block at the given indices, which are
+	// ascending and unique, and with withSidecars also their Fulu blob sidecars. Nil indices select every blob of the
+	// block. An index at or above the block's blob count is skipped. The returned blobs and sidecars can be shared with other
+	// callers, so they must not be modified.
+	BlobsFromColumns(ctx context.Context, slot uint64, blockRoot common.Hash, indices []uint64, withSidecars bool) ([]*cltypes.Blob, []*cltypes.BlobSidecar, error)
 	IsColumnOverHalf(slot uint64, blockRoot common.Hash) bool
 	IsArchivedMode() bool
 	StateReader() peerdasstate.PeerDasStateReader
@@ -90,10 +94,12 @@ const (
 	blobRecoveryValidationRetryInterval = 500 * time.Millisecond
 	maxBlobRecoveryResultBytes          = 16 << 20
 
-	// A recovery scheduled by a stored column starts once no column of the block has been stored for the quiet period,
-	// so gossip can deliver the remaining columns first. A deadline caps the wait when columns keep trickling in: a
-	// quarter of the slot before Gloas. From Gloas the columns come with the envelope, which may arrive as late as the
-	// payload deadline, so the cap is the payload deadline plus the custody grace.
+	// A recovery scheduled by a stored column starts once the quiet period has passed since the first call that found
+	// the block over half, so gossip can deliver the remaining columns first; later columns do not extend the wait. A
+	// block that can hold for the by-root sync (see blobRecoveryHold) restarts the wait with each column instead, so
+	// gossip that keeps delivering completes the matrix before the hold starts. A deadline caps the wait: a quarter of
+	// the slot before Gloas. From Gloas the columns come with the envelope, which may arrive as late as the payload
+	// deadline, so the cap is the payload deadline plus the custody grace.
 	blobRecoveryQuietPeriod         = 150 * time.Millisecond
 	blobRecoveryDeadlineSlotDivisor = 4
 
@@ -115,6 +121,13 @@ type peerdas struct {
 	ethClock          eth_clock.EthereumClock
 	gossipManager     gossipmgr.Gossip
 	recoverBlobsQueue chan recoverBlobsRequest
+
+	reconstructions *reconstructionAdmission
+	blobBuildsMu    sync.Mutex
+	blobBuilds      map[common.Hash]*blobBuild
+
+	// The most recently built blocks, about 2.7 MiB each at 21 blobs. Readers share the sidecars and must not change them.
+	builtBlobSidecars *lru.Cache[common.Hash, []*cltypes.BlobSidecar]
 
 	recoveringMutex     sync.Mutex
 	isRecovering        map[common.Hash]bool
@@ -191,6 +204,7 @@ func NewPeerDas(
 		indiciesDB:     indiciesDB,
 		gloasDataCache: gloasDataCache,
 	}
+	p.initBlobBuilds()
 	return p
 }
 
@@ -220,6 +234,9 @@ func (d *peerdas) Start(ctx context.Context) {
 				d.state.SetCustodyRaiseSlot(raiseSlot)
 			}
 		}
+		if d.blobRecoveryEnabled() {
+			peerdasutils.WarmUpRecovery()
+		}
 		d.resubscribeGossip()
 		for range numOfBlobRecoveryWorkers {
 			go d.blobsRecoverWorker(ctx)
@@ -247,7 +264,7 @@ func (d *peerdas) SetColumnPublisher(publish func(ctx context.Context, sidecars 
 // getGloasData retrieves the GLOAS block data (kzg_commitments and SignedBlockHeader) for sidecar verification.
 // Uses LRU cache (~1KB per entry), tries forkChoice first (recent blocks), then falls back to blockReader (historical blocks).
 // [New in Gloas:EIP7732]
-func (d *peerdas) getGloasData(blockRoot common.Hash) (*gloasBlockData, error) {
+func (d *peerdas) getGloasData(ctx context.Context, blockRoot common.Hash) (*gloasBlockData, error) {
 	// Check cache first
 	if data, ok := d.gloasDataCache.Get(blockRoot); ok {
 		return data, nil
@@ -266,13 +283,13 @@ func (d *peerdas) getGloasData(blockRoot common.Hash) (*gloasBlockData, error) {
 
 	// Fall back to blockReader for historical blocks
 	if d.blockReader != nil && d.indiciesDB != nil {
-		tx, err := d.indiciesDB.BeginRo(context.Background())
+		tx, err := d.indiciesDB.BeginRo(ctx)
 		if err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()
 
-		block, err := d.blockReader.ReadBlockByRoot(context.Background(), tx, blockRoot)
+		block, err := d.blockReader.ReadBlockByRoot(ctx, tx, blockRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -307,8 +324,8 @@ func (d *peerdas) extractGloasData(block *cltypes.SignedBeaconBlock) *gloasBlock
 // getKzgCommitmentsForGloas retrieves kzg_commitments for GLOAS sidecar verification.
 // For GLOAS, kzg_commitments come from block.body.signed_execution_payload_bid.message.blob_kzg_commitments.
 // [New in Gloas:EIP7732]
-func (d *peerdas) getKzgCommitmentsForGloas(blockRoot common.Hash) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
-	data, err := d.getGloasData(blockRoot)
+func (d *peerdas) getKzgCommitmentsForGloas(ctx context.Context, blockRoot common.Hash) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
+	data, err := d.getGloasData(ctx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -321,8 +338,8 @@ func (d *peerdas) getKzgCommitmentsForGloas(blockRoot common.Hash) (*solid.ListS
 // getSignedBlockHeaderForGloas retrieves SignedBlockHeader for GLOAS blob recovery.
 // For GLOAS, SignedBlockHeader is not in the sidecar, so we get it from the block.
 // [New in Gloas:EIP7732]
-func (d *peerdas) getSignedBlockHeaderForGloas(blockRoot common.Hash) (*cltypes.SignedBeaconBlockHeader, error) {
-	data, err := d.getGloasData(blockRoot)
+func (d *peerdas) getSignedBlockHeaderForGloas(ctx context.Context, blockRoot common.Hash) (*cltypes.SignedBeaconBlockHeader, error) {
+	data, err := d.getGloasData(ctx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +356,36 @@ func (d *peerdas) IsBlobAlreadyRecovered(blockRoot common.Hash) bool {
 		return false
 	}
 	return count > 0
+}
+
+// lazyBlobSidecars reports whether the blobs of the slot are built from the stored columns on request instead of being
+// stored by recovery. A block whose columns are pruned is also outside the blob window.
+func (d *peerdas) lazyBlobSidecars(slot uint64) bool {
+	cfg := d.beaconConfig
+	return d.keepsAllColumns(slot) &&
+		!d.IsArchivedMode() &&
+		d.caplinConfig.ColumnKeepSlots == 0 &&
+		!d.caplinConfig.BlobPruningDisabled &&
+		cfg.MinEpochsForDataColumnSidecarsRequests >= cfg.MinEpochsForBlobSidecarsRequests &&
+		cfg.MinEpochsForBlockRequests() >= cfg.MinEpochsForBlobSidecarsRequests
+}
+
+func (d *peerdas) keepsAllColumns(slot uint64) bool {
+	cfg := d.beaconConfig
+	return cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch) >= clparams.FuluVersion && d.state.IsSupernode() && slot >= d.state.GetCustodyRaiseSlot()
+}
+
+func (d *peerdas) recoveryDone(ctx context.Context, slot uint64, blockRoot common.Hash) (bool, error) {
+	if d.lazyBlobSidecars(slot) {
+		columns, err := d.columnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+		return len(columns) == int(d.beaconConfig.NumberOfColumns), err
+	}
+	count, err := d.blobStorage.KzgCommitmentsCount(ctx, blockRoot)
+	if err != nil || count == 0 || !d.keepsAllColumns(slot) {
+		return count > 0, err
+	}
+	// The count row does not prove that the files exist, and this node can rebuild a missing one.
+	return blob_storage.BlobsStored(ctx, d.blobStorage, slot, blockRoot, int(count))
 }
 
 type blobRecoveryMetadata struct {
@@ -435,6 +482,11 @@ func (d *peerdas) IsColumnOverHalf(slot uint64, blockRoot common.Hash) bool {
 
 func (d *peerdas) IsArchivedMode() bool {
 	return d.caplinConfig.ArchiveBlobs || d.caplinConfig.ImmediateBlobsBackfilling
+}
+
+// blobRecoveryEnabled reports whether this node recovers blobs from columns, which needs Fulu on the chain.
+func (d *peerdas) blobRecoveryEnabled() bool {
+	return d.beaconConfig.FuluForkEpoch != math.MaxUint64 && (d.IsArchivedMode() || d.state.IsSupernode())
 }
 
 func (d *peerdas) IsDataAvailable(slot uint64, blockRoot common.Hash) (bool, error) {
@@ -598,8 +650,12 @@ type recoverBlobsRequest struct {
 	slot      uint64
 	blockRoot common.Hash
 	metadata  *blobRecoveryMetadata
-	// lastColumn is when a column of the block was last stored; zero starts the recovery without waiting.
-	lastColumn time.Time
+	// waitFrom is when the quiet period starts: the first call that found the block over half, or the latest call that
+	// found the root holdable. Zero starts the recovery at once.
+	waitFrom time.Time
+	// holdable marks a request for a root that can hold for the by-root sync; it replaces an earlier owned request
+	// without metadata, which restarts the wait.
+	holdable bool
 }
 
 type delayedRecoverBlobsRequest struct {
@@ -673,28 +729,29 @@ func (h *blobRecoverySlotHeap) Pop() any {
 }
 
 type blobRecoveryResult struct {
-	existingColumns         []uint64
-	isGloas                 bool
-	kzgCommitmentsFromBlock *solid.ListSSZ[*cltypes.KZGCommitment]
-	anyColumnSidecar        *cltypes.DataColumnSidecar
-	blobMatrix              [][]cltypes.MatrixEntry
-	blobSidecars            []*cltypes.BlobSidecar
-	numberOfBlobs           uint64
-	timeRecoverMatrix       time.Duration
-	timeRecoverBlobs        time.Duration
-	encodedBytes            int
+	existingColumns            []uint64
+	isGloas                    bool
+	kzgCommitmentsFromBlock    *solid.ListSSZ[*cltypes.KZGCommitment]
+	signedBlockHeaderFromBlock *cltypes.SignedBeaconBlockHeader
+	anyColumnSidecar           *cltypes.DataColumnSidecar
+	blobMatrix                 [][]cltypes.MatrixEntry
+	blobSidecars               []*cltypes.BlobSidecar
+	numberOfBlobs              uint64
+	timeRecoverMatrix          time.Duration
+	timeRecoverBlobs           time.Duration
+	encodedBytes               int
+	columnsStored              bool
 }
 
 func newBlobRecoveryResult(
 	existingColumns []uint64,
 	isGloas bool,
 	kzgCommitmentsFromBlock *solid.ListSSZ[*cltypes.KZGCommitment],
+	signedBlockHeaderFromBlock *cltypes.SignedBeaconBlockHeader,
 	anyColumnSidecar *cltypes.DataColumnSidecar,
 	blobMatrix [][]cltypes.MatrixEntry,
-	blobSidecars []*cltypes.BlobSidecar,
 	numberOfBlobs uint64,
 	timeRecoverMatrix time.Duration,
-	timeRecoverBlobs time.Duration,
 ) *blobRecoveryResult {
 	encodedBytes := len(existingColumns) * 8
 	if anyColumnSidecar != nil {
@@ -708,20 +765,18 @@ func newBlobRecoveryResult(
 			encodedBytes += entries[i].EncodingSizeSSZ()
 		}
 	}
-	for _, sidecar := range blobSidecars {
-		encodedBytes += sidecar.EncodingSizeSSZ()
-	}
+	// The blob sidecars are built later; they are counted now so encodedBytes never changes once the result is cached.
+	encodedBytes += len(blobMatrix) * (&cltypes.BlobSidecar{}).EncodingSizeSSZ()
 	return &blobRecoveryResult{
-		existingColumns:         existingColumns,
-		isGloas:                 isGloas,
-		kzgCommitmentsFromBlock: kzgCommitmentsFromBlock,
-		anyColumnSidecar:        anyColumnSidecar,
-		blobMatrix:              blobMatrix,
-		blobSidecars:            blobSidecars,
-		numberOfBlobs:           numberOfBlobs,
-		timeRecoverMatrix:       timeRecoverMatrix,
-		timeRecoverBlobs:        timeRecoverBlobs,
-		encodedBytes:            encodedBytes,
+		existingColumns:            existingColumns,
+		isGloas:                    isGloas,
+		kzgCommitmentsFromBlock:    kzgCommitmentsFromBlock,
+		signedBlockHeaderFromBlock: signedBlockHeaderFromBlock,
+		anyColumnSidecar:           anyColumnSidecar,
+		blobMatrix:                 blobMatrix,
+		numberOfBlobs:              numberOfBlobs,
+		timeRecoverMatrix:          timeRecoverMatrix,
+		encodedBytes:               encodedBytes,
 	}
 }
 
@@ -899,7 +954,7 @@ func (d *peerdas) delayBlobRecovery(request recoverBlobsRequest) bool {
 	return true
 }
 
-// parkBlobRecovery releases the claim until the root's newest request has been quiet, and reports whether it parked.
+// parkBlobRecovery releases the claim until the owned request's quiet period has passed, and reports whether it parked.
 func (d *peerdas) parkBlobRecovery(blockRoot common.Hash, deadline time.Time) bool {
 	return d.parkBlobRecoveryUntil(blockRoot, deadline, time.Time{})
 }
@@ -1077,7 +1132,7 @@ func (d *peerdas) enqueueBlobRecovery(request recoverBlobsRequest) error {
 		if owned.metadata == nil && request.metadata != nil {
 			d.recoveryRequests[request.blockRoot] = request
 			d.recoveryGenerations[request.blockRoot]++
-		} else if exists && owned.metadata == nil && request.lastColumn.After(owned.lastColumn) {
+		} else if exists && owned.metadata == nil && request.holdable && request.waitFrom.After(owned.waitFrom) {
 			d.recoveryRequests[request.blockRoot] = request
 		}
 		d.recoveringMutex.Unlock()
@@ -1096,6 +1151,202 @@ func (d *peerdas) enqueueBlobRecovery(request recoverBlobsRequest) error {
 		d.delayBlobRecovery(request)
 		return nil
 	}
+}
+
+// storeRecoveredColumns reports whether the custody columns were known and every reconstructed custody column was
+// written, and how many reconstructed columns failed verification. A column that failed is neither stored nor
+// published. A repeated call rebuilds only the columns still missing from storage.
+func (d *peerdas) storeRecoveredColumns(ctx context.Context, slot uint64, blockRoot common.Hash, result *blobRecoveryResult) (timeAddColumns time.Duration, completed bool, invalidColumns int) {
+	isGloas := result.isGloas
+	anyColumnSidecar := result.anyColumnSidecar
+	// Columns stored while the matrix was recovered need no rebuild.
+	existingColumns := d.withStoredColumns(ctx, slot, blockRoot, result.existingColumns)
+
+	custodyColumns, err := d.state.GetMyCustodyColumns()
+	if err != nil {
+		log.Warn("[blobsRecover] failed to get my custody columns", "err", err, "slot", slot, "blockRoot", blockRoot)
+		return 0, false, 0
+	}
+	// Reconstructed columns are published on the subnets this node subscribes to, and stored if in custody. Recovery
+	// runs only on an archive node or a supernode, and a supernode has every column in custody.
+	subscribedToAll := d.publishColumns != nil && d.IsArchivedMode()
+	var rebuilt []*cltypes.DataColumnSidecar
+	beginAddColumns := time.Now()
+	for columnIndex := range d.beaconConfig.NumberOfColumns {
+		_, inCustody := custodyColumns[columnIndex]
+		if !inCustody && !subscribedToAll || slices.Contains(existingColumns, columnIndex) {
+			continue
+		}
+		blobSize := anyColumnSidecar.Column.Len()
+		version := d.beaconConfig.GetCurrentStateVersion(slot / d.beaconConfig.SlotsPerEpoch)
+		sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
+		sidecar.Index = columnIndex
+		// [Modified in Gloas:EIP7732] GLOAS sidecars don't have KzgCommitmentsInclusionProof and KzgCommitments
+		if isGloas {
+			sidecar.Slot = slot
+			sidecar.BeaconBlockRoot = blockRoot
+		} else {
+			sidecar.SignedBlockHeader = anyColumnSidecar.SignedBlockHeader
+			sidecar.KzgCommitmentsInclusionProof = anyColumnSidecar.KzgCommitmentsInclusionProof
+			sidecar.KzgCommitments = anyColumnSidecar.KzgCommitments
+		}
+		for i := range blobSize {
+			// cell
+			sidecar.Column.Append(&result.blobMatrix[i][columnIndex].Cell)
+			// kzg proof
+			sidecar.KzgProofs.Append(&result.blobMatrix[i][columnIndex].KzgProof)
+		}
+		// verify the sidecar
+		// [Modified in Gloas:EIP7732] Version-aware verification
+		if isGloas {
+			if !VerifyDataColumnSidecarWithCommitments(sidecar, result.kzgCommitmentsFromBlock) {
+				log.Warn("[blobsRecover] failed to verify column sidecar (GLOAS)", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
+				invalidColumns++
+				continue
+			}
+		} else {
+			if !VerifyDataColumnSidecar(sidecar) {
+				log.Warn("[blobsRecover] failed to verify column sidecar", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
+				invalidColumns++
+				continue
+			}
+			if !VerifyDataColumnSidecarInclusionProof(sidecar) {
+				log.Warn("[blobsRecover] failed to verify column sidecar inclusion proof", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
+				invalidColumns++
+				continue
+			}
+		}
+		rebuilt = append(rebuilt, sidecar)
+	}
+	kzgCommitments := result.kzgCommitmentsFromBlock
+	if !isGloas {
+		kzgCommitments = anyColumnSidecar.KzgCommitments
+	}
+	rebuilt, invalid := splitByKZGProofs(rebuilt, kzgCommitments)
+	invalidColumns += len(invalid)
+	for _, sidecar := range invalid {
+		log.Warn("[blobsRecover] failed to verify column sidecar kzg proofs", "slot", slot, "blockRoot", blockRoot, "column", sidecar.Index)
+	}
+	var toStore []*cltypes.DataColumnSidecar
+	for _, sidecar := range rebuilt {
+		if _, inCustody := custodyColumns[sidecar.Index]; inCustody {
+			toStore = append(toStore, sidecar)
+		}
+	}
+	failed, err := d.writeColumnSidecarsBatched(ctx, slot, blockRoot, toStore)
+	if err != nil {
+		log.Warn("[blobsRecover] failed to write column sidecars", "slot", slot, "blockRoot", blockRoot, "failedColumns", slices.Sorted(maps.Keys(failed)), "err", err)
+	}
+	// A published column is marked seen, so a column that failed to write is left for a gossip copy to store.
+	toPublish := slices.DeleteFunc(rebuilt, func(s *cltypes.DataColumnSidecar) bool { return failed[s.Index] })
+	if d.publishColumns != nil && len(toPublish) > 0 {
+		d.publishInBackground(ctx, toPublish)
+	}
+	return time.Since(beginAddColumns), err == nil, invalidColumns
+}
+
+// withStoredColumns returns known together with the columns stored for the block now, or known if the read fails. The
+// union keeps the earlier indices when a prune has dropped the block's columns meanwhile.
+func (d *peerdas) withStoredColumns(ctx context.Context, slot uint64, blockRoot common.Hash, known []uint64) []uint64 {
+	stored, err := d.columnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+	if err != nil {
+		log.Warn("[blobsRecover] failed to get saved column index after recovering the matrix", "err", err, "slot", slot, "blockRoot", blockRoot)
+		return known
+	}
+	columns := slices.Concat(known, stored)
+	slices.Sort(columns)
+	return slices.Compact(columns)
+}
+
+// removeNonCustodyColumns removes the stored columns outside the custody group. They are the recovery inputs on a node
+// that is not a supernode, so this runs only once the blob sidecars are stored.
+func (d *peerdas) removeNonCustodyColumns(ctx context.Context, slot uint64, blockRoot common.Hash, existingColumns []uint64) time.Duration {
+	existingColumns = d.withStoredColumns(ctx, slot, blockRoot, existingColumns)
+	custodyColumns, err := d.state.GetMyCustodyColumns()
+	if err != nil {
+		log.Warn("[blobsRecover] failed to get my custody columns", "err", err, "slot", slot, "blockRoot", blockRoot)
+		return 0
+	}
+	begin := time.Now()
+	toRemove := []int64{}
+	for _, column := range existingColumns {
+		if _, ok := custodyColumns[column]; !ok {
+			toRemove = append(toRemove, int64(column))
+		}
+	}
+	if err := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, toRemove...); err != nil {
+		log.Warn("[blobsRecover] failed to remove column sidecars", "err", err, "slot", slot, "blockRoot", blockRoot, "columns", toRemove)
+	}
+	return time.Since(begin)
+}
+
+func (d *peerdas) buildBlobSidecars(slot uint64, blockRoot common.Hash, result *blobRecoveryResult) bool {
+	// Recover blobs from the matrix
+	beginRecoverBlobs := time.Now()
+	commitments, header, inclusionProof := result.kzgCommitmentsFromBlock, result.signedBlockHeaderFromBlock, solid.HashVectorSSZ(nil)
+	if !result.isGloas {
+		commitments, header, inclusionProof = result.anyColumnSidecar.KzgCommitments, result.anyColumnSidecar.SignedBlockHeader, result.anyColumnSidecar.KzgCommitmentsInclusionProof
+	}
+	blobSidecars := make([]*cltypes.BlobSidecar, 0, len(result.blobMatrix))
+	for blobIndex, blobEntries := range result.blobMatrix {
+		var blob cltypes.Blob
+		// blob
+		if len(blobEntries) != int(d.beaconConfig.NumberOfColumns) {
+			log.Warn("[blobsRecover] invalid blob entries", "blobIndex", blobIndex, "slot", slot, "blockRoot", blockRoot, "blobEntries", len(blobEntries))
+			return false
+		}
+		for i := range len(blobEntries) / 2 {
+			if copied := copy(blob[i*cltypes.BytesPerCell:], blobEntries[i].Cell[:]); copied != cltypes.BytesPerCell {
+				log.Warn("[blobsRecover] failed to copy cell", "blobIndex", blobIndex, "slot", slot, "blockRoot", blockRoot)
+				return false
+			}
+		}
+		blobSidecar, err := newBlobSidecar(blobIndex, &blob, commitments, header, inclusionProof, 0 /* numGoRoutines */)
+		if err != nil {
+			log.Warn("[blobsRecover] failed to compute blob kzg proof", "blobIndex", blobIndex, "slot", slot, "blockRoot", blockRoot)
+			return false
+		}
+		blobSidecars = append(blobSidecars, blobSidecar)
+	}
+	result.blobSidecars = blobSidecars
+	result.timeRecoverBlobs = time.Since(beginRecoverBlobs)
+	return true
+}
+
+// newBlobSidecar builds the sidecar of the blob at index. A nil columnInclusionProof leaves the inclusion proof empty.
+func newBlobSidecar(index int, blob *cltypes.Blob, commitments *solid.ListSSZ[*cltypes.KZGCommitment], header *cltypes.SignedBeaconBlockHeader, columnInclusionProof solid.HashVectorSSZ, numGoRoutines int) (*cltypes.BlobSidecar, error) {
+	kzgCommitment := common.Bytes48(*commitments.Get(index))
+	ckzgBlob := goethkzg.Blob(*blob)
+	proof, err := kzg.Ctx().ComputeBlobKZGProof(&ckzgBlob, goethkzg.KZGCommitment(kzgCommitment), numGoRoutines)
+	if err != nil {
+		return nil, err
+	}
+	inclusionProof := solid.NewHashVector(cltypes.CommitmentBranchSize)
+	if columnInclusionProof != nil {
+		branchProof := commitments.ElementProof(index)
+		for i := range branchProof {
+			inclusionProof.Set(i, branchProof[i])
+		}
+		for i := range columnInclusionProof.Length() {
+			inclusionProof.Set(i+len(branchProof), columnInclusionProof.Get(i))
+		}
+	}
+	return cltypes.NewBlobSidecar(uint64(index), blob, kzgCommitment, common.Bytes48(proof), header, inclusionProof), nil
+}
+
+func VerifyDataColumnSidecarForBlock(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash) bool {
+	if sidecar.SignedBlockHeader == nil || sidecar.SignedBlockHeader.Header == nil {
+		return false
+	}
+	root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
+	return err == nil && root == blockRoot && VerifyDataColumnSidecar(sidecar) && VerifyDataColumnSidecarInclusionProof(sidecar)
+}
+
+func isBlockColumn(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash, isGloas bool, gloasCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
+	if isGloas {
+		return sidecar.BeaconBlockRoot == blockRoot && VerifyDataColumnSidecarWithCommitments(sidecar, gloasCommitments)
+	}
+	return VerifyDataColumnSidecarForBlock(sidecar, blockRoot)
 }
 
 func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
@@ -1136,12 +1387,12 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				var kzgCommitmentsFromBlock *solid.ListSSZ[*cltypes.KZGCommitment]
 				var signedBlockHeaderFromBlock *cltypes.SignedBeaconBlockHeader
 				if isGloas {
-					kzgCommitmentsFromBlock, err = d.getKzgCommitmentsForGloas(blockRoot)
+					kzgCommitmentsFromBlock, err = d.getKzgCommitmentsForGloas(ctx, blockRoot)
 					if err != nil {
 						log.Warn("[blobsRecover] failed to get kzg commitments for GLOAS", "err", err, "slot", slot, "blockRoot", blockRoot)
 						return
 					}
-					signedBlockHeaderFromBlock, err = d.getSignedBlockHeaderForGloas(blockRoot)
+					signedBlockHeaderFromBlock, err = d.getSignedBlockHeaderForGloas(ctx, blockRoot)
 					if err != nil {
 						log.Warn("[blobsRecover] failed to get signed block header for GLOAS", "err", err, "slot", slot, "blockRoot", blockRoot)
 						return
@@ -1151,6 +1402,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				// Recover the matrix from the column sidecars
 				matrixEntries := []cltypes.MatrixEntry{}
 				var anyColumnSidecar *cltypes.DataColumnSidecar
+				acceptedColumns := make([]uint64, 0, len(existingColumns))
 				for _, columnIndex := range existingColumns {
 					if ctx.Err() != nil {
 						return
@@ -1161,18 +1413,22 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 						if ctx.Err() != nil {
 							return
 						}
-						if errors.Is(err, os.ErrNotExist) {
-							if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(columnIndex)); removeErr != nil {
-								log.Debug("[blobsRecover] failed to remove column sidecar", "err", removeErr)
-							}
-						} else {
+						if !errors.Is(err, os.ErrNotExist) {
 							retryScheduled = d.delayBlobRecovery(toRecover)
+							return
 						}
-						return
+						if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(columnIndex)); removeErr != nil {
+							log.Debug("[blobsRecover] failed to remove column sidecar", "err", removeErr)
+						}
+						continue
 					}
-					if sidecar.Column.Len() > int(d.beaconConfig.MaxBlobCommittmentsPerBlock) {
-						log.Warn("[blobsRecover] invalid column sidecar", "slot", slot, "blockRoot", blockRoot, "columnIndex", columnIndex, "columnLen", sidecar.Column.Len())
-						return
+					if !isBlockColumn(sidecar, blockRoot, isGloas, kzgCommitmentsFromBlock) {
+						log.Warn("[blobsRecover] removing malformed column sidecar", "slot", slot, "blockRoot", blockRoot, "columnIndex", columnIndex,
+							"cells", sidecar.Column.Len(), "kzgProofs", sidecar.KzgProofs.Len())
+						if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(columnIndex)); removeErr != nil {
+							log.Debug("[blobsRecover] failed to remove column sidecar", "err", removeErr)
+						}
+						continue
 					}
 					for i := 0; i < sidecar.Column.Len(); i++ {
 						matrixEntries = append(matrixEntries, cltypes.MatrixEntry{
@@ -1185,6 +1441,11 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 					if anyColumnSidecar == nil {
 						anyColumnSidecar = sidecar
 					}
+					acceptedColumns = append(acceptedColumns, columnIndex)
+				}
+				if len(acceptedColumns) < int(d.beaconConfig.NumberOfColumns+1)/2 {
+					log.Debug("[blobsRecover] not enough well-formed columns to recover", "slot", slot, "blockRoot", blockRoot, "acceptedColumns", len(acceptedColumns), "existingColumns", len(existingColumns))
+					return
 				}
 				// recover matrix
 				beginRecoverMatrix := time.Now()
@@ -1203,93 +1464,12 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				}
 				log.Trace("[blobsRecover] recovered matrix", "slot", slot, "blockRoot", blockRoot, "numberOfBlobs", numberOfBlobs)
 
-				// Recover blobs from the matrix
-				beginRecoverBlobs := time.Now()
-				blobSidecars := make([]*cltypes.BlobSidecar, 0, len(blobMatrix))
-				blobCommitments := solid.NewStaticListSSZ[*cltypes.KZGCommitment](int(d.beaconConfig.MaxBlobCommittmentsPerBlock), length.Bytes48)
-				for blobIndex, blobEntries := range blobMatrix {
-					var (
-						blob           cltypes.Blob
-						kzgCommitment  common.Bytes48
-						kzgProof       common.Bytes48
-						inclusionProof solid.HashVectorSSZ = solid.NewHashVector(cltypes.CommitmentBranchSize)
-					)
-					// blob
-					if len(blobEntries) != int(d.beaconConfig.NumberOfColumns) {
-						log.Warn("[blobsRecover] invalid blob entries", "blobIndex", blobIndex, "slot", slot, "blockRoot", blockRoot, "blobEntries", len(blobEntries))
-						return
-					}
-					for i := range len(blobEntries) / 2 {
-						if copied := copy(blob[i*cltypes.BytesPerCell:], blobEntries[i].Cell[:]); copied != cltypes.BytesPerCell {
-							log.Warn("[blobsRecover] failed to copy cell", "blobIndex", blobIndex, "slot", slot, "blockRoot", blockRoot)
-							return
-						}
-					}
-					// kzg commitment
-					// [Modified in Gloas:EIP7732] Use kzg_commitments from block for GLOAS
-					if isGloas {
-						copy(kzgCommitment[:], kzgCommitmentsFromBlock.Get(blobIndex)[:])
-					} else {
-						copy(kzgCommitment[:], anyColumnSidecar.KzgCommitments.Get(blobIndex)[:])
-					}
-					// kzg proof
-					ckzgBlob := goethkzg.Blob(blob)
-					proof, err := kzg.Ctx().ComputeBlobKZGProof(&ckzgBlob, goethkzg.KZGCommitment(kzgCommitment), 0 /* numGoRoutines */)
-					if err != nil {
-						log.Warn("[blobsRecover] failed to compute blob kzg proof", "blobIndex", blobIndex, "slot", slot, "blockRoot", blockRoot)
-						return
-					}
-					copy(kzgProof[:], proof[:])
-					// [Modified in Gloas:EIP7732] Use SignedBlockHeader from block for GLOAS
-					var signedBlockHeader *cltypes.SignedBeaconBlockHeader
-					if isGloas {
-						signedBlockHeader = signedBlockHeaderFromBlock
-					} else {
-						signedBlockHeader = anyColumnSidecar.SignedBlockHeader
-					}
-					blobSidecar := cltypes.NewBlobSidecar(
-						uint64(blobIndex),
-						&blob,
-						kzgCommitment,
-						kzgProof,
-						signedBlockHeader,
-						inclusionProof,
-					)
-					blobSidecars = append(blobSidecars, blobSidecar)
-					commitment := cltypes.KZGCommitment(kzgCommitment)
-					blobCommitments.Append(&commitment)
-				}
-				timeRecoverBlobs := time.Since(beginRecoverBlobs)
-				// inclusion proof
-				// [Modified in Gloas:EIP7732] GLOAS sidecars don't have KzgCommitmentsInclusionProof
-				if !isGloas {
-					for i := range len(blobSidecars) {
-						branchProof := blobCommitments.ElementProof(i)
-						p := blobSidecars[i].CommitmentInclusionProof
-						for index := range branchProof {
-							p.Set(index, branchProof[index])
-						}
-						for index := range anyColumnSidecar.KzgCommitmentsInclusionProof.Length() {
-							p.Set(index+len(branchProof), anyColumnSidecar.KzgCommitmentsInclusionProof.Get(index))
-						}
-					}
-				}
-				return newBlobRecoveryResult(existingColumns, isGloas, kzgCommitmentsFromBlock, anyColumnSidecar, blobMatrix, blobSidecars, numberOfBlobs, timeRecoverMatrix, timeRecoverBlobs)
+				return newBlobRecoveryResult(acceptedColumns, isGloas, kzgCommitmentsFromBlock, signedBlockHeaderFromBlock, anyColumnSidecar, blobMatrix, numberOfBlobs, timeRecoverMatrix)
 			}()
 			if result == nil {
 				return
 			}
 		}
-		existingColumns := result.existingColumns
-		isGloas := result.isGloas
-		kzgCommitmentsFromBlock := result.kzgCommitmentsFromBlock
-		anyColumnSidecar := result.anyColumnSidecar
-		blobMatrix := result.blobMatrix
-		blobSidecars := result.blobSidecars
-		numberOfBlobs := result.numberOfBlobs
-		timeRecoverMatrix := result.timeRecoverMatrix
-		timeRecoverBlobs := result.timeRecoverBlobs
-		// Save blobs
 		toRecover = d.authoritativeBlobRecoveryRequest(toRecover)
 		if toRecover.metadata != nil {
 			validation, _ := d.storedBlobRecoveryValidation(ctx, toRecover.metadata)
@@ -1301,19 +1481,38 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				return
 			}
 		} else {
-			count, err := d.blobStorage.KzgCommitmentsCount(ctx, blockRoot)
+			done, err := d.recoveryDone(ctx, slot, blockRoot)
 			if err != nil && ctx.Err() == nil {
 				d.cacheBlobRecoveryResult(blockRoot, result)
 				return d.delayBlobRecovery(toRecover)
 			}
-			if err != nil || count > 0 {
+			if err != nil || done {
 				return
 			}
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		if err := d.blobStorage.WriteBlobSidecars(ctx, blockRoot, blobSidecars); err != nil {
+		var timeAddColumns time.Duration
+		if !result.columnsStored {
+			var invalidColumns int
+			timeAddColumns, result.columnsStored, invalidColumns = d.storeRecoveredColumns(ctx, slot, blockRoot, result)
+			if invalidColumns > 0 {
+				d.removeBlobRecoveryResult(blockRoot)
+				return
+			}
+		}
+		if d.lazyBlobSidecars(slot) {
+			d.removeBlobRecoveryResult(blockRoot)
+			return false
+		}
+		if result.blobSidecars == nil && !d.buildBlobSidecars(slot, blockRoot, result) {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err := d.blobStorage.WriteBlobSidecars(ctx, blockRoot, result.blobSidecars); err != nil {
 			log.Warn("[blobsRecover] failed to write blob sidecars", "err", err, "slot", slot, "blockRoot", blockRoot)
 			if ctx.Err() == nil {
 				d.cacheBlobRecoveryResult(blockRoot, result)
@@ -1322,108 +1521,10 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 			return
 		}
 		d.removeBlobRecoveryResult(blockRoot)
-		log.Trace("[blobsRecover] saved blobs", "slot", slot, "blockRoot", blockRoot, "numberOfBlobs", numberOfBlobs)
-
-		// Columns stored while the matrix was recovered need no rebuild. The union keeps the earlier indices when a prune
-		// has dropped the block's columns meanwhile.
-		if stored, err := d.columnStorage.GetSavedColumnIndex(ctx, slot, blockRoot); err != nil {
-			log.Warn("[blobsRecover] failed to get saved column index after recovering the matrix", "err", err, "slot", slot, "blockRoot", blockRoot)
-		} else {
-			existingColumns = slices.Concat(existingColumns, stored)
-			slices.Sort(existingColumns)
-			existingColumns = slices.Compact(existingColumns)
-		}
-
-		// remove column sidecars that are not in our custody group
-		custodyColumns, err := d.state.GetMyCustodyColumns()
-		if err != nil {
-			log.Warn("[blobsRecover] failed to get my custody columns", "err", err, "slot", slot, "blockRoot", blockRoot)
-			return
-		}
-		beginRemoveColumns := time.Now()
-		toRemove := []int64{}
-		for _, column := range existingColumns {
-			if _, ok := custodyColumns[column]; !ok {
-				toRemove = append(toRemove, int64(column))
-			}
-		}
-		if err := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, toRemove...); err != nil {
-			log.Warn("[blobsRecover] failed to remove column sidecars", "err", err, "slot", slot, "blockRoot", blockRoot, "columns", toRemove)
-		}
-		timeRemoveColumns := time.Since(beginRemoveColumns)
-		// Reconstructed columns are published on the subnets this node subscribes to, and stored if in custody. Recovery
-		// runs only on an archive node or a supernode, and a supernode has every column in custody.
-		subscribedToAll := d.publishColumns != nil && d.IsArchivedMode()
-		var toPublish, toStore []*cltypes.DataColumnSidecar
-		beginAddColumns := time.Now()
-		for columnIndex := range d.beaconConfig.NumberOfColumns {
-			_, inCustody := custodyColumns[columnIndex]
-			if !inCustody && !subscribedToAll || slices.Contains(existingColumns, columnIndex) {
-				continue
-			}
-			blobSize := anyColumnSidecar.Column.Len()
-			version := d.beaconConfig.GetCurrentStateVersion(slot / d.beaconConfig.SlotsPerEpoch)
-			sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
-			sidecar.Index = columnIndex
-			// [Modified in Gloas:EIP7732] GLOAS sidecars don't have KzgCommitmentsInclusionProof and KzgCommitments
-			if isGloas {
-				sidecar.Slot = slot
-				sidecar.BeaconBlockRoot = blockRoot
-			} else {
-				sidecar.SignedBlockHeader = anyColumnSidecar.SignedBlockHeader
-				sidecar.KzgCommitmentsInclusionProof = anyColumnSidecar.KzgCommitmentsInclusionProof
-				sidecar.KzgCommitments = anyColumnSidecar.KzgCommitments
-			}
-			for i := range blobSize {
-				// cell
-				sidecar.Column.Append(&blobMatrix[i][columnIndex].Cell)
-				// kzg proof
-				sidecar.KzgProofs.Append(&blobMatrix[i][columnIndex].KzgProof)
-			}
-			// verify the sidecar
-			// [Modified in Gloas:EIP7732] Version-aware verification
-			if isGloas {
-				if !VerifyDataColumnSidecarWithCommitments(sidecar, kzgCommitmentsFromBlock) {
-					log.Warn("[blobsRecover] failed to verify column sidecar (GLOAS)", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
-					continue
-				}
-				if !VerifyDataColumnSidecarKZGProofsWithCommitments(sidecar, kzgCommitmentsFromBlock) {
-					log.Warn("[blobsRecover] failed to verify column sidecar kzg proofs (GLOAS)", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
-					continue
-				}
-			} else {
-				if !VerifyDataColumnSidecar(sidecar) {
-					log.Warn("[blobsRecover] failed to verify column sidecar", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
-					continue
-				}
-				if !VerifyDataColumnSidecarInclusionProof(sidecar) {
-					log.Warn("[blobsRecover] failed to verify column sidecar inclusion proof", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
-					continue
-				}
-				if !VerifyDataColumnSidecarKZGProofs(sidecar) {
-					log.Warn("[blobsRecover] failed to verify column sidecar kzg proofs", "slot", slot, "blockRoot", blockRoot, "column", columnIndex)
-					continue
-				}
-			}
-			if !inCustody {
-				toPublish = append(toPublish, sidecar)
-				continue
-			}
-			toStore = append(toStore, sidecar)
-			toPublish = append(toPublish, sidecar)
-		}
-		failed, err := d.writeColumnSidecarsBatched(ctx, slot, blockRoot, toStore)
-		if err != nil {
-			log.Warn("[blobsRecover] failed to write column sidecars", "slot", slot, "blockRoot", blockRoot, "failedColumns", slices.Sorted(maps.Keys(failed)), "err", err)
-		}
-		// A published column is marked seen, so a column that failed to write is left for a gossip copy to store.
-		toPublish = slices.DeleteFunc(toPublish, func(s *cltypes.DataColumnSidecar) bool { return failed[s.Index] })
-		if d.publishColumns != nil && len(toPublish) > 0 {
-			d.publishInBackground(ctx, toPublish)
-		}
-		timeAddColumns := time.Since(beginAddColumns)
-		log.Debug("[blobsRecover] recovering done", "slot", slot, "blockRoot", blockRoot, "numberOfBlobs", numberOfBlobs, "elapsedTime", time.Since(begin),
-			"timeRecoverMatrix", timeRecoverMatrix, "timeRecoverBlobs", timeRecoverBlobs, "timeRemoveColumns", timeRemoveColumns, "timeAddColumns", timeAddColumns)
+		log.Trace("[blobsRecover] saved blobs", "slot", slot, "blockRoot", blockRoot, "numberOfBlobs", result.numberOfBlobs)
+		timeRemoveColumns := d.removeNonCustodyColumns(ctx, slot, blockRoot, result.existingColumns)
+		log.Debug("[blobsRecover] recovering done", "slot", slot, "blockRoot", blockRoot, "numberOfBlobs", result.numberOfBlobs, "elapsedTime", time.Since(begin),
+			"timeRecoverMatrix", result.timeRecoverMatrix, "timeRecoverBlobs", result.timeRecoverBlobs, "timeRemoveColumns", timeRemoveColumns, "timeAddColumns", timeAddColumns)
 		return false
 	}
 
@@ -1441,9 +1542,10 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 
 		var retryScheduled bool
 		switch {
-		case !toRecover.lastColumn.IsZero() &&
+		case !toRecover.waitFrom.IsZero() &&
 			d.parkBlobRecovery(toRecover.blockRoot, d.blobRecoveryDeadlineAt(toRecover.slot)):
 			retryScheduled = true
+		case ctx.Err() != nil:
 		case toRecover.metadata != nil:
 			validation, _ := d.storedBlobRecoveryValidation(ctx, toRecover.metadata)
 			switch validation {
@@ -1455,12 +1557,12 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				retryScheduled = recover(toRecover)
 			}
 		default:
-			count, err := d.blobStorage.KzgCommitmentsCount(ctx, toRecover.blockRoot)
+			done, err := d.recoveryDone(ctx, toRecover.slot, toRecover.blockRoot)
 			if err != nil {
 				if ctx.Err() == nil {
 					retryScheduled = d.delayBlobRecovery(toRecover)
 				}
-			} else if count == 0 && ctx.Err() == nil {
+			} else if !done && ctx.Err() == nil {
 				retryScheduled = recover(toRecover)
 			}
 		}
@@ -1471,10 +1573,10 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 }
 
 func blobRecoveryNotBefore(request recoverBlobsRequest, deadline time.Time) time.Time {
-	if request.lastColumn.IsZero() {
+	if request.waitFrom.IsZero() {
 		return time.Time{}
 	}
-	notBefore := request.lastColumn.Add(blobRecoveryQuietPeriod)
+	notBefore := request.waitFrom.Add(blobRecoveryQuietPeriod)
 	if deadline.Before(notBefore) {
 		return deadline
 	}
@@ -1485,7 +1587,7 @@ func blobRecoveryNotBefore(request recoverBlobsRequest, deadline time.Time) time
 // columns of a block with many blobs, so the by-root column sync can fetch them before FK20 runs. It reports whether it
 // parked. The queue and recovery locks are taken one after the other, never nested.
 func (d *peerdas) holdBlobRecovery(request recoverBlobsRequest, storedColumns int) bool {
-	if request.lastColumn.IsZero() || storedColumns >= int(d.beaconConfig.NumberOfColumns) || d.IsArchivedMode() {
+	if request.waitFrom.IsZero() || storedColumns >= int(d.beaconConfig.NumberOfColumns) || d.IsArchivedMode() {
 		return false
 	}
 	now := time.Now()
@@ -1519,13 +1621,29 @@ func (d *peerdas) TryScheduleRecover(slot uint64, blockRoot common.Hash) error {
 }
 
 func (d *peerdas) tryScheduleRecover(slot uint64, blockRoot common.Hash, metadata *blobRecoveryMetadata) error {
-	if !d.IsArchivedMode() && !d.StateReader().IsSupernode() {
+	return d.scheduleRecover(slot, blockRoot, metadata, true)
+}
+
+// scheduleRepair asks for the rebuild of a column that a blob request needs. It never restarts the quiet period of an
+// owned recovery, because a failed request brings no column.
+func (d *peerdas) scheduleRepair(slot uint64, blockRoot common.Hash) error {
+	return d.scheduleRecover(slot, blockRoot, nil, false)
+}
+
+func (d *peerdas) scheduleRecover(slot uint64, blockRoot common.Hash, metadata *blobRecoveryMetadata, mayRestartWait bool) error {
+	if !d.blobRecoveryEnabled() {
 		return nil
 	}
 
-	if !d.IsColumnOverHalf(slot, blockRoot) || metadata == nil && d.IsBlobAlreadyRecovered(blockRoot) {
-		// no need to recover if column data is not over 50% or the blobs are already recovered
+	if !d.IsColumnOverHalf(slot, blockRoot) {
 		return nil
+	}
+	if metadata == nil {
+		if done, err := d.recoveryDone(context.Background(), slot, blockRoot); err != nil {
+			log.Warn("[peerdas] failed to check whether the blobs are recovered", "err", err, "slot", slot, "blockRoot", blockRoot)
+		} else if done {
+			return nil
+		}
 	}
 
 	request := recoverBlobsRequest{
@@ -1534,7 +1652,8 @@ func (d *peerdas) tryScheduleRecover(slot uint64, blockRoot common.Hash, metadat
 		metadata:  metadata,
 	}
 	if metadata == nil {
-		request.lastColumn = time.Now()
+		request.waitFrom = time.Now()
+		request.holdable = mayRestartWait && !d.IsArchivedMode() && d.blocksToCheckSync.holdable(blockRoot)
 	}
 	return d.enqueueBlobRecovery(request)
 }
@@ -1845,7 +1964,7 @@ mainloop:
 					// [Modified in Gloas:EIP7732] Version-aware verification
 					if isGloasSidecar {
 						// GLOAS: kzg_commitments come from block
-						kzgCommitments, err := d.getKzgCommitmentsForGloas(blockRoot)
+						kzgCommitments, err := d.getKzgCommitmentsForGloas(ctx, blockRoot)
 						if err != nil {
 							log.Debug("failed to get kzg commitments for GLOAS", "err", err, "blockRoot", blockRoot)
 							return
@@ -2309,22 +2428,36 @@ func (q *deferredColumnSyncs) retryLater(root common.Hash, now time.Time, slot t
 	}
 }
 
-// prioritiseFirstAttempt reports whether a recovery missing columns of root should hold for the by-root sync, which it
+// holdable reports whether a recovery missing columns of the entry's block should hold for the by-root sync, which it
 // should once per queued root, for a first attempt that has not failed and a block with many blobs. A root queued by
-// the custody backfill never holds, since its columns are not published. A first attempt that has not started moves to
-// now and wakes the worker.
+// the custody backfill never holds, since its columns are not published.
+func (e *deferredColumnSync) holdable() (hold bool, blobs int) {
+	if e == nil || e.prioritised || e.storageRetry || e.attempts > 0 {
+		return false, 0
+	}
+	if _, backfilled := e.block.(*backfillColumnBlock); backfilled {
+		return false, 0
+	}
+	blobs = e.block.GetBlobKzgCommitments().Len()
+	return blobs >= blobRecoveryHoldMinBlobs, blobs
+}
+
+// holdable reports whether prioritiseFirstAttempt would hold a recovery of root, without changing the queue.
+func (q *deferredColumnSyncs) holdable(root common.Hash) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	hold, _ := q.entries[root].holdable()
+	return hold
+}
+
+// prioritiseFirstAttempt reports whether a recovery missing columns of root should hold for the by-root sync, which it
+// does once per queued root, when the root is holdable. A first attempt that has not started moves to now and wakes the
+// worker.
 func (q *deferredColumnSyncs) prioritiseFirstAttempt(root common.Hash, now time.Time) (hold, moved bool, blobs int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
-	if e == nil || e.prioritised || e.storageRetry || e.attempts > 0 {
-		return false, false, 0
-	}
-	if _, backfilled := e.block.(*backfillColumnBlock); backfilled {
-		return false, false, 0
-	}
-	blobs = e.block.GetBlobKzgCommitments().Len()
-	if blobs < blobRecoveryHoldMinBlobs {
+	if hold, blobs = e.holdable(); !hold {
 		return false, false, blobs
 	}
 	e.prioritised = true
@@ -2377,7 +2510,7 @@ func (d *peerdas) slotDuration() time.Duration {
 }
 
 func (d *peerdas) payloadDueMs() uint64 {
-	return d.beaconConfig.SecondsPerSlot * d.beaconConfig.PayloadDueBps / (clparams.BpsFactor / 1000)
+	return d.beaconConfig.BpsToMs(d.beaconConfig.PayloadDueBps)
 }
 
 // deferredColumnSyncDelay is how long gossip gets before missing columns are requested. A

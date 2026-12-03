@@ -107,6 +107,8 @@ type dataColumnSidecarService struct {
 	emitters             *beaconevents.EventEmitter
 	gossipManager        gossipmgr.Gossip
 	expectedProposer     func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error)
+	ctx                  context.Context
+	backgroundWrites     chan struct{}
 
 	// Key by the full sidecar root so an unverified candidate cannot suppress
 	// another candidate for the same block and column.
@@ -197,6 +199,8 @@ func NewDataColumnSidecarService(
 		columnSidecarStorage: columnSidecarStorage,
 		emitters:             emitters,
 		gossipManager:        gossipManager,
+		ctx:                  ctx,
+		backgroundWrites:     make(chan struct{}, cfg.NumberOfColumns),
 		pendingQuota: pendingSidecarQuota{
 			limit: pendingGloasSidecarQuota(cfg),
 			used:  make(map[pendingSidecarSource]int),
@@ -337,17 +341,19 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return ErrIgnore
 	}
 
+	// [IGNORE] The sidecar's block's parent has been seen. Checked before the signature: the signature does not cover
+	// the column, so one signed header with an unknown parent could be sent with any number of columns, each one
+	// verified and then ignored without a score penalty.
+	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
+	if !ok {
+		return ErrIgnore
+	}
+
 	// [REJECT] The proposer signature is valid
 	if pass, err := s.verifyProposerSignature(blockHeader.ProposerIndex, msg.SignedBlockHeader); err != nil {
 		return fmt.Errorf("invalid proposer signature for data column sidecar: %w", err)
 	} else if !pass {
 		return errors.New("invalid proposer signature for data column sidecar")
-	}
-
-	// [IGNORE] The sidecar's block's parent has been seen
-	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
-	if !ok {
-		return ErrIgnore
 	}
 
 	// [REJECT] The sidecar is from a higher slot than parent
@@ -387,22 +393,39 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	if seen, _ := s.seenSidecar.ContainsOrAdd(seenKey, struct{}{}); seen {
 		return ErrIgnore
 	}
+	msg.BlockRoot = blockRoot
+	msg.Slot = blockHeader.Slot
+	s.emitters.Operation().SendDataColumnSidecar(beaconevents.NewDataColumnSidecarData(msg))
 	if !store {
-		// Storage sends the data_column_sidecar event for a stored column, so a column that is not stored gets it here.
-		msg.BlockRoot = blockRoot
-		msg.Slot = blockHeader.Slot
-		s.emitters.Operation().SendDataColumnSidecar(beaconevents.NewDataColumnSidecarData(msg))
 		return nil
 	}
-	if err := s.columnSidecarStorage.WriteColumnSidecars(ctx, blockRoot, int64(msg.Index), msg); err != nil {
+	select {
+	case s.backgroundWrites <- struct{}{}:
+		go func() {
+			defer func() { <-s.backgroundWrites }()
+			if err := s.storeFuluSidecar(seenKey, blockRoot, msg); err != nil {
+				log.Debug("[dataColumnSidecarService] failed to store accepted data column sidecar", "slot", blockHeader.Slot, "blockRoot", common.Hash(blockRoot).String(), "index", msg.Index, "err", err)
+			}
+		}()
+		return nil
+	default:
+		return s.storeFuluSidecar(seenKey, blockRoot, msg)
+	}
+}
+
+// storeFuluSidecar writes a column whose data_column_sidecar event is already sent. A failed write releases the seen
+// key so the column can be fetched again.
+func (s *dataColumnSidecarService) storeFuluSidecar(seenKey seenSidecarKey, blockRoot common.Hash, msg *cltypes.DataColumnSidecar) error {
+	slot := msg.Slot
+	if err := s.columnSidecarStorage.WriteColumnSidecarsWithoutEvent(s.ctx, blockRoot, int64(msg.Index), msg); err != nil {
 		s.seenSidecar.Remove(seenKey)
 		return fmt.Errorf("%w: failed to write data column sidecar: %w", ErrIgnore, err)
 	}
 
-	if err := s.forkChoice.GetPeerDas().TryScheduleRecover(blockHeader.Slot, blockRoot); err != nil {
-		log.Warn("failed to schedule recover", "err", err, "slot", blockHeader.Slot, "blockRoot", common.Hash(blockRoot).String())
+	if err := s.forkChoice.GetPeerDas().TryScheduleRecover(slot, blockRoot); err != nil {
+		log.Warn("failed to schedule recover", "err", err, "slot", slot, "blockRoot", blockRoot.String())
 	}
-	log.Trace("[dataColumnSidecarService] processed fulu data column sidecar", "slot", blockHeader.Slot, "blockRoot", common.Hash(blockRoot).String(), "index", msg.Index)
+	log.Trace("[dataColumnSidecarService] processed fulu data column sidecar", "slot", slot, "blockRoot", blockRoot.String(), "index", msg.Index)
 	return nil
 }
 

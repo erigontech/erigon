@@ -64,7 +64,7 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 
 	// The read itself is recorded at originIndex (not UnknownVersion), so it is
 	// value-validated against the shared origin rather than version-only.
-	tr, recorded := ibs.versionedReads.GetStorage(addr, key)
+	tr, recorded := ibs.reads.GetStorage(addr, key)
 	require.True(t, recorded)
 	require.Equal(t, originIndex, tr.Version.TxIndex, "cold read must record the origin version")
 }
@@ -122,7 +122,7 @@ func TestFinalizedWritesHandsOverOrigins(t *testing.T) {
 	_, err = ibs.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	require.True(t, ibs.versionedOrigins.IsEmpty(), "published origins must not be kept for the next tx")
+	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
 	got, ok := ibs.versionMap.LoadOriginStorage(addr, key)
 	require.True(t, ok)
 	require.Equal(t, committed, got)
@@ -144,9 +144,60 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	_, err = ibs.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	require.True(t, ibs.versionedOrigins.IsEmpty(), "published origins must not be kept for the next tx")
+	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
 	got, ok := ibs.versionMap.LoadOriginAccount(addr)
 	require.True(t, ok)
 	require.Equal(t, acc.Nonce, got.Nonce)
 	require.Equal(t, acc.Balance, got.Balance)
+}
+
+// A run that is never finalized collects no origins, and still reads the
+// committed values. Reset ends it, so the next run collects them again.
+func TestNoOriginsCollectsNoOrigins(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	key := accounts.InternKey([32]byte{0x03})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	acc.Balance = *uint256.NewInt(7)
+	committed := *uint256.NewInt(11)
+
+	reader := &storageReader{
+		addr:    addr,
+		account: &acc,
+		storage: map[accounts.StorageKey]uint256.Int{key: committed},
+	}
+	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
+	ibs.SetTxContext(100, 0)
+	ibs.SetNoOrigins()
+
+	got, err := ibs.GetState(addr, key)
+	require.NoError(t, err)
+	require.Equal(t, committed, got)
+	balance, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, acc.Balance, balance)
+	require.True(t, ibs.origins.IsEmpty())
+
+	ibs.Reset()
+	_, err = ibs.GetState(addr, key)
+	require.NoError(t, err)
+	require.False(t, ibs.origins.IsEmpty(), "Reset must end the run without origins")
+}
+
+// A run marked as never finalized has no origins to publish, so finalizing it fails until Reset ends the run.
+func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ibs.SetTxContext(100, 0)
+	ibs.SetNoOrigins()
+	_, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+
+	_, err = ibs.FinalizedWrites(nil)
+	require.ErrorContains(t, err, "SetNoOrigins")
+	ibs.Reset()
+	_, err = ibs.FinalizedWrites(nil)
+	require.NoError(t, err)
 }

@@ -199,11 +199,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		return nil, err
 	}
 
-	blockNumber, blockHash, latest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockParameter, tx, api._blockReader)
+	blockNumber, blockHash, latest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockParameter, tx, api._blockReader)
 	if err != nil {
-		return nil, err
-	}
-	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return nil, err
 	}
 
@@ -468,6 +465,10 @@ func (s *simulator) sanitizeCall(
 	gasUsed protocol.GasUsed,
 	globalGasCap uint64,
 ) error {
+	// No transaction type holds both lists, so the block could not record what the call executes.
+	if args.BlobVersionedHashes != nil && args.AuthorizationList != nil {
+		return &rpc.CustomError{Message: "both blobVersionedHashes and authorizationList specified", Code: rpc.ErrCodeInvalidParams}
+	}
 	if args.Nonce == nil {
 		nonce, err := intraBlockState.GetNonce(args.FromOrEmpty())
 		if err != nil {
@@ -513,8 +514,8 @@ func (s *simulator) sanitizeCall(
 		if args.GasPrice == nil && args.MaxFeePerGas == nil && args.MaxPriorityFeePerGas == nil {
 			args.GasPrice = new(hexutil.U256)
 		}
-	} else {
-		// A base fee is provided, requiring 1559-type execution
+	} else if args.GasPrice == nil {
+		// A call with gasPrice stays legacy; zero dynamic fees would conflict with it.
 		if args.MaxFeePerGas == nil {
 			args.MaxFeePerGas = new(hexutil.U256)
 		}
@@ -840,7 +841,7 @@ func (s *simulator) simulateBlock(
 		if err := intraBlockState.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		intraBlockState.ResetVersionedIO()
+		intraBlockState.ResetIO()
 		return nil
 	}
 
@@ -856,18 +857,21 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, s.chainConfig, ibs, header, engine, constCall, vmConfig)
+	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, callHeader *types.Header, constCall bool) ([]byte, error) {
+		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
+		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ibs, callCtx, constCall, vmConfig)
 	}
-	chainReader := consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger)
+	chainReader := &simulatedChainReader{
+		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
+		parent: parent,
+	}
 	err = engine.Initialize(s.chainConfig, chainReader, header, intraBlockState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
 		return nil, nil, err
 	}
-	err = intraBlockState.FinalizeTx(rules, state.NewNoopWriter())
-	if err != nil {
-		return nil, nil, err
-	}
+	// Logs of the pre-execution system calls are not returned and must not take a log index.
+	intraBlockState.ResetLogs()
+	intraBlockState.EndTransaction()
 	if err := recordPhase(); err != nil {
 		return nil, nil, err
 	}
@@ -883,10 +887,7 @@ func (s *simulator) simulateBlock(
 		txnList = append(txnList, txn)
 		receiptList = append(receiptList, receipt)
 		callResults = append(callResults, *callResult)
-		err = intraBlockState.FinalizeTx(rules, state.NewNoopWriter())
-		if err != nil {
-			return nil, nil, err
-		}
+		intraBlockState.EndTransaction()
 		if err := recordPhase(); err != nil {
 			return nil, nil, err
 		}
@@ -907,7 +908,7 @@ func (s *simulator) simulateBlock(
 		return systemCallCustom(contract, data, intraBlockState, header, false)
 	}
 	intraBlockState.SetTxContext(blockNumber, len(bsc.Calls))
-	intraBlockState.ResetVersionedIO()
+	intraBlockState.ResetIO()
 	if balMode {
 		// Withdrawal recipients left absent still belong in the BAL as accessed.
 		intraBlockState.StartAccessRecording()
@@ -1181,6 +1182,20 @@ func (s *simulator) simulateCall(
 		txn.SetSender(accounts.InternAddress(*call.From))
 	}
 	return &callResult, txn, receipt, nil
+}
+
+// simulatedChainReader lets block initialization read the timestamp of a parent
+// built earlier in the same simulation, even when it exists only in memory.
+type simulatedChainReader struct {
+	*consensuschain.Reader
+	parent *types.Header
+}
+
+func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if parent := matchingParent(s.parent, hash, number); parent != nil {
+		return parent
+	}
+	return s.Reader.GetHeader(hash, number)
 }
 
 type simulatedCanonicalReader struct {

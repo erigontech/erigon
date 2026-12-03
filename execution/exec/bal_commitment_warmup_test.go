@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -108,10 +109,10 @@ func (tx *commitmentBranchLookupTx) AggTx() any {
 func (*commitmentBranchLookupTx) Rollback() {}
 
 type commitmentBranchCacheProvider struct {
-	cache *commitment.BranchCache
+	cache *branchcache.BranchCache
 }
 
-func (p commitmentBranchCacheProvider) BranchCache() *commitment.BranchCache {
+func (p commitmentBranchCacheProvider) BranchCache() *branchcache.BranchCache {
 	return p.cache
 }
 
@@ -121,23 +122,31 @@ func TestBALCommitmentWarmupKeysUseChangesOnly(t *testing.T) {
 	storageAddress := accounts.InternAddress(common.Address{19: 3})
 	readSlot := accounts.InternKey(common.Hash{31: 4})
 	changedSlot := accounts.InternKey(common.Hash{31: 5})
+	otherSlot := accounts.InternKey(common.Hash{31: 6})
+	slotChange := func(slot accounts.StorageKey) types.SlotChanges {
+		return types.SlotChanges{Slot: slot, Changes: []*types.StorageChange{{Value: *uint256.NewInt(2)}}}
+	}
 	bal := types.BlockAccessList{
 		{Address: readOnlyAddress.Value(), StorageReads: []common.Hash{readSlot.Value()}},
-		{Address: accountAddress.Value(), BalanceChanges: []*types.BalanceChange{{Value: *uint256.NewInt(1)}}},
-		{Address: storageAddress.Value(), StorageChanges: []types.SlotChanges{{
-			Slot: changedSlot, Changes: []*types.StorageChange{{Value: *uint256.NewInt(2)}},
-		}}},
+		{
+			Address:        accountAddress.Value(),
+			BalanceChanges: []*types.BalanceChange{{Value: *uint256.NewInt(1)}},
+			StorageChanges: []types.SlotChanges{slotChange(changedSlot), slotChange(otherSlot)},
+		},
+		{Address: storageAddress.Value(), StorageChanges: []types.SlotChanges{slotChange(changedSlot), slotChange(otherSlot)}},
 	}
 
+	storageKey := func(address accounts.Address, slot accounts.StorageKey) []byte {
+		addressValue, slotValue := address.Value(), slot.Value()
+		return commitment.KeyToHexNibbleHash(append(addressValue[:], slotValue[:]...))
+	}
 	accountValue := accountAddress.Value()
-	storageValue := storageAddress.Value()
-	slotValue := changedSlot.Value()
-	storageKey := make([]byte, len(storageValue)+len(slotValue))
-	copy(storageKey, storageValue[:])
-	copy(storageKey[len(storageValue):], slotValue[:])
 	want := [][]byte{
 		commitment.KeyToHexNibbleHash(accountValue[:]),
-		commitment.KeyToHexNibbleHash(storageKey),
+		storageKey(accountAddress, changedSlot),
+		storageKey(accountAddress, otherSlot),
+		storageKey(storageAddress, changedSlot),
+		storageKey(storageAddress, otherSlot),
 	}
 	slices.SortFunc(want, bytes.Compare)
 
@@ -256,9 +265,9 @@ func TestBALCommitmentContextUsesAvailableBranchCache(t *testing.T) {
 		{name: "cache miss", cacheAvailable: true, wantData: "database", wantStep: 9, wantCalls: 1, wantBranchCacheOpt: true, wantMisses: 1, wantFillRequests: 1, wantCallbackMisses: 1},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			var cache *commitment.BranchCache
+			var cache *branchcache.BranchCache
 			if testCase.cacheAvailable {
-				cache = commitment.NewBranchCache(100)
+				cache = branchcache.NewBranchCache(100)
 				defer cache.Close()
 				if testCase.cacheHit {
 					cache.Put(key, []byte("cached"), 7, 0)
@@ -287,7 +296,7 @@ func TestBALCommitmentContextUsesAvailableBranchCache(t *testing.T) {
 }
 
 func TestWarmBALCommitmentUsesAvailableBranchCache(t *testing.T) {
-	cache := commitment.NewBranchCache(100)
+	cache := branchcache.NewBranchCache(100)
 	defer cache.Close()
 	tx := &commitmentBranchLookupTx{
 		data:  []byte("database"),
@@ -306,7 +315,7 @@ func TestWarmBALCommitmentUsesAvailableBranchCache(t *testing.T) {
 }
 
 func TestBranchPrefetchReadsTouchedKeysThroughBranchCache(t *testing.T) {
-	cache := commitment.NewBranchCache(100)
+	cache := branchcache.NewBranchCache(100)
 	defer cache.Close()
 	tx := &commitmentBranchLookupTx{
 		data:  []byte("database"),
