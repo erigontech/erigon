@@ -142,7 +142,7 @@ type creditingEngine struct {
 	beneficiary common.Address
 }
 
-func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {

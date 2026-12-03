@@ -305,7 +305,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
 	pt.result = result
-	if !pt.be.versionMap.HasBAL {
+	if !pt.be.blockState.HasBAL {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)

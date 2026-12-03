@@ -52,10 +52,9 @@ func TestEncodeExistingEmptyRemovals_BailsOnBaseReadError(t *testing.T) {
 	reader := &failingBaseReader{err: readErr}
 	vm := NewVersionMap(nil)
 
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, reader))
+	ibs := NewWithVersionMap(NewVersionedStateReader(0, ReadSet{}, vm, reader), vm)
 	ibs.SetTxContext(1, 0)
 	ibs.SetVersion(0)
-	ibs.setVersionMap(vm)
 
 	// A storage write puts the account in the write set without carrying any
 	// balance/nonce/codeHash cell, so emptiness is decided from the base read.

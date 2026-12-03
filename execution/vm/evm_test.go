@@ -273,7 +273,7 @@ func TestSpeculativeRunStopsAtTheJumpAfterADependency(t *testing.T) {
 	vmap := state.NewVersionMap(nil)
 	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), false)
 
-	run := func(inc state.Incarnation) (*state.IntraBlockState, mdgas.MdGas) {
+	run := func(inc state.Incarnation) (*state.TransactionState, mdgas.MdGas) {
 		ibs := state.NewWithVersionMap(state.NewNoopReader(), vmap)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(1, 2)

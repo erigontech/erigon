@@ -2411,7 +2411,7 @@ type blockEndLogEngine struct {
 	calls    int
 }
 
-func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -2426,7 +2426,7 @@ func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Head
 	return nil, nil
 }
 
-func (e *blockEndLogEngine) FinalizeAndAssemble(chainConfig *libchain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *blockEndLogEngine) FinalizeAndAssemble(chainConfig *libchain.Config, header *types.Header, ibs *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, r types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
