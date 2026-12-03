@@ -565,9 +565,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		ibs.ResetLogs()
 		for txnIndex := range bundle.Transactions {
 			txn := &bundle.Transactions[txnIndex]
-			if txn.Gas == nil || *txn.Gas == 0 {
-				txn.Gas = (*hexutil.Uint64)(&api.GasCap)
-			}
 			msg, err := txn.ToMessage(api.GasCap, &blockCtx.BaseFee)
 			if err != nil {
 				return err
