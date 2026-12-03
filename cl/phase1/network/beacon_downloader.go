@@ -87,12 +87,8 @@ func (f *ForwardBeaconDownloader) SetCurrentSlotSampler(currentSlot func() uint6
 	f.currentSlot = currentSlot
 }
 
-func (f *ForwardBeaconDownloader) SetHighestSeenSampler(highestSeen func() uint64) {
-	f.highestSeenSampler = highestSeen
-}
-
-func (f *ForwardBeaconDownloader) SetEmptyRangeObserver(observer func(stall bool, highestSeen uint64)) {
-	f.emptyRangeObserver = observer
+func (f *ForwardBeaconDownloader) SetEmptyRangeObserver(highestSeen func() uint64, observer func(stall bool, highestSeen uint64)) {
+	f.highestSeenSampler, f.emptyRangeObserver = highestSeen, observer
 }
 
 func NewForwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, beaconCfg *clparams.BeaconChainConfig) *ForwardBeaconDownloader {
@@ -188,16 +184,19 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	requestCtx, cancelRequests := context.WithTimeout(ctx, forwardBeaconRequestTimeout)
 	defer cancelRequests()
 	f.restartGloasScanAtHead()
-	highestSeen, _, _ := f.progressSnapshot()
-	if f.highestSeenSampler != nil {
-		highestSeen = max(highestSeen, f.highestSeenSampler())
+	var highestSeen uint64
+	if f.emptyRangeObserver != nil {
+		highestSeen = f.highestSeenSampler()
 	}
-	var roundSawEvidence, roundSawNewer atomic.Bool
-	defer func() {
-		if (roundSawEvidence.Load() || roundSawNewer.Load()) && f.emptyRangeObserver != nil {
-			f.emptyRangeObserver(roundSawEvidence.Load() && !roundSawNewer.Load(), highestSeen)
+	var roundSawNewer atomic.Bool
+	var observeMu sync.Mutex
+	observe := func(stall bool) {
+		if f.emptyRangeObserver != nil {
+			observeMu.Lock()
+			defer observeMu.Unlock()
+			f.emptyRangeObserver(stall, highestSeen)
 		}
-	}()
+	}
 	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
 		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
@@ -492,7 +491,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					}
 					if !sawNewer(responses) && rangeReachesPastHighest && (!hadGloasPending ||
 						(len(responses) == 0 && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen)) {
-						roundSawEvidence.Store(true)
+						observe(true)
 					}
 					if len(responses) == 0 {
 						if hadGloasPending {
@@ -552,6 +551,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	} // end P2P probing block
 
 Process:
+	if roundSawNewer.Load() {
+		observe(false)
+	}
 	resp := atomicResp.Load().(peerAndBlocks)
 	processBlocks := resp.blocks
 	pid := resp.peerId
