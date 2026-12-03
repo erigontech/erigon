@@ -314,6 +314,31 @@ flag:
 - **Port and NAT** — DHT shares the torrent UDP port; the port map needs the
   same treatment as the rest.
 
+## Open: the header tags are ours, not varsig
+
+All three suite headers are varsig-shaped and none is a verified varsig
+encoding. The sigil, hash and payload-encoding fields are right; the algorithm
+and key slots are tags that only have to be distinct, which is all
+`SuiteForHeader` needs.
+
+Three separate problems sit behind that:
+
+- **No ML-DSA signature-algorithm code exists.** There is a multicodec code for
+  the ML-DSA-44 *public key*, `0x1210`, and it is still draft. We spell it in
+  both slots.
+- **A hybrid is not expressible.** A varsig header names one algorithm and one
+  key. Two of each needs either a dedicated identifier or a different
+  structure.
+- **The secp256k1 header, which predates this work, does not decode.** Its
+  third field is multicodec `0xec` (x25519-pub) and `secp256k1-pub` (`0xe7`)
+  follows it, where the v1 grammar puts the key code in that first slot. It is
+  deployed, so it is kept and pinned rather than corrected on a guess.
+
+What to do about it is a decision, not a cleanup: either adopt real codes and
+break the wire once, deliberately, or state plainly that this field is an
+Erigon suite tag and stop implying otherwise. Until then the bytes are pinned
+by tests so neither happens by accident.
+
 ## Not in scope
 
 - The ENR record signature. It is devp2p's identity scheme "v4"; changing it

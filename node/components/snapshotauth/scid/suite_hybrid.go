@@ -30,6 +30,10 @@ import (
 //
 // It is a suite like any other rather than a second envelope shape, so the
 // header, the key length and the registry carry the whole difference.
+//
+// Its header tag is ours and describes nothing: a varsig header names one
+// algorithm and one key, which cannot express two of each. It only has to be
+// distinct from the other two.
 var Hybrid = registerSuite(&Suite{
 	name:          "secp256k1+ml-dsa-44",
 	varsigHeader:  []byte{0x34, 0x01, 0xec, 0x01, 0x90, 0x24, 0x12, 0x71},

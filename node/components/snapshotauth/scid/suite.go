@@ -45,15 +45,26 @@ type Suite struct {
 
 func (s *Suite) Name() string { return s.name }
 
-// VarsigHeader is the algorithm declaration that goes inside the signed body,
-// so a suite cannot be swapped without invalidating the signature.
+// VarsigHeader is the suite tag that goes in the envelope's h field, inside
+// the signed body, so a suite cannot be swapped without invalidating the
+// signature.
+//
+// Varsig-shaped but not a verified varsig encoding: the sigil, hash and
+// payload-encoding fields are right, and the algorithm and key slots are tags
+// that only have to be distinct. Treat the bytes as opaque wire, not as a
+// description a reader can decode.
 func (s *Suite) VarsigHeader() []byte { return s.varsigHeader }
 
 func (s *Suite) PublicKeySize() int { return s.publicKeySize }
 func (s *Suite) SignatureSize() int { return s.signatureSize }
 
 // Secp256k1 is ECDSA on secp256k1 over SHA2-256 with a DAG-CBOR payload:
-// varsig v1, signatures as r || s in low-S form with no recovery byte.
+// signatures as r || s in low-S form with no recovery byte.
+//
+// These header bytes predate the suite registry and are kept as they are
+// because they are deployed. They do not decode cleanly: the slot that should
+// hold the key code holds multicodec 0xec (x25519-pub) and secp256k1-pub
+// (0xe7) follows it. See VarsigHeader.
 var Secp256k1 = registerSuite(&Suite{
 	name:          "secp256k1",
 	varsigHeader:  []byte{0x34, 0x01, 0xec, 0x01, 0xe7, 0x01, 0x12, 0x71},

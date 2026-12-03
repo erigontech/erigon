@@ -28,11 +28,11 @@ import (
 
 // MLDSA44 is ML-DSA-44 (FIPS 204) over SHA2-256 with a DAG-CBOR payload.
 //
-// The varsig header spells ml-dsa-44-pub (multicodec 0x1210) in both the
-// algorithm and key positions, because the registry has no separate signature
-// algorithm code for ML-DSA the way it has es256k for ECDSA. That code is
-// still draft, so these bytes are provisional: they are wire, and a test pins
-// them so reconciling with the registry is a deliberate break.
+// The header tag spells ml-dsa-44-pub (multicodec 0x1210) in both the
+// algorithm and key positions. There is no registered varsig signature
+// algorithm code for ML-DSA, and 0x1210 itself is still draft, so this tag is
+// ours: it only has to be distinct. A test pins the bytes so adopting a real
+// code is a deliberate break.
 var MLDSA44 = registerSuite(&Suite{
 	name:          "ml-dsa-44",
 	varsigHeader:  []byte{0x34, 0x01, 0x90, 0x24, 0x90, 0x24, 0x12, 0x71},
