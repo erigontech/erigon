@@ -95,8 +95,18 @@ Landed on `mh/invalidate-by-atomic-set`:
 - the downloader counting its own torrents rather than everything on the
   client, which is what makes the client safe to share.
 
-Not done: choosing a suite anywhere in node configuration, the tracker server,
-DHT.
+Also landed, for discovery:
+
+- `node/components/tracker`: the peer registry, the BEP 15 connection tracker,
+  the UDP transport, and a service that owns the socket and reports the port it
+  bound;
+- `--torrent.tracker.port` to serve one (0 serves none), advertised in the
+  `tr` ENR entry, with peers announcing to every tracker they discover;
+- `--torrent.dht` to join the DHT, off by default.
+
+Not done: choosing a suite anywhere in node configuration; a predicate on who
+may announce to our tracker (the hook exists, nothing sets it); DHT bootstrap
+policy beyond the library default.
 
 ## Ordering
 
