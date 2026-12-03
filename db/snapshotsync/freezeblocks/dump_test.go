@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -730,13 +731,18 @@ func TestDumpTxsRejectsOversizedBuiltinTypeWithoutCopy(t *testing.T) {
 
 func signedDumpRecords(t *testing.T, n int) [][]byte {
 	t.Helper()
+	return signedDumpRecordsWithData(t, make([]int, n))
+}
+
+func signedDumpRecordsWithData(t *testing.T, dataLens []int) [][]byte {
+	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	signer := types.LatestSigner(chain.AllProtocolChanges)
 	to := common.Address{2}
-	records := make([][]byte, n)
+	records := make([][]byte, len(dataLens))
 	for i := range records {
-		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), nil), *signer, key)
+		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), make([]byte, dataLens[i])), *signer, key)
 		require.NoError(t, signErr)
 		var buf bytes.Buffer
 		require.NoError(t, txn.MarshalBinary(&buf))
@@ -747,23 +753,28 @@ func signedDumpRecords(t *testing.T, n int) [][]byte {
 
 type forAmountObserverDB struct {
 	kv.RoDB
-	onRow func(row int) error
+	onRow    func(row int) error
+	heapCopy func(row int, v []byte)
 }
 
 func (d forAmountObserverDB) View(ctx context.Context, f func(tx kv.Tx) error) error {
-	return d.RoDB.View(ctx, func(tx kv.Tx) error { return f(forAmountObserverTx{Tx: tx, onRow: d.onRow}) })
+	return d.RoDB.View(ctx, func(tx kv.Tx) error { return f(forAmountObserverTx{Tx: tx, db: d}) })
 }
 
 type forAmountObserverTx struct {
 	kv.Tx
-	onRow func(row int) error
+	db forAmountObserverDB
 }
 
 func (t forAmountObserverTx) ForAmount(table string, prefix []byte, amount uint32, walker func(k, v []byte) error) error {
 	row := 0
 	return t.Tx.ForAmount(table, prefix, amount, func(k, v []byte) error {
-		if err := t.onRow(row); err != nil {
+		if err := t.db.onRow(row); err != nil {
 			return err
+		}
+		if t.db.heapCopy != nil {
+			v = bytes.Clone(v)
+			t.db.heapCopy(row, v)
 		}
 		row++
 		return walker(k, v)
@@ -839,4 +850,52 @@ func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
 	for i, v := range got {
 		require.Equal(t, records[i], v[1+20:], "record %d", i)
 	}
+}
+
+func TestDumpTxsFlushesGroupAtByteLimit(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	records := signedDumpRecordsWithData(t, []int{300 << 10, 300 << 10, 300 << 10})
+	var collected atomic.Int64
+	collectedAtRow := int64(-1)
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+		if row == 2 {
+			collectedAtRow = collected.Load()
+		}
+		return nil
+	}}
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if v != nil {
+			collected.Add(1)
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Positive(t, collectedAtRow, "user records collected before the cursor delivered row 3")
+	require.EqualValues(t, len(records), collected.Load())
+}
+
+func TestDumpTxsReleasesRowsOfFlushedGroups(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	records := signedDumpRecordsWithData(t, []int{200 << 10, 200 << 10, 200 << 10, 300 << 10, 300 << 10, 0})
+	var thirdRow weak.Pointer[byte]
+	reachableAtRow5 := true
+	db := forAmountObserverDB{
+		RoDB: storedDumpBlock(t, records...),
+		onRow: func(row int) error {
+			if row == 5 {
+				runtime.GC()
+				runtime.GC()
+				reachableAtRow5 = thirdRow.Value() != nil
+			}
+			return nil
+		},
+		heapCopy: func(row int, v []byte) {
+			if row == 2 {
+				thirdRow = weak.Make(&v[0])
+			}
+		},
+	}
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.False(t, reachableAtRow5, "the last row of a flushed group is still reachable after a shorter group was dispatched")
 }

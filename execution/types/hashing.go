@@ -204,7 +204,7 @@ type TxnEncodings struct {
 	batch  bool
 	buf    []byte
 	msgs   [][]byte   // the encodings not hashed yet: slices of buf, or of its older arrays if it grew
-	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
+	hashes [][32]byte // one per added encoding, a new slice per TxnEncodings; CacheHashes leaves txns pointing into it
 }
 
 // txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above

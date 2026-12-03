@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
@@ -666,6 +667,8 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 
 	doWarmup, warmupTxs, warmupSenders := blockTo-blockFrom >= 100_000 && workers > 4, &atomic.Bool{}, &atomic.Bool{}
 	from := hexutil.EncodeTs(blockFrom)
+	group := make([][]byte, 0, dumpTxsHashGroup)
+	batchHashes := keccak.SumManyLanes() > 1
 	if err := kv.BigChunks(db, kv.HeaderCanonical, from, func(tx kv.Tx, k, v []byte) (bool, error) {
 		blockNum := binary.BigEndian.Uint64(k)
 		if blockNum >= blockTo { // [from, to)
@@ -761,7 +764,6 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			})
 		}
 
-		group := make([][]byte, 0, dumpTxsHashGroup)
 		groupBytes := 0
 		next := 0
 		flush := func() {
@@ -795,7 +797,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		}
 		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
 		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
-			if len(tv) > dumpTxsMaxHashedTxn || !types.IsBuiltinTransactionEncoding(tv) {
+			if !batchHashes || len(tv) > dumpTxsMaxHashedTxn || !types.IsBuiltinTransactionEncoding(tv) {
 				dispatchUnhashed(tv)
 				return nil
 			}
