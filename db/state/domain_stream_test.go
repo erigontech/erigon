@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
-	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -190,19 +189,11 @@ func TestDomain_IteratePrefix_PrefersFilesOverDB(t *testing.T) {
 	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
 	dt.Close()
 
-	// Delete step 1 dup from DB, leaving only the stale step 0 entry (V0).
-	// This simulates the state after a partial lexicographic prune where the
-	// latest dup was removed but a stale older dup remained.
+	// Leave only the stale step 0 entry (V0) in DB.
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	require.NoError(err)
-	defer c.Close()       //nolint:gocritic
-	var step1Dup [16]byte // [^step1 (8 bytes) | V1 (8 bytes)]
-	binary.BigEndian.PutUint64(step1Dup[:8], ^uint64(1))
-	copy(step1Dup[8:], v1[:])
-	require.NoError(c.DeleteExact(key[:], step1Dup[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// debugIteratePrefixLatest should return V1 (from files),
@@ -284,19 +275,11 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
 	dt.Close()
 
-	// Delete step 1 dup from DB, leaving only the stale step 0 entry (V0).
-	// This simulates the state after a partial lexicographic prune where the
-	// latest dup was removed but a stale older dup remained.
+	// Leave only the stale step 0 entry (V0) in DB.
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	require.NoError(err)
-	defer c.Close()       //nolint:gocritic
-	var step1Dup [16]byte // [^step1 (8 bytes) | V1 (8 bytes)]
-	binary.BigEndian.PutUint64(step1Dup[:8], ^uint64(1))
-	copy(step1Dup[8:], v1[:])
-	require.NoError(c.DeleteExact(key[:], step1Dup[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
@@ -324,16 +307,7 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 }
 
 // TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues is the LargeValues
-// counterpart to TestDomainLatestIterFile_PrefersFilesOverDB.  It uses
-// CodeDomain (LargeValues: true) so that both initCursorOnDB branches and both
-// advanceInFiles DB_CURSOR branches are exercised.
-//
-// For LargeValues domains the DB key layout is:
-//
-//	key = userKey || ^step (8 bytes)
-//	value = raw value
-//
-// (as opposed to DupSort domains where key = userKey, dup = ^step || value).
+// counterpart to TestDomainLatestIterFile_PrefersFilesOverDB.
 func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -386,14 +360,10 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 	dt.Close()
 
 	// Delete step 1 entry from DB, leaving only the stale step 0 entry (V0).
-	// For LargeValues the DB key is userKey || ^step (8 bytes).
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	var step1Key [16]byte // [userKey (8 bytes) || ^step1 (8 bytes)]
-	copy(step1Key[:8], key[:])
-	binary.BigEndian.PutUint64(step1Key[8:], ^uint64(1))
-	require.NoError(tx.Delete(d.ValuesTable, step1Key[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
