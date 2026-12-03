@@ -53,8 +53,7 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
-	// Attester slashings keep a per-peer limiter: their signatures are verified under the fork-choice write lock.
-	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
+	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady))
 	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady))
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
