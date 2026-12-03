@@ -34,6 +34,9 @@ type refusal struct {
 	detail *provepb.ProveFailure
 	// gate names the settlement gate that refused, empty outside them.
 	gate string
+	// expected marks an answer of normal operation, neither logged as a
+	// warning nor counted.
+	expected bool
 }
 
 func (r *refusal) Error() string { return fmt.Sprintf("%s: %v", r.code, r.err) }
@@ -43,27 +46,26 @@ func refuse(code codes.Code, format string, args ...any) error {
 	return &refusal{code: code, err: fmt.Errorf(format, args...)}
 }
 
+// expect is refuse for an answer of normal operation.
+func expect(code codes.Code, format string, args ...any) error {
+	return &refusal{code: code, err: fmt.Errorf(format, args...), expected: true}
+}
+
+// refusalOf returns the refusal err is: INTERNAL for any error no gate
+// classified, since only a failed invariant reaches there.
+func refusalOf(err error) *refusal {
+	if r, ok := errors.AsType[*refusal](err); ok {
+		return r
+	}
+	return &refusal{code: codes.Internal, err: err}
+}
+
 // at names the gate that returned err, nil included.
 func at(gate string, err error) error {
-	if r := (*refusal)(nil); errors.As(err, &r) {
-		r.gate = gate
+	if err != nil {
+		refusalOf(err).gate = gate
 	}
 	return err
 }
 
-// gateOf returns the gate that refused with err, if one did.
-func gateOf(err error) string {
-	if r := (*refusal)(nil); errors.As(err, &r) {
-		return r.gate
-	}
-	return ""
-}
-
-// codeOf returns the status code err answers with: INTERNAL for any error
-// no gate classified, since only a failed invariant reaches there.
-func codeOf(err error) codes.Code {
-	if r := (*refusal)(nil); errors.As(err, &r) {
-		return r.code
-	}
-	return codes.Internal
-}
+func codeOf(err error) codes.Code { return refusalOf(err).code }

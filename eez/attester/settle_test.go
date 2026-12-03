@@ -234,10 +234,10 @@ func TestRefusalNamesItsGate(t *testing.T) {
 		bad := r.withBatch(t, b)
 		_, _, err := bad.settle()
 		require.Error(t, err, gate)
-		require.Equal(t, gate, gateOf(err), "%v", err)
+		require.Equal(t, gate, refusalOf(err).gate, "%v", err)
 	}
 	truncated := *r
 	truncated.input = &provepb.SettlementInput{AbiCalldata: w.PostBatch[:8]}
 	_, _, err := truncated.settle()
-	require.Equal(t, "post_batch_calldata", gateOf(err), "%v", err)
+	require.Equal(t, "post_batch_calldata", refusalOf(err).gate, "%v", err)
 }

@@ -293,7 +293,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 			return ss.begin(f, b), false
 		}
 		if f.GetResume() != nil {
-			return ss.reject(f, false, refuse(codes.Unimplemented, "Resume is not supported")), false
+			return ss.reject(f, false, expect(codes.Unimplemented, "Resume is not supported")), false
 		}
 		return ss.reject(f, false, refuse(codes.InvalidArgument, "the first frame must be Begin")), false
 	}
@@ -309,7 +309,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
 	default:
-		return ss.reject(f, true, refuse(codes.Unimplemented, "operation not supported")), false
+		return ss.reject(f, true, expect(codes.Unimplemented, "operation not supported")), false
 	}
 }
 
@@ -433,7 +433,7 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 		// UNIMPLEMENTED would ask the composer for the window again, on a
 		// new session (control-RPC SPEC §5).
-		return ss.reject(f, true, refuse(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), false
+		return ss.reject(f, true, expect(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), false
 	}
 	sig, err := ss.svc.signer.sign(hash)
 	if err != nil {
@@ -460,8 +460,9 @@ func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame 
 // reject answers f with err's code; bound refers the rejection to the
 // session and its validated cursor.
 func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provepb.ServerFrame {
-	r := &provepb.Rejected{Code: int32(codeOf(err)), Message: truncate(err.Error())}
-	if rf := (*refusal)(nil); errors.As(err, &rf) && rf.detail != nil {
+	rf := refusalOf(err)
+	r := &provepb.Rejected{Code: int32(rf.code), Message: truncate(err.Error())}
+	if rf.detail != nil {
 		if d, merr := proto.Marshal(rf.detail); merr == nil {
 			r.Details = d
 		}
@@ -472,25 +473,23 @@ func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provep
 		out.SessionId, out.Epoch = ss.id, epoch
 		r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
 	}
-	code := codes.Code(r.Code)
-	rejections(code).Inc()
-	ss.svc.logger.Warn("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "request", f.GetRequestId(), "phase", phase(f), "gate", gateOf(err), "code", code, "err", err)
+	warn := ss.svc.logger.Warn
+	if rf.expected {
+		warn = ss.svc.logger.Debug
+	} else {
+		rejections(rf.code).Inc()
+	}
+	warn("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
 	return out
 }
 
 // phase names the operation f asks for.
 func phase(f *provepb.ClientFrame) string {
-	switch f.GetKind().(type) {
-	case *provepb.ClientFrame_Begin:
-		return "begin"
-	case *provepb.ClientFrame_Resume:
-		return "resume"
-	case *provepb.ClientFrame_Block:
-		return "block"
-	case *provepb.ClientFrame_Finalize:
-		return "finalize"
+	m := f.ProtoReflect()
+	if op := m.WhichOneof(m.Descriptor().Oneofs().ByName("kind")); op != nil {
+		return string(op.Name())
 	}
-	return "other"
+	return "none"
 }
 
 func truncate(s string) string {

@@ -25,6 +25,8 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -561,6 +563,42 @@ func TestShadow(t *testing.T) {
 	win.Batch = &b
 	_, err = client.Prove(t.Context(), win)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+}
+
+// onLog calls itself with every record.
+type onLog func(*log.Record)
+
+func (f onLog) Log(r *log.Record) error { f(r); return nil }
+
+func (onLog) Enabled(context.Context, log.Lvl) bool { return true }
+
+// TestSessionControlsAreQuiet: the Resume a composer opens its next stream
+// with, unsupported here, is neither a warning nor a counted rejection.
+func TestSessionControlsAreQuiet(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	var mu sync.Mutex
+	levels := map[string]log.Lvl{}
+	cfg.Logger = log.New()
+	cfg.Logger.SetHandler(onLog(func(r *log.Record) {
+		mu.Lock()
+		defer mu.Unlock()
+		if i := slices.Index(r.Ctx, any("phase")); i >= 0 {
+			levels[r.Ctx[i+1].(string)] = r.Lvl
+		}
+	}))
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey)
+	require.NoError(t, err)
+	defer client.Close()
+	before := rejections(codes.Unimplemented).GetValueUint64()
+	for range 2 {
+		_, err = client.Prove(t.Context(), w.proved(t))
+		require.NoError(t, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, map[string]log.Lvl{"resume": log.LvlDebug}, levels)
+	require.Equal(t, before, rejections(codes.Unimplemented).GetValueUint64())
 }
 
 // TestUnsettledParentIsNotSigned: a window every gate passes gets no proof
