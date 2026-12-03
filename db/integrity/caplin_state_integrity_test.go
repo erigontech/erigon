@@ -25,14 +25,20 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/length"
@@ -1473,6 +1479,191 @@ func TestReadCaplinWordRejectsInvalidLength(t *testing.T) {
 
 	_, _, err = readCaplinWord(d.MakeGetter(), nil, 0, "invalid-length.seg", 0)
 	require.ErrorContains(t, err, "word has an invalid length")
+}
+
+// caplinPreUpgradeFuluEpochData drives a real Electra state across the Fulu fork and
+// captures the EpochData frame the antiquary's OnEpochBoundary hook serializes at the
+// fork slot, where ProcessSlots has not yet run UpgradeToFulu.
+func caplinPreUpgradeFuluEpochData(t *testing.T) ([]byte, uint64, clparams.BeaconChainConfig) {
+	t.Helper()
+	_, preState, _ := tests.GetElectraRandom()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = preState.Slot()/cfg.SlotsPerEpoch + 1
+	cfg.GloasForkEpoch = math.MaxUint64
+
+	encodedState, err := preState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	st := state.New(&cfg)
+	require.NoError(t, st.DecodeSSZ(encodedState, int(clparams.ElectraVersion)))
+
+	var frames [][]byte
+	st.SetEvents(raw.Events{OnEpochBoundary: func(uint64) error {
+		require.Equal(t, clparams.ElectraVersion, st.Version(), "the boundary hook must run before the Fulu upgrade")
+		epochData := state_accessors.EpochDataFromBeaconState(st)
+		require.NotNil(t, epochData)
+		var buf bytes.Buffer
+		if err := epochData.Serialize(&buf); err != nil {
+			return err
+		}
+		frames = append(frames, buf.Bytes())
+		return nil
+	}})
+	forkSlot := cfg.FuluForkEpoch * cfg.SlotsPerEpoch
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(st, forkSlot))
+	require.Equal(t, clparams.FuluVersion, st.Version())
+	require.Len(t, frames, 1)
+	return frames[0], forkSlot, cfg
+}
+
+func checkCaplinStateEpochDataFrame(t *testing.T, cfg *clparams.BeaconChainConfig, slot uint64, frame []byte) error {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	// Segment file names above 1000 words carry only the rounded thousands, so the
+	// fixture has to end exactly on a multiple of 1000.
+	to := (slot/1000 + 2) * 1000
+	words := make([][]byte, to)
+	words[slot] = frame
+	writeRootSeg(t, dirs, kv.EpochData, 0, to, words)
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.EpochData}, true)
+	return CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+}
+
+func TestCheckCaplinStateAcceptsFuluBoundaryEpochData(t *testing.T) {
+	frame, forkSlot, cfg := caplinPreUpgradeFuluEpochData(t)
+	require.NoError(t, state_accessors.ValidateEpochDataWord(frame, clparams.ElectraVersion, &cfg))
+	require.Error(t, state_accessors.ValidateEpochDataWord(frame, clparams.FuluVersion, &cfg))
+
+	t.Run("pre-upgrade frame", func(t *testing.T) {
+		require.NoError(t, checkCaplinStateEpochDataFrame(t, &cfg, forkSlot, frame))
+	})
+	t.Run("configured Fulu frame", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, (&state_accessors.EpochData{
+			Version:           clparams.FuluVersion,
+			BeaconConfig:      &cfg,
+			JustificationBits: &cltypes.JustificationBits{},
+			ProposerLookahead: solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)),
+		}).Serialize(&buf))
+		require.NoError(t, checkCaplinStateEpochDataFrame(t, &cfg, forkSlot, buf.Bytes()))
+	})
+}
+
+func TestCheckCaplinStateRejectsPreUpgradeFuluEpochDataOutsideTheBoundary(t *testing.T) {
+	frame, forkSlot, cfg := caplinPreUpgradeFuluEpochData(t)
+
+	t.Run("one epoch later", func(t *testing.T) {
+		err := checkCaplinStateEpochDataFrame(t, &cfg, forkSlot+cfg.SlotsPerEpoch, frame)
+		require.ErrorContains(t, err, "epoch payload length")
+	})
+	t.Run("malformed boundary frame", func(t *testing.T) {
+		malformed := bytes.Clone(frame)
+		binary.LittleEndian.PutUint64(malformed[:8], uint64(len(malformed)))
+		err := checkCaplinStateEpochDataFrame(t, &cfg, forkSlot, malformed)
+		require.ErrorContains(t, err, "declared payload length")
+	})
+	t.Run("Fulu at genesis", func(t *testing.T) {
+		genesisCfg := cfg
+		genesisCfg.FuluForkEpoch = 0
+		err := checkCaplinStateEpochDataFrame(t, &genesisCfg, 0, frame)
+		require.ErrorContains(t, err, "epoch payload length")
+	})
+}
+
+func caplinRootCoverageWords(t *testing.T, cfg *clparams.BeaconChainConfig, to uint64, blockSlots []uint64) (slotWords, [][]byte, [][]byte) {
+	t.Helper()
+	blockWords := make(slotWords)
+	blockRoots := stateWords(int(to), length.Hash)
+	stateRoots := stateWords(int(to), length.Hash)
+	var lastRoot common.Hash
+	for slot := range to {
+		if slices.Contains(blockSlots, slot) {
+			block, _ := newCaplinIntegrityBlock(t, cfg, clparams.Phase0Version, slot, lastRoot)
+			block.Block.StateRoot[0] = byte(0x10 + slot)
+			root, err := block.SignedBeaconBlockHeader().Header.HashSSZ()
+			require.NoError(t, err)
+			lastRoot = common.Hash(root)
+			stateRoots[slot][0] = block.Block.StateRoot[0]
+			blockWords[slot] = encodeBeaconBlockSnapshot(t, block)
+		}
+		copy(blockRoots[slot], lastRoot[:])
+	}
+	return blockWords, blockRoots, stateRoots
+}
+
+func TestCheckCaplinStateChecksRootTablesBeyondTheirOverlap(t *testing.T) {
+	const to = uint64(12)
+	const overlap = uint64(8)
+	for _, tc := range []struct {
+		name         string
+		blockSlots   []uint64
+		blockTo      uint64
+		stateTo      uint64
+		corruptState bool
+		wantErr      string
+		wantLog      string
+	}{
+		{
+			name:       "block table longer",
+			blockSlots: []uint64{0, 2, 5},
+			blockTo:    to,
+			stateTo:    overlap,
+			wantErr:    "table BlockRoot ends at slot 12, expected StateRoot to end at slot 8",
+			wantLog:    "slot 10: expected block root",
+		},
+		{
+			name:         "state table longer",
+			blockSlots:   []uint64{0, 2, 5, 10},
+			blockTo:      overlap,
+			stateTo:      to,
+			corruptState: true,
+			wantErr:      "table BlockRoot ends at slot 8, expected StateRoot to end at slot 12",
+			wantLog:      "slot 10: expected state root",
+		},
+		{
+			name:         "block table missing",
+			blockSlots:   []uint64{0, 2, 5, 10},
+			stateTo:      to,
+			corruptState: true,
+			wantErr:      "table BlockRoot is missing; expected it to end at slot 12",
+			wantLog:      "slot 10: expected state root",
+		},
+		{
+			name:       "state table missing",
+			blockSlots: []uint64{0, 2, 5},
+			blockTo:    to,
+			wantErr:    "table StateRoot is missing; expected it to end at slot 12",
+			wantLog:    "slot 10: expected block root",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			dirs := datadir.New(t.TempDir())
+			blockWords, blockRoots, stateRoots := caplinRootCoverageWords(t, &cfg, to, tc.blockSlots)
+			corrupted := blockRoots
+			if tc.corruptState {
+				corrupted = stateRoots
+			}
+			corrupted[10][0] ^= 0xff
+			if tc.blockTo > 0 {
+				writeRootSeg(t, dirs, kv.BlockRoot, 0, tc.blockTo, blockRoots[:tc.blockTo])
+			}
+			if tc.stateTo > 0 {
+				writeRootSeg(t, dirs, kv.StateRoot, 0, tc.stateTo, stateRoots[:tc.stateTo])
+			}
+			writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, to, blockWords.at)
+			stateSnapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.StateRoot}, true)
+			beaconSnapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+			logger, logs := caplinTestLogger()
+			err := CheckCaplinStateWithBlocks(t.Context(), stateSnapshots, beaconSnapshots, &cfg, nil, nil, false, logger)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Contains(t, logs.String(), tc.wantLog)
+		})
+	}
 }
 
 func TestCheckCaplinStateCarriesLatePredecessorAcrossMissedSegment(t *testing.T) {

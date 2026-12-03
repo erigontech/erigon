@@ -170,15 +170,19 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 		}
 	}
 	if beaconSnapshots != nil {
-		blockVisible := view.VisibleSegments(kv.BlockRoot)
-		stateVisible := view.VisibleSegments(kv.StateRoot)
-		blockFrom, blockTo, blockOK := caplinVisibleRange(blockVisible)
-		stateFrom, stateTo, stateOK := caplinVisibleRange(stateVisible)
-		if blockOK && stateOK {
-			sharedFrom := max(blockFrom, stateFrom)
-			sharedTo := min(blockTo, stateTo)
-			if sharedFrom < sharedTo {
-				if err := checkCaplinStateRootsAgainstBlocks(ctx, view, beaconSnapshots, beaconCfg, genesisBlockRoot, genesisStateRoot, unusableSegments, sharedFrom, sharedTo, failFast, logger, report, &firstErr); err != nil {
+		blockFrom, blockTo, blockOK := caplinVisibleRange(view.VisibleSegments(kv.BlockRoot))
+		stateFrom, stateTo, stateOK := caplinVisibleRange(view.VisibleSegments(kv.StateRoot))
+		if blockOK || stateOK {
+			// Each cursor skips slots its own table does not cover, so the walk spans the
+			// union of both ranges and every available root word is compared.
+			from, to := blockFrom, blockTo
+			if !blockOK {
+				from, to = stateFrom, stateTo
+			} else if stateOK {
+				from, to = min(blockFrom, stateFrom), max(blockTo, stateTo)
+			}
+			if from < to {
+				if err := checkCaplinStateRootsAgainstBlocks(ctx, view, beaconSnapshots, beaconCfg, genesisBlockRoot, genesisStateRoot, unusableSegments, from, to, failFast, logger, report, &firstErr); err != nil {
 					return err
 				}
 			}
@@ -214,7 +218,11 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		return nil
 	case snaptype.EpochData.Enum():
 		version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
-		if err := state_accessors.ValidateEpochDataWord(word, version, cfg); err != nil {
+		err := state_accessors.ValidateEpochDataWord(word, version, cfg)
+		if err != nil && caplinPreUpgradeEpochBoundary(cfg, slot) {
+			err = state_accessors.ValidateEpochDataWord(word, clparams.ElectraVersion, cfg)
+		}
+		if err != nil {
 			return fmt.Errorf("state table %s slot %d: %w", table.String(), slot, err)
 		}
 		return nil
@@ -224,6 +232,13 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		}
 		return nil
 	}
+}
+
+// caplinPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot.
+// ProcessSlots runs SetSlot, and with it the antiquary's epoch-boundary hook, before
+// UpgradeToFulu, so the hook serializes the pre-Fulu frame at this slot.
+func caplinPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
+	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
 }
 
 type caplinStateRootSegmentResult struct {
@@ -287,14 +302,14 @@ func (c *caplinStateWordCursor) Read(slot uint64, source *snapshotsync.DirtySegm
 	return word, nil
 }
 
-func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshotsync.CaplinStateView, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, unusableSegments map[*snapshotsync.DirtySegment]bool, sharedFrom, sharedTo uint64, failFast bool, logger log.Logger, report func(error) error, firstErr *error) error {
+func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshotsync.CaplinStateView, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, unusableSegments map[*snapshotsync.DirtySegment]bool, rootFrom, rootTo uint64, failFast bool, logger log.Logger, report func(error) error, firstErr *error) error {
 	beaconView := beaconSnapshots.View()
 	defer beaconView.Close()
 	allBeaconSegments := beaconView.BeaconBlocks()
 	start := len(allBeaconSegments)
 	end := start
 	for i, segment := range allBeaconSegments {
-		if segment.To() > sharedFrom && segment.From() < sharedTo {
+		if segment.To() > rootFrom && segment.From() < rootTo {
 			start, end = i, i+1
 			break
 		}
@@ -302,10 +317,10 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 	if start == len(allBeaconSegments) {
 		return nil
 	}
-	if start > 0 && allBeaconSegments[start-1].To() == sharedFrom {
+	if start > 0 && allBeaconSegments[start-1].To() == rootFrom {
 		start--
 	}
-	for end < len(allBeaconSegments) && allBeaconSegments[end].From() < sharedTo {
+	for end < len(allBeaconSegments) && allBeaconSegments[end].From() < rootTo {
 		end++
 	}
 	beaconSegments := allBeaconSegments[start:end]
@@ -318,7 +333,7 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 	for i := range beaconSegments {
 		segment := beaconSegments[i]
 		g.Go(func() error {
-			results[i] = checkCaplinStateRootBeaconSegment(gctx, segment, i == 0, beaconCfg, genesisStateRoot, blockSegments, stateSegments, unusableSegments, sharedFrom, sharedTo, failFast)
+			results[i] = checkCaplinStateRootBeaconSegment(gctx, segment, i == 0, beaconCfg, genesisStateRoot, blockSegments, stateSegments, unusableSegments, rootFrom, rootTo, failFast)
 			if results[i].failure != nil && (failFast || errors.Is(results[i].failure, context.Canceled) || errors.Is(results[i].failure, context.DeadlineExceeded)) {
 				return results[i].failure
 			}
@@ -421,7 +436,7 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 			checkedTo = max(checkedTo, result.checkedTo)
 		}
 		missedStateRoots += result.missedStateRoots
-		compareSegment := result.segment.To() > sharedFrom && result.segment.From() < sharedTo
+		compareSegment := result.segment.To() > rootFrom && result.segment.From() < rootTo
 		// expected is the root the leading missed slots must repeat and the first block must name as
 		// its parent. Without an authenticated predecessor from an earlier segment, a boundary word
 		// from state coverage joins the walk only when the worker proved the join.
@@ -502,7 +517,7 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 	return nil
 }
 
-func checkCaplinStateRootBeaconSegment(ctx context.Context, segment *snapshotsync.VisibleSegment, isFirst bool, beaconCfg *clparams.BeaconChainConfig, genesisStateRoot *common.Hash, blockSegments, stateSegments snapshotsync.VisibleSegments, unusableSegments map[*snapshotsync.DirtySegment]bool, sharedFrom, sharedTo uint64, failFast bool) (result caplinStateRootSegmentResult) {
+func checkCaplinStateRootBeaconSegment(ctx context.Context, segment *snapshotsync.VisibleSegment, isFirst bool, beaconCfg *clparams.BeaconChainConfig, genesisStateRoot *common.Hash, blockSegments, stateSegments snapshotsync.VisibleSegments, unusableSegments map[*snapshotsync.DirtySegment]bool, rootFrom, rootTo uint64, failFast bool) (result caplinStateRootSegmentResult) {
 	fileName := segment.Src().FileName()
 	result = caplinStateRootSegmentResult{segment: segment, failedRootFiles: make(map[string]bool)}
 	decoder, err := zstd.NewReader(nil)
@@ -526,7 +541,7 @@ func checkCaplinStateRootBeaconSegment(ctx context.Context, segment *snapshotsyn
 		return nil
 	}
 	readRoot := func(cursor *caplinStateWordCursor, slot uint64) (*snapshotsync.DirtySegment, []byte, error) {
-		if slot < sharedFrom || slot >= sharedTo {
+		if slot < rootFrom || slot >= rootTo {
 			return nil, nil, nil
 		}
 		source := cursor.Source(slot)
@@ -536,8 +551,8 @@ func checkCaplinStateRootBeaconSegment(ctx context.Context, segment *snapshotsyn
 		word, err := cursor.Read(slot, source)
 		return source, word, err
 	}
-	// onWord runs for every beacon word of the segment up to sharedTo, so headers before sharedFrom
-	// authenticate the predecessor of the first compared slot. Only state words inside the shared
+	// onWord runs for every beacon word of the segment up to rootTo, so headers before rootFrom
+	// authenticate the predecessor of the first compared slot. Only state words inside the walked
 	// range are compared; header tracking never depends on them.
 	onWord := func(slot uint64, word []byte) error {
 		blockSource, blockWord, blockErr := readRoot(&blockCursor, slot)
@@ -556,7 +571,7 @@ func checkCaplinStateRootBeaconSegment(ctx context.Context, segment *snapshotsyn
 			}
 			stateUsable = false
 		}
-		covered := slot >= sharedFrom && slot < sharedTo
+		covered := slot >= rootFrom && slot < rootTo
 		if blockUsable || stateUsable {
 			if result.checkedTo == 0 {
 				result.checkedFrom = slot
@@ -638,8 +653,8 @@ func checkCaplinStateRootBeaconSegment(ctx context.Context, segment *snapshotsyn
 		result.leadingMissedRuns = append(result.leadingMissedRuns, caplinLeadingMissedRun{from: slot, to: slot + 1, root: blockWordHash, file: blockSource.FileName()})
 		return nil
 	}
-	from, to := segment.From(), min(segment.To(), sharedTo)
-	if isFirst && from > sharedFrom {
+	from, to := segment.From(), min(segment.To(), rootTo)
+	if isFirst && from > rootFrom {
 		boundarySource, boundaryWord, boundaryErr := readRoot(&blockCursor, from-1)
 		if boundaryErr != nil {
 			if reportErr := recordRootFailure(boundarySource, boundaryErr); reportErr != nil {
