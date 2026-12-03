@@ -18,17 +18,21 @@ package integrity
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
-	"sort"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
@@ -36,36 +40,524 @@ import (
 // root per slot: process_slot writes block_roots/state_roots every slot, so an empty
 // word is always a reconstruction gap, never valid state. A blank segment shadows the
 // DB (snapshots take read precedence) and breaks historical-state reads for its range.
-var caplinDenseRootTables = []string{"BlockRoot", "StateRoot"}
+var caplinDenseRootTables = []snaptype.Enum{snaptype.BlockRoot.Enum(), snaptype.StateRoot.Enum()}
+
+func CheckCaplinState(ctx context.Context, snapshots *snapshotsync.CaplinStateSnapshots, beaconCfg *clparams.BeaconChainConfig, failFast bool, logger log.Logger) error {
+	return CheckCaplinStateWithBlocks(ctx, snapshots, nil, beaconCfg, nil, nil, failFast, logger)
+}
+
+func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.CaplinStateSnapshots, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, failFast bool, logger log.Logger) error {
+	if snapshots == nil {
+		return fmt.Errorf("state snapshot integrity: caplin state snapshots are unavailable")
+	}
+	if beaconCfg == nil {
+		return fmt.Errorf("state snapshot integrity: beacon chain config is missing")
+	}
+
+	view := snapshots.View()
+	defer view.Close()
+
+	var firstErr error
+	report := caplinIntegrityReporter("CaplinState", logger, failFast, &firstErr)
+
+	var commonEnd uint64
+	var commonTable string
+	tableEnds := make(map[string]uint64)
+	unusableSegments := make(map[*snapshotsync.DirtySegment]bool)
+	for _, table := range snapshots.Types() {
+		name := table.Name()
+		if err := checkCaplinSnapshotFiles(snapshots, snapshots.Dir(), table.Enum(), name, report); err != nil {
+			return err
+		}
+		if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), table.Enum(), name, 0, report); err != nil {
+			return err
+		}
+		visible := view.VisibleSegments(name)
+		for _, visibleErr := range checkCaplinSnapshotsVisible(snapshots, visible, table.Enum(), name) {
+			if reportErr := report(visibleErr); reportErr != nil {
+				return reportErr
+			}
+		}
+		if err := checkCaplinHiddenSegments(ctx, snapshots, visible, name, "CaplinState", table.Enum(), failFast, report); err != nil {
+			return err
+		}
+		if len(visible) == 0 {
+			continue
+		}
+		if from := visible[0].From(); from != 0 {
+			err := fmt.Errorf("CaplinState: table %s starts at slot %d, expected slot 0", name, from)
+			if reportErr := report(err); reportErr != nil {
+				return reportErr
+			}
+		}
+		wordLength, dense := snapshotsync.CaplinStateWordRule(name, beaconCfg.SyncCommitteeSize)
+		for _, segment := range visible {
+			from, _ := segment.Src().GetRange()
+			fileName := segment.Src().FileName()
+			wordCheck := func(ordinal uint64, word []byte) error {
+				if name == kv.PtcWindowEpochTable {
+					return checkPtcWindowEpochWord(beaconCfg, fileName, from+ordinal, word)
+				}
+				return checkCaplinStateWord(table.Enum(), from+ordinal, word, wordLength, dense)
+			}
+			if err := checkCaplinSnapshotSegmentTo(ctx, name, segment.Src(), wordCheck, segment.Src().To(), failFast); err != nil {
+				unusableSegments[segment.Src()] = true
+				if reportErr := report(fmt.Errorf("CaplinState: %s: %w", fileName, err)); reportErr != nil {
+					return reportErr
+				}
+			}
+		}
+		_, to, _ := caplinVisibleRange(visible)
+		tableEnds[name] = to
+		if commonTable == "" {
+			commonEnd = to
+			commonTable = name
+		}
+	}
+	if commonTable != "" {
+		for _, table := range snapshots.Types() {
+			name := table.Name()
+			to, ok := tableEnds[name]
+			if name == kv.PtcWindowEpochTable && commonEnd <= snapshots.GloasForkSlot() {
+				continue
+			}
+			var err error
+			switch {
+			case !ok && name == kv.PtcWindowEpochTable:
+				err = fmt.Errorf("CaplinState: table %s is missing; expected it to end at slot %d after Gloas slot %d", name, commonEnd, snapshots.GloasForkSlot())
+			case !ok:
+				err = fmt.Errorf("CaplinState: table %s is missing; expected it to end at slot %d", name, commonEnd)
+			case to != commonEnd:
+				err = fmt.Errorf("CaplinState: table %s ends at slot %d, expected %s to end at slot %d", name, to, commonTable, commonEnd)
+			}
+			if reportErr := report(err); reportErr != nil {
+				return reportErr
+			}
+		}
+	}
+	if beaconSnapshots != nil {
+		blockVisible := view.VisibleSegments(kv.BlockRoot)
+		stateVisible := view.VisibleSegments(kv.StateRoot)
+		blockFrom, blockTo, blockOK := caplinVisibleRange(blockVisible)
+		stateFrom, stateTo, stateOK := caplinVisibleRange(stateVisible)
+		if blockOK && stateOK {
+			sharedFrom := max(blockFrom, stateFrom)
+			sharedTo := min(blockTo, stateTo)
+			if sharedFrom < sharedTo {
+				if err := checkCaplinStateRootsAgainstBlocks(ctx, view, beaconSnapshots, beaconCfg, genesisBlockRoot, genesisStateRoot, unusableSegments, sharedFrom, sharedTo, failFast, logger, report, &firstErr); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return firstErr
+}
+
+type caplinStateRootSegmentResult struct {
+	segment           *snapshotsync.VisibleSegment
+	block             caplinBlockSegmentResult
+	rootFailures      []caplinStateRootFailure
+	failedRootFiles   map[string]bool
+	checkedFrom       uint64
+	checkedTo         uint64
+	missedStateRoots  uint64
+	leadingMissedRuns []caplinLeadingMissedRun
+}
+
+type caplinLeadingMissedRun struct {
+	from, to uint64
+	root     common.Hash
+	file     string
+}
+
+type caplinStateRootFailure struct {
+	source *snapshotsync.DirtySegment
+	err    error
+}
+
+type caplinStateWordCursor struct {
+	segments snapshotsync.VisibleSegments
+	index    int
+	getter   *seg.Getter
+	word     []byte
+}
+
+func (c *caplinStateWordCursor) Source(slot uint64) *snapshotsync.DirtySegment {
+	for c.index < len(c.segments) && slot >= c.segments[c.index].To() {
+		c.index++
+		c.getter = nil
+	}
+	if c.index >= len(c.segments) || slot < c.segments[c.index].From() {
+		return nil
+	}
+	return c.segments[c.index].Src()
+}
+
+func (c *caplinStateWordCursor) Read(slot uint64, source *snapshotsync.DirtySegment) (word []byte, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("state snapshot %s slot %d: read word: %v", source.FileName(), slot, recovered)
+		}
+	}()
+	if c.getter == nil {
+		index := source.Index()
+		if index == nil {
+			return nil, fmt.Errorf("state snapshot %s slot %d: index is missing", source.FileName(), slot)
+		}
+		c.getter = source.MakeGetter()
+		c.getter.Reset(index.OrdinalLookup(slot - source.From()))
+	}
+	if !c.getter.HasNext() {
+		return nil, fmt.Errorf("state snapshot %s slot %d: word is missing", source.FileName(), slot)
+	}
+	word, next := c.getter.Next(c.word[:0])
+	if next > uint64(c.getter.DataLen()) {
+		return nil, fmt.Errorf("state snapshot %s slot %d: word ends at offset %d beyond data size %d", source.FileName(), slot, next, c.getter.DataLen())
+	}
+	c.word = word
+	return word, nil
+}
+
+func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshotsync.CaplinStateView, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, unusableSegments map[*snapshotsync.DirtySegment]bool, sharedFrom, sharedTo uint64, failFast bool, logger log.Logger, report func(error) error, firstErr *error) error {
+	beaconView := beaconSnapshots.View()
+	defer beaconView.Close()
+	allBeaconSegments := beaconView.BeaconBlocks()
+	start := len(allBeaconSegments)
+	end := start
+	for i, segment := range allBeaconSegments {
+		if segment.To() > sharedFrom && segment.From() < sharedTo {
+			start, end = i, i+1
+			break
+		}
+	}
+	if start == len(allBeaconSegments) {
+		return nil
+	}
+	if start > 0 && allBeaconSegments[start-1].To() == sharedFrom {
+		start--
+	}
+	for end < len(allBeaconSegments) && allBeaconSegments[end].From() < sharedTo {
+		end++
+	}
+	beaconSegments := allBeaconSegments[start:end]
+	blockSegments := stateView.VisibleSegments(kv.BlockRoot)
+	stateSegments := stateView.VisibleSegments(kv.StateRoot)
+
+	results := make([]caplinStateRootSegmentResult, len(beaconSegments))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(caplinWorkerLimit(ctx))
+	for i := range beaconSegments {
+		segment := beaconSegments[i]
+		g.Go(func() error {
+			result := caplinStateRootSegmentResult{segment: segment, failedRootFiles: make(map[string]bool)}
+			blockCursor := caplinStateWordCursor{segments: blockSegments}
+			stateCursor := caplinStateWordCursor{segments: stateSegments}
+			recordRootFailure := func(source *snapshotsync.DirtySegment, err error) error {
+				if result.failedRootFiles[source.FileName()] {
+					return nil
+				}
+				result.failedRootFiles[source.FileName()] = true
+				result.rootFailures = append(result.rootFailures, caplinStateRootFailure{source: source, err: err})
+				if failFast {
+					return err
+				}
+				return nil
+			}
+			readRoot := func(cursor *caplinStateWordCursor, slot uint64) (*snapshotsync.DirtySegment, []byte, error) {
+				source := cursor.Source(slot)
+				if source == nil || unusableSegments[source] || result.failedRootFiles[source.FileName()] {
+					return nil, nil, nil
+				}
+				word, err := cursor.Read(slot, source)
+				return source, word, err
+			}
+			checkRoot := func(source *snapshotsync.DirtySegment, slot uint64, kind string, want, got common.Hash) error {
+				if want == got {
+					return nil
+				}
+				return fmt.Errorf("CaplinState: %s slot %d: expected %s %s, got %s", source.FileName(), slot, kind, want.Hex(), got.Hex())
+			}
+			onWord := func(slot uint64, header *cltypes.SignedBeaconBlockHeader, blockRoot common.Hash, predecessor caplinPredecessor) error {
+				if slot < sharedFrom || slot >= sharedTo {
+					return nil
+				}
+				blockSource, blockWord, blockErr := readRoot(&blockCursor, slot)
+				stateSource, stateWord, stateErr := readRoot(&stateCursor, slot)
+				blockUsable := blockSource != nil
+				stateUsable := stateSource != nil
+				if blockErr != nil {
+					if reportErr := recordRootFailure(blockSource, blockErr); reportErr != nil {
+						return reportErr
+					}
+					blockUsable = false
+				}
+				if stateErr != nil {
+					if reportErr := recordRootFailure(stateSource, stateErr); reportErr != nil {
+						return reportErr
+					}
+					stateUsable = false
+				}
+				if !blockUsable && !stateUsable {
+					return nil
+				}
+				if result.checkedTo == 0 {
+					result.checkedFrom = slot
+				}
+				result.checkedTo = slot + 1
+				blockWordHash := common.BytesToHash(blockWord)
+				stateWordHash := common.BytesToHash(stateWord)
+				if header != nil {
+					if blockUsable && blockWordHash != blockRoot {
+						err := checkRoot(blockSource, slot, "block root", blockRoot, blockWordHash)
+						if reportErr := recordRootFailure(blockSource, err); reportErr != nil {
+							return reportErr
+						}
+					}
+					if stateUsable && stateWordHash != header.Header.Root {
+						err := checkRoot(stateSource, slot, "state root", header.Header.Root, stateWordHash)
+						if reportErr := recordRootFailure(stateSource, err); reportErr != nil {
+							return reportErr
+						}
+					}
+					return nil
+				}
+				if stateUsable {
+					result.missedStateRoots++
+					if slot == 0 && genesisStateRoot != nil && stateWordHash != *genesisStateRoot {
+						err := checkRoot(stateSource, slot, "state root", *genesisStateRoot, stateWordHash)
+						if reportErr := recordRootFailure(stateSource, err); reportErr != nil {
+							return reportErr
+						}
+					}
+				}
+				if blockUsable && predecessor.state == caplinChainKnown {
+					if blockWordHash != predecessor.root {
+						err := checkRoot(blockSource, slot, "block root", predecessor.root, blockWordHash)
+						if reportErr := recordRootFailure(blockSource, err); reportErr != nil {
+							return reportErr
+						}
+					}
+					return nil
+				}
+				if !blockUsable || predecessor.state != caplinChainStart {
+					return nil
+				}
+				if len(result.leadingMissedRuns) > 0 {
+					last := &result.leadingMissedRuns[len(result.leadingMissedRuns)-1]
+					if last.root == blockWordHash && last.to == slot && last.file == blockSource.FileName() {
+						last.to++
+						return nil
+					}
+				}
+				result.leadingMissedRuns = append(result.leadingMissedRuns, caplinLeadingMissedRun{from: slot, to: slot + 1, root: blockWordHash, file: blockSource.FileName()})
+				return nil
+			}
+			decodeTo := min(segment.To(), sharedTo)
+			blockResult, err := checkCaplinBlockSegmentOnePass(gctx, segment, beaconCfg, onWord, decodeTo, "CaplinState", failFast)
+			result.block = blockResult
+			results[i] = result
+			if err != nil && (failFast || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return err
+			}
+			return nil
+		})
+	}
+	waitErr := g.Wait()
+	reportedRootFiles := make(map[*snapshotsync.DirtySegment]struct{})
+	for i := range results {
+		if !failFast {
+			for _, rootFailure := range results[i].rootFailures {
+				if _, reported := reportedRootFiles[rootFailure.source]; reported {
+					continue
+				}
+				reportedRootFiles[rootFailure.source] = struct{}{}
+				if reportErr := report(rootFailure.err); reportErr != nil {
+					return reportErr
+				}
+			}
+		}
+		if results[i].block.failure == nil {
+			continue
+		}
+		if reportErr := report(results[i].block.failure); reportErr != nil {
+			if waitErr != nil && (errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded)) {
+				return errors.Join(reportErr, waitErr)
+			}
+			return reportErr
+		}
+	}
+	if waitErr != nil {
+		if *firstErr != nil {
+			return errors.Join(*firstErr, waitErr)
+		}
+		return waitErr
+	}
+
+	var predecessor *common.Hash
+	if len(beaconSegments) > 0 && beaconSegments[0].From() == 0 {
+		predecessor = genesisBlockRoot
+	}
+	pendingLeading := make([]*caplinStateRootSegmentResult, 0)
+	var checkedFrom, checkedTo uint64
+	var missedStateRoots uint64
+	reportedLeadingFiles := make(map[string]struct{})
+	reportLeading := func(result *caplinStateRootSegmentResult, expected common.Hash) error {
+		for _, run := range result.leadingMissedRuns {
+			if _, failed := result.failedRootFiles[run.file]; failed {
+				continue
+			}
+			if _, reported := reportedLeadingFiles[run.file]; reported {
+				continue
+			}
+			if run.root == expected {
+				continue
+			}
+			slot := fmt.Sprintf("%d", run.from)
+			if run.to-run.from > 1 {
+				slot = fmt.Sprintf("%d-%d", run.from, run.to-1)
+			}
+			reportedLeadingFiles[run.file] = struct{}{}
+			if err := report(fmt.Errorf("CaplinState: %s slot %s: expected block root %s, got %s", run.file, slot, expected.Hex(), run.root.Hex())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	reportPendingDifferentRoots := func() error {
+		var previous caplinLeadingMissedRun
+		havePrevious := false
+		for _, result := range pendingLeading {
+			for _, run := range result.leadingMissedRuns {
+				if _, failed := result.failedRootFiles[run.file]; failed {
+					havePrevious = false
+					continue
+				}
+				if havePrevious && previous.to == run.from && previous.root != run.root {
+					if _, reported := reportedLeadingFiles[run.file]; !reported {
+						reportedLeadingFiles[run.file] = struct{}{}
+						if err := report(fmt.Errorf("CaplinState: %s slot %d: consecutive missed slots have different block roots", run.file, run.from)); err != nil {
+							return err
+						}
+					}
+				}
+				previous = run
+				havePrevious = true
+			}
+		}
+		return nil
+	}
+	for i := range results {
+		result := &results[i]
+		if result.checkedTo != 0 {
+			if checkedTo == 0 {
+				checkedFrom = result.checkedFrom
+			}
+			checkedTo = max(checkedTo, result.checkedTo)
+		}
+		missedStateRoots += result.missedStateRoots
+		compareSegment := result.segment.To() > sharedFrom && result.segment.From() < sharedTo
+		if compareSegment {
+			if predecessor != nil {
+				if err := reportLeading(result, *predecessor); err != nil {
+					return err
+				}
+			} else if len(result.leadingMissedRuns) > 0 {
+				if result.block.predecessor.state == caplinChainKnown {
+					if err := reportLeading(result, result.block.firstParentRoot); err != nil {
+						return err
+					}
+				} else {
+					pendingLeading = append(pendingLeading, result)
+				}
+			}
+			if result.block.predecessor.state == caplinChainKnown && predecessor == nil && len(pendingLeading) > 0 {
+				for _, pending := range pendingLeading {
+					if err := reportLeading(pending, result.block.firstParentRoot); err != nil {
+						return err
+					}
+				}
+				pendingLeading = pendingLeading[:0]
+			}
+		}
+		if result.block.failure != nil {
+			if len(pendingLeading) > 0 {
+				if err := reportPendingDifferentRoots(); err != nil {
+					return err
+				}
+				pendingLeading = nil
+			}
+			predecessor = nil
+			continue
+		}
+		if compareSegment && result.block.predecessor.state == caplinChainKnown {
+			if result.block.firstSlot == 0 && genesisBlockRoot != nil {
+				if result.block.firstRoot != *genesisBlockRoot {
+					if err := report(fmt.Errorf("CaplinState: %s slot %d: expected block root %s, got %s", result.segment.Src().FileName(), result.block.firstSlot, genesisBlockRoot.Hex(), result.block.firstRoot.Hex())); err != nil {
+						return err
+					}
+				}
+			} else if predecessor != nil && result.block.firstParentRoot != *predecessor {
+				if err := report(fmt.Errorf("CaplinState: %s slot %d: expected parent root %s, got %s", result.segment.Src().FileName(), result.block.firstSlot, predecessor.Hex(), result.block.firstParentRoot.Hex())); err != nil {
+					return err
+				}
+			}
+		}
+		if result.block.predecessor.state == caplinChainKnown {
+			root := result.block.predecessor.root
+			predecessor = &root
+		}
+	}
+	if err := reportPendingDifferentRoots(); err != nil {
+		return err
+	}
+	if checkedTo != 0 {
+		logger.Info("[integrity] CaplinState: checked roots", "from", checkedFrom, "to", checkedTo)
+	}
+	logger.Info("[integrity] CaplinState: state roots not checked for missed slots", "slots", missedStateRoots)
+	return nil
+}
+
+func checkCaplinStateWord(table snaptype.Enum, slot uint64, word []byte, wordLength int, dense bool) error {
+	if !caplinStateWordValid(len(word), wordLength, dense) {
+		if dense {
+			return fmt.Errorf("state table %s slot %d: expected %d bytes, got %d", table.String(), slot, wordLength, len(word))
+		}
+		return fmt.Errorf("state table %s slot %d: expected empty or %d bytes, got %d", table.String(), slot, wordLength, len(word))
+	}
+	return nil
+}
+
+func caplinStateWordValid(wordLength, expectedLength int, dense bool) bool {
+	return expectedLength == 0 || wordLength == expectedLength || (!dense && wordLength == 0)
+}
 
 // CheckCaplinStateRoots verifies frozen caplin block_roots/state_roots snapshots hold a
 // 32-byte root for every slot, catching ranges frozen before they were reconstructed.
 func CheckCaplinStateRoots(ctx context.Context, dirs datadir.Dirs, failFast bool, logger log.Logger) error {
 	var firstErr error
+	report := caplinIntegrityReporter("CaplinStateRoots", logger, failFast, &firstErr)
 	for _, table := range caplinDenseRootTables {
-		files, err := dir.Glob(filepath.Join(dirs.SnapCaplin, "*-"+table+".seg"))
+		files, err := caplinSnapshotFiles(dirs.SnapCaplin, table, ".seg")
 		if err != nil {
 			return err
 		}
-		sort.Strings(files)
 		for _, path := range files {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			blank, total, firstBlankSlot, err := scanBlankRoots(ctx, path)
+			blank, total, firstBlankSlot, err := scanBlankRoots(ctx, path, table)
 			if err != nil {
-				return err
+				if reportErr := report(err); reportErr != nil {
+					return reportErr
+				}
+				continue
 			}
 			if blank == 0 {
 				continue
 			}
-			err = fmt.Errorf("caplin %s snapshot %s: %d/%d slots have a missing or invalid root (first at slot %d)", table, filepath.Base(path), blank, total, firstBlankSlot)
-			logger.Error("[integrity] CaplinStateRoots", "err", err)
-			if failFast {
-				return err
-			}
-			if firstErr == nil {
-				firstErr = err
+			err = fmt.Errorf("caplin %s snapshot %s: %d/%d slots have a missing or invalid root (first at slot %d)", table.String(), filepath.Base(path), blank, total, firstBlankSlot)
+			if reportErr := report(err); reportErr != nil {
+				return reportErr
 			}
 		}
 	}
@@ -74,7 +566,7 @@ func CheckCaplinStateRoots(ctx context.Context, dirs datadir.Dirs, failFast bool
 
 // CheckPtcWindowEpoch verifies that required epoch rows are present in snapshots.
 func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
-	files, err := dir.Glob(filepath.Join(dirs.SnapCaplin, "*-"+kv.PtcWindowEpochTable+".seg"))
+	files, err := caplinSnapshotFiles(dirs.SnapCaplin, snaptype.PtcWindowEpoch.Enum(), ".seg")
 	if err != nil {
 		return err
 	}
@@ -89,16 +581,22 @@ func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.B
 		}
 		getter := d.MakeGetter()
 		offset := uint64(0)
+		var wordBuf []byte
 		for ; getter.HasNext(); offset++ {
 			if offset%8192 == 0 && ctx.Err() != nil {
 				d.Close()
 				return ctx.Err()
 			}
-			word, _ := getter.Next(nil)
-			slot := info.From + offset
-			if slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch >= cfg.GloasForkEpoch && len(word) == 0 {
+			word, err := readCaplinWord(getter, wordBuf, filepath.Base(path), info.From+offset)
+			if err != nil {
 				d.Close()
-				return fmt.Errorf("caplin %s snapshot %s: missing row at slot %d", kv.PtcWindowEpochTable, filepath.Base(path), slot)
+				return err
+			}
+			wordBuf = word
+			slot := info.From + offset
+			if err := checkPtcWindowEpochWord(cfg, filepath.Base(path), slot, word); err != nil {
+				d.Close()
+				return err
 			}
 		}
 		if expected := info.To - info.From; offset != expected {
@@ -110,8 +608,15 @@ func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.B
 	return nil
 }
 
-func scanBlankRoots(ctx context.Context, path string) (blank, total, firstBlankSlot uint64, err error) {
-	var from uint64
+func checkPtcWindowEpochWord(cfg *clparams.BeaconChainConfig, fileName string, slot uint64, word []byte) error {
+	if slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch >= cfg.GloasForkEpoch && len(word) == 0 {
+		return fmt.Errorf("caplin %s snapshot %s: missing row at slot %d", kv.PtcWindowEpochTable, fileName, slot)
+	}
+	return nil
+}
+
+func scanBlankRoots(ctx context.Context, path string, table snaptype.Enum) (blank, total, firstBlankSlot uint64, err error) {
+	from := uint64(0)
 	if info, _, ok := snaptype.ParseFileName(filepath.Dir(path), filepath.Base(path)); ok {
 		from = info.From
 	}
@@ -121,12 +626,18 @@ func scanBlankRoots(ctx context.Context, path string) (blank, total, firstBlankS
 	}
 	defer d.Close()
 	g := d.MakeGetter()
+	wordLength, dense := snapshotsync.CaplinStateWordRule(table.String(), 0)
+	var wordBuf []byte
 	for g.HasNext() {
 		if total%8192 == 0 && ctx.Err() != nil {
 			return 0, 0, 0, ctx.Err()
 		}
-		w, _ := g.Next(nil)
-		if len(w) != length.Hash {
+		w, err := readCaplinWord(g, wordBuf, filepath.Base(path), from+total)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		wordBuf = w
+		if !caplinStateWordValid(len(w), wordLength, dense) {
 			if blank == 0 {
 				firstBlankSlot = from + total
 			}
@@ -135,4 +646,17 @@ func scanBlankRoots(ctx context.Context, path string) (blank, total, firstBlankS
 		total++
 	}
 	return blank, total, firstBlankSlot, nil
+}
+
+func readCaplinWord(getter *seg.Getter, buf []byte, fileName string, slot uint64) (word []byte, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("snapshot file %s slot %d: word read: %v", fileName, slot, recovered)
+		}
+	}()
+	word, next := getter.Next(buf[:0])
+	if next > uint64(getter.DataLen()) {
+		return nil, fmt.Errorf("snapshot file %s slot %d: word ends at offset %d beyond data size %d", fileName, slot, next, getter.DataLen())
+	}
+	return word, nil
 }

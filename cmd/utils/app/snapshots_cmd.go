@@ -1664,6 +1664,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 
 	type genesisRoots struct {
 		block *common.Hash
+		state *common.Hash
 	}
 	loadGenesisRoots := sync.OnceValues(func() (genesisRoots, error) {
 		if res.BeaconConfig == nil {
@@ -1671,12 +1672,17 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		}
 		genesisState, err := genesisdb.NewGenesisDB(res.BeaconConfig, dirs.CaplinGenesis).ReadGenesisState()
 		if err == nil {
+			stateRoot, stateRootErr := genesisState.HashSSZ()
+			if stateRootErr != nil {
+				return genesisRoots{}, fmt.Errorf("compute caplin genesis state root: %w", stateRootErr)
+			}
+			stateRootHash := common.Hash(stateRoot)
 			root, rootErr := genesisState.BlockRoot()
 			if rootErr != nil {
 				return genesisRoots{}, fmt.Errorf("compute caplin genesis block root: %w", rootErr)
 			}
 			rootHash := common.Hash(root)
-			return genesisRoots{block: &rootHash}, nil
+			return genesisRoots{block: &rootHash, state: &stateRootHash}, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return genesisRoots{}, fmt.Errorf("read caplin genesis state: %w", err)
 		}
@@ -1713,6 +1719,12 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return err
 			}
 			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, failFast, logger)
+		case integrity.CaplinState:
+			roots, err := loadGenesisRoots()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:

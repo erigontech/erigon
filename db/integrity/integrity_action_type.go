@@ -138,6 +138,8 @@ const (
 
 	CaplinBlocks Check = "CaplinBlocks"
 
+	CaplinState Check = "CaplinState"
+
 	// TorrentPieces re-hashes data files against their .torrent piece hashes. It runs as a
 	// pre-pass rather than from the check loop, because only --file-integrity-cache enables
 	// it, but it is named so --skip-check can turn it off like any other check.
@@ -163,7 +165,7 @@ var FastChecks = []Check{
 }
 
 var (
-	SlowChecks       = []Check{CaplinBlocks, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount}
+	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount}
 	DeprecatedChecks = []Check{
 		CommitmentKvDeref, // StateVerify - will overcome
 		StateProgress,

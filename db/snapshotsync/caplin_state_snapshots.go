@@ -221,6 +221,10 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 	return sn
 }
 
+func (s *CaplinStateSnapshots) GloasForkSlot() uint64 {
+	return s.snapshotTypes.GloasForkSlot
+}
+
 // SegFileNames walks dirty rather than visible segments: its caller announces freshly
 // dumped files to the seeder, and the visible set is truncated at the first gap, which a
 // partially-filled dump legitimately produces. Visible-backed, everything after a hole is
@@ -430,12 +434,30 @@ func (v *CaplinStateView) VisibleSegment(slot uint64, tbl string) (*VisibleSegme
 	return nil, false
 }
 
+func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength int, dense bool) {
+	switch table {
+	case kv.BlockRoot, kv.StateRoot:
+		return length.Hash, true
+	case kv.IntraRandaoMixes, kv.RandaoMixes:
+		return length.Hash, false
+	case kv.Eth1DataVotes:
+		return 8 + 2*length.Hash, false
+	case kv.NextSyncCommittee, kv.CurrentSyncCommittee:
+		if syncCommitteeSize == 0 {
+			return 0, false
+		}
+		return int((syncCommitteeSize + 1) * 48), false
+	default:
+		return 0, false
+	}
+}
+
 // errIncompleteStateRange signals that a mandatory-dense state table (block/state
 // roots) has a missing entry in the range being dumped, so the range must not be
 // frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
-func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
+func dumpCaplinStateWithWordRule(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
 	segName, err := caplinStateFileName(snapName, fromSlot, toSlot)
@@ -455,10 +477,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	}
 	defer sn.Close()
 
-	// block_roots/state_roots are written every slot; an empty entry means the DB
-	// range isn't fully reconstructed. Freezing it writes a blank word that then
-	// permanently shadows the DB (snapshots take read precedence), so refuse.
-	mustBeDense := snapName == kv.BlockRoot || snapName == kv.StateRoot
+	wordLength, dense := CaplinStateWordRule(snapName, 0)
 
 	// Generate .seg file, which is just the list of beacon blocks.
 	for i := fromSlot; i < toSlot; i++ {
@@ -467,7 +486,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 		if err != nil {
 			return err
 		}
-		if mustBeDense && len(dump) != length.Hash {
+		if dense && len(dump) != wordLength {
 			// An empty entry is a not-yet-reconstructed slot (retry later); a
 			// non-empty entry of the wrong length is corruption (surface it).
 			if len(dump) != 0 {
@@ -598,7 +617,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		if err := dumpCaplinState(ctx, job.name, s.snapshotTypes.KeyValueGetters[job.name], job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
+		if err := dumpCaplinStateWithWordRule(ctx, job.name, s.snapshotTypes.KeyValueGetters[job.name], job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
