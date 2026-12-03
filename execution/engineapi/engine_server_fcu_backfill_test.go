@@ -53,16 +53,15 @@ func (f *initialHeaderRecorder) FetchHeaders(context.Context, uint64, uint64, *p
 }
 
 func newMissingSegmentServer(t *testing.T, missingHash common.Hash) (*EngineServer, *engine_block_downloader.EngineBlockDownloader, *initialHeaderRecorder, *types.Header) {
-	return newForkchoiceResultServer(t, execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment, MissingHash: missingHash})
+	return newForkchoiceResultServer(t, makeParentHeader(999), execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment, MissingHash: missingHash})
 }
 
-var testHeadParent = makeParentHeader(999).Hash()
-
-func newForkchoiceResultServer(t *testing.T, result execmodule.ForkChoiceResult) (*EngineServer, *engine_block_downloader.EngineBlockDownloader, *initialHeaderRecorder, *types.Header) {
-	head := makeParentHeader(1000)
-	head.ParentHash = testHeadParent
+func newForkchoiceResultServer(t *testing.T, parent *types.Header, result execmodule.ForkChoiceResult) (*EngineServer, *engine_block_downloader.EngineBlockDownloader, *initialHeaderRecorder, *types.Header) {
+	head := makeParentHeader(parent.Time + 1)
+	head.Number.AddUint64(&parent.Number, 1)
+	head.ParentHash = parent.Hash()
 	headNumber := head.Number.Uint64()
-	headers := map[common.Hash]*types.Header{head.Hash(): head, testHeadParent: makeParentHeader(999)}
+	headers := map[common.Hash]*types.Header{head.Hash(): head, head.ParentHash: parent}
 	stub := &stubExecutionModule{
 		getHeaderFunc: func(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
 			return headers[common.Deref(hash)], nil
@@ -149,16 +148,22 @@ func TestForkchoiceKnownBadHeadWithUnknownAncestor(t *testing.T) {
 func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	t.Parallel()
 
+	posParent := makeParentHeader(999)
+	posHash := posParent.Hash()
+	powParent := makeParentHeader(999)
+	powParent.Difficulty.SetUint64(1)
 	for name, tc := range map[string]struct {
+		parent              *types.Header
 		executorHead        common.Hash
 		wantLatestValidHash *common.Hash
 	}{
-		"parent":       {executorHead: testHeadParent, wantLatestValidHash: &testHeadParent},
-		"older_head":   {executorHead: common.Hash{0x42}},
-		"unknown_head": {},
+		"parent":               {parent: posParent, executorHead: posHash, wantLatestValidHash: &posHash},
+		"proof_of_work_parent": {parent: powParent, executorHead: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
+		"older_head":           {parent: posParent, executorHead: common.Hash{0x42}},
+		"unknown_head":         {parent: posParent},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv, downloader, _, head := newForkchoiceResultServer(t, execmodule.ForkChoiceResult{
+			srv, downloader, _, head := newForkchoiceResultServer(t, tc.parent, execmodule.ForkChoiceResult{
 				Status:          execmodule.ExecutionStatusBadBlock,
 				LatestValidHash: tc.executorHead,
 				ValidationError: "invalid state root",
