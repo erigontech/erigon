@@ -2742,3 +2742,26 @@ func TestReviewStallConcurrentEmptyAfterNewer(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, []bool{false}, calls, "no stall mark is delivered after the newer reply")
 }
+
+func TestReviewStallBackgroundHTTPEmptyPastHeldTip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousClient := beaconAPIClient
+		defer func() { beaconAPIClient = previousClient }()
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+		})}
+		d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+		d.SetHighestProcessedSlot(64)
+		d.SetCurrentSlotSampler(func() uint64 { return 70 })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.gloasLookahead = makeGloasBlock(66, common.Hash{1}, common.Hash{})
+		d.gloasNextUnscanned = 67
+		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return nil, "bad-peer", errors.New("probe failed")
+		}
+		calls := []bool{}
+		d.SetEmptyRangeObserver(func() uint64 { return 66 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		d.RequestMore(t.Context())
+		require.Contains(t, calls, true, "the background HTTP fallback's empty reply marks a stall")
+	})
+}
