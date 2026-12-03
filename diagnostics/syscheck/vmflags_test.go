@@ -72,6 +72,8 @@ VmFlags: rd mr mw me ms rr
 func TestParseSmapsSkipsPseudoPaths(t *testing.T) {
 	const s = `7f1000000000-7f1000200000 rw-p 00000000 00:00 0    [heap]
 VmFlags: rd wr mr mw me ac
+7f1000100000-7f1000200000 rw-s 00000000 00:0f 77    anon_inode:[io_uring]
+VmFlags: rd wr mr mw me ms
 7f1000200000-7f1000400000 r--s 00000000 08:01 2001    /data/v1-accounts.0-2048.kv
 VmFlags: rd mr mw me ms rr
 `
@@ -256,4 +258,33 @@ func TestMappingJSONHasNoAddresses(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(b), "start")
 	require.NotContains(t, string(b), "end")
+}
+
+func TestNonRandomGroupsPrefixIsADirectory(t *testing.T) {
+	all := []Mapping{{Path: "/data/snapshots-old/a.kv"}, {Path: "/data/snapshots/a.kv"}}
+	got := nonRandomGroups(all, "/data/snapshots")
+	require.Len(t, got, 1)
+	require.Equal(t, "/data/snapshots/a.kv", got[0].Path)
+}
+
+// Nodes may keep a subdirectory of snapshots on another disk behind a symlink.
+func TestResolvePrefixFollowsSymlinkedSubdir(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	snap, fast := filepath.Join(root, "snapshots"), filepath.Join(root, "fast")
+	require.NoError(t, os.Mkdir(snap, 0o700))
+	require.NoError(t, os.Mkdir(fast, 0o700))
+	require.NoError(t, os.Symlink(fast, filepath.Join(snap, "domain")))
+
+	prefixes, err := resolvePrefix(snap)
+	require.NoError(t, err)
+	require.Len(t, nonRandomGroups([]Mapping{{Path: filepath.Join(fast, "a.kv")}}, prefixes...), 1)
+}
+
+// The torrent client maps the files it seeds without any advice.
+func TestNonRandomGroupsIgnoresPlainSecondMapping(t *testing.T) {
+	const f = "/data/snapshots/a.kv"
+	require.Empty(t, nonRandomGroups([]Mapping{{Path: f, Random: true}, {Path: f}}, ""))
+	require.Len(t, nonRandomGroups([]Mapping{{Path: f}, {Path: f}}, ""), 1, "no random mapping is left")
+	require.Len(t, nonRandomGroups([]Mapping{{Path: f, Random: true}, {Path: f, Sequential: true}}, ""), 1)
 }

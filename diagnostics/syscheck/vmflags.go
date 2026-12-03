@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -77,6 +78,9 @@ func (g PathGroup) Advices() string {
 	return b.String()
 }
 
+// smapsLock keeps parallel requests from walking the page tables at the same time.
+var smapsLock sync.Mutex
+
 // FileMappings lists this process's file-backed mappings. Linux only — madvise
 // state lives in VmFlags, which no other platform exposes; elsewhere it returns
 // nil. Reading smaps walks page tables per VMA, so call it on demand, not in a loop.
@@ -84,6 +88,8 @@ func FileMappings() ([]Mapping, error) {
 	if runtime.GOOS != "linux" {
 		return nil, nil
 	}
+	smapsLock.Lock()
+	defer smapsLock.Unlock()
 	f, err := os.Open("/proc/self/smaps")
 	if err != nil {
 		return nil, err
@@ -92,25 +98,49 @@ func FileMappings() ([]Mapping, error) {
 	return parseSmaps(f)
 }
 
-// NonRandomUnder returns the files under pathPrefix holding at least one mapping
-// that is not MADV_RANDOM, ranked by resident bytes. Empty on non-Linux.
+// NonRandomUnder returns the files under pathPrefix that lost MADV_RANDOM or have a
+// sequential mapping, ranked by resident bytes. Empty on non-Linux.
 func NonRandomUnder(pathPrefix string) ([]PathGroup, error) {
 	all, err := FileMappings()
 	if err != nil {
 		return nil, err
 	}
-	if pathPrefix, err = resolvePrefix(pathPrefix); err != nil {
+	prefixes, err := resolvePrefix(pathPrefix)
+	if err != nil {
 		return nil, err
 	}
-	return nonRandomGroups(all, pathPrefix), nil
+	return nonRandomGroups(all, prefixes...), nil
 }
 
-// resolvePrefix follows symlinks, because smaps reports the resolved path of a mapping.
-func resolvePrefix(pathPrefix string) (string, error) {
+// resolvePrefix returns the real path of pathPrefix and of every symlink directly in it,
+// because smaps reports the resolved path of a mapping.
+func resolvePrefix(pathPrefix string) ([]string, error) {
 	if pathPrefix == "" {
-		return "", nil
+		return nil, nil
 	}
-	return filepath.EvalSymlinks(pathPrefix)
+	root, err := filepath.EvalSymlinks(pathPrefix)
+	if err != nil {
+		return nil, err
+	}
+	prefixes := []string{root}
+	entries, _ := os.ReadDir(root) // a prefix may also be a file
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		if target, err := filepath.EvalSymlinks(filepath.Join(root, e.Name())); err == nil {
+			prefixes = append(prefixes, target)
+		}
+	}
+	return prefixes, nil
+}
+
+// isUnder reports whether path is one of prefixes or inside one. No prefix matches every path.
+func isUnder(path string, prefixes []string) bool {
+	return len(prefixes) == 0 || slices.ContainsFunc(prefixes, func(p string) bool {
+		rest, ok := strings.CutPrefix(path, p)
+		return ok && (p == "" || rest == "" || rest[0] == '/')
+	})
 }
 
 // LogNonRandomFileMappings logs every file-backed mapping under pathPrefix that is
@@ -118,25 +148,24 @@ func resolvePrefix(pathPrefix string) (string, error) {
 func LogNonRandomFileMappings(logger log.Logger, pathPrefix string) {
 	all, err := FileMappings()
 	if err != nil {
-		logger.Debug("[mmap] cannot read /proc/self/smaps", "err", err)
+		logger.Warn("[mmap] cannot read /proc/self/smaps", "err", err)
 		return
 	}
 	if all == nil {
 		return
 	}
-	resolved, err := resolvePrefix(pathPrefix)
+	prefixes, err := resolvePrefix(pathPrefix)
 	if err != nil {
 		logger.Warn("[mmap] cannot resolve the path prefix", "prefix", pathPrefix, "err", err)
 		return
 	}
-	pathPrefix = resolved
 	var checked int
 	for _, m := range all {
-		if pathPrefix == "" || strings.HasPrefix(m.Path, pathPrefix) {
+		if isUnder(m.Path, prefixes) {
 			checked++
 		}
 	}
-	bad := nonRandomGroups(all, pathPrefix)
+	bad := nonRandomGroups(all, prefixes...)
 	if len(bad) == 0 {
 		logger.Info("[mmap] all file mappings are MADV_RANDOM", "checked", checked, "prefix", pathPrefix)
 		return
@@ -166,12 +195,13 @@ func ServeFileMappings(w http.ResponseWriter, r *http.Request) {
 		Total:     len(mappings),
 	}
 	prefix := r.URL.Query().Get("prefix")
-	if resolved, err := resolvePrefix(prefix); err == nil {
-		prefix = resolved
+	prefixes, err := resolvePrefix(prefix)
+	if err != nil {
+		prefixes = []string{prefix}
 	}
-	resp.NonRandom = nonRandomGroups(mappings, prefix)
+	resp.NonRandom = nonRandomGroups(mappings, prefixes...)
 	if r.URL.Query().Get("all") == "true" {
-		resp.All = allGroups(mappings, prefix)
+		resp.All = allGroups(mappings, prefixes...)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
@@ -179,27 +209,28 @@ func ServeFileMappings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// nonRandomGroups returns one entry per file that has at least one mapping which
-// is not MADV_RANDOM. Every mapping of that file is included, so the random
-// sibling of a sequential view shows up next to it. Ranked by summed Rss.
-func nonRandomGroups(all []Mapping, pathPrefix string) []PathGroup {
-	return groupByPath(all, pathPrefix, func(g PathGroup) bool {
-		return slices.ContainsFunc(g.Mappings, func(m Mapping) bool { return !m.Random })
+// nonRandomGroups returns one entry per file that has a sequential mapping or no random
+// one. A plain mapping next to a random one is healthy: the torrent client maps the files
+// it seeds without any advice. Every mapping of a file is included. Ranked by summed Rss.
+func nonRandomGroups(all []Mapping, prefixes ...string) []PathGroup {
+	return groupByPath(all, prefixes, func(g PathGroup) bool {
+		return slices.ContainsFunc(g.Mappings, func(m Mapping) bool { return m.Sequential }) ||
+			!slices.ContainsFunc(g.Mappings, func(m Mapping) bool { return m.Random })
 	})
 }
 
 // allGroups is nonRandomGroups without the non-random filter.
-func allGroups(all []Mapping, pathPrefix string) []PathGroup {
-	return groupByPath(all, pathPrefix, nil)
+func allGroups(all []Mapping, prefixes ...string) []PathGroup {
+	return groupByPath(all, prefixes, nil)
 }
 
-// groupByPath collects the mappings under pathPrefix into one group per file,
+// groupByPath collects the mappings under prefixes into one group per file,
 // drops the groups keep rejects, and ranks the rest by summed Rss.
-func groupByPath(all []Mapping, pathPrefix string, keep func(PathGroup) bool) []PathGroup {
+func groupByPath(all []Mapping, prefixes []string, keep func(PathGroup) bool) []PathGroup {
 	byPath := map[string]*PathGroup{}
 	var order []string
 	for _, m := range all {
-		if pathPrefix != "" && !strings.HasPrefix(m.Path, pathPrefix) {
+		if !isUnder(m.Path, prefixes) {
 			continue
 		}
 		g, ok := byPath[m.Path]
@@ -284,7 +315,7 @@ func parseSmaps(r io.Reader) ([]Mapping, error) {
 			continue
 		}
 		cur = -1
-		if path == "" || strings.HasPrefix(path, "[") {
+		if !strings.HasPrefix(path, "/") {
 			continue
 		}
 		out = append(out, Mapping{Path: path, Start: start, End: end})
