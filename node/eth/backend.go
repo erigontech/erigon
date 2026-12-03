@@ -471,27 +471,7 @@ func New(
 				return fmt.Errorf("parsing snapshot trust roots: %w", err)
 			}
 		}
-		pin := snapshotauth.TrustRootPin(trustRoots)
-		stored, err := tx.GetOne(kv.DatabaseInfo, kvcfg.SnapTrustPin)
-		if err != nil {
-			return err
-		}
-		switch {
-		case stored == nil:
-			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
-				return err
-			}
-		case !snapshotauth.TrustRootPinMatches(stored, trustRoots):
-			return fmt.Errorf("snapshot trust root universe changed since the datadir was created (pinned to %q, configured %q); changing trust roots mid-life is prohibited — reset the datadir to rotate", stored, pin)
-		default:
-			// Matched under an earlier spelling of the same roots, so
-			// rewrite it in the current one.
-			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return pinTrustRoots(tx, trustRoots)
 	}); err != nil {
 		return nil, err
 	}
