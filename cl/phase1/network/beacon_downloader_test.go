@@ -25,6 +25,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,7 @@ func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
 		{name: "newer block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, wantCalls: []stallObservation{{false, 10}}},
 		{name: "re-entry below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []stallObservation{{true, 15}}},
 		{name: "range below highest seen", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 40, wantCalls: []stallObservation{}},
+		{name: "progress past fork choice", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 5, wantCalls: []stallObservation{{true, 5}}},
 		{name: "request error", err: errors.New("request failed"), wantCalls: []stallObservation{}},
 		{name: "no peers", err: errors.Join(errors.New("wrapped"), peers.ErrNoPeers), wantCalls: []stallObservation{}},
 	} {
@@ -112,7 +114,7 @@ func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
 				downloader.RequestMore(t.Context())
 				require.Equal(t, uint64(8), requestedStart)
 				require.Equal(t, uint64(13), requestedCount)
-				require.Equal(t, test.wantCalls, calls)
+				require.Equal(t, test.wantCalls, slices.Compact(calls))
 			})
 		})
 	}
@@ -2516,6 +2518,28 @@ func (*emptyThenBlockSentinel) RewardPeer(context.Context, *sentinelproto.Peer, 
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
+func TestStallSignalMarkedDuringRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &ForwardBeaconDownloader{
+			beaconCfg: &clparams.MainnetBeaconConfig,
+			requestBlocksByRange: func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+			},
+		}
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		d.SetHighestProcessedSlot(10)
+		start := time.Now()
+		var marks []time.Duration
+		d.SetEmptyRangeObserver(func(bool, uint64) { marks = append(marks, time.Since(start)) })
+		d.RequestMore(t.Context())
+		require.NotEmpty(t, marks)
+		require.Less(t, marks[0], time.Second, "first mark at the first empty answer, not at the end of the round")
+		for i := 1; i < len(marks); i++ {
+			require.LessOrEqual(t, marks[i]-marks[i-1], 6*time.Second)
+		}
+	})
+}
+
 func TestStallSignalPendingGloasOldReply(t *testing.T) {
 	for _, test := range []struct {
 		name          string
@@ -2588,7 +2612,8 @@ func TestStallSignalHTTPNewerBlock(t *testing.T) {
 				calls := []bool{}
 				d.SetEmptyRangeObserver(func(stall bool, _ uint64) { calls = append(calls, stall) })
 				d.RequestMore(t.Context())
-				require.Equal(t, []bool{false}, calls)
+				require.NotEmpty(t, calls)
+				require.False(t, calls[len(calls)-1], "a newer HTTP block clears the signal at the end of the round")
 			})
 		})
 	}
