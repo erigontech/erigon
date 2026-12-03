@@ -869,6 +869,8 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
+	// Logs of the pre-execution system calls are not returned and must not take a log index.
+	intraBlockState.ResetLogs()
 	intraBlockState.EndTransaction()
 	if err := recordPhase(); err != nil {
 		return nil, nil, err
