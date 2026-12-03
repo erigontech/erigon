@@ -420,12 +420,14 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if err := srv.setupLocalNode(); err != nil {
 		return err
 	}
+	// setupListening resolves port 0 to a TCP port that may be unavailable for UDP.
+	discAddr := srv.ListenAddr
 	if srv.ListenAddr != "" {
 		if err := srv.setupListening(); err != nil {
 			return err
 		}
 	}
-	if err := srv.setupDiscovery(srv.quitCtx); err != nil {
+	if err := srv.setupDiscovery(srv.quitCtx, discAddr); err != nil {
 		return err
 	}
 	srv.logger.Info("Setup P2P discovery", "v4", srv.discv4 != nil, "v5", srv.discv5 != nil)
@@ -507,7 +509,7 @@ func (srv *Server) setupLocalNode() error {
 	return nil
 }
 
-func (srv *Server) setupDiscovery(ctx context.Context) (err error) {
+func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err error) {
 	srv.discmix = enode.NewFairMix(discmixTimeout)
 
 	// Don't listen on UDP endpoint if DHT is disabled.
@@ -515,7 +517,7 @@ func (srv *Server) setupDiscovery(ctx context.Context) (err error) {
 		return nil
 	}
 
-	addr, err := net.ResolveUDPAddr("udp", srv.ListenAddr)
+	addr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
 		return err
 	}

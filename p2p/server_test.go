@@ -723,6 +723,47 @@ func syncAddPeer(srv *Server, node *enode.Node) bool {
 	}
 }
 
+// listenWithUDPTaken listens on a TCP port whose UDP counterpart is in use.
+func listenWithUDPTaken(t *testing.T) func(network, addr string) (net.Listener, error) {
+	return func(network, addr string) (net.Listener, error) {
+		for range 10 {
+			udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			listener, err := net.Listen(network, udp.LocalAddr().String()) //nolint:noctx
+			if err != nil {
+				udp.Close()
+				continue
+			}
+			t.Cleanup(func() { udp.Close() })
+			return listener, nil
+		}
+		return nil, errors.New("no port free for both TCP and UDP")
+	}
+}
+
+func TestServerAnyPortWithUDPTaken(t *testing.T) {
+	srv := &Server{
+		Config: Config{
+			PrivateKey:      newkey(),
+			MaxPeers:        1,
+			MaxPendingPeers: 1,
+			NoDial:          true,
+			DiscoveryV5:     true,
+			ListenAddr:      "127.0.0.1:0",
+			TmpDir:          t.TempDir(),
+		},
+		listenFunc: listenWithUDPTaken(t),
+	}
+	t.Cleanup(srv.Stop)
+	require.NoError(t, srv.TestStart(log.New()))
+	self := srv.Self()
+	require.Equal(t, srv.listener.Addr().(*net.TCPAddr).Port, self.TCP())
+	require.NotZero(t, self.UDP())
+	require.NotEqual(t, self.TCP(), self.UDP())
+}
+
 func TestServerStartFailureReleasesListeners(t *testing.T) {
 	for _, v5 := range []bool{false, true} {
 		incomplete := []*enode.Node{newNode(randomID(), "")}
