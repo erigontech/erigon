@@ -40,9 +40,7 @@ func TestForkchoiceInvalidBlockWithoutHash(t *testing.T) {
 	m := New(t)
 	chain, err := m.GenerateChain(1, nil)
 	require.NoError(t, err)
-	status, err := m.InsertBlocks(ctx, chain.Blocks)
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	requireBlocksInserted(t, m, chain.Blocks...)
 
 	m.posStagedSync.MockExecFunc(stages.Execution, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
 		return rules.ErrInvalidBlock
@@ -96,9 +94,7 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	validTip := proposal[len(proposal)-1]
 	badTip := withWrongGasUsed(validTip)
 	proposal[len(proposal)-1] = badTip
-	status, err := m.InsertBlocks(ctx, proposal)
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	requireBlocksInserted(t, m, proposal...)
 
 	// Interrupt the second cycle before execution can reject the tip. The first
 	// cycle has already made the whole proposal canonical on disk.
@@ -155,9 +151,7 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	child := chain.Blocks[finish]
 	// Rejecting a different child of the checkpoint must leave the pending proposal available for retry.
 	sibling := withWrongGasUsed(child)
-	status, err = m.InsertBlocks(ctx, []*types.Block{sibling})
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	requireBlocksInserted(t, m, sibling)
 	result, err := m.UpdateForkChoice(ctx, sibling.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
@@ -171,9 +165,7 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 		header := chain.TopBlock.Header()
 		header.ParentHash = badTip.Hash()
 		retryHead = chain.TopBlock.WithSeal(header)
-		status, err = m.InsertBlocks(ctx, []*types.Block{retryHead})
-		require.NoError(t, err)
-		require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+		requireBlocksInserted(t, m, retryHead)
 	}
 	result, err = m.UpdateForkChoice(ctx, retryHead.Header())
 	require.NoError(t, err)
@@ -195,4 +187,11 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus, "validate checkpoint child %d: %s", child.NumberU64(), validation.ValidationStatus)
 	require.Equal(t, child.Hash(), validation.LatestValidHash)
 	insertAndSwitchTo(t, m, []*types.Block{validTip})
+}
+
+func requireBlocksInserted(t *testing.T, m *ExecModuleTester, blocks ...*types.Block) {
+	t.Helper()
+	status, err := m.InsertBlocks(t.Context(), blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
 }

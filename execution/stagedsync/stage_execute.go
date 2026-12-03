@@ -531,7 +531,7 @@ func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s 
 
 	if v := out.verdict; v != nil {
 		if !s.CurrentSyncCycle.IsInitialCycle && errors.Is(v, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
-			return handleIncorrectRootHashError(v.Number, v.Hash, out.applyTx, cfg, s, logger, u)
+			return handleIncorrectRootHashError(v.Number, v.Hash, out.applyTx, s, logger, u)
 		}
 		if v.Hash == (common.Hash{}) {
 			return v.Err
