@@ -2617,3 +2617,39 @@ func TestStallSignalHTTPNewerBlock(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewStallEmptyAfterNewerReply(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InitializeForkSchedule()
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	block.Block.Slot = 11
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		previousInterval, previousDelay, previousClient := forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient
+		defer func() {
+			forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient = previousInterval, previousDelay, previousClient
+		}()
+		forwardBeaconRequestInterval, forwardBeaconFallbackDelay = time.Millisecond, 20*time.Millisecond
+		d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+		}
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			d.SetHighestProcessedSlot(11)
+			header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encoded)), Request: r}, nil
+		})}
+		calls := []bool{}
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		d.RequestMore(t.Context())
+		require.Equal(t, []bool{false}, calls, "the newer reply vetoes the empty reply's stall mark")
+	})
+}
