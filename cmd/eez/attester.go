@@ -54,14 +54,14 @@ var attesterFlags = []cli.Flag{
 	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to send a frame or read a reply", Value: attester.DefaultLimits.Idle},
 	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
 	&cli.IntFlag{Name: "max.streams", Usage: "Most streams open at once", Value: attester.DefaultAdmission.Streams},
-	&cli.IntFlag{Name: "max.clientstreams", Usage: "Most streams a client opens at once", Value: attester.DefaultAdmission.ClientStreams},
-	&cli.IntFlag{Name: "rate.streams", Usage: "Most streams a client opens per second", Value: attester.DefaultAdmission.StreamRate},
-	&cli.IntFlag{Name: "rate.malformed", Usage: "Most malformed requests a client sends per minute before it is banned", Value: attester.DefaultAdmission.Malformed},
-	&cli.DurationFlag{Name: "ban", Usage: "How long a client is banned", Value: attester.DefaultAdmission.Ban},
+	&cli.IntFlag{Name: "max.clientstreams", Usage: "Most streams a client with a certificate opens at once", Value: attester.DefaultAdmission.ClientStreams},
+	&cli.IntFlag{Name: "rate.streams", Usage: "Most streams a client with a certificate opens per second", Value: attester.DefaultAdmission.StreamRate},
+	&cli.IntFlag{Name: "rate.malformed", Usage: "Most malformed requests a client sends per minute before its streams end", Value: attester.DefaultAdmission.Malformed},
+	&cli.DurationFlag{Name: "ban", Usage: "How long a client with a certificate is banned after too many malformed requests", Value: attester.DefaultAdmission.Ban},
 	&utils.MetricsEnabledFlag, &utils.MetricsHTTPFlag, &utils.MetricsPortFlag,
 	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
 	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
-	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client"},
+	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client and trusts with its availability"},
 }
 
 // runAttester serves prove.v1.Prover/ProveStream for the configured rollup
@@ -109,7 +109,6 @@ func attesterEndpoint(cmd *cli.Command) attester.EndpointConfig {
 			Malformed:     cmd.Int("rate.malformed"),
 			Ban:           cmd.Duration("ban"),
 		},
-		Logger: log.Root(),
 	}
 }
 

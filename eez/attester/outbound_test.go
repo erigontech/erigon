@@ -99,7 +99,7 @@ func TestOutboundRefuses(t *testing.T) {
 				c.evidence(r)
 			}
 			_, err := r.outboundGates()
-			require.Equal(t, codes.FailedPrecondition, codeOf(err), "%v", err)
+			require.Equal(t, codes.FailedPrecondition, refusalOf(err).code, "%v", err)
 			require.ErrorContains(t, err, c.message)
 			rf := (*refusal)(nil)
 			require.ErrorAs(t, err, &rf)

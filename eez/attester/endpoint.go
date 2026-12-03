@@ -25,8 +25,8 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 )
@@ -45,17 +45,19 @@ type EndpointConfig struct {
 	// Cert and Key are the PEM files of the certificate it serves, CACert
 	// of the authorities signing its clients'. All three are required
 	// beyond loopback.
+	//
+	// Every certificate under CACert, and on loopback every local process,
+	// is trusted with the attester's availability: a client can hold its
+	// one session.
 	CACert, Cert, Key string
 	Admission         Admission
-	Logger            log.Logger
 }
 
 // Endpoint serves a Service to composers.
 type Endpoint struct {
-	addr    *net.TCPAddr
-	creds   credentials.TransportCredentials
-	clients *clients
-	logger  log.Logger
+	addr      *net.TCPAddr
+	creds     credentials.TransportCredentials
+	admission Admission
 	// stop is stopTimeout but in tests.
 	stop time.Duration
 }
@@ -77,11 +79,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	if err := cfg.Admission.validate(); err != nil {
 		return nil, fmt.Errorf("attester: %w", err)
 	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = log.Root()
-	}
-	return &Endpoint{addr: addr, creds: creds, clients: newClients(cfg.Admission, logger), logger: logger, stop: stopTimeout}, nil
+	return &Endpoint{addr: addr, creds: creds, admission: cfg.Admission, stop: stopTimeout}, nil
 }
 
 // Serve serves s until ctx ends.
@@ -94,23 +92,46 @@ func (e *Endpoint) Serve(ctx context.Context, s *Service) error {
 }
 
 func (e *Endpoint) serve(ctx context.Context, s *Service, lis net.Listener) error {
-	server := grpcutil.NewServerWithOpts(e.creds,
+	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(int(min(s.limits.Bytes, maxRequestMessage))),
 		grpc.MaxSendMsgSize(maxReply),
-		grpc.MaxConcurrentStreams(uint32(e.clients.limits.Streams)),
+		grpc.MaxConcurrentStreams(uint32(e.admission.Streams)),
 		grpc.ConnectionTimeout(handshakeTimeout),
-		grpc.ChainStreamInterceptor(e.clients.intercept),
-	)
-	provepb.RegisterProverServer(server, s)
+	}
+	if e.creds != nil {
+		opts = append(opts, grpc.Creds(e.creds))
+	}
+	server := grpc.NewServer(opts...)
+	defer server.Stop()
+	provepb.RegisterProverServer(server, &guarded{svc: s, clients: newClients(e.admission, s.logger)})
 	defer context.AfterFunc(ctx, func() {
 		// GracefulStop waits for every stream, idle ones included.
 		defer time.AfterFunc(e.stop, server.Stop).Stop()
 		server.GracefulStop()
 	})()
-	e.logger.Info("[eez] attester listening", "event", "eez.proof_signer.listening", "addr", lis.Addr(), "tls", e.creds != nil,
+	s.logger.Info("[eez] attester listening", "event", "eez.proof_signer.listening", "addr", lis.Addr(), "tls", e.creds != nil,
 		"rollup", s.profile.rollupID, "proofSystem", s.profile.proofSystem, "shadow", s.signer == nil)
 	if err := server.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		return err
 	}
 	return nil
+}
+
+// guarded is a Service under admission.
+type guarded struct {
+	provepb.UnimplementedProverServer
+	svc     *Service
+	clients *clients
+}
+
+func (g *guarded) ProveStream(stream provepb.Prover_ProveStreamServer) error {
+	id, name := identify(stream.Context())
+	ctx, a, err := g.clients.admit(stream.Context(), id, name, time.Now())
+	if err != nil {
+		rejections(status.Code(err)).Inc()
+		g.svc.logger.Debug("[eez] stream refused", "event", "eez.proof_signer.stream_refused", "client", name, "err", err)
+		return err
+	}
+	defer a.leave()
+	return g.svc.run(ctx, stream, a)
 }

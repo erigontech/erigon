@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime/debug"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -165,9 +166,22 @@ type received struct {
 }
 
 // ProveStream runs one session: Begin, Blocks, then a Finalize whose Proof
-// ends the stream.
+// ends the stream. An Endpoint adds admission.
 func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
-	ctx, cancel := context.WithCancel(stream.Context())
+	return s.run(stream.Context(), stream, nil)
+}
+
+// run is ProveStream under ctx; client is nil for a composer in the same
+// process.
+func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServer, client *admitted) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			rejections(codes.Internal).Inc()
+			s.logger.Error("[eez] attester panicked", "event", "eez.proof_signer.panicked", "client", client.name(), "panic", p, "stack", string(debug.Stack()))
+			err = status.Error(codes.Internal, "internal error")
+		}
+	}()
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	frames := make(chan received)
 	go func() {
@@ -183,7 +197,7 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			}
 		}
 	}()
-	sess := &session{svc: s, client: admittedOf(ctx)}
+	sess := &session{svc: s, client: client}
 	defer sess.release()
 	idle := time.NewTimer(s.limits.Idle)
 	defer idle.Stop()
@@ -204,12 +218,11 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			opCtx, cancelOp := context.WithTimeout(ctx, s.limits.Request)
 			reply, done := sess.handle(opCtx, r.frame)
 			cancelOp()
-			if sess.malformed && sess.client.malformed(time.Now()) {
-				s.metrics.banned.Inc()
-				s.logger.Warn("[eez] client banned for malformed requests", "event", "eez.proof_signer.client_banned", "client", sess.client.name())
-				return errBanned
+			// A ban during the operation takes its reply back.
+			if ctx.Err() != nil {
+				return ended(ctx)
 			}
-			if err := s.send(stream, reply); err != nil {
+			if err := s.send(ctx, stream, reply); err != nil {
 				return err
 			}
 			if done {
@@ -221,7 +234,7 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 
 // send bounds stream.Send, which waits for a client that does not read;
 // returning from the handler releases it.
-func (s *Service) send(stream provepb.Prover_ProveStreamServer, reply *provepb.ServerFrame) error {
+func (s *Service) send(ctx context.Context, stream provepb.Prover_ProveStreamServer, reply *provepb.ServerFrame) error {
 	sent := make(chan error, 1)
 	go func() { sent <- stream.Send(reply) }()
 	late := time.NewTimer(s.limits.Idle)
@@ -229,8 +242,8 @@ func (s *Service) send(stream provepb.Prover_ProveStreamServer, reply *provepb.S
 	select {
 	case err := <-sent:
 		return err
-	case <-stream.Context().Done():
-		return ended(stream.Context())
+	case <-ctx.Done():
+		return ended(ctx)
 	case <-late.C:
 		return status.Error(codes.DeadlineExceeded, "replies are not read")
 	}
@@ -249,10 +262,8 @@ type session struct {
 	svc *Service
 	// client is nil for a composer in the same process.
 	client *admitted
-	// malformed reports the last request was.
-	malformed bool
-	bound     bool
-	id        []byte
+	bound  bool
+	id     []byte
 	// anchor is the execution parent; prefix the blocks validated on it, in
 	// order, with the frames they came in.
 	anchorNumber        uint64
@@ -285,7 +296,6 @@ func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 
 // handle answers f, ctx being the operation's; done ends the stream.
 func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
-	ss.malformed = false
 	if !ss.bound {
 		if b := f.GetBegin(); b != nil {
 			return ss.begin(f, b), false
@@ -473,7 +483,9 @@ func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame 
 // session and its validated cursor.
 func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provepb.ServerFrame {
 	rf := refusalOf(err)
-	ss.malformed = rf.malformed
+	if rf.malformed {
+		ss.client.malformed(time.Now())
+	}
 	r := &provepb.Rejected{Code: int32(rf.code), Message: truncate(err.Error())}
 	if rf.detail != nil {
 		if d, merr := proto.Marshal(rf.detail); merr == nil {
@@ -486,13 +498,12 @@ func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provep
 		out.SessionId, out.Epoch = ss.id, epoch
 		r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
 	}
-	warn := ss.svc.logger.Warn
-	if rf.expected {
-		warn = ss.svc.logger.Debug
-	} else {
+	logf := ss.svc.logger.Debug
+	if !rf.expected {
+		logf = ss.svc.logger.Warn
 		rejections(rf.code).Inc()
 	}
-	warn("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "client", ss.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
+	logf("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "client", ss.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
 	return out
 }
 

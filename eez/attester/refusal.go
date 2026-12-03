@@ -69,10 +69,12 @@ func refusalOf(err error) *refusal {
 
 // at names the gate that returned err, nil included.
 func at(gate string, err error) error {
-	if err != nil {
-		refusalOf(err).gate = gate
+	if err == nil {
+		return nil
 	}
-	return err
+	if r, ok := errors.AsType[*refusal](err); ok {
+		r.gate = gate
+		return err
+	}
+	return &refusal{code: codes.Internal, err: err, gate: gate}
 }
-
-func codeOf(err error) codes.Code { return refusalOf(err).code }

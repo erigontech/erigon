@@ -104,7 +104,7 @@ func TestGatesAdmitRecordedBatches(t *testing.T) {
 			err := newRequest(t, loadWindow(t, name)).gates()
 			if name == "captured-devnet-window-468" {
 				require.ErrorContains(t, err, "needs the live profile")
-				require.Equal(t, codes.FailedPrecondition, codeOf(err))
+				require.Equal(t, codes.FailedPrecondition, refusalOf(err).code)
 				return
 			}
 			require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestGatesRefuse(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			err := c.request(t).gates()
 			require.Error(t, err)
-			require.Equal(t, c.code, codeOf(err), "%v", err)
+			require.Equal(t, c.code, refusalOf(err).code, "%v", err)
 			if c.message != "" {
 				require.ErrorContains(t, err, c.message)
 			}

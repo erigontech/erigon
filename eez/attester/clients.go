@@ -21,12 +21,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"math"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
@@ -39,7 +37,8 @@ import (
 // ban those wasting its resources (Rollup0 §1.3). A client is the
 // certificate it presents. One without, on loopback, shares its address with
 // every other, so that each of its streams is bounded as a client of its
-// own: no local process can use up the composer's limits or get it banned.
+// own: no local process can use up the composer's limits or get it banned,
+// but Streams bounds them all.
 type Admission struct {
 	// Streams bounds the open streams of all clients, ClientStreams those
 	// of one.
@@ -48,23 +47,24 @@ type Admission struct {
 	// up to ten seconds' worth.
 	StreamRate int
 	// Malformed is how many malformed requests a client may send per
-	// minute before it is banned for Ban and its streams end. A well-formed
+	// minute, and at once, before its streams end and, with a certificate,
+	// it is banned for Ban. A well-formed
 	// candidate that a gate refuses does not count: composers learn from
 	// those refusals which effect to drop.
 	Malformed int
 	Ban       time.Duration
 }
 
-// DefaultAdmission leaves a composer's reconnects and its prevalidation far
-// below its limits.
-var DefaultAdmission = Admission{Streams: 128, ClientStreams: 16, StreamRate: 20, Malformed: 100, Ban: 10 * time.Minute}
+// DefaultAdmission leaves a composer, which keeps one stream open, room to
+// reconnect.
+var DefaultAdmission = Admission{Streams: 128, ClientStreams: 4, StreamRate: 20, Malformed: 100, Ban: 10 * time.Minute}
 
 // streamBurst is how many seconds' worth of streams a client opens at once.
 const streamBurst = 10
 
 func (a Admission) validate() error {
 	for _, n := range []int{a.Streams, a.ClientStreams, a.StreamRate, a.Malformed} {
-		if n <= 0 || n > math.MaxInt32/streamBurst {
+		if n <= 0 || n >= 1<<27 {
 			return errors.New("every admission limit must be positive and below 2^27")
 		}
 	}
@@ -74,10 +74,12 @@ func (a Admission) validate() error {
 	return nil
 }
 
-var errBanned = status.Error(codes.PermissionDenied, "banned for malformed requests")
+var errMalformed = status.Error(codes.PermissionDenied, "too many malformed requests")
 
 type client struct {
-	name               string
+	name string
+	// certified clients outlive their streams.
+	certified          bool
 	streams, malformed *rate.Limiter
 	banned             time.Time
 	// open ends each open stream.
@@ -120,15 +122,6 @@ type admitted struct {
 	client  *client
 }
 
-type admittedKey struct{}
-
-// admittedOf returns the admission of the stream ctx belongs to, nil for a
-// composer in the same process.
-func admittedOf(ctx context.Context) *admitted {
-	a, _ := ctx.Value(admittedKey{}).(*admitted)
-	return a
-}
-
 // admit opens a stream of client id, whose context is the one returned.
 func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (context.Context, *admitted, error) {
 	c.mu.Lock()
@@ -138,6 +131,7 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 	if cl == nil {
 		cl = &client{
 			name:      name,
+			certified: id != "",
 			streams:   rate.NewLimiter(rate.Limit(c.limits.StreamRate), streamBurst*c.limits.StreamRate),
 			malformed: rate.NewLimiter(rate.Limit(float64(c.limits.Malformed)/60), c.limits.Malformed),
 			open:      map[*admitted]context.CancelCauseFunc{},
@@ -148,7 +142,7 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 	}
 	switch {
 	case now.Before(cl.banned):
-		return nil, nil, errBanned
+		return nil, nil, errMalformed
 	case c.open >= c.limits.Streams:
 		return nil, nil, status.Error(codes.ResourceExhausted, "too many streams")
 	case len(cl.open) >= c.limits.ClientStreams:
@@ -157,7 +151,7 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 		return nil, nil, status.Error(codes.ResourceExhausted, "too many streams opened")
 	}
 	a := &admitted{clients: c, client: cl}
-	ctx, end := context.WithCancelCause(context.WithValue(ctx, admittedKey{}, a))
+	ctx, end := context.WithCancelCause(ctx)
 	c.open++
 	cl.open[a] = end
 	return ctx, a, nil
@@ -171,22 +165,28 @@ func (a *admitted) leave() {
 	a.clients.open--
 }
 
-// malformed records a malformed request and reports whether it bans the
-// client, whose streams then end.
-func (a *admitted) malformed(now time.Time) bool {
+// malformed records a malformed request; past the limit the client's streams
+// end, and a certified client is banned.
+func (a *admitted) malformed(now time.Time) {
 	if a == nil {
-		return false
+		return
 	}
-	a.clients.mu.Lock()
-	defer a.clients.mu.Unlock()
-	if a.client.malformed.AllowN(now, 1) {
-		return false
+	c, cl := a.clients, a.client
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Before(cl.banned) || cl.malformed.AllowN(now, 1) {
+		return
 	}
-	a.client.banned = now.Add(a.clients.limits.Ban)
-	for _, end := range a.client.open {
-		end(errBanned)
+	for _, end := range cl.open {
+		end(errMalformed)
 	}
-	return true
+	if !cl.certified {
+		c.logger.Warn("[eez] stream ended for malformed requests", "event", "eez.proof_signer.stream_ended", "client", cl.name)
+		return
+	}
+	cl.banned = now.Add(c.limits.Ban)
+	loadMetrics().banned.Inc()
+	c.logger.Warn("[eez] client banned for malformed requests", "event", "eez.proof_signer.client_banned", "client", cl.name, "for", c.limits.Ban)
 }
 
 func (a *admitted) name() string {
@@ -210,23 +210,3 @@ func (c *clients) sweep(now time.Time) {
 		}
 	}
 }
-
-// intercept admits each stream of a server.
-func (c *clients) intercept(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	id, name := identify(stream.Context())
-	ctx, a, err := c.admit(stream.Context(), id, name, time.Now())
-	if err != nil {
-		rejections(status.Code(err)).Inc()
-		c.logger.Debug("[eez] stream refused", "event", "eez.proof_signer.stream_refused", "client", name, "err", err)
-		return err
-	}
-	defer a.leave()
-	return handler(srv, &admittedStream{ServerStream: stream, ctx: ctx})
-}
-
-type admittedStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-func (s *admittedStream) Context() context.Context { return s.ctx }

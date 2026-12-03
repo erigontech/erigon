@@ -187,7 +187,7 @@ func TestProvenance(t *testing.T) {
 					return
 				}
 				require.ErrorContains(t, err, c.want)
-				require.Equal(t, c.code, codeOf(err))
+				require.Equal(t, c.code, refusalOf(err).code)
 			})
 		})
 	}

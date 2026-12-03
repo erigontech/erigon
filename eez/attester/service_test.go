@@ -128,7 +128,7 @@ func listenOn(t *testing.T, svc *Service) string {
 // listenUnder is listenOn under admission.
 func listenUnder(t *testing.T, svc *Service, admission Admission) string {
 	t.Helper()
-	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: admission, Logger: svc.logger})
+	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: admission})
 	require.NoError(t, err)
 	lis := localListener(t)
 	done := make(chan error, 1)
@@ -306,10 +306,7 @@ func TestOneSessionAtATime(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	client := serve(t, w, DefaultLimits)
 	begin := func(s provepb.Prover_ProveStreamClient) *provepb.ServerFrame {
-		pre, root := w.anchor(t)
-		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-			RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-		}}}))
+		require.NoError(t, s.Send(w.begin(t)))
 		f, err := s.Recv()
 		require.NoError(t, err)
 		return f
@@ -338,10 +335,7 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 	limits := DefaultLimits
 	limits.Idle = time.Second
 	client := serve(t, w, limits)
-	pre, root := w.anchor(t)
-	begin := &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}}
+	begin := w.begin(t)
 	deaf, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, deaf.Send(begin))
@@ -371,10 +365,7 @@ func TestOperationDeadline(t *testing.T) {
 	ss := &session{svc: newService(t, w, DefaultLimits)}
 	late, cancel := context.WithCancel(t.Context())
 	cancel()
-	pre, root := w.anchor(t)
-	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}})
+	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	for i, b := range w.blocks {
 		f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}
@@ -385,12 +376,7 @@ func TestOperationDeadline(t *testing.T) {
 		r, _ = ss.handle(t.Context(), f)
 		require.NotNil(t, r.GetValidated())
 	}
-	terminal := w.terminal()
-	hash := terminal.Hash()
-	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 3, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
-		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: terminal.Time, ParentHash: w.oracle.L1ParentHash[:]}},
-	}}}
+	f := w.finalize(ready.SessionId, 3, w.terminal().Time)
 	r, done := ss.handle(late, f)
 	require.False(t, done)
 	require.Equal(t, int32(codes.DeadlineExceeded), r.GetRejected().GetCode())
@@ -425,10 +411,7 @@ func TestSessionLimits(t *testing.T) {
 	client := serve(t, w, limits)
 	s, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
-	pre, root := w.anchor(t)
-	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}}))
+	require.NoError(t, s.Send(w.begin(t)))
 	ready, err := s.Recv()
 	require.NoError(t, err)
 	for i := range 3 {
@@ -470,30 +453,10 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 	client := serve(t, w, DefaultLimits)
 	s, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
-	pre, root := w.anchor(t)
-	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}}))
-	ready, err := s.Recv()
-	require.NoError(t, err)
-	for i := range w.blocks {
-		require.NoError(t, s.Send(&provepb.ClientFrame{
-			SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i),
-			Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}},
-		}))
-		f, err := s.Recv()
-		require.NoError(t, err)
-		require.NotNil(t, f.GetValidated())
-	}
 	// The posting context binds another timestamp: the batch is refused
 	// before any gate.
 	terminal := w.terminal()
-	hash := terminal.Hash()
-	require.NoError(t, s.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 100, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
-		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: terminal.Time + 1, ParentHash: w.oracle.L1ParentHash[:]}},
-	}}}))
-	f, err := s.Recv()
+	f, err := w.settle(t, s, terminal.Time+1)
 	require.NoError(t, err)
 	require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
 	require.Equal(t, terminal.Number.Uint64(), f.GetRejected().GetValidatedThrough())
