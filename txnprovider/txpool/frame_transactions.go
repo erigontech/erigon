@@ -391,6 +391,18 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Address: address, MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
 		})
 	}
+	for _, signer := range reply.Signers {
+		if signer == nil || signer.Address.GetHi() == nil {
+			return frameValidationResult{}, errors.New("invalid frame signer dependency")
+		}
+		address := gointerfaces.ConvertH160toAddress(signer.Address)
+		if address == txn.Txn.(*types.FrameTransaction).SenderAddress {
+			continue
+		}
+		v.Signers = append(v.Signers, protocol.FrameSignerDependency{
+			Address: address, CodeAllowed: signer.CodeAllowed, Canonical: signer.Canonical, Paymaster: signer.Paymaster,
+		})
+	}
 	// Root storage references are derived locally from frame calldata. The RPC
 	// reply records the verifier address so code changes also trigger revalidation.
 	v.RecentRoots = protocol.FrameTransactionRecentRoots(txn.Txn.(*types.FrameTransaction))
@@ -412,7 +424,7 @@ func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.Disca
 	return txpoolcfg.Success
 }
 
-// checkFrameAdmission checks sender exclusivity and any payer reservation under
+// checkFrameAdmission checks sender exclusivity and payer and signer reservations under
 // the pool lock. Restored frames remain parked without a validation result.
 func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
 	// Simulation releases the pool lock, so sender conflicts must be checked again.
@@ -435,8 +447,11 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 }
 
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse the previous reservation, so only their net change counts against balance.
+// reuse the previous reservation, so only their net change counts against the limits.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
+	if reason := p.checkFrameSignerLimits(txn, v, previous); reason != txpoolcfg.NotSet {
+		return reason
+	}
 	reserved := p.frameReservations[v.Payer]
 	if previous != nil {
 		if old := previous.TxnSlot.frameValidation; old != nil && old.Payer == v.Payer {
@@ -519,6 +534,7 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
+	p.reserveFrameSigners(txn, v)
 	if p.frameReservations == nil {
 		p.frameReservations = make(map[common.Address]frameReservation)
 	}
@@ -536,6 +552,7 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
+	p.releaseFrameSigners(txn, v)
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))
 	if v.Paymaster {
@@ -627,7 +644,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	pendingTime := max(blockTime+p.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
 	pendingSlot := protocol.FrameValidationSlot(head.SlotNumber)
 	touched := make(map[common.Address]struct{})
-	codeChanged := make(map[common.Address]struct{})
+	changedCodeClasses := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)
 	nonceSlots := make(map[common.Hash]struct{})
 	rootSlots := make(map[common.Hash]struct{})
@@ -637,8 +654,11 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			address := gointerfaces.ConvertH160toAddress(change.Address)
 			touched[address] = struct{}{}
 			switch change.Action {
-			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE, remoteproto.Action_REMOVE:
-				codeChanged[address] = struct{}{}
+			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE:
+				_, delegated := types.ParseDelegation(change.Code)
+				changedCodeClasses[address] = len(change.Code) == 0 || delegated
+			case remoteproto.Action_REMOVE:
+				changedCodeClasses[address] = true
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
@@ -693,13 +713,21 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		// state can also affect approval or funding. Storage slots and creation
 		// nonces are checked separately below.
 		for _, dependency := range previous.Dependencies {
-			changed := codeChanged
+			_, changed := changedCodeClasses[dependency]
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
-				changed = touched
+				_, changed = touched[dependency]
 			}
-			if _, ok := changed[dependency]; ok {
+			if changed {
 				affected = true
 				break
+			}
+		}
+		if !affected {
+			for _, signer := range previous.Signers {
+				if allowed, changed := changedCodeClasses[signer.Address]; changed && allowed != signer.CodeAllowed {
+					affected = true
+					break
+				}
 			}
 		}
 		if !affected {

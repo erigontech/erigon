@@ -47,8 +47,19 @@ type FrameValidation struct {
 	Paymaster      bool
 	Deadline       uint64
 	Dependencies   []common.Address
+	Signers        []FrameSignerDependency
 	CreationNonces []FrameCreationNonce
 	RecentRoots    []RecentRootReference
+}
+
+// FrameSignerDependency records the code-check outcome and admission share of a recovered signer.
+// Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
+// occurred in the separate payment frame.
+type FrameSignerDependency struct {
+	Address     common.Address
+	CodeAllowed bool
+	Canonical   bool
+	Paymaster   bool
 }
 
 // FrameCreationNonce bounds the creator nonce that preserves validation. CREATE
@@ -77,6 +88,8 @@ type frameValidationTracer struct {
 	err          error
 	dependencies map[common.Address]struct{}
 	creations    map[common.Address]frameCreationTrace
+	inEcrecover  bool
+	recoveryHash common.Hash
 }
 
 type frameCreationTrace struct {
@@ -342,7 +355,28 @@ func (v *frameValidationTracer) afterFrame() error {
 }
 
 func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
-	v.dependencies[addr.Value()] = struct{}{}
+	if !v.inEcrecover {
+		v.dependencies[addr.Value()] = struct{}{}
+		return
+	}
+	ctx := v.evm.FrameContext
+	if addr.Value() == ctx.Transaction.SenderAddress {
+		return
+	}
+	code, err := v.evm.TransactionState().GetCode(addr)
+	if err != nil {
+		v.fail(err)
+		return
+	}
+	_, delegated := types.ParseDelegation(code)
+	dependency := FrameSignerDependency{
+		Address: addr.Value(), CodeAllowed: len(code) == 0 || delegated,
+		Canonical: v.recoveryHash == ctx.SigningHash(),
+		Paymaster: v.Paymaster && ctx.Index == v.paymentFrame,
+	}
+	if !slices.Contains(v.Signers, dependency) {
+		v.Signers = append(v.Signers, dependency)
+	}
 }
 
 func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, opErr error) {
@@ -422,6 +456,11 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 }
 
 func (v *frameValidationTracer) onEnter(depth int, typ byte, from, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
+	v.inEcrecover = precompile && to.Value() == (common.Address{19: 1})
+	if v.inEcrecover {
+		v.recoveryHash = common.Hash{}
+		copy(v.recoveryHash[:], input)
+	}
 	ctx := v.evm.FrameContext
 	if typ == byte(vm.CREATE) || typ == byte(vm.CREATE2) {
 		if ctx.Index != v.deploymentFrame || to.Value() != ctx.Transaction.SenderAddress {

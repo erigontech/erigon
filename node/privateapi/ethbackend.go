@@ -66,7 +66,7 @@ import (
 // 4.2.0 - add BlockBody function
 // 5.0.0 - replace AAValidation with FrameValidation
 // 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 0, Patch: 1}
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 1, Patch: 0}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.
@@ -629,10 +629,18 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 			Address: gointerfaces.ConvertAddressToH160(dependency.Address), MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
 		}
 	}
+	signers := make([]*remoteproto.FrameSignerDependency, len(result.Signers))
+	for i, signer := range result.Signers {
+		signers[i] = &remoteproto.FrameSignerDependency{
+			Address: gointerfaces.ConvertAddressToH160(signer.Address), CodeAllowed: signer.CodeAllowed,
+			Canonical: signer.Canonical, Paymaster: signer.Paymaster,
+		}
+	}
 	return &remoteproto.FrameValidationReply{
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
 		Paymaster: result.Paymaster, Deadline: result.Deadline, Dependencies: dependencies, CreationNonces: creationNonces,
+		Signers: signers,
 	}, nil
 }
 

@@ -311,6 +311,7 @@ message FrameValidationReply {
   repeated FrameCreationNonce creation_nonces = 8;
   // Only meaningful when valid is false; unspecified reasons are generic rejections.
   RejectionReason rejection_reason = 9;
+  repeated FrameSignerDependency signers = 10;
 }
 
 message BlockForTxNumRequest {
@@ -347,4 +348,11 @@ message FrameCreationNonce {
   types.H160 address = 1;
   uint64 min_nonce = 2;
   uint64 max_nonce = 3;
+}
+
+message FrameSignerDependency {
+  types.H160 address = 1;
+  bool code_allowed = 2;
+  bool canonical = 3;
+  bool paymaster = 4;
 }
