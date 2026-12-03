@@ -305,6 +305,9 @@ func TestCheckChaindataTrie(t *testing.T) {
 			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dbPath).MustOpen()
 			t.Cleanup(db.Close)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := rawdb.WriteDBSchemaVersion(tx); err != nil {
+					return err
+				}
 				for _, key := range tc.keys {
 					if err := tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1}); err != nil {
 						return err

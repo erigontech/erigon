@@ -18,6 +18,7 @@ package commands
 
 import (
 	"bytes"
+	"encoding/binary"
 	"maps"
 	"os"
 	"os/exec"
@@ -111,6 +112,28 @@ func TestOpenRawDBUncleanShutdownHelperProcess(t *testing.T) {
 		return tx.Put(kv.DatabaseInfo, []byte("unclean"), []byte("shutdown"))
 	}))
 	os.Exit(0)
+}
+
+func TestOpenRawDBUpgradesDomainValsWithoutPendingMigrations(t *testing.T) {
+	logger := log.New()
+	dataDir := useTestDatadir(t)
+	chaindataPath := filepath.Join(dataDir, "chaindata")
+	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+	legacy := kv2.New(dbcfg.ChainDB, logger).Path(chaindataPath).MustOpen()
+	require.NoError(t, legacy.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblAccountVals, []byte("addr"), append(step, 42))
+	}))
+	legacy.Close()
+	markMigrationsAppliedExcept(t, dataDir, logger)
+
+	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		v, err := tx.GetOne(kv.TblAccountVals, append(step, "addr"...))
+		require.Equal(t, []byte{42}, v)
+		return err
+	}))
 }
 
 func TestOpenRawDBRejectsMissingDatabaseForPendingMigration(t *testing.T) {

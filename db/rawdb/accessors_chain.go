@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/rawdb/utils"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -1270,6 +1271,23 @@ func ReadDBSchemaVersion(tx kv.Tx) (major, minor, patch uint32, ok bool, err err
 	minor = binary.BigEndian.Uint32(existingVersion[4:])
 	patch = binary.BigEndian.Uint32(existingVersion[8:])
 	return major, minor, patch, true, nil
+}
+
+// HasLegacyDomainVals reports whether domain values tables may still have keys from before schema 7.2.
+// Erigon 3.8 writes no version to a re-created chaindata, so rows without a version are old ones: a copy
+// of domain values must also copy kv.DatabaseInfo.
+func HasLegacyDomainVals(tx kv.Tx) (bool, error) {
+	major, minor, _, ok, err := ReadDBSchemaVersion(tx)
+	if err != nil || ok {
+		return major < 7 || major == 7 && minor < 2, err
+	}
+	for d := range kv.DomainLen {
+		n, err := tx.Count(statecfg.Schema.GetDomainCfg(d).ValuesTable)
+		if err != nil || n > 0 {
+			return n > 0, err
+		}
+	}
+	return false, nil
 }
 
 func ReadDBCommitmentHistoryEnabled(tx kv.Tx) (bool, bool, error) {

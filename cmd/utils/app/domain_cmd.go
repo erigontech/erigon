@@ -14,6 +14,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -33,6 +34,10 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 		return err
 	}
 	defer db.Close()
+
+	if err := state.CheckChaindataSchema(ctx, db); err != nil {
+		return err
+	}
 
 	tx, err := db.BeginRo(ctx)
 	if err != nil {

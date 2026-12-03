@@ -368,7 +368,13 @@ func TestVerifyVersionRefusesNewerDB(t *testing.T) {
 	}
 }
 
-func TestStampVersionMovesDomainValsStepToFront(t *testing.T) {
+func TestApplyMovesDomainValsStepToFront(t *testing.T) {
+	for _, versioned := range []bool{true, false} { // Erigon 3.8 writes no version to a re-created chaindata
+		t.Run(fmt.Sprintf("versioned=%t", versioned), func(t *testing.T) { testApplyMovesDomainValsStepToFront(t, versioned) })
+	}
+}
+
+func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	step := func(s uint64) []byte { return binary.BigEndian.AppendUint64(nil, ^s) }
 	row := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
@@ -387,13 +393,22 @@ func TestStampVersionMovesDomainValsStepToFront(t *testing.T) {
 				return err
 			}
 		}
+		if !versioned {
+			return nil
+		}
 		v := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 7), 1)
 		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, binary.BigEndian.AppendUint32(v, 0))
 	}))
 
+	migrator := NewMigrator(dbcfg.ChainDB)
+	require.ErrorContains(t, migrator.StampVersion(db, ""), "older DB schema")
 	dirs := datadir.New(t.TempDir())
-	for range 2 { // every open stamps the version, the upgrade must run once
-		require.NoError(t, NewMigrator(dbcfg.ChainDB).StampVersion(db, dirs, "", log.New()))
+	migrationsDB, err := OpenMigrationsDB(dirs.Migrations, log.New())
+	require.NoError(t, err)
+	defer migrationsDB.Close()
+	for range 2 { // the upgrade must run once
+		require.NoError(t, migrator.Apply(db, migrationsDB, dirs.DataDir, "", log.New()))
+		require.NoError(t, migrator.StampVersion(db, ""))
 		got := map[string][]string{}
 		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 			for _, table := range []string{kv.TblAccountVals, kv.TblCodeVals} {

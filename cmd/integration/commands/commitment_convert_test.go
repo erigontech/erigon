@@ -737,6 +737,9 @@ func dbInDatadir(t *testing.T) (kv.TemporalRwDB, datadir.Dirs) {
 	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	t.Cleanup(rawDB.Close)
 	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteDBSchemaVersion(tx); err != nil {
+			return err
+		}
 		if err := rawdb.WriteCanonicalHash(tx, common.Hash{}, 0); err != nil {
 			return err
 		}

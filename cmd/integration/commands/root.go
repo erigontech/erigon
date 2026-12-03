@@ -110,6 +110,8 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 	if _, ok := migrationDBs[opts.GetLabel()]; !ok {
 		panic(opts.GetLabel())
 	}
+	var migrator *migrations.Migrator
+	var applyExclusive func() error
 	// Apply migrations BEFORE the accede-mode open. In accede mode MDBX cannot
 	// create new tables, so if a table was added to the schema after the DB was
 	// originally created (e.g. BlockAccessList) the open would panic. The
@@ -122,7 +124,16 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 			return nil, fmt.Errorf("open migrations db: %w", err)
 		}
 		defer migrationsDB.Close()
-		migrator := migrations.NewMigrator(opts.GetLabel())
+		migrator = migrations.NewMigrator(opts.GetLabel())
+		applyExclusive = func() error {
+			logger.Info("Re-Opening DB in exclusive mode to apply DB migrations")
+			rawDBExcl, err := opts.Accede(false).Exclusive(true).Open(ctx)
+			if err != nil {
+				return err
+			}
+			defer rawDBExcl.Close()
+			return migrator.Apply(rawDBExcl, migrationsDB, datadirCli, "", logger)
+		}
 		has, err := migrator.HasPendingMigrations(migrationsDB)
 		if err != nil {
 			return nil, err
@@ -131,27 +142,34 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 			if err := checkExistingDB(opts); err != nil {
 				return nil, err
 			}
-			logger.Info("Re-Opening DB in exclusive mode to apply DB migrations")
-			rawDBExcl, err := opts.Accede(false).Exclusive(true).Open(ctx)
-			if err != nil {
+			if err := applyExclusive(); err != nil {
 				return nil, err
 			}
-			if err := migrator.Apply(rawDBExcl, migrationsDB, datadirCli, "", logger); err != nil {
-				rawDBExcl.Close()
-				return nil, err
-			}
-			rawDBExcl.Close()
 		}
 	}
 	db, err := opts.Open(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if applyMigrations && opts.GetLabel() == dbcfg.ChainDB {
-		if err := migrations.NewMigrator(dbcfg.ChainDB).StampVersion(db, datadir.New(datadirCli), "", logger); err != nil {
-			db.Close()
+	if !applyMigrations || opts.GetLabel() != dbcfg.ChainDB {
+		return db, nil
+	}
+	legacy, err := migrator.HasLegacyDomainVals(db)
+	if err == nil && legacy {
+		db.Close()
+		if err := applyExclusive(); err != nil {
 			return nil, err
 		}
+		if db, err = opts.Open(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if err == nil {
+		err = migrator.StampVersion(db, "")
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 	return db, nil
 }

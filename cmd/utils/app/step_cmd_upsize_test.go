@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/temporal"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -193,6 +194,7 @@ func writeReceiptCacheSteps(t *testing.T, db kv.TemporalRwDB, txNums uint64) {
 func openTestTemporalDB(t *testing.T, dirs datadir.Dirs, settings *state.ErigonDBSettings) (kv.TemporalRwDB, func()) {
 	t.Helper()
 	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, rawDB.Update(t.Context(), rawdb.WriteDBSchemaVersion))
 	agg := state.New(dirs).WithErigonDBSettings(settings).Logger(log.New()).MustOpen(t.Context())
 	require.NoError(t, agg.OpenFolder(rawDB))
 	db, err := temporal.New(rawDB, agg, nil)

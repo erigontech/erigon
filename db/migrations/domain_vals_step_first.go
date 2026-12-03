@@ -26,16 +26,12 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
-// upgradeDomainVals moves the step of domain values to the front of the key. It
-// is keyed on the schema version inside chaindata and not on the migrations DB,
-// because a second run would corrupt the tables.
+// upgradeDomainVals moves the step of domain values to the front of the key. A
+// second run would corrupt the tables, so the caller writes the schema version in
+// the same tx. The migrations DB can't guard it: it outlives chaindata.
 func upgradeDomainVals(tx kv.RwTx, tmpDir string, logger log.Logger) error {
-	major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
-	if err != nil {
+	if legacy, err := rawdb.HasLegacyDomainVals(tx); err != nil || !legacy {
 		return err
-	}
-	if !ok || major != 7 || minor >= 2 {
-		return nil
 	}
 	for d := range kv.DomainLen {
 		cfg := statecfg.Schema.GetDomainCfg(d)

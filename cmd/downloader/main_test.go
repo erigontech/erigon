@@ -95,6 +95,9 @@ func TestDownloaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 		if err := rawdb.WriteChainConfig(tx, spec.GenesisHash, spec.Config); err != nil {
 			return err
 		}
+		if err := rawdb.WriteDBSchemaVersion(tx); err != nil {
+			return err
+		}
 		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...), []byte{1})
 	}))
 	db.Close()
