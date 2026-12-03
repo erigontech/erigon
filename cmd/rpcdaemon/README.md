@@ -89,7 +89,13 @@ Configuration of the health check is sent as POST body of the method.
 }
 ```
 
-Not adding a check disables that.
+Not adding a check disables it. For example, `{}` can return HTTP 200 with both checks
+marked `DISABLED`; this only confirms that the handler is reachable. Configure at
+least one check when using the endpoint as a readiness probe.
+
+If any `X-ERIGON-HEALTHCHECK` header is present, the handler uses the header checks
+and ignores the JSON body, regardless of the request method. Choose one input
+format per probe so that a body check is not silently left out.
 
 **`min_peer_count`** -- checks for minimum of healthy node peers. Requires
 `net` namespace to be listed in `http.api`.

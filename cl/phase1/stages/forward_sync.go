@@ -23,7 +23,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/protocol/misc"
 )
 
 // ErrForwardSyncStale is returned when forward sync makes no progress for an extended period.
@@ -236,6 +235,15 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 	return
 }
 
+func (cfg *Cfg) recordStall(stall bool, highestSeen uint64) {
+	switch currentSlot := cfg.ethClock.GetCurrentSlot(); {
+	case !stall:
+		cfg.forkChoice.ClearStallObserved()
+	case !forkchoice.HeadSlotReady(highestSeen, currentSlot):
+		cfg.forkChoice.MarkStallObserved(currentSlot, highestSeen)
+	}
+}
+
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	var (
@@ -272,23 +280,13 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Initialize the slot to download from the finalized checkpoint
 	currentSlot.Store(startSlot)
-	var lastRoundStalled bool
-	var lastRoundHighestSeen uint64
 
 	// Always start from the current finalized checkpoint
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
 	downloader.SetMinSlot(startSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
 	downloader.SetHighestSeenSampler(cfg.forkChoice.HighestSeen)
-	downloader.SetEmptyRangeObserver(func(stall bool) {
-		lastRoundStalled = stall
-		if stall {
-			lastRoundHighestSeen = cfg.forkChoice.HighestSeen()
-			cfg.forkChoice.MarkStallObserved(cfg.ethClock.GetCurrentSlot())
-		} else {
-			cfg.forkChoice.ClearStallObserved()
-		}
-	})
+	downloader.SetEmptyRangeObserver(cfg.recordStall)
 
 	// Set the function to process downloaded blocks
 	downloader.SetProcessFunction(func(initialHighestSlotProcessed uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestSlotProcessed uint64, err error) {
@@ -362,7 +360,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
 	for downloader.GetHighestProcessedSlot() < chainTipSlot {
-		lastRoundStalled = false
 		if downloader.RequestMore(ctx) && downloader.ImportHeldGloasTip(ctx, gloasPayloadRetryBudget, importTip) {
 			endedAtTip = true
 			logger.Info("[Caplin] Forward sync ended at a Gloas tip without a successor", "slot", downloader.GetHighestProcessedSlot())
@@ -383,9 +380,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 			setHeadStateFromForkChoice(cfg, logger)
 			// A failing batch does not advance currentSlot, but its earlier blocks were imported.
 			requestCustodyBackfill(cfg, startSlot, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))
-			if lastRoundStalled && cfg.forkChoice.HighestSeen() == lastRoundHighestSeen {
-				cfg.forkChoice.MarkStallObserved(cfg.ethClock.GetCurrentSlot())
-			}
 			return ErrForwardSyncStale
 		}
 
@@ -470,7 +464,8 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 	if cfg.forkChoice.IsEnvelopeRejected(anchorRoot) {
 		return fmt.Errorf("%w: anchor envelope previously rejected", forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	}
-	if cfg.forkChoice.IsBlockInvalid(anchorRoot) {
+	status, _ := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(anchorRoot)
+	if status == execution_client.PayloadStatusInvalidated || cfg.forkChoice.IsBlockInvalid(anchorRoot) {
 		return fmt.Errorf("%w: anchor execution payload previously invalidated", forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	}
 	anchorHeader, ok := cfg.forkChoice.GetHeader(anchorRoot)
@@ -547,10 +542,9 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 		return fmt.Errorf("invalid anchor envelope: %w", err)
 	}
 
-	// Use StoreAnchorEnvelope instead of OnExecutionPayload because the checkpoint
-	// sync state already incorporates the envelope's effects.
-	// We only need to persist the envelope to disk so forward sync can resolve parent
-	// execution payloads for subsequent blocks.
+	// Ordinary envelope import needs the block body. Checking the envelope against the
+	// checkpoint state's bid lets us store it for children that build on the anchor
+	// payload, even when the EL has yet to validate it.
 	if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
 		return fmt.Errorf("failed to store anchor envelope: %w", err)
 	}
@@ -565,7 +559,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 
 func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) error {
 	if !canValidateGloasPayloads(cfg) {
-		return nil // StoreAnchorEnvelope recorded NotValidated
+		return nil
 	}
 	status, err := validateAnchorPayloadWithEL(ctx, cfg, bid, env)
 	if errors.Is(err, forkchoice.ErrPayloadValidationInterrupted) {
@@ -574,13 +568,11 @@ func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anc
 	if err != nil {
 		log.Warn("[Caplin] Anchor envelope EL validation failed", "anchorRoot", anchorRoot, "status", status, "err", err)
 	}
-	status, recorded := cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(
-		anchorRoot,
-		env.Message.Payload.BlockHash,
-		status,
-		env.Message.Payload.GasLimit,
-	)
+	status, recorded := cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, status, err)
 	if !recorded {
+		if cfg.forkChoice.IsEnvelopeRejected(anchorRoot) {
+			return fmt.Errorf("anchor envelope rejected: %w", errors.Join(forkchoice.ErrInvalidExecutionPayloadEnvelope, err))
+		}
 		return nil
 	}
 	if status == execution_client.PayloadStatusInvalidated {
@@ -597,16 +589,7 @@ func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconS
 		return false, err
 	}
 	if err := forkchoice.ValidatePayloadBlobHashes(env.Message.Payload, bid.VersionedHashes()); err != nil {
-		if errors.Is(err, misc.ErrMismatchBlobHashes) {
-			cfg.forkChoice.RejectEnvelope(anchorRoot)
-		} else {
-			cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(
-				anchorRoot,
-				env.Message.Payload.BlockHash,
-				execution_client.PayloadStatusInvalidated,
-				env.Message.Payload.GasLimit,
-			)
-		}
+		cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, execution_client.PayloadStatusInvalidated, err)
 		return true, fmt.Errorf("%w: anchor payload validation failed: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
 	return false, nil

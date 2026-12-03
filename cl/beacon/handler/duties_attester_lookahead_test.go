@@ -64,7 +64,7 @@ func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
 			headEpoch := state.Epoch(headState)
 			targetEpoch := headEpoch + 3
 			setDutiesClockEpoch(h, targetEpoch)
-			store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+			store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
 
 			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0","1","2"]`))
@@ -176,7 +176,7 @@ func TestGetAttesterDutiesStallHorizon(t *testing.T) {
 			h, store, headState, headRoot := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
 			horizon := forkchoice.StallHorizonEpoch(headState.Slot(), h.beaconChainCfg)
 			setDutiesClockEpoch(h, horizon+1)
-			store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+			store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
 			if warm {
 				_, _, err := store.TargetBeaconCommittee(solid.Checkpoint{Epoch: horizon, Root: headRoot}, horizon*h.beaconChainCfg.SlotsPerEpoch, 0, nil)
 				require.NoError(t, err)
@@ -208,7 +208,7 @@ func TestGetAttesterDutiesEmptyValidatorListUsesStallGate(t *testing.T) {
 
 	recorder := request()
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
 	recorder = request()
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
@@ -217,7 +217,7 @@ func TestGetAttesterDutiesStallDoesNotDeadlockWithHeadPublication(t *testing.T) 
 	h, store, headState, _ := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
 	targetEpoch := state.Epoch(headState) + 3
 	setDutiesClockEpoch(h, targetEpoch)
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
 	nextState, err := headState.Copy()
 	require.NoError(t, err)
 	require.NoError(t, transition.DefaultMachine.ProcessSlots(nextState, headState.Slot()+1))
@@ -345,7 +345,7 @@ func TestGetAttesterDutiesStallUnknownIndex(t *testing.T) {
 	h, store, head, _ := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
 	headEpoch := state.Epoch(head)
 	setDutiesClockEpoch(h, headEpoch+3)
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
 
 	active := head.GetActiveValidatorsIndices(headEpoch + 2)
 	require.NotEmpty(t, active)
@@ -403,7 +403,7 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 	h.ethClock = eth_clock.NewEthereumClockWithNow(genesisTime, genesisRoot, h.beaconChainCfg, func() time.Time {
 		return time.Unix(int64(genesisTime+currentSlot*h.beaconChainCfg.SecondsPerSlot), 0)
 	})
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot())
+	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
 
 	attestationSlot := targetSlot + 1
 	advanced, err := headState.Copy()
