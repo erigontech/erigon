@@ -59,8 +59,9 @@ func (p *TxPool) checkFrameSignerLimits(v *protocol.FrameValidation, previous *m
 	return txpoolcfg.NotSet
 }
 
-// Sender and coded-paymaster limits allow only one transaction per owner,
-// so each transaction reserves one slot per distinct signer share.
+// The pool admits at most one frame transaction per sender and per coded paymaster.
+// Counting transactions once per signer share therefore also counts distinct senders
+// or paymasters.
 func (p *TxPool) reserveFrameSigners(v *protocol.FrameValidation) {
 	if len(v.Signers) == 0 {
 		return

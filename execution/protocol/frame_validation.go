@@ -52,7 +52,9 @@ type FrameValidation struct {
 	RecentRoots    []RecentRootReference
 }
 
-// FrameSignerDependency records the code-check outcome and admission share of a recovered signer.
+// FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
+// including reads that reject the signer. CodeAllowed means the raw code is
+// empty or an exact EIP-7702 delegation designator.
 // Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
 // occurred in the separate payment frame.
 type FrameSignerDependency struct {

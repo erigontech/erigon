@@ -707,9 +707,11 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			continue
 		}
 		keyedNonce := !frame.UsesLegacyNonce()
-		// Helper account changes matter only when code changes. Sender and payer
-		// state can also affect approval or funding. Storage slots and creation
-		// nonces are checked separately below.
+		// Helpers depend on every code change; signers depend only on whether their
+		// code is allowed. Keep these dependencies separate so an address used in both
+		// roles still triggers revalidation on every code change.
+		// Sender and payer state can also affect approval or funding. Storage slots
+		// and creation nonces are checked separately below.
 		for _, dependency := range previous.Dependencies {
 			var changed bool
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
