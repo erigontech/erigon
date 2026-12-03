@@ -202,14 +202,12 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		roundSawNewer = !stall
 		f.emptyRangeObserver(stall, highestSeen)
 	}
-	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
-		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
+	clearStallOnNewerBlock := func(blocks []*cltypes.SignedBeaconBlock) {
+		if slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
-		})
-		if newer {
+		}) {
 			observe(false)
 		}
-		return newer
 	}
 	rangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
 		return rangeEnd > highestSeen && (lookahead == nil || lookahead.Block == nil || lookahead.Block.Slot <= highestSeen)
@@ -262,7 +260,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		httpBlocks, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
-			sawNewer(httpBlocks)
+			clearStallOnNewerBlock(httpBlocks)
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
@@ -373,7 +371,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				}
 				httpBlocks, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
 				if httpErr == nil && len(httpBlocks) > 0 {
-					sawNewer(httpBlocks)
+					clearStallOnNewerBlock(httpBlocks)
 				}
 				if probeCtx.Err() != nil {
 					return
@@ -475,7 +473,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					responses, peerId, err := f.requestBlocksByRange(attemptCtx, reqSlot, reqCount)
 					cancelAttempt()
 					if err == nil {
-						sawNewer(responses)
+						clearStallOnNewerBlock(responses)
 					}
 					if probeCtx.Err() != nil {
 						return

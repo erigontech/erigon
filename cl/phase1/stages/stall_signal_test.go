@@ -214,17 +214,12 @@ func TestChainTipSyncPreservesNextStageStallObservation(t *testing.T) {
 				store := f.cfg.forkChoice
 				store.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
 				head := store.HighestSeen()
-				var peer *stallRangePeer
-				if tc.duringWrite {
-					// The in-flight write is a mark, and only an empty reply for a range past the held tip marks.
-					peer = installChainTipRangePeer(t, f)
-				} else {
-					answer := f.tip
-					if tc.newer {
-						answer, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+1)
-					}
-					peer = installChainTipRangePeer(t, f, answer)
+				var blocks []*cltypes.SignedBeaconBlock
+				if tc.newer {
+					answer, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+1)
+					blocks = append(blocks, answer)
 				}
+				peer := installChainTipRangePeer(t, f, blocks...)
 				delay := func(ctx context.Context) {
 					<-ctx.Done()
 					time.Sleep(tc.delay)
@@ -248,6 +243,9 @@ func TestChainTipSyncPreservesNextStageStallObservation(t *testing.T) {
 				require.ErrorIs(t, chainTipSync(ctx, log.Root(), f.cfg, Args{seenSlot: head, targetSlot: f.currentSlot}), context.DeadlineExceeded)
 				synctest.Wait()
 				require.Len(t, peer.requests, 1, "the worker must reach the peer")
+				if !tc.newer {
+					require.True(t, store.StallObserved(f.currentSlot), "the empty response must mark the stall before handoff")
+				}
 				next, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+tc.nextOffset)
 				require.NoError(t, store.OnBlock(t.Context(), next, false, false, false))
 				require.Equal(t, next.Block.Slot, store.HighestSeen())
