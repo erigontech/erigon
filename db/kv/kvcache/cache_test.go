@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -526,9 +527,15 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 
 	code := []byte{0x01, 0x02, 0x03, 0x04}
 	addr := common.Address{0xAA}
+	old := c.advanceRoot(1, false)
+	oldCode := accounts.NewCode([]byte{0x00})
+	oldHash := oldCode.Hash.Value()
+	oldAccount := accounts.Account{CodeHash: oldCode.Hash}
+	c.add(addr[:], accounts.SerialiseV3(&oldAccount), old, 1)
+	c.addCode(oldHash[:], oldCode.Bytes, old, 1)
 
 	batch := &remoteproto.StateChangeBatch{
-		StateVersionId: 1,
+		StateVersionId: 2,
 		ChangeBatch: []*remoteproto.StateChange{
 			{
 				Direction: remoteproto.Direction_FORWARD,
@@ -545,28 +552,25 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 
 	c.OnNewBlock(batch)
 
+	previous, err := c.GetCode(addr[:], nil, 1)
+	require.NoError(err)
+	require.Equal(oldCode.Bytes, previous)
+
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	require.NotNil(c.latestStateView)
-	require.Equal(uint64(1), c.latestStateVersionID)
-
-	var elems []*Element
-	c.latestStateView.codeCache.Walk(func(items []*Element) bool {
-		if len(items) > 0 {
-			elems = append(elems, items...)
-		}
-		return true
-	})
-
-	require.Len(elems, 1)
+	require.Equal(uint64(2), c.latestStateVersionID)
+	_, found := c.latestStateView.cache.Get(&Element{K: addr[:]})
+	require.False(found, "a code-only change must invalidate the cached account")
 
 	h := keccak.NewFastKeccak()
 	_, _ = h.Write(code)
-	expectedKey := h.Sum(nil)
-
-	require.Equal(expectedKey, elems[0].K)
-	require.Equal(code, elems[0].V)
+	entry, found := c.latestStateView.codeCache.Get(&Element{K: h.Sum(nil)})
+	require.True(found)
+	require.Equal(code, entry.V)
+	require.Equal(2, c.latestStateView.codeCache.Len())
+	require.Equal(2, c.codeEvict.Len())
 }
 
 func TestGetCodeReflectsAccountChanges(t *testing.T) {
@@ -979,4 +983,61 @@ func TestStreamedStorageValueIsNotServed(t *testing.T) {
 		require.Empty(v)
 		return nil
 	}))
+}
+
+func TestOnNewBlockRemoveInvalidatesStorageAndCode(t *testing.T) {
+	c := New(DefaultCoherentConfig)
+	old := c.advanceRoot(1, false)
+	address := common.Address{0xaa}
+	neighbor := common.Address{0xaa, 19: 1}
+	code := accounts.NewCode([]byte{0x60, 0x01})
+	hash := code.Hash.Value()
+	c.addCode(hash[:], code.Bytes, old, 1)
+	account := accounts.Account{CodeHash: code.Hash}
+	record := accounts.SerialiseV3(&account)
+	maxSlot := new(uint256.Int).SetAllOne().Bytes32()
+	var keys [][]byte
+	for _, addr := range []common.Address{address, neighbor} {
+		c.add(addr[:], record, old, 1)
+		for slot := range 100 {
+			location := common.Hash{31: byte(slot)}
+			keys = append(keys, dbutils.GenerateStoragePlainKey(addr, location))
+		}
+		keys = append(keys, dbutils.GenerateStoragePlainKey(addr, maxSlot))
+	}
+	for _, key := range keys {
+		c.add(key, []byte{1}, old, 1)
+	}
+	c.OnNewBlock(&remoteproto.StateChangeBatch{
+		StateVersionId: 2,
+		ChangeBatch: []*remoteproto.StateChange{{Changes: []*remoteproto.AccountChange{{
+			Address: gointerfaces.ConvertAddressToH160(address), Action: remoteproto.Action_REMOVE,
+		}}}},
+	})
+	for _, key := range keys {
+		value, err := c.Get(key, nil, 1)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1}, value, "older readers retain their storage")
+		if bytes.HasPrefix(key, address[:]) {
+			_, ok := c.latestStateView.cache.Get(&Element{K: key})
+			require.False(t, ok, "deleted storage must fall back to the reader's transaction")
+		} else {
+			value, err = c.Get(key, nil, 2)
+			require.NoError(t, err)
+			require.Equal(t, []byte{1}, value, "neighboring accounts retain their cache entries")
+		}
+	}
+	require.Equal(t, c.latestStateView.cache.Len(), c.stateEvict.Len())
+
+	oldCode, err := c.GetCode(address[:], nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, code.Bytes, oldCode, "older readers retain the contract code")
+	deletedCode, err := c.GetCode(address[:], nil, 2)
+	require.NoError(t, err)
+	require.Empty(t, deletedCode)
+	neighborCode, err := c.GetCode(neighbor[:], nil, 2)
+	require.NoError(t, err)
+	require.Equal(t, code.Bytes, neighborCode, "neighboring accounts retain their code")
+	require.Equal(t, 1, c.codeEvict.Len())
+	require.Equal(t, code.Bytes, c.codeEvict.Front().V)
 }

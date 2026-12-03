@@ -171,7 +171,7 @@ func newReorgChains(t *testing.T, canonicalLen, sideLen int, opts ...Option) (*E
 
 func subscribeStateChangeHeads(t *testing.T, m *ExecModuleTester) func(common.Hash) *remoteproto.StateChangeBatch {
 	batches := make(chan *remoteproto.StateChangeBatch, 16)
-	stream, err := m.stateChangesClient.StateChanges(t.Context(), &remoteproto.StateChangeRequest{}, grpc.WaitForReady(true))
+	stream, err := m.stateChangesClient.StateChanges(t.Context(), &remoteproto.StateChangeRequest{WithStorage: true}, grpc.WaitForReady(true))
 	require.NoError(t, err)
 	go func() {
 		for {
