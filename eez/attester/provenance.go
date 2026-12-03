@@ -30,6 +30,7 @@ import (
 // L1 reads the L1 the rollup settles on.
 type L1 interface {
 	l1.StateReader
+	ChainID(ctx context.Context) (uint64, error)
 	Head(ctx context.Context) (*l1.Header, error)
 }
 

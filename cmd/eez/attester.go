@@ -83,15 +83,8 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	defer node.Close()
-	id, err := node.ChainID(ctx)
-	if err != nil {
-		return fmt.Errorf("--%s: %w", eez.L1RPCFlag.Name, err)
-	}
-	if want := cfg.Chain.L2.(*config.L2Config).L1ChainID; id != want {
-		return fmt.Errorf("--%s is chain %d, not the L1 %d", eez.L1RPCFlag.Name, id, want)
-	}
 	cfg.L1 = node
-	svc, err := attester.New(*cfg)
+	svc, err := attester.New(ctx, *cfg)
 	if err != nil {
 		return err
 	}
@@ -140,8 +133,7 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	section, ok := genesis.Config.L2.(*config.L2Config)
-	if !ok {
+	if _, ok := genesis.Config.L2.(*config.L2Config); !ok {
 		return nil, fmt.Errorf("--chain: no EEZ l2 section, and the flags write none")
 	}
 	addr := func(name string) (common.Address, error) {
@@ -161,7 +153,6 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 	}
 	cfg := &attester.Config{
 		Chain:       genesis.Config,
-		RollupID:    section.RollupID,
 		ProofSystem: proofSystem,
 		VKey:        common.BytesToHash(vkey),
 		Shadow:      cmd.Bool("shadow"),

@@ -65,11 +65,13 @@ const (
 // (EIP-7623): no block of 160M gas holds more.
 const maxCalldata = 16 << 20
 
+const l1ChainIDTimeout = 10 * time.Second
+
 // Config is what an attester attests under.
 type Config struct {
-	// Chain is the L2's chain configuration, with its rule set.
+	// Chain is the L2's chain configuration, whose l2 section names the
+	// rollup and its rule set.
 	Chain       *chain.Config
-	RollupID    uint64
 	ProofSystem common.Address
 	// VKey is the proof system's verification key in the rollup manager.
 	VKey     common.Hash
@@ -102,15 +104,13 @@ type Service struct {
 	slot chan struct{}
 }
 
-// New returns the attester service of cfg.
-func New(cfg Config) (*Service, error) {
+// New returns the attester service of cfg, whose L1 must be the rollup's.
+func New(ctx context.Context, cfg Config) (*Service, error) {
 	switch {
 	case cfg.Chain == nil || cfg.Chain.ChainID == nil || cfg.Chain.L2 == nil:
 		return nil, errors.New("attester: no L2 chain configuration")
 	case cfg.L1 == nil:
 		return nil, errors.New("attester: no L1 to check a window's parent against")
-	case cfg.RollupID == 0:
-		return nil, errors.New("attester: rollup id must be nonzero")
 	case cfg.ProofSystem == (common.Address{}) || cfg.VKey == (common.Hash{}):
 		return nil, errors.New("attester: proof system and verification key must be nonzero")
 	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
@@ -135,12 +135,20 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("attester: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, l1ChainIDTimeout)
+	defer cancel()
+	switch id, err := cfg.L1.ChainID(ctx); {
+	case err != nil:
+		return nil, fmt.Errorf("attester: L1 chain id: %w", err)
+	case id != section.L1ChainID:
+		return nil, fmt.Errorf("attester: the L1 node is of chain %d, not the L1 %d", id, section.L1ChainID)
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.Root()
 	}
 	return &Service{
-		profile:  profile{rollupID: cfg.RollupID, proofSystem: cfg.ProofSystem, vkey: cfg.VKey, chainID: cfg.Chain.ChainID.Uint64()},
+		profile:  profile{rollupID: section.RollupID, proofSystem: cfg.ProofSystem, vkey: cfg.VKey, chainID: cfg.Chain.ChainID.Uint64()},
 		replayer: replayer{config: cfg.Chain, engine: engine},
 		l1:       provenance{l1: cfg.L1, registry: section.Registry},
 		signer:   sg,

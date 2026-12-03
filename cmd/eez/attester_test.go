@@ -128,7 +128,7 @@ func TestAttesterConfig(t *testing.T) {
 	}
 	run(attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr))
 	require.NoError(t, got)
-	require.Equal(t, uint64(1), cfg.RollupID)
+	require.Equal(t, uint64(1), cfg.Chain.L2.(*config.L2Config).RollupID)
 	require.Equal(t, common.HexToAddress(devnetAttesterAddr), cfg.Attester)
 	require.Equal(t, uint64(6290), cfg.Chain.ChainID.Uint64())
 	require.Equal(t, uint64(30_000_000), cfg.Chain.L2.(*config.L2Config).BlockGasLimit)
@@ -231,7 +231,7 @@ func TestAttesterServes(t *testing.T) {
 	require.ErrorContains(t, err, "not the attester")
 
 	err = attesterApp(runAttester).Run(t.Context(), attesterArgsAt(t, 1, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr))
-	require.ErrorContains(t, err, "is chain 1, not the L1 7331")
+	require.ErrorContains(t, err, "is of chain 1, not the L1 7331")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

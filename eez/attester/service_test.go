@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
@@ -73,7 +74,7 @@ func newService(t *testing.T, w *window, limits Limits) *Service {
 	t.Helper()
 	cfg := w.config(t)
 	cfg.Limits = limits
-	svc, err := New(cfg)
+	svc, err := New(t.Context(), cfg)
 	require.NoError(t, err)
 	return svc
 }
@@ -94,7 +95,6 @@ func (w *window) configAs(t *testing.T, key *ecdsa.PrivateKey, proofSystem commo
 	attester := crypto.PubkeyToAddress(key.PublicKey)
 	return Config{
 		Chain:       w.replayer(t).config,
-		RollupID:    w.oracle.RollupID,
 		ProofSystem: proofSystem,
 		VKey:        vkey,
 		Key:         key,
@@ -115,7 +115,7 @@ func listen(t *testing.T, w *window, limits Limits) string {
 // listenConfig is listen for cfg.
 func listenConfig(t *testing.T, cfg Config) string {
 	t.Helper()
-	svc, err := New(cfg)
+	svc, err := New(t.Context(), cfg)
 	require.NoError(t, err)
 	return listenOn(t, svc)
 }
@@ -153,15 +153,16 @@ func TestRefusesOtherRuleSets(t *testing.T) {
 		ruleSet uint64
 	}{{&networks.Devnet, config.Rollup0}, {&networks.Chiado699069, config.RollupX}, {&networks.Chiado699169, config.RollupXV01}} {
 		l2 := tc.spec.Config.L2.(*config.L2Config)
+		chain, err := recording.NewMemoryChain(l2.L1ChainID, &recording.Block{})
+		require.NoError(t, err)
 		require.Equal(t, tc.ruleSet, l2.RuleSet())
-		_, err := New(Config{
+		_, err = New(t.Context(), Config{
 			Chain:       tc.spec.Config,
-			RollupID:    l2.RollupID,
 			ProofSystem: common.Address{1},
 			VKey:        common.Hash{1},
 			Key:         key,
 			Attester:    crypto.PubkeyToAddress(key.PublicKey),
-			L1:          struct{ L1 }{},
+			L1:          chain,
 			Limits:      DefaultLimits,
 		})
 		if tc.ruleSet == config.Rollup0 {
@@ -202,6 +203,16 @@ func (w *window) proved(t *testing.T) *prove.Window {
 		win.L1Parent, win.Time = w.oracle.L1ParentHash, w.terminal().Time
 	}
 	return win
+}
+
+func TestRefusesAnotherL1(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	other, err := recording.NewMemoryChain(1, &recording.Block{})
+	require.NoError(t, err)
+	cfg.L1 = other
+	_, err = New(t.Context(), cfg)
+	require.ErrorContains(t, err, "is of chain 1, not the L1 7331")
 }
 
 // transcripts are recorded ProveStream exchanges with the reference signer
@@ -549,7 +560,7 @@ func TestShadow(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	cfg := w.config(t)
 	cfg.Shadow = true
-	_, err := New(cfg)
+	_, err := New(t.Context(), cfg)
 	require.ErrorContains(t, err, "no key")
 	attester := cfg.Attester
 	cfg.Key, cfg.Attester = nil, common.Address{}
