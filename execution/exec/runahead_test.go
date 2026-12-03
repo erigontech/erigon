@@ -71,6 +71,8 @@ func TestRunaheadPrefetchesStorageItComputes(t *testing.T) {
 	input[31] = 7
 	txn := types.NewTransaction(0, to, new(uint256.Int), 60_000, uint256.NewInt(900), input)
 	txn.SetSender(accounts.InternAddress(from))
+	defer func(d time.Duration) { archRunaheadIdle = d }(archRunaheadIdle)
+	archRunaheadIdle = time.Minute
 	bra := NewBlockReadAheader()
 	bra.SetStateCache(stateCache)
 	bra.SetRunaheadConfig(chain.TestChainOsakaConfig)
