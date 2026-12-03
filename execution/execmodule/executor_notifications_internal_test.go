@@ -17,6 +17,7 @@
 package execmodule
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -36,6 +37,33 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/shards"
 )
+
+type startupWriteCounter struct {
+	kv.TemporalRwDB
+	writes int
+}
+
+func (db *startupWriteCounter) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, error) {
+	db.writes++
+	return db.TemporalRwDB.BeginTemporalRw(ctx)
+}
+
+func TestProcessFrozenBlocksStopsAtFrozenHeight(t *testing.T) {
+	const frozen = 1
+	pe, hook, _ := newPinTestExecutor(t, func(_ bool, _ *stagedsync.StageState, _ stagedsync.Unwinder, sd *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		if sd == nil {
+			return nil
+		}
+		require.NoError(t, stages.SaveStageProgress(tx, stages.Finish, frozen))
+		return &stagedsync.ErrLoopExhausted{From: frozen, To: frozen}
+	})
+	pe.blockReader = startupBlockReader{BlockReader: freezeblocks.NewBlockReader(nil), frozen: frozen}
+	db := &startupWriteCounter{TemporalRwDB: pe.db}
+	pe.db = db
+
+	require.NoError(t, pe.ProcessFrozenBlocks(t.Context(), hook, false))
+	require.Equal(t, 1, db.writes, "reaching the frozen height must not open another write transaction")
+}
 
 func TestProcessFrozenBlocksKeepsCommittedNotifications(t *testing.T) {
 	for _, committedCycles := range []uint64{0, 1} {

@@ -137,7 +137,9 @@ func (pe *PipelineExecutor) pruneStages(ctx context.Context, tx kv.RwTx, initial
 	return retireToBlock, pe.sync.RunPrune(ctx, tx, initialCycle, retireToBlock, timeout)
 }
 
-// Commits sd and, if another iteration follows, returns a fresh tx+SD to run it on; (nil,nil,nil) leaves the loop unchanged.
+// CommitCycleFn commits the cycle. If another cycle will run after ShouldBreak,
+// hasMore is true. The callback can return a fresh transaction and shared domains
+// or leave either nil to keep the current one.
 type CommitCycleFn func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error)
 
 // PruneFn replaces the in-loop pe.sync.RunPrune call. It is called after
@@ -161,8 +163,7 @@ type RunLoopConfig struct {
 // Exits when Run returns hasMore=false, ShouldBreak returns true, or on error.
 // Returns the final tx and operational SD, owned by the caller (commit if CommitCycle didn't, then close). Intermediate SDs are closed here.
 func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, cfg RunLoopConfig) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
-	stop := false
-	for hasMore := true; hasMore && !stop; {
+	for hasMore := true; hasMore; {
 		var err error
 		hasMore, err = pe.sync.Run(sd, tx, cfg.InitialCycle, cfg.FirstCycle)
 		if err != nil {
@@ -174,10 +175,11 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 		}
 
 		if cfg.ShouldBreak != nil {
-			stop, err = cfg.ShouldBreak(tx)
+			stop, err := cfg.ShouldBreak(tx)
 			if err != nil {
 				return tx, sd, err
 			}
+			hasMore = hasMore && !stop
 		}
 
 		newTx, newSD, err := cfg.CommitCycle(ctx, hasMore, sd)
@@ -308,15 +310,16 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if err := sd.Commit(ctx, tx, resolve); err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
 			}
-			restoreNotifications = hook.CheckpointNotifications()
+			restoreNotifications = nil
 			pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
 			// Prune runs via PruneFn (sync.RunPrune); kick file building so
 			// snapshot files advance as PFB processes frozen blocks.
 			pe.db.BuildFilesInBackground(collateToTxNum)
-			// Last iter: skip BeginTemporalRw — no next iter will use it.
+			// Only another execution cycle needs a rollback checkpoint and a new writer.
 			if !hasMore {
 				return nil, nil, nil
 			}
+			restoreNotifications = hook.CheckpointNotifications()
 			newTx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
 			if err != nil {
 				return nil, nil, err
