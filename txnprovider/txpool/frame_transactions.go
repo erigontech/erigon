@@ -397,8 +397,10 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			return frameValidationResult{}, errors.New("invalid frame signer dependency")
 		}
 		v.Signers[i] = protocol.FrameSignerDependency{
-			Address: gointerfaces.ConvertH160toAddress(signer.Address), CodeAllowed: signer.CodeAllowed,
-			Canonical: signer.Canonical, Paymaster: signer.Paymaster,
+			Address:     gointerfaces.ConvertH160toAddress(signer.Address),
+			CodeAllowed: signer.CodeAllowed,
+			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
 		}
 	}
 	// Root storage references are derived locally from frame calldata. The RPC
@@ -642,7 +644,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	pendingTime := max(blockTime+p.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
 	pendingSlot := protocol.FrameValidationSlot(head.SlotNumber)
 	touched := make(map[common.Address]struct{})
-	changedCodeClasses := make(map[common.Address]bool)
+	codeAllowedAfterChange := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)
 	nonceSlots := make(map[common.Hash]struct{})
 	rootSlots := make(map[common.Hash]struct{})
@@ -654,9 +656,9 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			switch change.Action {
 			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE:
 				_, delegated := types.ParseDelegation(change.Code)
-				changedCodeClasses[address] = len(change.Code) == 0 || delegated
+				codeAllowedAfterChange[address] = len(change.Code) == 0 || delegated
 			case remoteproto.Action_REMOVE:
-				changedCodeClasses[address] = true
+				codeAllowedAfterChange[address] = true
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
@@ -717,7 +719,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
 				_, changed = touched[dependency]
 			} else {
-				_, changed = changedCodeClasses[dependency]
+				_, changed = codeAllowedAfterChange[dependency]
 			}
 			if changed {
 				affected = true
@@ -726,7 +728,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		}
 		if !affected {
 			for _, signer := range previous.Signers {
-				if allowed, changed := changedCodeClasses[signer.Address]; changed && allowed != signer.CodeAllowed {
+				if allowed, changed := codeAllowedAfterChange[signer.Address]; changed && allowed != signer.CodeAllowed {
 					affected = true
 					break
 				}

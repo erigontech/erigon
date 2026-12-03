@@ -98,28 +98,29 @@ func TestFramePoolSignerLimits(t *testing.T) {
 
 func TestFramePoolSignerCodeClass(t *testing.T) {
 	for _, tc := range []struct {
-		name                                string
-		allowed, helper, unwind, revalidate bool
-		reapply                             bool
-		action                              remoteproto.Action
-		code                                []byte
+		name                    string
+		initialCodeAllowed      bool
+		helper, unwind, reapply bool
+		action                  remoteproto.Action
+		code                    []byte
+		wantRevalidation        bool
 	}{
-		{name: "code adoption", allowed: true, action: remoteproto.Action_CODE, code: []byte{0}, revalidate: true},
-		{name: "adoption unwind", unwind: true, action: remoteproto.Action_CODE, revalidate: true},
+		{name: "code adoption", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: []byte{0}, wantRevalidation: true},
+		{name: "adoption unwind", unwind: true, action: remoteproto.Action_CODE, wantRevalidation: true},
 		{name: "adoption unwind and reapply", unwind: true, reapply: true, action: remoteproto.Action_CODE},
-		{name: "helper changes during reorg", helper: true, unwind: true, reapply: true, action: remoteproto.Action_CODE, revalidate: true},
-		{name: "account removed", action: remoteproto.Action_REMOVE, revalidate: true},
-		{name: "delegation", allowed: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress)},
-		{name: "empty code", allowed: true, action: remoteproto.Action_CODE},
+		{name: "helper changes during reorg", helper: true, unwind: true, reapply: true, action: remoteproto.Action_CODE, wantRevalidation: true},
+		{name: "account removed", action: remoteproto.Action_REMOVE, wantRevalidation: true},
+		{name: "delegation", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress)},
+		{name: "empty code", initialCodeAllowed: true, action: remoteproto.Action_CODE},
 		{name: "other rejected code", action: remoteproto.Action_CODE, code: []byte{1}},
-		{name: "helper retains code dependency", allowed: true, helper: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress), revalidate: true},
+		{name: "helper retains code dependency", initialCodeAllowed: true, helper: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress), wantRevalidation: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.AllProtocolChanges.Copy()
 			cfg.BogotaTime = common.NewUint64(0)
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 			address := common.Address{9}
-			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(address), CodeAllowed: tc.allowed}
+			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(address), CodeAllowed: tc.initialCodeAllowed}
 			backend := &frameValidationBackend{payer: sender, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
 			if tc.helper {
 				backend.dependencies = append(backend.dependencies, signer.Address)
@@ -147,7 +148,7 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 				})
 			}
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-			if tc.revalidate {
+			if tc.wantRevalidation {
 				require.Equal(t, []common.Hash{slot.IDHash}, backend.calls)
 				require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
 				require.Empty(t, pool.frameSignerReservations)

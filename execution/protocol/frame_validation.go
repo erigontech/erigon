@@ -372,9 +372,10 @@ func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 	}
 	_, delegated := types.ParseDelegation(code)
 	dependency := FrameSignerDependency{
-		Address: addr.Value(), CodeAllowed: len(code) == 0 || delegated,
-		Canonical: v.recoveryHash == ctx.SigningHash(),
-		Paymaster: v.Paymaster,
+		Address:     addr.Value(),
+		CodeAllowed: len(code) == 0 || delegated,
+		Canonical:   v.recoveryHash == ctx.SigningHash(),
+		Paymaster:   v.Paymaster,
 	}
 	if !slices.Contains(v.Signers, dependency) {
 		v.Signers = append(v.Signers, dependency)

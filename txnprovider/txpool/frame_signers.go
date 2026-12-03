@@ -41,7 +41,11 @@ func (s frameSignerShare) matches(signer protocol.FrameSignerDependency) bool {
 
 func (p *TxPool) checkFrameSignerLimits(v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	for _, signer := range v.Signers {
-		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
+		share := frameSignerShare{
+			address:   signer.Address,
+			canonical: signer.Canonical,
+			paymaster: signer.Paymaster,
+		}
 		count := p.frameSignerReservations[share]
 		if previous != nil && previous.TxnSlot.frameValidation != nil {
 			if slices.ContainsFunc(previous.TxnSlot.frameValidation.Signers, share.matches) {
@@ -70,7 +74,11 @@ func (p *TxPool) reserveFrameSigners(v *protocol.FrameValidation) {
 		p.frameSignerReservations = make(map[frameSignerShare]int)
 	}
 	for i, signer := range v.Signers {
-		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
+		share := frameSignerShare{
+			address:   signer.Address,
+			canonical: signer.Canonical,
+			paymaster: signer.Paymaster,
+		}
 		if slices.ContainsFunc(v.Signers[:i], share.matches) {
 			continue
 		}
@@ -80,7 +88,11 @@ func (p *TxPool) reserveFrameSigners(v *protocol.FrameValidation) {
 
 func (p *TxPool) releaseFrameSigners(v *protocol.FrameValidation) {
 	for i, signer := range v.Signers {
-		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
+		share := frameSignerShare{
+			address:   signer.Address,
+			canonical: signer.Canonical,
+			paymaster: signer.Paymaster,
+		}
 		if slices.ContainsFunc(v.Signers[:i], share.matches) {
 			continue
 		}

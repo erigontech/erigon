@@ -633,8 +633,10 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	signers := make([]*remoteproto.FrameSignerDependency, len(result.Signers))
 	for i, signer := range result.Signers {
 		signers[i] = &remoteproto.FrameSignerDependency{
-			Address: gointerfaces.ConvertAddressToH160(signer.Address), CodeAllowed: signer.CodeAllowed,
-			Canonical: signer.Canonical, Paymaster: signer.Paymaster,
+			Address:     gointerfaces.ConvertAddressToH160(signer.Address),
+			CodeAllowed: signer.CodeAllowed,
+			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
 		}
 	}
 	return &remoteproto.FrameValidationReply{
