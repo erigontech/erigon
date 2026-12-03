@@ -23,7 +23,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"reflect"
 
@@ -37,84 +36,56 @@ var (
 	MaxInt256 = new(big.Int).Sub(new(big.Int).Lsh(common.Big1, 255), common.Big1)
 )
 
-var (
-	errBadUint8  = errors.New("abi: improperly encoded uint8 value")
-	errBadUint16 = errors.New("abi: improperly encoded uint16 value")
-	errBadUint32 = errors.New("abi: improperly encoded uint32 value")
-	errBadUint64 = errors.New("abi: improperly encoded uint64 value")
-	errBadInt8   = errors.New("abi: improperly encoded int8 value")
-	errBadInt16  = errors.New("abi: improperly encoded int16 value")
-	errBadInt32  = errors.New("abi: improperly encoded int32 value")
-	errBadInt64  = errors.New("abi: improperly encoded int64 value")
-)
+var errBadInteger = errors.New("abi: improperly encoded integer value")
 
 // ReadInteger reads the integer based on its kind and returns the appropriate value.
-// It returns an error if the 32-byte word does not hold a valid value of the
-// given size, instead of silently truncating it.
+// It returns an error if the bytes above the type's size are not the zero or
+// sign extension of the value, instead of silently truncating the word.
 func ReadInteger(typ Type, b []byte) (any, error) {
-	ret := new(big.Int).SetBytes(b)
-
+	pad, n := byte(0), len(b)-typ.Size/8
+	if typ.T == IntTy && b[n]&0x80 != 0 {
+		pad = 0xff
+	}
+	for _, c := range b[:n] {
+		if c != pad {
+			return nil, errBadInteger
+		}
+	}
 	if typ.T == UintTy {
-		u64, isu64 := ret.Uint64(), ret.IsUint64()
 		switch typ.Size {
 		case 8:
-			if !isu64 || u64 > math.MaxUint8 {
-				return nil, errBadUint8
-			}
-			return byte(u64), nil
+			return b[len(b)-1], nil
 		case 16:
-			if !isu64 || u64 > math.MaxUint16 {
-				return nil, errBadUint16
-			}
-			return uint16(u64), nil
+			return binary.BigEndian.Uint16(b[len(b)-2:]), nil
 		case 32:
-			if !isu64 || u64 > math.MaxUint32 {
-				return nil, errBadUint32
-			}
-			return uint32(u64), nil
+			return binary.BigEndian.Uint32(b[len(b)-4:]), nil
 		case 64:
-			if !isu64 {
-				return nil, errBadUint64
-			}
-			return u64, nil
+			return binary.BigEndian.Uint64(b[len(b)-8:]), nil
 		default:
 			// the only case left for unsigned integer is uint256.
-			return ret, nil
+			return new(big.Int).SetBytes(b), nil
 		}
 	}
-
-	// big.SetBytes can't tell if a number is negative or positive in itself.
-	// On EVM, if the returned number > max int256, it is negative.
-	// A number is > max int256 if the bit at position 255 is set.
-	if ret.Bit(255) == 1 {
-		ret.Add(MaxUint256, new(big.Int).Neg(ret))
-		ret.Add(ret, common.Big1)
-		ret.Neg(ret)
-	}
-	i64, isi64 := ret.Int64(), ret.IsInt64()
 	switch typ.Size {
 	case 8:
-		if !isi64 || i64 < math.MinInt8 || i64 > math.MaxInt8 {
-			return nil, errBadInt8
-		}
-		return int8(i64), nil
+		return int8(b[len(b)-1]), nil
 	case 16:
-		if !isi64 || i64 < math.MinInt16 || i64 > math.MaxInt16 {
-			return nil, errBadInt16
-		}
-		return int16(i64), nil
+		return int16(binary.BigEndian.Uint16(b[len(b)-2:])), nil
 	case 32:
-		if !isi64 || i64 < math.MinInt32 || i64 > math.MaxInt32 {
-			return nil, errBadInt32
-		}
-		return int32(i64), nil
+		return int32(binary.BigEndian.Uint32(b[len(b)-4:])), nil
 	case 64:
-		if !isi64 {
-			return nil, errBadInt64
-		}
-		return i64, nil
+		return int64(binary.BigEndian.Uint64(b[len(b)-8:])), nil
 	default:
 		// the only case left for integer is int256
+		// big.SetBytes can't tell if a number is negative or positive in itself.
+		// On EVM, if the returned number > max int256, it is negative.
+		// A number is > max int256 if the bit at position 255 is set.
+		ret := new(big.Int).SetBytes(b)
+		if ret.Bit(255) == 1 {
+			ret.Add(MaxUint256, new(big.Int).Neg(ret))
+			ret.Add(ret, common.Big1)
+			ret.Neg(ret)
+		}
 		return ret, nil
 	}
 }

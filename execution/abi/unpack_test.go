@@ -938,7 +938,8 @@ func TestOOMMaliciousInput(t *testing.T) {
 }
 
 // TestUnpackIntegerOutOfRange checks that a word that does not hold a valid
-// value of the declared size is rejected instead of being truncated.
+// value of the declared size is rejected instead of being truncated, for the
+// sizes with a native Go type and for the ones decoded to *big.Int.
 func TestUnpackIntegerOutOfRange(t *testing.T) {
 	t.Parallel()
 	word := func(v *big.Int) []byte {
@@ -947,6 +948,7 @@ func TestUnpackIntegerOutOfRange(t *testing.T) {
 		}
 		return common.LeftPadBytes(v.Bytes(), 32)
 	}
+	pow2 := func(e uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), e) }
 	maxU64 := new(big.Int).SetUint64(math.MaxUint64)
 	maxU64Plus1 := new(big.Int).Add(maxU64, big.NewInt(1))
 	cases := []struct {
@@ -955,28 +957,41 @@ func TestUnpackIntegerOutOfRange(t *testing.T) {
 		err        error
 		expect     any
 	}{
-		{"uint8", big.NewInt(math.MaxUint8 + 1), errBadUint8, nil},
+		{"uint8", big.NewInt(math.MaxUint8 + 1), errBadInteger, nil},
 		{"uint8", big.NewInt(math.MaxUint8), nil, uint8(math.MaxUint8)},
-		{"uint16", big.NewInt(math.MaxUint16 + 1), errBadUint16, nil},
+		{"uint16", big.NewInt(math.MaxUint16 + 1), errBadInteger, nil},
 		{"uint16", big.NewInt(math.MaxUint16), nil, uint16(math.MaxUint16)},
-		{"uint32", big.NewInt(math.MaxUint32 + 1), errBadUint32, nil},
+		{"uint32", big.NewInt(math.MaxUint32 + 1), errBadInteger, nil},
 		{"uint32", big.NewInt(math.MaxUint32), nil, uint32(math.MaxUint32)},
-		{"uint64", maxU64Plus1, errBadUint64, nil},
+		{"uint64", maxU64Plus1, errBadInteger, nil},
 		{"uint64", maxU64, nil, uint64(math.MaxUint64)},
 		{"uint256", maxU64Plus1, nil, maxU64Plus1},
-		{"int8", big.NewInt(math.MaxInt8 + 1), errBadInt8, nil},
-		{"int8", big.NewInt(math.MinInt8 - 1), errBadInt8, nil},
+		{"int8", big.NewInt(math.MaxInt8 + 1), errBadInteger, nil},
+		{"int8", big.NewInt(math.MinInt8 - 1), errBadInteger, nil},
 		{"int8", big.NewInt(math.MaxInt8), nil, int8(math.MaxInt8)},
 		{"int8", big.NewInt(math.MinInt8), nil, int8(math.MinInt8)},
-		{"int16", big.NewInt(math.MaxInt16 + 1), errBadInt16, nil},
-		{"int16", big.NewInt(math.MinInt16 - 1), errBadInt16, nil},
+		{"int16", big.NewInt(math.MaxInt16 + 1), errBadInteger, nil},
+		{"int16", big.NewInt(math.MinInt16 - 1), errBadInteger, nil},
 		{"int16", big.NewInt(math.MinInt16), nil, int16(math.MinInt16)},
-		{"int32", big.NewInt(math.MaxInt32 + 1), errBadInt32, nil},
-		{"int32", big.NewInt(math.MinInt32 - 1), errBadInt32, nil},
+		{"int32", big.NewInt(math.MaxInt32 + 1), errBadInteger, nil},
+		{"int32", big.NewInt(math.MinInt32 - 1), errBadInteger, nil},
 		{"int32", big.NewInt(math.MinInt32), nil, int32(math.MinInt32)},
-		{"int64", new(big.Int).Add(big.NewInt(math.MaxInt64), big.NewInt(1)), errBadInt64, nil},
-		{"int64", new(big.Int).Sub(big.NewInt(math.MinInt64), big.NewInt(1)), errBadInt64, nil},
+		{"int64", new(big.Int).Add(big.NewInt(math.MaxInt64), big.NewInt(1)), errBadInteger, nil},
+		{"int64", new(big.Int).Sub(big.NewInt(math.MinInt64), big.NewInt(1)), errBadInteger, nil},
 		{"int64", big.NewInt(math.MinInt64), nil, int64(math.MinInt64)},
+		// sizes without a native Go type decode to *big.Int
+		{"uint24", pow2(24), errBadInteger, nil},
+		{"uint24", new(big.Int).Sub(pow2(24), big.NewInt(1)), nil, new(big.Int).Sub(pow2(24), big.NewInt(1))},
+		{"uint40", pow2(40), errBadInteger, nil},
+		{"uint128", pow2(128), errBadInteger, nil},
+		{"uint128", new(big.Int).Sub(pow2(128), big.NewInt(1)), nil, new(big.Int).Sub(pow2(128), big.NewInt(1))},
+		{"uint248", pow2(248), errBadInteger, nil},
+		{"int24", pow2(23), errBadInteger, nil},
+		{"int24", new(big.Int).Neg(new(big.Int).Add(pow2(23), big.NewInt(1))), errBadInteger, nil},
+		{"int24", new(big.Int).Neg(pow2(23)), nil, new(big.Int).Neg(pow2(23))},
+		{"int128", pow2(127), errBadInteger, nil},
+		{"int128", new(big.Int).Neg(pow2(127)), nil, new(big.Int).Neg(pow2(127))},
+		{"int256", new(big.Int).Neg(pow2(255)), nil, new(big.Int).Neg(pow2(255))},
 	}
 	for _, tc := range cases {
 		ty, err := NewType(tc.decodeType, "", nil)
