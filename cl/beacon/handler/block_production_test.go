@@ -1452,7 +1452,7 @@ func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Contro
 }
 
 func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 0, relayHeaderWithValueForTest(t, "1000000"))
+	r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
 
 	require.True(t, r.block.IsBlinded())
 	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
@@ -1462,7 +1462,7 @@ func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testi
 
 // The minimum build time counts from the forkchoice update's return, when the builder starts.
 func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, relayHeaderWithValueForTest(t, "1000000"))
+	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
 
 	require.True(t, r.block.IsBlinded())
 	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
@@ -1470,15 +1470,26 @@ func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing
 
 // A bid that cannot win keeps the local collection window.
 func TestProductionKeepsTheLocalWindowForABidThatCannotWin(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 0, relayHeaderWithValueForTest(t, "0"))
+	for _, tc := range []struct {
+		name        string
+		value       string
+		boostFactor uint64
+	}{
+		{name: "zero value", value: "0", boostFactor: 1},
+		{name: "zero boost factor", value: "1000000", boostFactor: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
 
-	require.False(t, r.block.IsBlinded())
-	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
-	require.False(t, r.collectedAt.Before(window.firstGetAt))
+			require.False(t, r.block.IsBlinded())
+			window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+			require.False(t, r.collectedAt.Before(window.firstGetAt))
+		})
+	}
 }
 
 func TestBuilderBidCanWin(t *testing.T) {
-	require.True(t, builderBidCanWin(big.NewInt(1), 1))
+	require.True(t, builderBidCanWin(big.NewInt(100), 1))
 	require.False(t, builderBidCanWin(big.NewInt(1), 0), "a zero boost factor always selects the local payload")
 	require.False(t, builderBidCanWin(big.NewInt(0), 100), "a zero-value bid never beats the local payload")
 	require.False(t, builderBidCanWin(nil, 100))
@@ -1500,7 +1511,7 @@ func produceBlockWithBuilderForTest(
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) *cltypes.BlindOrExecutionBeaconBlock {
 	t.Helper()
-	return produceBlockWithBuilderAt(t, 10*time.Second, 0, configureBuilder).block
+	return produceBlockWithBuilderAt(t, 10*time.Second, 0, 1, configureBuilder).block
 }
 
 type builderProductionForTest struct {
@@ -1508,12 +1519,13 @@ type builderProductionForTest struct {
 	slotStart, fcuReturnedAt, collectedAt time.Time
 }
 
-// produceBlockWithBuilderAt produces a block for a slot that started slotAge before production, after a forkchoice
-// update that takes fcuDelay, and reports when the slot started, the update returned and the local payload was
-// collected.
+// produceBlockWithBuilderAt produces a block with the given builder boost factor for a slot that started slotAge
+// before production, and reports when the slot started, the forkchoice update returned and the local payload was
+// collected. A non-zero fcuDelay makes the update wait for a winning builder bid and then for fcuDelay.
 func produceBlockWithBuilderAt(
 	t *testing.T,
 	slotAge, fcuDelay time.Duration,
+	boostFactor uint64,
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) builderProductionForTest {
 	t.Helper()
@@ -1539,8 +1551,15 @@ func produceBlockWithBuilderAt(
 	payload.Withdrawals = solid.NewStaticListSSZFromList(expected.Withdrawals, int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
-			time.Sleep(fcuDelay)
+		DoAndReturn(func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+			if fcuDelay > 0 {
+				select {
+				case <-winningBidReadyFromContext(ctx):
+				case <-time.After(5 * time.Second):
+					t.Error("the winning builder bid did not arrive during the forkchoice update")
+				}
+				time.Sleep(fcuDelay)
+			}
 			r.fcuReturnedAt = time.Now()
 			return payloadID, nil
 		})
@@ -1558,7 +1577,7 @@ func produceBlockWithBuilderAt(
 
 	r.block, err = handler.produceBlock(
 		t.Context(),
-		1,
+		boostFactor,
 		baseBlockSlot,
 		common.Hash{0x41},
 		postState,
