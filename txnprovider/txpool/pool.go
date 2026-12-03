@@ -875,12 +875,12 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 }
 
 // refetchableDiscard allows another fetch of the same hash even before its pool row
-// is removed. Chain state can change or a proxy slot can open up. A peer can also
+// is removed. Chain or pool state can change after a discard. A peer can also
 // supply a corrected blob sidecar because the transaction hash does not cover it.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
 	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap,
-		txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged, txpoolcfg.FrameProxyLimit,
+		txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
 		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
 		return true
 	}

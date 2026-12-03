@@ -2956,22 +2956,42 @@ func TestFramePoolProxyLimit(t *testing.T) {
 	proxy := gointerfaces.ConvertAddressToH160(common.Address{8})
 	backend := &frameValidationBackend{payer: common.Address{9}, balance: 1_000_000, valid: true, proxies: []*typesproto.H160{proxy}}
 	pool.ethBackend = backend
-	add := func(addr common.Address, tip, fee uint64) txpoolcfg.DiscardReason {
+	add := func(slot *TxnSlot) txpoolcfg.DiscardReason {
+		t.Helper()
+		addr := slot.Txn.(*types.FrameTransaction).SenderAddress
 		var txns TxnSlots
-		txns.Append(framePoolSlot(t, addr, tip, fee), addr[:], true)
+		txns.Append(slot, addr[:], true)
 		reasons, err := pool.AddLocalTxns(ctx, txns)
 		require.NoError(t, err)
 		return reasons[0]
 	}
-	require.Equal(t, txpoolcfg.Success, add(sender, 1, 2))
-	reason := add(common.Address{2}, 1, 2)
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 1, 2)))
+	secondSender := common.Address{2}
+	retry := framePoolSlot(t, secondSender, 1, 2)
+	reason := add(retry)
+	require.Equal(t, txpoolcfg.FrameProxyLimit, reason)
 	require.Equal(t, "frame proxy transaction limit reached", reason.String())
-	require.True(t, refetchableDiscard(reason))
-	require.Equal(t, txpoolcfg.Success, add(sender, 2, 4))
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		known, err := pool.IdHashKnown(tx, retry.IDHash[:])
+		require.NoError(t, err)
+		require.False(t, known, "peers must be able to announce the rejected frame again")
+		return nil
+	}))
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 2, 4)))
 	backend.proxies = nil
-	require.Equal(t, txpoolcfg.Success, add(sender, 4, 8))
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 4, 8)))
 	backend.proxies = []*typesproto.H160{proxy}
-	require.Equal(t, txpoolcfg.Success, add(common.Address{2}, 1, 2))
+	require.Equal(t, txpoolcfg.Success, add(retry))
+
+	// The block changes the second sender's validation path to a different proxy.
+	nextProxy := gointerfaces.ConvertAddressToH160(common.Address{7})
+	backend.proxies = []*typesproto.H160{nextProxy}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, secondSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, PendingSubPool, pool.byHash[string(retry.IDHash[:])].currentSubPool)
+	require.Equal(t, txpoolcfg.FrameProxyLimit, add(framePoolSlot(t, common.Address{3}, 1, 2)))
+	backend.proxies = []*typesproto.H160{proxy}
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, common.Address{4}, 1, 2)))
 }
 
 func TestFramePoolPaymasterLimit(t *testing.T) {
