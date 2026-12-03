@@ -968,6 +968,32 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 	}
 }
 
+func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	// The download never gets past the current header lookup, so the
+	// downloader stays in the Syncing state.
+	stub := &stubExecutionModule{currentHeaderFunc: func(context.Context) (*types.Header, error) {
+		select {}
+	}}
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
+	srv := &EngineServer{logger: log.New(), blobGetter: blobGetterMap{hash: bundle}, blockDownloader: downloader}
+
+	resp, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+	require.NoError(t, err)
+	require.Len(t, resp, 1)
+
+	require.True(t, downloader.StartDownloading(common.Hash{0x1}, nil, engine_block_downloader.NewPayloadTrigger))
+	require.Equal(t, engine_block_downloader.Syncing, downloader.Status())
+	for _, hashes := range [][]common.Hash{{hash}, {}} {
+		resp, err = srv.GetBlobsV2(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, resp)
+		resp, err = srv.GetBlobsV3(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, resp)
+	}
+}
+
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle
 
 func (f blobGetterFunc) GetBlobs(hashes []common.Hash) []txpool.PoolBlobBundle {

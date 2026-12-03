@@ -1476,6 +1476,11 @@ func (e *EngineServer) getBlobs(ctx context.Context, blobHashes []common.Hash, v
 	if e.blobGetter == nil {
 		return nil, txpool.ErrPoolDisabled
 	}
+	// engine_getBlobsV2 and engine_getBlobsV3 MUST return null if syncing
+	if (version == clparams.ElectraVersion || version == clparams.FuluVersion) &&
+		e.blockDownloader != nil && e.blockDownloader.Status() == engine_block_downloader.Syncing {
+		return nil, nil
+	}
 	bundles := e.blobGetter.GetBlobs(blobHashes)
 	logLine := []string{}
 
