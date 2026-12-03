@@ -34,7 +34,7 @@ import (
 // kind on the versioned path. See TestJournalDirtySymmetry for the complementary
 // per-kind dirty accounting.
 
-func revertIBS(reader StateReader) *IntraBlockState {
+func revertIBS(reader StateReader) *TransactionState {
 	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
 	ibs.SetTxContext(0, 0)
 	ibs.SetVersion(0)

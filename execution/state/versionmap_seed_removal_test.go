@@ -1058,7 +1058,7 @@ func TestDropWriteAtARevivalKeepsTheRevivedAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			x, reader, vm := seededRemovalOfPrefundedAccount(t)
-			readInTx2 := func(inc Incarnation) (*IntraBlockState, accounts.Account) {
+			readInTx2 := func(inc Incarnation) (*TransactionState, accounts.Account) {
 				ibs := NewWithVersionMap(reader, vm)
 				t.Cleanup(ibs.Close)
 				ibs.SetTxContext(1, 2)
@@ -1311,14 +1311,14 @@ func TestRepeatLoadsOfAnAccountCreatedByTheRemovingTx(t *testing.T) {
 	x, base, vm, _ := createAtTheSeededRemoval(t)
 	loads := []struct {
 		name string
-		load func(*IntraBlockState) (any, error)
+		load func(*TransactionState) (any, error)
 	}{
-		{"Exist", func(ibs *IntraBlockState) (any, error) { return ibs.Exist(x) }},
-		{"Empty", func(ibs *IntraBlockState) (any, error) { return ibs.Empty(x) }},
-		{"GetBalance", func(ibs *IntraBlockState) (any, error) { return ibs.GetBalance(x) }},
-		{"GetNonce", func(ibs *IntraBlockState) (any, error) { return ibs.GetNonce(x) }},
+		{"Exist", func(ibs *TransactionState) (any, error) { return ibs.Exist(x) }},
+		{"Empty", func(ibs *TransactionState) (any, error) { return ibs.Empty(x) }},
+		{"GetBalance", func(ibs *TransactionState) (any, error) { return ibs.GetBalance(x) }},
+		{"GetNonce", func(ibs *TransactionState) (any, error) { return ibs.GetNonce(x) }},
 	}
-	tx4 := func() *IntraBlockState {
+	tx4 := func() *TransactionState {
 		ibs := NewWithVersionMap(base, vm)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(1, 4)

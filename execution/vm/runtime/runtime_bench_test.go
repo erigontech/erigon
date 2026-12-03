@@ -285,7 +285,7 @@ func BenchmarkEVM_SWAP1(b *testing.B) {
 
 // benchState builds state on the parallel-execution path, the one staged sync
 // runs: the stateObject cache is off and reads resolve from the version map.
-func benchState(b *testing.B, reader state.StateReader) *state.IntraBlockState {
+func benchState(b *testing.B, reader state.StateReader) *state.TransactionState {
 	b.Helper()
 	statedb := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
 	statedb.SetNoConflictDetection()

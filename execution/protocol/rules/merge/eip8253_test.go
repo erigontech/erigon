@@ -52,7 +52,7 @@ func testEIP8253BeforeSystemCalls(t *testing.T, parentNumber uint64) {
 	require.NoError(t, ibs.SetBalance(target, uint256.Int{100}, tracing.BalanceChangeUnspecified))
 	require.NoError(t, ibs.SetState(target, key, uint256.Int{42}))
 	called := false
-	syscall := func(_ accounts.Address, _ []byte, ibs *state.IntraBlockState, _ *types.Header, _ bool) ([]byte, error) {
+	syscall := func(_ accounts.Address, _ []byte, ibs *state.TransactionState, _ *types.Header, _ bool) ([]byte, error) {
 		called = true
 		nonce, err := ibs.GetNonce(target)
 		require.NoError(t, err)
