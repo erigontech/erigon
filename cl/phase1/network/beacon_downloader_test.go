@@ -2527,7 +2527,11 @@ func TestStallSignalMarkedDuringRound(t *testing.T) {
 		d.SetHighestProcessedSlot(10)
 		start := time.Now()
 		var marks []time.Duration
-		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(bool, uint64) { marks = append(marks, time.Since(start)) })
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) {
+			if stall {
+				marks = append(marks, time.Since(start))
+			}
+		})
 		d.RequestMore(t.Context())
 		require.GreaterOrEqual(t, len(marks), 2, "at least two marks so the interval check has a pair")
 		require.Less(t, marks[0], time.Second, "first mark at the first empty answer, not at the end of the round")
@@ -2698,5 +2702,130 @@ func TestReviewStallBackgroundHTTPEmptyPastHeldTip(t *testing.T) {
 		d.SetEmptyRangeObserver(func() uint64 { return 66 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
 		d.RequestMore(t.Context())
 		require.Contains(t, calls, true, "the background HTTP fallback's empty reply marks a stall")
+	})
+}
+
+type slowRewardSentinel struct {
+	*emptyThenBlockSentinel
+	decoded atomic.Bool
+}
+
+func (s *slowRewardSentinel) RewardPeer(ctx context.Context, _ *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.decoded.Store(true)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStallDecodedReplyAtRoundDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sentinel := &slowRewardSentinel{emptyThenBlockSentinel: &emptyThenBlockSentinel{
+			emptyReturned: make(chan struct{}),
+			allowBlock:    make(chan struct{}),
+		}}
+		close(sentinel.allowBlock)
+		rpcClient, cfg := newContextBlockingBeaconRPC(t.Context(), sentinel)
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
+		digest, err := clock.ComputeForkDigest(cfg.GenesisEpoch)
+		require.NoError(t, err)
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+		sentinel.response = response.Bytes()
+
+		d := NewForwardBeaconDownloader(t.Context(), rpcClient, cfg)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		var calls []bool
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		d.RequestMore(ctx)
+		require.True(t, sentinel.decoded.Load(), "the RPC decoded slot 11 before the deadline")
+		require.Equal(t, []bool{true, false}, calls, "the decoded newer reply clears the earlier empty mark")
+	})
+}
+
+func TestStallHTTPEmptyWithoutHeldTip(t *testing.T) {
+	for _, preferred := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preferred=%t", preferred), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var requests atomic.Int32
+				previousClient := beaconAPIClient
+				defer func() { beaconAPIClient = previousClient }()
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+				})}
+				d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+				d.SetHighestProcessedSlot(64)
+				d.SetCurrentSlotSampler(func() uint64 { return 80 })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(preferred)
+				d.requestBlocksByRange = func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					<-ctx.Done()
+					return nil, "", ctx.Err()
+				}
+				timeout := time.Second
+				if !preferred {
+					timeout += forwardBeaconFallbackDelay
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				var marks int
+				d.SetEmptyRangeObserver(func() uint64 { return 64 }, func(stall bool, _ uint64) {
+					if stall {
+						marks++
+					}
+				})
+				d.RequestMore(ctx)
+				require.EqualValues(t, 16, requests.Load(), "HTTP answered every slot from 65 through 80")
+				require.Equal(t, 1, marks, "the successful empty HTTP range past slot 64 marks the stall")
+			})
+		})
+	}
+}
+
+func TestStallBackgroundHTTPNewerReplyAtCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.InitializeForkSchedule()
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		encoded, err := block.EncodeSSZ(nil)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		previousClient := beaconAPIClient
+		defer func() { beaconAPIClient = previousClient }()
+		var requests atomic.Int32
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if requests.Add(1) == 10 {
+				defer cancel()
+			}
+			if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encoded)), Request: r}, nil
+		})}
+		d := NewForwardBeaconDownloader(ctx, nil, &cfg)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		var probes atomic.Int32
+		d.requestBlocksByRange = func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			if probes.Add(1) == 1 {
+				return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+			}
+			<-ctx.Done()
+			return nil, "", ctx.Err()
+		}
+		var calls []bool
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		d.RequestMore(ctx)
+		require.EqualValues(t, 10, requests.Load())
+		require.Equal(t, []bool{true, false}, calls, "the newer HTTP reply clears the earlier P2P mark")
 	})
 }

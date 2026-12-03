@@ -178,3 +178,242 @@ func TestStallSignalOnNewGloasTip(t *testing.T) {
 		require.Less(t, cfg.forkChoice.HighestSeen(), f.tip.Block.Slot)
 	})
 }
+
+func installChainTipRangePeer(t *testing.T, f *forwardSyncTipFixture, blocks ...*cltypes.SignedBeaconBlock) *stallRangePeer {
+	t.Helper()
+	peer := &stallRangePeer{chainTipAncestorSentinel{t: t, clock: f.clock, cfg: f.cfg.beaconCfg, serve: servingChain(0, blocks...)}}
+	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), peer, f.cfg.beaconCfg, f.clock)
+	return peer
+}
+
+type stallWriteClock struct {
+	*steppedClock
+	beforeSlotRead func()
+}
+
+func (c stallWriteClock) GetCurrentSlot() uint64 {
+	c.beforeSlotRead()
+	return c.steppedClock.GetCurrentSlot()
+}
+
+func TestChainTipSyncPreservesNextStageStallObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		delay       time.Duration
+		newer       bool
+		duringWrite bool
+		nextOffset  uint64
+	}{
+		{"late mark", 1200 * time.Millisecond, false, false, 3},
+		{"late clear", 4 * time.Second, true, false, 7},
+		{"mark already in progress", 600 * time.Millisecond, false, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newForwardSyncTipFixture(t, 24, true)
+				store := f.cfg.forkChoice
+				store.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+				head := store.HighestSeen()
+				answer := f.tip
+				if tc.newer {
+					answer, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+1)
+				}
+				peer := installChainTipRangePeer(t, f, answer)
+				delay := func(ctx context.Context) {
+					<-ctx.Done()
+					time.Sleep(tc.delay)
+				}
+				if tc.duringWrite {
+					request := make(chan context.Context, 1)
+					peer.onRequest = func(ctx context.Context) { request <- ctx }
+					f.cfg.ethClock = stallWriteClock{f.clock, func() {
+						select {
+						case ctx := <-request:
+							delay(ctx)
+						default:
+						}
+					}}
+				} else {
+					peer.onRequest = delay
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 17*time.Second)
+				defer cancel()
+				require.ErrorIs(t, chainTipSync(ctx, log.Root(), f.cfg, Args{seenSlot: head, targetSlot: f.currentSlot}), context.DeadlineExceeded)
+				synctest.Wait()
+				require.Len(t, peer.requests, 1, "the worker must reach the peer")
+				next, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+tc.nextOffset)
+				require.NoError(t, store.OnBlock(t.Context(), next, false, false, false))
+				require.Equal(t, next.Block.Slot, store.HighestSeen())
+				store.MarkStallObserved(f.currentSlot, next.Block.Slot)
+				require.True(t, store.StallObserved(f.currentSlot))
+
+				time.Sleep(tc.delay)
+				synctest.Wait()
+				observed := store.StallObserved(f.currentSlot)
+				require.Truef(t, observed, "after handoff at highestSeen=%d, StallObserved=%t", next.Block.Slot, observed)
+				child, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, next, next.Block.Slot+1)
+				require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+				require.Equal(t, child.Block.Slot, store.HighestSeen())
+				require.False(t, store.StallObserved(f.currentSlot), "the next slot must exceed the stored highestSeen")
+			})
+		})
+	}
+}
+
+func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{
+		{"parent cancellation", 700 * time.Millisecond},
+		{"stage timeout", 3 * time.Second},
+		{"late RPC error", 2300 * time.Millisecond},
+		{"target reached", 1500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newForwardSyncTipFixture(t, 18, true)
+				f.cfg.executionClient = nil
+				store := f.cfg.forkChoice
+				store.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+				target, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, store.HighestSeen()+1)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				peer := installChainTipRangePeer(t, f)
+				if tc.name == "late RPC error" {
+					peer.serve = nil
+				}
+				started := make(chan struct{})
+				answered := make(chan struct{})
+				peer.onRequest = func(requestCtx context.Context) {
+					close(started)
+					<-requestCtx.Done()
+					time.Sleep(tc.delay)
+					close(answered)
+				}
+				result := make(chan error, 1)
+				start := time.Now()
+				go func() {
+					result <- chainTipSync(ctx, log.Root(), f.cfg, Args{seenSlot: f.tip.Block.Slot, targetSlot: target.Block.Slot})
+				}()
+				select {
+				case <-started:
+				case <-time.After(25 * time.Second):
+					t.Fatal("the worker never reached the peer")
+				}
+				defer func() {
+					cancel()
+					<-answered
+					synctest.Wait()
+				}()
+				end := time.Now()
+				var wantErr error
+				switch tc.name {
+				case "parent cancellation", "late RPC error":
+					cancel()
+					wantErr = context.Canceled
+				case "stage timeout":
+					end = start.Add(25 * time.Second)
+					wantErr = context.DeadlineExceeded
+				case "target reached":
+					require.NoError(t, store.OnBlock(t.Context(), target, false, false, false))
+				}
+				bound := end.Add(tc.delay + 100*time.Millisecond)
+				select {
+				case err := <-result:
+					require.ErrorIs(t, err, wantErr)
+				case <-time.After(time.Until(bound)):
+					t.Fatalf("chainTipSync still running %s after stage end", time.Since(end))
+				}
+				select {
+				case <-answered:
+				default:
+					t.Fatalf("chainTipSync returned with the range outstanding, %s after stage end", time.Since(end))
+				}
+				require.GreaterOrEqual(t, time.Since(end), tc.delay)
+				require.LessOrEqual(t, time.Since(end), tc.delay+100*time.Millisecond)
+			})
+		})
+	}
+}
+
+func TestChainTipPollMarksOldRangeAndClearsNewerRange(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		firstOffset  uint64
+		slotsPast    uint64
+		size         int
+		newerBy      uint64
+		importDuring bool
+		wantMark     bool
+	}{
+		{"three known blocks at eight slots", 0, 8, 3, 0, false, false},
+		{"three known blocks at nine slots", 5, 9, 3, 0, false, true},
+		{"old prefix", 2, 15, 2, 0, false, true},
+		{"empty range", 1, 10, 0, 0, false, true},
+		{"newer by one", 5, 9, 3, 1, false, false},
+		{"newer within tolerance", 1, 8, 3, 1, false, false},
+		{"newer than the sample despite import", 0, 17, 3, 4, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newForwardSyncTipFixture(t, tc.firstOffset+2+tc.slotsPast, true)
+				store := f.cfg.forkChoice
+				store.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+				first := f.tip
+				if tc.firstOffset != 0 {
+					first, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, f.tip.Block.Slot+tc.firstOffset)
+					require.NoError(t, store.OnBlock(t.Context(), first, false, false, false))
+				}
+				second, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, first, first.Block.Slot+1)
+				head, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, second, second.Block.Slot+1)
+				require.NoError(t, store.OnBlock(t.Context(), second, false, false, false))
+				require.NoError(t, store.OnBlock(t.Context(), head, false, false, false))
+				require.Equal(t, head.Block.Slot, store.HighestSeen())
+				last := head
+				if tc.newerBy != 0 {
+					last, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, second, head.Block.Slot+tc.newerBy)
+					store.MarkStallObserved(f.currentSlot, head.Block.Slot)
+					require.True(t, store.StallObserved(f.currentSlot))
+				}
+				chain := []*cltypes.SignedBeaconBlock{first, second, last}
+				peer := installChainTipRangePeer(t, f, chain[:tc.size]...)
+				if tc.importDuring {
+					peer.onRequest = func(context.Context) {
+						require.NoError(t, store.OnBlock(t.Context(), last, false, false, false))
+						require.Equal(t, last.Block.Slot, store.HighestSeen())
+						store.MarkStallObserved(f.currentSlot, store.HighestSeen())
+						require.True(t, store.StallObserved(f.currentSlot))
+					}
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				replies := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock])
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					startFetchingBlocksMissedByGossipAfterSomeTime(ctx, f.cfg, Args{seenSlot: head.Block.Slot, targetSlot: f.currentSlot}, replies, make(chan error, 1))
+				}()
+				defer func() { cancel(); <-done }()
+				select {
+				case reply := <-replies:
+					if tc.size == 0 {
+						require.Nil(t, reply)
+					} else {
+						require.NotNil(t, reply)
+						require.Len(t, reply.Data, tc.size)
+						for i, block := range reply.Data {
+							require.Equal(t, chain[i].Block.Slot, block.Block.Slot)
+						}
+					}
+				case <-time.After(25 * time.Second):
+					t.Fatal("the worker did not deliver the range reply")
+				}
+				require.Len(t, peer.requests, 1)
+				require.Equal(t, first.Block.Slot, peer.requests[0].start)
+				require.Equal(t, tc.wantMark, store.StallObserved(f.currentSlot))
+			})
+		})
+	}
+}

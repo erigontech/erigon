@@ -218,6 +218,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		observeMu.Unlock()
 		return true
 	}
+	emptyRangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
+		return rangeEnd > highestSeen && (lookahead == nil || lookahead.Block == nil || lookahead.Block.Slot <= highestSeen)
+	}
 
 	count := uint64(32)
 	requestStart, heldTip := f.nextRequestStart(true)
@@ -267,14 +270,17 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
 			sawNewer(httpBlocks)
+			if requestCtx.Err() != nil {
+				return
+			}
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
-		case httpErr == nil && hadGloasPending:
-			if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+		case httpErr == nil:
+			if emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 				observe(true)
 			}
-			if completedHTTPCount > 0 {
+			if hadGloasPending && completedHTTPCount > 0 {
 				f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
 			}
 			waitForForwardRequestRetry(ctx)
@@ -373,11 +379,13 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					return
 				}
 				httpBlocks, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
+				if httpErr == nil && len(httpBlocks) > 0 {
+					sawNewer(httpBlocks)
+				}
 				if probeCtx.Err() != nil {
 					return
 				}
 				if httpErr == nil && len(httpBlocks) > 0 {
-					sawNewer(httpBlocks)
 					currentHighestSlotProcessed, _, _ := f.progressSnapshot()
 					if currentHighestSlotProcessed == latestHighestSlotProcessed {
 						response := peerAndBlocks{
@@ -394,22 +402,22 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					}
 					return
 				}
-				if httpErr == nil && hadGloasPending {
-					answeredEmpty.Store(true)
-					if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+				if httpErr == nil {
+					if emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 						observe(true)
 					}
-					if completedHTTPCount > 0 {
-						emptyResponse = &emptyRangeResult{
-							lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
-							apply:    func() { f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount)) },
+					if hadGloasPending {
+						answeredEmpty.Store(true)
+						if completedHTTPCount > 0 {
+							emptyResponse = &emptyRangeResult{
+								lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
+								apply:    func() { f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount)) },
+							}
 						}
 					}
 					return
 				}
-				if httpErr != nil {
-					log.Debug("[ForwardBeaconDownloader] HTTP fallback also failed", "err", httpErr)
-				}
+				log.Debug("[ForwardBeaconDownloader] HTTP fallback also failed", "err", httpErr)
 			})
 		}
 
@@ -474,6 +482,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, forwardBeaconProbeTimeout)
 					responses, peerId, err := f.requestBlocksByRange(attemptCtx, reqSlot, reqCount)
 					cancelAttempt()
+					newer := err == nil && responses != nil && sawNewer(responses)
 					if probeCtx.Err() != nil {
 						return
 					}
@@ -507,8 +516,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					if responses == nil {
 						return
 					}
-					if !sawNewer(responses) && rangeReachesPastHighest && (!hadGloasPending ||
-						(len(responses) == 0 && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen)) {
+					if !newer && ((len(responses) > 0 && !hadGloasPending && rangeReachesPastHighest) ||
+						(len(responses) == 0 && emptyRangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead))) {
 						observe(true)
 					}
 					if len(responses) == 0 {
