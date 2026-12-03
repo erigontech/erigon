@@ -197,10 +197,10 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 			require.NoError(t, err)
 			wantTip := tip.Hash()
 			if tc.wantDiscard {
-				require.Equal(t, checkpoint.Hash(), head)
+				require.Equal(t, &canonicalEntry{hash: checkpoint.Hash(), number: checkpoint.Number.Uint64()}, head)
 				wantTip = common.Hash{}
 			} else {
-				require.Zero(t, head)
+				require.Nil(t, head)
 			}
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				canonical, err := rawdb.ReadCanonicalHash(tx, tip.Number.Uint64())

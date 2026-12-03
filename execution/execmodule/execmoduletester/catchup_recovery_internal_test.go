@@ -73,7 +73,8 @@ func TestRejectedCatchupRetry(t *testing.T) {
 
 func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	ctx := t.Context()
-	m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
+	// One catch-up batch takes the checkpoint beyond the old head's validation window.
+	m := New(t, WithStepSize(16), WithLoopBlockLimit(8), WithMaxReorgDepth(4))
 	chain, err := m.GenerateChain(20, nil)
 	require.NoError(t, err)
 	var acceptedHead common.Hash
@@ -152,8 +153,9 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	}
 
 	checkpoint := chain.Blocks[finish-1].Hash()
+	child := chain.Blocks[finish]
 	// Rejecting a different child of the checkpoint must leave the pending proposal available for retry.
-	sibling := withWrongGasUsed(chain.Blocks[finish])
+	sibling := withWrongGasUsed(child)
 	status, err = m.InsertBlocks(ctx, []*types.Block{sibling})
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
@@ -196,5 +198,9 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	}))
 	require.Equal(t, checkpoint, result.LatestValidHash)
 
+	validation, err := m.ValidateChain(ctx, child)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus, "validate checkpoint child %d: %s", child.NumberU64(), validation.ValidationStatus)
+	require.Equal(t, child.Hash(), validation.LatestValidHash)
 	insertAndSwitchTo(t, m, []*types.Block{validTip})
 }

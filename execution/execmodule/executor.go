@@ -354,7 +354,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		if cleanupErr != nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
 		}
-		if checkpoint == (common.Hash{}) {
+		if checkpoint == nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", err)
 		}
 		pe.logger.Warn("Discarded unexecuted catch-up blocks at startup", "rejectedBlock", bad.Number, "hash", bad.Hash)
@@ -388,9 +388,9 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 }
 
 // A committed batch records the proposed chain beyond Finish. Return the checkpoint
-// if the rejected block was in a suffix we could discard, or zero if we kept it.
-func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError) (common.Hash, error) {
-	var head common.Hash
+// only after the transaction that discards the rejected suffix commits.
+func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError) (*canonicalEntry, error) {
+	var checkpoint *canonicalEntry
 	err := pe.db.Update(ctx, func(tx kv.RwTx) error {
 		hash, err := rawdb.ReadCanonicalHash(tx, bad.Number)
 		if err != nil {
@@ -416,10 +416,16 @@ func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, ba
 			return nil
 		}
 
-		head, err = pe.resetCanonicalToCheckpoint(ctx, tx, finish)
+		head, err := pe.resetCanonicalToCheckpoint(ctx, tx, finish)
+		if err == nil {
+			checkpoint = &canonicalEntry{hash: head, number: finish}
+		}
 		return err
 	})
-	return head, err
+	if err != nil {
+		return nil, err
+	}
+	return checkpoint, nil
 }
 
 // Keep downloaded blocks by hash so a later forkchoice can select their valid prefix.
