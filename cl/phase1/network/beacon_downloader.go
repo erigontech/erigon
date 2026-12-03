@@ -206,11 +206,10 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
 		})
-		if !newer {
-			return false
+		if newer {
+			observe(false)
 		}
-		observe(false)
-		return true
+		return newer
 	}
 	rangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
 		return rangeEnd > highestSeen && (lookahead == nil || lookahead.Block == nil || lookahead.Block.Slot <= highestSeen)

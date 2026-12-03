@@ -2853,31 +2853,50 @@ func TestPreferredHTTPProcessesBlockAtRoundDeadline(t *testing.T) {
 }
 
 func TestPreferredHTTPEmptyRangeUsesAvailablePeer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := clparams.MainnetBeaconConfig
-		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
-		block.Block.Slot = 11
-		previous := beaconAPIClient
-		defer func() { beaconAPIClient = previous }()
-		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
-		})}
+	for _, tc := range []struct {
+		name            string
+		highestSlot     uint64
+		currentSlot     uint64
+		rounds          int
+		waitForDeadline bool
+		message         string
+	}{
+		{"live round", 10, 11, 1, false, "empty preferred HTTP range must let a peer supply the missing block"},
+		{"expired round", 104, 105, 2, true, "the peer must supply slot 105 in the round after the HTTP deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := clparams.MainnetBeaconConfig
+				block := makeFuluBlock(tc.currentSlot)
+				previous := beaconAPIClient
+				defer func() { beaconAPIClient = previous }()
+				lastPath := fmt.Sprintf("/eth/v2/beacon/blocks/%d", tc.currentSlot)
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if tc.waitForDeadline && r.URL.Path == lastPath {
+						<-r.Context().Done()
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+				})}
 
-		d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
-		d.SetHighestProcessedSlot(10)
-		d.SetCurrentSlotSampler(func() uint64 { return 11 })
-		d.SetHTTPFallbackURL("http://beacon.invalid")
-		d.httpPreferred.Store(true)
-		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-			return []*cltypes.SignedBeaconBlock{block}, "peer", nil
-		}
-		d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-			return blocks[len(blocks)-1].Block.Slot, nil
+				d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+				d.SetHighestProcessedSlot(tc.highestSlot)
+				d.SetCurrentSlotSampler(func() uint64 { return tc.currentSlot })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(true)
+				d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					return []*cltypes.SignedBeaconBlock{block}, "peer", nil
+				}
+				d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+					return blocks[len(blocks)-1].Block.Slot, nil
+				})
+
+				for range tc.rounds {
+					d.RequestMore(t.Context())
+				}
+				require.EqualValues(t, tc.currentSlot, d.GetHighestProcessedSlot(), tc.message)
+			})
 		})
-
-		d.RequestMore(t.Context())
-		require.EqualValues(t, 11, d.GetHighestProcessedSlot(), "empty preferred HTTP range must let a peer supply the missing block")
-	})
+	}
 }
 
 func TestEmptyRangeAtRoundDeadlineMatchesP2P(t *testing.T) {
@@ -2938,26 +2957,5 @@ func TestPreferredHTTPDeadlineAdvancesHeldGloasTip(t *testing.T) {
 		atTip := d.RequestMore(t.Context())
 		next, _ := d.nextRequestStart(false)
 		require.Truef(t, atTip && next == currentSlot, "atGloasTip=%t, next slot=%d, want true and %d after successful 404s", atTip, next, currentSlot)
-	})
-}
-
-func TestExpiredEmptyPreferredHTTPUsesPeerNextRound(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		delayEmptyHTTPUntilDeadline(t, 105)
-		d := NewForwardBeaconDownloader(t.Context(), nil, &clparams.MainnetBeaconConfig)
-		d.SetHighestProcessedSlot(104)
-		d.SetCurrentSlotSampler(func() uint64 { return 105 })
-		d.SetHTTPFallbackURL("http://beacon.invalid")
-		d.httpPreferred.Store(true)
-		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-			return []*cltypes.SignedBeaconBlock{makeFuluBlock(105)}, "peer", nil
-		}
-		d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-			return blocks[len(blocks)-1].Block.Slot, nil
-		})
-
-		d.RequestMore(t.Context())
-		d.RequestMore(t.Context())
-		require.EqualValues(t, 105, d.GetHighestProcessedSlot(), "the peer must supply slot 105 in the round after the HTTP deadline")
 	})
 }

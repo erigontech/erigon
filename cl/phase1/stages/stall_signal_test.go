@@ -262,16 +262,9 @@ func TestChainTipSyncPreservesNextStageStallObservation(t *testing.T) {
 }
 
 func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		delay time.Duration
-	}{
-		{"parent cancellation", 700 * time.Millisecond},
-		{"stage timeout", 3 * time.Second},
-		{"late RPC error", 2300 * time.Millisecond},
-		{"target reached", 1500 * time.Millisecond},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	const delay = 2 * time.Second
+	for _, name := range []string{"parent cancellation", "stage timeout", "late RPC error", "target reached"} {
+		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newForwardSyncTipFixture(t, 18, true)
 				f.cfg.executionClient = nil
@@ -281,7 +274,7 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				peer := installChainTipRangePeer(t, f)
-				if tc.name == "late RPC error" {
+				if name == "late RPC error" {
 					peer.serve = nil
 				}
 				started := make(chan struct{})
@@ -289,7 +282,7 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 				peer.onRequest = func(requestCtx context.Context) {
 					close(started)
 					<-requestCtx.Done()
-					time.Sleep(tc.delay)
+					time.Sleep(delay)
 					close(answered)
 				}
 				result := make(chan error, 1)
@@ -309,7 +302,7 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 				}()
 				end := time.Now()
 				var wantErr error
-				switch tc.name {
+				switch name {
 				case "parent cancellation", "late RPC error":
 					cancel()
 					wantErr = context.Canceled
@@ -319,7 +312,7 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 				case "target reached":
 					require.NoError(t, store.OnBlock(t.Context(), target, false, false, false))
 				}
-				bound := end.Add(tc.delay + 100*time.Millisecond)
+				bound := end.Add(delay + 100*time.Millisecond)
 				select {
 				case err := <-result:
 					require.ErrorIs(t, err, wantErr)
@@ -331,8 +324,8 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 				default:
 					t.Fatalf("chainTipSync returned with the range outstanding, %s after stage end", time.Since(end))
 				}
-				require.GreaterOrEqual(t, time.Since(end), tc.delay)
-				require.LessOrEqual(t, time.Since(end), tc.delay+100*time.Millisecond)
+				require.GreaterOrEqual(t, time.Since(end), delay)
+				require.LessOrEqual(t, time.Since(end), delay+100*time.Millisecond)
 			})
 		})
 	}

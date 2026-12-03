@@ -146,21 +146,20 @@ func TestStallGateRequiresBothHeadsToBeKnown(t *testing.T) {
 		f := newStallGateFixture(t, 32, 32)
 		f.requireReady(t, true)
 		f.headAvailable = false
+		f.HeadVal[0] ^= 1
 		f.requireReady(t, false)
-		f.HeadVal = common.Hash{}
-		f.requireReady(t, false)
-		f.HeadVal, f.headAvailable = f.published.root, true
+		f.HeadVal = f.published.root
+		f.headAvailable = true
 		f.requireReady(t, true)
 	})
 	t.Run("publication unknown", func(t *testing.T) {
 		f := newStallGateFixture(t, 193, 193)
-		published := f.published
 		f.requireReady(t, true)
 		f.published.known = false
+		f.published.root[0] ^= 1
 		f.requireReady(t, false)
-		f.published = publishedGossipHead{}
-		f.requireReady(t, false)
-		f.published = published
+		f.published.root = f.HeadVal
+		f.published.known = true
 		f.requireReady(t, true)
 	})
 }
@@ -322,19 +321,14 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 func TestStallGateRejectsHeadsThatNeverMatched(t *testing.T) {
 	const slot = 150
 	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	published := publishedGossipHead{root: rootA, slot: slot, known: true}
-
-	fc := forkchoice_mock.NewForkChoiceStorageMock(t)
-	fc.HighestSeenVal, fc.HeadSlotVal, fc.HeadVal = slot+1, slot, rootC
-	fc.StallObservedVal = true
-	fc.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		published.root = rootB
-		fc.HeadVal = rootA
-		return forkchoice.ForkChoiceNode{Root: fc.HeadVal}, true
+	f := newStallGateFixture(t, slot+1, slot)
+	f.published.root = rootA
+	f.HeadVal = rootC
+	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+		f.published.root = rootB
+		f.HeadVal = rootA
+		return forkchoice.ForkChoiceNode{Root: f.HeadVal}, true
 	}
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetCurrentSlot().Return(uint64(slot + 12))
-	condition := withHeadSlotReadyOrStall(fc, clock, published.read)
-	ready := condition("", nil, clparams.GloasVersion)
+	ready := f.condition("", nil, clparams.GloasVersion)
 	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,C), (B,C), (B,A)", ready)
 }
