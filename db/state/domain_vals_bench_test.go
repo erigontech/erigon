@@ -20,12 +20,16 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -34,7 +38,7 @@ import (
 )
 
 // BenchmarkDomainVals writes and prunes one step per iteration, the way a node
-// in catch-up does: a few commits per step and one step behind the tip in the DB.
+// in catch-up does: a few commits per step. DOMAIN_VALS_STEPS steps stay in the DB.
 func BenchmarkDomainVals(b *testing.B) {
 	const (
 		stepSize       = uint64(1000)
@@ -43,6 +47,7 @@ func BenchmarkDomainVals(b *testing.B) {
 		hotPerCommit   = 60_000
 		coldPerCommit  = 125_000
 	)
+	keep := uint64(dbg.EnvInt("DOMAIN_VALS_STEPS", 1))
 	_, d := testDbAndDomainOfStep(b, statecfg.Schema.CommitmentDomain, stepSize)
 	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(b.TempDir()).PageSize(4 * datasize.KB).MapSize(32 * datasize.GB).MustOpen()
 	b.Cleanup(db.Close)
@@ -62,6 +67,14 @@ func BenchmarkDomainVals(b *testing.B) {
 		require.NoError(b, err)
 		return info.PageOps.Cow + info.PageOps.Newly
 	}
+	written := func() (n uint64) { // bytes this process sent to disk, Linux only
+		io, _ := os.ReadFile("/proc/self/io")
+		_, after, _ := strings.Cut(string(io), "\nwrite_bytes: ")
+		line, _, _ := strings.Cut(after, "\n")
+		n, _ = strconv.ParseUint(line, 10, 64)
+		return n
+	}
+	var flushTook, pruneTook time.Duration
 	writeStep := func(step uint64) {
 		for range commitsPerStep {
 			w := dt.NewWriter(db)
@@ -74,22 +87,23 @@ func BenchmarkDomainVals(b *testing.B) {
 			for range coldPerCommit {
 				put(newKey())
 			}
+			start := time.Now()
 			require.NoError(b, db.Update(b.Context(), func(tx kv.RwTx) error { return w.Flush(b.Context(), tx) }))
+			flushTook += time.Since(start)
 			w.Close()
 		}
 	}
 	var flushed, pruned uint64
-	var pruneTook time.Duration
 	step := uint64(0)
 	iterate := func() {
 		before := pages()
 		writeStep(step)
 		flushed += pages() - before
-		if step > 0 {
+		if step >= keep {
 			before = pages()
 			start := time.Now()
 			require.NoError(b, db.Update(b.Context(), func(tx kv.RwTx) error {
-				_, err := dt.prune(b.Context(), tx, 0, 0, step*stepSize, math.MaxUint64, logEvery)
+				_, err := dt.prune(b.Context(), tx, 0, 0, (step-keep+1)*stepSize, math.MaxUint64, logEvery)
 				return err
 			}))
 			pruneTook += time.Since(start)
@@ -97,20 +111,22 @@ func BenchmarkDomainVals(b *testing.B) {
 		}
 		step++
 	}
-	for range 3 {
+	for range keep + 2 {
 		iterate()
 	}
 	b.Run("write+prune", func(b *testing.B) {
-		flushed, pruned, pruneTook = 0, 0, 0
+		flushed, pruned, flushTook, pruneTook = 0, 0, 0, 0
+		wrote := written()
 		for range b.N {
 			iterate()
 		}
+		b.ReportMetric(float64(written()-wrote)/1e6/float64(b.N), "disk-MB/op")
 		b.ReportMetric(float64(flushed)/float64(b.N), "flush-pages/op")
+		b.ReportMetric(float64(flushTook.Milliseconds())/float64(b.N), "flush-ms/op")
 		b.ReportMetric(float64(pruned)/float64(b.N), "prune-pages/op")
 		b.ReportMetric(float64(pruneTook.Milliseconds())/float64(b.N), "prune-ms/op")
 	})
 
-	writeStep(step) // two steps in the DB
 	for _, tc := range []struct {
 		name string
 		key  func() []byte
@@ -124,7 +140,7 @@ func BenchmarkDomainVals(b *testing.B) {
 			defer tx.Rollback()
 			rt := d.beginForTests()
 			defer rt.Close()
-			rt.files = visibleFiles{{endTxNum: (step - 1) * stepSize}} // older steps are in files
+			rt.files = visibleFiles{{endTxNum: (step - keep) * stepSize}} // older steps are in files
 			defer func() { rt.files = nil }()
 			keys := make([][]byte, 100_000)
 			for i := range keys {
