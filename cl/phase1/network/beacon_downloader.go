@@ -270,21 +270,24 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
 			sawNewer(httpBlocks)
-			if requestCtx.Err() != nil {
-				return
-			}
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
 		case httpErr == nil:
+			if requestCtx.Err() != nil {
+				return
+			}
 			if emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 				observe(true)
 			}
-			if hadGloasPending && completedHTTPCount > 0 {
-				f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
+			if hadGloasPending {
+				if completedHTTPCount > 0 {
+					f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
+				}
+				waitForForwardRequestRetry(ctx)
+				return f.scanReachedCurrentSlot()
 			}
-			waitForForwardRequestRetry(ctx)
-			return f.scanReachedCurrentSlot()
+			f.httpPreferred.Store(false)
 		default:
 			// HTTP failed — fall back to P2P probing.
 			f.httpPreferred.Store(false)

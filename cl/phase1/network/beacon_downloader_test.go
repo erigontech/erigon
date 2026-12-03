@@ -2829,3 +2829,111 @@ func TestStallBackgroundHTTPNewerReplyAtCancellation(t *testing.T) {
 		require.Equal(t, []bool{true, false}, calls, "the newer HTTP reply clears the earlier P2P mark")
 	})
 }
+
+func TestPreferredHTTPProcessesBlockAtRoundDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.InitializeForkSchedule()
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		encoded, err := block.EncodeSSZ(nil)
+		require.NoError(t, err)
+
+		previous := beaconAPIClient
+		defer func() { beaconAPIClient = previous }()
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/eth/v2/beacon/blocks/12" {
+				<-r.Context().Done()
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Eth-Consensus-Version": []string{"phase0"}},
+				Body:       io.NopCloser(bytes.NewReader(encoded)),
+				Request:    r,
+			}, nil
+		})}
+
+		d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 12 })
+		var observations []bool
+		d.SetEmptyRangeObserver(d.GetHighestProcessedSlot, func(stall bool, _ uint64) {
+			observations = append(observations, stall)
+		})
+		d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			return blocks[len(blocks)-1].Block.Slot, nil
+		})
+
+		d.RequestMore(t.Context())
+		require.Equal(t, []bool{false}, observations, "the HTTP range returned the newer block")
+		require.EqualValues(t, 11, d.GetHighestProcessedSlot(), "decoded HTTP block must advance the processed slot at the round deadline")
+	})
+}
+
+func TestPreferredHTTPEmptyRangeUsesAvailablePeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		previous := beaconAPIClient
+		defer func() { beaconAPIClient = previous }()
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+		})}
+
+		d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 11 })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return []*cltypes.SignedBeaconBlock{block}, "peer", nil
+		}
+		d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			return blocks[len(blocks)-1].Block.Slot, nil
+		})
+
+		d.RequestMore(t.Context())
+		require.EqualValues(t, 11, d.GetHighestProcessedSlot(), "empty preferred HTTP range must let a peer supply the missing block")
+	})
+}
+
+func TestEmptyRangeAtRoundDeadlineMatchesP2P(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previous := beaconAPIClient
+		defer func() { beaconAPIClient = previous }()
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/eth/v2/beacon/blocks/19" {
+				<-r.Context().Done()
+			}
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+		})}
+
+		for _, path := range []string{"P2P", "background HTTP", "preferred HTTP"} {
+			ctx, cancel := context.WithTimeout(t.Context(), forwardBeaconFallbackDelay+time.Second)
+			d := NewForwardBeaconDownloader(ctx, nil, &clparams.MainnetBeaconConfig)
+			d.SetHighestProcessedSlot(10)
+			d.SetCurrentSlotSampler(func() uint64 { return 19 })
+			if path != "P2P" {
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+			}
+			d.httpPreferred.Store(path == "preferred HTTP")
+			d.requestBlocksByRange = func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				<-ctx.Done()
+				return []*cltypes.SignedBeaconBlock{}, "peer", nil
+			}
+			var marks int
+			d.SetEmptyRangeObserver(d.GetHighestProcessedSlot, func(stall bool, _ uint64) {
+				if stall {
+					marks++
+				}
+			})
+			d.RequestMore(ctx)
+			cancel()
+			require.Zerof(t, marks, "%s must discard an empty reply from the expired round", path)
+		}
+	})
+}
