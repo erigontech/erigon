@@ -359,11 +359,6 @@ func TestNew_AcceptsRecognisedCapabilities(t *testing.T) {
 
 	validHash := strings.Repeat("ab", 32)
 
-	pub, err := compressedPubKey(&audience.PublicKey)
-	require.NoError(t, err)
-	forkCap, err := ForkedFromCapability(pub)
-	require.NoError(t, err)
-
 	cases := []struct {
 		name string
 		caps []string
@@ -372,8 +367,8 @@ func TestNew_AcceptsRecognisedCapabilities(t *testing.T) {
 		{"serve", []string{string(CapServe)}},
 		{"delegate", []string{string(CapDelegate)}},
 		{"content-hash", []string{ContentHashCapability(validHash)}},
-		{"forked-from", []string{forkCap}},
-		{"combo", []string{string(CapAdvertise), string(CapDelegate), forkCap}},
+		{"fork-transition", []string{CapForkTransitionPrefix + "hoodi-fork"}},
+		{"combo", []string{string(CapAdvertise), string(CapDelegate), CapForkTransitionPrefix + "hoodi-fork"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
