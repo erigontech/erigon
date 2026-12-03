@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -315,7 +316,7 @@ func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTe
 	require.NoError(t, syncedDataManager.OnHeadState(state))
 	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(uint64) bool { return !tc.slotEnded.Load() }).AnyTimes()
 	pool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).Times(stored)
-	// Feed.Send blocks, so the channel holds more events than any test sends.
+	// The channel holds more events than any test sends, so the test subscriber never misses one.
 	tc.events = make(chan *beaconevents.EventStream, 64)
 	t.Cleanup(s.emitters.Operation().Subscribe(tc.events).Unsubscribe)
 	msg.ImmediateVerification = false
@@ -417,6 +418,24 @@ func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *test
 	tc.requireEvents(t, 1)
 }
 
+// The contribution event goes to Beacon API subscribers before the gossip validator returns, so a subscriber that
+// does not read must not hold the validation back.
+func TestSyncContributionGossipIsNotBlockedByAStalledEventSubscriber(t *testing.T) {
+	tc := setupGossipContributionTest(t, 1)
+	stalled := make(chan *beaconevents.EventStream)
+	t.Cleanup(tc.s.emitters.Operation().Subscribe(stalled).Unsubscribe)
+
+	done := make(chan error, 1)
+	go func() { done <- tc.s.ProcessMessage(t.Context(), nil, tc.msg) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("a stalled event subscriber blocked the gossip validation")
+	}
+	tc.requireEvents(t, 1)
+}
+
 // From Fulu the proposer lookahead holds the proposers of the current and the next epoch, so nothing is computed.
 func TestSyncContributionLocalProposerIsReadFromTheLookahead(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
@@ -430,8 +449,13 @@ func TestSyncContributionLocalProposerIsReadFromTheLookahead(t *testing.T) {
 	}
 	headState.SetProposerLookahead(lookahead)
 
-	s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, nil, true).(*syncContributionService)
-	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1003}), "a proposer of the current epoch")
-	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1040}), "a proposer of the next epoch")
-	require.False(t, s.isLocalValidatorProposer(headState, []uint64{7}))
+	isLocalProposer := func(attached uint64) bool {
+		params := validator_params.NewValidatorParams()
+		params.AddAttachedValidator(attached)
+		s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, params, true).(*syncContributionService)
+		return s.isLocalValidatorProposer(headState)
+	}
+	require.True(t, isLocalProposer(1003), "a proposer of the current epoch")
+	require.True(t, isLocalProposer(1040), "a proposer of the next epoch")
+	require.False(t, isLocalProposer(7))
 }

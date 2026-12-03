@@ -66,24 +66,30 @@ func linkBeaconBlocks(t *testing.T, blocks ...*cltypes.SignedBeaconBlock) {
 	}
 }
 
+type stallObservation struct {
+	stall       bool
+	highestSeen uint64
+}
+
 func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		response    []*cltypes.SignedBeaconBlock
 		err         error
 		highestSeen uint64
-		wantCalls   []bool
+		wantCalls   []stallObservation
 	}{
-		{name: "empty success", response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
-		{name: "overlap block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, wantCalls: []bool{true}},
-		{name: "newer block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, wantCalls: []bool{false}},
-		{name: "re-entry below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []bool{true}},
-		{name: "request error", err: errors.New("request failed"), wantCalls: []bool{}},
-		{name: "no peers", err: errors.Join(errors.New("wrapped"), peers.ErrNoPeers), wantCalls: []bool{}},
+		{name: "empty success", response: []*cltypes.SignedBeaconBlock{}, wantCalls: []stallObservation{{true, 10}}},
+		{name: "overlap block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, wantCalls: []stallObservation{{true, 10}}},
+		{name: "newer block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, wantCalls: []stallObservation{{false, 10}}},
+		{name: "re-entry below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []stallObservation{{true, 15}}},
+		{name: "range below highest seen", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 40, wantCalls: []stallObservation{}},
+		{name: "request error", err: errors.New("request failed"), wantCalls: []stallObservation{}},
+		{name: "no peers", err: errors.Join(errors.New("wrapped"), peers.ErrNoPeers), wantCalls: []stallObservation{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				calls := []bool{}
+				calls := []stallObservation{}
 				requestedStart := uint64(0)
 				requestedCount := uint64(0)
 				downloader := &ForwardBeaconDownloader{
@@ -99,8 +105,8 @@ func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
 				if test.highestSeen > 0 {
 					downloader.SetHighestSeenSampler(func() uint64 { return test.highestSeen })
 				}
-				downloader.SetEmptyRangeObserver(func(stall bool) {
-					calls = append(calls, stall)
+				downloader.SetEmptyRangeObserver(func(stall bool, highestSeen uint64) {
+					calls = append(calls, stallObservation{stall, highestSeen})
 				})
 
 				downloader.RequestMore(t.Context())
@@ -2512,12 +2518,14 @@ func (*emptyThenBlockSentinel) RewardPeer(context.Context, *sentinelproto.Peer, 
 
 func TestStallSignalPendingGloasOldReply(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		response  []*cltypes.SignedBeaconBlock
-		wantCalls []bool
+		name          string
+		lookaheadSlot uint64
+		response      []*cltypes.SignedBeaconBlock
+		wantCalls     []bool
 	}{
-		{name: "old reply", response: []*cltypes.SignedBeaconBlock{makeGloasBlock(64, common.Hash{}, common.Hash{})}, wantCalls: []bool{}},
-		{name: "empty reply", response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
+		{name: "old reply", lookaheadSlot: 65, response: []*cltypes.SignedBeaconBlock{makeGloasBlock(64, common.Hash{}, common.Hash{})}, wantCalls: []bool{}},
+		{name: "empty reply", lookaheadSlot: 65, response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
+		{name: "empty reply behind a newer held tip", lookaheadSlot: 66, response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -2525,20 +2533,62 @@ func TestStallSignalPendingGloasOldReply(t *testing.T) {
 				d.SetHighestProcessedSlot(64)
 				d.SetCurrentSlotSampler(func() uint64 { return 70 })
 				d.SetHighestSeenSampler(func() uint64 { return 65 })
-				d.gloasLookahead = makeGloasBlock(65, common.Hash{1}, common.Hash{})
-				d.gloasNextUnscanned = 66
+				d.gloasLookahead = makeGloasBlock(test.lookaheadSlot, common.Hash{1}, common.Hash{})
+				d.gloasNextUnscanned = test.lookaheadSlot + 1
 				calls := []bool{}
-				d.SetEmptyRangeObserver(func(stall bool) {
+				d.SetEmptyRangeObserver(func(stall bool, _ uint64) {
 					calls = append(calls, stall)
 				})
 				d.requestBlocksByRange = func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-					if start != 66 || count != 5 {
+					if start != test.lookaheadSlot+1 || start+count-1 != 70 {
 						t.Errorf("unexpected range start=%d count=%d", start, count)
 					}
 					return test.response, "peer", nil
 				}
 				d.RequestMore(t.Context())
 				require.Equal(t, test.wantCalls, calls)
+			})
+		})
+	}
+}
+
+func TestStallSignalHTTPNewerBlock(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InitializeForkSchedule()
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	block.Block.Slot = 11
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, preferred := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preferred=%t", preferred), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previousInterval, previousDelay, previousClient := forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient
+				defer func() {
+					forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient = previousInterval, previousDelay, previousClient
+				}()
+				forwardBeaconRequestInterval, forwardBeaconFallbackDelay = time.Millisecond, 20*time.Millisecond
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+					}
+					header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encoded)), Request: r}, nil
+				})}
+				d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+				d.SetHighestProcessedSlot(10)
+				d.SetCurrentSlotSampler(func() uint64 { return 20 })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(preferred)
+				d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+				}
+				d.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+					return highest, nil
+				})
+				calls := []bool{}
+				d.SetEmptyRangeObserver(func(stall bool, _ uint64) { calls = append(calls, stall) })
+				d.RequestMore(t.Context())
+				require.Equal(t, []bool{false}, calls)
 			})
 		})
 	}

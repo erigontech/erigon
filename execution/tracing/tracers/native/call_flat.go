@@ -82,7 +82,7 @@ type flatCallAction struct {
 	CreationMethod string          `json:"creationMethod,omitempty"`
 	From           *common.Address `json:"from,omitempty"`
 	Gas            *hexutil.Uint64 `json:"gas,omitempty"`
-	StateGas       hexutil.Uint64  `json:"stateGasReservoir,omitempty"`
+	StateGas       *hexutil.Uint64 `json:"stateGasReservoir,omitempty"`
 	Init           *hexutil.Bytes  `json:"init,omitempty"`
 	Input          *hexutil.Bytes  `json:"input,omitempty"`
 	RefundAddress  *common.Address `json:"refundAddress,omitempty"`
@@ -93,9 +93,9 @@ type flatCallAction struct {
 type flatCallResult struct {
 	Address        *common.Address `json:"address,omitempty"`
 	Code           *hexutil.Bytes  `json:"code,omitempty"`
-	GasUsed        *hexutil.Uint64 `json:"gasUsed,omitempty"`        // root frame: receipt gas after refund and floor; child frame: execution gas.
+	GasUsed        *hexutil.Uint64 `json:"gasUsed,omitempty"`        // root frame: receipt gas after refund and floor; child frame: gas minus the gas_left returned, so it includes the state-gas spill.
 	RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty"` // amsterdam root frame: execution block contribution before refunds, with calldata floor.
-	StateGasUsed   *hexutil.Int64  `json:"stateGasUsed,omitempty"`   // amsterdam root frame: nonnegative block contribution; child frame: signed net state usage.
+	StateGasUsed   *hexutil.Int64  `json:"stateGasUsed,omitempty"`   // amsterdam root frame: nonnegative block contribution; EIP-8141 frame: the frame receipt's state gas.
 	GasRefund      *hexutil.Uint64 `json:"gasRefund,omitempty"`
 	Output         *hexutil.Bytes  `json:"output,omitempty"`
 }

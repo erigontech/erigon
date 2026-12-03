@@ -117,6 +117,8 @@ func DoCall(
 		evm.SetPrecompiles(precompiles)
 	}
 
+	// The overrides above are finalized; the message is not.
+	ibs.SetNoOrigins()
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 	result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	if err != nil {
@@ -208,9 +210,9 @@ func VersionedCallState(ibs *state.IntraBlockState) {
 
 // VersionedBlockState is VersionedCallState for a state that runs several txs in order:
 // a later tx may re-create an account an earlier one destroyed, so CreateAccount keeps
-// the read that carries the balance it was given in between.
+// the read that carries the balance it was given in between. The caller establishes the
+// fresh version map (via New/NewPooled or Reset) before calling this.
 func VersionedBlockState(ibs *state.IntraBlockState) {
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 	ibs.SetTxContext(0, 0)
 }
 
@@ -287,6 +289,8 @@ func (r *ReusableCaller) DoCallWithNewGas(
 		}
 	}()
 
+	// InitialState finalized the overrides; the message is not.
+	ibs.SetNoOrigins()
 	gp := new(protocol.GasPool).AddGas(r.message.Gas()).AddBlobGas(r.message.BlobGas())
 
 	result, err := protocol.ApplyMessage(r.evm, r.message, gp, true /* refunds */, false /* gasBailout */, engine)
