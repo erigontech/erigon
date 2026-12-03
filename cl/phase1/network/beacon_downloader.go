@@ -68,6 +68,9 @@ type ForwardBeaconDownloader struct {
 	httpPreferred         atomic.Bool // set after first HTTP fallback success; skips P2P probing
 	onRequestComplete     func(response *peerAndBlocks, empty bool)
 
+	// requestBlocksByRangeToPeer asks one peer, so an overlap-only reply can be followed up with the same peer.
+	requestBlocksByRangeToPeer func(context.Context, string, uint64, uint64) ([]*cltypes.SignedBeaconBlock, error)
+
 	mu                 sync.Mutex
 	gloasLookahead     *cltypes.SignedBeaconBlock
 	gloasLookaheadPeer string
@@ -99,6 +102,7 @@ func NewForwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, beac
 	}
 	if rpc != nil {
 		f.requestBlocksByRange = rpc.SendBeaconBlocksByRangeReq
+		f.requestBlocksByRangeToPeer = rpc.SendBeaconBlocksByRangeReqToPeer
 		f.banPeer = rpc.BanPeer
 	}
 	return f
@@ -222,6 +226,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	var atomicResp atomic.Value
 	atomicResp.Store(peerAndBlocks{})
 	var answeredEmpty atomic.Bool
+	// At most one overlap-only reply per round is followed up, so concurrent probes ask the same suffix once.
+	var suffixRequested atomic.Bool
 	commitHTTPBlocks := func(sampledHighestSlot, httpStart, httpCount, completedHTTPCount uint64, hadGloasPending bool, blocks []*cltypes.SignedBeaconBlock) bool {
 		if len(blocks) == 0 {
 			return false
@@ -534,6 +540,18 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					// Success: reset backoff
 					consecutiveFailures.Store(0)
 					reqInterval.Reset(baseInterval)
+					if responses[len(responses)-1].Block.Slot <= highestSeen && suffixRequested.CompareAndSwap(false, true) {
+						if suffixStart, suffixCount, ok := f.overlapProbeRange(reqSlot, reqCount, highestSeen); ok {
+							empty, suffix := f.probePeerSuffix(probeCtx, peerId, suffixStart, suffixCount)
+							switch {
+							case empty && probeCtx.Err() == nil:
+								observe(true)
+							case !empty:
+								clearStallOnNewerBlock(suffix)
+								responses = append(responses, suffix...)
+							}
+						}
+					}
 					response := peerAndBlocks{
 						peerId:          peerId,
 						blocks:          responses,
@@ -727,6 +745,52 @@ Process:
 		f.clearGloasScan()
 	}
 	return false
+}
+
+// overlapProbeRange returns the range strictly above highestSeen that is worth a follow-up request after an
+// overlap-only reply, or ok=false when the reply covered nothing above the sample or no slot above it can be
+// requested yet.
+func (f *ForwardBeaconDownloader) overlapProbeRange(reqSlot, reqCount, highestSeen uint64) (start, count uint64, ok bool) {
+	if highestSeen == math.MaxUint64 || lastSlotInRange(reqSlot, reqCount) <= highestSeen {
+		return 0, 0, false
+	}
+	start = highestSeen + 1
+	count, _ = f.requestCountsAtCurrentSlot(start, capRequestCount(start, reqCount))
+	if count == 0 {
+		return 0, 0, false
+	}
+	return start, count, true
+}
+
+// probePeerSuffix asks one peer for the slots above the sampled tip. It reports an affirmative empty reply and any
+// newer blocks; a failure or a reply outside the requested range leaves the caller's signal and batch untouched.
+func (f *ForwardBeaconDownloader) probePeerSuffix(ctx context.Context, pid string, start, count uint64) (empty bool, blocks []*cltypes.SignedBeaconBlock) {
+	if f.requestBlocksByRangeToPeer == nil || pid == "" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, forwardBeaconProbeTimeout)
+	defer cancel()
+	blocks, err := f.requestBlocksByRangeToPeer(ctx, pid, start, count)
+	if err != nil || blocks == nil {
+		return false, nil
+	}
+	if len(blocks) == 0 {
+		return true, nil
+	}
+	if !slotsIncreasingWithin(blocks, start, start+count) {
+		return false, nil
+	}
+	return false, blocks
+}
+
+// slotsIncreasingWithin reports whether the blocks are in order and inside [from, to).
+func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, to uint64) bool {
+	for i, block := range blocks {
+		if block.Block.Slot < from || block.Block.Slot >= to || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
+			return false
+		}
+	}
+	return true
 }
 
 func waitForForwardRequestRetry(ctx context.Context) {

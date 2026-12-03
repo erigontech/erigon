@@ -18,6 +18,7 @@ package stages
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -184,6 +186,175 @@ func installChainTipRangePeer(t *testing.T, f *forwardSyncTipFixture, blocks ...
 	peer := &stallRangePeer{chainTipAncestorSentinel{t: t, clock: f.clock, cfg: f.cfg.beaconCfg, serve: servingChain(0, blocks...)}}
 	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), peer, f.cfg.beaconCfg, f.clock)
 	return peer
+}
+
+// installTipOnlyRangePeer answers every range at or below the highest seen block with the blocks it
+// already has, and every range above it with above.
+func installTipOnlyRangePeer(t *testing.T, f *forwardSyncTipFixture, blocks []*cltypes.SignedBeaconBlock, above func(start uint64) []*cltypes.SignedBeaconBlock) *stallRangePeer {
+	t.Helper()
+	head := f.cfg.forkChoice.HighestSeen()
+	serveOld := servingChain(0, blocks...)
+	serve := func(_ int, start, count uint64) []*cltypes.SignedBeaconBlock {
+		if start > head {
+			return above(start)
+		}
+		return serveOld(0, start, count)
+	}
+	peer := &stallRangePeer{chainTipAncestorSentinel{t: t, clock: f.clock, cfg: f.cfg.beaconCfg, serve: serve}}
+	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), peer, f.cfg.beaconCfg, f.clock)
+	return peer
+}
+
+func TestChainTipProbeRange(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		from, count, highestSeen, currentSlot uint64
+		wantStart, wantCount                  uint64
+		wantOK                                bool
+	}{
+		{"suffix above the sample", 62, 15, 64, 73, 65, 9, true},
+		{"reply did not reach above the sample", 62, 3, 64, 64, 0, 0, false},
+		{"no slot above the sample exists yet", 62, 15, 64, 64, 0, 0, false},
+		{"highest seen at the uint64 bound", 0, 4, math.MaxUint64, math.MaxUint64, 0, 0, false},
+		{"suffix capped to the normal request", 62, 15, 64, 1000, 65, maxChainTipRequestCount, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start, count, ok := chainTipProbeRange(tc.from, tc.count, tc.highestSeen, tc.currentSlot)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantStart, start)
+			require.Equal(t, tc.wantCount, count)
+		})
+	}
+}
+
+func collectChainTipReplies(t *testing.T, cfg *Cfg, replies <-chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], count int) []*peers.PeeredObject[[]*cltypes.SignedBeaconBlock] {
+	t.Helper()
+	collected := make([]*peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 0, count)
+	for range count {
+		select {
+		case reply := <-replies:
+			collected = append(collected, reply)
+		case <-time.After(25 * time.Second):
+			t.Fatal("the worker did not deliver the range reply")
+		}
+	}
+	return collected
+}
+
+func probeRequests(peer *stallRangePeer, above uint64) []ancestorRequest {
+	var probes []ancestorRequest
+	for _, request := range peer.requests {
+		if request.start > above {
+			probes = append(probes, request)
+		}
+	}
+	return probes
+}
+
+// A peer that answers every overlap request with our own tip hides whether the slots above it are empty, so the
+// worker must ask that same peer past the sampled tip and renew the mark on every poll.
+func TestChainTipSyncProbesPastOverlapAtPeerTip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 9, true)
+		store := f.cfg.forkChoice
+		head := store.HighestSeen()
+		require.Equal(t, f.tip.Block.Slot, head)
+		peer := installTipOnlyRangePeer(t, f, []*cltypes.SignedBeaconBlock{f.tip}, func(uint64) []*cltypes.SignedBeaconBlock { return nil })
+
+		ctx, cancel := context.WithCancel(t.Context())
+		replies := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock])
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, f.cfg, Args{targetSlot: math.MaxUint64}, replies, make(chan error, 1))
+		}()
+		collected := collectChainTipReplies(t, f.cfg, replies, 2)
+		cancel()
+		<-done
+
+		for _, reply := range collected {
+			require.NotNil(t, reply)
+			require.Len(t, reply.Data, 1)
+			require.Equal(t, head, reply.Data[0].Block.Slot)
+			require.Equal(t, ancestorPeer, reply.Peer)
+		}
+		require.Equal(t, head-2, peer.requests[0].start, "the overlap request must still cover the tip")
+		require.GreaterOrEqual(t, len(probeRequests(peer, head)), 2, "every poll must ask past the sampled tip")
+		for _, probe := range probeRequests(peer, head) {
+			require.Equal(t, head+1, probe.start)
+			require.Equal(t, ancestorPeer, probe.pid)
+		}
+		require.True(t, store.StallObserved(f.cfg.ethClock.GetCurrentSlot()))
+	})
+}
+
+func TestChainTipSyncFollowUpProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newer      bool
+		probeErr   bool
+		atTipOnly  bool
+		markBefore bool
+		wantProbe  bool
+		wantMark   bool
+		wantSlots  []uint64
+	}{
+		{"newer block clears and is imported", true, false, false, true, true, false, []uint64{0, 3}},
+		{"failing probe keeps the mark", false, true, false, true, true, true, []uint64{0}},
+		{"no requestable suffix asks only the overlap", false, false, true, false, false, false, []uint64{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newForwardSyncTipFixture(t, 9, true)
+				store := f.cfg.forkChoice
+				head := store.HighestSeen()
+				var above []*cltypes.SignedBeaconBlock
+				if tc.newer {
+					newer, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+3)
+					above = []*cltypes.SignedBeaconBlock{newer}
+				}
+				peer := installTipOnlyRangePeer(t, f, []*cltypes.SignedBeaconBlock{f.tip}, func(uint64) []*cltypes.SignedBeaconBlock { return above })
+				if tc.probeErr {
+					peer.serveErr = func(start, _ uint64) error {
+						if start > head {
+							return errors.New("peer dropped the follow-up request")
+						}
+						return nil
+					}
+				}
+				if tc.atTipOnly {
+					f.cfg.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, f.cfg.beaconCfg)
+				}
+				if tc.markBefore {
+					store.MarkStallObserved(f.cfg.ethClock.GetCurrentSlot(), head)
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				replies := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock])
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					startFetchingBlocksMissedByGossipAfterSomeTime(ctx, f.cfg, Args{targetSlot: math.MaxUint64}, replies, make(chan error, 1))
+				}()
+				reply := collectChainTipReplies(t, f.cfg, replies, 1)[0]
+				cancel()
+				<-done
+
+				require.NotNil(t, reply)
+				wantSlots := make([]uint64, 0, len(tc.wantSlots))
+				for _, offset := range tc.wantSlots {
+					wantSlots = append(wantSlots, head+offset)
+				}
+				var gotSlots []uint64
+				for _, block := range reply.Data {
+					gotSlots = append(gotSlots, block.Block.Slot)
+				}
+				require.Equal(t, wantSlots, gotSlots)
+				require.Equal(t, tc.wantProbe, len(probeRequests(peer, head)) > 0)
+				require.Equal(t, tc.wantMark, store.StallObserved(f.cfg.ethClock.GetCurrentSlot()))
+			})
+		})
+	}
 }
 
 type stallWriteClock struct {
@@ -347,8 +518,8 @@ func TestChainTipPollMarksOnlyEmptyRangesAndClearsNewerRange(t *testing.T) {
 	}{
 		{"empty range within tolerance", 8, 0, 0, false, false, false},
 		{"empty range past tolerance", 9, 0, 0, false, false, true},
-		{"short reply at nine slots", 9, 3, 0, false, false, false},
-		{"short old prefix", 15, 2, 0, false, false, false},
+		{"short reply at nine slots", 9, 3, 0, false, false, true},
+		{"short old prefix", 15, 2, 0, false, false, true},
 		{"short old prefix keeps the mark", 15, 2, 0, true, false, true},
 		{"newer by one", 9, 3, 1, false, false, false},
 		{"newer within tolerance", 8, 3, 1, false, false, false},
@@ -406,7 +577,12 @@ func TestChainTipPollMarksOnlyEmptyRangesAndClearsNewerRange(t *testing.T) {
 				case <-time.After(25 * time.Second):
 					t.Fatal("the worker did not deliver the range reply")
 				}
-				require.Len(t, peer.requests, 1)
+				wantRequests := 1
+				if tc.size > 0 && tc.newerBy == 0 {
+					wantRequests = 2
+					require.Equal(t, head.Block.Slot+1, peer.requests[1].start, "an old-only reply must be followed up above the sample")
+				}
+				require.Len(t, peer.requests, wantRequests)
 				require.Equal(t, first.Block.Slot, peer.requests[0].start)
 				require.Equal(t, tc.wantMark, store.StallObserved(f.currentSlot))
 			})

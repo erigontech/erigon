@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -189,12 +190,15 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 		cfg.chainTipResumeSlot.Store(next)
 		// A short reply of known blocks leaves the later slots unknown, so it neither marks nor clears the
 		// signal; only an empty reply for a range past the held tip shows a stall, and any newer block clears it.
-		if blocks == nil {
+		switch {
+		case blocks == nil:
 			if from+count-1 > highestSeen {
 				cfg.recordStall(true, highestSeen)
 			}
-		} else if blocks.Data[len(blocks.Data)-1].Block.Slot > highestSeen {
+		case blocks.Data[len(blocks.Data)-1].Block.Slot > highestSeen:
 			cfg.recordStall(false, highestSeen)
+		default:
+			probeChainTipSuffix(ctx, cfg, blocks, from, count, highestSeen, currentSlot)
 		}
 
 		// Send fetched blocks to the response channel or handle context cancellation
@@ -209,6 +213,50 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			return
 		}
 	}
+}
+
+// chainTipProbeRange returns the range strictly above highestSeen that is worth a follow-up request after an
+// overlap-only reply, or ok=false when the reply covered nothing above the sample or no slot above it can be
+// requested yet.
+func chainTipProbeRange(from, count, highestSeen, currentSlot uint64) (start, probeCount uint64, ok bool) {
+	if highestSeen == math.MaxUint64 || from+count-1 <= highestSeen {
+		return 0, 0, false
+	}
+	start = highestSeen + 1
+	if start > currentSlot {
+		return 0, 0, false
+	}
+	return start, min(maxChainTipRequestCount, currentSlot-start+1), true
+}
+
+// probeChainTipSuffix asks the peer that served an overlap-only reply for the slots above the sampled tip, so a
+// peer answering every round with our own tip cannot hide an empty chain suffix. Only an affirmative empty reply
+// marks the stall; newer blocks clear it and join the batch for the normal import, and a failed probe changes
+// neither the batch nor the signal.
+func probeChainTipSuffix(ctx context.Context, cfg *Cfg, batch *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], from, count, highestSeen, currentSlot uint64) {
+	start, probeCount, ok := chainTipProbeRange(from, count, highestSeen, currentSlot)
+	if !ok || cfg.rpc == nil || batch.Peer == "" {
+		return
+	}
+	// Bound the optional probe so a silent peer cannot hold the poll far past its interval.
+	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second/2)
+	defer cancel()
+	suffix, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(probeCtx, batch.Peer, start, probeCount)
+	if err != nil || suffix == nil {
+		return
+	}
+	if len(suffix) == 0 {
+		cfg.recordStall(true, highestSeen)
+		return
+	}
+	if !slotsIncreasingWithin(suffix, start, start+probeCount) {
+		return
+	}
+	cfg.recordStall(false, highestSeen)
+	batch.Data = append(batch.Data, suffix...)
+	slices.SortFunc(batch.Data, func(a, b *cltypes.SignedBeaconBlock) int {
+		return cmp.Compare(a.Block.Slot, b.Block.Slot)
+	})
 }
 
 // listenToIncomingBlocksUntilANewBlockIsReceived listens for incoming blocks until a new block with a slot greater than or equal to the target slot is received.
