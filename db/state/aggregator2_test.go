@@ -222,7 +222,7 @@ func TestCheckExecResetDoneRecognizesLegacyMarker(t *testing.T) {
 func TestCheckChaindataTrieRefusesOlderSchema(t *testing.T) {
 	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
 	t.Cleanup(db.Close)
-	require.ErrorContains(t, CheckChaindataTrie(t.Context(), db, datadir.New(t.TempDir())), "start Erigon once to upgrade it")
+	require.ErrorContains(t, CheckChaindataTrie(t.Context(), db, datadir.New(t.TempDir())), "older DB schema")
 }
 
 func TestCheckChaindataTrie(t *testing.T) {

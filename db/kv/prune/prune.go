@@ -54,7 +54,9 @@ type StorageMode int
 const (
 	DefaultStorageMode StorageMode = iota
 	KeyStorageMode
-	PrefixValStorageMode    // TODO: change name
+	PrefixValStorageMode // TODO: change name
+	StepValueStorageMode
+	StepKeyStorageMode
 	ValueOffset8StorageMode // txNum at val[8:16], used by TxLookup
 )
 
@@ -189,7 +191,7 @@ type StartPos struct {
 func TableScanningPrune(
 	ctx context.Context,
 	name, filenameBase string,
-	txFrom, txTo uint64,
+	txFrom, txTo, stepSize uint64,
 	logEvery *time.Ticker,
 	logger log.Logger,
 	keysCursor kv.RwCursorDupSort, valDelCursor kv.PseudoDupSortRwCursor,
@@ -275,6 +277,10 @@ func TableScanningPrune(
 			return binary.BigEndian.Uint64(key[len(key)-8:])
 		case PrefixValStorageMode:
 			return binary.BigEndian.Uint64(val)
+		case StepValueStorageMode:
+			return kv.Step(^binary.BigEndian.Uint64(val)).ToTxNum(stepSize)
+		case StepKeyStorageMode:
+			return kv.Step(^binary.BigEndian.Uint64(key[len(key)-8:])).ToTxNum(stepSize)
 		case DefaultStorageMode:
 			return binary.BigEndian.Uint64(val)
 		case ValueOffset8StorageMode:
@@ -338,14 +344,24 @@ func tableScanningPrune(
 		}
 		stat.ScanCountKeys++
 
-		// dups are sorted by txNum: the first is the oldest
-		minTxNum := txNumGetter(val, txNumBytes)
+		// Different storage modes have different dup-iteration orders:
+		//   - StepValueStorageMode (^step||val): FirstDup = newest, LastDup = oldest
+		//   - PrefixValStorageMode (txNum||val): FirstDup = oldest, LastDup = newest
+		// Be encoding-agnostic: read both endpoints, derive min/max, and infer
+		// iteration direction (firstIsOldest) for the selective branch's break.
+		txNumAtFirst := txNumGetter(val, txNumBytes)
 
 		lastDupTxNumB, err := valDelCursor.LastDup()
 		if err != nil {
 			return nil, fmt.Errorf("LastDup iterate over %s index keys: %w", filenameBase, err)
 		}
-		maxTxNum := txNumGetter(val, lastDupTxNumB)
+		txNumAtLast := txNumGetter(val, lastDupTxNumB)
+
+		minTxNum, maxTxNum := txNumAtFirst, txNumAtLast
+		firstIsOldest := txNumAtFirst <= txNumAtLast
+		if !firstIsOldest {
+			minTxNum, maxTxNum = maxTxNum, minTxNum
+		}
 
 		// All dups outside [txFrom, txTo): nothing to prune for this key.
 		if maxTxNum < txFrom || minTxNum >= txTo {
@@ -378,6 +394,9 @@ func tableScanningPrune(
 		// Partial overlap: iterate dups and delete those in range.
 		// Stats are updated only for actually-deleted dups (per-dup below) so
 		// out-of-range survivors don't inflate Min/MaxTxNum.
+		// Order-aware early-break preserves the optimization from before the fix:
+		//   - firstIsOldest (PrefixVal): once we cross txTo, all remaining are newer.
+		//   - !firstIsOldest (StepValue): once we cross under txFrom, all are older.
 		{
 			walkKey = append(walkKey[:0], val...)
 			_, err = valDelCursor.FirstDup()
@@ -389,11 +408,20 @@ func tableScanningPrune(
 					return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
 				}
 				txNumDup := txNumGetter(walkKey, txNumBytes)
-				if txNumDup < txFrom {
-					continue
-				}
-				if txNumDup >= txTo {
-					break
+				if firstIsOldest {
+					if txNumDup < txFrom {
+						continue
+					}
+					if txNumDup >= txTo {
+						break
+					}
+				} else {
+					if txNumDup >= txTo {
+						continue
+					}
+					if txNumDup < txFrom {
+						break
+					}
 				}
 				stat.MinTxNum = min(stat.MinTxNum, txNumDup)
 				stat.MaxTxNum = max(stat.MaxTxNum, txNumDup)

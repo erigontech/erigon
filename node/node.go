@@ -399,12 +399,12 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		if err != nil {
 			return nil, err
 		}
-		if kv.HasLegacyDomainVals(db) || has && !dbg.OnlyCreateDB {
+		if has && !dbg.OnlyCreateDB {
 			logger.Info("Re-Opening DB in exclusive mode to apply migrations")
 			db.Close()
 			db, err = openFunc(true)
 			if err != nil {
-				return nil, fmt.Errorf("upgrade needs exclusive access, stop rpcdaemon and other users of %s: %w", dbPath, err)
+				return nil, err
 			}
 			err = migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger)
 			if err != nil {

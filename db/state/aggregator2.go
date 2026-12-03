@@ -258,7 +258,7 @@ func CheckChaindataSchema(db kv.RoDB) error {
 	if !kv.HasLegacyDomainVals(db) {
 		return nil
 	}
-	return fmt.Errorf("%s has an older DB schema: start Erigon once to upgrade it to %d.%d", db.Path(), kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor)
+	return fmt.Errorf("%s has an older DB schema", db.Path())
 }
 
 func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {

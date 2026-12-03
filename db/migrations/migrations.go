@@ -177,6 +177,9 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	if chaindata != "" {
 		removeTarget = dir.ShellQuote(chaindata)
 	}
+	if kv.HasLegacyDomainVals(db) {
+		return fmt.Errorf("%s has an older DB schema, try `rm -rf %s` to rebuild it from snapshots", chaindata, removeTarget)
+	}
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
 		if err != nil {
@@ -202,14 +205,11 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	return nil
 }
 
-// StampVersion refuses a DB from a newer schema or one that Apply must convert, then marks it with this binary's schema.
+// StampVersion refuses a DB from a newer schema, then marks it with this binary's schema.
 // It runs on every open: applied migrations are recorded outside chaindata, so a re-created chaindata has no pending ones.
 func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 	if err := m.VerifyVersion(db, chaindata); err != nil {
 		return err
-	}
-	if kv.HasLegacyDomainVals(db) {
-		return fmt.Errorf("%s has domain values of an older DB schema", chaindata)
 	}
 	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
 }
@@ -271,10 +271,9 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 
 		// Each migration gets its own sub-directory inside dirs.Migrations for ETL temp files.
-		migrationDirs := dirs
-		migrationDirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
-		dir.MustExist(migrationDirs.Tmp)
-		if err := v.Up(db, migrationDirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
+		dirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
+		dir.MustExist(dirs.Tmp)
+		if err := v.Up(db, dirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
 			if !isDone {
 				if key != nil {
 					// Persist resumable progress in the migrations DB.
@@ -310,14 +309,7 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 		logger.Info("Applied migration", "name", v.Name)
 	}
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		if kv.HasLegacyDomainVals(db) {
-			if err := upgradeDomainVals(tx, dirs.Tmp, logger); err != nil {
-				return err
-			}
-		}
-		return rawdb.WriteDBSchemaVersion(tx)
-	}); err != nil {
+	if err := db.Update(context.Background(), rawdb.WriteDBSchemaVersion); err != nil {
 		return fmt.Errorf("migrator.Apply: %w", err)
 	}
 	logger.Info(

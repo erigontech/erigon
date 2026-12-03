@@ -38,5 +38,5 @@ func TestDomainStatRejectsLegacyRows(t *testing.T) {
 		&cli.StringFlag{Name: "datadir", Value: dirs.DataDir},
 		&cli.UintFlag{Name: "domain", Value: uint(kv.ReceiptDomain)},
 	}, Action: domainStat}
-	require.ErrorContains(t, cmd.Run(t.Context(), []string{"stat"}), "start Erigon once to upgrade it")
+	require.ErrorContains(t, cmd.Run(t.Context(), []string{"stat"}), "older DB schema")
 }
