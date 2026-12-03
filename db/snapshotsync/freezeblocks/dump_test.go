@@ -713,3 +713,47 @@ func TestDumpTxsRejectsOversizedUnknownTypeWithoutCopy(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record of an unknown type")
 }
+
+func TestDumpTxsRejectsOversizedBuiltinTypeWithoutCopy(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	record := make([]byte, 4<<20)
+	record[0] = types.DynamicFeeTxType
+	db := storedDumpBlock(t, record)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
+	runtime.ReadMemStats(&after)
+	require.Error(t, err)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record of a built-in type")
+}
+
+func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSigner(chain.AllProtocolChanges)
+	to := common.Address{2}
+	records := make([][]byte, 300)
+	for i := range records {
+		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), nil), *signer, key)
+		require.NoError(t, signErr)
+		var buf bytes.Buffer
+		require.NoError(t, txn.MarshalBinary(&buf))
+		records[i] = buf.Bytes()
+	}
+	db := storedDumpBlock(t, records...)
+	var got [][]byte
+	_, err = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if v != nil {
+			got = append(got, bytes.Clone(v))
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Len(t, got, len(records))
+	for i, v := range got {
+		require.Equal(t, records[i], v[1+20:], "record %d", i)
+		txn, decodeErr := types.DecodeTransaction(records[i])
+		require.NoError(t, decodeErr)
+		require.Equal(t, txn.Hash()[0], v[0], "record %d hash prefix", i)
+	}
+}

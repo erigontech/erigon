@@ -164,3 +164,42 @@ func TestIsBuiltinTransactionEncodingWrappedLegacyList(t *testing.T) {
 		t.Fatalf("IsBuiltinTransactionEncoding(%x) = %t, want false for a legacy list inside an RLP string", stored, got)
 	}
 }
+
+func TestIsBuiltinTransactionEncodingAcceptsBuiltinEnvelopes(t *testing.T) {
+	legacy, err := rlp.EncodeToBytes(new(LegacyTx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		stored []byte
+	}{
+		{"legacy list", legacy},
+		{"access list", []byte{AccessListTxType, 0xc0}},
+		{"dynamic fee", []byte{DynamicFeeTxType, 0xc0}},
+		{"blob", []byte{BlobTxType, 0xc0}},
+		{"set code", []byte{SetCodeTxType, 0xc0}},
+		{"frame", []byte{FrameTxType, 0xc0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsBuiltinTransactionEncoding(tc.stored); !got {
+				t.Fatalf("IsBuiltinTransactionEncoding(%x) = false, want true", tc.stored)
+			}
+			if tc.stored[0] >= 0xc0 {
+				return
+			}
+			wrapped, err := rlp.EncodeToBytes(tc.stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := IsBuiltinTransactionEncoding(wrapped); !got {
+				t.Fatalf("IsBuiltinTransactionEncoding(%x) = false, want true for an RLP-wrapped envelope", wrapped)
+			}
+		})
+	}
+	for _, stored := range [][]byte{nil, {0x00, 0xc0}, {0x7b, 0xc0}} {
+		if got := IsBuiltinTransactionEncoding(stored); got {
+			t.Fatalf("IsBuiltinTransactionEncoding(%x) = true, want false", stored)
+		}
+	}
+}
