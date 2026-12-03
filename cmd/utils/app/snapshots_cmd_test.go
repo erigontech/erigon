@@ -31,6 +31,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cl/clparams/initial_state"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	dir2 "github.com/erigontech/erigon/common/dir"
@@ -49,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/state"
@@ -56,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -2064,4 +2070,62 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 		"--skip-check", "TorrentPieces",
 	})
 	require.NoError(t, err)
+}
+
+func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	cfg := *chainspec.Bloatnet.Config
+	cfg.ChainName = chainName
+	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, chainspec.Bloatnet.GenesisHash, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, chainspec.Bloatnet.GenesisHash, &cfg)
+	}))
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+	st, err := initial_state.GetGenesisState(t.Context(), chainspec.BloatnetNetworkID)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dirs.CaplinGenesis, 0o755))
+	require.NoError(t, genesisdb.NewGenesisDB(st.BeaconConfig(), dirs.CaplinGenesis).Initialize(st))
+	if chainName == chainspec.Bloatnet.Name {
+		blocks := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+		parent, err := st.BlockRoot()
+		require.NoError(t, err)
+		require.NoError(t, blocks.Update(t.Context(), func(tx kv.RwTx) error {
+			for slot := uint64(1); slot < snaptype.CaplinMergeLimit; slot += 1000 {
+				b := cltypes.NewSignedBeaconBlock(st.BeaconConfig(), st.Version())
+				b.Block.Slot = slot
+				b.Block.ParentRoot = parent
+				b.Block.Body.ExecutionPayload.BlockHash[0] = 1
+				if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true); err != nil {
+					return err
+				}
+				parent, err = b.Block.HashSSZ()
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), blocks, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
+	}
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "CaplinBlocks"})
+}
+
+func TestCaplinBlocksAcceptsBloatnetChain(t *testing.T) {
+	require.NoError(t, caplinIntegrityCommandWithGenesis(t, chainspec.Bloatnet.Name))
+}
+
+func TestCaplinBlocksGenesisWithoutBeaconConfig(t *testing.T) {
+	var err error
+	require.NotPanics(t, func() {
+		err = caplinIntegrityCommandWithGenesis(t, "custom")
+	})
+	require.Error(t, err)
 }
