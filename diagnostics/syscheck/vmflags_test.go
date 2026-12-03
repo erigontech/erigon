@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -169,6 +170,26 @@ func TestServeFileMappingsAllListsEverySeparately(t *testing.T) {
 		require.True(t, slices.ContainsFunc(g.Mappings, func(m Mapping) bool { return !m.Random }),
 			"nonRandom must hold only files with a non-random mapping")
 	}
+}
+
+// smaps reports resolved paths, so a prefix that goes through a symlink must still match.
+func TestServeFileMappingsFollowsSymlinkPrefix(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	self, err := os.Executable()
+	require.NoError(t, err)
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(filepath.Dir(self), link))
+
+	rec := httptest.NewRecorder()
+	ServeFileMappings(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/mmap?prefix="+link, nil))
+
+	var got struct {
+		NonRandom []PathGroup `json:"nonRandom"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.NotEmpty(t, got.NonRandom)
 }
 
 func TestNonRandomRssBytesCountsOnlyTheWrongAdvice(t *testing.T) {
