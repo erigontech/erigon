@@ -201,19 +201,13 @@ func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkc
 	m.payloadAttestation.EXPECT().Names().Return(nil)
 	m.proposerPreferences.EXPECT().Names().Return(nil)
 	m.executionPayloadBid.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayloadBid))
-	registerMockServices(t, gm, m, forkChoice, publishedHead, currentSlot)
-	return gm, m
-}
-
-func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks, forkChoice forkchoice.ForkChoiceStorageReader, publishedHead func() (common.Hash, uint64, bool), currentSlot uint64) {
-	t.Helper()
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
-	beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
 	RegisterGossipServices(
 		gm, forkChoice, publishedHead, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
 	)
+	return gm, m
 }

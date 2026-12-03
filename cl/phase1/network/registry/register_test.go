@@ -27,10 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
@@ -85,10 +83,7 @@ func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixtu
 
 func (f *stallGateFixture) requireReady(t *testing.T, want bool) {
 	t.Helper()
-	ready := f.condition(peer.ID("stall-peer"), nil, clparams.Phase0Version)
-	require.Equalf(t, want, ready, "ready=%t, want %t (clock=%d highest=%d observed=%t head=%x/%d available=%t published=%x/%d known=%t)",
-		ready, want, f.currentSlot, f.HighestSeenVal, f.StallObservedVal, f.HeadVal, f.HeadSlotVal, f.headAvailable,
-		f.published.root, f.published.slot, f.published.known)
+	require.Equal(t, want, f.condition(peer.ID("stall-peer"), nil, clparams.Phase0Version))
 }
 
 func TestHeadSlotReadyOpensGateWithinEightSlots(t *testing.T) {
@@ -327,26 +322,19 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 func TestStallGateRejectsHeadsThatNeverMatched(t *testing.T) {
 	const slot = 150
 	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	cfg := &clparams.MainnetBeaconConfig
-	manager := synced_data.NewSyncedDataManager(cfg, true)
-	publish := func(root common.Hash) {
-		st := state.New(cfg)
-		require.NoError(t, st.SetSlot(slot))
-		require.NoError(t, manager.OnOwnedHeadStateWithBlockRoot(st, root))
-	}
-	publish(rootA)
+	published := publishedGossipHead{root: rootA, slot: slot, known: true}
 
 	fc := forkchoice_mock.NewForkChoiceStorageMock(t)
 	fc.HighestSeenVal, fc.HeadSlotVal, fc.HeadVal = slot+1, slot, rootC
 	fc.StallObservedVal = true
 	fc.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		publish(rootB)
+		published.root = rootB
 		fc.HeadVal = rootA
 		return forkchoice.ForkChoiceNode{Root: fc.HeadVal}, true
 	}
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentSlot().Return(uint64(slot + 12))
-	condition := withHeadSlotReadyOrStall(fc, clock, manager.StateHead)
+	condition := withHeadSlotReadyOrStall(fc, clock, published.read)
 	ready := condition("", nil, clparams.GloasVersion)
 	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,C), (B,C), (B,A)", ready)
 }

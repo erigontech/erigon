@@ -196,9 +196,10 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		}
 		observeMu.Lock()
 		defer observeMu.Unlock()
-		if stall && roundSawNewer {
+		if roundSawNewer {
 			return
 		}
+		roundSawNewer = !stall
 		f.emptyRangeObserver(stall, highestSeen)
 	}
 	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
@@ -208,17 +209,10 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		if !newer {
 			return false
 		}
-		observeMu.Lock()
-		if !roundSawNewer {
-			roundSawNewer = true
-			if f.emptyRangeObserver != nil {
-				f.emptyRangeObserver(false, highestSeen)
-			}
-		}
-		observeMu.Unlock()
+		observe(false)
 		return true
 	}
-	emptyRangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
+	rangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
 		return rangeEnd > highestSeen && (lookahead == nil || lookahead.Block == nil || lookahead.Block.Slot <= highestSeen)
 	}
 
@@ -274,7 +268,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				f.httpPreferred.Store(false)
 			}
 		case httpErr == nil:
-			if requestCtx.Err() == nil && emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
+			if requestCtx.Err() == nil && rangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 				observe(true)
 			}
 			if hadGloasPending {
@@ -403,7 +397,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					return
 				}
 				if httpErr == nil {
-					if emptyRangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
+					if rangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 						observe(true)
 					}
 					if hadGloasPending {
@@ -474,7 +468,6 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						}
 						return
 					}
-					rangeReachesPastHighest := lastSlotInRange(reqSlot, reqCount) > highestSeen
 					// leave a warning if we are stuck for more than 90 seconds
 					if time.Since(highestSlotUpdateTime) > 90*time.Second {
 						log.Trace("Forward beacon downloader gets stuck", "time", time.Since(highestSlotUpdateTime).Seconds(), "highestSlotProcessed", highestSlotProcessed)
@@ -516,8 +509,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					if responses == nil {
 						return
 					}
-					if !newer && ((len(responses) > 0 && !hadGloasPending && rangeReachesPastHighest) ||
-						(len(responses) == 0 && emptyRangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead))) {
+					if !newer && (!hadGloasPending || len(responses) == 0) &&
+						rangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead) {
 						observe(true)
 					}
 					if len(responses) == 0 {

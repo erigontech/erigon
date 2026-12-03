@@ -1749,14 +1749,12 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 	// 25 seconds is a good timeout for this
 	ctx, cn := context.WithTimeout(ctx, 25*time.Second)
 	var workerWG sync.WaitGroup
-	workerWG.Add(1)
 	defer workerWG.Wait()
 	defer cn()
 
-	go func() {
-		defer workerWG.Done()
+	workerWG.Go(func() {
 		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, args, respCh, errCh)
-	}()
+	})
 
 	return listenToIncomingBlocksUntilANewBlockIsReceived(ctx, logger, cfg, args, respCh, errCh)
 }

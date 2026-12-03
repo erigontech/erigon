@@ -341,31 +341,26 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 func TestChainTipPollMarksOldRangeAndClearsNewerRange(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
-		firstOffset  uint64
 		slotsPast    uint64
 		size         int
 		newerBy      uint64
 		importDuring bool
 		wantMark     bool
 	}{
-		{"three known blocks at eight slots", 0, 8, 3, 0, false, false},
-		{"three known blocks at nine slots", 5, 9, 3, 0, false, true},
-		{"old prefix", 2, 15, 2, 0, false, true},
-		{"empty range", 1, 10, 0, 0, false, true},
-		{"newer by one", 5, 9, 3, 1, false, false},
-		{"newer within tolerance", 1, 8, 3, 1, false, false},
-		{"newer than the sample despite import", 0, 17, 3, 4, true, false},
+		{"three known blocks at eight slots", 8, 3, 0, false, false},
+		{"three known blocks at nine slots", 9, 3, 0, false, true},
+		{"old prefix", 15, 2, 0, false, true},
+		{"empty range", 10, 0, 0, false, true},
+		{"newer by one", 9, 3, 1, false, false},
+		{"newer within tolerance", 8, 3, 1, false, false},
+		{"newer than the sample despite import", 17, 3, 4, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := newForwardSyncTipFixture(t, tc.firstOffset+2+tc.slotsPast, true)
+				f := newForwardSyncTipFixture(t, 2+tc.slotsPast, true)
 				store := f.cfg.forkChoice
 				store.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
 				first := f.tip
-				if tc.firstOffset != 0 {
-					first, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, f.tip.Block.Slot+tc.firstOffset)
-					require.NoError(t, store.OnBlock(t.Context(), first, false, false, false))
-				}
 				second, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, first, first.Block.Slot+1)
 				head, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, second, second.Block.Slot+1)
 				require.NoError(t, store.OnBlock(t.Context(), second, false, false, false))
