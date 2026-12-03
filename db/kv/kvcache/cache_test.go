@@ -572,7 +572,9 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 func TestGetCodeReflectsAccountChanges(t *testing.T) {
 	cfg := DefaultCoherentConfig
 	cfg.NewBlockWait = 0
-	for name, cache := range map[string]Cache{"coherent": New(cfg), "latest batch": NewLatestBatchCache()} {
+	for name, cache := range map[string]Cache{
+		"coherent": New(cfg), "latest batch": NewLatestBatchCache(), "snapshot batch": NewSnapshotBatchCache(),
+	} {
 		t.Run(name, func(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 			addr := common.Address{19: 1}
@@ -615,10 +617,7 @@ func TestGetCodeReflectsAccountChanges(t *testing.T) {
 
 func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
 	ctx := t.Context()
-	_, tx := temporaltest.NewTestTx(t)
-	domains, err := execctx.NewSharedDomains(ctx, tx, log.New())
-	require.NoError(t, err)
-	defer domains.Close()
+	tx, domains := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 
 	addr := common.Address{19: 1}
 	address := gointerfaces.ConvertAddressToH160(addr)
@@ -653,7 +652,7 @@ func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
 		{"refreshed account uses announced code", []*remoteproto.AccountChange{replace, refreshed}, record(8, newCode), newCode, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			batch := &remoteproto.StateChangeBatch{StateChangesIncomplete: tc.incomplete}
+			batch := &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: tc.incomplete}
 			for _, change := range tc.changes {
 				batch.ChangeBatch = append(batch.ChangeBatch, &remoteproto.StateChange{Changes: []*remoteproto.AccountChange{change}})
 			}
