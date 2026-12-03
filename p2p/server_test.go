@@ -29,6 +29,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -788,4 +789,34 @@ func TestServerStartFailureReleasesListeners(t *testing.T) {
 		require.NoError(t, err, "the discovery socket is still open")
 		conn.Close()
 	}
+}
+
+// slowNAT answers ExternalIP late.
+type slowNAT struct{ answered atomic.Bool }
+
+func (n *slowNAT) ExternalIP() (net.IP, error) {
+	time.Sleep(200 * time.Millisecond)
+	n.answered.Store(true)
+	return nil, errors.New("no external IP")
+}
+func (n *slowNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
+func (n *slowNAT) DeleteMapping(string, int, int) error                     { return nil }
+func (n *slowNAT) SupportsMapping() bool                                    { return true }
+func (n *slowNAT) String() string                                           { return "slowNAT" }
+
+func TestServerStartFailureWaitsForNAT(t *testing.T) {
+	slow := new(slowNAT)
+	srv := &Server{Config: Config{
+		PrivateKey:       newkey(),
+		MaxPeers:         1,
+		MaxPendingPeers:  1,
+		NoDial:           true,
+		DiscoveryV5:      true,
+		BootstrapNodesV5: []*enode.Node{newNode(randomID(), "")},
+		ListenAddr:       "127.0.0.1:0",
+		NAT:              slow,
+		TmpDir:           t.TempDir(),
+	}}
+	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
+	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
 }

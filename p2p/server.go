@@ -375,6 +375,12 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.running.Load() {
 		return errors.New("server already running")
 	}
+	defer func() {
+		if err != nil {
+			// A late NAT goroutine would delete the port mapping of the next server.
+			srv.loopWG.Wait()
+		}
+	}()
 	srv.lock.Lock()
 	defer srv.lock.Unlock()
 
