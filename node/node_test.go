@@ -482,9 +482,11 @@ func TestOpenDatabaseUpgradesDomainValsExclusively(t *testing.T) {
 	stdout, err := holder.StdoutPipe()
 	require.NoError(t, err)
 	require.NoError(t, holder.Start())
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "holding", strings.TrimSpace(line))
+	out := bufio.NewReader(stdout)
+	for line := ""; strings.TrimSpace(line) != "holding"; { // the child may log first
+		line, err = out.ReadString('\n')
+		require.NoError(t, err)
+	}
 	db.Close()
 
 	_, err = open()
