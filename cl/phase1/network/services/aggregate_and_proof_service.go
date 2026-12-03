@@ -64,8 +64,8 @@ type seenAggregateIndex struct {
 }
 
 // seenAggregatorEpochs is how many target epochs seenAggregators keeps: validationEpochRange admits the previous
-// epoch of the head through two epochs past it, so four epochs hold every key it can admit.
-const seenAggregatorEpochs = 4
+// epoch of the head through the stall horizon, so the horizon age plus the previous and current epochs covers it.
+const seenAggregatorEpochs = forkchoice.MaxTargetCheckpointBlockAge + 2
 
 // seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
 // newest seenAggregatorEpochs epochs; an aggregate for an older epoch is never the first one. Keys are added only for

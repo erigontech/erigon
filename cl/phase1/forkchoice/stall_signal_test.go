@@ -43,6 +43,6 @@ func TestStallObserved(t *testing.T) {
 
 func TestStallHorizonEpoch(t *testing.T) {
 	for _, epoch := range []uint64{0, 1, 3, 4} {
-		require.Equal(t, epoch+maxTargetCheckpointBlockAge, StallHorizonEpoch(epoch))
+		require.Equal(t, epoch+MaxTargetCheckpointBlockAge, StallHorizonEpoch(epoch))
 	}
 }
