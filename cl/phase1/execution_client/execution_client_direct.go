@@ -95,7 +95,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 			return PayloadStatusNone, misc.ErrNilBlobHashes
 		}
 		if err := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs); err != nil {
-			if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
+			if misc.IsBlobHashError(err) {
 				return PayloadStatusInvalidated, err
 			}
 			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)

@@ -451,15 +451,10 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 		MaxFeePerBlobGas:    *uint256.NewInt(1),
 		BlobVersionedHashes: blobHashes,
 	}}
-	header.UncleHash = empty.UncleHash
-	header.TxHash = types.DeriveSha(txs)
-	withdrawals := types.Withdrawals{}
-	withdrawalsHash := types.DeriveSha(withdrawals)
-	header.WithdrawalsHash = &withdrawalsHash
 	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(len(blobHashes)))
 	header.ExcessBlobGas = new(uint64)
 	header.ParentBeaconBlockRoot = &common.Hash{}
-	block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 

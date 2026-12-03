@@ -162,6 +162,11 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
+// IsBlobHashError reports whether blob validation requires a null latestValidHash even for a known valid parent.
+func IsBlobHashError(err error) bool {
+	return errors.Is(err, ErrMismatchBlobHashes) || errors.Is(err, ErrInvalidVersionedHash)
+}
+
 func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes

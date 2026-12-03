@@ -329,9 +329,6 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 		})
 	}
 	wg.Wait()
-	invalid := func(err error) *engine_types.PayloadStatus {
-		return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, ValidationError: engine_types.NewStringifiedError(err)}
-	}
 	for i, transaction := range raw {
 		if err := decodeErrs[i]; err != nil {
 			if errors.Is(err, errTypedTxnAsRlpString) {
@@ -339,13 +336,17 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 			} else {
 				e.logger.Warn("[NewPayload] failed to decode transactions", "err", err)
 			}
-			return txs, transactions, invalid(err)
+			return txs, transactions, invalidPayloadStatus(err)
 		}
 		if gasErrs[i] != nil {
-			return txs, transactions, invalid(gasErrs[i])
+			return txs, transactions, invalidPayloadStatus(gasErrs[i])
 		}
 	}
 	return txs, transactions, nil
+}
+
+func invalidPayloadStatus(err error) *engine_types.PayloadStatus {
+	return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, ValidationError: engine_types.NewStringifiedError(err)}
 }
 
 // newPayload validates and may execute a payload. A non-nil onValid runs for a VALID payload after the engine lock is
@@ -507,10 +508,8 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
 	if uint64(len(req.Transactions)) > header.GasLimit/minTxBlockGas {
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			ValidationError: engine_types.NewStringifiedError(fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)),
-		}, nil
+		err := fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
+		return invalidPayloadStatus(err), nil
 	}
 
 	// A header error only skips the early sender recovery, as the block validation rejects the header
@@ -553,30 +552,21 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return invalidTransactionStatus, nil
 	}
 	if blockAccessListErr != nil {
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			ValidationError: engine_types.NewStringifiedError(blockAccessListErr),
-		}, nil
+		return invalidPayloadStatus(blockAccessListErr), nil
 	}
 	if sendersRecovery != nil {
 		e.executionService.AddSendersRecovery(blockHash, sendersRecovery)
 	}
 	if blockAccessList != nil {
 		if err = blockAccessList.ValidateForBlock(header.GasLimit, len(transactions)); err != nil {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedError(err),
-			}, nil
+			return invalidPayloadStatus(err), nil
 		}
 	}
 
 	if version >= clparams.DenebVersion {
 		if blobErr := misc.ValidatePayloadBlobs(e.config, header.Time, req.BlobGasUsed.Uint64(), expectedBlobHashes, transactions); blobErr != nil {
-			if errors.Is(blobErr, misc.ErrMismatchBlobHashes) || errors.Is(blobErr, misc.ErrInvalidVersionedHash) {
-				return &engine_types.PayloadStatus{
-					Status:          engine_types.InvalidStatus,
-					ValidationError: engine_types.NewStringifiedError(blobErr),
-				}, nil
+			if misc.IsBlobHashError(blobErr) {
+				return invalidPayloadStatus(blobErr), nil
 			}
 			latestValidHash, err := e.latestValidHashForBadPayload(ctx, blockHash, req.ParentHash)
 			status := e.recordBadBlock(blockHash, latestValidHash, blobErr.Error())
@@ -652,10 +642,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	payloadStatus, err := e.HandleNewPayload(ctx, "NewPayload", block, witnessOut)
 	if err != nil {
 		if errors.Is(err, rules.ErrInvalidBlock) {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedError(err),
-			}, nil
+			return invalidPayloadStatus(err), nil
 		}
 		return nil, err
 	}

@@ -1499,11 +1499,6 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			}
 			header := makeParentHeader(1001)
 			header.ParentHash = parentHash
-			header.UncleHash = empty.UncleHash
-			header.TxHash = types.DeriveSha(txs)
-			withdrawals := types.Withdrawals{}
-			withdrawalsHash := types.DeriveSha(withdrawals)
-			header.WithdrawalsHash = &withdrawalsHash
 			header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(blobCount))
 			if tc.reportedGas != nil {
 				header.BlobGasUsed = tc.reportedGas
@@ -1516,7 +1511,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 				header.BlockAccessListHash = &balHash
 				header.SlotNumber = new(uint64)
 			}
-			block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+			block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 			payload, err := engine_types.ExecutionPayloadFromBlock(block)
 			require.NoError(t, err)
 			payload.SSZVersion = version
