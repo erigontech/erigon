@@ -86,29 +86,25 @@ func (p *provenance) read(ctx context.Context, s *settlement, sg *signer) (behin
 		}
 		at = head.Hash
 	}
-	ps := s.profile.proofSystem
-	var asked []common.Address
-	if sg != nil {
-		asked = append(asked, ps)
+	record, err := l1.ReadRecord(ctx, p.l1, p.registry, s.profile.rollupID, at)
+	if err != nil {
+		return p.unread(at, err)
 	}
-	reg, err := l1.ReadRegistration(ctx, p.l1, p.registry, s.profile.rollupID, asked, at)
-	switch {
-	case errors.Is(err, l1.ErrNotCanonical):
-		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
-	case errors.Is(err, l1.ErrNotFound):
-		return true, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
-	case errors.Is(err, l1.ErrNoManager), errors.Is(err, l1.ErrNotRollups), errors.Is(err, l1.ErrReverted):
-		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
-	case err != nil:
-		return false, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
-	case reg.Root != s.pre:
-		return !s.live, refuse(codes.FailedPrecondition, "parent %x is not the settled block %x at L1 block %x", s.pre, reg.Root, at)
+	if record.RollupContract == (common.Address{}) {
+		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w: rollup %d", at, l1.ErrNoManager, s.profile.rollupID)
+	}
+	if record.Root != s.pre {
+		return !s.live, refuse(codes.FailedPrecondition, "parent %x is not the settled block %x at L1 block %x", s.pre, record.Root, at)
 	}
 	if sg == nil {
 		return false, nil
 	}
-	switch key, ok := reg.Keys[ps]; {
-	case !ok:
+	ps := s.profile.proofSystem
+	key, err := l1.ReadKey(ctx, p.l1, record.RollupContract, ps, at)
+	switch {
+	case err != nil:
+		return p.unread(at, err)
+	case key.VKey == (common.Hash{}):
 		return false, refuse(codes.FailedPrecondition, "proof system %x is not registered on the manager", ps)
 	case key.VKey != s.profile.vkey:
 		return false, refuse(codes.FailedPrecondition, "the manager keys proof system %x with %x, not %x", ps, key.VKey, s.profile.vkey)
@@ -116,4 +112,17 @@ func (p *provenance) read(ctx context.Context, s *settlement, sg *signer) (behin
 		return false, refuse(codes.FailedPrecondition, "proof system %x accepts %x, not %x", ps, key.Signer, sg.address)
 	}
 	return false, nil
+}
+
+// unread classifies a failed read at L1 block at.
+func (p *provenance) unread(at common.Hash, err error) (behind bool, _ error) {
+	switch {
+	case errors.Is(err, l1.ErrNotCanonical):
+		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
+	case errors.Is(err, l1.ErrNotFound):
+		return true, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
+	case errors.Is(err, l1.ErrNotRollups), errors.Is(err, l1.ErrNotManager), errors.Is(err, l1.ErrReverted):
+		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
+	}
+	return false, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
 }

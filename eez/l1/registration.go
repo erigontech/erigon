@@ -27,8 +27,13 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 )
 
-// ErrNoManager reports a rollup the registry records no manager for yet.
-var ErrNoManager = errors.New("rollup has no manager")
+var (
+	// ErrNoManager reports a rollup the registry records no manager for yet.
+	ErrNoManager = errors.New("rollup has no manager")
+	// ErrNotManager reports an answer of a manager, or of a proof system it
+	// keys, that does not decode.
+	ErrNotManager = errors.New("not a rollup manager's answer")
+)
 
 // Key is a proof system's verification key in a manager, and the address
 // its attestations recover to: zero for a proof system whose signer()
@@ -38,11 +43,9 @@ type Key struct {
 	Signer common.Address
 }
 
-// Registration is what L1 holds of a rollup at a block: the L2 block hash
-// the registry settled it at, the number of proofs its manager requires of
-// a batch, and the proof systems it accepts.
+// Registration is what a rollup's manager holds at a block: the number of
+// proofs it requires of a batch, and the proof systems it accepts.
 type Registration struct {
-	Root      common.Hash
 	Threshold uint64
 	Keys      map[common.Address]Key
 }
@@ -50,19 +53,61 @@ type Registration struct {
 // registrationReads bounds the reads of a registration run at once.
 const registrationReads = 16
 
-// ReadRegistration reads, after blockHash, the root of rollupID and the
-// registration of proofSystems by its manager: threshold(), each proof system's
-// verificationKey and, for one the manager keys, its signer(). A zero key
-// leaves a proof system out. Once the manager is known, the reads run
-// registrationReads at a time.
-func ReadRegistration(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, proofSystems []common.Address, blockHash common.Hash) (Registration, error) {
+// ReadRecord reads the registry's record of rollupID after blockHash.
+func ReadRecord(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, blockHash common.Hash) (*protocol.RollupConfig, error) {
 	out, err := sr.CallAt(ctx, Call{To: registry, Data: protocol.EncodeRollups(rollupID)}, blockHash)
 	if err != nil {
-		return Registration{}, fmt.Errorf("rollups(%d): %w", rollupID, err)
+		return nil, fmt.Errorf("rollups(%d) at L1 block %x: %w", rollupID, blockHash, err)
 	}
 	record, err := protocol.DecodeRollupsReturn(out)
 	if err != nil {
-		return Registration{}, fmt.Errorf("%w: %x answered rollups(%d): %w", ErrNotRollups, registry, rollupID, err)
+		return nil, fmt.Errorf("%w: %x answered rollups(%d) at L1 block %x: %w", ErrNotRollups, registry, rollupID, blockHash, err)
+	}
+	return record, nil
+}
+
+// ReadKey reads, after blockHash, manager's verificationKey of proofSystem
+// and, when nonzero, the proof system's signer().
+func ReadKey(ctx context.Context, sr StateReader, manager, proofSystem common.Address, blockHash common.Hash) (Key, error) {
+	vkey, err := readManager(ctx, sr, manager, protocol.EncodeVerificationKey(proofSystem), "verificationKey", protocol.DecodeVerificationKey, blockHash)
+	if err != nil || vkey == (common.Hash{}) {
+		return Key{}, err
+	}
+	// One that names no signer is still keyed: the others may reach the
+	// threshold.
+	signer, err := readManager(ctx, sr, proofSystem, protocol.EncodeSigner(), "signer", protocol.DecodeSigner, blockHash)
+	if errors.Is(err, ErrReverted) || errors.Is(err, ErrNotManager) {
+		return Key{VKey: vkey}, nil
+	}
+	if err != nil {
+		return Key{}, err
+	}
+	return Key{VKey: vkey, Signer: signer}, nil
+}
+
+func readManager[T any](ctx context.Context, sr StateReader, to common.Address, data []byte, what string, decode func([]byte) (T, error), blockHash common.Hash) (v T, err error) {
+	// A read run with others is not sent once one failed.
+	if err := ctx.Err(); err != nil {
+		return v, err
+	}
+	out, err := sr.CallAt(ctx, Call{To: to, Data: data}, blockHash)
+	if err != nil {
+		return v, fmt.Errorf("%s of %x: %w", what, to, err)
+	}
+	if v, err = decode(out); err != nil {
+		return v, fmt.Errorf("%w: %s of %x: %w", ErrNotManager, what, to, err)
+	}
+	return v, nil
+}
+
+// ReadRegistration reads, after blockHash, the registration of proofSystems
+// by rollupID's manager: threshold() and each proof system's key. A zero key
+// leaves a proof system out. Once the manager is known, the reads run
+// registrationReads at a time.
+func ReadRegistration(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, proofSystems []common.Address, blockHash common.Hash) (Registration, error) {
+	record, err := ReadRecord(ctx, sr, registry, rollupID, blockHash)
+	if err != nil {
+		return Registration{}, err
 	}
 	manager := record.RollupContract
 	if manager == (common.Address{}) {
@@ -70,55 +115,21 @@ func ReadRegistration(ctx context.Context, sr StateReader, registry common.Addre
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(registrationReads)
-	read := func(to common.Address, data []byte, what string) ([]byte, error) {
-		// A read failed: those queued are not sent.
-		if err := gctx.Err(); err != nil {
-			return nil, err
-		}
-		out, err := sr.CallAt(gctx, Call{To: to, Data: data}, blockHash)
-		if err != nil {
-			return nil, fmt.Errorf("%s of %x: %w", what, to, err)
-		}
-		return out, nil
-	}
-	var threshold uint64
-	g.Go(func() error {
-		out, err := read(manager, protocol.EncodeThreshold(), "threshold")
-		if err != nil {
-			return err
-		}
-		threshold, err = protocol.DecodeThreshold(out)
+	reg := Registration{Keys: map[common.Address]Key{}}
+	g.Go(func() (err error) {
+		reg.Threshold, err = readManager(gctx, sr, manager, protocol.EncodeThreshold(), "threshold", protocol.DecodeThreshold, blockHash)
 		return err
 	})
 	keys := make([]Key, len(proofSystems))
 	for i, ps := range proofSystems {
-		g.Go(func() error {
-			out, err := read(manager, protocol.EncodeVerificationKey(ps), "verificationKey")
-			if err != nil {
-				return err
-			}
-			vkey, err := protocol.DecodeVerificationKey(out)
-			if err != nil || vkey == (common.Hash{}) {
-				return err
-			}
-			keys[i] = Key{VKey: vkey}
-			// One that names no signer is still keyed: the others may reach
-			// the threshold.
-			out, err = read(ps, protocol.EncodeSigner(), "signer")
-			if errors.Is(err, ErrReverted) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			keys[i].Signer, _ = protocol.DecodeSigner(out)
-			return nil
+		g.Go(func() (err error) {
+			keys[i], err = ReadKey(gctx, sr, manager, ps, blockHash)
+			return err
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return Registration{}, err
 	}
-	reg := Registration{Root: record.Root, Threshold: threshold, Keys: map[common.Address]Key{}}
 	for i, k := range keys {
 		if k.VKey != (common.Hash{}) {
 			reg.Keys[proofSystems[i]] = k
