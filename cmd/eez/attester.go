@@ -19,8 +19,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/urfave/cli/v3"
@@ -56,7 +58,7 @@ var attesterFlags = []cli.Flag{
 	&cli.IntFlag{Name: "rate.streams", Usage: "Most streams a client opens per second", Value: attester.DefaultAdmission.StreamRate},
 	&cli.IntFlag{Name: "rate.malformed", Usage: "Most malformed requests a client sends per minute before it is banned", Value: attester.DefaultAdmission.Malformed},
 	&cli.DurationFlag{Name: "ban", Usage: "How long a client is banned", Value: attester.DefaultAdmission.Ban},
-	&cli.StringFlag{Name: "metrics", Usage: "host:port serving Prometheus metrics at /debug/metrics/prometheus; none when empty"},
+	&utils.MetricsEnabledFlag, &utils.MetricsHTTPFlag, &utils.MetricsPortFlag,
 	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
 	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
 	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client"},
@@ -88,8 +90,8 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	if addr := cmd.String("metrics"); addr != "" {
-		metrics.Setup(addr, cfg.Logger)
+	if cmd.Bool(utils.MetricsEnabledFlag.Name) {
+		metrics.Setup(net.JoinHostPort(cmd.String(utils.MetricsHTTPFlag.Name), strconv.FormatUint(uint64(cmd.Uint(utils.MetricsPortFlag.Name)), 10)), cfg.Logger)
 	}
 	return endpoint.Serve(ctx, svc)
 }
