@@ -188,7 +188,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	if f.emptyRangeObserver != nil {
 		highestSeen = f.highestSeenSampler()
 	}
-	var roundSawNewer atomic.Bool
+	var roundSawNewer bool
 	var observeMu sync.Mutex
 	observe := func(stall bool) {
 		if f.emptyRangeObserver == nil {
@@ -196,7 +196,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		}
 		observeMu.Lock()
 		defer observeMu.Unlock()
-		if stall && roundSawNewer.Load() {
+		if stall && roundSawNewer {
 			return
 		}
 		f.emptyRangeObserver(stall, highestSeen)
@@ -205,10 +205,18 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
 		})
-		if newer && roundSawNewer.CompareAndSwap(false, true) {
-			observe(false)
+		if !newer {
+			return false
 		}
-		return newer
+		observeMu.Lock()
+		if !roundSawNewer {
+			roundSawNewer = true
+			if f.emptyRangeObserver != nil {
+				f.emptyRangeObserver(false, highestSeen)
+			}
+		}
+		observeMu.Unlock()
+		return true
 	}
 
 	count := uint64(32)
