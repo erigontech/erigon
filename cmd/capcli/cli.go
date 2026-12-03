@@ -206,7 +206,7 @@ func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -796,17 +796,13 @@ func getBeaconJSON(ctx context.Context, beaconApiURL, path string, out any) (int
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		err = blobfetch.RedactURLError(err)
-		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = urlErr.Err
-		}
-		return 0, fmt.Errorf("beacon %s: %w", path, err)
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("beacon %s: bad status code %d", path, resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(blobfetch.RedactBody(resp.Body)).Decode(out); err != nil {
 		return resp.StatusCode, fmt.Errorf("beacon %s: %w", path, err)
 	}
 	return resp.StatusCode, nil
@@ -892,7 +888,7 @@ func getBeaconState(ctx context.Context, beaconConfig *clparams.BeaconChainConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -1053,7 +1049,7 @@ func timeRequest(ctx context.Context, uri, accept, method, body string) (time.Du
 	if r.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("bad status code %d", r.StatusCode)
 	}
-	_, err = io.ReadAll(r.Body) // we wait for the body to be read
+	_, err = io.ReadAll(blobfetch.RedactBody(r.Body)) // we wait for the body to be read
 	if err != nil {
 		return 0, err
 	}
