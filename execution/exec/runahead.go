@@ -28,12 +28,12 @@ import (
 // a reader that never waits for a storage miss. A miss reads as absent and goes to a pool of prefetch readers that
 // fill the state cache, so the real run finds the slots the tx computes (mapping keys, call targets) already read.
 var (
-	archRunahead       = dbg.EnvBool("ARCH_RUNAHEAD", true)
+	archRunahead       = dbg.EnvBool("ARCH_RUNAHEAD", false)
 	archRunaheadMinGas = uint64(dbg.EnvInt("ARCH_RUNAHEAD_MIN_GAS", 300_000))
-	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 0)
+	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 1)
 	archRunaheadIO     = dbg.EnvInt("ARCH_RUNAHEAD_IO", 32)
-	// archRunaheadIdle stops a tx's run that queued no storage miss in this time: a compute-bound tx has nothing to prefetch.
-	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 100)) * time.Microsecond
+	// archRunaheadIdle stops a tx's run once a window of this length passes with no state read: compute has nothing to prefetch.
+	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 200)) * time.Microsecond
 )
 
 // runaheadGetter answers a storage read from the state cache or as absent, and queues the missed key for the
@@ -42,13 +42,14 @@ type runaheadGetter struct {
 	execctxapi.StateGetter
 	ctx    context.Context
 	misses chan<- []byte
-	queued atomic.Int64
+	queued atomic.Int64 // state reads, the idle guard's progress
 }
 
 func (g *runaheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	if err := g.ctx.Err(); err != nil {
 		return nil, 0, err
 	}
+	g.queued.Add(1)
 	if domain != kv.StorageDomain {
 		return g.StateGetter.GetLatest(domain, key, opts)
 	}
@@ -57,7 +58,6 @@ func (g *runaheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLate
 			return v, 0, nil
 		}
 	}
-	g.queued.Add(1)
 	select {
 	case g.misses <- common.Copy(key):
 	default:
@@ -151,12 +151,19 @@ func (bra *BlockReadAheader) runahead(ctx context.Context, db kv.RoDB, header *t
 				gp.Reset(header.GasLimit, txn.GetBlobGas())
 				evm.Reset(protocol.NewEVMTxContext(msg), ibs)
 				stop := context.AfterFunc(gctx, evm.Cancel)
-				queued := getter.queued.Load()
+				last := getter.queued.Load()
 				var done atomic.Bool
-				idle := time.AfterFunc(archRunaheadIdle, func() {
-					if !done.Load() && getter.queued.Load() == queued {
-						evm.Cancel()
+				var idle *time.Timer
+				idle = time.AfterFunc(archRunaheadIdle, func() {
+					if done.Load() {
+						return
 					}
+					if now := getter.queued.Load(); now != last {
+						last = now
+						idle.Reset(archRunaheadIdle)
+						return
+					}
+					evm.Cancel()
 				})
 				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, true, nil)
 				done.Store(true)
