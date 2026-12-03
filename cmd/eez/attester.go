@@ -36,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
-	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -68,7 +67,6 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	systemtx.Register()
 	svc, err := attester.New(*cfg)
 	if err != nil {
 		return err
@@ -109,7 +107,7 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	config.Register()
+	eez.Register()
 	if err := genesis.Config.ResolveL2(); err != nil {
 		return nil, fmt.Errorf("--chain: %w", err)
 	}
