@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
-	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -50,9 +49,7 @@ func TestNodeMutations(t *testing.T) {
 		_ = append(gotSuffix, 9)
 		_, gotValue = n.leafAt(7)
 		require.Equal(t, []byte{3, 4, 5}, gotValue)
-		if !race.Enabled {
-			require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { n.setLeaf(7, suffix, value) }))
-		}
+		require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { n.setLeaf(7, suffix, value) }))
 	})
 	t.Run("E9/NodeMutationsKeepMasksConsistent", func(t *testing.T) {
 		n := fork([]byte{1, 2})
