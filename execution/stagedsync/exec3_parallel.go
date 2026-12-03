@@ -288,8 +288,12 @@ func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *t
 		if err := pe.rs.ApplyTxReceipt(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.isFinalize); err != nil {
 			return fmt.Errorf("fold receipt block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 		}
-		if spdIIGo {
+		if spdIIGo && pe.iiCh != nil {
 			pe.iiCh <- iiJob{txNum: r.txNum, logs: r.logs, froms: r.traceFroms, tos: r.traceTos}
+			return nil
+		}
+		if spdIIGo {
+			return pe.rs.AddTxIndexes(r.txNum, r.logs, r.traceFroms, r.traceTos)
 		}
 		return nil
 	}
