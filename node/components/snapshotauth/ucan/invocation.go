@@ -158,13 +158,23 @@ func invocationBody(inv *Invocation) ([]byte, error) {
 		p.Nonce = []byte{}
 	}
 	for _, s := range inv.Proofs {
-		c, err := cid.Decode(s)
+		l, err := link(s)
 		if err != nil {
-			return nil, fmt.Errorf("ucan invocation: prf %q: %w", s, err)
+			return nil, fmt.Errorf("ucan invocation: prf: %w", err)
 		}
-		p.Proofs = append(p.Proofs, cbor.Tag{Number: dagCBORLinkTag, Content: append([]byte{0}, c.Bytes()...)})
+		p.Proofs = append(p.Proofs, l)
 	}
 	return bodyBytes(InvocationTag, p)
+}
+
+// link renders a CID as DAG-CBOR writes a link: tag 42 over a zero byte and
+// the binary CID.
+func link(s string) (cbor.Tag, error) {
+	c, err := cid.Decode(s)
+	if err != nil {
+		return cbor.Tag{}, fmt.Errorf("%q: %w", s, err)
+	}
+	return cbor.Tag{Number: dagCBORLinkTag, Content: append([]byte{0}, c.Bytes()...)}, nil
 }
 
 func cidOfLink(link cbor.Tag) (cid.Cid, error) {
