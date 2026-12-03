@@ -35,7 +35,7 @@ import (
 // sweeps; the code layers themselves are byte-bounded and no longer use it.
 const largeCodePayloadBytes = 12 * 1024
 
-// pairRunner runs two functions at the same time on two long-lived goroutines.
+// pairRunner starts two functions together on two long-lived goroutines, so they can overlap.
 // Under -race the runtime keeps memory for every goroutine ever started, so a
 // test that races two calls for many rounds reuses one pair.
 type pairRunner struct {
@@ -44,7 +44,7 @@ type pairRunner struct {
 }
 
 func newPairRunner(t *testing.T) *pairRunner {
-	p := &pairRunner{a: make(chan func()), b: make(chan func()), done: make(chan struct{})}
+	p := &pairRunner{a: make(chan func(), 1), b: make(chan func(), 1), done: make(chan struct{})}
 	for _, in := range []chan func(){p.a, p.b} {
 		go func() {
 			for f := range in {
@@ -129,10 +129,7 @@ func TestGenericCache_CapacityEvictionAtomicWithPut_NoSizeDrift(t *testing.T) {
 	p := newPairRunner(t)
 	for range 100000 {
 		c.Put(b, v, 10)
-		p.run(
-			func() { c.Put(a, v, 10) }, // insert → evicts b (cap 1)
-			func() { c.Put(b, v, 20) }, // same-key update path
-		)
+		p.run(func() { c.Put(a, v, 10) }, func() { c.Put(b, v, 20) })
 	}
 	c.Delete(a)
 	c.Delete(b)
