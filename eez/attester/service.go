@@ -415,35 +415,49 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "terminal %x, validated %x", fin.GetTerminalHash(), h)), false
 	}
-	start := time.Now()
-	defer func() { ss.svc.metrics.finalize.ObserveDuration(start) }()
-	s, hash, err := settle(&ss.svc.profile, window, ss.anchorHash, read)
+	hash, sig, err := ss.svc.attest(ctx, window, ss.anchorHash, read)
 	if err != nil {
 		return ss.reject(f, true, err), false
 	}
-	err = ss.svc.l1.check(ctx, s, ss.svc.signer)
-	if ctx.Err() != nil {
-		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "finalization deadline")), false
-	}
-	if err != nil {
-		return ss.reject(f, true, at("l1_provenance", err)), false
-	}
-	if ss.svc.signer == nil {
+	if sig == nil {
 		ss.svc.metrics.valid.Inc()
 		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 		// UNIMPLEMENTED would ask the composer for the window again, on a
 		// new session (control-RPC SPEC §5).
 		return ss.reject(f, true, expect(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), false
 	}
-	sig, err := ss.svc.signer.sign(hash)
-	if err != nil {
-		return ss.reject(f, true, refuse(codes.Internal, "signing: %w", err)), false
-	}
 	ss.svc.metrics.signed.Inc()
 	ss.svc.logger.Info("[eez] window signed", "event", "eez.proof_signer.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 	return ss.reply(f, &provepb.ServerFrame_Proof{Proof: &provepb.Proof{PublicInputsHash: hash[:], Proof: sig}}), true
 }
 
+// attest runs every gate over window, which pre parents, and in, L1's last,
+// and signs the public-inputs hash it returns; the signature is nil in
+// shadow mode. Nothing else signs.
+func (s *Service) attest(ctx context.Context, window []*checked, pre common.Hash, in *input) (common.Hash, []byte, error) {
+	start := time.Now()
+	defer func() { s.metrics.finalize.ObserveDuration(start) }()
+	st, hash, err := settle(&s.profile, window, pre, in)
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	err = at("l1_provenance", s.l1.check(ctx, st, s.signer))
+	// A late check fails by the deadline, whatever it answers.
+	if ctx.Err() != nil {
+		return common.Hash{}, nil, refuse(codes.DeadlineExceeded, "finalization deadline")
+	}
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	if s.signer == nil {
+		return hash, nil, nil
+	}
+	sig, err := s.signer.sign(hash)
+	if err != nil {
+		return common.Hash{}, nil, refuse(codes.Internal, "signing: %w", err)
+	}
+	return hash, sig, nil
+}
 func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame {
 	out := &provepb.ServerFrame{SessionId: ss.id, RequestId: f.GetRequestId(), Epoch: epoch}
 	switch k := kind.(type) {
