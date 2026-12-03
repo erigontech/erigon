@@ -1870,10 +1870,7 @@ func (a *ApiHandler) produceBeaconBody(
 	}
 	// Block processing applies a FULL parent payload before the operations: its execution requests can
 	// start an exit, and it sets the payload availability bit that the head flag of a vote reads.
-	operationsState := baseState
-	if parentPayloadState != nil {
-		operationsState = parentPayloadState
-	}
+	operationsState := cmp.Or(parentPayloadState, baseState)
 	if payloadSource.parentExecutionRequests != nil {
 		beaconBody.ParentExecutionRequests = payloadSource.parentExecutionRequests
 	}

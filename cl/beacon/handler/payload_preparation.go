@@ -961,6 +961,9 @@ type executionPayloadSource struct {
 	fallbackCause           error
 }
 
+// parentPayloadAppliedState returns the state that the parent's execution payload has been applied
+// to: the base state for a pre-Gloas parent, whose payload is already part of it; a copy of the base
+// state with the FULL parent payload applied; or nil for a non-FULL Gloas parent.
 func parentPayloadAppliedState(
 	baseState *state.CachingBeaconState,
 	payloadSource executionPayloadSource,

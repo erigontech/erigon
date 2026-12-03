@@ -59,8 +59,6 @@ func newParentProduction(t *testing.T) *parentProduction {
 	require.NoError(t, postState.CopyInto(baseState))
 	handler.epbsPool = pool.NewEpbsPool()
 	handler.elClientVersion.Store(elClientVersionUnavailable)
-	handler.selfBuildPayloads = evictingSelfBuildPayloadCache{}
-	handler.blobBundles = evictingBlobBundleCache{}
 	return &parentProduction{handler: handler, forkchoiceStore: forkchoiceStore, baseState: baseState, parentSlot: baseState.Slot()}
 }
 
