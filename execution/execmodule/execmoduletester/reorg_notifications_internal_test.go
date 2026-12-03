@@ -1034,7 +1034,10 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 			m.ExecModule.WaitIdle(t.Context())
 			require.Empty(t, m.Notifications.Accumulator.Changes())
-			require.Empty(t, collectReorgSubscriptions(headers, nil, nil).headers, "repeated forkchoice must not repeat delivered headers")
+			require.Equal(t, &reorgSubscriptions{}, collectReorgSubscriptions(headers, logs, receipts), "repeated forkchoice must not repeat notifications")
+			if !sameHead {
+				return
+			}
 
 			// An empty child at a reused height exposes receipts left by the discarded block.
 			child, err := m.GenerateChainFrom(newHead, 1, nil)

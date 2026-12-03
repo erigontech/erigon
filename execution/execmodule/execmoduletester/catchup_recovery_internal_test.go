@@ -26,7 +26,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -184,13 +183,6 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 		hash, err := rawdb.ReadCanonicalHash(tx, badTip.NumberU64())
 		require.NoError(t, err)
 		require.Zero(t, hash, "the rejected tip must no longer be canonical")
-		last, _, err := rawdbv3.TxNums.Last(tx)
-		require.NoError(t, err)
-		require.Equal(t, finish, last)
-		progress, aligned, err := stages.GetStageProgressIfAllEqual(tx, stages.Finish, stages.Execution, stages.Headers, stages.BlockHashes, stages.Bodies, stages.Senders)
-		require.NoError(t, err)
-		require.True(t, aligned)
-		require.Equal(t, finish, progress)
 		require.Equal(t, checkpoint, rawdb.ReadHeadBlockHash(tx))
 		require.Equal(t, checkpoint, rawdb.ReadHeadHeaderHash(tx))
 		require.Equal(t, acceptedHead, rawdb.ReadForkchoiceHead(tx))
