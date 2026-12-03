@@ -132,7 +132,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	startValidateChain := time.Now()
-	status, _, lvh, err := cc.chainRW.ValidateChain(ctx, block)
+	status, _, ancestorHash, err := cc.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return PayloadStatusNone, err
 	}
@@ -142,7 +142,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
 		var latestValidHash *common.Hash
 		if status == execmodule.ExecutionStatusBadBlock {
-			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, lvh)
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, ancestorHash)
 			if err != nil {
 				return PayloadStatusNone, err
 			}

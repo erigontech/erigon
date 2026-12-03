@@ -186,7 +186,7 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 		}
 		return fmt.Errorf("could not insert request chain tip for validation: %w", err)
 	}
-	status, validationErr, latestValidHash, err := e.chainRW.ValidateChain(ctx, tip)
+	status, validationErr, ancestorHash, err := e.chainRW.ValidateChain(ctx, tip)
 	if err != nil {
 		return fmt.Errorf("request chain tip validation failed: %w", err)
 	}
@@ -195,10 +195,10 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 		return nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		latest, err := e.chainRW.LatestValidHash(ctx, latestValidHash)
-		e.ReportBadHeader(tip.Hash(), latest, common.Deref(validationErr))
-		if err != nil {
-			return err
+		latestValidHash, lookupErr := e.chainRW.LatestValidHash(ctx, ancestorHash)
+		e.ReportBadHeader(tip.Hash(), latestValidHash, common.Deref(validationErr))
+		if lookupErr != nil {
+			return lookupErr
 		}
 		return errors.New("block segments downloaded are invalid")
 	}
@@ -308,25 +308,25 @@ func (e *EngineBlockDownloader) downloadBlocks(ctx context.Context, req Backward
 }
 
 func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *types.Block, requested common.Hash) error {
-	status, validationErr, lastValidHash, err := e.chainRW.ValidateChain(ctx, block)
+	status, validationErr, ancestorHash, err := e.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return err
 	}
 	switch status {
 	case execmodule.ExecutionStatusBadBlock:
 		ve := common.Deref(validationErr)
-		latest, err := e.chainRW.LatestValidHash(ctx, lastValidHash)
-		e.ReportBadHeader(block.Hash(), latest, ve)
-		e.ReportBadHeader(requested, latest, ve)
-		if err != nil {
-			return err
+		latestValidHash, lookupErr := e.chainRW.LatestValidHash(ctx, ancestorHash)
+		e.ReportBadHeader(block.Hash(), latestValidHash, ve)
+		e.ReportBadHeader(requested, latestValidHash, ve)
+		if lookupErr != nil {
+			return lookupErr
 		}
-		return fmt.Errorf("bad block when validating batch download: tip=%s, latestValidHash=%s", block.Hash(), lastValidHash)
+		return fmt.Errorf("bad block when validating batch download: tip=%s, latestValidHash=%s", block.Hash(), ancestorHash)
 	case execmodule.ExecutionStatusTooFarAway:
 		e.logger.Debug(
 			"[EngineBlockDownloader] skipping validation of block batch download due to exec status too far away",
 			"tip", block.Hash(),
-			"latestValidHash", lastValidHash,
+			"latestValidHash", ancestorHash,
 		)
 	case execmodule.ExecutionStatusSuccess: // proceed to UpdateForkChoice
 	default:
@@ -334,10 +334,10 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			"unsuccessful status when validating batch download: status=%s, tip=%s, latestValidHash=%s",
 			status,
 			block.Hash(),
-			lastValidHash,
+			ancestorHash,
 		)
 	}
-	fcuStatus, validationErr, lastValidHash, err := e.chainRW.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
+	fcuStatus, validationErr, executorHead, err := e.chainRW.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
 	if err != nil {
 		return err
 	}
@@ -345,7 +345,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 		e.logger.Debug(
 			"[EngineBlockDownloader] continuing block batch download after fork choice answered too far away",
 			"tip", block.Hash(),
-			"latestValidHash", lastValidHash,
+			"latestValidHash", executorHead,
 			"err", common.Deref(validationErr),
 		)
 		return nil
@@ -361,7 +361,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, latestValidHash=%s",
 			fcuStatus,
 			block.Hash(),
-			lastValidHash,
+			executorHead,
 		)
 	}
 	return nil

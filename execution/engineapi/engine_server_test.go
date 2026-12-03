@@ -528,6 +528,26 @@ func TestNewPayloadBlobGasMismatchWithFailedParentLookup(t *testing.T) {
 	require.Equal(t, new(common.Hash), status.LatestValidHash)
 }
 
+func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+	chain, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
+	require.NoError(t, err)
+	parent := chain.Blocks[0]
+	child := withHeaderChange(chain.Blocks[1], func(h *types.Header) { h.Number.AddUint64(&h.Number, 1) })
+	srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+	require.NoError(t, srv.chainRW.InsertBlocks(t.Context(), []*types.Block{parent}))
+
+	status := newPayloadV2(t, srv, child)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+	require.Nil(t, status.LatestValidHash)
+
+	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, parent).Status)
+	status = newPayloadV2(t, srv, child)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+}
+
 func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}))
 	blocks, err := m.GenerateChain(1, func(int, *blockgen.BlockGen) {})
@@ -537,30 +557,36 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 	srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
 	require.NoError(t, srv.chainRW.InsertBlocks(t.Context(), []*types.Block{valid, invalid}))
 
-	for _, tc := range []struct {
-		block      *types.Block
-		hashes     []common.Hash
-		latestHash *common.Hash
-	}{
-		{valid, []common.Hash{{0x01}}, nil},
-		{invalid, []common.Hash{}, new(common.Hash)},
-	} {
-		payload, err := engine_types.ExecutionPayloadFromBlock(tc.block)
+	requireInvalidPayload := func(t *testing.T, block *types.Block, expectedHashes []common.Hash) *engine_types.PayloadStatus {
+		t.Helper()
+		payload, err := engine_types.ExecutionPayloadFromBlock(block)
 		require.NoError(t, err)
-		status, err := srv.NewPayloadV3(t.Context(), payload, tc.hashes, tc.block.HeaderNoCopy().ParentBeaconBlockRoot)
+		status, err := srv.NewPayloadV3(t.Context(), payload, expectedHashes, block.HeaderNoCopy().ParentBeaconBlockRoot)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
-		require.Equal(t, tc.latestHash, status.LatestValidHash)
+		return status
 	}
 
-	v1, v2 := bodiesServedByHash(t, srv, valid.Hash(), invalid.Hash())
-	require.Equal(t, []bool{true, false}, v1, "V1")
-	require.Equal(t, []bool{true, false}, v2, "V2")
+	t.Run("hash-list mismatch keeps the body available", func(t *testing.T) {
+		status := requireInvalidPayload(t, valid, []common.Hash{{0x01}})
+		require.Nil(t, status.LatestValidHash)
+		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
+		require.Equal(t, []bool{true}, v1, "V1")
+		require.Equal(t, []bool{true}, v2, "V2")
+	})
 
-	resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: invalid.Hash()}, nil)
-	require.NoError(t, err)
-	require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
-	require.Equal(t, new(common.Hash), resp.PayloadStatus.LatestValidHash)
+	t.Run("blob-gas mismatch hides the body", func(t *testing.T) {
+		status := requireInvalidPayload(t, invalid, []common.Hash{})
+		require.Equal(t, new(common.Hash), status.LatestValidHash)
+		v1, v2 := bodiesServedByHash(t, srv, valid.Hash(), invalid.Hash())
+		require.Equal(t, []bool{true, false}, v1, "V1")
+		require.Equal(t, []bool{true, false}, v2, "V2")
+
+		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: invalid.Hash()}, nil)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+		require.Equal(t, new(common.Hash), resp.PayloadStatus.LatestValidHash)
+	})
 }
 
 // With the stub, a payload that takes the normal path is ACCEPTED, as beyond the reorg depth.

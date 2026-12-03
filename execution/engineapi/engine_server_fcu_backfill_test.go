@@ -150,29 +150,29 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		reported common.Hash
-		want     *common.Hash
+		executorHead        common.Hash
+		wantLatestValidHash *common.Hash
 	}{
-		"parent":       {reported: testHeadParent, want: &testHeadParent},
-		"older_head":   {reported: common.Hash{0x42}},
+		"parent":       {executorHead: testHeadParent, wantLatestValidHash: &testHeadParent},
+		"older_head":   {executorHead: common.Hash{0x42}},
 		"unknown_head": {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, downloader, _, head := newForkchoiceResultServer(t, execmodule.ForkChoiceResult{
 				Status:          execmodule.ExecutionStatusBadBlock,
-				LatestValidHash: tc.reported,
+				LatestValidHash: tc.executorHead,
 				ValidationError: "invalid state root",
 			})
 
 			status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: head.Hash()})
 			require.NoError(t, err)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.Equal(t, tc.want, status.LatestValidHash)
+			require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
 			require.EqualError(t, status.ValidationError.Error(), "invalid state root")
 
 			bad, lastValid, validationErr := downloader.IsBadHeader(head.Hash())
 			require.True(t, bad)
-			require.Equal(t, tc.want, lastValid)
+			require.Equal(t, tc.wantLatestValidHash, lastValid)
 			require.Equal(t, "invalid state root", validationErr)
 		})
 	}
