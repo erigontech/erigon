@@ -138,6 +138,85 @@ func TestBlobCapacityPrefersExecutableTxn(t *testing.T) {
 	}))
 }
 
+func TestBlobCapacityPendingOverflowKeepsParkedTxn(t *testing.T) {
+	pool := newBlobCapacityTestPool(t, 2)
+	pool.pending.limit = 1
+	first, second, third := common.Address{1}, common.Address{2}, common.Address{3}
+	pending := newTestTxnSlot(0, 0, 1, pool.pendingBaseFee.Load()*2, 100_000)
+	pending.IDHash[0] = 1
+	parked := makeBlobSlot(2, false)
+	parked.GetFeeCap().SetUint64(pool.pendingBaseFee.Load() - 1)
+	var slots TxnSlots
+	slots.Append(pending, first[:], false)
+	slots.Append(&parked, second[:], false)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.Success, txpoolcfg.Success)
+
+	incoming := makeBlobSlot(3, false)
+	slots = TxnSlots{}
+	slots.Append(&incoming, third[:], false)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.PendingPoolOverflow)
+	require.Contains(t, pool.byHash, string(parked.IDHash[:]))
+	require.Equal(t, pending.IDHash, pool.pending.Best().TxnSlot.IDHash)
+}
+
+func TestBlobCapacityEvictsOnlyForPendingBatchWinners(t *testing.T) {
+	pool := newBlobCapacityTestPool(t, 2)
+	pool.pending.limit = 1
+	baseFee := pool.pendingBaseFee.Load()
+	var slots TxnSlots
+	for id, fee := range []uint64{baseFee - 2, baseFee - 1, baseFee, baseFee * 2} {
+		blob := makeSingleBlobSlot(byte(id + 1))
+		blob.GetFeeCap().SetUint64(fee)
+		sender := common.Address{byte(id + 1)}
+		slots.Append(&blob, sender[:], false)
+	}
+	requireBlobAdmission(t, pool, slots, txpoolcfg.BlobPoolOverflow, txpoolcfg.Success, txpoolcfg.PendingPoolOverflow, txpoolcfg.Success)
+	require.Equal(t, slots.Txns[3].IDHash, pool.pending.Best().TxnSlot.IDHash)
+	require.Equal(t, slots.Txns[1].IDHash, pool.baseFee.Best().TxnSlot.IDHash)
+	select {
+	case announced := <-pool.newPendingTxns:
+		require.Equal(t, slots.Txns[3].IDHash[:], []byte(announced.Hashes()))
+	default:
+		t.Fatal("missing pending announcement")
+	}
+}
+
+func TestBlobCapacityContendersShareOnePendingSlot(t *testing.T) {
+	pool := newBlobCapacityTestPool(t, 1)
+	pool.pending.limit = 1
+	baseFee := pool.pendingBaseFee.Load()
+	var slots TxnSlots
+	for id, fee := range []uint64{baseFee - 1, baseFee, 2 * baseFee} {
+		blob := makeSingleBlobSlot(byte(id + 1))
+		blob.GetFeeCap().SetUint64(fee)
+		sender := common.Address{byte(id + 1)}
+		slots.Append(&blob, sender[:], false)
+	}
+	requireBlobAdmission(t, pool, slots, txpoolcfg.BlobPoolOverflow, txpoolcfg.PendingPoolOverflow, txpoolcfg.Success)
+	require.Equal(t, slots.Txns[2].IDHash, pool.pending.Best().TxnSlot.IDHash)
+}
+
+func TestBlobCapacityKeepsParkedTxnWhenPredecessorLosesPendingSlot(t *testing.T) {
+	pool := newBlobCapacityTestPool(t, 2)
+	pool.pending.limit = 1
+	first, second := common.Address{1}, common.Address{2}
+	parked := makeBlobSlot(1, false)
+	parked.GetFeeCap().SetUint64(pool.pendingBaseFee.Load() - 1)
+	var slots TxnSlots
+	slots.Append(&parked, first[:], false)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.Success)
+
+	head := newTestTxnSlot(0, 0, 1, pool.pendingBaseFee.Load(), 100_000)
+	head.IDHash[0] = 2
+	tail := makeBlobSlot(3, false)
+	tail.Nonce, tail.Txn.(*types.BlobTx).Nonce = 1, 1
+	slots = TxnSlots{}
+	slots.Append(head, second[:], false)
+	slots.Append(&tail, second[:], true)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.PendingPoolOverflow, txpoolcfg.BlobNonceGap)
+	require.Contains(t, pool.byHash, string(parked.IDHash[:]))
+}
+
 func TestBlobCapacityUsesNonceChainFees(t *testing.T) {
 	for _, batch := range []string{"same batch", "out of nonce order", "next batch"} {
 		t.Run(batch, func(t *testing.T) {
@@ -193,6 +272,36 @@ func TestBlobCapacitySeesEarlierReplacement(t *testing.T) {
 	requireBlobAdmission(t, pool, slots, txpoolcfg.Success, txpoolcfg.BlobPoolOverflow)
 	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
 	require.Equal(t, 2, pool.pending.Len())
+}
+
+func TestBlobCapacityLaterReplacementProtectsPayingTxns(t *testing.T) {
+	pool := newBlobCapacityTestPool(t, 1)
+	pool.pending.limit = 3
+	first, second, third := common.Address{1}, common.Address{2}, common.Address{3}
+	fee := pool.pendingBaseFee.Load()
+	head := newTestTxnSlot(0, 0, 1, fee/2, 100_000)
+	head.IDHash[0] = 1
+	tail := makeSingleBlobSlot(2)
+	tail.Nonce, tail.Txn.(*types.BlobTx).Nonce = 1, 1
+	tail.GetFeeCap().SetUint64(3 * fee)
+	pending := newTestTxnSlot(0, 0, 1, fee, 100_000)
+	pending.IDHash[0] = 3
+	var slots TxnSlots
+	slots.Append(head, first[:], false)
+	slots.Append(&tail, first[:], false)
+	slots.Append(pending, second[:], false)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success)
+
+	incoming := makeSingleBlobSlot(4)
+	incoming.GetFeeCap().SetUint64(3 * fee)
+	replacement := newTestTxnSlot(0, 0, 2, 2*fee, 100_000)
+	replacement.IDHash[0] = 5
+	slots = TxnSlots{}
+	slots.Append(&incoming, third[:], false)
+	slots.Append(replacement, first[:], false)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.BlobPoolOverflow, txpoolcfg.Success)
+	require.Contains(t, pool.byHash, string(pending.IDHash[:]))
+	require.Contains(t, pool.byHash, string(tail.IDHash[:]))
 }
 
 func TestBlobCapacityRequiresSpaceForTheWholeTxn(t *testing.T) {
@@ -513,6 +622,25 @@ func TestBlobCapacityKeyedFrameRequiresSenderSlot(t *testing.T) {
 			require.Equal(t, tc.want != txpoolcfg.Success, kept)
 		})
 	}
+}
+
+func TestBlobCapacityDelegatedFrameLosesSlotInBatch(t *testing.T) {
+	pool, sender, other, parked := newFrameBlobCapacityTestPool(t, testDelegationCodeHash())
+	parked.GetFeeCap().SetUint64(pool.pendingBaseFee.Load() - 1)
+	var slots TxnSlots
+	slots.Append(parked, other[:], true)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.Success)
+
+	frame := framePoolSlotWithNonce(t, sender, 7, 1, 4000, uint256.Int{1})
+	frame = framePoolSlotWithBlob(t, frame.Txn.(*types.FrameTransaction))
+	ordinary := newTestTxnSlot(0, 0, 1, 999, 21_000)
+	ordinary.IDHash[0] = 2
+	slots = TxnSlots{}
+	slots.Append(frame, sender[:], true)
+	slots.Append(ordinary, sender[:], true)
+	requireBlobAdmission(t, pool, slots, txpoolcfg.DelegatedTxnLimit, txpoolcfg.Success)
+	require.Contains(t, pool.byHash, string(parked.IDHash[:]))
+	require.Empty(t, pool.frameReservations)
 }
 
 func TestBlobCapacityRestoresFramesOnlyIntoFreeSlots(t *testing.T) {

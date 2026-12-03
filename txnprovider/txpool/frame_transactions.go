@@ -141,7 +141,7 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots, view kvcach
 		if reason == txpoolcfg.Success {
 			txn.frameValidation = nil
 			mt := newMetaTxn(txn, isLocal, blockNum)
-			reason, err = p.addLocked(mt, &announcements, cells, view)
+			reason, err = p.addLocked(mt, &announcements, cells, view, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -783,7 +783,7 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 	}
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, cacheView kvcache.CacheView) error {
 		var announcements Announcements
-		if err := p.promote(cacheView, p.pendingBaseFee.Load(), p.pendingBlobFee.Load(), &announcements); err != nil {
+		if err := p.promote(cacheView, p.pendingBaseFee.Load(), p.pendingBlobFee.Load(), &announcements, nil); err != nil {
 			return err
 		}
 		p.notifyPendingTxns(announcements)

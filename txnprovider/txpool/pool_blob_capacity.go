@@ -45,19 +45,30 @@ func newBlobFeeIndex(compareFee func(a, b *metaTxn) int) *btree.BTreeG[*metaTxn]
 
 // Plan the whole eviction before changing the pool. The two indexes give the
 // lowest fee caps along a sender's nonce chain for each fee market.
-func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool) (victims []*metaTxn, reason txpoolcfg.DiscardReason) {
-	count, limit := uint64(len(txn.GetBlobHashes())), p.cfg.TotalBlobPoolLimit
-	var replaced uint64
-	if previous != nil {
-		replaced = uint64(len(previous.TxnSlot.GetBlobHashes()))
-	}
+func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool, batch *blobAdmissions) ([]*metaTxn, txpoolcfg.DiscardReason) {
+	count := uint64(len(txn.GetBlobHashes()))
+	replaced := previous.blobCount()
 	if !local && p.all.blobCount(txn.SenderID)-replaced+count > p.cfg.BlobSlots {
 		return nil, txpoolcfg.BlobSlotsOverflow
 	}
+	used := p.totalBlobsInPool.Load() - replaced
+	var held map[*metaTxn]bool
+	if batch != nil {
+		held = batch.held
+		credit := batch.slots
+		if held[previous] {
+			credit -= replaced
+		}
+		used -= credit
+	}
+	return p.blobVictims(txn, used, held)
+}
+
+func (p *TxPool) blobVictims(txn *TxnSlot, used uint64, excluded map[*metaTxn]bool) (victims []*metaTxn, reason txpoolcfg.DiscardReason) {
+	count, limit := uint64(len(txn.GetBlobHashes())), p.cfg.TotalBlobPoolLimit
 	if count > limit {
 		return nil, txpoolcfg.BlobPoolOverflow
 	}
-	used := p.totalBlobsInPool.Load() - replaced
 	if used <= limit-count {
 		return nil, txpoolcfg.Success
 	}
@@ -68,7 +79,7 @@ func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool) (victims 
 	}
 	need := used - (limit - count)
 	collect := func(mt *metaTxn) bool {
-		if mt.TxnSlot.SenderID == txn.SenderID || slices.Contains(victims, mt) {
+		if excluded[mt] || mt.TxnSlot.SenderID == txn.SenderID || slices.Contains(victims, mt) {
 			return true
 		}
 		// A predecessor may have left the pool since this cap was indexed.
@@ -76,7 +87,7 @@ func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool) (victims 
 			return true
 		}
 		victims = append(victims, mt)
-		need -= min(need, uint64(len(mt.TxnSlot.GetBlobHashes())))
+		need -= min(need, mt.blobCount())
 		return need > 0
 	}
 	p.blobTxnsByFeeCap.Ascend(func(mt *metaTxn) bool {
@@ -91,6 +102,134 @@ func (p *TxPool) blobRoom(txn *TxnSlot, previous *metaTxn, local bool) (victims 
 		return nil, txpoolcfg.BlobPoolOverflow
 	}
 	return victims, txpoolcfg.Success
+}
+
+func (mt *metaTxn) blobCount() uint64 {
+	if mt == nil {
+		return 0
+	}
+	return uint64(len(mt.TxnSlot.GetBlobHashes()))
+}
+
+// Until the batch is ranked, both newcomers and their potential victims can
+// release space. Keep their sidecars and indexes until admission is final.
+type blobAdmissions struct {
+	held       map[*metaTxn]bool
+	slots      uint64
+	contenders []*metaTxn
+}
+
+func (b *blobAdmissions) reserve(mt, previous *metaTxn, victims []*metaTxn) {
+	if len(victims) != 0 && b.held == nil {
+		b.held = make(map[*metaTxn]bool)
+	}
+	if b.held == nil {
+		return
+	}
+	if b.held[previous] {
+		delete(b.held, previous)
+		b.slots -= previous.blobCount()
+	}
+	for _, victim := range victims {
+		b.held[victim] = true
+		b.slots += victim.blobCount()
+	}
+	b.held[mt] = true
+	b.slots += mt.blobCount()
+	b.contenders = append(b.contenders, mt)
+}
+
+func (p *TxPool) discardBlobOverflow(mt *metaTxn) {
+	p.removeFromSubPool(mt, "blob pool overflow")
+	p.discardLocked(mt, txpoolcfg.BlobPoolOverflow)
+	p.accountsToRefresh[p.senders.senderID2Addr[mt.TxnSlot.SenderID]] = struct{}{}
+}
+
+func (p *TxPool) trimPending(b *blobAdmissions) bool {
+	// A contender must fit both limits before its pending slot costs another transaction.
+	checkBlobs := b != nil && len(b.contenders) != 0 && p.totalBlobsInPool.Load() > p.cfg.TotalBlobPoolLimit
+	var overflow []*metaTxn
+	for p.pending.Len() > p.pending.limit {
+		mt := p.pending.PopWorst()
+		if checkBlobs {
+			overflow = append(overflow, mt)
+		} else {
+			p.discardPendingOverflow(mt)
+		}
+	}
+	if len(overflow) != 0 {
+		_, rejected := p.planBlobEvictions(b, overflow)
+		if len(rejected) != 0 {
+			for _, mt := range overflow {
+				p.pending.Add(mt, p.logger)
+			}
+			for _, mt := range rejected {
+				p.discardBlobOverflow(mt)
+			}
+			return false
+		}
+		for _, mt := range overflow {
+			p.discardPendingOverflow(mt)
+		}
+	}
+	return true
+}
+
+func (p *TxPool) discardPendingOverflow(mt *metaTxn) {
+	p.discardLocked(mt, txpoolcfg.PendingPoolOverflow)
+	senderID := mt.TxnSlot.SenderID
+	if !mt.keyedNonce && p.all.blobCount(senderID) != 0 {
+		p.accountsToRefresh[p.senders.senderID2Addr[senderID]] = struct{}{}
+	}
+}
+
+func (p *TxPool) planBlobEvictions(b *blobAdmissions, pendingOverflow []*metaTxn) (victims, rejected []*metaTxn) {
+	used := p.totalBlobsInPool.Load()
+	excluded := b.held
+	clear(excluded)
+	for _, mt := range pendingOverflow {
+		excluded[mt] = true
+		used -= mt.blobCount()
+	}
+	if used <= p.cfg.TotalBlobPoolLimit {
+		return nil, nil
+	}
+	// Charge surviving newcomers in submission order. Later entries cannot
+	// supply eviction credit before their own blobs count toward the limit.
+	active := make([]*metaTxn, 0, len(b.contenders))
+	for _, mt := range b.contenders {
+		if mt.discardReason == txpoolcfg.NotSet && !excluded[mt] {
+			active = append(active, mt)
+			excluded[mt] = true
+			used -= mt.blobCount()
+		}
+	}
+	for _, mt := range active {
+		delete(excluded, mt)
+		toEvict, reason := p.blobVictims(mt.TxnSlot, used, excluded)
+		if reason != txpoolcfg.Success || (len(toEvict) != 0 && mt.currentSubPool != PendingSubPool) {
+			excluded[mt] = true
+			rejected = append(rejected, mt)
+			continue
+		}
+		for _, victim := range toEvict {
+			excluded[victim] = true
+			used -= victim.blobCount()
+		}
+		victims = append(victims, toEvict...)
+		used += mt.blobCount()
+	}
+	return victims, rejected
+}
+
+// A state read can fail partway through admission. Release provisional slots
+// before unlocking even when the pool could not finish promotion.
+func (p *TxPool) cancelBlobAdmissions(b *blobAdmissions) {
+	for i := len(b.contenders) - 1; i >= 0 && p.totalBlobsInPool.Load() > p.cfg.TotalBlobPoolLimit; i-- {
+		if mt := b.contenders[i]; mt.discardReason == txpoolcfg.NotSet {
+			p.discardBlobOverflow(mt)
+		}
+	}
 }
 
 func (mt *metaTxn) chainFeeCaps(prevFee *uint256.Int, prevBlobFee, gasLimit, blobFee uint64) (*uint256.Int, uint64) {
@@ -109,14 +248,14 @@ func (mt *metaTxn) chainFeeCaps(prevFee *uint256.Int, prevBlobFee, gasLimit, blo
 	return fee, blobFeeCap(mt.TxnSlot, prevBlobFee)
 }
 
-func (p *TxPool) indexSenderBlobs(added *metaTxn) {
+func (p *TxPool) indexSenderBlobs(senderID uint64, added *metaTxn) {
 	var feeCap *uint256.Int
 	blobCap, blobFee := uint64(math.MaxUint64), p.pendingBlobFee.Load()
-	remaining := p.all.blobCount(added.TxnSlot.SenderID)
+	remaining := p.all.blobCount(senderID)
 	if remaining == 0 {
 		return
 	}
-	p.all.ascend(added.TxnSlot.SenderID, func(mt *metaTxn) bool {
+	p.all.ascend(senderID, func(mt *metaTxn) bool {
 		feeCap, blobCap = mt.chainFeeCaps(feeCap, blobCap, mt.TxnSlot.GetGas(), blobFee)
 		if mt.TxnSlot.HasBlobs() {
 			if mt == added {

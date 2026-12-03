@@ -324,7 +324,7 @@ func TestRejectedUnwindKeepsPooledTransaction(t *testing.T) {
 			var unwind TxnSlots
 			unwind.Append(rejected, sender[:], false)
 			err = pool.withLockedState(ctx, &unwind, func(_ kv.TemporalTx, view kvcache.CacheView) error {
-				_, addErr := pool.addTxnsOnNewBlock(1, view, &remoteproto.StateChangeBatch{}, unwind, nil)
+				_, addErr := pool.addTxnsOnNewBlock(1, view, &remoteproto.StateChangeBatch{}, unwind, nil, &blobAdmissions{})
 				return addErr
 			})
 			require.NoError(t, err)
