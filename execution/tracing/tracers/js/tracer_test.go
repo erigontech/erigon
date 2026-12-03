@@ -546,6 +546,14 @@ func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
 		"result":      `{result: function() { throw ` + trap + ` }, fault: function() {}}`,
 		"step":        `{step: function() { throw ` + trap + ` }, result: function() {}, fault: function() {}}`,
 		"marshal":     `{result: function() { return {toJSON: function() { throw ` + trap + ` }} }, fault: function() {}}`,
+		"interrupt while printing": `{result: function() {
+			var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw ` + trap + ` }})
+			throw {toString: function() { return toHex(a) }}
+		}, fault: function() {}}`,
+		"converter": `{setup: function() {
+			var f = function() { throw ` + trap + ` }
+			Math.floor = f; Math.ceil = f; String.prototype.split = f
+		}, result: function() {}, fault: function() {}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -560,6 +568,14 @@ func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
 			require.NotPanics(t, func() { _ = errors.Is(err, io.EOF) })
 		})
 	}
+}
+
+func TestMarshalErrorDescribesStackOverflow(t *testing.T) {
+	t.Parallel()
+	tracer, err := newJsTracer(`{result: function() { return {toJSON: function() { throw {toString: function() { return String(this) }} }} }, fault: function() {}}`, new(tracers.Context), nil)
+	require.NoError(t, err)
+	_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+	require.ErrorContains(t, err, "maximum call stack size")
 }
 
 func TestTracerInterfaceErrors(t *testing.T) {
