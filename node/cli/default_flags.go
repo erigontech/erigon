@@ -160,6 +160,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.DbSizeLimitFlag,
 	&utils.DbWriteMapFlag,
 	&utils.TorrentPortFlag,
+	&utils.TorrentTrackerPortFlag,
 	&utils.TorrentMaxPeersFlag,
 	&utils.TorrentConnsPerFileFlag,
 	&utils.TorrentDownloadSlotsFlag, // Deprecated (v3.0) - kept for backward compatibility, no effect

@@ -48,3 +48,18 @@ func DiscoveredTrackers(nodes []*enode.Node) []string {
 	}
 	return urls
 }
+
+// publishDiscoveredTrackers hands the trackers found in these records to
+// addTo, and returns how many it found.
+//
+// Unlike peers, trackers go on completed torrents too: a peer is a dial
+// target, and re-dialling one that has everything is wasted, but a tracker is
+// how someone else finds what we have finished.
+func publishDiscoveredTrackers(nodes []*enode.Node, addTo func(announce [][]string)) int {
+	urls := DiscoveredTrackers(nodes)
+	if len(urls) == 0 {
+		return 0
+	}
+	addTo([][]string{urls})
+	return len(urls)
+}

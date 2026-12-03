@@ -87,3 +87,28 @@ func TestDiscoveredTrackers_Deduplicates(t *testing.T) {
 	}
 	assert.Len(t, DiscoveredTrackers(nodes), 1)
 }
+
+// A tracker learned from a record is only useful once the torrents actually
+// announce to it.
+func TestPublishDiscoveredTrackers_AnnouncesToWhatItFound(t *testing.T) {
+	nodes := []*enode.Node{
+		trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(42070)),
+		trackerNode(t, net.IPv4(203, 0, 113, 8)),
+	}
+	var got [][][]string
+	n := publishDiscoveredTrackers(nodes, func(announce [][]string) { got = append(got, announce) })
+
+	assert.Equal(t, 1, n)
+	require.Len(t, got, 1)
+	assert.Equal(t, [][]string{{"udp://203.0.113.7:42070/announce"}}, got[0])
+}
+
+// Nothing found means nothing to say, not an announce to an empty list.
+func TestPublishDiscoveredTrackers_SilentWhenNoneAdvertise(t *testing.T) {
+	nodes := []*enode.Node{trackerNode(t, net.IPv4(203, 0, 113, 8))}
+	called := false
+	n := publishDiscoveredTrackers(nodes, func([][]string) { called = true })
+
+	assert.Zero(t, n)
+	assert.False(t, called)
+}

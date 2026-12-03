@@ -111,6 +111,7 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/ops"
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/views"
+	"github.com/erigontech/erigon/node/components/tracker"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/ethstats"
@@ -192,6 +193,10 @@ type Ethereum struct {
 	// snapshotIdentity is this node's own SCID log. Nil when the node has
 	// no key to bind.
 	snapshotIdentity *snapshotauth.NodeIdentity
+
+	// snapshotTracker serves a BitTorrent tracker for the swarm. Nil unless
+	// the operator gave it a port.
+	snapshotTracker *tracker.Service
 
 	stagedSync         *stagedsync.Sync
 	pipelineStagedSync *stagedsync.Sync
@@ -1187,6 +1192,18 @@ func New(
 		backend.components.Storage.EmitForkBootstrap()
 	}
 
+	// A tracker answers "who has this info-hash" in one round trip, where a
+	// DHT lookup is an iterative crawl. Peers find it from the "tr" entry
+	// below, so running one needs no configuration on their side.
+	if port := backend.config.TorrentTrackerPort; port > 0 {
+		trackerService, err := tracker.Start(ctx, fmt.Sprintf(":%d", port))
+		if err != nil {
+			return nil, err
+		}
+		backend.snapshotTracker = trackerService
+		logger.Info("[tracker] serving", "port", trackerService.Port())
+	}
+
 	// Wire chain.toml ENR updater and P2P discovery after sentry servers are created.
 	// Only applies in local downloader mode; remote-downloader mode has nil Downloader.
 	// Gated behind --snap.p2p-manifest so default syncs stay on the pre-v2 path and
@@ -1207,6 +1224,14 @@ func New(
 					p2p.LocalNode().Set(ct)
 					if validPort {
 						p2p.LocalNode().Set(enr.BT(torrentPort))
+					}
+					// Resolved at update time and skipped at 0 for the same
+					// reason as "bt": a tracker that has stopped answering
+					// must not stay advertised.
+					if backend.snapshotTracker != nil {
+						if port := backend.snapshotTracker.Port(); port > 0 && port <= 65535 {
+							p2p.LocalNode().Set(enr.Tracker(port))
+						}
 					}
 					// The locator: which identity this peer claims. A
 					// consumer pinning that identity can say no without
@@ -2677,6 +2702,9 @@ func (s *Ethereum) Stop() error {
 		}
 	}
 
+	if s.snapshotTracker != nil {
+		_ = s.snapshotTracker.Close()
+	}
 	// Drain Caplin first so its in-flight goroutines release the CL DB
 	// before sentry teardown closes the underlying handles.
 	if s.caplinService != nil {

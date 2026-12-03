@@ -909,6 +909,11 @@ var (
 		Value: 42069,
 		Usage: "Port to listen and serve BitTorrent protocol",
 	}
+	TorrentTrackerPortFlag = cli.IntFlag{
+		Name:  "torrent.tracker.port",
+		Value: 0,
+		Usage: "UDP port to serve a BitTorrent tracker on, advertised to peers; 0 serves none",
+	}
 	TorrentMaxPeersFlag = cli.IntFlag{
 		Name:  "torrent.maxpeers",
 		Value: 100,
@@ -2304,6 +2309,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 				webseedsList = append(webseedsList, known...)
 			}
 		}
+		cfg.TorrentTrackerPort = ctx.Int(TorrentTrackerPortFlag.Name)
 		cfg.Downloader, err = downloadercfg.New(
 			nodeCtx,
 			cfg.Dirs,

@@ -329,6 +329,10 @@ type Config struct {
 	Downloader   *downloadercfg.Cfg
 	CaplinConfig clparams.CaplinConfig
 
+	// TorrentTrackerPort is the UDP port this node serves a BitTorrent
+	// tracker on, advertised in the "tr" ENR entry. Zero serves none.
+	TorrentTrackerPort int
+
 	Dirs datadir.Dirs
 
 	// Address to connect to external snapshot downloader

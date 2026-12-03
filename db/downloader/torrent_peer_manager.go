@@ -175,6 +175,12 @@ func (m *TorrentPeerManager) sync() {
 			t.AddPeers(pis)
 		}
 	}
+
+	publishDiscoveredTrackers(ns.AllNodes(), func(announce [][]string) {
+		for _, t := range m.client.Torrents() {
+			t.AddTrackers(announce)
+		}
+	})
 }
 
 // Peers returns the dial candidates of every tracked torrent peer.
