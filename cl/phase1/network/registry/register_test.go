@@ -146,20 +146,21 @@ func TestStallGateRequiresBothHeadsToBeKnown(t *testing.T) {
 		f := newStallGateFixture(t, 32, 32)
 		f.requireReady(t, true)
 		f.headAvailable = false
-		f.HeadVal[0] ^= 1
 		f.requireReady(t, false)
-		f.HeadVal = f.published.root
-		f.headAvailable = true
+		f.HeadVal = common.Hash{}
+		f.requireReady(t, false)
+		f.HeadVal, f.headAvailable = f.published.root, true
 		f.requireReady(t, true)
 	})
 	t.Run("publication unknown", func(t *testing.T) {
 		f := newStallGateFixture(t, 193, 193)
+		published := f.published
 		f.requireReady(t, true)
 		f.published.known = false
-		f.published.root[0] ^= 1
 		f.requireReady(t, false)
-		f.published.root = f.HeadVal
-		f.published.known = true
+		f.published = publishedGossipHead{}
+		f.requireReady(t, false)
+		f.published = published
 		f.requireReady(t, true)
 	})
 }
