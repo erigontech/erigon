@@ -172,13 +172,13 @@ type (
 		- State events -
 	*/
 
-	// AccountAccessHook reports an intended precompile account access before its
-	// gas charge, including attempts where that charge fails. Handlers must not
-	// read or warm the account in execution state.
+	// AccountAccessHook reports an account access by a precompile or SETCODEFROM
+	// before its gas charge. The charge can fail, so handlers must leave the
+	// account unread and its warmth unchanged in execution state.
 	AccountAccessHook = func(addr accounts.Address)
 
-	// AccountReadHook is called before a precompile reads an account, after the
-	// account access gas charge succeeds.
+	// AccountReadHook runs before a precompile or SETCODEFROM reads the account,
+	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
 	// BalanceChangeHook is called when the balance of an account changes.
