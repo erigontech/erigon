@@ -1666,6 +1666,29 @@ func TestCheckCaplinStateChecksRootTablesBeyondTheirOverlap(t *testing.T) {
 	}
 }
 
+func TestCheckCaplinStateReportsRootFileOnceAcrossBeaconSegments(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	const limit = snaptype.CaplinMergeLimit
+	blocks, blockRoots, stateRoots := caplinRootCoverageWords(t, &cfg, 2*limit, []uint64{0, limit + 1})
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, blocks.at)
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, limit, 2*limit, blocks.at)
+
+	blockRoots[2][0] ^= 0xff
+	blockRoots[limit][0] ^= 0xff
+	stateRoots[limit+1][0] ^= 0xff
+	blockFile := writeRootSeg(t, dirs, kv.BlockRoot, 0, 2*limit, blockRoots)
+	writeRootSeg(t, dirs, kv.StateRoot, 0, 2*limit, stateRoots)
+	stateSnapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.StateRoot}, true)
+	beaconSnapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+	logger, logs := caplinTestLogger()
+	err := CheckCaplinStateWithBlocks(t.Context(), stateSnapshots, beaconSnapshots, &cfg, nil, nil, false, logger)
+
+	require.ErrorContains(t, err, "slot 2: expected block root")
+	require.Equal(t, 1, strings.Count(logs.String(), filepath.Base(blockFile.Path)+" slot "), logs.String())
+	require.Contains(t, logs.String(), "slot 10001: expected state root")
+}
+
 func TestCheckCaplinStateCarriesLatePredecessorAcrossMissedSegment(t *testing.T) {
 	const size = snaptype.CaplinMergeLimit
 	cfg := caplinBlocksIntegrityConfig()

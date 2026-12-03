@@ -344,14 +344,15 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 	if failFast && waitErr != nil {
 		return report(waitErr)
 	}
-	reportedRootFiles := make(map[*snapshotsync.DirtySegment]struct{})
+	reportedRootFiles := make(map[string]struct{})
 	for i := range results {
 		if !failFast {
 			for _, rootFailure := range results[i].rootFailures {
-				if _, reported := reportedRootFiles[rootFailure.source]; reported {
+				file := rootFailure.source.FileName()
+				if _, reported := reportedRootFiles[file]; reported {
 					continue
 				}
-				reportedRootFiles[rootFailure.source] = struct{}{}
+				reportedRootFiles[file] = struct{}{}
 				if reportErr := report(rootFailure.err); reportErr != nil {
 					return reportErr
 				}
@@ -381,13 +382,12 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 	pendingLeading := make([]*caplinStateRootSegmentResult, 0)
 	var checkedFrom, checkedTo uint64
 	var missedStateRoots uint64
-	reportedLeadingFiles := make(map[string]struct{})
 	reportLeading := func(result *caplinStateRootSegmentResult, expected common.Hash) error {
 		for _, run := range result.leadingMissedRuns {
 			if _, failed := result.failedRootFiles[run.file]; failed {
 				continue
 			}
-			if _, reported := reportedLeadingFiles[run.file]; reported {
+			if _, reported := reportedRootFiles[run.file]; reported {
 				continue
 			}
 			if run.root == expected {
@@ -397,7 +397,7 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 			if run.to-run.from > 1 {
 				slot = fmt.Sprintf("%d-%d", run.from, run.to-1)
 			}
-			reportedLeadingFiles[run.file] = struct{}{}
+			reportedRootFiles[run.file] = struct{}{}
 			if err := report(fmt.Errorf("CaplinState: %s slot %s: expected block root %s, got %s", run.file, slot, expected.Hex(), run.root.Hex())); err != nil {
 				return err
 			}
@@ -414,8 +414,8 @@ func checkCaplinStateRootsAgainstBlocks(ctx context.Context, stateView *snapshot
 					continue
 				}
 				if havePrevious && previous.to == run.from && previous.root != run.root {
-					if _, reported := reportedLeadingFiles[run.file]; !reported {
-						reportedLeadingFiles[run.file] = struct{}{}
+					if _, reported := reportedRootFiles[run.file]; !reported {
+						reportedRootFiles[run.file] = struct{}{}
 						if err := report(fmt.Errorf("CaplinState: %s slot %d: consecutive missed slots have different block roots", run.file, run.from)); err != nil {
 							return err
 						}
