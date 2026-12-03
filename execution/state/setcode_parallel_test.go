@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -361,6 +362,27 @@ func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, code, got.Bytes)
 	require.Equal(t, hash, got.Hash)
+}
+
+func TestAdoptedCodeWriteOwnsReaderBytes(t *testing.T) {
+	source := accounts.InternAddress([20]byte{1})
+	adopter := accounts.InternAddress([20]byte{2})
+	want := accounts.NewCode([]byte{0x60, 0x2a, 0x00})
+	reader := &codeReader{addr: source, account: &accounts.Account{CodeHash: want.Hash}, code: bytes.Clone(want.Bytes)}
+	ibs := New(reader)
+	defer ibs.Close()
+	ibs.SetTxContext(1, 0)
+
+	code, err := ibs.ResolveCode(source, false)
+	require.NoError(t, err)
+	require.NoError(t, ibs.AdoptCode(adopter, code))
+	writes, err := ibs.FinalizedWrites(nil)
+	require.NoError(t, err)
+
+	clear(reader.code) // The reader can reuse these bytes once its transaction closes.
+	write, ok := writes.GetCode(adopter)
+	require.True(t, ok)
+	require.Equal(t, want, write.Val)
 }
 
 func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {

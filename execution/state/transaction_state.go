@@ -1455,8 +1455,10 @@ func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason 
 	return ibs.setCode(addr, canonical, reason)
 }
 
-// AdoptCode reuses the source's hash and immutable bytecode.
+// AdoptCode keeps the source's hash and copies its bytecode because the write
+// can outlive the database transaction that supplied the bytes.
 func (ibs *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
+	code.Bytes = bytes.Clone(code.Bytes)
 	return ibs.setCode(addr, code, tracing.CodeChangeAdoption)
 }
 
