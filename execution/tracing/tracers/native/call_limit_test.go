@@ -18,6 +18,7 @@ package native
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -43,7 +44,7 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 				if driver == "output" {
 					input, output = nil, big
 				}
-				res, err := traceCalls(t, name, "{}", vm.CALL, accounts.ZeroAddress, maxCallTraceBytes/len(big)+2, input, output, nil)
+				res, err := traceCalls(t, name, "{}", nil, slices.Repeat([]tracedCall{{vm.CALL, accounts.ZeroAddress, input, output}}, maxCallTraceBytes/len(big)+2))
 				require.ErrorIs(t, err, errCallTraceLimit)
 				require.Nil(t, res)
 			})
@@ -55,7 +56,7 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 func TestCallTracerCountsRootOutput(t *testing.T) {
 	for _, tc := range []struct{ name, cfg string }{{"callTracer", "{}"}, {"callTracer", `{"onlyTopCall":true}`}, {"flatCallTracer", "{}"}} {
 		t.Run(tc.name+tc.cfg, func(t *testing.T) {
-			_, err := traceCalls(t, tc.name, tc.cfg, vm.CALL, accounts.ZeroAddress, 0, nil, nil, make([]byte, maxCallTraceBytes+1))
+			_, err := traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes+1), nil)
 			require.ErrorIs(t, err, errCallTraceLimit)
 		})
 	}
@@ -66,34 +67,41 @@ func TestCallTracerCountsRootOutput(t *testing.T) {
 func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
 	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
 	data := make([]byte, 1<<20)
-	calls := maxCallTraceBytes/len(data) + 2
 	for _, typ := range []vm.OpCode{vm.CALL, vm.STATICCALL} {
-		res, err := traceCalls(t, "flatCallTracer", "{}", typ, identity, calls, data, data, nil)
+		calls := append(slices.Repeat([]tracedCall{{typ, identity, data, data}}, maxCallTraceBytes/len(data)+2),
+			tracedCall{vm.CALL, accounts.ZeroAddress, nil, []byte{1}})
+		res, err := traceCalls(t, "flatCallTracer", "{}", nil, calls)
 		require.NoError(t, err)
 		var frames []flatCallFrame
 		require.NoError(t, json.Unmarshal(res, &frames))
-		require.Len(t, frames, 1)
-		_, err = traceCalls(t, "flatCallTracer", `{"includePrecompiles":true}`, typ, identity, calls, data, data, nil)
+		require.Len(t, frames, 2) // the root and the call after the omitted ones
+		_, err = traceCalls(t, "flatCallTracer", `{"includePrecompiles":true}`, nil, calls)
 		require.ErrorIs(t, err, errCallTraceLimit)
 	}
-	res, err := traceCalls(t, "flatCallTracer", "{}", vm.DELEGATECALL, identity, 1, nil, nil, nil)
+	res, err := traceCalls(t, "flatCallTracer", "{}", nil, []tracedCall{{vm.DELEGATECALL, identity, nil, nil}})
 	require.NoError(t, err)
 	var frames []flatCallFrame
 	require.NoError(t, json.Unmarshal(res, &frames))
 	require.Len(t, frames, 2)
 }
 
-// traceCalls runs the tracer over a transaction whose root makes n calls of type typ to to, each with input and output,
-// and returns with rootOutput, then returns the result.
-func traceCalls(t *testing.T, name, cfg string, typ vm.OpCode, to accounts.Address, n int, input, output, rootOutput []byte) (json.RawMessage, error) {
+// tracedCall is one call the root of a traced transaction makes.
+type tracedCall struct {
+	typ           vm.OpCode
+	to            accounts.Address
+	input, output []byte
+}
+
+// traceCalls runs the tracer over a transaction whose root makes calls and returns rootOutput, and returns the result.
+func traceCalls(t *testing.T, name, cfg string, rootOutput []byte, calls []tracedCall) (json.RawMessage, error) {
 	tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage(cfg))
 	require.NoError(t, err)
 	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
 		types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
 	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	for range n {
-		tracer.EmitEnter(1, byte(typ), accounts.ZeroAddress, to, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
-		tracer.EmitExit(1, output, mdgas.MdGasUsage{}, nil, false)
+	for _, c := range calls {
+		tracer.EmitEnter(1, byte(c.typ), accounts.ZeroAddress, c.to, false, c.input, mdgas.MdGas{}, uint256.Int{}, nil)
+		tracer.EmitExit(1, c.output, mdgas.MdGasUsage{}, nil, false)
 	}
 	tracer.EmitExit(0, rootOutput, mdgas.MdGasUsage{}, nil, false)
 	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
