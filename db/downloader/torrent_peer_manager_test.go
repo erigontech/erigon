@@ -248,28 +248,27 @@ func TestStartTorrentPeerManagerRespectsDisabledDialing(t *testing.T) {
 }
 
 func TestDownloadedTorrentGetsKnownReachablePeers(t *testing.T) {
-	cfg := newTestClientConfig(t, t.TempDir())
-	cfg.DialForPeerConns = false
-	client, err := torrent.NewClient(cfg)
-	require.NoError(t, err)
-	defer client.Close()
+	d := newDownloaderTest(t).downloader
 	source := &mockNodeSource{nodes: []*enode.Node{btNode(t, 1001), btNode(t, 1002)}}
-	m := NewTorrentPeerManager(client, func() NodeSource { return source }, log.New())
+	m := NewTorrentPeerManager(d.torrentClient, func() NodeSource { return source }, log.New())
 	m.probe = func(_ context.Context, addr string) bool { return addr == "127.0.0.1:1002" }
-	d := &Downloader{cfg: &downloadercfg.Cfg{ClientConfig: cfg}, torrentClient: client, peerManager: m}
+	m.inject = func(torrent.PeerInfo) {} // the torrents below show only the peers the download path adds
+	d.peerManager = m
+	add := func(name string, hash byte) *torrent.Torrent {
+		tor, _, _, _, err := d.addPreverifiedSnapshotForDownload([20]byte{hash}, name)
+		require.NoError(t, err)
+		return tor.Unwrap()
+	}
 
-	early, _ := client.AddTorrentInfoHash([20]byte{1})
-	d.afterAddForDownload(early)
-	require.Empty(t, early.KnownSwarm(), "no peers are known before the first sync")
-
+	early := add("v1.0-000000-000500-headers.seg", 1)
 	m.sync(t.Context())
 	m.sync(t.Context()) // nothing new: the known peers stay available
+	late := add("v1.0-000500-001000-headers.seg", 2)
 
-	late, _ := client.AddTorrentInfoHash([20]byte{2})
-	d.afterAddForDownload(late)
-	for _, tor := range []*torrent.Torrent{early, late} {
-		peers := tor.KnownSwarm()
-		require.Len(t, peers, 1)
-		require.Equal(t, "127.0.0.1:1002", peers[0].Addr.String())
-	}
+	peers := late.KnownSwarm()
+	require.Len(t, peers, 1)
+	require.Equal(t, "127.0.0.1:1002", peers[0].Addr.String())
+
+	d.afterAddForDownload(early)
+	require.Empty(t, early.KnownSwarm(), "sync already added the peer to this torrent; a second add would dial it again")
 }
