@@ -77,7 +77,14 @@ func signingBytes(d *Delegation) ([]byte, error) {
 	if err := d.validate(); err != nil {
 		return nil, err
 	}
-	return bodyBytes(DelegationTag, d)
+	spec := *d
+	if spec.Policy == nil {
+		spec.Policy = []any{}
+	}
+	if spec.Nonce == nil {
+		spec.Nonce = []byte{}
+	}
+	return bodyBytes(DelegationTag, &spec)
 }
 
 func bodyBytes(tag string, payload any) ([]byte, error) {

@@ -19,6 +19,7 @@ package ucan
 import (
 	"testing"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,4 +116,21 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+// pol and nonce are required by the spec as an array and as bytes, so a
+// delegation that sets neither must still carry them as such, not as null.
+func TestEnvelope_WritesAnEmptyPolicyAndNonceAsTheSpecTypes(t *testing.T) {
+	d := sampleDelegation()
+	d.Policy = nil
+	d.Nonce = nil
+	raw, err := Encode(d, []byte("sig"))
+	require.NoError(t, err)
+
+	payload, _, _, err := splitEnvelope(raw, DelegationTag)
+	require.NoError(t, err)
+	var fields map[string]cbor.RawMessage
+	require.NoError(t, cbor.Unmarshal(payload, &fields))
+	require.Equal(t, cbor.RawMessage{0x80}, fields["pol"], "empty array")
+	require.Equal(t, cbor.RawMessage{0x40}, fields["nonce"], "empty byte string")
 }
