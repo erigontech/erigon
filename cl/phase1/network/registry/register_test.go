@@ -39,12 +39,24 @@ import (
 
 type publishedGossipHead struct {
 	root  common.Hash
-	slot  uint64
 	known bool
 }
 
-func (h *publishedGossipHead) read() (common.Hash, uint64, bool) {
-	return h.root, h.slot, h.known
+// read mirrors the manager: the head published before the probe must be the one
+// the probe returned and the one still published after it.
+func (h *publishedGossipHead) read(selectedRoot func() (common.Hash, bool)) bool {
+	if !h.known {
+		return false
+	}
+	published := h.root
+	root, ok := selectedRoot()
+	return ok && published == root && h.root == published
+}
+
+// readAnyHead stands in for a manager that publishes any selected head.
+func readAnyHead(selectedRoot func() (common.Hash, bool)) bool {
+	_, ok := selectedRoot()
+	return ok
 }
 
 type stallGateFixture struct {
@@ -65,7 +77,7 @@ func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixtu
 	root := common.Hash{0: 0x5e, 15: byte(headSlot), 31: 0xa9}
 	f := &stallGateFixture{
 		ForkChoiceStorageMock: forkchoice_mock.NewForkChoiceStorageMock(t),
-		published:             publishedGossipHead{root: root, slot: headSlot, known: true},
+		published:             publishedGossipHead{root: root, known: true},
 		currentSlot:           highest + 9,
 		observedAt:            highest + 9,
 		headAvailable:         true,
@@ -111,7 +123,6 @@ func TestStallGateOpensForPublishedForkChoiceHeadBelowHighestSeen(t *testing.T) 
 		t.Run(fmt.Sprint(tc.highest), func(t *testing.T) {
 			f := newStallGateFixture(t, tc.highest, tc.head)
 			published := f.published
-			f.published.slot--
 			f.published.root[31] ^= 1
 			f.requireReady(t, false)
 			f.published = published
@@ -135,7 +146,7 @@ func TestStallGateWaitsForNewForkChoiceHeadToBePublished(t *testing.T) {
 			f.HeadVal[tc.rootByte] ^= 1
 			f.HeadSlotVal = tc.next
 			f.requireReady(t, false)
-			f.published.root, f.published.slot = f.HeadVal, tc.next
+			f.published.root = f.HeadVal
 			f.requireReady(t, true)
 		})
 	}
@@ -301,7 +312,7 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 			forkChoice.HighestSeenVal, forkChoice.HeadSlotVal = 71, 68
 			forkChoice.HeadVal = common.Hash{6: 0x51, 31: 0xce}
 			forkChoice.StallObservedVal = true
-			published := publishedGossipHead{root: forkChoice.HeadVal, slot: forkChoice.HeadSlotVal, known: true}
+			published := publishedGossipHead{root: forkChoice.HeadVal, known: true}
 			gm, m := newGossipManagerWithOneService(t, topic, forkChoice, published.read, 83)
 			m.attestation.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.AttestationForGossip), nil).AnyTimes()
 			m.attestation.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
@@ -317,6 +328,24 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
 		})
 	}
+}
+
+// The stage resolves and publishes in separate steps: a head that was selected
+// when probed can be published after the selection has moved on, so the gate
+// only opens when one publication generation stays published across the probe.
+func TestStallGateRejectsHeadPublishedAfterTheProbe(t *testing.T) {
+	const slot = 320
+	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
+	f := newStallGateFixture(t, slot+1, slot)
+	f.published.root = rootA
+	f.HeadVal = rootB
+	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+		f.HeadVal = rootC
+		f.published.root = rootB
+		return forkchoice.ForkChoiceNode{Root: rootB}, true
+	}
+	ready := f.condition("", nil, clparams.GloasVersion)
+	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,B), (A,C), (B,C)", ready)
 }
 
 func TestStallGateRejectsHeadsThatNeverMatched(t *testing.T) {

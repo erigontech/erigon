@@ -187,6 +187,9 @@ func registerBidTopic(ctrl *gomock.Controller, gm *gossip.GossipManager, fc fork
 	payloads.EXPECT().Names().Return(nil)
 	payloadAttestations.EXPECT().Names().Return(nil)
 	preferences.EXPECT().Names().Return(nil)
-	registry.RegisterGossipServices(gm, fc, func() (common.Hash, uint64, bool) { return common.Hash{}, 0, true }, clock, cfg, func() uint64 { return 0 }, blocks, attesterSlashings, blobs, columns,
+	registry.RegisterGossipServices(gm, fc, func(selectedRoot func() (common.Hash, bool)) bool {
+		_, ok := selectedRoot()
+		return ok
+	}, clock, cfg, func() uint64 { return 0 }, blocks, attesterSlashings, blobs, columns,
 		syncMessages, contributions, aggregates, attestations, exits, changes, proposerSlashings, payloads, payloadAttestations, preferences, bids)
 }
