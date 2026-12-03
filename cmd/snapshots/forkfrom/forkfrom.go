@@ -130,8 +130,7 @@ var CLValidatorSeedFlag = cli.StringFlag{
 var ValidParentTrustRootsFlag = cli.StringFlag{
 	Name: "valid-parent-trust-roots",
 	Usage: "Comma-separated list of parent-chain trust roots the fork is willing to accept the pre-cut state from. " +
-		`Each entry is "<kind>:<pubkey-hex>" where kind is "did" / "enr" / "bootnode" and pubkey is the 33-byte ` +
-		"compressed secp256k1 pubkey hex-encoded (66 chars). Captured into the derived chain.Config's " +
+		`Each entry is a root identity, did:scid:vh:1:<scid>, or "dev" for the shared development root. Captured into the derived chain.Config's ` +
 		"ValidParentTrustRoots field (operator-facing audit record) and into the fork's V2 [parent] section. " +
 		"The fork's authority UCAN separately embeds the SPECIFIC trust root used at fork-from time as a " +
 		"forked-from capability (cryptographic enforcement). Optional; empty omits the field — fork-followers " +
@@ -367,9 +366,9 @@ func action(cmdCtx context.Context, ctx *cli.Command) error {
 }
 
 // parseValidParentTrustRoots parses the --valid-parent-trust-roots
-// flag value: a comma-separated list in the same spellings
-// --snapshot.trust-roots takes. Each is recorded as the identity it
-// names, so a parent rotating its keys leaves the fork's record intact.
+// flag value: a comma-separated list of root identities, as
+// --snapshot.trust-roots takes them, so a parent rotating its keys leaves
+// the fork's record intact.
 //
 // Empty input is a programming error in the caller (the caller
 // short-circuits when the flag is empty); this function returns an
