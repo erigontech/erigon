@@ -404,7 +404,7 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 	for _, hasBAL := range []bool{false, true} {
 		pe, be := newPoolUnit(t, 3)
-		be.versionMap.HasBAL = hasBAL
+		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
 		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
@@ -443,15 +443,15 @@ func TestNamedRerunWaitsForAFeeRecipientCellToSettle(t *testing.T) {
 	writer := state.Version{TxIndex: 1}
 	balance := *uint256.NewInt(7)
 
-	be.versionMap.WriteBalance(feeRecipient, writer, balance, false)
+	be.blockState.WriteBalance(feeRecipient, writer, balance, false)
 	writes := &state.WriteSet{}
 	writes.SetBalance(feeRecipient, &state.VersionedWrite[uint256.Int]{
 		WriteHeader: state.WriteHeader{Address: feeRecipient, Path: state.BalancePath, Version: writer},
 		Val:         balance,
 	})
-	be.versionMap.MarkWritesValidated(writes, func(addr accounts.Address) bool { return addr == feeRecipient })
+	be.blockState.MarkWritesValidated(writes, func(addr accounts.Address) bool { return addr == feeRecipient })
 	be.signalValidated(1)
-	_, read, _ := be.versionMap.ReadBalance(feeRecipient, 3)
+	_, read, _ := be.blockState.ReadBalance(feeRecipient, 3)
 	require.Equal(t, state.MVReadResultDependency, read.Status())
 	require.Equal(t, 1, read.DepIdx())
 	require.False(t, pt.rerunAfter(read.DepIdx()), "validation did not settle the fee recipient cell, so the reader must wait")

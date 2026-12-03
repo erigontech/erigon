@@ -1339,6 +1339,16 @@ func TestReleasePooledHandsTheStateToNewPooled(t *testing.T) {
 	require.Same(t, ibs, NewPooled(NewNoopReader()), "the released state must come back")
 }
 
+func TestNewPooledHitStartsLikeMiss(t *testing.T) {
+	withSlotPool(t)
+	miss := NewPooled(NewNoopReader())
+	missNoConflictDetection := miss.noConflictDetection
+	ReleasePooled(miss)
+	hit := NewPooled(NewNoopReader())
+	require.Same(t, miss, hit)
+	require.Equal(t, missNoConflictDetection, hit.noConflictDetection)
+}
+
 func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	p := withSlotPool(t)
 	ibs := NewPooled(NewNoopReader())
@@ -1586,7 +1596,7 @@ func (w *finalStateWriter) CreateContract(accounts.Address) error { return nil }
 
 func TestSetVersionMapRejectsNil(t *testing.T) {
 	ibs := New(NewNoopReader())
-	require.Panics(t, func() { ibs.SetVersionMap(nil) }, "a nil version map is an invariant violation")
+	require.Panics(t, func() { ibs.setVersionMap(nil) }, "a nil version map is an invariant violation")
 }
 
 // Close hands back everything a call collected, origin cells included, so the
