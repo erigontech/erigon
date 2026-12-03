@@ -191,7 +191,7 @@ func registerWithAttestationService(
 	executionPayloadBidService.EXPECT().Names().Return(nil)
 
 	RegisterGossipServices(
-		gm, forkchoice_mock.NewForkChoiceStorageMock(t), func() (common.Hash, uint64, bool) { return common.Hash{}, 0, true }, clock, beaconConfig, activeValidators, blockService,
+		gm, forkchoice_mock.NewForkChoiceStorageMock(t), readAnyHead, clock, beaconConfig, activeValidators, blockService,
 		attesterSlashingService, blobService, dataColumnSidecarService, syncCommitteeMessagesService,
 		syncContributionService, aggregateAndProofService, attestationService, voluntaryExitService,
 		blsToExecutionChangeService, proposerSlashingService, executionPayloadService,
