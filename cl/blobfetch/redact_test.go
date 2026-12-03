@@ -18,6 +18,8 @@ package blobfetch
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -87,7 +89,7 @@ func TestGetBeaconDataNamesTLSAndSchemeFailures(t *testing.T) {
 	tlsSrv := httptest.NewTLSServer(handler)
 	t.Cleanup(tlsSrv.Close)
 	_, err := getBeaconData(t.Context(), tlsSrv.URL+"/?apikey="+secret, "blobs", 1)
-	require.EqualError(t, err, "TLS certificate verification failed")
+	require.EqualError(t, err, "TLS certificate signed by unknown authority")
 
 	plainSrv := httptest.NewServer(handler)
 	t.Cleanup(plainSrv.Close)
@@ -122,6 +124,13 @@ func TestRedactURLErrorGivesFixedTextPerCategory(t *testing.T) {
 		{"dns not found", notFound, "DNS lookup failed: no such host", nil},
 		{"dial over dns", &net.OpError{Op: "dial", Net: "tcp", Err: notFound}, "DNS lookup failed: no such host", nil},
 		{"dns over dial", &net.DNSError{Err: "server misbehaving " + secret, Name: "beacon.example", UnwrapErr: refused}, "DNS lookup failed", nil},
+		{"cert unknown authority", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, "TLS certificate signed by unknown authority", nil},
+		{"cert expired", &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired, Detail: secret}}, "TLS certificate expired or not yet valid", nil},
+		{"cert invalid", &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.IncompatibleUsage, Detail: secret}}, "TLS certificate invalid", nil},
+		{"cert host", &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: &x509.Certificate{DNSNames: []string{"beacon.example"}}, Host: secret + ".example"}}, "TLS certificate not valid for the host", nil},
+		{"cert other", &tls.CertificateVerificationError{Err: fmt.Errorf("x509: %s", secret)}, "TLS certificate verification failed", nil},
+		{"tls alert", &net.OpError{Op: "remote error", Err: tls.AlertError(40)}, "remote error: tls: handshake failure", tls.AlertError(40)},
+		{"remote error text", &net.OpError{Op: "remote error", Err: errors.New("tls: " + secret)}, "remote error: HTTP request failed", nil},
 		{"canceled", context.Canceled, context.Canceled.Error(), context.Canceled},
 		{"deadline", context.DeadlineExceeded, context.DeadlineExceeded.Error(), context.DeadlineExceeded},
 	}

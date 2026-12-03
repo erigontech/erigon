@@ -22,6 +22,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -447,8 +448,8 @@ func redactCause(err error) error {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return io.ErrUnexpectedEOF
 	}
-	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return errors.New("TLS certificate verification failed")
+	if certErr, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return certificateFailure(certErr.Err)
 	}
 	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
 		if dnsErr.IsNotFound {
@@ -464,10 +465,41 @@ func redactCause(err error) error {
 		}
 		if errno, ok := errors.AsType[syscall.Errno](opErr.Err); ok {
 			redacted.Err = errno
+		} else if alert, ok := tlsAlert(opErr.Err); ok {
+			redacted.Err = alert
 		}
 		return redacted
 	}
 	return failed
+}
+
+func certificateFailure(err error) error {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return errors.New("TLS certificate signed by unknown authority")
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return errors.New("TLS certificate not valid for the host")
+	}
+	if invalid, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		if invalid.Reason == x509.Expired {
+			return errors.New("TLS certificate expired or not yet valid")
+		}
+		return errors.New("TLS certificate invalid")
+	}
+	return errors.New("TLS certificate verification failed")
+}
+
+func tlsAlert(err error) (tls.AlertError, bool) {
+	if err == nil {
+		return 0, false
+	}
+	text := err.Error()
+	for a := range 256 {
+		if alert := tls.AlertError(a); alert.Error() == text {
+			return alert, true
+		}
+	}
+	return 0, false
 }
 
 func RedactBody(r io.Reader) io.Reader { return redactedReader{r} }
