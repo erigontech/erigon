@@ -722,3 +722,29 @@ func syncAddPeer(srv *Server, node *enode.Node) bool {
 		}
 	}
 }
+
+func TestServerStartFailureReleasesListeners(t *testing.T) {
+	for _, v5 := range []bool{false, true} {
+		incomplete := []*enode.Node{newNode(randomID(), "")}
+		srv := &Server{Config: Config{
+			PrivateKey:       newkey(),
+			MaxPeers:         1,
+			MaxPendingPeers:  1,
+			NoDial:           true,
+			DiscoveryV4:      !v5,
+			DiscoveryV5:      v5,
+			BootstrapNodes:   incomplete,
+			BootstrapNodesV5: incomplete,
+			ListenAddr:       "127.0.0.1:0",
+			TmpDir:           t.TempDir(),
+		}}
+		require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
+		require.Error(t, srv.quitCtx.Err())
+
+		_, err := srv.listener.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.localnode.Node().UDP()})
+		require.NoError(t, err, "the discovery socket is still open")
+		conn.Close()
+	}
+}
