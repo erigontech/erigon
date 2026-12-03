@@ -35,7 +35,8 @@ var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 2, Patch: 0}
 
 // HasLegacyDomainVals reports whether domain values have keys from before schema 7.2, when their tables were DupSort.
 func HasLegacyDomainVals(db RoDB) bool {
-	return db.AllTables()[TblAccountVals].Flags&DupSort != 0
+	t := db.AllTables()
+	return (t[TblAccountVals].Flags|t[TblStorageVals].Flags|t[TblCommitmentVals].Flags|t[TblReceiptVals].Flags)&DupSort != 0
 }
 
 const ChangeSets3 = "ChangeSets3"

@@ -502,3 +502,15 @@ func TestFailedDomainValsUpgradeKeepsOldRows(t *testing.T) {
 		return err
 	}))
 }
+
+func TestStampVersionRefusesAnyLegacyDomainTable(t *testing.T) {
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
+	opts.WithTableCfg(func(c kv.TableCfg) kv.TableCfg {
+		c = mdbxtest.LegacyDomainVals(c)
+		delete(c, kv.TblAccountVals)
+		return c
+	}).MustOpen().Close()
+	db := opts.MustOpen() // creates the missing table with the new flags
+	defer db.Close()
+	require.ErrorContains(t, NewMigrator(dbcfg.ChainDB).StampVersion(db, ""), "older DB schema")
+}
