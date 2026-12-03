@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -523,6 +524,56 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 			require.Equal(t, signedTx.GetBlobGas(), receipt.BlobGasUsed)
 			if signedTx.Type() == types.BlobTxType {
 				require.NotZero(t, receipt.BlobGasUsed)
+			}
+		})
+	}
+}
+
+func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
+	config := chain.TestChainBerlinConfig
+	engine := ethash.NewFaker()
+	sender := accounts.InternAddress(common.HexToAddress("0xaa"))
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.HexToAddress("0xbb"), GasLimit: 30_000_000}
+	coinbase := accounts.InternAddress(header.Coinbase)
+	blockContext := protocol.NewEVMBlockContext(header, nil, engine, coinbase, config)
+	value := *uint256.NewInt(1)
+	tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &header.Coinbase, Value: value, GasLimit: 21_000}}
+	tx.SetSender(sender)
+
+	for _, withHooks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hooks=%t", withHooks), func(t *testing.T) {
+			ibs := state.New(state.NewNoopReader())
+			defer ibs.Close()
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
+			task := &TxTask{Header: header, Config: config, Txs: types.Transactions{tx}, EvmBlockContext: blockContext}
+			var traced bool
+			if withHooks {
+				task.Hooks = &tracing.Hooks{
+					OnEnterV2: func(_ int, typ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, amount uint256.Int, _ []byte) {
+						require.Equal(t, byte(vm.CALL), typ)
+						require.Equal(t, sender, from)
+						require.Equal(t, coinbase, to)
+						require.Equal(t, value, amount)
+						traced = true
+					},
+				}
+			}
+			require.NoError(t, task.Reset(evm, ibs, calltracer.NewCallTracer(task.TracingHooks())))
+			recipient := accounts.NewAccount()
+			recipient.Nonce = 1
+			state.SeedOrigin(ibs.VersionMap(), coinbase, &recipient)
+
+			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
+			require.NoError(t, result.Err)
+			require.False(t, result.ExecutionResult.Failed())
+			require.Equal(t, withHooks, traced)
+			if withHooks {
+				require.Empty(t, result.DeferredCredits)
+				write, ok := result.TxOut.GetBalance(coinbase)
+				require.True(t, ok)
+				require.Equal(t, value, write.Val)
+			} else {
+				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.DeferredCredits)
 			}
 		})
 	}

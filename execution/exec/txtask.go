@@ -525,7 +525,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if !calcFees && !rules.IsAmsterdam && !t.NoDeferredCredits.Load() {
+			if !calcFees && !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits.Load() {
 				ibs.EnableDeferredCredits(message.From(), result.Coinbase)
 			}
 
