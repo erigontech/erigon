@@ -64,9 +64,10 @@ func (p *provenance) check(ctx context.Context, s *settlement, sg *signer) error
 	ctx, cancel := context.WithTimeout(ctx, provenanceWait)
 	defer cancel()
 	var (
+		// last is the last whole read's failure. Only a read passes s.
 		last error
-		// unsettled is the head whose root is known to be another: only a
-		// new one is worth reading.
+		// unsettled is, once last is set, a head whose root is known to be
+		// another: only a new one is worth reading.
 		unsettled common.Hash
 	)
 	for {
@@ -78,16 +79,17 @@ func (p *provenance) check(ctx context.Context, s *settlement, sg *signer) error
 			}
 			at, old = head.Hash, time.Since(time.Unix(int64(head.Time), 0)) > staleHead
 		}
-		if at != unsettled {
+		if last == nil || at != unsettled {
 			behind, err := p.read(ctx, s, sg, at)
 			switch {
 			case err == nil:
 				return nil
 			case !behind:
 				return cut(ctx, last, err)
-			case errors.Is(err, errUnsettled) && old:
-				return refuse(codes.Unavailable, "L1 head is over %v old: %w", staleHead, err)
 			case errors.Is(err, errUnsettled):
+				if old {
+					return refuse(codes.Unavailable, "L1 head is over %v old: %w", staleHead, err)
+				}
 				unsettled = at
 			}
 			last = err
@@ -111,7 +113,7 @@ func cut(ctx context.Context, last, err error) error {
 func (p *provenance) read(ctx context.Context, s *settlement, sg *signer, at common.Hash) (behind bool, err error) {
 	record, err := l1.ReadRecord(ctx, p.l1, p.registry, s.profile.rollupID, at)
 	if err != nil {
-		return p.unread(at, err)
+		return unread(err)
 	}
 	if record.RollupContract == (common.Address{}) {
 		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w: rollup %d", at, l1.ErrNoManager, s.profile.rollupID)
@@ -126,7 +128,7 @@ func (p *provenance) read(ctx context.Context, s *settlement, sg *signer, at com
 	key, err := l1.ReadKey(ctx, p.l1, record.RollupContract, ps, at)
 	switch {
 	case err != nil:
-		return p.unread(at, err)
+		return unread(err)
 	case key.VKey == (common.Hash{}):
 		return false, refuse(codes.FailedPrecondition, "proof system %x is not registered on the manager", ps)
 	case key.VKey != s.profile.vkey:
@@ -137,17 +139,16 @@ func (p *provenance) read(ctx context.Context, s *settlement, sg *signer, at com
 	return false, nil
 }
 
-// unread classifies a failed read at L1 block at.
-func (p *provenance) unread(at common.Hash, err error) (behind bool, _ error) {
+// unread classifies a failed L1 read, whose error names the block.
+func unread(err error) (behind bool, _ error) {
+	code := codes.Unavailable
 	switch {
 	case errors.Is(err, l1.ErrNotCanonical):
 		// Replaced, or imported but not yet the head. A replaced target is
 		// ABORTED (control-RPC SPEC, Parent authorization by profile).
-		return true, refuse(codes.Aborted, "L1 block %x: %w", at, err)
-	case errors.Is(err, l1.ErrNotFound):
-		return true, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
+		code = codes.Aborted
 	case errors.Is(err, l1.ErrNotRollups), errors.Is(err, l1.ErrNotManager), errors.Is(err, l1.ErrReverted):
-		return false, refuse(codes.FailedPrecondition, "L1 block %x: %w", at, err)
+		code = codes.FailedPrecondition
 	}
-	return false, refuse(codes.Unavailable, "L1 block %x: %w", at, err)
+	return errors.Is(err, l1.ErrNotFound), refuse(code, "%w", err)
 }

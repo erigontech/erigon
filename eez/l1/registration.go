@@ -57,7 +57,7 @@ const registrationReads = 16
 func ReadRecord(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, blockHash common.Hash) (*protocol.RollupConfig, error) {
 	out, err := sr.CallAt(ctx, Call{To: registry, Data: protocol.EncodeRollups(rollupID)}, blockHash)
 	if err != nil {
-		return nil, fmt.Errorf("rollups(%d) at L1 block %x: %w", rollupID, blockHash, err)
+		return nil, fmt.Errorf("rollups(%d): %w", rollupID, err)
 	}
 	record, err := protocol.DecodeRollupsReturn(out)
 	if err != nil {
@@ -95,7 +95,7 @@ func readManager[T any](ctx context.Context, sr StateReader, to common.Address, 
 		return v, fmt.Errorf("%s of %x: %w", what, to, err)
 	}
 	if v, err = decode(out); err != nil {
-		return v, fmt.Errorf("%w: %s of %x: %w", ErrNotManager, what, to, err)
+		return v, fmt.Errorf("%w: %s of %x at L1 block %x: %w", ErrNotManager, what, to, blockHash, err)
 	}
 	return v, nil
 }

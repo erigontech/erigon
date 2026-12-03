@@ -40,6 +40,13 @@ func TestProvenance(t *testing.T) {
 	sg := devnetSigner(t)
 	attester := sg.address
 	other := common.Hash{0xee}
+	reorgedOut := func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+		c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
+		require.NoError(t, err)
+		require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+		require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x13}, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
+		return c
+	}
 	for name, c := range map[string]struct {
 		window string
 		// l1 returns the L1 the attester reads; later changes it, after a
@@ -98,23 +105,11 @@ func TestProvenance(t *testing.T) {
 		},
 		"live, on an L1 parent reorged out": {
 			window: live, code: codes.Aborted, want: "canonical", waited: provenanceWait,
-			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
-				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
-				require.NoError(t, err)
-				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
-				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x13}, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
-				return c
-			},
+			l1: reorgedOut,
 		},
 		"live, its L1 parent the head again while the attester waits": {
 			window: live, waited: time.Second,
-			l1: func(t *testing.T, w *window, pre common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
-				c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number - 1, Hash: common.Hash{0x10}}})
-				require.NoError(t, err)
-				require.NoError(t, c.Append(&recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
-				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x13}, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
-				return c
-			},
+			l1: reorgedOut,
 			later: func(t *testing.T, w *window, c *recording.MemoryChain, pre common.Hash, keys map[common.Address]l1.Key) {
 				require.NoError(t, c.Reorg(l1Number-1, &recording.Block{Header: l1.Header{Number: l1Number, Hash: w.oracle.L1ParentHash, ParentHash: common.Hash{0x10}}, Calls: w.settledAt(pre, keys)}))
 			},
@@ -186,7 +181,7 @@ func TestProvenance(t *testing.T) {
 				start := time.Now()
 				err := p.check(t.Context(), s, sg)
 				require.GreaterOrEqual(t, time.Since(start), c.waited)
-				require.LessOrEqual(t, time.Since(start), provenanceWait)
+				require.LessOrEqual(t, time.Since(start), c.waited+provenancePoll)
 				if c.code == codes.OK {
 					require.NoError(t, err)
 					return
@@ -222,6 +217,40 @@ type counting struct {
 func (c *counting) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byte, error) {
 	c.calls++
 	return c.MemoryChain.CallAt(ctx, call, at)
+}
+
+// hanging is an L1 whose second head never comes.
+type hanging struct {
+	*recording.MemoryChain
+	heads int
+}
+
+func (h *hanging) Head(ctx context.Context) (*l1.Header, error) {
+	if h.heads++; h.heads > 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.MemoryChain.Head(ctx)
+}
+
+// TestProvenanceFailsClosed: no batch passes without a read of L1, whatever
+// head it answers, and a read the wait's end cut does not hide the last whole
+// one.
+func TestProvenanceFailsClosed(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-anchor-402")
+	r := newRequest(t, w)
+	s, _, err := r.settle()
+	require.NoError(t, err)
+	registry := common.HexToAddress("0x01")
+	synctest.Test(t, func(t *testing.T) {
+		zero, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Time: l1Time}, Calls: w.settledAt(common.Hash{0xee}, nil)})
+		require.NoError(t, err)
+		p := &provenance{registry: registry, l1: zero}
+		require.ErrorIs(t, p.check(t.Context(), s, nil), errUnsettled, "a head whose hash is zero")
+
+		p = &provenance{registry: registry, l1: &hanging{MemoryChain: w.l1(t, common.Hash{0xee}, nil)}}
+		require.ErrorIs(t, p.check(t.Context(), s, nil), errUnsettled, "a head cut by the wait's end")
+	})
 }
 
 // TestProvenanceHead: a timeless batch is checked after the head that
