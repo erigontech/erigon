@@ -684,6 +684,10 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 		indices = append(indices, committee...)
 	}
 
+	if len(indices) == 0 && len(b.GetActiveValidatorsIndices(epoch)) == 0 {
+		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
+	}
+
 	// compute_balance_weighted_selection with shuffle_indices=false
 	ptcIndices, err := shuffling.ComputeBalanceWeightedSelection(
 		b.BeaconState,
