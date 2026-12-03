@@ -150,3 +150,17 @@ var (
 		BaseFee:     uint256.NewInt(7),
 	}
 )
+
+func TestIsBuiltinTransactionEncodingWrappedLegacyList(t *testing.T) {
+	legacy, err := rlp.EncodeToBytes(new(LegacyTx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := rlp.EncodeToBytes(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := IsBuiltinTransactionEncoding(stored); got {
+		t.Fatalf("IsBuiltinTransactionEncoding(%x) = %t, want false for a legacy list inside an RLP string", stored, got)
+	}
+}

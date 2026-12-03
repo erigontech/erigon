@@ -178,6 +178,22 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
+// IsBuiltinTransactionEncoding reports whether the stored transaction's binary encoding uses keccak as its hash.
+func IsBuiltinTransactionEncoding(stored []byte) bool {
+	binary := stored
+	if TypedTransactionMarshalledAsRlpString(stored) {
+		var err error
+		if binary, _, err = rlp.SplitString(stored); err != nil {
+			return false
+		}
+		return len(binary) > 0 && binary[0] != LegacyTxType && builtinTxType(binary[0])
+	}
+	if len(binary) == 0 {
+		return false
+	}
+	return binary[0] >= 0xc0 || binary[0] != LegacyTxType && builtinTxType(binary[0])
+}
+
 // TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
 // the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
 // the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;
@@ -255,6 +271,14 @@ func (e *TxnEncodings) Add(stored []byte) error {
 	return nil
 }
 
+// Hashes returns the hashes of all encodings added so far, in add order.
+func (e *TxnEncodings) Hashes() [][32]byte {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	return e.hashes
+}
+
 // hashBatch hashes the encodings added since the last batch and empties buf.
 func (e *TxnEncodings) hashBatch() {
 	n := len(e.hashes)
@@ -266,11 +290,9 @@ func (e *TxnEncodings) hashBatch() {
 
 // CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
-	if len(e.msgs) > 0 {
-		e.hashBatch()
-	}
-	for i, txn := range txs[:len(e.hashes)] {
-		txn.setCachedHash((*common.Hash)(&e.hashes[i]))
+	hashes := e.Hashes()
+	for i, txn := range txs[:len(hashes)] {
+		txn.setCachedHash((*common.Hash)(&hashes[i]))
 	}
 }
 
