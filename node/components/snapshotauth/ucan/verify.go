@@ -19,25 +19,23 @@ package ucan
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"time"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 // Seal signs a delegation and renders the envelope.
 func Seal(ctx context.Context, d *Delegation, signer scid.Signer) ([]byte, error) {
-	digest, err := signingDigest(d)
+	body, err := signingBytes(d)
 	if err != nil {
 		return nil, err
 	}
-	sig, err := signer.Sign(ctx, digest)
+	sig, err := signBody(ctx, signer, body)
 	if err != nil {
 		return nil, fmt.Errorf("ucan: sign: %w", err)
 	}
-	return Encode(d, sig)
+	return encodeEnvelope(body, sig)
 }
 
 // Verify checks an envelope against a set of authority keys and the moment the
@@ -66,17 +64,12 @@ func Verify(raw []byte, authorities [][]byte, at time.Time) (*Delegation, error)
 	if err := d.validAt(at); err != nil {
 		return nil, err
 	}
-	// Check against the keys the caller named rather than recovering the
-	// signer: a signer holding its key elsewhere returns a plain signature
-	// with no recovery id.
-	if len(sig) < 64 {
-		return nil, fmt.Errorf("ucan: signature is %d bytes", len(sig))
+	ok, err := signedByOneOf(canonical, sig, authorities)
+	if err != nil {
+		return nil, err
 	}
-	digest := sha256.Sum256(canonical)
-	for _, k := range authorities {
-		if crypto.VerifySignature(k, digest[:], sig[:64]) {
-			return d, nil
-		}
+	if ok {
+		return d, nil
 	}
 	return nil, fmt.Errorf("ucan: %s signed by a key its authorities do not name", d.Issuer)
 }
@@ -89,13 +82,4 @@ func (d *Delegation) validAt(t time.Time) error {
 		return fmt.Errorf("ucan: expired at %s", time.Unix(*d.Expires, 0).UTC().Format(time.RFC3339))
 	}
 	return nil
-}
-
-func signingDigest(d *Delegation) ([]byte, error) {
-	canonical, err := signingBytes(d)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(canonical)
-	return sum[:], nil
 }

@@ -19,7 +19,6 @@ package ucan
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"strings"
 
@@ -27,7 +26,6 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
@@ -73,8 +71,7 @@ func SealRevocation(ctx context.Context, r *Revocation, signer scid.Signer) ([]b
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256(body)
-	sig, err := signer.Sign(ctx, digest[:])
+	sig, err := signBody(ctx, signer, body)
 	if err != nil {
 		return nil, fmt.Errorf("ucan: sign revocation: %w", err)
 	}
@@ -109,14 +106,12 @@ func VerifyRevocation(raw []byte, authorities [][]byte) (*Revocation, error) {
 	if !bytes.Equal(canonical, body) {
 		return nil, fmt.Errorf("ucan revocation: envelope is not canonical")
 	}
-	if len(sig) < 64 {
-		return nil, fmt.Errorf("ucan revocation: signature is %d bytes", len(sig))
+	ok, err := signedByOneOf(canonical, sig, authorities)
+	if err != nil {
+		return nil, fmt.Errorf("ucan revocation: %w", err)
 	}
-	digest := sha256.Sum256(canonical)
-	for _, k := range authorities {
-		if crypto.VerifySignature(k, digest[:], sig[:64]) {
-			return &r, nil
-		}
+	if ok {
+		return &r, nil
 	}
 	return nil, fmt.Errorf("ucan revocation: %s signed by a key its authorities do not name", r.Issuer)
 }

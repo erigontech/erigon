@@ -16,12 +16,42 @@
 
 package ucan
 
-// varsigHeader describes how the envelope was signed, so a verifier does not
-// have to guess the algorithm from the signature's length: secp256k1 over
-// sha-256, DAG-CBOR payload.
-//
-// These bytes are not yet checked against the varsig table, so nothing may
-// sign with them until they are. It is one constant rather than a value
-// spread through the encoder precisely so that check is a one-line change —
-// the envelope's shape does not depend on it.
-var varsigHeader = []byte{0x34, 0xe7, 0x01, 0x12, 0x71}
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
+)
+
+// varsigHeader is varsig v1: ECDSA on secp256k1 over SHA2-256, DAG-CBOR
+// payload. Under it a signature is r || s in low-S form, with no recovery byte.
+var varsigHeader = []byte{0x34, 0x01, 0xec, 0x01, 0xe7, 0x01, 0x12, 0x71}
+
+const signatureLen = 64
+
+func signBody(ctx context.Context, signer scid.Signer, body []byte) ([]byte, error) {
+	digest := sha256.Sum256(body)
+	sig, err := signer.Sign(ctx, digest[:])
+	if err != nil {
+		return nil, err
+	}
+	if len(sig) < signatureLen {
+		return nil, fmt.Errorf("ucan: signer returned %d bytes", len(sig))
+	}
+	return sig[:signatureLen], nil
+}
+
+func signedByOneOf(body, sig []byte, authorities [][]byte) (bool, error) {
+	if len(sig) != signatureLen {
+		return false, fmt.Errorf("ucan: signature is %d bytes, want %d", len(sig), signatureLen)
+	}
+	digest := sha256.Sum256(body)
+	for _, k := range authorities {
+		if crypto.VerifySignature(k, digest[:], sig) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
