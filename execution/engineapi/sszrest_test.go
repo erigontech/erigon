@@ -1532,12 +1532,11 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 				stub.getHeaderFunc = getHeaderReturning(parentHash, parent)
 				stub.currentHeaderFunc = func(context.Context) (*types.Header, error) { return parent, nil }
 			}
-			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-			if tc.cachedAncestor != nil {
-				downloader.ReportBadHeader(parentHash, tc.cachedAncestor, "invalid parent")
-			}
-			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+			srv := newBlobValidationTestServer(t, cfg, stub)
 			srv.test = true
+			if tc.cachedAncestor != nil {
+				srv.blockDownloader.ReportBadHeader(parentHash, tc.cachedAncestor, "invalid parent")
+			}
 			rec := httptest.NewRecorder()
 			srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", fork, body))
 			require.Equal(t, http.StatusOK, rec.Code)

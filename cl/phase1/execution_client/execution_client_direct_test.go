@@ -327,9 +327,7 @@ func gloasPayloadWithBlobTx(t *testing.T, blobHashes ...common.Hash) *cltypes.Et
 	payload := gloas(&clparams.MainnetBeaconConfig, []byte{0xc0})
 	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
 	payload.BlobGasUsed = misc.GetBlobGasUsed(len(blobHashes))
-	bal, err := DecodeAndValidateBlockAccessList(payload)
-	require.NoError(t, err)
-	payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), bal)
+	payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), nil)
 	require.NoError(t, err)
 	return payload
 }
@@ -398,10 +396,9 @@ func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 			payload := gloasPayloadWithBlobTx(t, hashes...)
 			payload.ParentHash = tc.parent.Hash()
 			payload.BlobGasUsed = 0
-			bal, err := DecodeAndValidateBlockAccessList(payload)
+			blockHash, err := payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), nil)
 			require.NoError(t, err)
-			payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), bal)
-			require.NoError(t, err)
+			payload.BlockHash = blockHash
 
 			status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
 			require.Empty(t, module.inserted)

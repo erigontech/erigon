@@ -156,6 +156,11 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
 }
 
+func newBlobValidationTestServer(t *testing.T, cfg *chain.Config, module execmodule.ExecutionModule) *EngineServer {
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+	return NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, nil, 0, 0)
+}
+
 func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
 	// A 32 KiB hash list makes a full copy visible above normal allocation noise.
 	const hashCount = 1024
@@ -195,8 +200,7 @@ func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
 			require.NoError(t, err)
 		},
 	}
-	downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
-	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, nil, 0, 0)
+	srv := newBlobValidationTestServer(t, cfg, module)
 	// Pool misses add allocations to individual requests. A second hash list
 	// would add its full size even to the smallest sample.
 	minRequestBytes := func(expectedHashes []common.Hash) uint64 {
@@ -500,12 +504,11 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 					return !tc.badParent && hash == header.ParentHash, nil
 				},
 			}
-			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-			if tc.badParent {
-				downloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
-			}
-			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+			srv := newBlobValidationTestServer(t, cfg, stub)
 			srv.test = true
+			if tc.badParent {
+				srv.blockDownloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
+			}
 
 			status, err := srv.NewPayloadV3(t.Context(), payload, tc.expectedHashes, header.ParentBeaconBlockRoot)
 			require.NoError(t, err)
@@ -533,16 +536,14 @@ func TestNewPayloadBlobGasMismatchWithFailedParentLookup(t *testing.T) {
 		require.Equal(t, header.ParentHash, hash)
 		return false, lookupErr
 	}}
-	cfg := prePragueChainConfig()
-	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-	srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+	srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
 
 	status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
 	require.ErrorIs(t, err, lookupErr)
 	require.Nil(t, status)
 
 	require.True(t, srv.isKnownBadBlock(payload.BlockHash))
-	downloader.ReportBadHeader(payload.BlockHash, new(common.Hash), "invalid blob gas")
+	srv.blockDownloader.ReportBadHeader(payload.BlockHash, new(common.Hash), "invalid blob gas")
 	status, err = srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
