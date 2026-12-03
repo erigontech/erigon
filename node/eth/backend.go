@@ -1316,6 +1316,11 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		if openErr != nil {
 			return nil, nil, nil, nil, openErr
 		}
+		if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+			agg.Close()
+			allSnapshots.Close()
+			return nil, nil, nil, nil, err
+		}
 		agg.SetSnapshotBuildSema(blockSnapBuildSema)
 		agg.SetProduceMod(snConfig.Snapshot.ProduceE3)
 		temporalDb, err = temporal.New(db, agg, allSnapshots)
