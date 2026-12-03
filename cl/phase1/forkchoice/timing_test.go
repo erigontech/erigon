@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -456,6 +457,8 @@ func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
 
 	// The epoch-start promotion waits for checkpointStatesMu while the ticker holds f.mu.
 	f.checkpointStatesMu.Lock()
+	unlockCheckpointStates := sync.OnceFunc(f.checkpointStatesMu.Unlock)
+	defer unlockCheckpointStates()
 	ticked := make(chan struct{})
 	go func() {
 		f.OnTick(tickMs)
@@ -477,9 +480,13 @@ func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
 		defer close(readerDone)
 		holdReadLockAfterTheTick(f)
 	}()
-	defer func() { <-readerDone }()
+	// A failed assertion must release the tick before it waits for the reader.
+	defer func() {
+		unlockCheckpointStates()
+		<-readerDone
+	}()
 	requireGoroutineBlockedIn(t, "holdReadLockAfterTheTick", "sync.runtime_SemacquireRWMutexR")
-	f.checkpointStatesMu.Unlock()
+	unlockCheckpointStates()
 
 	select {
 	case <-ticked:
@@ -510,6 +517,65 @@ func TestGetHeadRunsTheDeferredSlotStartFirst(t *testing.T) {
 	require.NotEqual(t, stale, head.Root)
 	require.Zero(t, f.ProposerBoostRoot())
 	require.False(t, d.hasPending())
+}
+
+// Head selection runs a slot start that a tick deferred after GetHead checked for one, so it does not cache a head
+// computed with the boost of the previous slot while the worker waits for f.mu. A try call leaves it to the worker.
+func TestHeadSelectionRunsASlotStartDeferredAfterTheCacheCheck(t *testing.T) {
+	deferNextSlotStart := func(f *ForkChoiceStore, slot uint64) *deferredSlotStarts {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.headHash = common.Hash{}
+		f.timeMs.Store(slotStartTimeMs(f, slot) + 2)
+		d := &f.deferredSlotStarts
+		d.pending, d.from, d.through, d.running = true, slot, slot, true
+		return d
+	}
+	preGloas := func(t *testing.T) (*ForkChoiceStore, uint64) {
+		f, block := importParent(t, nil)
+		_, _, err := f.GetHeadNode()
+		require.NoError(t, err)
+		return f, block.Block.Slot
+	}
+	gloas := func(t *testing.T) (*ForkChoiceStore, uint64) {
+		fixture := tests.GetGloasFixture("attestation", false, 0)
+		f := newBlockTestStore(t, fixture.PreState)
+		for _, block := range fixture.Blocks {
+			f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 100)
+			require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+		}
+		_, _, err := f.GetHeadNode()
+		require.NoError(t, err)
+		return f, fixture.Blocks[len(fixture.Blocks)-1].Block.Slot + 1
+	}
+	for _, tc := range []struct {
+		name    string
+		store   func(*testing.T) (*ForkChoiceStore, uint64)
+		getHead func(f *ForkChoiceStore, try bool) error
+	}{
+		{name: "pre-Gloas", store: preGloas, getHead: func(f *ForkChoiceStore, try bool) error {
+			_, _, err := f.getHead(nil, try)
+			return err
+		}},
+		{name: "Gloas", store: gloas, getHead: func(f *ForkChoiceStore, try bool) error {
+			_, _, err := f.getHeadGloas(try)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, slot := tc.store(t)
+			require.NotZero(t, f.ProposerBoostRoot())
+			d := deferNextSlotStart(f, slot)
+
+			require.ErrorIs(t, tc.getHead(f, true), errHeadWouldWait)
+			require.True(t, d.hasPending())
+			require.NotZero(t, f.ProposerBoostRoot())
+
+			require.NoError(t, tc.getHead(f, false))
+			require.False(t, d.hasPending())
+			require.Zero(t, f.ProposerBoostRoot())
+		})
+	}
 }
 
 // A tick that crosses several slots runs all their slot-start work before it sends the queued events, so a stalled

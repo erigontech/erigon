@@ -49,6 +49,23 @@ func (f *ForkChoiceStore) lockStore(try bool) bool {
 	return true
 }
 
+// lockStoreForHead takes f.mu for head selection and runs the deferred slot starts first, because the head and the
+// proposer boost belong to the last slot whose start has run. A try call leaves them to the worker and reports false,
+// because an epoch-start promotion can wait for checkpointStatesMu.
+func (f *ForkChoiceStore) lockStoreForHead(try bool) bool {
+	if !f.lockStore(try) {
+		return false
+	}
+	if f.deferredSlotStarts.hasPending() {
+		if try {
+			f.mu.Unlock()
+			return false
+		}
+		f.runDeferredSlotStartsLocked(false)
+	}
+	return true
+}
+
 func (f *ForkChoiceStore) rlockStore(try bool) bool {
 	if try {
 		return f.mu.TryRLock()
@@ -155,8 +172,7 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 	if !f.rlockStore(try) {
 		return ForkChoiceNode{}, 0, errHeadWouldWait
 	}
-	// The cached head and the proposer boost belong to the last slot whose start has run. A try call leaves the slot
-	// start to the worker, because an epoch-start promotion can wait for checkpointStatesMu.
+	// The cached head is read under the read lock, so the deferred slot starts run here as in lockStoreForHead.
 	if f.deferredSlotStarts.hasPending() {
 		f.mu.RUnlock()
 		if try {
@@ -239,7 +255,7 @@ func (f *ForkChoiceStore) getHeadGloas(try bool) (ForkChoiceNode, uint64, error)
 		}
 
 		head, headSlot, ok, err := func() (ForkChoiceNode, uint64, bool, error) {
-			if !f.lockStore(try) {
+			if !f.lockStoreForHead(try) {
 				return ForkChoiceNode{}, 0, false, errHeadWouldWait
 			}
 			defer f.mu.Unlock()
@@ -516,7 +532,7 @@ func (f *ForkChoiceStore) getHeadOnce(viewAuxiliaryState auxiliaryStateView, jus
 	} else if _, cached := f.checkpointStates.Load(justifiedCheckpoint); !cached {
 		_, _ = f.getCheckpointState(justifiedCheckpoint)
 	}
-	if !f.lockStore(try) {
+	if !f.lockStoreForHead(try) {
 		return ForkChoiceNode{}, 0, false, errHeadWouldWait
 	}
 	currentSlot := f.Slot()
