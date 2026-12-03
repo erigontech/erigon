@@ -57,7 +57,6 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
 	dbstate "github.com/erigontech/erigon/db/state"
@@ -68,6 +67,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
@@ -2005,7 +2005,7 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 	}
 }
 
-func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
+func setCommitmentV3(ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
 	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
 		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
 		envV3, envSet, _, err := commitmentV3Env()
@@ -2018,9 +2018,9 @@ func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dir
 		statecfg.SetCommitmentV3(on)
 		return
 	}
-	v3, found, err := SetCommitmentV3FromDatadir(nodeCtx, dirs, logger, nil)
+	v3, found, _, err := SetCommitmentV3FromFiles(dirs)
 	if err != nil {
-		Fatalf("reading the commitment state of the datadir: %v", err)
+		Fatalf("reading the commitment files of the datadir: %v", err)
 	}
 	if found {
 		logger.Info("[commitment] the datadir selects the commitment trie", "v3", v3)
@@ -2053,25 +2053,6 @@ func commitmentV3Env() (v3, set bool, name string, err error) {
 	default:
 		return false, true, name, fmt.Errorf("%s=%q is invalid; accepted values are true or false", name, value)
 	}
-}
-
-func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger, db kv.RoDB) (v3, found bool, err error) {
-	v3, set, _, err := commitmentV3Env()
-	if err != nil {
-		return false, false, err
-	}
-	if set {
-		statecfg.SetCommitmentV3(v3)
-		return v3, false, nil
-	}
-	v3, found, err = dbstate.CommitmentV3OfDatadir(ctx, dirs, logger, db)
-	if err != nil {
-		return false, false, err
-	}
-	if found {
-		statecfg.SetCommitmentV3(v3)
-	}
-	return v3, found, nil
 }
 
 func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found bool, envName string, err error) {
@@ -2214,7 +2195,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
 
 	warnParallelCommitmentDeprecated(ctx, logger)
-	setCommitmentV3(nodeCtx, ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
+	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
 
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)
@@ -2255,7 +2236,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if c := ctx.Int(DBReadConcurrencyFlag.Name); c > 0 {
 		warmupWorkers := dbg.BALCommitmentWarmupReaders()
 		blockReadAheadWorkers := dbg.ReadAheadWorkerReaders()
-		parallelCommitmentReaders := v2.ParallelCommitmentReadTxs()
+		parallelCommitmentReaders := v2.ParallelCommitmentReadTxs() + v3.BranchPrefetchWorkers()
 		if limit := httpcfg.RoTxsLimit(c, cfg.ExecWorkerCount, parallelCommitmentReaders, warmupWorkers, blockReadAheadWorkers); int64(c) < limit {
 			logger.Warn("db.read.concurrency below the exec read-tx floor; raising to avoid a parallel-exec deadlock",
 				"configured", c, "using", limit, "execWorkers", cfg.ExecWorkerCount,

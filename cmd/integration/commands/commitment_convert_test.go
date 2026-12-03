@@ -27,6 +27,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -107,6 +108,68 @@ func TestOpenDBSelectsV3CommitmentFromDatadir(t *testing.T) {
 	t.Cleanup(opened.Close)
 	require.True(t, statecfg.ExperimentalCommitmentV3)
 	require.NoError(t, checkCommitmentTrieMatchesFiles())
+}
+
+func TestOpenDBSelectsV3OnLegacyChaindataWithoutCommitmentFiles(t *testing.T) {
+	previousCommitmentV3 := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(statecfg.SetCommitmentV3(previousCommitmentV3))
+	unsetCommitmentV3Env(t)
+	previousDatadir, previousChaindata, previousReset := datadirCli, chaindata, reset
+	previousClear, previousYes := clearCommitment, yes
+	t.Cleanup(func() {
+		datadirCli, chaindata, reset = previousDatadir, previousChaindata, previousReset
+		clearCommitment, yes = previousClear, previousYes
+		openSnapshotOnce = sync.Once{}
+	})
+
+	legacyChaindata := func(t *testing.T) datadir.Dirs {
+		restore := statecfg.SetCommitmentV3(false)
+		db, dirs := dbInDatadir(t)
+		fillAccountState(t, db, 64, 5)
+		db.Close()
+		restore()
+		statecfg.SetCommitmentV3(true)
+		datadirCli, chaindata = dirs.DataDir, dirs.Chaindata
+		return dirs
+	}
+	openDBErr := func(dirs datadir.Dirs) error {
+		openSnapshotOnce = sync.Once{}
+		opened, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, log.New())
+		if err == nil {
+			opened.Close()
+		}
+		return err
+	}
+	run := func(dirs datadir.Dirs, args ...string) error {
+		reset, clearCommitment, yes = false, false, false
+		openSnapshotOnce = sync.Once{}
+		root := integrationRoot()
+		root.SetArgs(append([]string{"--log.dir.disable", "--datadir", dirs.DataDir, "--chain", networkname.Test}, args...))
+		return root.ExecuteContext(t.Context())
+	}
+	const hint = " holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf "
+
+	t.Run("refused", func(t *testing.T) {
+		dirs := legacyChaindata(t)
+		require.ErrorContains(t, openDBErr(dirs), "chaindata "+dirs.Chaindata+hint+dirs.Chaindata+"`); or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)")
+		require.True(t, statecfg.ExperimentalCommitmentV3, "commitment state in chaindata must not select the trie")
+		require.ErrorContains(t, run(dirs, "stage_headers", "--reset"), hint)
+		require.ErrorContains(t, run(dirs, "commitment", "rebuild", "--reset"), hint)
+
+		execReset := resetWithoutChaindata(&cobra.Command{Use: "stage_exec", RunE: func(*cobra.Command, []string) error { return openDBErr(dirs) }})
+		execReset.SetArgs(nil)
+		reset = true
+		require.NoError(t, execReset.ExecuteContext(t.Context()), "stage_exec --reset opens the chaindata it clears")
+		reset = false
+		require.ErrorContains(t, execReset.ExecuteContext(t.Context()), hint)
+	})
+	for _, args := range [][]string{{"commitment", "rebuild", "--clear-commitment", "--yes"}, {"reset_state"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			dirs := legacyChaindata(t)
+			require.NoError(t, run(dirs, args...))
+			require.NoError(t, openDBErr(dirs), "the command clears the commitment state of the other trie")
+		})
+	}
 }
 
 const commitmentRebuildGapPathEnv = "ERIGON_TEST_COMMITMENT_REBUILD_GAP_PATH"
@@ -517,7 +580,8 @@ func TestIntegrationOpensCommitmentFilesAtTheirVersions(t *testing.T) {
 		db.Close()
 		statecfg.SetCommitmentV3(true)
 
-		require.NoError(t, open(t, dirs))
+		require.ErrorContains(t, open(t, dirs), "chaindata "+dirs.Chaindata+" and the commitment files hold legacy commitment state, but the commitment v3 trie is selected: select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set), or convert the files with `integration commitment convert --v3` and run `integration stage_exec --reset`")
+		require.NoError(t, state.MatchCommitmentSchemaToFiles(dirs))
 		require.ErrorContains(t, checkCommitmentTrieMatchesFiles(), "commitment v3 is enabled, but the datadir holds legacy commitment: convert it with `integration commitment convert --v3` first, or set ERIGON_COMMITMENT_V3=false to keep the legacy trie")
 	})
 
@@ -661,6 +725,14 @@ func TestCommitmentConvertRestoreRetryLeavesExecutionUnchanged(t *testing.T) {
 
 func dbWithV3StateRoots(t *testing.T, addrs uint64, skipCommitment ...uint64) (kv.TemporalRwDB, datadir.Dirs, []common.Hash) {
 	t.Helper()
+	db, dirs := dbInDatadir(t)
+	agg, roots := fillAccountState(t, db, 64, addrs, skipCommitment...)
+	require.NoError(t, agg.BuildFiles(db, 48, math.MaxUint64))
+	return db, dirs, roots
+}
+
+func dbInDatadir(t *testing.T) (kv.TemporalRwDB, datadir.Dirs) {
+	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	t.Cleanup(rawDB.Close)
@@ -684,9 +756,7 @@ func dbWithV3StateRoots(t *testing.T, addrs uint64, skipCommitment ...uint64) (k
 	require.NoError(t, err)
 	require.NoError(t, db.OpenStateSnapshots(t.Context()))
 	t.Cleanup(db.Close)
-	agg, roots := fillAccountState(t, db, 64, addrs, skipCommitment...)
-	require.NoError(t, agg.BuildFiles(db, 48, math.MaxUint64))
-	return db, dirs, roots
+	return db, dirs
 }
 
 func dbWithV3State(t *testing.T) (kv.TemporalRwDB, datadir.Dirs) {
@@ -714,6 +784,8 @@ func TestResetExecClearsPendingExecReset(t *testing.T) {
 	require.NoError(t, commitmentRestore(t.Context(), log.New()))
 	require.ErrorContains(t, state.CheckExecResetDone(dirs), "stage_exec --reset")
 
+	clearsCommitmentState = true
+	t.Cleanup(func() { clearsCommitmentState = false })
 	openSnapshotOnce = sync.Once{}
 	opened, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), false, log.New())
 	require.NoError(t, err)
