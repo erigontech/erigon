@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -62,7 +63,63 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-const seenAggregateCacheSize = 10_000
+// seenAggregatorEpochs is how many target epochs seenAggregators keeps: validationEpochRange admits the previous
+// epoch of the head through two epochs past it, so four epochs hold every key it can admit.
+const seenAggregatorEpochs = 4
+
+// seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
+// newest seenAggregatorEpochs epochs; an aggregate for an older epoch is never the first one. Keys are added only for
+// aggregates whose signatures verified, so an epoch holds at most one key per validator.
+type seenAggregators struct {
+	mu       sync.RWMutex
+	byEpoch  map[uint64]map[uint64]common.Hash // target epoch -> aggregator index -> aggregate root
+	maxEpoch uint64
+}
+
+func newSeenAggregators() *seenAggregators {
+	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash)}
+}
+
+func (s *seenAggregators) expired(epoch uint64) bool {
+	return s.maxEpoch >= seenAggregatorEpochs && epoch <= s.maxEpoch-seenAggregatorEpochs
+}
+
+// peek returns the root recorded for the aggregator and epoch. An epoch older than the kept ones reports as seen with
+// no root.
+func (s *seenAggregators) peek(key seenAggregateIndex) (common.Hash, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.expired(key.epoch) {
+		return common.Hash{}, true
+	}
+	root, ok := s.byEpoch[key.epoch][key.index]
+	return root, ok
+}
+
+// add records the root unless the aggregator already has one for the epoch.
+func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.expired(key.epoch) {
+		return
+	}
+	if key.epoch > s.maxEpoch {
+		s.maxEpoch = key.epoch
+		for epoch := range s.byEpoch {
+			if s.expired(epoch) {
+				delete(s.byEpoch, epoch)
+			}
+		}
+	}
+	roots, ok := s.byEpoch[key.epoch]
+	if !ok {
+		roots = make(map[uint64]common.Hash)
+		s.byEpoch[key.epoch] = roots
+	}
+	if _, ok := roots[key.index]; !ok {
+		roots[key.index] = root
+	}
+}
 
 type aggregateAndProofServiceImpl struct {
 	syncedDataManager      *synced_data.SyncedDataManager
@@ -72,7 +129,7 @@ type aggregateAndProofServiceImpl struct {
 	opPool                 pool.OperationsPool
 	test                   bool
 	batchSignatureVerifier *BatchSignatureVerifier
-	seenAggreatorIndexes   *lru.Cache[seenAggregateIndex, common.Hash]
+	seenAggreatorIndexes   *seenAggregators
 	targetStateBuildClaims *lru.Cache[targetStateBuildClaim, struct{}]
 
 	awaitingBlock *blockArrivalQueue
@@ -88,10 +145,6 @@ func NewAggregateAndProofService(
 	test bool,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) AggregateAndProofService {
-	seenAggCache, err := lru.New[seenAggregateIndex, common.Hash]("seenAggregate", seenAggregateCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	a := &aggregateAndProofServiceImpl{
 		syncedDataManager:      syncedDataManager,
 		forkchoiceStore:        forkchoiceStore,
@@ -100,7 +153,7 @@ func NewAggregateAndProofService(
 		opPool:                 opPool,
 		test:                   test,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seenAggreatorIndexes:   seenAggCache,
+		seenAggreatorIndexes:   newSeenAggregators(),
 		targetStateBuildClaims: newTargetStateBuildClaims(),
 		awaitingBlock: newBlockArrivalQueue(
 			forkchoiceStore,
@@ -145,7 +198,7 @@ func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *Si
 		}
 		aggregateRoot = root
 	}
-	if seenRoot, ok := a.seenAggreatorIndexes.Peek(seenIndex); ok {
+	if seenRoot, ok := a.seenAggreatorIndexes.peek(seenIndex); ok {
 		if aggregateAndProof.ImmediateProcess && seenRoot == aggregateRoot {
 			// ErrAggregatorAlreadySeen means this exact signed aggregate was validated before.
 			return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadySeen)
@@ -386,7 +439,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			attestingIndices,
 		)
 		// Keep the root of the first aggregate validated for this aggregator and epoch.
-		a.seenAggreatorIndexes.ContainsOrAdd(seenIndex, aggregateRoot)
+		a.seenAggreatorIndexes.add(seenIndex, aggregateRoot)
 	}
 	// for this specific request, collect data for potential peer banning or gossip publishing
 	aggregateVerificationData.SendingPeer = aggregateAndProof.Receiver

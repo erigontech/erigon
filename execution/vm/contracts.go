@@ -654,10 +654,10 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && smallExp:
-		// For small exponents (≤255) with large moduli (>256 bits), use Go's math/big
-		// directly. evmone uses Montgomery multiplication whose O(n²) setup (converting
-		// to Montgomery form) doesn't pay off when the exponent only needs a few squarings.
+	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
+		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
+		// which pay the least gas; larger exponents pay enough gas for math/big too.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
