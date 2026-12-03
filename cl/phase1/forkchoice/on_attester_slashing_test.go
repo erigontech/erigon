@@ -67,8 +67,9 @@ func signedAttesterSlashingFixture(t testing.TB) (*ForkChoiceStore, *state.Cachi
 	require.NoError(t, err)
 	v, err := s.ValidatorForValidatorIndex(1)
 	require.NoError(t, err)
-	v.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
-	s.SetValidatorAtIndex(1, v)
+	validator := v.Clone()
+	validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
+	s.SetValidatorAtIndex(1, validator)
 	for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
 		att.AttestingIndices = solid.NewRawUint64List(2048, []uint64{1})
 		domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
@@ -142,8 +143,9 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 		{"validator key", func(t *testing.T, s *state.CachingBeaconState) {
 			key, err := bls.GenerateKey()
 			require.NoError(t, err)
-			validator, err := s.ValidatorForValidatorIndex(1)
+			view, err := s.ValidatorForValidatorIndex(1)
 			require.NoError(t, err)
+			validator := view.Clone()
 			validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 			s.SetValidatorAtIndex(1, validator)
 		}, "invalid aggregate signature"},
@@ -173,7 +175,10 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 func TestAttesterSlashingTakesMutexBeforeStoreLock(t *testing.T) {
 	store, s, slashing := signedAttesterSlashingFixture(t)
 	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
-	store.mu.Lock()
+	// Hold the read lock, not the write lock: OnAttesterSlashing takes f.mu.RLock for the
+	// seen-index check before attesterSlashingMu, so a write lock stalls the worker before
+	// the mutex is taken. A read lock lets that check through and blocks the later write lock.
+	store.mu.RLock()
 	result := make(chan error, 1)
 	go func() { result <- store.OnAttesterSlashing(slashing, false) }()
 	require.Eventually(t, func() bool {
@@ -183,7 +188,7 @@ func TestAttesterSlashingTakesMutexBeforeStoreLock(t *testing.T) {
 		}
 		return true
 	}, time.Second, time.Millisecond)
-	store.mu.Unlock()
+	store.mu.RUnlock()
 	require.NoError(t, <-result)
 }
 
