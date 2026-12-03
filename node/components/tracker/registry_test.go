@@ -106,15 +106,17 @@ func TestRegistry_ForgetsAStaleAnnounce(t *testing.T) {
 	assert.Empty(t, peers(t, r, docA, "198.51.100.1:1234"))
 }
 
-// A peer dialing itself is wasted work, and it is the asking peer that can
-// least afford the round trip.
-func TestRegistry_DoesNotReturnTheAskerToItself(t *testing.T) {
+// Two nodes on one host share an IP and differ only by listen port, which is
+// how we run a publisher and a consumer. Filtering on IP would hide them from
+// each other, so the swarm is returned whole and a client drops its own
+// address.
+func TestRegistry_ReturnsPeersSharingAnIP(t *testing.T) {
 	r := NewRegistry(time.Minute)
-	announce(t, r, docA, "203.0.113.7:51000", 42069, 0, shared.Started)
-	announce(t, r, docA, "198.51.100.1:52000", 42070, 0, shared.Started)
+	announce(t, r, docA, "127.0.0.1:51000", 42069, 0, shared.Started)
+	announce(t, r, docA, "127.0.0.1:52000", 42070, 0, shared.Started)
 
-	got := peers(t, r, docA, "203.0.113.7:9999")
-	assert.Equal(t, []netip.AddrPort{addr("198.51.100.1:42070")}, got)
+	got := peers(t, r, docA, "127.0.0.1:51000")
+	assert.ElementsMatch(t, []netip.AddrPort{addr("127.0.0.1:42069"), addr("127.0.0.1:42070")}, got)
 }
 
 func TestRegistry_HonoursMaxCount(t *testing.T) {

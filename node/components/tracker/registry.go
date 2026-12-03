@@ -102,12 +102,18 @@ func (r *Registry) TrackAnnounce(_ context.Context, req udp.AnnounceRequest, fro
 	return nil
 }
 
-// GetPeers answers an announce with who else is there.
+// GetPeers answers an announce with who is in the swarm, the asker included.
+//
+// It cannot leave the asker out: the address here is the source of the UDP
+// packet, whose ephemeral port never matches the listen port the announce
+// carried, and the peer id is not passed. Matching on IP alone would hide
+// peers from each other whenever two nodes share a host, which is how we run
+// them. A client drops its own address, as BitTorrent clients do.
 func (r *Registry) GetPeers(
 	_ context.Context,
 	ih trackerServer.InfoHash,
 	opts trackerServer.GetPeersOpts,
-	remote trackerServer.AnnounceAddr,
+	_ trackerServer.AnnounceAddr,
 ) trackerServer.ServerAnnounceResult {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -115,11 +121,6 @@ func (r *Registry) GetPeers(
 	live, seeders, leechers := r.livePeersLocked(ih)
 	out := make([]trackerServer.PeerInfo, 0, len(live))
 	for _, peer := range live {
-		// Never hand a peer back to itself: it is a round trip the asker can
-		// least afford, and it is always wasted.
-		if peer.Addr() == remote.Addr() {
-			continue
-		}
 		if want, ok := opts.MaxCount.AsTuple(); ok && uint(len(out)) >= want {
 			break
 		}
