@@ -45,7 +45,7 @@ func BenchmarkTableScanningPrune(b *testing.B) {
 		cur := openPseudoCursor(b, tx)
 		prune.TableScanningPrune( //nolint:errcheck
 			b.Context(), "bench", "txlookup",
-			0, N/2, 1, logEvery, logger,
+			0, N/2, logEvery, logger,
 			nil, cur, &prune.Stat{}, prune.ValueOffset8StorageMode,
 		)
 		cur.Close()
