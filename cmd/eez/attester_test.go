@@ -304,14 +304,15 @@ func TestAttesterTransport(t *testing.T) {
 		args []string
 		want string
 	}{
-		"plaintext on loopback":            {args: []string{"--listen", "127.0.0.1:50061"}},
-		"plaintext on localhost":           {args: []string{"--listen", "localhost:50061"}},
-		"TLS on loopback":                  {args: append([]string{"--listen", "127.0.0.1:50061"}, tlsArgs...)},
-		"mutual TLS on every address":      {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs...)},
-		"plaintext on every address":       {args: []string{"--listen", "0.0.0.0:50061"}, want: "required"},
-		"plaintext without a host":         {args: []string{"--listen", ":50061"}, want: "required"},
-		"no client authority off loopback": {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs[2:]...), want: "required"},
-		"a certificate without its key":    {args: []string{"--listen", "127.0.0.1:50061", "--tls.cert", filepath.Join(dir, "server.pem")}, want: "TLS"},
+		"plaintext on loopback":                {args: []string{"--listen", "127.0.0.1:50061"}},
+		"plaintext on localhost":               {args: []string{"--listen", "localhost:50061"}},
+		"TLS on loopback":                      {args: append([]string{"--listen", "127.0.0.1:50061"}, tlsArgs...)},
+		"mutual TLS on every address":          {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs...)},
+		"plaintext on every address":           {args: []string{"--listen", "0.0.0.0:50061"}, want: "required"},
+		"plaintext without a host":             {args: []string{"--listen", ":50061"}, want: "required"},
+		"no client authority off loopback":     {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs[2:]...), want: "required"},
+		"no certificate among the authorities": {args: append([]string{"--listen", "127.0.0.1:50061", "--tls.cacert", filepath.Join(dir, "ca.key")}, tlsArgs[2:]...), want: "no certificate in"},
+		"a certificate without its key":        {args: []string{"--listen", "127.0.0.1:50061", "--tls.cert", filepath.Join(dir, "server.pem")}, want: "TLS"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := attesterApp(func(_ context.Context, cmd *cli.Command) error {
