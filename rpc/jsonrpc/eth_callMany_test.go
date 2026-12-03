@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -565,5 +566,55 @@ func TestCallManyBundleCrossingForkUsesItsPrecompiles(t *testing.T) {
 			require.Empty(t, traces[0][0].Error)
 			require.Equal(t, pointAtInfinity, hex.EncodeToString(traces[0][0].Output))
 		})
+	}
+}
+
+// eth_callMany and debug_traceCallMany price each call as eth_call does: a call without fee fields skips the fee checks
+// and sees no base fee, and a call naming blob hashes without a blob fee sees no blob base fee, without changing the
+// fees the next call of the bundle sees.
+func TestCallManyPricesCallsAsEthCall(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m, bankAddr, contractAddr, _ := chainWithDeployedContractAndConfig(t, chain.TestChainOsakaConfig)
+	api, debugApi := newCallManyApisForTest(m)
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)}
+	unfunded := common.HexToAddress("0x0000000000000000000000000000000000077777")
+	oneWei, priced := (*hexutil.U256)(uint256.NewInt(1)), (*hexutil.U256)(uint256.NewInt(1e12))
+	callTracer := "callTracer"
+	unpricedBlobCall := ethapi.CallArgs{From: &unfunded, To: &contractAddr, BlobVersionedHashes: []common.Hash{{1}}}
+	for _, op := range []vm.OpCode{vm.BASEFEE, vm.BLOBBASEFEE} {
+		code := hexutil.Bytes(runtimeReturningOpcode(byte(op)))
+		overrides := ethapi.StateOverrides{accounts.InternAddress(contractAddr): {Code: &code}}
+		for name, args := range map[string]ethapi.CallArgs{
+			"no fee fields":                  {From: &bankAddr, To: &contractAddr},
+			"no fee fields, unfunded sender": {From: &unfunded, To: &contractAddr},
+			"priced":                         {From: &bankAddr, To: &contractAddr, MaxFeePerGas: priced},
+			"priced below the base fee":      {From: &bankAddr, To: &contractAddr, MaxFeePerGas: oneWei},
+			"blob hashes without a blob fee": unpricedBlobCall,
+		} {
+			t.Run(fmt.Sprintf("%s/%s", op, name), func(t *testing.T) {
+				want, wantErr := api.Call(m.Ctx, args, nil, &overrides, nil)
+				bundles := []Bundle{{Transactions: []ethapi.CallArgs{unpricedBlobCall, args}}}
+				results, err := api.CallMany(m.Ctx, bundles, stateCtx, &overrides, nil)
+				var buf bytes.Buffer
+				stream := jsonstream.New(&buf)
+				traceErr := debugApi.TraceCallMany(m.Ctx, bundles, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer, StateOverrides: &overrides}, stream)
+				if wantErr != nil {
+					require.ErrorContains(t, err, wantErr.Error())
+					require.ErrorContains(t, traceErr, wantErr.Error())
+					return
+				}
+				require.NoError(t, err)
+				value, ok := results[0][1]["value"].(string)
+				require.True(t, ok, "%v", results[0][1])
+				require.Equal(t, want.String(), "0x"+value)
+				require.NoError(t, traceErr)
+				require.NoError(t, stream.Flush())
+				var traces [][]struct{ Output hexutil.Bytes }
+				require.NoError(t, json.Unmarshal(buf.Bytes(), &traces))
+				require.Equal(t, want, traces[0][1].Output)
+			})
+		}
 	}
 }

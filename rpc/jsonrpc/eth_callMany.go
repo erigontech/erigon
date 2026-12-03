@@ -284,7 +284,10 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			}
 			msg.SetSkipExecutionGasCap(true)
 			txCtx = protocol.NewEVMTxContext(msg)
-			evm = vm.NewEVM(blockCtx, txCtx, evm.IntraBlockState(), chainConfig, vm.Config{})
+			callCtx := blockCtx
+			txn.ZeroUnpricedBlobBaseFee(&callCtx)
+			vmConfig := vm.Config{NoBaseFee: true}
+			evm = vm.NewEVM(vm.ZeroUnpricedBaseFee(callCtx, txCtx, vmConfig), txCtx, evm.IntraBlockState(), chainConfig, vmConfig)
 			evm.SetPrecompiles(activePrecompiles)
 			storeEVM(evm)
 			result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
