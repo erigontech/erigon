@@ -19,6 +19,7 @@ package state
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -238,23 +239,23 @@ func TestCheckChaindataTrie(t *testing.T) {
 		{name: "legacy state under legacy", keys: [][]byte{commitment.KeyCommitmentState}},
 		{
 			name: "legacy state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState},
-			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`); or " + selectLegacy,
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {qdb}`); or " + selectLegacy,
 		},
 		{
 			name: "v3 state under legacy", keys: [][]byte{commitment.KeyCommitmentV3State},
-			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`); or " + selectV3,
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {qdb}`); or " + selectV3,
 		},
 		{
 			name: "both states under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
-			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {qdb}`)",
 		},
 		{
 			name: "both states under legacy", keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
-			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {qdb}`)",
 		},
 		{
 			name: "legacy state under v3 with v3 files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v3.0-commitment.0-1.kv",
-			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {qdb}`)",
 		},
 		{
 			name: "legacy state under v3 with legacy files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v2.0-commitment.0-1.kv",
@@ -296,7 +297,7 @@ func TestCheckChaindataTrie(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.EqualError(t, err, strings.ReplaceAll(tc.wantErr, "{db}", dbPath))
+			require.EqualError(t, err, strings.NewReplacer("{qdb}", strconv.Quote(dbPath), "{db}", dbPath).Replace(tc.wantErr))
 		})
 	}
 }

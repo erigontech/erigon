@@ -147,11 +147,11 @@ func TestOpenDBSelectsV3OnLegacyChaindataWithoutCommitmentFiles(t *testing.T) {
 		root.SetArgs(append([]string{"--log.dir.disable", "--datadir", dirs.DataDir, "--chain", networkname.Test}, args...))
 		return root.ExecuteContext(t.Context())
 	}
-	const hint = " holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '"
+	const hint = " holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf "
 
 	t.Run("refused", func(t *testing.T) {
 		dirs := legacyChaindata(t)
-		require.ErrorContains(t, openDBErr(dirs), "chaindata "+dirs.Chaindata+hint+dirs.Chaindata+"'`); or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)")
+		require.ErrorContains(t, openDBErr(dirs), "chaindata "+dirs.Chaindata+hint+fmt.Sprintf("%q", dirs.Chaindata)+"`); or select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)")
 		require.True(t, statecfg.ExperimentalCommitmentV3, "commitment state in chaindata must not select the trie")
 		require.ErrorContains(t, run(dirs, "stage_headers", "--reset"), hint)
 		require.ErrorContains(t, run(dirs, "commitment", "rebuild", "--reset"), hint)
