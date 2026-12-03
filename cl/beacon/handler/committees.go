@@ -154,7 +154,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 		var resp []*committeeResponse
 		var matched bool
 		err = a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, headSlot uint64) error {
-			if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) {
+			if root == blockRoot && ((blockId.GetSlot() == nil && blockId.GetRoot() == nil) || headSlot == slot) || headSharesAncestorCommittees(s, blockRoot, slot, epoch) {
 				matched = true
 				resp, err = buildResponse(s, epoch)
 				return err
@@ -235,4 +235,12 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 		}
 	}
 	return newBeaconResponse(resp).WithFinalized(isFinalized).WithOptimistic(isOptimistic), nil
+}
+
+func headSharesAncestorCommittees(s *state.CachingBeaconState, blockRoot common.Hash, blockSlot, epoch uint64) bool {
+	if epoch > blockSlot/s.BeaconConfig().SlotsPerEpoch+1 {
+		return false
+	}
+	root, err := s.GetBlockRootAtSlot(blockSlot)
+	return err == nil && root == blockRoot
 }

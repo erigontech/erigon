@@ -148,27 +148,37 @@ func TestGetCommitteesHeadCacheAvoidsForkChoiceStateLookup(t *testing.T) {
 	require.Zero(t, calls, "the head state must be served from the head view without a fork-choice state lookup")
 }
 
-func TestGetCommitteesCanonicalStateMissingFromForkChoice(t *testing.T) {
-	_, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	slot := blocks[len(blocks)-1-int(h.beaconChainCfg.SlotsPerEpoch)].Block.Slot
+func TestGetCommitteesCanonicalAncestor(t *testing.T) {
+	db, blocks, _, _, head, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
+	slot := blocks[len(blocks)-1-int(slotsPerEpoch)].Block.Slot
 	stateID := strconv.FormatUint(slot, 10)
-	epoch := slot / h.beaconChainCfg.SlotsPerEpoch
-	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{}
-
+	epoch := slot / slotsPerEpoch
 	lowestAvailable := uint64(0)
 	fcu.LowestAvailableSlotVal = &lowestAvailable
-	recent := requireCommitteeStatus(t, h, stateID, epoch, http.StatusOK)
-
-	lowestAvailable = slot + 1
-	archive := requireCommitteeStatus(t, h, stateID, epoch, http.StatusOK)
-
-	var recentBody, archiveBody struct {
-		Data []committeeResponse `json:"data"`
+	stateReads := 0
+	fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+		stateReads++
+		return nil, nil
 	}
-	require.NoError(t, json.Unmarshal(recent.Body.Bytes(), &recentBody))
-	require.NoError(t, json.Unmarshal(archive.Body.Bytes(), &archiveBody))
-	require.NotEmpty(t, archiveBody.Data)
-	require.Equal(t, archiveBody.Data, recentBody.Data)
+	var requested *state.CachingBeaconState
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		requested, err = h.stateReader.ReadHistoricalState(t.Context(), tx, slot)
+		return err
+	}))
+	require.NotNil(t, requested)
+	require.NotEqual(t, committeesOf(t, head, epoch+2, slotsPerEpoch), committeesOf(t, requested, epoch+2, slotsPerEpoch))
+
+	for _, e := range []uint64{epoch, epoch + 1, epoch + 2} {
+		rec := requireCommitteeStatus(t, h, stateID, e, http.StatusOK)
+		var body struct {
+			Data []committeeResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, committeesOf(t, requested, e, slotsPerEpoch), body.Data, "epoch %d", e)
+	}
+	require.Equal(t, 1, stateReads)
 }
 
 func TestGetCommitteesHeadViewMatchesStateIDKind(t *testing.T) {
