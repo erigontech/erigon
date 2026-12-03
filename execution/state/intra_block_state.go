@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -614,7 +615,7 @@ func (ibs *IntraBlockState) Logs() types.Logs {
 	if len(unfolded) == 0 {
 		return folded
 	}
-	return append(folded[:len(folded):len(folded)], unfolded...)
+	return slices.Concat(folded, unfolded)
 }
 
 func (ibs *IntraBlockState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ibs.Logs()) }
