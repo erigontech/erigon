@@ -1445,7 +1445,7 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 	require.Equal(t, VersionValid, vm.ValidateReadSet(4, readBalance(0), validateEqualVersion, false, ""))
 }
 
-func TestResolveBALCodeAdoptions(t *testing.T) {
+func TestResolveBALAdoptedCode(t *testing.T) {
 	source := accounts.InternAddress(common.Address{19: 2})
 	target := common.Address{19: 1}
 	laterTarget := common.Address{19: 3}

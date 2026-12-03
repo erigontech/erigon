@@ -88,7 +88,7 @@ func newAdoptionResumeFixture(t *testing.T) *resumeBALFixture {
 	return fx
 }
 
-func TestResumedBlockWithAdoptionsIsValid(t *testing.T) {
+func TestResumedBlockWithAdoptedCodeIsValid(t *testing.T) {
 	fx := newAdoptionResumeFixture(t)
 	for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0, afterTx1, beforeBlockEnd} {
 		verdict, err := fx.exec(t, fx.block, point)

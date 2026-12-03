@@ -612,7 +612,7 @@ func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
 		hash := first.IDHash[:]
 		unknown, err := pool.FilterKnownIdHashes(tx, hash)
 		require.NoError(t, err)
-		require.Equal(t, Hashes(hash), unknown, "the pool should request the reannounced transaction")
+		require.Equal(t, Hashes(hash), unknown, "the pool should request the transaction when a peer announces it again")
 		known, err := pool.IdHashKnown(tx, hash)
 		require.NoError(t, err)
 		require.False(t, known, "the pool should accept the transaction body for validation")

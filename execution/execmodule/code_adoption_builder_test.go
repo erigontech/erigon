@@ -35,7 +35,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-func TestBuiltBlockWithCodeAdoptionsIsValid(t *testing.T) {
+func TestBuiltBlockWithAdoptedCodeIsValid(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	from := crypto.PubkeyToAddress(key.PublicKey)

@@ -782,7 +782,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 			var deployed []byte
 			deployed, readErr = evm.intraBlockState.GetCode(address)
 			if readErr == nil {
-				return deployed, address, gasRemaining, gasUsed, nil
+				return slices.Clone(deployed), address, gasRemaining, gasUsed, nil
 			}
 		}
 		if readErr != nil {

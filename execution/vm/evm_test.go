@@ -18,6 +18,7 @@ package vm
 
 import (
 	"math"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -374,7 +375,7 @@ func TestCreateReportsAdoptedCode(t *testing.T) {
 	source := accounts.InternAddress(common.Address{19: 0x20})
 	creator := accounts.InternAddress(common.Address{19: 0x21})
 	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
-	require.NoError(t, ibs.SetCode(source, adopted, tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetCode(source, slices.Clone(adopted), tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetNonce(source, 1, tracing.NonceChangeUnspecified))
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
 	// The initcode adopts the source code, then returns one different byte.
@@ -386,7 +387,11 @@ func TestCreateReportsAdoptedCode(t *testing.T) {
 	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
 	require.NoError(t, err)
 	require.Equal(t, adopted, ret)
-	code, err := ibs.GetCode(created)
-	require.NoError(t, err)
-	require.Equal(t, adopted, code)
+
+	ret[0] = byte(STOP)
+	for _, addr := range []accounts.Address{source, created} {
+		code, err := ibs.GetCode(addr)
+		require.NoError(t, err)
+		require.Equal(t, adopted, code, "stored code at %s", addr)
+	}
 }
