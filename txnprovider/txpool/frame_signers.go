@@ -17,9 +17,10 @@
 package txpool
 
 import (
+	"slices"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -34,29 +35,17 @@ type frameSignerShare struct {
 	paymaster bool
 }
 
-// Sender and coded-paymaster admission limits allow only one transaction per owner.
-func (s frameSignerShare) owner(txn *TxnSlot, v *protocol.FrameValidation) common.Address {
-	if s.paymaster {
-		return v.Payer
-	}
-	return txn.Txn.(*types.FrameTransaction).SenderAddress
+func (s frameSignerShare) matches(signer protocol.FrameSignerDependency) bool {
+	return s.address == signer.Address && s.canonical == signer.Canonical && s.paymaster == signer.Paymaster
 }
 
-func (p *TxPool) checkFrameSignerLimits(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
+func (p *TxPool) checkFrameSignerLimits(v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	for _, signer := range v.Signers {
 		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
-		owners := p.frameSignerReservations[share]
-		if _, exists := owners[share.owner(txn, v)]; exists {
-			continue
-		}
-		count := len(owners)
+		count := p.frameSignerReservations[share]
 		if previous != nil && previous.TxnSlot.frameValidation != nil {
-			old := previous.TxnSlot.frameValidation
-			for _, dependency := range old.Signers {
-				if (frameSignerShare{dependency.Address, dependency.Canonical, dependency.Paymaster}) == share {
-					count--
-					break
-				}
+			if slices.ContainsFunc(previous.TxnSlot.frameValidation.Signers, share.matches) {
+				count--
 			}
 		}
 		limit := frameSignerOtherLimit
@@ -70,31 +59,34 @@ func (p *TxPool) checkFrameSignerLimits(txn *TxnSlot, v *protocol.FrameValidatio
 	return txpoolcfg.NotSet
 }
 
-func (p *TxPool) reserveFrameSigners(txn *TxnSlot, v *protocol.FrameValidation) {
+// Sender and coded-paymaster limits allow only one transaction per owner,
+// so each transaction reserves one slot per distinct signer share.
+func (p *TxPool) reserveFrameSigners(v *protocol.FrameValidation) {
 	if len(v.Signers) == 0 {
 		return
 	}
 	if p.frameSignerReservations == nil {
-		p.frameSignerReservations = make(map[frameSignerShare]map[common.Address]struct{})
+		p.frameSignerReservations = make(map[frameSignerShare]int)
 	}
-	for _, signer := range v.Signers {
+	for i, signer := range v.Signers {
 		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
-		owners := p.frameSignerReservations[share]
-		if owners == nil {
-			owners = make(map[common.Address]struct{})
-			p.frameSignerReservations[share] = owners
+		if slices.ContainsFunc(v.Signers[:i], share.matches) {
+			continue
 		}
-		owners[share.owner(txn, v)] = struct{}{}
+		p.frameSignerReservations[share]++
 	}
 }
 
-func (p *TxPool) releaseFrameSigners(txn *TxnSlot, v *protocol.FrameValidation) {
-	for _, signer := range v.Signers {
+func (p *TxPool) releaseFrameSigners(v *protocol.FrameValidation) {
+	for i, signer := range v.Signers {
 		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
-		owners := p.frameSignerReservations[share]
-		delete(owners, share.owner(txn, v))
-		if len(owners) == 0 {
+		if slices.ContainsFunc(v.Signers[:i], share.matches) {
+			continue
+		}
+		if p.frameSignerReservations[share] <= 1 {
 			delete(p.frameSignerReservations, share)
+		} else {
+			p.frameSignerReservations[share]--
 		}
 	}
 }

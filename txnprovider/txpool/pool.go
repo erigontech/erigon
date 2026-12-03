@@ -191,7 +191,7 @@ type TxPool struct {
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
 	frameReservations       map[common.Address]frameReservation
-	frameSignerReservations map[frameSignerShare]map[common.Address]struct{}
+	frameSignerReservations map[frameSignerShare]int
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
 

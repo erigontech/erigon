@@ -46,7 +46,10 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			cfg.BogotaTime = common.NewUint64(0)
 			ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true, Canonical: tc.canonical, Paymaster: tc.paymaster}
-			backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, paymaster: tc.paymaster, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
+			backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, paymaster: tc.paymaster, valid: true, signers: []*remoteproto.FrameSignerDependency{
+				signer,
+				{Address: signer.Address, Canonical: tc.canonical, Paymaster: tc.paymaster},
+			}}
 			pool.ethBackend = backend
 			add := func(senderID, payerID int, tip, fee uint64) (*TxnSlot, txpoolcfg.DiscardReason) {
 				sender := common.Address{1, byte(senderID)}
@@ -62,7 +65,7 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			}
 			for i := range tc.limit {
 				_, reason := add(i, i, 1, 2)
-				require.Equal(t, txpoolcfg.Success, reason)
+				require.Equal(t, txpoolcfg.Success, reason, "repeated reads in one share count once")
 			}
 			_, reason := add(tc.limit, tc.limit, 1, 2)
 			require.Equal(t, txpoolcfg.FrameSignerLimit, reason)
@@ -71,14 +74,17 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			if tc.paymaster {
 				replacement, reason = add(0, tc.limit+2, 4, 8)
 				require.Equal(t, txpoolcfg.Success, reason, "a replacement can transfer its slot to another paymaster")
-				share := frameSignerShare{address: common.Address{9}, canonical: tc.canonical, paymaster: true}
-				require.Len(t, pool.frameSignerReservations[share], tc.limit)
-				require.NotContains(t, pool.frameSignerReservations[share], common.Address{2, 0})
 			}
-			signer.Canonical = !tc.canonical
 			_, reason = add(tc.limit, tc.limit, 1, 2)
+			require.Equal(t, txpoolcfg.FrameSignerLimit, reason, "replacement preserves the full share")
+			for _, dependency := range backend.signers {
+				dependency.Canonical = !tc.canonical
+			}
+			_, reason = add(tc.limit, 0, 1, 2)
 			require.Equal(t, txpoolcfg.Success, reason, "the other digest share remains available")
-			signer.Canonical = tc.canonical
+			for _, dependency := range backend.signers {
+				dependency.Canonical = tc.canonical
+			}
 			pool.lock.Lock()
 			previous := pool.byHash[string(replacement.IDHash[:])]
 			pool.removeFromSubPool(previous, "test removal")
@@ -182,5 +188,5 @@ func TestFramePoolSignerRevalidationLimit(t *testing.T) {
 	require.Equal(t, []common.Hash{last.IDHash}, backend.calls)
 	require.NotContains(t, pool.byHash, string(last.IDHash[:]))
 	require.NotContains(t, pool.frameSignerReservations, frameSignerShare{address: changing})
-	require.Len(t, pool.frameSignerReservations[frameSignerShare{address: full}], frameSignerOtherLimit)
+	require.Equal(t, frameSignerOtherLimit, pool.frameSignerReservations[frameSignerShare{address: full}])
 }

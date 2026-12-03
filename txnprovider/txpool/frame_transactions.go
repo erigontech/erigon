@@ -446,7 +446,7 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 // checkFrameReservation requires the pool lock. Replacements and revalidation
 // reuse the previous reservation, so only their net change counts against the limits.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
-	if reason := p.checkFrameSignerLimits(txn, v, previous); reason != txpoolcfg.NotSet {
+	if reason := p.checkFrameSignerLimits(v, previous); reason != txpoolcfg.NotSet {
 		return reason
 	}
 	reserved := p.frameReservations[v.Payer]
@@ -531,7 +531,7 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
-	p.reserveFrameSigners(txn, v)
+	p.reserveFrameSigners(v)
 	if p.frameReservations == nil {
 		p.frameReservations = make(map[common.Address]frameReservation)
 	}
@@ -549,7 +549,7 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
-	p.releaseFrameSigners(txn, v)
+	p.releaseFrameSigners(v)
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))
 	if v.Paymaster {
@@ -710,9 +710,11 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		// state can also affect approval or funding. Storage slots and creation
 		// nonces are checked separately below.
 		for _, dependency := range previous.Dependencies {
-			_, changed := changedCodeClasses[dependency]
+			var changed bool
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
 				_, changed = touched[dependency]
+			} else {
+				_, changed = changedCodeClasses[dependency]
 			}
 			if changed {
 				affected = true
