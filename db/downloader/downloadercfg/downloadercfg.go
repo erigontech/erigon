@@ -268,8 +268,8 @@ func New(
 	// check if ipv6 is enabled
 	torrentConfig.DisableIPv6 = !getIpv6Enabled()
 
-	if err := applyCfgOpts(torrentConfig, opts); err != nil {
-		return nil, err
+	if cfgErr := applyCfgOpts(torrentConfig, opts); cfgErr != nil {
+		return nil, cfgErr
 	}
 
 	var analogLevel analog.Level

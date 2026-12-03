@@ -221,7 +221,7 @@ func (s *Socket) member(ctx context.Context, addr string) (*quic.Conn, error) {
 	}
 	member, err := s.handshake(ctx, conn, true)
 	if err != nil {
-		conn.CloseWithError(errUnauthorized, "swarm authorization failed")
+		_ = conn.CloseWithError(errUnauthorized, "swarm authorization failed")
 		return nil, err
 	}
 	s.cfg.Logger.Debug("[swarmauth] dialed an admitted member", "addr", addr, "did", member.DID, "root", member.Root)
@@ -229,11 +229,11 @@ func (s *Socket) member(ctx context.Context, addr string) (*quic.Conn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		conn.CloseWithError(errUnauthorized, "closing")
+		_ = conn.CloseWithError(errUnauthorized, "closing")
 		return nil, net.ErrClosed
 	}
 	if existing, ok := s.dialed[addr]; ok {
-		conn.CloseWithError(errUnauthorized, "duplicate")
+		_ = conn.CloseWithError(errUnauthorized, "duplicate")
 		return existing, nil
 	}
 	s.dialed[addr] = conn
@@ -262,7 +262,7 @@ func (s *Socket) admit(conn *quic.Conn) {
 	member, err := s.handshake(s.ctx, conn, false)
 	if err != nil {
 		s.cfg.Logger.Debug("[swarmauth] refused a peer", "addr", conn.RemoteAddr(), "err", err)
-		conn.CloseWithError(errUnauthorized, "swarm authorization failed")
+		_ = conn.CloseWithError(errUnauthorized, "swarm authorization failed")
 		return
 	}
 	s.cfg.Logger.Debug("[swarmauth] admitted a member", "addr", conn.RemoteAddr(), "did", member.DID, "root", member.Root)
@@ -362,7 +362,7 @@ func (s *Socket) Close() error {
 
 	s.cancel()
 	for _, conn := range dialed {
-		conn.CloseWithError(0, "closing")
+		_ = conn.CloseWithError(0, "closing")
 	}
 	err := s.listener.Close()
 	if terr := s.transport.Close(); err == nil {
