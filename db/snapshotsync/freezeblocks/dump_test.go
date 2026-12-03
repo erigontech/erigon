@@ -910,7 +910,8 @@ func TestDumpTxsGroupsSmallRowsOnlyWithFourLaneKernel(t *testing.T) {
 }
 
 func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
-	records := append(signedDumpRecords(t, 259), []byte{types.DynamicFeeTxType, 0xc0})
+	valid := signedDumpRecords(t, 260)
+	records := append(valid[:259:259], []byte{types.DynamicFeeTxType, 0xc0}, valid[259])
 	errCursor := errors.New("cursor failed")
 	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
 		if row == 260 {
