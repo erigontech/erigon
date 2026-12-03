@@ -162,6 +162,38 @@ func TestProcessFrozenBlocksDoesNotRestorePublishedNotifications(t *testing.T) {
 	require.False(t, notifications.Accumulator.HasPendingChanges(), "published changes must stay cleared")
 }
 
+func TestProcessFrozenBlocksKeepsCommittedNotificationsWhenPublicationFails(t *testing.T) {
+	var notifications *shards.Notifications
+	pe, hook, n := newPinTestExecutor(t, func(_ bool, _ *stagedsync.StageState, _ stagedsync.Unwinder, sd *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		if sd == nil {
+			return nil
+		}
+		notifications.Accumulator.StartChange(&types.Header{Number: *uint256.NewInt(1)}, nil, false)
+		return stages.SaveStageProgress(tx, stages.Finish, 1)
+	})
+	notifications = n
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pe.stateTransitionObserver = func(_ context.Context, point StateTransitionPoint) {
+		if point == StateTransitionStartupCommitComplete {
+			cancel()
+		}
+	}
+
+	err := pe.ProcessFrozenBlocks(ctx, hook, false)
+	var publicationErr *initialSyncPublicationError
+	require.ErrorAs(t, err, &publicationErr)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, pe.db.View(t.Context(), func(tx kv.Tx) error {
+		finish, err := stages.GetStageProgress(tx, stages.Finish)
+		require.Equal(t, uint64(1), finish)
+		return err
+	}))
+	changes := notifications.Accumulator.Changes()
+	require.Len(t, changes, 1)
+	require.Equal(t, uint64(1), changes[0].BlockHeight)
+}
+
 func TestProcessFrozenBlocksPublishesOnlyCommittedChangesAfterRejection(t *testing.T) {
 	committed := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}
 	rejected := &types.Header{Number: *uint256.NewInt(2), ParentHash: committed.Hash(), GasLimit: committed.GasLimit}
