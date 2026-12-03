@@ -502,11 +502,8 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 	}
 	// The spec requires baseFeePerGas and gasUsedRatio, so a range with no blocks
 	// returns empty arrays instead of omitting them or returning null.
-	if baseFee == nil {
-		baseFee = []hexutil.U256{}
-	}
 	if gasUsed == nil {
-		gasUsed = []float64{}
+		baseFee, gasUsed = []hexutil.U256{}, []float64{}
 	}
 	return &feeHistoryResult{
 		OldestBlock:      (*hexutil.Big)(oldest),
