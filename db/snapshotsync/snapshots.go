@@ -1317,7 +1317,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			}
 			indexJobs[sn] = struct{}{}
 			wg.Go(func() error {
-				if err := sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries); err != nil {
+				if err := openIndexJob(sn, s.dir, optimistic, dirEntries); err != nil {
 					return err
 				}
 				return nil
@@ -1330,6 +1330,10 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		openErr = err
 	}
 	return openErr
+}
+
+var openIndexJob = func(sn *DirtySegment, dir string, optimistic bool, dirEntries []string) error {
+	return sn.OpenIdxIfNeed(dir, optimistic, dirEntries)
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {

@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -2042,6 +2043,17 @@ func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var jobsMu sync.Mutex
+			jobs := make(map[*DirtySegment]int)
+			previousOpenIndexJob := openIndexJob
+			openIndexJob = func(sn *DirtySegment, dir string, optimistic bool, dirEntries []string) error {
+				jobsMu.Lock()
+				jobs[sn]++
+				jobsMu.Unlock()
+				return previousOpenIndexJob(sn, dir, optimistic, dirEntries)
+			}
+			t.Cleanup(func() { openIndexJob = previousOpenIndexJob })
+
 			logger := log.New()
 			dir := t.TempDir()
 			createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
@@ -2049,6 +2061,16 @@ func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
 			defer s.Close()
 
 			require.NoError(t, s.OpenList(tc.files, false))
+			jobsMu.Lock()
+			jobCounts := make([]int, 0, len(jobs))
+			for _, count := range jobs {
+				jobCounts = append(jobCounts, count)
+			}
+			jobsMu.Unlock()
+			require.Len(t, jobCounts, 1, "index jobs for %s", tc.name)
+			for _, count := range jobCounts {
+				require.Equal(t, 1, count, "index jobs for %s", tc.name)
+			}
 			require.Equal(t, 1, s.dirty[snaptype2.Enums.Headers].Len())
 			require.True(t, visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
 		})
