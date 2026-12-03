@@ -332,7 +332,8 @@ func (t *httpServerConn) RemoteAddr() string {
 // SetWriteDeadline does nothing and always returns nil.
 func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
-// httpOverloadedKey signals that the inner DB gate (kv.ErrReadTxLimitExceeded) rejected this request.
+// httpOverloadedKey signals that the server rejected this request as overloaded: the inner DB
+// gate (kv.ErrReadTxLimitExceeded) or the ingress byte budget.
 type httpOverloadedKey struct{}
 
 func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {
@@ -340,7 +341,7 @@ func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {
 	return context.WithValue(ctx, httpOverloadedKey{}, flag), flag
 }
 
-// SetOverloadedFlag marks the current HTTP request as DB-overloaded.
+// SetOverloadedFlag marks the current HTTP request as overloaded.
 func SetOverloadedFlag(ctx context.Context) {
 	if flag, _ := ctx.Value(httpOverloadedKey{}).(*atomic.Bool); flag != nil {
 		flag.Store(true)
@@ -436,12 +437,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Codec writes (batches) never share a request with a buffered answer, so a non-empty buffer is the whole response.
 		if !sent.sent && len(stream.Buffer()) > 0 {
 			w.Header().Set("Content-Length", strconv.Itoa(len(stream.Buffer())))
-		}
-		// If the inner DB gate rejected the request, the JSON-RPC error body is already
-		// buffered in the stream. Set 503 before flushing so the status is correct.
-		if overloaded.Load() {
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusServiceUnavailable)
+			// If the inner DB gate rejected the request, the JSON-RPC error body is already
+			// buffered in the stream. Set 503 before flushing so the status is correct.
+			if overloaded.Load() {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
 		}
 		if err := stream.Flush(); err != nil {
 			// The status is already sent, so this is the only place a truncated
