@@ -137,6 +137,7 @@ services=$(kurtosis enclave inspect --full-uuids "$ENCLAVE")
 builder_service=$(awk '$2 ~ /^el-[0-9]+-.*builder/ {print $2}' <<< "$services" | head -1)
 [ -n "$builder_service" ] || fail "no builder execution client"
 BUILDER=$(url "$builder_service" rbuilder-rpc)
+RELAY=$(url mev-relay-api http)
 SIGNER=$(url eez-proof-signer grpc)
 FOLLOWER=$(url eez-follower l2-rpc)
 
@@ -197,6 +198,13 @@ start_erigon() {
 	done
 	fail "erigon did not start"
 }
+
+# The builder discards its blocks until the relay has proposer duties, some
+# epochs after genesis: a bundle posted before that fails.
+relay_has_duties() { curl -sf --max-time 10 "$RELAY/relay/v1/builder/validators" | jq -e 'length > 0' > /dev/null; }
+log "waiting for the relay's proposer duties"
+until_true 1800 relay_has_duties || fail "the relay has no proposer duties"
+
 start_erigon
 [ "$(block "$ERIGON_RPC" 0x0)" = "$(block "$FOLLOWER" 0x0)" ] || fail "genesis differs from the reference follower's"
 log "erigon up"
@@ -230,8 +238,7 @@ for _ in 1 2 3; do
 	cast send --rpc-url "$ERIGON_RPC" --private-key "$user_key" "0x$(openssl rand -hex 20)" --value 1000 > /dev/null
 done
 # Held transactions compose only in steady slots, once the sequencer has
-# produced the blocks it missed since genesis; the relay takes the builder's
-# blocks only some epochs after genesis.
+# produced the blocks it missed since genesis.
 until_true 1800 steady || fail "the sequencer never reached a steady slot"
 target=$(head_number)
 until_true 600 settled_past "$target" || fail "pure-L2 blocks up to $target not settled"
