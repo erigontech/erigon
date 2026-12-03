@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
@@ -226,13 +227,25 @@ func (c ChainReaderWriterEth1) IsValidated(hash common.Hash) bool {
 
 func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
 	canonical, err := c.IsCanonicalHash(ctx, hash)
-	if err != nil {
+	if err != nil || (!canonical && !c.IsValidated(hash)) {
 		return nil, err
 	}
-	if hash != (common.Hash{}) && (canonical || c.IsValidated(hash)) {
-		return &hash, nil
+	return c.LatestValidHash(ctx, hash)
+}
+
+// LatestValidHash encodes a confirmed valid ancestor. The Engine API uses zero for proof of work and null for unknown ancestry.
+func (c ChainReaderWriterEth1) LatestValidHash(ctx context.Context, ancestor common.Hash) (*common.Hash, error) {
+	if ancestor == (common.Hash{}) {
+		return nil, nil
 	}
-	return nil, nil
+	header, err := c.HeaderByHash(ctx, ancestor)
+	if err != nil || header == nil {
+		return nil, err
+	}
+	if !misc.IsPoSHeader(header) {
+		return new(common.Hash), nil
+	}
+	return &ancestor, nil
 }
 
 func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) {

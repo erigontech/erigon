@@ -56,14 +56,17 @@ func newMissingSegmentServer(t *testing.T, missingHash common.Hash) (*EngineServ
 	return newForkchoiceResultServer(t, execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment, MissingHash: missingHash})
 }
 
-var testHeadParent = common.Hash{0x41}
+var testHeadParent = makeParentHeader(999).Hash()
 
 func newForkchoiceResultServer(t *testing.T, result execmodule.ForkChoiceResult) (*EngineServer, *engine_block_downloader.EngineBlockDownloader, *initialHeaderRecorder, *types.Header) {
 	head := makeParentHeader(1000)
 	head.ParentHash = testHeadParent
 	headNumber := head.Number.Uint64()
+	headers := map[common.Hash]*types.Header{head.Hash(): head, testHeadParent: makeParentHeader(999)}
 	stub := &stubExecutionModule{
-		getHeaderFunc: getHeaderReturning(head.Hash(), head),
+		getHeaderFunc: func(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+			return headers[common.Deref(hash)], nil
+		},
 		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) {
 			return &headNumber, nil
 		},
@@ -108,7 +111,7 @@ func TestForkchoiceMissingSegmentOfBadBlockIsInvalid(t *testing.T) {
 	missingHash := common.Hash{0x42}
 	lastValidHash := common.Hash{0x41}
 	srv, downloader, fetcher, head := newMissingSegmentServer(t, missingHash)
-	downloader.ReportBadHeader(missingHash, lastValidHash, "invalid state root")
+	downloader.ReportBadHeader(missingHash, &lastValidHash, "invalid state root")
 
 	status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: head.Hash()})
 	require.NoError(t, err)
@@ -123,7 +126,7 @@ func TestForkchoiceMissingSegmentOfBadBlockWithUnknownAncestor(t *testing.T) {
 
 	missingHash := common.Hash{0x42}
 	srv, downloader, _, head := newMissingSegmentServer(t, missingHash)
-	downloader.ReportBadHeader(missingHash, common.Hash{}, "invalid block")
+	downloader.ReportBadHeader(missingHash, nil, "invalid block")
 
 	status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: head.Hash()})
 	require.NoError(t, err)
@@ -135,7 +138,7 @@ func TestForkchoiceKnownBadHeadWithUnknownAncestor(t *testing.T) {
 	t.Parallel()
 
 	srv, downloader, _, head := newMissingSegmentServer(t, common.Hash{0x42})
-	downloader.ReportBadHeader(head.Hash(), common.Hash{}, "invalid block")
+	downloader.ReportBadHeader(head.Hash(), nil, "invalid block")
 
 	resp, err := srv.forkchoiceUpdated(t.Context(), &engine_types.ForkChoiceState{HeadHash: head.Hash()}, nil, clparams.CapellaVersion)
 	require.NoError(t, err)
@@ -147,10 +150,13 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	t.Parallel()
 
 	// The executor reports its head, which is the last valid ancestor only when it is the bad head's parent.
-	for name, tc := range map[string]struct{ reported, want common.Hash }{
-		"parent":       {reported: testHeadParent, want: testHeadParent},
-		"older_head":   {reported: common.Hash{0x42}, want: common.Hash{}},
-		"unknown_head": {reported: common.Hash{}, want: common.Hash{}},
+	for name, tc := range map[string]struct {
+		reported common.Hash
+		want     *common.Hash
+	}{
+		"parent":       {reported: testHeadParent, want: &testHeadParent},
+		"older_head":   {reported: common.Hash{0x42}},
+		"unknown_head": {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, downloader, _, head := newForkchoiceResultServer(t, execmodule.ForkChoiceResult{
@@ -162,7 +168,7 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 			status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: head.Hash()})
 			require.NoError(t, err)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.Equal(t, latestValidOrNull(tc.want), status.LatestValidHash)
+			require.Equal(t, tc.want, status.LatestValidHash)
 			require.EqualError(t, status.ValidationError.Error(), "invalid state root")
 
 			bad, lastValid, validationErr := downloader.IsBadHeader(head.Hash())

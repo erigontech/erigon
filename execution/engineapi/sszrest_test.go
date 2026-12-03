@@ -763,7 +763,7 @@ func TestSSZRESTBodiesByHashOmitsAKnownBadBlock(t *testing.T) {
 		headersByHash: map[common.Hash]*types.Header{valid.Hash(): valid, invalid.Hash(): invalid},
 	}
 	srv := newBodiesTestEngineServer(t, module)
-	srv.blockDownloader.ReportBadHeader(invalid.Hash(), common.Hash{}, "invalid block")
+	srv.blockDownloader.ReportBadHeader(invalid.Hash(), nil, "invalid block")
 	body, err := encodeHashListRequest([]common.Hash{valid.Hash(), invalid.Hash(), valid.Hash()}, sszMaxBodiesRequest)
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
@@ -1435,7 +1435,9 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 
 func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 	const blobLimit = 10
-	parentHash := common.Hash{0x42}
+	parent := makeParentHeader(1000)
+	parent.Number.SetUint64(99)
+	parentHash := parent.Hash()
 	ancestorHash := common.Hash{0x43}
 	for _, tc := range []struct {
 		name                string
@@ -1450,7 +1452,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		wantError           string
 		wantLatestValidHash *common.Hash
 	}{
-		{name: "valid versioned hash", blobHash: common.Hash{0x01, 0x01}, validParent: true, wantStatus: engine_types.SyncingStatus},
+		{name: "valid versioned hash", blobHash: common.Hash{0x01, 0x01}, validParent: true, wantStatus: engine_types.AcceptedStatus},
 		{name: "invalid versioned hash", blobHash: common.Hash{0x02, 0x01}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrInvalidVersionedHash.Error()},
 		{name: "frame transaction", blobHash: common.Hash{0x01, 0x01}, frame: true, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit}, wantStatus: engine_types.SyncingStatus},
@@ -1531,9 +1533,13 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 					return tc.validParent && hash == parentHash, nil
 				},
 			}
+			if tc.validParent {
+				stub.getHeaderFunc = getHeaderReturning(parentHash, parent)
+				stub.currentHeaderFunc = func(context.Context) (*types.Header, error) { return parent, nil }
+			}
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
 			if tc.cachedAncestor != nil {
-				downloader.ReportBadHeader(parentHash, *tc.cachedAncestor, "invalid parent")
+				downloader.ReportBadHeader(parentHash, tc.cachedAncestor, "invalid parent")
 			}
 			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
 			srv.test = true

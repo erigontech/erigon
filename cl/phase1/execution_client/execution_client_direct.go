@@ -141,8 +141,11 @@ func (cc *ExecutionClientDirect) NewPayload(
 	switch status {
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
 		var latestValidHash *common.Hash
-		if status == execmodule.ExecutionStatusBadBlock && lvh != (common.Hash{}) {
-			latestValidHash = &lvh
+		if status == execmodule.ExecutionStatusBadBlock {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, lvh)
+			if err != nil {
+				return PayloadStatusNone, err
+			}
 		}
 		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:

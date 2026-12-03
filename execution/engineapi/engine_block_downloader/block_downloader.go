@@ -49,8 +49,9 @@ const (
 )
 
 type BadHeaderEntry struct {
-	LastValidAncestor common.Hash
-	ValidationErr     string
+	LastValidAncestor  common.Hash
+	ValidationErr      string
+	hasLatestValidHash bool
 }
 
 // EngineBlockDownloader is responsible to download blocks in reverse, and then insert them in the database.
@@ -98,16 +99,26 @@ func NewEngineBlockDownloader(
 	}
 }
 
-func (e *EngineBlockDownloader) ReportBadHeader(badHeader, lastValidAncestor common.Hash, validationErr string) {
-	e.badHeaders.Add(badHeader, BadHeaderEntry{LastValidAncestor: lastValidAncestor, ValidationErr: validationErr})
+func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestValidHash *common.Hash, validationErr string) *common.Hash {
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	if latestValidHash == nil {
+		_, latestValidHash, _ = e.IsBadHeader(badHeader)
+	}
+	e.badHeaders.Add(badHeader, BadHeaderEntry{
+		LastValidAncestor:  common.Deref(latestValidHash),
+		ValidationErr:      validationErr,
+		hasLatestValidHash: latestValidHash != nil,
+	})
+	return latestValidHash
 }
 
-func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, lastValidAncestor common.Hash, validationErr string) {
+func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, latestValidHash *common.Hash, validationErr string) {
 	entry, ok := e.badHeaders.Get(h)
-	if !ok {
-		return false, common.Hash{}, ""
+	if entry.hasLatestValidHash {
+		return true, &entry.LastValidAncestor, entry.ValidationErr
 	}
-	return true, entry.LastValidAncestor, entry.ValidationErr
+	return ok, nil, entry.ValidationErr
 }
 
 func (e *EngineBlockDownloader) Status() Status {
@@ -159,7 +170,7 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 	err := e.downloadBlocks(ctx, req)
 	if err != nil {
 		if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) && req.ValidateChainTip != nil {
-			e.ReportBadHeader(req.ValidateChainTip.Hash(), common.Hash{}, err.Error())
+			e.ReportBadHeader(req.ValidateChainTip.Hash(), nil, err.Error())
 		}
 		return fmt.Errorf("could not process backward download of blocks: %w", err)
 	}
@@ -171,7 +182,7 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 	err = e.chainRW.InsertBlock(ctx, tip)
 	if err != nil {
 		if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) {
-			e.ReportBadHeader(tip.Hash(), common.Hash{}, err.Error())
+			e.ReportBadHeader(tip.Hash(), nil, err.Error())
 		}
 		return fmt.Errorf("could not insert request chain tip for validation: %w", err)
 	}
@@ -184,7 +195,11 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 		return nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		e.ReportBadHeader(tip.Hash(), latestValidHash, common.Deref(validationErr))
+		latest, err := e.chainRW.LatestValidHash(ctx, latestValidHash)
+		e.ReportBadHeader(tip.Hash(), latest, common.Deref(validationErr))
+		if err != nil {
+			return err
+		}
 		return errors.New("block segments downloaded are invalid")
 	}
 	e.logger.Info("[EngineBlockDownloader] blocks verification successful")
@@ -254,8 +269,8 @@ func (e *EngineBlockDownloader) downloadBlocks(ctx context.Context, req Backward
 				for _, block := range blocks {
 					rawBlock := types.RawBlock{Header: block.HeaderNoCopy(), Body: block.RawBody()}
 					if rawBlock.ValidateMaxRlpSize(e.chainRW.Config()) != nil {
-						e.ReportBadHeader(block.Hash(), common.Hash{}, err.Error())
-						e.ReportBadHeader(req.MissingHash, common.Hash{}, err.Error())
+						e.ReportBadHeader(block.Hash(), nil, err.Error())
+						e.ReportBadHeader(req.MissingHash, nil, err.Error())
 						break
 					}
 				}
@@ -300,8 +315,12 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	switch status {
 	case execmodule.ExecutionStatusBadBlock:
 		ve := common.Deref(validationErr)
-		e.ReportBadHeader(block.Hash(), lastValidHash, ve)
-		e.ReportBadHeader(requested, lastValidHash, ve)
+		latest, err := e.chainRW.LatestValidHash(ctx, lastValidHash)
+		e.ReportBadHeader(block.Hash(), latest, ve)
+		e.ReportBadHeader(requested, latest, ve)
+		if err != nil {
+			return err
+		}
 		return fmt.Errorf("bad block when validating batch download: tip=%s, latestValidHash=%s", block.Hash(), lastValidHash)
 	case execmodule.ExecutionStatusTooFarAway:
 		e.logger.Debug(
@@ -333,8 +352,8 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	}
 	if fcuStatus == execmodule.ExecutionStatusBadBlock {
 		ve := common.Deref(validationErr)
-		e.ReportBadHeader(block.Hash(), common.Hash{}, ve)
-		e.ReportBadHeader(requested, common.Hash{}, ve)
+		e.ReportBadHeader(block.Hash(), nil, ve)
+		e.ReportBadHeader(requested, nil, ve)
 		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), ve)
 	}
 	if fcuStatus != execmodule.ExecutionStatusSuccess {

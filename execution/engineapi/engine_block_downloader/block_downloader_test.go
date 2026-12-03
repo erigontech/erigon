@@ -60,11 +60,11 @@ func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
 	bad, _, _ := e.IsBadHeader(badHash)
 	require.False(t, bad)
 
-	e.ReportBadHeader(badHash, lastValid, errStr)
+	e.ReportBadHeader(badHash, &lastValid, errStr)
 
 	bad, gotLastValid, gotErr := e.IsBadHeader(badHash)
 	require.True(t, bad)
-	require.Equal(t, lastValid, gotLastValid)
+	require.Equal(t, &lastValid, gotLastValid)
 	require.Equal(t, errStr, gotErr)
 }
 
@@ -74,11 +74,11 @@ func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
 
-	e.ReportBadHeader(badHash, lastValid, "")
+	e.ReportBadHeader(badHash, &lastValid, "")
 
 	bad, gotLastValid, gotErr := e.IsBadHeader(badHash)
 	require.True(t, bad)
-	require.Equal(t, lastValid, gotLastValid)
+	require.Equal(t, &lastValid, gotLastValid)
 	require.Empty(t, gotErr)
 }
 
@@ -88,10 +88,11 @@ func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
 
-	e.ReportBadHeader(badHash, lastValid, "first reason")
-	e.ReportBadHeader(badHash, lastValid, "second reason")
+	e.ReportBadHeader(badHash, &lastValid, "first reason")
+	e.ReportBadHeader(badHash, nil, "second reason")
 
-	_, _, gotErr := e.IsBadHeader(badHash)
+	_, gotLastValid, gotErr := e.IsBadHeader(badHash)
+	require.Equal(t, &lastValid, gotLastValid)
 	require.Equal(t, "second reason", gotErr)
 }
 
@@ -175,7 +176,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 	for _, h := range []common.Hash{block.Hash(), requested} {
 		bad, lastValid, validationErr := e.IsBadHeader(h)
 		require.True(t, bad, h)
-		require.Equal(t, common.Hash{}, lastValid)
+		require.Nil(t, lastValid)
 		require.Equal(t, "domain ahead of blocks", validationErr)
 	}
 }
@@ -289,7 +290,7 @@ func TestDownloadOversizedBlockMarksBadChain(t *testing.T) {
 			for _, block := range badBlocks {
 				bad, lastValid, validationErr := e.IsBadHeader(block.Hash())
 				require.True(t, bad, "block %d", block.NumberU64())
-				require.Equal(t, common.Hash{}, lastValid)
+				require.Nil(t, lastValid)
 				require.Contains(t, validationErr, types.ErrBlockExceedsMaxRlpSize.Error())
 			}
 			for _, block := range blocks[:2] {
@@ -311,7 +312,7 @@ func TestDownloadOversizedChainTipMarksOnlyTipBad(t *testing.T) {
 	require.ErrorIs(t, err, types.ErrBlockExceedsMaxRlpSize)
 	bad, lastValid, validationErr := e.IsBadHeader(tip.Hash())
 	require.True(t, bad)
-	require.Equal(t, common.Hash{}, lastValid)
+	require.Nil(t, lastValid)
 	require.Contains(t, validationErr, types.ErrBlockExceedsMaxRlpSize.Error())
 	bad, _, _ = e.IsBadHeader(parent.Hash())
 	require.False(t, bad)
