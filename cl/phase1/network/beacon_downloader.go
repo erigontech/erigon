@@ -263,6 +263,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				f.httpPreferred.Store(false)
 			}
 		case httpErr == nil && hadGloasPending:
+			if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+				observe(true)
+			}
 			if completedHTTPCount > 0 {
 				f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
 			}
@@ -385,6 +388,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				}
 				if httpErr == nil && hadGloasPending {
 					answeredEmpty.Store(true)
+					if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+						observe(true)
+					}
 					if completedHTTPCount > 0 {
 						emptyResponse = &emptyRangeResult{
 							lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
@@ -452,7 +458,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						}
 						return
 					}
-					rangeReachesPastHighest := reqSlot+reqCount-1 > highestSeen
+					rangeReachesPastHighest := lastSlotInRange(reqSlot, reqCount) > highestSeen
 					// leave a warning if we are stuck for more than 90 seconds
 					if time.Since(highestSlotUpdateTime) > 90*time.Second {
 						log.Trace("Forward beacon downloader gets stuck", "time", time.Since(highestSlotUpdateTime).Seconds(), "highestSlotProcessed", highestSlotProcessed)

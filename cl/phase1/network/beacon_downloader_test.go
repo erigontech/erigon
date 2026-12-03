@@ -2653,3 +2653,27 @@ func TestReviewStallEmptyAfterNewerReply(t *testing.T) {
 		require.Equal(t, []bool{false}, calls, "the newer reply vetoes the empty reply's stall mark")
 	})
 }
+
+func TestReviewStallPreferredHTTPEmptyPastHeldTip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousClient := beaconAPIClient
+		defer func() { beaconAPIClient = previousClient }()
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+		})}
+		d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+		d.SetHighestProcessedSlot(64)
+		d.SetCurrentSlotSampler(func() uint64 { return 70 })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+		d.gloasLookahead = makeGloasBlock(66, common.Hash{1}, common.Hash{})
+		d.gloasNextUnscanned = 67
+		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+		}
+		calls := []bool{}
+		d.SetEmptyRangeObserver(func() uint64 { return 66 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		d.RequestMore(t.Context())
+		require.Equal(t, []bool{true}, calls, "an empty preferred-HTTP range past the already-seen held tip marks a stall")
+	})
+}
