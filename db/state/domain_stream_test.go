@@ -399,9 +399,15 @@ func TestWalkLatestInDB(t *testing.T) {
 		step   kv.Step
 		key, v string
 	}{
-		{1, "b", "in files"}, {1, "e", "in files"},
-		{2, "a", "out of range"}, {2, "b", "old"}, {2, "c", "old"}, {2, "d", "only"},
-		{4, "b", "new"}, {4, "c", ""}, {4, "f", "out of range"},
+		{1, "b", "in files"},
+		{1, "e", "in files"},
+		{2, "a", "out of range"},
+		{2, "b", "old"},
+		{2, "c", "old"},
+		{2, "d", "only"},
+		{4, "b", "new"},
+		{4, "c", ""},
+		{4, "f", "out of range"},
 	} {
 		require.NoError(t, tx.Put(d.ValuesTable, valsKey(nil, []byte(row.key), row.step), []byte(row.v)))
 	}
