@@ -238,7 +238,7 @@ func TestOneSessionAtATime(t *testing.T) {
 func TestUnreadRepliesEndTheStream(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	limits := DefaultLimits
-	limits.Idle = 200 * time.Millisecond
+	limits.Idle = time.Second
 	client := serve(t, w, limits)
 	pre, root := w.anchor(t)
 	begin := &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
@@ -305,15 +305,17 @@ func TestOperationDeadline(t *testing.T) {
 func TestStreamOutlivesOperationDeadline(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	limits := DefaultLimits
-	limits.Request = time.Second
+	limits.Request = 50 * time.Millisecond
 	s, err := serve(t, w, limits).ProveStream(t.Context())
 	require.NoError(t, err)
-	for range 2 {
+	for i := range 2 {
+		if i > 0 {
+			time.Sleep(2 * limits.Request)
+		}
 		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1}))
 		f, err := s.Recv()
 		require.NoError(t, err)
 		require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
-		time.Sleep(limits.Request + 100*time.Millisecond)
 	}
 }
 
