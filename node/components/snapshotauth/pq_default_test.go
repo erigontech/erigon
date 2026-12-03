@@ -19,7 +19,6 @@ package snapshotauth
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"testing"
 	"time"
@@ -76,13 +75,13 @@ func TestDevRoot_GrantsAreAcceptedUnderThePostQuantumPolicy(t *testing.T) {
 func TestFrozenRoot_IsPostQuantumAndStable(t *testing.T) {
 	acceptOnlyHybrid(t)
 	seed := bytes.Repeat([]byte{9}, scid.MinSeedLen)
-	rootLog, signer, err := FrozenRoot(seed)
+	rootLog, signer, err := frozenRootFromSeed(seed)
 	require.NoError(t, err)
 	state, err := scid.VerifyLog(rootLog)
 	require.NoError(t, err)
 	require.Len(t, signer.PublicKey(), scid.Hybrid.PublicKeySize())
 
-	again, _, err := FrozenRoot(seed)
+	again, _, err := frozenRootFromSeed(seed)
 	require.NoError(t, err)
 	againState, err := scid.VerifyLog(again)
 	require.NoError(t, err)
@@ -123,19 +122,6 @@ func TestTrustRootPin_ADatadirPinnedToTheClassicalDevRootStillOpens(t *testing.T
 
 	roots, err := ParseTrustRoots(DevRootSpec)
 	require.NoError(t, err)
-	require.True(t, TrustRootPinMatches([]byte(classicalDevSCID), DevRootSpec, roots))
-	require.False(t, TrustRootPinMatches([]byte(classicalDevSCID), "", nil))
-}
-
-func TestParseTrustRoots_AHexPostQuantumKeyIsAFrozenRoot(t *testing.T) {
-	acceptOnlyHybrid(t)
-	rootLog, signer, err := FrozenRoot(seedOf(0x24))
-	require.NoError(t, err)
-	state, err := scid.VerifyLog(rootLog)
-	require.NoError(t, err)
-
-	roots, err := ParseTrustRoots(hex.EncodeToString(signer.PublicKey()))
-	require.NoError(t, err)
-	require.Len(t, roots, 1)
-	require.Equal(t, state.SCID, roots[0].SCID)
+	require.True(t, TrustRootPinMatches([]byte(classicalDevSCID), roots))
+	require.False(t, TrustRootPinMatches([]byte(classicalDevSCID), nil))
 }

@@ -579,7 +579,7 @@ func frozenRootsFor(t *testing.T, pubs ...[]byte) []ResolvedRoot {
 	t.Helper()
 	roots := make([]TrustRoot, len(pubs))
 	for i, pub := range pubs {
-		r, err := TrustRootForKey(pub)
+		r, err := rootForKey(pub)
 		require.NoError(t, err)
 		roots[i] = r
 	}
@@ -590,7 +590,7 @@ func frozenRootsFor(t *testing.T, pubs ...[]byte) []ResolvedRoot {
 
 func mustFrozenSCID(t *testing.T, pub []byte) string {
 	t.Helper()
-	r, err := TrustRootForKey(pub)
+	r, err := rootForKey(pub)
 	require.NoError(t, err)
 	return r.SCID
 }

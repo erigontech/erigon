@@ -119,20 +119,3 @@ func TestForkTransition_WorksAgainstAColdRoot(t *testing.T) {
 
 	require.NoError(t, VerifyForkTransition(raw, "hoodi-fork", cold, mintedAt))
 }
-
-// Configuring a bare key as a trust root has always meant the identity that
-// key amounts to, so an operator holding the key can still issue under it
-// without first minting an identity they would then have to keep.
-func TestForkTransition_FrozenKeyRootStillIssues(t *testing.T) {
-	rootLog, signer, err := FrozenRoot(seedOf(0x42))
-	require.NoError(t, err)
-	raw, err := MintForkTransition(t.Context(), rootLog, signer, "hoodi-fork", mintedAt.Add(time.Hour))
-	require.NoError(t, err)
-
-	root, err := TrustRootForKey(signer.PublicKey())
-	require.NoError(t, err)
-	resolved, err := ResolveTrustRoots([]TrustRoot{root}, nil)
-	require.NoError(t, err)
-
-	require.NoError(t, VerifyForkTransition(raw, "hoodi-fork", resolved, mintedAt))
-}

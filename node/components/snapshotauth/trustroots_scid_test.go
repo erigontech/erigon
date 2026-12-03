@@ -67,19 +67,6 @@ func TestResolveTrustRoots_SCIDNeedsAResolver(t *testing.T) {
 	require.ErrorContains(t, err, "no log resolver supplied")
 }
 
-// A bare key is an identity we minted ourselves, so it carries its own
-// log and resolves with no resolver at all.
-func TestResolveTrustRoots_AFrozenRootNeedsNoResolver(t *testing.T) {
-	hexPub, pub := compressedPubkeyHex(t)
-	roots, err := ParseTrustRoots(hexPub)
-	require.NoError(t, err)
-
-	resolved, err := ResolveTrustRoots(roots, nil)
-	require.NoError(t, err)
-	require.Len(t, resolved, 1)
-	require.Equal(t, [][]byte{pub}, resolved[0].State.Authorities)
-}
-
 func TestResolveTrustRoots_SCIDBecomesItsAuthorities(t *testing.T) {
 	g, _, next := mintLog(t)
 	roots, err := ParseTrustRoots(g.DID)
@@ -118,9 +105,8 @@ func TestResolveTrustRoots_RefusesALogForAnotherIdentity(t *testing.T) {
 	require.ErrorContains(t, err, "does not identify")
 }
 
-func TestResolveTrustRoots_FrozenRootsNeverReachTheResolver(t *testing.T) {
-	hexPub, pub := compressedPubkeyHex(t)
-	roots, err := ParseTrustRoots(hexPub + "," + didKeyFor(pub))
+func TestResolveTrustRoots_DevNeverReachesTheResolver(t *testing.T) {
+	roots, err := ParseTrustRoots(DevRootSpec)
 	require.NoError(t, err)
 
 	resolved, err := ResolveTrustRoots(roots, func(string) ([]map[string]any, error) {
@@ -128,7 +114,7 @@ func TestResolveTrustRoots_FrozenRootsNeverReachTheResolver(t *testing.T) {
 		return nil, nil
 	})
 	require.NoError(t, err)
-	require.Len(t, resolved, 2)
+	require.Len(t, resolved, 1)
 }
 
 func TestTrustRootPin_DistinguishesSCIDs(t *testing.T) {
@@ -182,24 +168,6 @@ func TestTrustRootPin_SurvivesARotationBehindTheSCID(t *testing.T) {
 		pinned[i] = r.TrustRoot
 	}
 	require.Equal(t, before, TrustRootPin(pinned))
-}
-
-// Datadirs created while a trust root was a key hold an opaque hash.
-func TestTrustRootPinMatches_AcceptsTheHashWrittenBeforeIdentities(t *testing.T) {
-	hexPub, _ := compressedPubkeyHex(t)
-	roots, err := ParseTrustRoots(hexPub)
-	require.NoError(t, err)
-
-	legacy, err := legacyFingerprint(hexPub)
-	require.NoError(t, err)
-	require.True(t, TrustRootPinMatches(legacy[:], hexPub, roots))
-	require.True(t, TrustRootPinMatches([]byte(TrustRootPin(roots)), hexPub, roots))
-
-	otherHex, _ := compressedPubkeyHex(t)
-	other, err := ParseTrustRoots(otherHex)
-	require.NoError(t, err)
-	require.False(t, TrustRootPinMatches(legacy[:], otherHex, roots))
-	require.False(t, TrustRootPinMatches([]byte(TrustRootPin(other)), hexPub, roots))
 }
 
 func TestParseTrustRoots_SCIDMalformed(t *testing.T) {

@@ -415,7 +415,7 @@ var (
 
 	SnapshotTrustRoots = cli.StringFlag{
 		Name:  "snapshot.trust-roots",
-		Usage: "Trust roots the consumer gate verifies peer V2 manifests against: a comma-separated list of did:scid:/enr:/did:key:/33-byte-hex-pubkey roots. Empty uses the binary's per-chain default, and a node with neither refuses to start. \"dev\" roots at a shared development identity whose signing key is published, so any node can be granted authority under it — for test swarms only.",
+		Usage: "Trust roots the consumer gate verifies peer V2 manifests against: a comma-separated list of root identities, each did:scid:vh:1:<scid> (optionally @<depth>:<versionId>). A root's log comes from --snapshot.identity-logs or travels with what it signed. Empty uses the binary's per-chain default, and a node with neither refuses to start. \"dev\" roots at a shared development identity whose signing key is published, so any node can be granted authority under it — for test swarms only.",
 		Value: "",
 	}
 

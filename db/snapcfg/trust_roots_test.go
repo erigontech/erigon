@@ -31,11 +31,11 @@ func TestResolveTrustRoots(t *testing.T) {
 	require.Equal(t, "02aabb", spec)
 
 	// The chain's embedded root is the default.
-	EmbeddedTrustRoots["unit-test-rooted-chain"] = "did:key:zRoot"
+	EmbeddedTrustRoots["unit-test-rooted-chain"] = "did:scid:vh:1:Root"
 	t.Cleanup(func() { delete(EmbeddedTrustRoots, "unit-test-rooted-chain") })
 	spec, err = ResolveTrustRoots("unit-test-rooted-chain", "")
 	require.NoError(t, err)
-	require.Equal(t, "did:key:zRoot", spec)
+	require.Equal(t, "did:scid:vh:1:Root", spec)
 
 	// Nothing shipped and nothing passed is a configuration error: without a
 	// root no credential verifies, so no entry is ever promoted.

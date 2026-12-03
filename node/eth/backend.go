@@ -481,11 +481,11 @@ func New(
 			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
 				return err
 			}
-		case !snapshotauth.TrustRootPinMatches(stored, trustSpec, trustRoots):
+		case !snapshotauth.TrustRootPinMatches(stored, trustRoots):
 			return fmt.Errorf("snapshot trust root universe changed since the datadir was created (pinned to %q, configured %q); changing trust roots mid-life is prohibited — reset the datadir to rotate", stored, pin)
 		default:
-			// A datadir written before the pin was readable still holds
-			// the opaque hash. It matched, so replace it in place.
+			// Matched under an earlier spelling of the same roots, so
+			// rewrite it in the current one.
 			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
 				return err
 			}

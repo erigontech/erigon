@@ -37,10 +37,6 @@ func compressedPubkeyHex(t *testing.T) (string, []byte) {
 	return hex.EncodeToString(pub), pub
 }
 
-func didKeyFor(pub []byte) string {
-	return "did:key:z" + base58.Encode(append([]byte{0xe7, 0x01}, pub...))
-}
-
 func enrStringFor(t *testing.T, key *ecdsa.PrivateKey) string {
 	t.Helper()
 	var r enr.Record
@@ -50,47 +46,36 @@ func enrStringFor(t *testing.T, key *ecdsa.PrivateKey) string {
 	return n.String()
 }
 
-func TestParseTrustRoots_HexPubkey(t *testing.T) {
+// A trust root is who vouches, so it is named as an identity. A key is only
+// what that identity signs with today; naming one would pin the root to a key
+// it can never rotate, and to that key's algorithm.
+func TestParseTrustRoots_AKeyIsNotARoot(t *testing.T) {
 	hexPub, pub := compressedPubkeyHex(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
 
-	for _, spec := range []string{hexPub, "0x" + hexPub} {
-		roots, err := ParseTrustRoots(spec)
-		require.NoError(t, err)
-		require.Len(t, roots, 1)
-		require.Equal(t, mustFrozenSCID(t, pub), roots[0].SCID)
+	for name, spec := range map[string]string{
+		"hex key":     hexPub,
+		"0x hex key":  "0x" + hexPub,
+		"did:key":     "did:key:z" + base58.Encode(append([]byte{0xe7, 0x01}, pub...)),
+		"enr":         enrStringFor(t, key),
+		"enode":       enode.NewV4(&key.PublicKey, nil, 0, 0).URLv4(),
+		"among roots": DevRootSpec + "," + hexPub,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseTrustRoots(spec)
+			require.ErrorContains(t, err, "did:scid")
+		})
 	}
 }
 
-func TestParseTrustRoots_DIDKey(t *testing.T) {
-	_, pub := compressedPubkeyHex(t)
-	did := didKeyFor(pub)
-
-	roots, err := ParseTrustRoots(did)
-	require.NoError(t, err)
-	require.Len(t, roots, 1)
-	require.Equal(t, mustFrozenSCID(t, pub), roots[0].SCID,
-		"a did:key names the same frozen identity as the bare key inside it")
-	require.Equal(t, did, roots[0].DID)
-}
-
-func TestParseTrustRoots_ENR(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	roots, err := ParseTrustRoots(enrStringFor(t, key))
-	require.NoError(t, err)
-	require.Len(t, roots, 1)
-	require.Equal(t, mustFrozenSCID(t, crypto.CompressPubkey(&key.PublicKey)), roots[0].SCID)
-}
-
-func TestParseTrustRoots_MixedAndWhitespace(t *testing.T) {
-	hexPub, pub := compressedPubkeyHex(t)
-	_, pub2 := compressedPubkeyHex(t)
-
-	roots, err := ParseTrustRoots("  " + hexPub + " , ," + didKeyFor(pub2) + "  ")
+func TestParseTrustRoots_IdentitiesAndWhitespace(t *testing.T) {
+	g, _, _ := mintLog(t)
+	roots, err := ParseTrustRoots("  " + g.DID + " , ," + DevRootSpec + "  ")
 	require.NoError(t, err)
 	require.Len(t, roots, 2)
-	require.Equal(t, mustFrozenSCID(t, pub), roots[0].SCID)
-	require.Equal(t, mustFrozenSCID(t, pub2), roots[1].SCID)
+	require.Equal(t, g.SCID, roots[0].SCID)
+	require.Equal(t, DevRootSpec, roots[1].DID)
 }
 
 func TestParseTrustRoots_Empty(t *testing.T) {
@@ -102,14 +87,10 @@ func TestParseTrustRoots_Empty(t *testing.T) {
 }
 
 func TestParseTrustRoots_Errors(t *testing.T) {
-	hexPub, _ := compressedPubkeyHex(t)
-
 	for name, spec := range map[string]string{
-		"bad hex":         "zzzz",
-		"short hex":       "0xdeadbeef",
+		"garbage":         "not-a-root",
 		"did:web":         "did:web:erigon.network",
 		"unsupported did": "did:example:123",
-		"garbage element": hexPub + ",not-a-root",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseTrustRoots(spec)
@@ -118,53 +99,8 @@ func TestParseTrustRoots_Errors(t *testing.T) {
 	}
 }
 
-// TestParseTrustRoots_DIDKeyMalformed pins each rejection branch inside
-// parseDIDKeyRoot. The existing TestParseTrustRoots_Errors covers the
-// outer dispatcher (did:web, did:example) but not the inner fences:
-//   - wrong multibase prefix (q, k, ...) inside did:key
-//   - valid prefix but malformed base58 payload
-//   - valid base58 but the decoded bytes don't carry the secp256k1
-//     multicodec prefix
-//   - valid prefix + secp256k1 multicodec but trailing pubkey wrong length
-func TestParseTrustRoots_DIDKeyMalformed(t *testing.T) {
-	cases := map[string]struct {
-		spec    string
-		errFrag string
-	}{
-		"wrong multibase":                {"did:key:qABCDEF", "base58btc multibase"},
-		"bad base58 after z":             {"did:key:z!!!notbase58!!!", "base58 decode"},
-		"valid base58, no secp prefix":   {"did:key:zABC", "not a secp256k1 key"},
-		"secp prefix, short pubkey":      {didKeyWithCustomPubBytes(t, []byte{0x01, 0x02, 0x03}), "33 bytes"},
-		"secp prefix, wrong-length 32 b": {didKeyWithCustomPubBytes(t, bytesN(32)), "33 bytes"},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			_, err := ParseTrustRoots(tc.spec)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), tc.errFrag)
-		})
-	}
+// rootForKey is the frozen identity a bare key amounts to, for tests that need
+// a root without minting a rotatable one.
+func rootForKey(pub []byte) (TrustRoot, error) {
+	return frozenRoot(pub, hex.EncodeToString(pub))
 }
-
-// didKeyWithCustomPubBytes builds a did:key string with the secp256k1
-// multicodec prefix followed by the caller's pubkey bytes. Used to
-// drive the post-prefix validateCompressedPubkey rejection branches.
-func didKeyWithCustomPubBytes(t *testing.T, pub []byte) string {
-	t.Helper()
-	payload := append([]byte{}, didKeySecp256k1Prefix...)
-	payload = append(payload, pub...)
-	return "did:key:z" + base58Encode(payload)
-}
-
-func bytesN(n int) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = byte(i + 1)
-	}
-	return b
-}
-
-// base58Encode is a thin wrapper so the test reads naturally. Uses the
-// same btcsuite base58 the production parser uses, so a round-trip
-// through the same library is guaranteed.
-func base58Encode(b []byte) string { return base58.Encode(b) }
