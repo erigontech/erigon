@@ -156,7 +156,7 @@ type Limited[T any] struct {
 func (m *Limited[T]) HasNext() bool { return m.limit > 0 && m.it.HasNext() }
 func (m *Limited[T]) Close()        { m.it.Close() }
 func (m *Limited[T]) Next() (v T, err error) {
-	if m.limit <= 0 {
+	if !m.HasNext() {
 		return v, ErrIteratorExhausted
 	}
 	v, err = m.it.Next()
@@ -182,7 +182,7 @@ type LimitedDuo[K, V any] struct {
 func (m *LimitedDuo[K, V]) HasNext() bool { return m.limit > 0 && m.it.HasNext() }
 func (m *LimitedDuo[K, V]) Close()        { m.it.Close() }
 func (m *LimitedDuo[K, V]) Next() (k K, v V, err error) {
-	if m.limit <= 0 {
+	if !m.HasNext() {
 		return k, v, ErrIteratorExhausted
 	}
 	k, v, err = m.it.Next()

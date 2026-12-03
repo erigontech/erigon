@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -997,6 +998,19 @@ func TestToArrMust(t *testing.T) {
 	})
 }
 
+// endedUno and endedDuo have no elements left, but their Next still returns a stale one.
+type (
+	endedUno struct{}
+	endedDuo struct{}
+)
+
+func (endedUno) HasNext() bool                 { return false }
+func (endedUno) Next() (uint64, error)         { return 7, nil }
+func (endedUno) Close()                        {}
+func (endedDuo) HasNext() bool                 { return false }
+func (endedDuo) Next() (uint64, uint64, error) { return 7, 7, nil }
+func (endedDuo) Close()                        {}
+
 func TestLimit(t *testing.T) {
 	t.Run("caps", func(t *testing.T) {
 		res, err := stream.ToArray[uint64](stream.Limit[uint64](stream.Array([]uint64{1, 2, 3}), 2))
@@ -1021,6 +1035,12 @@ func TestLimit(t *testing.T) {
 
 		s.Close()
 		require.Equal(t, 1, in.closed)
+	})
+	t.Run("Next after the source ends, below the limit", func(t *testing.T) {
+		_, err := stream.Limit[uint64](endedUno{}, 5).Next()
+		require.ErrorIs(t, err, stream.ErrIteratorExhausted)
+		_, _, err = stream.LimitDuo[uint64, uint64](endedDuo{}, 5).Next()
+		require.ErrorIs(t, err, stream.ErrIteratorExhausted)
 	})
 }
 
@@ -1395,9 +1415,14 @@ func TestAssertValidCatchesRecycling(t *testing.T) {
 			}
 		})
 	})
-	t.Run("AssertValid is a no-op when ERIGON_ASSERT is off", func(t *testing.T) {
+	t.Run("AssertValid checks only when ERIGON_ASSERT is on", func(t *testing.T) {
+		prev := dbg.AssertEnabled
+		t.Cleanup(func() { dbg.AssertEnabled = prev })
 		in := &countingKV{keys: [][]byte{{1}}}
+		dbg.AssertEnabled = false
 		require.Equal(t, stream.KV(in), stream.AssertValid[[]byte](in))
+		dbg.AssertEnabled = true
+		require.Equal(t, stream.KV(stream.NewValidated[[]byte](in)), stream.AssertValid[[]byte](in))
 	})
 }
 
