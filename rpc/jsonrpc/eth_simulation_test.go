@@ -390,7 +390,7 @@ func newTestSimulator(chainID *uint256.Int) *simulator {
 	}
 }
 
-// callArgs creates a CallArgs with a nonce pre-set (to avoid needing IntraBlockState).
+// callArgs creates a CallArgs with a nonce pre-set (to avoid needing TransactionState).
 func callArgs() ethapi.CallArgs {
 	nonce := hexutil.Uint64(0)
 	return ethapi.CallArgs{Nonce: &nonce}
@@ -945,6 +945,48 @@ func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
 	require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(calls[0].Status))
 	require.Len(t, calls[0].Logs, 1)
 	assert.Equal(t, common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe"), calls[0].Logs[0].Address)
+}
+
+// A log emitted by a system call belongs to no call: it must not be returned
+// and must not take a log index, with or without traceTransfers.
+func TestSimulateV1SystemCallLogs(t *testing.T) {
+	logCode := hexutil.Bytes{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.LOG0), byte(vm.STOP)}
+	logger := common.HexToAddress("0x000000000000000000000000000000000000e000")
+	gas := hexutil.Uint64(100_000)
+
+	for _, systemContract := range []accounts.Address{
+		params.BeaconRootsAddress,
+		params.HistoryStorageAddress,
+		params.WithdrawalRequestAddress,
+		params.ConsolidationRequestAddress,
+	} {
+		for _, traceTransfers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%x traceTransfers %v", systemContract.Value(), traceTransfers), func(t *testing.T) {
+				m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{
+					BlockStateCalls: []SimulatedBlock{
+						{StateOverrides: &ethapi.StateOverrides{
+							systemContract:                 {Code: &logCode},
+							accounts.InternAddress(logger): {Code: &logCode},
+						}},
+						{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &logger, Gas: &gas}}},
+					},
+					TraceTransfers: traceTransfers,
+				}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+				require.NoError(t, err)
+				require.Len(t, result, 2)
+
+				calls := result[1].Calls
+				require.Len(t, calls, 1)
+				require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(calls[0].Status))
+				require.Len(t, calls[0].Logs, 1)
+				assert.Equal(t, logger, calls[0].Logs[0].Address)
+				assert.Equal(t, hexutil.Uint(0), calls[0].Logs[0].Index)
+			})
+		}
+	}
 }
 
 func TestSimulateV1WithdrawalsOverrideCreditsBalance(t *testing.T) {

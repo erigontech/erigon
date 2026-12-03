@@ -56,7 +56,7 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 	ibs.PublishOrigins()
 
 	// The seed is visible to any later reader as an originIndex cell.
-	got, res, ok := ibs.versionMap.ReadStorage(addr, key, 5)
+	got, res, ok := ibs.blockState.ReadStorage(addr, key, 5)
 	require.True(t, ok, "cold storage read must seed a versionMap origin cell")
 	require.Equal(t, MVReadResultDone, res.Status())
 	require.Equal(t, originIndex, res.DepIdx(), "slot origin must be seeded at originIndex (-2)")
@@ -93,7 +93,7 @@ func TestStorageCommittedReadSeedsOrigin(t *testing.T) {
 	require.Equal(t, committed, v)
 	ibs.PublishOrigins()
 
-	got, res, ok := ibs.versionMap.ReadStorage(addr, key, 5)
+	got, res, ok := ibs.blockState.ReadStorage(addr, key, 5)
 	require.True(t, ok, "cold committed read must seed a versionMap origin cell")
 	require.Equal(t, originIndex, res.DepIdx())
 	require.Equal(t, committed, got)
@@ -123,7 +123,7 @@ func TestFinalizedWritesHandsOverOrigins(t *testing.T) {
 	require.NoError(t, err)
 
 	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
-	got, ok := ibs.versionMap.LoadOriginStorage(addr, key)
+	got, ok := ibs.blockState.LoadOriginStorage(addr, key)
 	require.True(t, ok)
 	require.Equal(t, committed, got)
 }
@@ -145,7 +145,7 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	require.NoError(t, err)
 
 	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
-	got, ok := ibs.versionMap.LoadOriginAccount(addr)
+	got, ok := ibs.blockState.LoadOriginAccount(addr)
 	require.True(t, ok)
 	require.Equal(t, acc.Nonce, got.Nonce)
 	require.Equal(t, acc.Balance, got.Balance)
@@ -182,4 +182,22 @@ func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 	_, err = ibs.GetState(addr, key)
 	require.NoError(t, err)
 	require.False(t, ibs.origins.IsEmpty(), "Reset must end the run without origins")
+}
+
+// A run marked as never finalized has no origins to publish, so finalizing it fails until Reset ends the run.
+func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ibs.SetTxContext(100, 0)
+	ibs.SetNoOrigins()
+	_, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+
+	_, err = ibs.FinalizedWrites(nil)
+	require.ErrorContains(t, err, "SetNoOrigins")
+	ibs.Reset()
+	_, err = ibs.FinalizedWrites(nil)
+	require.NoError(t, err)
 }

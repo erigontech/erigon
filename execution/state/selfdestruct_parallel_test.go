@@ -169,17 +169,17 @@ func TestHasSelfdestructed_OwnDestructAfterEarlierTx(t *testing.T) {
 	reader := &sdAccountReader{addr: addr, account: &acc}
 	rules := &chain.Rules{IsSpuriousDragon: true}
 
-	type step func(t *testing.T, ibs *IntraBlockState)
-	destroy := func(t *testing.T, ibs *IntraBlockState) {
+	type step func(t *testing.T, ibs *TransactionState)
+	destroy := func(t *testing.T, ibs *TransactionState) {
 		destroyed, err := ibs.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, destroyed)
 	}
-	credit := func(t *testing.T, ibs *IntraBlockState) {
+	credit := func(t *testing.T, ibs *TransactionState) {
 		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeUnspecified))
 	}
 	// recreate follows the EVM's CREATE2: collision check, then the new contract.
-	recreate := func(t *testing.T, ibs *IntraBlockState) {
+	recreate := func(t *testing.T, ibs *TransactionState) {
 		_, err := ibs.GetCodeHash(addr)
 		require.NoError(t, err)
 		_, err = ibs.GetNonce(addr)
