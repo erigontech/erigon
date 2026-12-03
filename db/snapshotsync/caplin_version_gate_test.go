@@ -89,7 +89,7 @@ func TestStrictOpenListWaitsForIndexOnSegmentError(t *testing.T) {
 	})
 }
 
-func openListAfterPreScan(t *testing.T, s *BaseRoSnapshots, dir string, listed []string, optimistic bool, afterPreScan func(*testing.T)) (panicValue any, returnedBeforeIndexWorkers bool, err error) {
+func openListAfterPreScan(t *testing.T, s *BaseRoSnapshots, dir string, beforeWorkers, listed []string, optimistic bool, afterPreScan func(*testing.T)) (panicValue any, returnedBeforeIndexWorkers bool, err error) {
 	typ := snaptype.BeaconBlocks
 	ver := typ.Versions().Current
 	busy := uint64(estimate.HalfCPUs()) + 1
@@ -99,7 +99,8 @@ func openListAfterPreScan(t *testing.T, s *BaseRoSnapshots, dir string, listed [
 
 	synctest.Test(t, func(t *testing.T) {
 		first, rest := make(chan struct{}), make(chan struct{})
-		names := make([]string, 0, int(busy)+len(listed))
+		names := make([]string, 0, len(beforeWorkers)+int(busy)+len(listed))
+		names = append(names, beforeWorkers...)
 		for i := range busy {
 			release := rest
 			if i == 0 {
@@ -241,7 +242,7 @@ func TestOpenListRejectsUnsupportedSegmentPublishedAfterPreScan(t *testing.T) {
 				defer s.Close()
 
 				var fds int
-				panicValue, returnedBeforeIndexWorkers, _ := openListAfterPreScan(t, s, dir, []string{late}, optimistic, func(t *testing.T) {
+				panicValue, returnedBeforeIndexWorkers, _ := openListAfterPreScan(t, s, dir, nil, []string{late}, optimistic, func(t *testing.T) {
 					fds = openFds(t)
 					require.NoError(t, os.Rename(filepath.Join(staging, late), filepath.Join(dir, late)))
 				})
@@ -258,6 +259,20 @@ func TestOpenListRejectsUnsupportedSegmentPublishedAfterPreScan(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestOpenListDoesNotRetryRepeatedName(t *testing.T) {
+	dir := t.TempDir()
+	typ := snaptype.BeaconBlocks
+	late := typ.FileName(version.V2_0, 0, 2)
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, log.New())
+	defer s.Close()
+
+	panicValue, _, err := openListAfterPreScan(t, s, dir, []string{late}, []string{late}, true, func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, late), []byte("corrupt"), 0o644))
+	})
+	require.Nil(t, panicValue)
+	require.NoError(t, err)
 }
 
 func TestCaplinStateSnapshotOpenRejectsUnsupportedVersions(t *testing.T) {

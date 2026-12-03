@@ -1220,10 +1220,15 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 	}
 
+	seen := make(map[string]struct{}, len(fileNames))
 	indexJobs := make(map[*DirtySegment]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
 	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
+		if _, ok := seen[fName]; ok {
+			continue
+		}
+		seen[fName] = struct{}{}
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
