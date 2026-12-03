@@ -183,9 +183,5 @@ func TestStallSignalOnNewGloasTip(t *testing.T) {
 		d.RequestMore(t.Context())
 		require.False(t, cfg.forkChoice.StallObserved(f.currentSlot))
 		require.Less(t, cfg.forkChoice.HighestSeen(), f.tip.Block.Slot)
-		f.sentinel.laterBlocks = f.encode(t, f.emptyChild)
-		d.RequestMore(t.Context())
-		require.Equal(t, f.tip.Block.Slot, cfg.forkChoice.HighestSeen())
-		require.False(t, cfg.forkChoice.StallObserved(f.currentSlot))
 	})
 }

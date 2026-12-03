@@ -695,14 +695,6 @@ func (f *ForkChoiceStorageMock) OnTick(timeMs uint64) {
 	panic("implement me")
 }
 
-func (f *ForkChoiceStorageMock) MarkStallObserved(uint64, uint64) {
-	f.StallObservedVal = true
-}
-
-func (f *ForkChoiceStorageMock) ClearStallObserved() {
-	f.StallObservedVal = false
-}
-
 func (f *ForkChoiceStorageMock) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {
 	panic("implement me")
 }
