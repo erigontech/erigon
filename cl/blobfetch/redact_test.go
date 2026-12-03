@@ -30,6 +30,7 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -101,6 +102,11 @@ func TestGetBeaconDataNamesTLSAndSchemeFailures(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestRedactBodyRedactsWrappedEOF(t *testing.T) {
+	_, err := io.ReadAll(RedactBody(iotest.ErrReader(fmt.Errorf("malformed trailer %q: %w", "/eth/v1/node?apikey="+secret, io.EOF))))
+	require.EqualError(t, err, "HTTP request failed")
+}
 
 type hostAddr string
 

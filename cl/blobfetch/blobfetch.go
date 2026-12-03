@@ -503,7 +503,7 @@ type redactedReader struct{ io.Reader }
 
 func (r redactedReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && err != io.EOF { //nolint:errorlint
 		err = redactCause(err)
 	}
 	return n, err
