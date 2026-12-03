@@ -447,7 +447,8 @@ func (ibs *IntraBlockState) SetNoConflictDetection() { ibs.noConflictDetection =
 
 // SetNoOrigins marks a run whose writes are never finalized, such as the
 // message of eth_call: only FinalizedWrites publishes the origins cold reads
-// collect, so they are not collected. Reset clears it.
+// collect, so they are not collected, and FinalizedWrites refuses such a run.
+// Reset clears it.
 func (ibs *IntraBlockState) SetNoOrigins() { ibs.noOrigins = true }
 
 func (ibs *IntraBlockState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
@@ -2057,6 +2058,9 @@ func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
+	if ibs.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	ibs.PublishOrigins()
 	writes := ibs.writes.Finalize()
 	var replaced map[accounts.Address]struct{}

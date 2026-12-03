@@ -183,3 +183,21 @@ func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ibs.origins.IsEmpty(), "Reset must end the run without origins")
 }
+
+// A run marked as never finalized has no origins to publish, so finalizing it fails until Reset ends the run.
+func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ibs.SetTxContext(100, 0)
+	ibs.SetNoOrigins()
+	_, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+
+	_, err = ibs.FinalizedWrites(nil)
+	require.ErrorContains(t, err, "SetNoOrigins")
+	ibs.Reset()
+	_, err = ibs.FinalizedWrites(nil)
+	require.NoError(t, err)
+}
