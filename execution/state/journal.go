@@ -81,9 +81,11 @@ type journalExtra struct {
 }
 
 // journalEntry is a compact tagged union stored inline in journal.entries.
-// The kind determines how to interpret value, aux, and flags. For a code entry,
-// aux holds the previous write's reason so the BAL can record a hash for an
-// adoption or inline bytecode for a regular write.
+// Fields are reused across kinds: value holds the reverted uint256, aux the
+// reverted scalar (nonce/refund/log index/incarnation), flags the booleans,
+// extra only what the infrequent kinds need.
+// For code changes, aux holds the previous write's reason so a revert preserves
+// whether the BAL records a hash or inline bytecode.
 type journalEntry struct {
 	account accounts.Address
 	key     accounts.StorageKey
