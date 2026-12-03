@@ -104,7 +104,9 @@ func caplinSnapshotFiles(dir string, segmentType snaptype.Enum, ext string) ([]s
 	return paths, nil
 }
 
-func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snapshotsync.DirtySegment, failFast bool) (err error) {
+// checkCaplinSnapshotSegment validates the layout of one segment and, when onWord is set, decodes every
+// stored word with it. Blob snapshots pass nil and skip the payloads entirely.
+func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snapshotsync.DirtySegment, failFast bool, onWord func(ordinal uint64, word []byte) error) (err error) {
 	from, to := segment.GetRange()
 	var segmentErr, indexErr error
 	record := func(target *error, next error) error {
@@ -161,6 +163,8 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 	getter := segment.MakeGetter()
 	getterSize := uint64(getter.DataLen())
 	var wordOffset uint64
+	checkWords := onWord != nil
+	var word []byte
 	for ordinal := range expected {
 		if segmentErr != nil && indexErr != nil {
 			break
@@ -188,6 +192,16 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 				return err
 			}
 			break
+		}
+		if checkWords {
+			getter.Reset(wordOffset)
+			word, _ = getter.Next(word[:0])
+			if wordErr := onWord(ordinal, word); wordErr != nil {
+				if err := record(&segmentErr, wordErr); err != nil {
+					return err
+				}
+				checkWords = false
+			}
 		}
 		wordOffset = nextOffset
 	}
