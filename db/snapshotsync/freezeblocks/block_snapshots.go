@@ -595,8 +595,8 @@ var bufPool = sync.Pool{
 }
 
 const (
-	dumpTxsHashGroup    = 256
-	dumpTxsMaxHashedTxn = 512 << 10
+	dumpTxsHashGroup  = 256
+	dumpTxsGroupBytes = 512 << 10
 )
 
 // DumpTxs - [from, to)
@@ -784,12 +784,12 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		}
 		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
 		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
-			if batchHashes && len(tv) <= dumpTxsMaxHashedTxn {
+			if batchHashes {
 				if bin, ok := types.BuiltinTransactionBinary(tv); ok {
 					group = append(group, tv)
 					msgs = append(msgs, bin)
 					groupBytes += len(tv)
-					if len(group) == dumpTxsHashGroup || groupBytes >= dumpTxsMaxHashedTxn {
+					if len(group) == dumpTxsHashGroup || groupBytes >= dumpTxsGroupBytes {
 						flush()
 					}
 					return nil
