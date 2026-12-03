@@ -24,6 +24,7 @@ package tracker
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"sync"
 	"time"
@@ -48,6 +49,12 @@ type peerState struct {
 
 // Registry remembers who announced what, and for how long ago.
 type Registry struct {
+	// Allow decides who may announce and who may be answered. Nil is an open
+	// tracker, which is right for a public chain; on a private one an open
+	// tracker tells a stranger which info-hashes the swarm holds, just as a
+	// DHT announce would.
+	Allow func(netip.Addr) bool
+
 	ttl time.Duration
 	now func() time.Time
 
@@ -76,6 +83,9 @@ func NewRegistry(ttl time.Duration) *Registry {
 // the source port is whatever ephemeral socket the peer announced from and is
 // no use to a dialer.
 func (r *Registry) TrackAnnounce(_ context.Context, req udp.AnnounceRequest, from trackerServer.AnnounceAddr) error {
+	if !r.allowed(from.Addr()) {
+		return fmt.Errorf("tracker: %s may not announce here", from.Addr())
+	}
 	peer := netip.AddrPortFrom(from.Addr(), req.Port)
 
 	r.mu.Lock()
@@ -113,8 +123,11 @@ func (r *Registry) GetPeers(
 	_ context.Context,
 	ih trackerServer.InfoHash,
 	opts trackerServer.GetPeersOpts,
-	_ trackerServer.AnnounceAddr,
+	remote trackerServer.AnnounceAddr,
 ) trackerServer.ServerAnnounceResult {
+	if !r.allowed(remote.Addr()) {
+		return trackerServer.ServerAnnounceResult{}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -148,6 +161,10 @@ func (r *Registry) Scrape(_ context.Context, hashes []trackerServer.InfoHash) ([
 		})
 	}
 	return out, nil
+}
+
+func (r *Registry) allowed(addr netip.Addr) bool {
+	return r.Allow == nil || r.Allow(addr)
 }
 
 // livePeersLocked drops the announces that have aged out as it reads them, so
