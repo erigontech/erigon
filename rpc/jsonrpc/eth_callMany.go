@@ -27,7 +27,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -224,7 +223,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			return nil, err
 		}
 		txCtx = protocol.NewEVMTxContext(msg)
-		evm = vm.NewEVM(blockCtx, txCtx, evm.IntraBlockState(), chainConfig, vm.Config{})
+		evm = vm.NewEVM(blockCtx, txCtx, evm.TransactionState(), chainConfig, vm.Config{})
 		storeEVM(evm)
 		// Execute the transaction message
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
@@ -245,7 +244,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	// overload state
 	st.SetTxContext(blockNum, len(replayTransactions))
 	if stateOverride != nil {
-		err = stateOverride.Override(evm.IntraBlockState(), vm.ActivePrecompiledContracts(rules), rules)
+		err = stateOverride.Override(evm.TransactionState(), vm.ActivePrecompiledContracts(rules), rules)
 		if err != nil {
 			return nil, err
 		}
@@ -271,10 +270,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			txn := &bundle.Transactions[i]
 			st.SetTxContext(blockNum, txIndex)
 			txIndex++
-			if txn.Gas == nil || *txn.Gas == 0 {
-				gas := hexutil.Uint64(gasBudget)
-				txn.Gas = &gas
-			}
 			if gasBudget == 0 {
 				return nil, clientLimitExceededError("the transactions of the request used all of --rpc.gascap")
 			}
@@ -287,7 +282,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			callCtx := blockCtx
 			txn.ZeroUnpricedBlobBaseFee(&callCtx)
 			vmConfig := vm.Config{NoBaseFee: true}
-			evm = vm.NewEVM(vm.ZeroUnpricedBaseFee(callCtx, txCtx, vmConfig), txCtx, evm.IntraBlockState(), chainConfig, vmConfig)
+			evm = vm.NewEVM(vm.ZeroUnpricedBaseFee(callCtx, txCtx, vmConfig), txCtx, evm.TransactionState(), chainConfig, vmConfig)
 			evm.SetPrecompiles(activePrecompiles)
 			storeEVM(evm)
 			result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())

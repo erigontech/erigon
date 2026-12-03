@@ -28,7 +28,7 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 	}
 	vm := NewVersionMap(nil)
 
-	runTx := func(txIdx int, f func(ibs *IntraBlockState)) {
+	runTx := func(txIdx int, f func(ibs *TransactionState)) {
 		ibs := NewWithVersionMap(reader, vm)
 		ibs.SetTxContext(100, txIdx)
 		ibs.SetVersion(0)
@@ -36,15 +36,15 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 		vm.FlushWrites(finalizedWrites(t, ibs, &chain.Rules{}), true)
 	}
 
-	runTx(0, func(ibs *IntraBlockState) {
+	runTx(0, func(ibs *TransactionState) {
 		require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(4)))
 	})
-	runTx(1, func(ibs *IntraBlockState) {
+	runTx(1, func(ibs *TransactionState) {
 		ok, err := ibs.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, ok)
 	})
-	runTx(2, func(ibs *IntraBlockState) {
+	runTx(2, func(ibs *TransactionState) {
 		require.NoError(t, ibs.CreateAccount(addr, true))
 	})
 
@@ -58,7 +58,7 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 
 // runRevivalTx runs f as tx txIdx on a noMaterialize IBS over vm and flushes its
 // finalized writes, which it returns.
-func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ibs *IntraBlockState)) *WriteSet {
+func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ibs *TransactionState)) *WriteSet {
 	t.Helper()
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	ibs.SetTxContext(100, txIdx)
@@ -68,16 +68,16 @@ func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ibs *IntraBloc
 	return writes
 }
 
-func createAndDestroy(t *testing.T, addr accounts.Address) func(ibs *IntraBlockState) {
-	return func(ibs *IntraBlockState) {
+func createAndDestroy(t *testing.T, addr accounts.Address) func(ibs *TransactionState) {
+	return func(ibs *TransactionState) {
 		require.NoError(t, ibs.CreateAccount(addr, true))
 		_, err := ibs.Selfdestruct(addr, false)
 		require.NoError(t, err)
 	}
 }
 
-func credit(t *testing.T, addr accounts.Address) func(ibs *IntraBlockState) {
-	return func(ibs *IntraBlockState) {
+func credit(t *testing.T, addr accounts.Address) func(ibs *TransactionState) {
+	return func(ibs *TransactionState) {
 		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	}
 }
@@ -102,7 +102,7 @@ func TestRecreateAfterCreditRevivalCarriesBalance(t *testing.T) {
 	vm := NewVersionMap(nil)
 	runRevivalTx(t, vm, 0, createAndDestroy(t, addr))
 	runRevivalTx(t, vm, 1, credit(t, addr))
-	runRevivalTx(t, vm, 2, func(ibs *IntraBlockState) {
+	runRevivalTx(t, vm, 2, func(ibs *TransactionState) {
 		require.NoError(t, ibs.CreateAccount(addr, true))
 		balance, err := ibs.GetBalance(addr)
 		require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestRecreateAfterDestructInEarlierTx(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xDE, 0xAD})
 	vm := NewVersionMap(nil)
 	runRevivalTx(t, vm, 0, createAndDestroy(t, addr))
-	runRevivalTx(t, vm, 1, func(ibs *IntraBlockState) {
+	runRevivalTx(t, vm, 1, func(ibs *TransactionState) {
 		require.NoError(t, ibs.CreateAccount(addr, true))
 		incarnation, err := ibs.GetIncarnation(addr)
 		require.NoError(t, err)

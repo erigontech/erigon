@@ -21,6 +21,8 @@ import (
 	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
+var decodedStateSize = metrics.GetOrCreateHistogram("decode_ssz_beacon_state_size")
+
 func (b *CachingBeaconState) EncodeSSZ(buf []byte) ([]byte, error) {
 	bts, err := b.BeaconState.EncodeSSZ(buf)
 	if err != nil {
@@ -36,8 +38,7 @@ func (b *CachingBeaconState) DecodeSSZ(buf []byte, version int) error {
 	if err := b.BeaconState.DecodeSSZ(buf, version); err != nil {
 		return err
 	}
-	sz := metrics.NewHistTimer("decode_ssz_beacon_state_size")
-	sz.Observe(float64(len(buf)))
+	decodedStateSize.Observe(float64(len(buf)))
 	return b.InitBeaconState()
 }
 
