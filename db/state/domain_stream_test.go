@@ -11,7 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 	btree2 "github.com/tidwall/btree"
 
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -418,4 +420,37 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 
 	require.Equal(v1[:], gotVal,
 		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
+}
+
+func TestDomainLatestIterFile_HashMapAccessorStartsAtFrom(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false)) // commitment v2 has no btree accessor
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 8)
+	tx := mdbxtest.BeginRw(t, db)
+	dt := d.beginForTests()
+	w := dt.NewWriter(db)
+	defer w.Close()
+	for _, row := range []struct {
+		key   string
+		txNum uint64
+	}{{"a", 1}, {"d", 1}, {"a", 9}, {"b", 9}} {
+		require.NoError(t, w.PutWithPrev([]byte(row.key), []byte("v"+row.key), row.txNum, nil))
+	}
+	require.NoError(t, w.Flush(t.Context(), tx))
+	dt.Close()
+	for step := range kv.Step(2) {
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	it, err := dt.DebugRangeLatest(tx, []byte("c"), nil, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	var got []string
+	for it.HasNext() {
+		k, v, err := it.Next()
+		require.NoError(t, err)
+		got = append(got, string(k)+"="+string(v))
+	}
+	require.Equal(t, []string{"d=vd"}, got)
 }
