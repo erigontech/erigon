@@ -795,6 +795,45 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 	}
 }
 
+func TestPoolBlsToExecutionChangesDoesNotPublishBeforeCapella(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	hashed := crypto.Sha256(pubkey[:])
+	credentials := common.Hash{byte(cfg.BLSWithdrawalPrefixByte)}
+	copy(credentials[1:], hashed[1:])
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(0, credentials)
+
+	domain, err := fork.ComputeDomain(cfg.DomainBLSToExecutionChange[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), st.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	message := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkey, To: common.Address{0xab}}
+	root, err := fork.ComputeSigningRoot(message, domain)
+	require.NoError(t, err)
+	change := &cltypes.SignedBLSToExecutionChange{Message: message, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	opPool := pool.NewOperationsPool(&cfg)
+	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	handler := &ApiHandler{
+		operationsPool:              opPool,
+		blsToExecutionChangeService: services.NewBLSToExecutionChangeService(opPool, beaconevents.NewEventEmitter(), syncedData, &cfg, verifier),
+		gossipManager:               gossipManager,
+	}
+
+	body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{change})
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Empty(t, opPool.BLSToExecutionChangesPool.Raw())
+}
+
 func TestPoolAggregatesAndProofs(t *testing.T) {
 	msg := []*cltypes.SignedAggregateAndProof{
 		{
