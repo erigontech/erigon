@@ -117,10 +117,7 @@ func DoCall(
 		evm.SetPrecompiles(precompiles)
 	}
 
-	// The overrides above are finalized; the message is not.
-	ibs.SetNoOrigins()
-	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-	result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+	result, err := ApplyCallMessage(evm, msg, engine)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +127,14 @@ func DoCall(
 		return nil, fmt.Errorf("execution aborted (timeout = %v)", callTimeout)
 	}
 	return result, nil
+}
+
+// ApplyCallMessage runs msg with refunds as a message whose writes are never finalized. It calls SetNoOrigins, so it must
+// run after any state the caller finalizes, such as the state overrides, and FinalizedWrites refuses the state after it.
+func ApplyCallMessage(evm *vm.EVM, msg protocol.Message, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
+	evm.IntraBlockState().SetNoOrigins()
+	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
+	return protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 }
 
 func NewEVMBlockContextWithOverrides(ctx context.Context, engine rules.EngineReader, header *types.Header, tx kv.Getter,
@@ -210,9 +215,9 @@ func VersionedCallState(ibs *state.IntraBlockState) {
 
 // VersionedBlockState is VersionedCallState for a state that runs several txs in order:
 // a later tx may re-create an account an earlier one destroyed, so CreateAccount keeps
-// the read that carries the balance it was given in between.
+// the read that carries the balance it was given in between. The caller establishes the
+// fresh version map (via New/NewPooled or Reset) before calling this.
 func VersionedBlockState(ibs *state.IntraBlockState) {
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 	ibs.SetTxContext(0, 0)
 }
 
@@ -289,11 +294,7 @@ func (r *ReusableCaller) DoCallWithNewGas(
 		}
 	}()
 
-	// InitialState finalized the overrides; the message is not.
-	ibs.SetNoOrigins()
-	gp := new(protocol.GasPool).AddGas(r.message.Gas()).AddBlobGas(r.message.BlobGas())
-
-	result, err := protocol.ApplyMessage(r.evm, r.message, gp, true /* refunds */, false /* gasBailout */, engine)
+	result, err := ApplyCallMessage(r.evm, r.message, engine)
 	if err != nil {
 		return nil, err
 	}

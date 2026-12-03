@@ -1430,6 +1430,34 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
+// A slashing whose indices are all already equivocating is ignored without the fork-choice write lock, so such
+// messages cannot hold up block and attestation processing.
+func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	store := &ForkChoiceStore{
+		operationsPool:       pool.NewOperationsPool(&cfg),
+		equivocatingIndicies: []byte{0b00000010},
+	}
+	slashing := &cltypes.AttesterSlashing{
+		Attestation_1: &cltypes.IndexedAttestation{
+			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
+		},
+		Attestation_2: &cltypes.IndexedAttestation{
+			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
+		},
+	}
+	store.mu.RLock()
+	done := make(chan error, 1)
+	go func() { done <- store.OnAttesterSlashing(slashing, false) }()
+	select {
+	case err := <-done:
+		store.mu.RUnlock()
+		require.ErrorIs(t, err, ErrIgnore)
+	case <-time.After(time.Second):
+		t.Fatal("OnAttesterSlashing waited for the fork-choice write lock")
+	}
+}
+
 func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
