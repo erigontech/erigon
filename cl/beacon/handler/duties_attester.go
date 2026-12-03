@@ -126,7 +126,6 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 // which bounds the walk.
 func appendEpochAttesterDuties(resp []attesterDutyResponse, idxSet map[int]struct{}, expectedSlot, slotsPerEpoch uint64,
 	committee func(slot, committeeIndex uint64) ([]uint32, uint64, error),
-	publicKey func(validatorIndex uint64) (common.Bytes48, error),
 ) ([]attesterDutyResponse, error) {
 	for slot := expectedSlot; slot < expectedSlot+slotsPerEpoch; slot++ {
 		for committeeIndex := uint64(0); ; committeeIndex++ {
@@ -138,12 +137,7 @@ func appendEpochAttesterDuties(resp []attesterDutyResponse, idxSet map[int]struc
 				if _, ok := idxSet[int(validatorIndex)]; !ok {
 					continue
 				}
-				pubkey, err := publicKey(uint64(validatorIndex))
-				if err != nil {
-					return nil, err
-				}
 				resp = append(resp, attesterDutyResponse{
-					Pubkey:                  pubkey,
 					ValidatorIndex:          uint64(validatorIndex),
 					CommitteeIndex:          committeeIndex,
 					CommitteeLength:         uint64(len(validatorIndices)),
@@ -158,6 +152,17 @@ func appendEpochAttesterDuties(resp []attesterDutyResponse, idxSet map[int]struc
 		}
 	}
 	return resp, nil
+}
+
+func fillAttesterDutyKeys(duties []attesterDutyResponse, s *state.CachingBeaconState) error {
+	for i := range duties {
+		key, err := s.ValidatorPublicKey(int(duties[i].ValidatorIndex))
+		if err != nil {
+			return err
+		}
+		duties[i].Pubkey = key
+	}
+	return nil
 }
 
 func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -199,6 +204,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	lowestAvailableSlot := a.forkchoiceStore.LowestAvailableSlot()
 	var dependentRoot common.Hash
 	var servedHeadRoot common.Hash
+	var servedValidatorCount int
 	var optimistic, useHistory, stallAdvance bool
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
@@ -219,7 +225,11 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 			return err
 		}
 		dependentRoot = root
-		if stallAdvance || len(idxSet) == 0 {
+		if stallAdvance {
+			servedValidatorCount = s.ValidatorLength()
+			return nil
+		}
+		if len(idxSet) == 0 {
 			return nil
 		}
 		committeeCount := s.CommitteeCount(epoch)
@@ -227,11 +237,11 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 			func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
 				committee, err := s.GetBeaconCommitee(slot, committeeIndex)
 				return committee, committeeCount, err
-			},
-			func(validatorIndex uint64) (common.Bytes48, error) {
-				return s.ValidatorPublicKey(int(validatorIndex))
 			})
-		return err
+		if err != nil {
+			return err
+		}
+		return fillAttesterDutyKeys(resp, s)
 	}); err != nil {
 		return nil, err
 	}
@@ -244,15 +254,28 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return nil, err
 		}
+		for index := range idxSet {
+			if index < 0 || index >= servedValidatorCount {
+				delete(idxSet, index)
+			}
+		}
 		if len(idxSet) > 0 {
 			resp, err = appendEpochAttesterDuties(resp, idxSet, expectedSlot, a.beaconChainCfg.SlotsPerEpoch,
 				func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
 					committee, committeesAtSlot := view(slot, committeeIndex)
 					return committee, committeesAtSlot, nil
-				},
-				func(validatorIndex uint64) (common.Bytes48, error) {
-					return a.syncedData.ValidatorPublicKeyByIndex(int(validatorIndex))
 				})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(resp) > 0 {
+			err = a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
+				if root != servedHeadRoot {
+					return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("head changed during attester duty calculation"))
+				}
+				return fillAttesterDutyKeys(resp, s)
+			})
 			if err != nil {
 				return nil, err
 			}
