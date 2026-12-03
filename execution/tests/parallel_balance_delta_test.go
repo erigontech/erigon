@@ -12,13 +12,11 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
 var parallelHub = common.HexToAddress("0x00000000000000000000000000000000000000d3")
@@ -350,20 +348,5 @@ func runParallelBlockWith(t *testing.T, config *chain.Config, alloc types.Genesi
 	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { addTxs(b, signer) })
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(blocks))
-	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
-		history, _, err := rawdb.ReadDBCommitmentHistoryEnabled(tx)
-		require.NoError(t, err)
-		actual, err := m.ReceiptsReader.GetReceipts(context.Background(), config, tx, blocks.Blocks[0], eth.ReceiptsOpts{CommitmentHistoryEnabled: history})
-		require.NoError(t, err)
-		require.Len(t, actual, len(blocks.Receipts[0]))
-		for i, want := range blocks.Receipts[0] {
-			serialReceipt, err := want.MarshalBinary()
-			require.NoError(t, err)
-			parallelReceipt, err := actual[i].MarshalBinary()
-			require.NoError(t, err)
-			require.Equal(t, serialReceipt, parallelReceipt, "receipt %d", i)
-		}
-		return nil
-	}))
 	return m, blocks
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -382,6 +383,20 @@ func TestDeferredCredits_NotToAccountCreatedInTx(t *testing.T) {
 	balance, err := ibs.GetBalance(coinbase)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), balance)
+}
+
+func TestDeferredCredits_TraceKeepsThePath(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(40)
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+	ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+	ibs.SetTrace(true)
+	ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr], "a traced run must defer like an untraced one")
 }
 
 func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {

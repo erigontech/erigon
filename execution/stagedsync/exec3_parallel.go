@@ -1999,7 +1999,8 @@ func (result *execResult) calcFees(
 		cbOverride = true
 		cbBalanceDeleted = bw.Deletes()
 	}
-	if nw, ok := result.TxOut.GetNonce(result.Coinbase); ok {
+	nw, cbNonceWritten := result.TxOut.GetNonce(result.Coinbase)
+	if cbNonceWritten {
 		coinbaseNonce = nw.Val
 	}
 	coinbaseCodeHash := accounts.EmptyCodeHash
@@ -2140,7 +2141,6 @@ func (result *execResult) calcFees(
 			cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
 			// A live coinbase can keep its existing account record.
 			_, cbDeferred := result.DeferredCredits[result.Coinbase]
-			_, cbNonceWritten := result.TxOut.GetNonce(result.Coinbase)
 			stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
 			skipAddress := (((vm.HasBAL || stableCoinbase) && !cbOverride) || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
 			addrAcc := &accounts.Account{Balance: newCoinbaseBalance}

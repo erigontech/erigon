@@ -1034,7 +1034,7 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 }
 
 func (ibs *IntraBlockState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
-	if !ibs.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ibs.deferredSender || ibs.tracingHooks != nil || ibs.trace || dbg.TraceTransactionIO || dbg.TraceAccount(addr.Value()) {
+	if !ibs.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ibs.deferredSender || ibs.tracingHooks != nil {
 		return false, nil
 	}
 	if _, read := ibs.reads.GetBalance(addr); read || ibs.hasWrite(addr, BalancePath, accounts.NilKey) {
