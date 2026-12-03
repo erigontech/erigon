@@ -201,7 +201,7 @@ func TestProduceBeaconBodyScoresTheHeadFlagWithTheFullParentPayloadApplied(t *te
 				voter := committee[0]
 				key, err := bls.GenerateKey()
 				require.NoError(t, err)
-				validator := s.ValidatorSet().Get(int(voter))
+				validator := s.ValidatorSet().Get(int(voter)).Clone()
 				validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 				s.SetValidatorAtIndex(int(voter), validator)
 				f.start(t, cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion), 1, cltypes.PayloadStatusFull)
