@@ -17,6 +17,7 @@
 package snapshotauth
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -31,6 +32,14 @@ type InvocationClaim struct {
 	At          time.Time
 	MaxLifetime time.Duration // zero for no maximum
 }
+
+// ErrInvalidInvocation marks an invocation that cannot be accepted whatever
+// authority stands behind it; ErrInsufficientAuthority one whose authority
+// does not reach what it asks.
+var (
+	ErrInvalidInvocation     = errors.New("invalid invocation")
+	ErrInsufficientAuthority = errors.New("insufficient authority")
+)
 
 // MissingProofsError names the proofs an invocation cites that the server
 // does not hold, so that the caller can send them.
@@ -48,26 +57,26 @@ func VerifyInvocation(raw []byte, proof func(cid string) ([]byte, bool), claim I
 	resolve LogResolver, revoked *RevocationStore) (*ucan.Invocation, []*ucan.Delegation, error) {
 	decoded, err := ucan.DecodeInvocation(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidInvocation, err)
 	}
 	issuer, err := resolveIdentity(decoded.Issuer, resolve)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invocation from %s: %w", decoded.Issuer, err)
+		return nil, nil, fmt.Errorf("%w: from %s: %w", ErrInvalidInvocation, decoded.Issuer, err)
 	}
 	inv, err := ucan.VerifyInvocation(raw, issuer.AuthoritiesAt(claim.At), claim.At)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidInvocation, err)
 	}
 	if inv.Audience == "" || inv.Audience != claim.Audience {
-		return nil, nil, fmt.Errorf("invocation: addressed to %q, not to %s", inv.Audience, claim.Audience)
-	}
-	if inv.Command != claim.Command {
-		return nil, nil, fmt.Errorf("invocation: invokes %s, not %s", inv.Command, claim.Command)
+		return nil, nil, fmt.Errorf("%w: addressed to %q, not to %s", ErrInvalidInvocation, inv.Audience, claim.Audience)
 	}
 	if claim.MaxLifetime > 0 {
 		if inv.Expires == nil || time.Unix(*inv.Expires, 0).Sub(claim.At) > claim.MaxLifetime {
-			return nil, nil, fmt.Errorf("invocation: lifetime exceeds %s", claim.MaxLifetime)
+			return nil, nil, fmt.Errorf("%w: lifetime exceeds %s", ErrInvalidInvocation, claim.MaxLifetime)
 		}
+	}
+	if inv.Command != claim.Command {
+		return nil, nil, fmt.Errorf("%w: invokes %s, not %s", ErrInsufficientAuthority, inv.Command, claim.Command)
 	}
 	if inv.Issuer == inv.Subject && len(inv.Proofs) == 0 {
 		return inv, nil, nil
@@ -90,14 +99,14 @@ func VerifyInvocation(raw []byte, proof func(cid string) ([]byte, bool), claim I
 		Root: inv.Subject, Audience: inv.Issuer, Command: inv.Command, At: claim.At,
 	}, resolve, revoked)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invocation: %w", err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInsufficientAuthority, err)
 	}
 	if len(chain) != len(inv.Proofs) {
-		return nil, nil, fmt.Errorf("invocation: names %d proofs and its chain uses %d", len(inv.Proofs), len(chain))
+		return nil, nil, fmt.Errorf("%w: names %d proofs and its chain uses %d", ErrInsufficientAuthority, len(inv.Proofs), len(chain))
 	}
 	for _, d := range chain {
 		if d.Subject != inv.Subject {
-			return nil, nil, fmt.Errorf("invocation: %s delegates over %s, not %s", d.Issuer, d.Subject, inv.Subject)
+			return nil, nil, fmt.Errorf("%w: %s delegates over %s, not %s", ErrInsufficientAuthority, d.Issuer, d.Subject, inv.Subject)
 		}
 	}
 	return inv, chain, nil

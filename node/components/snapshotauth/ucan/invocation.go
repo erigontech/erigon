@@ -117,7 +117,7 @@ func DecodeInvocation(raw []byte) (*Invocation, error) {
 }
 
 func decodeInvocation(payload []byte) (*Invocation, error) {
-	dec, err := cbor.DecOptions{DefaultMapType: reflect.TypeOf(map[string]any{})}.DecMode()
+	dec, err := cbor.DecOptions{DefaultMapType: reflect.TypeFor[map[string]any]()}.DecMode()
 	if err != nil {
 		return nil, err
 	}
