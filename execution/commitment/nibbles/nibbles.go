@@ -139,7 +139,8 @@ func CommonPrefixLen(a, b []byte) int {
 }
 
 // Pack packs nibbles two per byte into dst, high nibble first, with a zero low half after an odd last nibble.
-// It panics on a nibble above 0x0f.
+// It panics on a nibble above 0x0f. dst must hold (len(nibbles)+1)/2 bytes, and must not start inside nibbles
+// after its first byte.
 func Pack(nibbles, dst []byte) {
 	var all uint64
 	i := 0

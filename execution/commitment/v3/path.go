@@ -56,7 +56,7 @@ func PackedMatches(packed []byte, nibbles []byte) bool {
 
 func unpackPath(packed []byte, count int, dst []byte) []byte {
 	dst = slices.Grow(dst[:0], count)[:count]
-	nibbles.Expand(packed[:count/2], dst)
+	nibbles.Expand(slices.Clip(packed)[:count/2], dst)
 	if count&1 == 1 {
 		dst[count-1] = packed[count/2] >> 4
 	}
