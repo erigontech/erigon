@@ -33,7 +33,7 @@ var (
 	archRunaheadRuns   = dbg.EnvInt("ARCH_RUNAHEAD_RUNS", 1)
 	archRunaheadIO     = dbg.EnvInt("ARCH_RUNAHEAD_IO", 32)
 	// archRunaheadIdle stops a tx's run that queued no storage miss in this time: a compute-bound tx has nothing to prefetch.
-	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 1000)) * time.Microsecond
+	archRunaheadIdle = time.Duration(dbg.EnvInt("ARCH_RUNAHEAD_IDLE_US", 100)) * time.Microsecond
 )
 
 // runaheadGetter answers a storage read from the state cache or as absent, and queues the missed key for the
