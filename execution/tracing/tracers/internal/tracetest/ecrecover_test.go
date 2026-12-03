@@ -55,7 +55,7 @@ func ecrecoverInput(t *testing.T) ([]byte, accounts.Address) {
 	return input, accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
 }
 
-func callEcrecover(ibs *state.IntraBlockState, hooks *tracing.Hooks, input []byte, gas uint64) ([]byte, error) {
+func callEcrecover(ibs *state.TransactionState, hooks *tracing.Hooks, input []byte, gas uint64) ([]byte, error) {
 	from := accounts.InternAddress(common.HexToAddress("0x1000"))
 	to := accounts.InternAddress(common.HexToAddress("0x01"))
 	config := chain.AllProtocolChanges.Copy()

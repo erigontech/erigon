@@ -223,7 +223,7 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 				address = accounts.InternKey(stack[len(stack)-1].Bytes32())
 				value   uint256.Int
 			)
-			value, _ = l.env.IntraBlockState.GetState(contractAddr, address)
+			value, _ = l.env.TransactionState.GetState(contractAddr, address)
 			l.storage[contractAddr][address.Value()] = value.Bytes32()
 			outputStorage = true
 		}
@@ -239,7 +239,7 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 	}
 	l.pending = pendingStep{
 		ok: true, pc: pc, op: op, gas: gas, cost: cost, depth: depth,
-		refund: l.env.IntraBlockState.GetRefund(), err: err, contract: contractAddr, storage: outputStorage,
+		refund: l.env.TransactionState.GetRefund(), err: err, contract: contractAddr, storage: outputStorage,
 	}
 	if !l.cfg.DisableStack {
 		l.stack.encode(stack)

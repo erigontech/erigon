@@ -170,11 +170,11 @@ func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
 	}
 	logger := log.New()
 	chainReader := consensuschain.NewReader(chainConfig, nil, nil, logger) // tx and blockReader don't care
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 		return nil, nil
 	}
-	var intraBlockState state.IntraBlockState // don't care
-	var tracer tracing.Hooks                  // don't care
+	var intraBlockState state.TransactionState // don't care
+	var tracer tracing.Hooks                   // don't care
 	var eth1Engine rules.Engine
 	mergeEngine := New(eth1Engine)
 	err := mergeEngine.Initialize(chainConfig, chainReader, header, &intraBlockState, systemCallCustom, logger, &tracer)
@@ -269,10 +269,10 @@ func TestInitializeTracesTheRulesTheSystemCallResolves(t *testing.T) {
 
 			logger := log.New()
 			chainReader := consensuschain.NewReader(&chainConfig, nil, nil, logger)
-			systemCallCustom := func(accounts.Address, []byte, *state.IntraBlockState, *types.Header, bool) ([]byte, error) {
+			systemCallCustom := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
 				return nil, nil
 			}
-			var intraBlockState state.IntraBlockState
+			var intraBlockState state.TransactionState
 			var eth1Engine rules.Engine
 
 			require.NoError(t, New(eth1Engine).Initialize(&chainConfig, chainReader, header,
@@ -295,14 +295,14 @@ func TestInitializeTracesHistoryStorageCall(t *testing.T) {
 		Time:       1,
 		ParentHash: common.HexToHash("0x1234"),
 	}
-	var intraBlockState state.IntraBlockState
+	var intraBlockState state.TransactionState
 	var callOrder []string
 	tracer := tracing.Hooks{
 		OnSystemCallStartV2: func(env *tracing.VMContext) {
 			callOrder = append(callOrder, "start")
 			require.NotNil(t, env)
 			require.Same(t, chainConfig, env.ChainConfig)
-			require.Same(t, &intraBlockState, env.IntraBlockState)
+			require.Same(t, &intraBlockState, env.TransactionState)
 			require.Equal(t, header.Number.Uint64(), env.BlockNumber)
 			require.Equal(t, header.Time, env.Time)
 			require.NotNil(t, env.Rules)
@@ -311,7 +311,7 @@ func TestInitializeTracesHistoryStorageCall(t *testing.T) {
 		OnSystemCallStart: func() { t.Fatal("legacy hook called when V2 is available") },
 		OnSystemCallEnd:   func() { callOrder = append(callOrder, "end") },
 	}
-	syscall := func(addr accounts.Address, data []byte, ibs *state.IntraBlockState, gotHeader *types.Header, constCall bool) ([]byte, error) {
+	syscall := func(addr accounts.Address, data []byte, ibs *state.TransactionState, gotHeader *types.Header, constCall bool) ([]byte, error) {
 		callOrder = append(callOrder, "call")
 		require.Equal(t, params.HistoryStorageAddress, addr)
 		require.Equal(t, header.ParentHash[:], data)

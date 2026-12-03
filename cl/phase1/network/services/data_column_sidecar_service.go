@@ -341,17 +341,19 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return ErrIgnore
 	}
 
+	// [IGNORE] The sidecar's block's parent has been seen. Checked before the signature: the signature does not cover
+	// the column, so one signed header with an unknown parent could be sent with any number of columns, each one
+	// verified and then ignored without a score penalty.
+	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
+	if !ok {
+		return ErrIgnore
+	}
+
 	// [REJECT] The proposer signature is valid
 	if pass, err := s.verifyProposerSignature(blockHeader.ProposerIndex, msg.SignedBlockHeader); err != nil {
 		return fmt.Errorf("invalid proposer signature for data column sidecar: %w", err)
 	} else if !pass {
 		return errors.New("invalid proposer signature for data column sidecar")
-	}
-
-	// [IGNORE] The sidecar's block's parent has been seen
-	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
-	if !ok {
-		return ErrIgnore
 	}
 
 	// [REJECT] The sidecar is from a higher slot than parent

@@ -92,11 +92,10 @@ func TestLiveReadMatchesInterpreter(t *testing.T) {
 			tc.setup(vmLive, addr)
 			tc.setup(vmView, addr)
 
-			ibs := New(tc.base())
+			ibs := NewWithVersionMap(tc.base(), vmLive)
 			defer ibs.Close()
 			ibs.SetTxContext(0, txIdx)
 			ibs.SetVersion(0)
-			ibs.SetVersionMap(vmLive)
 
 			liveExists, err := ibs.Exist(addr)
 			require.NoError(t, err)
