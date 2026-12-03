@@ -336,6 +336,79 @@ func TestBlockGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 	}
 }
 
+// An unresolved safe or finalized tag reads as an unknown block for the block
+// access list: eth_getBlockAccessList answers null and debug_getRawBlockAccessList -32001.
+func TestBlockAccessList_UnresolvedSafeOrFinalizedTag(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := context.Background()
+	tx, err := m.DB.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	rawdb.WriteForkchoiceSafe(tx, common.Hash{})
+	rawdb.WriteForkchoiceFinalized(tx, common.Hash{})
+	require.NoError(t, tx.Commit())
+
+	base := newBaseApiForTest(m)
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+	for _, number := range []rpc.BlockNumber{rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+		t.Run(number.String(), func(t *testing.T) {
+			sel := rpc.BlockNumberOrHashWithNumber(number)
+
+			bal, err := eth.GetBlockAccessList(ctx, sel)
+			assert.NoError(t, err)
+			assert.Nil(t, bal)
+
+			_, err = debugAPI.GetRawBlockAccessList(ctx, sel)
+			var custom *rpc.CustomError
+			if assert.ErrorAs(t, err, &custom) {
+				assert.Equal(t, -32001, custom.Code)
+			}
+		})
+	}
+}
+
+// The other getters that answer null for an unknown block also answer null for
+// an unresolved safe or finalized tag.
+func TestSiblingGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := context.Background()
+	tx, err := m.DB.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	rawdb.WriteForkchoiceSafe(tx, common.Hash{})
+	rawdb.WriteForkchoiceFinalized(tx, common.Hash{})
+	require.NoError(t, tx.Commit())
+
+	base := newBaseApiForTest(m)
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+	ots := NewOtterscanAPI(base, m.DB, 25)
+	for _, number := range []rpc.BlockNumber{rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+		sel := rpc.BlockNumberOrHashWithNumber(number)
+		calls := []struct {
+			name string
+			call func() (any, error)
+		}{
+			{"eth_getUncleByBlockNumberAndIndex", func() (any, error) { return eth.GetUncleByBlockNumberAndIndex(ctx, number, 0) }},
+			{"eth_getRawTransactionByBlockNumberAndIndex", func() (any, error) {
+				return eth.GetRawTransactionByBlockNumberAndIndex(ctx, number, 0)
+			}},
+			{"debug_getRawHeader", func() (any, error) { return debugAPI.GetRawHeader(ctx, sel) }},
+			{"debug_getRawBlock", func() (any, error) { return debugAPI.GetRawBlock(ctx, sel) }},
+			{"debug_getRawReceipts", func() (any, error) { return debugAPI.GetRawReceipts(ctx, sel) }},
+			{"ots_getBlockDetails", func() (any, error) { return ots.GetBlockDetails(ctx, number) }},
+		}
+		for _, c := range calls {
+			t.Run(number.String()+"/"+c.name, func(t *testing.T) {
+				res, err := c.call()
+				require.NoError(t, err)
+				require.Empty(t, res)
+			})
+		}
+	}
+}
+
 func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	ctx := context.Background()

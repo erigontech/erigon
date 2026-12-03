@@ -17,7 +17,6 @@
 package rpchelper
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/common"
@@ -29,18 +28,24 @@ import (
 
 const UnknownBlockCode = -39001
 
-func unknownBlockErr(requested string, latestBlock uint64) *rpc.CustomError {
-	return &rpc.CustomError{
-		Code:    UnknownBlockCode,
-		Message: fmt.Sprintf("block %q not available (head block: %d)", requested, latestBlock),
-	}
+// unknownBlockError says that the safe or finalized tag cannot be resolved to a
+// block yet. Its code is UnknownBlockCode, and it unwraps to rpc.BlockNotFoundErr,
+// so a method that answers null for an unknown block also answers null for it.
+type unknownBlockError struct {
+	requested   string
+	latestBlock uint64
 }
 
-// IsUnresolvedTag reports whether err says that the safe or finalized tag cannot
-// be resolved to a block yet.
-func IsUnresolvedTag(err error) bool {
-	var customErr *rpc.CustomError
-	return errors.As(err, &customErr) && customErr.Code == UnknownBlockCode
+func (e *unknownBlockError) Error() string {
+	return fmt.Sprintf("block %q not available (head block: %d)", e.requested, e.latestBlock)
+}
+
+func (e *unknownBlockError) ErrorCode() int { return UnknownBlockCode }
+
+func (e *unknownBlockError) Unwrap() error { return rpc.BlockNotFoundErr{BlockId: e.requested} }
+
+func unknownBlockErr(requested string, latestBlock uint64) error {
+	return &unknownBlockError{requested: requested, latestBlock: latestBlock}
 }
 
 func GetLatestBlockNumber(tx kv.Tx) (uint64, error) {

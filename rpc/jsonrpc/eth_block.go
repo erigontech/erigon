@@ -228,7 +228,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	} else {
 		blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
 		if err != nil {
-			if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
+			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 			}
 			return nil, err
@@ -293,7 +293,7 @@ func (api *APIImpl) GetHeaderByNumber(ctx context.Context, blockNumber rpc.Block
 
 	header, err := api.headerByNumber(ctx, blockNumber, tx)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil
 		}
 		return nil, err
@@ -471,7 +471,7 @@ func (api *APIImpl) GetBlockTransactionCountByNumber(ctx context.Context, blockN
 
 	blockNum, blockHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) || rpchelper.IsUnresolvedTag(err) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 		}
 		return nil, err
