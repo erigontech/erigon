@@ -81,10 +81,11 @@ func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
 		wantCalls   []stallObservation
 	}{
 		{name: "empty success", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 10, wantCalls: []stallObservation{{true, 10}}},
-		{name: "overlap block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, highestSeen: 10, wantCalls: []stallObservation{{true, 10}}},
+		{name: "short overlap reply", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, highestSeen: 10, wantCalls: []stallObservation{}},
 		{name: "newer block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 10, wantCalls: []stallObservation{{false, 10}}},
-		{name: "re-entry below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []stallObservation{{true, 15}}},
+		{name: "short reply below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []stallObservation{}},
 		{name: "range below highest seen", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 40, wantCalls: []stallObservation{}},
+		{name: "nil reply", highestSeen: 10, wantCalls: []stallObservation{}},
 		{name: "progress past fork choice", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 5, wantCalls: []stallObservation{{true, 5}}},
 		{name: "request error", err: errors.New("request failed"), wantCalls: []stallObservation{}},
 		{name: "no peers", err: errors.Join(errors.New("wrapped"), peers.ErrNoPeers), wantCalls: []stallObservation{}},
@@ -2527,7 +2528,11 @@ func TestStallSignalMarkedDuringRound(t *testing.T) {
 		d.SetHighestProcessedSlot(10)
 		start := time.Now()
 		var marks []time.Duration
-		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(bool, uint64) { marks = append(marks, time.Since(start)) })
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) {
+			if stall {
+				marks = append(marks, time.Since(start))
+			}
+		})
 		d.RequestMore(t.Context())
 		require.GreaterOrEqual(t, len(marks), 2, "at least two marks so the interval check has a pair")
 		require.Less(t, marks[0], time.Second, "first mark at the first empty answer, not at the end of the round")
@@ -2572,13 +2577,19 @@ func TestStallSignalPendingGloasOldReply(t *testing.T) {
 	}
 }
 
-func TestStallSignalHTTPNewerBlock(t *testing.T) {
+func phase0BlockAtSlot11(t *testing.T) (clparams.BeaconChainConfig, []byte) {
+	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
 	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
 	block.Block.Slot = 11
 	encoded, err := block.EncodeSSZ(nil)
 	require.NoError(t, err)
+	return cfg, encoded
+}
+
+func TestStallSignalHTTPNewerBlock(t *testing.T) {
+	cfg, encoded := phase0BlockAtSlot11(t)
 	for _, preferred := range []bool{true, false} {
 		t.Run(fmt.Sprintf("preferred=%t", preferred), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -2619,12 +2630,7 @@ func TestStallSignalHTTPNewerBlock(t *testing.T) {
 }
 
 func TestReviewStallEmptyAfterNewerReply(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.InitializeForkSchedule()
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
-	block.Block.Slot = 11
-	encoded, err := block.EncodeSSZ(nil)
-	require.NoError(t, err)
+	cfg, encoded := phase0BlockAtSlot11(t)
 	synctest.Test(t, func(t *testing.T) {
 		previousInterval, previousDelay, previousClient := forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient
 		defer func() {
@@ -2654,49 +2660,303 @@ func TestReviewStallEmptyAfterNewerReply(t *testing.T) {
 	})
 }
 
-func TestReviewStallPreferredHTTPEmptyPastHeldTip(t *testing.T) {
+func TestReviewStallHTTPEmptyPastHeldTip(t *testing.T) {
+	for _, preferred := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preferred=%t", preferred), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previousClient := beaconAPIClient
+				defer func() { beaconAPIClient = previousClient }()
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+				})}
+				d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+				d.SetHighestProcessedSlot(64)
+				d.SetCurrentSlotSampler(func() uint64 { return 70 })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(preferred)
+				d.gloasLookahead = makeGloasBlock(66, common.Hash{1}, common.Hash{})
+				d.gloasNextUnscanned = 67
+				d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					if preferred {
+						return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+					}
+					return nil, "bad-peer", errors.New("probe failed")
+				}
+				calls := []bool{}
+				d.SetEmptyRangeObserver(func() uint64 { return 66 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+				d.RequestMore(t.Context())
+				if preferred {
+					require.Equal(t, []bool{true}, calls, "an empty preferred-HTTP range past the already-seen held tip marks a stall")
+				} else {
+					require.Contains(t, calls, true, "the background HTTP fallback's empty reply marks a stall")
+				}
+			})
+		})
+	}
+}
+
+type slowRewardSentinel struct {
+	*emptyThenBlockSentinel
+	decoded atomic.Bool
+}
+
+func (s *slowRewardSentinel) RewardPeer(ctx context.Context, _ *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.decoded.Store(true)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStallDecodedReplyAtRoundDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		previousClient := beaconAPIClient
-		defer func() { beaconAPIClient = previousClient }()
-		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
-		})}
-		d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
-		d.SetHighestProcessedSlot(64)
-		d.SetCurrentSlotSampler(func() uint64 { return 70 })
-		d.SetHTTPFallbackURL("http://beacon.invalid")
-		d.httpPreferred.Store(true)
-		d.gloasLookahead = makeGloasBlock(66, common.Hash{1}, common.Hash{})
-		d.gloasNextUnscanned = 67
-		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-			return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
-		}
-		calls := []bool{}
-		d.SetEmptyRangeObserver(func() uint64 { return 66 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
-		d.RequestMore(t.Context())
-		require.Equal(t, []bool{true}, calls, "an empty preferred-HTTP range past the already-seen held tip marks a stall")
+		sentinel := &slowRewardSentinel{emptyThenBlockSentinel: &emptyThenBlockSentinel{
+			emptyReturned: make(chan struct{}),
+			allowBlock:    make(chan struct{}),
+		}}
+		close(sentinel.allowBlock)
+		rpcClient, cfg := newContextBlockingBeaconRPC(t.Context(), sentinel)
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
+		digest, err := clock.ComputeForkDigest(cfg.GenesisEpoch)
+		require.NoError(t, err)
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+		sentinel.response = response.Bytes()
+
+		d := NewForwardBeaconDownloader(t.Context(), rpcClient, cfg)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		var calls []bool
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		d.RequestMore(ctx)
+		require.True(t, sentinel.decoded.Load(), "the RPC decoded slot 11 before the deadline")
+		require.Equal(t, []bool{true, false}, calls, "the decoded newer reply clears the earlier empty mark")
 	})
 }
 
-func TestReviewStallBackgroundHTTPEmptyPastHeldTip(t *testing.T) {
+func TestStallHTTPEmptyWithoutHeldTip(t *testing.T) {
+	for _, preferred := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preferred=%t", preferred), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var requests atomic.Int32
+				previousClient := beaconAPIClient
+				defer func() { beaconAPIClient = previousClient }()
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+				})}
+				d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+				d.SetHighestProcessedSlot(64)
+				d.SetCurrentSlotSampler(func() uint64 { return 80 })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(preferred)
+				d.requestBlocksByRange = func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					<-ctx.Done()
+					return nil, "", ctx.Err()
+				}
+				timeout := time.Second
+				if !preferred {
+					timeout += forwardBeaconFallbackDelay
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				var marks int
+				d.SetEmptyRangeObserver(func() uint64 { return 64 }, func(stall bool, _ uint64) {
+					if stall {
+						marks++
+					}
+				})
+				d.RequestMore(ctx)
+				require.EqualValues(t, 16, requests.Load(), "HTTP answered every slot from 65 through 80")
+				require.Equal(t, 1, marks, "the successful empty HTTP range past slot 64 marks the stall")
+			})
+		})
+	}
+}
+
+func TestStallBackgroundHTTPNewerReplyAtCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		cfg, encoded := phase0BlockAtSlot11(t)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		previousClient := beaconAPIClient
 		defer func() { beaconAPIClient = previousClient }()
+		var requests atomic.Int32
 		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			if requests.Add(1) == 10 {
+				defer cancel()
+			}
+			if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encoded)), Request: r}, nil
 		})}
-		d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
-		d.SetHighestProcessedSlot(64)
-		d.SetCurrentSlotSampler(func() uint64 { return 70 })
+		d := NewForwardBeaconDownloader(ctx, nil, &cfg)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
 		d.SetHTTPFallbackURL("http://beacon.invalid")
-		d.gloasLookahead = makeGloasBlock(66, common.Hash{1}, common.Hash{})
-		d.gloasNextUnscanned = 67
-		d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-			return nil, "bad-peer", errors.New("probe failed")
+		var probes atomic.Int32
+		d.requestBlocksByRange = func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			if probes.Add(1) == 1 {
+				return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+			}
+			<-ctx.Done()
+			return nil, "", ctx.Err()
 		}
-		calls := []bool{}
-		d.SetEmptyRangeObserver(func() uint64 { return 66 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		var calls []bool
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+		d.RequestMore(ctx)
+		require.EqualValues(t, 10, requests.Load())
+		require.Equal(t, []bool{true, false}, calls, "the newer HTTP reply clears the earlier P2P mark")
+	})
+}
+
+func TestPreferredHTTPProcessesBlockAtRoundDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, encoded := phase0BlockAtSlot11(t)
+
+		previous := beaconAPIClient
+		defer func() { beaconAPIClient = previous }()
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/eth/v2/beacon/blocks/12" {
+				<-r.Context().Done()
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Eth-Consensus-Version": []string{"phase0"}},
+				Body:       io.NopCloser(bytes.NewReader(encoded)),
+				Request:    r,
+			}, nil
+		})}
+
+		d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+		d.SetHighestProcessedSlot(10)
+		d.SetCurrentSlotSampler(func() uint64 { return 12 })
+		var observations []bool
+		d.SetEmptyRangeObserver(d.GetHighestProcessedSlot, func(stall bool, _ uint64) {
+			observations = append(observations, stall)
+		})
+		d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			return blocks[len(blocks)-1].Block.Slot, nil
+		})
+
 		d.RequestMore(t.Context())
-		require.Contains(t, calls, true, "the background HTTP fallback's empty reply marks a stall")
+		require.Equal(t, []bool{false}, observations, "the HTTP range returned the newer block")
+		require.EqualValues(t, 11, d.GetHighestProcessedSlot(), "decoded HTTP block must advance the processed slot at the round deadline")
+	})
+}
+
+func TestPreferredHTTPEmptyRangeUsesAvailablePeer(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		highestSlot     uint64
+		currentSlot     uint64
+		rounds          int
+		waitForDeadline bool
+		message         string
+	}{
+		{"live round", 10, 11, 1, false, "empty preferred HTTP range must let a peer supply the missing block"},
+		{"expired round", 104, 105, 2, true, "the peer must supply slot 105 in the round after the HTTP deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := clparams.MainnetBeaconConfig
+				block := makeFuluBlock(tc.currentSlot)
+				previous := beaconAPIClient
+				defer func() { beaconAPIClient = previous }()
+				lastPath := fmt.Sprintf("/eth/v2/beacon/blocks/%d", tc.currentSlot)
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if tc.waitForDeadline && r.URL.Path == lastPath {
+						<-r.Context().Done()
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+				})}
+
+				d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+				d.SetHighestProcessedSlot(tc.highestSlot)
+				d.SetCurrentSlotSampler(func() uint64 { return tc.currentSlot })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(true)
+				d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					return []*cltypes.SignedBeaconBlock{block}, "peer", nil
+				}
+				d.SetProcessFunction(func(_ uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+					return blocks[len(blocks)-1].Block.Slot, nil
+				})
+
+				for range tc.rounds {
+					d.RequestMore(t.Context())
+				}
+				require.EqualValues(t, tc.currentSlot, d.GetHighestProcessedSlot(), tc.message)
+			})
+		})
+	}
+}
+
+func TestEmptyRangeAtRoundDeadlineMatchesP2P(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		delayEmptyHTTPUntilDeadline(t, 19)
+
+		for _, path := range []string{"P2P", "background HTTP", "preferred HTTP"} {
+			ctx, cancel := context.WithTimeout(t.Context(), forwardBeaconFallbackDelay+time.Second)
+			d := NewForwardBeaconDownloader(ctx, nil, &clparams.MainnetBeaconConfig)
+			d.SetHighestProcessedSlot(10)
+			d.SetCurrentSlotSampler(func() uint64 { return 19 })
+			if path != "P2P" {
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+			}
+			d.httpPreferred.Store(path == "preferred HTTP")
+			d.requestBlocksByRange = func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				<-ctx.Done()
+				return []*cltypes.SignedBeaconBlock{}, "peer", nil
+			}
+			var marks int
+			d.SetEmptyRangeObserver(d.GetHighestProcessedSlot, func(stall bool, _ uint64) {
+				if stall {
+					marks++
+				}
+			})
+			d.RequestMore(ctx)
+			cancel()
+			require.Zerof(t, marks, "%s must discard an empty reply from the expired round", path)
+		}
+	})
+}
+
+func delayEmptyHTTPUntilDeadline(t *testing.T, lastSlot uint64) {
+	t.Helper()
+	previous := beaconAPIClient
+	t.Cleanup(func() { beaconAPIClient = previous })
+	lastPath := fmt.Sprintf("/eth/v2/beacon/blocks/%d", lastSlot)
+	beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == lastPath {
+			<-r.Context().Done()
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+	})}
+}
+
+func TestPreferredHTTPDeadlineAdvancesHeldGloasTip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const currentSlot = 105
+		delayEmptyHTTPUntilDeadline(t, currentSlot)
+		d := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
+		d.SetHighestProcessedSlot(100)
+		d.gloasLookahead = makeGloasBlock(101, common.Hash{1}, common.Hash{})
+		d.gloasNextUnscanned = 102
+		d.SetCurrentSlotSampler(func() uint64 { return currentSlot })
+		d.SetHTTPFallbackURL("http://beacon.invalid")
+		d.httpPreferred.Store(true)
+
+		atTip := d.RequestMore(t.Context())
+		next, _ := d.nextRequestStart(false)
+		require.Truef(t, atTip && next == currentSlot, "atGloasTip=%t, next slot=%d, want true and %d after successful 404s", atTip, next, currentSlot)
 	})
 }

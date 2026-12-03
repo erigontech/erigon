@@ -196,27 +196,21 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		}
 		observeMu.Lock()
 		defer observeMu.Unlock()
-		if stall && roundSawNewer {
+		if roundSawNewer {
 			return
 		}
+		roundSawNewer = !stall
 		f.emptyRangeObserver(stall, highestSeen)
 	}
-	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
-		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
+	clearStallOnNewerBlock := func(blocks []*cltypes.SignedBeaconBlock) {
+		if slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
-		})
-		if !newer {
-			return false
+		}) {
+			observe(false)
 		}
-		observeMu.Lock()
-		if !roundSawNewer {
-			roundSawNewer = true
-			if f.emptyRangeObserver != nil {
-				f.emptyRangeObserver(false, highestSeen)
-			}
-		}
-		observeMu.Unlock()
-		return true
+	}
+	rangeIsStall := func(rangeEnd uint64, lookahead *cltypes.SignedBeaconBlock) bool {
+		return rangeEnd > highestSeen && (lookahead == nil || lookahead.Block == nil || lookahead.Block.Slot <= highestSeen)
 	}
 
 	count := uint64(32)
@@ -266,19 +260,22 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		httpBlocks, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
-			sawNewer(httpBlocks)
+			clearStallOnNewerBlock(httpBlocks)
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
-		case httpErr == nil && hadGloasPending:
-			if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+		case httpErr == nil:
+			if requestCtx.Err() == nil && rangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 				observe(true)
 			}
-			if completedHTTPCount > 0 {
-				f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
+			if hadGloasPending {
+				if completedHTTPCount > 0 {
+					f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
+				}
+				waitForForwardRequestRetry(ctx)
+				return f.scanReachedCurrentSlot()
 			}
-			waitForForwardRequestRetry(ctx)
-			return f.scanReachedCurrentSlot()
+			f.httpPreferred.Store(false)
 		default:
 			// HTTP failed — fall back to P2P probing.
 			f.httpPreferred.Store(false)
@@ -373,11 +370,13 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					return
 				}
 				httpBlocks, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
+				if httpErr == nil && len(httpBlocks) > 0 {
+					clearStallOnNewerBlock(httpBlocks)
+				}
 				if probeCtx.Err() != nil {
 					return
 				}
 				if httpErr == nil && len(httpBlocks) > 0 {
-					sawNewer(httpBlocks)
 					currentHighestSlotProcessed, _, _ := f.progressSnapshot()
 					if currentHighestSlotProcessed == latestHighestSlotProcessed {
 						response := peerAndBlocks{
@@ -394,22 +393,22 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					}
 					return
 				}
-				if httpErr == nil && hadGloasPending {
-					answeredEmpty.Store(true)
-					if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+				if httpErr == nil {
+					if rangeIsStall(lastSlotInRange(httpStart, httpCount), lookahead) {
 						observe(true)
 					}
-					if completedHTTPCount > 0 {
-						emptyResponse = &emptyRangeResult{
-							lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
-							apply:    func() { f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount)) },
+					if hadGloasPending {
+						answeredEmpty.Store(true)
+						if completedHTTPCount > 0 {
+							emptyResponse = &emptyRangeResult{
+								lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
+								apply:    func() { f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount)) },
+							}
 						}
 					}
 					return
 				}
-				if httpErr != nil {
-					log.Debug("[ForwardBeaconDownloader] HTTP fallback also failed", "err", httpErr)
-				}
+				log.Debug("[ForwardBeaconDownloader] HTTP fallback also failed", "err", httpErr)
 			})
 		}
 
@@ -466,7 +465,6 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						}
 						return
 					}
-					rangeReachesPastHighest := lastSlotInRange(reqSlot, reqCount) > highestSeen
 					// leave a warning if we are stuck for more than 90 seconds
 					if time.Since(highestSlotUpdateTime) > 90*time.Second {
 						log.Trace("Forward beacon downloader gets stuck", "time", time.Since(highestSlotUpdateTime).Seconds(), "highestSlotProcessed", highestSlotProcessed)
@@ -474,6 +472,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, forwardBeaconProbeTimeout)
 					responses, peerId, err := f.requestBlocksByRange(attemptCtx, reqSlot, reqCount)
 					cancelAttempt()
+					if err == nil {
+						clearStallOnNewerBlock(responses)
+					}
 					if probeCtx.Err() != nil {
 						return
 					}
@@ -507,8 +508,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					if responses == nil {
 						return
 					}
-					if !sawNewer(responses) && rangeReachesPastHighest && (!hadGloasPending ||
-						(len(responses) == 0 && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen)) {
+					// A short reply of known blocks does not show the later slots are empty; only an empty reply does.
+					if len(responses) == 0 && rangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead) {
 						observe(true)
 					}
 					if len(responses) == 0 {
