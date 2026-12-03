@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -492,7 +493,8 @@ func (ibs *TransactionState) SetNoConflictDetection() { ibs.noConflictDetection 
 
 // SetNoOrigins marks a run whose writes are never finalized, such as the
 // message of eth_call: only FinalizedWrites publishes the origins cold reads
-// collect, so they are not collected. Reset clears it.
+// collect, so they are not collected, and FinalizedWrites refuses such a run.
+// Reset clears it.
 func (ibs *TransactionState) SetNoOrigins() { ibs.noOrigins = true }
 
 func (ibs *TransactionState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
@@ -613,7 +615,7 @@ func (ibs *TransactionState) Logs() types.Logs {
 	if len(unfolded) == 0 {
 		return folded
 	}
-	return append(folded[:len(folded):len(folded)], unfolded...)
+	return slices.Concat(folded, unfolded)
 }
 
 func (ibs *TransactionState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ibs.Logs()) }
@@ -2108,6 +2110,9 @@ func (ibs *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
+	if ibs.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	ibs.PublishOrigins()
 	writes := ibs.writes.Finalize()
 	var replaced map[accounts.Address]struct{}

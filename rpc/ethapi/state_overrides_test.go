@@ -149,6 +149,27 @@ func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	return ibs
 }
 
+// The overrides are finalized, so origins must be turned off only after them: then the origins of their reads reach the
+// version map; turned off before, applying the overrides fails.
+func TestStateOverridesPublishOriginsBeforeNoOrigins(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000006"))
+	balance := hexutil.U256(*uint256.NewInt(7))
+	balancePtr := &balance
+	overrides := StateOverrides{addr: Account{Balance: &balancePtr}}
+	ibs := newVersionedCallState(storageReader{})
+	defer ibs.Close()
+	require.NoError(t, overrides.Override(ibs, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}))
+	ibs.SetNoOrigins()
+	_, published := ibs.VersionMap().LoadOriginAccount(addr)
+	require.True(t, published)
+
+	flagFirst := newVersionedCallState(storageReader{})
+	defer flagFirst.Close()
+	flagFirst.SetNoOrigins()
+	require.ErrorContains(t, overrides.Override(flagFirst, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}), "SetNoOrigins")
+}
+
 func TestStateOverridesOnTheVersionedPath(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000002"))
