@@ -31,7 +31,7 @@ import (
 // existence, carried balance, incarnation and self-destruct clear across create and
 // revert.
 
-func requireAccount(t *testing.T, ibs *IntraBlockState, addr accounts.Address, balance uint64, nonce uint64, codeHash accounts.CodeHash) {
+func requireAccount(t *testing.T, ibs *TransactionState, addr accounts.Address, balance uint64, nonce uint64, codeHash accounts.CodeHash) {
 	t.Helper()
 	exist, err := ibs.Exist(addr)
 	require.NoError(t, err)

@@ -572,7 +572,7 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			reader := NewReaderV3(domains.AsGetter(tx))
 			block1 := NewVersionMap(nil)
 			var block1Folds []func() error
-			runBlock1Tx := func(txIdx int, txNum uint64, body func(*IntraBlockState) error) {
+			runBlock1Tx := func(txIdx int, txNum uint64, body func(*TransactionState) error) {
 				ibs := NewWithVersionMap(reader, block1)
 				t.Cleanup(ibs.Close)
 				ibs.SetTxContext(1, txIdx)
@@ -586,13 +586,13 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			}
 			createdIdx := 0
 			if tc.destructFirst {
-				runBlock1Tx(0, 2, func(ibs *IntraBlockState) error {
+				runBlock1Tx(0, 2, func(ibs *TransactionState) error {
 					_, err := ibs.Selfdestruct(addr, false)
 					return err
 				})
 				createdIdx = 1
 			}
-			runBlock1Tx(createdIdx, 3, func(ibs *IntraBlockState) error {
+			runBlock1Tx(createdIdx, 3, func(ibs *TransactionState) error {
 				if err := ibs.CreateAccount(addr, true); err != nil {
 					return err
 				}

@@ -70,10 +70,11 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	accSource AccountSource
+	Source     ReadSource
+	Version    Version
+	internal   bool // conflict-detection only; excluded from the block access list
+	fromRecord bool // a field read the account record served, as the field had no cell
+	accSource  AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -126,7 +127,7 @@ type ReadSet struct {
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
-	// travels with the read-set rather than as a separate IntraBlockState cache.
+	// travels with the read-set rather than as a separate TransactionState cache.
 	access AccessSet
 }
 
@@ -1271,7 +1272,7 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 
 // Finalize produces the committable write-set for a tx from the raw recorded
 // writes: it applies the EIP-6780 net-zero storage wipe, then returns the
-// filtered Snapshot. It operates on the write-set alone — no IntraBlockState —
+// filtered Snapshot. It operates on the write-set alone — no TransactionState —
 // so the parallel finalize can be driven straight from the recorded IO.
 func (ws *WriteSet) Finalize() *WriteSet {
 	ws.zeroSameTxCreateDestructStorage()

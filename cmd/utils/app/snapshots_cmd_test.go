@@ -124,7 +124,7 @@ func TestIndexAggOptsOpenADatadirWithAGap(t *testing.T) {
 	}))
 	_, err := state.GetStateIndicesSalt(dirs, true, log.New())
 	require.NoError(t, err)
-	agg, err := tryOpenAgg(t.Context(), dirs, chainDB, log.New(), indexAggOpts...)
+	agg, err := tryOpenAgg(t.Context(), dirs, chainDB, true, log.New(), indexAggOpts...)
 	require.NoError(t, err)
 	agg.Close()
 }
@@ -139,7 +139,7 @@ func TestTryOpenAggSelectsLegacyCommitmentFromDatadir(t *testing.T) {
 	}
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
-	agg, err := tryOpenAgg(t.Context(), dirs, chainDB, log.New())
+	agg, err := tryOpenAgg(t.Context(), dirs, chainDB, true, log.New())
 	require.NoError(t, err)
 	defer agg.Close()
 	require.False(t, statecfg.ExperimentalCommitmentV3)
@@ -1839,7 +1839,7 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 
 	chainDB = mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
-	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
 	require.NoError(t, err)
 	defer agg.Close()
 	// The fixture has only AccountsDomain, so other domains must not hide its file.

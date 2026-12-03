@@ -76,10 +76,9 @@ func TestEncodeExistingEmptyRemovals_CreatedSelfDestructSkipsBaseRead(t *testing
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc1})
 	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, &failingBaseReader{err: errors.New("domain read failed")}))
+	ibs := NewWithVersionMap(NewVersionedStateReader(0, ReadSet{}, vm, &failingBaseReader{err: errors.New("domain read failed")}), vm)
 	ibs.SetTxContext(1, 0)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 	ver := ibs.Version()
 	writes := newWriteSet(
 		&VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: CreateContractPath, Version: ver}, Val: true},
@@ -243,7 +242,7 @@ func TestFinalizedWritesRemoveTouchedEmptyAccount(t *testing.T) {
 	empty := accounts.NewAccount()
 	reader := &emptyAccountReader{addr: addr, acc: &empty}
 	vm := NewVersionMap(nil)
-	newTx := func(txIndex int) *IntraBlockState {
+	newTx := func(txIndex int) *TransactionState {
 		ibs := NewWithVersionMap(reader, vm)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(1, txIndex)
@@ -280,22 +279,22 @@ func TestFinalizedWritesAfterFinalizeTx(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name    string
-		apply   func(ibs *IntraBlockState, addr accounts.Address) error
+		apply   func(ibs *TransactionState, addr accounts.Address) error
 		removed bool
 	}{
-		{"zero-value call", func(ibs *IntraBlockState, addr accounts.Address) error {
+		{"zero-value call", func(ibs *TransactionState, addr accounts.Address) error {
 			if _, err := ibs.Exist(addr); err != nil {
 				return err
 			}
 			return ibs.AddBalance(addr, uint256.Int{}, 0)
 		}, true},
-		{"zero tip", func(ibs *IntraBlockState, addr accounts.Address) error {
+		{"zero tip", func(ibs *TransactionState, addr accounts.Address) error {
 			if _, err := ibs.GetBalance(addr); err != nil {
 				return err
 			}
 			return ibs.AddBalance(addr, uint256.Int{}, 0)
 		}, true},
-		{"value call", func(ibs *IntraBlockState, addr accounts.Address) error {
+		{"value call", func(ibs *TransactionState, addr accounts.Address) error {
 			if _, err := ibs.Empty(addr); err != nil {
 				return err
 			}
@@ -502,12 +501,12 @@ func TestRecreateAfterEmptyRemovalShadowsBalanceDelete(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
-		recreate func(*IntraBlockState, accounts.Address) error
+		recreate func(*TransactionState, accounts.Address) error
 	}{
-		{"nonce only", func(ibs *IntraBlockState, addr accounts.Address) error {
+		{"nonce only", func(ibs *TransactionState, addr accounts.Address) error {
 			return ibs.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
 		}},
-		{"delegation then nonce", func(ibs *IntraBlockState, addr accounts.Address) error {
+		{"delegation then nonce", func(ibs *TransactionState, addr accounts.Address) error {
 			if err := ibs.SetCode(addr, delegation, tracing.CodeChangeAuthorization); err != nil {
 				return err
 			}
