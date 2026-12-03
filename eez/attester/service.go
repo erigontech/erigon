@@ -77,7 +77,8 @@ type Config struct {
 	Key      *ecdsa.PrivateKey
 	Attester common.Address
 	// Shadow validates and logs the windows without a key: no Finalize gets
-	// a proof, and the manager need not register the proof system.
+	// a proof. The manager need not register the proof system, but a
+	// composer may send windows to the registered ones only.
 	Shadow bool
 	// L1 shows the block the registry settled the rollup at.
 	L1        L1
@@ -428,8 +429,11 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 		return ss.reject(f, true, at("l1_provenance", err)), false
 	}
 	if ss.svc.signer == nil {
+		ss.svc.metrics.valid.Inc()
 		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
-		return ss.reject(f, true, refuse(codes.Unimplemented, "the window is valid; a shadow attester signs none")), false
+		// UNIMPLEMENTED would ask the composer for the window again, on a
+		// new session (control-RPC SPEC §5).
+		return ss.reject(f, true, refuse(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), false
 	}
 	sig, err := ss.svc.signer.sign(hash)
 	if err != nil {

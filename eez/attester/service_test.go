@@ -529,8 +529,9 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 }
 
 // TestShadow: without a key, a window every gate passes is answered
-// UNIMPLEMENTED whatever the manager registers, and one a gate refuses as a
-// signing attester would.
+// PERMISSION_DENIED whatever the manager registers, each block executed once
+// though the session was prevalidated, and one a gate refuses as a signing
+// attester would.
 func TestShadow(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	cfg := w.config(t)
@@ -543,10 +544,18 @@ func TestShadow(t *testing.T) {
 	client, err := prove.Dial("http://"+listenConfig(t, cfg), attester, cfg.VKey)
 	require.NoError(t, err)
 	defer client.Close()
-	_, err = client.Prove(t.Context(), w.proved(t))
-	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
-	require.ErrorContains(t, err, "the window is valid")
 	win := w.proved(t)
+	before, valid := loadMetrics().validated.GetValueUint64(), loadMetrics().valid.GetValueUint64()
+	block, wit, err := win.Block(t.Context(), win.From)
+	require.NoError(t, err)
+	_, err = client.Prevalidate(t.Context(), win.RollupID, win.Anchor, block, wit)
+	require.NoError(t, err)
+	_, err = client.Prove(t.Context(), win)
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, "the window is valid")
+	require.Equal(t, before+uint64(len(w.blocks)), loadMetrics().validated.GetValueUint64())
+	require.Equal(t, valid+1, loadMetrics().valid.GetValueUint64())
+	win = w.proved(t)
 	b := *win.Batch
 	b.ProofSystems = []common.Address{{0xee}}
 	win.Batch = &b

@@ -26,7 +26,8 @@ import (
 )
 
 type attesterMetrics struct {
-	validated, signed, banned metrics.Counter
+	// valid counts the windows every gate passed in shadow mode.
+	validated, valid, signed, banned metrics.Counter
 	// replay times each block's execution, finalize a settlement's gates,
 	// L1 reads and signature.
 	replay, finalize metrics.Summary
@@ -35,6 +36,7 @@ type attesterMetrics struct {
 var loadMetrics = sync.OnceValue(func() *attesterMetrics {
 	return &attesterMetrics{
 		validated: metrics.GetOrCreateCounter("eez_attester_blocks_validated_total"),
+		valid:     metrics.GetOrCreateCounter("eez_attester_windows_validated_total"),
 		banned:    metrics.GetOrCreateCounter("eez_attester_clients_banned_total"),
 		signed:    metrics.GetOrCreateCounter("eez_attester_windows_signed_total"),
 		replay:    metrics.GetOrCreateSummary("eez_attester_block_seconds"),
