@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -35,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -368,6 +368,9 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			nextNumber := prevNumber + 1
 			block.BlockOverrides.Number = (*hexutil.U256)(uint256.NewInt(nextNumber))
 		}
+		if !(*uint256.Int)(block.BlockOverrides.Number).IsUint64() {
+			return nil, invalidBlockNumberError(fmt.Sprintf("block number does not fit in 64 bits: %s", (*uint256.Int)(block.BlockOverrides.Number).Dec()))
+		}
 		blockNumber := block.BlockOverrides.Number.Uint64()
 		if blockNumber <= prevNumber {
 			return nil, invalidBlockNumberError(fmt.Sprintf("block numbers must be in order: %d <= %d", blockNumber, prevNumber))
@@ -382,7 +385,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t := prevTimestamp + timestampIncrement
+				t, err := nextTimestamp(prevTimestamp)
+				if err != nil {
+					return nil, err
+				}
 				b := SimulatedBlock{
 					BlockOverrides: &ethapi.BlockOverrides{
 						Number: (*hexutil.U256)(uint256.NewInt(n)),
@@ -397,7 +403,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		prevNumber = blockNumber
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
-			timestamp = prevTimestamp + timestampIncrement
+			var err error
+			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+				return nil, err
+			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
 		} else {
 			timestamp = block.BlockOverrides.Time.Uint64()
@@ -409,6 +418,14 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		sanitizedBlocks = append(sanitizedBlocks, block)
 	}
 	return sanitizedBlocks, nil
+}
+
+func nextTimestamp(prev uint64) (uint64, error) {
+	t, overflow := math.SafeAdd(prev, timestampIncrement)
+	if overflow {
+		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
+	}
+	return t, nil
 }
 
 // makeHeaders makes Header objects with preliminary fields based on simulated blocks. Not all header fields are filled here:
@@ -466,7 +483,7 @@ func (s *simulator) makeHeaders(blocks []SimulatedBlock) ([]*types.Header, error
 // sanitizeCall checks and fills missing fields in call arguments, returning an error if it cannot fix them.
 func (s *simulator) sanitizeCall(
 	args *ethapi.CallArgs,
-	intraBlockState *state.IntraBlockState,
+	intraBlockState *state.TransactionState,
 	blockContext *evmtypes.BlockContext,
 	baseFee *uint256.Int,
 	gasUsed protocol.GasUsed,
@@ -636,7 +653,7 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 // writes below the system-call index, and versioned reads skip cached state objects.
 type simOverrideReader struct {
 	state.StateReader
-	overrides  *state.IntraBlockState
+	overrides  *state.TransactionState
 	overridden map[accounts.Address]struct{}
 }
 
@@ -918,7 +935,7 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, callHeader *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, callHeader *types.Header, constCall bool) ([]byte, error) {
 		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ibs, callCtx, constCall, vmConfig)
 	}
@@ -930,6 +947,8 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
+	// Logs of the pre-execution system calls are not returned and must not take a log index.
+	intraBlockState.ResetLogs()
 	intraBlockState.EndTransaction()
 	if err := recordPhase(); err != nil {
 		return nil, nil, err
@@ -1002,7 +1021,7 @@ func (s *simulator) simulateBlock(
 // minTxNum (txNum of the current block) and firstMinTxNum (txNum of the first simulated block).
 //
 // For the first simulated block (len(ancestors)==0): uses HistoryReaderV3 anchored at minTxNum.
-// For subsequent blocks (len(ancestors)>0): uses simulationIntraBlockStateReader which overlays
+// For subsequent blocks (len(ancestors)>0): uses simulationTransactionStateReader which overlays
 // sharedDomains.mem (state changes from previous simulation blocks) on top of the canonical base state.
 func (s *simulator) newStateReaderForBlock(
 	ctx context.Context,
@@ -1051,7 +1070,7 @@ func (s *simulator) newStateReaderForBlock(
 	if len(ancestors) > 0 {
 		// Multi-block simulation: overlay sharedDomains.mem (previous blocks' simulation changes)
 		// on top of the canonical base state so the EVM sees the correct simulated balances.
-		return newSimulationIntraBlockStateReader(tx, sharedDomains, firstMinTxNum), minTxNum, firstMinTxNum, nil
+		return newSimulationTransactionStateReader(tx, sharedDomains, firstMinTxNum), minTxNum, firstMinTxNum, nil
 	}
 	return state.NewHistoryReaderV3(tx, minTxNum), minTxNum, firstMinTxNum, nil
 }
@@ -1119,7 +1138,7 @@ func (s *simulator) computeSimulatedStateRoot(
 func (s *simulator) simulateCall(
 	ctx context.Context,
 	blockCtx evmtypes.BlockContext,
-	intraBlockState *state.IntraBlockState,
+	intraBlockState *state.TransactionState,
 	callIndex int,
 	call *ethapi.CallArgs,
 	header *types.Header,
@@ -1403,7 +1422,7 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum}
 }
 
-// simulationIntraBlockStateReader is a state.StateReader for the 2nd+ block of an eth_simulateV1
+// simulationTransactionStateReader is a state.StateReader for the 2nd+ block of an eth_simulateV1
 // multi-block simulation.
 //
 // A plain HistoryReaderV3 reads from the canonical DB via GetAsOf and misses state changes written
@@ -1414,17 +1433,17 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 // Read routing:
 //   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
 //   - miss: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
-type simulationIntraBlockStateReader struct {
+type simulationTransactionStateReader struct {
 	sd            *execctx.SharedDomains
 	roTx          kv.TemporalTx
 	firstMinTxNum uint64
 	composite     []byte // reusable buffer for storage composite key
 }
 
-var _ state.StateReader = (*simulationIntraBlockStateReader)(nil)
+var _ state.StateReader = (*simulationTransactionStateReader)(nil)
 
-func newSimulationIntraBlockStateReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, firstMinTxNum uint64) *simulationIntraBlockStateReader {
-	return &simulationIntraBlockStateReader{
+func newSimulationTransactionStateReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, firstMinTxNum uint64) *simulationTransactionStateReader {
+	return &simulationTransactionStateReader{
 		sd:            sd,
 		roTx:          roTx,
 		firstMinTxNum: firstMinTxNum,
@@ -1440,7 +1459,7 @@ func newSimulationIntraBlockStateReader(roTx kv.TemporalTx, sd *execctx.SharedDo
 type simulationPutDel struct {
 	kv.TemporalPutDel
 	ctx    context.Context
-	view   *simulationIntraBlockStateReader
+	view   *simulationTransactionStateReader
 	latest bool
 	sim    *simulator
 }
@@ -1449,7 +1468,7 @@ func newSimulationPutDel(ctx context.Context, sim *simulator, sd *execctx.Shared
 	return &simulationPutDel{
 		TemporalPutDel: sd.AsPutDel(tx),
 		ctx:            ctx,
-		view:           newSimulationIntraBlockStateReader(tx, sd, firstMinTxNum),
+		view:           newSimulationTransactionStateReader(tx, sd, firstMinTxNum),
 		latest:         latest,
 		sim:            sim,
 	}
@@ -1549,7 +1568,7 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 }
 
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
-func (r *simulationIntraBlockStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
+func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
 	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
 	if ok {
 		return enc, nil
@@ -1558,7 +1577,7 @@ func (r *simulationIntraBlockStateReader) getEncoded(domain kv.Domain, key []byt
 	return enc, err
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
+func (r *simulationTransactionStateReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
 	addressValue := address.Value()
 	enc, err := r.getEncoded(kv.AccountsDomain, addressValue[:])
 	if err != nil || len(enc) == 0 {
@@ -1566,25 +1585,25 @@ func (r *simulationIntraBlockStateReader) ReadAccountData(address accounts.Addre
 	}
 	var a accounts.Account
 	if err := accounts.DeserialiseV3(&a, enc); err != nil {
-		return nil, fmt.Errorf("simulationIntraBlockStateReader ReadAccountData(%x): %w", address, err)
+		return nil, fmt.Errorf("simulationTransactionStateReader ReadAccountData(%x): %w", address, err)
 	}
 	return &a, nil
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountByPlainAddr(address common.Address) (*accounts.Account, error) {
+func (r *simulationTransactionStateReader) ReadAccountByPlainAddr(address common.Address) (*accounts.Account, error) {
 	return r.ReadAccountData(accounts.InternAddress(address))
 }
 
-func (r *simulationIntraBlockStateReader) HasAccount(address common.Address) (bool, error) {
+func (r *simulationTransactionStateReader) HasAccount(address common.Address) (bool, error) {
 	acc, err := r.ReadAccountByPlainAddr(address)
 	return acc != nil, err
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountDataForDebug(address accounts.Address) (*accounts.Account, error) {
+func (r *simulationTransactionStateReader) ReadAccountDataForDebug(address accounts.Address) (*accounts.Account, error) {
 	return r.ReadAccountData(address)
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
+func (r *simulationTransactionStateReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
 	addressValue := address.Value()
 	keyValue := key.Value()
 	r.composite = append(append(r.composite[:0], addressValue[:]...), keyValue[:]...)
@@ -1599,17 +1618,17 @@ func (r *simulationIntraBlockStateReader) ReadAccountStorage(address accounts.Ad
 	return res, len(enc) > 0, nil
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountCode(address accounts.Address) ([]byte, error) {
+func (r *simulationTransactionStateReader) ReadAccountCode(address accounts.Address) ([]byte, error) {
 	addressValue := address.Value()
 	return r.getEncoded(kv.CodeDomain, addressValue[:])
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountCodeSize(address accounts.Address) (int, error) {
+func (r *simulationTransactionStateReader) ReadAccountCodeSize(address accounts.Address) (int, error) {
 	code, err := r.ReadAccountCode(address)
 	return len(code), err
 }
 
-func (r *simulationIntraBlockStateReader) ReadAccountIncarnation(address accounts.Address) (uint64, error) {
+func (r *simulationTransactionStateReader) ReadAccountIncarnation(address accounts.Address) (uint64, error) {
 	acc, err := r.ReadAccountData(address)
 	if err != nil || acc == nil {
 		return 0, err
@@ -1620,9 +1639,9 @@ func (r *simulationIntraBlockStateReader) ReadAccountIncarnation(address account
 	return acc.Incarnation - 1, nil
 }
 
-func (r *simulationIntraBlockStateReader) SetTrace(_ bool, _ string) {}
-func (r *simulationIntraBlockStateReader) Trace() bool               { return false }
-func (r *simulationIntraBlockStateReader) TracePrefix() string       { return "" }
+func (r *simulationTransactionStateReader) SetTrace(_ bool, _ string) {}
+func (r *simulationTransactionStateReader) Trace() bool               { return false }
+func (r *simulationTransactionStateReader) TracePrefix() string       { return "" }
 
 func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64) commitmentdb.StateReader {
 	// Commitment is read from the temporary SharedDomains, account/storage/code values from the simulation's view.
@@ -1653,7 +1672,7 @@ func (s *simulator) computeCommitmentFromStateHistory(
 	replay := rpchelper.NewCommitmentReplay(s.dirs, s.txNumReader, s.logger)
 	// For computing the simulated block commitment we need to:
 	// - use a custom state reader which uses both the primary db (tx, sd) and temporary commitment db (ttx, tsd)
-	// - touch the keys registered by diffTrackingWriter during IntraBlockState flush
+	// - touch the keys registered by diffTrackingWriter during TransactionState flush
 	simBlockComputeCommitment := func(ctx context.Context, ttx kv.TemporalTx, tsd *execctx.SharedDomains) ([]byte, error) {
 		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum))
 		storageFullKey := make([]byte, length.Addr+length.Hash)

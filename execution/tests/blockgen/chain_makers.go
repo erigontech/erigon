@@ -55,7 +55,7 @@ type BlockGen struct {
 	chain       []*types.Block
 	header      *types.Header
 	stateReader state.StateReader
-	ibs         *state.IntraBlockState
+	ibs         *state.TransactionState
 	versionMap  *state.VersionMap
 	blockIO     *state.VersionedIO
 	gasPool     *protocol.GasPool
@@ -450,7 +450,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 	txNumIncrement := func() {
 		txNum++
 	}
-	genblock := func(i int, parent *types.Block, timestamp uint64, ibs *state.IntraBlockState, stateReader state.StateReader) (*types.Block, types.Receipts, error) {
+	genblock := func(i int, parent *types.Block, timestamp uint64, ibs *state.TransactionState, stateReader state.StateReader) (*types.Block, types.Receipts, error) {
 		txNumIncrement()
 		versionMap := ibs.VersionMap()
 

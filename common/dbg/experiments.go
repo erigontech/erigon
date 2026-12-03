@@ -98,7 +98,7 @@ var (
 	MergeThrottleMs = EnvInt("ERIGON_MERGE_THROTTLE_MS", 0)
 
 	// Trace is the umbrella switch: TRACE=true force-enables opcode + gas tracing
-	// for every tx (it makes IntraBlockState.Trace() true and turns on the
+	// for every tx (it makes TransactionState.Trace() true and turns on the
 	// instruction/gas sub-flags below), for debugging a single fixture end-to-end.
 	Trace                 = EnvBool("TRACE", false)
 	TraceAccounts         = EnvStrings("TRACE_ACCOUNTS", ",", nil)

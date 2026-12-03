@@ -32,7 +32,7 @@ import (
 
 type StateOverrides map[accounts.Address]Account
 
-func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.Address) error {
+func (so *StateOverrides) override(ibs *state.TransactionState, addrs []accounts.Address) error {
 	for _, addr := range addrs {
 		account := (*so)[addr]
 		// Override account nonce.
@@ -106,12 +106,12 @@ func (so *StateOverrides) sortedAddrs() []accounts.Address {
 	return addrs
 }
 
-func (so *StateOverrides) Override(ibs *state.IntraBlockState, precompiles vm.PrecompiledContracts, rules *chain.Rules) error {
+func (so *StateOverrides) Override(ibs *state.TransactionState, precompiles vm.PrecompiledContracts, rules *chain.Rules) error {
 	return so.OverrideTo(ibs, precompiles, rules, nil)
 }
 
 // OverrideTo is Override that also hands the overridden accounts to stateWriter.
-func (so *StateOverrides) OverrideTo(ibs *state.IntraBlockState, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) error {
+func (so *StateOverrides) OverrideTo(ibs *state.TransactionState, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) error {
 	if precompiles == nil {
 		precompiles = make(vm.PrecompiledContracts)
 	}
@@ -177,13 +177,13 @@ func (so *StateOverrides) overridePrecompiles(precompiles vm.PrecompiledContract
 
 // FinalizeCallTx ends one transaction of a request that runs several on the same state.
 // The writes go to the version map, where the next transaction index reads them.
-func FinalizeCallTx(ibs *state.IntraBlockState, rules *chain.Rules) error {
+func FinalizeCallTx(ibs *state.TransactionState, rules *chain.Rules) error {
 	return FinalizeCallTxTo(ibs, rules, nil)
 }
 
 // FinalizeCallTxTo is FinalizeCallTx that also hands the tx's state changes to stateWriter;
 // a nil stateWriter takes none.
-func FinalizeCallTxTo(ibs *state.IntraBlockState, rules *chain.Rules, stateWriter state.StateWriter) error {
+func FinalizeCallTxTo(ibs *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
 	writes, err := ibs.FinalizedWrites(rules)
 	if err != nil {
 		return err
@@ -201,7 +201,7 @@ func FinalizeCallTxTo(ibs *state.IntraBlockState, rules *chain.Rules, stateWrite
 
 // EndCallTx is FinalizeCallTxTo that also moves the state to the next tx index,
 // where the finished tx's writes read back.
-func EndCallTx(ibs *state.IntraBlockState, rules *chain.Rules, stateWriter state.StateWriter) error {
+func EndCallTx(ibs *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
 	if err := FinalizeCallTxTo(ibs, rules, stateWriter); err != nil {
 		return err
 	}

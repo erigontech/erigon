@@ -570,11 +570,11 @@ func TestWipedReadAfterRevivalKeepsSelfDestructFalse(t *testing.T) {
 	freshKey := accounts.InternKey(common.Hash{31: 2})
 	for _, tc := range []struct {
 		name string
-		read func(ibs *IntraBlockState) error
+		read func(ibs *TransactionState) error
 	}{
-		{"stale storage cell", func(ibs *IntraBlockState) error { _, err := ibs.GetState(addr, staleKey); return err }},
-		{"storage with no cell", func(ibs *IntraBlockState) error { _, err := ibs.GetState(addr, freshKey); return err }},
-		{"code", func(ibs *IntraBlockState) error { _, err := ibs.GetCode(addr); return err }},
+		{"stale storage cell", func(ibs *TransactionState) error { _, err := ibs.GetState(addr, staleKey); return err }},
+		{"storage with no cell", func(ibs *TransactionState) error { _, err := ibs.GetState(addr, freshKey); return err }},
+		{"code", func(ibs *TransactionState) error { _, err := ibs.GetCode(addr); return err }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

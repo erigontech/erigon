@@ -1039,9 +1039,9 @@ func InitStateCacheVersion(ctx context.Context, db kv.RoDB, sc *cache.StateCache
 // PrintCacheStats logs the state cache hit/miss counters and resets them.
 // No-op when the cache is disabled. The cache is an SD-internal detail, so
 // callers observe it through SD rather than reaching for the cache directly.
-func (sd *SharedDomains) PrintCacheStats() {
+func (sd *SharedDomains) PrintCacheStats(lvl log.Lvl) {
 	if sd.stateCache != nil {
-		sd.stateCache.PrintStatsAndReset()
+		sd.stateCache.PrintStatsAndReset(lvl)
 	}
 }
 

@@ -64,7 +64,7 @@ func SetGasUsed(h *types.Header, gu *GasUsed) {
 // and uses the input parameters for its environment. It returns the receipt
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid.
-func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPool, ibs *state.IntraBlockState,
+func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPool, ibs *state.TransactionState,
 	header *types.Header, txn types.Transaction, gasUsed *GasUsed,
 	evm *vm.EVM, cfg vm.Config,
 ) (*types.Receipt, error) {
@@ -132,7 +132,7 @@ func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPo
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid.
 func ApplyTransaction(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader,
-	author accounts.Address, gp *GasPool, ibs *state.IntraBlockState,
+	author accounts.Address, gp *GasPool, ibs *state.TransactionState,
 	header *types.Header, txn types.Transaction, gasUsed *GasUsed, cfg vm.Config,
 ) (*types.Receipt, error) {
 	// Create a new context to be used in the EVM environment
@@ -142,14 +142,14 @@ func ApplyTransaction(config *chain.Config, blockHashFunc func(n uint64) (common
 	return applyTransaction(config, engine, gp, ibs, header, txn, gasUsed, vmenv, cfg)
 }
 
-func CreateEVM(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader, author accounts.Address, ibs *state.IntraBlockState, header *types.Header, cfg vm.Config) *vm.EVM {
+func CreateEVM(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader, author accounts.Address, ibs *state.TransactionState, header *types.Header, cfg vm.Config) *vm.EVM {
 	// Create a new context to be used in the EVM environment
 	blockContext := NewEVMBlockContext(header, blockHashFunc, engine, author, config)
 	return vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, cfg)
 }
 
 func ApplyTransactionWithEVM(config *chain.Config, engine rules.EngineReader, gp *GasPool,
-	ibs *state.IntraBlockState, header *types.Header, txn types.Transaction, gasUsed *GasUsed,
+	ibs *state.TransactionState, header *types.Header, txn types.Transaction, gasUsed *GasUsed,
 	cfg vm.Config, vmenv *vm.EVM,
 ) (*types.Receipt, error) {
 	return applyTransaction(config, engine, gp, ibs, header, txn, gasUsed, vmenv, cfg)
@@ -161,7 +161,7 @@ func MakeReceipt(
 	txn types.Transaction,
 	cumulativeGasUsed uint64,
 	result *evmtypes.ExecutionResult,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	evm *vm.EVM,
 ) *types.Receipt {
 	receipt := &types.Receipt{Type: txn.Type(), CumulativeGasUsed: cumulativeGasUsed, Payer: result.Payer, FrameReceipts: result.FrameReceipts}
@@ -179,6 +179,9 @@ func MakeReceipt(
 	}
 	// Set the receipt logs and create a bloom for filtering
 	receipt.SetLogs(ibs.GetLogs(ibs.TxnIndex(), txn.Hash(), blockNumber.Uint64(), blockHash))
+	// Number the logs with their block-wide indices; EndTransaction then folds them into
+	// the block aggregate, advancing the count this stamp reads.
+	ibs.StampReceipt(receipt)
 	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 	receipt.BlockNumber = blockNumber
 	receipt.TransactionIndex = uint(ibs.TxnIndex())
