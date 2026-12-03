@@ -863,6 +863,8 @@ func (s *simulator) simulateBlock(
 	}
 	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, callHeader *types.Header, constCall bool) ([]byte, error) {
 		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
+		// System calls read the same blob base fee as the calls of the block.
+		callCtx.BlobBaseFee = blockCtx.BlobBaseFee
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ibs, callCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
