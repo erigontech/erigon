@@ -22,7 +22,6 @@ package misc
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -167,30 +166,41 @@ func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, tr
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes
 	}
-	actualBlobHashes := make([]common.Hash, 0, min(len(expectedBlobHashes), int(maxBlobsPerBlock)))
+	_, err := countValidBlobs(maxBlobsPerBlock, expectedBlobHashes, transactions)
+	return err
+}
+
+func countValidBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (int, error) {
+	var count int
+	var hashMismatch bool
 	for _, txn := range transactions {
 		for _, h := range txn.GetBlobHashes() {
 			if h[0] != kzg.BlobCommitmentVersionKZG {
-				return ErrInvalidVersionedHash
+				return 0, ErrInvalidVersionedHash
 			}
-			actualBlobHashes = append(actualBlobHashes, h)
+			if count < len(expectedBlobHashes) && h != expectedBlobHashes[count] {
+				hashMismatch = true
+			}
+			count++
 		}
 	}
-	if len(actualBlobHashes) > int(maxBlobsPerBlock) {
-		log.Debug("Block exceeds blob count limit", "blobs", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
-		return ErrMaxBlobGasUsed
+	if expectedBlobHashes != nil && (hashMismatch || count != len(expectedBlobHashes)) {
+		return 0, ErrMismatchBlobHashes
 	}
-	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
-		return ErrMismatchBlobHashes
+	if uint64(count) > maxBlobsPerBlock {
+		log.Debug("Block exceeds blob count limit", "blobs", count, "maxBlobsPerBlock", maxBlobsPerBlock)
+		return 0, ErrMaxBlobGasUsed
 	}
-	return nil
+	return count, nil
 }
 
+// ValidatePayloadBlobs accepts a nil hash list for payload formats that omit it.
 func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
-	if err := ValidateBlobs(config.GetMaxBlobsPerBlock(headerTime), expectedBlobHashes, transactions); err != nil {
+	count, err := countValidBlobs(config.GetMaxBlobsPerBlock(headerTime), expectedBlobHashes, transactions)
+	if err != nil {
 		return err
 	}
-	if want := GetBlobGasUsed(len(expectedBlobHashes)); blobGasUsed != want {
+	if want := GetBlobGasUsed(count); blobGasUsed != want {
 		return fmt.Errorf("blobGasUsed by execution: %d, in header: %d", want, blobGasUsed)
 	}
 	return nil

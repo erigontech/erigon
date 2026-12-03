@@ -162,7 +162,7 @@ func TestVerifyHeaderRequiresSlotNumberAfterAmsterdam(t *testing.T) {
 	require.ErrorIs(t, err, rules.ErrMissingSlotNumber)
 }
 
-func TestVerifyHeaderBlobGasLimit(t *testing.T) {
+func TestVerifyHeaderBlobGasUsed(t *testing.T) {
 	config := &chain.Config{
 		LondonBlock:  new(uint64),
 		ShanghaiTime: new(uint64),
@@ -193,6 +193,9 @@ func TestVerifyHeaderBlobGasLimit(t *testing.T) {
 
 	header.BlobGasUsed = common.NewUint64(limit + params.GasPerBlob)
 	require.ErrorContains(t, VerifyHeaderWithParent(config, header, parent), "blobGasUsed")
+
+	header.BlobGasUsed = common.NewUint64(limit - 1)
+	require.ErrorContains(t, VerifyHeaderWithParent(config, header, parent), "multiple")
 }
 
 func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {

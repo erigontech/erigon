@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -153,7 +154,7 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
 }
 
-func TestNewPayloadBoundsDerivedBlobHashAllocations(t *testing.T) {
+func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
 	const hashCount = 128 * 1024
 	hashes := make([]common.Hash, hashCount)
 	for i := range hashes {
@@ -179,20 +180,20 @@ func TestNewPayloadBoundsDerivedBlobHashAllocations(t *testing.T) {
 	}
 	srv := newTestEngineServer(prePragueChainConfig(), true)
 	ctx := t.Context()
-	measure := func(derive bool) uint64 {
+	measure := func(expectedHashes []common.Hash) uint64 {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		status, err := srv.newPayload(ctx, payload, []common.Hash{}, &common.Hash{}, nil, clparams.DenebVersion, derive, nil)
+		status, err := srv.newPayload(ctx, payload, expectedHashes, &common.Hash{}, nil, clparams.DenebVersion, expectedHashes == nil, nil)
 		runtime.ReadMemStats(&after)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.EqualError(t, status.ValidationError.Error(), "invalid block hash")
 		return after.TotalAlloc - before.TotalAlloc
 	}
-	measure(false)
-	withoutDerivation, withDerivation := measure(false), measure(true)
-	// Decoding and hashing allocate in both paths; derivation must not add another full hash list.
-	require.Less(t, withDerivation, withoutDerivation+uint64(hashCount*len(common.Hash{})/2))
+	measure([]common.Hash{})
+	jsonBytes, sszBytes := measure([]common.Hash{}), measure(nil)
+	// Decoding and hashing allocate in both paths. SSZ must not copy the full hash list.
+	require.Less(t, sszBytes, jsonBytes+uint64(hashCount*len(common.Hash{})/2))
 }
 
 func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
@@ -428,7 +429,7 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 	}
 }
 
-func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
+func TestNewPayloadOverBlobLimit(t *testing.T) {
 	t.Parallel()
 
 	cfg := prePragueChainConfig()
@@ -453,23 +454,45 @@ func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
 	withdrawals := types.Withdrawals{}
 	withdrawalsHash := types.DeriveSha(withdrawals)
 	header.WithdrawalsHash = &withdrawalsHash
-	header.BlobGasUsed = new(uint64)
+	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(len(blobHashes)))
 	header.ExcessBlobGas = new(uint64)
 	header.ParentBeaconBlockRoot = &common.Hash{}
 	block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 
-	stub := &stubExecutionModule{}
-	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-	downloader.ReportBadHeader(header.ParentHash, common.Hash{}, "invalid block")
-	srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
-	srv.test = true
+	wrongLastHash := slices.Clone(blobHashes)
+	wrongLastHash[len(wrongLastHash)-1][1] ^= 1
+	for _, tc := range []struct {
+		name                string
+		expectedHashes      []common.Hash
+		badParent           bool
+		wantError           error
+		wantLatestValidHash *common.Hash
+	}{
+		{name: "matching hashes", expectedHashes: blobHashes, wantError: misc.ErrMaxBlobGasUsed, wantLatestValidHash: &header.ParentHash},
+		{name: "matching hashes with unknown valid ancestor", expectedHashes: blobHashes, badParent: true, wantError: misc.ErrMaxBlobGasUsed},
+		{name: "missing last hash", expectedHashes: blobHashes[:len(blobHashes)-1], wantError: misc.ErrMismatchBlobHashes},
+		{name: "wrong last hash", expectedHashes: wrongLastHash, wantError: misc.ErrMismatchBlobHashes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubExecutionModule{isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+				return !tc.badParent && hash == header.ParentHash, nil
+			}}
+			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+			if tc.badParent {
+				downloader.ReportBadHeader(header.ParentHash, common.Hash{}, "invalid block")
+			}
+			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+			srv.test = true
 
-	status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
-	require.NoError(t, err)
-	require.Equal(t, engine_types.InvalidStatus, status.Status)
-	require.Nil(t, status.LatestValidHash)
+			status, err := srv.NewPayloadV3(t.Context(), payload, tc.expectedHashes, header.ParentBeaconBlockRoot)
+			require.NoError(t, err)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
+			require.EqualError(t, status.ValidationError.Error(), tc.wantError.Error())
+		})
+	}
 }
 
 // With the stub, a payload that takes the normal path is ACCEPTED, as beyond the reorg depth.

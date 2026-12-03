@@ -1460,7 +1460,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		{name: "header omits a blob", blobHash: common.Hash{0x01}, reportedGas: new(uint64), validParent: true, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 0", wantLatestValidHash: &parentHash},
 		{name: "blob gas mismatch with a known bad parent", blobHash: common.Hash{0x01}, reportedGas: new(uint64), cachedAncestor: &ancestorHash, wantStatus: engine_types.InvalidStatus, wantError: "blobGasUsed by execution: 131072, in header: 0", wantLatestValidHash: &ancestorHash},
 		{name: "blob gas mismatch with a failed parent lookup", blobHash: common.Hash{0x01}, reportedGas: new(uint64), parentLookupErr: errors.New("parent lookup failed")},
-		{name: "too many blobs in one transaction", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
+		{name: "too many blobs in one transaction", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error(), wantLatestValidHash: &parentHash},
 		{name: "too many blobs across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 3}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
 		{name: "block hash checked before blob limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wrongBlockHash: true, wantStatus: engine_types.InvalidStatus, wantError: "invalid block hash"},
 	} {

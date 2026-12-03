@@ -374,8 +374,12 @@ func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) 
 	if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
 		return err
 	}
-	if maxBlobGas := config.GetMaxBlobGasPerBlock(header.Time); *header.BlobGasUsed > maxBlobGas {
-		return fmt.Errorf("%w: blobGasUsed %d, max %d", misc.ErrMaxBlobGasUsed, *header.BlobGasUsed, maxBlobGas)
+	blobGasUsed := *header.BlobGasUsed
+	if maxBlobGas := config.GetMaxBlobGasPerBlock(header.Time); blobGasUsed > maxBlobGas {
+		return fmt.Errorf("%w: blobGasUsed %d, max %d", misc.ErrMaxBlobGasUsed, blobGasUsed, maxBlobGas)
+	}
+	if blobGasUsed%params.GasPerBlob != 0 {
+		return fmt.Errorf("blobGasUsed %d must be a multiple of %d", blobGasUsed, params.GasPerBlob)
 	}
 	expectedExcessBlobGas := misc.CalcExcessBlobGas(config, parent, header.Time)
 	if *header.ExcessBlobGas != expectedExcessBlobGas {

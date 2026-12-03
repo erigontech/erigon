@@ -91,10 +91,10 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	if payload.Version() >= clparams.DenebVersion {
+		if versionedHashes == nil {
+			return PayloadStatusNone, misc.ErrNilBlobHashes
+		}
 		if err := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs); err != nil {
-			if errors.Is(err, misc.ErrNilBlobHashes) {
-				return PayloadStatusNone, err
-			}
 			if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
 				return PayloadStatusInvalidated, err
 			}
