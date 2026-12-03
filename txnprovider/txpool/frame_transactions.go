@@ -391,14 +391,15 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Address: address, MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
 		})
 	}
-	for _, signer := range reply.Signers {
+	v.Signers = make([]protocol.FrameSignerDependency, len(reply.Signers))
+	for i, signer := range reply.Signers {
 		if signer == nil || signer.Address.GetHi() == nil {
 			return frameValidationResult{}, errors.New("invalid frame signer dependency")
 		}
-		v.Signers = append(v.Signers, protocol.FrameSignerDependency{
+		v.Signers[i] = protocol.FrameSignerDependency{
 			Address: gointerfaces.ConvertH160toAddress(signer.Address), CodeAllowed: signer.CodeAllowed,
 			Canonical: signer.Canonical, Paymaster: signer.Paymaster,
-		})
+		}
 	}
 	// Root storage references are derived locally from frame calldata. The RPC
 	// reply records the verifier address so code changes also trigger revalidation.
