@@ -34,7 +34,7 @@ func buildStateCopyBenchStore(b *testing.B, validators int) (*ForkChoiceStore, c
 	b.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	current := state.New(cfg)
-	for i := 0; i < validators; i++ {
+	for range validators {
 		v := solid.NewValidator()
 		v.SetEffectiveBalance(32_000_000_000)
 		v.SetActivationEpoch(0)
