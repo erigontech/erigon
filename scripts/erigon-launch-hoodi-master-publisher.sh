@@ -35,15 +35,7 @@ BIN="${BIN:-./build/bin/erigon}"
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 CHECKPOINT_URL="${CHECKPOINT_URL:-https://checkpoint-sync.hoodi.ethpandaops.io}"
 
-# Trust-root key for the publisher-signed chain.toml UCAN. Consumers
-# pin this pubkey via --snapshot.trust-roots=<pubkey>. Persistent so
-# the pubkey doesn't rotate between publisher restarts — deleting the
-# datadir also invalidates the key.
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$DATADIR/master-publisher-trust-root.hex}"
 mkdir -p "$DATADIR"
-TRUST_ROOT_PUB=$("$INTEGRATION_BIN" trust_root_pubkey --key "$TRUST_ROOT_KEY" --generate-if-missing 2>/dev/null)
-[[ -n "$TRUST_ROOT_PUB" ]] || { echo "FAIL: could not provision/derive master-publisher trust-root pubkey" >&2; exit 1; }
-echo "[master-publisher] trust-root pubkey: $TRUST_ROOT_PUB (key: $TRUST_ROOT_KEY)" >&2
 echo "[master-publisher] consumers pin via: --snapshot.trust-roots=${SNAPSHOT_TRUST_ROOTS:-dev}" >&2
 
 export USE_STATE_CACHE=false
@@ -61,14 +53,10 @@ export ERIGON_MERGE_MIN_AGE_STEPS="${ERIGON_MERGE_MIN_AGE_STEPS:-6}"
 # + consumer share the host.
 PUB_ADVERTISE_IP="${PUB_ADVERTISE_IP:-127.0.0.1}"
 
-# Pin publisher's discv5 node identity to the trust root key. Consumers
-# validate the peer chain.toml against the configured trust roots by
-# A root is an identity now, not a key: this node's proof bundle is rooted
-# at whatever grants it authority, and nothing grants anything under the
-# frozen identity a bare pubkey amounts to. The swarm therefore roots at the
-# shared development identity, whose signing key is published, so this node
-# can grant itself authority under it and consumers pinning "dev" accept it.
-# TRUST_ROOT_KEY stays the nodekey so the ENR and the datadir are stable.
+# The swarm roots at the shared development identity, whose signing key is
+# published, so this node can grant itself authority under it and consumers
+# pinning "dev" accept it. The devp2p key is erigon's own <datadir>/nodekey:
+# it is classical and travels in the ENR, so it must never seed a root.
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=minimal \
@@ -77,7 +65,6 @@ exec "$BIN" \
   --snap.p2p-manifest \
   --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-dev}" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
-  --nodekey="$TRUST_ROOT_KEY" \
   --nat="extip:$PUB_ADVERTISE_IP" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
   --http.port=19845 --authrpc.port=19851 --private.api.addr=127.0.0.1:11890 \

@@ -31,7 +31,8 @@ CUT_BUFFER="${CUT_BUFFER:-1000}"
 FORK_LAUNCH_CMD="${FORK_LAUNCH_CMD:-scripts/erigon-launch-hoodi-fork-parent.sh}"
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 FORK_STARTUP_TIMEOUT="${FORK_STARTUP_TIMEOUT:-300}"
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$PARENT_DATADIR/fork-test-trust-root.hex}"
+ROOT_SEED="${ROOT_SEED:-$PARENT_DATADIR/fork-root.seed}"
+ROOT_LOG="${ROOT_LOG:-$PARENT_DATADIR/fork-root.json}"
 
 ERIGON_PID_FILE="${ERIGON_PID_FILE:-/tmp/fork-restart-erigon.pid}"
 
@@ -41,7 +42,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 [[ -d "$PARENT_DATADIR" ]] || fail "PARENT_DATADIR=$PARENT_DATADIR does not exist"
 [[ -x "$FORK_LAUNCH_CMD" ]] || fail "FORK_LAUNCH_CMD=$FORK_LAUNCH_CMD is not executable"
-[[ -s "$TRUST_ROOT_KEY" ]] || fail "TRUST_ROOT_KEY=$TRUST_ROOT_KEY missing — parent launcher provisions it; check parent was started via erigon-launch-hoodi-fork-parent.sh"
+[[ -s "$ROOT_SEED" && -s "$ROOT_LOG" ]] || fail "fork operator root missing at $ROOT_SEED / $ROOT_LOG — parent launcher provisions it; check parent was started via erigon-launch-hoodi-fork-parent.sh"
 
 rpc_call() {
     local url="$1" body="$2" filt="$3"
@@ -66,7 +67,7 @@ if [[ "$current_chain_id" != "$HOODI_CHAIN_ID" ]]; then
     echo "  startup chain_id=$current_chain_id is NOT hoodi — resetting via fork→parent transition"
     reset_ucan="$PARENT_DATADIR/fork-transition-ucan-restart-reset.b64"
     "$INTEGRATION_BIN" mint_fork_transition \
-        --trust-root-key="$TRUST_ROOT_KEY" \
+        --root-seed="$ROOT_SEED" --root-log="$ROOT_LOG" \
         --chain=hoodi --validity=1h --out="$reset_ucan" >/dev/null 2>&1
     [[ -s "$reset_ucan" ]] || fail "reset: could not mint UCAN"
     reset_out=$("$INTEGRATION_BIN" set_fork \
@@ -123,7 +124,7 @@ EOF
 fi
 ucan_file="$PARENT_DATADIR/fork-transition-ucan-$FORK_CHAIN_NAME.b64"
 "$INTEGRATION_BIN" mint_fork_transition \
-    --trust-root-key="$TRUST_ROOT_KEY" \
+    --root-seed="$ROOT_SEED" --root-log="$ROOT_LOG" \
     --chain="$FORK_CHAIN_NAME" \
     --validity=1h \
     --out="$ucan_file" >/dev/null 2>&1

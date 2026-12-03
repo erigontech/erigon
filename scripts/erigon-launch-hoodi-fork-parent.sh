@@ -17,22 +17,13 @@ CHECKPOINT_URL="${CHECKPOINT_URL:-https://checkpoint-sync.hoodi.ethpandaops.io}"
 # extra flags (which would collide with the datadir's persisted config).
 CHAIN="${CHAIN:-hoodi}"
 
-# Trust-root key for debug_setFork authority. The node roots at BOTH that
-# key's frozen identity and "dev": transitions are minted under the key, and
-# manifests are published under dev, because a node's proof bundle is rooted
-# at its own identity and nothing grants authority under the frozen identity a
-# bare key amounts to. One root cannot serve both.
-#
-# Trust-root key for debug_setFork UCAN authority. Auto-provisioned
-# per-datadir so the same key can mint transition UCANs across
-# sessions; deleting the datadir also invalidates the key.
-# Rotating the key mid-life is prohibited by the datadir fingerprint
-# gate (backend.go), so scripts must not overwrite it.
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$DATADIR/fork-test-trust-root.hex}"
+# The node roots at BOTH the fork operator's root and "dev": transitions are
+# minted under the operator root, and manifests are published under dev. The
+# operator root is an identity minted once per datadir; see fork-root.sh.
 mkdir -p "$DATADIR"
-TRUST_ROOT_PUB=$("$INTEGRATION_BIN" trust_root_pubkey --key "$TRUST_ROOT_KEY" --generate-if-missing 2>/dev/null)
-[[ -n "$TRUST_ROOT_PUB" ]] || { echo "FAIL: could not provision/derive trust-root pubkey" >&2; exit 1; }
-echo "[launcher] trust-root pubkey: $TRUST_ROOT_PUB (key: $TRUST_ROOT_KEY)" >&2
+FORK_ROOT=$(INTEGRATION_BIN="$INTEGRATION_BIN" "$(dirname "$0")/fork-root.sh" "$DATADIR") ||
+  { echo "FAIL: could not provision the fork operator root" >&2; exit 1; }
+echo "[launcher] fork operator root: $FORK_ROOT" >&2
 
 export USE_STATE_CACHE=false
 export ERIGON_MERGE_MIN_AGE_STEPS="${ERIGON_MERGE_MIN_AGE_STEPS:-6}"
@@ -42,7 +33,8 @@ exec "$BIN" \
   --chain="$CHAIN" --prune.mode=minimal \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.p2p-manifest \
-  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$TRUST_ROOT_PUB,dev}" \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$FORK_ROOT,dev}" \
+  --snapshot.identity-logs="$DATADIR/identity-logs" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool \
   --http.port=19645 --authrpc.port=19651 --private.api.addr=127.0.0.1:11690 \
