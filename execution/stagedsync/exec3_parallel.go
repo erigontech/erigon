@@ -2978,7 +2978,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				credits = applied
 				if credits == nil {
 					if chainTx, ok := txTask.(*exec.TxTask); ok {
-						chainTx.NoDeferredCredits = true
+						chainTx.NoDeferredCredits.Store(true)
 					}
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)

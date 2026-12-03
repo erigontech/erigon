@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -221,7 +222,7 @@ type TxTask struct {
 	Logger log.Logger
 	Trace  bool
 
-	NoDeferredCredits bool
+	NoDeferredCredits atomic.Bool
 
 	message      *types.Message
 	signer       *types.Signer
@@ -524,7 +525,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if !calcFees && !rules.IsAmsterdam && !t.NoDeferredCredits {
+			if !calcFees && !rules.IsAmsterdam && !t.NoDeferredCredits.Load() {
 				ibs.EnableDeferredCredits(message.From(), result.Coinbase)
 			}
 

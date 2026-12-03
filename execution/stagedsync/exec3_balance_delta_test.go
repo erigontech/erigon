@@ -223,7 +223,7 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, blockResult)
 	require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-	require.True(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits, "the next run does not defer credits")
+	require.True(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits.Load(), "the next run does not defer credits")
 }
 
 func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
