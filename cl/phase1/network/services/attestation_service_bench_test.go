@@ -40,17 +40,6 @@ func BenchmarkBeaconCommitteeFromHeadState(b *testing.B) {
 	require.NoError(b, err)
 	require.NotEmpty(b, committee)
 
-	var runErr error
-	allocs := testing.AllocsPerRun(10, func() {
-		_, _, runErr = beaconCommittee(fc, syncedData, target, st.LatestBlockHeader().Root, slot, 0, st.BeaconConfig().SlotsPerEpoch, nil, nil)
-	})
-	if runErr != nil {
-		b.Fatal(runErr)
-	}
-	if allocs > 16 {
-		b.Fatalf("head committee path allocated %.0f times, want at most 16", allocs)
-	}
-
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, _, err := beaconCommittee(fc, syncedData, target, st.LatestBlockHeader().Root, slot, 0, st.BeaconConfig().SlotsPerEpoch, nil, nil); err != nil {

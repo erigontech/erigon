@@ -26,11 +26,8 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	gossipMgr "github.com/erigontech/erigon/cl/phase1/network/gossip"
-	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
@@ -51,7 +48,6 @@ type CommitteeSubscribeMgmt struct {
 	beaconConfig    *clparams.BeaconChainConfig
 	netConfig       *clparams.NetworkConfig
 	syncedData      *synced_data.SyncedDataManager
-	forkchoiceStore forkchoice.ForkChoiceStorageReader
 	gossipManager   gossipMgr.Gossip
 	aggregationPool aggregation.AggregationPool
 	ethClock        eth_clock.EthereumClock
@@ -62,7 +58,6 @@ func NewCommitteeSubscribeManagement(
 	beaconConfig *clparams.BeaconChainConfig,
 	netConfig *clparams.NetworkConfig,
 	syncedData *synced_data.SyncedDataManager,
-	forkchoiceStore forkchoice.ForkChoiceStorageReader,
 	gossipManager *gossipMgr.GossipManager,
 	aggregationPool aggregation.AggregationPool,
 	ethClock eth_clock.EthereumClock,
@@ -72,7 +67,6 @@ func NewCommitteeSubscribeManagement(
 		beaconConfig:    beaconConfig,
 		netConfig:       netConfig,
 		syncedData:      syncedData,
-		forkchoiceStore: forkchoiceStore,
 		gossipManager:   gossipManager,
 		aggregationPool: aggregationPool,
 		ethClock:        ethClock,
@@ -99,19 +93,7 @@ func (c *CommitteeSubscribeMgmt) AddAttestationSubscription(ctx context.Context,
 	if !p.IsAggregator {
 		return nil
 	}
-	headRoot := c.syncedData.HeadRoot()
-	commiteePerSlot, err := services.CommitteeCountPerSlot(
-		c.forkchoiceStore,
-		c.syncedData,
-		solid.Checkpoint{Epoch: p.Slot / c.beaconConfig.SlotsPerEpoch, Root: headRoot},
-		headRoot,
-		p.Slot,
-		c.beaconConfig.SlotsPerEpoch,
-	)
-	if err != nil {
-		return err
-	}
-	subnetId := subnets.ComputeSubnetForAttestation(commiteePerSlot, slot, cIndex, c.beaconConfig.SlotsPerEpoch, c.netConfig.AttestationSubnetCount)
+	subnetId := subnets.ComputeSubnetForAttestation(p.CommitteesAtSlot, slot, cIndex, c.beaconConfig.SlotsPerEpoch, c.netConfig.AttestationSubnetCount)
 
 	epochDuration := 2 * time.Duration(c.beaconConfig.SlotsPerEpoch) * time.Duration(c.beaconConfig.SecondsPerSlot) * time.Second
 	// set sentinel gossip expiration by subnet id

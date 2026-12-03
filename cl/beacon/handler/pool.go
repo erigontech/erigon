@@ -190,7 +190,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			return
 		}
 
-		subnet, err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.Data, cIndex)
+		subnet, err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.Data.BeaconBlockRoot)
 		if errors.Is(err, services.ErrAttestationAlreadySeen) {
 			continue
 		} else if err != nil {
@@ -276,7 +276,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			return
 		}
 
-		subnet, err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.AttestationData(), cIndex)
+		subnet, err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.AttestationData().BeaconBlockRoot)
 		if errors.Is(err, services.ErrAttestationAlreadySeen) {
 			continue
 		} else if err != nil {
@@ -310,31 +310,14 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 
 // processPoolAttestation processes a submitted attestation. A validator client may attest before the node imports the
 // block it votes for, e.g. while blob data is still awaited, so it waits for that block until the deadline and retries.
-func (a *ApiHandler) processPoolAttestation(ctx context.Context, blockDeadline time.Time, att *services.AttestationForGossip, data *solid.AttestationData, committeeIndex uint64) (uint64, error) {
-	if _, ok := a.forkchoiceStore.GetHeader(data.BeaconBlockRoot); !ok {
-		err := a.attestationService.ProcessMessage(ctx, nil, att)
-		if errors.Is(err, services.ErrBlockNotSeen) {
-			if !a.awaitBlock(ctx, blockDeadline, data.BeaconBlockRoot) {
-				return 0, err
-			}
-		} else if _, ok := a.forkchoiceStore.GetHeader(data.BeaconBlockRoot); !ok {
-			return 0, err
-		}
+// The returned subnet is the one the attestation validation derived, so the publication never re-derives it.
+func (a *ApiHandler) processPoolAttestation(ctx context.Context, blockDeadline time.Time, att *services.AttestationForGossip, blockRoot common.Hash) (uint64, error) {
+	err := a.attestationService.ProcessMessage(ctx, nil, att)
+	if !errors.Is(err, services.ErrBlockNotSeen) || !a.awaitBlock(ctx, blockDeadline, blockRoot) {
+		return att.SubnetID, err
 	}
-	committeeCountPerSlot, err := services.CommitteeCountPerSlot(
-		a.forkchoiceStore,
-		a.syncedData,
-		data.Target,
-		data.BeaconBlockRoot,
-		data.Slot,
-		a.beaconChainCfg.SlotsPerEpoch,
-	)
-	if err != nil {
-		return 0, err
-	}
-	subnet := subnets.ComputeSubnetForAttestation(committeeCountPerSlot, data.Slot, committeeIndex, a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount)
-	err = a.attestationService.ProcessMessage(ctx, &subnet, att)
-	return subnet, err
+	err = a.attestationService.ProcessMessage(ctx, nil, att)
+	return att.SubnetID, err
 }
 
 func (a *ApiHandler) awaitBlock(ctx context.Context, deadline time.Time, blockRoot common.Hash) bool {

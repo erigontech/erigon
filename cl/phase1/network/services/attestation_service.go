@@ -81,17 +81,17 @@ func beaconCommittee(
 		committeesPerSlot uint64
 		useTargetState    bool
 	)
-	err := syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
-		useTargetState = !fc.HeadStateHasTargetShuffling(s, root, target)
-		if useTargetState {
+	err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+		if !fc.HeadStateHasTargetShuffling(headState, headRoot, target) {
+			useTargetState = true
 			return nil
 		}
-		committeesPerSlot = computeCommitteeCountPerSlot(s, slot, slotsPerEpoch)
+		committeesPerSlot = computeCommitteeCountPerSlot(headState, slot, slotsPerEpoch)
 		if committeeIndex >= committeesPerSlot {
 			return nil
 		}
 		var err error
-		committee, err = s.GetBeaconCommitee(slot, committeeIndex)
+		committee, err = headState.GetBeaconCommitee(slot, committeeIndex)
 		return err
 	})
 	if err != nil {
@@ -114,28 +114,6 @@ func beaconCommittee(
 		return nil, 0, fmt.Errorf("%w: target beacon committee: %w", ErrIgnore, err)
 	}
 	return committee, committeesPerSlot, nil
-}
-
-func CommitteeCountPerSlot(
-	fc forkchoice.ForkChoiceStorageReader,
-	syncedData synced_data.SyncedData,
-	target solid.Checkpoint,
-	blockRoot common.Hash,
-	slot,
-	slotsPerEpoch uint64,
-) (uint64, error) {
-	_, committeesPerSlot, err := beaconCommittee(
-		fc,
-		syncedData,
-		target,
-		blockRoot,
-		slot,
-		0,
-		slotsPerEpoch,
-		nil,
-		nil,
-	)
-	return committeesPerSlot, err
 }
 
 // Each entry is added by an uncached target state build, so a signer's claim is only evicted after that many other builds.
@@ -218,6 +196,9 @@ type AttestationForGossip struct {
 	// ImmediateProcess indicates whether the attestation should be processed immediately or able to be scheduled for later processing.
 	ImmediateProcess bool
 	TopicForkDigest  *common.Bytes4
+	// SubnetID is the publication subnet the validation derived, so a locally submitted attestation can be
+	// published to the subnet its own validation used.
+	SubnetID uint64
 }
 
 func (a *AttestationForGossip) SetTopicForkDigest(digest common.Bytes4) {
@@ -421,8 +402,9 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, committeesPerSlot)
 	}
 	// [REJECT] The attestation is for the correct subnet -- i.e. compute_subnet_for_attestation(committees_per_slot, attestation.data.slot, index) == subnet_id
-	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCount)
-	if subnet == nil || subnetID != *subnet {
+	// A nil subnet asks for the attestation's own subnet in SubnetID instead of checking one.
+	att.SubnetID = computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCount)
+	if subnet != nil && att.SubnetID != *subnet {
 		return errors.New("wrong subnet")
 	}
 

@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -869,6 +870,82 @@ func (t *attestationTestSuite) TestPreElectraAttestationUsesTargetCommitteeMembe
 	})
 	t.Require().NoError(err)
 	t.Require().Equal(wantPubkey[:], gotPubkey)
+}
+
+// The pool endpoint publishes to the subnet the validation derived, so a locally submitted attestation
+// must get the subnet of the target committee count, not of the head state's count.
+func (t *attestationTestSuite) TestAttestationForPublishingDerivesTargetSubnet() {
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.ElectraVersion} {
+		t.Run(version.String(), func() {
+			t.assertPublishingSubnetUsesTargetCount(version)
+		})
+	}
+}
+
+func (t *attestationTestSuite) assertPublishingSubnetUsesTargetCount(version clparams.StateVersion) {
+	const attestationSubnetCount = 64
+	headState, slot, epoch := t.setupTargetShufflingAttestation(version)
+	t.attService.(*attestationService).netCfg.AttestationSubnetCount = attestationSubnetCount
+	var countUsed uint64
+	computeSubnetForAttestation = func(committeePerSlot, slot, committeeIndex, slotsPerEpoch, attSubnetCount uint64) uint64 {
+		countUsed = committeePerSlot
+		return subnets.ComputeSubnetForAttestation(committeePerSlot, slot, committeeIndex, slotsPerEpoch, attSubnetCount)
+	}
+	data := t.targetShufflingAttestationData(slot, epoch)
+	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
+	headCount := headState.CommitteeCount(epoch)
+	targetCount := headCount + 1
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		return []uint32{uint32(attester)}, targetCount, nil
+	}
+	t.addTargetShufflingAncestors(data)
+	slotsPerEpoch := t.beaconConfig.SlotsPerEpoch
+	wantSubnet := subnets.ComputeSubnetForAttestation(targetCount, slot, 0, slotsPerEpoch, attestationSubnetCount)
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	msg := &AttestationForGossip{ImmediateProcess: true}
+	if version >= clparams.ElectraVersion {
+		msg.SingleAttestation = &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
+	} else {
+		msg.Attestation = &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{0b11}, 2048), Data: data}
+	}
+	t.Require().NoError(t.attService.ProcessMessage(context.Background(), nil, msg))
+	t.Require().Equal(targetCount, countUsed)
+	t.Require().NotEqual(headCount, countUsed)
+	t.Require().Equal(wantSubnet, msg.SubnetID)
+}
+
+// A known-block message the early checks reject must not start a target state build.
+func (t *attestationTestSuite) TestAttestationForPublishingRejectsKnownBlockWithoutTargetBuilds() {
+	t.mockForkChoice.Headers = make(map[common.Hash]*cltypes.BeaconBlockHeader)
+	targetCalls := 0
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		targetCalls++
+		return []uint32{0}, 1, nil
+	}
+
+	epochMismatch := *attData
+	epochMismatch.Target.Epoch++
+	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot).Times(1)
+	t.mockForkChoice.Headers[epochMismatch.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: epochMismatch.Slot}
+	msg := &AttestationForGossip{Attestation: &solid.Attestation{Data: &epochMismatch}, ImmediateProcess: true}
+	err := t.attService.ProcessMessage(context.Background(), nil, msg)
+	t.Require().ErrorContains(err, "epoch mismatch")
+	t.Require().Zero(msg.SubnetID)
+
+	outsideRange := *attData
+	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot + 1).Times(1)
+	t.mockForkChoice.Headers[outsideRange.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: outsideRange.Slot}
+	msg = &AttestationForGossip{Attestation: &solid.Attestation{Data: &outsideRange}, ImmediateProcess: true}
+	err = t.attService.ProcessMessage(context.Background(), nil, msg)
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().Zero(msg.SubnetID)
+
+	t.Require().Zero(targetCalls)
 }
 
 func (t *attestationTestSuite) TestAttestationProcessMessageAllowsNextEpochWhenClockHasReachedIt() {

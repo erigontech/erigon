@@ -139,7 +139,8 @@
 **Files:**
 - Modify: `cl/beacon/handler/pool.go`, `cl/validator/committee_subscription/committee_subscription.go` and their tests
 - [x] red test: stall with an activation that changes the committee count between H and H+3; a duty-derived attestation submitted through the v2 pool endpoint gets `wrong subnet` today; expect published
-- [x] use the target committee count for E > H+2 in v1 and v2 submission and in subscription
+- [x] derive the subnet inside the attestation validation for v1 and v2 submission, so the submission publishes to the subnet its own validation used and a count-only probe cannot skip the signature and build-claim controls
+- [x] subscription: compute the subnet from the client-supplied `CommitteesAtSlot` instead of a fork-choice lookup
 - [x] tests and lint
 
 ### Task 9: Duties and gossip agree
