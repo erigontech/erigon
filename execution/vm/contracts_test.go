@@ -829,7 +829,8 @@ func TestModExpKeySkipsZeroModulus(t *testing.T) {
 // FuzzModExpMatchesBigInt checks every MODEXP backend route against math/big.
 func FuzzModExpMatchesBigInt(f *testing.F) {
 	full := func(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
-	for _, n := range []int{1, 24, 25, 32, 33, 64, 96, 97, 128, 256} {
+	for _, n := range []int{1, 24, 25, 32, 33, 64, 96, 97, 128, 192, 193, 256} {
+		f.Add(full(n, 0xa7), []byte{1}, full(n, 0xc5))
 		f.Add(full(n, 0xa7), []byte{3}, full(n, 0xc5))
 		f.Add(full(n, 0xa7), full(n, 0x9b), full(n, 0xc4))
 		f.Add(full(n, 0xa7), []byte{1, 0, 1}, append([]byte{0x80}, make([]byte, n-1)...))

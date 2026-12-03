@@ -23,10 +23,14 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/common/snappypool"
 )
 
 const maxErrorMessageBytes = 256
+
+// MaxErrorResponseBytes bounds the wire size of a valid error response body: one error message chunk.
+var MaxErrorResponseBytes = communication.MaxWireResponseBytes(maxErrorMessageBytes, 1)
 
 var errMalformedErrorMessageLength = errors.New("malformed reqresp error message length")
 
