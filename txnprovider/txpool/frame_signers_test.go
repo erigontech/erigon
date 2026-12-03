@@ -21,7 +21,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -31,6 +30,7 @@ import (
 )
 
 func TestFramePoolSignerLimits(t *testing.T) {
+	require.True(t, refetchableDiscard(txpoolcfg.FrameSignerLimit))
 	for _, tc := range []struct {
 		name                 string
 		canonical, paymaster bool
@@ -48,10 +48,10 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true, Canonical: tc.canonical, Paymaster: tc.paymaster}
 			backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, paymaster: tc.paymaster, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
 			pool.ethBackend = backend
-			add := func(i int, tip, fee uint64) (*TxnSlot, txpoolcfg.DiscardReason) {
-				sender := common.Address{1, byte(i)}
+			add := func(senderID, payerID int, tip, fee uint64) (*TxnSlot, txpoolcfg.DiscardReason) {
+				sender := common.Address{1, byte(senderID)}
 				if tc.paymaster {
-					backend.payer = common.Address{2, byte(i)}
+					backend.payer = common.Address{2, byte(payerID)}
 				}
 				slot := framePoolSlot(t, sender, tip, fee)
 				var txns TxnSlots
@@ -61,15 +61,22 @@ func TestFramePoolSignerLimits(t *testing.T) {
 				return slot, reasons[0]
 			}
 			for i := range tc.limit {
-				_, reason := add(i, 1, 2)
+				_, reason := add(i, i, 1, 2)
 				require.Equal(t, txpoolcfg.Success, reason)
 			}
-			_, reason := add(tc.limit, 1, 2)
+			_, reason := add(tc.limit, tc.limit, 1, 2)
 			require.Equal(t, txpoolcfg.FrameSignerLimit, reason)
-			replacement, reason := add(0, 2, 4)
+			replacement, reason := add(0, 0, 2, 4)
 			require.Equal(t, txpoolcfg.Success, reason, "a replacement reuses its signer slot")
+			if tc.paymaster {
+				replacement, reason = add(0, tc.limit+2, 4, 8)
+				require.Equal(t, txpoolcfg.Success, reason, "a replacement can transfer its slot to another paymaster")
+				share := frameSignerShare{address: common.Address{9}, canonical: tc.canonical, paymaster: true}
+				require.Len(t, pool.frameSignerReservations[share], tc.limit)
+				require.NotContains(t, pool.frameSignerReservations[share], common.Address{2, 0})
+			}
 			signer.Canonical = !tc.canonical
-			_, reason = add(tc.limit, 1, 2)
+			_, reason = add(tc.limit, tc.limit, 1, 2)
 			require.Equal(t, txpoolcfg.Success, reason, "the other digest share remains available")
 			signer.Canonical = tc.canonical
 			pool.lock.Lock()
@@ -77,7 +84,7 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			pool.removeFromSubPool(previous, "test removal")
 			pool.discardLocked(previous, txpoolcfg.Mined)
 			pool.lock.Unlock()
-			_, reason = add(tc.limit+1, 1, 2)
+			_, reason = add(tc.limit+1, tc.limit+1, 1, 2)
 			require.Equal(t, txpoolcfg.Success, reason, "removal releases the signer slot")
 		})
 	}
@@ -87,11 +94,14 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 	for _, tc := range []struct {
 		name                                string
 		allowed, helper, unwind, revalidate bool
+		reapply                             bool
 		action                              remoteproto.Action
 		code                                []byte
 	}{
 		{name: "code adoption", allowed: true, action: remoteproto.Action_CODE, code: []byte{0}, revalidate: true},
 		{name: "adoption unwind", unwind: true, action: remoteproto.Action_CODE, revalidate: true},
+		{name: "adoption unwind and reapply", unwind: true, reapply: true, action: remoteproto.Action_CODE},
+		{name: "helper changes during reorg", helper: true, unwind: true, reapply: true, action: remoteproto.Action_CODE, revalidate: true},
 		{name: "account removed", action: remoteproto.Action_REMOVE, revalidate: true},
 		{name: "delegation", allowed: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress)},
 		{name: "empty code", allowed: true, action: remoteproto.Action_CODE},
@@ -122,6 +132,14 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 				change.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
 			}
 			change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{Address: signer.Address, Action: tc.action, Code: tc.code}}
+			if tc.reapply {
+				change.ChangeBatch = append(change.ChangeBatch, &remoteproto.StateChange{
+					BlockHeight: 1,
+					BlockHash:   gointerfaces.ConvertHashToH256(common.Hash{2}),
+					Direction:   remoteproto.Direction_FORWARD,
+					Changes:     []*remoteproto.AccountChange{{Address: signer.Address, Action: remoteproto.Action_CODE, Code: []byte{0}}},
+				})
+			}
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			if tc.revalidate {
 				require.Equal(t, []common.Hash{slot.IDHash}, backend.calls)
@@ -133,34 +151,6 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestFrameSignerPaymasterReferenceCounts(t *testing.T) {
-	pool := &TxPool{}
-	address, payer := common.Address{9}, common.Address{8}
-	signer := protocol.FrameSignerDependency{Address: address, CodeAllowed: true, Paymaster: true}
-	first := framePoolSlot(t, common.Address{1}, 1, 2)
-	second := framePoolSlot(t, common.Address{2}, 1, 2)
-	validation := &protocol.FrameValidation{Payer: payer, Signers: []protocol.FrameSignerDependency{signer, signer}}
-	pool.reserveFrameSigners(first, validation)
-	pool.reserveFrameSigners(second, validation)
-	for i := 1; i < frameSignerOtherLimit; i++ {
-		other := &protocol.FrameValidation{Payer: common.Address{3, byte(i)}, Signers: []protocol.FrameSignerDependency{signer}}
-		pool.reserveFrameSigners(first, other)
-	}
-	share := frameSignerShare{address: address, paymaster: true}
-	require.Len(t, pool.frameSignerReservations[share], frameSignerOtherLimit)
-	require.Equal(t, txpoolcfg.NotSet, pool.checkFrameSignerLimits(second, validation, nil), "one paymaster consumes one slot")
-	next := &protocol.FrameValidation{Payer: common.Address{4}, Signers: []protocol.FrameSignerDependency{signer}}
-	require.Equal(t, txpoolcfg.FrameSignerLimit, pool.checkFrameSignerLimits(first, next, nil))
-	first.frameValidation, second.frameValidation = validation, validation
-	require.Equal(t, txpoolcfg.FrameSignerLimit, pool.checkFrameSignerLimits(first, next, &metaTxn{TxnSlot: first}), "replacing one transaction does not release a shared paymaster slot")
-	pool.releaseFrameSigners(first, validation)
-	require.Equal(t, txpoolcfg.FrameSignerLimit, pool.checkFrameSignerLimits(first, next, nil), "another transaction still uses the paymaster")
-	require.Equal(t, txpoolcfg.NotSet, pool.checkFrameSignerLimits(second, next, &metaTxn{TxnSlot: second}), "replacing the last transaction can transfer its paymaster slot")
-	pool.releaseFrameSigners(second, validation)
-	require.Equal(t, txpoolcfg.NotSet, pool.checkFrameSignerLimits(first, next, nil))
-	require.True(t, refetchableDiscard(txpoolcfg.FrameSignerLimit))
 }
 
 func TestFramePoolSignerRevalidationLimit(t *testing.T) {

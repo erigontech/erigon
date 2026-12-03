@@ -34,11 +34,11 @@ type frameSignerShare struct {
 	paymaster bool
 }
 
+// Sender and coded-paymaster admission limits allow only one transaction per owner.
 func (s frameSignerShare) owner(txn *TxnSlot, v *protocol.FrameValidation) common.Address {
 	if s.paymaster {
 		return v.Payer
 	}
-	// The pool admits at most one frame transaction per sender.
 	return txn.Txn.(*types.FrameTransaction).SenderAddress
 }
 
@@ -46,20 +46,17 @@ func (p *TxPool) checkFrameSignerLimits(txn *TxnSlot, v *protocol.FrameValidatio
 	for _, signer := range v.Signers {
 		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
 		owners := p.frameSignerReservations[share]
-		if owners[share.owner(txn, v)] != 0 {
+		if _, exists := owners[share.owner(txn, v)]; exists {
 			continue
 		}
 		count := len(owners)
 		if previous != nil && previous.TxnSlot.frameValidation != nil {
 			old := previous.TxnSlot.frameValidation
-			var released uint64
 			for _, dependency := range old.Signers {
 				if (frameSignerShare{dependency.Address, dependency.Canonical, dependency.Paymaster}) == share {
-					released++
+					count--
+					break
 				}
-			}
-			if released != 0 && owners[share.owner(previous.TxnSlot, old)] == released {
-				count--
 			}
 		}
 		limit := frameSignerOtherLimit
@@ -78,16 +75,16 @@ func (p *TxPool) reserveFrameSigners(txn *TxnSlot, v *protocol.FrameValidation) 
 		return
 	}
 	if p.frameSignerReservations == nil {
-		p.frameSignerReservations = make(map[frameSignerShare]map[common.Address]uint64)
+		p.frameSignerReservations = make(map[frameSignerShare]map[common.Address]struct{})
 	}
 	for _, signer := range v.Signers {
 		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
 		owners := p.frameSignerReservations[share]
 		if owners == nil {
-			owners = make(map[common.Address]uint64)
+			owners = make(map[common.Address]struct{})
 			p.frameSignerReservations[share] = owners
 		}
-		owners[share.owner(txn, v)]++
+		owners[share.owner(txn, v)] = struct{}{}
 	}
 }
 
@@ -95,12 +92,7 @@ func (p *TxPool) releaseFrameSigners(txn *TxnSlot, v *protocol.FrameValidation) 
 	for _, signer := range v.Signers {
 		share := frameSignerShare{signer.Address, signer.Canonical, signer.Paymaster}
 		owners := p.frameSignerReservations[share]
-		owner := share.owner(txn, v)
-		if owners[owner] == 1 {
-			delete(owners, owner)
-		} else {
-			owners[owner]--
-		}
+		delete(owners, share.owner(txn, v))
 		if len(owners) == 0 {
 			delete(p.frameSignerReservations, share)
 		}

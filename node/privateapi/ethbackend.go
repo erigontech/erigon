@@ -66,6 +66,7 @@ import (
 // 4.2.0 - add BlockBody function
 // 5.0.0 - replace AAValidation with FrameValidation
 // 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
+// 5.1.0 - add FrameValidationReply.signers
 var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 1, Patch: 0}
 
 type EthBackendServer struct {

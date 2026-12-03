@@ -395,12 +395,9 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		if signer == nil || signer.Address.GetHi() == nil {
 			return frameValidationResult{}, errors.New("invalid frame signer dependency")
 		}
-		address := gointerfaces.ConvertH160toAddress(signer.Address)
-		if address == txn.Txn.(*types.FrameTransaction).SenderAddress {
-			continue
-		}
 		v.Signers = append(v.Signers, protocol.FrameSignerDependency{
-			Address: address, CodeAllowed: signer.CodeAllowed, Canonical: signer.Canonical, Paymaster: signer.Paymaster,
+			Address: gointerfaces.ConvertH160toAddress(signer.Address), CodeAllowed: signer.CodeAllowed,
+			Canonical: signer.Canonical, Paymaster: signer.Paymaster,
 		})
 	}
 	// Root storage references are derived locally from frame calldata. The RPC
