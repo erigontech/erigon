@@ -242,6 +242,9 @@ type CodeChange struct {
 	CodeHash accounts.CodeHash
 }
 
+// IsAdoption reports whether the code hash field is present, even if its value is all zeros.
+func (cc *CodeChange) IsAdoption() bool { return !cc.CodeHash.IsNil() }
+
 // Copy returns a deep copy of bal.
 func (bal BlockAccessList) Copy() BlockAccessList {
 	if bal == nil {
@@ -633,7 +636,7 @@ func (nc *NonceChange) DecodeRLP(s *rlp.Stream) error {
 func (cc *CodeChange) EncodingSize() int {
 	size := rlp.U64Len(uint64(cc.Index))
 	size += rlp.StringLen(cc.Bytecode)
-	if !cc.CodeHash.IsNil() {
+	if cc.IsAdoption() {
 		size += 1 + len(common.Hash{})
 	}
 	return size
@@ -656,7 +659,7 @@ func (cc *CodeChange) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeString(cc.Bytecode, w, b[:]); err != nil {
 		return err
 	}
-	if !cc.CodeHash.IsNil() {
+	if cc.IsAdoption() {
 		hash := cc.CodeHash.Value()
 		return rlp.EncodeString(hash[:], w, b[:])
 	}
@@ -695,7 +698,7 @@ func (cc *CodeChange) DecodeRLP(s *rlp.Stream) error {
 }
 
 func (cc *CodeChange) validate() error {
-	if !cc.CodeHash.IsNil() && len(cc.Bytecode) != 0 {
+	if cc.IsAdoption() && len(cc.Bytecode) != 0 {
 		return fmt.Errorf("%w: adopted code change contains bytecode", ErrInvalidBlockAccessList)
 	}
 	if cc.CodeHash == accounts.EmptyCodeHash {
@@ -1394,10 +1397,10 @@ func (bal BlockAccessList) DebugPrint(w io.Writer) {
 					fmt.Fprint(w, "<nil>")
 					continue
 				}
-				if change.CodeHash.IsNil() {
-					fmt.Fprintf(w, "%d:len(%d)", change.Index, len(change.Bytecode))
-				} else {
+				if change.IsAdoption() {
 					fmt.Fprintf(w, "%d:%s", change.Index, change.CodeHash)
+				} else {
+					fmt.Fprintf(w, "%d:len(%d)", change.Index, len(change.Bytecode))
 				}
 			}
 			fmt.Fprint(w, "]")

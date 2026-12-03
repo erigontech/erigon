@@ -75,8 +75,7 @@ type journalExtra struct {
 	frame          *FrameContext
 	prevTransient  transientStorage
 	prevWrites     *createWriteSnapshot // kindResetObject
-	prevhash       accounts.CodeHash    // kindCode
-	prevcode       []byte               // kindCode
+	prevCode       accounts.Code        // kindCode
 	undoCodeChange func()
 }
 
@@ -237,10 +236,10 @@ func (j *journal) storageChange(account accounts.Address, key accounts.StorageKe
 	j.dirties[account]++
 }
 
-func (j *journal) codeChange(account accounts.Address, prevcode []byte, prevhash accounts.CodeHash, wasCommitted bool) *journalEntry {
+func (j *journal) codeChange(account accounts.Address, prevCode accounts.Code, wasCommitted bool) *journalEntry {
 	var extra *journalExtra // nil means the previous code was accounts.EmptyCode
-	if len(prevcode) != 0 || prevhash != accounts.EmptyCodeHash {
-		extra = &journalExtra{prevcode: prevcode, prevhash: prevhash}
+	if !prevCode.IsEmpty() || prevCode.Hash != accounts.EmptyCodeHash {
+		extra = &journalExtra{prevCode: prevCode}
 	}
 	j.push(journalEntry{kind: kindCode, account: account, flags: commitFlag(wasCommitted), extra: extra})
 	j.dirties[account]++
@@ -368,7 +367,7 @@ func (je *journalEntry) revert(s *TransactionState) error {
 	case kindCode:
 		prev := accounts.EmptyCode
 		if je.extra != nil {
-			prev = accounts.Code{Hash: je.extra.prevhash, Bytes: je.extra.prevcode}
+			prev = je.extra.prevCode
 		}
 		// Restoring the transaction's original code can remove its pending code writes.
 		// Undoing that change must recreate the earlier writes.

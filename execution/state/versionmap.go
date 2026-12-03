@@ -615,7 +615,7 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 		for _, codeChange := range accountChanges.CodeChanges {
 			v := Version{TxIndex: int(codeChange.Index) - 1}
 			hash := codeChange.CodeHash
-			if hash.IsNil() {
+			if !codeChange.IsAdoption() {
 				code := accounts.NewCode(codeChange.Bytecode)
 				vm.seedCodeBytes(addr, v, e, code)
 				hash = code.Hash
@@ -667,7 +667,7 @@ inlineSources:
 	for i := range vm.bal {
 		account := &vm.bal[i]
 		for _, change := range account.CodeChanges {
-			if !change.CodeHash.IsNil() || len(change.Bytecode) == 0 {
+			if change.IsAdoption() || len(change.Bytecode) == 0 {
 				continue
 			}
 			addr := accounts.InternAddress(account.Address)
@@ -718,7 +718,7 @@ inlineSources:
 	for i := range vm.bal {
 		account := &vm.bal[i]
 		for _, change := range account.CodeChanges {
-			if !change.CodeHash.IsNil() {
+			if change.IsAdoption() {
 				addr := accounts.InternAddress(account.Address)
 				vm.seedCodeBytes(addr, Version{TxIndex: int(change.Index) - 1}, vm.load(addr), vm.adoptedCode[change.CodeHash].code)
 			}
@@ -2094,7 +2094,7 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 			return false
 		}
 		code := accounts.NewCode(c.Bytecode)
-		if !c.CodeHash.IsNil() {
+		if c.IsAdoption() {
 			code = vm.adoptedCode[c.CodeHash].code
 		}
 		switch path {

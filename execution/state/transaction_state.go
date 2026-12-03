@@ -1487,14 +1487,14 @@ func (ibs *TransactionState) writeCodeCells(addr accounts.Address, code accounts
 // journalCodeChange journals a code change and calls the tracing hooks.
 func (ibs *TransactionState) journalCodeChange(addr accounts.Address, prev, code accounts.Code, reason tracing.CodeChangeReason) {
 	write, hadWrite := ibs.writes.GetCode(addr)
-	entry := ibs.journal.codeChange(addr, prev.Bytes, prev.Hash, !hadWrite)
+	entry := ibs.journal.codeChange(addr, prev, !hadWrite)
 	if hadWrite {
 		entry.aux = uint64(write.CodeReason)
 	}
 	if tracker, ok := ibs.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
-				entry.extra = &journalExtra{prevhash: accounts.EmptyCodeHash}
+				entry.extra = &journalExtra{prevCode: accounts.EmptyCode}
 			}
 			entry.extra.undoCodeChange = undo
 		}

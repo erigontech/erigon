@@ -3034,7 +3034,7 @@ func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, i
 	ct.changes.apply(func(_ uint32, value types.CodeChange) {
 		if !firstFiltered {
 			firstFiltered = true
-			if initialCodeEmpty && value.CodeHash.IsNil() && len(value.Bytecode) == 0 {
+			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
 				return
 			}
 		}
