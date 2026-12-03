@@ -138,6 +138,27 @@ func CommonPrefixLen(a, b []byte) int {
 	return i
 }
 
+// Pack packs nibbles two per byte into dst, high nibble first, with a zero low half after an odd last nibble.
+// It panics on a nibble above 0x0f. dst must hold (len(nibbles)+1)/2 bytes, and must not start inside nibbles
+// after its first byte.
+func Pack(nibbles, dst []byte) {
+	var all uint64
+	i := 0
+	for ; i+8 <= len(nibbles); i += 8 {
+		all |= binary.LittleEndian.Uint64(nibbles[i:])
+	}
+	for ; i < len(nibbles); i++ {
+		all |= uint64(nibbles[i])
+	}
+	if all&0xf0f0f0f0f0f0f0f0 != 0 {
+		panic("nibble out of range")
+	}
+	decodeNibbles(nibbles, dst)
+	if len(nibbles)&1 == 1 {
+		dst[len(nibbles)/2] &= 0xf0
+	}
+}
+
 func decodeNibbles(nibbles []byte, bytes []byte) {
 	if HasTerm(nibbles) {
 		nibbles = nibbles[:len(nibbles)-1]
