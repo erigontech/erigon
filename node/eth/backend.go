@@ -755,6 +755,32 @@ func New(
 	// Gated on --snap.p2p-manifest to match the ENR-updater wiring
 	// below at backend.go:1118 — without the flag the publisher's
 	// fingerprint guard rejects every emit, producing only error logs.
+	// Which signature suites this chain's identities are built from and
+	// checked against. A fork inherits its parent's, so being forked cannot
+	// quietly undo a move to a stronger suite.
+	//
+	// Narrowing verification is the half that matters: minting stronger keys
+	// while still accepting the weaker suite buys nothing, because an
+	// attacker simply presents an identity in the weaker one. Resolved here
+	// rather than beside the identity, so a suite this binary does not know
+	// is reported whether or not this node publishes manifests.
+	sigPolicy, err := snapcfg.ResolveSignaturePolicy(chainConfig.ChainName,
+		config.Snapshot.SignatureSuites, chainConfig.Parent)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot signature policy: %w", err)
+	}
+	mintSuite, err := scid.SuiteByName(sigPolicy.Mint)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot signature policy: %w", err)
+	}
+	acceptSuites, err := scid.SuitesByName(sigPolicy.Accept)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot signature policy: %w", err)
+	}
+	scid.AcceptOnly(acceptSuites...)
+	logger.Info("[snapshotauth] signature policy", "mint", sigPolicy.Mint,
+		"accept", sigPolicy.Accept, "chain", chainConfig.ChainName)
+
 	// An authorized swarm needs both halves, and they are settled in
 	// different places: what this node can prove about itself, and what it
 	// demands of others.
@@ -875,7 +901,7 @@ func New(
 		// an operator granted this node at --snapshot.delegation, or one the
 		// node mints for itself, which reaches no root but its own.
 		nodeIdentity, identitySigner, ierr := snapshotauth.EnsureNodeIdentity(ctx, dirs.DataDir,
-			config.Snapshot.IdentityBackupDir, stack.Config().P2P.PrivateKey, logger)
+			config.Snapshot.IdentityBackupDir, stack.Config().P2P.PrivateKey, mintSuite, logger)
 		if ierr != nil {
 			return nil, fmt.Errorf("snapshot node identity: %w", ierr)
 		}

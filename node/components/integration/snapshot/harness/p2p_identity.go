@@ -43,7 +43,7 @@ func (n *P2PNode) PublishUnderIdentity() *snapshotauth.NodeIdentity {
 	n.T.Helper()
 
 	identity, signer, err := snapshotauth.EnsureNodeIdentity(context.Background(),
-		n.Dirs.DataDir, "", n.nodeKey(), n.logger)
+		n.Dirs.DataDir, "", n.nodeKey(), nil, n.logger)
 	require.NoError(n.T, err)
 	require.NotNil(n.T, identity)
 	require.NotNil(n.T, signer)

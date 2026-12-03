@@ -37,7 +37,7 @@ func (n *P2PNode) attachSwarmSocket() {
 	n.T.Helper()
 
 	identity, _, err := snapshotauth.EnsureNodeIdentity(context.Background(),
-		n.Dirs.DataDir, "", n.nodeKey(), n.logger)
+		n.Dirs.DataDir, "", n.nodeKey(), nil, n.logger)
 	require.NoError(n.T, err)
 	require.NotNil(n.T, identity)
 	n.identity = identity

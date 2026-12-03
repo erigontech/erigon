@@ -419,6 +419,12 @@ var (
 		Value: "",
 	}
 
+	SnapshotSignatureSuitesFlag = cli.StringFlag{
+		Name:  "snapshot.signature-suites",
+		Usage: "Override the chain's snapshot signature policy: the suite new identities are minted in first, then any further suites to accept — e.g. \"secp256k1+ml-dsa-44,secp256k1\" to mint post-quantum hybrid keys while still verifying classical ones. Empty uses the chain's own policy, which a fork inherits from its parent. Minting a suite without accepting it is refused, and accepting a weaker suite alongside a stronger one is what a migration looks like until the weaker one is dropped.",
+		Value: "",
+	}
+
 	SnapshotSwarmAuthFlag = cli.BoolFlag{
 		Name:  "snapshot.swarm-auth",
 		Usage: "Close the snapshot swarm: peers reach this node only over an authenticated QUIC socket, and only with a /swarm/join grant from a configured trust root. Not needed on a public chain, where a snapshot is public and more seeders is better; for a private rollup or fork, without it knowing an info-hash is enough to read the chain's data. Takes the torrent client's own TCP and uTP sockets away, so an authorized swarm is QUIC-only and every member needs the flag. Incompatible with --torrent.dht.",
@@ -2158,6 +2164,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.IdentityBackupDir = ctx.String(SnapshotIdentityBackup.Name)
 	cfg.Snapshot.IdentityLogDir = ctx.String(SnapshotIdentityLogs.Name)
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
+	cfg.Snapshot.SignatureSuites = ctx.String(SnapshotSignatureSuitesFlag.Name)
 	cfg.Snapshot.SwarmAuth = ctx.Bool(SnapshotSwarmAuthFlag.Name)
 	cfg.Snapshot.QuorumFloor = ctx.Int(SnapshotQuorumFlag.Name)
 	cfg.Snapshot.AdoptionPolicy = ctx.String(SnapshotAdoptionPolicyFlag.Name)

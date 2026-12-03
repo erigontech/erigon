@@ -99,18 +99,20 @@ func registerSuite(s *Suite) *Suite {
 	return s
 }
 
-// SuiteForKey says which algorithm a public key belongs to.
+// SuiteForKey says which algorithm a public key belongs to, if this chain
+// accepts that algorithm.
 func SuiteForKey(pub []byte) (*Suite, error) {
 	if s, ok := suitesByKeySize[len(pub)]; ok {
-		return s, nil
+		return s.acceptedOrError()
 	}
 	return nil, fmt.Errorf("scid: no signature suite has %d-byte public keys", len(pub))
 }
 
-// SuiteForHeader says which algorithm a varsig header declares.
+// SuiteForHeader says which algorithm a varsig header declares, if this chain
+// accepts that algorithm.
 func SuiteForHeader(header []byte) (*Suite, error) {
 	if s, ok := suitesByHeader[string(header)]; ok {
-		return s, nil
+		return s.acceptedOrError()
 	}
 	return nil, fmt.Errorf("scid: unrecognised varsig header %x", header)
 }

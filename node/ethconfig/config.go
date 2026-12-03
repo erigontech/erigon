@@ -240,6 +240,12 @@ type BlocksFreezing struct {
 	// development identity, whose signing key is published.
 	TrustRoots string
 
+	// SignatureSuites overrides the chain's signature policy
+	// (--snapshot.signature-suites): the suite new identities are minted in
+	// first, then any further suites to accept. Empty uses the chain's
+	// policy, which a fork inherits from its parent.
+	SignatureSuites string
+
 	// SwarmAuth closes the snapshot swarm (--snapshot.swarm-auth): peers
 	// reach this node only over an authenticated QUIC socket, and only
 	// with a grant from a configured trust root. Off by default, because
