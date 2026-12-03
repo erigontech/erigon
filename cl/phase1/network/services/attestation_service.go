@@ -50,10 +50,8 @@ var (
 
 func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallObserved bool) (uint64, uint64) {
 	headEpoch := state.Epoch(headState)
-	prevEpoch := state.PreviousEpoch(headState)
 	currEpoch := headEpoch
-	slotsPerEpoch := headState.BeaconConfig().SlotsPerEpoch
-	clockEpoch := max(currentSlot, highestSeenSlot) / slotsPerEpoch
+	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
 	if clockEpoch > headEpoch {
 		currEpoch = headEpoch + 1
 	}
@@ -62,13 +60,9 @@ func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, 
 		currEpoch = headEpoch + 2
 		if stallObserved {
 			currEpoch = min(clockEpoch, forkchoice.StallHorizonEpoch(headEpoch))
-			// The head lower bound follows the stalled head; do not relay an epoch the wall clock has left.
-			if wallClockEpoch := currentSlot / slotsPerEpoch; wallClockEpoch > 0 {
-				prevEpoch = max(prevEpoch, wallClockEpoch-1)
-			}
 		}
 	}
-	return prevEpoch, currEpoch
+	return state.PreviousEpoch(headState), currEpoch
 }
 
 func beaconCommittee(

@@ -356,6 +356,32 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 	require.NoError(t, process())
 }
 
+func TestStallValidationPreservesAttestationSlotWindow(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		return true, nil
+	})
+	f := newStallValidationFixture(t, clparams.ElectraVersion)
+	width := f.config.SlotsPerEpoch
+	headEpoch := state.Epoch(f.anchor)
+	target := solid.Checkpoint{Epoch: headEpoch + 1, Root: f.anchorRoot}
+	slot := (headEpoch+2)*width - 1
+	currentSlot := (headEpoch + 3) * width
+	f.store.MarkStallObserved(currentSlot, f.store.HighestSeen())
+	require.True(t, f.store.StallObserved(currentSlot))
+	s := newStallAttestationSetup(t, f, slot, target)
+	s.netCfg.AttestationPropagationSlotRange = width + 1
+	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
+	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	f.clock.EXPECT().GetEpochAtSlot(slot).Return(target.Epoch).Times(1)
+	f.clock.EXPECT().GetCurrentSlot().Return(currentSlot).Times(1)
+	service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
+		s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+	s.att.Signature = common.Bytes96{1}
+	msg := &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true}
+	require.NoError(t, service.ProcessMessage(t.Context(), &s.subnet, msg))
+}
+
 func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 	saveSignatureGlobals(t)
 	verifyCalls := 0
@@ -363,24 +389,27 @@ func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 		verifyCalls++
 		return true, nil
 	})
-	const clockOffset = uint64(4)
 	for _, test := range []struct {
 		name      string
+		clock     uint64
 		target    uint64
 		wantError bool
 	}{
 		{
-			name:      "stale below wall-clock previous epoch",
-			target:    1,
+			name:      "stale within the stall horizon",
+			clock:     5,
+			target:    3,
 			wantError: true,
 		},
 		{
 			name:   "wall-clock previous epoch",
-			target: clockOffset - 1,
+			clock:  5,
+			target: 4,
 		},
 		{
 			name:   "wall-clock current epoch",
-			target: clockOffset,
+			clock:  4,
+			target: 4,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -388,7 +417,7 @@ func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 			f := newStallValidationFixture(t, clparams.ElectraVersion)
 			width := f.config.SlotsPerEpoch
 			headEpoch := state.Epoch(f.anchor)
-			clockSlot := (headEpoch + clockOffset) * width
+			clockSlot := (headEpoch + test.clock) * width
 			target := solid.Checkpoint{Epoch: headEpoch + test.target, Root: f.anchorRoot}
 			slot := target.Epoch * width
 			f.store.MarkStallObserved(clockSlot, f.store.HighestSeen())
