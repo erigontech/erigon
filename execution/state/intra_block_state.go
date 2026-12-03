@@ -194,6 +194,7 @@ type IntraBlockState struct {
 	sdProbeEpoch uint64
 
 	noConflictDetection bool
+	noOrigins           bool
 	codeByHash          CodeByHash
 
 	revisions revisions
@@ -232,7 +233,6 @@ func New(stateReader StateReader) *IntraBlockState {
 	// materializes a stateObject. Callers that need a shared block-level map construct
 	// with NewWithVersionMap; the rest get a private empty map.
 	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
 	return ibs
 }
 
@@ -340,6 +340,7 @@ func (ibs *IntraBlockState) Reset() {
 	clear(ibs.transientStorage)
 	ibs.setVersionMap(NewVersionMap(nil))
 	ibs.noConflictDetection = false
+	ibs.noOrigins = false
 	ibs.codeByHash = nil
 	clear(ibs.committedBase)
 	// Read side rebinds to a fresh empty set: Reads() at end of
@@ -400,9 +401,6 @@ func NewPooled(stateReader StateReader) *IntraBlockState {
 	}
 	ibs.stateReader = stateReader
 	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
-	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetNoConflictDetection()
 	return ibs
 }
 
@@ -454,6 +452,11 @@ func (ibs *IntraBlockState) resetForPool() bool {
 // balance read serves both, so skipping it needs both to be absent. Reset
 // clears it.
 func (ibs *IntraBlockState) SetNoConflictDetection() { ibs.noConflictDetection = true }
+
+// SetNoOrigins marks a run whose writes are never finalized, such as the
+// message of eth_call: only FinalizedWrites publishes the origins cold reads
+// collect, so they are not collected. Reset clears it.
+func (ibs *IntraBlockState) SetNoOrigins() { ibs.noOrigins = true }
 
 func (ibs *IntraBlockState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
 
@@ -2886,6 +2889,9 @@ func (ibs *IntraBlockState) Writes() *WriteSet {
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
 func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
 	vw.Val = val
@@ -2893,6 +2899,9 @@ func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accou
 }
 
 func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWAddress()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
 	vw.Val = acc

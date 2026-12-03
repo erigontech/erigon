@@ -349,6 +349,22 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenFutureSlot_ReturnsEr
 	t.Equal(ErrIgnore, err)
 }
 
+// The proposer signature does not cover the column, so one signed header with an unknown parent could otherwise be
+// sent with any number of different columns, each costing a signature check before it is ignored.
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_IgnoresBeforeSignatureCheck() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	blsVerify = t.mockFuncs.BlsVerify
+
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "BlsVerify", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(0)
+
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion))
+
+	t.Equal(ErrIgnore, err)
+}
+
 // TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore() {
 	// Setup mock functions
