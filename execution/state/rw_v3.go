@@ -602,7 +602,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 	}
 
 	finalAccounts := make(map[accounts.Address]*accounts.Account, len(blockWrites))
-	account := func(addr accounts.Address) (*accounts.Account, error) {
+	loadAccountOrReportRemoval := func(addr accounts.Address) (*accounts.Account, error) {
 		if acc, ok := finalAccounts[addr]; ok {
 			return acc, nil
 		}
@@ -613,6 +613,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 		}
 		if len(v) == 0 {
 			finalAccounts[addr] = nil
+			accumulator.DeleteAccount(address)
 			return nil, nil
 		}
 		acc := accounts.NewAccount()
@@ -631,13 +632,11 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			return nil
 		}
 		reportedAccounts[addr] = struct{}{}
-		acc, err := account(addr)
+		acc, err := loadAccountOrReportRemoval(addr)
 		if err != nil {
 			return err
 		}
-		if acc == nil {
-			accumulator.DeleteAccount(addr.Value())
-		} else {
+		if acc != nil {
 			accumulator.ChangeAccount(addr.Value(), acc.Incarnation, accounts.SerialiseV3(acc))
 		}
 		return nil
@@ -650,23 +649,21 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			keys = v.keys
 		}
 		for addr, write := range writes.Codes() {
-			acc, err := account(addr)
+			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
 			}
 			if acc == nil {
-				accumulator.DeleteAccount(addr.Value())
 				continue
 			}
 			accumulator.ChangeCode(addr.Value(), acc.Incarnation, write.Val.Bytes)
 		}
 		for addr, byKey := range writes.Storages() {
-			acc, err := account(addr)
+			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
 			}
 			if acc == nil {
-				accumulator.DeleteAccount(addr.Value())
 				continue
 			}
 			for key, write := range byKey {

@@ -187,22 +187,27 @@ func TestAccumulatorDeleteAccount(t *testing.T) {
 
 func TestAccumulatorRecreateAccount(t *testing.T) {
 	for _, incarnation := range []uint64{0, 1} {
-		for _, first := range []Action{ActionUpsert, ActionCode, ActionStorage} {
-			t.Run(fmt.Sprintf("incarnation_%d/first_%s", incarnation, actionToProto(first)), func(t *testing.T) {
+		for _, order := range [][]Action{
+			{ActionUpsert, ActionCode, ActionStorage},
+			{ActionCode, ActionUpsert, ActionStorage},
+			{ActionStorage, ActionUpsert, ActionCode},
+		} {
+			t.Run(fmt.Sprintf("incarnation_%d/first_%s", incarnation, actionToProto(order[0])), func(t *testing.T) {
 				a := NewAccumulator()
 				address, slot := common.Address{1}, common.Hash{2}
 				a.StartChange(&types.Header{}, nil, false)
 				a.ChangeStorage(address, 1, slot, []byte{3})
 				a.DeleteAccount(address)
-				switch first {
-				case ActionCode:
-					a.ChangeCode(address, incarnation, []byte{4})
-				case ActionStorage:
-					a.ChangeStorage(address, incarnation, slot, []byte{6})
+				for _, action := range order {
+					switch action {
+					case ActionUpsert:
+						a.ChangeAccount(address, incarnation, []byte{5})
+					case ActionCode:
+						a.ChangeCode(address, incarnation, []byte{4})
+					case ActionStorage:
+						a.ChangeStorage(address, incarnation, slot, []byte{6})
+					}
 				}
-				a.ChangeAccount(address, incarnation, []byte{5})
-				a.ChangeCode(address, incarnation, []byte{4})
-				a.ChangeStorage(address, incarnation, slot, []byte{6})
 				require.Equal(t, []AccountChange{{Address: address, Incarnation: 1, Action: ActionRemove}, {
 					Address: address, Incarnation: incarnation, Action: ActionUpsertCode,
 					Data: []byte{5}, Code: []byte{4},

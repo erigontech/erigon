@@ -59,7 +59,7 @@ type CacheView interface {
 
 // Coherent works on top of a database transaction and the pair Coherent+ReadTransaction must
 // provide "Serializable Isolation Level" semantics. All data form a consistent db view at the moment
-// when the read transaction started. Read data are immutable until it ends, and the reader can't see newer updates.
+// when the read transaction started.
 //
 // Every time a new state change comes, we do the following:
 // - Check whether the batch is complete. If it is incomplete, invalidate the cached values for this version,
