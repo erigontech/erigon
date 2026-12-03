@@ -450,6 +450,8 @@ func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
 	}))
 	err := NewMigrator(dbcfg.ChainDB).VerifyVersion(db, "/data/my node/it's $HOME/chaindata")
 	require.ErrorContains(t, err, `rm -rf '/data/my node/it'\''s $HOME/chaindata'`)
+	err = NewMigrator(dbcfg.ChainDB).VerifyVersion(db, "")
+	require.ErrorContains(t, err, "`rm -rf <chaindata>`")
 }
 
 func TestApplyUpgradesDomainValsInDatadirTemp(t *testing.T) {
