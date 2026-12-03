@@ -82,13 +82,42 @@ func TestVerify_MixedAuthoritySetAcceptsEitherSuite(t *testing.T) {
 	}
 }
 
+// The hybrid is the suite a staged rollout actually signs with: a delegation
+// sealed by it verifies through the ordinary envelope path, with no second
+// envelope shape and no second signature field.
+func TestSeal_HybridDelegationVerifies(t *testing.T) {
+	signer := suiteSigner(t, scid.Hybrid, 13)
+	raw, err := Seal(context.Background(), sampleDelegation(), signer)
+	require.NoError(t, err)
+
+	got, err := Verify(raw, [][]byte{signer.PublicKey()}, issuedAt)
+	require.NoError(t, err)
+	assert.Equal(t, sampleDelegation().Command, got.Command)
+}
+
+// A hybrid envelope must not verify against either half alone, or the
+// classical key would still be sufficient authority.
+func TestVerify_HybridIsNotSatisfiedByEitherHalfAlone(t *testing.T) {
+	hybrid := suiteSigner(t, scid.Hybrid, 14)
+	raw, err := Seal(context.Background(), sampleDelegation(), hybrid)
+	require.NoError(t, err)
+
+	half := hybrid.PublicKey()[:scid.Secp256k1.PublicKeySize()]
+	_, err = Verify(raw, [][]byte{half}, issuedAt)
+	require.Error(t, err)
+
+	other := hybrid.PublicKey()[scid.Secp256k1.PublicKeySize():]
+	_, err = Verify(raw, [][]byte{other}, issuedAt)
+	require.Error(t, err)
+}
+
 // An ML-DSA envelope is an order of magnitude bigger, which is the cost that
 // makes CID addressing necessary rather than optional.
 func TestSeal_MLDSAEnvelopeSize(t *testing.T) {
 	for _, tc := range []struct {
 		suite *scid.Suite
 		seed  byte
-	}{{scid.Secp256k1, 12}, {scid.MLDSA44, 12}} {
+	}{{scid.Secp256k1, 12}, {scid.MLDSA44, 12}, {scid.Hybrid, 12}} {
 		raw, err := Seal(context.Background(), sampleDelegation(), suiteSigner(t, tc.suite, tc.seed))
 		require.NoError(t, err)
 		t.Logf("%s envelope: %d bytes", tc.suite.Name(), len(raw))
