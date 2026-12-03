@@ -19,13 +19,26 @@ package stages
 import (
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary"
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
@@ -64,4 +77,40 @@ func TestWriteGenesisBeaconBlockGloas(t *testing.T) {
 	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, config.GenesisSlot)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(genesisRoot), canonicalRoot)
+}
+
+func TestGenesisStartNotifiesAntiquaryBackfilled(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	genesisState := state.New(&config)
+	bodyRoot, err := cltypes.NewSignedBeaconBlock(&config, genesisState.Version()).Block.Body.HashSSZ()
+	require.NoError(t, err)
+	genesisState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{BodyRoot: bodyRoot})
+	syncedData := synced_data.NewSyncedDataManager(&config, true)
+	graph, err := fork_graph.NewForkGraphDisk(genesisState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	clock := eth_clock.NewEthereumClock(genesisState.GenesisTime(), common.Hash{}, &config)
+	store, err := forkchoice.NewForkChoiceStore(
+		clock, genesisState, nil, pool.NewOperationsPool(&config),
+		graph, beaconevents.NewEventEmitter(), syncedData, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil,
+	)
+	require.NoError(t, err)
+
+	antiq := antiquary.NewAntiquary(t.Context(), nil, nil, nil, &config, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, false, false, nil)
+	cfg := &Cfg{
+		ethClock:     clock,
+		beaconCfg:    &config,
+		dirs:         datadir.New(t.TempDir()),
+		state:        genesisState,
+		forkChoice:   store,
+		indiciesDB:   db,
+		antiquary:    antiq,
+		syncedData:   syncedData,
+		caplinConfig: clparams.CaplinConfig{ArchiveStates: true, ArchiveBlocks: true},
+	}
+
+	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
+	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.True(t, antiq.Backfilled(), "a genesis start must mark the antiquary backfilled, otherwise its state worker never runs")
 }
