@@ -126,12 +126,12 @@ func TestPeerTrackerPeerEventObserver(t *testing.T) {
 		test.mockNewBlockEvents(newBlocksStream)
 		peerTracker := test.peerTracker
 		test.start()
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(1).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
 		})
 
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(2).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
 		})
@@ -144,7 +144,7 @@ func TestPeerTrackerPeerEventObserver(t *testing.T) {
 		require.Equal(t, PeerIdFromUint64(2), peerIds[1])
 		require.Equal(t, alreadyConnectedPeerId, peerIds[2])
 
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(1).H512(),
 			EventId: sentryproto.PeerEvent_Disconnect,
 		})
@@ -171,12 +171,12 @@ func TestPeerTrackerNewBlockHashesObserver(t *testing.T) {
 		test.mockNewBlockEvents(newBlocksStream)
 		peerTracker := test.peerTracker
 		test.start()
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(1).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
 		})
 
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(2).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
 		})
@@ -188,7 +188,7 @@ func TestPeerTrackerNewBlockHashesObserver(t *testing.T) {
 		require.Equal(t, PeerIdFromUint64(1), peerIds[0])
 		require.Equal(t, PeerIdFromUint64(2), peerIds[1])
 
-		send(test.ctx, t, newBlockHashesStream, &DecodedInboundMessage[*eth.NewBlockHashesPacket]{
+		send(t.Context(), t, newBlockHashesStream, &DecodedInboundMessage[*eth.NewBlockHashesPacket]{
 			PeerId: PeerIdFromUint64(2),
 			Decoded: &eth.NewBlockHashesPacket{
 				{
@@ -218,12 +218,12 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 		test.mockNewBlockEvents(newBlocksStream)
 		peerTracker := test.peerTracker
 		test.start()
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(1).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
 		})
 
-		send(test.ctx, t, peerEventsStream, &sentryproto.PeerEvent{
+		send(t.Context(), t, peerEventsStream, &sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(2).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
 		})
@@ -236,7 +236,7 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 		require.Equal(t, PeerIdFromUint64(1), peerIds[0])
 		require.Equal(t, PeerIdFromUint64(2), peerIds[1])
 
-		send(test.ctx, t, newBlocksStream, &DecodedInboundMessage[*eth.NewBlockPacket]{
+		send(t.Context(), t, newBlocksStream, &DecodedInboundMessage[*eth.NewBlockPacket]{
 			PeerId: PeerIdFromUint64(2),
 			Decoded: &eth.NewBlockPacket{
 				Block: types.NewBlockWithHeader(header, nil),
@@ -251,14 +251,11 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 }
 
 func newPeerTrackerTest(t *testing.T) *peerTrackerTest {
-	ctx, cancel := context.WithCancel(context.Background())
 	logger := testlog.Logger(t, log.LvlCrit)
 	ctrl := gomock.NewController(t)
 	peerEventRegistrar := NewMockpeerEventRegistrar(ctrl)
 	peerTracker := NewPeerTracker(logger, peerEventRegistrar, WithPreservingPeerShuffle)
 	return &peerTrackerTest{
-		ctx:                ctx,
-		ctxCancel:          cancel,
 		t:                  t,
 		peerTracker:        peerTracker,
 		peerEventRegistrar: peerEventRegistrar,
@@ -266,8 +263,6 @@ func newPeerTrackerTest(t *testing.T) *peerTrackerTest {
 }
 
 type peerTrackerTest struct {
-	ctx                context.Context
-	ctxCancel          context.CancelFunc
 	t                  *testing.T
 	peerTracker        *PeerTracker
 	peerEventRegistrar *MockpeerEventRegistrar
@@ -288,7 +283,7 @@ func (ptt *peerTrackerTest) mockPeerEvents(events <-chan *sentryproto.PeerEvent,
 					})
 				}
 			} else {
-				ctx = ptt.ctx
+				ctx = ptt.t.Context()
 			}
 			ctx, cancel := context.WithCancel(ctx)
 			go func() {
@@ -355,11 +350,8 @@ func (ptt *peerTrackerTest) mockNewBlockEvents(events <-chan *DecodedInboundMess
 
 func (ptt *peerTrackerTest) start() {
 	done := make(chan error, 1)
-	go func() { done <- ptt.peerTracker.Run(ptt.ctx) }()
-	ptt.t.Cleanup(func() {
-		ptt.ctxCancel()
-		require.ErrorIs(ptt.t, <-done, context.Canceled)
-	})
+	go func() { done <- ptt.peerTracker.Run(ptt.t.Context()) }()
+	ptt.t.Cleanup(func() { require.ErrorIs(ptt.t, <-done, context.Canceled) })
 }
 
 // sortPeerIdsAssumingUints is a hacky way for us to sort peer ids in tests - assuming they are all created

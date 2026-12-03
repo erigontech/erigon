@@ -200,7 +200,6 @@ func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
 			LatestHash: common.HexToHash("0xabcdef"),
 		}
 
-		sendDone := make(chan struct{})
 		pt.sentryClient.EXPECT().
 			SendMessageToAll(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(_ context.Context, outbound *sentryproto.OutboundMessageData, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
@@ -209,19 +208,16 @@ func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
 				var decoded eth.BlockRangeUpdatePacket
 				require.NoError(t, rlp.DecodeBytes(outbound.Data, &decoded))
 				require.Equal(t, packet, decoded)
-				close(sendDone)
 				return &sentryproto.SentPeers{}, nil
 			}).
 			Times(1)
 
 		pt.publisher.PublishBlockRangeUpdate(packet)
-		<-sendDone
+		synctest.Wait()
 	})
 }
 
 func newPublisherTest(t *testing.T) publisherTest {
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	logger := testlog.Logger(t, log.LvlCrit)
 	ctrl := gomock.NewController(t)
 	peerEventRegistrar := NewMockpeerEventRegistrar(ctrl)
@@ -231,8 +227,6 @@ func newPublisherTest(t *testing.T) publisherTest {
 	publisher := NewPublisher(logger, messageSender, peerTracker)
 	capturedSends := make([]*sentryproto.SendMessageByIdRequest, 0, 1024)
 	test := publisherTest{
-		ctx:                  ctx,
-		ctxCancel:            cancel,
 		t:                    t,
 		peerTracker:          peerTracker,
 		peerEventRegistrar:   peerEventRegistrar,
@@ -253,8 +247,6 @@ func newPublisherTest(t *testing.T) publisherTest {
 }
 
 type publisherTest struct {
-	ctx                  context.Context
-	ctxCancel            context.CancelFunc
 	t                    *testing.T
 	peerTracker          *PeerTracker
 	peerEventRegistrar   *MockpeerEventRegistrar
@@ -289,7 +281,7 @@ func (pt publisherTest) mockPeerEvents(events <-chan *sentryproto.PeerEvent) {
 }
 
 func (pt publisherTest) peerEvent(e *sentryproto.PeerEvent) {
-	sendEvent(pt.ctx, pt.t, pt.peerEventStream, e)
+	sendEvent(pt.t.Context(), pt.t, pt.peerEventStream, e)
 }
 
 func (pt publisherTest) mockNewBlockHashesEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {
@@ -316,7 +308,7 @@ func (pt publisherTest) mockNewBlockHashesEvents(events <-chan *DecodedInboundMe
 }
 
 func (pt publisherTest) newBlockHashesEvent(e *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {
-	sendEvent(pt.ctx, pt.t, pt.newBlockHashesStream, e)
+	sendEvent(pt.t.Context(), pt.t, pt.newBlockHashesStream, e)
 }
 
 func (pt publisherTest) mockNewBlockEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockPacket]) {
@@ -343,7 +335,7 @@ func (pt publisherTest) mockNewBlockEvents(events <-chan *DecodedInboundMessage[
 }
 
 func (pt publisherTest) newBlockEvent(e *DecodedInboundMessage[*eth.NewBlockPacket]) {
-	sendEvent(pt.ctx, pt.t, pt.newBlockStream, e)
+	sendEvent(pt.t.Context(), pt.t, pt.newBlockStream, e)
 }
 
 func (pt publisherTest) captureSends(sends *[]*sentryproto.SendMessageByIdRequest) {
@@ -370,17 +362,10 @@ func (pt publisherTest) capturedSends() []*sentryproto.SendMessageByIdRequest {
 }
 
 func (pt publisherTest) start() {
-	done := make(chan error, 1)
-	go func() {
-		eg, ctx := errgroup.WithContext(pt.ctx)
-		eg.Go(func() error { return pt.peerTracker.Run(ctx) })
-		eg.Go(func() error { return pt.publisher.Run(ctx) })
-		done <- eg.Wait()
-	}()
-	pt.t.Cleanup(func() {
-		pt.ctxCancel()
-		require.ErrorIs(pt.t, <-done, context.Canceled)
-	})
+	eg, ctx := errgroup.WithContext(pt.t.Context())
+	eg.Go(func() error { return pt.peerTracker.Run(ctx) })
+	eg.Go(func() error { return pt.publisher.Run(ctx) })
+	pt.t.Cleanup(func() { require.ErrorIs(pt.t, eg.Wait(), context.Canceled) })
 }
 
 func sendEvent[T any](ctx context.Context, t *testing.T, ch chan T, e T) {

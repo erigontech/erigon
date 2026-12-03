@@ -128,9 +128,12 @@ func TestNetworkChangeEventsCoalesce(t *testing.T) {
 		for range 8 { // burst, buffered, no inter-event sleeps
 			fn.ch <- struct{}{}
 		}
-		time.Sleep(time.Minute) // well past the debounce
-		if got := nat.callCount(); got != 2 {
-			t.Fatalf("expected a burst to coalesce into 1 extra resolve (2 calls total), got %d", got)
+		for _, wait := range []time.Duration{250 * time.Millisecond, time.Minute} {
+			time.Sleep(wait)
+			synctest.Wait()
+			if got := nat.callCount(); got != 2 {
+				t.Fatalf("expected a burst to coalesce into 1 extra resolve (2 calls total), got %d", got)
+			}
 		}
 	})
 }

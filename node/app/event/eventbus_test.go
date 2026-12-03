@@ -240,24 +240,16 @@ func TestSubscribeAsync(t *testing.T) {
 		bus.Publish(1, chan<- int(results))
 		bus.Publish(2, chan<- int(results))
 
-		numResults := 0
-		resultsMutex := sync.Mutex{}
 		go func() {
-			for range results {
-				resultsMutex.Lock()
-				numResults++
-				resultsMutex.Unlock()
-			}
+			bus.WaitAsync()
+			close(results)
 		}()
 
-		bus.WaitAsync()
-
-		close(results)
-		synctest.Wait()
-
-		resultsMutex.Lock()
-		assert.Equal(t, numResults, 2, "numResults count unexpected")
-		resultsMutex.Unlock()
+		numResults := 0
+		for range results {
+			numResults++
+		}
+		assert.Equal(t, 2, numResults, "numResults count unexpected")
 	})
 }
 

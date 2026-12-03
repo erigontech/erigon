@@ -29,6 +29,16 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
+func waitForInterrupt(interrupt *atomic.Bool) error {
+	for range 1000 {
+		if interrupt.Load() {
+			return nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return errors.New("build was never interrupted")
+}
+
 func TestBlockBuilderRunningHasNotFailed(t *testing.T) {
 	t.Parallel()
 
@@ -50,8 +60,8 @@ func TestBlockBuilderStoppedForItsPayloadHasNotFailed(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-			for !interrupt.Load() {
-				time.Sleep(time.Millisecond)
+			if err := waitForInterrupt(interrupt); err != nil {
+				return nil, err
 			}
 			return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
 		}, &Parameters{}, time.Minute, time.Minute)
@@ -101,6 +111,7 @@ func TestBlockBuilderReleasesABuildThatIgnoresTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// A build parked in something that never reads the interrupt flag - a transaction provider
 		// waiting on a block, say - would hold its read view until the builder count forced it out.
+		start := time.Now()
 		released := make(chan error, 1)
 		b := NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
 			select {
@@ -113,6 +124,7 @@ func TestBlockBuilderReleasesABuildThatIgnoresTheDeadline(t *testing.T) {
 		}, &Parameters{}, time.Millisecond, 10*time.Millisecond)
 
 		require.ErrorIs(t, <-released, context.Canceled)
+		require.Equal(t, 11*time.Millisecond, time.Since(start))
 		synctest.Wait()
 		require.True(t, b.Failed())
 	})
@@ -125,8 +137,8 @@ func TestBlockBuilderStillHandsOverAPayloadWhenItsBudgetRunsOut(t *testing.T) {
 		// Reaching the budget asks for the block it has, which is what the budget is for. Only a build
 		// that will not answer is discarded.
 		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-			for !interrupt.Load() {
-				time.Sleep(time.Millisecond)
+			if err := waitForInterrupt(interrupt); err != nil {
+				return nil, err
 			}
 			return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
 		}, &Parameters{}, time.Millisecond, time.Minute)
@@ -165,10 +177,12 @@ func TestBlockBuilderReleasesABuildThatWedgesAfterObservingTheStop(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		// Observing the stop earns the build its grace, not an unbounded stay. Discard must still cancel
 		// context-aware work that blocks later in the build.
+		start := time.Now()
 		released := make(chan error, 1)
 		NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-			for !interrupt.Load() {
-				time.Sleep(time.Millisecond)
+			if err := waitForInterrupt(interrupt); err != nil {
+				released <- err
+				return nil, err
 			}
 			select {
 			case <-ctx.Done():
@@ -180,6 +194,7 @@ func TestBlockBuilderReleasesABuildThatWedgesAfterObservingTheStop(t *testing.T)
 		}, &Parameters{}, time.Millisecond, 50*time.Millisecond)
 
 		require.ErrorIs(t, <-released, context.Canceled)
+		require.Equal(t, 51*time.Millisecond, time.Since(start))
 	})
 }
 
