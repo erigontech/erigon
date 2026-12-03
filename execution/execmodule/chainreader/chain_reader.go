@@ -233,7 +233,9 @@ func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.H
 	return c.LatestValidHash(ctx, hash)
 }
 
-// LatestValidHash encodes a confirmed valid ancestor. The Engine API uses zero for proof of work and null for unknown ancestry.
+// LatestValidHash encodes a confirmed valid ancestor for the Engine API.
+// It returns nil (Engine API null) for a zero input hash or a missing header. For proof of work,
+// it returns a non-nil pointer to the zero hash. For proof of stake, it returns the ancestor's hash.
 func (c ChainReaderWriterEth1) LatestValidHash(ctx context.Context, ancestor common.Hash) (*common.Hash, error) {
 	if ancestor == (common.Hash{}) {
 		return nil, nil

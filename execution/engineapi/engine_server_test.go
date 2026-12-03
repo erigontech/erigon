@@ -192,7 +192,7 @@ func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
 	}
 	measure([]common.Hash{})
 	jsonBytes, sszBytes := measure([]common.Hash{}), measure(nil)
-	// Decoding and hashing allocate in both paths. SSZ must not copy the full hash list.
+	// Both calls stop at the block-hash check. SSZ decoding should not allocate a second list of blob hashes.
 	require.Less(t, sszBytes, jsonBytes+uint64(hashCount*len(common.Hash{})/2))
 }
 

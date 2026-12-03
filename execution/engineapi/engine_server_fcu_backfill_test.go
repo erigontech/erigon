@@ -149,7 +149,6 @@ func TestForkchoiceKnownBadHeadWithUnknownAncestor(t *testing.T) {
 func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	t.Parallel()
 
-	// The executor reports its head, which is the last valid ancestor only when it is the bad head's parent.
 	for name, tc := range map[string]struct {
 		reported common.Hash
 		want     *common.Hash

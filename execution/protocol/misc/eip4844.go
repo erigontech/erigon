@@ -199,7 +199,9 @@ func countValidBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, 
 	return count, nil
 }
 
-// ValidatePayloadBlobs accepts a nil hash list for payload formats that omit it.
+// ValidatePayloadBlobs checks blob hash versions, the per-block blob limit, and the declared blob gas.
+// Expected hashes must match the blob hashes in the order they appear in the transactions.
+// A nil list skips only that comparison. An empty, non-nil list requires zero blobs.
 func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
 	count, err := countValidBlobs(config.GetMaxBlobsPerBlock(headerTime), expectedBlobHashes, transactions)
 	if err != nil {

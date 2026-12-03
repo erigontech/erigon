@@ -735,17 +735,8 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 	}
 	if bad {
 		if cachedErr == "" {
-			// An earlier ReportBadHeader stored this block (or an ancestor)
-			// without a validation message — the original rejection
-			// category was lost. Returning the generic "previously known
-			// bad block" string here strips the category that downstream
-			// callers (eest's ErigonExceptionMapper, Lighthouse, etc.)
-			// rely on to bucket the failure, and rewriting the cache with
-			// that fallback permanently degrades the entry. Drop the
-			// useless entry and fall through to re-validation so the
-			// pipeline re-derives the specific error; the proper string
-			// will be re-cached via ReportBadHeader on the BadBlock path
-			// below (issues #21363 + #21364 Mode A).
+			// Callers use the rejection reason to classify the failure.
+			// Continue processing so validation can recover the specific error.
 			e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
 		} else {
 			return e.recordBadBlock(blockHash, lastValidHash, cachedErr), nil
@@ -1406,7 +1397,8 @@ func (e *EngineServer) HandleForkChoice(
 		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		// The executor reports its head, which is the last valid ancestor only when it is the parent.
+		// The executor reports its current head. From that result alone, we can identify
+		// the latest valid ancestor only when the head matches the rejected block's parent.
 		var lastValid common.Hash
 		if result.LatestValidHash == header.ParentHash {
 			lastValid = header.ParentHash
