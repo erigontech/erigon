@@ -387,7 +387,7 @@ func TestDownloadHistoricalBlocksWaitsAfterSaveError(t *testing.T) {
 
 	start := time.Now()
 	err = action(t.Context(), log.New(), cfg, Args{})
-	require.Error(t, err)
+	require.ErrorContains(t, err, "failed to create directory")
 	require.NotErrorIs(t, err, context.Canceled)
 	require.GreaterOrEqual(t, time.Since(start), time.Second, "a failed finalized-state save must wait before the stage is retried")
 
@@ -397,5 +397,6 @@ func TestDownloadHistoricalBlocksWaitsAfterSaveError(t *testing.T) {
 	start = time.Now()
 	err = action(ctx, log.New(), cfg, Args{})
 	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "failed to create directory")
 	require.Less(t, time.Since(start), time.Second)
 }
