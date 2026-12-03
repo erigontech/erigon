@@ -1121,10 +1121,10 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
 						"wait", npWait, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
-						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec.Load(),
+						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
-						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec.Load()))/1e3))
+						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2542,8 +2542,7 @@ type blockExecutor struct {
 	profile bool
 
 	// Stats for debugging purposes
-	cntSpecExec, cntValidationFail int
-	cntExec                        atomic.Int64
+	cntExec, cntSpecExec, cntValidationFail int
 
 	// finalizedResults stores the finalized execResult snapshot per TX, so the
 	// publish loop can't see a different incarnation if be.results[tx] is overwritten
@@ -3722,6 +3721,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			// Re-execution reuses the existing pool task, so the scheduler must not
 			// create another task for the same transaction.
 			if be.selfLoopDispatched[nextTx] {
+				be.cntExec++
 				dispatched++
 				continue
 			}
@@ -3735,6 +3735,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			if !isNextValidated {
 				be.cntSpecExec++
 			}
+			be.cntExec++
 			dispatched++
 		}
 		return dispatched

@@ -477,7 +477,7 @@ func TestPoolDependencyVerdictWinsOverTheRunError(t *testing.T) {
 	pt.tv.version.Incarnation = 1
 	res := &exec.TxResult{Err: errors.New("frame execution cancelled"), Dep: 1}
 
-	require.False(t, pt.afterRun(pe.pool, res, false, 0), "the task must wait for its writer")
+	require.False(t, pt.afterRun(pe.pool, res, false), "the task must wait for its writer")
 	require.Equal(t, []*poolTask{pt}, be.wakeValidated[be.taskIndexOf(1)])
 	require.Empty(t, be.wakeAt, "a dependency verdict is not a predecessor wait")
 }
