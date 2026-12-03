@@ -2386,7 +2386,7 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 type taskVersion struct {
 	*execTask
 	version      state.Version
-	versionMap   *state.VersionMap
+	blockState   *state.BlockState
 	profile      bool
 	stats        map[int]ExecutionStat
 	statsMutex   *sync.Mutex
@@ -2459,7 +2459,7 @@ func (ev *taskVersion) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer
 	if err := ev.execTask.Reset(evm, ibs, callTracer); err != nil {
 		return err
 	}
-	ibs.RebindVersionMap(ev.versionMap)
+	ibs.RebindVersionMap(ev.blockState.VersionMap)
 	// Point the per-task reader at this task's block: it reads finished-but-uncommitted
 	// blocks < this one in front of the raw base.
 	if r, ok := ibs.StateReader().(*state.PrevBlockReader); ok {
@@ -2982,8 +2982,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		// Done cell a reader already consumed, and a later write to a sealed cell trips
 		// assertUnsealed. System/init and block-end txs are seal-exempt (final already).
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() {
-			be.blockState.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
-			be.blockState.SealUpTo(txVersion.TxIndex)
+			be.blockState.Seal(txVersion.TxIndex, be.blockIO.WriteSet(txVersion.TxIndex))
 		}
 
 		if r, ferr := be.finalizeValidatedTx(pe, applyTx, tx, txTask, txResult, txVersion, stateReader); ferr != nil || r != nil {
@@ -3177,13 +3176,7 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
-	return be.blockState.ValidateVersion(txIdx, be.blockIO,
-		func(rv, wv state.Version) state.VersionValidity {
-			if rv != wv {
-				return state.VersionInvalid
-			}
-			return state.VersionValid
-		}, false, "") == state.VersionValid
+	return be.blockState.Validate(txIdx, be.blockIO)
 }
 
 func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
@@ -3711,7 +3704,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 
 			tv := &taskVersion{
 				execTask:     execTask,
-				versionMap:   be.blockState.VersionMap,
+				blockState:   be.blockState,
 				profile:      be.profile,
 				stats:        be.stats,
 				statsMutex:   &be.Mutex,
