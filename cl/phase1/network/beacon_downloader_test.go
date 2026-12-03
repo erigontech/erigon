@@ -2677,3 +2677,68 @@ func TestReviewStallPreferredHTTPEmptyPastHeldTip(t *testing.T) {
 		require.Equal(t, []bool{true}, calls, "an empty preferred-HTTP range past the already-seen held tip marks a stall")
 	})
 }
+
+func TestReviewStallConcurrentEmptyAfterNewer(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.InitializeForkSchedule()
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	block.Block.Slot = 11
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	previousInterval, previousDelay, previousClient := forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient
+	forwardBeaconRequestInterval, forwardBeaconFallbackDelay = time.Millisecond, 20*time.Millisecond
+	defer func() {
+		forwardBeaconRequestInterval, forwardBeaconFallbackDelay, beaconAPIClient = previousInterval, previousDelay, previousClient
+	}()
+
+	d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+	d.SetHighestProcessedSlot(10)
+	d.SetCurrentSlotSampler(func() uint64 { return 20 })
+	d.SetHTTPFallbackURL("http://beacon.invalid")
+
+	releaseEmpty := make(chan struct{})
+	d.requestBlocksByRange = func(_ context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+		<-releaseEmpty
+		return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+	}
+	beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+		}
+		d.SetHighestProcessedSlot(11)
+		header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encoded)), Request: r}, nil
+	})}
+
+	var mu sync.Mutex
+	var calls []bool
+	clearSeen := make(chan struct{})
+	var clearOnce sync.Once
+	d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) {
+		mu.Lock()
+		calls = append(calls, stall)
+		mu.Unlock()
+		if !stall {
+			clearOnce.Do(func() { close(clearSeen) })
+		}
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.RequestMore(ctx)
+	}()
+
+	<-clearSeen
+	close(releaseEmpty)
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []bool{false}, calls, "no stall mark is delivered after the newer reply")
+}
