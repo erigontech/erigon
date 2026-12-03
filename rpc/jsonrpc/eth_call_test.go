@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"math/rand"
 	"strings"
@@ -2340,10 +2341,7 @@ func doPrune(t *testing.T, db kv.RwDB, pruneTo uint64) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	logEvery := time.NewTicker(20 * time.Second)
-	defer logEvery.Stop()
-
-	err = rawdb.PruneTableDupSort(tx, kv.TblAccountVals, "", pruneTo, logEvery, ctx)
+	err = rawdb.PruneTable(tx, kv.TblAccountVals, pruneTo, ctx, math.MaxInt, time.Hour, log.New(), "")
 	require.NoError(t, err)
 
 	// kv.StorageChangeSetDeprecated is no longer part of the active
