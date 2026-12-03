@@ -528,6 +528,8 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 	code := []byte{0x01, 0x02, 0x03, 0x04}
 	addr := common.Address{0xAA}
 	old := c.advanceRoot(1, false)
+	accountData := []byte("account data")
+	c.add(addr[:], accountData, old, 1)
 	oldCode := []byte{0x00}
 	c.addCode(addr[:], oldCode, old, 1)
 
@@ -554,7 +556,10 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 
 	require.NotNil(c.latestStateView)
 	require.Equal(uint64(2), c.latestStateVersionID)
-	_, found := c.latestStateView.codeCache.Get(&Element{K: addr[:]})
+	account, found := c.latestStateView.cache.Get(&Element{K: addr[:]})
+	require.True(found)
+	require.Equal(accountData, account.V, "a code-only change must preserve the cached account")
+	_, found = c.latestStateView.codeCache.Get(&Element{K: addr[:]})
 	require.False(found, "a code change must evict the previous address lookup")
 	entry, found := old.codeCache.Get(&Element{K: addr[:]})
 	require.True(found)
