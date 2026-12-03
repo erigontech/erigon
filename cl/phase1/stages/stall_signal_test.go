@@ -64,20 +64,31 @@ func TestStallSignalIgnoresBlockImportedDuringRequest(t *testing.T) {
 	})
 }
 
-func TestStallSignalFromChainTipSyncBeforeForwardSync(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newLockOrderFixture(t, 64)
-		cfg := f.cfg
-		cfg.hasDownloaded = true
-		cfg.syncedData = f.syncedData
-		cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &forwardSyncTipSentinel{}, cfg.beaconCfg, cfg.ethClock)
-		time.Sleep(56 * time.Duration(cfg.beaconCfg.SecondsPerSlot) * time.Second)
-		graph := ConsensusClStages()
-		args := graph.ArgsFunc(t.Context(), cfg)
-		require.Equal(t, ChainTipSync, MetaCatchingUp(args))
-		require.ErrorIs(t, graph.Stages[ChainTipSync].ActionFunc(t.Context(), log.Root(), cfg, args), context.DeadlineExceeded)
-		require.True(t, cfg.forkChoice.StallObserved(cfg.ethClock.GetCurrentSlot()))
-	})
+func TestStallSignalFromChainTipSync(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		slotsPastTip uint64
+		stalled      bool
+	}{
+		{"before forward sync", 56, true},
+		{"within head tolerance", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newLockOrderFixture(t, 64)
+				cfg := f.cfg
+				cfg.hasDownloaded = true
+				cfg.syncedData = f.syncedData
+				cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &forwardSyncTipSentinel{}, cfg.beaconCfg, cfg.ethClock)
+				time.Sleep(time.Duration(tc.slotsPastTip*cfg.beaconCfg.SecondsPerSlot) * time.Second)
+				graph := ConsensusClStages()
+				args := graph.ArgsFunc(t.Context(), cfg)
+				require.Equal(t, ChainTipSync, MetaCatchingUp(args))
+				require.ErrorIs(t, graph.Stages[ChainTipSync].ActionFunc(t.Context(), log.Root(), cfg, args), context.DeadlineExceeded)
+				require.Equal(t, tc.stalled, cfg.forkChoice.StallObserved(cfg.ethClock.GetCurrentSlot()+8))
+			})
+		})
+	}
 }
 
 func TestStallSignalClearedByNewerChainTipBlock(t *testing.T) {

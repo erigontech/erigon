@@ -236,10 +236,11 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 }
 
 func (cfg *Cfg) recordStall(stall bool, highestSeen uint64) {
-	if stall {
-		cfg.forkChoice.MarkStallObserved(cfg.ethClock.GetCurrentSlot(), highestSeen)
-	} else {
+	switch currentSlot := cfg.ethClock.GetCurrentSlot(); {
+	case !stall:
 		cfg.forkChoice.ClearStallObserved()
+	case !forkchoice.HeadSlotReady(highestSeen, currentSlot):
+		cfg.forkChoice.MarkStallObserved(currentSlot, highestSeen)
 	}
 }
 

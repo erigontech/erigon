@@ -78,22 +78,18 @@ func RegisterGossipServices(
 
 func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return headSlotReady(forkChoiceReader.HighestSeen(), ethClock.GetCurrentSlot())
+		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), ethClock.GetCurrentSlot())
 	}
 }
 
 func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadSlot func() uint64) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
 		currentSlot := ethClock.GetCurrentSlot()
-		if headSlotReady(forkChoiceReader.HighestSeen(), currentSlot) {
+		if forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) {
 			return true
 		}
 		return forkChoiceReader.StallObserved(currentSlot) && publishedHeadSlot() >= forkChoiceReader.HighestSeen()
 	}
-}
-
-func headSlotReady(highestSeen, currentSlot uint64) bool {
-	return highestSeen+8 >= currentSlot
 }
 
 // withBeginVersion returns a condition that checks if the current version is greater than or equal to the begin version

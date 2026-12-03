@@ -2518,12 +2518,14 @@ func (*emptyThenBlockSentinel) RewardPeer(context.Context, *sentinelproto.Peer, 
 
 func TestStallSignalPendingGloasOldReply(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		response  []*cltypes.SignedBeaconBlock
-		wantCalls []bool
+		name          string
+		lookaheadSlot uint64
+		response      []*cltypes.SignedBeaconBlock
+		wantCalls     []bool
 	}{
-		{name: "old reply", response: []*cltypes.SignedBeaconBlock{makeGloasBlock(64, common.Hash{}, common.Hash{})}, wantCalls: []bool{}},
-		{name: "empty reply", response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
+		{name: "old reply", lookaheadSlot: 65, response: []*cltypes.SignedBeaconBlock{makeGloasBlock(64, common.Hash{}, common.Hash{})}, wantCalls: []bool{}},
+		{name: "empty reply", lookaheadSlot: 65, response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{true}},
+		{name: "empty reply behind a newer held tip", lookaheadSlot: 66, response: []*cltypes.SignedBeaconBlock{}, wantCalls: []bool{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -2531,14 +2533,14 @@ func TestStallSignalPendingGloasOldReply(t *testing.T) {
 				d.SetHighestProcessedSlot(64)
 				d.SetCurrentSlotSampler(func() uint64 { return 70 })
 				d.SetHighestSeenSampler(func() uint64 { return 65 })
-				d.gloasLookahead = makeGloasBlock(65, common.Hash{1}, common.Hash{})
-				d.gloasNextUnscanned = 66
+				d.gloasLookahead = makeGloasBlock(test.lookaheadSlot, common.Hash{1}, common.Hash{})
+				d.gloasNextUnscanned = test.lookaheadSlot + 1
 				calls := []bool{}
 				d.SetEmptyRangeObserver(func(stall bool, _ uint64) {
 					calls = append(calls, stall)
 				})
 				d.requestBlocksByRange = func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-					if start != 66 || count != 5 {
+					if start != test.lookaheadSlot+1 || start+count-1 != 70 {
 						t.Errorf("unexpected range start=%d count=%d", start, count)
 					}
 					return test.response, "peer", nil
