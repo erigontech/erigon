@@ -350,7 +350,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		// cycles still have committed notifications to publish below.
 		doms.Close()
 		tx.Rollback()
-		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad, common.Hash{})
+		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad)
 		if cleanupErr != nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
 		}
@@ -389,7 +389,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 
 // A committed batch records the proposed chain beyond Finish. Return the checkpoint
 // if the rejected block was in a suffix we could discard, or zero if we kept it.
-func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError, proposedHead common.Hash) (common.Hash, error) {
+func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError) (common.Hash, error) {
 	var head common.Hash
 	err := pe.db.Update(ctx, func(tx kv.RwTx) error {
 		hash, err := rawdb.ReadCanonicalHash(tx, bad.Number)
@@ -408,7 +408,7 @@ func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, ba
 			return nil
 		}
 
-		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, bad.Number, proposedHead)
+		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, bad.Number)
 		if err != nil {
 			return err
 		}
@@ -444,25 +444,23 @@ func (pe *PipelineExecutor) resetCanonicalToCheckpoint(ctx context.Context, tx k
 	return head, rawdb.WriteHeadHeaderHash(tx, head)
 }
 
-func (pe *PipelineExecutor) preservesAcceptedChain(ctx context.Context, tx kv.Tx, finish, rejectedHeight uint64, proposedHead common.Hash) (bool, error) {
+func (pe *PipelineExecutor) preservesAcceptedChain(ctx context.Context, tx kv.Tx, finish, rejectedHeight uint64) (bool, error) {
 	accepted := rawdb.ReadForkchoiceHead(tx)
 	if accepted == (common.Hash{}) {
-		if proposedHead == (common.Hash{}) {
-			// On restart, infer a first proposal only if all accepted forkchoice markers
-			// are absent. Catch-up commits the proposed header head and Headers progress
-			// together, even before execution reaches that head.
-			markers, err := tx.Count(kv.LastForkchoice)
-			if err != nil || markers != 0 {
-				return false, err
-			}
-			headers, err := stages.GetStageProgress(tx, stages.Headers)
-			if err != nil || headers < rejectedHeight {
-				return false, err
-			}
-			proposedHead, err = rawdb.ReadCanonicalHash(tx, headers)
-			if err != nil {
-				return false, err
-			}
+		// Catch-up commits the proposed header head and Headers progress together.
+		// With no accepted forkchoice markers, these records identify the proposal
+		// on disk even if a later request names a different tip.
+		markers, err := tx.Count(kv.LastForkchoice)
+		if err != nil || markers != 0 {
+			return false, err
+		}
+		headers, err := stages.GetStageProgress(tx, stages.Headers)
+		if err != nil || headers < rejectedHeight {
+			return false, err
+		}
+		proposedHead, err := rawdb.ReadCanonicalHash(tx, headers)
+		if err != nil {
+			return false, err
 		}
 		return proposedHead != (common.Hash{}) && rawdb.ReadHeadHeaderHash(tx) == proposedHead, nil
 	}

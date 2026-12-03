@@ -842,7 +842,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			if canonical == bad.Hash {
 				teardownOverlay()
 				roTx.Rollback()
-				latestValidHash, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad, blockHash)
+				latestValidHash, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad)
 			} else {
 				// An uncommitted reorg may have unwound to a common ancestor. Its head
 				// marker can also point to an unexecuted proposal from an earlier call.

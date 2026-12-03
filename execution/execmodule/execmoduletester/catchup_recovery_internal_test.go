@@ -18,7 +18,6 @@ package execmoduletester
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"testing"
 
@@ -56,18 +55,26 @@ func TestForkchoiceInvalidBlockWithoutHash(t *testing.T) {
 	require.Contains(t, result.ValidationError, rules.ErrInvalidBlock.Error())
 }
 
-func TestRejectedCatchupRetryRestoresCheckpoint(t *testing.T) {
-	for _, accepted := range []int{0, 2} {
-		t.Run(fmt.Sprintf("accepted_blocks_%d", accepted), func(t *testing.T) {
-			testRejectedCatchupRetry(t, accepted)
+func TestRejectedCatchupRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		accepted      int
+		finalizedOnly bool
+	}{
+		{name: "first_proposal_extended"},
+		{name: "accepted_head", accepted: 2},
+		{name: "finalized_without_accepted_head", finalizedOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRejectedCatchupRetry(t, tc.accepted, tc.finalizedOnly)
 		})
 	}
 }
 
-func testRejectedCatchupRetry(t *testing.T, accepted int) {
+func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	ctx := t.Context()
 	m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
-	chain, err := m.GenerateChain(19, nil)
+	chain, err := m.GenerateChain(20, nil)
 	require.NoError(t, err)
 	var acceptedHead common.Hash
 	if accepted > 0 {
@@ -85,8 +92,9 @@ func testRejectedCatchupRetry(t *testing.T, accepted int) {
 		header.GasUsed++
 		return block.WithSeal(header)
 	}
-	badTip := withWrongGasUsed(chain.TopBlock)
-	proposal := slices.Clone(chain.Blocks[accepted:])
+	proposal := slices.Clone(chain.Blocks[accepted : len(chain.Blocks)-1])
+	validTip := proposal[len(proposal)-1]
+	badTip := withWrongGasUsed(validTip)
 	proposal[len(proposal)-1] = badTip
 	status, err := m.InsertBlocks(ctx, proposal)
 	require.NoError(t, err)
@@ -123,6 +131,26 @@ func testRejectedCatchupRetry(t *testing.T, accepted int) {
 	require.Greater(t, finish, uint64(accepted))
 	require.Less(t, finish, badTip.NumberU64())
 
+	if finalizedOnly {
+		finalized := chain.Blocks[finish] // first block above the checkpoint
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			rawdb.WriteForkchoiceFinalized(tx, finalized.Hash())
+			return nil
+		}))
+		result, err := m.UpdateForkChoice(ctx, badTip.Header())
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+		m.ExecModule.WaitIdle(ctx)
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			hash, err := rawdb.ReadCanonicalHash(tx, finalized.NumberU64())
+			require.NoError(t, err)
+			require.Equal(t, finalized.Hash(), hash, "the finalized block must remain canonical")
+			require.Equal(t, finalized.Hash(), rawdb.ReadForkchoiceFinalized(tx))
+			return nil
+		}))
+		return
+	}
+
 	checkpoint := chain.Blocks[finish-1].Hash()
 	// Rejecting a different child of the checkpoint must leave the pending proposal available for retry.
 	sibling := withWrongGasUsed(chain.Blocks[finish])
@@ -136,7 +164,17 @@ func testRejectedCatchupRetry(t *testing.T, accepted int) {
 	m.ExecModule.WaitIdle(ctx)
 	require.Equal(t, finish, pendingCheckpoint())
 
-	result, err = m.UpdateForkChoice(ctx, badTip.Header())
+	retryHead := badTip
+	if accepted == 0 {
+		// The new request extends the proposal whose tip is still recorded on disk.
+		header := chain.TopBlock.Header()
+		header.ParentHash = badTip.Hash()
+		retryHead = chain.TopBlock.WithSeal(header)
+		status, err = m.InsertBlocks(ctx, []*types.Block{retryHead})
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	}
+	result, err = m.UpdateForkChoice(ctx, retryHead.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	m.ExecModule.WaitIdle(ctx)
@@ -158,5 +196,5 @@ func testRejectedCatchupRetry(t *testing.T, accepted int) {
 	}))
 	require.Equal(t, checkpoint, result.LatestValidHash)
 
-	insertAndSwitchTo(t, m, []*types.Block{chain.TopBlock})
+	insertAndSwitchTo(t, m, []*types.Block{validTip})
 }
