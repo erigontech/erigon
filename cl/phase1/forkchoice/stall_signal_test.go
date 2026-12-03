@@ -20,8 +20,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/cl/clparams"
 )
 
 func TestStallObserved(t *testing.T) {
@@ -44,10 +42,7 @@ func TestStallObserved(t *testing.T) {
 }
 
 func TestStallHorizonEpoch(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.SlotsPerEpoch = 8
-	slotsPerEpoch := beaconCfg.SlotsPerEpoch
-	for _, headSlot := range []uint64{0, slotsPerEpoch - 1, 3 * slotsPerEpoch, 4*slotsPerEpoch - 1} {
-		require.Equal(t, headSlot/slotsPerEpoch+4, StallHorizonEpoch(headSlot, &beaconCfg))
+	for _, epoch := range []uint64{0, 1, 3, 4} {
+		require.Equal(t, epoch+MaxTargetCheckpointBlockAge, StallHorizonEpoch(epoch))
 	}
 }

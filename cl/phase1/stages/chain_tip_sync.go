@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -186,7 +187,15 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			return
 		}
 		cfg.chainTipResumeSlot.Store(next)
-		cfg.recordStall(blocks == nil || blocks.Data[len(blocks.Data)-1].Block.Slot <= highestSeen, highestSeen)
+		// A short reply of known blocks leaves the later slots unknown, so it neither marks nor clears the
+		// signal; only an empty reply for a range past the held tip shows a stall, and any newer block clears it.
+		if blocks == nil {
+			if from+count-1 > highestSeen {
+				cfg.recordStall(true, highestSeen)
+			}
+		} else if blocks.Data[len(blocks.Data)-1].Block.Slot > highestSeen {
+			cfg.recordStall(false, highestSeen)
+		}
 
 		// Send fetched blocks to the response channel or handle context cancellation
 		select {
@@ -1747,9 +1756,13 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 
 	// 25 seconds is a good timeout for this
 	ctx, cn := context.WithTimeout(ctx, 25*time.Second)
+	var workerWG sync.WaitGroup
+	defer workerWG.Wait()
 	defer cn()
 
-	go startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, args, respCh, errCh)
+	workerWG.Go(func() {
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, args, respCh, errCh)
+	})
 
 	return listenToIncomingBlocksUntilANewBlockIsReceived(ctx, logger, cfg, args, respCh, errCh)
 }
