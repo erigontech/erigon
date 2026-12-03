@@ -50,10 +50,10 @@ func (s *Suite) Name() string { return s.name }
 // the signed body, so a suite cannot be swapped without invalidating the
 // signature.
 //
-// Varsig-shaped but not a verified varsig encoding: the sigil, hash and
-// payload-encoding fields are right, and the algorithm and key slots are tags
-// that only have to be distinct. Treat the bytes as opaque wire, not as a
-// description a reader can decode.
+// Varsig v1 for the single-algorithm suites: the algorithm field carries
+// varsig's own discriminant, which is a separate registry from multicodec and
+// not interchangeable with it. The hybrid suite's header is ours, because
+// varsig registers no composite construction.
 func (s *Suite) VarsigHeader() []byte { return s.varsigHeader }
 
 func (s *Suite) PublicKeySize() int { return s.publicKeySize }

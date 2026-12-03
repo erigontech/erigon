@@ -97,7 +97,10 @@ func TestSuites_DoNotAcceptEachOthersSignatures(t *testing.T) {
 // The header travels inside the signed body, so its bytes are wire. Changing
 // them has to be a deliberate break, not a side effect.
 func TestMLDSA44_VarsigHeaderIsPinned(t *testing.T) {
-	assert.Equal(t, []byte{0x34, 0x01, 0x90, 0x24, 0x90, 0x24, 0x12, 0x71}, MLDSA44.VarsigHeader())
+	// Varsig v1: sigil, version, the ML-DSA-44 discriminant 0x1210 as a
+	// varint, SHA2-256, DAG-CBOR. One algorithm segment, because ML-DSA-44
+	// has no sub-code to put in a second.
+	assert.Equal(t, []byte{0x34, 0x01, 0x90, 0x24, 0x12, 0x71}, MLDSA44.VarsigHeader())
 	s, err := SuiteForHeader(MLDSA44.VarsigHeader())
 	require.NoError(t, err)
 	assert.Same(t, MLDSA44, s)

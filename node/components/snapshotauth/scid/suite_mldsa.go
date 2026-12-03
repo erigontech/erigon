@@ -35,7 +35,7 @@ import (
 // code is a deliberate break.
 var MLDSA44 = registerSuite(&Suite{
 	name:          "ml-dsa-44",
-	varsigHeader:  []byte{0x34, 0x01, 0x90, 0x24, 0x90, 0x24, 0x12, 0x71},
+	varsigHeader:  []byte{0x34, 0x01, 0x90, 0x24, 0x12, 0x71},
 	publicKeySize: mldsa.MLDSA44PublicKeySize,
 	signatureSize: mldsa.MLDSA44SignatureSize,
 	verify: func(pub, digest, sig []byte) bool {
