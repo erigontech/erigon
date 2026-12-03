@@ -342,7 +342,7 @@ func serve(t *testing.T, p provepb.ProverServer) string {
 
 func dial(t *testing.T, url string, f *fixture) *Client {
 	t.Helper()
-	c, err := Dial(url, f.Attester, f.VKey)
+	c, err := Dial(url, f.Attester, f.VKey, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 	return c
@@ -931,17 +931,17 @@ func TestProveTakesNoCodeFromAMessage(t *testing.T) {
 
 func TestDial(t *testing.T) {
 	for _, url := range []string{"http://127.0.0.1:50061", "http://127.0.0.1:50061/", "https://prover.example:443"} {
-		c, err := Dial(url, common.Address{}, common.Hash{})
+		c, err := Dial(url, common.Address{}, common.Hash{}, nil)
 		require.NoError(t, err, url)
 		require.NoError(t, c.Close())
 	}
 	for _, url := range []string{"127.0.0.1:50061", "http://127.0.0.1", "http://127.0.0.1:50061/prove", "grpc://127.0.0.1:50061", "http://127.0.0.1:50061?x=1"} {
-		_, err := Dial(url, common.Address{}, common.Hash{})
+		_, err := Dial(url, common.Address{}, common.Hash{}, nil)
 		require.Error(t, err, url)
 	}
 	// User info, path and query may carry an API key.
 	for _, url := range []string{"http://user:secret@prover.example/KEY", "ftp://user:secret@prover.example:1", "http://prover.example:1/KEY?k=KEY", "http://user:secret@[prover/KEY"} {
-		_, err := Dial(url, common.Address{}, common.Hash{})
+		_, err := Dial(url, common.Address{}, common.Hash{}, nil)
 		require.Error(t, err, url)
 		require.NotContains(t, err.Error(), "secret", url)
 		require.NotContains(t, err.Error(), "KEY", url)

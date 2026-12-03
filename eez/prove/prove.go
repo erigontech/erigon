@@ -133,13 +133,9 @@ type Client struct {
 
 // Dial returns a client of the prover at url, http://host:port or
 // https://host:port, whose attestations recover to attester; vkey is the
-// proof system's verification key in the public inputs.
-func Dial(rawURL string, attester common.Address, vkey common.Hash) (*Client, error) {
-	return DialTLS(rawURL, attester, vkey, &tls.Config{MinVersion: tls.VersionTLS12})
-}
-
-// DialTLS is Dial reaching an https prover under config.
-func DialTLS(rawURL string, attester common.Address, vkey common.Hash, config *tls.Config) (*Client, error) {
+// proof system's verification key in the public inputs. An https prover is
+// reached under config, the defaults when nil.
+func Dial(rawURL string, attester common.Address, vkey common.Hash, config *tls.Config) (*Client, error) {
 	target, secure, err := Target(rawURL)
 	if err != nil {
 		return nil, err

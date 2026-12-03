@@ -455,7 +455,7 @@ func TestClientRoundTrip(t *testing.T) {
 	for _, name := range []string{"captured-devnet-anchor-402", "captured-devnet-inbound-624", "captured-devnet-outbound-678", "captured-devnet-mixed-774"} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
-			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey())
+			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey(), nil)
 			require.NoError(t, err)
 			defer client.Close()
 			sig, err := client.Prove(t.Context(), w.proved(t))
@@ -565,7 +565,7 @@ func TestShadow(t *testing.T) {
 	attester := cfg.Attester
 	cfg.Key, cfg.Attester = nil, common.Address{}
 	cfg.L1 = w.l1(t, w.blocks[0].ParentHash(), nil)
-	client, err := prove.Dial("http://"+listenConfig(t, cfg), attester, cfg.VKey)
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), attester, cfg.VKey, nil)
 	require.NoError(t, err)
 	defer client.Close()
 	win := w.proved(t)
@@ -609,7 +609,7 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 			levels[r.Ctx[i+1].(string)] = r.Lvl
 		}
 	}))
-	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey)
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
 	require.NoError(t, err)
 	defer client.Close()
 	before := rejections(codes.Unimplemented).GetValueUint64()
@@ -629,7 +629,7 @@ func TestUnsettledParentIsNotSigned(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	cfg := w.config(t)
 	cfg.L1 = w.l1(t, common.Hash{0xee}, map[common.Address]l1.Key{cfg.ProofSystem: {VKey: cfg.VKey, Signer: cfg.Attester}})
-	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey)
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
 	require.NoError(t, err)
 	defer client.Close()
 	before, signed := rejections(codes.FailedPrecondition).GetValueUint64(), loadMetrics().signed.GetValueUint64()
@@ -656,7 +656,7 @@ func TestQuorumRoundTrip(t *testing.T) {
 				require.NoError(t, err)
 				signer := crypto.PubkeyToAddress(key.PublicKey)
 				vkey := common.BytesToHash(signer[:])
-				client, err := prove.Dial("http://"+listenConfig(t, w.configAs(t, key, ps, vkey)), signer, vkey)
+				client, err := prove.Dial("http://"+listenConfig(t, w.configAs(t, key, ps, vkey)), signer, vkey, nil)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = client.Close() })
 				q.Members = append(q.Members, &prove.Member{ProofSystem: ps, Attester: signer, Client: client})
