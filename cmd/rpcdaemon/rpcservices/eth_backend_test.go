@@ -167,19 +167,32 @@ func TestFilterUpdateDoesNotWaitOnServerWithoutAcks(t *testing.T) {
 }
 
 func TestFilterUpdateEndsTheStreamWhenTheServerStopsReading(t *testing.T) {
+	t.Run("logs", func(t *testing.T) {
+		requireStalledSendEndsTheStream(t, func(ctx context.Context, back *RemoteBackend, onReady func(logsSend)) error {
+			return back.SubscribeLogs(ctx, ignoreLogs, onReady)
+		}, &remoteproto.LogsFilterRequest{Ack: true}, &remoteproto.LogsFilterRequest{})
+	})
+	t.Run("receipts", func(t *testing.T) {
+		requireStalledSendEndsTheStream(t, func(ctx context.Context, back *RemoteBackend, onReady func(receiptsSend)) error {
+			return back.SubscribeReceipts(ctx, func(*remoteproto.SubscribeReceiptsReply) {}, onReady)
+		}, &remoteproto.ReceiptsFilterRequest{Ack: true}, &remoteproto.ReceiptsFilterRequest{})
+	})
+}
+
+func requireStalledSendEndsTheStream[R any](t *testing.T, subscribe func(context.Context, *RemoteBackend, func(func(R) error)) error, withAck, withoutAck R) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := newGatedAckServer()
 		defer close(srv.release)
-		ready := make(chan logsSend, 1)
+		ready := make(chan func(R) error, 1)
 		streamErr := make(chan error, 1)
 		go func() {
-			streamErr <- NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(t.Context(), ignoreLogs, func(send logsSend) { ready <- send })
+			streamErr <- subscribe(t.Context(), NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil), func(send func(R) error) { ready <- send })
 		}()
 		send := <-ready
-		require.ErrorContains(t, send(&remoteproto.LogsFilterRequest{Ack: true}), "no ack of the filter update") // the server stops reading
+		require.ErrorContains(t, send(withAck), "no ack of the filter update") // the server stops reading
 		var err error
 		for err == nil {
-			err = send(&remoteproto.LogsFilterRequest{})
+			err = send(withoutAck)
 		}
 		require.ErrorContains(t, err, "not sent within")
 		require.True(t, grpcutil.IsEndOfStream(<-streamErr), "the stream must end so the filters reconnect after the usual backoff")

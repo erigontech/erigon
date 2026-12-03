@@ -18,8 +18,8 @@ package rpchelper
 
 import (
 	"context"
+	"errors"
 	"io"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -33,36 +33,39 @@ import (
 	"github.com/erigontech/erigon/rpc/filters"
 )
 
-// streamRequests records the filter requests sent on each stream.
-type streamRequests[T any] struct {
-	mu      sync.Mutex
-	streams [][]T
+// filterStream keeps the last filter request sent on its newest stream.
+type filterStream[T any] struct {
+	opened int
+	last   T
 }
 
-func (s *streamRequests[T]) open() func(T) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	i := len(s.streams)
-	s.streams = append(s.streams, nil)
-	return func(req T) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.streams[i] = append(s.streams[i], req)
+// serve keeps a stream open until ctx ends or end gets a value. An ended stream rejects requests.
+func (s *filterStream[T]) serve(ctx context.Context, end <-chan struct{}, onReady func(func(T) error)) error {
+	var none T
+	s.last = none
+	s.opened++
+	ended := false
+	defer func() { ended = true }()
+	onReady(func(req T) error {
+		if ended {
+			return io.EOF
+		}
+		s.last = req
 		return nil
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-end:
+		return io.EOF
 	}
-}
-
-func (s *streamRequests[T]) last() (int, []T) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.streams), s.streams[len(s.streams)-1]
 }
 
 // reconnectingBackend serves log and receipt streams that each end on a send to end.
 type reconnectingBackend struct {
 	ApiBackend
-	logs     streamRequests[*remoteproto.LogsFilterRequest]
-	receipts streamRequests[*remoteproto.ReceiptsFilterRequest]
+	logs     filterStream[*remoteproto.LogsFilterRequest]
+	receipts filterStream[*remoteproto.ReceiptsFilterRequest]
 	end      chan struct{}
 }
 
@@ -72,58 +75,80 @@ func (b *reconnectingBackend) Subscribe(ctx context.Context, _ func(*remoteproto
 }
 
 func (b *reconnectingBackend) SubscribeLogs(ctx context.Context, _ func(*remoteproto.SubscribeLogsReply), onReady func(func(*remoteproto.LogsFilterRequest) error)) error {
-	onReady(b.logs.open())
-	return b.wait(ctx)
+	return b.logs.serve(ctx, b.end, onReady)
 }
 
 func (b *reconnectingBackend) SubscribeReceipts(ctx context.Context, _ func(*remoteproto.SubscribeReceiptsReply), onReady func(func(*remoteproto.ReceiptsFilterRequest) error)) error {
-	onReady(b.receipts.open())
-	return b.wait(ctx)
+	return b.receipts.serve(ctx, b.end, onReady)
 }
 
-func (b *reconnectingBackend) wait(ctx context.Context) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-b.end:
-		return io.EOF
-	}
-}
-
-// A new stream starts with an empty filter on the server, so a reconnect must send the current filters again.
+// A new stream starts with an empty filter on the server, so a reconnect must send the current
+// filters again, with those added while no stream was open.
 func TestReconnectedStreamsGetTheCurrentFilters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		backend := &reconnectingBackend{end: make(chan struct{})}
 		f := New(t.Context(), DefaultFiltersConfig, backend, nil, nil, func() {}, log.New(), nil)
 		synctest.Wait()
-		addr, txHash := common.Address{1}, common.Hash{2}
-		_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{addr}}, ProtocolWS)
-		require.NoError(t, err)
-		_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{TransactionHashes: []common.Hash{txHash}})
-		require.NoError(t, err)
+		subscribe := func(addr common.Address, txHash common.Hash) {
+			_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{addr}}, ProtocolWS)
+			require.NoError(t, err)
+			_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{TransactionHashes: []common.Hash{txHash}})
+			require.NoError(t, err)
+		}
+		subscribe(common.Address{1}, common.Hash{1})
 
 		backend.end <- struct{}{}
 		backend.end <- struct{}{}
+		synctest.Wait()
+		subscribe(common.Address{2}, common.Hash{2})
 		time.Sleep(4 * time.Second) // both loops back off before they reconnect
 		synctest.Wait()
 
-		n, logsReqs := backend.logs.last()
-		require.Equal(t, 2, n)
-		require.NotEmpty(t, logsReqs, "the reconnected logs stream got no filter")
-		require.Equal(t, []common.Address{addr}, addresses(logsReqs[len(logsReqs)-1]))
-		n, receiptsReqs := backend.receipts.last()
-		require.Equal(t, 2, n)
-		require.NotEmpty(t, receiptsReqs, "the reconnected receipts stream got no filter")
-		hashes := receiptsReqs[len(receiptsReqs)-1].TransactionHashes
-		require.Len(t, hashes, 1)
-		require.Equal(t, txHash, common.Hash(gointerfaces.ConvertH256ToHash(hashes[0])))
+		require.Equal(t, 2, backend.logs.opened)
+		require.NotNil(t, backend.logs.last, "the reconnected logs stream got no filter")
+		require.True(t, backend.logs.last.AllTopics)
+		require.False(t, backend.logs.last.AllAddresses)
+		var addrs []common.Address
+		for _, a := range backend.logs.last.Addresses {
+			addrs = append(addrs, gointerfaces.ConvertH160toAddress(a))
+		}
+		require.ElementsMatch(t, []common.Address{{1}, {2}}, addrs)
+
+		require.Equal(t, 2, backend.receipts.opened)
+		require.NotNil(t, backend.receipts.last, "the reconnected receipts stream got no filter")
+		var hashes []common.Hash
+		for _, h := range backend.receipts.last.TransactionHashes {
+			hashes = append(hashes, gointerfaces.ConvertH256ToHash(h))
+		}
+		require.ElementsMatch(t, []common.Hash{{1}, {2}}, hashes)
 	})
 }
 
-func addresses(req *remoteproto.LogsFilterRequest) []common.Address {
-	out := make([]common.Address, 0, len(req.Addresses))
-	for _, a := range req.Addresses {
-		out = append(out, gointerfaces.ConvertH160toAddress(a))
-	}
-	return out
+// The server may have applied the filter of a subscribe that failed, for example on a late ack.
+func TestFailedSubscribeWithdrawsItsFilter(t *testing.T) {
+	f := newLimitedFilters(t, 0)
+	failed := errors.New("no ack")
+	var lastLogs *remoteproto.LogsFilterRequest
+	f.logsRequestor.Store(func(r *remoteproto.LogsFilterRequest) error {
+		lastLogs = r
+		if r.Ack {
+			return failed
+		}
+		return nil
+	})
+	var lastReceipts *remoteproto.ReceiptsFilterRequest
+	f.receiptsRequestor.Store(func(r *remoteproto.ReceiptsFilterRequest) error {
+		lastReceipts = r
+		if r.Ack {
+			return failed
+		}
+		return nil
+	})
+
+	_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{}, ProtocolWS)
+	require.ErrorIs(t, err, failed)
+	require.False(t, lastLogs.AllAddresses)
+	_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{})
+	require.ErrorIs(t, err, failed)
+	require.False(t, lastReceipts.AllTransactions)
 }
