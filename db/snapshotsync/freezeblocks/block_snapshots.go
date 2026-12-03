@@ -608,16 +608,13 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 	defer cancel()
 
 	numBuf := make([]byte, 8)
-	parse := func(v, valueBuf []byte, senders []common.Address, j int, hash *[32]byte) ([]byte, error) {
+	parse := func(v, valueBuf []byte, senders []common.Address, j int, hashFirstByte byte, hashed bool) ([]byte, error) {
 		var sender [20]byte
 		txn2, err := types.DecodeTransaction(v)
 		if err != nil {
 			return nil, err
 		}
-		var hashFirstByte byte
-		if hash != nil {
-			hashFirstByte = hash[0]
-		} else {
+		if !hashed {
 			hashFirstByte = txn2.Hash()[0]
 		}
 		if len(senders) > 0 {
@@ -655,7 +652,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		valueBuf := bufPool.Get().(*[16 * 4096]byte)
 		defer bufPool.Put(valueBuf)
 
-		parsed, err := parse(tv, valueBuf[:], nil, 0, nil)
+		parsed, err := parse(tv, valueBuf[:], nil, 0, 0, false)
 		if err != nil {
 			return err
 		}
@@ -669,6 +666,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 	from := hexutil.EncodeTs(blockFrom)
 	group := make([][]byte, 0, dumpTxsHashGroup)
 	msgs := make([][]byte, 0, dumpTxsHashGroup)
+	hashes := make([][32]byte, dumpTxsHashGroup)
 	batchHashes := keccak.SumManyLanes() > 1
 	if err := kv.BigChunks(db, kv.HeaderCanonical, from, func(tx kv.Tx, k, v []byte) (bool, error) {
 		blockNum := binary.BigEndian.Uint64(k)
@@ -739,11 +737,11 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		collections := sync.NewCond(&collectorLock)
 		failed := false
 		next := 0
-		dispatch := func(tv []byte, hash *[32]byte) {
+		dispatch := func(tv []byte, hashFirstByte byte, hashed bool) {
 			tx := next
 			next++
 			parsers.Go(func() error {
-				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx, hash)
+				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx, hashFirstByte, hashed)
 				collectorLock.Lock()
 				defer collectorLock.Unlock()
 				for collected < tx-1 {
@@ -773,10 +771,10 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			if len(group) == 0 {
 				return
 			}
-			hashes := make([][32]byte, len(msgs))
-			keccak.SumMany256(msgs, hashes)
+			out := hashes[:len(msgs)]
+			keccak.SumMany256(msgs, out)
 			for i, tv := range group {
-				dispatch(tv, &hashes[i])
+				dispatch(tv, out[i][0], true)
 			}
 			clear(group)
 			clear(msgs)
@@ -796,7 +794,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				}
 			}
 			flush()
-			dispatch(tv, nil)
+			dispatch(tv, 0, false)
 			return nil
 		})
 		flush()

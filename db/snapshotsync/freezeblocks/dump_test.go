@@ -32,6 +32,7 @@ import (
 	"testing"
 	"weak"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -505,6 +506,8 @@ func TestDumpTxsStopsCollectionAtMalformedTransaction(t *testing.T) {
 	require.NoError(t, err)
 	_, err = types.TransactionHashFromEncoding(badRecipient)
 	require.NoError(t, err, "the malformed recipient must pass the hash framing check")
+	_, batched := types.BuiltinTransactionBinary(badRecipient)
+	require.True(t, batched, "the malformed recipient must enter the batch path")
 	_, err = types.DecodeTransaction(badRecipient)
 	require.Error(t, err)
 	for _, tc := range []struct {
@@ -878,4 +881,52 @@ func TestDumpTxsReleasesRowsOfFlushedGroups(t *testing.T) {
 	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
 	require.NoError(t, err)
 	require.False(t, reachableAtRow5, "the last row of a flushed group is still reachable after a shorter group was dispatched")
+}
+
+func TestDumpTxsGroupsSmallRowsOnlyWithFourLaneKernel(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	records := signedDumpRecords(t, 3)
+	var collected atomic.Int64
+	collectedAtRow := int64(-1)
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+		if row == 2 {
+			collectedAtRow = collected.Load()
+		}
+		return nil
+	}}
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if v != nil {
+			collected.Add(1)
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	if keccak.SumManyLanes() > 1 {
+		require.Zero(t, collectedAtRow, "small rows are grouped with a four-lane kernel")
+	} else {
+		require.Positive(t, collectedAtRow, "rows are dispatched at once without a four-lane kernel")
+	}
+	require.EqualValues(t, len(records), collected.Load())
+}
+
+func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
+	records := append(signedDumpRecords(t, 259), []byte{types.DynamicFeeTxType, 0xc0})
+	errCursor := errors.New("cursor failed")
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+		if row == 260 {
+			return errCursor
+		}
+		return nil
+	}}
+	var got int
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if v != nil {
+			got++
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errCursor)
+	require.ErrorContains(t, err, "block: 1")
+	require.Equal(t, 259, got)
 }
