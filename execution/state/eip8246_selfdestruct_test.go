@@ -18,7 +18,7 @@ import (
 
 // EIP-8246 removes the SELFDESTRUCT balance burn, leaving a destroyed account
 // alive as a balance-only account. These tests cover that behavior inside
-// IntraBlockState: reconstructing a preserved account on the versioned-read
+// TransactionState: reconstructing a preserved account on the versioned-read
 // path, resetting the in-memory object at end-of-tx so the block assembler's
 // shared IBS carries the preserved balance into a later tx, and keeping the
 // re-created incarnation aligned across execution modes.
@@ -348,7 +348,7 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			publish := func(run func(ibs *IntraBlockState)) ([]string, types.AccountChanges) {
+			publish := func(run func(ibs *TransactionState)) ([]string, types.AccountChanges) {
 				var reader StateReader = &emptyReader{}
 				vm := NewVersionMap(nil)
 				if tc.removedEarlier {
@@ -389,10 +389,10 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 				slices.Sort(out)
 				return out, changes
 			}
-			plain, _ := publish(func(ibs *IntraBlockState) {
+			plain, _ := publish(func(ibs *TransactionState) {
 				require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(tc.kept), tracing.BalanceChangeUnspecified))
 			})
-			createDestruct, changes := publish(func(ibs *IntraBlockState) {
+			createDestruct, changes := publish(func(ibs *TransactionState) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetNonce(addr, 1, tracing.NonceChangeUnspecified))
 				require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))

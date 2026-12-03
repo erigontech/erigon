@@ -471,10 +471,10 @@ func opBalance(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 	address := scope.peekAddress(evm)
 	slot := scope.Stack.peek()
 	// BAL: BALANCE is a real state access per EIP-7928 — mark as non-revertable.
-	evm.IntraBlockState().MarkAddressAccess(address, false)
-	balance, err := evm.IntraBlockState().GetBalance(address)
+	evm.TransactionState().MarkAddressAccess(address, false)
+	balance, err := evm.TransactionState().GetBalance(address)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	slot.Set(&balance)
 	return pc, nil, nil
@@ -626,10 +626,10 @@ func opExtCodeSize(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	addr := scope.peekAddress(evm)
 	slot := scope.Stack.peek()
 	// BAL: EXTCODESIZE is a real state access per EIP-7928.
-	evm.IntraBlockState().MarkAddressAccess(addr, false)
-	codeSize, err := evm.IntraBlockState().GetCodeSize(addr)
+	evm.TransactionState().MarkAddressAccess(addr, false)
+	codeSize, err := evm.TransactionState().GetCodeSize(addr)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	slot.SetUint64(uint64(codeSize))
 	return pc, nil, nil
@@ -656,22 +656,22 @@ func opExtCodeCopy(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	stack.drop() // consume addr
 	memOffset, codeOffset, length := stack.pop3()
 	// BAL: EXTCODECOPY is a real state access per EIP-7928.
-	evm.IntraBlockState().MarkAddressAccess(addr, false)
+	evm.TransactionState().MarkAddressAccess(addr, false)
 	len64 := length.Uint64()
 
 	codeOffset64, overflow := codeOffset.Uint64WithOverflow()
 	if overflow {
 		codeOffset64 = math.MaxUint64
 	}
-	if err := evm.IntraBlockState().ReadCodeSegmentTo(addr, codeOffset64, scope.Memory.GetPtr(memOffset.Uint64(), len64)); err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+	if err := evm.TransactionState().ReadCodeSegmentTo(addr, codeOffset64, scope.Memory.GetPtr(memOffset.Uint64(), len64)); err != nil {
+		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	return pc, nil, nil
 }
 
 // opExtCodeHash returns the code hash of a specified account.
 // There are several cases when the function is called, while we can relay everything
-// to `IntraBlockState.GetCodeHash` to ensure the correctness.
+// to `TransactionState.GetCodeHash` to ensure the correctness.
 //
 //	(1) Caller tries to get the code hash of a normal contract account, state
 //
@@ -713,9 +713,9 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	// BAL: EXTCODEHASH is a real state access per EIP-7928 — mark as
 	// non-revertable.  Also ensures non-existent accounts appear in the BAL
 	// when Empty() returns true and GetCodeHash is never called.
-	evm.IntraBlockState().MarkAddressAccess(address, false)
+	evm.TransactionState().MarkAddressAccess(address, false)
 
-	empty, err := evm.IntraBlockState().Empty(address)
+	empty, err := evm.TransactionState().Empty(address)
 	if err != nil {
 		return pc, nil, err
 	}
@@ -723,9 +723,9 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		slot.Clear()
 	} else {
 		var codeHash accounts.CodeHash
-		codeHash, err = evm.IntraBlockState().GetCodeHash(address)
+		codeHash, err = evm.TransactionState().GetCodeHash(address)
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		codeHashValue := codeHash.Value()
 		slot.SetBytes(codeHashValue[:])
@@ -756,7 +756,7 @@ func opBlockhash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error
 	if arg64 >= lower && arg64 < upper {
 		hash, err := evm.Context.GetHash(arg64)
 		if err != nil {
-			evm.IntraBlockState().RecordStateReadError(err)
+			evm.TransactionState().RecordStateReadError(err)
 			arg.Clear()
 			return pc, nil, err
 		}
@@ -859,7 +859,7 @@ func opMstore8(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 func opSload(pc uint64, evm *EVM, scope *CallContext) (_ uint64, _ []byte, err error) {
 	loc := scope.Stack.peek()
 	if !scope.slots.on {
-		*loc, err = evm.IntraBlockState().GetState(scope.Contract.Address(), scope.peekStorageKey(evm))
+		*loc, err = evm.TransactionState().GetState(scope.Contract.Address(), scope.peekStorageKey(evm))
 		return pc, nil, err
 	}
 	i := scope.slots.memo
@@ -870,7 +870,7 @@ func opSload(pc uint64, evm *EVM, scope *CallContext) (_ uint64, _ []byte, err e
 		*loc = scope.slots.val[i]
 		return pc, nil, nil
 	}
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	word, key := *loc, scope.peekStorageKey(evm)
 	if *loc, err = ibs.GetState(scope.Contract.Address(), key); err == nil {
 		stamp, _ := ibs.ReadStamp()
@@ -891,7 +891,7 @@ func opSstore(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	key := scope.peekStorageKey(evm)
 	scope.Stack.drop()
 	val := scope.Stack.popCopy()
-	return pc, nil, evm.IntraBlockState().SetState(scope.Contract.Address(), key, val)
+	return pc, nil, evm.TransactionState().SetState(scope.Contract.Address(), key, val)
 }
 
 func stSstore(_ uint64, scope *CallContext) string {
@@ -1117,7 +1117,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	default:
 		nonce, err := evm.intraBlockState.GetNonce(scope.Contract.Address())
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		address = accounts.InternAddress(types.CreateAddress(scope.Contract.Address().Value(), nonce))
 	}
@@ -1453,7 +1453,7 @@ func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	}
 	scope.Stack.peek().SetOne()
 	if scope.writeAdoption {
-		return pc, nil, evm.IntraBlockState().AdoptCode(scope.Address(), scope.adoption)
+		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
 	}
 	return pc, nil, nil
 }
@@ -1465,7 +1465,7 @@ func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	beneficiaryAddr := scope.peekAddress(evm)
 	scope.Stack.drop()
 	self := scope.Contract.Address()
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	balance, err := ibs.GetBalance(self)
 	if err != nil {
 		return pc, nil, err
@@ -1491,7 +1491,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	beneficiaryAddr := scope.peekAddress(evm)
 	scope.Stack.drop()
 	self := scope.Contract.Address()
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	balance, err := ibs.GetBalance(self)
 	if err != nil {
 		return pc, nil, err
@@ -1637,7 +1637,7 @@ func makeLog(size int) executionFunc {
 		if evm.readOnly {
 			return pc, nil, ErrWriteProtection
 		}
-		stack, ibs := &scope.Stack, evm.IntraBlockState()
+		stack, ibs := &scope.Stack, evm.TransactionState()
 		mStart, mSize := stack.pop2Uint64()
 		if evm.config.NoReceipts && (evm.config.Tracer == nil || evm.config.Tracer.OnLog == nil) {
 			for range size {

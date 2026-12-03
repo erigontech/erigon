@@ -71,7 +71,7 @@ type PrecompiledContract interface {
 // RunState receives Run's output and remaining gas. This step also runs on cache
 // hits; its result must not be cached because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -285,7 +285,7 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 // then performs its optional state-dependent step. That step requires a non-nil ibs.
 // It returns the output, remaining gas, and any error. Paid charges are deducted
 // even on error; the caller burns any remaining execution gas on exceptional halt.
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.IntraBlockState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -352,7 +352,7 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
@@ -365,7 +365,7 @@ func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte,
 	recordCodeAccess(ibs, signer, tracer)
 	code, err := ibs.GetCode(signer)
 	if err != nil {
-		return nil, remaining, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	if _, delegated := types.ParseDelegation(code); len(code) != 0 && !delegated {
 		return nil, remaining, nil
@@ -373,7 +373,7 @@ func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte,
 	return output, remaining, nil
 }
 
-func codeAccessGas(ibs *state.IntraBlockState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+func codeAccessGas(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
 	if tracer != nil && tracer.OnAccountAccess != nil {
 		tracer.OnAccountAccess(address)
 	}
@@ -384,7 +384,7 @@ func codeAccessGas(ibs *state.IntraBlockState, address accounts.Address, tracer 
 	return gasCost
 }
 
-func recordCodeAccess(ibs *state.IntraBlockState, address accounts.Address, tracer *tracing.Hooks) {
+func recordCodeAccess(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
 	// A frame revert restores the address's previous warmth. The paid read
 	// remains in the block access list.
 	ibs.AddAddressToAccessList(address)

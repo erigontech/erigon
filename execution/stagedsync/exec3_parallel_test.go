@@ -110,7 +110,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 func (t *testExecTask) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,

@@ -142,7 +142,7 @@ func TestStateOverridesBalanceDecoding(t *testing.T) {
 	require.Equal(t, maxU256, balance.Hex()[2:])
 }
 
-func newVersionedCallState(reader state.StateReader) *state.IntraBlockState {
+func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	ibs := state.New(reader)
 	ibs.SetNoConflictDetection()
 	ibs.SetTxContext(0, 0)
@@ -352,5 +352,20 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, exists)
 		})
+	}
+}
+
+func TestFinalizeCallTxAggregatesEachLogOnce(t *testing.T) {
+	ibs := newVersionedCallState(state.NewNoopReader())
+	defer ibs.Close()
+	for txIndex := range 3 {
+		ibs.SetTxContext(0, txIndex)
+		ibs.AddLog(&types.Log{Address: common.Address{byte(txIndex + 1)}})
+		require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
+	}
+	logs := ibs.Logs()
+	require.Len(t, logs, 3)
+	for i, l := range logs {
+		require.Equal(t, common.Address{byte(i + 1)}, l.Address, "log %d", i)
 	}
 }

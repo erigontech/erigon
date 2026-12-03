@@ -108,12 +108,6 @@ func InactivityLeaking(b abstract.BeaconState) bool {
 	return FinalityDelay(b) > b.BeaconConfig().MinEpochsToInactivityPenalty
 }
 
-// IsUnslashedParticipatingIndex
-func IsUnslashedParticipatingIndex(validatorSet *solid.ValidatorSet, previousEpochParticipation *solid.ParticipationBitList, epoch, index uint64, flagIdx int) bool {
-	validator := validatorSet.Get(int(index))
-	return validator.Active(epoch) && cltypes.ParticipationFlags(previousEpochParticipation.Get(int(index))).HasFlag(flagIdx) && !validator.Slashed()
-}
-
 // EligibleValidatorsIndicies Implementation of get_eligible_validator_indices as defined in the eth 2.0 specs.
 func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []uint64) {
 	/* This is a parallel implementation of get_eligible_validator_indices*/
@@ -136,11 +130,7 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 			if workerID == numThreads-1 {
 				to = b.ValidatorLength()
 			}
-			for j := from; j < to; j++ {
-				validator, err := b.ValidatorForValidatorIndex(j)
-				if err != nil {
-					panic(err)
-				}
+			for j, validator := range b.ValidatorSet().All(from, to) {
 				if validator.Active(previousEpoch) || (validator.Slashed() && previousEpoch+1 < validator.WithdrawableEpoch()) {
 					eligibleValidatorsShards[workerID] = append(eligibleValidatorsShards[workerID], uint64(j))
 				}
@@ -148,8 +138,6 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 			return nil
 		})
 	}
-	// Every job above returns nil unconditionally (the only fallible op inside
-	// panics instead), so Execute can never return a non-nil error here.
 	_ = wp.Execute()
 	// Merge the results from all threads.
 	total := 0
@@ -238,7 +226,7 @@ func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clpar
 // Implementation of is_eligible_for_activation_queue.
 // Specs at: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/beacon-chain.md#is_eligible_for_activation_queue
 // updated for Electra: https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#modified-is_eligible_for_activation_queue
-func IsValidatorEligibleForActivationQueue(b abstract.BeaconState, validator solid.Validator) bool {
+func IsValidatorEligibleForActivationQueue(b abstract.BeaconState, validator solid.ValidatorView) bool {
 	if b.Version() <= clparams.DenebVersion {
 		return validator.ActivationEligibilityEpoch() == b.BeaconConfig().FarFutureEpoch &&
 			validator.EffectiveBalance() == b.BeaconConfig().MaxEffectiveBalance

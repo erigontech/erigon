@@ -52,7 +52,7 @@ type replayHashEngine struct {
 	contract accounts.Address
 }
 
-func (e replayHashEngine) Initialize(_ *chain.Config, _ rules.ChainHeaderReader, header *types.Header, ibs *state.IntraBlockState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks) error {
+func (e replayHashEngine) Initialize(_ *chain.Config, _ rules.ChainHeaderReader, header *types.Header, ibs *state.TransactionState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks) error {
 	_, err := syscall(e.contract, nil, ibs, header, false)
 	return err
 }
