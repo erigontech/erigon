@@ -391,8 +391,6 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
 						return err
 					}
-					// We only download historical blocks once
-					cfg.hasDownloaded = true
 					stateRoot, err := cfg.state.HashSSZ()
 					if err != nil {
 						return err
@@ -413,9 +411,9 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
 							return fmt.Errorf("failed to write genesis beacon block: %w", err)
 						}
-						if cfg.antiquary != nil {
-							cfg.antiquary.NotifyBackfilled()
-						}
+						cfg.antiquary.NotifyBackfilled()
+						// We only download historical blocks once
+						cfg.hasDownloaded = true
 						cfg.state = nil // Release the state
 						return nil
 					}
@@ -439,9 +437,9 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					}
 
 					if err := SpawnStageHistoryDownload(StageHistoryReconstruction(downloader, cfg.antiquary, cfg.sn, cfg.indiciesDB, cfg.executionClient, cfg.beaconCfg, cfg.caplinConfig, false, startingRoot, startingSlot, cfg.dirs.Tmp, 600*time.Millisecond, cfg.blockCollector, cfg.blockReader, cfg.blobStore, logger, cfg.forkChoice, cfg.blobDownloader), ctx, logger); err != nil {
-						cfg.hasDownloaded = false
 						return err
 					}
+					cfg.hasDownloaded = true
 					cfg.state = nil // Release the state
 					return nil
 				},

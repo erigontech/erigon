@@ -17,6 +17,7 @@
 package stages
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -104,13 +105,17 @@ func TestGenesisStartNotifiesAntiquaryBackfilled(t *testing.T) {
 		dirs:         datadir.New(t.TempDir()),
 		state:        genesisState,
 		forkChoice:   store,
-		indiciesDB:   db,
+		indiciesDB:   &blockWriteErrorDB{RwDB: db, err: errors.New("write failed"), failures: 1},
 		antiquary:    antiq,
 		syncedData:   syncedData,
 		caplinConfig: clparams.CaplinConfig{ArchiveStates: true, ArchiveBlocks: true},
 	}
 
 	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
+	require.Error(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.Equal(t, DownloadHistoricalBlocks, MetaCatchingUp(Args{hasDownloaded: cfg.hasDownloaded}))
+	require.False(t, antiq.Backfilled())
+
 	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
 	require.True(t, antiq.Backfilled(), "a genesis start must mark the antiquary backfilled, otherwise its state worker never runs")
 }
