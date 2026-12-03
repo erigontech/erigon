@@ -1,14 +1,11 @@
 package execmodule_test
 
 import (
-	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/builder"
-	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/types"
@@ -45,17 +42,7 @@ func TestDroppedRoundLeavesTheBlockCommitmentIntact(t *testing.T) {
 
 // independentNode is a second node with the same genesis as the harness.
 func (h *roundHarness) independentNode() *execmoduletester.ExecModuleTester {
-	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
-	cfg := *chain.AllProtocolChanges //nolint:govet // the tester wants a value, and this copy is never shared
-	cfg.AmsterdamTime = nil
-	genesis := &types.Genesis{
-		Config: &cfg,
-		Alloc: types.GenesisAlloc{
-			crypto.PubkeyToAddress(h.keys[0].PublicKey): {Balance: funds},
-			crypto.PubkeyToAddress(h.keys[1].PublicKey): {Balance: funds},
-		},
-	}
-	return execmoduletester.New(h.t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(h.keys[0]))
+	return execmoduletester.New(h.t, execmoduletester.WithGenesisSpec(h.genesis()), execmoduletester.WithKey(h.keys[0]))
 }
 
 // sealAndCheckElsewhere seals the block, adopts it, and has the independent node execute it from scratch.

@@ -465,6 +465,10 @@ func (e *ExecModule) assemblePreconfirmed(ctx context.Context, params *builder.P
 	sealed.GasUsed = res.GasUsed
 	sealed.ReceiptHash = res.ReceiptHash
 	sealed.Bloom = res.Bloom
+	if sealed.BlockAccessListHash != nil {
+		h := res.BlockAccessList.Hash()
+		sealed.BlockAccessListHash = &h
+	}
 
 	// Receipts the close accumulated + restamped on the sealed SD (zero re-exec).
 	var receipts types.Receipts
@@ -491,7 +495,7 @@ func (e *ExecModule) assemblePreconfirmed(ctx context.Context, params *builder.P
 	}
 	e.logger.Debug("[execmodule] preconfirm assemble: sealed preconfirmed flashblock",
 		"number", number, "hash", sealed.Hash(), "root", sealed.Root, "gasUsed", sealed.GasUsed, "txs", len(body.Transactions))
-	return &types.BlockWithReceipts{Block: block, Receipts: receipts}, true, nil
+	return &types.BlockWithReceipts{Block: block, Receipts: receipts, BlockAccessList: res.BlockAccessList}, true, nil
 }
 
 // ReconcileAttrs brings the open block into line with attributes that arrived AFTER it opened, while there
@@ -776,6 +780,9 @@ func (e *ExecModule) EffectiveGas(askedGas, gasRoom, gasLimit uint64) uint64 {
 // params (Withdrawals are checked authoritatively by assemblePreconfirmed's WithdrawalsHash comparison).
 func builtAttrsMatchParams(built FlashblockInputs, params *builder.Parameters) bool {
 	if built.Timestamp != params.Timestamp || built.PrevRandao != params.PrevRandao || built.FeeRecipient != params.SuggestedFeeRecipient {
+		return false
+	}
+	if (built.SlotNumber == nil) != (params.SlotNumber == nil) || (built.SlotNumber != nil && *built.SlotNumber != *params.SlotNumber) {
 		return false
 	}
 	var pbbr common.Hash

@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -29,28 +30,41 @@ type burnChain struct {
 	burner     common.Address
 	recipient  common.Address
 	beaconRoot common.Hash
+	amsterdam  bool
 }
 
 func newBurnChain(t *testing.T) *burnChain {
+	return newBurnChainOn(t, false)
+}
+
+func newBurnChainOn(t *testing.T, amsterdam bool) *burnChain {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	recipientKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	c := &burnChain{t: t, key: key, burner: common.HexToAddress("0x00000000000000000000000000000000000b0817"),
-		recipient: crypto.PubkeyToAddress(recipientKey.PublicKey)}
-	cfg := *chain.AllProtocolChanges //nolint:govet // the tester wants a value, and this copy is never shared
-	cfg.AmsterdamTime = nil
-	genesis := &types.Genesis{
-		Config:   &cfg,
-		GasLimit: 300_000_000,
-		Alloc: types.GenesisAlloc{
-			crypto.PubkeyToAddress(key.PublicKey): {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
-			c.burner:                              {Balance: new(big.Int), Code: burnerCode},
-		},
-	}
-	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key),
+		recipient: crypto.PubkeyToAddress(recipientKey.PublicKey), amsterdam: amsterdam}
+	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(c.genesis()), execmoduletester.WithKey(key),
 		execmoduletester.WithTxnIDsFollowParent())
 	return c
+}
+
+func (c *burnChain) genesis() *types.Genesis {
+	cfg := *chain.AllProtocolChanges //nolint:govet // the tester wants a value, and this copy is never shared
+	alloc := types.GenesisAlloc{
+		crypto.PubkeyToAddress(c.key.PublicKey): {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
+		c.burner:                                {Balance: new(big.Int), Code: burnerCode},
+	}
+	if c.amsterdam {
+		for addr, acct := range chainspec.DeveloperGenesisBlock().Alloc {
+			if len(acct.Code) > 0 {
+				alloc[addr] = acct
+			}
+		}
+	} else {
+		cfg.AmsterdamTime = nil
+	}
+	return &types.Genesis{Config: &cfg, GasLimit: 300_000_000, Alloc: alloc}
 }
 
 func (c *burnChain) attrs(parent *types.Header) (*builder.Parameters, execmodule.FlashblockInputs) {
@@ -60,7 +74,7 @@ func (c *burnChain) attrs(parent *types.Header) (*builder.Parameters, execmodule
 		Withdrawals:           []*types.Withdrawal{},
 		ParentBeaconBlockRoot: &c.beaconRoot,
 	}
-	return params, execmodule.FlashblockInputs{
+	in := execmodule.FlashblockInputs{
 		Parent:                parent.Hash(),
 		Number:                parent.Number.Uint64() + 1,
 		GasLimit:              parent.GasLimit,
@@ -69,6 +83,11 @@ func (c *burnChain) attrs(parent *types.Header) (*builder.Parameters, execmodule
 		ParentBeaconBlockRoot: c.beaconRoot,
 		Withdrawals:           params.Withdrawals,
 	}
+	if c.amsterdam {
+		slot := params.Timestamp
+		params.SlotNumber, in.SlotNumber = &slot, &slot
+	}
+	return params, in
 }
 
 func (c *burnChain) burn(nonce uint64) []byte {
@@ -178,4 +197,32 @@ func TestABlockAfterARoundThatLostItsCommitSpansItsBody(t *testing.T) {
 		require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
 		c.requireSpans(sealed, c.sealAndValidate(paramsB))
 	}
+}
+
+// On Amsterdam, a block sealed after a round cut short carries the access list of what it kept, which an independent
+// node re-executing it computes too.
+func TestAnAmsterdamBlockSealedAfterAStoppedRoundCarriesTheAccessListOfWhatItKept(t *testing.T) {
+	c := newBurnChainOn(t, true)
+	ctx := t.Context()
+	params, in := c.attrs(c.m.Genesis.HeaderNoCopy())
+	perBurn := c.perBurn(ctx, in)
+
+	const burns = 24
+	round := make([][]byte, 0, burns)
+	for i := uint64(1); i <= burns; i++ {
+		round = append(round, c.burn(i))
+	}
+	deadlined, cancel := context.WithDeadline(ctx, time.Now().Add(perBurn*2))
+	defer cancel()
+	_, err := c.round(deadlined, in, round)
+	var stopped execmodule.ExecutionStopped
+	require.ErrorAs(t, err, &stopped)
+	require.Positive(t, stopped.Applied)
+	require.Less(t, stopped.Applied, burns)
+
+	sealed := c.sealAndValidate(params)
+	require.Len(t, sealed.Transactions(), 1+stopped.Applied)
+	other := execmoduletester.New(t, execmoduletester.WithGenesisSpec(c.genesis()), execmoduletester.WithKey(c.key))
+	require.NoError(t, insertValidateAndUfc1By1(ctx, other.ExecModule, []*types.Block{sealed}),
+		"an independent node re-executing the block must accept its access list")
 }

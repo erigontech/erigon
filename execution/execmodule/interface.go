@@ -108,6 +108,8 @@ type ValidationResult struct {
 	GasUsed     uint64
 	ReceiptHash common.Hash
 	Bloom       types.Bloom
+	// BlockAccessList is the block's access list the close built over the whole body; nil before Amsterdam.
+	BlockAccessList types.BlockAccessList
 }
 
 // BlockStateView reads a block: blockTx holds the block and its executed state, parentState the latest state of its parent.

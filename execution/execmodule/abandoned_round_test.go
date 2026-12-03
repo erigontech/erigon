@@ -17,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -28,6 +29,8 @@ type roundHarness struct {
 	ctx  context.Context
 	m    *execmoduletester.ExecModuleTester
 	keys [2]*ecdsa.PrivateKey
+	// amsterdam keeps the Amsterdam fork on, with its system contracts and a slot number in each block's attributes.
+	amsterdam bool
 }
 
 func newRoundHarness(t *testing.T) *roundHarness {
@@ -48,19 +51,42 @@ func newRoundHarnessWithKeys(t *testing.T, keys [2]*ecdsa.PrivateKey) *roundHarn
 
 func newRoundHarnessWithOptions(t *testing.T, keys [2]*ecdsa.PrivateKey, opts ...execmoduletester.Option) *roundHarness {
 	h := &roundHarness{t: t, ctx: t.Context(), keys: keys}
-	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
-	cfg := *chain.AllProtocolChanges //nolint:govet // the tester wants a value, and this copy is never shared
-	cfg.AmsterdamTime = nil
-	genesis := &types.Genesis{
-		Config: &cfg,
-		Alloc: types.GenesisAlloc{
-			crypto.PubkeyToAddress(h.keys[0].PublicKey): {Balance: funds},
-			crypto.PubkeyToAddress(h.keys[1].PublicKey): {Balance: funds},
-		},
-	}
-	h.m = execmoduletester.New(t, append([]execmoduletester.Option{execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(h.keys[0]),
+	h.m = execmoduletester.New(t, append([]execmoduletester.Option{execmoduletester.WithGenesisSpec(h.genesis()), execmoduletester.WithKey(h.keys[0]),
 		execmoduletester.WithTxnIDsFollowParent()}, opts...)...)
 	return h
+}
+
+func newAmsterdamRoundHarness(t *testing.T) *roundHarness {
+	var keys [2]*ecdsa.PrivateKey
+	for i := range keys {
+		k, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		keys[i] = k
+	}
+	h := &roundHarness{t: t, ctx: t.Context(), keys: keys, amsterdam: true}
+	h.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(h.genesis()), execmoduletester.WithKey(h.keys[0]),
+		execmoduletester.WithTxnIDsFollowParent())
+	return h
+}
+
+// genesis funds both senders; an Amsterdam harness also carries the system contracts its blocks call.
+func (h *roundHarness) genesis() *types.Genesis {
+	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+	cfg := *chain.AllProtocolChanges //nolint:govet // the tester wants a value, and this copy is never shared
+	alloc := types.GenesisAlloc{
+		crypto.PubkeyToAddress(h.keys[0].PublicKey): {Balance: funds},
+		crypto.PubkeyToAddress(h.keys[1].PublicKey): {Balance: funds},
+	}
+	if h.amsterdam {
+		for addr, acct := range chainspec.DeveloperGenesisBlock().Alloc {
+			if len(acct.Code) > 0 {
+				alloc[addr] = acct
+			}
+		}
+	} else {
+		cfg.AmsterdamTime = nil
+	}
+	return &types.Genesis{Config: &cfg, Alloc: alloc}
 }
 
 func (h *roundHarness) attrs(parent *types.Header) (*builder.Parameters, execmodule.FlashblockInputs) {
@@ -71,7 +97,7 @@ func (h *roundHarness) attrs(parent *types.Header) (*builder.Parameters, execmod
 		Withdrawals:           []*types.Withdrawal{},
 		ParentBeaconBlockRoot: &beaconRoot,
 	}
-	return params, execmodule.FlashblockInputs{
+	in := execmodule.FlashblockInputs{
 		Parent:                parent.Hash(),
 		Number:                parent.Number.Uint64() + 1,
 		GasLimit:              parent.GasLimit,
@@ -80,6 +106,11 @@ func (h *roundHarness) attrs(parent *types.Header) (*builder.Parameters, execmod
 		ParentBeaconBlockRoot: beaconRoot,
 		Withdrawals:           params.Withdrawals,
 	}
+	if h.amsterdam {
+		slot := params.Timestamp
+		params.SlotNumber, in.SlotNumber = &slot, &slot
+	}
+	return params, in
 }
 
 func (h *roundHarness) round(ctx context.Context, in execmodule.FlashblockInputs, key int, nonce uint64) error {

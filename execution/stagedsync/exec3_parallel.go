@@ -844,10 +844,19 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					var balErr error
 					balDone := make(chan struct{})
 					h, txIO, blockBAL := lastHeader, applyResult.TxIO, applyResult.BAL
-					go func() {
-						defer close(balDone)
-						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
-					}()
+					switch {
+					case pe.isForkValidation && pe.doms != nil && applyResult.isPartial:
+						pe.doms.AppendFlashblockAccess(flashblockAccess{io: txIO, txs: len(applyResult.Receipts)})
+						close(balDone)
+					case pe.isForkValidation && pe.doms != nil && isInProgressHeader(h):
+						computedBAL, balErr = flashblockAccessList(pe.doms, applyResult.BlockNum, h, txIO, isAmsterdam, pe.cfg.dirs.DataDir, pe.logger)
+						close(balDone)
+					default:
+						go func() {
+							defer close(balDone)
+							computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
+						}()
+					}
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
 					// keep accumulator access single-threaded. StartChange must precede
@@ -906,7 +915,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						failInfra(balErr)
 						continue
 					}
-					if (isAmsterdam || pe.cfg.experimentalBAL) && pe.cfg.balSink != nil {
+					if (isAmsterdam || pe.cfg.experimentalBAL) && pe.cfg.balSink != nil && computedBAL != nil {
 						pe.cfg.balSink(applyResult.BlockNum, computedBAL)
 					}
 
@@ -3986,6 +3995,40 @@ func isCancellation(err error) bool {
 }
 
 // isInProgressHeader reports a flashblock header still being assembled: its receipt root is all-zero, which no real header carries.
+// flashblockAccess is one round's record for the block access list: its IO, and how many transactions it added to the body.
+type flashblockAccess struct {
+	io  *state.VersionedIO
+	txs int
+}
+
+// flashblockAccessList builds a round-built block's access list at its close, from the rounds' records and the
+// block end's IO; the header it closes under is in progress, so the list is the block's output, not checked against it.
+func flashblockAccessList(doms *execctx.SharedDomains, blockNum uint64, h *types.Header, closeIO *state.VersionedIO,
+	isAmsterdam bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
+	b := state.NewBlockAccessListBuilder()
+	for _, r := range doms.FlashblockAccess() {
+		round := r.(flashblockAccess)
+		if b.Next() < 0 {
+			b.Add(-1, round.io.ReadSet(-1), round.io.WriteSet(-1))
+		}
+		for end := b.Next() + round.txs; b.Next() < end; {
+			i := b.Next()
+			b.Add(i, round.io.ReadSet(i), round.io.WriteSet(i))
+		}
+	}
+	list := bal.Create(blockNum, b, closeIO, dataDir, logger)
+	if err := list.Validate(); err != nil {
+		return nil, fmt.Errorf("block %d: invalid computed block access list: %w", blockNum, err)
+	}
+	if isAmsterdam {
+		if err := list.ValidateMaxItems(h.GasLimit); err != nil {
+			return nil, fmt.Errorf("%w, block %d: %w", rules.ErrInvalidBlock, blockNum, err)
+		}
+	}
+	doms.SetFlashblockAccessList(list)
+	return list, nil
+}
+
 func isInProgressHeader(h *types.Header) bool {
 	return h != nil && h.ReceiptHash == (common.Hash{})
 }

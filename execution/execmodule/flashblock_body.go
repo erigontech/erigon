@@ -36,6 +36,7 @@ type FlashblockInputs struct {
 	FeeRecipient          common.Address
 	ParentBeaconBlockRoot common.Hash
 	Withdrawals           []*types.Withdrawal
+	SlotNumber            *uint64 // from Amsterdam (EIP-7843)
 
 	// SlotExceeded names transactions the producer includes in this block as FAILED because they could not
 	// execute within the slot. BuildFlashHeader records their body positions in the header's extra-data, which
@@ -50,6 +51,8 @@ type FlashblockOutputs struct {
 	GasUsed     uint64
 	ReceiptHash common.Hash
 	Bloom       types.Bloom
+	// BlockAccessListHash is zero for an in-progress block, whose access list is known only at the close.
+	BlockAccessListHash common.Hash
 }
 
 // BuildFlashHeader constructs a flashblock header from its FIXED inputs, body, and (possibly zero) computed
@@ -86,7 +89,18 @@ func BuildFlashHeader(in FlashblockInputs, txs [][]byte, out FlashblockOutputs) 
 		ParentBeaconBlockRoot: &pbbr,
 		RequestsHash:          &reqHash,
 		Extra:                 slotExceededExtra(in.SlotExceeded, txs),
+		SlotNumber:            in.SlotNumber,
+		BlockAccessListHash:   accessListHash(in, out),
 	}
+}
+
+// accessListHash is the header's block access list hash, which a block carries from Amsterdam, as its slot number.
+func accessListHash(in FlashblockInputs, out FlashblockOutputs) *common.Hash {
+	if in.SlotNumber == nil {
+		return nil
+	}
+	h := out.BlockAccessListHash
+	return &h
 }
 
 // slotExceededExtra is the extra-data naming which of txs the block includes as slot-exceeded, by body
@@ -194,10 +208,11 @@ func (e *ExecModule) AssembleInProgress(ctx context.Context) (*types.Header, boo
 		return nil, false, fmt.Errorf("AssembleInProgress: close status=%v err=%q", res.ValidationStatus, res.ValidationError)
 	}
 	sealed := BuildFlashHeader(built, body, FlashblockOutputs{
-		Root:        res.ComputedRoot,
-		GasUsed:     res.GasUsed,
-		ReceiptHash: res.ReceiptHash,
-		Bloom:       res.Bloom,
+		Root:                res.ComputedRoot,
+		GasUsed:             res.GasUsed,
+		ReceiptHash:         res.ReceiptHash,
+		Bloom:               res.Bloom,
+		BlockAccessListHash: res.BlockAccessList.Hash(),
 	})
 	return sealed, true, nil
 }

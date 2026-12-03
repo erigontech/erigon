@@ -211,6 +211,7 @@ func (e *ExecModule) closePreExecutedLocked(ctx context.Context, blockHash commo
 	result.GasUsed = cum
 	result.ReceiptHash = types.DeriveSha(fbReceipts)
 	result.Bloom = types.CreateBloom(fbReceipts)
+	result.BlockAccessList = doms.FlashblockAccessList()
 	return result, nil
 }
 

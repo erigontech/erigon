@@ -258,6 +258,11 @@ type SharedDomains struct {
 	// forward across rounds, exactly matching the accumulation lifecycle — so the seal derives
 	// ReceiptHash/Bloom/GasUsed over the full body with ZERO re-execution.
 	flashblockReceipts types.Receipts
+	// flashblockAccess holds, in body order, each round's access record for the block access list, which the
+	// close builds over the whole body; its contents belong to the executor.
+	flashblockAccess []any
+	// flashblockAccessList is the block access list the close built.
+	flashblockAccessList types.BlockAccessList
 	// flashblockAccumulating marks this SD as a flashblock PRE-EXECUTE accumulation round (set by
 	// PreExecute). When set, exec SKIPS the per-round block-END (engine.Finalize): the block-end
 	// belongs to the CLOSE, which runs exactly once via ValidateChain (a fresh SD → flag unset →
@@ -549,6 +554,7 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 	// Receipts accumulate in BODY ORDER across rounds and the seal derives gas, receipt count and receipt
 	// root from them, so a staged round's receipts must fold with its state.
 	sd.flashblockReceipts = append(sd.flashblockReceipts, other.flashblockReceipts...)
+	sd.flashblockAccess = append(sd.flashblockAccess, other.flashblockAccess...)
 
 	sd.txNum = otherTxNum
 	sd.currentStep = kv.Step(otherTxNum / sd.stepSize)
@@ -1264,6 +1270,22 @@ func (sd *SharedDomains) AppendFlashblockReceipts(r types.Receipts) {
 	}
 	sd.flashblockReceipts = append(sd.flashblockReceipts, r...)
 }
+
+// AppendFlashblockAccess appends a round's access record.
+func (sd *SharedDomains) AppendFlashblockAccess(a any) {
+	sd.flashblockAccess = append(sd.flashblockAccess, a)
+}
+
+// FlashblockAccess returns the rounds' access records in body order.
+func (sd *SharedDomains) FlashblockAccess() []any { return sd.flashblockAccess }
+
+// SetFlashblockAccessList records the block access list the close built.
+func (sd *SharedDomains) SetFlashblockAccessList(bal types.BlockAccessList) {
+	sd.flashblockAccessList = bal
+}
+
+// FlashblockAccessList returns the block access list the close built, nil before it.
+func (sd *SharedDomains) FlashblockAccessList() types.BlockAccessList { return sd.flashblockAccessList }
 
 // FlashblockReceipts returns the receipts accumulated across the in-progress flashblock's rounds,
 // in body order (the seal input).
