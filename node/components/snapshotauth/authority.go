@@ -36,6 +36,11 @@ const (
 	// Supplying content is not under /snapshot, so that a grant of /snapshot
 	// confers speaking for canonicity without conferring this, and the reverse.
 	CommandActivateSnapshot = "/activate/snapshot"
+
+	// Joining the swarm is its own path for the same reason: being admitted
+	// to the transport and being believed about canonicity are separate
+	// questions, and a private fork grants the first far more widely.
+	CommandSwarmJoin = "/swarm/join"
 )
 
 // MintSelfAuthority mints the credential a node with no operator behind it
