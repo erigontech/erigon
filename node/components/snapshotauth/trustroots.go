@@ -182,9 +182,6 @@ func parseRootIdentity(elem string) (TrustRoot, error) {
 		if err != nil {
 			return TrustRoot{}, fmt.Errorf("not an enr:, did:, or hex pubkey")
 		}
-		if err := validateCompressedPubkey(pub); err != nil {
-			return TrustRoot{}, err
-		}
 		return frozenRoot(pub, elem)
 	}
 }
@@ -348,8 +345,28 @@ func TrustRootPinMatches(stored []byte, spec string, roots []TrustRoot) bool {
 		legacy, err := legacyFingerprint(spec)
 		return err == nil && bytes.Equal(stored, legacy[:])
 	}
-	return string(stored) == TrustRootPin(roots)
+	pin := TrustRootPin(roots)
+	if string(stored) == pin {
+		return true
+	}
+	dev, err := DevRoot()
+	if err != nil {
+		return false
+	}
+	classical := strings.Split(string(stored), ",")
+	for i, id := range classical {
+		if id == classicalDevSCID {
+			classical[i] = dev.SCID
+		}
+	}
+	sort.Strings(classical)
+	return strings.Join(classical, ",") == pin
 }
+
+// classicalDevSCID is the development root as it was before the dev key moved
+// to a post-quantum suite. A datadir pinned to it was pinned to "dev", which
+// names the same root.
+const classicalDevSCID = "DsKKKrejY9onv1zzgtHLN5CB4oPB4mYRemnjqWjJCf3H"
 
 // SeedFloors installs every configured anchor's floor into the ratchet, so a
 // log carried by a peer is held to what the anchor said even on a datadir

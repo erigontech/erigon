@@ -24,15 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A keyring that names no suite stays secp256k1. Changing this default would
-// silently re-key every identity that already exists.
-func TestSeedKeyring_DefaultsToSecp256k1(t *testing.T) {
+// A keyring that names no suite mints what a chain that says nothing mints.
+func TestSeedKeyring_DefaultsToHybrid(t *testing.T) {
 	ring := SeedKeyring{Seed: mldsaSeed(30)}
 	signer, err := ring.At(context.Background(), 0)
 	require.NoError(t, err)
-	assert.Len(t, signer.PublicKey(), Secp256k1.PublicKeySize())
+	assert.Len(t, signer.PublicKey(), Hybrid.PublicKeySize())
 
-	want, err := AuthoritySignerAt(mldsaSeed(30), 0, Secp256k1)
+	want, err := AuthoritySignerAt(mldsaSeed(30), 0, Hybrid)
 	require.NoError(t, err)
 	assert.Equal(t, want.PublicKey(), signer.PublicKey())
 }

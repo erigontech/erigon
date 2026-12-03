@@ -37,8 +37,14 @@ var frozenEpoch = time.Unix(0, 0).UTC()
 // key instead of a log is then visible — the identity is frozen — instead of
 // being hidden behind an identifier that silently cannot rotate.
 func FrozenKey(pub []byte) (*Genesis, error) {
-	if _, err := crypto.DecompressPubkey(pub); err != nil {
-		return nil, fmt.Errorf("frozen identity: not a compressed secp256k1 key: %w", err)
+	suite, err := SuiteForKey(pub)
+	if err != nil {
+		return nil, fmt.Errorf("frozen identity: %w", err)
+	}
+	if suite == Secp256k1 {
+		if _, err := crypto.DecompressPubkey(pub); err != nil {
+			return nil, fmt.Errorf("frozen identity: not a compressed secp256k1 key: %w", err)
+		}
 	}
 	doc := frozenDoc(pub, placeholder)
 	id, err := deriveSCID(doc)

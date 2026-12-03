@@ -180,9 +180,7 @@ func TestVerifyForkTransition_DevRootAuthorisesAnyoneHoldingItsKey(t *testing.T)
 
 	// The dev key is sha256 of a published phrase; anyone can derive it.
 	secret := sha256.Sum256([]byte(snapshotauth.DevSecretPhrase))
-	devPriv, err := crypto.ToECDSA(secret[:])
-	require.NoError(t, err)
-	devLog, devSigner, err := snapshotauth.FrozenRoot(devPriv)
+	devLog, devSigner, err := snapshotauth.FrozenRoot(secret[:])
 	require.NoError(t, err)
 	raw, err := snapshotauth.MintForkTransition(context.Background(), devLog, devSigner,
 		"hoodi-fork", transitionNow.Add(time.Hour))

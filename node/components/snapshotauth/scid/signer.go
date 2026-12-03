@@ -58,15 +58,14 @@ func (l localSigner) Sign(_ context.Context, digest []byte) ([]byte, error) {
 type SeedKeyring struct {
 	Seed []byte
 	// Suite is the algorithm this identity's keys belong to. Nil means
-	// secp256k1, because an identity that predates the choice has to keep
-	// deriving the keys it always did.
+	// Hybrid, the suite snapcfg.DefaultSignaturePolicy mints.
 	Suite *Suite
 }
 
 func (k SeedKeyring) At(_ context.Context, generation uint32) (Signer, error) {
 	suite := k.Suite
 	if suite == nil {
-		suite = Secp256k1
+		suite = Hybrid
 	}
 	signer, err := AuthoritySignerAt(k.Seed, generation, suite)
 	if err != nil {

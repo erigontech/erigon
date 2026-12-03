@@ -103,9 +103,13 @@ func Greet(ctx context.Context, did string, signer scid.Signer, bundle, exporter
 		return nil, fmt.Errorf("swarm hello: %w", err)
 	}
 	digest := signingDigest(bodyBytes, exporter)
-	sig, err := scid.SignDigest(ctx, signer, digest[:])
+	sig, err := signer.Sign(ctx, digest[:])
 	if err != nil {
 		return nil, fmt.Errorf("swarm hello: %w", err)
+	}
+	sig, ok := scid.Secp256k1.SignatureDroppingRecoveryByte(sig)
+	if !ok {
+		return nil, fmt.Errorf("swarm hello: the devp2p key did not produce a secp256k1 signature")
 	}
 	return canonicalEncode([][]byte{bodyBytes, sig})
 }
@@ -144,7 +148,9 @@ func (g Gate) Admit(raw, exporter []byte, at time.Time) (*Member, error) {
 		return nil, fmt.Errorf("swarm gate: %q is not an identity", b.DID)
 	}
 	digest := signingDigest(bodyBytes, exporter)
-	if !scid.VerifyDigest(b.Key, digest[:], sig) {
+	// The devp2p key is secp256k1 by protocol, so it is checked as that and
+	// not against the chain's identity suites.
+	if !scid.Secp256k1.Verify(b.Key, digest[:], sig) {
 		return nil, fmt.Errorf("swarm gate: %s does not hold the key it signed with, or signed for another session", b.DID)
 	}
 

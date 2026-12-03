@@ -18,12 +18,9 @@ package snapshotauth
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/erigontech/erigon/common/crypto"
 
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
@@ -113,13 +110,14 @@ func VerifyForkTransition(raw []byte, chainName string, roots []ResolvedRoot, at
 // Configuring a key as a trust root has always meant exactly this, so an
 // operator who holds the key can issue under it without first minting an
 // identity they would then have to keep.
-func FrozenRoot(key *ecdsa.PrivateKey) ([]map[string]any, scid.Signer, error) {
-	if key == nil {
-		return nil, nil, fmt.Errorf("frozen root: no key")
+func FrozenRoot(seed []byte) ([]map[string]any, scid.Signer, error) {
+	signer, err := scid.SeedKeyring{Seed: seed}.At(context.Background(), 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("frozen root: %w", err)
 	}
-	g, err := scid.FrozenKey(crypto.CompressPubkey(&key.PublicKey))
+	g, err := scid.FrozenKey(signer.PublicKey())
 	if err != nil {
 		return nil, nil, err
 	}
-	return []map[string]any{g.Doc}, scid.LocalSigner(key), nil
+	return []map[string]any{g.Doc}, signer, nil
 }

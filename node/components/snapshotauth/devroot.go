@@ -17,12 +17,10 @@
 package snapshotauth
 
 import (
-	"crypto/ecdsa"
 	"crypto/sha256"
 	"strings"
 	"sync"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
@@ -40,34 +38,35 @@ const DevRootSpec = "dev"
 // needs no per-node wiring, which only works if every node can mint under it.
 const DevSecretPhrase = "DEVCHAINROOT"
 
-var devOnce = sync.OnceValues(func() (*ecdsa.PrivateKey, error) {
+var devOnce = sync.OnceValues(func() (scid.Signer, error) {
 	secret := sha256.Sum256([]byte(DevSecretPhrase))
-	return crypto.ToECDSA(secret[:])
+	_, signer, err := FrozenRoot(secret[:])
+	return signer, err
 })
 
 // DevRoot is the identity a swarm rooted at DevRootSpec trusts. It is frozen,
 // so it is exactly the key below and can never rotate — which is all a test
 // root needs to be.
 func DevRoot() (TrustRoot, error) {
-	key, err := devOnce()
+	signer, err := devOnce()
 	if err != nil {
 		return TrustRoot{}, err
 	}
-	return frozenRoot(crypto.CompressPubkey(&key.PublicKey), DevRootSpec)
+	return frozenRoot(signer.PublicKey(), DevRootSpec)
 }
 
 // DevGrantor issues grants under the development root, so a node configured
 // with it can publish without anyone wiring its identity anywhere.
 func DevGrantor() *Grantor {
-	key, err := devOnce()
+	signer, err := devOnce()
 	if err != nil {
 		return nil
 	}
-	g, err := scid.FrozenKey(crypto.CompressPubkey(&key.PublicKey))
+	g, err := scid.FrozenKey(signer.PublicKey())
 	if err != nil {
 		return nil
 	}
-	return &Grantor{DID: g.DID, Signer: scid.LocalSigner(key), Log: []map[string]any{g.Doc}}
+	return &Grantor{DID: g.DID, Signer: signer, Log: []map[string]any{g.Doc}}
 }
 
 // DevGrantorFor returns the development grantor when spec names the

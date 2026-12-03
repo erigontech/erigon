@@ -23,7 +23,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
@@ -102,9 +101,9 @@ func TestDevRoot_ReachesNoOtherRoot(t *testing.T) {
 // it without this binary — which is the point of a test root.
 func TestDevRoot_KeyIsAHashOfThePublishedPhrase(t *testing.T) {
 	secret := sha256.Sum256([]byte(DevSecretPhrase))
-	key, err := crypto.ToECDSA(secret[:])
+	signer, err := scid.AuthoritySignerAt(secret[:], 0, scid.Hybrid)
 	require.NoError(t, err)
-	expected, err := scid.FrozenKey(crypto.CompressPubkey(&key.PublicKey))
+	expected, err := scid.FrozenKey(signer.PublicKey())
 	require.NoError(t, err)
 
 	root, err := DevRoot()

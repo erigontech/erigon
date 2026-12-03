@@ -24,6 +24,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/debug"
 )
 
@@ -41,11 +42,12 @@ func init() {
 
 var trustRootPubkeyCmd = &cobra.Command{
 	Use:   "trust_root_pubkey",
-	Short: "Print the compressed secp256k1 pubkey (hex) for a trust-root private key",
-	Long: `Reads a hex-encoded secp256k1 private key (same format as
-crypto.LoadECDSA — one hex line, no 0x prefix) and prints its
-33-byte compressed pubkey as 66 hex chars. That form is directly
-accepted by --snapshot.trust-roots, so scripts can pipe:
+	Short: "Print the post-quantum public key (hex) of the frozen trust root a key file seeds",
+	Long: `Reads a hex-encoded 32-byte secret (same format as crypto.LoadECDSA —
+one hex line, no 0x prefix), derives the frozen root identity it seeds in
+the default signature suite, and prints that root's public key as hex.
+That form is directly accepted by --snapshot.trust-roots, so scripts can
+pipe:
 
   ROOT_PUB=$(integration trust_root_pubkey --key "$KEY_FILE" --generate-if-missing)
   erigon ... --snapshot.trust-roots="$ROOT_PUB"
@@ -82,7 +84,11 @@ key generation at that path (0600) instead of failing.`,
 			logger.Error("load key", "path", trustRootPubkeyKeyFile, "err", err)
 			os.Exit(1)
 		}
-		pub := crypto.CompressPubkey(&key.PublicKey)
-		fmt.Println(hex.EncodeToString(pub))
+		_, signer, err := snapshotauth.FrozenRoot(crypto.FromECDSA(key))
+		if err != nil {
+			logger.Error("derive root", "path", trustRootPubkeyKeyFile, "err", err)
+			os.Exit(1)
+		}
+		fmt.Println(hex.EncodeToString(signer.PublicKey()))
 	},
 }

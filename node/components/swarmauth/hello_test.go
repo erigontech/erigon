@@ -18,6 +18,7 @@ package swarmauth
 
 import (
 	"crypto/ecdsa"
+	"crypto/rand"
 	"testing"
 	"time"
 
@@ -37,30 +38,42 @@ func keyPair(t *testing.T) (*ecdsa.PrivateKey, []byte) {
 	return key, crypto.CompressPubkey(&key.PublicKey)
 }
 
+// authority returns two generations of a fresh post-quantum authority chain.
+func authority(t *testing.T) (cur, next scid.Signer) {
+	t.Helper()
+	seed := make([]byte, scid.MinSeedLen)
+	_, err := rand.Read(seed)
+	require.NoError(t, err)
+	ring := scid.SeedKeyring{Seed: seed}
+	cur, err = ring.At(t.Context(), 0)
+	require.NoError(t, err)
+	next, err = ring.At(t.Context(), 1)
+	require.NoError(t, err)
+	return cur, next
+}
+
 // newRoot is the operator's identity: the one a member's grant has to reach.
 func newRoot(t *testing.T) (log []map[string]any, did string, signer scid.Signer) {
 	t.Helper()
-	cur, curPub := keyPair(t)
-	_, nextPub := keyPair(t)
+	cur, next := authority(t)
 	g, err := scid.NewChainGenesis(scid.GenesisParams{
 		Chain:         scid.ChainRef{Name: "fork", GenesisHash: crypto.Keccak256Hash([]byte("fork"))},
-		UpdateKeys:    [][]byte{curPub},
-		NextKeyHashes: [][]byte{scid.KeyHash(nextPub)},
+		UpdateKeys:    [][]byte{cur.PublicKey()},
+		NextKeyHashes: [][]byte{scid.KeyHash(next.PublicKey())},
 		Time:          handshakeAt.Add(-time.Hour),
 	})
 	require.NoError(t, err)
-	return []map[string]any{g.Doc}, g.DID, scid.LocalSigner(cur)
+	return []map[string]any{g.Doc}, g.DID, cur
 }
 
 // newMember is a node identity bound to the devp2p key it signs a hello with.
 func newMember(t *testing.T) (log []map[string]any, did string, node scid.Signer) {
 	t.Helper()
-	_, authPub := keyPair(t)
-	_, nextPub := keyPair(t)
+	cur, next := authority(t)
 	nodeKey, nodePub := keyPair(t)
 	g, err := scid.NewNodeGenesis(scid.NodeParams{
-		UpdateKeys:    [][]byte{authPub},
-		NextKeyHashes: [][]byte{scid.KeyHash(nextPub)},
+		UpdateKeys:    [][]byte{cur.PublicKey()},
+		NextKeyHashes: [][]byte{scid.KeyHash(next.PublicKey())},
 		NodeKeys:      [][]byte{nodePub},
 		Time:          handshakeAt.Add(-time.Hour),
 	})
@@ -104,6 +117,24 @@ func TestAdmit_LetsInAMemberTheRootGranted(t *testing.T) {
 	require.Equal(t, memberDID, member.DID)
 	require.Equal(t, rootDID, member.Root)
 	require.Equal(t, memberDID, member.Voter)
+}
+
+// The hello binds the devp2p key, which is secp256k1 by protocol, so it must
+// still verify on a chain that accepts only post-quantum identities.
+func TestAdmit_UnderAPostQuantumPolicy(t *testing.T) {
+	scid.AcceptOnly(scid.Hybrid)
+	t.Cleanup(func() { scid.AcceptOnly() })
+	rootLog, rootDID, rootSigner := newRoot(t)
+	memberLog, memberDID, memberNode := newMember(t)
+	bundle := grantedBundle(t, rootLog, rootSigner, memberLog, memberDID, snapshotauth.CommandSwarmJoin)
+	exporter := []byte("this-tls-session")
+
+	hello, err := Greet(t.Context(), memberDID, memberNode, bundle, exporter)
+	require.NoError(t, err)
+	gate := Gate{Roots: []string{rootDID}, Command: snapshotauth.CommandSwarmJoin}
+	member, err := gate.Admit(hello, exporter, handshakeAt)
+	require.NoError(t, err)
+	require.Equal(t, memberDID, member.DID)
 }
 
 // The hello is signed over the TLS exporter, so one captured from another

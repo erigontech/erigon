@@ -17,12 +17,17 @@
 package scid
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 )
+
+// ErrSuiteNotAccepted marks a key or envelope whose suite this binary knows
+// and this chain has not adopted.
+var ErrSuiteNotAccepted = errors.New("not a signature suite this chain accepts")
 
 // accepted is the chain's policy, not the binary's: nil means every suite the
 // binary registered. It is read on every verification and written once at
@@ -65,8 +70,7 @@ func (s *Suite) Accepted() bool {
 
 func (s *Suite) acceptedOrError() (*Suite, error) {
 	if !s.Accepted() {
-		return nil, fmt.Errorf("scid: %s is not a signature suite this chain accepts (it accepts %s)",
-			s.name, acceptedNames())
+		return nil, fmt.Errorf("scid: %s is %w (it accepts %s)", s.name, ErrSuiteNotAccepted, acceptedNames())
 	}
 	return s, nil
 }

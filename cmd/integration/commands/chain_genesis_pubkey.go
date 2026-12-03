@@ -41,11 +41,12 @@ func init() {
 
 var chainGenesisPubkeyCmd = &cobra.Command{
 	Use:   "chain_genesis_pubkey",
-	Short: "Print the compressed secp256k1 pubkey (hex) of a chain's genesis key, minting it on first use",
+	Short: "Print the post-quantum public key (hex) of a chain's genesis key, minting it on first use",
 	Long: `A chain whose genesis we did not author cannot name its own archive
 authority, so Erigon embeds a per-chain genesis key that stands in for
 what the genesis would have said. This mints that key on first use and
-prints its 33-byte compressed pubkey as 66 hex chars.
+prints the public key of the frozen identity it seeds, in the chain's
+default signature suite.
 
   integration chain_genesis_pubkey --chain hoodi --dir .keys
 
@@ -66,6 +67,11 @@ Pubkey-only output goes to stdout; logs to stderr.`,
 				"chain", chainGenesisPubkeyChain,
 				"path", snapshotauth.ChainGenesisKeyPath(chainGenesisPubkeyDir, chainGenesisPubkeyChain))
 		}
-		fmt.Println(hex.EncodeToString(crypto.CompressPubkey(&key.PublicKey)))
+		_, signer, err := snapshotauth.FrozenRoot(crypto.FromECDSA(key))
+		if err != nil {
+			logger.Error("chain genesis key", "err", err)
+			return
+		}
+		fmt.Println(hex.EncodeToString(signer.PublicKey()))
 	},
 }

@@ -43,12 +43,12 @@ type SignaturePolicy struct {
 
 // DefaultSignaturePolicy is what a chain that says nothing uses.
 //
-// secp256k1 only, because this is what every existing identity already
-// derives and verifies. A default that admitted more would adopt a suite on
-// every chain's behalf, which is the agreement the policy exists to express.
+// Post-quantum, and nothing classical alone: an identity log never expires,
+// so one minted in a breakable suite stays forgeable for as long as it is
+// pinned. Must name the suite scid.SeedKeyring defaults to.
 var DefaultSignaturePolicy = SignaturePolicy{
-	Mint:   "secp256k1",
-	Accept: []string{"secp256k1"},
+	Mint:   "secp256k1+ml-dsa-44",
+	Accept: []string{"secp256k1+ml-dsa-44"},
 }
 
 // EmbeddedSignaturePolicy holds per-chain overrides. Chains absent from the

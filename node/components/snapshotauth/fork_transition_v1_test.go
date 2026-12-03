@@ -22,7 +22,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
@@ -125,15 +124,12 @@ func TestForkTransition_WorksAgainstAColdRoot(t *testing.T) {
 // key amounts to, so an operator holding the key can still issue under it
 // without first minting an identity they would then have to keep.
 func TestForkTransition_FrozenKeyRootStillIssues(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	rootLog, signer, err := FrozenRoot(key)
+	rootLog, signer, err := FrozenRoot(seedOf(0x42))
 	require.NoError(t, err)
 	raw, err := MintForkTransition(t.Context(), rootLog, signer, "hoodi-fork", mintedAt.Add(time.Hour))
 	require.NoError(t, err)
 
-	root, err := TrustRootForKey(crypto.CompressPubkey(&key.PublicKey))
+	root, err := TrustRootForKey(signer.PublicKey())
 	require.NoError(t, err)
 	resolved, err := ResolveTrustRoots([]TrustRoot{root}, nil)
 	require.NoError(t, err)

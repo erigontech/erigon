@@ -23,13 +23,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Every chain that says nothing keeps the suite it already uses. A default
-// that introduced a new one would change what existing identities verify as.
-func TestSignaturePolicyFor_DefaultsToWhatChainsAlreadyUse(t *testing.T) {
+// Identities are persisted and never expire, so a chain that says nothing
+// mints post-quantum SCIDs and admits nothing classical alone.
+func TestSignaturePolicyFor_DefaultsToPostQuantum(t *testing.T) {
 	p := SignaturePolicyFor("mainnet")
 	assert.Equal(t, DefaultSignaturePolicy, p)
-	assert.Equal(t, "secp256k1", p.Mint)
-	assert.Equal(t, []string{"secp256k1"}, p.Accept)
+	assert.Equal(t, "secp256k1+ml-dsa-44", p.Mint)
+	assert.Equal(t, []string{"secp256k1+ml-dsa-44"}, p.Accept)
 }
 
 // A fork is a chain in the tree, and its parent's policy is the floor: a fork

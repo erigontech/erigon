@@ -108,7 +108,7 @@ func transitionIssuer(ctx context.Context) ([]map[string]any, scid.Signer, error
 		if err != nil {
 			return nil, nil, fmt.Errorf("load trust-root key %s: %w", mintTransitionKeyFile, err)
 		}
-		return snapshotauth.FrozenRoot(key)
+		return snapshotauth.FrozenRoot(crypto.FromECDSA(key))
 	case mintTransitionSeedFile != "":
 		if mintTransitionLogFile == "" {
 			return nil, nil, fmt.Errorf("--root-seed needs --root-log")

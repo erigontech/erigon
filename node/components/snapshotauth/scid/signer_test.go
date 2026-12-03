@@ -91,7 +91,7 @@ func TestSigner_DetachedSignerWithNoRecoveryIDVerifies(t *testing.T) {
 
 func TestSigner_SeedKeyringMatchesTheDerivedChain(t *testing.T) {
 	seed := seed32(0x5a)
-	ring := SeedKeyring{Seed: seed}
+	ring := SeedKeyring{Seed: seed, Suite: Secp256k1}
 
 	for _, gen := range []uint32{0, 1, 7} {
 		s, err := ring.At(t.Context(), gen)
