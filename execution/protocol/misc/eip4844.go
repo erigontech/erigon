@@ -163,13 +163,12 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
-// ValidateBlobs also runs during beacon fork choice, which delegates blob gas accounting to the execution engine.
-func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions *[]types.Transaction) error {
+func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes
 	}
 	actualBlobHashes := make([]common.Hash, 0, min(len(expectedBlobHashes), int(maxBlobsPerBlock)))
-	for _, txn := range *transactions {
+	for _, txn := range transactions {
 		for _, h := range txn.GetBlobHashes() {
 			if h[0] != kzg.BlobCommitmentVersionKZG {
 				return ErrInvalidVersionedHash
@@ -178,7 +177,7 @@ func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBl
 		}
 	}
 	if len(actualBlobHashes) > int(maxBlobsPerBlock) {
-		log.Debug("error max blob gas used", "blobGasUsed", blobGasUsed, "maxBlobsGas", maxBlobsGas, "actualBlobHashes", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
+		log.Debug("Block exceeds blob count limit", "blobs", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
 		return ErrMaxBlobGasUsed
 	}
 	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
@@ -188,7 +187,7 @@ func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBl
 }
 
 func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
-	if err := ValidateBlobs(blobGasUsed, config.GetMaxBlobGasPerBlock(headerTime), config.GetMaxBlobsPerBlock(headerTime), expectedBlobHashes, &transactions); err != nil {
+	if err := ValidateBlobs(config.GetMaxBlobsPerBlock(headerTime), expectedBlobHashes, transactions); err != nil {
 		return err
 	}
 	if want := GetBlobGasUsed(len(expectedBlobHashes)); blobGasUsed != want {
