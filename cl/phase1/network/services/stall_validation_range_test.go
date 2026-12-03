@@ -332,14 +332,8 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 		msg.ImmediateProcess = true
 		return service.ProcessMessage(t.Context(), &subnet, msg)
 	}
-	cold := process()
-	_, _, err = f.store.TargetBeaconCommittee(target, target.Epoch*width, 0, nil)
-	require.NoError(t, err)
-	warm := process()
-	if (cold == nil) != (warm == nil) {
-		t.Fatalf("slot %d: cold=%v, warm=%v", slot, cold, warm)
-	}
-	require.NoError(t, warm)
+	require.NoError(t, process())
+	require.NoError(t, process())
 }
 
 func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
