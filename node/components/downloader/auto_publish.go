@@ -133,7 +133,7 @@ func (p *Provider) BindAutoPublish(ctx context.Context, opts AutoPublishOpts) er
 	publisher := opts.Publisher
 	if publisher == nil {
 		var err error
-		publisher, err = dl.NewRollingV2Publisher(p.dirs.Snap, dl.NewAtomicTorrentFS(p.dirs.Snap), p.Downloader)
+		publisher, err = dl.NewRollingV2Publisher(p.dirs.Snap, p.Downloader.TorrentFS(), p.Downloader)
 		if err != nil {
 			return fmt.Errorf("constructing rolling V2 publisher: %w", err)
 		}

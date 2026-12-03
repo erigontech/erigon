@@ -44,16 +44,13 @@ func TestPublicTrackers_TheDefaultsOnAnOpenSwarm(t *testing.T) {
 // must not rename a torrent — a renamed one would be a different file to
 // every pin, manifest and peer that already names it.
 func TestPublicTrackers_DoNotChangeTheInfoHash(t *testing.T) {
-	withTrackers := NewAtomicTorrentFS(t.TempDir())
-	closed := &AtomicTorrentFS{dir: t.TempDir()}
-
 	body := []byte("a document a private chain would rather not advertise")
 	pieces, err := metainfo.GeneratePieces(bytes.NewReader(body), 1<<14, nil)
 	require.NoError(t, err)
 	info := &metainfo.Info{Name: "doc.bin", Length: int64(len(body)), PieceLength: 1 << 14, Pieces: pieces}
-	open, err := CreateMetaInfo(info, nil, withTrackers.announce)
+	open, err := CreateMetaInfo(info, nil, Trackers)
 	require.NoError(t, err)
-	private, err := CreateMetaInfo(info, nil, closed.announce)
+	private, err := CreateMetaInfo(info, nil, nil)
 	require.NoError(t, err)
 
 	require.NotEmpty(t, open.AnnounceList)

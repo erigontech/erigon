@@ -2486,6 +2486,13 @@ func (d *Downloader) PeerID() []byte {
 
 func (d *Downloader) TorrentClient() *torrent.Client { return d.torrentClient }
 
+// TorrentFS is where this node renders and reads its .torrent sidecars.
+//
+// Callers that publish take this one rather than building their own: it
+// carries the tracker policy this node was configured with, and a second
+// instance would quietly announce to the defaults.
+func (d *Downloader) TorrentFS() *AtomicTorrentFS { return d.torrentFS }
+
 // publicTrackersFor is the tracker list this node stamps on the torrents it
 // renders.
 //
