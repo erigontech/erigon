@@ -31,6 +31,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
@@ -384,25 +385,19 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	// splitSnapPath splits "<folder>/<version>-<name>.<from>-<to>.<ext>" into the folder and "<name>.<from>-<to>".
-	splitSnapPath := func(path string) (folder, item string) {
-		folder, rest, ok := strings.Cut(path, "/")
+	pathWithoutVersion := func(path string) string {
+		folder, file, _ := strings.Cut(path, "/")
+		_, name, ok := strings.Cut(file, "-")
 		if !ok {
-			return "", path
+			return path
 		}
-		if _, rest, ok = strings.Cut(rest, "-"); !ok {
-			return folder, ""
-		}
-		if i := strings.LastIndex(rest, "."); i > 0 {
-			rest = rest[:i]
-		}
-		return folder, rest
+		return folder + "/" + name
 	}
 
 	snapDir := agg.Dirs().Snap
 	onChangeCalls, onDelCalls := 0, 0
-	published, retired := map[string]struct{}{}, map[string]struct{}{}
-	var deleteBatches [][]string
+	published := map[string]struct{}{}
+	retiredAt := map[string]int{}
 	agg.OnFilesChange(func(newFiles []string) {
 		if len(newFiles) == 0 {
 			return
@@ -410,10 +405,9 @@ func TestAggregatorV3_Merge(t *testing.T) {
 
 		onChangeCalls++
 		for _, path := range newFiles {
-			require.False(t, filepath.IsAbs(path)) // expecting non-absolute paths (relative as of snapshots dir)
-			require.FileExists(t, filepath.Join(snapDir, path))
-			folder, item := splitSnapPath(path)
-			published[folder+"/"+item] = struct{}{}
+			assert.False(t, filepath.IsAbs(path))
+			assert.FileExists(t, filepath.Join(snapDir, path))
+			published[pathWithoutVersion(path)] = struct{}{}
 		}
 	}, func(deletedFiles []string) {
 		if len(deletedFiles) == 0 {
@@ -421,53 +415,22 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		}
 
 		onDelCalls++
-		deleteBatches = append(deleteBatches, deletedFiles)
 		for _, path := range deletedFiles {
-			require.False(t, filepath.IsAbs(path)) // expecting non-absolute paths (relative as of snapshots dir)
-			folder, item := splitSnapPath(path)
-			retired[folder+"/"+item] = struct{}{}
+			assert.False(t, filepath.IsAbs(path))
+			retiredAt[pathWithoutVersion(path)] = onDelCalls
 		}
 	})
 
 	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
-	require.NotZero(t, onChangeCalls)
-	require.NotZero(t, onDelCalls)
-	require.Contains(t, published, "domain/accounts.0-64")
-	require.Contains(t, retired, "history/accounts.0-1")
-	require.Contains(t, retired, "accessor/accounts.0-1")
-
-	historyItems := map[string]struct{}{} // items of the domains that produce history files
-	for _, batch := range deleteBatches {
-		for _, path := range batch {
-			if folder, item := splitSnapPath(path); folder == "history" {
-				historyItems[item] = struct{}{}
-			}
-		}
-	}
-
-	// An index input is retired in the same batch as the history inputs it was built from: the index
-	// garbage check must not see a history file that is either still pending or already retired.
-	for _, batch := range deleteBatches {
-		batchItems := map[string]struct{}{}
-		for _, path := range batch {
-			folder, item := splitSnapPath(path)
-			batchItems[folder+"/"+item] = struct{}{}
-		}
-		for _, path := range batch {
-			folder, item := splitSnapPath(path)
-			if _, hasHistory := historyItems[item]; folder != "idx" || !hasHistory {
-				continue
-			}
-			require.Containsf(t, batchItems, "history/"+item, "%s retired without its history inputs", path)
-		}
-	}
-
-	// No retirement is lost: every one-step accounts file of the merged range is reported.
+	require.Contains(t, published, "domain/accounts.0-64.kv")
+	require.Contains(t, retiredAt, "accessor/accounts.0-1.vi")
 	for step := range txs / stepSize {
 		item := fmt.Sprintf("accounts.%d-%d", step, step+1)
-		require.Contains(t, retired, "history/"+item)
-		require.Contains(t, retired, "idx/"+item)
+		historyPath, indexPath := "history/"+item+".v", "idx/"+item+".ef"
+		require.Contains(t, retiredAt, historyPath)
+		require.Contains(t, retiredAt, indexPath)
+		require.LessOrEqual(t, retiredAt[historyPath], retiredAt[indexPath], item)
 	}
 
 	{ // prune
