@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"syscall"
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
 
@@ -70,8 +72,15 @@ func attesterArgs(t *testing.T, keyMode os.FileMode, extra ...string) []string {
 	}, extra...)
 }
 
+// attesterApp runs on copies of the flags: a flag stays set across runs.
 func attesterApp(action cli.ActionFunc) *cli.Command {
-	return &cli.Command{Name: "eez", Commands: []*cli.Command{{Name: "attester", Flags: attesterFlags, Action: action}}}
+	flags := make([]cli.Flag, len(attesterFlags))
+	for i, f := range attesterFlags {
+		c := reflect.New(reflect.TypeOf(f).Elem())
+		c.Elem().Set(reflect.ValueOf(f).Elem())
+		flags[i] = c.Interface().(cli.Flag)
+	}
+	return &cli.Command{Name: "eez", Commands: []*cli.Command{{Name: "attester", Flags: flags, Action: action}}}
 }
 
 func TestAttesterConfig(t *testing.T) {
@@ -102,31 +111,49 @@ func TestAttesterConfig(t *testing.T) {
 	require.NoError(t, got, "the key is checked against the address when the service starts")
 }
 
-// TestAttesterConfigReadsL2Section starts from a genesis whose config already
-// has an l2 section, with a field no attester flag sets.
-func TestAttesterConfigReadsL2Section(t *testing.T) {
+// TestAttesterConfigL2Section starts from a genesis whose config already has
+// an l2 section: no chain flag is needed, and one may not differ from it.
+func TestAttesterConfigL2Section(t *testing.T) {
 	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
+	chainFlags := slices.Index(args, "--eez.l1.chainid")
 	path := args[slices.Index(args, "--chain")+1]
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var genesis map[string]any
 	require.NoError(t, json.Unmarshal(raw, &genesis))
-	genesis["config"].(map[string]any)["l2"] = &config.L2Config{
-		RollupID: 1, L1ChainID: 7331, Registry: common.HexToAddress("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
-		RegistryDeployBlock: 7, BlockInterval: 2, L1BlockTime: 12, BlockGasLimit: 30_000_000,
-	}
+	l2 := networks.Devnet.Genesis.Config.L2
+	genesis["config"].(map[string]any)["l2"] = l2
 	raw, err = json.Marshal(genesis)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, raw, 0o644))
 
-	require.NoError(t, attesterApp(func(_ context.Context, cmd *cli.Command) error {
-		cfg, err := attesterConfig(cmd)
-		if err != nil {
-			return err
-		}
-		require.Equal(t, uint64(7), cfg.Chain.L2.(*config.L2Config).RegistryDeployBlock)
-		return nil
-	}).Run(t.Context(), args))
+	flagless := slices.Delete(slices.Clone(args), chainFlags, slices.Index(args, "--proofsystem"))
+	for name, tc := range map[string]struct {
+		args []string
+		err  string
+	}{
+		"no chain flags":  {args: flagless},
+		"the same values": {args: args},
+		"another rollup":  {args: append(slices.Clone(flagless), "--eez.rollupid", "2"), err: "--eez.rollupid differ"},
+		"another registry": {
+			args: append(slices.Clone(flagless), "--eez.registry", "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"),
+			err:  "--eez.registry differ",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var cfg *attester.Config
+			err := attesterApp(func(_ context.Context, cmd *cli.Command) (err error) {
+				cfg, err = attesterConfig(cmd)
+				return err
+			}).Run(t.Context(), tc.args)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, l2, cfg.Chain.L2)
+		})
+	}
 }
 
 // TestAttesterServes runs the command: it serves ProveStream, refuses a key

@@ -110,7 +110,16 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 		return nil, err
 	}
 	config.Register()
-	if err := l2.ApplyGenesis(genesis.Config, genesis.GasLimit); err != nil {
+	if err := genesis.Config.ResolveL2(); err != nil {
+		return nil, fmt.Errorf("--chain: %w", err)
+	}
+	if genesis.Config.L2 != nil {
+		// Unlike erigon init, the attester does not rewrite the chain's own section.
+		err = l2.Check(genesis.Config)
+	} else {
+		err = l2.ApplyGenesis(genesis.Config, genesis.GasLimit)
+	}
+	if err != nil {
 		return nil, err
 	}
 	section, ok := genesis.Config.L2.(*config.L2Config)
