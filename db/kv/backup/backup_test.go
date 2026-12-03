@@ -315,6 +315,31 @@ func TestCompactDatadirPageSizeNeedsChaindata(t *testing.T) {
 	require.ErrorContains(t, CompactDatadir(t.Context(), dirs, 16*datasize.KB, log.New()), dirs.Chaindata)
 }
 
+// A smaller page size lowers the largest map size mdbx accepts: 2^31 pages.
+func TestCompactInPlaceSmallerPageSizeCapsMapSize(t *testing.T) {
+	const target = 4 * datasize.KB
+	dbDir := t.TempDir()
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dbDir).PageSize(4 * target).MapSize(9 * datasize.TB).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{testTable: {}} }).MustOpen()
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(testTable, u64Key(1), testVal)
+	}))
+	db.Close()
+
+	require.NoError(t, CompactInPlace(t.Context(), dbDir, dbcfg.ChainDB, target, log.New()))
+	require.Equal(t, target, filePageSize(t, dbDir))
+
+	db = openTestDB(dbDir)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		v, err := tx.GetOne(testTable, u64Key(1))
+		require.NoError(t, err)
+		require.Equal(t, testVal, v)
+		return nil
+	}))
+}
+
 // TestAutoCompactDatadir: only a db over bloatRatio is rewritten.
 func TestAutoCompactDatadir(t *testing.T) {
 	withAutoCompactMinFree(t, 0)
