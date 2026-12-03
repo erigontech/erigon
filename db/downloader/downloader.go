@@ -1941,6 +1941,9 @@ func (d *Downloader) afterAddForDownload(t *torrent.Torrent) {
 	d.afterAdd(t)
 	// add webseed first - otherwise opts will be ignored
 	t.AddWebSeeds(d.cfg.WebSeedUrls, d.addWebSeedOpts...)
+	if d.peerManager != nil {
+		d.peerManager.addReachablePeers(t)
+	}
 	t.AllowDataDownload()
 }
 
