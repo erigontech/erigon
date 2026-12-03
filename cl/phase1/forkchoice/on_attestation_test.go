@@ -475,6 +475,23 @@ func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	}
 }
 
+func TestTargetBeaconCommitteeRejectsOverHorizonAcrossCacheWarmup(t *testing.T) {
+	fixture := newTargetShufflingFixture(t)
+	graph := fixture.forkGraph(false)
+	graph.states[fixture.targetRoot] = fixture.targetState
+	store := newAttestationTestStore(t, fixture.cfg, fixture.headState, fixture.headRoot, fixture.attestationSlot, graph)
+	target := solid.Checkpoint{Epoch: fixture.targetEpoch + 5, Root: fixture.targetRoot}
+
+	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
+	require.ErrorContains(t, err, "target checkpoint block is too old")
+
+	_, err = store.getCheckpointState(target)
+	require.NoError(t, err)
+
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
+	require.ErrorContains(t, err, "target checkpoint block is too old")
+}
+
 func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	baseState := decodeAttestationAnchorState(t, cfg)
