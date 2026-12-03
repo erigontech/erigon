@@ -181,6 +181,37 @@ func TestGetCommitteesCanonicalAncestor(t *testing.T) {
 	require.Equal(t, 1, stateReads)
 }
 
+func TestGetCommitteesCanonicalAncestorWithExpiredHeadSeed(t *testing.T) {
+	db, _, _, _, head, h, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := head.BeaconConfig()
+	slot := (cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 2) * cfg.SlotsPerEpoch
+	requested, err := head.Copy()
+	require.NoError(t, err)
+	require.NoError(t, requested.SetSlot(slot))
+
+	stateRoot, err := requested.HashSSZ()
+	require.NoError(t, err)
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot, Root: stateRoot}}
+	root, err := header.Header.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, header, true)
+	}))
+	fcu.StateAtBlockRootVal = map[common.Hash]*state.CachingBeaconState{root: requested}
+
+	require.NoError(t, head.SetSlot(slot+cfg.SlotsPerEpoch))
+	require.NoError(t, head.SetBlockRootAt(int(slot%cfg.SlotsPerHistoricalRoot), root))
+	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(head, syncedData.HeadRoot()))
+
+	requireCommitteeStatus(t, h, "head", 0, http.StatusBadRequest)
+	rec := requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), 0, http.StatusOK)
+	var body struct {
+		Data []committeeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, committeesOf(t, requested, 0, cfg.SlotsPerEpoch), body.Data)
+}
+
 func TestGetCommitteesHeadViewMatchesStateIDKind(t *testing.T) {
 	_, _, _, _, head, h, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch

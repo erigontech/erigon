@@ -66,10 +66,8 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	}
 
 	buildResponse := func(s *state.CachingBeaconState, epoch uint64) ([]*committeeResponse, error) {
-		cfg := s.BeaconConfig()
-		stateEpoch := state.Epoch(s)
-		if !randaoMixAvailable(stateEpoch+cfg.MinSeedLookahead+1, epoch, cfg.EpochsPerHistoricalVector) {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("committees for epoch %d require a RANDAO mix unavailable in state epoch %d", epoch, stateEpoch))
+		if !committeeSeedAvailable(s, epoch) {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("committees for epoch %d require a RANDAO mix unavailable in state epoch %d", epoch, state.Epoch(s)))
 		}
 		resp := make([]*committeeResponse, 0, a.beaconChainCfg.SlotsPerEpoch*a.beaconChainCfg.MaxCommitteesPerSlot)
 		committeeCount := s.CommitteeCount(epoch)
@@ -238,9 +236,14 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 }
 
 func headSharesAncestorCommittees(s *state.CachingBeaconState, blockRoot common.Hash, blockSlot, epoch uint64) bool {
-	if epoch > blockSlot/s.BeaconConfig().SlotsPerEpoch+1 {
+	if epoch > blockSlot/s.BeaconConfig().SlotsPerEpoch+1 || !committeeSeedAvailable(s, epoch) {
 		return false
 	}
 	root, err := s.GetBlockRootAtSlot(blockSlot)
 	return err == nil && root == blockRoot
+}
+
+func committeeSeedAvailable(s *state.CachingBeaconState, epoch uint64) bool {
+	cfg := s.BeaconConfig()
+	return randaoMixAvailable(state.Epoch(s)+cfg.MinSeedLookahead+1, epoch, cfg.EpochsPerHistoricalVector)
 }
