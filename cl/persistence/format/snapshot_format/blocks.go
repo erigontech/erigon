@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -168,16 +167,6 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.
 func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
-	header, blockNumber, blockHash, _, err := readBlockHeaderFromSnapshotWithExecutionData(r, cfg, nil, 0)
-	return header, blockNumber, blockHash, err
-}
-
-func ReadBlockHeaderFromSnapshotForIntegrity(r io.Reader, cfg *clparams.BeaconChainConfig, slot uint64, expectedVersion clparams.StateVersion) (*cltypes.SignedBeaconBlockHeader, common.Hash, error) {
-	header, _, _, decodedBodyRoot, err := readBlockHeaderFromSnapshotWithExecutionData(r, cfg, &expectedVersion, slot)
-	return header, decodedBodyRoot, err
-}
-
-func readBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.BeaconChainConfig, expectedVersion *clparams.StateVersion, slot uint64) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, common.Hash, error) {
 	buffer := pool.GetBuffer()
 	defer pool.PutBuffer(buffer)
 
@@ -185,28 +174,16 @@ func readBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 	metadataSlab := make([]byte, 33)
 	v, bodyRoot, err := readMetadataForBlock(r, metadataSlab)
 	if err != nil {
-		return nil, 0, common.Hash{}, common.Hash{}, err
-	}
-	if expectedVersion != nil && v != *expectedVersion {
-		return nil, 0, common.Hash{}, common.Hash{}, fmt.Errorf("slot %d: expected version %d, got %d", slot, *expectedVersion, v)
+		return nil, 0, common.Hash{}, err
 	}
 	// Read the length
 	length := make([]byte, 8)
 	if _, err := io.ReadFull(r, length); err != nil {
-		return nil, 0, common.Hash{}, common.Hash{}, err
+		return nil, 0, common.Hash{}, err
 	}
 	// Read the block bytes
 	if _, err := io.CopyN(buffer, r, int64(binary.BigEndian.Uint64(length))); err != nil {
-		return nil, 0, common.Hash{}, common.Hash{}, err
-	}
-	if expectedVersion != nil {
-		trailing, err := io.Copy(io.Discard, r)
-		if err != nil {
-			return nil, 0, common.Hash{}, common.Hash{}, fmt.Errorf("zstd frame: %w", err)
-		}
-		if trailing != 0 {
-			return nil, 0, common.Hash{}, common.Hash{}, errors.New("zstd frame has trailing data")
-		}
+		return nil, 0, common.Hash{}, err
 	}
 
 	// [New in Gloas:EIP7732] GLOAS blocks are stored as full SignedBeaconBlock (no blinding).
@@ -215,15 +192,7 @@ func readBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 	if v >= clparams.GloasVersion {
 		block := cltypes.NewSignedBeaconBlock(cfg, v)
 		if err := block.DecodeSSZ(buffer.Bytes(), int(v)); err != nil {
-			return nil, 0, common.Hash{}, common.Hash{}, err
-		}
-		var decodedBodyRoot common.Hash
-		if expectedVersion != nil {
-			root, err := block.Block.Body.HashSSZ()
-			if err != nil {
-				return nil, 0, common.Hash{}, common.Hash{}, err
-			}
-			decodedBodyRoot = root
+			return nil, 0, common.Hash{}, err
 		}
 		blockHeader := &cltypes.SignedBeaconBlockHeader{
 			Signature: block.Signature,
@@ -235,20 +204,13 @@ func readBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 				BodyRoot:      bodyRoot,
 			},
 		}
-		return blockHeader, 0, common.Hash{}, decodedBodyRoot, nil
+		return blockHeader, 0, common.Hash{}, nil
 	}
 
 	// Pre-GLOAS: stored as blinded block.
 	blindedBlock := cltypes.NewSignedBlindedBeaconBlock(cfg, v)
 	if err := blindedBlock.DecodeSSZ(buffer.Bytes(), int(v)); err != nil {
-		return nil, 0, common.Hash{}, common.Hash{}, err
-	}
-	var decodedBodyRoot common.Hash
-	if expectedVersion != nil {
-		decodedBodyRoot, err = hashStoredBlindedBody(blindedBlock.Block.Body)
-		if err != nil {
-			return nil, 0, common.Hash{}, common.Hash{}, err
-		}
+		return nil, 0, common.Hash{}, err
 	}
 	blockHeader := &cltypes.SignedBeaconBlockHeader{
 		Signature: blindedBlock.Signature,
@@ -262,11 +224,11 @@ func readBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 	}
 	// No execution data for pre-altair blocks
 	if v <= clparams.AltairVersion {
-		return blockHeader, 0, common.Hash{}, decodedBodyRoot, nil
+		return blockHeader, 0, common.Hash{}, nil
 	}
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
 	blockHash := blindedBlock.Block.Body.ExecutionPayload.BlockHash
-	return blockHeader, blockNumber, blockHash, decodedBodyRoot, nil
+	return blockHeader, blockNumber, blockHash, nil
 }
 
 func hashStoredBlindedBody(body *cltypes.BlindedBeaconBody) (common.Hash, error) {
