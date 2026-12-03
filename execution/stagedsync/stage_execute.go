@@ -183,34 +183,27 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
-// findExecutedDiffsetAtHeight returns the diffset of the block executed at currentBlock.
-// When no canonical hash is recorded at that height (e.g. the block is no longer canonical
-// after a reorg) it falls back to the stored header.
-func findExecutedDiffsetAtHeight(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, currentBlock uint64) (diffSet [kv.DomainLen][]kv.DomainEntryDiff, executedHash common.Hash, found bool, err error) {
-	executedHash, ok, err := br.CanonicalHash(ctx, rwTx, currentBlock)
+// topDiffsetHash returns the canonical hash at blockNum, or else the only hash with a
+// diffset there.
+func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
+	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
 	}
-	if !ok {
-		// we may have executed blocks which are not in the canonical chain
-		nonCanonicalHeaders, err := rawdb.ReadHeadersByNumber(rwTx, currentBlock)
-		if err != nil {
-			return diffSet, common.Hash{}, false, err
-		}
-		switch {
-		case len(nonCanonicalHeaders) == 0:
-			return diffSet, common.Hash{}, false, fmt.Errorf("can't find diffsets for: %d", currentBlock)
-		case len(nonCanonicalHeaders) == 1:
-			executedHash = nonCanonicalHeaders[0].Hash()
-		default:
-			return diffSet, common.Hash{}, false, fmt.Errorf("diffsets ambiguous for: %d, have %d headers", currentBlock, len(nonCanonicalHeaders))
-		}
+	if ok {
+		return canonical, nil
 	}
-	diffSet, found, err = doms.GetDiffset(rwTx, executedHash, currentBlock)
+	hashes, err := doms.DiffsetHashes(rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
 	}
-	return diffSet, executedHash, found, nil
+	switch len(hashes) {
+	case 0:
+		return common.Hash{}, fmt.Errorf("no canonical hash and no diffset at block %d", blockNum)
+	case 1:
+		return hashes[0], nil
+	}
+	return common.Hash{}, fmt.Errorf("diffsets ambiguous for: %d, %d blocks have a diffset and none is canonical", blockNum, len(hashes))
 }
 
 func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwTx kv.TemporalRwTx, ctx context.Context, cfg ExecuteBlockCfg, accumulator *shards.Accumulator, logger log.Logger) (err error) {
@@ -223,8 +216,22 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	var changeSet *[kv.DomainLen][]kv.DomainEntryDiff
 	// Each executed block in the range needs a changeset, even if it is empty.
 	// Skipping a missing record could leave state changes from an unwound block.
+	executedHash, err := topDiffsetHash(ctx, rwTx, br, doms, u.CurrentBlockNumber)
+	if err != nil {
+		return err
+	}
 	for currentBlock := u.CurrentBlockNumber; currentBlock >= dropStateFromBlockNum; currentBlock-- {
-		currentKeys, executedHash, found, err := findExecutedDiffsetAtHeight(ctx, rwTx, br, doms, currentBlock)
+		if currentBlock < u.CurrentBlockNumber {
+			unwound, err := br.Header(ctx, rwTx, executedHash, currentBlock+1)
+			if err != nil {
+				return err
+			}
+			if unwound == nil {
+				return fmt.Errorf("missing header of executed block %d (%s)", currentBlock+1, executedHash)
+			}
+			executedHash = unwound.ParentHash
+		}
+		currentKeys, found, err := doms.GetDiffset(rwTx, executedHash, currentBlock)
 		if err != nil {
 			return err
 		}
@@ -571,8 +578,8 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 
-	if logger.Enabled(ctx, log.LvlInfo) {
-		logger.Info(fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
+	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlInfo); logger.Enabled(ctx, lvl) {
+		logger.Log(lvl, fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
 	}
 
 	// Discard any pending deferred commitment updates from the previous

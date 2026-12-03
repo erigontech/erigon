@@ -115,7 +115,9 @@ const (
 // produced block still reaches attesters in time to earn the proposer boost.
 const payloadPublicationDivisor = 4
 
-const gloasPayloadCollectionDivisor = 3
+// An unprepared payload is collected by attestationDeadline/unpreparedPayloadCollectionDivisor, which
+// leaves two thirds of the attestation window for block processing, signing, and gossip.
+const unpreparedPayloadCollectionDivisor = 3
 
 const minimumPayloadBuildTime = 500 * time.Millisecond
 
@@ -374,15 +376,6 @@ func preparedGrabOffset(due time.Duration) time.Duration {
 	return due - payloadPublicationMargin(due)
 }
 
-// The unprepared Gloas collection target leaves two thirds of the attestation window for
-// block processing, signing, and gossip.
-func unpreparedGrabOffset(due time.Duration, stateVersion clparams.StateVersion) time.Duration {
-	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-		return due / gloasPayloadCollectionDivisor
-	}
-	return preparedGrabOffset(due)
-}
-
 func payloadPublicationMargin(due time.Duration) time.Duration {
 	return due / payloadPublicationDivisor
 }
@@ -396,14 +389,16 @@ func maximumPreparedAdvance(cfg *clparams.BeaconChainConfig, stateVersion clpara
 }
 
 // computeBlockBuilderWindow returns when to first poll for the assembled payload and when to stop,
-// reserving a publication margin before the attestation deadline. Work completed before production
-// advances the first poll by the same duration, up to the prepared collection point.
+// reserving a publication margin before the attestation deadline. Any work completed before
+// production moves pollUntil to the prepared collection point. It also moves the first poll that
+// much before the prepared first poll, up to the advance cap, when that is earlier than the
+// unprepared first poll.
 func computeBlockBuilderWindow(now, slotStart time.Time, cfg *clparams.BeaconChainConfig, stateVersion clparams.StateVersion, warmup time.Duration) blockBuilderWindow {
 	due := attestationDue(cfg, stateVersion)
 	preparedBy := slotStart.Add(preparedGrabOffset(due))
-	// A builder started after the unprepared collection point still gets a minimum build time, but
-	// is never collected later than the prepared collection point.
-	grabBy := slotStart.Add(unpreparedGrabOffset(due, stateVersion))
+	// A builder that starts less than minimumPayloadBuildTime before the unprepared collection point
+	// is collected that long after its start, but never later than the prepared collection point.
+	grabBy := slotStart.Add(due / unpreparedPayloadCollectionDivisor)
 	if lateGrab := now.Add(minimumPayloadBuildTime); lateGrab.After(grabBy) {
 		grabBy = lateGrab
 		if grabBy.After(preparedBy) {
@@ -1920,7 +1915,6 @@ func (a *ApiHandler) produceBeaconBody(
 		attrs := a.payloadBuildAttributes(
 			baseState, blockRoot, targetSlot, feeRecipient, withdrawals, &slotNumber, targetGasLimit, stateVersion,
 		)
-		builderStartedAt := time.Now()
 		idBytes, err := a.engine.ForkChoiceUpdate(
 			ctx,
 			finalizedHash,
@@ -1938,6 +1932,9 @@ func (a *ApiHandler) produceBeaconBody(
 			executionErr = errors.New("produceBeaconBody: forkchoice update returned no payload ID (EL may be syncing)")
 			return
 		}
+		// The builder starts building once the forkchoice update returns, so a slow update must not
+		// use up its build time.
+		builderStartedAt := time.Now()
 		slotStart := a.ethClock.GetSlotTime(targetSlot)
 		warmup, preparedHead, preparedIDMismatch := a.preparedPayload.warmupAndMismatch(targetSlot, idBytes, builderStartedAt)
 		if preparedIDMismatch {
@@ -2630,8 +2627,7 @@ func (a *ApiHandler) builderHandoffDeadline(slot uint64) time.Time {
 	if a.ethClock == nil || a.beaconChainCfg == nil || a.beaconChainCfg.SecondsPerSlot == 0 {
 		return time.Now()
 	}
-	slotDuration := time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second
-	payloadDue := slotDuration * time.Duration(a.beaconChainCfg.PayloadDueBps) / time.Duration(clparams.BpsFactor)
+	payloadDue := time.Duration(a.beaconChainCfg.BpsToMs(a.beaconChainCfg.PayloadDueBps)) * time.Millisecond
 	return a.ethClock.GetSlotTime(slot).Add(payloadDue)
 }
 
@@ -2890,7 +2886,7 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.NewDecoder(bytes.NewReader(body)).Decode(block)
+		err = json.Unmarshal(body, block)
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -2994,14 +2990,39 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil {
-		return nil, err
+	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
+	// 1 MiB, and a body over the limit is never joined.
+	body := io.LimitReader(r.Body, limit+1)
+	size := 512
+	var chunks [][]byte
+	var n int64
+	c := make([]byte, 0, size)
+	for {
+		k, err := body.Read(c[len(c):cap(c)])
+		c = c[:len(c)+k]
+		n += int64(k)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(c) == cap(c) {
+			chunks = append(chunks, c)
+			size = min(size+size/2, 1<<20)
+			c = make([]byte, 0, size)
+		}
 	}
-	if int64(len(b)) > limit {
+	if n > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	return b, nil
+	if len(c) > 0 || len(chunks) == 0 {
+		chunks = append(chunks, c)
+	}
+	if len(chunks) == 1 {
+		return chunks[0], nil
+	}
+	return bytes.Join(chunks, nil), nil
 }
 
 func (a *ApiHandler) broadcastBlockWithIntegrationWait(ctx context.Context, blk *cltypes.SignedBeaconBlock, validation BlockPublishingValidation, waitForIntegration bool) error {

@@ -60,7 +60,7 @@ type BlockGetter interface {
 func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header *types.Header, cfg *chain.Config,
 	headerReader dbservices.HeaderReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
 	txIndex int,
-) (*state.IntraBlockState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
+) (*state.TransactionState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
 	var reader state.StateReader
 	if stateCache != nil {
 		cacheView, err := stateCache.View(ctx, dbtx)
@@ -95,7 +95,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 }
 
 // ComputeTxContext returns the execution environment of a certain transaction.
-func ComputeTxContext(statedb *state.IntraBlockState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
+func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
 	txn := block.Transactions()[txIndex]
 	statedb.SetTxContext(block.NumberU64(), txIndex)
 	msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
@@ -117,7 +117,7 @@ func TraceTx(
 	blockNumber *uint256.Int,
 	blockHash common.Hash,
 	txnIndex int,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config,
 	stream *jsonstream.Stream,
@@ -219,7 +219,7 @@ func AssembleTracer(
 func ExecuteTraceTx(
 	blockCtx evmtypes.BlockContext,
 	txCtx evmtypes.TxContext,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config,
 	stream *jsonstream.Stream,

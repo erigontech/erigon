@@ -85,7 +85,7 @@ func TestVersionedRead_B_DeletedStateObjectReturnsDefault(t *testing.T) {
 // so a later selfdestruct in the version map makes getStateObject park a
 // deleted resident object for addr — the state the read-once fast path must
 // not read through.
-func warmReadIBS(t *testing.T, addr accounts.Address) (*IntraBlockState, *VersionMap) {
+func warmReadIBS(t *testing.T, addr accounts.Address) (*TransactionState, *VersionMap) {
 	t.Helper()
 	_, tx, domains := NewTestRwTx(t)
 	acc := accounts.NewAccount()
@@ -171,7 +171,7 @@ func TestVersionedRead_B_WarmStorageReadReturnsReadSetTuple(t *testing.T) {
 	assert.True(t, clean, "a read-set hit is clean: this tx has no write of the slot, so a revert deletes the write")
 }
 
-func newTouchTestIBS(t *testing.T, addr accounts.Address, acc accounts.Account) *IntraBlockState {
+func newTouchTestIBS(t *testing.T, addr accounts.Address, acc accounts.Account) *TransactionState {
 	_, tx, domains := NewTestRwTx(t)
 	addrValue := addr.Value()
 	domains.SetTxNum(10)
@@ -324,13 +324,13 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name    string
-		read    func(*IntraBlockState, accounts.Address) (bool, error)
+		read    func(*TransactionState, accounts.Address) (bool, error)
 		version func(ReadSet, accounts.Address) (Version, bool)
 		revive  func(*VersionMap, accounts.Address, Version)
 	}{
 		{
 			"balance",
-			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+			func(ibs *TransactionState, a accounts.Address) (bool, error) {
 				v, err := ibs.GetBalance(a)
 				return v.IsZero(), err
 			},
@@ -342,7 +342,7 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 		},
 		{
 			"nonce",
-			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+			func(ibs *TransactionState, a accounts.Address) (bool, error) {
 				v, err := ibs.GetNonce(a)
 				return v == 0, err
 			},
@@ -354,7 +354,7 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 		},
 		{
 			"code size",
-			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+			func(ibs *TransactionState, a accounts.Address) (bool, error) {
 				v, err := ibs.GetCodeSize(a)
 				return v == 0, err
 			},
@@ -649,7 +649,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 	tests := []struct {
 		name     string
 		write    func(ws *WriteSet, addr accounts.Address, hdr WriteHeader)
-		read     func(ibs *IntraBlockState, addr accounts.Address) (any, error)
+		read     func(ibs *TransactionState, addr accounts.Address) (any, error)
 		recorded func(rs *ReadSet, addr accounts.Address) (ReadHeader, any)
 		want     any
 	}{
@@ -659,7 +659,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 				hdr.Path = BalancePath
 				ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: hdr, Val: *uint256.NewInt(1)})
 			},
-			read: func(ibs *IntraBlockState, addr accounts.Address) (any, error) { return ibs.GetBalance(addr) },
+			read: func(ibs *TransactionState, addr accounts.Address) (any, error) { return ibs.GetBalance(addr) },
 			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
 				vr, _ := rs.GetBalance(addr)
 				return vr.ReadHeader, vr.Val
@@ -672,7 +672,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 				hdr.Path = NoncePath
 				ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: hdr, Val: 1})
 			},
-			read: func(ibs *IntraBlockState, addr accounts.Address) (any, error) { return ibs.GetNonce(addr) },
+			read: func(ibs *TransactionState, addr accounts.Address) (any, error) { return ibs.GetNonce(addr) },
 			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
 				vr, _ := rs.GetNonce(addr)
 				return vr.ReadHeader, vr.Val
@@ -685,7 +685,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 				hdr.Path = CodeHashPath
 				ws.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: hdr, Val: codeHash})
 			},
-			read: func(ibs *IntraBlockState, addr accounts.Address) (any, error) { return ibs.GetCodeHash(addr) },
+			read: func(ibs *TransactionState, addr accounts.Address) (any, error) { return ibs.GetCodeHash(addr) },
 			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
 				vr, _ := rs.GetCodeHash(addr)
 				return vr.ReadHeader, vr.Val
@@ -698,7 +698,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 				hdr.Path = IncarnationPath
 				ws.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: hdr, Val: 1})
 			},
-			read: func(ibs *IntraBlockState, addr accounts.Address) (any, error) { return ibs.GetIncarnation(addr) },
+			read: func(ibs *TransactionState, addr accounts.Address) (any, error) { return ibs.GetIncarnation(addr) },
 			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
 				vr, _ := rs.GetIncarnation(addr)
 				return vr.ReadHeader, vr.Val
@@ -713,7 +713,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 				hdr.Path = BalancePath
 				ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: hdr, Val: *uint256.NewInt(1)})
 			},
-			read: func(ibs *IntraBlockState, addr accounts.Address) (any, error) { return ibs.GetBalance(addr) },
+			read: func(ibs *TransactionState, addr accounts.Address) (any, error) { return ibs.GetBalance(addr) },
 			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
 				vr, _ := rs.GetBalance(addr)
 				return vr.ReadHeader, vr.Val
@@ -1449,7 +1449,7 @@ func (r *countingCodeReader) ReadAccountCodeSize(addr accounts.Address) (int, er
 	return r.codeReader.ReadAccountCodeSize(addr)
 }
 
-func newSharedCodeReplay(t *testing.T) (*IntraBlockState, *countingCodeReader, accounts.Address, []byte) {
+func newSharedCodeReplay(t *testing.T) (*TransactionState, *countingCodeReader, accounts.Address, []byte) {
 	t.Helper()
 	code := []byte{0x60, 0x01, 0x60, 0x02, 0x01, 0x00}
 	codeHash := crypto.Keccak256Hash(code)

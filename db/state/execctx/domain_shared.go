@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -831,6 +832,23 @@ func (sd *SharedDomains) GetDiffset(tx kv.RwTx, blockHash common.Hash, blockNumb
 	return d, ok, err
 }
 
+// DiffsetHashes returns the hashes of the blocks at blockNumber that have a diffset,
+// from the same places GetDiffset reads.
+func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.Hash, error) {
+	hashes, err := changeset.ReadDiffSetHashes(tx, blockNumber)
+	if err != nil {
+		return nil, err
+	}
+	for s := sd; s != nil; s = s.parent {
+		for _, h := range s.mem.DiffsetHashes(blockNumber) {
+			if !slices.Contains(hashes, h) {
+				hashes = append(hashes, h)
+			}
+		}
+	}
+	return hashes, nil
+}
+
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
 	sd.mem.Unwind(txNumUnwindTo, changeset)
@@ -1021,9 +1039,9 @@ func InitStateCacheVersion(ctx context.Context, db kv.RoDB, sc *cache.StateCache
 // PrintCacheStats logs the state cache hit/miss counters and resets them.
 // No-op when the cache is disabled. The cache is an SD-internal detail, so
 // callers observe it through SD rather than reaching for the cache directly.
-func (sd *SharedDomains) PrintCacheStats() {
+func (sd *SharedDomains) PrintCacheStats(lvl log.Lvl) {
 	if sd.stateCache != nil {
-		sd.stateCache.PrintStatsAndReset()
+		sd.stateCache.PrintStatsAndReset(lvl)
 	}
 }
 

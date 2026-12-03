@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/ssz"
 )
 
 // ByteListSSZ is a variable-length SSZ byte list (ByteList[N]) with a
@@ -91,7 +92,7 @@ func (b *ByteListSSZ) EncodingSizeSSZ() int {
 // DecodeSSZ sets the data from the provided buffer.
 func (b *ByteListSSZ) DecodeSSZ(buf []byte, _ int) error {
 	if uint64(len(buf)) > b.limit {
-		return fmt.Errorf("ByteListSSZ: SSZ data length %d exceeds limit %d", len(buf), b.limit)
+		return fmt.Errorf("%w: ByteListSSZ data length %d exceeds limit %d", ssz.ErrTooBigList, len(buf), b.limit)
 	}
 	b.progressiveRoot = new(atomic.Pointer[[32]byte])
 	b.data = bytes.Clone(buf)

@@ -330,6 +330,13 @@ func WithBlockReaderWrap(wrap func(dbservices.FullBlockReader) dbservices.FullBl
 	}
 }
 
+// WithExecModuleDBWrap wraps the database that the exec module writes through.
+func WithExecModuleDBWrap(wrap func(kv.TemporalRwDB) kv.TemporalRwDB) Option {
+	return func(opts *options) {
+		opts.wrapExecModuleDB = wrap
+	}
+}
+
 func WithKey(key *ecdsa.PrivateKey) Option {
 	return func(opts *options) {
 		opts.key = key
@@ -464,6 +471,7 @@ type options struct {
 	stateTransitionObserver  execmodule.StateTransitionObserver
 	skipSystemContracts      bool
 	wrapBlockReader          func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	wrapExecModuleDB         func(kv.TemporalRwDB) kv.TemporalRwDB
 }
 
 func applyOptions(opts []Option) options {
@@ -863,10 +871,14 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		Accumulator:    mock.Notifications.Accumulator,
 		RecentReceipts: mock.Notifications.RecentReceipts,
 	}
+	execModuleDB := mock.DB
+	if opt.wrapExecModuleDB != nil {
+		execModuleDB = opt.wrapExecModuleDB(mock.DB)
+	}
 	mock.ExecModule = execmodule.NewExecModule(
 		ctx,
 		mock.BlockReader,
-		mock.DB,
+		execModuleDB,
 		pipelineExecutor,
 		1, // currentBlockNumber
 		mock.ChainConfig,
