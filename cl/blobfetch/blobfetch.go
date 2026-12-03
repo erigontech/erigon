@@ -438,15 +438,10 @@ func RedactURLError(err error) error {
 }
 
 func redactCause(err error) error {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return context.Canceled
-	case errors.Is(err, context.DeadlineExceeded):
-		return context.DeadlineExceeded
-	case errors.Is(err, http.ErrSchemeMismatch):
-		return http.ErrSchemeMismatch
-	case errors.Is(err, io.ErrUnexpectedEOF):
-		return io.ErrUnexpectedEOF
+	for _, target := range []error{context.Canceled, context.DeadlineExceeded, http.ErrSchemeMismatch, io.ErrUnexpectedEOF} {
+		if errors.Is(err, target) {
+			return target
+		}
 	}
 	if certErr, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 		return certificateFailure(certErr.Err)
