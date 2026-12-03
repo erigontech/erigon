@@ -34,11 +34,12 @@ import (
 // and the response encoding are all exercised rather than assumed.
 func serveForTest(t *testing.T) (*Registry, string) {
 	t.Helper()
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	registry := NewRegistry(time.Minute)
-	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, pc, registry, NewConnections(time.Minute)) }()
 	t.Cleanup(func() {

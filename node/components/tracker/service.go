@@ -41,7 +41,8 @@ type Service struct {
 
 // Start binds addr and serves until the context is done or Close is called.
 func Start(ctx context.Context, addr string) (*Service, error) {
-	conn, err := net.ListenPacket("udp", addr)
+	var lc net.ListenConfig
+	conn, err := lc.ListenPacket(ctx, "udp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tracker: listening on %s: %w", addr, err)
 	}
