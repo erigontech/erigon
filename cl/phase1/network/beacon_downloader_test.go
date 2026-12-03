@@ -126,6 +126,7 @@ func TestForwardBeaconDownloaderProbesPastOverlapAtPeerTip(t *testing.T) {
 		followUp     []*cltypes.SignedBeaconBlock
 		err          error
 		currentSlot  uint64
+		knownGloas   bool
 		wantRequests []cltypes.BeaconBlocksByRangeRequest
 		wantCalls    []stallObservation
 		wantSlots    []uint64
@@ -136,9 +137,19 @@ func TestForwardBeaconDownloaderProbesPastOverlapAtPeerTip(t *testing.T) {
 			wantCalls:    []stallObservation{{true, 10}}, wantSlots: []uint64{10},
 		},
 		{
+			name: "known Gloas block without held lookahead", followUp: []*cltypes.SignedBeaconBlock{}, currentSlot: 20, knownGloas: true,
+			wantRequests: []cltypes.BeaconBlocksByRangeRequest{{StartSlot: 8, Count: 13}, {StartSlot: 11, Count: 10}},
+			wantCalls:    []stallObservation{{true, 10}},
+		},
+		{
 			name: "newer block in the follow-up clears and is imported", followUp: []*cltypes.SignedBeaconBlock{makeFuluBlock(11)}, currentSlot: 20,
 			wantRequests: []cltypes.BeaconBlocksByRangeRequest{{StartSlot: 8, Count: 13}, {StartSlot: 11, Count: 10}},
 			wantCalls:    []stallObservation{{false, 10}}, wantSlots: []uint64{10, 11},
+		},
+		{
+			name: "disconnected Gloas follow-up keeps the overlap", followUp: []*cltypes.SignedBeaconBlock{makeGloasBlock(11, hash(1), hash(2))}, currentSlot: 20,
+			wantRequests: []cltypes.BeaconBlocksByRangeRequest{{StartSlot: 8, Count: 13}, {StartSlot: 11, Count: 10}},
+			wantCalls:    []stallObservation{{false, 10}}, wantSlots: []uint64{10},
 		},
 		{
 			name: "nil follow-up keeps the signal", currentSlot: 20,
@@ -160,13 +171,19 @@ func TestForwardBeaconDownloaderProbesPastOverlapAtPeerTip(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var mu sync.Mutex
 				var requests []cltypes.BeaconBlocksByRangeRequest
+				block := makeFuluBlock(10)
+				beaconCfg := &clparams.MainnetBeaconConfig
+				if tc.knownGloas {
+					block = makeGloasBlock(10, hash(1), hash(2))
+					beaconCfg = gloasFromGenesisConfig()
+				}
 				downloader := &ForwardBeaconDownloader{
-					beaconCfg: &clparams.MainnetBeaconConfig,
+					beaconCfg: beaconCfg,
 					requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
 						mu.Lock()
 						requests = append(requests, cltypes.BeaconBlocksByRangeRequest{StartSlot: start, Count: count})
 						mu.Unlock()
-						return []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, "range-peer", nil
+						return []*cltypes.SignedBeaconBlock{block}, "range-peer", nil
 					},
 					requestBlocksByRangeToPeer: func(_ context.Context, pid string, start, count uint64) ([]*cltypes.SignedBeaconBlock, error) {
 						mu.Lock()
@@ -198,6 +215,128 @@ func TestForwardBeaconDownloaderProbesPastOverlapAtPeerTip(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestForwardBeaconDownloaderKeepsSuffixProbeAcrossConcurrentOverlap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		secondStarted := make(chan struct{})
+		suffixStarted := make(chan struct{})
+		var requests atomic.Int32
+		d := &ForwardBeaconDownloader{
+			beaconCfg: &clparams.MainnetBeaconConfig,
+			requestBlocksByRange: func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				var ready <-chan struct{}
+				if requests.Add(1) == 1 {
+					ready = secondStarted
+				} else {
+					close(secondStarted)
+					ready = suffixStarted
+				}
+				select {
+				case <-ready:
+					return []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, "peer", nil
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+			},
+			requestBlocksByRangeToPeer: func(ctx context.Context, _ string, _, _ uint64) ([]*cltypes.SignedBeaconBlock, error) {
+				close(suffixStarted)
+				select {
+				case <-time.After(forwardBeaconRequestInterval / 2):
+					return []*cltypes.SignedBeaconBlock{}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		d.SetHighestProcessedSlot(10)
+		var observations []stallObservation
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, highestSeen uint64) {
+			observations = append(observations, stallObservation{stall, highestSeen})
+		})
+		require.False(t, requestMoreWithin(t, d))
+		require.Equal(t, []stallObservation{{true, 10}}, observations)
+	})
+}
+
+func TestForwardBeaconDownloaderCanAcceptNewerPeerDuringSuffixProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		suffixStarted := make(chan struct{})
+		d := &ForwardBeaconDownloader{
+			beaconCfg: &clparams.MainnetBeaconConfig,
+			requestBlocksByRange: func(_ context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				if requests.Add(1) == 1 {
+					return []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, "known-tip-peer", nil
+				}
+				<-suffixStarted
+				return []*cltypes.SignedBeaconBlock{makeFuluBlock(11)}, "newer-peer", nil
+			},
+			requestBlocksByRangeToPeer: func(ctx context.Context, _ string, _, _ uint64) ([]*cltypes.SignedBeaconBlock, error) {
+				close(suffixStarted)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		d.SetHighestProcessedSlot(10)
+		var observations []stallObservation
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, highestSeen uint64) {
+			observations = append(observations, stallObservation{stall, highestSeen})
+		})
+		var processed []uint64
+		d.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			for _, block := range blocks {
+				processed = append(processed, block.Block.Slot)
+			}
+			return highest, nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 3*forwardBeaconRequestInterval)
+		defer cancel()
+		require.False(t, d.RequestMore(ctx))
+		require.Equal(t, []stallObservation{{false, 10}}, observations)
+		require.Equal(t, []uint64{11}, processed)
+	})
+}
+
+func TestForwardBeaconDownloaderKeepsOverlapAtSuffixDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		d := &ForwardBeaconDownloader{
+			beaconCfg: &clparams.MainnetBeaconConfig,
+			requestBlocksByRange: func(ctx context.Context, _, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				if requests.Add(1) != 1 {
+					<-ctx.Done()
+					return nil, "", ctx.Err()
+				}
+				select {
+				case <-time.After(forwardBeaconProbeTimeout - time.Second):
+					return []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, "peer", nil
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
+			},
+			requestBlocksByRangeToPeer: func(ctx context.Context, _ string, _, _ uint64) ([]*cltypes.SignedBeaconBlock, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		d.SetCurrentSlotSampler(func() uint64 { return 20 })
+		d.SetHighestProcessedSlot(10)
+		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(bool, uint64) {
+			t.Error("an expired suffix must leave the stall unchanged")
+		})
+		var processed []uint64
+		d.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			for _, block := range blocks {
+				processed = append(processed, block.Block.Slot)
+			}
+			return highest, nil
+		})
+		require.False(t, d.RequestMore(t.Context()))
+		require.Equal(t, []uint64{10}, processed)
+	})
 }
 
 func TestForwardBeaconDownloaderOverlapProbeRange(t *testing.T) {

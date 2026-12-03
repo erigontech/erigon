@@ -216,7 +216,7 @@ func TestChainTipProbeRange(t *testing.T) {
 		{"reply did not reach above the sample", 62, 3, 64, 64, 0, 0, false},
 		{"no slot above the sample exists yet", 62, 15, 64, 64, 0, 0, false},
 		{"highest seen at the uint64 bound", 0, 4, math.MaxUint64, math.MaxUint64, 0, 0, false},
-		{"suffix capped to the normal request", 62, 15, 64, 1000, 65, maxChainTipRequestCount, true},
+		{"suffix capped to the original request", 62, 15, 64, 1000, 65, 12, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start, count, ok := chainTipProbeRange(tc.from, tc.count, tc.highestSeen, tc.currentSlot)
@@ -293,15 +293,17 @@ func TestChainTipSyncFollowUpProbe(t *testing.T) {
 		name       string
 		newer      bool
 		probeErr   bool
+		probeLate  bool
 		atTipOnly  bool
 		markBefore bool
 		wantProbe  bool
 		wantMark   bool
 		wantSlots  []uint64
 	}{
-		{"newer block clears and is imported", true, false, false, true, true, false, []uint64{0, 3}},
-		{"failing probe keeps the mark", false, true, false, true, true, true, []uint64{0}},
-		{"no requestable suffix asks only the overlap", false, false, true, false, false, false, []uint64{0}},
+		{"newer block clears and is imported", true, false, false, false, true, true, false, []uint64{0, 3}},
+		{"failing probe keeps the mark", false, true, false, false, true, true, true, []uint64{0}},
+		{"late empty probe is ignored", false, false, true, false, false, true, false, []uint64{0}},
+		{"no requestable suffix asks only the overlap", false, false, false, true, false, false, false, []uint64{0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -320,6 +322,13 @@ func TestChainTipSyncFollowUpProbe(t *testing.T) {
 							return errors.New("peer dropped the follow-up request")
 						}
 						return nil
+					}
+				}
+				if tc.probeLate {
+					peer.onRequest = func(ctx context.Context) {
+						if peer.requests[len(peer.requests)-1].start > head {
+							<-ctx.Done()
+						}
 					}
 				}
 				if tc.atTipOnly {

@@ -219,14 +219,14 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 // overlap-only reply, or ok=false when the reply covered nothing above the sample or no slot above it can be
 // requested yet.
 func chainTipProbeRange(from, count, highestSeen, currentSlot uint64) (start, probeCount uint64, ok bool) {
-	if highestSeen == math.MaxUint64 || from+count-1 <= highestSeen {
+	if highestSeen == math.MaxUint64 || count == 0 || from > highestSeen || highestSeen-from >= count-1 {
 		return 0, 0, false
 	}
 	start = highestSeen + 1
 	if start > currentSlot {
 		return 0, 0, false
 	}
-	return start, min(maxChainTipRequestCount, currentSlot-start+1), true
+	return start, min(count-(start-from), currentSlot-start+1), true
 }
 
 // probeChainTipSuffix asks the peer that served an overlap-only reply for the slots above the sampled tip, so a
@@ -246,17 +246,16 @@ func probeChainTipSuffix(ctx context.Context, cfg *Cfg, batch *peers.PeeredObjec
 		return
 	}
 	if len(suffix) == 0 {
-		cfg.recordStall(true, highestSeen)
+		if probeCtx.Err() == nil {
+			cfg.recordStall(true, highestSeen)
+		}
 		return
 	}
-	if !slotsIncreasingWithin(suffix, start, start+probeCount) {
+	if !slotsIncreasingWithin(suffix, start, probeCount) {
 		return
 	}
 	cfg.recordStall(false, highestSeen)
 	batch.Data = append(batch.Data, suffix...)
-	slices.SortFunc(batch.Data, func(a, b *cltypes.SignedBeaconBlock) int {
-		return cmp.Compare(a.Block.Slot, b.Block.Slot)
-	})
 }
 
 // listenToIncomingBlocksUntilANewBlockIsReceived listens for incoming blocks until a new block with a slot greater than or equal to the target slot is received.
@@ -371,7 +370,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			continue
 		case len(blocks) == 0:
 			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
-		case !slotsIncreasingWithin(blocks, next, next+count):
+		case !slotsIncreasingWithin(blocks, next, count):
 			return nil, errors.New("response slots out of range or not increasing")
 		}
 		fetched = append(fetched, blocks...)
@@ -386,9 +385,9 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 	return nil, errors.New("window does not link the orphan to a known block")
 }
 
-func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, to uint64) bool {
+func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, count uint64) bool {
 	for i, block := range blocks {
-		if block.Block.Slot < from || block.Block.Slot >= to || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
+		if block.Block.Slot < from || block.Block.Slot-from >= count || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
 			return false
 		}
 	}
