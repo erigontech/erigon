@@ -1339,6 +1339,16 @@ func TestReleasePooledHandsTheStateToNewPooled(t *testing.T) {
 	require.Same(t, ibs, NewPooled(NewNoopReader()), "the released state must come back")
 }
 
+func TestNewPooledHitStartsLikeMiss(t *testing.T) {
+	withSlotPool(t)
+	miss := NewPooled(NewNoopReader())
+	missNoConflictDetection := miss.noConflictDetection
+	ReleasePooled(miss)
+	hit := NewPooled(NewNoopReader())
+	require.Same(t, miss, hit)
+	require.Equal(t, missNoConflictDetection, hit.noConflictDetection)
+}
+
 func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	p := withSlotPool(t)
 	ibs := NewPooled(NewNoopReader())

@@ -232,7 +232,6 @@ func New(stateReader StateReader) *IntraBlockState {
 	// materializes a stateObject. Callers that need a shared block-level map construct
 	// with NewWithVersionMap; the rest get a private empty map.
 	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
 	return ibs
 }
 
@@ -400,9 +399,6 @@ func NewPooled(stateReader StateReader) *IntraBlockState {
 	}
 	ibs.stateReader = stateReader
 	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
-	ibs.setVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetNoConflictDetection()
 	return ibs
 }
 

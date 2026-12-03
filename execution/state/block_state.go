@@ -20,10 +20,8 @@ import "github.com/erigontech/erigon/execution/types"
 
 // BlockState is the block-level shared store that a block's transactions read and
 // write through. It is thread-safe, holds no reader, and is created once per block by
-// the executor; each transaction's state reads committed base through its own reader
-// and the staged writes of lower transactions through this store. It is backed by the
-// version map; the embedded field is the store's internals, used where the raw map
-// still crosses a helper boundary.
+// the executor. It is backed by the version map; the embedded field is the store's
+// internals, used where the raw map still crosses a helper boundary.
 type BlockState struct {
 	*VersionMap
 }
