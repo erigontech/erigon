@@ -417,9 +417,6 @@ func ReleasePooled(ibs *IntraBlockState) {
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
 // extracted.
 func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *IntraBlockState {
-	if bs == nil {
-		bs = NewBlockState(nil)
-	}
 	ibs, ok := ibsPool.Get().(*IntraBlockState)
 	if !ok {
 		ibs = New(stateReader)
@@ -428,7 +425,9 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ibs.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
 	ibs.SetTxContext(blockNum, txIndex)
-	ibs.blockState = bs
+	if bs != nil {
+		ibs.blockState = bs
+	}
 	return ibs
 }
 
@@ -595,14 +594,18 @@ func (ibs *IntraBlockState) LogsSince(first int) types.Logs {
 	return logs.Copy()
 }
 
-// Logs returns the block's aggregated logs — the per-transaction logs folded into the
-// block aggregate in commit order.
-func (ibs *IntraBlockState) Logs() types.Logs { return ibs.blockState.receipts.Logs() }
-
-// LogsRlpHash is rlpHash of the block's aggregated Logs, without building the flattened slice.
-func (ibs *IntraBlockState) LogsRlpHash() common.Hash {
-	return ibs.blockState.receipts.LogsRlpHash()
+// Logs returns the block's aggregated logs, followed by the logs of a transaction that
+// EndTransaction has not folded yet.
+func (ibs *IntraBlockState) Logs() types.Logs {
+	folded := ibs.blockState.receipts.Logs()
+	unfolded := ibs.logs.entries[ibs.logs.folded:]
+	if len(unfolded) == 0 {
+		return folded
+	}
+	return append(folded[:len(folded):len(folded)], unfolded...)
 }
+
+func (ibs *IntraBlockState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ibs.Logs()) }
 
 // AddRefund adds gas to the refund counter
 func (ibs *IntraBlockState) AddRefund(gas uint64) {
@@ -2394,15 +2397,10 @@ func (ibs *IntraBlockState) ResetLogs() {
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
 func (ibs *IntraBlockState) EndTransaction() {
-	ibs.blockState.receipts.CommitLogs(ibs.logs.entries)
+	ibs.blockState.receipts.CommitLogs(ibs.logs.entries[ibs.logs.folded:])
+	ibs.logs.folded = len(ibs.logs.entries)
 	ibs.clearJournalAndRefund()
 }
-
-// ResetTxLogs clears the per-transaction log arena. A caller that reuses one state
-// across a block's transactions calls it at each transaction's start, so the arena
-// holds only the current transaction's logs; EndTransaction folds them into the block
-// aggregate but no longer clears them, leaving them readable until the next transaction.
-func (ibs *IntraBlockState) ResetTxLogs() { ibs.logs.reset() }
 
 // StampReceipt numbers a per-transaction receipt's logs with their block-wide indices
 // and records its FirstLogIndexWithinBlock, from the block's log count so far. Call

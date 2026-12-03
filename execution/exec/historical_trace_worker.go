@@ -145,9 +145,8 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	rw.stateWriter = state.NewNoopWriter()
 	rw.vmCfg.Tracer = nil
 
-	runState := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
-	defer state.ReleasePooled(runState)
-	ibs, cc := runState, rw.execArgs.ChainConfig
+	ibs, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
+	defer state.ReleasePooled(ibs)
 
 	ibs.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")

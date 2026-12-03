@@ -258,12 +258,10 @@ func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
 
 	ibs.SetTxContext(0, 1)
-	ibs.ResetTxLogs()
 	got, err := ibs.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), got)
 	ibs.AddLog(&types.Log{Address: addr.Value()})
-	require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
 	require.Equal(t, hexutil.Uint(1), ibs.Logs()[1].Index)
 }
 
@@ -333,5 +331,20 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, exists)
 		})
+	}
+}
+
+func TestFinalizeCallTxAggregatesEachLogOnce(t *testing.T) {
+	ibs := newVersionedCallState(state.NewNoopReader())
+	defer ibs.Close()
+	for txIndex := range 3 {
+		ibs.SetTxContext(0, txIndex)
+		ibs.AddLog(&types.Log{Address: common.Address{byte(txIndex + 1)}})
+		require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
+	}
+	logs := ibs.Logs()
+	require.Len(t, logs, 3)
+	for i, l := range logs {
+		require.Equal(t, common.Address{byte(i + 1)}, l.Address, "log %d", i)
 	}
 }
