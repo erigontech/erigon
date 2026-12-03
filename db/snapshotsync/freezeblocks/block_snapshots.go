@@ -593,7 +593,10 @@ var bufPool = sync.Pool{
 	},
 }
 
-const dumpTxsMaxPrealloc = 4096
+const (
+	dumpTxsHashGroup    = 256
+	dumpTxsMaxHashedTxn = 512 << 10
+)
 
 // DumpTxs - [from, to)
 // Format: hash[0]_1byte + sender_address_2bytes + txnRlp
@@ -604,15 +607,15 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 	defer cancel()
 
 	numBuf := make([]byte, 8)
-	parse := func(v, valueBuf []byte, senders []common.Address, j int, hashes [][32]byte) ([]byte, error) {
+	parse := func(v, valueBuf []byte, senders []common.Address, j int, hash *[32]byte) ([]byte, error) {
 		var sender [20]byte
 		txn2, err := types.DecodeTransaction(v)
 		if err != nil {
 			return nil, err
 		}
 		var hashFirstByte byte
-		if j < len(hashes) && types.IsBuiltinTransactionEncoding(v) {
-			hashFirstByte = hashes[j][0]
+		if hash != nil {
+			hashFirstByte = hash[0]
 		} else {
 			hashFirstByte = txn2.Hash()[0]
 		}
@@ -727,30 +730,13 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, err
 		}
 
-		prealloc := min(int(body.TxCount-2), dumpTxsMaxPrealloc)
-		txnEncodings := types.NewTxnEncodings(prealloc)
-		defer txnEncodings.Release()
-		storedTxns := make([][]byte, 0, prealloc)
-		hashing := true
-		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
-		if err := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
-			if hashing {
-				hashing = txnEncodings.Add(tv) == nil
-			}
-			storedTxns = append(storedTxns, tv)
-			return nil
-		}); err != nil {
-			return false, fmt.Errorf("ForAmount: %w", err)
-		}
-		hashes := txnEncodings.Hashes()
-
 		collected := -1
 		collectorLock := sync.Mutex{}
 		collections := sync.NewCond(&collectorLock)
 		failed := false
-		for tx := range storedTxns {
+		dispatch := func(tv []byte, tx int, hash *[32]byte) {
 			parsers.Go(func() error {
-				valueBuf, err := parse(storedTxns[tx], valueBufs[tx%workers], senders, tx, hashes)
+				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx, hash)
 				collectorLock.Lock()
 				defer collectorLock.Unlock()
 				for collected < tx-1 {
@@ -774,6 +760,45 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				return nil
 			})
 		}
+
+		group := make([][]byte, 0, dumpTxsHashGroup)
+		var encodings *types.TxnEncodings
+		hashing := true
+		next := 0
+		flush := func() {
+			var hashes [][32]byte
+			if encodings != nil {
+				hashes = encodings.Hashes()
+				encodings.Release()
+				encodings = nil
+			}
+			for i, tv := range group {
+				var hash *[32]byte
+				if i < len(hashes) {
+					hash = &hashes[i]
+				}
+				dispatch(tv, next, hash)
+				next++
+			}
+			group = group[:0]
+		}
+		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
+		if err := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
+			if hashing {
+				if encodings == nil {
+					encodings = types.NewTxnEncodings(dumpTxsHashGroup)
+				}
+				hashing = len(tv) <= dumpTxsMaxHashedTxn && types.IsBuiltinTransactionEncoding(tv) && encodings.Add(tv) == nil
+			}
+			group = append(group, tv)
+			if len(group) == dumpTxsHashGroup {
+				flush()
+			}
+			return nil
+		}); err != nil {
+			return false, fmt.Errorf("ForAmount: %w", err)
+		}
+		flush()
 
 		if err := parsers.Wait(); err != nil {
 			return false, fmt.Errorf("ForAmount parser: %w", err)
