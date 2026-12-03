@@ -19,12 +19,15 @@ package integrity
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -250,7 +253,7 @@ func TestCheckCaplinStateRejectsShortSegment(t *testing.T) {
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 
 	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
-	require.EqualError(t, err, "CaplinState: v1.1-000000000-000000008-BlockRoot.seg: BlockRoot snapshot segment 0-8: expected 8 words, got 7")
+	require.EqualError(t, err, "CaplinState: v1.1-000000000-000000008-BlockRoot.seg: BlockRoot snapshot segment v1.1-000000000-000000008-BlockRoot.seg: expected 8 words, got 7")
 }
 
 func TestCheckCaplinStateRejectsWrongIndexBase(t *testing.T) {
@@ -272,6 +275,42 @@ func TestCheckCaplinStateRejectsShortRootWord(t *testing.T) {
 
 	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: v1.1-000000000-000000008-BlockRoot.seg: state table BlockRoot slot 0: expected 32 bytes, got 31")
+}
+
+func TestCheckCaplinStateRejectsMalformedSlotDataRow(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	words := stateWords(8, 1)
+	raw := []byte{byte(clparams.FuluVersion)}
+	raw = binary.BigEndian.AppendUint64(raw, 1)
+	words[0] = append(raw, 0)
+	writeRootSeg(t, dirs, kv.SlotData, 0, 8, words)
+	cfg := clparams.MainnetBeaconConfig
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.SlotData}, true)
+
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
+	require.ErrorContains(t, err, "SlotData")
+	require.ErrorContains(t, err, "slot 0")
+}
+
+func TestCheckCaplinStateRejectsMalformedEpochDataRow(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	words := stateWords(8, 1)
+	raw := binary.LittleEndian.AppendUint64(nil, 1)
+	words[0] = append(raw, 0)
+	writeRootSeg(t, dirs, kv.EpochData, 0, 8, words)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = math.MaxUint64
+	cfg.BellatrixForkEpoch = math.MaxUint64
+	cfg.CapellaForkEpoch = math.MaxUint64
+	cfg.DenebForkEpoch = math.MaxUint64
+	cfg.ElectraForkEpoch = math.MaxUint64
+	cfg.FuluForkEpoch = math.MaxUint64
+	cfg.GloasForkEpoch = math.MaxUint64
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.EpochData}, true)
+
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
+	require.ErrorContains(t, err, "EpochData")
+	require.ErrorContains(t, err, "slot 0")
 }
 
 func TestCheckCaplinStateRejectsDifferentEndSlots(t *testing.T) {
@@ -604,14 +643,15 @@ func TestCheckCaplinStateFailFastStopsAfterFirstMismatch(t *testing.T) {
 		}
 		copy(blockRoots[slot], blockRoot[:])
 	}
+	stateRoots := stateWords(2*size, length.Hash)
+	stateRoots[0][0] = 0xaa
 	writeRootSeg(t, dirs, kv.BlockRoot, 0, 2*size, blockRoots)
-	writeRootSeg(t, dirs, kv.StateRoot, 0, 2*size, stateWords(2*size, length.Hash))
+	writeRootSeg(t, dirs, kv.StateRoot, 0, 2*size, stateRoots)
 	beaconSnapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 	stateSnapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.StateRoot}, true)
 	workerCtx, cancelled := caplinFailFastWorkerContext(t, size)
 	err = CheckCaplinStateWithBlocks(workerCtx, stateSnapshots, beaconSnapshots, &cfg, nil, nil, true, log.New())
-	require.ErrorContains(t, err, "slot 0: expected body root")
-	require.NotContains(t, err.Error(), "read block header")
+	require.ErrorContains(t, err, "v1.1-000000-000020-StateRoot.seg slot 0: expected state root")
 	require.True(t, <-cancelled, "later worker did not observe cancellation before reading its first word")
 }
 
@@ -696,6 +736,36 @@ func TestCaplinStateIsAvailableIntegrityCheck(t *testing.T) {
 	require.Contains(t, AllChecks, CaplinState)
 	require.NotContains(t, FastChecks, CaplinState)
 	require.Contains(t, SlowChecks, CaplinState)
+}
+
+func caplinFailFastWorkerContext(t *testing.T, size uint64) (context.Context, <-chan bool) {
+	t.Helper()
+	started := make(chan struct{})
+	cancelled := make(chan bool, 1)
+	var startOnce sync.Once
+	workerHook := func(workerCtx context.Context, segment *snapshotsync.VisibleSegment) {
+		from, _ := segment.Src().GetRange()
+		if from == size {
+			startOnce.Do(func() { close(started) })
+			timer := time.NewTimer(time.Second)
+			defer timer.Stop()
+			select {
+			case <-workerCtx.Done():
+				cancelled <- true
+			case <-timer.C:
+				cancelled <- false
+			}
+			return
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-started:
+		case <-timer.C:
+			cancelled <- false
+		}
+	}
+	return withCaplinWorkerLimit(withCaplinBlockWorkerHook(t.Context(), workerHook), 2), cancelled
 }
 
 func stateWords(count, size int) [][]byte {
@@ -948,7 +1018,7 @@ func TestCaplinStateRootsContinuesAfterTruncatedWord(t *testing.T) {
 	require.Error(t, CheckCaplinStateRoots(t.Context(), dirs, true, log.New()))
 }
 
-func TestCaplinChecksHaveSameVerdictInBothModes(t *testing.T) {
+func TestCaplinStateDoesNotRepeatBeaconBodyChecks(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		blockBytes func(*testing.T, *clparams.BeaconChainConfig) ([]byte, common.Hash)
@@ -992,13 +1062,15 @@ func TestCaplinChecksHaveSameVerdictInBothModes(t *testing.T) {
 				blockErr := CheckCaplinBlocks(t.Context(), beaconSnapshots, &cfg, nil, failFast, log.New())
 				stateErr := CheckCaplinStateWithBlocks(t.Context(), stateSnapshots, beaconSnapshots, &cfg, nil, nil, failFast, log.New())
 				require.ErrorContains(t, blockErr, tc.diagnostic)
-				require.ErrorContains(t, stateErr, tc.diagnostic)
+				require.NoError(t, stateErr)
 			}
 		})
 	}
 }
 
 func TestCaplinChecksKeepFinishedFailuresWhenContextTimesOut(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previousProcs)
 	const size = snaptype.CaplinMergeLimit
 	cfg := caplinBlocksIntegrityConfig()
 	dirs := datadir.New(t.TempDir())
@@ -1013,6 +1085,7 @@ func TestCaplinChecksKeepFinishedFailuresWhenContextTimesOut(t *testing.T) {
 	for slot := range blockRoots {
 		copy(blockRoots[slot], root[:])
 	}
+	stateRoots[0][0] = 0xaa
 	writeRootSeg(t, dirs, kv.BlockRoot, 0, 2*size, blockRoots)
 	writeRootSeg(t, dirs, kv.StateRoot, 0, 2*size, stateRoots)
 	beaconSnapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
@@ -1037,10 +1110,10 @@ func TestCaplinChecksKeepFinishedFailuresWhenContextTimesOut(t *testing.T) {
 	stateErr := run(func(ctx context.Context) error {
 		return CheckCaplinStateWithBlocks(ctx, stateSnapshots, beaconSnapshots, &cfg, nil, nil, false, log.New())
 	})
-	for _, checkErr := range []error{blockErr, stateErr} {
-		require.ErrorContains(t, checkErr, "slot 0: expected body root")
-		require.ErrorIs(t, checkErr, context.Canceled)
-	}
+	require.ErrorContains(t, blockErr, "slot 0: expected body root")
+	require.ErrorIs(t, blockErr, context.Canceled)
+	require.ErrorContains(t, stateErr, "v1.1-000000-000020-StateRoot.seg slot 0: expected state root")
+	require.ErrorIs(t, stateErr, context.Canceled)
 }
 
 func TestStateChecksLiteralDirectory(t *testing.T) {
@@ -1098,11 +1171,11 @@ func TestStateRootsKeepsFilenameCompatibility(t *testing.T) {
 func TestCheckCaplinStateReportsMissingIndexBeforeVisibility(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	cfg := clparams.MainnetBeaconConfig
-	info := writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, stateWords(8, length.Hash))
+	writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, stateWords(8, length.Hash))
 	snaps := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, false)
 
 	err := CheckCaplinStateWithBlocks(t.Context(), snaps, nil, &cfg, nil, nil, true, log.New())
-	require.EqualError(t, err, "BlockRoot snapshot segment 0-8: index is missing ("+filepath.Base(info.Path)+")")
+	require.EqualError(t, err, "BlockRoot snapshot segment v1.1-000000000-000000008-BlockRoot.seg: index is missing")
 }
 
 func TestCheckCaplinStateRootsAfterSkippedSegment(t *testing.T) {

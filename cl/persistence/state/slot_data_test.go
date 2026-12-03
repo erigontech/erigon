@@ -18,6 +18,7 @@ package state_accessors
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -349,4 +350,68 @@ func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
 	require.Equal(t, clparams.ElectraVersion, sd.Version)
 	require.Equal(t, uint64(1), sd.Eth1DepositIndex)
 	require.Equal(t, uint64(9), sd.EarliestConsolidationEpoch)
+}
+
+func TestSlotDataDeserializeRejectsMalformedFrames(t *testing.T) {
+	encode := func(t *testing.T, version clparams.StateVersion) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, (&SlotData{
+			Version:        version,
+			Eth1Data:       &cltypes.Eth1Data{},
+			Fork:           &cltypes.Fork{},
+			Eth1DataLength: 1,
+		}).Serialize(&buf))
+		return buf.Bytes()
+	}
+
+	t.Run("unsupported version", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw[0] = byte(clparams.HezeVersion + 1)
+		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("declared length", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)))
+		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("truncated payload", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw = raw[:len(raw)-1]
+		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("trailing bytes", func(t *testing.T) {
+		raw := append(encode(t, clparams.ElectraVersion), 0)
+		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("version without payload", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw[0] = byte(clparams.GloasVersion)
+		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw)))
+	})
+}
+
+func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
+	for _, version := range []clparams.StateVersion{
+		clparams.Phase0Version,
+		clparams.CapellaVersion,
+		clparams.ElectraVersion,
+		clparams.FuluVersion,
+		clparams.GloasVersion,
+	} {
+		t.Run(version.String(), func(t *testing.T) {
+			want := &SlotData{
+				Version:          version,
+				Eth1Data:         &cltypes.Eth1Data{},
+				Eth1DepositIndex: 1,
+				Fork:             &cltypes.Fork{Epoch: 2},
+			}
+			var buf bytes.Buffer
+			require.NoError(t, want.Serialize(&buf))
+
+			got := &SlotData{}
+			require.NoError(t, got.Deserialize(&buf))
+			require.Equal(t, want, got)
+		})
+	}
 }

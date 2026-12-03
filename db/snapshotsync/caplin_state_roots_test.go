@@ -57,11 +57,11 @@ func TestDumpCaplinStateRefusesEmptyMandatoryRoots(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
 	const from, to, per = uint64(0), uint64(8), uint64(8)
 
-	err := dumpCaplinStateWithWordRule(ctx, kv.BlockRoot, rootGetter(map[uint64]bool{5: true}), from, to, per, 0, dirs, 1, log.LvlDebug, logger, true)
+	err := dumpCaplinState(ctx, kv.BlockRoot, rootGetter(map[uint64]bool{5: true}), from, to, per, 0, dirs, 1, log.LvlDebug, logger, true)
 	require.ErrorIs(t, err, errIncompleteStateRange)
 	require.Equal(t, 0, segFileCount(t, dirs.SnapCaplin))
 
-	require.NoError(t, dumpCaplinStateWithWordRule(ctx, kv.RandaoMixes, rootGetter(map[uint64]bool{5: true}), from, to, per, 0, dirs, 1, log.LvlDebug, logger, true))
+	require.NoError(t, dumpCaplinState(ctx, kv.RandaoMixes, rootGetter(map[uint64]bool{5: true}), from, to, per, 0, dirs, 1, log.LvlDebug, logger, true))
 	require.Equal(t, 1, segFileCount(t, dirs.SnapCaplin))
 }
 
@@ -82,7 +82,7 @@ func TestDumpCaplinStateRejectsCorruptMandatoryRoot(t *testing.T) {
 		}
 		return nil, make([]byte, length.Hash), nil
 	}
-	err := dumpCaplinStateWithWordRule(ctx, kv.BlockRoot, corrupt, from, to, per, 0, dirs, 1, log.LvlDebug, logger, true)
+	err := dumpCaplinState(ctx, kv.BlockRoot, corrupt, from, to, per, 0, dirs, 1, log.LvlDebug, logger, true)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errIncompleteStateRange)
 	require.Contains(t, err.Error(), "corrupt")
@@ -99,7 +99,7 @@ func TestDumpCaplinStateWritesSparseRandaoWord(t *testing.T) {
 		}
 		return nil, nil, nil
 	}
-	require.NoError(t, dumpCaplinStateWithWordRule(context.Background(), kv.RandaoMixes, getter, 0, 8, 8, 0, dirs, 1, log.LvlDebug, log.New(), true))
+	require.NoError(t, dumpCaplinState(context.Background(), kv.RandaoMixes, getter, 0, 8, 8, 0, dirs, 1, log.LvlDebug, log.New(), true))
 
 	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
 	require.NoError(t, err)

@@ -87,3 +87,60 @@ func TestEpochDataFromBeaconStateTotalActiveBalance(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, want, got.TotalActiveBalance)
 }
+
+func TestEpochDataDeserializeRejectsMalformedFrames(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MinSeedLookahead = 1
+	cfg.SlotsPerEpoch = 4
+	encode := func(t *testing.T) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, (&EpochData{
+			Version:           clparams.FuluVersion,
+			BeaconConfig:      &cfg,
+			JustificationBits: &cltypes.JustificationBits{},
+			ProposerLookahead: solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)),
+		}).Serialize(&buf))
+		return buf.Bytes()
+	}
+
+	t.Run("declared length", func(t *testing.T) {
+		raw := encode(t)
+		binary.LittleEndian.PutUint64(raw[:8], uint64(len(raw)))
+		require.Error(t, (&EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("truncated payload", func(t *testing.T) {
+		raw := encode(t)
+		raw = raw[:len(raw)-1]
+		require.Error(t, (&EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("trailing bytes", func(t *testing.T) {
+		raw := append(encode(t), 0)
+		require.Error(t, (&EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}).Deserialize(bytes.NewReader(raw)))
+	})
+	t.Run("missing config", func(t *testing.T) {
+		require.Error(t, (&EpochData{Version: clparams.FuluVersion}).Deserialize(bytes.NewReader(encode(t))))
+	})
+	t.Run("unsupported version", func(t *testing.T) {
+		require.Error(t, (&EpochData{Version: clparams.HezeVersion + 1}).Deserialize(bytes.NewReader(encode(t))))
+	})
+}
+
+func TestEpochDataDeserializeAcceptsFuluLookahead(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MinSeedLookahead = 1
+	cfg.SlotsPerEpoch = 4
+	want := &EpochData{
+		Version:            clparams.FuluVersion,
+		BeaconConfig:       &cfg,
+		JustificationBits:  &cltypes.JustificationBits{true},
+		TotalActiveBalance: 123,
+		ProposerLookahead:  solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)),
+	}
+	var buf bytes.Buffer
+	require.NoError(t, want.Serialize(&buf))
+
+	got := &EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}
+	require.NoError(t, got.Deserialize(&buf))
+	require.Equal(t, want, got)
+}

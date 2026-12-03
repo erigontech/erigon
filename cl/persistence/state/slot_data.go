@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -111,31 +112,39 @@ func (m *SlotData) Serialize(w io.Writer) error {
 func (m *SlotData) Deserialize(r io.Reader) error {
 	m.Eth1Data = &cltypes.Eth1Data{}
 	m.Fork = &cltypes.Fork{}
-	var err error
 
-	versionByte := make([]byte, 1)
-	if _, err = r.Read(versionByte); err != nil {
+	var header [9]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
-	m.Version = clparams.StateVersion(versionByte[0])
-
-	lenB := make([]byte, 8)
-	if _, err = r.Read(lenB); err != nil {
+	version := clparams.StateVersion(header[0])
+	if !caplinStateRowVersionSupported(version) {
+		return fmt.Errorf("unsupported state version %d", version)
+	}
+	m.Version = version
+	expectedSize, err := m.encodingSize()
+	if err != nil {
 		return err
 	}
-
-	buf := make([]byte, binary.BigEndian.Uint64(lenB))
-	var n int
-
-	n, err = r.Read(buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if declaredSize := binary.BigEndian.Uint64(header[1:]); declaredSize != expectedSize {
+		return fmt.Errorf("declared payload length %d, expected %d", declaredSize, expectedSize)
+	}
+	buf := make([]byte, expectedSize)
+	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
 	}
-	if n != len(buf) {
-		return io.ErrUnexpectedEOF
+	if err := requireNoTrailingBytes(r); err != nil {
+		return err
 	}
-
 	return ssz2.UnmarshalSSZ(buf, int(m.Version), m.getSchema()...)
+}
+
+func (m *SlotData) encodingSize() (uint64, error) {
+	buf, err := ssz2.MarshalSSZ(nil, m.getSchema()...)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(len(buf)), nil
 }
 
 func (m *SlotData) getSchema() []any {
@@ -163,4 +172,20 @@ func (m *SlotData) getSchema() []any {
 		)
 	}
 	return schema
+}
+
+func caplinStateRowVersionSupported(version clparams.StateVersion) bool {
+	return version <= clparams.HezeVersion
+}
+
+func requireNoTrailingBytes(r io.Reader) error {
+	var b [1]byte
+	n, err := io.ReadFull(r, b[:])
+	if n != 0 {
+		return fmt.Errorf("unexpected trailing bytes")
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }

@@ -457,7 +457,7 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 // frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
-func dumpCaplinStateWithWordRule(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
+func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
 	segName, err := caplinStateFileName(snapName, fromSlot, toSlot)
@@ -617,7 +617,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		if err := dumpCaplinStateWithWordRule(ctx, job.name, s.snapshotTypes.KeyValueGetters[job.name], job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
+		if err := dumpCaplinState(ctx, job.name, s.snapshotTypes.KeyValueGetters[job.name], job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue

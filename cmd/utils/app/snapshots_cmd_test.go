@@ -2173,7 +2173,7 @@ func TestStateAcceptsPublishedPtcPrefix(t *testing.T) {
 	require.NoError(t, reviewStateCheck(t, dirs, &cfg, kv.BlockRoot, kv.PtcWindowEpochTable))
 }
 
-func TestStateRejectsDuplicateIndexVersions(t *testing.T) {
+func TestStatePublishableRejectsDuplicateIndexVersions(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	cfg := clparams.MainnetBeaconConfig
 	reviewDump(t, dirs, &cfg, kv.BlockRoot, 1000, reviewRoot)
@@ -2183,5 +2183,5 @@ func TestStateRejectsDuplicateIndexVersions(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_0, 0, 1000)), data, 0o644))
 	require.ErrorContains(t, checkIfCaplinSnapshotsPublishable(dirs, true, &cfg), "more than one version")
-	require.Error(t, reviewStateCheck(t, dirs, &cfg, kv.BlockRoot), "accepted two accessor versions for BlockRoot [0,1000)")
+	require.NoError(t, reviewStateCheck(t, dirs, &cfg, kv.BlockRoot), "state integrity accepts a superseded index version; publication rejects it")
 }

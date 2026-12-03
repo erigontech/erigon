@@ -37,7 +37,7 @@ func TestDumpCaplinStateUsesRegisteredTypeFilename(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
 	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-	require.NoError(t, dumpCaplinStateWithWordRule(context.Background(), kv.PendingDepositsDump, rootGetter(nil), 0, 50_000, 50_000, 0, dirs, 1, log.LvlDebug, log.New(), true))
+	require.NoError(t, dumpCaplinState(context.Background(), kv.PendingDepositsDump, rootGetter(nil), 0, 50_000, 50_000, 0, dirs, 1, log.LvlDebug, log.New(), true))
 
 	entries, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
 	require.NoError(t, err)

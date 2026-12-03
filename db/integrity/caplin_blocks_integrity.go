@@ -46,6 +46,28 @@ type caplinBlockSegmentResult struct {
 	failure         error
 }
 
+type (
+	caplinBlockWorkerHookKey struct{}
+	caplinWorkerLimitKey     struct{}
+)
+
+type caplinBlockWorkerHook func(context.Context, *snapshotsync.VisibleSegment)
+
+func withCaplinBlockWorkerHook(ctx context.Context, hook caplinBlockWorkerHook) context.Context {
+	return context.WithValue(ctx, caplinBlockWorkerHookKey{}, hook)
+}
+
+func withCaplinWorkerLimit(ctx context.Context, limit int) context.Context {
+	return context.WithValue(ctx, caplinWorkerLimitKey{}, limit)
+}
+
+func caplinWorkerLimit(ctx context.Context) int {
+	if limit, ok := ctx.Value(caplinWorkerLimitKey{}).(int); ok && limit > 0 {
+		return limit
+	}
+	return estimate.AlmostAllCPUs()
+}
+
 func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot *common.Hash, failFast bool, logger log.Logger) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -96,6 +118,9 @@ func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapsh
 	g.SetLimit(estimate.AlmostAllCPUs())
 	for i, segment := range beaconSegments {
 		g.Go(func() error {
+			if hook, ok := gctx.Value(caplinBlockWorkerHookKey{}).(caplinBlockWorkerHook); ok {
+				hook(gctx, segment)
+			}
 			results[i] = checkCaplinBlockSegment(gctx, segment, beaconCfg, failFast)
 			err := results[i].failure
 			if err != nil && (failFast || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
