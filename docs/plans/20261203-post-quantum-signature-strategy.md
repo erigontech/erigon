@@ -81,6 +81,23 @@ re-derivable from a broken genesis key.
 
 **If we do one thing, do the log.**
 
+## Status
+
+Landed on `mh/invalidate-by-atomic-set`:
+
+- the signature suite as a parameter, with both verify paths dispatching on it
+  and an envelope checked only against keys of the suite its header declares;
+- ML-DSA-44, and the hybrid `secp256k1+ml-dsa-44` that requires both halves;
+- suite selection on the keyring, defaulting to secp256k1;
+- `node/components/cidstore`: a content-addressed store, `(cid, info-hash)`
+  refs, publish and fetch through an injected torrent client;
+- the ENR `tr` entry and tracker discovery;
+- the downloader counting its own torrents rather than everything on the
+  client, which is what makes the client safe to share.
+
+Not done: choosing a suite anywhere in node configuration, the tracker server,
+DHT.
+
 ## Ordering
 
 **0. Make UCAN content self-certifying — this also answers SHA-1.**
