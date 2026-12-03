@@ -92,3 +92,15 @@ func TestDeletedOpenFilesListsADeletedFileUntilClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, paths)
 }
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"/data/chaindata":       `'/data/chaindata'`,
+		"/data/my node":         `'/data/my node'`,
+		"/data/it's":            `'/data/it'\''s'`,
+		"/data/$HOME/`id`/$(x)": "'/data/$HOME/`id`/$(x)'",
+		"":                      `''`,
+	} {
+		require.Equal(t, want, ShellQuote(in), in)
+	}
+}

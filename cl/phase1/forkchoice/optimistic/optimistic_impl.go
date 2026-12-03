@@ -79,17 +79,7 @@ func (impl *optimisticStoreImpl) ValidateBlock(blockRoot common.Hash, block *clt
 	blockNum := block.Body.ExecutionPayload.BlockNumber
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	curRoot := blockRoot
-	for {
-		if node, ok := impl.optimisticRoots.Load(curRoot); ok {
-			// validate the block
-			// remove the block from the store
-			impl.optimisticRoots.Delete(curRoot)
-			curRoot = node.(*opNode).parent
-		} else {
-			break
-		}
-	}
+	impl.validateChainLocked(blockRoot)
 	// and try to clean up all nodes with block number less than blockNum
 	toRemoves := []common.Hash{}
 	// for root, node := range impl.optimisticRoots {
@@ -112,26 +102,42 @@ func (impl *optimisticStoreImpl) ValidateBlock(blockRoot common.Hash, block *clt
 	return nil
 }
 
+func (impl *optimisticStoreImpl) ValidateChain(blockRoot common.Hash) {
+	impl.opMutex.Lock()
+	defer impl.opMutex.Unlock()
+	impl.validateChainLocked(blockRoot)
+}
+
+func (impl *optimisticStoreImpl) validateChainLocked(blockRoot common.Hash) {
+	for root := blockRoot; ; {
+		node, ok := impl.optimisticRoots.LoadAndDelete(root)
+		if !ok {
+			return
+		}
+		root = node.(*opNode).parent
+	}
+}
+
 func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
-	// When a block transitions from NOT_VALIDATED -> INVALIDATED, all descendants of the block MUST also transition
-	// from NOT_VALIDATED -> INVALIDATED.
 	if block.Body.ExecutionPayload == nil || *block.Body.ExecutionPayload == (cltypes.Eth1Block{}) {
 		return nil
 	}
+	impl.InvalidateSubtree(blockRoot)
+	return nil
+}
+
+// InvalidateSubtree removes the block and its optimistic descendants.
+func (impl *optimisticStoreImpl) InvalidateSubtree(blockRoot common.Hash) {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	// start from the block to be invalidated, and remove all its descendants
 	toRemoves := []common.Hash{blockRoot}
 	for len(toRemoves) > 0 {
 		curRoot := toRemoves[0]
 		toRemoves = toRemoves[1:]
-		if node, ok := impl.optimisticRoots.Load(curRoot); ok {
-			// remove the invalidated block from the store
-			impl.optimisticRoots.Delete(curRoot)
+		if node, ok := impl.optimisticRoots.LoadAndDelete(curRoot); ok {
 			toRemoves = append(toRemoves, node.(*opNode).children...)
 		}
 	}
-	return nil
 }
 
 func (impl *optimisticStoreImpl) IsOptimistic(root common.Hash) bool {

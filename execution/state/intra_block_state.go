@@ -184,6 +184,7 @@ type IntraBlockState struct {
 	codeReadCount       int64
 	version             Incarnation
 	dep                 int
+	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 
 	// Per-attempt memo of the shared-versionMap SelfDestruct probe: it reads only
@@ -193,6 +194,7 @@ type IntraBlockState struct {
 	sdProbeEpoch uint64
 
 	noConflictDetection bool
+	noOrigins           bool
 	codeByHash          CodeByHash
 
 	revisions revisions
@@ -228,15 +230,15 @@ func New(stateReader StateReader) *IntraBlockState {
 	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
 	ibs.revisions.init()
 	// The IBS is always versioned: it reads through the version-map view and never
-	// materializes a stateObject. Callers that need a shared block-level map rebind
-	// it via SetVersionMap (NewWithVersionMap); the rest get a private empty map.
-	ibs.SetVersionMap(NewVersionMap(nil))
+	// materializes a stateObject. Callers that need a shared block-level map construct
+	// with NewWithVersionMap; the rest get a private empty map.
+	ibs.setVersionMap(NewVersionMap(nil))
 	return ibs
 }
 
 func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *IntraBlockState {
 	ibs := New(stateReader)
-	ibs.SetVersionMap(mvhm)
+	ibs.setVersionMap(mvhm)
 	return ibs
 }
 
@@ -287,13 +289,21 @@ func (ibs *IntraBlockState) CodeReadCount() int64 {
 	return ibs.codeReadCount
 }
 
-// SetVersionMap binds the IBS to a non-nil version map. The IBS always reads and
-// writes through a version map; a nil map is an invariant violation, not a state.
-func (ibs *IntraBlockState) SetVersionMap(versionMap *VersionMap) {
+// setVersionMap binds the IBS to a non-nil version map at construction. The IBS always
+// reads and writes through a version map; a nil map is an invariant violation, not a state.
+func (ibs *IntraBlockState) setVersionMap(versionMap *VersionMap) {
 	if versionMap == nil {
 		panic("IntraBlockState requires a non-nil version map")
 	}
 	ibs.versionMap = versionMap
+}
+
+// RebindVersionMap points a reused worker IBS at the block's shared version map. It is
+// the one remaining version-map binder outside construction: the parallel executor reuses
+// a single IBS across tasks of different blocks. It is removed once the worker constructs
+// its state per run instead of reusing one; no other caller should use it.
+func (ibs *IntraBlockState) RebindVersionMap(versionMap *VersionMap) {
+	ibs.setVersionMap(versionMap)
 }
 
 // StateReader returns the committed-base reader. The parallel executor uses it to
@@ -328,8 +338,9 @@ func (ibs *IntraBlockState) Reset() {
 	ibs.sdProbeEpoch++
 	ibs.accessList.Reset()
 	clear(ibs.transientStorage)
-	ibs.SetVersionMap(NewVersionMap(nil))
+	ibs.setVersionMap(NewVersionMap(nil))
 	ibs.noConflictDetection = false
+	ibs.noOrigins = false
 	ibs.codeByHash = nil
 	clear(ibs.committedBase)
 	// Read side rebinds to a fresh empty set: Reads() at end of
@@ -350,6 +361,26 @@ func (ibs *IntraBlockState) Reset() {
 	ibs.codeReadCount = 0
 	ibs.dep = UnknownDep
 	ibs.stateReadErr = nil
+}
+
+// ResetReader is Reset over another committed-base reader. It also replaces the maps
+// that clear keeps at their largest size and drops an oversized journal and output
+// buffer, so a state kept across blocks does not keep its largest transaction's memory.
+func (ibs *IntraBlockState) ResetReader(stateReader StateReader) {
+	ibs.Reset()
+	ibs.stateReader = stateReader
+	ibs.codeAccess, _ = stateReader.(codeAccessTracker)
+	ibs.accessList = accessList{addresses: make(map[accounts.Address]int)}
+	ibs.sdProbe = nil
+	ibs.committedBase = nil
+	ibs.journal.dirties = make(map[accounts.Address]int)
+	ibs.transientStorage = newTransientStorage()
+	if cap(ibs.journal.entries) > maxKeptJournalEntries {
+		ibs.journal.entries = nil
+	}
+	if cap(ibs.txOutput) > maxKeptTxOutput {
+		ibs.txOutput = nil
+	}
 }
 
 // statePool is sync.Pool's surface, so a test can substitute one that keeps
@@ -422,6 +453,12 @@ func (ibs *IntraBlockState) resetForPool() bool {
 // clears it.
 func (ibs *IntraBlockState) SetNoConflictDetection() { ibs.noConflictDetection = true }
 
+// SetNoOrigins marks a run whose writes are never finalized, such as the
+// message of eth_call: only FinalizedWrites publishes the origins cold reads
+// collect, so they are not collected, and FinalizedWrites refuses such a run.
+// Reset clears it.
+func (ibs *IntraBlockState) SetNoOrigins() { ibs.noOrigins = true }
+
 func (ibs *IntraBlockState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
 
 // Close returns pooled resources (like journal, versioned writes)
@@ -460,6 +497,9 @@ func (ibs *IntraBlockState) TxOutputBuffer() *[]byte {
 
 // maxKeptTxOutput bounds the output buffer one transaction leaves to the next.
 const maxKeptTxOutput = int(datasize.MB)
+
+// maxKeptJournalEntries bounds the journal a kept state carries to its next block: about 1 MB.
+const maxKeptJournalEntries = 1 << 14
 
 // AllocLog reserves the next log slot of the current tx and returns it sized for
 // numTopics/dataSize. The caller must write every topic and every data byte, then
@@ -781,7 +821,10 @@ func (ibs *IntraBlockState) GetCodeSize(addr accounts.Address) (int, error) {
 // EIP-7702 delegation). No-op when the reader doesn't implement it.
 type codeAccessTracker interface {
 	OnCodeAccess(accounts.Address, []byte)
-	OnCodeChange(accounts.CodeHash) func()
+}
+
+type codeChangeTracker interface {
+	OnCodeChange(accounts.Code) (undo func())
 }
 
 func (ibs *IntraBlockState) callCodeAccessHook(addr accounts.Address, code []byte) {
@@ -1202,12 +1245,12 @@ func (ibs *IntraBlockState) accountBase(addr accounts.Address, readStorage bool)
 		}
 		// An in-flight destruct below is not net-absent yet, but the committed record predates it.
 		if destructDep != UnknownDep {
-			ibs.dep = max(ibs.dep, destructDep)
+			ibs.recordDep(destructDep)
 		}
 		// Only the re-creation keeps the account present, so the read must fail validation once it is gone.
 		if recreation != nil {
 			if recreation.Status() == MVReadResultDependency {
-				ibs.dep = max(ibs.dep, recreation.DepIdx())
+				ibs.recordDep(recreation.DepIdx())
 			}
 			if _, ok := ibs.reads.GetAddress(addr); !ok {
 				acc := *readAccount
@@ -1388,8 +1431,8 @@ func (ibs *IntraBlockState) writeCodeCells(addr accounts.Address, code accounts.
 // journalCodeChange journals a code change and calls the tracing hooks.
 func (ibs *IntraBlockState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
 	entry := ibs.journal.codeChange(addr, prevCode, prevHash, wasCommited)
-	if ibs.codeAccess != nil {
-		if undo := ibs.codeAccess.OnCodeChange(code.Hash); undo != nil {
+	if tracker, ok := ibs.stateReader.(codeChangeTracker); ok {
+		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
 				entry.extra = &journalExtra{prevhash: accounts.EmptyCodeHash}
 			}
@@ -1590,6 +1633,16 @@ func (ibs *IntraBlockState) SetStorage(addr accounts.Address, storage Storage) e
 		ibs.recordWriteStorage(addr, key, value, prev)
 	}
 	return nil
+}
+
+// StorageWrites returns a copy of the storage writes this tx recorded for addr.
+func (ibs *IntraBlockState) StorageWrites(addr accounts.Address) Storage {
+	slots := ibs.writes.storage[addr]
+	storage := make(Storage, len(slots))
+	for key, vw := range slots {
+		storage[key] = vw.Val
+	}
+	return storage
 }
 
 // SetIncarnation sets incarnation for account if account exists
@@ -2013,6 +2066,9 @@ func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
+	if ibs.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	ibs.PublishOrigins()
 	writes := ibs.writes.Finalize()
 	var replaced map[accounts.Address]struct{}
@@ -2837,6 +2893,9 @@ func (ibs *IntraBlockState) Writes() *WriteSet {
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
 func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
 	vw.Val = val
@@ -2844,6 +2903,9 @@ func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accou
 }
 
 func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWAddress()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
 	vw.Val = acc
