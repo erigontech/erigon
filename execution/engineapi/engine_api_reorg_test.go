@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state/contracts"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/rpc"
 )
@@ -373,6 +374,77 @@ func TestFcuAllowsReorgBackOnCanonicalChainWhenAfterFinalisedHash(t *testing.T) 
 		blockNum, err = eat.RpcApiClient.BlockNumber()
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), blockNum)
+	})
+}
+
+func TestFcuDoesNotBuildPayloadWhenHeadBelowFinalized(t *testing.T) {
+	ctx := t.Context()
+	logger := testlog.Logger(t, log.LvlDebug)
+	eat, err := engineapitester.DefaultEngineApiTester(ctx, logger, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, eat.Close())
+	})
+	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
+		b2Canon, err := eat.MockCl.BuildCanonicalBlock(ctx)
+		require.NoError(t, err)
+		b3Canon, err := eat.MockCl.BuildCanonicalBlock(ctx)
+		require.NoError(t, err)
+
+		b1Hash := b2Canon.ExecutionPayload.ParentHash
+		b3Hash := b3Canon.ExecutionPayload.BlockHash
+
+		// Send an FCU with FinalizedBlockHash = b3 via EngineApiClient directly (MockCl always finalizes genesis).
+		fcuFinalize := enginetypes.ForkChoiceState{
+			HeadHash:           b3Hash,
+			SafeBlockHash:      b3Hash,
+			FinalizedBlockHash: b3Hash,
+		}
+		var r *enginetypes.ForkChoiceUpdatedResponse
+		if eat.ChainConfig.AmsterdamTime != nil {
+			r, err = eat.EngineApiClient.ForkchoiceUpdatedV4(ctx, &fcuFinalize, nil, nil)
+		} else {
+			r, err = eat.EngineApiClient.ForkchoiceUpdatedV3(ctx, &fcuFinalize, nil)
+		}
+		require.NoError(t, err)
+		require.Equal(t, enginetypes.ValidStatus, r.PayloadStatus.Status)
+
+		// Send an FCU with head b1 (canonical ancestor below finalized b3) and payload attributes.
+		fcuHeadB1 := enginetypes.ForkChoiceState{
+			HeadHash:           b1Hash,
+			SafeBlockHash:      common.Hash{},
+			FinalizedBlockHash: common.Hash{},
+		}
+		beaconRoot := common.Hash{0xbe, 0xac}
+		slotNumber := hexutil.Uint64(1)
+		targetGasLimit := hexutil.Uint64(30_000_000)
+		attrs := enginetypes.PayloadAttributes{
+			Timestamp:             hexutil.Uint64(b2Canon.ExecutionPayload.Timestamp),
+			PrevRandao:            common.Hash{0xaa},
+			SuggestedFeeRecipient: eat.GenesisBlock.Coinbase(),
+			Withdrawals:           make([]*types.Withdrawal, 0),
+			ParentBeaconBlockRoot: &beaconRoot,
+		}
+		if eat.ChainConfig.AmsterdamTime != nil {
+			attrs.SlotNumber = &slotNumber
+			attrs.TargetGasLimit = &targetGasLimit
+		}
+
+		if eat.ChainConfig.AmsterdamTime != nil {
+			r, err = eat.EngineApiClient.ForkchoiceUpdatedV4(ctx, &fcuHeadB1, &attrs, nil)
+		} else {
+			r, err = eat.EngineApiClient.ForkchoiceUpdatedV3(ctx, &fcuHeadB1, &attrs)
+		}
+		require.NoError(t, err)
+		require.Equal(t, enginetypes.ValidStatus, r.PayloadStatus.Status)
+		require.NotNil(t, r.PayloadStatus.LatestValidHash)
+		require.Equal(t, b1Hash, *r.PayloadStatus.LatestValidHash)
+		require.Nil(t, r.PayloadId, "payload build MUST NOT start when head is below finalized block")
+
+		// Canonical head should remain at b3
+		blockNum, err := eat.RpcApiClient.BlockNumber()
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), blockNum)
 	})
 }
 
