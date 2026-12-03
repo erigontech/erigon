@@ -324,30 +324,41 @@ flag:
 - **Port and NAT** — DHT shares the torrent UDP port; the port map needs the
   same treatment as the rest.
 
-## Open: the header tags are ours, not varsig
+## Varsig headers: settled, except the hybrid
 
-All three suite headers are varsig-shaped and none is a verified varsig
-encoding. The sigil, hash and payload-encoding fields are right; the algorithm
-and key slots are tags that only have to be distinct, which is all
-`SuiteForHeader` needs.
+Varsig keeps its **own** algorithm registry, which is deliberately not the
+multicodec table. That distinction is what an earlier reading of this got
+wrong, and it changes the answer for each suite:
 
-Three separate problems sit behind that:
+- **secp256k1 is conformant.** `34 01 | ec 01 | e7 01 | 12 | 71` is varsig v1,
+  ECDSA (`0xEC`, varsig's own discriminant), secp256k1 (`0xE7`, multicodec),
+  SHA2-256, DAG-CBOR. A previous note here claimed the third field was
+  multicodec `x25519-pub` and that the header did not decode. It does; nothing
+  was wrong with it.
+- **ML-DSA-44 is conformant now.** Its varsig discriminant is `0x1210`, which
+  reuses the ML-DSA-44 public-key multicodec code so the wire matches
+  deployments made before varsig's multikey restructuring. ML-DSA-44 has no
+  sub-code, so it is a single segment: `34 01 | 90 24 | 12 | 71`. We had the
+  right value written twice, in the algorithm slot and again where secp256k1
+  puts its curve. Corrected.
+- **The hybrid has no standard form.** Varsig registers no composite
+  construction; the composite-signature work is in X.509 and CMS, where each
+  combination gets one registered algorithm identifier. Following that
+  precedent, one discriminant stands for the pair.
 
-- **No ML-DSA signature-algorithm code exists.** There is a multicodec code for
-  the ML-DSA-44 *public key*, `0x1210`, and it is still draft. We spell it in
-  both slots.
-- **A hybrid is not expressible.** A varsig header names one algorithm and one
-  key. Two of each needs either a dedicated identifier or a different
-  structure.
-- **The secp256k1 header, which predates this work, does not decode.** Its
-  third field is multicodec `0xec` (x25519-pub) and `secp256k1-pub` (`0xe7`)
-  follows it, where the v1 grammar puts the key code in that first slot. It is
-  deployed, so it is kept and pinned rather than corrected on a guess.
+### The hybrid's discriminant is provisional
 
-What to do about it is a decision, not a cleanup: either adopt real codes and
-break the wire once, deliberately, or state plainly that this field is an
-Erigon suite tag and stop implying otherwise. Until then the bytes are pinned
-by tests so neither happens by accident.
+`0x300001`, encoded `81 80 c0 01`, from multicodec's private-use range
+`0x300000`–`0x3FFFFF`, which the specification will never assign meaning to. A
+number chosen outside that range could one day mean something else to someone
+else; one inside it cannot. A test asserts the range rather than the number,
+because the number is meant to change.
+
+Replacing it with a registered discriminant is a deliberate wire break, and
+cheap while nothing is deployed. Upstream request to make: a composite /
+PQ-hybrid construction in the varsig algorithm registry, with the concatenated
+ordering and per-half lengths that make a composite verifiable without
+out-of-band knowledge. See `docs/plans/varsig-composite-request.md`.
 
 ## Not in scope
 

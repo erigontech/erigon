@@ -19,6 +19,7 @@ package scid
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -90,7 +91,10 @@ func TestHybrid_IsDistinguishableFromItsComponents(t *testing.T) {
 }
 
 func TestHybrid_VarsigHeaderIsPinned(t *testing.T) {
-	assert.Equal(t, []byte{0x34, 0x01, 0xec, 0x01, 0x90, 0x24, 0x12, 0x71}, Hybrid.VarsigHeader())
+	// Varsig v1 with a provisional composite discriminant: 0x300001, from
+	// multicodec's private-use range, which is never assigned meaning. One
+	// algorithm segment, because one code stands for the pair.
+	assert.Equal(t, []byte{0x34, 0x01, 0x81, 0x80, 0xc0, 0x01, 0x12, 0x71}, Hybrid.VarsigHeader())
 	s, err := SuiteForHeader(Hybrid.VarsigHeader())
 	require.NoError(t, err)
 	assert.Same(t, Hybrid, s)
@@ -103,4 +107,27 @@ func TestHybrid_HasNoRecoveryByte(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = Hybrid.SignatureDroppingRecoveryByte(make([]byte, Hybrid.SignatureSize()))
 	assert.True(t, ok)
+}
+
+// The hybrid's discriminant is provisional, so what has to hold is not the
+// number but where it comes from: multicodec's private-use range, which the
+// specification will never assign meaning to. A number picked outside it could
+// one day mean something else to someone else.
+func TestHybrid_ProvisionalDiscriminantCannotCollide(t *testing.T) {
+	const (
+		privateUseFirst = 0x300000
+		privateUseLast  = 0x3fffff
+	)
+	header := Hybrid.VarsigHeader()
+	require.Equal(t, byte(0x34), header[0], "varsig sigil")
+	require.Equal(t, byte(0x01), header[1], "varsig version 1")
+
+	algorithm, read := binary.Uvarint(header[2:])
+	require.Positive(t, read, "the algorithm field must be a varint")
+	assert.GreaterOrEqual(t, algorithm, uint64(privateUseFirst))
+	assert.LessOrEqual(t, algorithm, uint64(privateUseLast))
+
+	// What follows the algorithm is the hash and the payload encoding, as for
+	// every other suite.
+	assert.Equal(t, []byte{0x12, 0x71}, header[2+read:])
 }

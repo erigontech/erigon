@@ -31,12 +31,15 @@ import (
 // It is a suite like any other rather than a second envelope shape, so the
 // header, the key length and the registry carry the whole difference.
 //
-// Its header tag is ours and describes nothing: a varsig header names one
-// algorithm and one key, which cannot express two of each. It only has to be
-// distinct from the other two.
+// Its varsig discriminant is PROVISIONAL. Varsig registers no composite
+// construction, so one algorithm code has to stand for the pair, as the IETF's
+// composite signatures do. 0x300001 is taken from multicodec's private-use
+// range, which the specification will never assign meaning to, so it cannot
+// collide with a code anyone else is told to use. Replace it with a registered
+// discriminant once there is one; that is a deliberate wire break.
 var Hybrid = registerSuite(&Suite{
 	name:          "secp256k1+ml-dsa-44",
-	varsigHeader:  []byte{0x34, 0x01, 0xec, 0x01, 0x90, 0x24, 0x12, 0x71},
+	varsigHeader:  []byte{0x34, 0x01, 0x81, 0x80, 0xc0, 0x01, 0x12, 0x71},
 	publicKeySize: 33 + 1312,
 	signatureSize: 64 + 2420,
 	verify: func(pub, digest, sig []byte) bool {
