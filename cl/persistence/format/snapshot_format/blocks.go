@@ -96,7 +96,7 @@ func WriteBlockForSnapshot(w io.Writer, block *cltypes.SignedBeaconBlock, reusab
 }
 
 func readMetadataForBlock(r io.Reader, b []byte) (clparams.StateVersion, common.Hash, error) {
-	if _, err := r.Read(b); err != nil {
+	if _, err := io.ReadFull(r, b); err != nil {
 		return 0, common.Hash{}, err
 	}
 	return clparams.StateVersion(b[0]), common.BytesToHash(b[1:]), nil
@@ -168,16 +168,19 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.
 func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
-	header, blockNumber, blockHash, _, err := readBlockHeaderFromSnapshotWithExecutionData(r, cfg, nil, 0)
+	header, blockNumber, blockHash, _, err := readBlockHeaderFromSnapshot(r, cfg, nil, 0)
 	return header, blockNumber, blockHash, err
 }
 
+// ReadBlockHeaderFromSnapshotForIntegrity reads the beacon block header and the body root decoded from the
+// stored body, so the caller can check that the stored body root belongs to the stored body. The stored
+// version must match expectedVersion and the block must consume the whole frame.
 func ReadBlockHeaderFromSnapshotForIntegrity(r io.Reader, cfg *clparams.BeaconChainConfig, slot uint64, expectedVersion clparams.StateVersion) (*cltypes.SignedBeaconBlockHeader, common.Hash, error) {
-	header, _, _, decodedBodyRoot, err := readBlockHeaderFromSnapshotWithExecutionData(r, cfg, &expectedVersion, slot)
+	header, _, _, decodedBodyRoot, err := readBlockHeaderFromSnapshot(r, cfg, &expectedVersion, slot)
 	return header, decodedBodyRoot, err
 }
 
-func readBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.BeaconChainConfig, expectedVersion *clparams.StateVersion, slot uint64) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, common.Hash, error) {
+func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, expectedVersion *clparams.StateVersion, slot uint64) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, common.Hash, error) {
 	buffer := pool.GetBuffer()
 	defer pool.PutBuffer(buffer)
 

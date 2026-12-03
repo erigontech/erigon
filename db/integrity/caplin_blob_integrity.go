@@ -54,20 +54,20 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 	if err := checkCaplinSnapshotFiles(snapshots, snapshots.Dir(), snaptype.BlobSidecars.Enum(), "blob", report); err != nil {
 		return err
 	}
-	if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), snaptype.BlobSidecars.Enum(), "blob", 0, report); err != nil {
+	if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), snaptype.BlobSidecars.Enum(), "blob", 0, report, logger); err != nil {
 		return err
 	}
 	if beaconCfg.DenebForkEpoch != math.MaxUint64 && beaconCfg.SlotsPerEpoch != 0 && beaconCfg.DenebForkEpoch <= math.MaxUint64/beaconCfg.SlotsPerEpoch {
 		denebSlot := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
 		expectedFrom := denebSlot / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
-		if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), snaptype.BeaconBlocks.Enum(), "beacon", expectedFrom, report); err != nil {
+		if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), snaptype.BeaconBlocks.Enum(), "beacon", expectedFrom, report, logger); err != nil {
 			return err
 		}
 	}
 	view := snapshots.View()
 	defer view.Close()
 
-	for _, visibleErr := range checkCaplinSnapshotsVisible(snapshots, view.BlobSidecars(), snaptype.BlobSidecars.Enum(), "blob") {
+	for _, visibleErr := range checkCaplinSnapshotsVisible(snapshots, view.BlobSidecars(), snaptype.BlobSidecars.Enum(), "blob", logger) {
 		if reportErr := report(visibleErr); reportErr != nil {
 			return reportErr
 		}
@@ -77,7 +77,7 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 			return reportErr
 		}
 	}
-	if err := checkCaplinBlobSnapshotLayout(ctx, view); err != nil {
+	if err := checkCaplinBlobSnapshotLayout(ctx, view, failFast); err != nil {
 		logger.Error("[integrity] CaplinBlobSidecars", "err", err)
 		return err
 	}
@@ -173,10 +173,10 @@ func caplinBlobFingerprints(tx kv.Tx, blob *snapshotsync.VisibleSegment, beacon 
 	return append(fps, fileFingerprint{basename: "canonical-roots", hash: [20]byte(roots.Sum(nil))}), nil
 }
 
-func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.CaplinView) error {
+func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.CaplinView, failFast bool) error {
 	blobSegments := view.BlobSidecars()
 	for _, segment := range blobSegments {
-		if err := checkCaplinSnapshotSegmentTo(ctx, "blob", segment.Src(), nil, segment.Src().To(), true); err != nil {
+		if err := checkCaplinSnapshotSegment(ctx, "blob", segment.Src(), failFast, nil); err != nil {
 			return err
 		}
 	}
@@ -195,7 +195,7 @@ func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.Capli
 				return fmt.Errorf("beacon snapshot coverage missing %d-%d for blob range %d-%d", next, beaconFrom, from, to)
 			}
 			if !walked[beaconSegment] {
-				if err := checkCaplinSnapshotSegmentTo(ctx, "beacon", beaconSegment.Src(), nil, beaconSegment.Src().To(), true); err != nil {
+				if err := checkCaplinSnapshotSegment(ctx, "beacon", beaconSegment.Src(), failFast, nil); err != nil {
 					return err
 				}
 				walked[beaconSegment] = true
