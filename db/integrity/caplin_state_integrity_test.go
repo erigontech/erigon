@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -30,6 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/length"
@@ -326,6 +329,30 @@ func TestCheckCaplinStateRejectsMalformedEpochDataRow(t *testing.T) {
 	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.ErrorContains(t, err, "EpochData")
 	require.ErrorContains(t, err, "slot 0")
+}
+
+func TestCheckCaplinStateRejectsTrailingRowData(t *testing.T) {
+	cfg := denebBlockIntegrityConfig()
+	for _, tc := range []struct {
+		table     string
+		serialize func(io.Writer) error
+	}{
+		{kv.SlotData, (&state_accessors.SlotData{Version: clparams.DenebVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}).Serialize},
+		{kv.EpochData, (&state_accessors.EpochData{Version: clparams.DenebVersion, JustificationBits: &cltypes.JustificationBits{}}).Serialize},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			var frame bytes.Buffer
+			require.NoError(t, tc.serialize(&frame))
+			dirs := datadir.New(t.TempDir())
+			words := stateWords(8, 0)
+			words[0] = append(frame.Bytes(), 0xff)
+			writeRootSeg(t, dirs, tc.table, 0, 8, words)
+			snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{tc.table}, true)
+
+			err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
+			require.ErrorContains(t, err, "state table "+tc.table+" slot 0: declared payload length")
+		})
+	}
 }
 
 func TestCheckCaplinStateRejectsDifferentEndSlots(t *testing.T) {
@@ -764,6 +791,24 @@ func TestCheckCaplinStateFailFastReportsFirstMismatch(t *testing.T) {
 	stateSnapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.StateRoot}, true)
 	err = CheckCaplinStateWithBlocks(t.Context(), stateSnapshots, beaconSnapshots, &cfg, nil, nil, true, log.New())
 	require.ErrorContains(t, err, "v1.1-000000-000020-StateRoot.seg slot 0: expected state root")
+	require.NotErrorIs(t, err, context.Canceled)
+}
+
+func TestCheckCaplinStateFailFastReportsLaterSegmentFailure(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(3)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
+	const size = snaptype.CaplinMergeLimit
+	cfg := denebBlockIntegrityConfig()
+	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, size, slotWords{}.at)
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, size, 2*size, slotWords{size: []byte{1}}.at)
+	writeRootSeg(t, dirs, kv.BlockRoot, 0, 2*size, stateWords(2*size, length.Hash))
+	writeRootSeg(t, dirs, kv.StateRoot, 0, 2*size, stateWords(2*size, length.Hash))
+	beaconSnapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+	stateSnapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.StateRoot}, true)
+
+	err := CheckCaplinStateWithBlocks(t.Context(), stateSnapshots, beaconSnapshots, &cfg, nil, nil, true, log.New())
+	require.ErrorContains(t, err, "slot 10000: read block header")
 	require.NotErrorIs(t, err, context.Canceled)
 }
 
@@ -1428,4 +1473,42 @@ func TestReadCaplinWordRejectsInvalidLength(t *testing.T) {
 
 	_, _, err = readCaplinWord(d.MakeGetter(), nil, 0, "invalid-length.seg", 0)
 	require.ErrorContains(t, err, "word has an invalid length")
+}
+
+func TestCheckCaplinStateCarriesLatePredecessorAcrossMissedSegment(t *testing.T) {
+	const size = snaptype.CaplinMergeLimit
+	cfg := caplinBlocksIntegrityConfig()
+	expected := common.Hash{0xbb}
+	for _, tc := range []struct {
+		name   string
+		parent common.Hash
+	}{
+		{"matching parent", expected},
+		{"wrong parent", common.Hash{0xcc}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			block, root := newCaplinIntegrityBlock(t, &cfg, clparams.GloasVersion, 2*size, tc.parent)
+			writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, size, 2*size, slotWords{}.at)
+			writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 2*size, 3*size, slotWords{2 * size: encodeBeaconBlockSnapshot(t, block)}.at)
+			blockRoots := stateWords(3*size, length.Hash)
+			for slot := size - 1; slot < 2*size; slot++ {
+				copy(blockRoots[slot], expected[:])
+			}
+			for slot := 2 * size; slot < 3*size; slot++ {
+				copy(blockRoots[slot], root[:])
+			}
+			writeRootSeg(t, dirs, kv.BlockRoot, 0, 3*size, blockRoots)
+			writeRootSeg(t, dirs, kv.StateRoot, 0, 3*size, stateWords(3*size, length.Hash))
+			stateSnapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot, kv.StateRoot}, true)
+			beaconSnapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+			err := CheckCaplinStateWithBlocks(t.Context(), stateSnapshots, beaconSnapshots, &cfg, nil, nil, true, log.New())
+			if tc.parent == expected {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "slot 20000: expected parent root "+expected.Hex())
+			}
+		})
+	}
 }
