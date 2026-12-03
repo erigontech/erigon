@@ -213,15 +213,15 @@ func TestParallelDelegatedSenderCreditedInOwnTxMatchesSerial(t *testing.T) {
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(senderKey.PublicKey)
 	alloc[sender] = types.GenesisAccount{Balance: big.NewInt(common.Ether), Code: append([]byte{0xef, 0x01, 0x00}, delegate[:]...)}
-	payback := common.HexToAddress("0x00000000000000000000000000000000006f0000")
-	alloc[payback] = types.GenesisAccount{Balance: big.NewInt(1000), Code: append(creditCall(sender, 1), 0x00)}
+	payer := common.HexToAddress("0x00000000000000000000000000000000006f0000")
+	alloc[payer] = types.GenesisAccount{Balance: big.NewInt(1000), Code: append(creditCall(sender, 1), 0x00)}
 	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
 	alloc[parallelHub] = types.GenesisAccount{Balance: big.NewInt(100), Code: []byte{0x00}}
 	runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
 		for i := range n {
 			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
 			if i == n/2 {
-				addSignedTx(t, b, signer, senderKey, payback, uint256.NewInt(0))
+				addSignedTx(t, b, signer, senderKey, payer, uint256.NewInt(0))
 			}
 		}
 	})

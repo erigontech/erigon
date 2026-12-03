@@ -3016,6 +3016,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			if err != nil {
 				return nil, err
 			}
+			txResult.DeferredCredits = nil
 			if !tipWrites.IsEmpty() {
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.

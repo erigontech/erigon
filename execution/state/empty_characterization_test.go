@@ -18,12 +18,15 @@ package state
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -397,6 +400,30 @@ func TestDeferredCredits_TraceKeepsThePath(t *testing.T) {
 	ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
 	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr], "a traced run must defer like an untraced one")
+}
+
+func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
+	addr := getAddress(40)
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+	ibs := emptyCharIBS(reader, NewVersionMap(nil), 3)
+	ibs.SetTrace(true)
+	ibs.EnableDeferredCredits(getAddress(41), getAddress(42))
+
+	traceIO, stdout := dbg.TraceTransactionIO, os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	dbg.TraceTransactionIO, os.Stdout = true, w
+	addErr := ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer)
+	dbg.TraceTransactionIO, os.Stdout = traceIO, stdout
+	require.NoError(t, w.Close())
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, addErr)
+
+	require.Equal(t, *uint256.NewInt(7), ibs.DeferredCredits()[addr])
+	require.Contains(t, string(out), fmt.Sprintf("AddBalance %x, deferred +7", addr))
 }
 
 func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {

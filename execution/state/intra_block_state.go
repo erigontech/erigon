@@ -668,8 +668,11 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
+	var codeHash VersionedRead[accounts.CodeHash]
+	var hasCodeHash bool
 	if ibs.deferCredits {
-		if codeHash, ok := ibs.reads.GetCodeHash(addr); ok && warmSource(codeHash.Source) && !codeHash.Val.IsEmpty() {
+		codeHash, hasCodeHash = ibs.warmCodeHash(addr)
+		if hasCodeHash && !codeHash.Val.IsEmpty() {
 			return false, true
 		}
 	}
@@ -683,15 +686,21 @@ func (ibs *IntraBlockState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if hasNonce && nonce.Val != 0 {
 		return false, true
 	}
-	codeHash, hasCodeHash := ibs.reads.GetCodeHash(addr)
-	hasCodeHash = hasCodeHash && warmSource(codeHash.Source)
-	if hasCodeHash && !codeHash.Val.IsEmpty() {
-		return false, true
+	if !ibs.deferCredits {
+		codeHash, hasCodeHash = ibs.warmCodeHash(addr)
+		if hasCodeHash && !codeHash.Val.IsEmpty() {
+			return false, true
+		}
 	}
 	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false
 	}
 	return codeHash.Val == accounts.EmptyCodeHash, true
+}
+
+func (ibs *IntraBlockState) warmCodeHash(addr accounts.Address) (VersionedRead[accounts.CodeHash], bool) {
+	codeHash, ok := ibs.reads.GetCodeHash(addr)
+	return codeHash, ok && warmSource(codeHash.Source)
 }
 
 // emptyFromFields computes the EIP-161 emptiness verdict for an
@@ -1007,6 +1016,9 @@ func (ibs *IntraBlockState) AddBalance(addr accounts.Address, amount uint256.Int
 		return ibs.TouchAccount(addr)
 	}
 	if deferred, err := ibs.tryDeferCredit(addr, amount, reason); err != nil || deferred {
+		if deferred && dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
+			fmt.Printf("%d (%d.%d) AddBalance %x, deferred +%s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, amount.String())
+		}
 		return err
 	}
 
