@@ -21,8 +21,8 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -44,7 +44,9 @@ import (
 )
 
 func TestPublisher(t *testing.T) {
-	newPublisherTest(t).run(func(ctx context.Context, t *testing.T, pt publisherTest) {
+	synctest.Test(t, func(t *testing.T) {
+		pt := newPublisherTest(t)
+		pt.start()
 		pt.peerEvent(&sentryproto.PeerEvent{
 			PeerId:  PeerIdFromUint64(1).H512(),
 			EventId: sentryproto.PeerEvent_Connect,
@@ -82,10 +84,12 @@ func TestPublisher(t *testing.T) {
 		header1 := &types.Header{Number: *uint256.NewInt(1)}
 		block1 := types.NewBlockWithHeader(header1, nil)
 		td1 := uint256.NewInt(5)
-		waitPeersMayMissHash := func(peersCount int) func() bool {
-			return func() bool { return len(pt.peerTracker.ListPeersMayMissBlockHash(header1.Hash())) == peersCount }
+		requirePeersMayMissHash := func(peersCount int) {
+			t.Helper()
+			synctest.Wait()
+			require.Len(t, pt.peerTracker.ListPeersMayMissBlockHash(header1.Hash()), peersCount)
 		}
-		require.Eventually(t, waitPeersMayMissHash(8), time.Second, 5*time.Millisecond)
+		requirePeersMayMissHash(8)
 		pt.newBlockEvent(&DecodedInboundMessage[*eth.NewBlockPacket]{
 			PeerId: PeerIdFromUint64(1),
 			Decoded: &eth.NewBlockPacket{
@@ -93,7 +97,7 @@ func TestPublisher(t *testing.T) {
 				TD:    *td1,
 			},
 		})
-		require.Eventually(t, waitPeersMayMissHash(7), time.Second, 5*time.Millisecond)
+		requirePeersMayMissHash(7)
 		pt.newBlockEvent(&DecodedInboundMessage[*eth.NewBlockPacket]{
 			PeerId: PeerIdFromUint64(2),
 			Decoded: &eth.NewBlockPacket{
@@ -101,7 +105,7 @@ func TestPublisher(t *testing.T) {
 				TD:    *td1,
 			},
 		})
-		require.Eventually(t, waitPeersMayMissHash(6), time.Second, 5*time.Millisecond)
+		requirePeersMayMissHash(6)
 		pt.newBlockHashesEvent(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
 			PeerId: PeerIdFromUint64(3),
 			Decoded: &eth.NewBlockHashesPacket{
@@ -111,7 +115,7 @@ func TestPublisher(t *testing.T) {
 				},
 			},
 		})
-		require.Eventually(t, waitPeersMayMissHash(5), time.Second, 5*time.Millisecond)
+		requirePeersMayMissHash(5)
 		pt.newBlockHashesEvent(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
 			PeerId: PeerIdFromUint64(4),
 			Decoded: &eth.NewBlockHashesPacket{
@@ -121,13 +125,10 @@ func TestPublisher(t *testing.T) {
 				},
 			},
 		})
-		require.Eventually(t, waitPeersMayMissHash(4), time.Second, 5*time.Millisecond)
+		requirePeersMayMissHash(4)
 
 		p := pt.publisher
 		p.PublishNewBlock(block1, *uint256.NewInt(55))
-		waitSends := func(sendsCount int) func() bool {
-			return func() bool { return len(pt.capturedSends()) == sendsCount }
-		}
 		// NewBlock announces should be send to only sqrt(peers) that do not know about this block hash
 		// according to our knowledge: sqrt(4)=2 -> peers 5,6
 		knownSends := map[PeerId]struct{}{}
@@ -135,7 +136,8 @@ func TestPublisher(t *testing.T) {
 		knownSends[*PeerIdFromUint64(2)] = struct{}{}
 		knownSends[*PeerIdFromUint64(3)] = struct{}{}
 		knownSends[*PeerIdFromUint64(4)] = struct{}{}
-		require.Eventually(t, waitSends(2), time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.Len(t, pt.capturedSends(), 2)
 		capturedSend1PeerId := *PeerIdFromH512(pt.capturedSends()[0].PeerId)
 		_, known := knownSends[capturedSend1PeerId]
 		require.False(t, known)
@@ -148,7 +150,8 @@ func TestPublisher(t *testing.T) {
 		p.PublishNewBlockHashes(block1)
 		// NewBlockHashes should be sent to all remaining peers that do not already know this block hash
 		// according to our knowledge: peers 7,8
-		require.Eventually(t, waitSends(4), time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.Len(t, pt.capturedSends(), 4)
 		capturedSend3PeerId := *PeerIdFromH512(pt.capturedSends()[2].PeerId)
 		_, known = knownSends[capturedSend3PeerId]
 		require.False(t, known)
@@ -171,12 +174,14 @@ func TestPublisher(t *testing.T) {
 		})
 
 		// all 8 peers must now know about the hash according to our knowledge
-		require.Eventually(t, waitPeersMayMissHash(0), time.Second, 5*time.Millisecond)
+		requirePeersMayMissHash(0)
 	})
 }
 
 func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
-	newPublisherTest(t).run(func(ctx context.Context, t *testing.T, pt publisherTest) {
+	synctest.Test(t, func(t *testing.T) {
+		pt := newPublisherTest(t)
+		pt.start()
 		for i := uint64(1); i <= 3; i++ {
 			pt.peerEvent(&sentryproto.PeerEvent{
 				PeerId:  PeerIdFromUint64(i).H512(),
@@ -210,12 +215,7 @@ func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
 			Times(1)
 
 		pt.publisher.PublishBlockRangeUpdate(packet)
-
-		select {
-		case <-sendDone:
-		case <-time.After(time.Second):
-			require.FailNow(t, "timed out waiting for block range update send")
-		}
+		<-sendDone
 	})
 }
 
@@ -369,26 +369,17 @@ func (pt publisherTest) capturedSends() []*sentryproto.SendMessageByIdRequest {
 	return *pt.capturedSendsPtr
 }
 
-func (pt publisherTest) run(f func(ctx context.Context, t *testing.T, pt publisherTest)) {
-	var done atomic.Bool
-	pt.t.Run("start", func(t *testing.T) {
-		go func() {
-			defer done.Store(true)
-			eg, ctx := errgroup.WithContext(pt.ctx)
-			eg.Go(func() error { return pt.peerTracker.Run(ctx) })
-			eg.Go(func() error { return pt.publisher.Run(ctx) })
-			err := eg.Wait()
-			require.ErrorIs(t, err, context.Canceled)
-		}()
-	})
-
-	pt.t.Run("test", func(t *testing.T) {
-		f(pt.ctx, t, pt)
-	})
-
-	pt.t.Run("stop", func(t *testing.T) {
+func (pt publisherTest) start() {
+	done := make(chan error, 1)
+	go func() {
+		eg, ctx := errgroup.WithContext(pt.ctx)
+		eg.Go(func() error { return pt.peerTracker.Run(ctx) })
+		eg.Go(func() error { return pt.publisher.Run(ctx) })
+		done <- eg.Wait()
+	}()
+	pt.t.Cleanup(func() {
 		pt.ctxCancel()
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		require.ErrorIs(pt.t, <-done, context.Canceled)
 	})
 }
 

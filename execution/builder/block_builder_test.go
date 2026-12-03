@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -31,144 +32,155 @@ import (
 func TestBlockBuilderRunningHasNotFailed(t *testing.T) {
 	t.Parallel()
 
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
-		<-release
-		return nil, errors.New("builder stopped")
-	}, &Parameters{}, time.Minute, time.Minute)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
+			<-release
+			return nil, errors.New("builder stopped")
+		}, &Parameters{}, time.Minute, time.Minute)
 
-	require.Never(t, b.Failed, 50*time.Millisecond, 5*time.Millisecond)
+		synctest.Wait()
+		require.False(t, b.Failed())
+	})
 }
 
 func TestBlockBuilderStoppedForItsPayloadHasNotFailed(t *testing.T) {
 	t.Parallel()
 
-	b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-		for !interrupt.Load() {
-			time.Sleep(time.Millisecond)
-		}
-		return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
-	}, &Parameters{}, time.Minute, time.Minute)
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
+			for !interrupt.Load() {
+				time.Sleep(time.Millisecond)
+			}
+			return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
+		}, &Parameters{}, time.Minute, time.Minute)
 
-	_, err := b.Stop(t.Context())
-	require.NoError(t, err)
+		_, err := b.Stop(t.Context())
+		require.NoError(t, err)
 
-	// Collecting the payload is what a proposal does. Reading that as failure would make a repeated
-	// request rebuild from scratch instead of being handed the block that was just built.
-	require.False(t, b.Failed())
+		// Collecting the payload is what a proposal does. Reading that as failure would make a repeated
+		// request rebuild from scratch instead of being handed the block that was just built.
+		require.False(t, b.Failed())
+	})
 }
 
 func TestBlockBuilderHasFailedOnceItErrors(t *testing.T) {
 	t.Parallel()
 
-	b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
-		return nil, errors.New("build failed")
-	}, &Parameters{}, time.Minute, time.Minute)
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
+			return nil, errors.New("build failed")
+		}, &Parameters{}, time.Minute, time.Minute)
 
-	require.Eventually(t, b.Failed, time.Second, time.Millisecond)
+		synctest.Wait()
+		require.True(t, b.Failed())
+	})
 }
 
 func TestBlockBuilderStaysReusableOnceItFillsTheBlock(t *testing.T) {
 	t.Parallel()
 
-	built := make(chan struct{})
-	b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
-		defer close(built)
-		return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
-	}, &Parameters{}, time.Minute, time.Minute)
+	synctest.Test(t, func(t *testing.T) {
+		built := make(chan struct{})
+		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
+			defer close(built)
+			return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
+		}, &Parameters{}, time.Minute, time.Minute)
 
-	<-built
-	// A builder that ran out of room holds a complete payload, so its id is still worth reusing.
-	require.Never(t, b.Failed, 50*time.Millisecond, 5*time.Millisecond)
+		<-built
+		// A builder that ran out of room holds a complete payload, so its id is still worth reusing.
+		synctest.Wait()
+		require.False(t, b.Failed())
+	})
 }
 
 func TestBlockBuilderReleasesABuildThatIgnoresTheDeadline(t *testing.T) {
 	t.Parallel()
 
-	// A build parked in something that never reads the interrupt flag - a transaction provider
-	// waiting on a block, say - would hold its read view until the builder count forced it out.
-	released := make(chan error, 1)
-	b := NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
-		select {
-		case <-ctx.Done():
-			released <- ctx.Err()
-		case <-time.After(time.Minute):
-			released <- errors.New("build was never released")
-		}
-		return nil, errors.New("builder stopped")
-	}, &Parameters{}, time.Millisecond, 10*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		// A build parked in something that never reads the interrupt flag - a transaction provider
+		// waiting on a block, say - would hold its read view until the builder count forced it out.
+		released := make(chan error, 1)
+		b := NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
+			select {
+			case <-ctx.Done():
+				released <- ctx.Err()
+			case <-time.After(time.Minute):
+				released <- errors.New("build was never released")
+			}
+			return nil, errors.New("builder stopped")
+		}, &Parameters{}, time.Millisecond, 10*time.Millisecond)
 
-	select {
-	case err := <-released:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(10 * time.Second):
-		t.Fatal("build outlived its budget without being released")
-	}
-	require.Eventually(t, b.Failed, 5*time.Second, time.Millisecond)
+		require.ErrorIs(t, <-released, context.Canceled)
+		synctest.Wait()
+		require.True(t, b.Failed())
+	})
 }
 
 func TestBlockBuilderStillHandsOverAPayloadWhenItsBudgetRunsOut(t *testing.T) {
 	t.Parallel()
 
-	// Reaching the budget asks for the block it has, which is what the budget is for. Only a build
-	// that will not answer is discarded.
-	b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-		for !interrupt.Load() {
-			time.Sleep(time.Millisecond)
-		}
-		return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
-	}, &Parameters{}, time.Millisecond, time.Minute)
+	synctest.Test(t, func(t *testing.T) {
+		// Reaching the budget asks for the block it has, which is what the budget is for. Only a build
+		// that will not answer is discarded.
+		b := NewBlockBuilder(t.Context(), func(_ context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
+			for !interrupt.Load() {
+				time.Sleep(time.Millisecond)
+			}
+			return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
+		}, &Parameters{}, time.Millisecond, time.Minute)
 
-	require.Eventually(t, func() bool { return b.Block() != nil }, 5*time.Second, time.Millisecond)
-	require.False(t, b.Failed())
+		<-b.done
+		require.NotNil(t, b.Block())
+		require.False(t, b.Failed())
+	})
 }
 
 func TestBlockBuilderKeepsAHealthyBuildThatIsSlowToObserveTheStop(t *testing.T) {
 	t.Parallel()
 
-	// A single heavy transaction has no interrupt boundary, so a healthy build can be slow to
-	// answer the stop without being unresponsive. Discarding it destroys a payload a proposal may
-	// still collect.
-	b := NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-			return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
-		}
-	}, &Parameters{}, time.Millisecond, 5*time.Second)
+	synctest.Test(t, func(t *testing.T) {
+		// A single heavy transaction has no interrupt boundary, so a healthy build can be slow to
+		// answer the stop without being unresponsive. Discarding it destroys a payload a proposal may
+		// still collect.
+		b := NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, _ *atomic.Bool) (*types.BlockWithReceipts, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+				return &types.BlockWithReceipts{Block: types.NewBlock(&types.Header{}, nil, nil, nil, nil, nil)}, nil
+			}
+		}, &Parameters{}, time.Millisecond, 5*time.Second)
 
-	result, err := b.Stop(t.Context())
-	require.NoError(t, err)
-	require.NotNil(t, result)
+		result, err := b.Stop(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, result)
+	})
 }
 
 func TestBlockBuilderReleasesABuildThatWedgesAfterObservingTheStop(t *testing.T) {
 	t.Parallel()
 
-	// Observing the stop earns the build its grace, not an unbounded stay. Discard must still cancel
-	// context-aware work that blocks later in the build.
-	released := make(chan error, 1)
-	NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
-		for !interrupt.Load() {
-			time.Sleep(time.Millisecond)
-		}
-		select {
-		case <-ctx.Done():
-			released <- ctx.Err()
-		case <-time.After(time.Minute):
-			released <- errors.New("build was never released")
-		}
-		return nil, errors.New("builder stopped")
-	}, &Parameters{}, time.Millisecond, 50*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		// Observing the stop earns the build its grace, not an unbounded stay. Discard must still cancel
+		// context-aware work that blocks later in the build.
+		released := make(chan error, 1)
+		NewBlockBuilder(t.Context(), func(ctx context.Context, _ *Parameters, interrupt *atomic.Bool) (*types.BlockWithReceipts, error) {
+			for !interrupt.Load() {
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-ctx.Done():
+				released <- ctx.Err()
+			case <-time.After(time.Minute):
+				released <- errors.New("build was never released")
+			}
+			return nil, errors.New("builder stopped")
+		}, &Parameters{}, time.Millisecond, 50*time.Millisecond)
 
-	select {
-	case err := <-released:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(5 * time.Second):
-		t.Fatal("wedged build outlived its grace without being released")
-	}
+		require.ErrorIs(t, <-released, context.Canceled)
+	})
 }
 
 func TestBlockBuilderReplaysPayloadCompletedAfterDiscard(t *testing.T) {

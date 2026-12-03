@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -45,10 +46,11 @@ import (
 func TestMessageListenerRegisterBlockHeadersObserver(t *testing.T) {
 	t.Parallel()
 
-	peerId := PeerIdFromUint64(1)
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	test.run(func(ctx context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		test.start()
 		var done atomic.Bool
 		observer := func(message *DecodedInboundMessage[*eth.BlockHeadersPacket66]) {
 			require.Equal(t, peerId, message.PeerId)
@@ -70,17 +72,19 @@ func TestMessageListenerRegisterBlockHeadersObserver(t *testing.T) {
 			},
 		}
 
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.True(t, done.Load())
 	})
 }
 
 func TestMessageListenerRegisterPeerEventObserver(t *testing.T) {
 	t.Parallel()
 
-	peerId := PeerIdFromUint64(1)
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	test.run(func(ctx context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		test.start()
 		var done atomic.Bool
 		observer := func(message *sentryproto.PeerEvent) {
 			require.Equal(t, peerId.H512(), message.PeerId)
@@ -98,17 +102,19 @@ func TestMessageListenerRegisterPeerEventObserver(t *testing.T) {
 			},
 		}
 
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.True(t, done.Load())
 	})
 }
 
 func TestMessageListenerRegisterNewBlockObserver(t *testing.T) {
 	t.Parallel()
 
-	peerId := PeerIdFromUint64(1)
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	test.run(func(ctx context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		test.start()
 		var done atomic.Bool
 		observer := func(message *DecodedInboundMessage[*eth.NewBlockPacket]) {
 			require.Equal(t, peerId, message.PeerId)
@@ -127,17 +133,19 @@ func TestMessageListenerRegisterNewBlockObserver(t *testing.T) {
 			},
 		}
 
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.True(t, done.Load())
 	})
 }
 
 func TestMessageListenerRegisterNewBlockHashesObserver(t *testing.T) {
 	t.Parallel()
 
-	peerId := PeerIdFromUint64(1)
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	test.run(func(ctx context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		test.start()
 		var done atomic.Bool
 		observer := func(message *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {
 			require.Equal(t, peerId, message.PeerId)
@@ -157,18 +165,20 @@ func TestMessageListenerRegisterNewBlockHashesObserver(t *testing.T) {
 			},
 		}
 
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.True(t, done.Load())
 	})
 }
 
 func TestMessageListenerRegisterBlockBodiesObserver(t *testing.T) {
 	t.Parallel()
 
-	peerId := PeerIdFromUint64(1)
-	header := newMockBlockHeaders(1)[0]
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	test.run(func(ctx context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		header := newMockBlockHeaders(1)[0]
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		test.start()
 		var done atomic.Bool
 		observer := func(message *DecodedInboundMessage[BlockBodiesEnvelope]) {
 			require.Equal(t, peerId, message.PeerId)
@@ -190,7 +200,8 @@ func TestMessageListenerRegisterBlockBodiesObserver(t *testing.T) {
 			},
 		}
 
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.True(t, done.Load())
 	})
 }
 
@@ -223,12 +234,13 @@ func TestMessageListenerPenalizesMalformedListEnvelope(t *testing.T) {
 func TestMessageListenerShouldPenalizePeerWhenErrInvalidRlp(t *testing.T) {
 	t.Parallel()
 
-	peerId1 := PeerIdFromUint64(1)
-	peerId2 := PeerIdFromUint64(2)
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	mockExpectPenalizePeer(t, test.sentryClient, peerId1)
-	test.run(func(ctx context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peerId1 := PeerIdFromUint64(1)
+		peerId2 := PeerIdFromUint64(2)
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		mockExpectPenalizePeer(t, test.sentryClient, peerId1)
+		test.start()
 		var done atomic.Bool
 		observer := func(message *DecodedInboundMessage[*eth.BlockHeadersPacket66]) {
 			require.Equal(t, peerId2, message.PeerId)
@@ -254,7 +266,8 @@ func TestMessageListenerShouldPenalizePeerWhenErrInvalidRlp(t *testing.T) {
 			},
 		}
 
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.True(t, done.Load())
 	})
 }
 
@@ -319,6 +332,16 @@ func (mlt *messageListenerTest) run(f func(ctx context.Context, t *testing.T)) {
 	mlt.t.Run("stop", func(t *testing.T) {
 		mlt.ctxCancel()
 		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
+	})
+}
+
+// start runs the message listener until the end of a synctest bubble.
+func (mlt *messageListenerTest) start() {
+	done := make(chan error, 1)
+	go func() { done <- mlt.messageListener.Run(mlt.ctx) }()
+	mlt.t.Cleanup(func() {
+		mlt.ctxCancel()
+		require.ErrorIs(mlt.t, <-done, context.Canceled)
 	})
 }
 
