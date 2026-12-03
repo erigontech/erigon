@@ -434,3 +434,29 @@ func TestGloasProposalRetriesV4TemplateWithFullBody(t *testing.T) {
 		require.JSONEq(t, `{"min_bid":"0","builder_boost_factor":"100","builders":[]}`, body)
 	}
 }
+
+// A template the beacon node cannot give is not asked for past the slot it was for: the next slots are the validator's too.
+func TestATemplateIsNotRetriedPastItsSlot(t *testing.T) {
+	cfg, key, block, _ := proposalFixture(t, clparams.GloasVersion)
+	var asks atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /eth/v4/validator/blocks/1", func(w http.ResponseWriter, _ *http.Request) {
+		asks.Add(1)
+		time.Sleep(300 * time.Millisecond)
+		http.Error(w, "no payload", http.StatusInternalServerError)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	slot := time.Duration(cfg.SecondsPerSlot) * time.Second
+	service := &Service{
+		client:                NewBeaconClient(server.URL),
+		cfg:                   cfg,
+		genesisTime:           uint64(time.Now().Add(1500*time.Millisecond).Unix()) - (block.Slot+1)*cfg.SecondsPerSlot,
+		genesisValidatorsRoot: common.Hash{3},
+		logger:                log.New(),
+	}
+	slotEnd := time.Unix(int64(service.genesisTime), 0).Add(time.Duration(block.Slot+1) * slot)
+
+	require.Error(t, service.proposeBlock(t.Context(), block.Slot, key))
+	require.WithinDuration(t, slotEnd, time.Now(), 400*time.Millisecond, "asked %d times", asks.Load())
+}

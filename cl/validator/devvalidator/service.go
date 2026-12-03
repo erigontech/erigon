@@ -384,11 +384,19 @@ func (s *Service) proposeBlock(ctx context.Context, slot uint64, key *ValidatorK
 	// is busy with fork choice (semaphore contention in AssembleBlock).
 	tmplStart := time.Now()
 	randaoQuery := "randao_reveal=" + hexutil.Encode(randaoReveal[:])
+	// A block for a slot that has ended is not proposed, so its template is not asked for after it.
+	tmplCtx, slotEnd := ctx, time.Now().Add(time.Hour)
+	if s.genesisTime != 0 {
+		slotEnd = time.Unix(int64(s.genesisTime), 0).Add(time.Duration(slot+1) * time.Duration(s.cfg.SecondsPerSlot) * time.Second)
+		var cancelTmpl context.CancelFunc
+		tmplCtx, cancelTmpl = context.WithDeadline(ctx, slotEnd)
+		defer cancelTmpl()
+	}
 	fetchTemplate := func() (*beaconResponse, error) {
 		if version < clparams.GloasVersion {
-			return s.client.getResponse(ctx, fmt.Sprintf("/eth/v3/validator/blocks/%d?%s", slot, randaoQuery))
+			return s.client.getResponse(tmplCtx, fmt.Sprintf("/eth/v3/validator/blocks/%d?%s", slot, randaoQuery))
 		}
-		return s.client.postResponse(ctx, fmt.Sprintf("/eth/v4/validator/blocks/%d?%s&include_payload=true", slot, randaoQuery),
+		return s.client.postResponse(tmplCtx, fmt.Sprintf("/eth/v4/validator/blocks/%d?%s&include_payload=true", slot, randaoQuery),
 			gloasBuilderConfig, http.Header{"Eth-Consensus-Version": {version.String()}})
 	}
 	var response *beaconResponse
@@ -397,7 +405,7 @@ func (s *Service) proposeBlock(ctx context.Context, slot uint64, key *ValidatorK
 	for range 5 {
 		attempts++
 		response, getErr = fetchTemplate()
-		if getErr == nil {
+		if getErr == nil || time.Until(slotEnd) < 500*time.Millisecond {
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
