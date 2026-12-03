@@ -609,8 +609,8 @@ func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 	only(next.Logs(), common.Address{0x04}, 0)
 }
 
-// A receipt keeps what GetLogs returned while the entry behind it is reused by
-// a later transaction and by the next TransactionState.
+// Logs handed to a caller stay as they were while the entry behind them is
+// reused by a later transaction and by the next TransactionState.
 func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	t.Parallel()
 
@@ -618,8 +618,8 @@ func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	ibs.SetTxContext(1, 0)
 	ibs.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{0xaa}}, Data: []byte{1, 2, 3}})
 	receipt := ibs.GetLogs(0, common.Hash{0xde}, 1, common.Hash{0xad})
+	held := map[string]types.Logs{"GetLogs": receipt, "GetRawLogs": ibs.GetRawLogs(0), "LogsSince": ibs.LogsSince(0)}
 	entry := ibs.logs.entries[0]
-	require.NotSame(t, entry, receipt[0])
 
 	overwrite := func(ibs *TransactionState) *types.Log {
 		ibs.SetTxContext(2, 0)
@@ -633,8 +633,10 @@ func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	ibs.Close()
 	overwrite(New(nil))
 
-	require.Equal(t, common.Address{0x01}, receipt[0].Address)
-	require.Equal(t, []common.Hash{{0xaa}}, receipt[0].Topics)
-	require.Equal(t, hexutil.Bytes{1, 2, 3}, receipt[0].Data)
+	for name, logs := range held {
+		require.Equal(t, common.Address{0x01}, logs[0].Address, name)
+		require.Equal(t, []common.Hash{{0xaa}}, logs[0].Topics, name)
+		require.Equal(t, hexutil.Bytes{1, 2, 3}, logs[0].Data, name)
+	}
 	require.Equal(t, common.Hash{0xde}, receipt[0].TxHash)
 }
