@@ -37,6 +37,10 @@ type Suite struct {
 	// verifier does not need, as secp256k1 does: r || s || v.
 	recoveryByte bool
 	verify       func(pub, digest, sig []byte) bool
+	// derive makes one generation of an authority chain from a seed. Each
+	// suite keeps its own KDF label, so adding a suite cannot change the keys
+	// an existing identity derives.
+	derive func(seed []byte, generation uint32) (Signer, error)
 }
 
 func (s *Suite) Name() string { return s.name }
@@ -58,6 +62,13 @@ var Secp256k1 = registerSuite(&Suite{
 	recoveryByte:  true,
 	verify: func(pub, digest, sig []byte) bool {
 		return crypto.VerifySignature(pub, digest, sig)
+	},
+	derive: func(seed []byte, generation uint32) (Signer, error) {
+		key, err := AuthorityKeyAt(seed, generation)
+		if err != nil {
+			return nil, err
+		}
+		return LocalSigner(key), nil
 	},
 })
 
@@ -140,4 +151,13 @@ func VerifyDigestByOneOf(keys [][]byte, digest, sig []byte) bool {
 		}
 	}
 	return false
+}
+
+// AuthoritySignerAt derives one generation of an identity's authority chain in
+// the given suite.
+func AuthoritySignerAt(seed []byte, generation uint32, suite *Suite) (Signer, error) {
+	if len(seed) < MinSeedLen {
+		return nil, fmt.Errorf("authority seed is %d bytes, needs at least %d", len(seed), MinSeedLen)
+	}
+	return suite.derive(seed, generation)
 }
