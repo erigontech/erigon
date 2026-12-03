@@ -368,6 +368,8 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	horizon := forkchoice.StallHorizonEpoch(f.anchor.Slot(), &f.config)
 	target := solid.Checkpoint{Epoch: horizon + 1, Root: f.anchorRoot}
 	slot := target.Epoch * width
+	f.store.MarkStallObserved(slot, f.store.HighestSeen())
+	require.True(t, f.store.StallObserved(slot))
 	advanced, err := f.anchor.Copy()
 	require.NoError(t, err)
 	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, slot))
