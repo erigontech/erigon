@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -120,6 +121,45 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 	return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("dependent root not found for epoch %d", epoch))
 }
 
+// appendEpochAttesterDuties adds a duty for every requested validator that the committees of the
+// epoch hold. committee returns the committee at one committee index and the committees per slot,
+// which bounds the walk.
+func appendEpochAttesterDuties(resp []attesterDutyResponse, idxSet map[int]struct{}, expectedSlot, slotsPerEpoch uint64,
+	committee func(slot, committeeIndex uint64) ([]uint32, uint64, error),
+	publicKey func(validatorIndex uint64) (common.Bytes48, error),
+) ([]attesterDutyResponse, error) {
+	for slot := expectedSlot; slot < expectedSlot+slotsPerEpoch; slot++ {
+		for committeeIndex := uint64(0); ; committeeIndex++ {
+			validatorIndices, committeesAtSlot, err := committee(slot, committeeIndex)
+			if err != nil {
+				return nil, err
+			}
+			for position, validatorIndex := range validatorIndices {
+				if _, ok := idxSet[int(validatorIndex)]; !ok {
+					continue
+				}
+				pubkey, err := publicKey(uint64(validatorIndex))
+				if err != nil {
+					return nil, err
+				}
+				resp = append(resp, attesterDutyResponse{
+					Pubkey:                  pubkey,
+					ValidatorIndex:          uint64(validatorIndex),
+					CommitteeIndex:          committeeIndex,
+					CommitteeLength:         uint64(len(validatorIndices)),
+					ValidatorCommitteeIndex: uint64(position),
+					CommitteesAtSlot:        committeesAtSlot,
+					Slot:                    slot,
+				})
+			}
+			if committeeIndex+1 >= committeesAtSlot {
+				break
+			}
+		}
+	}
+	return resp, nil
+}
+
 func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	if err := a.refuseLaggingHead(); err != nil {
 		return nil, err
@@ -160,7 +200,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	var dependentRoot common.Hash
 	var servedHeadRoot common.Hash
 	var optimistic, useHistory, stallAdvance bool
-	var publicKeys map[uint64]common.Bytes48
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		headEpoch := state.Epoch(s)
@@ -180,84 +219,42 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 			return err
 		}
 		dependentRoot = root
-		if len(idxSet) == 0 {
+		if stallAdvance || len(idxSet) == 0 {
 			return nil
 		}
-		if stallAdvance {
-			publicKeys = make(map[uint64]common.Bytes48, len(idxSet))
-			for idx := range idxSet {
-				if idx < 0 || idx >= s.ValidatorLength() {
-					continue
-				}
-				publicKey, err := s.ValidatorPublicKey(idx)
-				if err != nil {
-					return err
-				}
-				publicKeys[uint64(idx)] = publicKey
-			}
-			return nil
-		}
-		// get active validator indicies
 		committeeCount := s.CommitteeCount(epoch)
-		// now start obtaining the committees from the head state
-		for currSlot := expectedSlot; currSlot < (epoch+1)*a.beaconChainCfg.SlotsPerEpoch; currSlot++ {
-			for committeeIndex := range committeeCount {
-				idxs, err := s.GetBeaconCommitee(currSlot, committeeIndex)
-				if err != nil {
-					return err
-				}
-				for vIdx, idx := range idxs {
-					if _, ok := idxSet[int(idx)]; !ok {
-						continue
-					}
-					publicKey, err := s.ValidatorPublicKey(int(idx))
-					if err != nil {
-						return err
-					}
-					duty := attesterDutyResponse{
-						Pubkey:                  publicKey,
-						ValidatorIndex:          uint64(idx),
-						CommitteeIndex:          committeeIndex,
-						CommitteeLength:         uint64(len(idxs)),
-						ValidatorCommitteeIndex: uint64(vIdx),
-						CommitteesAtSlot:        committeeCount,
-						Slot:                    currSlot,
-					}
-					resp = append(resp, duty)
-				}
-			}
-		}
-		return nil
+		resp, err = appendEpochAttesterDuties(resp, idxSet, expectedSlot, a.beaconChainCfg.SlotsPerEpoch,
+			func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
+				committee, err := s.GetBeaconCommitee(slot, committeeIndex)
+				return committee, committeeCount, err
+			},
+			func(validatorIndex uint64) (common.Bytes48, error) {
+				return s.ValidatorPublicKey(int(validatorIndex))
+			})
+		return err
 	}); err != nil {
 		return nil, err
 	}
 	if stallAdvance {
-		for currSlot := expectedSlot; currSlot < (epoch+1)*a.beaconChainCfg.SlotsPerEpoch; currSlot++ {
-			for committeeIndex := uint64(0); ; committeeIndex++ {
-				idxs, count, err := a.forkchoiceStore.TargetBeaconCommittee(
-					solid.Checkpoint{Epoch: epoch, Root: servedHeadRoot}, currSlot, committeeIndex, nil,
-				)
-				if err != nil {
-					return nil, beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err)
-				}
-				for position, validatorIndex := range idxs {
-					publicKey, ok := publicKeys[uint64(validatorIndex)]
-					if !ok {
-						continue
-					}
-					resp = append(resp, attesterDutyResponse{
-						Pubkey:                  publicKey,
-						ValidatorIndex:          uint64(validatorIndex),
-						CommitteeIndex:          committeeIndex,
-						CommitteeLength:         uint64(len(idxs)),
-						ValidatorCommitteeIndex: uint64(position),
-						CommitteesAtSlot:        count,
-						Slot:                    currSlot,
-					})
-				}
-				if committeeIndex+1 >= count {
-					break
-				}
+		// The store may evict a checkpoint state mid-walk, so resolve the target committees once.
+		view, err := a.forkchoiceStore.ResolveTargetCommittees(solid.Checkpoint{Epoch: epoch, Root: servedHeadRoot}, nil)
+		if errors.Is(err, forkchoice.ErrTargetCheckpointUnavailable) {
+			return nil, beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(idxSet) > 0 {
+			resp, err = appendEpochAttesterDuties(resp, idxSet, expectedSlot, a.beaconChainCfg.SlotsPerEpoch,
+				func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
+					committee, committeesAtSlot := view(slot, committeeIndex)
+					return committee, committeesAtSlot, nil
+				},
+				func(validatorIndex uint64) (common.Bytes48, error) {
+					return a.syncedData.ValidatorPublicKeyByIndex(int(validatorIndex))
+				})
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

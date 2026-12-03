@@ -19,10 +19,14 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -46,85 +51,85 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
-	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			h, store, headState, headRoot := newRealAttesterDutiesHandler(t, version)
-			headEpoch := state.Epoch(headState)
-			targetEpoch := headEpoch + 3
-			setDutiesClockEpoch(h, targetEpoch)
-			store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
-
-			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0","1","2"]`))
-			req.Header.Set("Content-Type", "application/json")
-			recorder := httptest.NewRecorder()
-			h.mux.ServeHTTP(recorder, req)
-			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-
-			var response struct {
-				Data          []attesterDutyResponse `json:"data"`
-				DependentRoot common.Hash            `json:"dependent_root"`
-			}
-			require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
-			require.Equal(t, headRoot, response.DependentRoot)
-
-			expectedState, err := headState.Copy()
-			require.NoError(t, err)
-			targetSlot := targetEpoch * h.beaconChainCfg.SlotsPerEpoch
-			require.NoError(t, transition.DefaultMachine.ProcessSlots(expectedState, targetSlot))
-			expected := make(map[[2]uint64]attesterDutyResponse)
-			for slot := targetSlot; slot < targetSlot+h.beaconChainCfg.SlotsPerEpoch; slot++ {
-				committeeCount := expectedState.CommitteeCount(targetEpoch)
-				for committeeIndex := range committeeCount {
-					committee, err := expectedState.GetBeaconCommitee(slot, committeeIndex)
-					require.NoError(t, err)
-					for position, validatorIndex := range committee {
-						if validatorIndex > 2 {
-							continue
-						}
-						pubkey, err := expectedState.ValidatorPublicKey(int(validatorIndex))
-						require.NoError(t, err)
-						expected[[2]uint64{slot, uint64(validatorIndex)}] = attesterDutyResponse{
-							Pubkey:                  pubkey,
-							ValidatorIndex:          uint64(validatorIndex),
-							CommitteeIndex:          committeeIndex,
-							CommitteeLength:         uint64(len(committee)),
-							ValidatorCommitteeIndex: uint64(position),
-							CommitteesAtSlot:        committeeCount,
-							Slot:                    slot,
-						}
-					}
-				}
-			}
-			require.Len(t, response.Data, len(expected))
-			for _, duty := range response.Data {
-				require.Equal(t, expected[[2]uint64{duty.Slot, duty.ValidatorIndex}], duty)
-			}
-		})
-	}
+type attesterDutiesFixture struct {
+	h          *ApiHandler
+	store      *forkchoice.ForkChoiceStore
+	graph      fork_graph.ForkGraph
+	manager    *synced_data.SyncedDataManager
+	syncedData *gatedSyncedData
+	head       *state.CachingBeaconState
+	headRoot   common.Hash
 }
 
-func newRealAttesterDutiesHandler(t *testing.T, version clparams.StateVersion) (*ApiHandler, *forkchoice.ForkChoiceStore, *state.CachingBeaconState, common.Hash) {
+// gatedSyncedData counts head reads and, once armed, holds the first one open inside the read lock
+// so a test can queue a head publication behind it.
+type gatedSyncedData struct {
+	synced_data.SyncedData
+	views   atomic.Int64
+	hold    atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+	held    sync.Once
+}
+
+func newGatedSyncedData(sd synced_data.SyncedData) *gatedSyncedData {
+	return &gatedSyncedData{SyncedData: sd, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gatedSyncedData) ViewHeadStateWithIdentity(fn synced_data.ViewHeadStateWithIdentityFn) error {
+	g.views.Add(1)
+	return g.SyncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, slot uint64) error {
+		if g.hold.Load() {
+			g.held.Do(func() {
+				close(g.entered)
+				<-g.release
+			})
+		}
+		return fn(s, root, slot)
+	})
+}
+
+// newAttesterDutiesFixture serves one fixture head state from a handler, a fork graph and a
+// fork-choice store that share one fork schedule, so head and target committees are computed from
+// the same config.
+func newAttesterDutiesFixture(t *testing.T, version clparams.StateVersion) *attesterDutiesFixture {
 	t.Helper()
-	_, _, _, _, headState, handler, _, syncedValue, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	_, _, _, _, postState, handler, _, syncedValue, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 1
+	cfg.BellatrixForkEpoch = 1
+	cfg.CapellaForkEpoch = 1
+	cfg.DenebForkEpoch = 1
+	cfg.ElectraForkEpoch = 1
+	cfg.FuluForkEpoch = cfg.FarFutureEpoch
+	cfg.GloasForkEpoch = cfg.FarFutureEpoch
+	cfg.TargetCommitteeSize = 1 // several committees per slot, some of them not at index zero
+	if version == clparams.FuluVersion {
+		cfg.FuluForkEpoch = state.Epoch(postState) + 1
+	}
+	cfg.InitializeForkSchedule()
+
+	encoded, err := postState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	head := state.New(&cfg)
+	require.NoError(t, head.DecodeSSZ(encoded, int(clparams.ElectraVersion)))
+	if version == clparams.FuluVersion {
+		require.NoError(t, head.UpgradeToFulu())
+	}
+	headRoot, err := head.BlockRoot()
+	require.NoError(t, err)
+
 	manager, ok := syncedValue.(*synced_data.SyncedDataManager)
 	require.True(t, ok)
-	if version == clparams.FuluVersion {
-		handler.beaconChainCfg.FuluForkEpoch = state.Epoch(headState) + 1
-		handler.beaconChainCfg.InitializeForkSchedule()
-		fuluHead, err := headState.Copy()
-		require.NoError(t, err)
-		require.NoError(t, fuluHead.UpgradeToFulu())
-		headState = fuluHead
-		require.NoError(t, manager.OnHeadState(headState))
-	}
-	headRoot := manager.HeadRoot()
-	graph, err := fork_graph.NewForkGraphDisk(headState, manager, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, headRoot))
+	synced := newGatedSyncedData(manager)
+	graph, err := fork_graph.NewForkGraphDisk(head, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
+	handler.beaconChainCfg = &cfg
+	handler.syncedData = synced
 	store, err := forkchoice.NewForkChoiceStore(
 		handler.ethClock,
-		headState,
+		head,
 		nil,
 		handler.operationsPool,
 		graph,
@@ -139,80 +144,223 @@ func newRealAttesterDutiesHandler(t *testing.T, version clparams.StateVersion) (
 	require.NoError(t, err)
 	store.SetSynced(true)
 	handler.forkchoiceStore = store
-	return handler, store, headState, headRoot
+	return &attesterDutiesFixture{h: handler, store: store, graph: graph, manager: manager, syncedData: synced, head: head, headRoot: headRoot}
 }
 
-func TestGetAttesterDutiesStallHorizon(t *testing.T) {
-	for _, warm := range []bool{false, true} {
-		t.Run(map[bool]string{false: "cold", true: "warm"}[warm], func(t *testing.T) {
-			h, store, headState, headRoot := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
-			horizon := forkchoice.StallHorizonEpoch(headState.Slot(), h.beaconChainCfg)
-			setDutiesClockEpoch(h, horizon+1)
-			store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
-			if warm {
-				_, _, err := store.TargetBeaconCommittee(solid.Checkpoint{Epoch: horizon, Root: headRoot}, horizon*h.beaconChainCfg.SlotsPerEpoch, 0, nil)
+func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			f := newAttesterDutiesFixture(t, version)
+			headEpoch := state.Epoch(f.head)
+			targetEpoch := headEpoch + 3
+			setDutiesClockEpoch(f.h, targetEpoch)
+			f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
+
+			expectedState, err := f.head.Copy()
+			require.NoError(t, err)
+			targetSlot := targetEpoch * f.h.beaconChainCfg.SlotsPerEpoch
+			require.NoError(t, transition.DefaultMachine.ProcessSlots(expectedState, targetSlot))
+			committeesAtSlot := expectedState.CommitteeCount(targetEpoch)
+			require.Greater(t, committeesAtSlot, uint64(1), "the fixture must exercise more than one committee per slot")
+
+			requested := make(map[uint64]struct{})
+			for committeeIndex := uint64(0); committeeIndex < min(committeesAtSlot, 3); committeeIndex++ {
+				committee, err := expectedState.GetBeaconCommitee(targetSlot, committeeIndex)
 				require.NoError(t, err)
+				require.NotEmpty(t, committee)
+				for _, validatorIndex := range committee {
+					requested[uint64(validatorIndex)] = struct{}{}
+				}
+			}
+			requestedIndices := make([]uint64, 0, len(requested))
+			for validatorIndex := range requested {
+				requestedIndices = append(requestedIndices, validatorIndex)
+			}
+			slices.Sort(requestedIndices)
+			body := make([]string, len(requestedIndices))
+			for i, validatorIndex := range requestedIndices {
+				body[i] = `"` + strconv.FormatUint(validatorIndex, 10) + `"`
 			}
 
-			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(horizon+1, 10)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`))
+			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader("["+strings.Join(body, ",")+"]"))
 			req.Header.Set("Content-Type", "application/json")
 			recorder := httptest.NewRecorder()
-			h.mux.ServeHTTP(recorder, req)
-			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+			f.h.mux.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+			var response struct {
+				Data          []attesterDutyResponse `json:"data"`
+				DependentRoot common.Hash            `json:"dependent_root"`
+			}
+			require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
+			require.Equal(t, f.headRoot, response.DependentRoot)
+
+			expected := make(map[[2]uint64]attesterDutyResponse)
+			for slot := targetSlot; slot < targetSlot+f.h.beaconChainCfg.SlotsPerEpoch; slot++ {
+				for committeeIndex := range committeesAtSlot {
+					committee, err := expectedState.GetBeaconCommitee(slot, committeeIndex)
+					require.NoError(t, err)
+					for position, validatorIndex := range committee {
+						if _, ok := requested[uint64(validatorIndex)]; !ok {
+							continue
+						}
+						pubkey, err := expectedState.ValidatorPublicKey(int(validatorIndex))
+						require.NoError(t, err)
+						expected[[2]uint64{slot, uint64(validatorIndex)}] = attesterDutyResponse{
+							Pubkey:                  pubkey,
+							ValidatorIndex:          uint64(validatorIndex),
+							CommitteeIndex:          committeeIndex,
+							CommitteeLength:         uint64(len(committee)),
+							ValidatorCommitteeIndex: uint64(position),
+							CommitteesAtSlot:        committeesAtSlot,
+							Slot:                    slot,
+						}
+					}
+				}
+			}
+
+			require.Len(t, response.Data, len(expected))
+			served := make(map[[2]uint64]attesterDutyResponse, len(response.Data))
+			nonZeroCommittee := false
+			for _, duty := range response.Data {
+				key := [2]uint64{duty.Slot, duty.ValidatorIndex}
+				_, duplicate := served[key]
+				require.False(t, duplicate, "duplicate duty for slot %d and validator %d", duty.Slot, duty.ValidatorIndex)
+				served[key] = duty
+				nonZeroCommittee = nonZeroCommittee || duty.CommitteeIndex > 0
+			}
+			require.True(t, nonZeroCommittee, "the fixture must place a requested validator outside committee zero")
+			require.Equal(t, expected, served)
 		})
 	}
 }
 
+func TestGetAttesterDutiesStallHorizon(t *testing.T) {
+	f := newAttesterDutiesFixture(t, clparams.ElectraVersion)
+	horizon := forkchoice.StallHorizonEpoch(state.Epoch(f.head))
+	setDutiesClockEpoch(f.h, horizon+1)
+	f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
+
+	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(horizon+1, 10)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	f.h.mux.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+}
+
 func TestGetAttesterDutiesEmptyValidatorListUsesStallGate(t *testing.T) {
-	h, store, headState, _ := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
-	targetEpoch := state.Epoch(headState) + 3
-	setDutiesClockEpoch(h, targetEpoch)
+	f := newAttesterDutiesFixture(t, clparams.ElectraVersion)
+	targetEpoch := state.Epoch(f.head) + 3
+	setDutiesClockEpoch(f.h, targetEpoch)
 
 	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
 	request := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`[]`))
 		req.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
-		h.mux.ServeHTTP(recorder, req)
+		f.h.mux.ServeHTTP(recorder, req)
 		return recorder
 	}
 
 	recorder := request()
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
+
+	f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
 	recorder = request()
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Data          []attesterDutyResponse `json:"data"`
+		DependentRoot common.Hash            `json:"dependent_root"`
+	}
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
+	require.Empty(t, response.Data)
+	require.Equal(t, f.headRoot, response.DependentRoot)
 }
 
 func TestGetAttesterDutiesStallDoesNotDeadlockWithHeadPublication(t *testing.T) {
-	h, store, headState, _ := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
-	targetEpoch := state.Epoch(headState) + 3
-	setDutiesClockEpoch(h, targetEpoch)
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
-	nextState, err := headState.Copy()
-	require.NoError(t, err)
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(nextState, headState.Slot()+1))
+	f := newAttesterDutiesFixture(t, clparams.ElectraVersion)
+	targetEpoch := state.Epoch(f.head) + 3
+	setDutiesClockEpoch(f.h, targetEpoch)
+	f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
+	dropGraphCurrentState(t, f)
 
+	nextState, err := f.head.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(nextState, f.head.Slot()+1))
+
+	f.syncedData.hold.Store(true)
+	viewsBefore := f.syncedData.views.Load()
 	requestDone := make(chan int, 1)
 	go func() {
 		path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`))
 		req.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
-		h.mux.ServeHTTP(recorder, req)
+		f.h.mux.ServeHTTP(recorder, req)
 		requestDone <- recorder.Code
 	}()
 
+	<-f.syncedData.entered // the request holds the head read lock
+
+	// A stall head is published under the head block root while the state itself advances.
 	publishDone := make(chan error, 1)
-	go func() { publishDone <- h.syncedData.OnHeadState(nextState) }()
+	go func() { publishDone <- f.manager.OnHeadStateWithBlockRoot(nextState, f.headRoot) }()
+	requireQueuedPublication(t, f, publishDone)
+	close(f.syncedData.release)
 
 	select {
-	case <-time.After(5 * time.Second):
-		t.Fatal("attester duties request did not complete")
-	case <-requestDone:
+	case code := <-requestDone:
+		require.Equal(t, http.StatusOK, code)
+	case <-time.After(10 * time.Second):
+		t.Fatal("attester duties request deadlocked against the waiting head publication")
 	}
-	require.NoError(t, <-publishDone)
+	select {
+	case err := <-publishDone:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("head publication did not complete")
+	}
+	// One read for the handler's head view and one for the target-state replay, which must run
+	// after the handler released the head lock and therefore after the publication.
+	require.Equal(t, int64(2), f.syncedData.views.Load()-viewsBefore)
+}
+
+// dropGraphCurrentState adds an invalid child block to the fork graph. Its transition fails and
+// leaves the graph without a current state while the head block header stays known, so resolving
+// the head checkpoint replays the block and reads the head state again.
+func dropGraphCurrentState(t *testing.T, f *attesterDutiesFixture) {
+	t.Helper()
+	child := cltypes.NewSignedBeaconBlock(f.h.beaconChainCfg, clparams.ElectraVersion)
+	child.Block.Slot = f.head.Slot() + 1
+	child.Block.ParentRoot = f.headRoot
+	_, _, err := f.graph.AddChainSegment(child, false)
+	require.Error(t, err)
+	_, known := f.graph.GetHeader(f.headRoot)
+	require.True(t, known)
+}
+
+// requireQueuedPublication waits until head reads cannot proceed, which is the observable effect of
+// a publication queued behind the request's head read lock.
+func requireQueuedPublication(t *testing.T, f *attesterDutiesFixture, publishDone <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		probe := make(chan error, 1)
+		go func() {
+			probe <- f.manager.ViewHeadState(func(*state.CachingBeaconState) error { return nil })
+		}()
+		select {
+		case err := <-probe:
+			require.NoError(t, err)
+		case err := <-publishDone:
+			t.Fatalf("head publication finished before the request released the head read lock: %v", err)
+		case <-time.After(10 * time.Millisecond):
+			return
+		}
+	}
+	t.Fatal("head publication never queued behind the request's head read lock")
 }
 
 func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
@@ -222,12 +370,12 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 	fcu.HeadVal = headRoot
 	fcu.HeadSlotVal = headState.Slot()
 	headEpoch := headState.Slot() / h.beaconChainCfg.SlotsPerEpoch
-	horizon := forkchoice.StallHorizonEpoch(headState.Slot(), h.beaconChainCfg)
-	fcu.TargetBeaconCommitteeFn = func(target solid.Checkpoint, _, _ uint64, _ func() bool) ([]uint32, uint64, error) {
+	horizon := forkchoice.StallHorizonEpoch(headEpoch)
+	fcu.ResolveTargetCommitteesFn = func(target solid.Checkpoint, _ func() bool) (forkchoice.TargetCommitteeView, error) {
 		if target.Epoch > horizon {
-			return nil, 0, errors.New("target checkpoint block is too old")
+			return nil, fmt.Errorf("%w: target checkpoint block is too old", forkchoice.ErrTargetCheckpointUnavailable)
 		}
-		return []uint32{0}, 1, nil
+		return func(uint64, uint64) ([]uint32, uint64) { return []uint32{0}, 1 }, nil
 	}
 	require.NotEqual(t, headState.GetRandaoMixes(headEpoch), headState.GetRandaoMixes(headEpoch+1))
 
@@ -250,10 +398,11 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 		{name: "clock_1_request_3", clockLead: 1, epochLead: 3, body: validators, code: http.StatusBadRequest},
 		{name: "clock_2_request_2", clockLead: 2, epochLead: 2, body: validators, code: http.StatusOK},
 		{name: "clock_2_request_3", clockLead: 2, epochLead: 3, body: validators, code: http.StatusServiceUnavailable},
-		{name: "clock_2_request_3_stall", clockLead: 2, epochLead: 3, body: `[]`, code: http.StatusOK, stallObserved: true},
+		{name: "clock_2_request_3_stall", clockLead: 2, epochLead: 3, body: validators, code: http.StatusOK, stallObserved: true},
 		{name: "clock_2_request_3_seen_newer", clockLead: 2, epochLead: 3, body: `[]`, code: http.StatusServiceUnavailable, stallObserved: true, highestSeenOffset: 1},
 		{name: "clock_2_request_4", clockLead: 2, epochLead: 4, body: validators, code: http.StatusBadRequest},
 		{name: "beyond_old_head_cap", clockLead: 32, epochLead: 33, body: `["0"]`, code: http.StatusServiceUnavailable},
+		// An empty list still validates the target checkpoint it would fill from.
 		{name: "beyond_old_head_cap_stall", clockLead: 32, epochLead: 33, body: `[]`, code: http.StatusServiceUnavailable, stallObserved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,6 +413,48 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 			require.Equal(t, clockEpoch, h.ethClock.GetCurrentEpoch())
 			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(headEpoch+tc.epochLead, 10)
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			h.mux.ServeHTTP(recorder, req)
+			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
+func TestGetAttesterDutiesTargetCheckpointErrorStatus(t *testing.T) {
+	_, blocks, _, _, headState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = headState.Slot()
+	fcu.StallObservedVal = true
+	fcu.HighestSeenVal = headState.Slot()
+	headEpoch := headState.Slot() / h.beaconChainCfg.SlotsPerEpoch
+	epoch := headEpoch + 3
+	setDutiesClockEpoch(h, epoch)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+	}{
+		{
+			name: "unavailable target checkpoint",
+			err:  fmt.Errorf("%w: target checkpoint block is too old", forkchoice.ErrTargetCheckpointUnavailable),
+			code: http.StatusServiceUnavailable,
+		},
+		{
+			name: "failed target state build",
+			err:  errors.New("getCheckpointState: baseState not found in graph"),
+			code: http.StatusInternalServerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcu.ResolveTargetCommitteesFn = func(solid.Checkpoint, func() bool) (forkchoice.TargetCommitteeView, error) {
+				return nil, tc.err
+			}
+			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(epoch, 10)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`))
 			req.Header.Set("Content-Type", "application/json")
 			recorder := httptest.NewRecorder()
 			h.mux.ServeHTTP(recorder, req)
@@ -314,21 +505,21 @@ func setDutiesClockEpoch(h *ApiHandler, epoch uint64) {
 }
 
 func TestGetAttesterDutiesStallUnknownIndex(t *testing.T) {
-	h, store, head, _ := newRealAttesterDutiesHandler(t, clparams.ElectraVersion)
-	headEpoch := state.Epoch(head)
-	setDutiesClockEpoch(h, headEpoch+3)
-	store.MarkStallObserved(h.ethClock.GetCurrentSlot(), store.HighestSeen())
+	f := newAttesterDutiesFixture(t, clparams.ElectraVersion)
+	headEpoch := state.Epoch(f.head)
+	setDutiesClockEpoch(f.h, headEpoch+3)
+	f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
 
-	active := head.GetActiveValidatorsIndices(headEpoch + 2)
+	active := f.head.GetActiveValidatorsIndices(headEpoch + 2)
 	require.NotEmpty(t, active)
 	known := uint64(active[0])
-	body := `["` + strconv.FormatUint(known, 10) + `","` + strconv.Itoa(head.ValidatorLength()) + `"]`
+	body := `["` + strconv.FormatUint(known, 10) + `","` + strconv.Itoa(f.head.ValidatorLength()) + `"]`
 	for _, epoch := range []uint64{headEpoch + 2, headEpoch + 3} {
 		path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(epoch, 10)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
-		h.mux.ServeHTTP(rec, req)
+		f.h.mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("epoch %d, indices %s: want 200 with the known duty, got %d %s", epoch, body, rec.Code, rec.Body)
 		}
@@ -339,4 +530,35 @@ func TestGetAttesterDutiesStallUnknownIndex(t *testing.T) {
 		require.Len(t, response.Data, 1)
 		require.Equal(t, known, response.Data[0].ValidatorIndex)
 	}
+}
+
+func TestGetAttesterDutiesResolvesTargetCommitteesOnce(t *testing.T) {
+	_, blocks, _, _, headState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	headEpoch := headState.Slot() / h.beaconChainCfg.SlotsPerEpoch
+	epoch := headEpoch + 3
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = headState.Slot()
+	fcu.StallObservedVal = true
+	fcu.HighestSeenVal = headState.Slot()
+	setDutiesClockEpoch(h, epoch)
+
+	resolves, committees := 0, 0
+	fcu.ResolveTargetCommitteesFn = func(solid.Checkpoint, func() bool) (forkchoice.TargetCommitteeView, error) {
+		resolves++
+		return func(uint64, uint64) ([]uint32, uint64) {
+			committees++
+			return []uint32{0}, 8
+		}, nil
+	}
+
+	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(epoch, 10)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	h.mux.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, 1, resolves)
+	require.Equal(t, int(h.beaconChainCfg.SlotsPerEpoch)*8, committees)
 }
