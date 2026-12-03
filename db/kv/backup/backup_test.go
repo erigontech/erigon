@@ -272,13 +272,11 @@ func TestCompactInPlace(t *testing.T) {
 	}))
 }
 
-func filePageSize(t *testing.T, dbDir string) uint {
+func filePageSize(t *testing.T, dbDir string) datasize.ByteSize {
 	t.Helper()
 	db := openTestDB(dbDir)
 	defer db.Close()
-	st, err := db.(*mdbx.MdbxKV).Env().Stat()
-	require.NoError(t, err)
-	return st.PSize
+	return db.PageSize()
 }
 
 // TestCompactDatadirPageSize: the page size applies to chaindata only, and the rows survive the change.
@@ -290,11 +288,11 @@ func TestCompactDatadirPageSize(t *testing.T) {
 	pageSize := filePageSize(t, dirs.Chaindata)
 	// The default page size follows the OS page size, and mdbx allows at most 64 KB.
 	target := 2 * pageSize
-	if target > 64*1024 {
+	if target > 64*datasize.KB {
 		target = pageSize / 2
 	}
 
-	require.NoError(t, CompactDatadir(t.Context(), dirs, datasize.ByteSize(target), log.New()))
+	require.NoError(t, CompactDatadir(t.Context(), dirs, target, log.New()))
 
 	require.Equal(t, target, filePageSize(t, dirs.Chaindata))
 	require.Equal(t, pageSize, filePageSize(t, dirs.TxPool))
@@ -309,6 +307,12 @@ func TestCompactDatadirPageSize(t *testing.T) {
 		require.Equal(t, uint64((testRows-deleted)*testDups), nd)
 		return nil
 	}))
+}
+
+func TestCompactDatadirPageSizeNeedsChaindata(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeTestDB(t, dirs.TxPool, 0)
+	require.ErrorContains(t, CompactDatadir(t.Context(), dirs, 16*datasize.KB, log.New()), dirs.Chaindata)
 }
 
 // TestAutoCompactDatadir: only a db over bloatRatio is rewritten.

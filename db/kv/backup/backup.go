@@ -103,7 +103,7 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	}
 	dst, err := mdbx2.New(label, logger).Path(to).
 		PageSize(targetPageSize).
-		MapSize(datasize.ByteSize(info.Geo.Upper)).
+		MapSize(min(datasize.ByteSize(info.Geo.Upper), targetPageSize<<31)). // mdbx allows at most 2^31 pages
 		GrowthStep(growthStep).
 		WriteMap(true).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).

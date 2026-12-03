@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/erigontech/mdbx-go/mdbx"
@@ -185,6 +186,9 @@ func CompactDatadir(ctx context.Context, dirs datadir.Dirs, chaindataPageSize da
 	}
 	if len(dbs) == 0 {
 		return fmt.Errorf("no mdbx database found under %s", dirs.DataDir)
+	}
+	if chaindataPageSize != 0 && !slices.ContainsFunc(dbs, func(db datadirDB) bool { return db.path == dirs.Chaindata }) {
+		return fmt.Errorf("no mdbx database found in %s", dirs.Chaindata)
 	}
 	for _, db := range dbs {
 		var pageSize datasize.ByteSize
