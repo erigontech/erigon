@@ -53,8 +53,8 @@ type Revocation struct {
 // CID identifies a sealed envelope: CIDv1, DAG-CBOR, SHA2-256. It is what a
 // revocation names, and what the two sides have to agree on.
 func CID(envelope []byte) (string, error) {
-	if _, _, _, err := splitEnvelope(envelope, DelegationTag); err != nil {
-		if _, _, _, err := splitEnvelope(envelope, InvocationTag); err != nil {
+	if _, _, _, _, err := splitEnvelope(envelope, DelegationTag); err != nil {
+		if _, _, _, _, err := splitEnvelope(envelope, InvocationTag); err != nil {
 			return "", err
 		}
 	}
@@ -67,9 +67,13 @@ func CID(envelope []byte) (string, error) {
 
 // SealRevocation signs a revocation and renders the envelope.
 func SealRevocation(ctx context.Context, r *Revocation, signer scid.Signer) ([]byte, error) {
+	suite, err := signerSuite(signer)
+	if err != nil {
+		return nil, err
+	}
 	sealed := *r
 	sealed.Command = RevokeCommand
-	body, err := revocationBody(&sealed)
+	body, err := revocationBody(&sealed, suite)
 	if err != nil {
 		return nil, err
 	}
@@ -90,9 +94,13 @@ func VerifyRevocation(raw []byte, authorities [][]byte) (*Revocation, error) {
 	if len(authorities) == 0 {
 		return nil, fmt.Errorf("ucan revocation: no authority to check the signature against")
 	}
-	payload, sig, body, err := splitEnvelope(raw, InvocationTag)
+	payload, sig, body, header, err := splitEnvelope(raw, InvocationTag)
 	if err != nil {
 		return nil, err
+	}
+	suite, err := scid.SuiteForHeader(header)
+	if err != nil {
+		return nil, fmt.Errorf("ucan revocation: %w", err)
 	}
 	var r Revocation
 	if err := cbor.Unmarshal(payload, &r); err != nil {
@@ -101,14 +109,14 @@ func VerifyRevocation(raw []byte, authorities [][]byte) (*Revocation, error) {
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
-	canonical, err := revocationBody(&r)
+	canonical, err := revocationBody(&r, suite)
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.Equal(canonical, body) {
 		return nil, fmt.Errorf("ucan revocation: envelope is not canonical")
 	}
-	ok, err := signedByOneOf(canonical, sig, authorities)
+	ok, err := verifyBody(header, canonical, sig, authorities)
 	if err != nil {
 		return nil, fmt.Errorf("ucan revocation: %w", err)
 	}
@@ -118,11 +126,11 @@ func VerifyRevocation(raw []byte, authorities [][]byte) (*Revocation, error) {
 	return nil, fmt.Errorf("ucan revocation: %s signed by a key its authorities do not name", r.Issuer)
 }
 
-func revocationBody(r *Revocation) ([]byte, error) {
+func revocationBody(r *Revocation, suite *scid.Suite) ([]byte, error) {
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
-	return bodyBytes(InvocationTag, r)
+	return bodyBytes(InvocationTag, r, suite)
 }
 
 func (r *Revocation) validate() error {
@@ -141,7 +149,7 @@ func (r *Revocation) validate() error {
 // DecodeRevocation reads a revocation without checking its signature, which
 // needs the issuer's authorities and so only a resolver can answer.
 func DecodeRevocation(raw []byte) (*Revocation, error) {
-	payload, _, _, err := splitEnvelope(raw, InvocationTag)
+	payload, _, _, _, err := splitEnvelope(raw, InvocationTag)
 	if err != nil {
 		return nil, err
 	}

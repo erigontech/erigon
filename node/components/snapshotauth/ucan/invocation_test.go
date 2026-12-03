@@ -145,7 +145,7 @@ func TestCID_NamesAnInvocation(t *testing.T) {
 
 func mustField(t *testing.T, raw []byte, name string) cbor.RawMessage {
 	t.Helper()
-	payload, _, _, err := splitEnvelope(raw, InvocationTag)
+	payload, _, _, _, err := splitEnvelope(raw, InvocationTag)
 	require.NoError(t, err)
 	var fields map[string]cbor.RawMessage
 	require.NoError(t, cbor.Unmarshal(payload, &fields))

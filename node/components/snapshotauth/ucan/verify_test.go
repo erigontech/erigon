@@ -72,7 +72,7 @@ func TestVerify_RefusesATamperedPayload(t *testing.T) {
 	_, sig, err := Decode(raw)
 	require.NoError(t, err)
 	d.Command = "/snapshot/publish"
-	tampered, err := Encode(d, sig)
+	tampered, err := Encode(d, scid.Secp256k1, sig)
 	require.NoError(t, err)
 
 	_, err = Verify(tampered, [][]byte{pub}, issuedAt)

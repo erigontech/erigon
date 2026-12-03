@@ -21,6 +21,8 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 const (
@@ -43,7 +45,7 @@ func int64Ptr(v int64) *int64 { return &v }
 
 func TestEnvelope_RoundTrips(t *testing.T) {
 	d := sampleDelegation()
-	raw, err := Encode(d, []byte("not-a-real-signature"))
+	raw, err := Encode(d, scid.Secp256k1, []byte("not-a-real-signature"))
 	require.NoError(t, err)
 
 	back, sig, err := Decode(raw)
@@ -59,9 +61,9 @@ func TestEnvelope_RoundTrips(t *testing.T) {
 // The signature is over the payload, so two encodings of the same
 // delegation have to be the same bytes or nothing verifies twice.
 func TestEnvelope_EncodingIsDeterministic(t *testing.T) {
-	a, err := Encode(sampleDelegation(), []byte("sig"))
+	a, err := Encode(sampleDelegation(), scid.Secp256k1, []byte("sig"))
 	require.NoError(t, err)
-	b, err := Encode(sampleDelegation(), []byte("sig"))
+	b, err := Encode(sampleDelegation(), scid.Secp256k1, []byte("sig"))
 	require.NoError(t, err)
 	require.Equal(t, a, b)
 }
@@ -69,13 +71,13 @@ func TestEnvelope_EncodingIsDeterministic(t *testing.T) {
 // A reader has to know what it is holding before it interprets it, and
 // the tag is where UCAN 1.0 says so.
 func TestEnvelope_CarriesTheDelegationTag(t *testing.T) {
-	raw, err := Encode(sampleDelegation(), []byte("sig"))
+	raw, err := Encode(sampleDelegation(), scid.Secp256k1, []byte("sig"))
 	require.NoError(t, err)
 	require.Contains(t, string(raw), DelegationTag)
 }
 
 func TestEnvelope_RefusesAnotherTag(t *testing.T) {
-	raw, err := Encode(sampleDelegation(), []byte("sig"))
+	raw, err := Encode(sampleDelegation(), scid.Secp256k1, []byte("sig"))
 	require.NoError(t, err)
 	swapped := []byte(replaceOnce(string(raw), DelegationTag, "ucan/inv@1.0.0"))
 
@@ -89,7 +91,7 @@ func TestEnvelope_RefusesAKeyWhereADIDBelongs(t *testing.T) {
 	d := sampleDelegation()
 	d.Issuer = "02a1b2c3d4e5f6071829384a5b6c7d8e9fa0b1c2d3e4f5061728394a5b6c7d8e9f"
 
-	_, err := Encode(d, []byte("sig"))
+	_, err := Encode(d, scid.Secp256k1, []byte("sig"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "did:")
 }
@@ -97,7 +99,7 @@ func TestEnvelope_RefusesAKeyWhereADIDBelongs(t *testing.T) {
 func TestEnvelope_RequiresACommand(t *testing.T) {
 	d := sampleDelegation()
 	d.Command = ""
-	_, err := Encode(d, []byte("sig"))
+	_, err := Encode(d, scid.Secp256k1, []byte("sig"))
 	require.Error(t, err)
 }
 
@@ -124,10 +126,10 @@ func TestEnvelope_WritesAnEmptyPolicyAndNonceAsTheSpecTypes(t *testing.T) {
 	d := sampleDelegation()
 	d.Policy = nil
 	d.Nonce = nil
-	raw, err := Encode(d, []byte("sig"))
+	raw, err := Encode(d, scid.Secp256k1, []byte("sig"))
 	require.NoError(t, err)
 
-	payload, _, _, err := splitEnvelope(raw, DelegationTag)
+	payload, _, _, _, err := splitEnvelope(raw, DelegationTag)
 	require.NoError(t, err)
 	var fields map[string]cbor.RawMessage
 	require.NoError(t, cbor.Unmarshal(payload, &fields))

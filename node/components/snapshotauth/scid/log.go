@@ -24,8 +24,6 @@ import (
 	"time"
 
 	"github.com/mr-tron/base58"
-
-	"github.com/erigontech/erigon/common/crypto"
 )
 
 // EntryParams are the inputs to a log entry.
@@ -263,11 +261,15 @@ func verifyEntry(entry, prev map[string]any, prevNext [][]byte, pos int) error {
 	// the signer: a signer holding its key elsewhere returns a plain
 	// signature with no recovery id, and recovery would make every such
 	// signature unverifiable.
-	if len(sig) < 64 {
-		return fmt.Errorf("log entry %d: signature is %d bytes", pos, len(sig))
-	}
+	// An entry stores the signature as the signer produced it, so for
+	// secp256k1 that includes the recovery byte the envelope strips.
 	for _, k := range keys {
-		if crypto.VerifySignature(k, digest, sig[:64]) {
+		suite, err := SuiteForKey(k)
+		if err != nil {
+			continue
+		}
+		canonical, ok := suite.SignatureDroppingRecoveryByte(sig)
+		if ok && suite.Verify(k, digest, canonical) {
 			return nil
 		}
 	}

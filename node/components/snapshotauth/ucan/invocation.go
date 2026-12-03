@@ -61,7 +61,11 @@ type invocationPayload struct {
 const dagCBORLinkTag = 42
 
 func SealInvocation(ctx context.Context, inv *Invocation, signer scid.Signer) ([]byte, error) {
-	body, err := invocationBody(inv)
+	suite, err := signerSuite(signer)
+	if err != nil {
+		return nil, err
+	}
+	body, err := invocationBody(inv, suite)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +82,7 @@ func VerifyInvocation(raw []byte, authorities [][]byte, at time.Time) (*Invocati
 	if len(authorities) == 0 {
 		return nil, fmt.Errorf("ucan invocation: no authority to check the signature against")
 	}
-	payload, sig, body, err := splitEnvelope(raw, InvocationTag)
+	payload, sig, body, header, err := splitEnvelope(raw, InvocationTag)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +90,11 @@ func VerifyInvocation(raw []byte, authorities [][]byte, at time.Time) (*Invocati
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := invocationBody(inv)
+	suite, err := scid.SuiteForHeader(header)
+	if err != nil {
+		return nil, fmt.Errorf("ucan invocation: %w", err)
+	}
+	canonical, err := invocationBody(inv, suite)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +104,7 @@ func VerifyInvocation(raw []byte, authorities [][]byte, at time.Time) (*Invocati
 	if inv.Expires != nil && at.After(time.Unix(*inv.Expires, 0)) {
 		return nil, fmt.Errorf("ucan invocation: expired at %s", time.Unix(*inv.Expires, 0).UTC().Format(time.RFC3339))
 	}
-	ok, err := signedByOneOf(canonical, sig, authorities)
+	ok, err := verifyBody(header, canonical, sig, authorities)
 	if err != nil {
 		return nil, fmt.Errorf("ucan invocation: %w", err)
 	}
@@ -109,7 +117,7 @@ func VerifyInvocation(raw []byte, authorities [][]byte, at time.Time) (*Invocati
 // DecodeInvocation reads an invocation without checking its signature, for a
 // caller that must first learn the issuer to resolve its keys.
 func DecodeInvocation(raw []byte) (*Invocation, error) {
-	payload, _, _, err := splitEnvelope(raw, InvocationTag)
+	payload, _, _, _, err := splitEnvelope(raw, InvocationTag)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +150,7 @@ func decodeInvocation(payload []byte) (*Invocation, error) {
 	return inv, nil
 }
 
-func invocationBody(inv *Invocation) ([]byte, error) {
+func invocationBody(inv *Invocation, suite *scid.Suite) ([]byte, error) {
 	if err := inv.validate(); err != nil {
 		return nil, err
 	}
@@ -164,7 +172,7 @@ func invocationBody(inv *Invocation) ([]byte, error) {
 		}
 		p.Proofs = append(p.Proofs, l)
 	}
-	return bodyBytes(InvocationTag, p)
+	return bodyBytes(InvocationTag, p, suite)
 }
 
 // link renders a CID as DAG-CBOR writes a link: tag 42 over a zero byte and
