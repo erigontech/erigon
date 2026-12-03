@@ -374,26 +374,25 @@ func TestCheckCaplinBlobSidecarsIgnoresUnrelatedSnapshotFiles(t *testing.T) {
 	require.NoError(t, CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New()))
 }
 
-func TestCheckCaplinSnapshotSegmentReportsBothDiagnosticsInCollectingMode(t *testing.T) {
+func TestCheckCaplinBlobSidecarsReportsBothLayoutErrorsInCollectingMode(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 
 	dirs := datadir.New(t.TempDir())
+	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
 	writeCaplinIntegritySegmentWithExtraWord(t, dirs, snaptype.BlobSidecars, 0, limit)
 
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	var segment *snapshotsync.DirtySegment
-	snapshots.WalkDirtySegments(snaptype.BlobSidecars.Enum(), func(candidate *snapshotsync.DirtySegment) bool {
-		segment = candidate
-		return false
-	})
-	require.NotNil(t, segment)
-
-	err := checkCaplinSnapshotSegment(t.Context(), "blob", segment, false)
+	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, false, nil, log.New())
 	require.ErrorContains(t, err, "expected 10000 words, got 10001")
 	require.ErrorContains(t, err, "expected 10000 index keys, got 10001")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, CheckCaplinBlobSidecars(ctx, db, snapshots, &cfg, 0, false, nil, log.New()), context.Canceled)
 }
 
 func TestCheckCaplinBlobSidecarsAcceptsSupersededBlobSnapshotIndex(t *testing.T) {
@@ -413,6 +412,30 @@ func TestCheckCaplinBlobSidecarsAcceptsSupersededBlobSnapshotIndex(t *testing.T)
 	supersededLogger := newRecordingLogger(t, "[integrity] blob snapshot index file is superseded by the segment index")
 	require.NoError(t, CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, supersededLogger.logger))
 	require.Contains(t, supersededLogger.logged(), superseded)
+}
+
+func TestCheckCaplinBlobSidecarsRejectsUnusedIndexBesideActiveIndex(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	indexName := snaptype.CaplinIndexes.BlobSidecarSlot.Name
+	current := snaptype.IdxFileName(version.V1_1, 0, limit, indexName)
+	for _, stray := range []string{
+		strings.TrimSuffix(current, ".idx") + ".bak.idx",
+		snaptype.IdxFileName(version.V1_2, 0, limit, indexName),
+	} {
+		t.Run(stray, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
+			writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 0, limit, func(uint64) []byte { return nil })
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			cfg := clparams.MainnetBeaconConfig
+			cfg.DenebForkEpoch = 0
+			snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, stray), nil, 0o644))
+			err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, 0, true, nil, log.New())
+			require.ErrorContains(t, err, stray)
+		})
+	}
 }
 
 func TestCheckCaplinBlobSidecarsRejectsIndexNameAsSegmentFile(t *testing.T) {

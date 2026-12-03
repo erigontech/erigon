@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
 )
 
 type caplinSnapshotWalker interface {
@@ -120,7 +121,7 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 			segmentErr = fmt.Errorf("%s snapshot segment %s: corrupt index/segment traversal: %v", name, segment.FileName(), recovered)
 		}
 		if segmentErr != nil || indexErr != nil {
-			err = errors.Join(segmentErr, indexErr)
+			err = errors.Join(segmentErr, indexErr, ctx.Err())
 		}
 	}()
 	if to <= from {
@@ -233,18 +234,22 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 	}
 	var stopErr error
 	usedIndexes := make(map[string]struct{})
-	openByRange := make(map[[2]uint64]string)
+	openIndexVersions := make(map[string]version.Version)
 	snapshots.WalkDirtySegments(segmentType, func(segment *snapshotsync.DirtySegment) bool {
-		from, to := segment.GetRange()
 		if segment.Decompressor != nil {
-			openByRange[[2]uint64{from, to}] = segment.FileName()
 			for _, index := range segment.Type().Indexes() {
 				if opened := segment.Index(index); opened != nil {
-					usedIndexes[filepath.Clean(opened.FilePath())] = struct{}{}
+					path := filepath.Clean(opened.FilePath())
+					usedIndexes[path] = struct{}{}
+					fileName := filepath.Base(path)
+					_, suffix, _ := strings.Cut(fileName, "-")
+					if ver, err := version.ParseVersion(fileName); err == nil && ver.Greater(openIndexVersions[suffix]) {
+						openIndexVersions[suffix] = ver
+					}
 				}
 			}
 		}
-		if segment.IsIndexed() || to <= lowestIndexedSlot {
+		if segment.IsIndexed() || segment.To() <= lowestIndexedSlot {
 			return true
 		}
 		err := fmt.Errorf("%s snapshot segment %s: index is missing", name, segment.FileName())
@@ -266,7 +271,8 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 		info, _, ok := snaptype.ParseFileName(dir, fileName)
 		index, registeredIndex := registered[info.TypeString]
 		_, used := usedIndexes[filepath.Clean(path)]
-		owner := openByRange[[2]uint64{info.From, info.To}]
+		_, suffix, _ := strings.Cut(fileName, "-")
+		openVersion, hasOpenVersion := openIndexVersions[suffix]
 		var err error
 		switch {
 		case !ok || info.Type == nil || info.Type.Enum() != segmentType || !registeredIndex:
@@ -283,8 +289,8 @@ func checkCaplinSnapshotIndexes(snapshots caplinSnapshotWalker, dir string, segm
 			err = fmt.Errorf("%s snapshot index file %s: unsupported index version %s", name, fileName, info.Version)
 		case used:
 			continue
-		case owner != "":
-			logger.Warn("[integrity] "+name+" snapshot index file is superseded by the segment index", "file", fileName, "segment", owner)
+		case hasOpenVersion && info.Version.Less(openVersion):
+			logger.Warn("[integrity] "+name+" snapshot index file is superseded by the segment index", "file", fileName, "open_version", openVersion)
 			continue
 		default:
 			err = fmt.Errorf("%s snapshot index file %s is not used by an open segment", name, fileName)
