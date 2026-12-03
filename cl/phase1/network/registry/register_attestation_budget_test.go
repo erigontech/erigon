@@ -84,7 +84,7 @@ func TestAttestationGossipBudgetScalesWithExpectedTraffic(t *testing.T) {
 			ps, err := pubsub.NewGossipSub(t.Context(), h)
 			require.NoError(t, err)
 
-			gm, clock := newTestGossipManager(t, ctrl, ps, &tt.beaconConfig, &tt.networkConfig, digest)
+			gm, clock := newTestGossipManager(t, ctrl, ps, clparams.Phase0Version, &tt.beaconConfig, &tt.networkConfig, digest)
 
 			attestationService := service_mock.NewMockAttestationService(ctrl)
 			attestationNames := make([]string, 0, tt.networkConfig.AttestationSubnetCount)
@@ -128,15 +128,16 @@ func TestAttestationGossipBudgetScalesWithExpectedTraffic(t *testing.T) {
 	}
 }
 
-// newTestGossipManager returns a gossip manager on ps whose clock is at slot 0 of phase0, with the given fork digest.
+// newTestGossipManager returns a gossip manager on ps whose clock is at slot 0 of the given version, with the given
+// fork digest. Its local publishes run the validator like a peer's message.
 func newTestGossipManager(
-	t *testing.T, ctrl *gomock.Controller, ps *pubsub.PubSub,
+	t *testing.T, ctrl *gomock.Controller, ps *pubsub.PubSub, version clparams.StateVersion,
 	beaconConfig *clparams.BeaconChainConfig, networkConfig *clparams.NetworkConfig, digest common.Bytes4,
 ) (*gossip.GossipManager, eth_clock.EthereumClock) {
 	t.Helper()
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(digest).Return(clparams.Phase0Version, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(digest).Return(version, nil).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()

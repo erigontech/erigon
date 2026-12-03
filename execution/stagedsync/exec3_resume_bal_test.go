@@ -310,7 +310,6 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	stateReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := state.New(stateReader)
 	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 	ibs.SetTxContext(header.Number.Uint64(), -1)
 
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{ChainConfig: fx.config, Engine: fx.engine}, &exec.AssembledBlock{
@@ -622,7 +621,7 @@ func TestResumedBlockWithWrongRequestsHashIsInvalid(t *testing.T) {
 // has had time to take the block's tx results.
 type panicFinalizeEngine struct{ rules.Engine }
 
-func (panicFinalizeEngine) Finalize(*chain.Config, *types.Header, *state.IntraBlockState, []*types.Header,
+func (panicFinalizeEngine) Finalize(*chain.Config, *types.Header, *state.TransactionState, []*types.Header,
 	types.Receipts, []*types.Withdrawal, rules.ChainReader, rules.SystemCall, bool, log.Logger,
 ) (types.FlatRequests, error) {
 	time.Sleep(50 * time.Millisecond)

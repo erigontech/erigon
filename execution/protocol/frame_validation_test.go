@@ -36,7 +36,7 @@ import (
 func TestFrameValidationStopsAfterPayment(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	require.NoError(t, ibs.SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Fees.TipCap.SetUint64(2)
@@ -57,7 +57,7 @@ func TestFrameValidationStopsAfterPayment(t *testing.T) {
 
 func TestFrameValidationKeyedNonceDependency(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	manager := accounts.InternAddress(types.FrameNonceManager)
 	require.NoError(t, ibs.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
 	require.NoError(t, ibs.SetCode(manager, common.FromHex("60006000fd"), tracing.CodeChangeUnspecified))
@@ -81,7 +81,7 @@ func TestFrameValidationPolicy(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			require.NoError(t, ibs.SetCode(sender, append(code, 0x60, 3, 0x5f, 0x5f, 0xaa), tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
@@ -102,7 +102,7 @@ func TestFrameValidationPrecompileCodeHash(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
 			precompile := common.BytesToAddress([]byte{1})
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			require.NoError(t, ibs.SetBalance(accounts.InternAddress(precompile), *uint256.NewInt(tc.balance), tracing.BalanceChangeUnspecified))
 			code := program.New().Push(precompile).Op(vm.EXTCODEHASH, vm.POP).
 				Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
@@ -128,7 +128,7 @@ func TestFrameValidationCodeAccess(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(helper), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 			code.Push(3).Push0().Push0().Op(vm.APPROVE)
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code.Bytes(), tracing.CodeChangeUnspecified))
@@ -162,7 +162,7 @@ func TestFrameValidationEcrecoverDependency(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(owner), ownerCode, tracing.CodeChangeUnspecified))
 			require.NoError(t, ibs.SetCode(target, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
@@ -181,7 +181,7 @@ func TestFrameValidationEcrecoverDependency(t *testing.T) {
 func TestFrameValidationZeroDeadline(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	evm.Context.Time = 1
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	require.NoError(t, ibs.SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
@@ -192,7 +192,7 @@ func TestFrameValidationZeroDeadline(t *testing.T) {
 
 func TestFrameValidationExpiryHelper(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	code := program.New().StaticCall(uint256.NewInt(2_000), types.FrameExpiryVerifier, 0, 8, 0, 0).Op(vm.POP).Push(3).Push(0).Push(0).Op(vm.APPROVE).Bytes()
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
@@ -204,7 +204,7 @@ func TestFrameValidationExpiryHelper(t *testing.T) {
 func TestFrameValidationDeploymentTransientWrite(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	code := []byte{0x60, 0x0a, 0xb0, 0x60, 12, 0x57, 0x60, 1, 0x60, 0, 0x5d, 0, 0x5b, 0x60, 3, 0x5f, 0x5f, 0xaa}
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 1_000}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -216,7 +216,7 @@ func TestFrameValidationDeploymentTransientWrite(t *testing.T) {
 func TestFrameValidationVerifyTransientWrite(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	code := program.New().Tstore(0, 1).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorIs(t, err, vm.ErrWriteProtection)
@@ -227,9 +227,9 @@ func TestFrameValidationHelperStorage(t *testing.T) {
 		t.Run(op.String(), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
 			helper := common.HexToAddress("0x2000")
-			require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(helper), program.New().Push0().Op(op, vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(helper), program.New().Push0().Op(op, vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
 			code := program.New().StaticCall(uint256.NewInt(3_000), helper, 0, 0, 0, 0).Op(vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
-			require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
 			_, err := ValidateFrameTransaction(evm, tx)
 			if op == vm.SLOAD {
@@ -244,7 +244,7 @@ func TestFrameValidationHelperStorage(t *testing.T) {
 func TestFrameValidationExpiryNeedsVerifyMode(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	evm.Context.Time = 1
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
@@ -266,7 +266,7 @@ func frameFactoryTestEnv(t *testing.T, creation vm.OpCode, endowment uint64) (*v
 	} else {
 		tx.SenderAddress = types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initcode)))
 	}
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	from := accounts.InternAddress(factory)
 	require.NoError(t, ibs.SetBalance(accounts.InternAddress(tx.SenderAddress), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
 	require.NoError(t, ibs.SetNonce(from, 1, tracing.NonceChangeUnspecified))
@@ -314,7 +314,7 @@ func TestFrameValidationCreationNonces(t *testing.T) {
 
 func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 	evm, tx, factory := frameFactoryTestEnv(t, vm.CREATE2, 0)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	require.NoError(t, ibs.SetNonce(accounts.InternAddress(factory), math.MaxUint64, tracing.NonceChangeUnspecified))
 	// A failed CREATE2 can be ignored when the sender code is already installed.
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
