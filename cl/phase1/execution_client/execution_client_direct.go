@@ -65,6 +65,8 @@ func (cc *ExecutionClientDirect) NewPayload(
 		return PayloadStatusValidated, nil
 	}
 
+	defer cc.chainRW.BeginPayload()()
+
 	var requestsHash common.Hash
 	if payload.Version() >= clparams.ElectraVersion {
 		requestsHash = cltypes.ComputeExecutionRequestHash(executionRequestsList)
@@ -135,6 +137,9 @@ func (cc *ExecutionClientDirect) NewPayload(
 		err := errors.New("bad block")
 		if status == execmodule.ExecutionStatusBadBlock && lvh != (common.Hash{}) {
 			return PayloadStatusInvalidated, &InvalidPayloadError{LatestValidHash: lvh, Err: err}
+		}
+		if payload.Version() >= clparams.GloasVersion {
+			err = errors.Join(ErrInvalidEnvelope, err)
 		}
 		return PayloadStatusInvalidated, err
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:

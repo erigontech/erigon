@@ -3,6 +3,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -646,7 +647,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxExecTxnPerBlock.Set(float64(executedDiffBlocks) / float64(executedDiffTxs))
 
 	var execVals []any
-	if p.logger.Enabled(context.Background(), log.LvlInfo) {
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
 		execVals = []any{
 			"exec", common.PrettyCounter(execDiff),
 			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
@@ -704,7 +705,7 @@ func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, steps
 	}
 
 	var commitVals []any
-	if p.logger.Enabled(context.Background(), log.LvlInfo) {
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
 		rs.Domains().Metrics().RLock()
 		commitVals = []any{
 			"bdur", common.Round(commitedBlockDur, 0),
@@ -767,7 +768,8 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 	blk uint64, blks int64, txs uint64, txsSec uint64, gasSec uint64, uncommitedGas uint64, stepsInDb float64, extraVals []any,
 ) {
 	mxExecStepsInDB.Set(stepsInDb * 100)
-	if !p.logger.Enabled(context.Background(), log.LvlInfo) {
+	lvl := execLogLvl(te.isForkValidation, log.LvlInfo)
+	if !p.logger.Enabled(context.Background(), lvl) {
 		return
 	}
 	alloc, sys := dbg.MemUsage()
@@ -794,8 +796,10 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"gas/s", common.PrettyCounter(gasSec),
 	}...)
 
-	if len(extraVals) > 0 {
-		vals = append(vals, extraVals...)
+	for i := 0; i+1 < len(extraVals); i += 2 {
+		if extraVals[i] == "buf" || strings.ContainsAny(fmt.Sprint(extraVals[i+1]), "123456789") {
+			vals = append(vals, extraVals[i], extraVals[i+1])
+		}
 	}
 
 	if stepsInDb > 0 {
@@ -818,5 +822,14 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"isApplyingBlocks", te.isApplyingBlocks,
 	}...)
 
-	p.logger.Info(fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
+	p.logger.Log(lvl, fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
+}
+
+// execLogLvl keeps the per-block log lines of fork validation (newPayload) at Trace. The
+// forkchoice head line stays at Info: it reports each new head, not every validated block.
+func execLogLvl(isForkValidation bool, lvl log.Lvl) log.Lvl {
+	if isForkValidation {
+		return log.LvlTrace
+	}
+	return lvl
 }

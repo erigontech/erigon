@@ -1202,7 +1202,7 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 	// concurrent OpenIdxIfNeed on it, which race on its index slice.
 	seen := make(map[string]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
-
+	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
 		if _, dup := seen[fName]; dup {
 			continue
@@ -1211,7 +1211,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
-
 		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue
@@ -1222,7 +1221,29 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
+		files = append(files, f)
+		if !snaptype.IsCaplinType(f.Type.Enum()) || f.Type.Versions().Supports(f.Version) {
+			continue
+		}
+		var candidates []string
+		if f.Ext == ".seg" {
+			candidates = append(candidates, filepath.Base(fName))
+		}
+		if !f.Version.IsZero() && f.To >= f.From {
+			candidates = append(candidates, f.Type.FileName(f.Version, f.From, f.To))
+		}
+		for _, segmentName := range candidates {
+			if exists, err := dir.FileExist(filepath.Join(s.dir, segmentName)); err == nil && exists {
+				f.Type.Versions().MustSupport(f.Version, segmentName)
+			}
+		}
+	}
 
+	var openErr error
+
+	for i := range files {
+		f := &files[i]
+		fName := f.Name()
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
@@ -1231,14 +1252,15 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 		sn, exists := FindOpenSegment(segtype, fName)
 		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
+			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
 		}
 
 		if open {
 			if err := sn.Open(s.dir); err != nil {
 				stop, failErr := ClassifyOpenErr(err, optimistic)
 				if failErr != nil {
-					return failErr
+					openErr = failErr
+					break
 				}
 				if stop {
 					break
@@ -1264,11 +1286,10 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	}
 
-	if err := wg.Wait(); err != nil {
-		return err
+	if err := wg.Wait(); openErr == nil {
+		openErr = err
 	}
-
-	return nil
+	return openErr
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {
@@ -1316,9 +1337,13 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 	return nil
 }
 
-// OpenList opens exactly the named files, retiring whatever else the collection
-// still holds. Same shape as OpenFolder, but the caller supplies the list instead
-// of a directory scan. optimistic=true keeps going past a broken file.
+// OpenList retires segments whose filenames are absent from fileNames, then opens
+// segments selected by the list. A recognized index name selects the segment of
+// the same type, range and version. A v0.0 index selects the current version.
+// Strict mode stops at the first missing segment without an error and fails on
+// any other open error; optimistic mode skips each segment it cannot open. Both
+// modes skip ranges held by builders and panic if the version check finds an
+// unsupported Caplin segment on disk.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
@@ -1846,9 +1871,10 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 	return true, nil
 }
 
-// RetireFilesAbove retires VISIBLE segments whose range ends beyond blockNum — the extra
-// files downloaded past a SnapshotDownloadToBlock target — handing their files (.seg + indexes)
-// to onDelete for the seeder. Reads visible only; unlink is deferred to the reader watermark.
+// RetireFilesAbove keeps all files when blockNum is zero. Otherwise it retires
+// visible segments and merged segments hidden for alignment if their exclusive
+// end exceeds blockNum. If supplied, onDelete receives their segment and index
+// paths before retirement. Pinned readers delay file removal.
 func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []string) error) error {
 	if s == nil {
 		return nil

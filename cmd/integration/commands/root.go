@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/debug"
 	"github.com/erigontech/erigon/node/logging"
 )
@@ -45,10 +46,11 @@ const mdbxWannaRecovery = mdbx.Errno(-30419)
 var rootCmd = &cobra.Command{
 	Use:   "integration",
 	Short: "long and heavy integration tests for Erigon",
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if chaindata == "" {
 			chaindata = filepath.Join(datadirCli, "chaindata")
 		}
+		return utils.CheckCommitmentV3Env()
 	},
 }
 
@@ -169,6 +171,16 @@ func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger
 	rawDB, err := openRawDB(ctx, opts, applyMigrations, logger)
 	if err != nil {
 		return nil, err
+	}
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		rawDB.Close()
+		return nil, err
+	}
+	if !clearsCommitmentState {
+		if err := dbstate.CheckChaindataTrie(ctx, rawDB, dirs); err != nil {
+			rawDB.Close()
+			return nil, err
+		}
 	}
 	if err := CheckSaltFilesExist(dirs); err != nil {
 		rawDB.Close()

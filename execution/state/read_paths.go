@@ -27,7 +27,7 @@ const originIndex = -2
 // originStorageDirect reads a storage slot's pre-block origin value straight from the
 // state reader, no stateObject. A contract this tx created (own CreateContract cell)
 // has fresh storage, so a cold slot reads zero rather than a prior incarnation's value.
-func (ibs *IntraBlockState) originStorageDirect(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
+func (ibs *TransactionState) originStorageDirect(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
 	if cc, ok := ibs.ownCreateContract(addr); ok && cc {
 		return uint256.Int{}, nil
 	}
@@ -57,7 +57,7 @@ func (ibs *IntraBlockState) originStorageDirect(addr accounts.Address, key accou
 // originCodeDirect reads an account's pre-block origin code bytes straight from the
 // state reader, no stateObject. A contract this tx created has no code until SetCode
 // runs, so it reads empty rather than a prior incarnation's bytes.
-func (ibs *IntraBlockState) originCodeDirect(addr accounts.Address) (accounts.Code, error) {
+func (ibs *TransactionState) originCodeDirect(addr accounts.Address) (accounts.Code, error) {
 	if cc, ok := ibs.ownCreateContract(addr); ok && cc {
 		return accounts.EmptyCode, nil
 	}
@@ -89,7 +89,7 @@ func (ibs *IntraBlockState) originCodeDirect(addr accounts.Address) (accounts.Co
 // without recording a read; a value from a lower tx or the committed state is resolved
 // through the tracked code reader, so the comparison SetCode makes against it is covered
 // by an OCC read and resolves estimate cells like a normal read.
-func (ibs *IntraBlockState) codeSeed(addr accounts.Address, currentHash accounts.CodeHash) (accounts.Code, error) {
+func (ibs *TransactionState) codeSeed(addr accounts.Address, currentHash accounts.CodeHash) (accounts.Code, error) {
 	if _, isDirty := ibs.journal.dirties[addr]; isDirty {
 		if vw, ok := ibs.writes.GetCode(addr); ok {
 			return vw.Val, nil
@@ -112,7 +112,7 @@ func (ibs *IntraBlockState) codeSeed(addr accounts.Address, currentHash accounts
 // originCodeHash returns the pre-block origin code hash from the state reader
 // (normalised to EmptyCodeHash for an absent or code-less account), without
 // recording an OCC read.
-func (ibs *IntraBlockState) originCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
+func (ibs *TransactionState) originCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	acc, err := ibs.committedAccount(addr)
 	if err != nil {
 		return accounts.EmptyCodeHash, err
@@ -126,7 +126,7 @@ func (ibs *IntraBlockState) originCodeHash(addr accounts.Address) (accounts.Code
 // originCodeSizeDirect reads an account's pre-block origin code size straight from the
 // state reader, no stateObject. Size-only for stateless-witness correctness (a witness
 // node carries the size but not the bytes).
-func (ibs *IntraBlockState) originCodeSizeDirect(addr accounts.Address) (int, error) {
+func (ibs *TransactionState) originCodeSizeDirect(addr accounts.Address) (int, error) {
 	if cc, ok := ibs.ownCreateContract(addr); ok && cc {
 		return 0, nil
 	}
@@ -230,8 +230,8 @@ type readPathResult struct {
 // outcomeReturnEmpty when the account was revived (a field with no post-destruct write
 // reads as its empty value — EmptyCodeHash for the code hash), else outcomeReturnZero
 // when the account is absent (reads as the zero value).
-func wipedFieldOutcome(s *IntraBlockState, addr accounts.Address) readPathOutcome {
-	state, destructDep := s.versionMap.AccountLifecycleWithDestructDep(addr, s.txIndex)
+func wipedFieldOutcome(s *TransactionState, addr accounts.Address) readPathOutcome {
+	state, destructDep := s.blockState.AccountLifecycleWithDestructDep(addr, s.txIndex)
 	// A destruct back in flight is not counted by the lifecycle, so the verdict may be stale.
 	if destructDep != UnknownDep {
 		s.recordDep(destructDep)
@@ -247,14 +247,14 @@ func wipedFieldOutcome(s *IntraBlockState, addr accounts.Address) readPathOutcom
 // wrappers consume the result. skipStorage suppresses the storage-read fallback on a
 // miss, for callers that resolve the value themselves. Result is written into *r
 // (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
-func (ibs *IntraBlockState) wroteAccountLifecycle(addr accounts.Address) bool {
+func (ibs *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ibs.writes.GetCreateContract(addr)
 	_, destructed := ibs.writes.GetSelfDestruct(addr)
 	_, recorded := ibs.writes.GetAddress(addr)
 	return created || destructed || recorded
 }
 
-func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
+func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
@@ -294,7 +294,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 		// Per-path revival: the field is revived only if a write to THIS path exists at a
 		// strictly higher TxIndex, so a field with no post-SD write reads as the fresh zero.
 		revived := false
-		pathRead := s.versionMap.ReadStatus(addr, path, key, s.txIndex)
+		pathRead := s.blockState.ReadStatus(addr, path, key, s.txIndex)
 		if pathRead.DepIdx() > destructTxIndex &&
 			(pathRead.resolved() || pathRead.Status() == MVReadResultDependency) {
 			revived = true
@@ -361,27 +361,27 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 	var res ReadResult
 	switch path {
 	case AddressPath:
-		r.mapAddressVal, res, _ = s.versionMap.ReadAddress(addr, s.txIndex)
+		r.mapAddressVal, res, _ = s.blockState.ReadAddress(addr, s.txIndex)
 	case BalancePath:
-		r.mapBalanceVal, res, _ = s.versionMap.ReadBalance(addr, s.txIndex)
+		r.mapBalanceVal, res, _ = s.blockState.ReadBalance(addr, s.txIndex)
 	case NoncePath:
-		r.mapNonceVal, res, _, r.life = s.versionMap.ReadNonceLife(addr, s.txIndex)
+		r.mapNonceVal, res, _, r.life = s.blockState.ReadNonceLife(addr, s.txIndex)
 	case IncarnationPath:
-		r.mapIncarnationVal, res, _ = s.versionMap.ReadIncarnation(addr, s.txIndex)
+		r.mapIncarnationVal, res, _ = s.blockState.ReadIncarnation(addr, s.txIndex)
 	case CodePath:
 		var mc accounts.Code
-		mc, res, _, r.life = s.versionMap.ReadCodeLife(addr, s.txIndex)
+		mc, res, _, r.life = s.blockState.ReadCodeLife(addr, s.txIndex)
 		r.mapCodeVal = mc
 	case CodeHashPath:
-		r.mapCodeHashVal, res, _ = s.versionMap.ReadCodeHash(addr, s.txIndex)
+		r.mapCodeHashVal, res, _ = s.blockState.ReadCodeHash(addr, s.txIndex)
 	case CodeSizePath:
-		r.mapCodeSizeVal, res, _, r.life = s.versionMap.ReadCodeSizeLife(addr, s.txIndex)
+		r.mapCodeSizeVal, res, _, r.life = s.blockState.ReadCodeSizeLife(addr, s.txIndex)
 	case SelfDestructPath:
-		r.mapSelfDestructVal, res, _ = s.versionMap.ReadSelfDestruct(addr, s.txIndex)
+		r.mapSelfDestructVal, res, _ = s.blockState.ReadSelfDestruct(addr, s.txIndex)
 	case CreateContractPath:
-		r.mapCreateContractVal, res, _ = s.versionMap.ReadCreateContract(addr, s.txIndex)
+		r.mapCreateContractVal, res, _ = s.blockState.ReadCreateContract(addr, s.txIndex)
 	case StoragePath:
-		r.mapStorageVal, res, _, r.life = s.versionMap.ReadStorageLife(addr, key, s.txIndex)
+		r.mapStorageVal, res, _, r.life = s.blockState.ReadStorageLife(addr, key, s.txIndex)
 	default:
 		panic(fmt.Errorf("readPaths: unknown path %v", path))
 	}
@@ -556,14 +556,14 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 		// UnknownVersion would be rejected by the validator cross-check and loop.
 		if path == BalancePath || path == NoncePath || path == IncarnationPath ||
 			path == CodeHashPath || path == CodePath || path == CodeSizePath {
-			if s.versionMap.fieldMissHook != nil {
-				s.versionMap.fieldMissHook()
+			if s.blockState.fieldMissHook != nil {
+				s.blockState.fieldMissHook()
 			}
-			if destructed, sd, ok := s.versionMap.ReadSelfDestruct(addr, s.txIndex); ok && sd.resolved() && destructed {
+			if destructed, sd, ok := s.blockState.ReadSelfDestruct(addr, s.txIndex); ok && sd.resolved() && destructed {
 				sdVer := Version{TxIndex: sd.DepIdx(), Incarnation: sd.Incarnation()}
 				// The destruct may have been flushed after the field probe
 				// above, together with a field cell it keeps.
-				if s.versionMap.ReadStatus(addr, path, key, s.txIndex).Status() != MVReadResultNone {
+				if s.blockState.ReadStatus(addr, path, key, s.txIndex).Status() != MVReadResultNone {
 					readCore(s, addr, path, key, commited, skipStorage, r)
 					return
 				}
@@ -603,7 +603,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 		// code; read empty when no newer cell exists (a revival writes its own cell,
 		// returned by the version-map read above before reaching here).
 		if path == StoragePath || path == CodePath || path == CodeSizePath {
-			if inc, incRes, incOK := s.versionMap.ReadIncarnation(addr, s.txIndex); incOK && incRes.resolved() {
+			if inc, incRes, incOK := s.blockState.ReadIncarnation(addr, s.txIndex); incOK && incRes.resolved() {
 				hdr.Source = StorageRead
 				s.reads.SetHeader(addr, path, key, hdr)
 				incVersion := Version{TxIndex: incRes.DepIdx(), Incarnation: incRes.Incarnation()}
@@ -645,13 +645,14 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 			}
 			// The record may have been flushed after the field probe above,
 			// together with a field cell that supersedes the record's field.
-			if accSource == MapRead && s.versionMap.ReadStatus(addr, path, key, s.txIndex).Status() != MVReadResultNone {
+			if accSource == MapRead && s.blockState.ReadStatus(addr, path, key, s.txIndex).Status() != MVReadResultNone {
 				readCore(s, addr, path, key, commited, skipStorage, r)
 				return
 			}
 			if readAccount != nil {
 				hdr.Source = accSource
 				hdr.Version = accVersion
+				hdr.fromRecord = true
 				// readAccountInternal returns non-nil only for a live account, so the
 				// wrapper reads the field directly with no stateObject alloc or deleted check.
 				r.account = readAccount
@@ -696,7 +697,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 
 // readAccountInternal performs an AddressPath readCore + typed extraction
 // of *accounts.Account, for sibling-account reads that take no typed callback.
-func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
+func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetAddress(addr); ok && warmSource(tr.Source) {
 			if tr.Val != nil {
@@ -735,7 +736,7 @@ func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.A
 		// stays recorded at the marker's version, so it does not add a second AddressPath
 		// origin that would trip OCC against the marker cell.
 		if r.hdr.accSource == AccountFromBAL {
-			base, ok := s.versionMap.LoadOriginAccount(addr)
+			base, ok := s.blockState.LoadOriginAccount(addr)
 			if !ok {
 				var err error
 				if base, err = s.committedAccount(addr); err != nil {
@@ -760,7 +761,7 @@ func readAccountInternal(s *IntraBlockState, addr accounts.Address) (*accounts.A
 		// same-tx create+destruct cross-check (same hazard the outcomeMapDone gate above
 		// avoids). The absence is recorded at the destruct, so later loads in this tx
 		// keep it and a re-creation flushed since invalidates it.
-		if _, ok := s.reads.GetAddress(addr); !ok && s.versionMap.IsNetAbsent(addr, s.txIndex) {
+		if _, ok := s.reads.GetAddress(addr); !ok && s.blockState.IsNetAbsent(addr, s.txIndex) {
 			s.reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: r.version}})
 		}
 		return nil, r.source, r.version, nil
@@ -798,7 +799,7 @@ func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 // left bases inconsistent across readers and unvalidatable (a bare UnknownVersion
 // StorageRead is version-only-validated). Only a genuine cold committed read seeds; a
 // versionMap or write-set hit is untouched. Mutates r so the seeded cell and read agree.
-func seedStorageOrigin(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey, val uint256.Int, r *readPathResult) {
+func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.StorageKey, val uint256.Int, r *readPathResult) {
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
@@ -810,11 +811,11 @@ func seedStorageOrigin(s *IntraBlockState, addr accounts.Address, key accounts.S
 // gateOriginAccount applies the in-block lifecycle gate to a committed-origin account:
 // if a prior tx destroyed it with no revival, it reads as absent. In-block-created
 // accounts are not gated here — their lifecycle is carried by their own cells.
-func gateOriginAccount(s *IntraBlockState, addr accounts.Address, acc *accounts.Account) bool {
+func gateOriginAccount(s *TransactionState, addr accounts.Address, acc *accounts.Account) bool {
 	if acc == nil {
 		return false
 	}
-	if s.versionMap.IsNetAbsent(addr, s.txIndex) {
+	if s.blockState.IsNetAbsent(addr, s.txIndex) {
 		return false
 	}
 	return true
@@ -824,7 +825,7 @@ func gateOriginAccount(s *IntraBlockState, addr accounts.Address, acc *accounts.
 // account once, seeds it at originIndex so later reads and apply resolve from the same
 // base, and records the read at originIndex so the tx's own re-reads agree. seeded=false
 // means the account does not exist committed, so the caller falls back to the miss record.
-func seedOrigin(s *IntraBlockState, addr accounts.Address) (acc *accounts.Account, src ReadSource, ver Version, seeded bool, err error) {
+func seedOrigin(s *TransactionState, addr accounts.Address) (acc *accounts.Account, src ReadSource, ver Version, seeded bool, err error) {
 	// The origin is resolved by ReadAddress's origin fallback once published; this is the first
 	// reader (not yet published), which reads the committed base from the state reader and records
 	// it for publish to the origin map at flush.
@@ -855,14 +856,14 @@ func warmSource(src ReadSource) bool { return src == MapRead || src == StorageRe
 // warmReadable reports whether addr has no own write this tx, so a recorded read
 // of it is a stable snapshot the read-once fast path can serve (own writes take
 // precedence and must go through the full path). Same gate as writeHit.
-func (ibs *IntraBlockState) warmReadable(addr accounts.Address) bool {
+func (ibs *TransactionState) warmReadable(addr accounts.Address) bool {
 	_, dirty := ibs.journal.dirties[addr]
 	return !dirty
 }
 
 // warmField serves a repeat read of an account field without the version-map
 // probe: this tx's own write on a dirty address, else the recorded read.
-func warmField[T any](s *IntraBlockState, addr accounts.Address, writes map[accounts.Address]*VersionedWrite[T], reads map[accounts.Address]VersionedRead[T]) (T, ReadSource, Version, bool) {
+func warmField[T any](s *TransactionState, addr accounts.Address, writes map[accounts.Address]*VersionedWrite[T], reads map[accounts.Address]VersionedRead[T]) (T, ReadSource, Version, bool) {
 	if !s.warmReadable(addr) {
 		if vw, ok := writes[addr]; ok {
 			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, true
@@ -877,7 +878,7 @@ func warmField[T any](s *IntraBlockState, addr accounts.Address, writes map[acco
 
 // readBalance returns the address's balance using the version-aware
 // read pipeline.  Inlines the storage-read fallback.
-func readBalance(s *IntraBlockState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
+func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -920,7 +921,7 @@ func readBalance(s *IntraBlockState, addr accounts.Address) (uint256.Int, ReadSo
 // refreshBalance is the in-memory-only variant: returns currentBalance on
 // miss and does not perform a storage fallback.  When the core signals
 // recordVR, records the read with currentBalance as the typed default.
-func refreshBalance(s *IntraBlockState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
+func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -958,7 +959,7 @@ func refreshBalance(s *IntraBlockState, addr accounts.Address, currentBalance ui
 }
 
 // readNonce returns the nonce using the version-aware read pipeline.
-func readNonce(s *IntraBlockState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
+func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
 	if committed || s.warmReadable(addr) {
 		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -998,7 +999,7 @@ func readNonce(s *IntraBlockState, addr accounts.Address, committed bool) (uint6
 	}
 }
 
-func refreshNonce(s *IntraBlockState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
+func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -1033,7 +1034,7 @@ func refreshNonce(s *IntraBlockState, addr accounts.Address, currentNonce uint64
 }
 
 // readIncarnation returns the incarnation counter.
-func readIncarnation(s *IntraBlockState, addr accounts.Address) (uint64, ReadSource, Version, error) {
+func readIncarnation(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetIncarnation(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -1072,7 +1073,7 @@ func readIncarnation(s *IntraBlockState, addr accounts.Address) (uint64, ReadSou
 	}
 }
 
-func refreshIncarnation(s *IntraBlockState, addr accounts.Address, currentIncarnation uint64) (uint64, ReadSource, Version, error) {
+func refreshIncarnation(s *TransactionState, addr accounts.Address, currentIncarnation uint64) (uint64, ReadSource, Version, error) {
 	var r readPathResult
 	readCore(s, addr, IncarnationPath, accounts.NilKey, false, true, &r)
 	if r.err != nil {
@@ -1100,7 +1101,7 @@ func refreshIncarnation(s *IntraBlockState, addr accounts.Address, currentIncarn
 
 // recordWipedSelfDestruct records the SelfDestruct cell a wiped read resolves
 // through; after a revival that cell holds false.
-func recordWipedSelfDestruct(s *IntraBlockState, addr accounts.Address, life lifecycleVerdict) {
+func recordWipedSelfDestruct(s *TransactionState, addr accounts.Address, life lifecycleVerdict) {
 	s.reads.SetSelfDestruct(addr, VersionedRead[bool]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: life.canonicalVer},
 		Val:        life.state == LifecycleAbsent,
@@ -1110,7 +1111,7 @@ func recordWipedSelfDestruct(s *IntraBlockState, addr accounts.Address, life lif
 // readClearedByCreate reads as zero a slot that a contract creation below the read replaced,
 // anchored on the creation, as liveStorageValue validates it. While the creation is in flight, the
 // read depends on it.
-func readClearedByCreate(s *IntraBlockState, hdr ReadHeader, r *readPathResult) {
+func readClearedByCreate(s *TransactionState, hdr ReadHeader, r *readPathResult) {
 	if r.life.createInc < 0 {
 		s.recordDep(r.life.createdAt)
 	}
@@ -1126,7 +1127,7 @@ func readClearedByCreate(s *IntraBlockState, hdr ReadHeader, r *readPathResult) 
 
 // recordWipedStorageRead records a zero slot read at the destruct that wiped it,
 // as liveStorageValue resolves it, so a later store above the destruct invalidates it.
-func recordWipedStorageRead(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey, life lifecycleVerdict) {
+func recordWipedStorageRead(s *TransactionState, addr accounts.Address, key accounts.StorageKey, life lifecycleVerdict) {
 	s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: life.destroyedAt, Incarnation: life.wipeInc}},
 	})
@@ -1135,7 +1136,7 @@ func recordWipedStorageRead(s *IntraBlockState, addr accounts.Address, key accou
 // recordWipedCodeRead records an empty code / zero code-size read at the destruct that
 // wiped it. A re-create above the destruct writes code but no SelfDestruct cell, so only
 // this record lets that write invalidate the read.
-func recordWipedCodeRead(s *IntraBlockState, addr accounts.Address, path AccountPath, destructVer Version) {
+func recordWipedCodeRead(s *TransactionState, addr accounts.Address, path AccountPath, destructVer Version) {
 	hdr := ReadHeader{Source: MapRead, Version: destructVer}
 	switch path {
 	case CodePath:
@@ -1146,7 +1147,7 @@ func recordWipedCodeRead(s *IntraBlockState, addr accounts.Address, path Account
 }
 
 // readCode returns the contract code with its hash.
-func readCode(s *IntraBlockState, addr accounts.Address) (accounts.Code, ReadSource, Version, error) {
+func readCode(s *TransactionState, addr accounts.Address) (accounts.Code, ReadSource, Version, error) {
 	return readCodeSegment(s, addr, nil)
 }
 
@@ -1160,7 +1161,7 @@ type codeSegment struct {
 // readCodeSegment is readCode; with seg, a first read that reaches the state reader copies the segment
 // into seg.dst and records the read without the code bytes. A repeated read of the same address reads
 // the whole code once and keeps it in the record, so later copies do not decode it again.
-func readCodeSegment(s *IntraBlockState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
+func readCodeSegment(s *TransactionState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetCode(addr); ok && warmSource(tr.Source) {
 			code, err := s.recordedCode(addr, tr)
@@ -1227,7 +1228,7 @@ var (
 )
 
 // recordedCode returns a recorded read's code, re-reading bytes the record dropped.
-func (ibs *IntraBlockState) recordedCode(addr accounts.Address, tr VersionedRead[accounts.Code]) (accounts.Code, error) {
+func (ibs *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead[accounts.Code]) (accounts.Code, error) {
 	if !codeBytesDropped(tr.Val) {
 		return tr.Val, nil
 	}
@@ -1242,7 +1243,7 @@ func (ibs *IntraBlockState) recordedCode(addr accounts.Address, tr VersionedRead
 
 // measureCodeRead runs a committed code read with the code-read tracing and metrics. A read that reports false
 // was declined and is not counted, so the read that replaces it counts once.
-func (ibs *IntraBlockState) measureCodeRead(addr accounts.Address, read func() (bool, error)) error {
+func (ibs *TransactionState) measureCodeRead(addr accounts.Address, read func() (bool, error)) error {
 	if dbg.TraceDomainIO || (dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value()))) {
 		ibs.stateReader.SetTrace(true, fmt.Sprintf("%d (%d.%d)", ibs.blockNum, ibs.txIndex, ibs.version))
 	}
@@ -1261,7 +1262,7 @@ func (ibs *IntraBlockState) measureCodeRead(addr accounts.Address, read func() (
 
 // readOriginCodeSegmentTo copies a segment of the committed code of addr into dst. Not copied
 // when the code is already on a state object, absent, or in the shared code cache.
-func (ibs *IntraBlockState) readOriginCodeSegmentTo(addr accounts.Address, from uint64, dst []byte) (accounts.CodeHash, bool, error) {
+func (ibs *TransactionState) readOriginCodeSegmentTo(addr accounts.Address, from uint64, dst []byte) (accounts.CodeHash, bool, error) {
 	segmentReader, ok := ibs.stateReader.(codeSegmentReader)
 	if !ok {
 		return accounts.CodeHash{}, false, nil
@@ -1290,7 +1291,7 @@ func (ibs *IntraBlockState) readOriginCodeSegmentTo(addr accounts.Address, from 
 }
 
 // readCodeSize returns the contract code size.
-func readCodeSize(s *IntraBlockState, addr accounts.Address) (int, ReadSource, Version, error) {
+func readCodeSize(s *TransactionState, addr accounts.Address) (int, ReadSource, Version, error) {
 	if v, src, ver, ok := warmField(s, addr, s.writes.codeSize, s.reads.codeSize); ok {
 		return v, src, ver, nil
 	}
@@ -1326,7 +1327,7 @@ func readCodeSize(s *IntraBlockState, addr accounts.Address) (int, ReadSource, V
 }
 
 // readCodeHash returns the contract code hash.
-func readCodeHash(s *IntraBlockState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
+func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
 	if !commited && s.warmReadable(addr) {
 		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -1373,7 +1374,7 @@ func readCodeHash(s *IntraBlockState, addr accounts.Address, commited bool) (acc
 }
 
 // refreshCodeHash is the in-memory-only variant for CodeHashPath.
-func refreshCodeHash(s *IntraBlockState, addr accounts.Address, currentHash accounts.CodeHash) (accounts.CodeHash, ReadSource, Version, error) {
+func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash accounts.CodeHash) (accounts.CodeHash, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -1411,7 +1412,7 @@ func refreshCodeHash(s *IntraBlockState, addr accounts.Address, currentHash acco
 
 // readState reads a storage slot; it is readStateForSet without the
 // SetState-only "clean" bool.
-func readState(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
+func readState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
 	v, source, version, _, err := readStateForSet(s, addr, key)
 	return v, source, version, err
 }
@@ -1420,7 +1421,7 @@ func readState(s *IntraBlockState, addr accounts.Address, key accounts.StorageKe
 // additional "clean" bool (the second return of stateObject.GetState),
 // which SetState uses to decide between deleting vs. updating the
 // versioned write on revert.
-func readStateForSet(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
+func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
 	if !s.warmReadable(addr) {
 		if vw, ok := s.writes.GetStorage(addr, key); ok {
 			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
@@ -1463,7 +1464,7 @@ func readStateForSet(s *IntraBlockState, addr accounts.Address, key accounts.Sto
 }
 
 // readCommittedState reads a storage slot with committed-view semantics.
-func readCommittedState(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
+func readCommittedState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
 	var r readPathResult
 	readCore(s, addr, StoragePath, key, true, false, &r)
 	if r.err != nil {
@@ -1496,7 +1497,7 @@ func readCommittedState(s *IntraBlockState, addr accounts.Address, key accounts.
 }
 
 // readSelfDestruct returns whether the account is selfdestructed.
-func readSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadSource, Version, error) {
+func readSelfDestruct(s *TransactionState, addr accounts.Address) (bool, ReadSource, Version, error) {
 	// A contract this tx recreated (own CreateContract cell) shadows a prior tx's
 	// SELFDESTRUCT in the version map, like the origin* readers above — unless this
 	// tx has since re-destroyed it, whose own SelfDestruct cell the path below returns.
@@ -1540,7 +1541,7 @@ func readSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadSour
 }
 
 // refreshSelfDestruct is the in-memory-only variant.
-func refreshSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadSource, Version, error) {
+func refreshSelfDestruct(s *TransactionState, addr accounts.Address) (bool, ReadSource, Version, error) {
 	var r readPathResult
 	readCore(s, addr, SelfDestructPath, accounts.NilKey, false, true, &r)
 	if r.err != nil {
@@ -1566,7 +1567,7 @@ func refreshSelfDestruct(s *IntraBlockState, addr accounts.Address) (bool, ReadS
 }
 
 // readAccount returns the *accounts.Account for an address.
-func readAccount(s *IntraBlockState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
+func readAccount(s *TransactionState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
 	return readAccountInternal(s, addr)
 }
 
@@ -1579,7 +1580,7 @@ type ReadStamp struct {
 	epoch      uint64
 }
 
-func (ibs *IntraBlockState) ReadStamp() (ReadStamp, bool) {
+func (ibs *TransactionState) ReadStamp() (ReadStamp, bool) {
 	if ibs == nil || ibs.journal == nil || dbg.TraceTransactionIO {
 		return ReadStamp{}, false
 	}
@@ -1589,7 +1590,7 @@ func (ibs *IntraBlockState) ReadStamp() (ReadStamp, bool) {
 // recordDep records that this run read through tx dep's unfinished or vanished write: its result is void, so
 // its run is cancelled: a call made after that fails, and each frame stops at its next jump. Writes made before a
 // frame stops are thrown away with the run.
-func (ibs *IntraBlockState) recordDep(dep int) {
+func (ibs *TransactionState) recordDep(dep int) {
 	ibs.dep = max(ibs.dep, dep)
 	if ibs.HadInvalidRead() && ibs.cancel != nil {
 		ibs.cancel()
@@ -1597,9 +1598,9 @@ func (ibs *IntraBlockState) recordDep(dep int) {
 }
 
 // SetCancel sets what recordDep calls to stop the current run; nil clears it before the EVM is reused.
-func (ibs *IntraBlockState) SetCancel(cancel func()) { ibs.cancel = cancel }
+func (ibs *TransactionState) SetCancel(cancel func()) { ibs.cancel = cancel }
 
-func (ibs *IntraBlockState) sharedCode(codeHash accounts.CodeHash) ([]byte, bool) {
+func (ibs *TransactionState) sharedCode(codeHash accounts.CodeHash) ([]byte, bool) {
 	if ibs.codeByHash == nil {
 		return nil, false
 	}

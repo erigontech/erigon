@@ -182,7 +182,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	number := rawdb.ReadHeaderNumber(tx, storedHash)
 	if number != nil {
 		var err error
-		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number)
+		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number, false)
 		if err != nil {
 			return genesis.Config, nil, err
 		}
@@ -426,7 +426,7 @@ func WriteGenesisBesideState(block *types.Block, tx kv.RwTx, g *types.Genesis) e
 // GenesisToBlock creates the genesis block from a genesis specification, computing its
 // state root from the genesis allocation alone — block 0 has no prior state, so the
 // root follows from the version map with no database.
-func GenesisToBlock(g *types.Genesis) (*types.Block, *state.IntraBlockState, error) {
+func GenesisToBlock(g *types.Genesis) (*types.Block, *state.TransactionState, error) {
 	_ = g.Alloc //nil-check
 
 	head, withdrawals := GenesisWithoutStateToBlock(g)
@@ -461,9 +461,9 @@ func genesisStateRoot(writes *state.WriteSet, vm *state.VersionMap) ([]byte, err
 }
 
 // GenesisState builds the state the genesis allocation commits to into a fresh versioned
-// IntraBlockState, returning it with the finalized write set already published to the
+// TransactionState, returning it with the finalized write set already published to the
 // state's version map.
-func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState, *state.WriteSet, error) {
+func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState, *state.WriteSet, error) {
 	statedb := state.New(state.NewNoopReader())
 	statedb.SetTxContext(0, 0)
 	statedb.SetTrace(false)
@@ -506,6 +506,14 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState,
 		err = statedb.SetNonce(address, account.Nonce, tracing.NonceChangeGenesis)
 		if err != nil {
 			return nil, nil, err
+		}
+		if len(account.Constructor) > 0 {
+			// An earlier constructor may have created this address: deploy over empty storage.
+			for key := range statedb.StorageWrites(address) {
+				if err := statedb.SetState(address, key, uint256.Int{}); err != nil {
+					return nil, nil, err
+				}
+			}
 		}
 		var slotVal uint256.Int
 		for key, value := range account.Storage {
