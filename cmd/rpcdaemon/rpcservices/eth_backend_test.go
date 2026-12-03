@@ -294,6 +294,12 @@ func serveStopOnAck[Req, Reply any](st grpc.BidiStreamingServer[Req, Reply], str
 	}
 }
 
+// Subscribe holds the events stream open, so the filters do not retry it in a loop.
+func (stopOnAckServer) Subscribe(_ *remoteproto.SubscribeRequest, st grpc.ServerStreamingServer[remoteproto.SubscribeReply]) error {
+	<-st.Context().Done()
+	return nil
+}
+
 func (s stopOnAckServer) SubscribeLogs(st grpc.BidiStreamingServer[remoteproto.LogsFilterRequest, remoteproto.SubscribeLogsReply]) error {
 	return serveStopOnAck(st, s.logsStreams, s.opened, s.gotLogs, (*remoteproto.LogsFilterRequest).GetAck)
 }
@@ -307,8 +313,14 @@ func (s stopOnAckServer) SubscribeReceipts(st grpc.BidiStreamingServer[remotepro
 func TestSubscribeWhileTheStreamEnds(t *testing.T) {
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
-	srv := stopOnAckServer{newGatedAckServer(), &atomic.Int32{}, &atomic.Int32{}, make(chan struct{}, 2),
-		make(chan *remoteproto.LogsFilterRequest, 16), make(chan *remoteproto.ReceiptsFilterRequest, 16)}
+	srv := stopOnAckServer{
+		gatedAckServer:  newGatedAckServer(),
+		logsStreams:     &atomic.Int32{},
+		receiptsStreams: &atomic.Int32{},
+		opened:          make(chan struct{}, 2),
+		gotLogs:         make(chan *remoteproto.LogsFilterRequest, 16),
+		gotReceipts:     make(chan *remoteproto.ReceiptsFilterRequest, 16),
+	}
 	remoteproto.RegisterETHBACKENDServer(server, srv)
 	t.Cleanup(server.Stop)
 	go func() { _ = server.Serve(listener) }()
