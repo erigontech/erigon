@@ -191,18 +191,22 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	var roundSawNewer atomic.Bool
 	var observeMu sync.Mutex
 	observe := func(stall bool) {
-		if f.emptyRangeObserver != nil {
-			observeMu.Lock()
-			defer observeMu.Unlock()
-			f.emptyRangeObserver(stall, highestSeen)
+		if f.emptyRangeObserver == nil {
+			return
 		}
+		observeMu.Lock()
+		defer observeMu.Unlock()
+		if stall && roundSawNewer.Load() {
+			return
+		}
+		f.emptyRangeObserver(stall, highestSeen)
 	}
 	sawNewer := func(blocks []*cltypes.SignedBeaconBlock) bool {
 		newer := slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
 			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
 		})
-		if newer {
-			roundSawNewer.Store(true)
+		if newer && roundSawNewer.CompareAndSwap(false, true) {
+			observe(false)
 		}
 		return newer
 	}
@@ -259,6 +263,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				f.httpPreferred.Store(false)
 			}
 		case httpErr == nil && hadGloasPending:
+			if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+				observe(true)
+			}
 			if completedHTTPCount > 0 {
 				f.advanceGloasScanPast(lastSlotInRange(httpStart, completedHTTPCount))
 			}
@@ -381,6 +388,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 				}
 				if httpErr == nil && hadGloasPending {
 					answeredEmpty.Store(true)
+					if lastSlotInRange(httpStart, httpCount) > highestSeen && lookahead.Block != nil && lookahead.Block.Slot <= highestSeen {
+						observe(true)
+					}
 					if completedHTTPCount > 0 {
 						emptyResponse = &emptyRangeResult{
 							lastSlot: lastSlotInRange(httpStart, completedHTTPCount),
@@ -448,7 +458,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						}
 						return
 					}
-					rangeReachesPastHighest := reqSlot+reqCount-1 > highestSeen
+					rangeReachesPastHighest := lastSlotInRange(reqSlot, reqCount) > highestSeen
 					// leave a warning if we are stuck for more than 90 seconds
 					if time.Since(highestSlotUpdateTime) > 90*time.Second {
 						log.Trace("Forward beacon downloader gets stuck", "time", time.Since(highestSlotUpdateTime).Seconds(), "highestSlotProcessed", highestSlotProcessed)
@@ -551,9 +561,6 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	} // end P2P probing block
 
 Process:
-	if roundSawNewer.Load() {
-		observe(false)
-	}
 	resp := atomicResp.Load().(peerAndBlocks)
 	processBlocks := resp.blocks
 	pid := resp.peerId
