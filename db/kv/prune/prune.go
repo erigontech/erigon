@@ -189,7 +189,7 @@ type StartPos struct {
 func TableScanningPrune(
 	ctx context.Context,
 	name, filenameBase string,
-	txFrom, txTo, stepSize uint64,
+	txFrom, txTo uint64,
 	logEvery *time.Ticker,
 	logger log.Logger,
 	keysCursor kv.RwCursorDupSort, valDelCursor kv.PseudoDupSortRwCursor,

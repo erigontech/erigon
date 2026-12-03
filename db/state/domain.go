@@ -649,6 +649,7 @@ func (w *DomainBufferedWriter) Close() {
 func (w *DomainBufferedWriter) detach() *DomainBufferedWriter {
 	detached := *w
 	detached.h = w.h.detach()
+	detached.aux = nil
 	w.values = nil
 	return &detached
 }
@@ -1957,7 +1958,6 @@ func (dt *DomainRoTx) DebugRangeLatest(roTx kv.Tx, fromKey, toKey []byte, limit 
 	s := &DomainLatestIterFile{
 		from: fromKey, to: toKey, limit: limit,
 		orderAscend: order.Asc,
-		aggStep:     dt.stepSize,
 		roTx:        roTx,
 		logger:      dt.d.logger,
 		h:           &CursorHeap{},
@@ -1975,7 +1975,6 @@ func (dt *DomainRoTx) DebugRangeLatestFromFiles(fromKey, toKey []byte, limit int
 	s := &DomainLatestIterFile{
 		from: fromKey, to: toKey, limit: limit,
 		orderAscend: order.Asc,
-		aggStep:     dt.stepSize,
 		filesOnly:   true,
 		logger:      dt.d.logger,
 		h:           &CursorHeap{},

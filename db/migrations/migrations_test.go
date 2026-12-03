@@ -23,10 +23,13 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -437,4 +440,30 @@ func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
 	}))
 	err := NewMigrator(dbcfg.ChainDB).VerifyVersion(db, "/data/my node/it's $HOME/chaindata")
 	require.ErrorContains(t, err, `rm -rf '/data/my node/it'\''s $HOME/chaindata'`)
+}
+
+func TestApplyUpgradesDomainValsInDatadirTemp(t *testing.T) {
+	defer func(size datasize.ByteSize) { etl.BufferOptimalSize = size }(etl.BufferOptimalSize)
+	etl.BufferOptimalSize = datasize.KB // spill to disk
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for i := range uint64(1000) {
+			if err := tx.Put(kv.TblAccountVals, binary.BigEndian.AppendUint64(nil, i), binary.BigEndian.AppendUint64(nil, ^uint64(1))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	dirs := datadir.New(t.TempDir())
+	migrationsDB, err := OpenMigrationsDB(dirs.Migrations, log.New())
+	require.NoError(t, err)
+	defer migrationsDB.Close()
+
+	// only <datadir>/temp is cleaned after a kill, so the upgrade must not use the directory of a migration
+	migrator := &Migrator{Migrations: []Migration{{Name: "last", Up: func(db kv.RwDB, dirs datadir.Dirs, _ []byte, done Callback, _ log.Logger) error {
+		return db.Update(t.Context(), func(tx kv.RwTx) error {
+			return errors.Join(dir.RemoveAll(dirs.Tmp), done(tx, nil, true))
+		})
+	}}}}
+	require.NoError(t, migrator.Apply(db, migrationsDB, dirs.DataDir, "", log.New()))
 }

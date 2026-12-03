@@ -45,7 +45,8 @@ const (
 // CursorItem is the item in the priority queue used to do merge interation
 // over storage of a given account
 type CursorItem struct {
-	dbCursor kv.Cursor // over one step of the domain values table
+	dbCursor kv.Cursor // over dbStep of the domain values table
+	dbStep   kv.Step
 
 	iter         btree2.MapIter[string, []dataWithTxNum]
 	kvReader     *seg.Reader
@@ -102,8 +103,7 @@ func (ch *CursorHeap) Pop() any {
 }
 
 type DomainLatestIterFile struct {
-	aggStep uint64
-	roTx    kv.Tx
+	roTx kv.Tx
 
 	limit       int
 	filesOnly   bool // when true, iterate only over .kv files, ignoring MDBX
@@ -155,13 +155,13 @@ func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRa
 			return err
 		}
 		step := valsKeyStep(k)
-		ci := &CursorItem{t: DB_CURSOR, dbCursor: c, endTxNum: step.ToTxNum(dt.stepSize), reverse: true}
+		ci := &CursorItem{t: DB_CURSOR, dbCursor: c, dbStep: step, endTxNum: step.ToTxNum(dt.stepSize), reverse: true}
 		k, v, err := c.Seek(valsKey(nil, from, step))
 		if err != nil {
 			c.Close()
 			return err
 		}
-		if ci.setDBRow(k, v, step, inRange) {
+		if ci.setDBRow(k, v, inRange) {
 			heap.Push(h, ci)
 		} else {
 			c.Close()
@@ -189,7 +189,7 @@ func (at *AggregatorRoTx) WalkLatestInDB(domain kv.Domain, from, to []byte, roTx
 	for h.Len() > 0 {
 		k, v := h[0].key, h[0].val
 		for h.Len() > 0 && bytes.Equal(h[0].key, k) {
-			if err := heap.Pop(&h).(*CursorItem).advanceDB(&h, dt.stepSize, inRange); err != nil {
+			if err := heap.Pop(&h).(*CursorItem).advanceDB(&h, inRange); err != nil {
 				return err
 			}
 		}
@@ -201,8 +201,8 @@ func (at *AggregatorRoTx) WalkLatestInDB(domain kv.Domain, from, to []byte, roTx
 }
 
 // setDBRow returns false when the row is outside of the cursor's step or of the key range.
-func (ci *CursorItem) setDBRow(k, v []byte, step kv.Step, inRange func(k []byte) bool) bool {
-	if k == nil || valsKeyStep(k) != step || !inRange(k[8:]) {
+func (ci *CursorItem) setDBRow(k, v []byte, inRange func(k []byte) bool) bool {
+	if k == nil || valsKeyStep(k) != ci.dbStep || !inRange(k[8:]) {
 		return false
 	}
 	ci.key, ci.val = bytes.Clone(k[8:]), bytes.Clone(v)
@@ -210,9 +210,9 @@ func (ci *CursorItem) setDBRow(k, v []byte, step kv.Step, inRange func(k []byte)
 }
 
 // advanceDB returns the cursor to the heap, or closes it after the last row.
-func (ci *CursorItem) advanceDB(h *CursorHeap, stepSize uint64, inRange func(k []byte) bool) error {
+func (ci *CursorItem) advanceDB(h *CursorHeap, inRange func(k []byte) bool) error {
 	k, v, err := ci.dbCursor.Next()
-	if err == nil && ci.setDBRow(k, v, kv.Step(ci.endTxNum/stepSize), inRange) {
+	if err == nil && ci.setDBRow(k, v, inRange) {
 		heap.Push(h, ci)
 		return nil
 	}
@@ -334,7 +334,7 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 					}
 				}
 			case DB_CURSOR:
-				if err := ci1.advanceDB(hi.h, hi.aggStep, hi.beforeTo); err != nil {
+				if err := ci1.advanceDB(hi.h, hi.beforeTo); err != nil {
 					return err
 				}
 			}
@@ -486,7 +486,7 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 					}
 				}
 			case DB_CURSOR:
-				if err := ci1.advanceDB(cpPtr, dt.stepSize, hasPrefix); err != nil {
+				if err := ci1.advanceDB(cpPtr, hasPrefix); err != nil {
 					return err
 				}
 			}

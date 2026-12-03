@@ -282,9 +282,10 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 
 		// Each migration gets its own sub-directory inside dirs.Migrations for ETL temp files.
-		dirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
-		dir.MustExist(dirs.Tmp)
-		if err := v.Up(db, dirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
+		migrationDirs := dirs
+		migrationDirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
+		dir.MustExist(migrationDirs.Tmp)
+		if err := v.Up(db, migrationDirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
 			if !isDone {
 				if key != nil {
 					// Persist resumable progress in the migrations DB.

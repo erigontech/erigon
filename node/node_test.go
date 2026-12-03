@@ -472,10 +472,7 @@ func TestOpenDatabaseUpgradesDomainValsExclusively(t *testing.T) {
 	require.NoError(t, err)
 	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := tx.Put(kv.TblAccountVals, []byte("addr"), append(step, 42)); err != nil {
-			return err
-		}
-		return tx.Delete(kv.DatabaseInfo, kv.DBSchemaVersionKey)
+		return errors.Join(tx.Put(kv.TblAccountVals, []byte("addr"), append(step, 42)), tx.Delete(kv.DatabaseInfo, kv.DBSchemaVersionKey))
 	}))
 
 	holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
