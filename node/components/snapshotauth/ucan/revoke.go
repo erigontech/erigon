@@ -54,7 +54,9 @@ type Revocation struct {
 // revocation names, and what the two sides have to agree on.
 func CID(envelope []byte) (string, error) {
 	if _, _, _, err := splitEnvelope(envelope, DelegationTag); err != nil {
-		return "", err
+		if _, _, _, err := splitEnvelope(envelope, InvocationTag); err != nil {
+			return "", err
+		}
 	}
 	sum, err := mh.Sum(envelope, mh.SHA2_256, -1)
 	if err != nil {
