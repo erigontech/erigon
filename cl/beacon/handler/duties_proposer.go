@@ -25,7 +25,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -62,6 +61,9 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 	if epochSlotOverflows(epoch, a.beaconChainCfg.SlotsPerEpoch) {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("epoch %d overflows slot computation", epoch))
 	}
+	if currentEpoch := a.ethClock.GetCurrentEpoch(); epoch > currentEpoch+1 {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is more than one epoch beyond clock epoch %d", epoch, currentEpoch))
+	}
 
 	expectedSlot := epoch * a.beaconChainCfg.SlotsPerEpoch
 	isFinalized := expectedSlot <= a.forkchoiceStore.FinalizedSlot()
@@ -79,13 +81,13 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		stateEpoch := state.Epoch(s)
 		if epoch > stateEpoch+maxEpochsLookaheadForDuties {
-			return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is too far in the future", epoch))
+			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
 		}
 		useHistory = epoch < stateEpoch && (isFinalized || expectedSlot < lowestAvailableSlot)
 		if useHistory {
 			return nil
 		}
-		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2 && targetVersion >= clparams.FuluVersion)
+		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2)
 		if err != nil {
 			return err
 		}
@@ -115,34 +117,31 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		defer tx.Rollback()
 		view := a.caplinStateSnapshots.View()
 		defer view.Close()
-		usesLookahead := expectedSlot != a.beaconChainCfg.GenesisSlot && targetVersion >= clparams.FuluVersion && epoch > a.beaconChainCfg.FuluForkEpoch
 		readiness, err := newHistoricalReadiness(tx, view)
 		if err != nil {
 			return nil, err
 		}
 		stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
 		if a.stateReader.StateHistoryEnabled() {
-			stateGetter, err = historicalDutiesStateGetter(tx, readiness, a.beaconChainCfg)
-			if err != nil {
-				return nil, err
-			}
-			if expectedSlot != a.beaconChainCfg.GenesisSlot && !usesLookahead && !a.stateReader.ValidatorTableCovers(expectedSlot) {
-				return nil, validatorReplayPending(expectedSlot)
-			}
-		}
-
-		dependentRoot, err = a.getHistoricalProposerDependentRoot(tx, stateGetter, epoch, v2)
-		if err != nil {
-			return nil, err
-		}
-		if !a.stateReader.StateHistoryEnabled() {
+			stateGetter = historicalDutiesStateGetter(tx, readiness, a.beaconChainCfg)
+		} else {
 			progress := readiness.progress
 			if a.caplinStateSnapshots != nil {
 				progress = max(progress, a.caplinStateSnapshots.BlocksAvailable())
 			}
-			if expectedSlot > progress || (expectedSlot != a.beaconChainCfg.GenesisSlot && !usesLookahead && !a.stateReader.ValidatorTableCovers(expectedSlot)) {
+			if expectedSlot > progress {
 				return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is not yet reconstructed", epoch))
 			}
+		}
+		// A running replay must answer as pending before the dependent root lookup
+		// treats the same absent rows as lost data.
+		if !a.usesProposerLookahead(epoch, expectedSlot) && !a.stateReader.ValidatorTableCovers(expectedSlot) {
+			return nil, a.missingValidatorTableCoverage(epoch, expectedSlot)
+		}
+
+		dependentRoot, err = a.getHistoricalDependentRoot(tx, stateGetter, epoch, v2)
+		if err != nil {
+			return nil, err
 		}
 		duties, err = a.getHistoricalProposerDuties(r.Context(), tx, stateGetter, epoch, expectedSlot)
 		if err != nil {
@@ -190,7 +189,7 @@ func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *
 		s = versionedState
 	}
 
-	if targetVersion.After(s.Version()) || (s.Version() >= clparams.FuluVersion && epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead) || (recent && s.Version() < clparams.FuluVersion && stateEpoch < epoch) {
+	if targetVersion.After(s.Version()) || (s.Version() >= clparams.FuluVersion && epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead) || (s.Version() < clparams.FuluVersion && stateEpoch < epoch && (recent || epoch <= stateEpoch+a.beaconChainCfg.MinSeedLookahead+1)) {
 		return a.copyHeadStateForDuties(s)
 	}
 	if !recent && s.Version() < clparams.FuluVersion && epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead+1 {
@@ -241,65 +240,50 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 	return nil
 }
 
-func (a *ApiHandler) getHistoricalProposerDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, v2 bool) (common.Hash, error) {
-	targetVersion := a.beaconChainCfg.GetCurrentStateVersion(epoch)
-	if epoch == 0 || (v2 && targetVersion >= clparams.FuluVersion && epoch <= 1) {
-		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
+// usesProposerLookahead reports whether the epoch's proposers come from the
+// archived proposer lookahead instead of the replayed validator table.
+func (a *ApiHandler) usesProposerLookahead(epoch, expectedSlot uint64) bool {
+	return expectedSlot != a.beaconChainCfg.GenesisSlot &&
+		a.beaconChainCfg.GetCurrentStateVersion(epoch) >= clparams.FuluVersion &&
+		epoch > a.beaconChainCfg.FuluForkEpoch
+}
+
+// missingValidatorTableCoverage reports a validator table that does not hold the
+// requested slot: a retained datadir is transiently behind a running replay,
+// while a non-retained one will never reconstruct it.
+func (a *ApiHandler) missingValidatorTableCoverage(epoch, slot uint64) error {
+	if a.stateReader.StateHistoryEnabled() {
+		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("static validator table does not yet cover slot %d", slot))
+	}
+	return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is not yet reconstructed", epoch))
+}
+
+// readProposerValidatorSet reads the validator set of the first slot of the epoch
+// that recorded a block. Missed slots leave no canonical root; a slot that recorded
+// a block must answer for itself, so missing data there is not skipped.
+func (a *ApiHandler) readProposerValidatorSet(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) (*solid.ValidatorSet, error) {
+	for slot := expectedSlot; slot < expectedSlot+a.beaconChainCfg.SlotsPerEpoch; slot++ {
+		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
-			return common.Hash{}, err
-		}
-		if len(rootBytes) == 32 {
-			return common.BytesToHash(rootBytes), nil
-		}
-		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 0)
-		if err != nil {
-			return common.Hash{}, err
+			return nil, err
 		}
 		if root == (common.Hash{}) {
-			return common.Hash{}, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), errors.New("genesis block not found"))
+			continue
 		}
-		return root, nil
-	}
-
-	dependentRootEpoch := epoch
-	if v2 && targetVersion >= clparams.FuluVersion {
-		dependentRootEpoch = epoch - 1
-	}
-	dependentRootSlot := dependentRootEpoch*a.beaconChainCfg.SlotsPerEpoch - 1
-	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
-	if err != nil {
-		return common.Hash{}, err
-	}
-	if len(dependentRootBytes) == 32 {
-		return common.BytesToHash(dependentRootBytes), nil
-	}
-
-	maxIterations := int(maxEpochsLookaheadForDuties * 2 * a.beaconChainCfg.SlotsPerEpoch)
-	for range maxIterations {
-		dependentRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, dependentRootSlot)
+		if !a.stateReader.ValidatorTableCovers(slot) {
+			return nil, a.missingValidatorTableCoverage(epoch, slot)
+		}
+		validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, slot)
 		if err != nil {
-			return common.Hash{}, err
+			// The table may rewind after the coverage check above.
+			if errors.Is(err, state_accessors.ErrValidatorTableBehind) || errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
+				return nil, a.missingValidatorTableCoverage(epoch, slot)
+			}
+			return nil, err
 		}
-		if dependentRoot != (common.Hash{}) {
-			return dependentRoot, nil
-		}
-		if dependentRootSlot == 0 {
-			break
-		}
-		dependentRootSlot--
+		return validatorSet, nil
 	}
-	return common.Hash{}, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("dependent root not found for epoch %d", epoch))
-}
-
-func (a *ApiHandler) historicalDutiesMissingDataStatus() int {
-	if !a.stateReader.StateHistoryEnabled() {
-		return http.StatusBadRequest
-	}
-	return http.StatusInternalServerError
-}
-
-func validatorReplayPending(slot uint64) error {
-	return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("static validator table does not yet cover slot %d", slot))
+	return nil, nil
 }
 
 func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) ([]proposerDuties, error) {
@@ -318,7 +302,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return duties, nil
 	}
 
-	if a.beaconChainCfg.GetCurrentStateVersion(epoch) >= clparams.FuluVersion && epoch > a.beaconChainCfg.FuluForkEpoch {
+	if a.usesProposerLookahead(epoch, expectedSlot) {
 		epochData, err := state_accessors.ReadEpochData(stateGetter, expectedSlot, a.beaconChainCfg)
 		if err != nil {
 			return nil, err
@@ -338,21 +322,9 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return duties, nil
 	}
 
-	var (
-		validatorSet *solid.ValidatorSet
-		err          error
-	)
-	for slot := expectedSlot; validatorSet == nil && slot < expectedSlot+a.beaconChainCfg.SlotsPerEpoch; slot++ {
-		if slot != expectedSlot && !a.stateReader.ValidatorTableCovers(slot) {
-			if !a.stateReader.StateHistoryEnabled() {
-				return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is not yet reconstructed", epoch))
-			}
-			return nil, validatorReplayPending(slot)
-		}
-		validatorSet, err = a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, slot)
-		if err != nil {
-			return nil, err
-		}
+	validatorSet, err := a.readProposerValidatorSet(tx, stateGetter, epoch, expectedSlot)
+	if err != nil {
+		return nil, err
 	}
 	if validatorSet == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("validators not found for slot %d", expectedSlot))
@@ -360,14 +332,14 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 	duties := make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
 
 	activeIndices := make([]uint64, 0, validatorSet.Length())
-	validatorSet.Range(func(validatorIndex int, validator solid.Validator, _ int) bool {
+	validatorSet.Range(func(validatorIndex int, validator solid.ValidatorView, _ int) bool {
 		if validator.Active(epoch) {
 			activeIndices = append(activeIndices, uint64(validatorIndex))
 		}
 		return true
 	})
 	if len(activeIndices) == 0 {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("active validators not found for slot %d", expectedSlot))
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("active validators not found for slot %d", expectedSlot))
 	}
 
 	mixPosition := (epoch + a.beaconChainCfg.EpochsPerHistoricalVector - a.beaconChainCfg.MinSeedLookahead - 1) %
@@ -376,6 +348,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 	if err != nil {
 		return nil, fmt.Errorf("could not read randao mix: %w", err)
 	}
+
 	historicalState := raw.New(a.beaconChainCfg)
 	historicalState.SetVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch))
 	if epoch == a.beaconChainCfg.FuluForkEpoch && historicalState.Version() >= clparams.FuluVersion {

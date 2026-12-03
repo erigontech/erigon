@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -361,19 +362,13 @@ func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T)
 				results <- verificationResult{queue: queue, elapsed: time.Since(startedAt), err: err}
 			}()
 		}
-		verifyAsync := func(queue string, verify func(*AggregateVerificationData)) {
-			verify(newData(func() {
-				results <- verificationResult{queue: queue, elapsed: time.Since(startedAt)}
-			}))
-		}
-
 		verify("attestation", verifier.VerifyAttestation)
 		verify("aggregate proof", verifier.VerifyAggregateProof)
 		verify("bls to execution change", verifier.VerifyBlsToExecutionChange)
 		verify("voluntary exit", verifier.VerifyVoluntaryExit)
 		verify("payload attestation", verifier.VerifyPayloadAttestation)
 		verify("sync committee message", verifier.VerifySyncCommitteeMessage)
-		verifyAsync("sync contribution", verifier.AsyncVerifySyncContribution)
+		verify("sync contribution", verifier.VerifySyncContribution)
 		synctest.Wait()
 
 		time.Sleep(payloadAttestationBatchCheckInterval)
@@ -460,13 +455,13 @@ func TestBatchSignatureVerifierContinuesAfterBlockingBan(t *testing.T) {
 		release: releaseBan,
 	})
 
-	verifier.AsyncVerifySyncContribution(&AggregateVerificationData{
+	verifier.syncContributionVerify <- &AggregateVerificationData{
 		Signatures:  [][]byte{{2}},
 		SignRoots:   [][]byte{{2}},
 		Pks:         [][]byte{{2}},
 		F:           func() {},
 		SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
-	})
+	}
 	verifier.Start()
 
 	select {
@@ -512,43 +507,56 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	})
 	verifier.Start()
 
-	queueInvalidBatch := func() {
+	// Each batch comes from its own peer, so banPeer does not skip its ban as a
+	// duplicate and the bans fill and overflow peerBanQueue.
+	queueInvalidBatch := func(batch int) {
 		for range batchSignatureVerificationThreshold {
-			verifier.AsyncVerifySyncContribution(&AggregateVerificationData{
+			verifier.syncContributionVerify <- &AggregateVerificationData{
 				Signatures:  [][]byte{{2}},
 				SignRoots:   [][]byte{{2}},
 				Pks:         [][]byte{{2}},
 				F:           func() {},
-				SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
-			})
+				SendingPeer: &sentinelproto.Peer{Pid: fmt.Sprintf("invalid-peer-%d", batch)},
+			}
 		}
 	}
 
-	queueInvalidBatch()
+	queueInvalidBatch(0)
 	select {
 	case <-banStarted:
 	case <-time.After(time.Second):
 		t.Fatal("peer ban did not start")
 	}
 	baselineGoroutines := runtime.NumGoroutine()
-	for range 319 {
-		queueInvalidBatch()
+	// One ban blocks in BanPeer and peerBanQueueSize wait in the queue; the
+	// remaining batches find the queue full.
+	const invalidBatches = peerBanQueueSize + 64
+	for batch := 1; batch < invalidBatches; batch++ {
+		queueInvalidBatch(batch)
 	}
 
 	validResult := make(chan error, 1)
-	verifier.AsyncVerifySyncContribution(&AggregateVerificationData{
+	verifier.syncContributionVerify <- &AggregateVerificationData{
 		Signatures: [][]byte{{1}},
 		SignRoots:  [][]byte{{1}},
 		Pks:        [][]byte{{1}},
 		F:          func() {},
 		result:     validResult,
-	})
+	}
 	select {
 	case err := <-validResult:
 		require.NoError(t, err)
 	case <-time.After(time.Second):
 		t.Fatal("later batch did not report its result")
 	}
+
+	// The valid entry is verified after every invalid batch before it, so all
+	// of their bans have been offered to the queue by now.
+	require.Len(t, verifier.peerBanQueue, peerBanQueueSize, "peer ban queue was not saturated")
+	verifier.pendingPeerBansMu.Lock()
+	pendingBans := len(verifier.pendingPeerBans)
+	verifier.pendingPeerBansMu.Unlock()
+	require.Equal(t, peerBanQueueSize+1, pendingBans, "only the blocked ban and the queued bans are pending")
 
 	require.LessOrEqual(t, runtime.NumGoroutine(), baselineGoroutines+4)
 }
@@ -834,4 +842,59 @@ func TestBatchVerificationHandsEachItemItsDecompressedSignatures(t *testing.T) {
 		require.Equal(t, item.Signatures[0], item.VerifiedSignature(0).Bytes())
 		require.Nil(t, item.VerifiedSignature(1))
 	}
+}
+
+func TestBatchSignatureVerifierQueuesOneBanPerPeer(t *testing.T) {
+	verifier := NewBatchSignatureVerifier(t.Context(), &recordingBanSentinel{})
+
+	for range 2 * peerBanQueueSize {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	}
+	require.Len(t, verifier.peerBanQueue, 1)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 2)
+}
+
+func TestBatchSignatureVerifierSkipsPeerWhileItsBanRuns(t *testing.T) {
+	banStarted := make(chan struct{})
+	releaseBan := make(chan struct{})
+	t.Cleanup(func() { close(releaseBan) })
+	verifier := NewBatchSignatureVerifier(t.Context(), &blockingBanSentinel{
+		started: banStarted,
+		release: releaseBan,
+	})
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	select {
+	case <-banStarted:
+	case <-time.After(time.Second):
+		t.Fatal("peer ban did not start")
+	}
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Empty(t, verifier.peerBanQueue)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 1)
+}
+
+func TestBatchSignatureVerifierQueuesPeerAgainAfterItsBan(t *testing.T) {
+	sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Equal(t, "repeated-peer", <-sentinel.banned)
+
+	require.Eventually(t, func() bool {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+		select {
+		case pid := <-sentinel.banned:
+			return pid == "repeated-peer"
+		default:
+			return false
+		}
+	}, time.Second, time.Millisecond)
 }

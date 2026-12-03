@@ -18,6 +18,7 @@ package exec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -48,12 +49,12 @@ type workerTestTask struct {
 	execute func(*vm.EVM) *TxResult
 }
 
-func (task *workerTestTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, _ *calltracer.CallTracer) error {
+func (task *workerTestTask) Reset(evm *vm.EVM, ibs *state.TransactionState, _ *calltracer.CallTracer) error {
 	evm.Reset(evmtypes.TxContext{}, ibs)
 	return nil
 }
 
-func (task *workerTestTask) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, _ *state.IntraBlockState,
+func (task *workerTestTask) Execute(evm *vm.EVM, _ rules.Engine, _ *types.Genesis, _ *state.TransactionState,
 	_ *chain.Config, _ rules.ChainReader, _ datadir.Dirs, _ bool,
 ) *TxResult {
 	return task.execute(evm)
@@ -81,7 +82,7 @@ func TestWorkerCancellationStopsRunningEVM(t *testing.T) {
 					}}
 				}
 				blockCtx := evmtypes.BlockContext{}
-				w.evm.ResetBetweenBlocks(blockCtx, evmtypes.TxContext{}, w.ibs, vmConfig, blockCtx.Rules(chain.AllProtocolChanges))
+				w.evm.ResetBetweenBlocks(blockCtx, evmtypes.TxContext{}, state.New(state.NewNoopReader()), vmConfig, blockCtx.Rules(chain.AllProtocolChanges))
 				var executionErr error
 				result := w.RunTxTask(&workerTestTask{
 					TxTask: TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(1)}},
@@ -111,7 +112,7 @@ type systemCallCancellationEngine struct {
 }
 
 func (e *systemCallCancellationEngine) Initialize(_ *chain.Config, _ rules.ChainHeaderReader, header *types.Header,
-	ibs *state.IntraBlockState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks,
+	ibs *state.TransactionState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks,
 ) error {
 	contract := accounts.InternAddress(common.HexToAddress("0xcafe"))
 	if err := ibs.CreateAccount(contract, false); err != nil {
@@ -195,6 +196,24 @@ func TestWorkerCancellationDuringExecutionReturnsOperationalError(t *testing.T) 
 
 	require.ErrorIs(t, result.Err, context.Canceled)
 	require.True(t, result.Operational, "cancellation is not evidence that a block is invalid")
+}
+
+type resetFailingTask struct{ TxTask }
+
+func (task *resetFailingTask) Reset(*vm.EVM, *state.TransactionState, *calltracer.CallTracer) error {
+	return errors.New("reset failed")
+}
+
+// A failed task reset reads nothing, so its result names no dependency: a scheduler must not wait on tx 0 for it.
+func TestWorkerResetFailureRecordsNoDependency(t *testing.T) {
+	w := NewWorkerContext(t.Context(), false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New())
+	defer w.Close()
+	w.SetReader(state.NewNoopReader())
+	result := w.RunTxTask(&resetFailingTask{TxTask{TxIndex: 3, Header: &types.Header{Number: *uint256.NewInt(1)}}})
+
+	require.ErrorContains(t, result.Err, "reset failed")
+	require.False(t, result.Operational, "a reset failure is the tx's verdict")
+	require.Equal(t, state.UnknownDep, result.Dep)
 }
 
 type missingHeaderReader struct {

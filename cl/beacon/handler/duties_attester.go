@@ -76,8 +76,19 @@ func (a *ApiHandler) getDependentRoot(getBlockRootAtSlot func(uint64) (common.Ha
 	return root, nil
 }
 
-func (a *ApiHandler) getHistoricalAttesterDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64) (common.Hash, error) {
-	if epoch <= 1 {
+// historicalDutiesMissingDataStatus picks the status for data a historical duty
+// query cannot produce: a retained datadir is inconsistent, a non-retained one
+// simply lacks reconstruction.
+func (a *ApiHandler) historicalDutiesMissingDataStatus() int {
+	if !a.stateReader.StateHistoryEnabled() {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, attester bool) (common.Hash, error) {
+	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, attester)
+	if dependentRootSlot == 0 {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
 		if err != nil {
 			return common.Hash{}, err
@@ -95,7 +106,6 @@ func (a *ApiHandler) getHistoricalAttesterDependentRoot(tx kv.Tx, stateGetter st
 		return root, nil
 	}
 
-	dependentRootSlot := (epoch-1)*a.beaconChainCfg.SlotsPerEpoch - 1
 	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
 	if err != nil {
 		return common.Hash{}, err
@@ -199,7 +209,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 					}
 					duty := attesterDutyResponse{
 						Pubkey:                  publicKey,
-						ValidatorIndex:          idx,
+						ValidatorIndex:          uint64(idx),
 						CommitteeIndex:          committeeIndex,
 						CommitteeLength:         uint64(len(idxs)),
 						ValidatorCommitteeIndex: uint64(vIdx),
@@ -232,15 +242,12 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	}
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
 	if a.stateReader.StateHistoryEnabled() {
-		stateGetter, err = historicalDutiesStateGetter(tx, readiness, a.beaconChainCfg)
-		if err != nil {
-			return nil, err
-		}
+		stateGetter = historicalDutiesStateGetter(tx, readiness, a.beaconChainCfg)
 	} else if expectedSlot >= readiness.progress {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("attestation duties: epoch %d is not yet reconstructed", epoch))
 	}
 
-	dependentRoot, err = a.getHistoricalAttesterDependentRoot(tx, stateGetter, epoch)
+	dependentRoot, err = a.getHistoricalDependentRoot(tx, stateGetter, epoch, true)
 	if err != nil {
 		return nil, err
 	}
@@ -298,6 +305,8 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	return newBeaconResponse(resp).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
 }
 
+// historicalReadiness tells whether a historical duty read is backed by a
+// completed reconstruction (progress), still running replay (view), or neither.
 type historicalReadiness struct {
 	progress      uint64
 	reconstructed bool
@@ -316,6 +325,8 @@ func newHistoricalReadiness(tx kv.Tx, view *snapshotsync.CaplinStateView) (histo
 	return r, nil
 }
 
+// check reports a read as pending while the write slot it needs is neither
+// reconstructed nor part of a frozen snapshot segment.
 func (r historicalReadiness) check(rowSlot, writeSlot uint64, table string) error {
 	if r.reconstructed && writeSlot <= r.progress {
 		return nil
@@ -328,7 +339,10 @@ func (r historicalReadiness) check(rowSlot, writeSlot uint64, table string) erro
 	return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("historical state for slot %d is not yet reconstructed", writeSlot))
 }
 
-func historicalDutiesStateGetter(tx kv.Tx, readiness historicalReadiness, cfg *clparams.BeaconChainConfig) (state_accessors.GetValFn, error) {
+// historicalDutiesStateGetter maps a row slot onto the slot whose processing
+// wrote it, then falls back to the canonical block root for roots a snapshot
+// does not keep.
+func historicalDutiesStateGetter(tx kv.Tx, readiness historicalReadiness, cfg *clparams.BeaconChainConfig) state_accessors.GetValFn {
 	get := state_accessors.GetValFnTxAndSnapshot(tx, readiness.view)
 	return func(table string, key []byte) ([]byte, error) {
 		rowSlot := base_encoding.Decode64FromBytes4(key)
@@ -354,5 +368,5 @@ func historicalDutiesStateGetter(tx kv.Tx, readiness historicalReadiness, cfg *c
 			return nil, err
 		}
 		return get(table, key)
-	}, nil
+	}
 }

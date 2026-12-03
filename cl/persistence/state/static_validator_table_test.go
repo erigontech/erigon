@@ -18,17 +18,64 @@ package state_accessors
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-
-	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/common"
-	"github.com/stretchr/testify/require"
 )
+
+type validatorCursorTx struct {
+	kv.Tx
+	cursor kv.Cursor
+}
+
+func (tx validatorCursorTx) Cursor(string) (kv.Cursor, error) { return tx.cursor, nil }
+
+type validatorErrorCursor struct {
+	kv.Cursor
+	row      []byte
+	firstErr error
+	nextErr  error
+}
+
+func (c validatorErrorCursor) First() ([]byte, []byte, error) {
+	if c.firstErr != nil {
+		return []byte{}, nil, c.firstErr
+	}
+	return []byte{0, 0, 0, 0}, c.row, nil
+}
+
+func (c validatorErrorCursor) Next() ([]byte, []byte, error) { return []byte{}, nil, c.nextErr }
+func (c validatorErrorCursor) Close()                        {}
+
+func TestReadValidatorsTableReturnsCursorError(t *testing.T) {
+	var row bytes.Buffer
+	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator().View(), 0).Serialize(&row))
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	wantErr := errors.New("cursor failed")
+	for _, test := range []struct {
+		name   string
+		cursor validatorErrorCursor
+	}{
+		{name: "First", cursor: validatorErrorCursor{firstErr: wantErr}},
+		{name: "Next after a row", cursor: validatorErrorCursor{row: row.Bytes(), nextErr: wantErr}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := db.View(t.Context(), func(tx kv.Tx) error {
+				return ReadValidatorsTable(validatorCursorTx{Tx: tx, cursor: test.cursor}, NewStaticValidatorTable())
+			})
+			require.ErrorIs(t, err, wantErr)
+		})
+	}
+}
 
 func TestStaticValidatorTable(t *testing.T) {
 	// Make 5 validators.
@@ -36,7 +83,7 @@ func TestStaticValidatorTable(t *testing.T) {
 
 	table := NewStaticValidatorTable()
 	for i := range vals {
-		require.NoError(t, table.AddValidator(vals[i], uint64(i), 0))
+		require.NoError(t, table.AddValidator(vals[i].View(), uint64(i), 0))
 	}
 	// Now let us play with this
 	require.NoError(t, table.AddExitEpoch(1, 32, 34))
@@ -90,7 +137,7 @@ func TestStaticValidatorTable(t *testing.T) {
 func TestReadValidatorsTableGap(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	var b bytes.Buffer
-	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator(), 0).Serialize(&b))
+	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator().View(), 0).Serialize(&b))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, index := range []uint64{0, 2} {
 			if err := tx.Put(kv.StaticValidators, base_encoding.Encode64ToBytes4(index), b.Bytes()); err != nil {
@@ -110,7 +157,7 @@ func TestReadValidatorsTableGap(t *testing.T) {
 func TestLoadedValidatorTableChecks(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	var data bytes.Buffer
-	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator(), 0).Serialize(&data))
+	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator().View(), 0).Serialize(&data))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, index := range []uint64{0, 2} {
 			if err := tx.Put(kv.StaticValidators, base_encoding.Encode64ToBytes4(index), data.Bytes()); err != nil {
@@ -126,16 +173,17 @@ func TestLoadedValidatorTableChecks(t *testing.T) {
 		want            error
 	}{
 		{"archive no replay truncated", true, false, 96, ErrValidatorTableTruncated},
-		{"archive no replay ahead and truncated", true, false, 97, ErrValidatorTableTruncated},
+		{"archive no replay ahead", true, false, 97, ErrValidatorTableHistoryDisabled},
 		{"archive replay behind", true, true, 97, ErrValidatorTableBehind},
 		{"archive replay truncated", true, true, 96, ErrValidatorTableTruncated},
-		{"no archive", false, false, 97, nil},
+		{"no archive behind", false, false, 97, ErrValidatorTableHistoryDisabled},
+		{"no archive covered", false, false, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				table, err := LoadStaticValidatorTable(tx, tc.archive, tc.replay)
 				require.NoError(t, err)
-				validators, err := table.CopyValidatorsAtSlot(tc.slot, 3, 10)
+				validators, err := table.CopyValidatorsAtSlot(tc.slot, 3, 10, false)
 				if tc.want != nil {
 					require.ErrorIs(t, err, tc.want)
 				} else {
@@ -152,7 +200,7 @@ func TestLoadedValidatorTableChecks(t *testing.T) {
 func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	var data bytes.Buffer
-	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator(), 0).Serialize(&data))
+	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator().View(), 0).Serialize(&data))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, index := range []uint64{0, 2} {
 			if err := tx.Put(kv.StaticValidators, base_encoding.Encode64ToBytes4(index), data.Bytes()); err != nil {
@@ -165,7 +213,7 @@ func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 		var table StaticValidatorTable
 		require.NoError(t, ReadValidatorsTable(tx, &table))
 		require.Equal(t, uint64(96), table.Slot())
-		_, err := table.CopyValidatorsAtSlot(96, 3, 10)
+		_, err := table.CopyValidatorsAtSlot(96, 3, 10, false)
 		require.ErrorIs(t, err, ErrValidatorTableTruncated)
 		return nil
 	}))

@@ -25,11 +25,11 @@ import (
 func TestValidatorSetWithoutPhase0DataStaysLazy(t *testing.T) {
 	tests := map[string]func(*testing.T) *ValidatorSet{
 		"constructed": func(t *testing.T) *ValidatorSet {
-			return NewValidatorSetWithLength(4, 2)
+			return NewValidatorSetWithLength(4, 2, false)
 		},
 		"decoded": func(t *testing.T) *ValidatorSet {
 			set := NewValidatorSet(4)
-			require.NoError(t, set.DecodeSSZ(make([]byte, 2*validatorSize), 0))
+			require.NoError(t, set.DecodeSSZ(make([]byte, 2*ValidatorSize), 0))
 			return set
 		},
 	}
@@ -52,7 +52,7 @@ func TestValidatorSetWithoutPhase0DataStaysLazy(t *testing.T) {
 }
 
 func TestValidatorSetPhase0DataSettersCheckBounds(t *testing.T) {
-	set := NewValidatorSetWithLength(4, 2)
+	set := NewValidatorSetWithLength(4, 2, false)
 	attestation := &PendingAttestation{}
 
 	require.Panics(t, func() {
@@ -66,7 +66,7 @@ func TestValidatorSetPhase0DataSettersCheckBounds(t *testing.T) {
 func TestValidatorSetPhase0DataCopyTo(t *testing.T) {
 	set, current, previous := newValidatorSetWithPhase0Data()
 
-	copySet := NewValidatorSetWithLength(4, 2)
+	copySet := NewValidatorSetWithLength(4, 2, false)
 	copySet.SetMinCurrentInclusionDelayAttestation(0, &PendingAttestation{})
 	copyBacking := &copySet.phase0Data[0]
 	set.CopyTo(copySet)
@@ -77,7 +77,7 @@ func TestValidatorSetPhase0DataCopyTo(t *testing.T) {
 
 func TestValidatorSetPhase0DataAppend(t *testing.T) {
 	set, current, previous := newValidatorSetWithPhase0Data()
-	copySet := NewValidatorSetWithLength(4, 2)
+	copySet := NewValidatorSetWithLength(4, 2, false)
 	set.CopyTo(copySet)
 
 	set.Append(NewValidator())
@@ -92,7 +92,7 @@ func TestValidatorSetPhase0DataAppend(t *testing.T) {
 }
 
 func newValidatorSetWithPhase0Data() (*ValidatorSet, *PendingAttestation, *PendingAttestation) {
-	set := NewValidatorSetWithLength(4, 2)
+	set := NewValidatorSetWithLength(4, 2, false)
 	current := &PendingAttestation{InclusionDelay: 1}
 	previous := &PendingAttestation{InclusionDelay: 2}
 	set.SetMinCurrentInclusionDelayAttestation(0, current)
@@ -101,8 +101,8 @@ func newValidatorSetWithPhase0Data() (*ValidatorSet, *PendingAttestation, *Pendi
 }
 
 func TestValidatorSetCopyWithoutPhase0DataClearsTarget(t *testing.T) {
-	source := NewValidatorSetWithLength(4, 2)
-	target := NewValidatorSetWithLength(4, 2)
+	source := NewValidatorSetWithLength(4, 2, false)
+	target := NewValidatorSetWithLength(4, 2, false)
 	target.SetMinCurrentInclusionDelayAttestation(0, &PendingAttestation{InclusionDelay: 1})
 	target.SetMinPreviousInclusionDelayAttestation(1, &PendingAttestation{InclusionDelay: 2})
 
@@ -116,7 +116,7 @@ func TestValidatorSetCopyWithoutPhase0DataClearsTarget(t *testing.T) {
 }
 
 func TestValidatorSetClearPhase0Data(t *testing.T) {
-	set := NewValidatorSetWithLength(4, 2)
+	set := NewValidatorSetWithLength(4, 2, false)
 	set.SetMinCurrentInclusionDelayAttestation(0, &PendingAttestation{InclusionDelay: 1})
 
 	set.ClearPhase0Data()
@@ -127,7 +127,7 @@ func TestValidatorSetClearPhase0Data(t *testing.T) {
 }
 
 func TestValidatorSetClearClearsPhase0Data(t *testing.T) {
-	set := NewValidatorSetWithLength(4, 2)
+	set := NewValidatorSetWithLength(4, 2, false)
 	set.SetMinPreviousInclusionDelayAttestation(1, &PendingAttestation{InclusionDelay: 2})
 	set.Clear()
 	require.Zero(t, set.Length())
@@ -135,11 +135,11 @@ func TestValidatorSetClearClearsPhase0Data(t *testing.T) {
 }
 
 func TestValidatorSetDecodeSSZClearsPhase0Data(t *testing.T) {
-	set := NewValidatorSetWithLength(4, 2)
+	set := NewValidatorSetWithLength(4, 2, false)
 	set.SetMinCurrentInclusionDelayAttestation(0, &PendingAttestation{InclusionDelay: 1})
 	require.NotNil(t, set.phase0Data)
 
-	require.NoError(t, set.DecodeSSZ(make([]byte, 3*validatorSize), 0))
+	require.NoError(t, set.DecodeSSZ(make([]byte, 3*ValidatorSize), 0))
 
 	require.Nil(t, set.phase0Data)
 	for i := range set.Length() {

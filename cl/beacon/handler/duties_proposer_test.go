@@ -148,7 +148,7 @@ func TestGetDutiesProposerHistoricalFuluAndGloasForkEpochUsesRecomputed(t *testi
 		return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(slot), encoded.Bytes())
 	}))
 	validators := state_accessors.NewStaticValidatorTable()
-	archivedState.ValidatorSet().Range(func(index int, validator solid.Validator, _ int) bool {
+	archivedState.ValidatorSet().Range(func(index int, validator solid.ValidatorView, _ int) bool {
 		require.NoError(t, validators.AddValidator(validator, uint64(index), 0))
 		return true
 	})
@@ -276,23 +276,44 @@ func TestGetAttesterDutiesMissingRandaoMixReturns500(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 }
 
-func TestGetHistoricalProposerDependentRootEpochZeroReturnsGenesisRoot(t *testing.T) {
+func TestGetHistoricalDependentRoot(t *testing.T) {
 	db, _, _, preState, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 
+	spe := handler.beaconChainCfg.SlotsPerEpoch
+	farEpoch := uint64(1000)
+	require.Less(t, handler.beaconChainCfg.GetCurrentStateVersion(farEpoch), clparams.FuluVersion)
 	genesisRoot, err := preState.GetBlockRootAtSlot(0)
 	require.NoError(t, err)
+	lastEpochZeroRoot, farProposerRoot, farAttesterRoot := common.Hash{0x63}, common.Hash{0x61}, common.Hash{0x62}
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
 	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 0, genesisRoot))
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, spe-1, lastEpochZeroRoot))
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, farEpoch*spe-1, farProposerRoot))
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, (farEpoch-1)*spe-1, farAttesterRoot))
 	require.NoError(t, tx.Commit())
 
 	roTx, err := db.BeginRo(context.Background())
 	require.NoError(t, err)
 	defer roTx.Rollback()
-	dependentRoot, err := handler.getHistoricalProposerDependentRoot(roTx, state_accessors.GetValFnTxAndSnapshot(roTx, nil), 0, false)
-	require.NoError(t, err)
-	require.Equal(t, genesisRoot, dependentRoot)
+	stateGetter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
+	for _, tc := range []struct {
+		epoch    uint64
+		attester bool
+		expected common.Hash
+	}{
+		{0, false, genesisRoot},
+		{0, true, genesisRoot},
+		{1, false, lastEpochZeroRoot},
+		{1, true, genesisRoot},
+		{farEpoch, false, farProposerRoot},
+		{farEpoch, true, farAttesterRoot},
+	} {
+		dependentRoot, err := handler.getHistoricalDependentRoot(roTx, stateGetter, tc.epoch, tc.attester)
+		require.NoError(t, err)
+		require.Equal(t, tc.expected, dependentRoot, "epoch %d attester=%t", tc.epoch, tc.attester)
+	}
 }
 
 func TestGetDutiesProposerEpochZeroReturnsGenesisRootAndDuties(t *testing.T) {
@@ -372,9 +393,9 @@ func TestGetDutiesProposerRecentFuluUsesEpochLookahead(t *testing.T) {
 	}
 	active := epochState.GetActiveValidatorsIndices(epoch)
 	require.Greater(t, len(active), 1)
-	replacementIndex := active[0]
+	replacementIndex := uint64(active[0])
 	if replacementIndex == lookahead.Get(0) {
-		replacementIndex = active[1]
+		replacementIndex = uint64(active[1])
 	}
 	lookahead.Set(0, replacementIndex)
 	newEpochState.SetProposerLookahead(lookahead)
@@ -425,7 +446,7 @@ func TestGetDutiesProposerRecentPreFuluUsesEpochState(t *testing.T) {
 			increaseProposerTestBalance(t, previousState)
 			active := previousState.GetActiveValidatorsIndices(epoch)
 			require.Greater(t, len(active), 3)
-			source, target := active[2], active[3]
+			source, target := uint64(active[2]), uint64(active[3])
 			require.NoError(t, previousState.SetExitEpochForValidatorAtIndex(int(source), epoch))
 			require.NoError(t, previousState.SetWithdrawableEpochForValidatorAtIndex(int(source), epoch+1))
 			for _, index := range []uint64{source, target} {
@@ -482,6 +503,45 @@ func TestGetDutiesProposerRecentPreFuluUsesEpochState(t *testing.T) {
 					requireProposerDuties(t, response.Data, epochState, slot, expected)
 				})
 			}
+		})
+	}
+}
+
+func TestGetDutiesProposerPreFuluHeadUsesEpochState(t *testing.T) {
+	_, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	headEpoch := state.Epoch(postState)
+	targetEpoch := headEpoch + 1
+	targetSlot := targetEpoch * cfg.SlotsPerEpoch
+
+	head, err := postState.Copy()
+	require.NoError(t, err)
+	target := increaseProposerTestBalance(t, head)
+	unadvanced, err := head.GetBeaconProposerIndices(targetEpoch)
+	require.NoError(t, err)
+
+	expectedState, err := head.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(expectedState, targetSlot))
+	expected, err := expectedState.GetBeaconProposerIndices(targetEpoch)
+	require.NoError(t, err)
+	require.NotEqual(t, unadvanced, expected)
+	balanceBefore, err := head.ValidatorEffectiveBalance(int(target))
+	require.NoError(t, err)
+	balanceAfter, err := expectedState.ValidatorEffectiveBalance(int(target))
+	require.NoError(t, err)
+	require.Greater(t, balanceAfter, balanceBefore)
+
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, manager.HeadRoot()))
+	setDutiesClockEpoch(handler, targetEpoch)
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			path := "/eth/" + version + "/validator/duties/proposer/" + strconv.FormatUint(targetEpoch, 10)
+			response := getProposerDutiesForPath(t, handler, path)
+			require.Equal(t, clparams.ElectraVersion.String(), response.Version)
+			requireProposerDuties(t, response.Data, expectedState, targetSlot, expected)
 		})
 	}
 }
@@ -606,7 +666,7 @@ func increaseProposerTestBalance(t *testing.T, s *state.CachingBeaconState) uint
 	cfg := s.BeaconConfig()
 	active := s.GetActiveValidatorsIndices(state.Epoch(s) + 1)
 	require.Greater(t, len(active), 1)
-	target := active[1]
+	target := uint64(active[1])
 	require.NoError(t, s.SetWithdrawalCredentialForValidatorAtIndex(int(target), common.Hash{byte(cfg.CompoundingWithdrawalPrefix)}))
 	require.NoError(t, s.SetValidatorBalance(int(target), cfg.MaxEffectiveBalanceElectra))
 	return target
@@ -647,7 +707,7 @@ func TestGetDutiesProposerFuluEpochBounds(t *testing.T) {
 	require.NoError(t, err)
 	activeIndices := fuluHead.GetActiveValidatorsIndices(targetEpoch)
 	require.Greater(t, len(activeIndices), 2)
-	source, target := activeIndices[0], activeIndices[1]
+	source, target := uint64(activeIndices[0]), uint64(activeIndices[1])
 	require.NoError(t, fuluHead.SetExitEpochForValidatorAtIndex(int(source), headEpoch))
 	require.NoError(t, fuluHead.SetWithdrawableEpochForValidatorAtIndex(int(source), targetEpoch))
 	for _, index := range []uint64{source, target} {
@@ -839,18 +899,75 @@ func TestGetDutiesProposerFutureEpochBounds(t *testing.T) {
 
 	headEpoch := postState.Slot() / handler.beaconChainCfg.SlotsPerEpoch
 	for _, tc := range []struct {
-		epoch uint64
-		code  int
+		name       string
+		clockEpoch uint64
+		epoch      uint64
+		code       int
 	}{
-		{headEpoch + 2, http.StatusOK},
-		{headEpoch + 3, http.StatusServiceUnavailable},
-		{headEpoch + maxEpochsLookaheadForDuties + 1, http.StatusBadRequest},
+		{"within_seed_bound", headEpoch + 1, headEpoch + 2, http.StatusOK},
+		{"within_clock_bound_beyond_seed_bound", headEpoch + 2, headEpoch + 3, http.StatusServiceUnavailable},
+		{"within_clock_bound_beyond_head_lookahead", headEpoch + maxEpochsLookaheadForDuties, headEpoch + maxEpochsLookaheadForDuties + 1, http.StatusServiceUnavailable},
+		{"beyond_clock_bound", headEpoch + maxEpochsLookaheadForDuties, headEpoch + maxEpochsLookaheadForDuties + 2, http.StatusBadRequest},
 	} {
-		t.Run(strconv.FormatUint(tc.epoch, 10), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			setDutiesClockEpoch(handler, tc.clockEpoch)
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(tc.epoch, 10), http.NoBody)
 			recorder := httptest.NewRecorder()
 			handler.mux.ServeHTTP(recorder, request)
 			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
+func TestGetDutiesProposerClockBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version clparams.StateVersion
+	}{
+		{"electra", clparams.ElectraVersion},
+		{"fulu", clparams.FuluVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, blocks, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+			cfg := handler.beaconChainCfg
+			headEpoch := state.Epoch(postState)
+			headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+			require.NoError(t, err)
+			if tc.version == clparams.FuluVersion {
+				cfg.FuluForkEpoch = headEpoch
+				cfg.InitializeForkSchedule()
+				stateCfg := *postState.BeaconConfig()
+				stateCfg.FuluForkEpoch = headEpoch
+				stateCfg.InitializeForkSchedule()
+				encoded, err := postState.EncodeSSZ(nil)
+				require.NoError(t, err)
+				isolated := state.New(&stateCfg)
+				require.NoError(t, isolated.DecodeSSZ(encoded, int(clparams.ElectraVersion)))
+				postState, err = isolated.Copy()
+				require.NoError(t, err)
+				require.NoError(t, postState.UpgradeToFulu())
+			}
+			manager, ok := syncedData.(*synced_data.SyncedDataManager)
+			require.True(t, ok)
+			require.NoError(t, manager.OnHeadStateWithBlockRoot(postState, headRoot))
+
+			for _, request := range []struct {
+				name        string
+				clockOffset uint64
+				epochOffset uint64
+				status      int
+			}{
+				{"current_epoch", 33, 33, http.StatusServiceUnavailable},
+				{"clock_plus_two", 33, 35, http.StatusBadRequest},
+			} {
+				t.Run(request.name, func(t *testing.T) {
+					setDutiesClockEpoch(handler, headEpoch+request.clockOffset)
+					path := "/eth/v1/validator/duties/proposer/" + strconv.FormatUint(headEpoch+request.epochOffset, 10)
+					recorder := httptest.NewRecorder()
+					handler.mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+					require.Equal(t, request.status, recorder.Code, recorder.Body.String())
+				})
+			}
 		})
 	}
 }
@@ -1123,6 +1240,84 @@ func TestGetDutiesProposerV2UsesFuluDependentRoot(t *testing.T) {
 	require.Equal(t, v1.Data, v2.Data)
 }
 
+func TestGetDutiesProposerV2UsesPreviousEpochDependentRootBeforeFulu(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	spe := handler.beaconChainCfg.SlotsPerEpoch
+	headEpoch := postState.Slot() / spe
+	require.Greater(t, headEpoch, uint64(1))
+	require.Less(t, handler.beaconChainCfg.GetCurrentStateVersion(headEpoch), clparams.FuluVersion)
+
+	head, err := postState.Copy()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = head.Slot()
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, headRoot))
+
+	v1 := getProposerDutiesForPath(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(headEpoch, 10))
+	v2 := getProposerDutiesForPath(t, handler, "/eth/v2/validator/duties/proposer/"+strconv.FormatUint(headEpoch, 10))
+	expectedV1Root, err := head.GetBlockRootAtSlot(headEpoch*spe - 1)
+	require.NoError(t, err)
+	expectedV2Root, err := head.GetBlockRootAtSlot((headEpoch-1)*spe - 1)
+	require.NoError(t, err)
+	require.NotEqual(t, expectedV1Root, expectedV2Root)
+
+	require.Equal(t, expectedV1Root.String(), v1.DependentRoot)
+	require.Equal(t, expectedV2Root.String(), v2.DependentRoot)
+	require.Equal(t, v1.Data, v2.Data)
+}
+
+func TestHistoricalDutiesDependentRootRule(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = postState.Slot()
+	epoch := uint64(4)
+	lowestAvailableSlot := epoch*handler.beaconChainCfg.SlotsPerEpoch + 1
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: epoch, Root: headRoot}
+	fcu.FinalizedSlotVal = (epoch+1)*handler.beaconChainCfg.SlotsPerEpoch - 1
+	fcu.LowestAvailableSlotVal = &lowestAvailableSlot
+
+	var proposerRoot, attesterRoot common.Hash
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var view *snapshotsync.CaplinStateView
+		if handler.caplinStateSnapshots != nil {
+			view = handler.caplinStateSnapshots.View()
+			defer view.Close()
+		}
+		stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
+		if proposerRoot, err = handler.getHistoricalDependentRoot(tx, stateGetter, epoch, false); err != nil {
+			return err
+		}
+		attesterRoot, err = handler.getHistoricalDependentRoot(tx, stateGetter, epoch, true)
+		return err
+	}))
+	require.NotEqual(t, proposerRoot, attesterRoot)
+
+	v1 := getProposerDutiesForPath(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(epoch, 10))
+	v2 := getProposerDutiesForPath(t, handler, "/eth/v2/validator/duties/proposer/"+strconv.FormatUint(epoch, 10))
+	require.True(t, v1.Finalized)
+	require.Equal(t, proposerRoot.String(), v1.DependentRoot)
+	require.Equal(t, attesterRoot.String(), v2.DependentRoot)
+	require.Equal(t, v1.Data, v2.Data)
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/attester/"+strconv.FormatUint(epoch, 10), strings.NewReader(`["0"]`))
+	recorder := httptest.NewRecorder()
+	handler.mux.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var attester struct {
+		DependentRoot common.Hash `json:"dependent_root"`
+	}
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&attester))
+	require.Equal(t, attesterRoot, attester.DependentRoot)
+}
+
 func TestComputeDependentRootSlotNoUnderflow(t *testing.T) {
 	slotsPerEpoch := uint64(32)
 	tests := []struct {
@@ -1213,7 +1408,7 @@ func TestHistoricalFuluLookaheadCoveredWithoutValidatorReplay(t *testing.T) {
 		if err := tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(slot), encoded.Bytes()); err != nil {
 			return err
 		}
-		for _, rootSlot := range []uint64{63, 95} {
+		for _, rootSlot := range []uint64{63, 95, 96} {
 			if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
 				return err
 			}
@@ -1229,6 +1424,7 @@ func TestHistoricalFuluLookaheadCoveredWithoutValidatorReplay(t *testing.T) {
 	_, covered := view.VisibleSegment(slot, kv.EpochData)
 	view.Close()
 	require.True(t, covered)
+	// The lookahead answers the epoch without waiting for the validator table replay.
 	table := state_accessors.NewStaticValidatorTable()
 	handler.stateReader = historical_states_reader.NewHistoricalStatesReader(cfg, nil, table, preState, snapshots, handler.syncedData)
 	for _, version := range []string{"v1", "v2"} {

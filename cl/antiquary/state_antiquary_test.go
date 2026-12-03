@@ -50,7 +50,7 @@ import (
 func TestShouldBackoffTruncatedValidatorTable(t *testing.T) {
 	table := state_accessors.NewStaticValidatorTable()
 	table.SetSlot(96)
-	_, err := table.CopyValidatorsAtSlot(96, 1, 10)
+	_, err := table.CopyValidatorsAtSlot(96, 1, 10, false)
 	require.Error(t, err)
 	require.True(t, shouldBackoffHistoricalStateRead(err))
 }

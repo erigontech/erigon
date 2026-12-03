@@ -158,7 +158,8 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 	defer cursor.Close()
 
 	var buf bytes.Buffer
-	for k, v, err := cursor.First(); err == nil && k != nil; k, v, err = cursor.Next() {
+	k, v, err := cursor.First()
+	for ; err == nil && k != nil; k, v, err = cursor.Next() {
 		if len(k) != 4 {
 			return fmt.Errorf("%w at index %d", ErrValidatorTableTruncated, len(out.validatorTable))
 		}
@@ -175,7 +176,7 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 		}
 		out.validatorTable = append(out.validatorTable, staticValidator)
 	}
-	if err != nil { //nolint:govet
+	if err != nil {
 		return err
 	}
 	slot, err := GetStateProcessingProgress(tx)
@@ -196,7 +197,7 @@ func ReadActiveIndicies(getFn GetValFn, slot uint64) ([]uint64, error) {
 		return nil, nil
 	}
 	buf := bytes.NewBuffer(v)
-	return base_encoding.ReadRabbits([]uint64{}, buf)
+	return base_encoding.ReadRabbits(nil, buf)
 }
 
 func LoadStaticValidatorTable(tx kv.Tx, archiveStates, replayEnabled bool) (*StaticValidatorTable, error) {

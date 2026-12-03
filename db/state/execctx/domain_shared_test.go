@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -49,12 +50,11 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 )
 
-var unboundedFinalityCtx = execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)
+const collateAll = uint64(math.MaxUint64)
 
 func NewTest(dirs datadir.Dirs) state.AggOpts { //nolint:gocritic
 	return state.NewTest(dirs)
@@ -1472,7 +1472,7 @@ func TestSharedDomain_StorageIter(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	err = db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, maxTx-stepSize, unboundedFinalityCtx)
+	err = db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, maxTx-stepSize, collateAll)
 	require.NoError(t, err)
 
 	{ // prune
@@ -1648,7 +1648,7 @@ func TestSharedDomain_IteratePrefix(t *testing.T) {
 		domains.Close()
 		err = rwTx.Commit() // otherwise agg.BuildFiles will not see data
 		require.NoError(err)
-		require.NoError(db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, stepSize*2, unboundedFinalityCtx))
+		require.NoError(db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, stepSize*2, collateAll))
 
 		rwTx, err = db.BeginTemporalRw(ctx)
 		require.NoError(err)
@@ -2438,8 +2438,8 @@ func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
 		openV3  bool
 		wantErr string
 	}{
-		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "legacy commitment"},
-		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "commitment v3 records"},
+		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "the datadir holds legacy commitment state, but the commitment v3 trie is selected: select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"},
+		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "the datadir holds commitment v3 state, but the legacy commitment trie is selected: select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true, or COMMITMENT_V3=true where it is set)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))
@@ -2708,4 +2708,31 @@ func TestSharedDomain_MergeUnwindKeepsDeeperTarget(t *testing.T) {
 
 	mergeAndCheck(deepTarget, shallowTarget)
 	mergeAndCheck(shallowTarget, deepTarget)
+}
+
+func TestSharedDomain_DomainPutOwnedKeepsTheValue(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDb(t, 100)
+	ctx := t.Context()
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+
+	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+
+	ownedAddr, copiedAddr := common.HexToAddress("0x01"), common.HexToAddress("0x02")
+	owned, copied := []byte{0x60, 0x00}, []byte{0x60, 0x01}
+	require.NoError(t, domains.DomainPutOwned(kv.CodeDomain, rwTx, ownedAddr[:], owned, 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, copiedAddr[:], copied, 1, nil))
+
+	got, _, err := domains.GetLatest(kv.CodeDomain, rwTx, ownedAddr[:])
+	require.NoError(t, err)
+	require.Same(t, &owned[0], &got[0])
+	got, _, err = domains.GetLatest(kv.CodeDomain, rwTx, copiedAddr[:])
+	require.NoError(t, err)
+	require.Equal(t, copied, got)
+	require.NotSame(t, &copied[0], &got[0])
 }

@@ -19,6 +19,7 @@ package historical_states_reader
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -666,9 +667,14 @@ func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_ac
 		return nil, err
 	}
 	currentList := make([]byte, validatorSetLength*8)
-	_, err = io.ReadFull(zstdReader, currentList)
+	readBytes, err := io.ReadFull(zstdReader, currentList)
 	base_encoding.PutZstdReader(zstdReader)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	// An older dump may hold fewer values than the canonical set; the diffs read on
+	// top of it append the growth.
+	if err != nil && (!errors.Is(err, io.ErrUnexpectedEOF) || dumpSlot >= slot || readBytes%8 != 0) {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("%w: %w", state_accessors.ErrHistoryRebuildRequired, err)
+		}
 		return nil, err
 	}
 
@@ -708,8 +714,7 @@ func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_ac
 	}
 
 	if slot%r.cfg.SlotsPerEpoch == 0 {
-		currentList = currentList[:validatorSetLength*8]
-		return currentList, nil
+		return currentList[:validatorSetLength*8], nil
 	}
 
 	slotDiff, err := kvGetter(diffBucket, base_encoding.Encode64ToBytes4(slot))
@@ -778,7 +783,7 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	validatorSetLength := sd.ValidatorLength
 
 	// Read the static validator field which are hot in memory (this is > 70% of the whole beacon state)
-	out, err := r.validatorTable.CopyValidatorsAtSlot(slot, validatorSetLength, int(r.cfg.ValidatorRegistryLimit))
+	out, err := r.validatorTable.CopyValidatorsAtSlot(slot, validatorSetLength, int(r.cfg.ValidatorRegistryLimit), sd.Version >= clparams.GloasVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -789,8 +794,7 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 		return nil, err
 	}
 	for i := 0; i < int(validatorSetLength); i++ {
-		out.Get(i).
-			SetEffectiveBalanceFromBytes(bytesEffectiveBalances[(i * 8) : (i*8)+8])
+		out.SetEffectiveBalanceForValidatorAtIndex(i, binary.LittleEndian.Uint64(bytesEffectiveBalances[i*8:]))
 	}
 	return out, nil
 }

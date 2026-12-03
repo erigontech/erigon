@@ -1,3 +1,19 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
 package caplin1
 
 import (
@@ -21,7 +37,7 @@ func TestLoadStaticValidatorTableWithoutReplay(t *testing.T) {
 	key := [48]byte{0x42}
 	validator.SetPublicKey(key)
 	var data bytes.Buffer
-	require.NoError(t, state_accessors.NewStaticValidatorFromValidator(validator, 0).Serialize(&data))
+	require.NoError(t, state_accessors.NewStaticValidatorFromValidator(validator.View(), 0).Serialize(&data))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := tx.Put(kv.StaticValidators, base_encoding.Encode64ToBytes4(0), data.Bytes()); err != nil {
 			return err
@@ -34,7 +50,7 @@ func TestLoadStaticValidatorTableWithoutReplay(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, table.ReplayEnabled())
 		require.Equal(t, uint64(96), table.Slot())
-		validators, err := table.CopyValidatorsAtSlot(96, 1, 10)
+		validators, err := table.CopyValidatorsAtSlot(96, 1, 10, false)
 		require.NoError(t, err)
 		require.Equal(t, key, validators.Get(0).PublicKey())
 		return nil

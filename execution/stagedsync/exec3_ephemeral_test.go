@@ -291,7 +291,7 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 	})
 
 	be := &blockExecutor{
-		versionMap: vm,
+		blockState: &state.BlockState{VersionMap: vm},
 		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: startTxIndex}, index: 0}},
 	}
 	// The reader is task (readerTxIndex - startTxIndex) in dense task-list space;
@@ -301,7 +301,7 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 		version:  state.Version{TxIndex: readerTxIndex},
 	}
 
-	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
+	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid, "a stale read must revalidate as invalid")
 	require.Equal(t, writerTxIndex-startTxIndex, blocker,
 		"blocker must be in dense task-list space, not versionMap block-TxIndex space")
@@ -325,12 +325,12 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 		Val:        state.NewAccountView(&accounts.Account{}),
 	})
 	be := &blockExecutor{
-		versionMap: vm,
+		blockState: &state.BlockState{VersionMap: vm},
 		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: -1}, index: 0}},
 	}
 	tv := &taskVersion{execTask: &execTask{index: 2}, version: state.Version{TxIndex: 1}}
 
-	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
+	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid)
 	require.Equal(t, 1, blocker, "the self-destruct estimate's writer must be the blocker")
 }

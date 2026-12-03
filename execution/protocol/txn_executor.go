@@ -95,7 +95,7 @@ type TxnExecutor struct {
 	isFree                bool
 	value                 uint256.Int
 	data                  []byte
-	state                 *state.IntraBlockState
+	state                 *state.TransactionState
 	evm                   *vm.EVM
 
 	// If true, fee burning and tipping won't happen during transition. Instead, their values will be included in the
@@ -147,7 +147,7 @@ func NewTxnExecutor(evm *vm.EVM, msg Message, gp *GasPool) *TxnExecutor {
 		isFree:   msg.IsFree(),
 		value:    *msg.Value(),
 		data:     msg.Data(),
-		state:    evm.IntraBlockState(),
+		state:    evm.TransactionState(),
 	}
 }
 
@@ -173,7 +173,7 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 		blockContext := evm.Context
 		blockContext.Coinbase = params.SystemAddress
 		syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.IntraBlockState(), blockContext, true, evm.Config())
+			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.TransactionState(), blockContext, true, evm.Config())
 			return ret, err
 		}
 		st.isFree = engine.IsServiceTransaction(msg.From(), syscall)
@@ -280,10 +280,14 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 			// Historically there were transactions with 0 gas price and non-existing sender,
 			// so we have to allow that.
 
-			// eip-7702 allows tx origination from accounts having delegated designation code.
-			_, ok, err := st.state.GetDelegatedDesignation(from)
-			if err != nil {
-				return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+			// eip-7702 allows tx origination from accounts having delegated designation code,
+			// starting at Prague.
+			ok := false
+			if rules.IsPrague {
+				_, ok, err = st.state.GetDelegatedDesignation(from)
+				if err != nil {
+					return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+				}
 			}
 			if !ok {
 				return upfrontTxnFees{}, fmt.Errorf("%w: address %v, codehash: %s", ErrSenderNoEOA,

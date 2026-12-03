@@ -54,7 +54,7 @@ type StaticValidator struct {
 
 // NewStaticValidatorFromValidator creates a new StaticValidator from a given Validator and Slot,
 // initializing the fields with the current state of the Validator at the given Slot.
-func NewStaticValidatorFromValidator(v solid.Validator, slot uint64) *StaticValidator {
+func NewStaticValidatorFromValidator(v solid.ValidatorView, slot uint64) *StaticValidator {
 	return &StaticValidator{
 		// Initializes each field with the current state of the validator.
 		publicKeys:            []staticValidatorField[common.Bytes48]{{slot, v.PublicKey()}},
@@ -295,7 +295,7 @@ func (s *StaticValidatorTable) ReplayEnabled() bool {
 	return !s.replayDisabled
 }
 
-func (s *StaticValidatorTable) AddValidator(v solid.Validator, validatorIndex, slot uint64) error {
+func (s *StaticValidatorTable) AddValidator(v solid.ValidatorView, validatorIndex, slot uint64) error {
 	s.sync.Lock()
 	defer s.sync.Unlock()
 	// Idempotency is by index, not slot: guarding on slot leaves a table restored
@@ -390,22 +390,33 @@ func (s *StaticValidatorTable) AddWithdrawableEpoch(validatorIndex, slot uint64,
 }
 
 var (
-	ErrValidatorTableBehind    = errors.New("static validator table is still replaying")
+	// ErrValidatorTableBehind reports a slot the table will reach once the replay finishes.
+	ErrValidatorTableBehind = errors.New("static validator table is still replaying")
+	// ErrValidatorTableHistoryDisabled reports a slot the table never covers because
+	// the datadir does not retain history.
+	ErrValidatorTableHistoryDisabled = errors.New("static validator table does not retain history")
+	// ErrValidatorTableTruncated reports a table shorter than the canonical validator
+	// set for a slot it claims to cover.
 	ErrValidatorTableTruncated = errors.New("static validator table is truncated")
 )
 
-func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int) (*solid.ValidatorSet, error) {
+func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int, progressive bool) (*solid.ValidatorSet, error) {
 	s.sync.RLock()
 	defer s.sync.RUnlock()
-	if !s.replayDisabled && slot > s.slot {
+	if slot > s.slot {
+		if s.replayDisabled {
+			return nil, fmt.Errorf("%w at slot %d", ErrValidatorTableHistoryDisabled, slot)
+		}
 		return nil, fmt.Errorf("static validator table does not yet cover slot %d: %w", slot, ErrValidatorTableBehind)
 	}
 	if !s.archiveStatesDisabled && uint64(len(s.validatorTable)) < length {
 		return nil, fmt.Errorf("%w at slot %d: have %d validators, want %d", ErrValidatorTableTruncated, slot, len(s.validatorTable), length)
 	}
-	out := solid.NewValidatorSetWithLength(limit, int(length))
+	out := solid.NewValidatorSetWithLength(limit, int(length), progressive)
+	scratch := solid.NewValidator()
 	for i, validator := range s.validatorTable[:min(uint64(len(s.validatorTable)), length)] {
-		validator.ToValidator(out.Get(i), slot)
+		validator.ToValidator(scratch, slot)
+		out.Set(i, scratch)
 	}
 	return out, nil
 }

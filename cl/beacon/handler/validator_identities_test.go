@@ -190,6 +190,8 @@ func TestPostStateValidatorIdentitiesMatchPubkeysInServedState(t *testing.T) {
 	require.Empty(t, got)
 }
 
+// The validator endpoints spec lists no 503, so a validator table still replaying
+// answers 500 there; the duty handlers map the same table state to 503.
 func TestHistoricalValidatorEndpointsReplayPending(t *testing.T) {
 	db, blocks, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 	slot := blocks[len(blocks)-1].Block.Slot
@@ -201,7 +203,8 @@ func TestHistoricalValidatorEndpointsReplayPending(t *testing.T) {
 	for _, tc := range []struct{ method, path string }{{http.MethodGet, "validator_identities"}, {http.MethodGet, "validators/0"}, {http.MethodGet, "validators"}, {http.MethodPost, "validators"}} {
 		t.Run(tc.method+"/"+tc.path, func(t *testing.T) {
 			status, body := dutiesSpecStatusRequest(t, h, tc.method, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/"+tc.path, `{}`)
-			require.Equal(t, http.StatusServiceUnavailable, status, body)
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, state_accessors.ErrValidatorTableBehind.Error())
 		})
 	}
 }
@@ -249,6 +252,13 @@ func TestHistoricalValidatorEndpointsWithoutArchiveRetainedProgress(t *testing.T
 			for _, stateSlot := range []uint64{slot, 0} {
 				t.Run("state at "+strconv.FormatUint(stateSlot, 10), func(t *testing.T) {
 					status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(stateSlot, 10)+"/validator_identities", "")
+					// A table that does not cover the slot never has the validator
+					// identities; padding it with empty validators would serve garbage.
+					if stateSlot > tableSlot {
+						require.Equal(t, http.StatusInternalServerError, status, body)
+						require.Contains(t, body, state_accessors.ErrValidatorTableHistoryDisabled.Error())
+						return
+					}
 					require.Equal(t, http.StatusOK, status, body)
 				})
 			}

@@ -1,13 +1,20 @@
 package forkchoice
 
 import (
+	"context"
 	"math"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,10 +49,10 @@ func newTestForkChoiceStore(secondsPerSlot, intervalsPerSlot, slotsPerEpoch, glo
 }
 
 func TestGetAttestationDueMs_PreGloas(t *testing.T) {
-	// Pre-GLOAS: 12 * 3333 / 10 = 3999 ms
+	// Pre-GLOAS: 3333 basis points of 12 seconds rounds to 4000 ms
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
-	require.Equal(t, uint64(3999), f.getAttestationDueMs(0))
-	require.Equal(t, uint64(3999), f.getAttestationDueMs(100))
+	require.Equal(t, uint64(4000), f.getAttestationDueMs(0))
+	require.Equal(t, uint64(4000), f.getAttestationDueMs(100))
 }
 
 func TestGetAttestationDueMs_PostGloas(t *testing.T) {
@@ -54,7 +61,7 @@ func TestGetAttestationDueMs_PostGloas(t *testing.T) {
 	require.Equal(t, uint64(3000), f.getAttestationDueMs(10))
 	require.Equal(t, uint64(3000), f.getAttestationDueMs(100))
 	// Pre-GLOAS epoch keeps the pre-GLOAS deadline
-	require.Equal(t, uint64(3999), f.getAttestationDueMs(9))
+	require.Equal(t, uint64(4000), f.getAttestationDueMs(9))
 }
 
 func TestGetAggregateDueMs_PreGloas(t *testing.T) {
@@ -122,7 +129,7 @@ func TestComputeShufflingDependentSlotUsesGenesisInEarlyEpochs(t *testing.T) {
 
 func TestRecordBlockTimelinessUsesMilliseconds(t *testing.T) {
 	t.Run("pre-Gloas", func(t *testing.T) {
-		f := newTestForkChoiceStore(5, 3, 32, math.MaxUint64, 0, 1665)
+		f := newTestForkChoiceStore(5, 3, 32, math.MaxUint64, 0, 1666)
 		block := &cltypes.BeaconBlock{Slot: 0}
 
 		f.recordBlockTimeliness(block, common.Hash{0x01}, f.timeMs.Load())
@@ -160,12 +167,12 @@ func TestRecordBlockTimelinessDeadlines(t *testing.T) {
 		timelyAtMs      uint64
 		lateAtMs        uint64
 	}{
-		{name: "12s pre-Gloas attestation", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3998, lateAtMs: 3999},
-		{name: "12s pre-Gloas attestation non-zero genesis", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, genesisTime: 1606824023, slot: 1, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3998, lateAtMs: 3999},
+		{name: "12s pre-Gloas attestation", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3999, lateAtMs: 4000},
+		{name: "12s pre-Gloas attestation non-zero genesis", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, genesisTime: 1606824023, slot: 1, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3999, lateAtMs: 4000},
 		{name: "12s Gloas attestation", secondsPerSlot: 12, gloasForkEpoch: 0, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 2999, lateAtMs: 3000},
 		{name: "12s Gloas PTC", secondsPerSlot: 12, gloasForkEpoch: 0, timelinessIndex: clparams.PtcTimelinessIndex, timelyAtMs: 8999, lateAtMs: 9000},
 		{name: "5s Gloas PTC", secondsPerSlot: 5, gloasForkEpoch: 0, timelinessIndex: clparams.PtcTimelinessIndex, timelyAtMs: 3749, lateAtMs: 3750},
-		{name: "5s pre-Gloas attestation", secondsPerSlot: 5, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 1665, lateAtMs: 1666},
+		{name: "5s pre-Gloas attestation", secondsPerSlot: 5, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 1666, lateAtMs: 1667},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, check := range []struct {
@@ -207,6 +214,483 @@ func TestSlotStartTickDoesNotMakeLateLocalBlockTimely(t *testing.T) {
 	assert.Zero(t, f.ProposerBoostRoot())
 }
 
+// onBlockWaitingForLock calls OnBlock while f.mu is held and runs whileWaiting once OnBlock waits for it.
+func onBlockWaitingForLock(t *testing.T, f *ForkChoiceStore, block *cltypes.SignedBeaconBlock, whileWaiting func()) {
+	t.Helper()
+	f.mu.Lock()
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, false, true, false) }()
+	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
+	whileWaiting()
+	f.mu.Unlock()
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+}
+
+// importParent imports the parent of the ex-ante fixture block at the start of its slot, so the
+// parent holds the proposer boost.
+func importParent(t *testing.T, engine execution_client.ExecutionEngine) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
+	t.Helper()
+	f, parent, _, block := buildExAnteStoreBeforeBlocks(t, engine, nil)
+	f.OnTick(slotStartTimeMs(f, parent.Block.Slot))
+	require.NoError(t, f.OnBlock(t.Context(), parent, false, true, false))
+	return f, block
+}
+
+// importBlockWhileTimePasses imports a block of the slot after its parent, entering OnBlock
+// 3 s into the slot, and runs duringEL with the block's slot while the EL validates the payload.
+func importBlockWhileTimePasses(t *testing.T, duringEL func(f *ForkChoiceStore, slot uint64)) (*ForkChoiceStore, common.Hash) {
+	t.Helper()
+	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	f, block := importParent(t, engine)
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 3000)
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
+	awaitSignal(t, elEntered, "NewPayload to start")
+	duringEL(f, block.Block.Slot)
+	close(releaseEL)
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+	root := mustRoot(t, block)
+	return f, root
+}
+
+// A block that enters the import before the attestation deadline stays timely and gets the boost,
+// although the EL returns after the deadline.
+func TestBlockTimelinessUsesTimeWhenImportStarts(t *testing.T) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
+		f.OnTick(slotStartTimeMs(f, slot) + 4500)
+	})
+
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Equal(t, root, f.ProposerBoostRoot())
+}
+
+// The slot tick resets the proposer boost, so a block whose slot ends while it is imported must
+// not set the boost after that reset.
+func TestBlockImportedAcrossSlotTickGetsNoBoost(t *testing.T) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
+		f.OnTick(slotStartTimeMs(f, slot+1) + 100)
+	})
+
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// Two ticks can advance the store time to a slot and to the next one, then run their slot-start
+// work in the reverse order. The earlier reset finishing last must not let a block of the earlier
+// slot set the boost in the later slot.
+func TestReversedSlotStartResetsKeepBoostExpired(t *testing.T) {
+	f, _ := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
+		f.OnTick(slotStartTimeMs(f, slot+1) + 100)
+		f.runSlotStart(slot)
+	})
+
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// The slot-start work of a tick into an earlier slot can take f.mu after a timely block of the
+// next slot got the boost. It must not remove that boost.
+func TestStaleSlotStartKeepsBoostOfNewerSlot(t *testing.T) {
+	f, block := importParent(t, nil)
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 100)
+	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+	root := mustRoot(t, block)
+	require.Equal(t, root, f.ProposerBoostRoot())
+
+	f.runSlotStart(f.slotAtTimeMs(slotStartTimeMs(f, block.Block.Slot-1) + 100))
+
+	assert.Equal(t, root, f.ProposerBoostRoot())
+}
+
+// A tick advances the store time into a slot before it takes f.mu for the slot-start work. A
+// timely block of the slot applied in between must get the boost, and that work must keep it.
+func TestBlockAppliedBeforePendingSlotStartGetsBoost(t *testing.T) {
+	f, block := importParent(t, nil)
+	require.NotZero(t, f.ProposerBoostRoot(), "the parent must hold the boost of its slot")
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.timeMs.Store(slotStartMs + 100)
+	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+	root := mustRoot(t, block)
+	assert.Equal(t, root, f.ProposerBoostRoot())
+
+	f.runSlotStart(f.slotAtTimeMs(slotStartMs + 100))
+
+	assert.Equal(t, root, f.ProposerBoostRoot())
+}
+
+// A tick can advance the store time into the block's slot before it takes f.mu. The import must
+// already have reset the boost of the previous slot while the EL validates the payload, and the
+// timely block must then get the boost.
+func TestPendingSlotStartResetRunsBeforeTheBlockImport(t *testing.T) {
+	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	f, block := importParent(t, engine)
+	require.NotZero(t, f.ProposerBoostRoot(), "the parent must hold the boost of its slot")
+	f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot) + 100)
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
+	awaitSignal(t, elEntered, "NewPayload to start")
+	assert.Zero(t, f.ProposerBoostRoot())
+	close(releaseEL)
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+	assert.Equal(t, mustRoot(t, block), f.ProposerBoostRoot())
+}
+
+// A block that commits after the time reached the next slot must not set the boost while that
+// slot's tick still waits for f.mu: a head computed in between would count it.
+func TestBlockCommittedAfterNextSlotTimeGetsNoBoost(t *testing.T) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
+		f.timeMs.Store(slotStartTimeMs(f, slot+1) + 100)
+	})
+
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// A block called before its slot is admitted only once the store reaches the slot, so it is
+// processed at the store time of its admission.
+func TestBlockCalledBeforeItsSlotUsesAdmissionTime(t *testing.T) {
+	f, block := importParent(t, nil)
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.OnTick(slotStartMs - 50)
+	onBlockWaitingForLock(t, f, block, func() { f.timeMs.Store(slotStartMs + 100) })
+
+	root := mustRoot(t, block)
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+}
+
+// A block called in its slot keeps the store time of the call while it waits for f.mu.
+func TestBlockWaitingForLockUsesCallTime(t *testing.T) {
+	f, block := importParent(t, nil)
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.OnTick(slotStartMs + 3000)
+	onBlockWaitingForLock(t, f, block, func() { f.timeMs.Store(slotStartMs + 4500) })
+
+	root := mustRoot(t, block)
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+}
+
+// The ticker crosses a slot start about 2 ms after it, while an import holds f.mu. Its later ticks must still move
+// the store time, so a block called 4.5 s into the slot is late and gets no boost.
+func TestBlockCalledWhileAnImportHoldsTheLockAcrossASlotStartUsesTheTickerTime(t *testing.T) {
+	f, block := importParent(t, nil)
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.mu.Lock()
+	ticksDone := make(chan struct{})
+	go func() { // one goroutine, as the production ticker
+		defer close(ticksDone)
+		f.OnTick(slotStartMs + 2)
+		f.OnTick(slotStartMs + 4500)
+	}()
+	require.Eventually(t, func() bool { return f.timeMs.Load() == slotStartMs+4500 }, lockScopeTimeout, time.Millisecond,
+		"the ticker must not wait for f.mu")
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, false, true, false) }()
+	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
+	f.mu.Unlock()
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+	awaitSignal(t, ticksDone, "the ticks to finish")
+
+	timeliness, ok := f.getBlockTimeliness(mustRoot(t, block))
+	require.True(t, ok)
+	assert.False(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// A tick that crosses a slot start while f.mu is held returns at once, and the slot-start work runs once f.mu is free.
+func TestSlotStartWorkWaitsForTheLockWithoutTheTicker(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	f.mu.Lock()
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		f.OnTick(slotStartTimeMs(f, slot) + 2)
+	}()
+	awaitSignal(t, tickDone, "the tick to return while f.mu is held")
+	require.Less(t, f.proposerBoostResetSlot, slot)
+	f.mu.Unlock()
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.proposerBoostResetSlot == slot && f.ProposerBoostRoot() == (common.Hash{})
+	}, lockScopeTimeout, time.Millisecond)
+}
+
+// A tick that crosses many slot starts while f.mu is held, as at startup, defers their work to one worker, which
+// runs all of it once f.mu is free.
+func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
+	f, block := importParent(t, nil)
+	const slots = 1000
+	last := block.Block.Slot + slots
+	f.mu.Lock()
+	before := runtime.NumGoroutine()
+	f.OnTick(slotStartTimeMs(f, last) + 2)
+	f.OnTick(slotStartTimeMs(f, last) + 4000)
+	require.LessOrEqual(t, runtime.NumGoroutine()-before, 2, "the deferred slot starts share one worker")
+	f.mu.Unlock()
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.proposerBoostResetSlot == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
+	}, lockScopeTimeout, time.Millisecond)
+	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
+}
+
+// A tick that runs a slot start itself sends the queued work without taking f.mu again, so a reader admitted when
+// the slot-start work releases f.mu does not hold the ticker back.
+func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	tickMs := slotStartTimeMs(f, epochStart) + 2
+	justified := f.JustifiedCheckpoint()
+	f.unrealizedJustifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root})
+
+	// The epoch-start promotion waits for checkpointStatesMu while the ticker holds f.mu.
+	f.checkpointStatesMu.Lock()
+	ticked := make(chan struct{})
+	go func() {
+		f.OnTick(tickMs)
+		close(ticked)
+	}()
+	require.Eventually(t, func() bool {
+		if f.timeMs.Load() != tickMs {
+			return false
+		}
+		if f.mu.TryRLock() {
+			f.mu.RUnlock()
+			return false
+		}
+		return true
+	}, lockScopeTimeout, time.Millisecond)
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		holdReadLockAfterTheTick(f)
+	}()
+	defer func() { <-readerDone }()
+	requireGoroutineBlockedIn(t, "holdReadLockAfterTheTick", "sync.runtime_SemacquireRWMutexR")
+	f.checkpointStatesMu.Unlock()
+
+	select {
+	case <-ticked:
+	case <-time.After(time.Second):
+		t.Fatal("the tick waited for a reader that took f.mu after the slot-start work")
+	}
+}
+
+// GetHead runs a slot start that a tick deferred, so it does not return the cached head or keep the boost of the
+// previous slot while the worker waits for f.mu.
+func TestGetHeadRunsTheDeferredSlotStartFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	_, _, err := f.GetHeadNode()
+	require.NoError(t, err)
+	require.NotZero(t, f.ProposerBoostRoot())
+
+	stale := common.Hash{0xde}
+	f.mu.Lock()
+	f.headHash = stale
+	f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot) + 2)
+	// The worker of this slot start has not taken f.mu yet.
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, block.Block.Slot, block.Block.Slot, true
+	f.mu.Unlock()
+
+	head, _, err := f.GetHeadNode()
+	require.NoError(t, err)
+	require.NotEqual(t, stale, head.Root)
+	require.Zero(t, f.ProposerBoostRoot())
+	require.False(t, d.hasPending())
+}
+
+// A tick that crosses several slots runs all their slot-start work before it sends the queued events, so a stalled
+// event subscriber does not hold back the later slot starts.
+func TestTickAcrossSlotsRunsEverySlotStartBeforeItSendsEvents(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	f.OnTick(slotStartTimeMs(f, epochStart-2))
+	release := make(chan struct{})
+	defer close(release)
+	sending := make(chan struct{})
+	f.mu.Lock()
+	f.queueEmit(func() {
+		close(sending)
+		<-release
+	})
+	f.mu.Unlock()
+
+	go f.OnTick(slotStartTimeMs(f, epochStart) + 1)
+	awaitSignal(t, sending, "the tick to send the stuck event")
+	f.OnTick(slotStartTimeMs(f, epochStart) + 500)
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.checkpointPromotionEpoch == f.computeEpochAtSlot(epochStart)
+	}, time.Second, time.Millisecond, "the epoch start must run while the event of an earlier slot is stuck")
+}
+
+// Moving the spec-test time back drops the slot starts that the worker has not taken yet; running them later would
+// reset the proposer boost and promote checkpoints for slots after the new time.
+func TestSetTimeForSpecTestDropsUntakenDeferredSlotStarts(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	slot := epochStart - 2
+	f.OnTick(slotStartTimeMs(f, slot))
+	f.mu.Lock()
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, slot+1, slot+5, true
+	f.mu.Unlock()
+
+	f.SetTimeForSpecTest(slotStartTimeMs(f, slot))
+	f.runDeferredSlotStarts()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, slot, f.proposerBoostResetSlot)
+	require.Equal(t, f.computeEpochAtSlot(slot), f.checkpointPromotionEpoch)
+}
+
+// TryGetHeadNode leaves a deferred slot start to the worker: an epoch-start promotion can wait for checkpointStatesMu.
+func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	justified := f.JustifiedCheckpoint()
+	f.unrealizedJustifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root})
+	f.mu.Lock()
+	f.timeMs.Store(slotStartTimeMs(f, epochStart) + 2)
+	// The worker of this slot start has not taken f.mu yet.
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, epochStart, epochStart, true
+	f.mu.Unlock()
+
+	f.checkpointStatesMu.Lock()
+	defer f.checkpointStatesMu.Unlock()
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := f.TryGetHeadNode()
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("TryGetHeadNode waited for checkpointStatesMu")
+	}
+	require.True(t, d.hasPending())
+}
+
+func holdReadLockAfterTheTick(f *ForkChoiceStore) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	time.Sleep(2 * time.Second)
+}
+
+// requireGoroutineBlockedIn waits until the stack of a goroutine contains all the given frames.
+func requireGoroutineBlockedIn(t *testing.T, frames ...string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		for n := runtime.Stack(buf, true); ; n = runtime.Stack(buf, true) {
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+		for stack := range strings.SplitSeq(string(buf), "\n\n") {
+			if !slices.ContainsFunc(frames, func(frame string) bool { return !strings.Contains(stack, frame) }) {
+				return true
+			}
+		}
+		return false
+	}, lockScopeTimeout, time.Millisecond)
+}
+
+// The deferred slot-start worker sends the queued events after it stops, so an event stuck on a stalled subscriber
+// does not keep later ticks from running their slot-start work.
+func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	release := make(chan struct{})
+	defer close(release)
+	sending := make(chan struct{})
+	f.mu.Lock()
+	f.queueEmit(func() {
+		close(sending)
+		<-release
+	})
+	f.OnTick(slotStartTimeMs(f, slot) + 2)
+	f.mu.Unlock()
+	resetSlot := func() uint64 {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.proposerBoostResetSlot
+	}
+	awaitSignal(t, sending, "the worker to send the stuck event")
+
+	f.OnTick(slotStartTimeMs(f, slot+1) + 2)
+	require.Eventually(t, func() bool { return resetSlot() == slot+1 }, lockScopeTimeout, time.Millisecond,
+		"the next slot start must run while the earlier event is stuck")
+}
+
+// A Gloas block called in its slot whose import takes f.mu after the next slot's tick advanced the
+// time must end without the boost, as on_block followed by that tick does.
+func TestGloasBlockLockedAfterNextSlotTickEndsWithoutBoost(t *testing.T) {
+	importUpToLast := func(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
+		fixture := tests.GetGloasFixture("attestation", false, 0)
+		f := newBlockTestStore(t, fixture.PreState)
+		last := len(fixture.Blocks) - 1
+		for _, block := range fixture.Blocks[:last] {
+			f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 100)
+			require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+		}
+		block := fixture.Blocks[last]
+		f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 100)
+		return f, block
+	}
+
+	serial, serialBlock := importUpToLast(t)
+	require.NoError(t, serial.OnBlock(t.Context(), serialBlock, false, true, false))
+	root := mustRoot(t, serialBlock)
+	require.Equal(t, root, serial.ProposerBoostRoot(), "the fixture block must get the boost in its slot")
+	nextSlotMs := slotStartTimeMs(serial, serialBlock.Block.Slot+1) + 100
+	serial.OnTick(nextSlotMs)
+	require.Zero(t, serial.ProposerBoostRoot())
+
+	f, block := importUpToLast(t)
+	onBlockWaitingForLock(t, f, block, func() { f.timeMs.Store(nextSlotMs) })
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.True(t, timeliness[clparams.PtcTimelinessIndex])
+	f.runSlotStart(f.slotAtTimeMs(nextSlotMs))
+
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// Spec test fixtures can move the store time back to an earlier slot, whose blocks must still
+// get the proposer boost.
+func TestSpecTestTimeMovedBackKeepsProposerBoost(t *testing.T) {
+	f, block := importParent(t, nil)
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot+3))
+	f.SetTimeForSpecTest(slotStartTimeMs(f, block.Block.Slot))
+	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+
+	root := mustRoot(t, block)
+	assert.Equal(t, root, f.ProposerBoostRoot())
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot+1))
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
 func TestRecordBlockTimeliness_PreGloas_Timely(t *testing.T) {
 	// Pre-GLOAS: block arrives on time (0s into slot)
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
@@ -223,7 +707,7 @@ func TestRecordBlockTimeliness_PreGloas_Timely(t *testing.T) {
 }
 
 func TestRecordBlockTimeliness_PreGloas_Late(t *testing.T) {
-	// Pre-GLOAS: block arrives late (5s into slot, threshold 3999ms)
+	// Pre-GLOAS: block arrives late (5s into slot, threshold 4000ms)
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 5*1000)
 
 	block := &cltypes.BeaconBlock{Slot: 0}
@@ -304,19 +788,20 @@ func TestRecordBlockTimeliness_LateKnownBlockRecordsFalseVector(t *testing.T) {
 }
 
 func TestUpdateProposerBoostRoot_TimelyBlock(t *testing.T) {
-	// Timely block (0s into slot) should get boost if no lookahead (pre-GLOAS fallback)
+	// Timely block (0s into slot) on the head's chain gets the boost
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
+	f.forkGraph = &getFinalizedExecutionHashForkGraph{}
 
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x10}
 
 	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
-	f.updateProposerBoostRoot(common.Hash{}, blockRoot, f.Slot())
+	f.updateProposerBoostRoot(blockRoot, blockRoot, f.Slot())
 	require.Equal(t, blockRoot, f.proposerBoostRoot.Load().(common.Hash))
 }
 
 func TestUpdateProposerBoostRoot_LateBlock(t *testing.T) {
-	// Late block (5s into slot, threshold 3999ms) should NOT get boost
+	// Late block (5s into slot, threshold 4000ms) should NOT get boost
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 5*1000)
 
 	block := &cltypes.BeaconBlock{Slot: 0}
@@ -330,6 +815,7 @@ func TestUpdateProposerBoostRoot_LateBlock(t *testing.T) {
 func TestUpdateProposerBoostRoot_NotOverwritten(t *testing.T) {
 	// If proposer boost root is already set, a second timely block should not overwrite it
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
+	f.forkGraph = &getFinalizedExecutionHashForkGraph{}
 
 	firstRoot := common.Hash{0x10}
 	secondRoot := common.Hash{0x20}
@@ -338,17 +824,95 @@ func TestUpdateProposerBoostRoot_NotOverwritten(t *testing.T) {
 	block2 := &cltypes.BeaconBlock{Slot: 0}
 
 	f.recordBlockTimeliness(block1, firstRoot, f.timeMs.Load())
-	f.updateProposerBoostRoot(common.Hash{}, firstRoot, f.Slot())
+	f.updateProposerBoostRoot(firstRoot, firstRoot, f.Slot())
 	require.Equal(t, firstRoot, f.proposerBoostRoot.Load().(common.Hash))
 
 	f.recordBlockTimeliness(block2, secondRoot, f.timeMs.Load())
-	f.updateProposerBoostRoot(common.Hash{}, secondRoot, f.Slot())
+	f.updateProposerBoostRoot(firstRoot, secondRoot, f.Slot())
 	require.Equal(t, firstRoot, f.proposerBoostRoot.Load().(common.Hash), "boost root should not be overwritten")
 
 	// But the second block's timeliness should still be recorded
 	timeliness, ok := f.getBlockTimeliness(secondRoot)
 	require.True(t, ok)
 	require.True(t, timeliness[clparams.AttestationTimelinessIndex])
+}
+
+// update_proposer_boost_root boosts only a block whose shuffling dependent root is the head's, on every fork.
+func TestUpdateProposerBoostRootRequiresTheHeadDependentRoot(t *testing.T) {
+	const blockSlot = 100 // epoch 3, dependent slot 63
+	forkPoint, onHeadBranch, otherBranch := common.Hash{0xc0}, common.Hash{0xa0}, common.Hash{0xb0}
+	head, sameBranchBlock, otherBranchBlock := common.Hash{0xa1}, common.Hash{0xa2}, common.Hash{0xb2}
+	for _, test := range []struct {
+		name      string
+		block     common.Hash
+		wantBoost bool
+	}{
+		{name: "same dependent root", block: sameBranchBlock, wantBoost: true},
+		{name: "other dependent root", block: otherBranchBlock},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, blockSlot*12*1000)
+			f.beaconCfg.MinSeedLookahead = 1
+			cfg := f.beaconCfg
+			graph := &getFinalizedExecutionHashForkGraph{
+				blocks: map[common.Hash]*cltypes.SignedBeaconBlock{
+					onHeadBranch:     testSignedBeaconBlock(cfg, 63, forkPoint),
+					otherBranch:      testSignedBeaconBlock(cfg, 63, forkPoint),
+					head:             testSignedBeaconBlock(cfg, 99, onHeadBranch),
+					sameBranchBlock:  testSignedBeaconBlock(cfg, blockSlot, head),
+					otherBranchBlock: testSignedBeaconBlock(cfg, blockSlot, otherBranch),
+				},
+				headers: map[common.Hash]*cltypes.BeaconBlockHeader{
+					forkPoint:        {Slot: 62},
+					onHeadBranch:     {Slot: 63},
+					otherBranch:      {Slot: 63},
+					head:             {Slot: 99},
+					sameBranchBlock:  {Slot: blockSlot},
+					otherBranchBlock: {Slot: blockSlot},
+				},
+			}
+			linkHeadersToBlocks(graph)
+			f.forkGraph = graph
+
+			f.recordBlockTimeliness(&cltypes.BeaconBlock{Slot: blockSlot}, test.block, f.timeMs.Load())
+			f.updateProposerBoostRoot(head, test.block, blockSlot)
+
+			if test.wantBoost {
+				require.Equal(t, test.block, f.ProposerBoostRoot())
+			} else {
+				require.Zero(t, f.ProposerBoostRoot())
+			}
+		})
+	}
+}
+
+func TestHeadBeforeBlockPreGloasStandsInWithoutCountingVotes(t *testing.T) {
+	const blockSlot = 100 // epoch 3, dependent slot 63
+	justified, anchorRoot := common.Hash{0x01}, common.Hash{0x02}
+	for _, test := range []struct {
+		name          string
+		justifiedSlot *uint64
+		want          common.Hash
+	}{
+		{name: "justified block at the dependent slot", justifiedSlot: new(uint64(63)), want: justified},
+		{name: "justified block not stored", want: anchorRoot},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, blockSlot*12*1000)
+			f.beaconCfg.MinSeedLookahead = 1
+			graph := &getFinalizedExecutionHashForkGraph{headers: map[common.Hash]*cltypes.BeaconBlockHeader{}, anchorRoot: anchorRoot}
+			if test.justifiedSlot != nil {
+				graph.headers[justified] = &cltypes.BeaconBlockHeader{Slot: *test.justifiedSlot}
+			}
+			f.forkGraph = graph
+			f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: justified})
+
+			head, err := f.headBeforeBlockPreGloasLocked(blockSlot)
+
+			require.NoError(t, err)
+			require.Equal(t, test.want, head)
+		})
+	}
 }
 
 // --- isHeadWeak tests ---
@@ -373,7 +937,7 @@ func newHeadWeakCommitteeStore(t *testing.T, cacheHeadEpochState bool) (*ForkCho
 	graph.blocks[headRoot] = headBlock
 
 	const validators, balance = 64, 1000
-	newState := func(shuffled []uint64) *checkpointState {
+	newState := func(shuffled []uint32) *checkpointState {
 		cs := &checkpointState{
 			beaconConfig:           cfg,
 			shuffledSet:            shuffled,
@@ -387,11 +951,11 @@ func newHeadWeakCommitteeStore(t *testing.T, cacheHeadEpochState bool) (*ForkCho
 		}
 		return cs
 	}
-	justifiedSet := make([]uint64, validators)
-	headEpochSet := make([]uint64, validators)
+	justifiedSet := make([]uint32, validators)
+	headEpochSet := make([]uint32, validators)
 	for i := range justifiedSet {
-		justifiedSet[i] = uint64(i)
-		headEpochSet[i] = validators - 1 - uint64(i)
+		justifiedSet[i] = uint32(i)
+		headEpochSet[i] = validators - 1 - uint32(i)
 	}
 	justifiedState := newState(justifiedSet)
 	f.checkpointStates.Store(f.JustifiedCheckpoint(), justifiedState)
@@ -480,9 +1044,9 @@ func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundar
 	previous := caches.ShuffledIndiciesCacheGlobal
 	caches.ShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("shuffled_indicies", caches.MaxShuffledIndiciesCacheSize)
 	t.Cleanup(func() { caches.ShuffledIndiciesCacheGlobal = previous })
-	headEpochSet := make([]uint64, len(justifiedState.shuffledSet))
+	headEpochSet := make([]uint32, len(justifiedState.shuffledSet))
 	for i := range headEpochSet {
-		headEpochSet[i] = uint64(len(headEpochSet) - 1 - i)
+		headEpochSet[i] = uint32(len(headEpochSet) - 1 - i)
 	}
 	caches.ShuffledIndiciesCacheGlobal.Put(2, decisionRoot, headEpochSet)
 
@@ -501,4 +1065,10 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 	f, headRoot, justifiedState := newHeadWeakCommitteeStore(t, false)
 	f.setUnequivocating(16)
 	require.False(t, f.isHeadWeakWith(headRoot, justifiedState, noAttestations))
+}
+
+// runSlotStart runs the slot-start work of currentSlot without advancing the time.
+func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
+	f.mu.Lock()
+	f.runSlotStartsLocked(currentSlot, currentSlot)
 }

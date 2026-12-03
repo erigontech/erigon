@@ -550,7 +550,11 @@ func TestHistoricalProposerDutiesValidatorTableRewind(t *testing.T) {
 	require.NoError(t, state_accessors.ReadValidatorsTable(tx, validatorTable))
 	require.GreaterOrEqual(t, validatorTable.Slot(), uint64(96))
 	handler.stateReader = historical_states_reader.NewHistoricalStatesReader(handler.beaconChainCfg, nil, validatorTable, preState, nil, handler.syncedData)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, 96, common.Hash{1})
+	}))
 
+	// The table rewinds after the handler's coverage check and before the read.
 	getter := func(table string, key []byte) ([]byte, error) {
 		if table == kv.SlotData {
 			validatorTable.SetSlot(95)
@@ -560,8 +564,8 @@ func TestHistoricalProposerDutiesValidatorTableRewind(t *testing.T) {
 	duties, err := handler.getHistoricalProposerDuties(t.Context(), tx, getter, 3, 96)
 	require.Equal(t, uint64(95), validatorTable.Slot())
 	require.Error(t, err, "returned %d proposer duties after rewind", len(duties))
-	require.ErrorIs(t, err, state_accessors.ErrValidatorTableBehind)
-	endpointErr := beaconhttp.WrapEndpointError(err)
+	var endpointErr *beaconhttp.EndpointError
+	require.ErrorAs(t, err, &endpointErr)
 	require.Equal(t, http.StatusServiceUnavailable, endpointErr.Code)
 	require.Contains(t, endpointErr.Message, "slot 96")
 }
@@ -741,8 +745,10 @@ func TestHistoricalProposerDutiesAtBalanceDumpBoundary(t *testing.T) {
 						return err
 					}
 				}
-				if err := beacon_indicies.MarkRootCanonical(tx, slot-1, common.Hash{1}); err != nil {
-					return err
+				for _, rootSlot := range []uint64{slot - 1, slot} {
+					if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
+						return err
+					}
 				}
 				if !tc.dumpReady {
 					if err := tx.Delete(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(slot)); err != nil {
@@ -849,8 +855,10 @@ func TestHistoricalProposerShortBalanceDump(t *testing.T) {
 						return err
 					}
 				}
-				if err := beacon_indicies.MarkRootCanonical(tx, tc.slot-1, common.Hash{1}); err != nil {
-					return err
+				for _, rootSlot := range []uint64{tc.slot - 1, tc.slot} {
+					if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
+						return err
+					}
 				}
 				return state_accessors.SetStateProcessingProgress(tx, tc.progress)
 			}))
@@ -1063,8 +1071,10 @@ func TestHistoricalProposerRetainedTableWithoutReplay(t *testing.T) {
 	lowest := uint64(97)
 	fcu.LowestAvailableSlotVal = &lowest
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := beacon_indicies.MarkRootCanonical(tx, 95, common.Hash{1}); err != nil {
-			return err
+		for _, rootSlot := range []uint64{63, 95} {
+			if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
+				return err
+			}
 		}
 		return state_accessors.SetStateProcessingProgress(tx, 96)
 	}))
@@ -1099,8 +1109,10 @@ func TestHistoricalProposerTruncatedTableWithoutReplay(t *testing.T) {
 		if err := tx.Delete(kv.StaticValidators, base_encoding.Encode64ToBytes4(1)); err != nil {
 			return err
 		}
-		if err := beacon_indicies.MarkRootCanonical(tx, 95, common.Hash{1}); err != nil {
-			return err
+		for _, rootSlot := range []uint64{63, 95} {
+			if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
+				return err
+			}
 		}
 		return state_accessors.SetStateProcessingProgress(tx, 96)
 	}))
@@ -1170,7 +1182,7 @@ func TestHistoricalFuluMissingEpochDataStatus(t *testing.T) {
 	}
 }
 
-func TestHistoricalProposerFirstSlotMissedPastValidatorTable(t *testing.T) {
+func TestHistoricalProposerMissedFirstSlotReadsNextRecordedSlot(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		replay      bool
@@ -1184,8 +1196,15 @@ func TestHistoricalProposerFirstSlotMissedPastValidatorTable(t *testing.T) {
 			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 			fcu.FinalizedSlotVal = 127
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				for slot := uint64(96); slot < 128; slot++ {
-					if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				// Slot 96 is a real miss: no block was recorded there, so the duties
+				// have to be read at slot 97.
+				for _, table := range []string{kv.SlotData, kv.CanonicalBlockRoots} {
+					if err := tx.Delete(table, base_encoding.Encode64ToBytes4(96)); err != nil {
+						return err
+					}
+				}
+				for _, rootSlot := range []uint64{63, 95, 97} {
+					if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
 						return err
 					}
 				}
@@ -1206,6 +1225,39 @@ func TestHistoricalProposerFirstSlotMissedPastValidatorTable(t *testing.T) {
 					require.Contains(t, body, tc.wantMessage)
 				})
 			}
+		})
+	}
+}
+
+func TestHistoricalProposerMissingDataAtRecordedSlotIsNotSkipped(t *testing.T) {
+	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 127
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(96)); err != nil {
+			return err
+		}
+		// Slot 96 recorded a block and slot 97 still holds data; answering with the
+		// later slot would hide the loss at 96.
+		for _, rootSlot := range []uint64{63, 95, 96, 97} {
+			if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
+				return err
+			}
+		}
+		return state_accessors.SetStateProcessingProgress(tx, 128)
+	}))
+	var table *state_accessors.StaticValidatorTable
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		table, err = state_accessors.LoadStaticValidatorTable(tx, true, true)
+		return err
+	}))
+	table.SetSlot(128)
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/3", "")
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, "validators not found for slot 96")
 		})
 	}
 }
