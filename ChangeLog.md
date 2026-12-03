@@ -1,5 +1,9 @@
 # Erigon v3.10.0 — TBD
 
+### Breaking Changes
+
+- db: latest state values in `chaindata` are now ordered by step, so a commit and prune rewrite about 60% fewer pages. The first start converts the existing `chaindata`, and the DB schema version becomes 7.2: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. Don't run older `integration` or `erigon seg` on it: they don't check the version. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start and upgrade it together with `erigon`. The standalone `downloader` and `erigon seg` refuse `chaindata` until that start (#27249).
+
 # Erigon v3.9.0 — TBD
 
 ### Breaking Changes
