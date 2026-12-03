@@ -379,7 +379,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	defer e.chainRW.BeginPayload()()
 
 	e.engineLogSpamer.RecordRequest()
-	e.logger.Debug("[NewPayload] processing new request", "blockNum", req.BlockNumber.Uint64(), "blockHash", req.BlockHash, "parentHash", req.ParentHash)
+	e.logger.Trace("[NewPayload] processing new request", "blockNum", req.BlockNumber.Uint64(), "blockHash", req.BlockHash, "parentHash", req.ParentHash)
 	if len(req.LogsBloom) != types.BloomByteLength {
 		return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("invalid logsBloom length: %d", len(req.LogsBloom))}
 	}
@@ -659,7 +659,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
-	e.logger.Debug("[NewPayload] sending block", "height", header.Number, "hash", blockHash)
+	e.logger.Trace("[NewPayload] sending block", "height", header.Number, "hash", blockHash)
 	var witnessOut *payloadWitnessJob
 	if onValid != nil {
 		witnessOut = &witness
@@ -674,7 +674,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 		return nil, err
 	}
-	e.logger.Debug("[NewPayload] got reply", "payloadStatus", payloadStatus)
+	e.logger.Trace("[NewPayload] got reply", "payloadStatus", payloadStatus)
 
 	if payloadStatus.CriticalError != nil {
 		return nil, payloadStatus.CriticalError
@@ -1144,8 +1144,8 @@ func (e *EngineServer) HandleNewPayload(
 	headerNumber := header.Number.Uint64()
 	headerHash := block.Hash()
 
-	if e.logger.Enabled(ctx, log.LvlDebug) {
-		e.logger.Debug(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
+	if e.logger.Enabled(ctx, log.LvlTrace) {
+		e.logger.Trace(fmt.Sprintf("[%s] Handling new payload", logPrefix), "height", headerNumber, "hash", headerHash)
 	}
 
 	if headerNumber == 0 {
@@ -1224,9 +1224,9 @@ func (e *EngineServer) HandleNewPayload(
 		return &engine_types.PayloadStatus{Status: engine_types.AcceptedStatus}, nil
 	}
 
-	e.logger.Debug(fmt.Sprintf("[%s] New payload begin verification", logPrefix))
+	e.logger.Trace(fmt.Sprintf("[%s] New payload begin verification", logPrefix))
 	status, validationErr, latestValidHash, err := e.validateChain(ctx, block, witness)
-	e.logger.Debug(fmt.Sprintf("[%s] New payload verification ended", logPrefix), "status", status.String(), "err", err)
+	e.logger.Trace(fmt.Sprintf("[%s] New payload verification ended", logPrefix), "status", status.String(), "err", err)
 	if err != nil {
 		missingBlkHash, isMissingChainErr := execmodule.GetBlockHashFromMissingSegmentError(err)
 		if isMissingChainErr {

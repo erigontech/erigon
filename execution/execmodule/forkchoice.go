@@ -788,7 +788,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}); err != nil {
 				return nil, nil, fmt.Errorf("updateForkChoice: flush+commit sd after hasMore: %w", err)
 			}
-			// Keep the committed receipts if a later cycle fails.
+			// Keep the committed receipts if another cycle can fail. After the last
+			// cycle, restoring them could resend removed logs already delivered.
 			if hasMore && e.accum != nil {
 				restoreStateChanges, restoreRecentReceipts = notifications.Checkpoint(e.accum.Accumulator, e.accum.RecentReceipts)
 			} else {

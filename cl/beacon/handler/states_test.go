@@ -808,13 +808,14 @@ func TestGetRandaoHistoricalEpochBoundary(t *testing.T) {
 	}
 }
 
-func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) {
+func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) *httptest.ResponseRecorder {
 	t.Helper()
 
 	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", stateID, epoch)
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, want, rec.Code, "GET %s", path)
+	require.Equal(t, want, rec.Code, "GET %s: %s", path, rec.Body.String())
+	return rec
 }
 
 func TestGetCommitteesHeadSeedBounds(t *testing.T) {
@@ -904,6 +905,25 @@ func TestGetCommitteesMissingRandaoMixReturns404(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(missing.Body.Bytes(), &response))
 	require.Contains(t, response.Message, "randao mix")
+}
+
+func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	epoch := post.Slot()/h.beaconChainCfg.SlotsPerEpoch - 1
+	requireCommitteeStatus(t, h, fmt.Sprint(post.Slot()), epoch, http.StatusOK)
+
+	side := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
+		Slot:       post.Slot(),
+		ParentRoot: common.Hash{0x01},
+		Root:       common.Hash{0x02},
+		BodyRoot:   common.Hash{0x03},
+	}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, side, false)
+	}))
+	rec := requireCommitteeStatus(t, h, side.Header.Root.Hex(), epoch, http.StatusNotFound)
+	require.Contains(t, rec.Body.String(), "state not found")
 }
 
 func TestGetCommitteesMalformedRandaoMixReturns500(t *testing.T) {
@@ -1083,7 +1103,7 @@ func TestResponseValidatorsDoesNotParkResponseInPool(t *testing.T) {
 	t.Cleanup(func() { stringsBuilderPool = saved })
 
 	const count = 16
-	validators := solid.NewValidatorSetWithLength(count, count)
+	validators := solid.NewValidatorSetWithLength(count, count, false)
 	balances := solid.NewUint64ListSSZ(count)
 	for i := range count {
 		balances.Append(uint64(i))
