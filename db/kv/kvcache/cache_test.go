@@ -738,6 +738,54 @@ func TestLatestBatchCacheCodeFollowsFinalAccountRecord(t *testing.T) {
 	}))
 }
 
+func TestLatestBatchViewPrefersNewerSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	addr := common.Address{19: 1}
+	address := gointerfaces.ConvertAddressToH160(addr)
+	record := func(nonce uint64, code []byte) []byte {
+		account := accounts.Account{Nonce: nonce, CodeHash: accounts.NewCode(code).Hash}
+		return accounts.SerialiseV3(&account)
+	}
+	commit := func(nonce uint64, code []byte) (version uint64) {
+		require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+			d, err := execctx.NewSharedDomains(ctx, tx, log.New())
+			require.NoError(t, err)
+			defer d.Close()
+			require.NoError(t, d.DomainPut(kv.AccountsDomain, tx, addr[:], record(nonce, code), nonce, nil))
+			require.NoError(t, d.DomainPut(kv.CodeDomain, tx, addr[:], code, nonce, nil))
+			require.NoError(t, d.Flush(ctx, tx))
+			version, err = tx.ReadSequence(string(kv.PlainStateVersion))
+			return err
+		}))
+		return version
+	}
+	cache := NewLatestBatchCache()
+	check := func(batchVersion uint64, announced, wantAccount, wantCode []byte) {
+		t.Helper()
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{StateVersionId: batchVersion, ChangeBatch: []*remoteproto.StateChange{{
+			Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: announced}},
+		}}})
+		require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			view, err := cache.View(ctx, tx)
+			require.NoError(t, err)
+			account, err := view.Get(addr[:])
+			require.NoError(t, err)
+			require.Equal(t, wantAccount, account)
+			code, err := view.GetCode(addr[:])
+			require.NoError(t, err)
+			require.Equal(t, wantCode, code)
+			return nil
+		}))
+	}
+	first, second := []byte{0x60, 1}, []byte{0x60, 2}
+	older := commit(1, first)
+	current := commit(2, second)
+	require.Greater(t, current, older)
+	check(older, record(1, first), record(2, second), second)
+	check(current+1, record(3, second), record(3, second), second)
+}
+
 func TestCode(t *testing.T) {
 	require, ctx := require.New(t), t.Context()
 	c := New(DefaultCoherentConfig)

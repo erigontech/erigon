@@ -31,11 +31,12 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-// LatestBatchCache serves account records and bytecode from the latest batch,
-// even when the caller's database snapshot predates the announcement. Other
+// LatestBatchCache serves account records and bytecode from the latest batch unless
+// the caller's database snapshot is newer than the announced state version. Other
 // reads use the caller's snapshot. Each view keeps the batch it opened with.
 type LatestBatchCache struct {
 	mu       sync.RWMutex
+	version  uint64                    // zero for an unversioned batch
 	accounts map[common.Address][]byte // address → latest serialised account
 	code     map[common.Hash][]byte    // bytecode announced in the batch, by its hash
 	// Code-only changes after the last full account record. A zero hash clears code.
@@ -50,8 +51,20 @@ var (
 func NewLatestBatchCache() *LatestBatchCache { return &LatestBatchCache{} }
 func (c *LatestBatchCache) View(_ context.Context, tx kv.TemporalTx) (CacheView, error) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return &LatestBatchView{accounts: c.accounts, code: c.code, codeOnly: c.codeOnly, tx: tx}, nil
+	view := LatestBatchView{accounts: c.accounts, code: c.code, codeOnly: c.codeOnly, tx: tx}
+	batchVersion := c.version
+	c.mu.RUnlock()
+
+	if batchVersion != 0 && (view.accounts != nil || view.codeOnly != nil) {
+		version, err := tx.ReadSequence(string(kv.PlainStateVersion))
+		if err != nil {
+			return nil, err
+		}
+		if version > batchVersion {
+			view = LatestBatchView{tx: tx}
+		}
+	}
+	return &view, nil
 }
 
 func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
@@ -62,6 +75,7 @@ func (c *LatestBatchCache) OnNewBlock(sc *remoteproto.StateChangeBatch) {
 	defer c.mu.Unlock()
 	// By this point new database transactions should see the previous batch's commit.
 	// Open views still read the old maps without a lock, so each batch needs fresh maps.
+	c.version = sc.StateVersionId
 	c.accounts = nil
 	c.code = nil
 	c.codeOnly = nil

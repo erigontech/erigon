@@ -564,6 +564,54 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 	}
 }
 
+func TestBogotaAppliesBatchAfterNextCommit(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ctx, pool, _, db := newTestPool(t, config)
+	pool._stateCache = kvcache.NewLatestBatchCache()
+	sender := common.Address{1}
+	commit := func(height uint64, code accounts.Code, action remoteproto.Action) *remoteproto.StateChangeBatch {
+		t.Helper()
+		update := newBlockChangeForAccounts(common.Hash{byte(height)}, 0, sender)
+		update.ChangeBatch[0].BlockHeight = height
+		account := accounts.Account{Balance: *uint256.NewInt(common.Ether + height), CodeHash: code.Hash}
+		change := update.ChangeBatch[0].Changes[0]
+		change.Data = accounts.SerialiseV3(&account)
+		change.Action = action
+		require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+			sd, err := execctx.NewSharedDomains(ctx, tx, log.New())
+			require.NoError(t, err)
+			defer sd.Close()
+			require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, sender[:], change.Data, height, nil))
+			if action == remoteproto.Action_UPSERT_CODE {
+				change.Code = code.Bytes
+				require.NoError(t, sd.DomainPut(kv.CodeDomain, tx, sender[:], code.Bytes, height, nil))
+			}
+			require.NoError(t, sd.Flush(ctx, tx))
+			update.StateVersionId, err = tx.ReadSequence(string(kv.PlainStateVersion))
+			return err
+		}))
+		return update
+	}
+	apply := func(update *remoteproto.StateChangeBatch) error {
+		return pool.OnNewBlock(ctx, update, TxnSlots{}, TxnSlots{}, TxnSlots{})
+	}
+
+	require.NoError(t, apply(commit(1, testDelegation, remoteproto.Action_UPSERT_CODE)))
+	var pending TxnSlots
+	pending.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, pending)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	late := commit(2, testDelegation, remoteproto.Action_UPSERT)
+	adoption := commit(3, accounts.NewCode([]byte{0}), remoteproto.Action_UPSERT_CODE)
+	require.Greater(t, adoption.StateVersionId, late.StateVersionId)
+	require.NoError(t, apply(late))
+	require.Empty(t, pool.byHash, "the snapshot already shows the adoption")
+	require.NoError(t, apply(adoption))
+}
+
 func TestBogotaEvictsTransactionsFromAdoptedSender(t *testing.T) {
 	for _, action := range []remoteproto.Action{remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE} {
 		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsAdoptedSender(t, action) })

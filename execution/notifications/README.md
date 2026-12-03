@@ -93,7 +93,8 @@ committed state matching the announced version before refreshing all pooled send
 and revalidating frames. If that version has been superseded, transaction membership
 changes are retained for a newer batch; obsolete account values are not applied.
 Complete batches retain the pre-commit path. The embedded pool's latest-batch cache
-overlays notified account values on its database read. The standalone pool's coherent
+overlays announced account records and bytecode on its database snapshot. A newer
+snapshot supplies both directly. The standalone pool's coherent
 cache can still select an older committed view, delaying sender updates or losing an
 unwound transaction; matching those reads to the announced view is tracked in
 [issue 26013](https://github.com/erigontech/erigon/issues/26013).
