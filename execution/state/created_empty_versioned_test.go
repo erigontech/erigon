@@ -76,10 +76,9 @@ func TestEncodeExistingEmptyRemovals_CreatedSelfDestructSkipsBaseRead(t *testing
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc1})
 	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, &failingBaseReader{err: errors.New("domain read failed")}))
+	ibs := NewWithVersionMap(NewVersionedStateReader(0, ReadSet{}, vm, &failingBaseReader{err: errors.New("domain read failed")}), vm)
 	ibs.SetTxContext(1, 0)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 	ver := ibs.Version()
 	writes := newWriteSet(
 		&VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: CreateContractPath, Version: ver}, Val: true},

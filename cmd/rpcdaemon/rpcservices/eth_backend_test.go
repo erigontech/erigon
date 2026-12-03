@@ -34,6 +34,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/node/privateapi"
@@ -94,9 +95,8 @@ type (
 
 // connectLogs opens a logs stream to srv until ctx ends and returns its filter requestor.
 func connectLogs(ctx context.Context, srv gatedAckServer, onNewLogs func(*remoteproto.SubscribeLogsReply)) logsSend {
-	back := NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil)
 	ready := make(chan logsSend, 1)
-	go back.SubscribeLogs(ctx, onNewLogs, func(send logsSend) { ready <- send }) //nolint:errcheck
+	go NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil).SubscribeLogs(ctx, onNewLogs, func(send logsSend) { ready <- send }) //nolint:errcheck
 	return <-ready
 }
 
@@ -169,6 +169,39 @@ func TestFilterUpdateDoesNotWaitOnServerWithoutAcks(t *testing.T) {
 		send := connectLogs(t.Context(), srv, ignoreLogs)
 		require.NoError(t, send(&remoteproto.LogsFilterRequest{AllAddresses: true, Ack: true}))
 		srv.release <- struct{}{} // the fake server still holds the request
+	})
+}
+
+func TestFilterUpdateEndsTheStreamWhenTheServerStopsReading(t *testing.T) {
+	t.Run("logs", func(t *testing.T) {
+		requireStalledSendEndsTheStream(t, func(ctx context.Context, back *RemoteBackend, onReady func(logsSend)) error {
+			return back.SubscribeLogs(ctx, ignoreLogs, onReady)
+		}, &remoteproto.LogsFilterRequest{Ack: true}, &remoteproto.LogsFilterRequest{})
+	})
+	t.Run("receipts", func(t *testing.T) {
+		requireStalledSendEndsTheStream(t, func(ctx context.Context, back *RemoteBackend, onReady func(receiptsSend)) error {
+			return back.SubscribeReceipts(ctx, func(*remoteproto.SubscribeReceiptsReply) {}, onReady)
+		}, &remoteproto.ReceiptsFilterRequest{Ack: true}, &remoteproto.ReceiptsFilterRequest{})
+	})
+}
+
+func requireStalledSendEndsTheStream[R any](t *testing.T, subscribe func(context.Context, *RemoteBackend, func(func(R) error)) error, withAck, withoutAck R) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newGatedAckServer()
+		defer close(srv.release)
+		ready := make(chan func(R) error, 1)
+		streamErr := make(chan error, 1)
+		go func() {
+			streamErr <- subscribe(t.Context(), NewRemoteBackend(direct.NewEthBackendClientDirect(srv), nil, nil), func(send func(R) error) { ready <- send })
+		}()
+		send := <-ready
+		require.ErrorContains(t, send(withAck), "no ack of the filter update") // the server stops reading
+		var err error
+		for err == nil {
+			err = send(withoutAck)
+		}
+		require.ErrorContains(t, err, "not sent within")
+		require.True(t, grpcutil.IsEndOfStream(<-streamErr), "the stream must end so the filters reconnect after the usual backoff")
 	})
 }
 

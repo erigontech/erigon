@@ -202,12 +202,15 @@ func New(ctx context.Context, config FiltersConfig, ethBackend ApiBackend, txPoo
 			}
 			err := ethBackend.SubscribeLogs(ctx, ff.OnNewLogs, func(send func(*remoteproto.LogsFilterRequest) error) {
 				ff.logsRequestor.Store(send)
-				// A new stream starts with an empty filter on the server, so send it the current one. The request lock
-				// can be held by an update that waits for an ack this stream reads only after onReady returns.
-				go ff.updateRemoteLogsFilter()
+				// A new stream starts with an empty filter on the server. The update runs apart so that
+				// onReady does not wait for the request lock, which an update on the old stream can hold.
+				go func() {
+					if err := ff.pushRemoteLogsFilter(false); err != nil {
+						logger.Warn("rpc filters: error sending logs filter to a new stream", "err", err)
+					}
+				}()
 			})
-			// The stream ended: until the next one connects and sends the current filter, updates are only kept here.
-			ff.logsRequestor.Store(func(*remoteproto.LogsFilterRequest) error { return nil })
+			ff.logsRequestor.Store((func(*remoteproto.LogsFilterRequest) error)(nil))
 			if err != nil {
 				select {
 				case <-ctx.Done():
@@ -238,17 +241,14 @@ func New(ctx context.Context, config FiltersConfig, ethBackend ApiBackend, txPoo
 			}
 			err := ethBackend.SubscribeReceipts(ctx, ff.OnReceipts, func(send func(*remoteproto.ReceiptsFilterRequest) error) {
 				ff.receiptsRequestor.Store(send)
-				// A new stream starts with an empty filter on the server, so send it the current one. The request lock
-				// can be held by an update that waits for an ack this stream reads only after onReady returns.
-				go func() {
-					if err := ff.sendReceiptsFilterUpdate(false, nil); err != nil {
-						logger.Warn("rpc filters: error sending the receipts filter to a new stream", "err", err)
+				go func() { // runs apart for the same reason as the logs update above
+					if err := ff.sendReceiptsFilterUpdate(false); err != nil {
+						logger.Warn("rpc filters: error sending receipts filter to a new stream", "err", err)
 					}
 				}()
 			})
+			ff.receiptsRequestor.Store((func(*remoteproto.ReceiptsFilterRequest) error)(nil))
 			ff.receiptsSubs.endStream()
-			// The stream ended: until the next one connects and sends the current filter, updates are only kept here.
-			ff.receiptsRequestor.Store(func(*remoteproto.ReceiptsFilterRequest) error { return nil })
 			if err != nil {
 				select {
 				case <-ctx.Done():
@@ -771,8 +771,8 @@ func (ff *Filters) SubscribeReceipts(size int, criteria filters.ReceiptsFilterCr
 	}
 	sub := newChanSub[*Shared[[]*remoteproto.SubscribeReceiptsReply]](size, "")
 	id := ff.receiptsSubs.insertReceiptsFilter(sub, criteria.TransactionHashes, ff.config.RpcSubscriptionFiltersMaxLogs)
-	if err := ff.sendReceiptsFilterUpdate(true, func() { ff.receiptsSubs.removeReceiptsFilter(id) }); err != nil {
-		ff.releaseSubscription()
+	if err := ff.sendReceiptsFilterUpdate(true); err != nil {
+		ff.UnsubscribeReceipts(id)
 		return nil, "", fmt.Errorf("could not update remote receipts filter: %w", err)
 	}
 	return sub.ch, id, nil
@@ -786,30 +786,25 @@ func (ff *Filters) UnsubscribeReceipts(id ReceiptsSubID) bool {
 		return false
 	}
 	ff.releaseSubscription()
-	if err := ff.sendReceiptsFilterUpdate(false, nil); err != nil {
+	if err := ff.sendReceiptsFilterUpdate(false); err != nil {
 		ff.logger.Warn("Could not update remote receipts filter after unsubscribe", "err", err)
 	}
 	return true
 }
 
-// sendReceiptsFilterUpdate sends the current receipts filter state to the server.
-// While no receipts stream is connected, the next stream sends the current state once it connects.
-// ack makes the update wait until the server applies it. onFail runs under the request lock when the update
-// fails, so no other update sends the state that failed.
-func (ff *Filters) sendReceiptsFilterUpdate(ack bool, onFail func()) error {
+// sendReceiptsFilterUpdate sends the current receipts filter state to the server. Without a
+// stream it sends nothing: each new stream gets the current state. ack makes the update wait
+// until the server applies it, if the server supports acks.
+func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 	ff.receiptsRequestMu.Lock()
 	defer ff.receiptsRequestMu.Unlock()
 	rfr := ff.receiptsSubs.createFilterRequest()
 	rfr.Ack = ack
-	loaded := ff.receiptsRequestor.Load()
-	if loaded == nil {
+	send, _ := ff.receiptsRequestor.Load().(func(*remoteproto.ReceiptsFilterRequest) error)
+	if send == nil {
 		return nil
 	}
-	err := loaded.(func(*remoteproto.ReceiptsFilterRequest) error)(rfr)
-	if err != nil && onFail != nil {
-		onFail()
-	}
-	return err
+	return send(rfr)
 }
 
 // SubscribeLogs subscribes to logs using the specified filter criteria and returns a channel to receive the logs
@@ -840,7 +835,8 @@ func (ff *Filters) SubscribeLogs(size int, criteria filters.FilterCriteria, prot
 	f := newLogsFilter(sub, criteria, pollingCriteria)
 	id := ff.logsSubs.insertLogsFilter(f)
 
-	if err := ff.pushRemoteLogsFilter(true, func() { ff.removeLogsSubscription(id, false) }); err != nil {
+	if err := ff.pushRemoteLogsFilter(true); err != nil {
+		ff.removeLogsSubscription(id, true)
 		return nil, "", fmt.Errorf("could not update remote logs filter: %w", err)
 	}
 
@@ -890,7 +886,7 @@ func (ff *Filters) removeLogsSubscription(id LogsSubID, pushRemote bool) bool {
 
 // updateRemoteLogsFilter pushes the aggregated filter state to the remote log source.
 func (ff *Filters) updateRemoteLogsFilter() {
-	if err := ff.pushRemoteLogsFilter(false, nil); err != nil {
+	if err := ff.pushRemoteLogsFilter(false); err != nil {
 		ff.logger.Warn("Could not update remote logs filter", "err", err)
 	}
 }
@@ -898,8 +894,7 @@ func (ff *Filters) updateRemoteLogsFilter() {
 // pushRemoteLogsFilter sends the aggregated filter state to the remote log source.
 // If any filters in the aggregate need all addresses or all topics then the request
 // to the central log subscription needs to honour this. ack makes the update wait until the server applies it.
-// onFail runs under the request lock when the update fails, so no other update sends the state that failed.
-func (ff *Filters) pushRemoteLogsFilter(ack bool, onFail func()) error {
+func (ff *Filters) pushRemoteLogsFilter(ack bool) error {
 	ff.logsRequestMu.Lock()
 	defer ff.logsRequestMu.Unlock()
 	lfr := ff.logsSubs.createFilterRequest()
@@ -911,15 +906,11 @@ func (ff *Filters) pushRemoteLogsFilter(ack bool, onFail func()) error {
 	for topic := range topics {
 		lfr.Topics = append(lfr.Topics, gointerfaces.ConvertHashToH256(topic))
 	}
-	loaded := ff.logsRequestor.Load()
-	if loaded == nil {
+	send, _ := ff.logsRequestor.Load().(func(*remoteproto.LogsFilterRequest) error)
+	if send == nil {
 		return nil
 	}
-	err := loaded.(func(*remoteproto.LogsFilterRequest) error)(lfr)
-	if err != nil && onFail != nil {
-		onFail()
-	}
-	return err
+	return send(lfr)
 }
 
 // deleteLogStore deletes the log store associated with the given subscription ID.

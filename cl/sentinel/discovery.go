@@ -351,6 +351,18 @@ func (s *Sentinel) ConsumeDuplicateLoss(pid peer.ID) bool {
 	return s.p2p.Host().Network().Connectedness(pid) == network.Connected && s.p2p.ConsumeDuplicateLoss(pid)
 }
 
+// BanPeer bans pid and disconnects it.
+func (s *Sentinel) BanPeer(pid peer.ID) {
+	s.peers.SetBanStatus(pid, true)
+	s.DropPeer(pid)
+}
+
+// DropPeer disconnects pid and forgets its addresses.
+func (s *Sentinel) DropPeer(pid peer.ID) {
+	s.p2p.Host().Peerstore().RemovePeer(pid)
+	s.closePeer(pid)
+}
+
 func (s *Sentinel) closePeer(pid peer.ID) {
 	if err := s.p2p.Host().Network().ClosePeer(pid); err != nil {
 		log.Trace("[Sentinel] failed to close peer", "peer", pid, "err", err)

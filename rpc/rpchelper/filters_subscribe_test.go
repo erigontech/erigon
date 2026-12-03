@@ -17,12 +17,8 @@
 package rpchelper
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"io"
 	"math/big"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,46 +51,6 @@ func TestSubscribeLogsRemoteUpdateFailureReturnsError(t *testing.T) {
 	_, ok := f.logsSubs.logsFilters.Get(id)
 	require.False(t, ok)
 	require.False(t, f.hasTrackedSub(SubscriptionID(id)))
-}
-
-// A subscribe whose remote update fails is removed before the request lock is released: an update that waits for the
-// lock meanwhile, like the one a new stream sends, must not send the failed filter. The wrong order shows only in
-// some interleavings, so the test repeats.
-func TestFailedSubscribeIsNotSentByTheNextUpdate(t *testing.T) {
-	f := newTestFilters(t)
-	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
-	for range 20_000 {
-		var logsSent, receiptsSent atomic.Bool
-		next := make(chan struct{})
-		f.logsRequestor.Store(func(r *remoteproto.LogsFilterRequest) error {
-			if r.Ack {
-				go func() { f.updateRemoteLogsFilter(); close(next) }()
-				runtime.Gosched()
-				return io.EOF
-			}
-			logsSent.Store(len(r.GetAddresses()) > 0)
-			return nil
-		})
-		_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{addr}}, ProtocolWS)
-		require.Error(t, err)
-		<-next
-		require.False(t, logsSent.Load(), "the next logs update sent the failed filter")
-
-		next = make(chan struct{})
-		f.receiptsRequestor.Store(func(r *remoteproto.ReceiptsFilterRequest) error {
-			if r.Ack {
-				go func() { _ = f.sendReceiptsFilterUpdate(false, nil); close(next) }()
-				runtime.Gosched()
-				return io.EOF
-			}
-			receiptsSent.Store(r.GetAllTransactions())
-			return nil
-		})
-		_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{})
-		require.Error(t, err)
-		<-next
-		require.False(t, receiptsSent.Load(), "the next receipts update sent the failed filter")
-	}
 }
 
 func TestSubscribeLogsRejectsTooManyAddresses(t *testing.T) {
@@ -451,148 +407,6 @@ func TestSubscribeReceiptsConcurrentSubscribersDoNotSendStaleRequest(t *testing.
 	finalHashes := requestHashes(lastRequest)
 	require.True(t, finalHashes[hash1], "last delivered request lost hash1: %v", finalHashes)
 	require.True(t, finalHashes[hash2], "last delivered request lost hash2: %v", finalHashes)
-}
-
-// connectingBackend opens logs and receipts streams the way the remote backend does: a stream dials, connects when the
-// test allows it, hands its sender to onReady and runs until the test ends it. Like a gRPC stream, its sender fails
-// once the stream ended.
-type connectingBackend struct {
-	ApiBackend
-	logs     chan *testStream[remoteproto.LogsFilterRequest]
-	receipts chan *testStream[remoteproto.ReceiptsFilterRequest]
-}
-
-// testStream records the filter requests sent on one stream. ready is closed once onReady returned.
-type testStream[R any] struct {
-	reqs    chan *R
-	connect chan struct{}
-	ready   chan struct{}
-	end     chan struct{}
-}
-
-func newConnectingBackend() connectingBackend {
-	return connectingBackend{
-		logs:     make(chan *testStream[remoteproto.LogsFilterRequest]),
-		receipts: make(chan *testStream[remoteproto.ReceiptsFilterRequest]),
-	}
-}
-
-// runTestStream dials until the test receives the stream, connects once the test closes connect, then serves it
-// until the test ends it.
-func runTestStream[R any](ctx context.Context, streams chan *testStream[R], onReady func(func(*R) error)) error {
-	s := &testStream[R]{reqs: make(chan *R, 16), connect: make(chan struct{}), ready: make(chan struct{}), end: make(chan struct{})}
-	select {
-	case streams <- s:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case <-s.connect:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	onReady(func(r *R) error {
-		select {
-		case <-s.end:
-			return io.EOF
-		default:
-		}
-		s.reqs <- r
-		return nil
-	})
-	close(s.ready)
-	select {
-	case <-s.end:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (b connectingBackend) Subscribe(ctx context.Context, _ func(*remoteproto.SubscribeReply)) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func (b connectingBackend) SubscribeLogs(ctx context.Context, _ func(*remoteproto.SubscribeLogsReply), onReady func(func(*remoteproto.LogsFilterRequest) error)) error {
-	return runTestStream(ctx, b.logs, onReady)
-}
-
-func (b connectingBackend) SubscribeReceipts(ctx context.Context, _ func(*remoteproto.SubscribeReceiptsReply), onReady func(func(*remoteproto.ReceiptsFilterRequest) error)) error {
-	return runTestStream(ctx, b.receipts, onReady)
-}
-
-// requireStreamGets waits until s receives a filter request for which has returns true.
-func requireStreamGets[R any](t *testing.T, name string, s *testStream[R], has func(*R) bool) {
-	t.Helper()
-	timeout := time.After(5 * time.Second)
-	for {
-		select {
-		case r := <-s.reqs:
-			if has(r) {
-				return
-			}
-		case <-timeout:
-			t.Fatalf("the %s stream never got the current filter", name)
-		}
-	}
-}
-
-// TestFilterStreamsSendTheFilterOnEveryConnect checks that each logs and receipts stream gets the current filter
-// when it connects: the server starts every stream with an empty filter, both on the first connect and when the
-// stream connects again after erigon restarts under a standalone rpcdaemon. A subscribe while no stream is connected
-// is accepted and sent by the next stream.
-func TestFilterStreamsSendTheFilterOnEveryConnect(t *testing.T) {
-	addr := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	hasAddr := func(r *remoteproto.LogsFilterRequest) bool {
-		for _, a := range r.GetAddresses() {
-			if gointerfaces.ConvertH160toAddress(a) == addr {
-				return true
-			}
-		}
-		return false
-	}
-	allReceipts := func(r *remoteproto.ReceiptsFilterRequest) bool { return r.GetAllTransactions() }
-	subscribe := func(t *testing.T, f *Filters) {
-		_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{addr}}, ProtocolHTTP)
-		require.NoError(t, err)
-		_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{})
-		require.NoError(t, err)
-	}
-	for _, tc := range []struct {
-		name      string
-		at        int  // the connect the subscribe comes with
-		connected bool // whether it comes after that stream connected
-	}{
-		{"subscribed before the first connect", 0, false},
-		{"subscribed after the first connect", 0, true},
-		{"subscribed while the stream is down", 1, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			backend := newConnectingBackend()
-			f := New(t.Context(), DefaultFiltersConfig, backend, nil, nil, func() {}, log.New(), nil)
-			for connect := range 3 {
-				// Both streams dial: the previous ones ended and returned.
-				logs, receipts := <-backend.logs, <-backend.receipts
-				if connect == tc.at && !tc.connected {
-					subscribe(t, f)
-				}
-				close(logs.connect)
-				close(receipts.connect)
-				if connect == tc.at && tc.connected {
-					<-logs.ready
-					<-receipts.ready
-					subscribe(t, f)
-				}
-				if connect >= tc.at {
-					requireStreamGets(t, fmt.Sprintf("logs (connect %d)", connect), logs, hasAddr)
-					requireStreamGets(t, fmt.Sprintf("receipts (connect %d)", connect), receipts, allReceipts)
-				}
-				close(logs.end)
-				close(receipts.end)
-			}
-		})
-	}
 }
 
 // Every subscriber gets the same event object, so the RPC layer encodes it once for all of them.

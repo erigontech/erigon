@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -243,7 +244,7 @@ type httpServerConn struct {
 	r *http.Request
 }
 
-func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) ServerCodec {
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -331,19 +332,19 @@ func (t *httpServerConn) RemoteAddr() string {
 // SetWriteDeadline does nothing and always returns nil.
 func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
-// httpOverloadedKey signals that the inner DB gate (kv.ErrReadTxLimitExceeded) rejected this request.
-// ServeHTTP injects the *bool; runMethod sets it so the correct HTTP 503 status is written before flush.
+// httpOverloadedKey signals that the server rejected this request as overloaded: the inner DB
+// gate (kv.ErrReadTxLimitExceeded) or the ingress byte budget.
 type httpOverloadedKey struct{}
 
-func withOverloadedFlag(ctx context.Context) (context.Context, *bool) {
-	flag := new(bool)
+func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {
+	flag := new(atomic.Bool)
 	return context.WithValue(ctx, httpOverloadedKey{}, flag), flag
 }
 
-// SetOverloadedFlag marks the current HTTP request as DB-overloaded.
+// SetOverloadedFlag marks the current HTTP request as overloaded.
 func SetOverloadedFlag(ctx context.Context) {
-	if flag, _ := ctx.Value(httpOverloadedKey{}).(*bool); flag != nil {
-		*flag = true
+	if flag, _ := ctx.Value(httpOverloadedKey{}).(*atomic.Bool); flag != nil {
+		flag.Store(true)
 	}
 }
 
@@ -408,19 +409,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", contentType)
-	codec := newHTTPServerConn(r, w, body)
+	sent := &sentWriter{w: w}
+	codec := newHTTPServerConn(r, sent, body)
 	defer codec.Close()
 	var stream *jsonstream.Stream
-	var sent *sentWriter
 	if !s.disableStreaming {
-		sent = &sentWriter{w: w}
 		stream = jsonstream.Get(sent)
 		defer jsonstream.Put(stream)
 	}
 
 	errorMsg := s.serveSingleRequest(ctx, codec, stream)
 	if errorMsg != nil {
-		if *overloaded {
+		if overloaded.Load() {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
@@ -439,7 +439,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// If the inner DB gate rejected the request, the JSON-RPC error body is already
 		// buffered in the stream. Set 503 before flushing so the status is correct.
-		if *overloaded {
+		if overloaded.Load() && !sent.sent {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
