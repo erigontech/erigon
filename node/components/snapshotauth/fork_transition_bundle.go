@@ -67,7 +67,9 @@ func MintForkTransition(ctx context.Context, rootLog []map[string]any, signer sc
 	if err != nil {
 		return nil, fmt.Errorf("fork transition: root log: %w", err)
 	}
-	return IssueBundle(ctx, rootLog, signer, scid.DIDPrefix+state.SCID, command, expires)
+	now := time.Now()
+	return IssueBundle(ctx, rootLog, signer, scid.DIDPrefix+state.SCID,
+		[]GrantSpec{{Command: command, Validity: expires.Sub(now)}}, now)
 }
 
 // VerifyForkTransition accepts a transition bundle iff it reaches one of the

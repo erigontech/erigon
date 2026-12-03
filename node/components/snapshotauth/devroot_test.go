@@ -63,8 +63,7 @@ func TestDevRoot_GrantsAreAcceptedUnderIt(t *testing.T) {
 	src := &BundleSource{
 		Identity: id,
 		Grantor:  DevGrantor(),
-		Command:  CommandAdvertise,
-		Validity: time.Hour,
+		Grants:   []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}},
 	}
 	raw, err := src.Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
@@ -87,7 +86,7 @@ func TestDevRoot_ReachesNoOtherRoot(t *testing.T) {
 	other, _, _ := mintLog(t)
 
 	raw, err := (&BundleSource{
-		Identity: id, Grantor: DevGrantor(), Command: CommandAdvertise, Validity: time.Hour,
+		Identity: id, Grantor: DevGrantor(), Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}},
 	}).Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
 	b, err := ParseBundle(raw)

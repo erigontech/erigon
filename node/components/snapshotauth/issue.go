@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -33,7 +34,7 @@ import (
 // The signer must be one the root's log currently names, which is checked
 // here rather than left for a consumer to discover.
 func IssueBundle(ctx context.Context, rootLog []map[string]any, signer scid.Signer,
-	audienceDID, command string, expires time.Time) ([]byte, error) {
+	audienceDID string, grants []GrantSpec, now time.Time) ([]byte, error) {
 	state, err := scid.VerifyLog(rootLog)
 	if err != nil {
 		return nil, fmt.Errorf("issue bundle: root log: %w", err)
@@ -42,16 +43,23 @@ func IssueBundle(ctx context.Context, rootLog []map[string]any, signer scid.Sign
 		return nil, fmt.Errorf("issue bundle: %s does not name this key as its authority",
 			scid.DIDPrefix+state.SCID)
 	}
-	delegation, err := MintGrant(ctx, scid.DIDPrefix+state.SCID, audienceDID, command, signer, expires)
-	if err != nil {
-		return nil, err
+	if len(grants) == 0 {
+		return nil, fmt.Errorf("issue bundle: no grant to issue")
+	}
+	delegations := make([][]byte, 0, len(grants))
+	for _, g := range grants {
+		delegation, err := MintGrant(ctx, scid.DIDPrefix+state.SCID, audienceDID, g.Command, signer, now.Add(g.Validity))
+		if err != nil {
+			return nil, err
+		}
+		delegations = append(delegations, delegation)
 	}
 	logBytes, err := scid.MarshalLog(rootLog)
 	if err != nil {
 		return nil, fmt.Errorf("issue bundle: %w", err)
 	}
 	return MarshalBundle(&ProofBundle{
-		Delegations: [][]byte{delegation},
+		Delegations: delegations,
 		Logs:        [][]byte{logBytes},
 	})
 }
@@ -130,4 +138,25 @@ func MintRoot(ctx context.Context, seed []byte, chainName string, genesisHash co
 		return nil, err
 	}
 	return []map[string]any{g.Doc}, nil
+}
+
+// ParseGrantSpecs reads grants written as command or command=validity.
+func ParseGrantSpecs(specs []string) ([]GrantSpec, error) {
+	grants := make([]GrantSpec, 0, len(specs))
+	for _, spec := range specs {
+		command, validityText, hasValidity := strings.Cut(spec, "=")
+		if !strings.HasPrefix(command, "/") {
+			return nil, fmt.Errorf("grant %q: a command is a path starting with /", spec)
+		}
+		validity := DefaultAuthorityValidity
+		if hasValidity {
+			v, err := time.ParseDuration(validityText)
+			if err != nil || v <= 0 {
+				return nil, fmt.Errorf("grant %q: validity is not a positive duration", spec)
+			}
+			validity = v
+		}
+		grants = append(grants, GrantSpec{Command: command, Validity: validity})
+	}
+	return grants, nil
 }

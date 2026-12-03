@@ -34,7 +34,7 @@ func TestIssueBundle_IsAcceptedUnderTheIssuingRoot(t *testing.T) {
 	node, _ := selfIdentity(t)
 
 	raw, err := IssueBundle(t.Context(), []map[string]any{root.Doc}, scid.LocalSigner(cur),
-		node.DID, CommandSnapshot, mintedAt.Add(24*time.Hour))
+		node.DID, []GrantSpec{{Command: CommandSnapshot, Validity: 24 * time.Hour}}, mintedAt)
 	require.NoError(t, err)
 
 	b, err := ParseBundle(raw)
@@ -75,14 +75,14 @@ func TestIssueBundle_RefusesAKeyTheRootDoesNotName(t *testing.T) {
 	node, _ := selfIdentity(t)
 
 	_, err := IssueBundle(t.Context(), []map[string]any{root.Doc}, scid.LocalSigner(stranger),
-		node.DID, CommandSnapshot, mintedAt.Add(time.Hour))
+		node.DID, []GrantSpec{{Command: CommandSnapshot, Validity: time.Hour}}, mintedAt)
 	require.Error(t, err)
 }
 
 func TestIssueBundle_RefusesAnAudienceThatIsNotAnIdentity(t *testing.T) {
 	root, cur, _ := mintLog(t)
 	_, err := IssueBundle(t.Context(), []map[string]any{root.Doc}, scid.LocalSigner(cur),
-		"02aabbcc", CommandSnapshot, mintedAt.Add(time.Hour))
+		"02aabbcc", []GrantSpec{{Command: CommandSnapshot, Validity: time.Hour}}, mintedAt)
 	require.Error(t, err)
 }
 
@@ -100,7 +100,7 @@ func TestMintRoot_IsUsableImmediately(t *testing.T) {
 	require.NotNil(t, signer, "the seed that minted it must still speak for it")
 
 	node, _ := selfIdentity(t)
-	raw, err := IssueBundle(t.Context(), rootLog, signer, node.DID, CommandSnapshot, mintedAt.Add(time.Hour))
+	raw, err := IssueBundle(t.Context(), rootLog, signer, node.DID, []GrantSpec{{Command: CommandSnapshot, Validity: time.Hour}}, mintedAt)
 	require.NoError(t, err)
 
 	anchor, err := AnchorSpelling(rootLog)
@@ -117,4 +117,18 @@ func TestMintRoot_IsUsableImmediately(t *testing.T) {
 	require.NoError(t, err)
 	_, err = AcceptBundle(b.Delegations, verifier.RootDIDs(), node.DID, CommandAdvertise, mintedAt, resolve, nil)
 	require.NoError(t, err)
+}
+
+func TestParseGrantSpecs(t *testing.T) {
+	specs, err := ParseGrantSpecs([]string{"/snapshot", "/activate/map=24h"})
+	require.NoError(t, err)
+	require.Equal(t, []GrantSpec{
+		{Command: "/snapshot", Validity: DefaultAuthorityValidity},
+		{Command: "/activate/map", Validity: 24 * time.Hour},
+	}, specs)
+
+	for _, bad := range []string{"", "snapshot", "/activate/map=soon", "/activate/map=-1h"} {
+		_, err := ParseGrantSpecs([]string{bad})
+		require.Error(t, err, bad)
+	}
 }

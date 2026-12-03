@@ -894,7 +894,7 @@ func New(
 				Identity: nodeIdentity,
 				Signer:   identitySigner,
 				Grantor:  devGrantor,
-				Command:  snapshotauth.CommandAdvertise,
+				Grants:   []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise}},
 			}
 			backend.components.Downloader.Downloader.SetDelegationSource(func() ([]byte, error) {
 				return bundles.Bundle(ctx, time.Now())

@@ -51,7 +51,7 @@ func (n *P2PNode) PublishUnderIdentity() *snapshotauth.NodeIdentity {
 	bundles := &snapshotauth.BundleSource{
 		Identity: identity,
 		Grantor:  snapshotauth.DevGrantor(),
-		Command:  snapshotauth.CommandAdvertise,
+		Grants:   []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise}},
 	}
 	logBytes, err := scid.MarshalLog(identity.Log)
 	require.NoError(n.T, err)

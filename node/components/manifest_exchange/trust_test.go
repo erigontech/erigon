@@ -619,9 +619,8 @@ func TestTrustGate_DevRootedPeerIsAccepted(t *testing.T) {
 			DID:  peer.genesis.DID,
 			Log:  []map[string]any{peer.genesis.Doc},
 		},
-		Grantor:  snapshotauth.DevGrantor(),
-		Command:  snapshotauth.CommandAdvertise,
-		Validity: time.Hour,
+		Grantor: snapshotauth.DevGrantor(),
+		Grants:  []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise, Validity: time.Hour}},
 	}).Bundle(t.Context(), time.Now())
 	require.NoError(t, err)
 
@@ -643,9 +642,8 @@ func TestTrustGate_DevRootedPeerIsRejectedUnderARealRoot(t *testing.T) {
 			DID:  peer.genesis.DID,
 			Log:  []map[string]any{peer.genesis.Doc},
 		},
-		Grantor:  snapshotauth.DevGrantor(),
-		Command:  snapshotauth.CommandAdvertise,
-		Validity: time.Hour,
+		Grantor: snapshotauth.DevGrantor(),
+		Grants:  []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise, Validity: time.Hour}},
 	}).Bundle(t.Context(), time.Now())
 	require.NoError(t, err)
 
@@ -667,9 +665,8 @@ func TestTrustGate_ARefusalIsReportedWithItsReason(t *testing.T) {
 			DID:  peer.genesis.DID,
 			Log:  []map[string]any{peer.genesis.Doc},
 		},
-		Grantor:  snapshotauth.DevGrantor(),
-		Command:  snapshotauth.CommandAdvertise,
-		Validity: time.Hour,
+		Grantor: snapshotauth.DevGrantor(),
+		Grants:  []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise, Validity: time.Hour}},
 	}).Bundle(t.Context(), time.Now())
 	require.NoError(t, err)
 
@@ -769,8 +766,7 @@ func TestTrustGate_PublisherPinnedByItsOwnAnchorIsAccepted(t *testing.T) {
 	bundle, err := (&snapshotauth.BundleSource{
 		Identity: peer.identity(),
 		Signer:   scid.LocalSigner(peer.authority),
-		Command:  snapshotauth.CommandAdvertise,
-		Validity: time.Hour,
+		Grants:   []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise, Validity: time.Hour}},
 	}).Bundle(t.Context(), time.Now())
 	require.NoError(t, err)
 
@@ -790,8 +786,7 @@ func TestTrustGate_SelfVouchingPublisherReachesNoOtherRoot(t *testing.T) {
 	bundle, err := (&snapshotauth.BundleSource{
 		Identity: peer.identity(),
 		Signer:   scid.LocalSigner(peer.authority),
-		Command:  snapshotauth.CommandAdvertise,
-		Validity: time.Hour,
+		Grants:   []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise, Validity: time.Hour}},
 	}).Bundle(t.Context(), time.Now())
 	require.NoError(t, err)
 

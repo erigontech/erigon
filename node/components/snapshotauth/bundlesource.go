@@ -40,6 +40,13 @@ type Grantor struct {
 	Log    []map[string]any
 }
 
+// GrantSpec is one grant a source issues: a command and how long it runs for,
+// DefaultAuthorityValidity when zero.
+type GrantSpec struct {
+	Command  string
+	Validity time.Duration
+}
+
 // BundleSource is the producer side of the proof bundle: what this node
 // publishes alongside every generation to say who vouches for it.
 //
@@ -52,8 +59,7 @@ type BundleSource struct {
 	Identity *NodeIdentity
 	Signer   scid.Signer
 	Grantor  *Grantor
-	Command  string
-	Validity time.Duration
+	Grants   []GrantSpec
 
 	mu     sync.Mutex
 	cached []byte
@@ -91,9 +97,8 @@ func (s *BundleSource) build(ctx context.Context, now time.Time) ([]byte, time.T
 	if s.Identity == nil {
 		return nil, time.Time{}, fmt.Errorf("bundle source: no granted bundle and no identity to carry one")
 	}
-	validity := s.Validity
-	if validity <= 0 {
-		validity = DefaultAuthorityValidity
+	if len(s.Grants) == 0 {
+		return nil, time.Time{}, fmt.Errorf("bundle source: no grant to issue")
 	}
 	logBytes, err := scid.MarshalLog(s.Identity.Log)
 	if err != nil {
@@ -101,31 +106,45 @@ func (s *BundleSource) build(ctx context.Context, now time.Time) ([]byte, time.T
 	}
 	bundle := &ProofBundle{Logs: [][]byte{logBytes}}
 
+	var mint func(command string, expires time.Time) ([]byte, error)
 	switch {
 	case s.Grantor != nil:
-		delegation, gerr := MintGrant(ctx, s.Grantor.DID, s.Identity.DID, s.Command, s.Grantor.Signer, now.Add(validity))
-		if gerr != nil {
-			return nil, time.Time{}, gerr
+		mint = func(command string, expires time.Time) ([]byte, error) {
+			return MintGrant(ctx, s.Grantor.DID, s.Identity.DID, command, s.Grantor.Signer, expires)
 		}
 		grantorLog, gerr := scid.MarshalLog(s.Grantor.Log)
 		if gerr != nil {
 			return nil, time.Time{}, fmt.Errorf("bundle source: %w", gerr)
 		}
-		bundle.Delegations = [][]byte{delegation}
 		bundle.Logs = append(bundle.Logs, grantorLog)
 	case s.Signer != nil:
-		delegation, serr := MintSelfAuthority(ctx, s.Identity.DID, s.Signer, s.Command, now.Add(validity))
-		if serr != nil {
-			return nil, time.Time{}, serr
+		mint = func(command string, expires time.Time) ([]byte, error) {
+			return MintSelfAuthority(ctx, s.Identity.DID, s.Signer, command, expires)
 		}
-		bundle.Delegations = [][]byte{delegation}
 	default:
 		return nil, time.Time{}, fmt.Errorf("bundle source: nothing here can issue this node a grant")
+	}
+
+	// The bundle is renewed whole, so at half the life of its shortest grant.
+	var shortest time.Duration
+	for _, g := range s.Grants {
+		validity := g.Validity
+		if validity <= 0 {
+			validity = DefaultAuthorityValidity
+		}
+		delegation, err := mint(g.Command, now.Add(validity))
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		bundle.Delegations = append(bundle.Delegations, delegation)
+		if shortest == 0 || validity < shortest {
+			shortest = validity
+		}
 	}
 
 	raw, err := MarshalBundle(bundle)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return raw, now.Add(validity / 2), nil
+	return raw, now.Add(shortest / 2), nil
 }

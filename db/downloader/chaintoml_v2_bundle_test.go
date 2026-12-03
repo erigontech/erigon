@@ -50,8 +50,7 @@ func bundleSourceForTest(t *testing.T, validity time.Duration) *snapshotauth.Bun
 	return &snapshotauth.BundleSource{
 		Identity: &snapshotauth.NodeIdentity{SCID: g.SCID, DID: g.DID, Log: []map[string]any{g.Doc}},
 		Signer:   scid.LocalSigner(authority),
-		Command:  snapshotauth.CommandAdvertise,
-		Validity: validity,
+		Grants:   []snapshotauth.GrantSpec{{Command: snapshotauth.CommandAdvertise, Validity: validity}},
 	}
 }
 

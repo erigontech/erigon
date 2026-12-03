@@ -38,7 +38,7 @@ func selfIdentity(t *testing.T) (*NodeIdentity, scid.Signer) {
 // else to trust.
 func TestBundleSource_MintsASelfBundle(t *testing.T) {
 	id, signer := selfIdentity(t)
-	src := &BundleSource{Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}
+	src := &BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}
 
 	raw, err := src.Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestBundleSource_MintsASelfBundle(t *testing.T) {
 // verifier that has never heard of this identity can still decide.
 func TestBundleSource_CarriesItsOwnLog(t *testing.T) {
 	id, signer := selfIdentity(t)
-	src := &BundleSource{Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}
+	src := &BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}
 
 	raw, err := src.Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
@@ -76,7 +76,7 @@ func TestBundleSource_CarriesItsOwnLog(t *testing.T) {
 // new generation that says nothing new.
 func TestBundleSource_IsStableWhileTheGrantIsLive(t *testing.T) {
 	id, signer := selfIdentity(t)
-	src := &BundleSource{Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}
+	src := &BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}
 
 	first, err := src.Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
@@ -89,7 +89,7 @@ func TestBundleSource_IsStableWhileTheGrantIsLive(t *testing.T) {
 // before the one it holds runs out.
 func TestBundleSource_RenewsBeforeItExpires(t *testing.T) {
 	id, signer := selfIdentity(t)
-	src := &BundleSource{Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}
+	src := &BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}
 
 	first, err := src.Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
@@ -111,14 +111,14 @@ func TestBundleSource_RenewsBeforeItExpires(t *testing.T) {
 // authority someone else granted it.
 func TestBundleSource_PrefersTheConfiguredBundle(t *testing.T) {
 	id, signer := selfIdentity(t)
-	issued, err := (&BundleSource{Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}).
+	issued, err := (&BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}).
 		Bundle(t.Context(), mintedAt)
 	require.NoError(t, err)
 
 	path := filepath.Join(t.TempDir(), "snapshot.ucan")
 	require.NoError(t, os.WriteFile(path, issued, 0o600))
 
-	src := &BundleSource{Path: path, Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}
+	src := &BundleSource{Path: path, Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}
 	got, err := src.Bundle(t.Context(), mintedAt.Add(50*time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, issued, got, "a granted bundle is never re-minted locally")
@@ -131,7 +131,46 @@ func TestBundleSource_RefusesAConfiguredFileThatIsNotABundle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "snapshot.ucan")
 	require.NoError(t, os.WriteFile(path, []byte("not a bundle"), 0o600))
 
-	src := &BundleSource{Path: path, Identity: id, Signer: signer, Command: CommandAdvertise, Validity: time.Hour}
+	src := &BundleSource{Path: path, Identity: id, Signer: signer, Grants: []GrantSpec{{Command: CommandAdvertise, Validity: time.Hour}}}
 	_, err := src.Bundle(t.Context(), mintedAt)
 	require.Error(t, err)
+}
+
+// Grants are siblings in one bundle: a consumer's chain walk keeps whichever
+// covers the command it asks about.
+func TestBundleSource_CarriesEveryGrant(t *testing.T) {
+	id, signer := selfIdentity(t)
+	src := &BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{
+		{Command: CommandAdvertise, Validity: time.Hour},
+		{Command: "/activate/map", Validity: 10 * time.Minute},
+	}}
+
+	raw, err := src.Bundle(t.Context(), mintedAt)
+	require.NoError(t, err)
+	b, err := ParseBundle(raw)
+	require.NoError(t, err)
+	resolve, err := b.Resolver(nil)
+	require.NoError(t, err)
+	for _, command := range []string{CommandAdvertise, "/activate/map"} {
+		_, err := AcceptBundle(b.Delegations, []string{id.DID}, id.DID, command, mintedAt, resolve, nil)
+		require.NoError(t, err, command)
+	}
+}
+
+// The bundle is renewed whole, so the shortest grant sets the pace.
+func TestBundleSource_RenewsAtHalfTheShortestGrant(t *testing.T) {
+	id, signer := selfIdentity(t)
+	src := &BundleSource{Identity: id, Signer: signer, Grants: []GrantSpec{
+		{Command: CommandAdvertise, Validity: time.Hour},
+		{Command: "/activate/map", Validity: 10 * time.Minute},
+	}}
+
+	first, err := src.Bundle(t.Context(), mintedAt)
+	require.NoError(t, err)
+	same, err := src.Bundle(t.Context(), mintedAt.Add(4*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, first, same)
+	renewed, err := src.Bundle(t.Context(), mintedAt.Add(6*time.Minute))
+	require.NoError(t, err)
+	require.NotEqual(t, first, renewed)
 }

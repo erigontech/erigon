@@ -31,8 +31,7 @@ var (
 	grantAuthoritySeedFile string
 	grantAuthorityLogFile  string
 	grantAuthorityAudience string
-	grantAuthorityCommand  string
-	grantAuthorityValidity time.Duration
+	grantAuthorityGrants   []string
 	grantAuthorityOutFile  string
 )
 
@@ -40,8 +39,8 @@ func init() {
 	grantSnapshotAuthorityCmd.Flags().StringVar(&grantAuthoritySeedFile, "root-seed", "", "path to the root's authority seed, as written by mint_snapshot_root")
 	grantSnapshotAuthorityCmd.Flags().StringVar(&grantAuthorityLogFile, "root-log", "", "path to the root identity's log")
 	grantSnapshotAuthorityCmd.Flags().StringVar(&grantAuthorityAudience, "audience", "", "the did:scid of the node being granted authority (it logs this at startup)")
-	grantSnapshotAuthorityCmd.Flags().StringVar(&grantAuthorityCommand, "command", snapshotauth.CommandSnapshot, "the authority conferred; narrower commands are covered by wider ones")
-	grantSnapshotAuthorityCmd.Flags().DurationVar(&grantAuthorityValidity, "validity", snapshotauth.DefaultAuthorityValidity, "how long the grant remains valid")
+	grantSnapshotAuthorityCmd.Flags().StringArrayVar(&grantAuthorityGrants, "grant", []string{snapshotauth.CommandSnapshot},
+		"a command conferred, as command or command=validity; repeat for several grants in one bundle")
 	grantSnapshotAuthorityCmd.Flags().StringVar(&grantAuthorityOutFile, "out", "", "write the bundle here, for the node's --snapshot.delegation")
 	must(grantSnapshotAuthorityCmd.MarkFlagRequired("root-seed"))
 	must(grantSnapshotAuthorityCmd.MarkFlagRequired("root-log"))
@@ -101,8 +100,12 @@ stops a peer serving a truncated copy of it.`,
 			os.Exit(1)
 		}
 
-		bundle, err := snapshotauth.IssueBundle(cmd.Context(), rootLog, signer,
-			grantAuthorityAudience, grantAuthorityCommand, now.Add(grantAuthorityValidity))
+		grants, err := snapshotauth.ParseGrantSpecs(grantAuthorityGrants)
+		if err != nil {
+			logger.Error("parse grants", "err", err)
+			os.Exit(1)
+		}
+		bundle, err := snapshotauth.IssueBundle(cmd.Context(), rootLog, signer, grantAuthorityAudience, grants, now)
 		if err != nil {
 			logger.Error("issue bundle", "audience", grantAuthorityAudience, "err", err)
 			os.Exit(1)
@@ -118,7 +121,7 @@ stops a peer serving a truncated copy of it.`,
 			os.Exit(1)
 		}
 		logger.Info("[grant_snapshot_authority] wrote bundle", "path", grantAuthorityOutFile,
-			"audience", grantAuthorityAudience, "command", grantAuthorityCommand)
+			"audience", grantAuthorityAudience, "grants", grantAuthorityGrants)
 		logger.Info("[grant_snapshot_authority] consumers pin", "trust_roots", anchor)
 	},
 }
