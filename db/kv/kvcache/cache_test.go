@@ -527,9 +527,12 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 
 	code := []byte{0x01, 0x02, 0x03, 0x04}
 	addr := common.Address{0xAA}
+	old := c.advanceRoot(1, false)
+	oldCode := []byte{0x00}
+	c.addCode(addr[:], oldCode, old, 1)
 
 	batch := &remoteproto.StateChangeBatch{
-		StateVersionId: 1,
+		StateVersionId: 2,
 		ChangeBatch: []*remoteproto.StateChange{
 			{
 				Direction: remoteproto.Direction_FORWARD,
@@ -550,24 +553,20 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 	defer c.lock.Unlock()
 
 	require.NotNil(c.latestStateView)
-	require.Equal(uint64(1), c.latestStateVersionID)
-
-	var elems []*Element
-	c.latestStateView.codeCache.Walk(func(items []*Element) bool {
-		if len(items) > 0 {
-			elems = append(elems, items...)
-		}
-		return true
-	})
-
-	require.Len(elems, 1)
+	require.Equal(uint64(2), c.latestStateVersionID)
+	_, found := c.latestStateView.codeCache.Get(&Element{K: addr[:]})
+	require.False(found, "a code change must evict the previous address lookup")
+	entry, found := old.codeCache.Get(&Element{K: addr[:]})
+	require.True(found)
+	require.Equal(oldCode, entry.V)
 
 	h := keccak.NewFastKeccak()
 	_, _ = h.Write(code)
-	expectedKey := h.Sum(nil)
-
-	require.Equal(expectedKey, elems[0].K)
-	require.Equal(code, elems[0].V)
+	entry, found = c.latestStateView.codeCache.Get(&Element{K: h.Sum(nil)})
+	require.True(found)
+	require.Equal(code, entry.V)
+	require.Equal(1, c.latestStateView.codeCache.Len())
+	require.Equal(1, c.codeEvict.Len())
 }
 
 func TestCode(t *testing.T) {

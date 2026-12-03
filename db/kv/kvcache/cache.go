@@ -271,40 +271,35 @@ func (c *Coherent) OnNewBlock(stateChanges *remoteproto.StateChangeBatch) {
 	r := c.advanceRoot(id, stateChanges.StateChangesIncomplete)
 
 	for _, sc := range stateChanges.ChangeBatch {
-		for i := range sc.Changes {
-			switch sc.Changes[i].Action {
+		for _, change := range sc.Changes {
+			switch change.Action {
 			case remoteproto.Action_UPSERT:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				v := sc.Changes[i].Data
-				c.add(addr[:], v, r, id)
-			case remoteproto.Action_UPSERT_CODE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				v := sc.Changes[i].Data
-				c.add(addr[:], v, r, id)
-				k := crypto.Keccak256Hash(sc.Changes[i].Code)
-				c.addCode(k[:], sc.Changes[i].Code, r, id)
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				c.add(addr[:], change.Data, r, id)
+			case remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE:
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				if change.Action == remoteproto.Action_UPSERT_CODE {
+					c.add(addr[:], change.Data, r, id)
+				}
+				c.evictCodeAtAddress(addr[:], r)
+				hash := crypto.Keccak256Hash(change.Code)
+				c.addCode(hash[:], change.Code, r, id)
 			case remoteproto.Action_REMOVE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
 				// WithStorage controls how the cache handles individual slot notifications.
 				// Reads can cache slots even when it is off, so evict every slot for this address.
 				c.evictStorage(addr[:], r)
-				// GetCode stores database reads under the account address.
-				if e, ok := r.codeCache.Delete(&Element{K: addr[:]}); ok {
-					c.codeEvict.Remove(e)
-				}
+				c.evictCodeAtAddress(addr[:], r)
 				c.add(addr[:], nil, r, id)
 			case remoteproto.Action_STORAGE:
 				// skip, will check later
-			case remoteproto.Action_CODE:
-				k := crypto.Keccak256Hash(sc.Changes[i].Code)
-				c.addCode(k[:], sc.Changes[i].Code, r, id)
 			default:
 				panic("not implemented yet")
 			}
-			if c.cfg.WithStorage && len(sc.Changes[i].StorageChanges) > 0 {
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				for _, change := range sc.Changes[i].StorageChanges {
-					loc := gointerfaces.ConvertH256ToHash(change.Location)
+			if c.cfg.WithStorage && len(change.StorageChanges) > 0 {
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				for _, slot := range change.StorageChanges {
+					loc := gointerfaces.ConvertH256ToHash(slot.Location)
 					// evict, don't cache: a later selfdestruct in the same block can undo this write
 					c.evictKey(append(addr[:], loc[:]...), r)
 				}
@@ -429,6 +424,14 @@ func (c *Coherent) GetCode(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err
 func (c *Coherent) evictKey(k []byte, r *CoherentRoot) {
 	if e, ok := r.cache.Delete(&Element{K: k}); ok {
 		c.stateEvict.Remove(e)
+	}
+}
+
+// Notifications cache bytecode by hash. Reads cache it by address, where a
+// previous lookup can hold old bytecode or a cached absence.
+func (c *Coherent) evictCodeAtAddress(address []byte, r *CoherentRoot) {
+	if e, ok := r.codeCache.Delete(&Element{K: address}); ok {
+		c.codeEvict.Remove(e)
 	}
 }
 

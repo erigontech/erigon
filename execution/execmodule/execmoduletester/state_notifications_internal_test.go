@@ -230,19 +230,19 @@ func TestForkchoiceInvalidatesDeletedStorageAndCode(t *testing.T) {
 			m, sign, gasPrice := newAccountDeletionTester(t)
 			address := types.CreateAddress(m.Address, 0)
 			refund := sign(types.NewTransaction(2, address, uint256.NewInt(1), 21_000, gasPrice, nil))
-			blocks, err := m.GenerateChain(3, func(i int, b *blockgen.BlockGen) {
+			blocks, err := m.GenerateChain(4, func(i int, b *blockgen.BlockGen) {
 				switch i {
 				case 0:
 					// Account removal must also evict slots the deleting transaction leaves untouched.
 					runtimeCode := program.New().Sstore(0, 3).Op(vm.CALLER, vm.SELFDESTRUCT).Bytes()
 					constructor := program.New().Sstore(0, 1).Sstore(1, 2).ReturnData(runtimeCode).Bytes()
 					b.AddTx(sign(types.NewContractCreation(0, uint256.NewInt(0), 300_000, gasPrice, constructor)))
-				case 1:
+				case 2:
 					b.AddTx(sign(types.NewTransaction(1, address, uint256.NewInt(0), 100_000, gasPrice, nil)))
 					if sameBlockRefund {
 						b.AddTx(refund)
 					}
-				case 2:
+				case 3:
 					if !sameBlockRefund {
 						b.AddTx(refund)
 					}
@@ -301,7 +301,7 @@ func TestForkchoiceInvalidatesDeletedStorageAndCode(t *testing.T) {
 
 			waitForHead := subscribeStateChangeHeads(t, m)
 			var previousVersion uint64
-			selectHead := func(head headState) {
+			selectHead := func(head headState) *remoteproto.StateChangeBatch {
 				t.Helper()
 				result, err := m.UpdateForkChoice(t.Context(), head.block.Header())
 				require.NoError(t, err)
@@ -314,18 +314,25 @@ func TestForkchoiceInvalidatesDeletedStorageAndCode(t *testing.T) {
 				previousVersion = batch.StateVersionId
 				cache.OnNewBlock(batch)
 				assertCachedState(head)
+				return batch
 			}
 
 			deployment := headState{block: blocks.Blocks[0], accountExists: true, contractExists: true}
-			deletion := headState{block: blocks.Blocks[1], accountExists: sameBlockRefund}
+			beforeDeletion := headState{block: blocks.Blocks[1], accountExists: true, contractExists: true}
+			deletion := headState{block: blocks.Blocks[2], accountExists: sameBlockRefund}
 			tip := headState{block: blocks.TopBlock, accountExists: true}
-			for _, head := range []headState{deployment, deletion, tip} {
+			for _, head := range []headState{deployment, beforeDeletion, deletion, tip} {
 				status, err := m.InsertBlocks(t.Context(), []*types.Block{head.block})
 				require.NoError(t, err)
 				require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-				selectHead(head)
+				batch := selectHead(head)
+				if sameBlockRefund && head.block == deletion.block {
+					changes := requireAccountChanges(t, batch, address, remoteproto.Action_REMOVE, remoteproto.Action_UPSERT)
+					require.Empty(t, changes[1].StorageChanges, "the refunded account must not inherit writes made before deletion")
+				}
 			}
-			selectHead(deployment)
+			// Returning to the intervening block restores the code without replaying deployment.
+			selectHead(beforeDeletion)
 			selectHead(tip)
 		})
 	}
