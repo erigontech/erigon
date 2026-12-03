@@ -315,7 +315,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		// [IGNORE] the epoch of aggregate.data.slot is either the current or previous epoch
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, a.beaconCfg.SlotsPerEpoch, a.forkchoiceStore.StallObserved(currentSlot))
+		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, a.forkchoiceStore.StallObserved(currentSlot))
 		if epoch < prevEpoch || epoch > currEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
 		}

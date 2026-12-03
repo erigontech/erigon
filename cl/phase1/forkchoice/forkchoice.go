@@ -77,9 +77,8 @@ const (
 	maxPendingELPayloads               = 1024
 )
 
-func StallHorizonEpoch(headSlot uint64, beaconCfg *clparams.BeaconChainConfig) uint64 {
-	slotsPerEpoch := beaconCfg.SlotsPerEpoch
-	return (headSlot + maxTargetCheckpointBlockAge*slotsPerEpoch) / slotsPerEpoch
+func StallHorizonEpoch(blockEpoch uint64) uint64 {
+	return blockEpoch + maxTargetCheckpointBlockAge
 }
 
 type randaoDelta struct {

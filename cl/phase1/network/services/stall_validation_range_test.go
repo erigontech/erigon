@@ -62,7 +62,7 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 	_, head, _ := tests.GetElectraRandom()
 	headEpoch := state.Epoch(head)
 	slotsPerEpoch := head.BeaconConfig().SlotsPerEpoch
-	horizon := forkchoice.StallHorizonEpoch(head.Slot(), head.BeaconConfig())
+	horizon := forkchoice.StallHorizonEpoch(headEpoch)
 	tests := []struct {
 		name        string
 		highestSeen uint64
@@ -93,7 +93,7 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, current := validationEpochRange(head, test.highestSeen, test.currentSlot, slotsPerEpoch, test.stall)
+			_, current := validationEpochRange(head, test.highestSeen, test.currentSlot, test.stall)
 			require.Equal(t, test.wantCurrent, current)
 		})
 	}
@@ -278,7 +278,7 @@ func TestStallHorizonColdCommittee(t *testing.T) {
 			require.NoError(t, err)
 			slot := target.Epoch*width + width - 1
 			store.MarkStallObserved(slot, store.HighestSeen())
-			_, upper := validationEpochRange(head, store.HighestSeen(), slot, width, store.StallObserved(slot))
+			_, upper := validationEpochRange(head, store.HighestSeen(), slot, store.StallObserved(slot))
 			require.Equal(t, target.Epoch, upper)
 			_, _, err = store.TargetBeaconCommittee(target, slot, 0, nil)
 			require.NoError(t, err)
@@ -359,7 +359,7 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	})
 	f := newStallValidationFixture(t, clparams.ElectraVersion)
 	width := f.config.SlotsPerEpoch
-	horizon := forkchoice.StallHorizonEpoch(f.anchor.Slot(), &f.config)
+	horizon := forkchoice.StallHorizonEpoch(state.Epoch(f.anchor))
 	target := solid.Checkpoint{Epoch: horizon + 1, Root: f.anchorRoot}
 	slot := target.Epoch * width
 	f.store.MarkStallObserved(slot, f.store.HighestSeen())
