@@ -285,9 +285,9 @@ func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
 		}
 		return errors.New(msg)
 	}
-	msg := fmt.Sprintf("chaindata %s holds %s: remove %s to run with the %s trie", path, mismatch, path, selected)
+	msg := fmt.Sprintf("chaindata %s holds %s: to run with the %s trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf %s`)", path, mismatch, selected, path)
 	if !filesFound && !ownFound {
-		msg += ", or " + selectHeld
+		msg += "; or " + selectHeld
 	}
 	return errors.New(msg)
 }
