@@ -108,7 +108,7 @@ type flatCallTracer struct {
 	ctx               *tracers.Context   // Holds tracer context data
 	interrupt         atomic.Bool        // Atomic flag to signal execution interruption
 	activePrecompiles []accounts.Address // Updated on tx start based on given rules
-	inOmittedCall     bool               // Inside a precompile call the trace omits; precompiles open no frames
+	omittedDepth      int                // Depth of the call the trace omits with all calls under it; 0 if none
 }
 
 type flatCallTracerConfig struct {
@@ -158,11 +158,14 @@ func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 	if t.interrupt.Load() {
 		return
 	}
+	if t.omittedDepth > 0 {
+		return
+	}
 	// Parity traces don't include CALL/STATICCALLs to precompiles. By default they are not recorded, so their data
-	// is neither kept nor counted.
+	// is neither kept nor counted. Under a state override the address can run code; its calls are omitted with it.
 	if depth > 0 && !t.config.IncludePrecompiles && !(t.tracer.frameTx != nil && depth == 1) &&
 		(vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL) && t.isPrecompiled(to) {
-		t.inOmittedCall = true
+		t.omittedDepth = depth
 		return
 	}
 	t.tracer.OnEnterV2(depth, typ, from, to, precompile, input, gas, value, code)
@@ -182,8 +185,10 @@ func (t *flatCallTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 	if t.interrupt.Load() {
 		return
 	}
-	if t.inOmittedCall {
-		t.inOmittedCall = false
+	if t.omittedDepth > 0 {
+		if depth == t.omittedDepth {
+			t.omittedDepth = 0
+		}
 		return
 	}
 	t.tracer.OnExitV2(depth, output, gasUsed, err, reverted)
