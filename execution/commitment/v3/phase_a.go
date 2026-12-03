@@ -59,7 +59,25 @@ type accountEntry struct {
 type partitioner struct {
 	storage  []storageTask
 	accounts []accountEntry
-	entries  []storageEntry // backs every task's entries; keys arrive grouped by account
+	entries  []storageEntry // backs the entries of the tasks that add creates; keys arrive grouped by account
+}
+
+// partitionSorted splits items, sorted by hashed key, into storage tasks and account entries.
+func partitionSorted(items []feedEntry) ([]storageTask, []accountEntry, error) {
+	slots := 0
+	for i := range items {
+		if len(items[i].hashedKey) > 64 {
+			slots++
+		}
+	}
+	p := &partitioner{entries: make([]storageEntry, 0, slots)}
+	for i := range items {
+		if err := p.add(items[i].hashedKey, items[i].update); err != nil {
+			return nil, nil, err
+		}
+	}
+	storage, accounts := p.done()
+	return storage, accounts, nil
 }
 
 func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {

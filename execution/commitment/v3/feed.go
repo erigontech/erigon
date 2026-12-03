@@ -79,27 +79,18 @@ func bucketBy[T any](items []T, bucket func(*T) int) [257]int {
 
 func partitionFeed(items []feedEntry, workers int) ([]storageTask, []accountEntry, int, error) {
 	bounds := bucketBy(items, func(e *feedEntry) int { return int(e.hashedKey[0])<<4 | int(e.hashedKey[1]) })
-	var parts [256]*partitioner
+	var storage [256][]storageTask
+	var accounts [256][]accountEntry
 	var errs [256]error
 	parallelFor(256, workers, 1, func(b int) {
 		bucket := items[bounds[b]:bounds[b+1]]
 		slices.SortFunc(bucket, compareFeed)
-		p := &partitioner{entries: make([]storageEntry, 0, len(bucket))}
-		for i := range bucket {
-			if err := p.add(bucket[i].hashedKey, bucket[i].update); err != nil {
-				errs[b] = err
-				return
-			}
-		}
-		parts[b] = p
+		storage[b], accounts[b], errs[b] = partitionSorted(bucket)
 	})
-	var storage [256][]storageTask
-	var accounts [256][]accountEntry
-	for b := range parts {
-		if errs[b] != nil {
-			return nil, nil, 0, errs[b]
+	for _, err := range errs {
+		if err != nil {
+			return nil, nil, 0, err
 		}
-		storage[b], accounts[b] = parts[b].done()
 	}
 	return slices.Concat(storage[:]...), slices.Concat(accounts[:]...), len(items), nil
 }
@@ -129,14 +120,8 @@ func partitionUpdates(ctx context.Context, updates *commitment.Updates, workers 
 		}
 	}
 
-	p := &partitioner{entries: make([]storageEntry, 0, len(items))}
-	for i := range items {
-		if err := p.add(items[i].hashedKey, items[i].update); err != nil {
-			return nil, nil, 0, err
-		}
-	}
-	storage, accounts := p.done()
-	return storage, accounts, len(items), nil
+	storage, accounts, err := partitionSorted(items)
+	return storage, accounts, len(items), err
 }
 
 func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTask, []accountEntry) {
