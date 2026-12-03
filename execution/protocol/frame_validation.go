@@ -260,9 +260,10 @@ func (v *frameValidationTracer) fail(err error) {
 }
 
 // checkTarget records the accounts whose code affects prefix validation.
-// At the top level, the sender's own code is exempt from the static scan. If the
-// sender delegates, its target is also a dependency and any regular bytecode
-// there is scanned. Delegation is followed once.
+// At the top level, contract bytecode stored at the sender's own address is
+// exempt from the static scan. If the sender delegates under EIP-7702, the pool
+// follows the delegation once, records the target as a dependency, and scans
+// any contract bytecode stored there.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return

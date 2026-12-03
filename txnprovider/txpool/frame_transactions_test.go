@@ -3150,8 +3150,8 @@ func keyedFramePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) 
 	return ctx, pool, sender
 }
 
-// A sender that adopts regular code loses its signed transaction and keeps its frame transaction.
-func TestFramePoolSenderAdoptsRegularCode(t *testing.T) {
+// After adoption, the pool evicts the sender's ECDSA transaction and keeps its frame transaction.
+func TestFramePoolSenderAdoptsCode(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
 	ordinary := newTestTxnSlot(1, 0, 1, 2, 21_000)

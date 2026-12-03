@@ -1482,11 +1482,11 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 		return txpoolcfg.InsufficientFunds, nil
 	}
 	if !senderCodeHash.IsEmpty() {
-		regular, err := p.senderHasRegularCode(stateCache, txn.SenderID, senderCodeHash)
+		blocksECDSATxns, err := p.senderCodeBlocksECDSATxns(stateCache, txn.SenderID, senderCodeHash)
 		if err != nil {
 			return txpoolcfg.ErrGetSenderInfo, err
 		}
-		if regular {
+		if blocksECDSATxns {
 			return txpoolcfg.InvalidSender, nil
 		}
 		if existing := p.all.get(txn.SenderID, txn.Nonce); existing == nil {
@@ -2774,7 +2774,10 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 	return limits.Total()
 }
 
-func (p *TxPool) senderHasRegularCode(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
+// When EIP-8298 is active, the pool enforces EIP-3607 for ECDSA senders. Their
+// code must be empty or a valid EIP-7702 delegation marker. For a nonempty code
+// hash, the pool reads the sender's bytecode to check for the marker.
+func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
 	if hash.IsEmpty() || !p.isBogota() {
 		return false, nil
 	}
@@ -2795,11 +2798,11 @@ func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) err
 	if err != nil {
 		return err
 	}
-	regular, err := p.senderHasRegularCode(cacheView, senderID, codeHash)
+	blocksECDSATxns, err := p.senderCodeBlocksECDSATxns(cacheView, senderID, codeHash)
 	if err != nil {
 		return err
 	}
-	p.onSenderStateChange(senderID, nonce, balance, codeHash, regular, p.blockGasLimit.Load())
+	p.onSenderStateChange(senderID, nonce, balance, codeHash, blocksECDSATxns, p.blockGasLimit.Load())
 	return nil
 }
 
@@ -2807,7 +2810,7 @@ func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) err
 // Transactions using account nonces depend on earlier nonces and cumulative sender costs.
 // Keyed frames bypass that chain: simulation checks their nonces, and payer
 // reservations cover their fees.
-func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, regularCode bool, blockGasLimit uint64) {
+func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, blocksECDSATxns bool, blockGasLimit uint64) {
 	sender := p.senders.senderID2Addr[senderID]
 	delete(p.frameAccountsToRefresh, sender)
 	// A legacy frame awaiting restoration or revalidation cannot advance the account
@@ -2834,8 +2837,8 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		deleteAndContinueReasonLog := ""
 		discardReason := txpoolcfg.NotSet
 		switch {
-		case regularCode && mt.TxnSlot.TxType() != FrameTxnType:
-			deleteAndContinueReasonLog = "ECDSA sender has regular code"
+		case blocksECDSATxns && mt.TxnSlot.TxType() != FrameTxnType:
+			deleteAndContinueReasonLog = "ECDSA transactions require empty sender code or an EIP-7702 delegation"
 			discardReason = txpoolcfg.InvalidSender
 		case !nonceChainBlocked && senderHasCode && senderTxnKept:
 			deleteAndContinueReasonLog = "delegated sender transaction limit"
