@@ -120,11 +120,11 @@ func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 		name                                       string
 		readFirst, reverted, writesOther, destroys bool
 	}{
-		{"the create stays", false, false, false, false},
-		{"the create frame is reverted", false, true, false, false},
-		{"the slot is read before the create", true, false, false, false},
-		{"the creating tx also writes another slot", false, false, true, false},
-		{"the creating tx destroys the contract", false, false, false, true},
+		{name: "the create stays"},
+		{name: "the create frame is reverted", reverted: true},
+		{name: "the slot is read before the create", readFirst: true},
+		{name: "the creating tx also writes another slot", writesOther: true},
+		{name: "the creating tx destroys the contract", destroys: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -236,11 +236,15 @@ func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
 			reflush(vm, destroyed, destroyedAgain, Version{TxIndex: 1, Incarnation: 1})
 
 			create := newTx(3, 0)
-			nonce, err := create.GetNonce(x)
+			exists, err = create.Exist(x)
 			require.NoError(t, err)
-			codeHash, err := create.GetCodeHash(x)
-			require.NoError(t, err)
-			require.True(t, nonce == 0 && codeHash.IsEmpty(), "no create collision in tx 3's view")
+			if exists {
+				codeHash, err := create.GetCodeHash(x)
+				require.NoError(t, err)
+				nonce, err := create.GetNonce(x)
+				require.NoError(t, err)
+				require.True(t, nonce == 0 && codeHash.IsEmpty(), "no create collision in tx 3's view")
+			}
 			require.NoError(t, create.CreateAccount(x, true))
 			require.NoError(t, create.SetNonce(x, 1, tracing.NonceChangeNewContract))
 			require.NoError(t, create.SetState(x, slot, *uint256.NewInt(5)))
