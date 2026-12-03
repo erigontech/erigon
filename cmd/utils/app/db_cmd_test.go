@@ -46,7 +46,7 @@ func TestDBCompactPageSize(t *testing.T) {
 	require.NoError(t, os.WriteFile(cfgFile, []byte("\"db.pagesize\" = \"8kb\"\n"), 0o600))
 	compact := func(args ...string) error {
 		app := MakeApp("erigon", func(context.Context, *cli.Command) error { return nil }, erigoncli.DefaultFlags)
-		return app.Run(t.Context(), append([]string{"erigon", "--config", cfgFile, "db", "compact", "--datadir", dirs.DataDir}, args...))
+		return app.Run(t.Context(), append([]string{"erigon", "--log.dir.disable", "--config", cfgFile, "db", "compact", "--datadir", dirs.DataDir}, args...))
 	}
 
 	require.NoError(t, compact())
