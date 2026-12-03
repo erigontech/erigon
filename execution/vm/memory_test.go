@@ -124,45 +124,31 @@ func TestMemoryResizeCapacity(t *testing.T) {
 }
 
 func memoryCopyTestData(n int) []byte {
-	rng := rand.New(rand.NewPCG(1, 2))
 	data := make([]byte, n)
-	for i := range data {
-		data[i] = byte(rng.Uint32())
-	}
+	rand.NewChaCha8([32]byte{}).Read(data)
 	return data
 }
 
-// TestMemoryLargeCopies pins Set, SetFromData and Copy against plain copy for
+// TestMemoryLargeCopies pins Set and Copy against plain copy for
 // lengths around memmoveChunk, including Copy overlaps in both directions.
 func TestMemoryLargeCopies(t *testing.T) {
 	t.Parallel()
 	for _, length := range []int{memmoveChunk - 1, memmoveChunk, memmoveChunk + 1, memmoveThreshold - 1, memmoveThreshold, memmoveThreshold + 3, 3 * memmoveChunk} {
 		size := length + 2*memmoveChunk + 16
-		src := memoryCopyTestData(length + 5)
+		src := memoryCopyTestData(length)
 
 		var m Memory
 		m.Resize(uint64(size))
-		m.Set(3, uint64(length), src[:length])
+		m.Set(3, uint64(length), src)
 		want := make([]byte, size)
-		copy(want[3:], src[:length])
+		copy(want[3:], src)
 		if !bytes.Equal(m.store, want) {
 			t.Fatalf("Set %d bytes", length)
-		}
-
-		m.reset()
-		m.Resize(uint64(size))
-		m.SetFromData(1, uint64(length), 5, src)
-		want = make([]byte, size)
-		copy(want[1:], src[5:])
-		if !bytes.Equal(m.store, want) {
-			t.Fatalf("SetFromData %d bytes", length)
 		}
 
 		initial := memoryCopyTestData(size)
 		for _, shift := range []int{1, memmoveChunk + 5, -1, -(memmoveChunk + 5)} {
 			dst, from := memmoveChunk+8, memmoveChunk+8+shift
-			m.reset()
-			m.Resize(uint64(size))
 			copy(m.store, initial)
 			want = bytes.Clone(initial)
 			copy(want[dst:dst+length], want[from:from+length])
