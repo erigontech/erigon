@@ -276,10 +276,11 @@ func (t *callTracer) recordBytes(n int) {
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
-	if len(t.callstack) != 1 {
+	if len(t.callstack) != 1 || t.interrupt.Load() {
 		return
 	}
 	t.callstack[0].processOutput(output, err)
+	t.recordBytes(len(t.callstack[0].Output))
 }
 
 func (t *callTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {

@@ -23,6 +23,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -42,23 +43,61 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 				if driver == "output" {
 					input, output = nil, big
 				}
-				tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
-				require.NoError(t, err)
-				tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
-					types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
-				tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-				for range maxCallTraceBytes/len(big) + 2 {
-					tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
-					tracer.EmitExit(1, output, mdgas.MdGasUsage{}, nil, false)
-				}
-				tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
-				tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
-				res, err := tracer.GetResult()
+				res, err := traceCalls(t, name, "{}", vm.CALL, accounts.ZeroAddress, maxCallTraceBytes/len(big)+2, input, output, nil)
 				require.ErrorIs(t, err, errCallTraceLimit)
 				require.Nil(t, res)
 			})
 		}
 	}
+}
+
+// The root output is kept too, so it counts toward the limit with every tracer config.
+func TestCallTracerCountsRootOutput(t *testing.T) {
+	for _, tc := range []struct{ name, cfg string }{{"callTracer", "{}"}, {"callTracer", `{"onlyTopCall":true}`}, {"flatCallTracer", "{}"}} {
+		t.Run(tc.name+tc.cfg, func(t *testing.T) {
+			_, err := traceCalls(t, tc.name, tc.cfg, vm.CALL, accounts.ZeroAddress, 0, nil, nil, make([]byte, maxCallTraceBytes+1))
+			require.ErrorIs(t, err, errCallTraceLimit)
+		})
+	}
+}
+
+// The flat tracer omits CALLs and STATICCALLs to precompiles by default, so their data is not counted either; with
+// includePrecompiles the data is kept and counted, and other call types to precompiles are always kept.
+func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	data := make([]byte, 1<<20)
+	calls := maxCallTraceBytes/len(data) + 2
+	for _, typ := range []vm.OpCode{vm.CALL, vm.STATICCALL} {
+		res, err := traceCalls(t, "flatCallTracer", "{}", typ, identity, calls, data, data, nil)
+		require.NoError(t, err)
+		var frames []flatCallFrame
+		require.NoError(t, json.Unmarshal(res, &frames))
+		require.Len(t, frames, 1)
+		_, err = traceCalls(t, "flatCallTracer", `{"includePrecompiles":true}`, typ, identity, calls, data, data, nil)
+		require.ErrorIs(t, err, errCallTraceLimit)
+	}
+	res, err := traceCalls(t, "flatCallTracer", "{}", vm.DELEGATECALL, identity, 1, nil, nil, nil)
+	require.NoError(t, err)
+	var frames []flatCallFrame
+	require.NoError(t, json.Unmarshal(res, &frames))
+	require.Len(t, frames, 2)
+}
+
+// traceCalls runs the tracer over a transaction whose root makes n calls of type typ to to, each with input and output,
+// and returns with rootOutput, then returns the result.
+func traceCalls(t *testing.T, name, cfg string, typ vm.OpCode, to accounts.Address, n int, input, output, rootOutput []byte) (json.RawMessage, error) {
+	tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage(cfg))
+	require.NoError(t, err)
+	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
+		types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	for range n {
+		tracer.EmitEnter(1, byte(typ), accounts.ZeroAddress, to, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
+		tracer.EmitExit(1, output, mdgas.MdGasUsage{}, nil, false)
+	}
+	tracer.EmitExit(0, rootOutput, mdgas.MdGasUsage{}, nil, false)
+	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	return tracer.GetResult()
 }
 
 // Once the limit is passed no further frame is kept, so the kept call data stays within one frame of the limit.
@@ -93,7 +132,7 @@ func TestFlatCallTracerSurvivesRootOverLimit(t *testing.T) {
 	require.Nil(t, res)
 }
 
-// Frames still open when the tracer stops keep no output.
+// Frames still open when the tracer stops keep no output, the root included.
 func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
 	ct, err := newCallTracerObject(json.RawMessage("{}"))
 	require.NoError(t, err)
@@ -105,8 +144,9 @@ func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
 	require.NotNil(t, ct.reason.Load())
 	kept := ct.tracedBytes
 	output := make([]byte, 1<<20)
-	for d := depth; d >= 1; d-- {
+	for d := depth; d >= 0; d-- {
 		ct.OnExitV2(d, output, mdgas.MdGasUsage{}, nil, false)
 	}
 	require.Equal(t, kept, ct.tracedBytes)
+	require.Nil(t, ct.callstack[0].Output)
 }

@@ -108,6 +108,7 @@ type flatCallTracer struct {
 	ctx               *tracers.Context   // Holds tracer context data
 	interrupt         atomic.Bool        // Atomic flag to signal execution interruption
 	activePrecompiles []accounts.Address // Updated on tx start based on given rules
+	inOmittedCall     bool               // Inside a precompile call the trace omits; precompiles open no frames
 }
 
 type flatCallTracerConfig struct {
@@ -157,6 +158,13 @@ func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 	if t.interrupt.Load() {
 		return
 	}
+	// Parity traces don't include CALL/STATICCALLs to precompiles. By default they are not recorded, so their data
+	// is neither kept nor counted.
+	if depth > 0 && !t.config.IncludePrecompiles && !(t.tracer.frameTx != nil && depth == 1) &&
+		(vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL) && t.isPrecompiled(to) {
+		t.inOmittedCall = true
+		return
+	}
 	t.tracer.OnEnterV2(depth, typ, from, to, precompile, input, gas, value, code)
 
 	if depth == 0 {
@@ -174,31 +182,11 @@ func (t *flatCallTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 	if t.interrupt.Load() {
 		return
 	}
+	if t.inOmittedCall {
+		t.inOmittedCall = false
+		return
+	}
 	t.tracer.OnExitV2(depth, output, gasUsed, err, reverted)
-
-	if depth == 0 {
-		return
-	}
-	// Parity traces don't include CALL/STATICCALLs to precompiles.
-	// By default we remove them from the callstack.
-	if t.config.IncludePrecompiles || (t.tracer.frameTx != nil && depth == 1) {
-		return
-	}
-	parent := t.tracer.callstack[len(t.tracer.callstack)-1]
-	if len(parent.Calls) == 0 {
-		return
-	}
-	var (
-		// call has been nested in parent
-		call = parent.Calls[len(parent.Calls)-1]
-		typ  = call.Type
-		to   = call.To
-	)
-	if typ == vm.CALL || typ == vm.STATICCALL {
-		if to != nil && t.isPrecompiled(*to) {
-			t.tracer.callstack[len(t.tracer.callstack)-1].Calls = parent.Calls[:len(parent.Calls)-1]
-		}
-	}
 }
 
 func (t *flatCallTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
@@ -243,9 +231,8 @@ func (t *flatCallTracer) Stop(err error) {
 }
 
 // isPrecompiled returns whether the addr is a precompile.
-func (t *flatCallTracer) isPrecompiled(addr common.Address) bool {
-	addr1 := accounts.InternAddress(addr)
-	return slices.Contains(t.activePrecompiles, addr1)
+func (t *flatCallTracer) isPrecompiled(addr accounts.Address) bool {
+	return slices.Contains(t.activePrecompiles, addr)
 }
 
 func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context) (output []flatCallFrame, err error) {
