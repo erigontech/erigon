@@ -81,10 +81,11 @@ func TestForwardBeaconDownloaderEmptyRangeObserver(t *testing.T) {
 		wantCalls   []stallObservation
 	}{
 		{name: "empty success", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 10, wantCalls: []stallObservation{{true, 10}}},
-		{name: "overlap block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, highestSeen: 10, wantCalls: []stallObservation{{true, 10}}},
+		{name: "short overlap reply", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(10)}, highestSeen: 10, wantCalls: []stallObservation{}},
 		{name: "newer block success", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 10, wantCalls: []stallObservation{{false, 10}}},
-		{name: "re-entry below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []stallObservation{{true, 15}}},
+		{name: "short reply below highest seen", response: []*cltypes.SignedBeaconBlock{makeFuluBlock(12)}, highestSeen: 15, wantCalls: []stallObservation{}},
 		{name: "range below highest seen", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 40, wantCalls: []stallObservation{}},
+		{name: "nil reply", highestSeen: 10, wantCalls: []stallObservation{}},
 		{name: "progress past fork choice", response: []*cltypes.SignedBeaconBlock{}, highestSeen: 5, wantCalls: []stallObservation{{true, 5}}},
 		{name: "request error", err: errors.New("request failed"), wantCalls: []stallObservation{}},
 		{name: "no peers", err: errors.Join(errors.New("wrapped"), peers.ErrNoPeers), wantCalls: []stallObservation{}},

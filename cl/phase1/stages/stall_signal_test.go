@@ -214,11 +214,17 @@ func TestChainTipSyncPreservesNextStageStallObservation(t *testing.T) {
 				store := f.cfg.forkChoice
 				store.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
 				head := store.HighestSeen()
-				answer := f.tip
-				if tc.newer {
-					answer, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+1)
+				var peer *stallRangePeer
+				if tc.duringWrite {
+					// The in-flight write is a mark, and only an empty reply for a range past the held tip marks.
+					peer = installChainTipRangePeer(t, f)
+				} else {
+					answer := f.tip
+					if tc.newer {
+						answer, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+1)
+					}
+					peer = installChainTipRangePeer(t, f, answer)
 				}
-				peer := installChainTipRangePeer(t, f, answer)
 				delay := func(ctx context.Context) {
 					<-ctx.Done()
 					time.Sleep(tc.delay)
@@ -331,22 +337,24 @@ func TestChainTipSyncReturnsWhenCancelledRangeFinishes(t *testing.T) {
 	}
 }
 
-func TestChainTipPollMarksOldRangeAndClearsNewerRange(t *testing.T) {
+func TestChainTipPollMarksOnlyEmptyRangesAndClearsNewerRange(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		slotsPast    uint64
 		size         int
 		newerBy      uint64
+		markBefore   bool
 		importDuring bool
 		wantMark     bool
 	}{
-		{"three known blocks at eight slots", 8, 3, 0, false, false},
-		{"three known blocks at nine slots", 9, 3, 0, false, true},
-		{"old prefix", 15, 2, 0, false, true},
-		{"empty range", 10, 0, 0, false, true},
-		{"newer by one", 9, 3, 1, false, false},
-		{"newer within tolerance", 8, 3, 1, false, false},
-		{"newer than the sample despite import", 17, 3, 4, true, false},
+		{"empty range within tolerance", 8, 0, 0, false, false, false},
+		{"empty range past tolerance", 9, 0, 0, false, false, true},
+		{"short reply at nine slots", 9, 3, 0, false, false, false},
+		{"short old prefix", 15, 2, 0, false, false, false},
+		{"short old prefix keeps the mark", 15, 2, 0, true, false, true},
+		{"newer by one", 9, 3, 1, false, false, false},
+		{"newer within tolerance", 8, 3, 1, false, false, false},
+		{"newer than the sample despite import", 17, 3, 4, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -362,6 +370,8 @@ func TestChainTipPollMarksOldRangeAndClearsNewerRange(t *testing.T) {
 				last := head
 				if tc.newerBy != 0 {
 					last, _ = newChildOnEmptyParent(t, f.cfg.beaconCfg, second, head.Block.Slot+tc.newerBy)
+				}
+				if tc.newerBy != 0 || tc.markBefore {
 					store.MarkStallObserved(f.currentSlot, head.Block.Slot)
 					require.True(t, store.StallObserved(f.currentSlot))
 				}

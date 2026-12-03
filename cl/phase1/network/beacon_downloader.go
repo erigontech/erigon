@@ -474,7 +474,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, forwardBeaconProbeTimeout)
 					responses, peerId, err := f.requestBlocksByRange(attemptCtx, reqSlot, reqCount)
 					cancelAttempt()
-					newer := err == nil && responses != nil && sawNewer(responses)
+					if err == nil {
+						sawNewer(responses)
+					}
 					if probeCtx.Err() != nil {
 						return
 					}
@@ -508,8 +510,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					if responses == nil {
 						return
 					}
-					if !newer && (!hadGloasPending || len(responses) == 0) &&
-						rangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead) {
+					// A short reply of known blocks does not show the later slots are empty; only an empty reply does.
+					if len(responses) == 0 && rangeIsStall(lastSlotInRange(reqSlot, reqCount), lookahead) {
 						observe(true)
 					}
 					if len(responses) == 0 {

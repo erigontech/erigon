@@ -187,7 +187,15 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			return
 		}
 		cfg.chainTipResumeSlot.Store(next)
-		cfg.recordStall(blocks == nil || blocks.Data[len(blocks.Data)-1].Block.Slot <= highestSeen, highestSeen)
+		// A short reply of known blocks leaves the later slots unknown, so it neither marks nor clears the
+		// signal; only an empty reply for a range past the held tip shows a stall, and any newer block clears it.
+		if blocks == nil {
+			if from+count-1 > highestSeen {
+				cfg.recordStall(true, highestSeen)
+			}
+		} else if blocks.Data[len(blocks.Data)-1].Block.Slot > highestSeen {
+			cfg.recordStall(false, highestSeen)
+		}
 
 		// Send fetched blocks to the response channel or handle context cancellation
 		select {
