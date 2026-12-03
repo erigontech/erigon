@@ -87,7 +87,7 @@ func partitionFeed(items []feedEntry, workers int) ([]storageTask, []accountEntr
 		slices.SortFunc(bucket, compareFeed)
 		storage[b], accounts[b], errs[b] = partitionSorted(bucket)
 	})
-	for _, err := range errs {
+	for _, err := range &errs {
 		if err != nil {
 			return nil, nil, 0, err
 		}
