@@ -24,8 +24,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/trie"
@@ -33,6 +35,44 @@ import (
 	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/runner"
 )
+
+func BenchmarkComputeLeafRefs(b *testing.B) {
+	for _, plane := range []byte{PlaneAccount, PlaneStorage} {
+		for _, leaves := range []int{1, 4, 16} {
+			path := []byte{1}
+			n := newNode(plane, path...)
+			for nib := range leaves {
+				value := bytes.Repeat([]byte{byte(nib + 1)}, 32)
+				if plane == PlaneAccount {
+					update := commitment.Update{Nonce: uint64(nib + 1), Balance: *uint256.NewInt(uint64(nib + 1)), CodeHash: common.Hash{2}}
+					storageRoot := common.Hash{1}
+					value = EncodeAccountLeaf(&update, storageRoot[:], nil)
+				}
+				n.addLeaf(nib, byte(nib+1)&0x0f, value...)
+			}
+			if leaves == 1 {
+				n.setStoredChild(1, bytes.Repeat([]byte{1}, 32), nil)
+			}
+			data := encodeRecord(n, len(path), nil)
+			if err := Validate(data, len(path)); err != nil {
+				b.Fatal(err)
+			}
+			key := AccountNodeKey(path, nil)
+			if plane == PlaneStorage {
+				key = StorageNodeKey([32]byte{1}, path, nil)
+			}
+			planeName := map[byte]string{PlaneAccount: "account", PlaneStorage: "storage"}[plane]
+			b.Run(fmt.Sprintf("%s/%d", planeName, leaves), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := ComputeLeafRefs(key, data); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
 
 func BenchmarkFoldV3VsHPH(b *testing.B) {
 	ctxb := context.Background()
