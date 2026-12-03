@@ -427,3 +427,14 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 		}, got)
 	}
 }
+
+func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		var v [12]byte
+		binary.BigEndian.PutUint32(v[:], kv.DBSchemaVersion.Major-1)
+		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, v[:])
+	}))
+	err := NewMigrator(dbcfg.ChainDB).VerifyVersion(db, "/data/my node/it's $HOME/chaindata")
+	require.ErrorContains(t, err, `rm -rf '/data/my node/it'\''s $HOME/chaindata'`)
+}

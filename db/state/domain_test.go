@@ -2318,17 +2318,6 @@ func TestDomain_PruneAfterAggregation(t *testing.T) {
 	}
 }
 
-// TestDomain_PruneProgress tests rolling-cursor progress tracking in domain.prune.
-//
-// The original test was skipped because it used the old ExecV3 progress API and
-// relied on unstable timing to interrupt scans. This rewrite uses direct state
-// injection via SavePruneValProgress to make tests deterministic.
-//
-// Tests verified:
-//  1. Mid-rotation cursor position (LastPrunedValue) is respected: prune resumes
-//     from the injected key position rather than scanning from First.
-//  2. Early-exit: when prg.TxTo >= txTo && Done, prune returns Done with no work.
-//  3. Rotation reset: after Done a new call with larger txTo starts from First.
 func TestDomain_PruneDropsWholeSteps(t *testing.T) {
 	t.Parallel()
 

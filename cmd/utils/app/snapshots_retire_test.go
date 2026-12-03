@@ -92,7 +92,7 @@ func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 			commitmentFiles, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment.*"))
 			require.NoError(t, err)
 			require.Empty(t, commitmentFiles, "retire err: %v", retireErr)
-			require.ErrorContains(t, retireErr, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf "+dirs.Chaindata+"`)")
+			require.ErrorContains(t, retireErr, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '"+dirs.Chaindata+"'`)")
 		})
 	}
 }

@@ -182,7 +182,7 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 				temporalDB.Close()
 			}
 			require.ErrorContains(t, err, tc.wantErr)
-			require.ErrorContains(t, err, "`rm -rf "+dirs.Chaindata+"`")
+			require.ErrorContains(t, err, "`rm -rf '"+dirs.Chaindata+"'`")
 		})
 	}
 }
