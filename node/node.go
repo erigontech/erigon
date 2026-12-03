@@ -407,10 +407,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 				return nil, fmt.Errorf("upgrade needs exclusive access, stop rpcdaemon and other users of %s: %w", dbPath, err)
 			}
 			err = migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger)
+			db.Close()
 			if err != nil {
 				return nil, err
 			}
-			db.Close()
 			db, err = openFunc(false)
 			if err != nil {
 				return nil, err

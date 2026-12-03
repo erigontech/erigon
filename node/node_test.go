@@ -34,6 +34,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -506,4 +507,20 @@ func TestOpenDatabaseUpgradesDomainValsExclusively(t *testing.T) {
 		require.Equal(t, []byte{42}, v)
 		return err
 	}))
+}
+
+func TestOpenDatabaseClosesDBAfterFailedUpgrade(t *testing.T) {
+	logger := log.New()
+	cfg := testNodeConfig(t)
+	opts := mdbx.New(dbcfg.ChainDB, logger).Path(cfg.Dirs.Chaindata).PageSize(16 * datasize.KB)
+	db := opts.WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCodeVals, make([]byte, 4200), []byte{42}) // longer than the upgrade can sort
+	}))
+	db.Close()
+	_, err := OpenDatabase(t.Context(), cfg, dbcfg.ChainDB, "", false, logger)
+	require.ErrorContains(t, err, "upgrade table")
+	db, err = opts.Exclusive(true).Open(t.Context())
+	require.NoError(t, err)
+	db.Close()
 }
