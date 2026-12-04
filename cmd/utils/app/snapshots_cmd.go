@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	g "github.com/anacrolix/generics"
@@ -43,6 +44,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
@@ -1658,6 +1660,33 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		return fmt.Errorf("read integrity config: %w", err)
 	}
 
+	type genesisRoots struct {
+		block *common.Hash
+		state *common.Hash
+	}
+	loadGenesisRoots := sync.OnceValues(func() (genesisRoots, error) {
+		if res.BeaconConfig == nil {
+			return genesisRoots{}, fmt.Errorf("beacon snapshot integrity: beacon chain config is missing")
+		}
+		genesisState, err := genesisdb.NewGenesisDB(res.BeaconConfig, dirs.CaplinGenesis).ReadGenesisState()
+		if err == nil {
+			stateRoot, stateRootErr := genesisState.HashSSZ()
+			if stateRootErr != nil {
+				return genesisRoots{}, fmt.Errorf("compute caplin genesis state root: %w", stateRootErr)
+			}
+			stateRootHash := common.Hash(stateRoot)
+			root, rootErr := genesisState.BlockRoot()
+			if rootErr != nil {
+				return genesisRoots{}, fmt.Errorf("compute caplin genesis block root: %w", rootErr)
+			}
+			rootHash := common.Hash(root)
+			return genesisRoots{block: &rootHash, state: &stateRootHash}, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return genesisRoots{}, fmt.Errorf("read caplin genesis state: %w", err)
+		}
+		return genesisRoots{}, nil
+	})
+
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
 		switch chk {
 		case integrity.BlocksTxnID:
@@ -1682,6 +1711,18 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
 			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, blobsFromSlot, failFast, cache, logger)
+		case integrity.CaplinBlocks:
+			roots, err := loadGenesisRoots()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, failFast, logger)
+		case integrity.CaplinState:
+			roots, err := loadGenesisRoots()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:

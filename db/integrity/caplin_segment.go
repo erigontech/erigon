@@ -104,7 +104,17 @@ func caplinSnapshotFiles(dir string, segmentType snaptype.Enum, ext string) ([]s
 	return paths, nil
 }
 
-func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snapshotsync.DirtySegment, failFast bool) (err error) {
+// checkCaplinSnapshotSegment validates the layout of one whole segment and, when onWord is set,
+// decodes every stored word with it. Blob snapshots pass nil and skip the payloads entirely.
+func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snapshotsync.DirtySegment, failFast bool, onWord func(ordinal uint64, word []byte) error) error {
+	_, to := segment.GetRange()
+	return checkCaplinSnapshotSegmentTo(ctx, name, segment, to, failFast, onWord)
+}
+
+// checkCaplinSnapshotSegmentTo validates the layout of the first end-from words of one segment and,
+// when onWord is set, decodes them with it. A caller that only covers a prefix leaves the tail
+// unchecked, so a shorter or corrupt tail beyond end is not an error.
+func checkCaplinSnapshotSegmentTo(ctx context.Context, name string, segment *snapshotsync.DirtySegment, end uint64, failFast bool, onWord func(ordinal uint64, word []byte) error) (err error) {
 	from, to := segment.GetRange()
 	var segmentErr, indexErr error
 	record := func(target *error, next error) error {
@@ -124,12 +134,17 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 			err = errors.Join(segmentErr, indexErr, ctx.Err())
 		}
 	}()
-	if to <= from {
-		return record(&segmentErr, fmt.Errorf("%s snapshot segment %s: invalid range %d-%d", name, segment.FileName(), from, to))
+	if to <= from || end <= from || end > to {
+		return record(&segmentErr, fmt.Errorf("%s snapshot segment %s: invalid range %d-%d up to %d", name, segment.FileName(), from, to, end))
 	}
-	expected := to - from
-	if count := uint64(segment.Count()); count != expected {
+	full := end == to
+	expected := end - from
+	if count := uint64(segment.Count()); full && count != expected {
 		if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: expected %d words, got %d", name, segment.FileName(), expected, count)); err != nil {
+			return err
+		}
+	} else if !full && count < expected {
+		if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: expected at least %d words, got %d", name, segment.FileName(), expected, count)); err != nil {
 			return err
 		}
 	}
@@ -142,9 +157,14 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 		}
 	} else {
 		indexFileName = filepath.Base(index.FilePath())
-		if keyCount := index.KeyCount(); keyCount != expected {
+		if keyCount := index.KeyCount(); full && keyCount != expected {
 			checkOffsets = false
 			if err := record(&indexErr, fmt.Errorf("%s snapshot segment %s: expected %d index keys, got %d in %s", name, segment.FileName(), expected, keyCount, indexFileName)); err != nil {
+				return err
+			}
+		} else if !full && keyCount < expected {
+			checkOffsets = false
+			if err := record(&indexErr, fmt.Errorf("%s snapshot segment %s: expected at least %d index keys, got %d in %s", name, segment.FileName(), expected, keyCount, indexFileName)); err != nil {
 				return err
 			}
 		}
@@ -161,6 +181,8 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 	getter := segment.MakeGetter()
 	getterSize := uint64(getter.DataLen())
 	var wordOffset uint64
+	checkWords := onWord != nil
+	var word []byte
 	for ordinal := range expected {
 		if segmentErr != nil && indexErr != nil {
 			break
@@ -182,16 +204,39 @@ func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snaps
 			}
 			break
 		}
-		nextOffset, _ := getter.Skip()
+		nextOffset, wordLen := getter.Skip()
+		if wordLen < 0 {
+			if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d has an invalid length", name, segment.FileName(), ordinal)); err != nil {
+				return err
+			}
+			break
+		}
 		if nextOffset > getterSize {
 			if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d ends at offset %d beyond data size %d", name, segment.FileName(), ordinal, nextOffset, getterSize)); err != nil {
 				return err
 			}
 			break
 		}
+		if checkWords {
+			getter.Reset(wordOffset)
+			var decodedOffset uint64
+			word, decodedOffset = getter.Next(word[:0])
+			if word == nil || decodedOffset != nextOffset {
+				if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: word %d could not be decoded at offset %d", name, segment.FileName(), ordinal, wordOffset)); err != nil {
+					return err
+				}
+				break
+			}
+			if wordErr := onWord(ordinal, word); wordErr != nil {
+				if err := record(&segmentErr, wordErr); err != nil {
+					return err
+				}
+				checkWords = false
+			}
+		}
 		wordOffset = nextOffset
 	}
-	if segmentErr == nil && wordOffset != getterSize {
+	if segmentErr == nil && full && wordOffset != getterSize {
 		if err := record(&segmentErr, fmt.Errorf("%s snapshot segment %s: final word ends at offset %d, data size is %d", name, segment.FileName(), wordOffset, getterSize)); err != nil {
 			return err
 		}

@@ -176,7 +176,7 @@ func caplinBlobFingerprints(tx kv.Tx, blob *snapshotsync.VisibleSegment, beacon 
 func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.CaplinView, failFast bool) error {
 	blobSegments := view.BlobSidecars()
 	for _, segment := range blobSegments {
-		if err := checkCaplinSnapshotSegment(ctx, "blob", segment.Src(), failFast); err != nil {
+		if err := checkCaplinSnapshotSegment(ctx, "blob", segment.Src(), failFast, nil); err != nil {
 			return err
 		}
 	}
@@ -195,7 +195,7 @@ func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.Capli
 				return fmt.Errorf("beacon snapshot coverage missing %d-%d for blob range %d-%d", next, beaconFrom, from, to)
 			}
 			if !walked[beaconSegment] {
-				if err := checkCaplinSnapshotSegment(ctx, "beacon", beaconSegment.Src(), failFast); err != nil {
+				if err := checkCaplinSnapshotSegment(ctx, "beacon", beaconSegment.Src(), failFast, nil); err != nil {
 					return err
 				}
 				walked[beaconSegment] = true
