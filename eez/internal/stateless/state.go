@@ -258,13 +258,16 @@ func (s *witnessState) pendingRoot() (root common.Hash, err error) {
 	return s.apply(s.prefix)
 }
 
-// apply puts the writes on t and returns its root, leaving w as it is.
-// Deletions come after every insertion: one that collapses a branch needs its
-// remaining child, which an insertion into the same branch may spare.
+// apply puts the writes on t and returns its root, leaving w as it is. A
+// created or deleted account loses the storage t holds for it. Deletions come
+// after every insertion: one that collapses a branch needs its remaining
+// child, which an insertion into the same branch may spare.
 func (w *writes) apply(t *trie.Trie) (common.Hash, error) {
-	for addr := range w.created {
-		addrHash := crypto.Keccak256Hash(addr[:])
-		t.DeleteSubtree(addrHash[:])
+	for _, set := range [2]map[common.Address]struct{}{w.created, w.deleted} {
+		for addr := range set {
+			addrHash := crypto.Keccak256Hash(addr[:])
+			t.DeleteSubtree(addrHash[:])
+		}
 	}
 	for addr, acc := range w.accounts {
 		if acc == nil {

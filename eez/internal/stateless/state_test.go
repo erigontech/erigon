@@ -166,6 +166,29 @@ func TestCreationClearsStorage(t *testing.T) {
 	require.Equal(t, want.Hash(), root)
 }
 
+// TestDeletionClearsStorage: an account deleted and given value again
+// without a creation starts without its storage.
+func TestDeletionClearsStorage(t *testing.T) {
+	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {slot1, slot2}})
+	aliceHash := crypto.Keccak256Hash(alice[:])
+	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1)), nil, tr.Hash())
+	require.NoError(t, err)
+	addr := accounts.InternAddress(alice)
+	require.NoError(t, ws.DeleteAccount(addr, nil))
+	funded := accounts.NewAccount()
+	funded.Balance.SetUint64(1)
+	require.NoError(t, ws.UpdateAccountData(addr, nil, &funded))
+	v, ok, err := ws.ReadAccountStorage(addr, accounts.InternKey(slot1))
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.True(t, v.IsZero())
+	want := trie.New(common.Hash{})
+	want.UpdateAccount(aliceHash[:], &funded)
+	root, err := ws.apply(ws.t)
+	require.NoError(t, err)
+	require.Equal(t, want.Hash(), root)
+}
+
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.
 func nibbles(slot common.Hash) (byte, byte) {
 	h := crypto.Keccak256Hash(slot[:])
@@ -272,9 +295,6 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 		ws, err := newWitnessState(nodes, nil, pre)
 		require.NoError(t, err)
 		var writes []func(*witnessState) error
-		// A deleted account gets a value again only through a creation: apply
-		// clears an account's storage only then.
-		deleted := map[common.Address]bool{}
 		for prefix := range 6 {
 			for range 1 + rnd.IntN(6) {
 				addr := accounts.InternAddress(addrs[rnd.IntN(len(addrs))])
@@ -293,14 +313,10 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 						return s.UpdateAccountData(addr, nil, acc)
 					}
 				case acc == nil:
-					if deleted[addr.Value()] {
-						continue
-					}
 					acc = eoa()
 					acc.Balance.SetUint64(1)
 					write = func(s *witnessState) error { return s.UpdateAccountData(addr, nil, acc) }
 				case r < 1:
-					deleted[addr.Value()] = true
 					write = func(s *witnessState) error { return s.DeleteAccount(addr, acc) }
 				case r < 2:
 					acc.Nonce++
