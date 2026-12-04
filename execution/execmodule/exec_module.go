@@ -956,6 +956,12 @@ func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number
 		return err
 	}
 	return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		// Catch-up can commit a canonical hash before execution reaches the block.
+		// Keep its data while the canonical index still points to it.
+		canonical, err := e.canonicalHash(ctx, tx, number)
+		if err != nil || canonical == hash {
+			return err
+		}
 		return e.purgeBadChainFromStorage(ctx, tx, header.ParentHash, hash, number)
 	})
 }
