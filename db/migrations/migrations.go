@@ -215,7 +215,7 @@ func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 		if err != nil {
 			return err
 		}
-		if len(txLookupKey) == length.Hash { // before schema 7.2: the stage fills the table again
+		if len(txLookupKey) == length.Hash { // before schema 7.3: the stage fills the table again
 			if err := rawdbreset.ResetTxLookup(tx); err != nil {
 				return err
 			}
