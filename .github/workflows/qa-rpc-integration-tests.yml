@@ -14,7 +14,12 @@ on:
       - reopened
       - synchronize
       - ready_for_review
-  workflow_dispatch:     # Run manually
+  workflow_dispatch:
+    inputs:
+      test_compatible_reference:
+        type: boolean
+        description: Test with a disposable copy of the schema 7.0 mainnet reference
+        default: false
 
 concurrency:
   group: >-
@@ -115,6 +120,15 @@ jobs:
           GOEXPERIMENT=jsonv2 go run .github/workflows/scripts/qa_reference_inventory.go \
             /opt/erigon-versions/reference-version* /opt/erigon-versions/version-*
 
+      - name: Stage the compatible mainnet reference
+        if: inputs.test_compatible_reference
+        run: |
+          make db-tools
+          TEST_DIR="$(mktemp -d "$ERIGON_TESTBED_AREA/rpc-reference-test.XXXXXX")"
+          echo "QA_STAGED_DATADIR=$TEST_DIR" >> "$GITHUB_ENV"
+          GOEXPERIMENT=jsonv2 go run .github/workflows/scripts/qa_reference_inventory.go \
+            -stage "$TEST_DIR" -mdbx-copy ./build/bin/mdbx_copy /opt/erigon-versions/reference-version-3.8
+
       - name: Restore rpc-tests cache
         uses: actions/cache@v6
         with:
@@ -130,13 +144,19 @@ jobs:
           TEST_RESULT_DIR="$RPC_PAST_TEST_DIR/mainnet_$(date +%Y%m%d_%H%M%S)_integration_${commit}_http"
           echo "TEST_RESULT_DIR=$TEST_RESULT_DIR" >> $GITHUB_ENV
 
+          rpc_data_dir="$ERIGON_REFERENCE_DATA_DIR"
+          backup_args=(--backup-dir "$ERIGON_TESTBED_AREA/chaindata-prev")
+          if [ -n "$QA_STAGED_DATADIR" ]; then
+            rpc_data_dir="$QA_STAGED_DATADIR"
+            backup_args=(--skip-backup)
+          fi
           set +e # Disable exit on error for test run
           "$RUNNER_WS/erigon/.github/workflows/scripts/run_rpc_tests_local.sh" \
-            --datadir "$ERIGON_REFERENCE_DATA_DIR" \
+            --datadir "$rpc_data_dir" \
             --chain "$CHAIN" \
             --workspace "$RUNNER_WS" \
             --result-dir "$TEST_RESULT_DIR" \
-            --backup-dir "$ERIGON_TESTBED_AREA/chaindata-prev" \
+            "${backup_args[@]}" \
             --commitment-history
           test_exit_status=$? # Capture test runner script exit status
           set -e # Re-enable exit on error after test run
@@ -217,6 +237,15 @@ jobs:
       - name: Action for Success
         if: steps.test_step.outputs.TEST_RESULT == 'success'
         run: echo "::notice::Tests completed successfully"
+
+      - name: Clean up disposable reference copy
+        if: always() && inputs.test_compatible_reference
+        run: |
+          case "$QA_STAGED_DATADIR" in
+            "$ERIGON_TESTBED_AREA/rpc-reference-test-"*|"$ERIGON_TESTBED_AREA/rpc-reference-test."*)
+              rm -rf -- "$QA_STAGED_DATADIR"
+              ;;
+          esac
 
       - name: Clean up job-scoped build temp dir
         if: always()
