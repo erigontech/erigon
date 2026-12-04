@@ -64,6 +64,12 @@ func TestReadGenesisFile(t *testing.T) {
 		_, err := ReadGenesisFile(writeGenesis(t, `{"config":{"chainId":137,"bor":{"period":{"0":2}}},"gasLimit":"0x1c9c380","difficulty":"0x0","alloc":{}}`))
 		require.ErrorContains(t, err, "Polygon is not supported")
 	})
+	t.Run("rollupX config", func(t *testing.T) {
+		_, err := ReadGenesisFile(writeGenesis(t, `{"config":{"chainId":916969,"rollupX":{"blockIntervalSeconds":1}},"gasLimit":"0x1c9c380","difficulty":"0x0","alloc":{}}`))
+		require.ErrorContains(t, err, "eez-rollupX")
+		_, err = ReadGenesisFile(writeGenesis(t, `{"config":{"chainId":916969,"rollupX":null},"gasLimit":"0x1c9c380","difficulty":"0x0","alloc":{}}`))
+		require.NoError(t, err)
+	})
 }
 
 func runOverrideGenesis(args []string) (*ethconfig.Config, error) {

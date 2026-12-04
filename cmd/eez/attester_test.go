@@ -125,7 +125,7 @@ func TestAttesterConfig(t *testing.T) {
 	require.NoError(t, got, "a null rollupX section is none")
 	args[chain] = "../../eez/networks/chiado-699169-genesis.json"
 	run(args)
-	require.ErrorContains(t, got, "eez-rollupX genesis")
+	require.ErrorContains(t, got, "eez-rollupX")
 }
 
 // TestAttesterConfigL2Section starts from a genesis whose config already has

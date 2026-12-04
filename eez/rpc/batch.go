@@ -89,7 +89,10 @@ type Action struct {
 // DecodeBatch decodes a postAndVerifyBatch input and the DA payload its
 // callData carries.
 func DecodeBatch(input []byte) (*Batch, error) {
-	b, err := protocol.DecodePostAndVerifyBatch(input)
+	// Solidity accepts offsets that overlap or alias regions, expanding a
+	// batch past its input; twice the input still decodes a moderate overlap,
+	// such as an omitted final padding, and refuses the larger expansions.
+	b, err := protocol.DecodePostAndVerifyBatchWithin(input, 2*len(input))
 	if err != nil {
 		return nil, err
 	}

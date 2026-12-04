@@ -324,6 +324,8 @@ func TestDecodeCanonicalRefusesAliases(t *testing.T) {
 	plain, err := DecodePostAndVerifyBatch(batch)
 	require.NoError(t, err)
 	require.Len(t, plain.Proofs, n)
+	_, err = DecodePostAndVerifyBatchWithin(batch, 2*len(batch))
+	require.ErrorIs(t, err, errSizeLimit)
 
 	load, err := EncodeLoadExecutionTable(&L2ExecutionTable{StaticEntries: []L2StaticExecutionEntry{{ExpectedEntryIndex: new(big.Int), ReturnData: large}}})
 	require.NoError(t, err)

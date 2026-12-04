@@ -35,7 +35,8 @@ var ErrSelector = errors.New("unexpected selector")
 // sender, so rejecting a non-canonical one would let a third party stall the
 // follower. Aliased offsets can expand the result well beyond len(input);
 // decode only calldata of executed transactions, which the gas spent hashing
-// every entry bounds, or use the DecodeCanonical functions.
+// every entry bounds, or use DecodePostAndVerifyBatchWithin or the
+// DecodeCanonical functions.
 
 // DecodePostAndVerifyBatch decodes postAndVerifyBatch calldata.
 func DecodePostAndVerifyBatch(input []byte) (*ProofSystemBatch, error) {
@@ -51,6 +52,13 @@ func decodeBatch(input []byte, limit int) (*ProofSystemBatch, error) {
 		return nil, fmt.Errorf("postAndVerifyBatch: %w", err)
 	}
 	return &b, nil
+}
+
+// DecodePostAndVerifyBatchWithin is DecodePostAndVerifyBatch for calldata no
+// executed transaction bounds: before decoding, it refuses calldata whose
+// value has a canonical encoding longer than limit.
+func DecodePostAndVerifyBatchWithin(input []byte, limit int) (*ProofSystemBatch, error) {
+	return decodeBatch(input, limit)
 }
 
 // EncodePostAndVerifyBatch returns the canonical postAndVerifyBatch calldata.

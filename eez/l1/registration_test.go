@@ -70,15 +70,27 @@ func TestReadRegistration(t *testing.T) {
 			rs[1].Return = word([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0})
 			return rs
 		}, "threshold return above 64 bits"},
-		"a signer word with high bytes": {func(rs []recording.CallResult) []recording.CallResult {
-			rs[4].Return = append([]byte{1}, make([]byte, 31)...)
-			return rs
-		}, "signer return is not an address"},
 	} {
 		chain, err := recording.NewMemoryChain(1, &recording.Block{Header: l1.Header{Hash: at}, Calls: c.edit(calls(manager))})
 		require.NoError(t, err, name)
 		_, err = l1.ReadRegistration(t.Context(), chain, registry, 2, []common.Address{a, b}, at)
 		require.ErrorContains(t, err, c.want, name)
+	}
+
+	// A keyed proof system that names no signer keeps its key: the others
+	// may reach the threshold.
+	for name, edit := range map[string]func(*recording.CallResult){
+		"a signer word with high bytes": func(r *recording.CallResult) { r.Return = append([]byte{1}, make([]byte, 31)...) },
+		"a reverted signer":             func(r *recording.CallResult) { r.Return, r.Reverted = nil, true },
+		"no signer return":              func(r *recording.CallResult) { r.Return = nil },
+	} {
+		rs := calls(manager)
+		edit(&rs[4])
+		chain, err := recording.NewMemoryChain(1, &recording.Block{Header: l1.Header{Hash: at}, Calls: rs})
+		require.NoError(t, err, name)
+		reg, err := l1.ReadRegistration(t.Context(), chain, registry, 2, []common.Address{a, b}, at)
+		require.NoError(t, err, name)
+		require.Equal(t, map[common.Address]l1.Key{a: {VKey: common.BytesToHash([]byte{0x1a})}}, reg.Keys, name)
 	}
 }
 

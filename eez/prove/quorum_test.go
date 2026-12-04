@@ -153,27 +153,38 @@ func TestQuorumAssembles(t *testing.T) {
 
 // TestQuorumThreshold: a quorum reached without a refusing member; a
 // member the manager does not key, or whose proof system signs for another
-// address, is not asked; a threshold no usable members reach is refused
-// before asking any.
+// address or names none, is not asked; a threshold no usable members reach
+// is refused before asking any.
 func TestQuorumThreshold(t *testing.T) {
 	a, b := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil)
 	bad := newAttester(t, 0xc, 0, status.Error(codes.InvalidArgument, "window refused"))
-	atts, err := (&Quorum{Members: members(a, b, bad), Register: registered(2, a, b, bad), Grace: time.Millisecond}).
-		ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps, bad.ps), time.Now().Add(5*time.Second), 0)
-	require.NoError(t, err)
-	require.Equal(t, []common.Address{a.ps, b.ps}, proofSystemsOf(atts))
-
-	a = newAttester(t, 0xa, 0, nil)
-	unkeyed, rotated := newAttester(t, 0xd, 0, nil), newAttester(t, 0xe, 0, nil)
-	reg := registered(2, a, rotated)
+	unsigned := newAttester(t, 0xf, 0, nil)
+	reg := registered(2, a, b, bad, unsigned)
 	register := func(ctx context.Context) (l1.Registration, error) {
 		r, err := reg(ctx)
-		r.Keys[rotated.ps] = l1.Key{VKey: rotated.vkey, Signer: common.Address{0xff}}
+		r.Keys[unsigned.ps] = l1.Key{VKey: unsigned.vkey}
 		return r, err
 	}
 	var lines bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&lines, log.TerminalFormatNoColor()))
+	atts, err := (&Quorum{Members: members(a, b, bad, unsigned), Register: register, Grace: time.Millisecond, Logger: logger}).
+		ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps, bad.ps, unsigned.ps), time.Now().Add(5*time.Second), 0)
+	require.NoError(t, err)
+	require.Equal(t, []common.Address{a.ps, b.ps}, proofSystemsOf(atts))
+	require.Regexp(t, `WARN.*event=eez.composer.attestation.member_skipped proofSystem=`+unsigned.ps.Hex()+` .*reason="its proof system names no signer`, lines.String())
+	calls, _ := unsigned.p.last()
+	require.Zero(t, calls, "not asked")
+
+	a = newAttester(t, 0xa, 0, nil)
+	unkeyed, rotated := newAttester(t, 0xd, 0, nil), newAttester(t, 0xe, 0, nil)
+	reg = registered(2, a, rotated)
+	register = func(ctx context.Context) (l1.Registration, error) {
+		r, err := reg(ctx)
+		r.Keys[rotated.ps] = l1.Key{VKey: rotated.vkey, Signer: common.Address{0xff}}
+		return r, err
+	}
+	lines.Reset()
 	_, err = (&Quorum{Members: members(a, unkeyed, rotated), Register: register, Logger: logger}).
 		ProveBy(t.Context(), quorumWindow(t, a.ps, unkeyed.ps, rotated.ps), time.Now().Add(5*time.Second), 0)
 	require.ErrorIs(t, err, ErrQuorumUnreachable)

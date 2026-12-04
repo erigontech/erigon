@@ -18,7 +18,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -30,13 +29,13 @@ import (
 	"github.com/urfave/cli/v3"
 	"google.golang.org/grpc"
 
+	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
-	"github.com/erigontech/erigon/execution/types"
 )
 
 var attesterFlags = []cli.Flag{
@@ -93,27 +92,9 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 }
 
 func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
-	raw, err := os.ReadFile(cmd.String("chain"))
+	genesis, err := utils.ReadGenesisFile(cmd.String("chain"))
 	if err != nil {
-		return nil, err
-	}
-	var genesis types.Genesis
-	if err := json.Unmarshal(raw, &genesis); err != nil {
 		return nil, fmt.Errorf("--chain: %w", err)
-	}
-	if genesis.Config == nil {
-		return nil, errors.New("--chain: no config section")
-	}
-	// The chain config does not read an eez-rollupX genesis's rule set, so
-	// the flags would make it a Rollup0 chain.
-	var rollupX struct {
-		Config struct {
-			RollupX json.RawMessage `json:"rollupX"`
-		} `json:"config"`
-	}
-	_ = json.Unmarshal(raw, &rollupX) // raw decoded as a genesis above
-	if r := rollupX.Config.RollupX; r != nil && string(r) != "null" {
-		return nil, errors.New("--chain: an eez-rollupX genesis; the attester verifies Rollup0 windows")
 	}
 	l2, err := eez.L2FlagsFromCLI(cmd)
 	if err != nil {

@@ -5,8 +5,8 @@ name: EEZ devnet
 # require the L2 chains to agree (eez/tools/devnet/diff.sh), on the images
 # eez-devnet-images.yml built at ROLLUP0_REF. T-CI-5 runs the remote follower
 # against eez-rollup0 main with the images built in the job; it reports and
-# never gates. T-CMP-6 (interim) composes the chain with Erigon against a
-# manager requiring two reference attesters (eez/tools/devnet/quorum.sh).
+# never gates. T-CMP-6 composes the chain with Erigon against a manager
+# requiring a reference attester and eez attester (eez/tools/devnet/quorum.sh).
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch. main carries no copy, so it takes no trigger of its own.
