@@ -1289,7 +1289,7 @@ func TestFetchBlocksFromBeaconAPIRejectsMissingConsensusVersion(t *testing.T) {
 	}))
 	defer server.Close()
 
-	blocks, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
+	blocks, _, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
 	require.Error(t, err)
 	require.Empty(t, blocks)
 }
@@ -1304,7 +1304,7 @@ func TestFetchBlocksFromBeaconAPIRejectsWrongSlot(t *testing.T) {
 	}))
 	defer server.Close()
 
-	blocks, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
+	blocks, _, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
 	require.Error(t, err)
 	require.Empty(t, blocks)
 }
@@ -1322,7 +1322,7 @@ func TestFetchBlocksFromBeaconAPIRejectsVersionOutsideRequestedSlot(t *testing.T
 	}))
 	defer server.Close()
 
-	blocks, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, cfg)
+	blocks, _, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, cfg)
 	require.ErrorContains(t, err, "version mismatch")
 	require.Empty(t, blocks)
 }
@@ -1338,7 +1338,7 @@ func TestFetchBlocksFromBeaconAPIRejectsTrailingSSZData(t *testing.T) {
 	}))
 	defer server.Close()
 
-	blocks, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
+	blocks, _, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
 	require.ErrorContains(t, err, "decode")
 	require.Empty(t, blocks)
 }
@@ -1350,7 +1350,7 @@ func TestFetchBlocksFromBeaconAPIBoundsErrorBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
+	_, _, err := fetchBlocksFromBeaconAPI(t.Context(), server.URL, 10, 1, gloasFromGenesisConfig())
 	require.ErrorContains(t, err, "exceeds")
 }
 
