@@ -234,6 +234,26 @@ func TestCallWithoutPrepareGetsItsOwnOutput(t *testing.T) {
 	require.Equal(t, first, out)
 }
 
+func TestTopLevelStaticCallKeepsEarlierOutput(t *testing.T) {
+	t.Parallel()
+	statedb := state.New(state.NewNoopReader())
+	defer statedb.Close()
+	address := accounts.InternAddress(common.HexToAddress("0xaa"))
+	require.NoError(t, statedb.SetCode(address, returnCalldata32, tracing.CodeChangeUnspecified))
+	cfg := &Config{State: statedb}
+	setDefaults(cfg)
+	evm := NewEnv(cfg)
+	statedb.Prepare(evm.ChainRules(), cfg.Origin, cfg.Coinbase, address, nil, nil)
+	gas := mdgas.MdGas{Execution: cfg.GasLimit}
+	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	a, _, _, err := evm.Call(cfg.Origin, address, first, gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	b, _, _, err := evm.StaticCall(cfg.Origin, address, second, gas)
+	require.NoError(t, err)
+	require.Equal(t, second, b)
+	require.Equal(t, first, a)
+}
+
 func TestCreatedCodeOutlivesNextTransaction(t *testing.T) {
 	t.Parallel()
 	statedb := state.New(state.NewNoopReader())
@@ -253,8 +273,13 @@ func TestCreatedCodeOutlivesNextTransaction(t *testing.T) {
 	_, _, _, err := vmenv.Call(cfg.Origin, address, nil, gas, uint256.Int{}, false)
 	require.NoError(t, err)
 	statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, accounts.NilAddress, vm.ActivePrecompiles(rules), nil)
-	_, created, _, _, err := vmenv.Create(cfg.Origin, initCode, gas, uint256.Int{}, nil, false)
+	deployed, created, _, _, err := vmenv.Create(cfg.Origin, initCode, gas, uint256.Int{}, nil, false)
 	require.NoError(t, err)
+	reader := vm.NewContract(cfg.Origin, address, uint256.Int{})
+	reader.Code = returnCalldata32
+	_, _, _, err = vmenv.Run(*reader, gas, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, code, deployed)
 	_, _, err = Call(address, bytes.Repeat([]byte{2}, 32), cfg)
 	require.NoError(t, err)
 

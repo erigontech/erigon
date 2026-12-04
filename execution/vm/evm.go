@@ -112,7 +112,8 @@ type EVM struct {
 
 	// depth is the current call stack
 	depth int
-	// txOutput receives the top-level frame's output; nil means a fresh copy.
+	// A top-level Call or creation borrows this buffer from its transaction
+	// state for the duration of the call. Other top-level frames get a fresh copy.
 	txOutput *[]byte
 	// outputs[depth] receives the output of a nested call at depth, a frame or a
 	// precompile. Only the caller reads it, and only until its next call.
@@ -303,6 +304,9 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
 	// One defer, so the compiler can open-code it despite the many returns.
 	defer func() {
+		if depth == 0 {
+			evm.txOutput = nil
+		}
 		if snapshotTaken {
 			evm.intraBlockState.PopSnapshot(snapshot)
 		}
@@ -734,6 +738,9 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		snapshotTaken bool
 	)
 	defer func() {
+		if depth == 0 {
+			evm.txOutput = nil
+		}
 		if snapshotTaken {
 			evm.intraBlockState.PopSnapshot(snapshot)
 		}
